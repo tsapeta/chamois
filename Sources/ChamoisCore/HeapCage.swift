@@ -1,0 +1,735 @@
+import CChamoisABI
+import Foundation
+
+public enum HeapError: Error, Equatable {
+    case outOfMemory
+}
+
+/// Callback interface for tracing external roots (VM registers, frames, globals, host handles).
+public protocol GCRootVisitor: AnyObject {
+    func visitRoots(_ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void)
+}
+
+/// External byte buffer owned by an `ArrayBufferCell` (freed when GC sweeps the cell or detached).
+public final class ExternalBufferBox {
+    public var pointer: UnsafeMutablePointer<UInt8>?
+    public var byteLength: Int
+
+    public init(byteLength: Int) {
+        self.byteLength = byteLength
+        if byteLength > 0 {
+            // Use OS calloc so large buffers (e.g. 16 MB Uint8Array) use demand-zero VM pages
+            // without a redundant eager zero-fill pass before TypedArray.prototype.fill!
+            let raw = calloc(1, byteLength)
+            self.pointer = raw?.assumingMemoryBound(to: UInt8.self)
+        } else {
+            self.pointer = nil
+        }
+    }
+
+    public init(copying bytes: UnsafeBufferPointer<UInt8>) {
+        self.byteLength = bytes.count
+        if bytes.count > 0, let base = bytes.baseAddress, let raw = malloc(bytes.count) {
+            memcpy(raw, base, bytes.count)
+            self.pointer = raw.assumingMemoryBound(to: UInt8.self)
+        } else {
+            self.pointer = nil
+        }
+    }
+
+    public func detach() {
+        if let p = pointer {
+            free(p)
+            pointer = nil
+        }
+        byteLength = 0
+    }
+
+    deinit {
+        detach()
+    }
+}
+
+/// Bump-slab host string arena backing zero-copy `CH_FLAG_HOST_ARENA` nursery strings.
+/// Strings that survive minor GC are copied inline into old gen (copy-on-promotion),
+/// allowing the entire arena to reset in O(1) right after minor GC.
+public final class HostStringArena {
+    private static let defaultChunkBytes = 64 * 1024
+    private var chunks: [UnsafeMutableBufferPointer<UInt8>] = []
+    private var curChunk: UnsafeMutablePointer<UInt8>?
+    private var curPos: Int = 0
+    private var curCap: Int = 0
+
+    public init() {}
+
+    @inline(__always)
+    public func pushCopy(_ bytes: UnsafeBufferPointer<UInt8>) -> UnsafePointer<UInt8> {
+        let count = max(bytes.count, 1)
+        if curPos &+ count > curCap {
+            let allocCap = max(Self.defaultChunkBytes, count)
+            let raw = UnsafeMutablePointer<UInt8>.allocate(capacity: allocCap)
+            chunks.append(UnsafeMutableBufferPointer(start: raw, count: allocCap))
+            curChunk = raw
+            curPos = 0
+            curCap = allocCap
+        }
+        let dst = curChunk!.advanced(by: curPos)
+        curPos &+= count
+        if bytes.count > 0, let base = bytes.baseAddress {
+            memcpy(dst, base, bytes.count)
+        } else {
+            dst.pointee = 0
+        }
+        return UnsafePointer(dst)
+    }
+
+    public func clear() {
+        // Keep the first 64 KiB slab warm across minor GCs for O(1) reset with zero malloc/free churn
+        if chunks.count > 1 {
+            for i in 1..<chunks.count {
+                chunks[i].deallocate()
+            }
+            chunks.removeSubrange(1..<chunks.count)
+        }
+        if let first = chunks.first {
+            curChunk = first.baseAddress
+            curCap = first.count
+            curPos = 0
+        } else {
+            curChunk = nil
+            curCap = 0
+            curPos = 0
+        }
+    }
+
+    deinit {
+        for buf in chunks {
+            buf.deallocate()
+        }
+        chunks.removeAll()
+    }
+}
+
+/// Contiguous 32-bit offset heap cage with a stop-the-world generational copying GC:
+///   [8 ..< nurseryEnd)       : bump-allocated nursery (young gen)
+///   [oldAStart ..< oldAEnd)  : old-gen semi-space A
+///   [oldBStart ..< oldBEnd)  : old-gen semi-space B
+public final class HeapCage {
+    public let base: UnsafeMutableRawPointer
+    public let totalBytes: Int
+    public let nurseryStart: UInt32
+    public let nurseryEnd: UInt32
+    public var nurseryPtr: UInt32
+
+    private var oldFromStart: UInt32
+    private var oldFromEnd: UInt32
+    private var oldPtr: UInt32
+    private var oldToStart: UInt32
+    private var oldToEnd: UInt32
+
+    /// Remembered old-gen cells that may hold pointers into the nursery.
+    private var rememberedSet: [UInt32] = []
+
+    /// Tracked cells requiring Swift-side cleanup on sweep (HostObject / ArrayBuffer).
+    private var nurseryFinalizers: [UInt32] = []
+    private var oldFinalizers: [UInt32] = []
+
+    /// External buffers keyed by `externalId` stored in `ChArrayBufferCell`.
+    private var externalBuffers: [UInt32: ExternalBufferBox] = [:]
+    private var nextExternalId: UInt32 = 1
+    public var externalBytes: Int = 0
+    public let maxExternalBytes: Int
+
+    /// Host string arena for zero-copy borrowed nursery strings (copy-on-promotion).
+    public let hostArena = HostStringArena()
+
+    /// Callback invoked when GC sweeps a dead `HostObjectCell(hostId:)`.
+    public var onReleaseHostObject: ((UInt32) -> Void)?
+
+    /// Callback invoked right before nursery/from-space is reclaimed so weak identity maps
+    /// can update forwarded offsets or prune dead entries.
+    public var onUpdateWeakRefs: ((_ resolveAlive: (UInt32) -> UInt32?) -> Void)?
+
+    /// Optional stress flag: triggers minor GC on every allocation to test rooting invariants.
+    public var gcStress: Bool = false
+    public private(set) var minorGCs: Int = 0
+    public private(set) var majorGCs: Int = 0
+    public private(set) var isPoisoned: Bool = false
+
+    public init(nurseryBytes: Int = 2 * 1024 * 1024, oldSemiSpaceBytes: Int = 6 * 1024 * 1024) {
+        let nBytes = max(align8(nurseryBytes), 4096)
+        let oBytes = max(align8(oldSemiSpaceBytes), 16_384)
+        let total = 8 + nBytes + oBytes * 2
+        precondition(total < Int(UInt32.max), "HeapCage exceeds 4 GiB 32-bit offset limit")
+
+        self.totalBytes = total
+        self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 4096)
+        self.base.initializeMemory(as: UInt8.self, repeating: 0, count: 8)
+
+        self.nurseryStart = 8
+        self.nurseryEnd = UInt32(8 + nBytes)
+        self.nurseryPtr = self.nurseryStart
+
+        self.oldFromStart = self.nurseryEnd
+        self.oldFromEnd = self.oldFromStart + UInt32(oBytes)
+        self.oldPtr = self.oldFromStart
+
+        self.oldToStart = self.oldFromEnd
+        self.oldToEnd = self.oldToStart + UInt32(oBytes)
+
+        self.maxExternalBytes = oBytes * 4
+    }
+
+    deinit {
+        hostArena.clear()
+        externalBuffers.removeAll()
+        base.deallocate()
+    }
+
+    @inline(__always)
+    public func rawPtr(_ ptr: HeapPtr32) -> UnsafeMutableRawPointer {
+        base.advanced(by: Int(ptr.raw))
+    }
+
+    @inline(__always)
+    public func isInNursery(_ off: UInt32) -> Bool {
+        off >= nurseryStart && off < nurseryEnd
+    }
+
+    @inline(__always)
+    public func isInOldFrom(_ off: UInt32) -> Bool {
+        off >= oldFromStart && off < oldFromEnd
+    }
+
+    /// Register a nursery or old-gen cell that needs finalization when swept.
+    @inline(__always)
+    public func registerFinalizer(_ ptr: HeapPtr32) {
+        if isInNursery(ptr.raw) {
+            nurseryFinalizers.append(ptr.raw)
+        } else {
+            oldFinalizers.append(ptr.raw)
+        }
+    }
+
+    /// Record old-gen -> nursery reference for write barrier.
+    @inline(__always)
+    public func writeBarrier(container off: UInt32, stored sv: SmallValue) {
+        guard sv.isHeapPtr else { return }
+        let hdrPtr = base.advanced(by: Int(off)).assumingMemoryBound(to: ChCellHeader.self)
+        if (hdrPtr.pointee.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 &&
+           (hdrPtr.pointee.flags & UInt8(CH_FLAG_REMEMBERED)) == 0 {
+            hdrPtr.pointee.flags |= UInt8(CH_FLAG_REMEMBERED)
+            rememberedSet.append(off)
+        }
+    }
+
+    /// Allocate `byteCount` bytes in the nursery, running minor / major GC if needed.
+    public func alloc(bytes: Int, roots: GCRootVisitor?) throws -> HeapPtr32 {
+        guard !isPoisoned else { throw HeapError.outOfMemory }
+        let sz = UInt32(align8(max(bytes, 8)))
+
+        if gcStress, let roots {
+            try collectMinor(roots: roots)
+        }
+
+        // Fast nursery bump
+        if sz <= (nurseryEnd - nurseryStart) && nurseryPtr &+ sz <= nurseryEnd {
+            let off = nurseryPtr
+            nurseryPtr &+= sz
+            return HeapPtr32(unchecked: off)
+        }
+
+        // Try minor GC first
+        if let roots {
+            try collectMinor(roots: roots)
+        }
+        if sz <= (nurseryEnd - nurseryStart) && nurseryPtr &+ sz <= nurseryEnd {
+            let off = nurseryPtr
+            nurseryPtr &+= sz
+            return HeapPtr32(unchecked: off)
+        }
+
+        // Large object (> nursery) or still full: allocate in old gen (major GC if needed)
+        if oldPtr &+ sz > oldFromEnd {
+            if let roots {
+                try collectMajor(roots: roots)
+            }
+        }
+        guard oldPtr &+ sz <= oldFromEnd else {
+            isPoisoned = true
+            throw HeapError.outOfMemory
+        }
+        let off = oldPtr
+        oldPtr &+= sz
+        return HeapPtr32(unchecked: off)
+    }
+
+    /// Allocate directly in old gen (used for long-lived prototypes and large arrays).
+    public func allocOld(bytes: Int, roots: GCRootVisitor?) throws -> HeapPtr32 {
+        guard !isPoisoned else { throw HeapError.outOfMemory }
+        let sz = UInt32(align8(max(bytes, 8)))
+        if oldPtr &+ sz > oldFromEnd {
+            if let roots {
+                try collectMajor(roots: roots)
+            }
+        }
+        guard oldPtr &+ sz <= oldFromEnd else {
+            isPoisoned = true
+            throw HeapError.outOfMemory
+        }
+        let off = oldPtr
+        oldPtr &+= sz
+        return HeapPtr32(unchecked: off)
+    }
+
+    /// Register an external byte buffer owned by an `ArrayBufferCell`.
+    public func registerExternalBuffer(_ box: ExternalBufferBox) throws -> UInt32 {
+        if externalBytes + box.byteLength > maxExternalBytes {
+            isPoisoned = true
+            throw HeapError.outOfMemory
+        }
+        let id = nextExternalId
+        nextExternalId &+= 1
+        externalBuffers[id] = box
+        externalBytes += box.byteLength
+        return id
+    }
+
+    public func detachExternalBuffer(id: UInt32) {
+        if let box = externalBuffers.removeValue(forKey: id) {
+            externalBytes = max(0, externalBytes - box.byteLength)
+            box.detach()
+        }
+    }
+
+    /// Pack a `JSValue` into a 32-bit `SmallValue`, boxing non-SMI doubles in the cage.
+    public func packSmallValue(_ val: JSValue, roots: GCRootVisitor?) throws -> SmallValue {
+        if let d = val.asNumber {
+            if d >= -268_435_456.0 && d <= 268_435_455.0 {
+                let i = Int32(d)
+                if Double(i) == d && !(i == 0 && d.sign == .minus) {
+                    if let smi = SmallValue.smi(i) {
+                        return smi
+                    }
+                }
+            }
+            let ptr = try alloc(bytes: MemoryLayout<ChBoxedDoubleCell>.stride, roots: roots)
+            let isOld = !isInNursery(ptr.raw)
+            let cell = rawPtr(ptr).assumingMemoryBound(to: ChBoxedDoubleCell.self)
+            cell.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_BOXED_DOUBLE),
+                flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: 0,
+                extra: 0
+            )
+            cell.pointee.value = d
+            return SmallValue.boxedDouble(ptr)
+        }
+        if val.isObject, let p = val.asPtr { return .object(p) }
+        if val.isString, let p = val.asPtr { return .string(p) }
+        if val.isClosure, let p = val.asPtr { return .closure(p) }
+        if val.isCell, let p = val.asPtr { return .cell(p) }
+        if let cap = val.asHostCap { return .hostCap(cap) }
+        if val.isUndefined { return .undefined }
+        if val.isNull { return .null }
+        if val == .false { return .false }
+        if val == .true { return .true }
+        return .empty
+    }
+
+    @inline(__always)
+    public func unpackSmallValue(_ sv: SmallValue) -> JSValue {
+        JSValue(raw: ch_unpack_sv(base.assumingMemoryBound(to: UInt8.self), sv.raw))
+    }
+
+    // MARK: - Cell Sizing & Tracing
+
+    public static func cellByteSize(at ptr: UnsafeRawPointer) -> Int {
+        let hdr = ptr.load(as: ChCellHeader.self)
+        switch UInt32(hdr.kind) {
+        case CH_CELL_BOXED_DOUBLE:
+            return align8(MemoryLayout<ChBoxedDoubleCell>.stride)
+        case CH_CELL_OBJECT:
+            return align8(MemoryLayout<ChObjectCell>.stride + Int(hdr.aux) * 4)
+        case CH_CELL_SV_ARRAY:
+            return align8(MemoryLayout<ChSmallValueArrayCell>.stride + Int(hdr.extra) * 4)
+        case CH_CELL_DOUBLE_ARRAY:
+            return align8(MemoryLayout<ChDoubleArrayCell>.stride + Int(hdr.extra) * 8)
+        case CH_CELL_ARRAY:
+            return align8(MemoryLayout<ChArrayCell>.stride)
+        case CH_CELL_STRING_INLINE:
+            return align8(MemoryLayout<ChStringInlineCell>.stride + Int(hdr.extra))
+        case CH_CELL_STRING_EXT:
+            return align8(MemoryLayout<ChStringExternalCell>.stride)
+        case CH_CELL_CLOSURE:
+            return align8(MemoryLayout<ChClosureCell>.stride + Int(hdr.aux) * 4)
+        case CH_CELL_UPVAL_CELL:
+            return align8(MemoryLayout<ChUpvalCell>.stride)
+        case CH_CELL_ARRAY_BUFFER:
+            return align8(MemoryLayout<ChArrayBufferCell>.stride)
+        case CH_CELL_TYPED_ARRAY:
+            return align8(MemoryLayout<ChTypedArrayCell>.stride)
+        case CH_CELL_HOST_OBJECT:
+            return align8(MemoryLayout<ChHostObjectCell>.stride)
+        case CH_CELL_NATIVE_FN:
+            return align8(MemoryLayout<ChNativeFnCell>.stride)
+        case CH_CELL_ACCESSOR:
+            return align8(MemoryLayout<ChAccessorCell>.stride)
+        default:
+            return 8
+        }
+    }
+
+    private func scanCellChildren(at off: UInt32, _ visitPtr: (inout UInt32) -> Void, _ visitSv: (inout SmallValue) -> Void) {
+        let raw = base.advanced(by: Int(off))
+        let hdr = raw.load(as: ChCellHeader.self)
+        switch UInt32(hdr.kind) {
+        case CH_CELL_OBJECT:
+            let obj = raw.assumingMemoryBound(to: ChObjectCell.self)
+            visitPtr(&obj.pointee.overflow)
+            visitPtr(&obj.pointee.proto)
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride)
+                .assumingMemoryBound(to: UInt32.self)
+            for i in 0..<Int(hdr.aux) {
+                var sv = SmallValue(raw: slots[i])
+                visitSv(&sv)
+                slots[i] = sv.raw
+            }
+        case CH_CELL_SV_ARRAY:
+            let arr = raw.assumingMemoryBound(to: ChSmallValueArrayCell.self)
+            let count = Int(arr.pointee.len)
+            let slots = raw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride)
+                .assumingMemoryBound(to: UInt32.self)
+            for i in 0..<count {
+                var sv = SmallValue(raw: slots[i])
+                visitSv(&sv)
+                slots[i] = sv.raw
+            }
+        case CH_CELL_ARRAY:
+            let arr = raw.assumingMemoryBound(to: ChArrayCell.self)
+            visitPtr(&arr.pointee.storage)
+            visitPtr(&arr.pointee.proto)
+        case CH_CELL_CLOSURE:
+            let cl = raw.assumingMemoryBound(to: ChClosureCell.self)
+            visitPtr(&cl.pointee.env)
+            let slots = raw.advanced(by: MemoryLayout<ChClosureCell>.stride)
+                .assumingMemoryBound(to: UInt32.self)
+            for i in 0..<Int(hdr.aux) {
+                var sv = SmallValue(raw: slots[i])
+                visitSv(&sv)
+                slots[i] = sv.raw
+            }
+        case CH_CELL_UPVAL_CELL:
+            let cell = raw.assumingMemoryBound(to: ChUpvalCell.self)
+            var sv = SmallValue(raw: cell.pointee.slot)
+            visitSv(&sv)
+            cell.pointee.slot = sv.raw
+        case CH_CELL_TYPED_ARRAY:
+            let ta = raw.assumingMemoryBound(to: ChTypedArrayCell.self)
+            visitPtr(&ta.pointee.buffer)
+        case CH_CELL_HOST_OBJECT:
+            let ho = raw.assumingMemoryBound(to: ChHostObjectCell.self)
+            visitPtr(&ho.pointee.proto)
+            visitPtr(&ho.pointee.expando)
+        case CH_CELL_NATIVE_FN:
+            let nf = raw.assumingMemoryBound(to: ChNativeFnCell.self)
+            visitPtr(&nf.pointee.proto)
+        default:
+            break
+        }
+    }
+
+    // MARK: - Minor GC (Nursery -> Old From-Space)
+
+    public func collectMinor(roots: GCRootVisitor) throws {
+        // Ensure worst-case nursery evacuation fits in old gen; if not, run major GC.
+        let nurseryUsed = nurseryPtr - nurseryStart
+        if oldPtr &+ nurseryUsed &+ 4096 > oldFromEnd {
+            try collectMajor(roots: roots)
+            return
+        }
+
+        minorGCs += 1
+        var scanPtr = oldPtr
+
+        func evacuateIfNursery(_ off: inout UInt32) {
+            guard off != 0 && isInNursery(off) else { return }
+            let srcRaw = base.advanced(by: Int(off))
+            let hdr = srcRaw.load(as: ChCellHeader.self)
+            if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
+                off = hdr.extra
+                return
+            }
+
+            // Copy-on-promotion for HostArena external strings!
+            if UInt32(hdr.kind) == CH_CELL_STRING_EXT && (hdr.flags & UInt8(CH_FLAG_HOST_ARENA)) != 0 {
+                let ext = srcRaw.load(as: ChStringExternalCell.self)
+                let byteLen = Int(ext.header.extra)
+                let inlineSize = UInt32(align8(MemoryLayout<ChStringInlineCell>.stride + byteLen))
+                if oldPtr &+ inlineSize <= oldFromEnd {
+                    let dstOff = oldPtr
+                    oldPtr &+= inlineSize
+                    let dstRaw = base.advanced(by: Int(dstOff))
+                    let inlineCell = dstRaw.assumingMemoryBound(to: ChStringInlineCell.self)
+                    inlineCell.pointee.header = ChCellHeader(
+                        kind: UInt8(CH_CELL_STRING_INLINE),
+                        flags: (hdr.flags & UInt8(CH_FLAG_ASCII)) | UInt8(CH_FLAG_OLD_GEN),
+                        aux: 0,
+                        extra: ext.header.extra
+                    )
+                    inlineCell.pointee.hash = ext.hash
+                    inlineCell.pointee.pad = 0
+                    if byteLen > 0, let p = ext.ptr {
+                        memcpy(dstRaw.advanced(by: MemoryLayout<ChStringInlineCell>.stride), p, byteLen)
+                    }
+                    // Write forwarding pointer into nursery cell header
+                    let fwdHdr = srcRaw.assumingMemoryBound(to: ChCellHeader.self)
+                    fwdHdr.pointee.flags |= UInt8(CH_FLAG_FORWARDED)
+                    fwdHdr.pointee.extra = dstOff
+                    off = dstOff
+                    return
+                }
+            }
+
+            let size = UInt32(Self.cellByteSize(at: srcRaw))
+            guard oldPtr &+ size <= oldFromEnd else {
+                // Fallback: shouldn't happen due to pre-check, poison if exceeded
+                isPoisoned = true
+                return
+            }
+            let dstOff = oldPtr
+            oldPtr &+= size
+            let dstRaw = base.advanced(by: Int(dstOff))
+            memcpy(dstRaw, srcRaw, Int(size))
+            let dstHdr = dstRaw.assumingMemoryBound(to: ChCellHeader.self)
+            dstHdr.pointee.flags = (dstHdr.pointee.flags & ~UInt8(CH_FLAG_REMEMBERED | CH_FLAG_FORWARDED)) | UInt8(CH_FLAG_OLD_GEN)
+
+            let fwdHdr = srcRaw.assumingMemoryBound(to: ChCellHeader.self)
+            fwdHdr.pointee.flags |= UInt8(CH_FLAG_FORWARDED)
+            fwdHdr.pointee.extra = dstOff
+            off = dstOff
+        }
+
+        func visitValue(_ v: inout JSValue) {
+            guard let ptr = v.asPtr, !ptr.isNull else { return }
+            var off = ptr.raw
+            evacuateIfNursery(&off)
+            v = v.withReplacedPtr(HeapPtr32(unchecked: off))
+        }
+
+        func visitPtr(_ p: inout HeapPtr32) {
+            guard !p.isNull else { return }
+            var off = p.raw
+            evacuateIfNursery(&off)
+            p = HeapPtr32(unchecked: off)
+        }
+
+        func visitSv(_ sv: inout SmallValue) {
+            guard let ptr = sv.asPtr, !ptr.isNull else { return }
+            var off = ptr.raw
+            evacuateIfNursery(&off)
+            sv = sv.withReplacedPtr(HeapPtr32(unchecked: off))
+        }
+
+        // 1. Trace external roots
+        roots.visitRoots(visitValue, visitPtr)
+
+        // 2. Trace remembered old-gen cells
+        let remembered = rememberedSet
+        rememberedSet.removeAll(keepingCapacity: true)
+        for oldOff in remembered {
+            let hdrPtr = base.advanced(by: Int(oldOff)).assumingMemoryBound(to: ChCellHeader.self)
+            hdrPtr.pointee.flags &= ~UInt8(CH_FLAG_REMEMBERED)
+            scanCellChildren(at: oldOff, evacuateIfNursery, visitSv)
+        }
+
+        // 3. Cheney BFS scan of newly promoted objects
+        while scanPtr < oldPtr {
+            let cellRaw = base.advanced(by: Int(scanPtr))
+            let size = UInt32(Self.cellByteSize(at: cellRaw))
+            scanCellChildren(at: scanPtr, evacuateIfNursery, visitSv)
+            scanPtr &+= size
+        }
+
+        // 4. Sweep nursery finalizers (promote surviving ones, finalize dead ones)
+        let pendingFinalizers = nurseryFinalizers
+        nurseryFinalizers.removeAll(keepingCapacity: true)
+        for off in pendingFinalizers {
+            let raw = base.advanced(by: Int(off))
+            let hdr = raw.load(as: ChCellHeader.self)
+            if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
+                oldFinalizers.append(hdr.extra)
+            } else {
+                finalizeCell(at: raw, header: hdr)
+            }
+        }
+
+        // 4b. Update weak identity references before resetting nursery
+        onUpdateWeakRefs? { [self] off in
+            if !isInNursery(off) { return off }
+            let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
+            return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
+        }
+
+        // 5. Reset nursery & clear HostArena (all live arena strings were copied on promotion)
+        nurseryPtr = nurseryStart
+        hostArena.clear()
+        if isPoisoned {
+            throw HeapError.outOfMemory
+        }
+    }
+
+    // MARK: - Major GC (Nursery + Old From-Space -> Old To-Space)
+
+    public func collectMajor(roots: GCRootVisitor) throws {
+        majorGCs += 1
+        var toPtr = oldToStart
+        var scanPtr = oldToStart
+        let toEnd = oldToEnd
+
+        func evacuate(_ off: inout UInt32) {
+            guard off != 0 else { return }
+            // Already in To-Space?
+            if off >= oldToStart && off < oldToEnd { return }
+            let srcRaw = base.advanced(by: Int(off))
+            let hdr = srcRaw.load(as: ChCellHeader.self)
+            if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
+                off = hdr.extra
+                return
+            }
+
+            // Copy-on-promotion for HostArena strings
+            if UInt32(hdr.kind) == CH_CELL_STRING_EXT && (hdr.flags & UInt8(CH_FLAG_HOST_ARENA)) != 0 {
+                let ext = srcRaw.load(as: ChStringExternalCell.self)
+                let byteLen = Int(ext.header.extra)
+                let inlineSize = UInt32(align8(MemoryLayout<ChStringInlineCell>.stride + byteLen))
+                if toPtr &+ inlineSize <= toEnd {
+                    let dstOff = toPtr
+                    toPtr &+= inlineSize
+                    let dstRaw = base.advanced(by: Int(dstOff))
+                    let inlineCell = dstRaw.assumingMemoryBound(to: ChStringInlineCell.self)
+                    inlineCell.pointee.header = ChCellHeader(
+                        kind: UInt8(CH_CELL_STRING_INLINE),
+                        flags: (hdr.flags & UInt8(CH_FLAG_ASCII)) | UInt8(CH_FLAG_OLD_GEN),
+                        aux: 0,
+                        extra: ext.header.extra
+                    )
+                    inlineCell.pointee.hash = ext.hash
+                    inlineCell.pointee.pad = 0
+                    if byteLen > 0, let p = ext.ptr {
+                        memcpy(dstRaw.advanced(by: MemoryLayout<ChStringInlineCell>.stride), p, byteLen)
+                    }
+                    let fwdHdr = srcRaw.assumingMemoryBound(to: ChCellHeader.self)
+                    fwdHdr.pointee.flags |= UInt8(CH_FLAG_FORWARDED)
+                    fwdHdr.pointee.extra = dstOff
+                    off = dstOff
+                    return
+                }
+            }
+
+            let size = UInt32(Self.cellByteSize(at: srcRaw))
+            guard toPtr &+ size <= toEnd else {
+                isPoisoned = true
+                return
+            }
+            let dstOff = toPtr
+            toPtr &+= size
+            let dstRaw = base.advanced(by: Int(dstOff))
+            memcpy(dstRaw, srcRaw, Int(size))
+            let dstHdr = dstRaw.assumingMemoryBound(to: ChCellHeader.self)
+            dstHdr.pointee.flags = (dstHdr.pointee.flags & ~UInt8(CH_FLAG_REMEMBERED | CH_FLAG_FORWARDED)) | UInt8(CH_FLAG_OLD_GEN)
+
+            let fwdHdr = srcRaw.assumingMemoryBound(to: ChCellHeader.self)
+            fwdHdr.pointee.flags |= UInt8(CH_FLAG_FORWARDED)
+            fwdHdr.pointee.extra = dstOff
+            off = dstOff
+        }
+
+        func visitValue(_ v: inout JSValue) {
+            guard let ptr = v.asPtr, !ptr.isNull else { return }
+            var off = ptr.raw
+            evacuate(&off)
+            v = v.withReplacedPtr(HeapPtr32(unchecked: off))
+        }
+
+        func visitPtr(_ p: inout HeapPtr32) {
+            guard !p.isNull else { return }
+            var off = p.raw
+            evacuate(&off)
+            p = HeapPtr32(unchecked: off)
+        }
+
+        func visitSv(_ sv: inout SmallValue) {
+            guard let ptr = sv.asPtr, !ptr.isNull else { return }
+            var off = ptr.raw
+            evacuate(&off)
+            sv = sv.withReplacedPtr(HeapPtr32(unchecked: off))
+        }
+
+        roots.visitRoots(visitValue, visitPtr)
+
+        while scanPtr < toPtr {
+            let cellRaw = base.advanced(by: Int(scanPtr))
+            let size = UInt32(Self.cellByteSize(at: cellRaw))
+            scanCellChildren(at: scanPtr, evacuate, visitSv)
+            scanPtr &+= size
+        }
+
+        // Sweep all finalizers (both nursery and old-gen)
+        var survivingOldFinalizers: [UInt32] = []
+        for off in nurseryFinalizers {
+            let raw = base.advanced(by: Int(off))
+            let hdr = raw.load(as: ChCellHeader.self)
+            if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
+                survivingOldFinalizers.append(hdr.extra)
+            } else {
+                finalizeCell(at: raw, header: hdr)
+            }
+        }
+        for off in oldFinalizers {
+            let raw = base.advanced(by: Int(off))
+            let hdr = raw.load(as: ChCellHeader.self)
+            if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
+                survivingOldFinalizers.append(hdr.extra)
+            } else {
+                finalizeCell(at: raw, header: hdr)
+            }
+        }
+        nurseryFinalizers.removeAll(keepingCapacity: true)
+        oldFinalizers = survivingOldFinalizers
+
+        // Update weak identity references before swapping semi-spaces
+        onUpdateWeakRefs? { [self] off in
+            if off >= oldToStart && off < oldToEnd { return off }
+            let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
+            return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
+        }
+
+        // Swap old semi-spaces
+        swap(&oldFromStart, &oldToStart)
+        swap(&oldFromEnd, &oldToEnd)
+        oldPtr = toPtr
+        nurseryPtr = nurseryStart
+        rememberedSet.removeAll(keepingCapacity: true)
+        hostArena.clear()
+
+        if isPoisoned {
+            throw HeapError.outOfMemory
+        }
+    }
+
+    private func finalizeCell(at raw: UnsafeRawPointer, header: ChCellHeader) {
+        switch UInt32(header.kind) {
+        case CH_CELL_HOST_OBJECT:
+            let ho = raw.load(as: ChHostObjectCell.self)
+            onReleaseHostObject?(ho.hostId)
+        case CH_CELL_ARRAY_BUFFER:
+            let ab = raw.load(as: ChArrayBufferCell.self)
+            if (header.flags & UInt8(CH_FLAG_DETACHED)) == 0 && ab.externalId != 0 {
+                detachExternalBuffer(id: ab.externalId)
+            }
+        default:
+            break
+        }
+    }
+}

@@ -1,0 +1,450 @@
+import CChamoisABI
+import ChamoisCore
+import Foundation
+
+extension JSVM {
+    private static func recoverJsonVM(_ state: UnsafeMutablePointer<ChVmState>?) -> JSVM {
+        Unmanaged<JSVM>.fromOpaque(state!.pointee.swiftVm!).takeUnretainedValue()
+    }
+
+    private static let jsonHostOps: ChJsonHostOps = {
+        var ops = ChJsonHostOps()
+
+        ops.allocBytes = { state, byteSize, outIsOld in
+            let vm = recoverJsonVM(state)
+            vm.syncFromC()
+            do {
+                let ptr = try vm.heap.alloc(bytes: Int(byteSize), roots: vm)
+                outIsOld?.pointee = vm.heap.isInNursery(ptr.raw) ? 0 : 1
+                vm.syncToC()
+                return ptr.raw
+            } catch {
+                vm.syncToC()
+                return 0
+            }
+        }
+
+        ops.shapeTransition = { state, parentShapeId, keyBytes, keyLen, outNextShape, outSlot in
+            let vm = recoverJsonVM(state)
+            let key: String
+            if keyLen == 0 || keyBytes == nil {
+                key = ""
+            } else {
+                key = String(decoding: UnsafeBufferPointer(start: keyBytes!, count: Int(keyLen)), as: UTF8.self)
+            }
+            let atomId = vm.internAtom(key)
+            let (nextShape, slot) = vm.shapes.transitionAdd(from: parentShapeId, atomId: atomId)
+            outNextShape?.pointee = nextShape
+            outSlot?.pointee = slot
+            return 0
+        }
+
+        ops.shapeDescribe = { state, shapeId, ctx, addProp in
+            guard let addProp else { return -1 }
+            let vm = recoverJsonVM(state)
+            let entries = vm.shapes.orderedEntries(of: shapeId)
+            for (atomId, slot) in entries {
+                var name = vm.atomName(atomId)
+                let isToJson: UInt8 = (name == "toJSON") ? 1 : 0
+                name.withUTF8 { buf in
+                    addProp(ctx, buf.baseAddress, UInt32(buf.count), slot, isToJson)
+                }
+            }
+            return 0
+        }
+
+        ops.callToJSON = { state, objRaw, fnRaw, keyBytes, keyLen, outVal in
+            let vm = recoverJsonVM(state)
+            vm.syncFromC()
+            let mark = vm.tempRoots.count
+            let objIdx = vm.pushTempRoot(JSValue(raw: objRaw))
+            let fnIdx = vm.pushTempRoot(JSValue(raw: fnRaw))
+            defer { vm.popTempRoots(to: mark) }
+            do {
+                let keyStr: String
+                if keyLen == 0 || keyBytes == nil {
+                    keyStr = ""
+                } else {
+                    keyStr = String(decoding: UnsafeBufferPointer(start: keyBytes!, count: Int(keyLen)), as: UTF8.self)
+                }
+                let keyVal = try vm.allocString(keyStr)
+                let res = try vm.call(
+                    vm.tempRoot(at: fnIdx),
+                    thisVal: vm.tempRoot(at: objIdx),
+                    args: [keyVal]
+                )
+                outVal?.pointee = res.raw
+                vm.syncToC()
+                return 0
+            } catch {
+                vm.syncToC()
+                return -1
+            }
+        }
+
+        return ops
+    }()
+
+    /// Parse a JSON string value directly into Chamois heap values via C11 `ch_json_parse`.
+    public func jsonParse(_ inputVal: JSValue, reviver: JSValue = .undefined) throws -> JSValue {
+        let strVal: JSValue
+        if inputVal.isString {
+            strVal = inputVal
+        } else {
+            strVal = try allocString(toDisplayString(inputVal))
+        }
+
+        let mark = pushTempRoot(strVal)
+        let revIdx = pushTempRoot(reviver)
+        defer { popTempRoots(to: mark) }
+
+        syncToC()
+        var outRaw: UInt64 = CH_ETAG_UNDEFINED
+        var errBuf = [CChar](repeating: 0, count: 256)
+        var ops = Self.jsonHostOps
+        let status = ch_json_parse(
+            statePtr,
+            tempRoot(at: mark).raw,
+            &ops,
+            &outRaw,
+            &errBuf,
+            UInt32(errBuf.count)
+        )
+        syncFromC()
+
+        if status != CH_JSON_OK {
+            let msg = Self.decodeCString(errBuf)
+            if status == CH_JSON_ERR_OOM {
+                throw HeapError.outOfMemory
+            }
+            throw VMError.jsException("SyntaxError: \(msg.isEmpty ? "Invalid JSON" : msg)")
+        }
+
+        let parsed = JSValue(raw: outRaw)
+        let rev = tempRoot(at: revIdx)
+        if isCallableValue(rev) {
+            return try applyJsonReviver(parsed, reviver: rev)
+        }
+        return parsed
+    }
+
+    /// Serialize a JS value into a JSON string via C11 `ch_json_stringify`.
+    public func jsonStringify(
+        _ value: JSValue,
+        replacer: JSValue = .undefined,
+        space: JSValue = .undefined
+    ) throws -> JSValue {
+        let spaceStr = computeJsonSpace(space)
+
+        let hasFuncReplacer = isCallableValue(replacer)
+        let hasArrayReplacer = isArrayValue(replacer)
+        if hasFuncReplacer || hasArrayReplacer {
+            return try jsonStringifyWithReplacer(value, replacer: replacer, space: spaceStr)
+        }
+
+        let mark = pushTempRoot(value)
+        defer { popTempRoots(to: mark) }
+
+        syncToC()
+        var outRaw: UInt64 = CH_ETAG_UNDEFINED
+        var errBuf = [CChar](repeating: 0, count: 256)
+        var ops = Self.jsonHostOps
+        var spaceCopy = spaceStr
+        let status: Int32 = spaceCopy.withUTF8 { buf in
+            ch_json_stringify(
+                statePtr,
+                tempRoot(at: mark).raw,
+                buf.baseAddress,
+                UInt32(buf.count),
+                &ops,
+                &outRaw,
+                &errBuf,
+                UInt32(errBuf.count)
+            )
+        }
+        syncFromC()
+
+        if status != CH_JSON_OK {
+            let msg = Self.decodeCString(errBuf)
+            if status == CH_JSON_ERR_OOM {
+                throw HeapError.outOfMemory
+            }
+            if status == CH_JSON_ERR_CIRCULAR {
+                throw VMError.jsException("TypeError: \(msg)")
+            }
+            throw VMError.jsException("Error: \(msg.isEmpty ? "JSON.stringify failed" : msg)")
+        }
+        return JSValue(raw: outRaw)
+    }
+
+    func installJSONBuiltin() throws {
+        let jsonPtr = try allocObjectCell(inlineCap: 4, proto: objectProto, oldGen: true)
+        let jsonObj = JSValue.object(jsonPtr)
+
+        try setProperty(jsonObj, atomId: internAtom("parse"), value: try registerNativeFunction { vm, _, args in
+            let textVal = args.count > 0 ? args[0] : .undefined
+            let reviver = args.count > 1 ? args[1] : .undefined
+            return try vm.jsonParse(textVal, reviver: reviver)
+        })
+
+        try setProperty(jsonObj, atomId: internAtom("stringify"), value: try registerNativeFunction { vm, _, args in
+            let val = args.count > 0 ? args[0] : .undefined
+            let replacer = args.count > 1 ? args[1] : .undefined
+            let space = args.count > 2 ? args[2] : .undefined
+            return try vm.jsonStringify(val, replacer: replacer, space: space)
+        })
+
+        try setGlobal("JSON", jsonObj)
+    }
+
+    // MARK: - Helpers for optional reviver / replacer / space
+
+    private static func decodeCString(_ buf: [CChar]) -> String {
+        let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private func isCallableValue(_ v: JSValue) -> Bool {
+        if v.isClosure { return true }
+        if v.isObject, let ptr = v.asPtr, !ptr.isNull {
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            return UInt32(hdr.kind) == CH_CELL_NATIVE_FN
+        }
+        return false
+    }
+
+    private func isArrayValue(_ v: JSValue) -> Bool {
+        guard v.isObject, let ptr = v.asPtr, !ptr.isNull else { return false }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        return UInt32(hdr.kind) == CH_CELL_ARRAY
+    }
+
+    private func computeJsonSpace(_ space: JSValue) -> String {
+        if let n = space.asNumber, n.isFinite {
+            let count = min(max(Int(n), 0), 10)
+            return count > 0 ? String(repeating: " ", count: count) : ""
+        }
+        if space.isString, let s = readString(space) {
+            return String(s.prefix(10))
+        }
+        return ""
+    }
+
+    private func applyJsonReviver(_ root: JSValue, reviver: JSValue) throws -> JSValue {
+        let holderPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
+        let holder = JSValue.object(holderPtr)
+        let mark = pushTempRoot(holder)
+        let rootIdx = pushTempRoot(root)
+        let revIdx = pushTempRoot(reviver)
+        defer { popTempRoots(to: mark) }
+        try setProperty(tempRoot(at: mark), atomId: internAtom(""), value: tempRoot(at: rootIdx))
+        return try internalizeJsonProperty(holderIdx: mark, name: "", reviverIdx: revIdx)
+    }
+
+    private func internalizeJsonProperty(holderIdx: Int, name: String, reviverIdx: Int) throws -> JSValue {
+        let holder = tempRoot(at: holderIdx)
+        let val: JSValue
+        if isArrayValue(holder), let idx = Int(name) {
+            var elemRaw: UInt64 = CH_ETAG_UNDEFINED
+            _ = ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, holder.raw, JSValue.number(Double(idx)).raw, &elemRaw)
+            val = JSValue(raw: elemRaw)
+        } else {
+            val = getProperty(holder, atomId: internAtom(name))
+        }
+
+        let valMark = pushTempRoot(val)
+        defer { popTempRoots(to: valMark) }
+
+        if val.isObject, let ptr = val.asPtr, !ptr.isNull {
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_ARRAY {
+                let len = Int(hdr.extra)
+                for i in 0..<len {
+                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: String(i), reviverIdx: reviverIdx)
+                    let curArr = tempRoot(at: valMark)
+                    syncToC()
+                    let st = statePtr.pointee.ops.setElem(statePtr, curArr.raw, JSValue.number(Double(i)).raw, newElem.raw)
+                    syncFromC()
+                    if st == CH_DISPATCH_OOM { throw HeapError.outOfMemory }
+                }
+            } else if UInt32(hdr.kind) == CH_CELL_OBJECT {
+                let entries = shapes.orderedEntries(of: hdr.extra)
+                for (atomId, _) in entries {
+                    let propName = atomName(atomId)
+                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: propName, reviverIdx: reviverIdx)
+                    let curObj = tempRoot(at: valMark)
+                    try setProperty(curObj, atomId: atomId, value: newElem)
+                }
+            }
+        }
+
+        let keyVal = try allocString(name)
+        return try call(tempRoot(at: reviverIdx), thisVal: tempRoot(at: holderIdx), args: [keyVal, tempRoot(at: valMark)])
+    }
+
+    private func jsonStringifyWithReplacer(_ rootVal: JSValue, replacer: JSValue, space: String) throws -> JSValue {
+        var allowedKeys: [String]? = nil
+        let isFunc = isCallableValue(replacer)
+        if !isFunc && isArrayValue(replacer), let ptr = replacer.asPtr {
+            let len = Int(heap.rawPtr(ptr).load(as: ChCellHeader.self).extra)
+            var seen: Set<String> = []
+            var list: [String] = []
+            for i in 0..<len {
+                var elemRaw: UInt64 = CH_ETAG_UNDEFINED
+                _ = ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, replacer.raw, JSValue.number(Double(i)).raw, &elemRaw)
+                let ev = JSValue(raw: elemRaw)
+                let s: String?
+                if ev.isString { s = readString(ev) }
+                else if ev.isNumber { s = toDisplayString(ev) }
+                else { s = nil }
+                if let s, !seen.contains(s) {
+                    seen.insert(s)
+                    list.append(s)
+                }
+            }
+            allowedKeys = list
+        }
+
+        let holderPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
+        let holder = JSValue.object(holderPtr)
+        let mark = pushTempRoot(holder)
+        let valIdx = pushTempRoot(rootVal)
+        let repIdx = pushTempRoot(replacer)
+        defer { popTempRoots(to: mark) }
+        try setProperty(tempRoot(at: mark), atomId: internAtom(""), value: tempRoot(at: valIdx))
+
+        var activeOffsets: [UInt32] = []
+        guard let out = try serializeWithReplacer(
+            holderIdx: mark,
+            key: "",
+            val: tempRoot(at: valIdx),
+            isFunc: isFunc,
+            repIdx: repIdx,
+            allowedKeys: allowedKeys,
+            space: space,
+            depth: 0,
+            active: &activeOffsets
+        ) else {
+            return .undefined
+        }
+        return try allocString(out)
+    }
+
+    private func serializeWithReplacer(
+        holderIdx: Int,
+        key: String,
+        val initialVal: JSValue,
+        isFunc: Bool,
+        repIdx: Int,
+        allowedKeys: [String]?,
+        space: String,
+        depth: Int,
+        active: inout [UInt32]
+    ) throws -> String? {
+        let vMark = pushTempRoot(initialVal)
+        defer { popTempRoots(to: vMark) }
+
+        var cur = tempRoot(at: vMark)
+        if cur.isObject, let ptr = cur.asPtr, !ptr.isNull {
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_OBJECT {
+                let toJsonFn = getProperty(cur, atomId: internAtom("toJSON"))
+                if isCallableValue(toJsonFn) {
+                    let keyVal = try allocString(key)
+                    cur = try call(toJsonFn, thisVal: tempRoot(at: vMark), args: [keyVal])
+                    tempRoots[vMark] = cur
+                }
+            }
+        }
+        if isFunc {
+            let keyVal = try allocString(key)
+            cur = try call(tempRoot(at: repIdx), thisVal: tempRoot(at: holderIdx), args: [keyVal, tempRoot(at: vMark)])
+            tempRoots[vMark] = cur
+        }
+
+        if cur.isUndefined || cur.isEmpty || isCallableValue(cur) {
+            return nil
+        }
+        if cur.isNull { return "null" }
+        if cur == .true { return "true" }
+        if cur == .false { return "false" }
+        if cur.isNumber || cur.isString {
+            let primStr = try jsonStringify(cur)
+            return readString(primStr) ?? "null"
+        }
+
+        guard cur.isObject, let ptr = cur.asPtr, !ptr.isNull else { return "null" }
+        if active.contains(ptr.raw) {
+            throw VMError.jsException("TypeError: Converting circular structure to JSON")
+        }
+        active.append(ptr.raw)
+        defer { active.removeLast() }
+
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        let indent = space.isEmpty ? "" : "\n" + String(repeating: space, count: depth + 1)
+        let closeIndent = space.isEmpty ? "" : "\n" + String(repeating: space, count: depth)
+        let sep = space.isEmpty ? ":" : ": "
+
+        if UInt32(hdr.kind) == CH_CELL_ARRAY {
+            let len = Int(hdr.extra)
+            if len == 0 { return "[]" }
+            var parts: [String] = []
+            parts.reserveCapacity(len)
+            for i in 0..<len {
+                var elemRaw: UInt64 = CH_ETAG_UNDEFINED
+                _ = ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, tempRoot(at: vMark).raw, JSValue.number(Double(i)).raw, &elemRaw)
+                let piece = try serializeWithReplacer(
+                    holderIdx: vMark,
+                    key: String(i),
+                    val: JSValue(raw: elemRaw),
+                    isFunc: isFunc,
+                    repIdx: repIdx,
+                    allowedKeys: allowedKeys,
+                    space: space,
+                    depth: depth + 1,
+                    active: &active
+                ) ?? "null"
+                parts.append(piece)
+            }
+            if space.isEmpty {
+                return "[" + parts.joined(separator: ",") + "]"
+            }
+            return "[" + indent + parts.joined(separator: "," + indent) + closeIndent + "]"
+        }
+
+        if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            let keys: [String]
+            if let allowedKeys {
+                keys = allowedKeys
+            } else {
+                keys = shapes.orderedEntries(of: hdr.extra).map { atomName($0.atomId) }
+            }
+            var parts: [String] = []
+            for k in keys {
+                let obj = tempRoot(at: vMark)
+                let propVal = getProperty(obj, atomId: internAtom(k))
+                if let piece = try serializeWithReplacer(
+                    holderIdx: vMark,
+                    key: k,
+                    val: propVal,
+                    isFunc: isFunc,
+                    repIdx: repIdx,
+                    allowedKeys: allowedKeys,
+                    space: space,
+                    depth: depth + 1,
+                    active: &active
+                ) {
+                    let qKey = readString(try jsonStringify(try allocString(k))) ?? "\"\""
+                    parts.append("\(qKey)\(sep)\(piece)")
+                }
+            }
+            if parts.isEmpty { return "{}" }
+            if space.isEmpty {
+                return "{" + parts.joined(separator: ",") + "}"
+            }
+            return "{" + indent + parts.joined(separator: "," + indent) + closeIndent + "}"
+        }
+
+        return "{}"
+    }
+}

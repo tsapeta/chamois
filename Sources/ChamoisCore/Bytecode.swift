@@ -1,0 +1,264 @@
+import CChamoisABI
+import Foundation
+
+/// Compiled function bytecode descriptor (immutable after compilation, executed in-place).
+public struct FunctionBytecode: Sendable {
+    public let name: String
+    public let numRegs: UInt16
+    public let numParams: UInt16
+    public let numUpvalues: UInt16
+    public let numICs: UInt16
+    public let code: [UInt32]
+    public let consts: [Double]
+
+    public init(
+        name: String,
+        numRegs: UInt16,
+        numParams: UInt16,
+        numUpvalues: UInt16,
+        numICs: UInt16,
+        code: [UInt32],
+        consts: [Double]
+    ) {
+        self.name = name
+        self.numRegs = numRegs
+        self.numParams = numParams
+        self.numUpvalues = numUpvalues
+        self.numICs = numICs
+        self.code = code
+        self.consts = consts
+    }
+}
+
+/// Complete compiled bytecode module (`.chbc`), shippable AOT without any parser.
+public struct BytecodeModule: Sendable {
+    public let functions: [FunctionBytecode]
+    public let strings: [String]
+    public let atoms: [String]
+    public let entryFunctionId: UInt32
+    public let contentHash: UInt64
+
+    public init(
+        functions: [FunctionBytecode],
+        strings: [String],
+        atoms: [String],
+        entryFunctionId: UInt32 = 0
+    ) {
+        self.functions = functions
+        self.strings = strings
+        self.atoms = atoms
+        self.entryFunctionId = entryFunctionId
+        self.contentHash = BytecodeModule.computeHash(
+            functions: functions,
+            strings: strings,
+            atoms: atoms,
+            entryFunctionId: entryFunctionId
+        )
+    }
+
+    /// Lightweight per-function verifier (can be called lazily on first invocation or ahead of AOT).
+    public func verifyFunction(id: Int) throws {
+        guard id >= 0 && id < functions.count else {
+            throw BytecodeVerifyError.invalidFunctionId(id)
+        }
+        let fn = functions[id]
+        guard fn.numRegs >= fn.numParams else {
+            throw BytecodeVerifyError.invalidRegisterCount(fn.name)
+        }
+        var pc = 0
+        while pc < fn.code.count {
+            let w = fn.code[pc]
+            let op = w & 0xff
+            guard op < UInt32(CH_OP_COUNT.rawValue) else {
+                throw BytecodeVerifyError.invalidOpcode(fn.name, pc, op)
+            }
+            let a = Int((w >> 8) & 0xff)
+            let b = Int((w >> 16) & 0xff)
+            let c = Int((w >> 24) & 0xff)
+            let bx = Int(w >> 16)
+            let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
+
+            func checkReg(_ r: Int) throws {
+                guard r < Int(fn.numRegs) else {
+                    throw BytecodeVerifyError.registerOutOfBounds(fn.name, pc, r, Int(fn.numRegs))
+                }
+            }
+
+            switch op {
+            case UInt32(CH_OP_LOAD_CONST.rawValue):
+                try checkReg(a)
+                guard bx < fn.consts.count else {
+                    throw BytecodeVerifyError.constOutOfBounds(fn.name, pc, bx)
+                }
+            case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
+                 UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_INC_REG.rawValue),
+                 UInt32(CH_OP_RET.rawValue), UInt32(CH_OP_THROW.rawValue):
+                try checkReg(a)
+            case UInt32(CH_OP_LOAD_STR.rawValue):
+                try checkReg(a)
+                guard bx < strings.count else {
+                    throw BytecodeVerifyError.stringOutOfBounds(fn.name, pc, bx)
+                }
+            case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue),
+                 UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue),
+                 UInt32(CH_OP_ARRAY_PUSH.rawValue), UInt32(CH_OP_NEW_CELL.rawValue),
+                 UInt32(CH_OP_LOAD_CELL.rawValue), UInt32(CH_OP_STORE_CELL.rawValue),
+                 UInt32(CH_OP_TYPEOF.rawValue), UInt32(CH_OP_SET_PROTO.rawValue):
+                try checkReg(a)
+                try checkReg(b)
+            case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+                 UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
+                 UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
+                 UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
+                 UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue),
+                 UInt32(CH_OP_USHR.rawValue), UInt32(CH_OP_LT.rawValue),
+                 UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue),
+                 UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
+                 UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue),
+                 UInt32(CH_OP_STRICT_NEQ.rawValue), UInt32(CH_OP_GET_ELEM.rawValue),
+                 UInt32(CH_OP_SET_ELEM.rawValue), UInt32(CH_OP_INSTANCEOF.rawValue),
+                 UInt32(CH_OP_SUPER_INIT.rawValue):
+                try checkReg(a)
+                try checkReg(b)
+                try checkReg(c)
+            case UInt32(CH_OP_JMP.rawValue):
+                let target = pc + 1 + sbx
+                guard target >= 0 && target < fn.code.count else {
+                    throw BytecodeVerifyError.jumpOutOfBounds(fn.name, pc, target)
+                }
+            case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
+                 UInt32(CH_OP_ENTER_TRY.rawValue):
+                try checkReg(a)
+                let target = pc + 1 + sbx
+                guard target >= 0 && target < fn.code.count else {
+                    throw BytecodeVerifyError.jumpOutOfBounds(fn.name, pc, target)
+                }
+            case UInt32(CH_OP_GET_PROP.rawValue), UInt32(CH_OP_SET_PROP.rawValue):
+                try checkReg(a)
+                try checkReg(b)
+                pc += 1
+                guard pc < fn.code.count else {
+                    throw BytecodeVerifyError.truncatedInstruction(fn.name, pc - 1)
+                }
+                let ext = fn.code[pc]
+                let atomIdx = Int(ext & 0xffff)
+                let icIdx = Int(ext >> 16)
+                guard atomIdx < atoms.count else {
+                    throw BytecodeVerifyError.atomOutOfBounds(fn.name, pc - 1, atomIdx)
+                }
+                guard icIdx < Int(fn.numICs) else {
+                    throw BytecodeVerifyError.icOutOfBounds(fn.name, pc - 1, icIdx)
+                }
+            case UInt32(CH_OP_CALL_METHOD.rawValue):
+                try checkReg(a)
+                try checkReg(b)
+                if c > 0 { try checkReg(b + c) }
+                pc += 1
+                guard pc < fn.code.count else {
+                    throw BytecodeVerifyError.truncatedInstruction(fn.name, pc - 1)
+                }
+                let ext = fn.code[pc]
+                let atomIdx = Int(ext & 0xffff)
+                let icIdx = Int(ext >> 16)
+                guard atomIdx < atoms.count else {
+                    throw BytecodeVerifyError.atomOutOfBounds(fn.name, pc - 1, atomIdx)
+                }
+                guard icIdx < Int(fn.numICs) else {
+                    throw BytecodeVerifyError.icOutOfBounds(fn.name, pc - 1, icIdx)
+                }
+            case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CONSTRUCT.rawValue):
+                try checkReg(a)
+                try checkReg(b)
+                if c > 0 { try checkReg(b + c) }
+            case UInt32(CH_OP_NEW_CLOSURE.rawValue):
+                try checkReg(a)
+                guard bx < functions.count else {
+                    throw BytecodeVerifyError.invalidFunctionId(bx)
+                }
+            case UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_SET_GLOBAL.rawValue):
+                try checkReg(a)
+                pc += 1
+                guard pc < fn.code.count else {
+                    throw BytecodeVerifyError.truncatedInstruction(fn.name, pc - 1)
+                }
+                let ext = fn.code[pc]
+                let atomIdx = Int(ext & 0xffff)
+                let icIdx = Int(ext >> 16)
+                guard atomIdx < atoms.count else {
+                    throw BytecodeVerifyError.atomOutOfBounds(fn.name, pc - 1, atomIdx)
+                }
+                guard icIdx < Int(fn.numICs) else {
+                    throw BytecodeVerifyError.icOutOfBounds(fn.name, pc - 1, icIdx)
+                }
+            default:
+                break
+            }
+            pc += 1
+        }
+    }
+
+    private static func computeHash(
+        functions: [FunctionBytecode],
+        strings: [String],
+        atoms: [String],
+        entryFunctionId: UInt32
+    ) -> UInt64 {
+        var bytes: [UInt8] = []
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+        }
+        appendU32(entryFunctionId)
+        appendU32(UInt32(functions.count))
+        for fn in functions {
+            appendU32(UInt32(fn.numRegs))
+            appendU32(UInt32(fn.numParams))
+            appendU32(UInt32(fn.code.count))
+            for w in fn.code { appendU32(w) }
+            for d in fn.consts {
+                let bits = d.bitPattern
+                appendU32(UInt32(truncatingIfNeeded: bits))
+                appendU32(UInt32(truncatingIfNeeded: bits >> 32))
+            }
+        }
+        for s in strings { bytes.append(contentsOf: s.utf8); bytes.append(0) }
+        for a in atoms { bytes.append(contentsOf: a.utf8); bytes.append(0) }
+        return fnv1a64(bytes)
+    }
+}
+
+public enum BytecodeVerifyError: Error, Equatable {
+    case invalidFunctionId(Int)
+    case invalidRegisterCount(String)
+    case invalidOpcode(String, Int, UInt32)
+    case registerOutOfBounds(String, Int, Int, Int)
+    case constOutOfBounds(String, Int, Int)
+    case stringOutOfBounds(String, Int, Int)
+    case atomOutOfBounds(String, Int, Int)
+    case icOutOfBounds(String, Int, Int)
+    case jumpOutOfBounds(String, Int, Int)
+    case truncatedInstruction(String, Int)
+}
+
+/// Helper constructors for packing 32-bit Chamois bytecode instructions.
+public enum Insn {
+    @inline(__always)
+    public static func abc(_ op: ChOpcode, a: UInt8 = 0, b: UInt8 = 0, c: UInt8 = 0) -> UInt32 {
+        UInt32(op.rawValue) | (UInt32(a) << 8) | (UInt32(b) << 16) | (UInt32(c) << 24)
+    }
+
+    @inline(__always)
+    public static func abx(_ op: ChOpcode, a: UInt8 = 0, bx: UInt16) -> UInt32 {
+        UInt32(op.rawValue) | (UInt32(a) << 8) | (UInt32(bx) << 16)
+    }
+
+    @inline(__always)
+    public static func asbx(_ op: ChOpcode, a: UInt8 = 0, sbx: Int16) -> UInt32 {
+        UInt32(op.rawValue) | (UInt32(a) << 8) | (UInt32(UInt16(bitPattern: sbx)) << 16)
+    }
+
+    @inline(__always)
+    public static func propExt(atomId: UInt16, icIdx: UInt16) -> UInt32 {
+        UInt32(atomId) | (UInt32(icIdx) << 16)
+    }
+}

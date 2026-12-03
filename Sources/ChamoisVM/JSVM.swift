@@ -1,0 +1,2098 @@
+import CChamoisABI
+import ChamoisCore
+import Foundation
+
+public enum VMError: Error, CustomStringConvertible {
+    case jsException(String)
+    case outOfMemory
+    case outOfFuel
+    case aotMismatch(String)
+    case runtimeError(String)
+
+    public var description: String {
+        switch self {
+        case .jsException(let msg): return "JSException: \(msg)"
+        case .outOfMemory: return "OutOfMemory"
+        case .outOfFuel: return "OutOfFuel"
+        case .aotMismatch(let msg): return "AOTMismatch: \(msg)"
+        case .runtimeError(let msg): return "RuntimeError: \(msg)"
+        }
+    }
+}
+
+/// Native Swift function callable directly from JS (interpreter or AOT).
+public typealias NativeFunction = (_ vm: JSVM, _ thisVal: JSValue, _ args: UnsafeBufferPointer<JSValue>) throws -> JSValue
+
+/// Loaded module pinned in memory so C interpreter and AOT code execute its code & constants in place.
+public final class LoadedModule {
+    public let bytecode: BytecodeModule
+    public let baseFnId: UInt32
+    public let atomMap: [UInt32]
+    let codeBuffers: [UnsafeMutableBufferPointer<UInt32>]
+    let constBuffers: [UnsafeMutableBufferPointer<Double>]
+    let icBuffers: [UnsafeMutableBufferPointer<ChPic4>]
+    let strPoolBuf: UnsafeMutableBufferPointer<UInt64>
+    public var cachedStrings: [JSValue]
+
+    init(
+        bytecode: BytecodeModule,
+        baseFnId: UInt32,
+        atomMap: [UInt32],
+        codeBuffers: [UnsafeMutableBufferPointer<UInt32>],
+        constBuffers: [UnsafeMutableBufferPointer<Double>],
+        icBuffers: [UnsafeMutableBufferPointer<ChPic4>],
+        strPoolBuf: UnsafeMutableBufferPointer<UInt64>
+    ) {
+        self.bytecode = bytecode
+        self.baseFnId = baseFnId
+        self.atomMap = atomMap
+        self.codeBuffers = codeBuffers
+        self.constBuffers = constBuffers
+        self.icBuffers = icBuffers
+        self.strPoolBuf = strPoolBuf
+        self.cachedStrings = Array(repeating: .empty, count: bytecode.strings.count)
+    }
+
+    deinit {
+        for b in codeBuffers { b.deallocate() }
+        for b in constBuffers { b.deallocate() }
+        for b in icBuffers { b.deallocate() }
+        strPoolBuf.deallocate()
+    }
+}
+
+/// Stable GC-rooted handle into the VM's host root table.
+public struct HostRoot: Hashable, Sendable {
+    public let id: Int
+}
+
+/// Core Chamois JavaScript Virtual Machine.
+public final class JSVM: GCRootVisitor {
+    public let heap: HeapCage
+    public let shapes = ShapeTable()
+    public let statePtr: UnsafeMutablePointer<ChVmState>
+
+    // Contiguous VM register stack and call frame stack
+    private let regStack: UnsafeMutablePointer<UInt64>
+    private let regCapacity: Int
+    private let frameStack: UnsafeMutablePointer<ChCallFrame>
+    private let frameCapacity: Int
+
+    // Function metadata table shared with C dispatch and AOT
+    private var funcMetaCap: Int = 256
+    private var funcMetaPtr: UnsafeMutablePointer<ChFuncMeta>
+    private var funcCount: Int = 0
+    private var fnToModule: [LoadedModule] = []
+    public private(set) var loadedModules: [LoadedModule] = []
+
+    // Global atom table (property names & global identifiers)
+    private var atomNames: [String] = [""] // 0 reserved
+    private var atomIds: [String: UInt32] = ["": 0]
+
+    // Roots & prototypes
+    public var globalObject: HeapPtr32 = .null
+    public var objectProto: HeapPtr32 = .null
+    public var arrayProto: HeapPtr32 = .null
+    public var stringProto: HeapPtr32 = .null
+    public var typedArrayProto: HeapPtr32 = .null
+
+    // Host root table & temporary root stack
+    private var hostRoots: [Int: JSValue] = [:]
+    private var nextRootId: Int = 1
+    var tempRoots: [JSValue] = []
+
+    // Host object table (flat O(1) index-addressed ARC storage + raw C pointer mirror)
+    private var hostObjects: [AnyObject?] = [nil] // 0 reserved
+    private var hostPtrCap: Int = 256
+    private var hostPtrBuf: UnsafeMutablePointer<UnsafeMutableRawPointer?>
+    private var freeHostIds: [UInt32] = []
+    private var liveHostCount: Int = 0
+    private var hostIdentityMap: [ObjectIdentifier: HeapPtr32] = [:]
+
+    // Direct C-ABI fast property getters/setters (zero SlowPaths / zero spill)
+    private var fastGetterCap: Int = 64
+    private var fastGetterBuf: UnsafeMutablePointer<ChFastGetterFn?>
+    private var fastGetterCount: Int = 0
+    private var fastSetterCap: Int = 64
+    private var fastSetterBuf: UnsafeMutablePointer<ChFastSetterFn?>
+    private var fastSetterCount: Int = 0
+    private let byValGetBuf: UnsafeMutablePointer<ChByValEntry>
+    private let byValSetBuf: UnsafeMutablePointer<ChByValEntry>
+
+    // Registered Swift class metadata -> JS prototype chain
+    public struct RegisteredSwiftClass {
+        public let name: String
+        public var protoPtr: HeapPtr32
+        public let shapeId: UInt32
+        public var ctorValue: JSValue
+    }
+    private var swiftClasses: [ObjectIdentifier: RegisteredSwiftClass] = [:]
+    private var derivedHostShapes: [UInt64: UInt32] = [:]
+
+    // Native Swift functions (mapped to ChNativeFnCell.extra)
+    private var nativeFunctions: [NativeFunction] = []
+    private var nativeConstructors: [UInt32: NativeFunction] = [:]
+
+    /// Optional log sink for `console.log`.
+    public var onConsoleLog: ((String) -> Void)?
+    public var consoleOutput: [String] = []
+
+    public init(
+        nurseryBytes: Int = 2 * 1024 * 1024,
+        oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
+        regStackCapacity: Int = 32_768,
+        frameStackCapacity: Int = 1024
+    ) {
+        self.heap = HeapCage(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: oldSemiSpaceBytes)
+        self.regCapacity = regStackCapacity
+        self.frameCapacity = frameStackCapacity
+        self.regStack = UnsafeMutablePointer<UInt64>.allocate(capacity: regStackCapacity)
+        self.regStack.initialize(repeating: CH_ETAG_UNDEFINED, count: regStackCapacity)
+        self.frameStack = UnsafeMutablePointer<ChCallFrame>.allocate(capacity: frameStackCapacity)
+        self.frameStack.initialize(repeating: ChCallFrame(), count: frameStackCapacity)
+        self.funcMetaPtr = UnsafeMutablePointer<ChFuncMeta>.allocate(capacity: funcMetaCap)
+        self.funcMetaPtr.initialize(repeating: ChFuncMeta(), count: funcMetaCap)
+        self.hostPtrBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: hostPtrCap)
+        self.hostPtrBuf.initialize(repeating: nil, count: hostPtrCap)
+        self.fastGetterBuf = UnsafeMutablePointer<ChFastGetterFn?>.allocate(capacity: fastGetterCap)
+        self.fastGetterBuf.initialize(repeating: nil, count: fastGetterCap)
+        self.fastSetterBuf = UnsafeMutablePointer<ChFastSetterFn?>.allocate(capacity: fastSetterCap)
+        self.fastSetterBuf.initialize(repeating: nil, count: fastSetterCap)
+        self.byValGetBuf = UnsafeMutablePointer<ChByValEntry>.allocate(capacity: Int(CH_BYVAL_CACHE_SIZE))
+        self.byValGetBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
+        self.byValSetBuf = UnsafeMutablePointer<ChByValEntry>.allocate(capacity: Int(CH_BYVAL_CACHE_SIZE))
+        self.byValSetBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
+
+        self.statePtr = UnsafeMutablePointer<ChVmState>.allocate(capacity: 1)
+        self.statePtr.initialize(to: ChVmState())
+
+        self.statePtr.pointee.cageBase = heap.base.assumingMemoryBound(to: UInt8.self)
+        self.statePtr.pointee.nurseryPtr = heap.nurseryPtr
+        self.statePtr.pointee.nurseryEnd = heap.nurseryEnd
+        self.statePtr.pointee.picEpoch = 1
+        self.statePtr.pointee.aotDepth = 0
+        self.statePtr.pointee.fuelBudgetLeft = 0
+        self.statePtr.pointee.fuelSpent = 0
+        self.statePtr.pointee.hasFuelLimit = 0
+        self.statePtr.pointee.exception = CH_ETAG_UNDEFINED
+        self.statePtr.pointee.funcs = funcMetaPtr
+        self.statePtr.pointee.numFuncs = 0
+        self.statePtr.pointee.frames = frameStack
+        self.statePtr.pointee.fp = nil
+        self.statePtr.pointee.entryFp = nil
+        self.statePtr.pointee.frameEnd = frameStack.advanced(by: frameStackCapacity)
+        self.statePtr.pointee.regStack = regStack
+        self.statePtr.pointee.regEnd = regStack.advanced(by: regStackCapacity)
+        self.statePtr.pointee.swiftVm = Unmanaged.passUnretained(self).toOpaque()
+        self.statePtr.pointee.hostPtrs = hostPtrBuf
+        self.statePtr.pointee.hostPtrCount = 1
+        self.statePtr.pointee.fastGetters = fastGetterBuf
+        self.statePtr.pointee.fastGetterCount = 0
+        self.statePtr.pointee.fastSetters = fastSetterBuf
+        self.statePtr.pointee.fastSetterCount = 0
+        self.statePtr.pointee.byValGet = byValGetBuf
+        self.statePtr.pointee.byValSet = byValSetBuf
+        self.statePtr.pointee.ops = Self.makeSlowOps()
+
+        // Wire GC finalizer callback to release ARC-owned Swift instances when swept!
+        self.heap.onReleaseHostObject = { [weak self] hostId in
+            guard let self else { return }
+            let idx = Int(hostId)
+            if idx > 0 && idx < self.hostObjects.count && self.hostObjects[idx] != nil {
+                self.hostObjects[idx] = nil
+                self.hostPtrBuf[idx] = nil
+                self.liveHostCount -= 1
+                self.freeHostIds.append(hostId)
+            }
+        }
+
+        // Wire GC weak-reference compaction callback to keep Swift <-> JS identity map accurate
+        self.heap.onUpdateWeakRefs = { [weak self] resolveAlive in
+            guard let self else { return }
+            var updated: [ObjectIdentifier: HeapPtr32] = [:]
+            updated.reserveCapacity(self.hostIdentityMap.count)
+            for (objId, ptr) in self.hostIdentityMap {
+                if let newOff = resolveAlive(ptr.raw) {
+                    updated[objId] = HeapPtr32(unchecked: newOff)
+                }
+            }
+            self.hostIdentityMap = updated
+        }
+
+        // Allocate root prototypes and global object
+        do {
+            self.objectProto = try allocObjectCell(inlineCap: 8, proto: .null, oldGen: true)
+            self.arrayProto = try allocObjectCell(inlineCap: 12, proto: self.objectProto, oldGen: true)
+            self.stringProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
+            self.typedArrayProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
+            self.globalObject = try allocObjectCell(inlineCap: 64, proto: self.objectProto, oldGen: true)
+            self.statePtr.pointee.globalObj = self.globalObject.raw
+            self.statePtr.pointee.objectProto = self.objectProto.raw
+            self.statePtr.pointee.arrayProto = self.arrayProto.raw
+            self.statePtr.pointee.typeofUndefined = try allocString("undefined", oldGen: true).raw
+            self.statePtr.pointee.typeofBoolean = try allocString("boolean", oldGen: true).raw
+            self.statePtr.pointee.typeofNumber = try allocString("number", oldGen: true).raw
+            self.statePtr.pointee.typeofString = try allocString("string", oldGen: true).raw
+            self.statePtr.pointee.typeofObject = try allocString("object", oldGen: true).raw
+            self.statePtr.pointee.typeofFunction = try allocString("function", oldGen: true).raw
+            try installBuiltins()
+        } catch {
+            fatalError("Failed to initialize Chamois VM: \(error)")
+        }
+    }
+
+    deinit {
+        ch_json_cache_destroy(statePtr)
+        hostObjects.removeAll()
+        loadedModules.removeAll()
+        byValGetBuf.deallocate()
+        byValSetBuf.deallocate()
+        hostPtrBuf.deallocate()
+        fastGetterBuf.deallocate()
+        fastSetterBuf.deallocate()
+        funcMetaPtr.deallocate()
+        frameStack.deallocate()
+        regStack.deallocate()
+        statePtr.deallocate()
+    }
+
+    // MARK: - Sync & GC Rooting
+
+    @inline(__always)
+    public func syncFromC() {
+        heap.nurseryPtr = statePtr.pointee.nurseryPtr
+    }
+
+    @inline(__always)
+    public func syncToC() {
+        statePtr.pointee.cageBase = heap.base.assumingMemoryBound(to: UInt8.self)
+        statePtr.pointee.nurseryPtr = heap.nurseryPtr
+        statePtr.pointee.nurseryEnd = heap.nurseryEnd
+        statePtr.pointee.globalObj = globalObject.raw
+        statePtr.pointee.objectProto = objectProto.raw
+        statePtr.pointee.arrayProto = arrayProto.raw
+        statePtr.pointee.gcStress = heap.gcStress ? 1 : 0
+    }
+
+    @inline(__always)
+    public func invalidatePICs() {
+        statePtr.pointee.picEpoch &+= 1
+    }
+
+    public func setFuelBudget(_ budget: Int64?) {
+        if let budget {
+            statePtr.pointee.hasFuelLimit = 1
+            statePtr.pointee.fuelBudgetLeft = budget
+            statePtr.pointee.fuelSpent = 0
+        } else {
+            statePtr.pointee.hasFuelLimit = 0
+            statePtr.pointee.fuelBudgetLeft = 0
+        }
+    }
+
+    public var fuelSpent: UInt64 {
+        statePtr.pointee.fuelSpent
+    }
+
+    @inline(__always)
+    public func pinRoot(_ val: JSValue) -> HostRoot {
+        let id = nextRootId
+        nextRootId += 1
+        hostRoots[id] = val
+        return HostRoot(id: id)
+    }
+
+    @inline(__always)
+    public func getRoot(_ root: HostRoot) -> JSValue {
+        hostRoots[root.id] ?? .undefined
+    }
+
+    @inline(__always)
+    public func setRoot(_ root: HostRoot, _ val: JSValue) {
+        hostRoots[root.id] = val
+    }
+
+    @inline(__always)
+    public func unpinRoot(_ root: HostRoot) {
+        hostRoots.removeValue(forKey: root.id)
+    }
+
+    @inline(__always)
+    func pushTempRoot(_ val: JSValue) -> Int {
+        let idx = tempRoots.count
+        tempRoots.append(val)
+        return idx
+    }
+
+    @inline(__always)
+    func tempRoot(at idx: Int) -> JSValue {
+        tempRoots[idx]
+    }
+
+    @inline(__always)
+    func popTempRoots(to count: Int) {
+        if tempRoots.count > count {
+            tempRoots.removeLast(tempRoots.count - count)
+        }
+    }
+
+    public func collectMinorGC() throws {
+        syncFromC()
+        try heap.collectMinor(roots: self)
+        syncToC()
+    }
+
+    public func collectMajorGC() throws {
+        syncFromC()
+        try heap.collectMajor(roots: self)
+        syncToC()
+    }
+
+    public func visitRoots(_ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void) {
+        // 1. Prototypes & globals
+        visitPtr(&globalObject)
+        visitPtr(&objectProto)
+        visitPtr(&arrayProto)
+        visitPtr(&stringProto)
+        visitPtr(&typedArrayProto)
+
+        // 2. Active call frames & live register stack
+        if let topFp = statePtr.pointee.fp {
+            var cur = frameStack
+            while cur <= topFp {
+                var clPtr = HeapPtr32(unchecked: cur.pointee.closure)
+                visitPtr(&clPtr)
+                cur.pointee.closure = clPtr.raw
+
+                var thisVal = JSValue(raw: cur.pointee.thisVal)
+                visitValue(&thisVal)
+                cur.pointee.thisVal = thisVal.raw
+
+                let fm = funcMetaPtr[Int(cur.pointee.fnId)]
+                if let rBase = cur.pointee.regs {
+                    for i in 0..<Int(fm.numRegs) {
+                        var v = JSValue(raw: rBase[i])
+                        visitValue(&v)
+                        rBase[i] = v.raw
+                    }
+                }
+                cur = cur.advanced(by: 1)
+            }
+        }
+
+        // 3. Exception register & canonical typeof strings
+        var exc = JSValue(raw: statePtr.pointee.exception)
+        visitValue(&exc)
+        statePtr.pointee.exception = exc.raw
+        do {
+            var s = JSValue(raw: statePtr.pointee.typeofUndefined); visitValue(&s); statePtr.pointee.typeofUndefined = s.raw
+            s = JSValue(raw: statePtr.pointee.typeofBoolean); visitValue(&s); statePtr.pointee.typeofBoolean = s.raw
+            s = JSValue(raw: statePtr.pointee.typeofNumber); visitValue(&s); statePtr.pointee.typeofNumber = s.raw
+            s = JSValue(raw: statePtr.pointee.typeofString); visitValue(&s); statePtr.pointee.typeofString = s.raw
+            s = JSValue(raw: statePtr.pointee.typeofObject); visitValue(&s); statePtr.pointee.typeofObject = s.raw
+            s = JSValue(raw: statePtr.pointee.typeofFunction); visitValue(&s); statePtr.pointee.typeofFunction = s.raw
+        }
+
+        // 4. Module string caches
+        for mod in loadedModules {
+            for i in 0..<mod.cachedStrings.count {
+                var s = mod.cachedStrings[i]
+                if !s.isEmpty {
+                    visitValue(&s)
+                    mod.cachedStrings[i] = s
+                }
+            }
+            for i in 0..<mod.strPoolBuf.count {
+                var s = JSValue(raw: mod.strPoolBuf[i])
+                if !s.isEmpty && !s.isUndefined {
+                    visitValue(&s)
+                    mod.strPoolBuf[i] = s.raw
+                }
+            }
+        }
+
+        // 5. Host roots, Swift class metadata, & temp roots
+        for key in swiftClasses.keys {
+            if var cls = swiftClasses[key] {
+                visitPtr(&cls.protoPtr)
+                visitValue(&cls.ctorValue)
+                swiftClasses[key] = cls
+            }
+        }
+        for key in hostRoots.keys {
+            if var v = hostRoots[key] {
+                visitValue(&v)
+                hostRoots[key] = v
+            }
+        }
+        for i in 0..<tempRoots.count {
+            visitValue(&tempRoots[i])
+        }
+        if let cRoots = statePtr.pointee.cTempRoots {
+            let cCount = Int(statePtr.pointee.cTempRootCount)
+            for i in 0..<cCount {
+                var v = JSValue(raw: cRoots[i])
+                visitValue(&v)
+                cRoots[i] = v.raw
+            }
+        }
+    }
+
+    // MARK: - Atoms & Module Loading
+
+    @discardableResult
+    public func internAtom(_ name: String) -> UInt32 {
+        if let id = atomIds[name] { return id }
+        let id = UInt32(atomNames.count)
+        atomNames.append(name)
+        atomIds[name] = id
+        return id
+    }
+
+    public func atomName(_ id: UInt32) -> String {
+        let i = Int(id)
+        return i < atomNames.count ? atomNames[i] : ""
+    }
+
+    @inline(__always)
+    func resolveCurrentModuleAtom(_ localAtomId: UInt32) -> UInt32 {
+        if let fp = statePtr.pointee.fp {
+            let mod = fnToModule[Int(fp.pointee.fnId)]
+            let i = Int(localAtomId)
+            if i < mod.atomMap.count {
+                return mod.atomMap[i]
+            }
+        }
+        return localAtomId
+    }
+
+    public func loadModule(_ module: BytecodeModule) throws -> LoadedModule {
+        let baseFnId = UInt32(funcCount)
+        let needed = funcCount + module.functions.count
+        if needed > funcMetaCap {
+            let newCap = max(funcMetaCap * 2, needed)
+            let newBuf = UnsafeMutablePointer<ChFuncMeta>.allocate(capacity: newCap)
+            newBuf.initialize(repeating: ChFuncMeta(), count: newCap)
+            newBuf.moveUpdate(from: funcMetaPtr, count: funcCount)
+            funcMetaPtr.deallocate()
+            funcMetaPtr = newBuf
+            funcMetaCap = newCap
+            statePtr.pointee.funcs = funcMetaPtr
+        }
+
+        let atomMap = module.atoms.map { internAtom($0) }
+        var codeBufs: [UnsafeMutableBufferPointer<UInt32>] = []
+        var constBufs: [UnsafeMutableBufferPointer<Double>] = []
+        var icBufs: [UnsafeMutableBufferPointer<ChPic4>] = []
+
+        for fn in module.functions {
+            let codeCount = max(fn.code.count, 1)
+            let codeBuf = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: codeCount)
+            codeBuf.initialize(repeating: 0)
+            var pc = 0
+            while pc < fn.code.count {
+                let w = fn.code[pc]
+                let op = w & 0xff
+                if op == UInt32(CH_OP_NEW_CLOSURE.rawValue) {
+                    let a = (w >> 8) & 0xff
+                    let localFn = (w >> 16) & 0xffff
+                    let globalFn = localFn + baseFnId
+                    codeBuf[pc] = UInt32(CH_OP_NEW_CLOSURE.rawValue) | (a << 8) | (globalFn << 16)
+                } else {
+                    codeBuf[pc] = w
+                    if op == UInt32(CH_OP_GET_PROP.rawValue) ||
+                       op == UInt32(CH_OP_SET_PROP.rawValue) ||
+                       op == UInt32(CH_OP_CALL_METHOD.rawValue) ||
+                       op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
+                       op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
+                        pc += 1
+                        if pc < fn.code.count { codeBuf[pc] = fn.code[pc] }
+                    }
+                }
+                pc += 1
+            }
+            codeBufs.append(codeBuf)
+
+            let constCount = max(fn.consts.count, 1)
+            let constBuf = UnsafeMutableBufferPointer<Double>.allocate(capacity: constCount)
+            constBuf.initialize(repeating: 0.0)
+            for (i, d) in fn.consts.enumerated() { constBuf[i] = d }
+            constBufs.append(constBuf)
+
+            let icCount = max(Int(fn.numICs), 1)
+            let icBuf = UnsafeMutableBufferPointer<ChPic4>.allocate(capacity: icCount)
+            icBuf.initialize(repeating: ChPic4())
+            icBufs.append(icBuf)
+        }
+
+        let strCount = max(module.strings.count, 1)
+        let strPoolBuf = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: strCount)
+        strPoolBuf.initialize(repeating: CH_ETAG_UNDEFINED)
+
+        let loaded = LoadedModule(
+            bytecode: module,
+            baseFnId: baseFnId,
+            atomMap: atomMap,
+            codeBuffers: codeBufs,
+            constBuffers: constBufs,
+            icBuffers: icBufs,
+            strPoolBuf: strPoolBuf
+        )
+        loadedModules.append(loaded)
+
+        // Pre-intern module literal strings into old gen so CH_OP_LOAD_STR is a single memory load.
+        // Reuse canonical typeof strings so `typeof v === "string"` hits pointer equality in 1 cycle.
+        for (i, s) in module.strings.enumerated() {
+            let val: JSValue
+            switch s {
+            case "undefined": val = JSValue(raw: statePtr.pointee.typeofUndefined)
+            case "boolean":   val = JSValue(raw: statePtr.pointee.typeofBoolean)
+            case "number":    val = JSValue(raw: statePtr.pointee.typeofNumber)
+            case "string":    val = JSValue(raw: statePtr.pointee.typeofString)
+            case "object":    val = JSValue(raw: statePtr.pointee.typeofObject)
+            case "function":  val = JSValue(raw: statePtr.pointee.typeofFunction)
+            default:          val = try allocString(s, oldGen: true)
+            }
+            strPoolBuf[i] = val.raw
+            loaded.cachedStrings[i] = val
+        }
+
+        for (i, fn) in module.functions.enumerated() {
+            let idx = funcCount
+            funcCount += 1
+            fnToModule.append(loaded)
+            funcMetaPtr[idx] = ChFuncMeta(
+                code: UnsafePointer(codeBufs[i].baseAddress),
+                ics: icBufs[i].baseAddress,
+                consts: UnsafePointer(constBufs[i].baseAddress),
+                strPool: UnsafePointer(strPoolBuf.baseAddress),
+                aotFn: nil,
+                codeLen: UInt32(fn.code.count),
+                numStrings: UInt32(module.strings.count),
+                numRegs: fn.numRegs,
+                numParams: fn.numParams,
+                numUpvalues: fn.numUpvalues,
+                numIcs: fn.numICs
+            )
+        }
+        statePtr.pointee.numFuncs = UInt32(funcCount)
+        return loaded
+    }
+
+    /// Attach a compiled C11 AOT module (`ChAotModule`) onto a loaded bytecode module.
+    /// Non-null function slots run natively; `nil` slots stay interpreted (transparent mixed-mode).
+    public func registerAOTModule(_ aotMod: UnsafePointer<ChAotModule>, for loaded: LoadedModule) throws {
+        guard aotMod.pointee.abiVersion == CH_AOT_ABI_VERSION else {
+            throw VMError.aotMismatch("ABI version mismatch")
+        }
+        guard aotMod.pointee.moduleHash == loaded.bytecode.contentHash else {
+            throw VMError.aotMismatch("Module content hash mismatch")
+        }
+        guard Int(aotMod.pointee.numFunctions) == loaded.bytecode.functions.count else {
+            throw VMError.aotMismatch("Function count mismatch")
+        }
+        guard let fnTable = aotMod.pointee.functions else { return }
+        for i in 0..<loaded.bytecode.functions.count {
+            funcMetaPtr[Int(loaded.baseFnId) + i].aotFn = fnTable[i]
+        }
+    }
+
+    // MARK: - Execution Entry Points
+
+    /// Run a loaded module's top-level entry function and return its result.
+    @discardableResult
+    public func run(_ loaded: LoadedModule) throws -> JSValue {
+        let entryFnId = loaded.baseFnId + loaded.bytecode.entryFunctionId
+        let clVal = try allocClosure(fnId: entryFnId)
+        return try call(clVal, thisVal: .object(globalObject), args: [])
+    }
+
+    /// Call any JS closure or native Swift function from Swift.
+    public func call(_ callee: JSValue, thisVal: JSValue = .undefined, args: [JSValue] = []) throws -> JSValue {
+        if callee.isObject, let ptr = callee.asPtr {
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
+                let nf = heap.rawPtr(ptr).load(as: ChNativeFnCell.self)
+                let fn = nativeFunctions[Int(nf.header.extra)]
+                return try args.withUnsafeBufferPointer { buf in
+                    try fn(self, thisVal, buf)
+                }
+            }
+        }
+        guard callee.isClosure, let clPtr = callee.asPtr else {
+            throw VMError.runtimeError("Attempted to call non-callable value: \(toDisplayString(callee))")
+        }
+        syncFromC()
+        let hdr = heap.rawPtr(clPtr).load(as: ChCellHeader.self)
+        let fnId = hdr.extra
+        let fm = funcMetaPtr[Int(fnId)]
+
+        let prevFp = statePtr.pointee.fp
+        let frame: UnsafeMutablePointer<ChCallFrame>
+        let regs: UnsafeMutablePointer<UInt64>
+        if let prevFp {
+            let prevFm = funcMetaPtr[Int(prevFp.pointee.fnId)]
+            frame = prevFp.advanced(by: 1)
+            regs = prevFp.pointee.regs.advanced(by: Int(prevFm.numRegs))
+        } else {
+            frame = frameStack
+            regs = regStack
+        }
+        guard frame < statePtr.pointee.frameEnd && regs.advanced(by: Int(fm.numRegs)) <= statePtr.pointee.regEnd else {
+            throw VMError.runtimeError("Stack overflow")
+        }
+
+        let copyCount = min(args.count, Int(fm.numRegs))
+        for i in 0..<copyCount { regs[i] = args[i].raw }
+        for i in copyCount..<Int(fm.numRegs) { regs[i] = CH_ETAG_UNDEFINED }
+
+        frame.pointee = ChCallFrame()
+        frame.pointee.regs = regs
+        frame.pointee.fnId = fnId
+        frame.pointee.closure = clPtr.raw
+        frame.pointee.thisVal = thisVal.raw
+        frame.pointee.argc = UInt16(args.count)
+        frame.pointee.tryDepth = 0
+
+        statePtr.pointee.fp = frame
+        syncToC()
+
+        var retRaw: UInt64 = CH_ETAG_UNDEFINED
+        let status: Int32
+        if let aotFn = fm.aotFn {
+            statePtr.pointee.aotDepth &+= 1
+            status = aotFn(statePtr, frame, &retRaw)
+            statePtr.pointee.aotDepth &-= 1
+        } else {
+            status = chamois_dispatch_run(statePtr, frame, &retRaw)
+        }
+
+        syncFromC()
+        statePtr.pointee.fp = prevFp
+
+        switch status {
+        case CH_DISPATCH_OK:
+            return JSValue(raw: retRaw)
+        case CH_DISPATCH_THROW:
+            let exc = JSValue(raw: statePtr.pointee.exception)
+            throw VMError.jsException(toDisplayString(exc))
+        case CH_DISPATCH_OOM:
+            throw VMError.outOfMemory
+        case CH_DISPATCH_BUDGET:
+            throw VMError.outOfFuel
+        default:
+            throw VMError.runtimeError("Dispatch failed with status \(status)")
+        }
+    }
+
+    // MARK: - Cell Allocators & Object Operations
+
+    public func allocObjectCell(inlineCap: UInt16 = 4, shapeId: UInt32 = 0, proto: HeapPtr32? = nil, oldGen: Bool = false) throws -> HeapPtr32 {
+        let cap = max(inlineCap, 4)
+        let bytes = MemoryLayout<ChObjectCell>.stride + Int(cap) * 4
+        let rootMark = tempRoots.count
+        let actualProto = proto ?? objectProto
+        let protoIdx = pushTempRoot(actualProto.isNull ? .undefined : .object(actualProto))
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        let ptr = oldGen ? try heap.allocOld(bytes: bytes, roots: self) : try heap.alloc(bytes: bytes, roots: self)
+        syncToC()
+
+        let resolvedProto = tempRoot(at: protoIdx).asPtr ?? .null
+        let isOld = !heap.isInNursery(ptr.raw)
+        let raw = heap.rawPtr(ptr)
+        let obj = raw.assumingMemoryBound(to: ChObjectCell.self)
+        obj.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_OBJECT),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: cap,
+            extra: shapeId
+        )
+        obj.pointee.overflow = 0
+        obj.pointee.proto = resolvedProto.raw
+        let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+        for i in 0..<Int(cap) { slots[i] = CH_SV_UNDEFINED }
+        return ptr
+    }
+
+    public func allocClosure(fnId: UInt32) throws -> JSValue {
+        let numUpvals = funcMetaPtr[Int(fnId)].numUpvalues
+        let bytes = MemoryLayout<ChClosureCell>.stride + Int(numUpvals) * 4
+        syncFromC()
+        let ptr = try heap.alloc(bytes: bytes, roots: self)
+        syncToC()
+        let isOld = !heap.isInNursery(ptr.raw)
+        let raw = heap.rawPtr(ptr)
+        let cl = raw.assumingMemoryBound(to: ChClosureCell.self)
+        cl.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_CLOSURE),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: numUpvals,
+            extra: fnId
+        )
+        cl.pointee.env = 0
+        cl.pointee.pad = 0
+        let slots = raw.advanced(by: MemoryLayout<ChClosureCell>.stride).assumingMemoryBound(to: UInt32.self)
+        for i in 0..<Int(numUpvals) { slots[i] = CH_SV_UNDEFINED }
+        return .closure(ptr)
+    }
+
+    public func allocUpvalCell(initial: JSValue) throws -> JSValue {
+        let rootMark = tempRoots.count
+        let valIdx = pushTempRoot(initial)
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        let ptr = try heap.alloc(bytes: MemoryLayout<ChUpvalCell>.stride, roots: self)
+        let isOld0 = !heap.isInNursery(ptr.raw)
+        let cell0 = heap.rawPtr(ptr).assumingMemoryBound(to: ChUpvalCell.self)
+        cell0.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_UPVAL_CELL),
+            flags: isOld0 ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: 0,
+            extra: 0
+        )
+        cell0.pointee.slot = CH_SV_UNDEFINED
+        cell0.pointee.pad = 0
+
+        let cellIdx = pushTempRoot(.cell(ptr))
+        let sv = try heap.packSmallValue(tempRoot(at: valIdx), roots: self)
+        syncToC()
+
+        let movedPtr = tempRoot(at: cellIdx).asPtr!
+        let cell = heap.rawPtr(movedPtr).assumingMemoryBound(to: ChUpvalCell.self)
+        cell.pointee.slot = sv.raw
+        heap.writeBarrier(container: movedPtr.raw, stored: sv)
+        return .cell(movedPtr)
+    }
+
+    public func allocString(_ s: String, oldGen: Bool = false) throws -> JSValue {
+        var copy = s
+        return try copy.withUTF8 { buf in
+            try allocStringInline(bytes: buf, oldGen: oldGen)
+        }
+    }
+
+    public func allocStringInline(bytes: UnsafeBufferPointer<UInt8>, oldGen: Bool = false) throws -> JSValue {
+        let len = bytes.count
+        var isAscii = true
+        for b in bytes {
+            if b >= 0x80 { isAscii = false; break }
+        }
+        let hash = fnv1a32(bytes)
+        let total = MemoryLayout<ChStringInlineCell>.stride + len
+        syncFromC()
+        let ptr = oldGen ? try heap.allocOld(bytes: total, roots: self) : try heap.alloc(bytes: total, roots: self)
+        syncToC()
+        let isOld = !heap.isInNursery(ptr.raw)
+        let raw = heap.rawPtr(ptr)
+        let cell = raw.assumingMemoryBound(to: ChStringInlineCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_STRING_INLINE),
+            flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | (isAscii ? UInt8(CH_FLAG_ASCII) : 0),
+            aux: 0,
+            extra: UInt32(len)
+        )
+        cell.pointee.hash = hash
+        cell.pointee.pad = 0
+        if len > 0, let base = bytes.baseAddress {
+            memcpy(raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride), base, len)
+        }
+        return .string(ptr)
+    }
+
+    /// Zero-copy borrowed ASCII string into the nursery (`HostArena`, copy-on-promotion on minor GC).
+    public func allocBorrowedHostString(bytes: UnsafeBufferPointer<UInt8>) throws -> JSValue {
+        var isAscii = true
+        for b in bytes {
+            if b >= 0x80 { isAscii = false; break }
+        }
+        let hash = fnv1a32(bytes)
+        let arenaPtr = heap.hostArena.pushCopy(bytes)
+        syncFromC()
+        let ptr = try heap.alloc(bytes: MemoryLayout<ChStringExternalCell>.stride, roots: self)
+        syncToC()
+        let isOld = !heap.isInNursery(ptr.raw)
+        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChStringExternalCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_STRING_EXT),
+            flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | UInt8(CH_FLAG_HOST_ARENA) | (isAscii ? UInt8(CH_FLAG_ASCII) : 0),
+            aux: 0,
+            extra: UInt32(bytes.count)
+        )
+        cell.pointee.hash = hash
+        cell.pointee.arenaId = 0
+        cell.pointee.ptr = arenaPtr
+        return .string(ptr)
+    }
+
+    public func readStringBytes(_ val: JSValue) -> UnsafeBufferPointer<UInt8>? {
+        guard val.isString, let ptr = val.asPtr, !ptr.isNull else { return nil }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        let len = Int(hdr.extra)
+        if UInt32(hdr.kind) == CH_CELL_STRING_INLINE {
+            let p = raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride).assumingMemoryBound(to: UInt8.self)
+            return UnsafeBufferPointer(start: p, count: len)
+        } else if UInt32(hdr.kind) == CH_CELL_STRING_EXT {
+            let ext = raw.load(as: ChStringExternalCell.self)
+            return UnsafeBufferPointer(start: ext.ptr, count: len)
+        }
+        return nil
+    }
+
+    public func readString(_ val: JSValue) -> String? {
+        guard let buf = readStringBytes(val) else { return nil }
+        return String(decoding: buf, as: UTF8.self)
+    }
+
+    // MARK: - Arrays & TypedArrays
+
+    public func allocArray(capacity: Int = 4, elementsKind: UInt16 = UInt16(CH_ELEM_PACKED_DOUBLE)) throws -> JSValue {
+        let cap = max(capacity, 4)
+        let rootMark = tempRoots.count
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        let storagePtr: HeapPtr32
+        if elementsKind == UInt16(CH_ELEM_PACKED_DOUBLE) {
+            let bytes = MemoryLayout<ChDoubleArrayCell>.stride + cap * 8
+            storagePtr = try heap.alloc(bytes: bytes, roots: self)
+            let isOld = !heap.isInNursery(storagePtr.raw)
+            let da = heap.rawPtr(storagePtr).assumingMemoryBound(to: ChDoubleArrayCell.self)
+            da.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_DOUBLE_ARRAY),
+                flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: 0,
+                extra: UInt32(cap)
+            )
+            da.pointee.len = 0
+            da.pointee.pad = 0
+        } else {
+            let bytes = MemoryLayout<ChSmallValueArrayCell>.stride + cap * 4
+            storagePtr = try heap.alloc(bytes: bytes, roots: self)
+            let isOld = !heap.isInNursery(storagePtr.raw)
+            let sa = heap.rawPtr(storagePtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+            sa.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_SV_ARRAY),
+                flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: 0,
+                extra: UInt32(cap)
+            )
+            sa.pointee.len = 0
+            sa.pointee.pad = 0
+        }
+        let stIdx = pushTempRoot(.object(storagePtr))
+        let arrPtr = try heap.alloc(bytes: MemoryLayout<ChArrayCell>.stride, roots: self)
+        syncToC()
+
+        let movedSt = tempRoot(at: stIdx).asPtr!
+        let isOld = !heap.isInNursery(arrPtr.raw)
+        let arr = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+        arr.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_ARRAY),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: elementsKind,
+            extra: 0
+        )
+        arr.pointee.storage = movedSt.raw
+        arr.pointee.proto = arrayProto.raw
+        heap.writeBarrier(container: arrPtr.raw, stored: .object(movedSt))
+        return .object(arrPtr)
+    }
+
+    public func arrayPush(arrayVal: JSValue, element: JSValue) throws {
+        guard arrayVal.isObject, let arrPtr0 = arrayVal.asPtr else {
+            throw VMError.runtimeError("push called on non-array")
+        }
+        let rootMark = tempRoots.count
+        let arrIdx = pushTempRoot(.object(arrPtr0))
+        let elemIdx = pushTempRoot(element)
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        var arrPtr = tempRoot(at: arrIdx).asPtr!
+        var arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+        let len = Int(arrCell.pointee.header.extra)
+        var kind = arrCell.pointee.header.aux
+
+        // Transition PackedDouble -> PackedSmallValue if pushing a non-number
+        if kind == UInt16(CH_ELEM_PACKED_DOUBLE) && !tempRoot(at: elemIdx).isNumber {
+            let newCap = max(len * 2, 8)
+            let newSt = try heap.alloc(bytes: MemoryLayout<ChSmallValueArrayCell>.stride + newCap * 4, roots: self)
+            let newStIdx = pushTempRoot(.object(newSt))
+            arrPtr = tempRoot(at: arrIdx).asPtr!
+            arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+            let oldStPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+            let oldData = heap.rawPtr(oldStPtr).advanced(by: MemoryLayout<ChDoubleArrayCell>.stride).assumingMemoryBound(to: Double.self)
+
+            let sa = heap.rawPtr(newSt).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+            sa.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_SV_ARRAY),
+                flags: !heap.isInNursery(newSt.raw) ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: 0,
+                extra: UInt32(newCap)
+            )
+            sa.pointee.len = 0
+            sa.pointee.pad = 0
+
+            // Copy doubles as SmallValues
+            var doubles: [Double] = []
+            doubles.reserveCapacity(len)
+            for i in 0..<len { doubles.append(oldData[i]) }
+            for i in 0..<len {
+                let sv = try heap.packSmallValue(.number(doubles[i]), roots: self)
+                let curSt = tempRoot(at: newStIdx).asPtr!
+                let curSa = heap.rawPtr(curSt).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                let dst = heap.rawPtr(curSt).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                dst[i] = sv.raw
+                curSa.pointee.len = UInt32(i + 1)
+                heap.writeBarrier(container: curSt.raw, stored: sv)
+            }
+            arrPtr = tempRoot(at: arrIdx).asPtr!
+            arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+            let finalSt = tempRoot(at: newStIdx).asPtr!
+            arrCell.pointee.header.aux = UInt16(CH_ELEM_PACKED_SV)
+            arrCell.pointee.storage = finalSt.raw
+            heap.writeBarrier(container: arrPtr.raw, stored: .object(finalSt))
+            kind = UInt16(CH_ELEM_PACKED_SV)
+        }
+
+        if kind == UInt16(CH_ELEM_PACKED_DOUBLE) {
+            var stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+            var da = heap.rawPtr(stPtr).assumingMemoryBound(to: ChDoubleArrayCell.self)
+            let cap = Int(da.pointee.header.extra)
+            if len >= cap {
+                let newCap = max(cap * 2, 8)
+                let newSt = try heap.alloc(bytes: MemoryLayout<ChDoubleArrayCell>.stride + newCap * 8, roots: self)
+                arrPtr = tempRoot(at: arrIdx).asPtr!
+                arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+                let newDa = heap.rawPtr(newSt).assumingMemoryBound(to: ChDoubleArrayCell.self)
+                newDa.pointee.header = ChCellHeader(
+                    kind: UInt8(CH_CELL_DOUBLE_ARRAY),
+                    flags: !heap.isInNursery(newSt.raw) ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                    aux: 0,
+                    extra: UInt32(newCap)
+                )
+                newDa.pointee.len = UInt32(len)
+                newDa.pointee.pad = 0
+                if len > 0 {
+                    memcpy(
+                        heap.rawPtr(newSt).advanced(by: MemoryLayout<ChDoubleArrayCell>.stride),
+                        heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChDoubleArrayCell>.stride),
+                        len * 8
+                    )
+                }
+                arrCell.pointee.storage = newSt.raw
+                heap.writeBarrier(container: arrPtr.raw, stored: .object(newSt))
+                stPtr = newSt
+                da = newDa
+            }
+            let d = tempRoot(at: elemIdx).asNumber ?? .nan
+            let slots = heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChDoubleArrayCell>.stride).assumingMemoryBound(to: Double.self)
+            slots[len] = d
+            da.pointee.len = UInt32(len + 1)
+            arrCell.pointee.header.extra = UInt32(len + 1)
+        } else {
+            var stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+            var sa = heap.rawPtr(stPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+            let cap = Int(sa.pointee.header.extra)
+            if len >= cap {
+                let newCap = max(cap * 2, 8)
+                let newSt = try heap.alloc(bytes: MemoryLayout<ChSmallValueArrayCell>.stride + newCap * 4, roots: self)
+                arrPtr = tempRoot(at: arrIdx).asPtr!
+                arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+                let newSa = heap.rawPtr(newSt).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                newSa.pointee.header = ChCellHeader(
+                    kind: UInt8(CH_CELL_SV_ARRAY),
+                    flags: !heap.isInNursery(newSt.raw) ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                    aux: 0,
+                    extra: UInt32(newCap)
+                )
+                newSa.pointee.len = UInt32(len)
+                newSa.pointee.pad = 0
+                if len > 0 {
+                    memcpy(
+                        heap.rawPtr(newSt).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride),
+                        heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride),
+                        len * 4
+                    )
+                }
+                arrCell.pointee.storage = newSt.raw
+                heap.writeBarrier(container: arrPtr.raw, stored: .object(newSt))
+                stPtr = newSt
+                sa = newSa
+            }
+            let sv = try heap.packSmallValue(tempRoot(at: elemIdx), roots: self)
+            arrPtr = tempRoot(at: arrIdx).asPtr!
+            arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+            stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+            sa = heap.rawPtr(stPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+            let slots = heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[len] = sv.raw
+            sa.pointee.len = UInt32(len + 1)
+            arrCell.pointee.header.extra = UInt32(len + 1)
+            heap.writeBarrier(container: stPtr.raw, stored: sv)
+        }
+        syncToC()
+    }
+
+    public func allocArrayBuffer(byteLength: Int) throws -> JSValue {
+        let box = ExternalBufferBox(byteLength: byteLength)
+        let extId = try heap.registerExternalBuffer(box)
+        syncFromC()
+        let ptr = try heap.alloc(bytes: MemoryLayout<ChArrayBufferCell>.stride, roots: self)
+        syncToC()
+        let isOld = !heap.isInNursery(ptr.raw)
+        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChArrayBufferCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_ARRAY_BUFFER),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: 0,
+            extra: UInt32(byteLength)
+        )
+        cell.pointee.externalId = extId
+        cell.pointee.pad = 0
+        cell.pointee.data = box.pointer
+        heap.registerFinalizer(ptr)
+        return .object(ptr)
+    }
+
+    public func allocArrayBuffer(copying bytes: UnsafeBufferPointer<UInt8>) throws -> JSValue {
+        let box = ExternalBufferBox(copying: bytes)
+        let extId = try heap.registerExternalBuffer(box)
+        syncFromC()
+        let ptr = try heap.alloc(bytes: MemoryLayout<ChArrayBufferCell>.stride, roots: self)
+        syncToC()
+        let isOld = !heap.isInNursery(ptr.raw)
+        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChArrayBufferCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_ARRAY_BUFFER),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: 0,
+            extra: UInt32(bytes.count)
+        )
+        cell.pointee.externalId = extId
+        cell.pointee.pad = 0
+        cell.pointee.data = box.pointer
+        heap.registerFinalizer(ptr)
+        return .object(ptr)
+    }
+
+    public func detachArrayBuffer(_ abVal: JSValue) {
+        guard abVal.isObject, let ptr = abVal.asPtr, !ptr.isNull else { return }
+        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChArrayBufferCell.self)
+        guard UInt32(cell.pointee.header.kind) == CH_CELL_ARRAY_BUFFER else { return }
+        if (cell.pointee.header.flags & UInt8(CH_FLAG_DETACHED)) == 0 {
+            cell.pointee.header.flags |= UInt8(CH_FLAG_DETACHED)
+            cell.pointee.header.extra = 0
+            cell.pointee.data = nil
+            if cell.pointee.externalId != 0 {
+                heap.detachExternalBuffer(id: cell.pointee.externalId)
+                cell.pointee.externalId = 0
+            }
+        }
+    }
+
+    public func allocTypedArray(kind: UInt16, length: Int) throws -> (typedArray: JSValue, arrayBuffer: JSValue) {
+        let elemSize: Int = switch UInt32(kind) {
+        case CH_TA_UINT8: 1
+        case CH_TA_INT32: 4
+        case CH_TA_FLOAT64: 8
+        default: 1
+        }
+        let abVal = try allocArrayBuffer(byteLength: length * elemSize)
+        let rootMark = tempRoots.count
+        let abIdx = pushTempRoot(abVal)
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        let taPtr = try heap.alloc(bytes: MemoryLayout<ChTypedArrayCell>.stride, roots: self)
+        syncToC()
+
+        let movedAb = tempRoot(at: abIdx).asPtr!
+        let isOld = !heap.isInNursery(taPtr.raw)
+        let ta = heap.rawPtr(taPtr).assumingMemoryBound(to: ChTypedArrayCell.self)
+        ta.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_TYPED_ARRAY),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: kind,
+            extra: UInt32(length)
+        )
+        ta.pointee.buffer = movedAb.raw
+        ta.pointee.byteOffset = 0
+        heap.writeBarrier(container: taPtr.raw, stored: .object(movedAb))
+        return (.object(taPtr), .object(movedAb))
+    }
+
+    public func allocTypedArray(copying bytes: UnsafeBufferPointer<UInt8>) throws -> (typedArray: JSValue, arrayBuffer: JSValue) {
+        let abVal = try allocArrayBuffer(copying: bytes)
+        let rootMark = tempRoots.count
+        let abIdx = pushTempRoot(abVal)
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        let taPtr = try heap.alloc(bytes: MemoryLayout<ChTypedArrayCell>.stride, roots: self)
+        syncToC()
+
+        let movedAb = tempRoot(at: abIdx).asPtr!
+        let isOld = !heap.isInNursery(taPtr.raw)
+        let ta = heap.rawPtr(taPtr).assumingMemoryBound(to: ChTypedArrayCell.self)
+        ta.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_TYPED_ARRAY),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: UInt16(CH_TA_UINT8),
+            extra: UInt32(bytes.count)
+        )
+        ta.pointee.buffer = movedAb.raw
+        ta.pointee.byteOffset = 0
+        heap.writeBarrier(container: taPtr.raw, stored: .object(movedAb))
+        return (.object(taPtr), .object(movedAb))
+    }
+
+    /// Zero-copy borrowed Uint8Array view over caller-owned Swift memory.
+    /// Caller MUST detach `arrayBuffer` (e.g. via `DetachedBufferScope`) before the pointer lifetime ends.
+    public func allocBorrowedUint8Array(borrowing bytes: UnsafeMutableBufferPointer<UInt8>) throws -> (typedArray: JSValue, arrayBuffer: JSValue) {
+        syncFromC()
+        let abPtr = try heap.alloc(bytes: MemoryLayout<ChArrayBufferCell>.stride, roots: self)
+        syncToC()
+        let abOld = !heap.isInNursery(abPtr.raw)
+        let ab = heap.rawPtr(abPtr).assumingMemoryBound(to: ChArrayBufferCell.self)
+        ab.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_ARRAY_BUFFER),
+            flags: abOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: 0,
+            extra: UInt32(bytes.count)
+        )
+        ab.pointee.externalId = 0 // non-owning borrowed pointer (detached on scope exit)
+        ab.pointee.pad = 0
+        ab.pointee.data = bytes.baseAddress
+
+        let rootMark = tempRoots.count
+        let abIdx = pushTempRoot(.object(abPtr))
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        let taPtr = try heap.alloc(bytes: MemoryLayout<ChTypedArrayCell>.stride, roots: self)
+        syncToC()
+
+        let movedAb = tempRoot(at: abIdx).asPtr!
+        let taOld = !heap.isInNursery(taPtr.raw)
+        let ta = heap.rawPtr(taPtr).assumingMemoryBound(to: ChTypedArrayCell.self)
+        ta.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_TYPED_ARRAY),
+            flags: taOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: UInt16(CH_TA_UINT8),
+            extra: UInt32(bytes.count)
+        )
+        ta.pointee.buffer = movedAb.raw
+        ta.pointee.byteOffset = 0
+        heap.writeBarrier(container: taPtr.raw, stored: .object(movedAb))
+        return (.object(taPtr), .object(movedAb))
+    }
+
+    // MARK: - Host Objects, Swift Classes, Accessors, & Native Functions
+
+    public func registerNativeFunction(
+        _ fn: @escaping NativeFunction,
+        isConstructor: Bool = false,
+        prototype: HeapPtr32 = .null
+    ) throws -> JSValue {
+        let id = UInt32(nativeFunctions.count)
+        nativeFunctions.append(fn)
+        if isConstructor {
+            nativeConstructors[id] = fn
+        }
+        let rootMark = tempRoots.count
+        let protoIdx = pushTempRoot(prototype.isNull ? .undefined : .object(prototype))
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        let ptr = try heap.allocOld(bytes: MemoryLayout<ChNativeFnCell>.stride, roots: self)
+        syncToC()
+        let resolvedProto = tempRoot(at: protoIdx).asPtr ?? .null
+        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChNativeFnCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_NATIVE_FN),
+            flags: UInt8(CH_FLAG_OLD_GEN),
+            aux: 0,
+            extra: id
+        )
+        cell.pointee.hostId = 0
+        cell.pointee.proto = resolvedProto.raw
+        if !resolvedProto.isNull {
+            heap.writeBarrier(container: ptr.raw, stored: .object(resolvedProto))
+        }
+        return .object(ptr)
+    }
+
+    public func registerNativeId(_ fn: @escaping NativeFunction) -> UInt32 {
+        let id = UInt32(nativeFunctions.count)
+        nativeFunctions.append(fn)
+        return id
+    }
+
+    public func registerFastGetter(_ fn: @escaping ChFastGetterFn) -> UInt32 {
+        if fastGetterCount >= fastGetterCap {
+            let newCap = fastGetterCap * 2
+            let newBuf = UnsafeMutablePointer<ChFastGetterFn?>.allocate(capacity: newCap)
+            newBuf.initialize(repeating: nil, count: newCap)
+            newBuf.moveUpdate(from: fastGetterBuf, count: fastGetterCount)
+            fastGetterBuf.deallocate()
+            fastGetterBuf = newBuf
+            fastGetterCap = newCap
+            statePtr.pointee.fastGetters = fastGetterBuf
+        }
+        let id = UInt32(fastGetterCount)
+        fastGetterBuf[fastGetterCount] = fn
+        fastGetterCount += 1
+        statePtr.pointee.fastGetterCount = UInt32(fastGetterCount)
+        return id
+    }
+
+    public func registerFastSetter(_ fn: @escaping ChFastSetterFn) -> UInt32 {
+        if fastSetterCount >= fastSetterCap {
+            let newCap = fastSetterCap * 2
+            let newBuf = UnsafeMutablePointer<ChFastSetterFn?>.allocate(capacity: newCap)
+            newBuf.initialize(repeating: nil, count: newCap)
+            newBuf.moveUpdate(from: fastSetterBuf, count: fastSetterCount)
+            fastSetterBuf.deallocate()
+            fastSetterBuf = newBuf
+            fastSetterCap = newCap
+            statePtr.pointee.fastSetters = fastSetterBuf
+        }
+        let id = UInt32(fastSetterCount)
+        fastSetterBuf[fastSetterCount] = fn
+        fastSetterCount += 1
+        statePtr.pointee.fastSetterCount = UInt32(fastSetterCount)
+        return id
+    }
+
+    /// Install a live getter/setter accessor descriptor on a prototype object.
+    public func defineAccessor(
+        on protoPtr: HeapPtr32,
+        name: String,
+        getter: NativeFunction?,
+        setter: NativeFunction?,
+        fastGetter: ChFastGetterFn? = nil,
+        fastSetter: ChFastSetterFn? = nil
+    ) throws {
+        let getterId = getter.map { registerNativeId($0) } ?? CH_NO_ACCESSOR_FN
+        let setterId = setter.map { registerNativeId($0) } ?? CH_NO_ACCESSOR_FN
+        let fastGId = fastGetter.map { registerFastGetter($0) } ?? CH_NO_ACCESSOR_FN
+        let fastSId = fastSetter.map { registerFastSetter($0) } ?? CH_NO_ACCESSOR_FN
+
+        let rootMark = tempRoots.count
+        let protoIdx = pushTempRoot(.object(protoPtr))
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        let accPtr = try heap.allocOld(bytes: MemoryLayout<ChAccessorCell>.stride, roots: self)
+        syncToC()
+
+        let cell = heap.rawPtr(accPtr).assumingMemoryBound(to: ChAccessorCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_ACCESSOR),
+            flags: UInt8(CH_FLAG_OLD_GEN),
+            aux: 0,
+            extra: 0
+        )
+        cell.pointee.getterFnId = getterId
+        cell.pointee.setterFnId = setterId
+        cell.pointee.fastGetterId = fastGId
+        cell.pointee.fastSetterId = fastSId
+
+        try setProperty(tempRoot(at: protoIdx), atomId: internAtom(name), value: .object(accPtr))
+        invalidatePICs()
+    }
+
+    /// Register metadata for a Swift class mapped to a JS prototype chain.
+    public func registerSwiftClassMetadata(
+        for type: AnyClass,
+        name: String,
+        protoPtr: HeapPtr32,
+        shapeId: UInt32,
+        ctorValue: JSValue
+    ) {
+        swiftClasses[ObjectIdentifier(type)] = RegisteredSwiftClass(
+            name: name,
+            protoPtr: protoPtr,
+            shapeId: shapeId,
+            ctorValue: ctorValue
+        )
+    }
+
+    public func swiftClassMetadata(for type: AnyClass) -> RegisteredSwiftClass? {
+        swiftClasses[ObjectIdentifier(type)]
+    }
+
+    /// Bridge any Swift class instance to JS preserving 1:1 reference identity (`===`).
+    public func bridgeObject(_ instance: AnyObject) throws -> JSValue {
+        let objId = ObjectIdentifier(instance)
+        if let existingPtr = hostIdentityMap[objId], !existingPtr.isNull {
+            return .object(existingPtr)
+        }
+        if let meta = swiftClasses[ObjectIdentifier(type(of: instance))] {
+            return try allocHostObject(instance, shapeId: meta.shapeId, proto: meta.protoPtr)
+        }
+        return try allocHostObject(instance, shapeId: 0, proto: objectProto)
+    }
+
+    public func allocHostObject(_ instance: AnyObject, shapeId: UInt32 = 0, proto: HeapPtr32? = nil) throws -> JSValue {
+        let objId = ObjectIdentifier(instance)
+        if let existingPtr = hostIdentityMap[objId], !existingPtr.isNull {
+            return .object(existingPtr)
+        }
+        let hostId: UInt32
+        if let recycled = freeHostIds.popLast() {
+            hostId = recycled
+            hostObjects[Int(hostId)] = instance
+        } else {
+            hostId = UInt32(hostObjects.count)
+            hostObjects.append(instance)
+        }
+        if Int(hostId) >= hostPtrCap {
+            let newCap = max(hostPtrCap * 2, Int(hostId) + 1)
+            let newBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: newCap)
+            newBuf.initialize(repeating: nil, count: newCap)
+            newBuf.moveUpdate(from: hostPtrBuf, count: hostPtrCap)
+            hostPtrBuf.deallocate()
+            hostPtrBuf = newBuf
+            hostPtrCap = newCap
+            statePtr.pointee.hostPtrs = hostPtrBuf
+        }
+        hostPtrBuf[Int(hostId)] = Unmanaged.passUnretained(instance).toOpaque()
+        statePtr.pointee.hostPtrCount = UInt32(hostObjects.count)
+        liveHostCount += 1
+
+        let rootMark = tempRoots.count
+        let actualProto = proto ?? objectProto
+        let protoIdx = pushTempRoot(actualProto.isNull ? .undefined : .object(actualProto))
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        let ptr = try heap.alloc(bytes: MemoryLayout<ChHostObjectCell>.stride, roots: self)
+        syncToC()
+
+        let resolvedProto = tempRoot(at: protoIdx).asPtr ?? .null
+        let isOld = !heap.isInNursery(ptr.raw)
+        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChHostObjectCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_HOST_OBJECT),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: 0,
+            extra: shapeId
+        )
+        cell.pointee.hostId = hostId
+        cell.pointee.proto = resolvedProto.raw
+        cell.pointee.expando = 0
+        cell.pointee.pad = 0
+        heap.registerFinalizer(ptr)
+        hostIdentityMap[objId] = ptr
+        return .object(ptr)
+    }
+
+    @inline(__always)
+    public func unwrapHostObject<T: AnyObject>(_ val: JSValue, as type: T.Type = T.self) -> T? {
+        guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_HOST_OBJECT else { return nil }
+        let ho = raw.load(as: ChHostObjectCell.self)
+        let idx = Int(ho.hostId)
+        guard idx > 0 && idx < hostObjects.count else { return nil }
+        return hostObjects[idx] as? T
+    }
+
+    public var liveHostObjectCount: Int {
+        liveHostCount
+    }
+
+    // MARK: - Property Access & PIC Population
+
+    public func getProperty(_ objVal: JSValue, atomId: UInt32, ic: UnsafeMutablePointer<ChPic4>? = nil) -> JSValue {
+        (try? getPropertyThrowing(objVal, atomId: atomId, ic: ic)) ?? .undefined
+    }
+
+    public func getPropertyThrowing(_ objVal: JSValue, atomId: UInt32, ic: UnsafeMutablePointer<ChPic4>? = nil) throws -> JSValue {
+        if objVal.isString {
+            if atomName(atomId) == "length" {
+                if let buf = readStringBytes(objVal) { return .number(Double(buf.count)) }
+            }
+            return try lookupProtoProperty(receiver: objVal, proto: stringProto, atomId: atomId, receiverShape: nil, ic: nil)
+        }
+        if objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull {
+            if atomName(atomId) == "prototype" {
+                let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
+                return cl.env != 0 ? .object(HeapPtr32(unchecked: cl.env)) : .undefined
+            }
+            return .undefined
+        }
+        guard objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull else {
+            return .undefined
+        }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        switch UInt32(hdr.kind) {
+        case CH_CELL_OBJECT:
+            let shapeId = hdr.extra
+            if let slot = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) {
+                if slot < hdr.aux {
+                    let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                    let val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
+                    if let acc = asAccessorCell(val) {
+                        return try invokeGetter(acc, receiver: objVal, receiverShape: nil, ic: nil)
+                    }
+                    if let ic {
+                        recordPIC(ic: ic, shapeId: shapeId, kind: CH_PIC_OWN_INLINE, slot: UInt32(slot), aux: 0)
+                    }
+                    return val
+                } else {
+                    let obj = raw.load(as: ChObjectCell.self)
+                    let ovfIdx = Int(slot - hdr.aux)
+                    if obj.overflow != 0 {
+                        let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
+                        let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                        let val = heap.unpackSmallValue(SmallValue(raw: slots[ovfIdx]))
+                        if let acc = asAccessorCell(val) {
+                            return try invokeGetter(acc, receiver: objVal, receiverShape: nil, ic: nil)
+                        }
+                        if let ic {
+                            recordPIC(ic: ic, shapeId: shapeId, kind: CH_PIC_OWN_OVERFLOW, slot: UInt32(ovfIdx), aux: 0)
+                        }
+                        return val
+                    }
+                }
+            }
+            let obj = raw.load(as: ChObjectCell.self)
+            return try lookupProtoProperty(
+                receiver: objVal,
+                proto: HeapPtr32(unchecked: obj.proto),
+                atomId: atomId,
+                receiverShape: shapeId,
+                ic: ic
+            )
+
+        case CH_CELL_HOST_OBJECT:
+            let ho = raw.load(as: ChHostObjectCell.self)
+            if ho.expando != 0 {
+                let expPtr = HeapPtr32(unchecked: ho.expando)
+                let expRaw = heap.rawPtr(expPtr)
+                let expHdr = expRaw.load(as: ChCellHeader.self)
+                if let slot = shapes.lookupSlot(shapeId: expHdr.extra, atomId: atomId) {
+                    if slot < expHdr.aux {
+                        let slots = expRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                        return heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
+                    } else {
+                        let expObj = expRaw.load(as: ChObjectCell.self)
+                        if expObj.overflow != 0 {
+                            let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: expObj.overflow))
+                            let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                            return heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - expHdr.aux)]))
+                        }
+                    }
+                }
+            }
+            return try lookupProtoProperty(
+                receiver: objVal,
+                proto: HeapPtr32(unchecked: ho.proto),
+                atomId: atomId,
+                receiverShape: ho.expando == 0 ? hdr.extra : nil,
+                ic: ho.expando == 0 ? ic : nil
+            )
+
+        case CH_CELL_NATIVE_FN:
+            if atomName(atomId) == "prototype" {
+                let nf = raw.load(as: ChNativeFnCell.self)
+                return nf.proto != 0 ? .object(HeapPtr32(unchecked: nf.proto)) : .undefined
+            }
+            return .undefined
+
+        case CH_CELL_ARRAY:
+            if atomName(atomId) == "length" {
+                return .number(Double(hdr.extra))
+            }
+            let arr = raw.load(as: ChArrayCell.self)
+            return try lookupProtoProperty(receiver: objVal, proto: HeapPtr32(unchecked: arr.proto), atomId: atomId, receiverShape: nil, ic: nil)
+
+        case CH_CELL_TYPED_ARRAY:
+            if atomName(atomId) == "length" {
+                return .number(Double(hdr.extra))
+            }
+            if atomName(atomId) == "byteLength" {
+                let ta = raw.load(as: ChTypedArrayCell.self)
+                let elemSize: UInt32 = hdr.aux == UInt16(CH_TA_FLOAT64) ? 8 : (hdr.aux == UInt16(CH_TA_INT32) ? 4 : 1)
+                return .number(Double(ta.header.extra * elemSize))
+            }
+            return try lookupProtoProperty(receiver: objVal, proto: typedArrayProto, atomId: atomId, receiverShape: nil, ic: nil)
+
+        case CH_CELL_ARRAY_BUFFER:
+            if atomName(atomId) == "byteLength" {
+                return .number(Double(hdr.extra))
+            }
+            return .undefined
+
+        default:
+            return .undefined
+        }
+    }
+
+    @inline(__always)
+    private func asAccessorCell(_ val: JSValue) -> ChAccessorCell? {
+        guard val.isObject, let p = val.asPtr, !p.isNull else { return nil }
+        let raw = heap.rawPtr(p)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_ACCESSOR else { return nil }
+        return raw.load(as: ChAccessorCell.self)
+    }
+
+    private func invokeGetter(
+        _ acc: ChAccessorCell,
+        receiver: JSValue,
+        receiverShape: UInt32?,
+        ic: UnsafeMutablePointer<ChPic4>?
+    ) throws -> JSValue {
+        if acc.fastGetterId != CH_NO_ACCESSOR_FN {
+            if let ic, let rShape = receiverShape {
+                recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_FAST_ACCESSOR, slot: acc.fastGetterId, aux: 0)
+            }
+            if let ptr = receiver.asPtr, !ptr.isNull {
+                let ho = heap.rawPtr(ptr).load(as: ChHostObjectCell.self)
+                if let fn = fastGetterBuf[Int(acc.fastGetterId)], let obj = hostPtrBuf[Int(ho.hostId)] {
+                    return JSValue(raw: fn(obj))
+                }
+            }
+        }
+        guard acc.getterFnId != CH_NO_ACCESSOR_FN else { return .undefined }
+        if let ic, let rShape = receiverShape {
+            recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_ACCESSOR, slot: acc.getterFnId, aux: 0)
+        }
+        return try invokeNativeId(acc.getterFnId, thisVal: receiver, args: UnsafeBufferPointer(start: nil, count: 0))
+    }
+
+    private func findProtoAccessor(proto: HeapPtr32, atomId: UInt32) -> (acc: ChAccessorCell, isOldProto: Bool)? {
+        var cur = proto
+        while !cur.isNull {
+            let raw = heap.rawPtr(cur)
+            let hdr = raw.load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_OBJECT else { break }
+            if let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) {
+                let val: JSValue
+                if slot < hdr.aux {
+                    let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                    val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
+                } else {
+                    let obj = raw.load(as: ChObjectCell.self)
+                    if obj.overflow == 0 { break }
+                    let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
+                    let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                    val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+                }
+                if let acc = asAccessorCell(val) {
+                    return (acc, (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0)
+                }
+                return nil
+            }
+            let obj = raw.load(as: ChObjectCell.self)
+            cur = HeapPtr32(unchecked: obj.proto)
+        }
+        return nil
+    }
+
+    private func lookupProtoProperty(
+        receiver: JSValue,
+        proto: HeapPtr32,
+        atomId: UInt32,
+        receiverShape: UInt32?,
+        ic: UnsafeMutablePointer<ChPic4>?
+    ) throws -> JSValue {
+        var cur = proto
+        while !cur.isNull {
+            let raw = heap.rawPtr(cur)
+            let hdr = raw.load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_OBJECT else { break }
+            if let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) {
+                if slot < hdr.aux {
+                    let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                    let val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
+                    let isOld = (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
+                    if let acc = asAccessorCell(val) {
+                        return try invokeGetter(acc, receiver: receiver, receiverShape: isOld ? receiverShape : nil, ic: isOld ? ic : nil)
+                    }
+                    if let ic, let rShape = receiverShape, isOld {
+                        recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_INLINE, slot: UInt32(slot), aux: cur.raw)
+                    }
+                    return val
+                } else {
+                    let obj = raw.load(as: ChObjectCell.self)
+                    if obj.overflow != 0 {
+                        let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
+                        let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                        let val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+                        if let acc = asAccessorCell(val) {
+                            let isOld = (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
+                            return try invokeGetter(acc, receiver: receiver, receiverShape: isOld ? receiverShape : nil, ic: isOld ? ic : nil)
+                        }
+                        return val
+                    }
+                }
+            }
+            let obj = raw.load(as: ChObjectCell.self)
+            cur = HeapPtr32(unchecked: obj.proto)
+        }
+        return .undefined
+    }
+
+    public func setProperty(_ objVal: JSValue, atomId: UInt32, value: JSValue, ic: UnsafeMutablePointer<ChPic4>? = nil) throws {
+        if objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull, atomName(atomId) == "prototype" {
+            guard let protoPtr = value.asPtr, !protoPtr.isNull else { return }
+            // Promote nursery class prototypes to old gen so CH_PIC_PROTO_INLINE hits immediately
+            if heap.isInNursery(protoPtr.raw) {
+                let mark = tempRoots.count
+                let clIdx = pushTempRoot(objVal)
+                let prIdx = pushTempRoot(value)
+                defer { popTempRoots(to: mark) }
+                syncFromC()
+                let srcRaw = heap.rawPtr(protoPtr)
+                let sz = HeapCage.cellByteSize(at: srcRaw)
+                let oldPtr = try heap.allocOld(bytes: sz, roots: self)
+                let curProtoPtr = tempRoot(at: prIdx).asPtr!
+                memcpy(heap.rawPtr(oldPtr), heap.rawPtr(curProtoPtr), sz)
+                heap.rawPtr(oldPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_OLD_GEN)
+                // Mark as remembered in case prototype methods are still in nursery
+                heap.rawPtr(oldPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.flags &= ~UInt8(CH_FLAG_REMEMBERED)
+                let objHdr = heap.rawPtr(oldPtr).load(as: ChCellHeader.self)
+                if UInt32(objHdr.kind) == CH_CELL_OBJECT {
+                    let slots = heap.rawPtr(oldPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                    for i in 0..<Int(objHdr.aux) {
+                        heap.writeBarrier(container: oldPtr.raw, stored: SmallValue(raw: slots[i]))
+                    }
+                }
+                syncToC()
+                let curClPtr = tempRoot(at: clIdx).asPtr!
+                let cl = heap.rawPtr(curClPtr).assumingMemoryBound(to: ChClosureCell.self)
+                cl.pointee.env = oldPtr.raw
+                heap.writeBarrier(container: curClPtr.raw, stored: .object(oldPtr))
+                return
+            }
+            let cl = heap.rawPtr(ptr).assumingMemoryBound(to: ChClosureCell.self)
+            cl.pointee.env = protoPtr.raw
+            heap.writeBarrier(container: ptr.raw, stored: .object(protoPtr))
+            return
+        }
+        guard objVal.isObject, let ptr0 = objVal.asPtr, !ptr0.isNull else { return }
+
+        let rootMark = tempRoots.count
+        let objIdx = pushTempRoot(.object(ptr0))
+        let valIdx = pushTempRoot(value)
+        defer { popTempRoots(to: rootMark) }
+
+        syncFromC()
+        var ptr = tempRoot(at: objIdx).asPtr!
+        var raw = heap.rawPtr(ptr)
+        var hdr = raw.load(as: ChCellHeader.self)
+
+        // Swift HostObject: check prototype accessor setter first; otherwise write to lazy expando!
+        if UInt32(hdr.kind) == CH_CELL_HOST_OBJECT {
+            let ho = raw.load(as: ChHostObjectCell.self)
+            if let found = findProtoAccessor(proto: HeapPtr32(unchecked: ho.proto), atomId: atomId) {
+                if found.acc.fastSetterId != CH_NO_ACCESSOR_FN {
+                    if let ic, found.isOldProto {
+                        recordPIC(ic: ic, shapeId: hdr.extra, kind: CH_PIC_FAST_ACCESSOR, slot: found.acc.fastSetterId, aux: 0)
+                    }
+                    if let fn = fastSetterBuf[Int(found.acc.fastSetterId)], let obj = hostPtrBuf[Int(ho.hostId)] {
+                        fn(obj, tempRoot(at: valIdx).raw)
+                    }
+                    syncToC()
+                    return
+                }
+                if found.acc.setterFnId != CH_NO_ACCESSOR_FN {
+                    if let ic, found.isOldProto {
+                        recordPIC(ic: ic, shapeId: hdr.extra, kind: CH_PIC_PROTO_ACCESSOR, slot: found.acc.setterFnId, aux: 0)
+                    }
+                    var argVal = tempRoot(at: valIdx)
+                    _ = try withUnsafePointer(to: &argVal) { p in
+                        try invokeNativeId(found.acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
+                    }
+                }
+                syncToC()
+                return
+            }
+            var expPtr = HeapPtr32(unchecked: ho.expando)
+            if expPtr.isNull {
+                expPtr = try allocObjectCell(inlineCap: 4, proto: .null)
+                ptr = tempRoot(at: objIdx).asPtr!
+                let movedHo = heap.rawPtr(ptr).assumingMemoryBound(to: ChHostObjectCell.self)
+                movedHo.pointee.expando = expPtr.raw
+                heap.writeBarrier(container: ptr.raw, stored: .object(expPtr))
+            }
+            try setProperty(.object(expPtr), atomId: atomId, value: tempRoot(at: valIdx))
+            syncToC()
+            return
+        }
+
+        guard UInt32(hdr.kind) == CH_CELL_OBJECT && (hdr.flags & UInt8(CH_FLAG_FROZEN)) == 0 else { return }
+
+        // Check prototype accessor setter if not already an own property
+        if shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) == nil {
+            let obj = raw.load(as: ChObjectCell.self)
+            if let found = findProtoAccessor(proto: HeapPtr32(unchecked: obj.proto), atomId: atomId) {
+                if found.acc.setterFnId != CH_NO_ACCESSOR_FN {
+                    if let ic, found.isOldProto {
+                        recordPIC(ic: ic, shapeId: hdr.extra, kind: CH_PIC_PROTO_ACCESSOR, slot: found.acc.setterFnId, aux: 0)
+                    }
+                    var argVal = tempRoot(at: valIdx)
+                    _ = try withUnsafePointer(to: &argVal) { p in
+                        try invokeNativeId(found.acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
+                    }
+                }
+                syncToC()
+                return
+            }
+        }
+
+        let oldShape = hdr.extra
+        let (targetShape, slot) = shapes.transitionAdd(from: oldShape, atomId: atomId)
+        let isNewProp = targetShape != oldShape
+        let sv = try heap.packSmallValue(tempRoot(at: valIdx), roots: self)
+
+        ptr = tempRoot(at: objIdx).asPtr!
+        raw = heap.rawPtr(ptr)
+        hdr = raw.load(as: ChCellHeader.self)
+
+        if slot < hdr.aux {
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[Int(slot)] = sv.raw
+            if isNewProp {
+                raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = targetShape
+                if let ic {
+                    recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_ADD_INLINE, slot: UInt32(slot), aux: targetShape)
+                }
+            } else if let ic {
+                recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_OWN_INLINE, slot: UInt32(slot), aux: 0)
+            }
+            heap.writeBarrier(container: ptr.raw, stored: sv)
+        } else {
+            let ovfIdx = Int(slot - hdr.aux)
+            let objCell = raw.assumingMemoryBound(to: ChObjectCell.self)
+            var ovfPtr = HeapPtr32(unchecked: objCell.pointee.overflow)
+            if ovfPtr.isNull || ovfIdx >= Int(heap.rawPtr(ovfPtr).load(as: ChCellHeader.self).extra) {
+                let oldCap = ovfPtr.isNull ? 0 : Int(heap.rawPtr(ovfPtr).load(as: ChCellHeader.self).extra)
+                let newCap = max(oldCap * 2, max(ovfIdx + 1, 8))
+                let svRoot = pushTempRoot(heap.unpackSmallValue(sv))
+                let newOvf = try heap.alloc(bytes: MemoryLayout<ChSmallValueArrayCell>.stride + newCap * 4, roots: self)
+                ptr = tempRoot(at: objIdx).asPtr!
+                raw = heap.rawPtr(ptr)
+                let movedObj = raw.assumingMemoryBound(to: ChObjectCell.self)
+                let prevOvf = HeapPtr32(unchecked: movedObj.pointee.overflow)
+
+                let newSa = heap.rawPtr(newOvf).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                newSa.pointee.header = ChCellHeader(
+                    kind: UInt8(CH_CELL_SV_ARRAY),
+                    flags: !heap.isInNursery(newOvf.raw) ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                    aux: 0,
+                    extra: UInt32(newCap)
+                )
+                newSa.pointee.len = UInt32(ovfIdx + 1)
+                newSa.pointee.pad = 0
+                let dstSlots = heap.rawPtr(newOvf).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                for i in 0..<newCap { dstSlots[i] = CH_SV_UNDEFINED }
+                if !prevOvf.isNull {
+                    let prevLen = Int(heap.rawPtr(prevOvf).load(as: ChSmallValueArrayCell.self).len)
+                    memcpy(
+                        dstSlots,
+                        heap.rawPtr(prevOvf).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride),
+                        prevLen * 4
+                    )
+                }
+                movedObj.pointee.overflow = newOvf.raw
+                heap.writeBarrier(container: ptr.raw, stored: .object(newOvf))
+                ovfPtr = newOvf
+                let refreshedSv = try heap.packSmallValue(tempRoot(at: svRoot), roots: self)
+                ptr = tempRoot(at: objIdx).asPtr!
+                raw = heap.rawPtr(ptr)
+                ovfPtr = HeapPtr32(unchecked: raw.load(as: ChObjectCell.self).overflow)
+                let finalSlots = heap.rawPtr(ovfPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                finalSlots[ovfIdx] = refreshedSv.raw
+                heap.writeBarrier(container: ovfPtr.raw, stored: refreshedSv)
+            } else {
+                let sa = heap.rawPtr(ovfPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                if UInt32(ovfIdx + 1) > sa.pointee.len { sa.pointee.len = UInt32(ovfIdx + 1) }
+                let slots = heap.rawPtr(ovfPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slots[ovfIdx] = sv.raw
+                heap.writeBarrier(container: ovfPtr.raw, stored: sv)
+            }
+            if isNewProp {
+                raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = targetShape
+            } else if let ic {
+                recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_OWN_OVERFLOW, slot: UInt32(ovfIdx), aux: 0)
+            }
+        }
+        syncToC()
+    }
+
+    /// Populate direct-mapped ByVal string-key cache for dynamic `obj[keyStr]` reads & writes.
+    func recordByValGet(obj: JSValue, key: JSValue, atomId: UInt32) {
+        guard obj.isObject, key.isString, let ptr = obj.asPtr, !ptr.isNull else { return }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_OBJECT else { return }
+        let shapeId = hdr.extra
+        guard let slot = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) else { return }
+        var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
+        guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, shapeId) != 0 else { return }
+        let kind: UInt32
+        let slotIdx: UInt32
+        if slot < hdr.aux {
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            let v = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
+            if asAccessorCell(v) != nil { return }
+            kind = CH_PIC_OWN_INLINE
+            slotIdx = UInt32(slot)
+        } else {
+            kind = CH_PIC_OWN_OVERFLOW
+            slotIdx = UInt32(slot - hdr.aux)
+        }
+        let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
+        byValGetBuf[Int(cIdx)] = ChByValEntry(
+            keyLo: lo, keyHi: hi, shapeId: shapeId, aux: 0, slot: slotIdx, kindEpoch: ke, keyLen: len, pad: 0
+        )
+    }
+
+    func recordByValSet(oldShape: UInt32, newShape: UInt32, obj: JSValue, key: JSValue, atomId: UInt32) {
+        guard obj.isObject, key.isString, let ptr = obj.asPtr, !ptr.isNull else { return }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_OBJECT, (hdr.flags & UInt8(CH_FLAG_FROZEN)) == 0 else { return }
+        guard let slot = shapes.lookupSlot(shapeId: newShape, atomId: atomId), slot < hdr.aux else { return }
+        var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
+        guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, oldShape) != 0 else { return }
+        let isNew = newShape != oldShape
+        let kind = isNew ? CH_PIC_ADD_INLINE : CH_PIC_OWN_INLINE
+        let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
+        byValSetBuf[Int(cIdx)] = ChByValEntry(
+            keyLo: lo, keyHi: hi, shapeId: oldShape, aux: isNew ? newShape : 0, slot: UInt32(slot), kindEpoch: ke, keyLen: len, pad: 0
+        )
+    }
+
+    private func recordPIC(ic: UnsafeMutablePointer<ChPic4>, shapeId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32) {
+        let epoch = statePtr.pointee.picEpoch
+        let ke = (epoch << 8) | (kind & 0xff)
+        let entry = ChPicEntry(shapeId: shapeId, aux: aux, slot: slot, kindEpoch: ke)
+        withUnsafeMutablePointer(to: &ic.pointee.entries) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: ChPicEntry.self, capacity: 4) { entries in
+                for i in 0..<4 {
+                    let curKe = entries[i].kindEpoch
+                    if (curKe & 0xff) == CH_PIC_EMPTY || (curKe >> 8) != epoch || entries[i].shapeId == shapeId {
+                        entries[i] = entry
+                        return
+                    }
+                }
+                // Evict slot 3 on megamorphic overflow
+                entries[3] = entry
+            }
+        }
+    }
+
+    public func setGlobal(_ name: String, _ value: JSValue) throws {
+        let atom = internAtom(name)
+        try setProperty(.object(globalObject), atomId: atom, value: value)
+    }
+
+    public func getGlobal(_ name: String) -> JSValue {
+        let atom = internAtom(name)
+        return getProperty(.object(globalObject), atomId: atom)
+    }
+
+    // MARK: - Value Coercion & Formatting
+
+    public func toDisplayString(_ val: JSValue) -> String {
+        if let n = val.asNumber {
+            if n.isNaN { return "NaN" }
+            if n.isInfinite { return n > 0 ? "Infinity" : "-Infinity" }
+            if n == 0 { return "0" }
+            if n.rounded() == n && abs(n) < 1e15 {
+                return String(Int64(n))
+            }
+            return String(n)
+        }
+        if val.isUndefined { return "undefined" }
+        if val.isNull { return "null" }
+        if let b = val.asBool { return b ? "true" : "false" }
+        if let s = readString(val) { return s }
+        if val.isClosure { return "[Function]" }
+        if val.isHostCap, let cap = val.asHostCap { return "[HostCap #\(cap.raw)]" }
+        if val.isObject { return "[object Object]" }
+        return ""
+    }
+
+    public func toNumber(_ val: JSValue) -> Double {
+        if let n = val.asNumber { return n }
+        if val.isUndefined { return .nan }
+        if val.isNull { return 0.0 }
+        if let b = val.asBool { return b ? 1.0 : 0.0 }
+        if let s = readString(val) {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return 0.0 }
+            return Double(trimmed) ?? .nan
+        }
+        return .nan
+    }
+
+    public func stringsEqual(_ a: JSValue, _ b: JSValue) -> Bool {
+        if a == b { return true }
+        guard let ba = readStringBytes(a), let bb = readStringBytes(b) else { return false }
+        if ba.count != bb.count { return false }
+        if ba.count == 0 { return true }
+        return memcmp(ba.baseAddress!, bb.baseAddress!, ba.count) == 0
+    }
+
+    func invokeNativeId(_ fnId: UInt32, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+        let idx = Int(fnId)
+        guard idx >= 0 && idx < nativeFunctions.count else {
+            throw VMError.runtimeError("Invalid native function id \(fnId)")
+        }
+        return try nativeFunctions[idx](self, thisVal, args)
+    }
+
+    func invokeNativeFunction(_ callee: JSValue, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+        guard callee.isObject, let ptr = callee.asPtr, !ptr.isNull else {
+            throw VMError.runtimeError("Not a function: \(toDisplayString(callee))")
+        }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_NATIVE_FN else {
+            throw VMError.runtimeError("Not a function")
+        }
+        let fn = nativeFunctions[Int(hdr.extra)]
+        return try fn(self, thisVal, args)
+    }
+
+    public func instanceOf(_ lhs: JSValue, _ rhs: JSValue) -> Bool {
+        // Resolve constructor `.prototype`
+        var targetProto: UInt32 = 0
+        if rhs.isClosure, let p = rhs.asPtr, !p.isNull {
+            targetProto = heap.rawPtr(p).load(as: ChClosureCell.self).env
+        } else if rhs.isObject, let p = rhs.asPtr, !p.isNull {
+            let raw = heap.rawPtr(p)
+            let hdr = raw.load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
+                targetProto = raw.load(as: ChNativeFnCell.self).proto
+            } else {
+                let prop = getProperty(rhs, atomId: internAtom("prototype"))
+                targetProto = prop.asPtr?.raw ?? 0
+            }
+        }
+        guard targetProto != 0 else { return false }
+
+        guard lhs.isObject, let lp = lhs.asPtr, !lp.isNull else { return false }
+        let lRaw = heap.rawPtr(lp)
+        let lHdr = lRaw.load(as: ChCellHeader.self)
+        var cur: UInt32
+        switch UInt32(lHdr.kind) {
+        case CH_CELL_OBJECT: cur = lRaw.load(as: ChObjectCell.self).proto
+        case CH_CELL_HOST_OBJECT: cur = lRaw.load(as: ChHostObjectCell.self).proto
+        case CH_CELL_ARRAY: cur = lRaw.load(as: ChArrayCell.self).proto
+        case CH_CELL_TYPED_ARRAY: cur = typedArrayProto.raw
+        default: cur = 0
+        }
+        var guardSteps = 0
+        while cur != 0 && guardSteps < 64 {
+            if cur == targetProto { return true }
+            let raw = heap.rawPtr(HeapPtr32(unchecked: cur))
+            let hdr = raw.load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_OBJECT else { break }
+            cur = raw.load(as: ChObjectCell.self).proto
+            guardSteps += 1
+        }
+        return false
+    }
+
+    public func setProto(_ objVal: JSValue, _ protoVal: JSValue) {
+        guard objVal.isObject, let op = objVal.asPtr, !op.isNull else { return }
+        let protoOff: UInt32 = protoVal.isObject ? (protoVal.asPtr?.raw ?? 0) : 0
+        let raw = heap.rawPtr(op)
+        let hdr = raw.load(as: ChCellHeader.self)
+        if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            raw.assumingMemoryBound(to: ChObjectCell.self).pointee.proto = protoOff
+        } else if UInt32(hdr.kind) == CH_CELL_HOST_OBJECT {
+            raw.assumingMemoryBound(to: ChHostObjectCell.self).pointee.proto = protoOff
+        }
+        if protoOff != 0 {
+            heap.writeBarrier(container: op.raw, stored: .object(HeapPtr32(unchecked: protoOff)))
+        }
+        invalidatePICs()
+    }
+
+    public func superInit(instance: JSValue, targetCtor: JSValue) -> JSValue {
+        guard instance.isObject, let instPtr = instance.asPtr, !instPtr.isNull else {
+            return instance
+        }
+        var targetProto: UInt32 = 0
+        if targetCtor.isClosure, let cp = targetCtor.asPtr, !cp.isNull {
+            targetProto = heap.rawPtr(cp).load(as: ChClosureCell.self).env
+        } else if targetCtor.isObject, let cp = targetCtor.asPtr, !cp.isNull {
+            let hdr = heap.rawPtr(cp).load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
+                targetProto = heap.rawPtr(cp).load(as: ChNativeFnCell.self).proto
+            }
+        }
+        guard targetProto != 0 else { return instance }
+        let raw = heap.rawPtr(instPtr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        if UInt32(hdr.kind) == CH_CELL_HOST_OBJECT {
+            let ho = raw.assumingMemoryBound(to: ChHostObjectCell.self)
+            ho.pointee.proto = targetProto
+            // Mint a distinct shapeId for this JS subclass of the Swift base class so PICs stay sound
+            let key = (UInt64(ho.pointee.header.extra) << 32) | UInt64(targetProto)
+            let derivedShape: UInt32
+            if let existing = derivedHostShapes[key] {
+                derivedShape = existing
+            } else {
+                let marker = internAtom("__derived_host_\(derivedHostShapes.count)")
+                let (sid, _) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: marker)
+                derivedHostShapes[key] = sid
+                derivedShape = sid
+            }
+            ho.pointee.header.extra = derivedShape
+            heap.writeBarrier(container: instPtr.raw, stored: .object(HeapPtr32(unchecked: targetProto)))
+        } else if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            raw.assumingMemoryBound(to: ChObjectCell.self).pointee.proto = targetProto
+            heap.writeBarrier(container: instPtr.raw, stored: .object(HeapPtr32(unchecked: targetProto)))
+        }
+        invalidatePICs()
+        return instance
+    }
+
+    func constructValue(_ callee: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+        if callee.isObject, let ptr = callee.asPtr, !ptr.isNull {
+            let raw = heap.rawPtr(ptr)
+            let hdr = raw.load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_NATIVE_FN, let ctor = nativeConstructors[hdr.extra] {
+                return try ctor(self, .undefined, args)
+            }
+        }
+        if callee.isClosure, let ptr = callee.asPtr, !ptr.isNull {
+            let rootMark = tempRoots.count
+            let calleeIdx = pushTempRoot(callee)
+            let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
+            let protoPtr = cl.env != 0 ? HeapPtr32(unchecked: cl.env) : objectProto
+            let instancePtr = try allocObjectCell(inlineCap: 8, proto: protoPtr)
+            let instIdx = pushTempRoot(.object(instancePtr))
+            var argRoots: [Int] = []
+            for a in args { argRoots.append(pushTempRoot(a)) }
+            defer { popTempRoots(to: rootMark) }
+
+            let argVals = argRoots.map { tempRoot(at: $0) }
+            let ret = try call(tempRoot(at: calleeIdx), thisVal: tempRoot(at: instIdx), args: argVals)
+            if ret.isObject || ret.isClosure {
+                return ret
+            }
+            return tempRoot(at: instIdx)
+        }
+        throw VMError.runtimeError("Value is not a constructor")
+    }
+}

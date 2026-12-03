@@ -1,0 +1,779 @@
+import Chamois
+import Foundation
+import Testing
+
+// MARK: - Sample JSRecord & JSSharedObject (Expo Modules v2 macro-ready patterns)
+
+struct PointRecord: JSRecord, Equatable {
+    let x: Double
+    let y: Double
+    let tag: String
+
+    static var jsRecordFieldNames: [String] { ["x", "y", "tag"] }
+
+    init(x: Double, y: Double, tag: String) {
+        self.x = x
+        self.y = y
+        self.tag = tag
+    }
+
+    borrowing func writeJSRecordSlots(to slots: UnsafeMutablePointer<UInt32>, containerOff: UInt32, in vm: JSVM) throws {
+        try vm.writeInlineSlot(.number(x), to: slots, index: 0, containerOff: containerOff)
+        try vm.writeInlineSlot(.number(y), to: slots, index: 1, containerOff: containerOff)
+        try vm.writeInlineBorrowedString(tag, to: slots, index: 2, containerOff: containerOff)
+    }
+
+    init(readingJSRecordSlots slots: UnsafePointer<UInt32>, in vm: JSVM) throws {
+        let v0 = vm.heap.unpackSmallValue(SmallValue(raw: slots[0]))
+        let v1 = vm.heap.unpackSmallValue(SmallValue(raw: slots[1]))
+        let v2 = vm.heap.unpackSmallValue(SmallValue(raw: slots[2]))
+        self.x = try Double.fromJSValue(v0, in: vm)
+        self.y = try Double.fromJSValue(v1, in: vm)
+        self.tag = try String.fromJSValue(v2, in: vm)
+    }
+
+    init(readingJSObjectFallback obj: JSValue, fieldAtoms: [UInt32], in vm: JSVM) throws {
+        self.x = try Double.fromJSValue(vm.getProperty(obj, atomId: fieldAtoms[0]), in: vm)
+        self.y = try Double.fromJSValue(vm.getProperty(obj, atomId: fieldAtoms[1]), in: vm)
+        self.tag = try String.fromJSValue(vm.getProperty(obj, atomId: fieldAtoms[2]), in: vm)
+    }
+}
+
+final class NativeCounter: JSSharedObject {
+    var count: Int
+    let onDeinit: (() -> Void)?
+
+    init(initial: Int = 0, onDeinit: (() -> Void)? = nil) {
+        self.count = initial
+        self.onDeinit = onDeinit
+    }
+
+    deinit {
+        onDeinit?()
+    }
+}
+
+class Animal: JSObjectBridgeable {
+    var name: String
+    init(name: String) { self.name = name }
+    func describe() -> String { "Animal(\(name))" }
+}
+
+class Dog: Animal {
+    var age: Int
+    init(name: String, age: Int) {
+        self.age = age
+        super.init(name: name)
+    }
+    func bark() -> String { "\(name):woof" }
+}
+
+final class Poodle: Dog {
+    var fluff: Double
+    init(name: String, age: Int, fluff: Double) {
+        self.fluff = fluff
+        super.init(name: name, age: age)
+    }
+}
+
+@Suite("Chamois JS Engine Tests")
+struct ChamoisTests {
+    // MARK: - 1. Value Representation & SmallValue
+
+    @Test("NaN-boxing and SmallValue roundtrips preserve -0.0, NaN, and SMI edges")
+    func valueAndSmallValueInvariants() throws {
+        let vm = JSVM()
+        let values: [Double] = [0.0, -0.0, 1.0, -1.0, 42.0, 268_435_455.0, -268_435_456.0, 268_435_456.0, 3.141592653589793, .infinity, -.infinity]
+        for d in values {
+            let v = JSValue.number(d)
+            #expect(v.isNumber)
+            let sv = try vm.heap.packSmallValue(v, roots: vm)
+            let unpacked = vm.heap.unpackSmallValue(sv)
+            #expect(unpacked.asNumber == d)
+            if d == 0.0 {
+                #expect(unpacked.asNumber?.sign == d.sign)
+            }
+        }
+        let nanVal = JSValue.number(.nan)
+        #expect(nanVal.isNumber)
+        #expect(nanVal.asNumber?.isNaN == true)
+        #expect(!JSValue.undefined.isNumber)
+        #expect(!JSValue.null.isNumber)
+        #expect(!JSValue.true.isNumber)
+    }
+
+    // MARK: - 2. Generational GC, Copy-on-Promotion, and SharedObject Finalization
+
+    @Test("Generational GC relocates nursery graphs, promotes HostArena strings, and sweeps dead SharedObjects")
+    func generationalGCAndFinalization() throws {
+        let vm = JSVM(nurseryBytes: 16_384, oldSemiSpaceBytes: 128_000)
+        var deinitCount = 0
+
+        try vm.registerModule(named: "TestMod") { mod in
+            try mod.sharedObject(NativeCounter.self, named: "Counter") { cls in
+                cls.constructor { (initial: Int) in
+                    NativeCounter(initial: initial) { deinitCount += 1 }
+                }
+                try cls.method("inc") { (c: NativeCounter, by: Int) -> Int in
+                    c.count += by
+                    return c.count
+                }
+                try cls.method("get") { (c: NativeCounter) -> Int in
+                    c.count
+                }
+            }
+        }
+
+        // Create a rooted borrowed HostArena string and survive both minor and major GC
+        let borrowedStr = try vm.withRootScope { scope -> String in
+            let sVal = try "hello_chamois_arena".withCString { cstr in
+                let ptr = UnsafeRawPointer(cstr).assumingMemoryBound(to: UInt8.self)
+                return try vm.allocBorrowedHostString(bytes: UnsafeBufferPointer(start: ptr, count: 19))
+            }
+            let r = scope.root(sVal)
+            try vm.collectMinorGC() // promotes & copies HostArena string inline into old gen!
+            try vm.collectMajorGC() // moves old gen across semi-spaces!
+            return vm.readString(scope.get(r)) ?? ""
+        }
+        #expect(borrowedStr == "hello_chamois_arena")
+        #expect(vm.heap.minorGCs >= 1)
+        #expect(vm.heap.majorGCs >= 1)
+
+        // Create temporary SharedObjects in JS, drop them, and verify GC releases Swift ARC instances
+        let res = try vm.evaluate("""
+            function testCounters() {
+                let total = 0;
+                for (let i = 0; i < 20; i++) {
+                    const c = new TestMod.Counter(i);
+                    total += c.inc(5);
+                }
+                return total;
+            }
+            testCounters();
+            """)
+        #expect(res.asNumber == 290) // sum_{i=0..19} (i + 5) = 190 + 100 = 290
+        try vm.collectMajorGC()
+        #expect(vm.liveHostObjectCount == 0)
+        #expect(deinitCount == 20)
+    }
+
+    // MARK: - 3. Compiler & Interpreter Core Language Features
+
+    @Test("Closures, mutable upvalues, classes, arrays, TypedArrays, try/catch, and fuel work in interpreter")
+    func coreLanguageSemantics() throws {
+        let vm = JSVM()
+
+        let closureRes = try vm.evaluate("""
+            function makeAdder(start) {
+                let acc = start;
+                return (delta) => {
+                    acc += delta;
+                    return acc;
+                };
+            }
+            const f = makeAdder(10);
+            f(5) + f(7);
+            """)
+        #expect(closureRes.asNumber == 37) // 15 + 22
+
+        let classRes = try vm.evaluate("""
+            class Vec2 {
+                constructor(x, y) {
+                    this.x = x;
+                    this.y = y;
+                }
+                dot(other) {
+                    return this.x * other.x + this.y * other.y;
+                }
+            }
+            const a = new Vec2(3, 4);
+            const b = new Vec2(5, 6);
+            a.dot(b);
+            """)
+        #expect(classRes.asNumber == 39)
+
+        let tryCatchRes = try vm.evaluate("""
+            function risky(x) {
+                if (x < 0) throw "negative";
+                return x * 2;
+            }
+            let out = "";
+            try {
+                risky(-1);
+            } catch (e) {
+                out = `caught:${e}`;
+            }
+            out;
+            """)
+        #expect(vm.readString(tryCatchRes) == "caught:negative")
+
+        let arrRes = try vm.evaluate("""
+            const nums = [1, 2, 3, 4];
+            const doubled = nums.map(x => x * 2);
+            doubled.push(10);
+            let sum = 0;
+            for (let i = 0; i < doubled.length; i++) sum += doubled[i];
+            sum;
+            """)
+        #expect(arrRes.asNumber == 30)
+
+        // Fuel budget enforcement
+        let boundedVm = JSVM()
+        boundedVm.setFuelBudget(500)
+        #expect(throws: VMError.self) {
+            _ = try boundedVm.evaluate("let i = 0; while (true) { i++; }")
+        }
+    }
+
+    // MARK: - 4. Zero-Copy Swift <-> JS Seam & Expo Modules v2 Patterns
+
+    @Test("Zero-copy seam: pre-shaped JSRecord, PackedDouble views, DetachedBufferScope, and Expo-style modules")
+    func zeroCopySwiftJSSeam() throws {
+        let vm = JSVM()
+        let pointShape = vm.registerRecordShape(PointRecord.self)
+
+        // 1. Pre-shaped JSRecord batch Swift -> JS -> Swift
+        let inputPoints = [
+            PointRecord(x: 1.5, y: 2.5, tag: "alpha"),
+            PointRecord(x: -4.0, y: 8.25, tag: "beta"),
+            PointRecord(x: 100.0, y: 0.0, tag: "gamma"),
+        ]
+        try vm.evaluate("""
+            function shiftPoints(pts, dx) {
+                for (let i = 0; i < pts.length; i++) {
+                    pts[i].x = pts[i].x + dx;
+                }
+                return pts;
+            }
+            """)
+        let shifted = try vm.withRootScope { scope -> [PointRecord] in
+            let jsPts = try vm.materializeRecordArray(inputPoints, shape: pointShape)
+            let root = scope.root(jsPts)
+            let out = try vm.call(vm.getGlobal("shiftPoints"), args: [scope.get(root), .number(10.0)])
+            return try vm.readRecordArray(out, as: PointRecord.self, shape: pointShape)
+        }
+        #expect(shifted.count == 3)
+        #expect(shifted[0] == PointRecord(x: 11.5, y: 2.5, tag: "alpha"))
+        #expect(shifted[1] == PointRecord(x: 6.0, y: 8.25, tag: "beta"))
+        #expect(shifted[2] == PointRecord(x: 110.0, y: 0.0, tag: "gamma"))
+
+        // Shape-mismatch fallback (object constructed in JS with different key order)
+        let fallbackObj = try vm.evaluate("({ tag: 'js_order', y: 9, x: 4 })")
+        let fallbackRec = try vm.readRecord(fallbackObj, as: PointRecord.self, shape: pointShape)
+        #expect(fallbackRec == PointRecord(x: 4, y: 9, tag: "js_order"))
+
+        // 2. Zero-copy PackedDouble slice read directly out of the heap cage (+ Swift 6 Span check!)
+        let packedArr = try [10.0, 20.5, 30.25].toJSValue(in: vm)
+        let directSum = vm.withReadView { view -> Double in
+            if #available(macOS 26, *) {
+                return view.withPackedDoubleSpan(of: packedArr) { span in
+                    var acc = 0.0
+                    for i in 0..<span.count { acc += span[i] }
+                    return acc
+                } ?? -1
+            }
+            guard let doubles = view.packedDoubles(of: packedArr) else { return -1 }
+            return doubles.reduce(0, +)
+        }
+        #expect(directSum == 60.75)
+
+        // 3. DetachedBufferScope: buffer readable inside turn, deterministically detached after scope (even on throw!)
+        try vm.evaluate("""
+            let stashed = null;
+            function readAndStash(buf, shouldThrow) {
+                stashed = buf;
+                let s = buf[0] + buf[1] + buf[2];
+                if (shouldThrow) throw "boom";
+                return s;
+            }
+            """)
+        let sumInTurn = try vm.withDetachedBuffers { scope -> Double in
+            let ta = try scope.allocUint8Array(copying: [10, 20, 30])
+            let r = try vm.call(vm.getGlobal("readAndStash"), args: [ta, .false])
+            return r.asNumber ?? -1
+        }
+        #expect(sumInTurn == 60)
+        // After scope exit, the stashed buffer is detached!
+        let stashedAfter = vm.getGlobal("stashed")
+        let bytesAfterDetach = vm.withReadView { $0.uint8Bytes(of: stashedAfter) }
+        #expect(bytesAfterDetach == nil)
+
+        // Also detached when JS throws
+        do {
+            try vm.withDetachedBuffers { scope in
+                let ta = try scope.allocUint8Array(copying: [1, 2, 3])
+                _ = try vm.call(vm.getGlobal("readAndStash"), args: [ta, .true])
+            }
+            Issue.record("Expected JS throw")
+        } catch VMError.jsException(let msg) {
+            #expect(msg == "boom")
+        }
+        let stashedAfterThrow = vm.getGlobal("stashed")
+        #expect(vm.withReadView { $0.uint8Bytes(of: stashedAfterThrow) } == nil)
+
+        // 4. Expo Modules v2-style native module + JSHandle (@dynamicMemberLookup / @dynamicCallable)
+        try vm.registerModule(named: "ExpoMath") { mod in
+            try mod.constant("SCALE", 10.0)
+            try mod.function("hypot") { (a: Double, b: Double) -> Double in
+                sqrt(a * a + b * b)
+            }
+        }
+        try vm.evaluate("function compute(a, b) { return ExpoMath.hypot(a, b) * ExpoMath.SCALE; }")
+        let computeHandle = vm.handle(vm.getGlobal("compute"))
+        let dynRes = try computeHandle(.number(3), .number(4))
+        #expect(dynRes.value.asNumber == 50.0)
+    }
+
+    // MARK: - 5. Native C11 AOT Parity, Mixed-Mode Interop, UBSan, and GC Stress
+
+    @Test("C11 native AOT matches interpreter across closures, classes, PICs, try/catch, and TypedArrays (with UBSan)")
+    func nativeAOTParityAndUBSan() throws {
+        let source = """
+            class Accum {
+                constructor(seed) { this.val = seed; }
+                add(x) { this.val = this.val + x; return this.val; }
+            }
+
+            function makeScale(k) {
+                let factor = k;
+                return (x) => {
+                    factor = factor + 1;
+                    return x * factor;
+                };
+            }
+
+            function fib(n) {
+                if (n <= 1) return n;
+                return fib(n - 1) + fib(n - 2);
+            }
+
+            function sumBytes(n) {
+                const b = new Uint8Array(n);
+                for (let i = 0; i < n; i++) b[i] = (i * 3) & 255;
+                let s = 0;
+                for (let i = 0; i < b.length; i++) s += b[i];
+                return s;
+            }
+
+            function testTry(x) {
+                try {
+                    if (x === 0) throw 99;
+                    return x + 1;
+                } catch (e) {
+                    return e + 1;
+                }
+            }
+
+            function main() {
+                const a = new Accum(10);
+                const s = makeScale(2);
+                const r1 = a.add(s(3)) + a.add(s(4)); // s(3)=9 -> 19; s(4)=16 -> 35; 19+35=54
+                const r2 = fib(12); // 144
+                const r3 = sumBytes(100);
+                const r4 = testTry(0) + testTry(5); // 100 + 6 = 106
+                return r1 + r2 + r3 + r4;
+            }
+            main();
+            """
+
+        // 1. Pure interpreter baseline
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(source)
+
+        // 2. Full C11 AOT with Clang UBSan enabled (verifies zero C undefined behavior!)
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(source, ubsan: true)
+        _ = aotLib
+        #expect(aotVal == interpVal)
+
+        // 3. Mixed-mode AOT (compile only odd function IDs, keep even function IDs interpreted!)
+        let bc = try JSCompiler.compile(source)
+        let mixedMask = (0..<bc.functions.count).map { $0 % 2 == 1 }
+        let mixedVm = JSVM()
+        let (mixedVal, mixedLib) = try mixedVm.evaluateAOT(source, compileMask: mixedMask)
+        _ = mixedLib
+        #expect(mixedVal == interpVal)
+
+        // 4. Full AOT under aggressive GC stress (minor GC on every allocation!)
+        let stressVm = JSVM(nurseryBytes: 8192, oldSemiSpaceBytes: 256_000)
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(source)
+        _ = stressLib
+        #expect(stressVal == interpVal)
+        #expect(stressVm.heap.minorGCs > 10)
+    }
+
+    @Test("C11 AOT code calls Swift Expo-style module functions and SharedObject methods directly")
+    func aotCallsSwiftModuleAndSharedObject() throws {
+        let vm = JSVM()
+        let pointShape = vm.registerRecordShape(PointRecord.self)
+
+        try vm.registerModule(named: "SwiftBridge") { mod in
+            try mod.function("makePoint") { (x: Double, y: Double) -> JSValue in
+                try vm.materializeRecord(PointRecord(x: x, y: y, tag: "from_swift"), shape: pointShape)
+            }
+            try mod.sharedObject(NativeCounter.self, named: "Counter") { cls in
+                cls.constructor { (initial: Int) in NativeCounter(initial: initial) }
+                try cls.method("inc") { (c: NativeCounter, by: Int) -> Int in
+                    c.count += by
+                    return c.count
+                }
+            }
+        }
+
+        let (res, lib) = try vm.evaluateAOT("""
+            function run() {
+                const c = new SwiftBridge.Counter(10);
+                let total = 0;
+                for (let i = 0; i < 100; i++) {
+                    const p = SwiftBridge.makePoint(i, i * 2);
+                    total += p.x + p.y + c.inc(1);
+                }
+                return total;
+            }
+            run();
+            """)
+        _ = lib
+        // sum_{i=0..99} (3*i + (11 + i)) = sum_{i=0..99} (4*i + 11) = 4*4950 + 1100 = 20900
+        #expect(res.asNumber == 20900)
+    }
+
+    // MARK: - 6. Unified Swift Class -> JS Prototype Chain, Identity, Accessors, and `extends`
+
+    private func registerAnimalHierarchy(in vm: JSVM) throws {
+        try vm.registerClass(Animal.self, named: "Animal") { cls in
+            cls.constructor { (name: String) in Animal(name: name) }
+            try cls.property("name", keyPath: \Animal.name)
+            try cls.method("describe") { $0.describe() }
+        }
+        try vm.registerClass(Dog.self, named: "Dog", inherits: Animal.self) { cls in
+            cls.constructor { (name: String, age: Int) in Dog(name: name, age: age) }
+            try cls.property("age", keyPath: \Dog.age)
+            try cls.method("bark") { $0.bark() }
+        }
+        try vm.registerClass(Poodle.self, named: "Poodle", inherits: Dog.self) { cls in
+            cls.constructor { (name: String, age: Int, fluff: Double) in
+                Poodle(name: name, age: age, fluff: fluff)
+            }
+            try cls.property("fluff", keyPath: \Poodle.fluff)
+        }
+    }
+
+    @Test("Swift class hierarchy maps to JS prototype chain with instanceof, live properties, identity, expandos, and JS extends")
+    func swiftClassPrototypeChainAndSubclassing() throws {
+        let vm = JSVM()
+        try registerAnimalHierarchy(in: vm)
+
+        // 1. Prototype chain inheritance, instanceof, and live Swift property mutations
+        let rex = Dog(name: "Rex", age: 2)
+        try vm.setGlobal("rex1", try vm.bridgeObject(rex))
+        try vm.setGlobal("rex2", try vm.bridgeObject(rex))
+
+        let identityCheck = try vm.evaluate("""
+            const same = (rex1 === rex2);
+            rex1.age = 7;
+            rex1.nickname = "GoodBoy"; // expando property on Swift object!
+            const p = new Poodle("Fifi", 4, 9.5);
+            const checks = (
+                same &&
+                rex2.age === 7 &&
+                rex2.nickname === "GoodBoy" &&
+                (p instanceof Poodle) &&
+                (p instanceof Dog) &&
+                (p instanceof Animal) &&
+                (p instanceof Object) &&
+                !(new Animal("Cat") instanceof Dog)
+            );
+            checks ? (p.describe() + "|" + p.bark() + "|" + p.fluff + "|" + rex1.age) : "FAIL";
+            """)
+        #expect(vm.readString(identityCheck) == "Animal(Fifi)|Fifi:woof|9.5|7")
+        #expect(rex.age == 7) // live mutation reflected directly on Swift instance!
+
+        // Survives minor + major GC while preserving === identity and expando
+        try vm.collectMinorGC()
+        try vm.collectMajorGC()
+        let rexAfterGC = try vm.bridgeObject(rex)
+        try vm.setGlobal("rex3", rexAfterGC)
+        let afterGC = try vm.evaluate("rex3 === rex1 && rex3.nickname === 'GoodBoy' && rex3.age === 7")
+        #expect(afterGC.asBool == true)
+
+        // 2. JS class extending a Swift class directly (`class SuperDog extends Dog`)
+        let subRes = try vm.evaluate("""
+            class SuperDog extends Dog {
+                constructor(name, age, cape) {
+                    super(name, age);
+                    this.cape = cape;
+                }
+                barkLoudly() {
+                    return this.bark() + "!(" + this.cape + ")";
+                }
+            }
+            const sd = new SuperDog("Krypto", 3, "red");
+            sd.age = 5;
+            globalThis_sd = sd;
+            const ok = (sd instanceof SuperDog) && (sd instanceof Dog) && (sd instanceof Animal) && (sd instanceof Object);
+            ok ? (sd.describe() + "|" + sd.barkLoudly() + "|" + sd.age) : "FAIL";
+            """)
+        #expect(vm.readString(subRes) == "Animal(Krypto)|Krypto:woof!(red)|5")
+
+        // Unwrapping the JS subclass instance in Swift gives the live Swift Dog instance!
+        let unwrappedDog = vm.unwrapHostObject(vm.getGlobal("globalThis_sd"), as: Dog.self)
+        #expect(unwrappedDog != nil)
+        #expect(unwrappedDog?.name == "Krypto")
+        #expect(unwrappedDog?.age == 5)
+    }
+
+    @Test("C11 AOT with UBSan and GC stress matches interpreter for Swift class hierarchy, PIC accessors, and JS extends")
+    func aotSwiftClassHierarchyAndPICAccessors() throws {
+        let script = """
+            class SuperDog extends Dog {
+                constructor(name, age) {
+                    super(name, age);
+                    this.bonus = 10;
+                }
+                score() {
+                    return this.age + this.bonus;
+                }
+            }
+            function run() {
+                const d = new Dog("Rex", 1);
+                const p = new Poodle("Fifi", 2, 3.5);
+                const sd = new SuperDog("Krypto", 4);
+                let total = 0;
+                for (let i = 0; i < 500; i++) {
+                    d.age = d.age + 1;
+                    p.age = p.age + 2;
+                    total += d.age + p.age + p.fluff;
+                }
+                const ok = (sd instanceof SuperDog) && (sd instanceof Dog) && (sd instanceof Animal) && (p instanceof Dog);
+                return ok ? (total + sd.score()) : -1;
+            }
+            run();
+            """
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        try registerAnimalHierarchy(in: interpVm)
+        let interpVal = try interpVm.evaluate(script)
+
+        // 2. Full C11 AOT + UBSan
+        let aotVm = JSVM()
+        try registerAnimalHierarchy(in: aotVm)
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        _ = aotLib
+        #expect(aotVal == interpVal)
+
+        // 3. Full C11 AOT + GC stress
+        let stressVm = JSVM(nurseryBytes: 16_384, oldSemiSpaceBytes: 256_000)
+        try registerAnimalHierarchy(in: stressVm)
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script)
+        _ = stressLib
+        #expect(stressVal == interpVal)
+    }
+
+    @Test("C11 AOT fast paths (ByVal cache, SET_GLOBAL PIC, fused literals, FusedPropLeaf, Int64Leaf, typeof) pass UBSan and GC stress")
+    func aotFastPathsAndAllocatingLeaves() throws {
+        let script = """
+            let last = null;
+            function vNum(min, max) {
+                return (v, path) => {
+                    if (typeof v !== "number" || v < min || v > max) return { ok: false, path };
+                    return { ok: true, value: v };
+                };
+            }
+            function vStr(min, max) {
+                return (v, path) => {
+                    if (typeof v !== "string" || v.length < min || v.length > max) return { ok: false, path };
+                    return { ok: true, value: v };
+                };
+            }
+            function vObj(shape) {
+                const keys = Object.keys(shape);
+                return (v, path) => {
+                    if (typeof v !== "object" || v === null) return { ok: false, path };
+                    const out = {};
+                    for (let i = 0; i < keys.length; i++) {
+                        const k = keys[i];
+                        const r = shape[k](v[k], path + "." + k);
+                        if (!r.ok) return r;
+                        out[k] = r.value;
+                    }
+                    return { ok: true, value: out };
+                };
+            }
+            function dot(o) { return o.x * o.y + o.y * o.z + o.z * o.x; }
+            function pick(a, b, c) { return c; }
+            function run() {
+                const items = [];
+                for (let i = 0; i < 64; i++) {
+                    if ((i & 1) === 0) items.push({ x: i + 1, y: i + 2, z: i + 3 });
+                    else items.push({ pad: 1, x: i + 1, y: i + 2, z: i + 3 });
+                }
+                let sum = 0;
+                for (let r = 0; r < 3; r++) {
+                    for (let i = 0; i < items.length; i++) {
+                        sum += dot(items[i]);
+                    }
+                }
+                for (let i = 0; i < 100; i++) {
+                    sum += pick(0, 0, i & 1);
+                    const o = { a: i & 1, b: 1, c: 2, d: 3 };
+                    const a = [i & 1, 1, 2, 3];
+                    if (o !== last && a !== last) sum += o.a + a[3];
+                    last = o;
+                }
+                const schema = vObj({ id: vNum(0, 1000), name: vStr(2, 32) });
+                let okSum = 0;
+                for (let i = 0; i < 40; i++) {
+                    const r = schema({ id: i, name: "item_" + i }, "root");
+                    if (r.ok) okSum += r.value.id;
+                }
+                const bad = schema({ id: -5, name: "x" }, "root");
+                return sum + okSum + (bad.ok ? 0 : 1000);
+            }
+            run();
+            """
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script)
+
+        // 2. Full C11 AOT + UBSan
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        _ = aotLib
+        #expect(aotVal == interpVal)
+
+        // 3. Full C11 AOT + GC stress (exercises nursery rollback & GC relocation on every alloc!)
+        let stressVm = JSVM(nurseryBytes: 16_384, oldSemiSpaceBytes: 256_000)
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script)
+        _ = stressLib
+        #expect(stressVal == interpVal)
+    }
+
+    // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
+
+    @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
+    func jsonParseAndStringifyComprehensive() throws {
+        let script = """
+            // 1. Primitives & numbers
+            const pNull = JSON.parse("null");
+            const pTrue = JSON.parse("true");
+            const pFalse = JSON.parse("false");
+            const pInt = JSON.parse("42");
+            const pNeg = JSON.parse("-123456");
+            const pFloat = JSON.parse("3.141592653589793");
+            const pExp = JSON.parse("1.5e-4");
+            if (pNull !== null || pTrue !== true || pFalse !== false) throw "prim";
+            if (pInt !== 42 || pNeg !== -123456) throw "int";
+            if (pFloat !== 3.141592653589793 || pExp !== 0.00015) throw "float";
+
+            // 2. String escapes & Unicode surrogate pairs (😀 = U+1F600 = D83D DE00)
+            const sEsc = JSON.parse('"hello\\\\n\\\\t\\\\"world\\\\"\\\\\\\\\\\\/\\\\u0041\\\\uD83D\\\\uDE00"');
+            const sRound = JSON.stringify(sEsc);
+            if (JSON.parse(sRound) !== sEsc) throw "unicode roundtrip";
+
+            // 3. Nested objects, arrays, duplicate keys, undefined/function omission
+            const dup = JSON.parse('{"a": 1, "b": [1, 2.5, 3], "a": 99}');
+            if (dup.a !== 99 || dup.b.length !== 3 || dup.b[1] !== 2.5) throw "dup";
+            const omit = JSON.stringify({ x: 1, u: undefined, f: () => 1, y: [undefined, 2, () => 0] });
+            if (omit !== '{"x":1,"y":[null,2,null]}') throw "omit: " + omit;
+            if (JSON.stringify(undefined) !== undefined) throw "root undef";
+            if (JSON.stringify(-0) !== "0") throw "neg zero";
+            if (JSON.stringify(0 / 0) !== "null") throw "nan";
+
+            // 4. toJSON() protocol (object, nested omission, root omission)
+            const withToJson = { a: 1, toJSON: function(k) { return { key: k, v: this.a * 10 }; } };
+            const tjOut = JSON.stringify({ item: withToJson });
+            if (tjOut !== '{"item":{"key":"item","v":10}}') throw "toJSON: " + tjOut;
+            const omitToJson = { a: { toJSON: function() { return undefined; } }, b: 2 };
+            if (JSON.stringify(omitToJson) !== '{"b":2}') throw "omitToJson";
+            if (JSON.stringify({ toJSON: function() { return undefined; } }) !== undefined) throw "rootToJsonUndef";
+
+            // 5. Pretty printing (space number & string)
+            const pretty = JSON.stringify({ a: 1, b: [2, 3] }, null, 2);
+            if (pretty !== '{\\n  "a": 1,\\n  "b": [\\n    2,\\n    3\\n  ]\\n}') throw "pretty: " + pretty;
+
+            // 6. Reviver & replacer (function & whitelist array)
+            const revived = JSON.parse('{"a":1,"b":2}', (k, v) => typeof v === "number" ? v * 10 : v);
+            if (revived.a !== 10 || revived.b !== 20) throw "reviver";
+            const repArr = JSON.stringify({ a: 1, b: 2, c: 3 }, ["c", "a"]);
+            if (repArr !== '{"c":3,"a":1}') throw "repArr: " + repArr;
+            const repFn = JSON.stringify({ a: 1, b: 2 }, (k, v) => k === "b" ? undefined : (typeof v === "number" ? v + 5 : v));
+            if (repFn !== '{"a":6}') throw "repFn: " + repFn;
+
+            // 7. Large object (> 256 keys, tests overflow storage in parse + stringify)
+            let bigJson = "{";
+            for (let i = 0; i < 300; i++) {
+                if (i > 0) bigJson = bigJson + ",";
+                bigJson = bigJson + '"k' + i + '":' + i;
+            }
+            bigJson = bigJson + "}";
+            const bigObj = JSON.parse(bigJson);
+            if (bigObj.k0 !== 0 || bigObj.k299 !== 299) throw "bigObj";
+            if (JSON.stringify(bigObj) !== bigJson) throw "bigRoundtrip";
+
+            // 8. Error handling: syntax errors & circular structure
+            let errs = 0;
+            const badInputs = ["", "   ", "{bad:1}", "[1,]", "01", "+1", "1.", "1e", '"unterminated', "true false"];
+            for (let i = 0; i < badInputs.length; i++) {
+                try { JSON.parse(badInputs[i]); } catch (e) { errs++; }
+            }
+            if (errs !== badInputs.length) throw "syntax errs: " + errs;
+
+            let circCaught = 0;
+            const cyc = { x: 1 };
+            cyc.self = cyc;
+            try { JSON.stringify(cyc); } catch (e) { circCaught = 1; }
+            if (circCaught !== 1) throw "circular";
+
+            // 9. Multi-row round-trip (mini j3-json-1m)
+            const rows = [];
+            for (let i = 0; i < 64; i++) {
+                rows.push({
+                    id: i,
+                    name: "station_entry_" + i + "_caltrain_express",
+                    active: (i & 1) === 0,
+                    score: (i * 17) % 1000,
+                    tags: ["north", "local", "zone_" + (i & 7)],
+                    meta: { platform: (i & 3) + 1, minute: i % 60 }
+                });
+            }
+            const encoded = JSON.stringify(rows);
+            const decoded = JSON.parse(encoded);
+            const reencoded = JSON.stringify(decoded);
+            if (reencoded !== encoded || decoded.length !== 64 || decoded[63].meta.minute !== 3) throw "rows";
+            decoded.length;
+            """
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script)
+        #expect(interpVal.asNumber == 64.0)
+
+        // 2. C11 AOT + UBSan
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        _ = aotLib
+        #expect(aotVal.asNumber == 64.0)
+
+        // 3. Aggressive GC stress (triggers minor GC on every nursery allocation during JSON.parse!)
+        let stressScript = """
+            const rows = [];
+            for (let i = 0; i < 32; i++) {
+                rows.push({ id: i, f: i + 0.5, name: "row_" + i, tags: ["a", "b"], meta: { ok: true, n: i } });
+            }
+            const s = JSON.stringify(rows);
+            const p = JSON.parse(s);
+            const s2 = JSON.stringify(p);
+            s2 === s ? p.length : -1;
+            """
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(stressScript)
+        #expect(stressVal.asNumber == 32.0)
+        #expect(stressVm.heap.minorGCs > 20)
+    }
+}

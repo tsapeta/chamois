@@ -1,0 +1,36 @@
+@_exported import ChamoisCore
+@_exported import ChamoisVM
+@_exported import ChamoisSeam
+@_exported import ChamoisCompile
+@_exported import ChamoisAOT
+
+public extension JSVM {
+    /// Convenience helper: compile JS source to bytecode, load it, and run it in the interpreter.
+    @discardableResult
+    func evaluate(_ source: String, moduleName: String = "<eval>") throws -> JSValue {
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName)
+        let loaded = try loadModule(bytecode)
+        return try run(loaded)
+    }
+
+    /// Convenience helper: compile JS -> bytecode -> C11 native AOT, load, register, and execute.
+    /// Returns both the result and the loaded AOT library (keep alive while calling exported JS functions).
+    @discardableResult
+    func evaluateAOT(
+        _ source: String,
+        moduleName: String = "<aot>",
+        compileMask: [Bool]? = nil,
+        ubsan: Bool = false
+    ) throws -> (result: JSValue, library: CompiledAOTLibrary) {
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName)
+        let loaded = try loadModule(bytecode)
+        let lib = try ClangAOTDriver.compileAndLoad(
+            bytecode,
+            options: AOTEmitOptions(compileMask: compileMask),
+            ubsan: ubsan
+        )
+        try registerAOTModule(lib.modulePointer, for: loaded)
+        let res = try run(loaded)
+        return (res, lib)
+    }
+}

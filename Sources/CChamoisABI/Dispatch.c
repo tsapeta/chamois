@@ -1,0 +1,995 @@
+/*
+ * Chamois Computed-Goto Bytecode Interpreter (Dispatch.c)
+ *
+ * Handwritten single-source C dispatch kernel applying the key Hermes/ibex3 lessons:
+ *   - Computed-goto threaded dispatch
+ *   - In-loop JS -> JS calls on a single contiguous register stack (zero-copy register window)
+ *   - Transparent mixed-mode dispatch into C11 AOT functions (FuncMeta.aotFn)
+ *   - Razor-thin 4-entry PIC hit paths (all extra checks sit behind cache misses)
+ *   - Direct in-place execution of 32-bit instruction words (zero load-time rewriting)
+ */
+
+#include "include/DispatchABI.h"
+
+#define OP_OF(w)   ((uint8_t)((w) & 0xffu))
+#define A_OF(w)    ((uint8_t)(((w) >> 8) & 0xffu))
+#define B_OF(w)    ((uint8_t)(((w) >> 16) & 0xffu))
+#define C_OF(w)    ((uint8_t)(((w) >> 24) & 0xffu))
+#define BX_OF(w)   ((uint16_t)((w) >> 16))
+#define SBX_OF(w)  ((int16_t)((uint16_t)((w) >> 16)))
+
+static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip) {
+    vm->fp = fp;
+    vm->curIp = ip;
+}
+
+int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
+    ChCallFrame *prevEntry = vm->entryFp;
+    vm->entryFp = entryFp;
+
+    ChCallFrame *fp = entryFp;
+    ChFuncMeta *fm = &vm->funcs[fp->fnId];
+    const uint32_t *ip = fm->code;
+    uint64_t *regs = fp->regs;
+    ChPic4 *ics = fm->ics;
+    const double *consts = fm->consts;
+
+    static const void *dispatchTable[CH_OP_COUNT] = {
+        [CH_OP_NOP] = &&L_nop,
+        [CH_OP_LOAD_CONST] = &&L_load_const,
+        [CH_OP_LOAD_INT] = &&L_load_int,
+        [CH_OP_LOAD_IMM] = &&L_load_imm,
+        [CH_OP_LOAD_STR] = &&L_load_str,
+        [CH_OP_MOVE] = &&L_move,
+
+        [CH_OP_ADD] = &&L_add,
+        [CH_OP_SUB] = &&L_sub,
+        [CH_OP_MUL] = &&L_mul,
+        [CH_OP_DIV] = &&L_div,
+        [CH_OP_MOD] = &&L_mod,
+        [CH_OP_NEG] = &&L_neg,
+        [CH_OP_NOT] = &&L_not,
+
+        [CH_OP_BIT_AND] = &&L_bit_and,
+        [CH_OP_BIT_OR] = &&L_bit_or,
+        [CH_OP_BIT_XOR] = &&L_bit_xor,
+        [CH_OP_SHL] = &&L_shl,
+        [CH_OP_SHR] = &&L_shr,
+        [CH_OP_USHR] = &&L_ushr,
+
+        [CH_OP_LT] = &&L_lt,
+        [CH_OP_LE] = &&L_le,
+        [CH_OP_GT] = &&L_gt,
+        [CH_OP_GE] = &&L_ge,
+        [CH_OP_EQ] = &&L_eq,
+        [CH_OP_NEQ] = &&L_neq,
+        [CH_OP_STRICT_EQ] = &&L_strict_eq,
+        [CH_OP_STRICT_NEQ] = &&L_strict_neq,
+
+        [CH_OP_JMP] = &&L_jmp,
+        [CH_OP_JMP_FALSE] = &&L_jmp_false,
+        [CH_OP_JMP_TRUE] = &&L_jmp_true,
+
+        [CH_OP_NEW_OBJECT] = &&L_new_object,
+        [CH_OP_NEW_ARRAY] = &&L_new_array,
+        [CH_OP_GET_PROP] = &&L_get_prop,
+        [CH_OP_SET_PROP] = &&L_set_prop,
+        [CH_OP_GET_ELEM] = &&L_get_elem,
+        [CH_OP_SET_ELEM] = &&L_set_elem,
+        [CH_OP_GET_LENGTH] = &&L_get_length,
+        [CH_OP_ARRAY_PUSH] = &&L_array_push,
+
+        [CH_OP_NEW_CLOSURE] = &&L_new_closure,
+        [CH_OP_SET_CL_UPVAL] = &&L_set_cl_upval,
+        [CH_OP_GET_UPVAL] = &&L_get_upval,
+        [CH_OP_NEW_CELL] = &&L_new_cell,
+        [CH_OP_LOAD_CELL] = &&L_load_cell,
+        [CH_OP_STORE_CELL] = &&L_store_cell,
+
+        [CH_OP_GET_GLOBAL] = &&L_get_global,
+        [CH_OP_SET_GLOBAL] = &&L_set_global,
+
+        [CH_OP_CALL] = &&L_call,
+        [CH_OP_CALL_METHOD] = &&L_call_method,
+        [CH_OP_CONSTRUCT] = &&L_construct,
+        [CH_OP_TYPEOF] = &&L_typeof,
+
+        [CH_OP_RET] = &&L_ret,
+        [CH_OP_THROW] = &&L_throw,
+        [CH_OP_ENTER_TRY] = &&L_enter_try,
+        [CH_OP_LEAVE_TRY] = &&L_leave_try,
+
+        [CH_OP_INC_REG] = &&L_inc_reg,
+        [CH_OP_LOAD_THIS] = &&L_load_this,
+        [CH_OP_INSTANCEOF] = &&L_instanceof,
+        [CH_OP_SET_PROTO] = &&L_set_proto,
+        [CH_OP_SUPER_INIT] = &&L_super_init,
+    };
+
+    uint32_t w;
+    uint8_t callDst = 0, callReg = 0, callArgc = 0;
+    uint64_t callCallee = CH_ETAG_UNDEFINED, callThis = CH_ETAG_UNDEFINED;
+#define DISPATCH() do { w = *ip++; goto *dispatchTable[OP_OF(w)]; } while (0)
+
+#define HANDLE_STATUS(st) do { \
+    int32_t _st = (st); \
+    if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { \
+        if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; \
+        vm->entryFp = prevEntry; \
+        return _st; \
+    } \
+} while (0)
+
+    DISPATCH();
+
+L_nop:
+    DISPATCH();
+
+L_load_const:
+    regs[A_OF(w)] = ch_f64_to_u64(consts[BX_OF(w)]);
+    DISPATCH();
+
+L_load_int:
+    regs[A_OF(w)] = ch_f64_to_u64((double)SBX_OF(w));
+    DISPATCH();
+
+L_load_imm: {
+    uint8_t a = A_OF(w);
+    uint8_t k = B_OF(w);
+    uint64_t v = CH_ETAG_UNDEFINED;
+    if (k == 1) v = CH_ETAG_NULL;
+    else if (k == 2) v = CH_ETAG_FALSE;
+    else if (k == 3) v = CH_ETAG_TRUE;
+    regs[a] = v;
+    DISPATCH();
+}
+
+L_load_str: {
+    uint8_t a = A_OF(w);
+    uint16_t idx = BX_OF(w);
+    if (__builtin_expect(fm->strPool != NULL && idx < fm->numStrings, 1)) {
+        regs[a] = fm->strPool[idx];
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    HANDLE_STATUS(vm->ops.loadStr(vm, idx, &out));
+    regs[a] = out;
+    DISPATCH();
+}
+
+L_move:
+    regs[A_OF(w)] = regs[B_OF(w)];
+    DISPATCH();
+
+L_add: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) + ch_u64_to_f64(rb));
+        DISPATCH();
+    }
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (ch_concat_str_fast(vm, lb, rb, &out)) {
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.add(vm, lb, rb, &out));
+    regs[A_OF(w)] = out;
+    DISPATCH();
+}
+
+L_sub: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) - ch_u64_to_f64(rb));
+        DISPATCH();
+    }
+    double l, r;
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+    HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    regs[A_OF(w)] = ch_f64_to_u64(l - r);
+    DISPATCH();
+}
+
+L_mul: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) * ch_u64_to_f64(rb));
+        DISPATCH();
+    }
+    double l, r;
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+    HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    regs[A_OF(w)] = ch_f64_to_u64(l * r);
+    DISPATCH();
+}
+
+L_div: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) / ch_u64_to_f64(rb));
+        DISPATCH();
+    }
+    double l, r;
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+    HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    regs[A_OF(w)] = ch_f64_to_u64(l / r);
+    DISPATCH();
+}
+
+L_mod: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = ch_f64_to_u64(fmod(ch_u64_to_f64(lb), ch_u64_to_f64(rb)));
+        DISPATCH();
+    }
+    double l, r;
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+    HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    regs[A_OF(w)] = ch_f64_to_u64(fmod(l, r));
+    DISPATCH();
+}
+
+L_neg: {
+    uint64_t lb = regs[B_OF(w)];
+    if (__builtin_expect(ch_is_number(lb), 1)) {
+        regs[A_OF(w)] = ch_f64_to_u64(-ch_u64_to_f64(lb));
+        DISPATCH();
+    }
+    double l;
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+    regs[A_OF(w)] = ch_f64_to_u64(-l);
+    DISPATCH();
+}
+
+L_not:
+    regs[A_OF(w)] = ch_inline_truthy(vm, regs[B_OF(w)]) ? CH_ETAG_FALSE : CH_ETAG_TRUE;
+    DISPATCH();
+
+L_bit_and: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    double l, r;
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        l = ch_u64_to_f64(lb);
+        r = ch_u64_to_f64(rb);
+    } else {
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    }
+    regs[A_OF(w)] = ch_f64_to_u64((double)(ch_f64_to_i32(l) & ch_f64_to_i32(r)));
+    DISPATCH();
+}
+
+L_bit_or: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    double l, r;
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        l = ch_u64_to_f64(lb);
+        r = ch_u64_to_f64(rb);
+    } else {
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    }
+    regs[A_OF(w)] = ch_f64_to_u64((double)(ch_f64_to_i32(l) | ch_f64_to_i32(r)));
+    DISPATCH();
+}
+
+L_bit_xor: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    double l, r;
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        l = ch_u64_to_f64(lb);
+        r = ch_u64_to_f64(rb);
+    } else {
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    }
+    regs[A_OF(w)] = ch_f64_to_u64((double)(ch_f64_to_i32(l) ^ ch_f64_to_i32(r)));
+    DISPATCH();
+}
+
+L_shl: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    double l, r;
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        l = ch_u64_to_f64(lb);
+        r = ch_u64_to_f64(rb);
+    } else {
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    }
+    uint32_t shift = ch_f64_to_u32(r) & 31u;
+    int32_t res = (int32_t)((uint32_t)ch_f64_to_i32(l) << shift);
+    regs[A_OF(w)] = ch_f64_to_u64((double)res);
+    DISPATCH();
+}
+
+L_shr: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    double l, r;
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        l = ch_u64_to_f64(lb);
+        r = ch_u64_to_f64(rb);
+    } else {
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    }
+    uint32_t shift = ch_f64_to_u32(r) & 31u;
+    regs[A_OF(w)] = ch_f64_to_u64((double)(ch_f64_to_i32(l) >> shift));
+    DISPATCH();
+}
+
+L_ushr: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    double l, r;
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        l = ch_u64_to_f64(lb);
+        r = ch_u64_to_f64(rb);
+    } else {
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
+        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    }
+    uint32_t shift = ch_f64_to_u32(r) & 31u;
+    regs[A_OF(w)] = ch_f64_to_u64((double)(ch_f64_to_u32(l) >> shift));
+    DISPATCH();
+}
+
+L_lt: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = (ch_u64_to_f64(lb) < ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    regs[A_OF(w)] = vm->ops.compareLt(vm, lb, rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    DISPATCH();
+}
+
+L_le: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = (ch_u64_to_f64(lb) <= ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    regs[A_OF(w)] = vm->ops.compareLe(vm, lb, rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    DISPATCH();
+}
+
+L_gt: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = (ch_u64_to_f64(lb) > ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    regs[A_OF(w)] = vm->ops.compareLt(vm, rb, lb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    DISPATCH();
+}
+
+L_ge: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = (ch_u64_to_f64(lb) >= ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    regs[A_OF(w)] = vm->ops.compareLe(vm, rb, lb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    DISPATCH();
+}
+
+L_eq: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = (ch_u64_to_f64(lb) == ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    regs[A_OF(w)] = vm->ops.abstractEq(vm, lb, rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    DISPATCH();
+}
+
+L_neq: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = (ch_u64_to_f64(lb) != ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    regs[A_OF(w)] = vm->ops.abstractEq(vm, lb, rb) ? CH_ETAG_FALSE : CH_ETAG_TRUE;
+    DISPATCH();
+}
+
+L_strict_eq: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = (ch_u64_to_f64(lb) == ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    if (!ch_is_string(lb) && !ch_is_string(rb)) {
+        regs[A_OF(w)] = (lb == rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    regs[A_OF(w)] = ch_str_eq_fast(vm->cageBase, lb, rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    DISPATCH();
+}
+
+L_strict_neq: {
+    uint64_t lb = regs[B_OF(w)];
+    uint64_t rb = regs[C_OF(w)];
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+        regs[A_OF(w)] = (ch_u64_to_f64(lb) != ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    if (!ch_is_string(lb) && !ch_is_string(rb)) {
+        regs[A_OF(w)] = (lb != rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    regs[A_OF(w)] = ch_str_eq_fast(vm->cageBase, lb, rb) ? CH_ETAG_FALSE : CH_ETAG_TRUE;
+    DISPATCH();
+}
+
+L_jmp: {
+    int16_t off = SBX_OF(w);
+    if (off < 0 && vm->hasFuelLimit) {
+        vm->fuelSpent++;
+        if (--vm->fuelBudgetLeft <= 0) {
+            vm->entryFp = prevEntry;
+            return CH_DISPATCH_BUDGET;
+        }
+    }
+    ip += off;
+    DISPATCH();
+}
+
+L_jmp_false: {
+    int16_t off = SBX_OF(w);
+    if (!ch_inline_truthy(vm, regs[A_OF(w)])) {
+        if (off < 0 && vm->hasFuelLimit) {
+            vm->fuelSpent++;
+            if (--vm->fuelBudgetLeft <= 0) {
+                vm->entryFp = prevEntry;
+                return CH_DISPATCH_BUDGET;
+            }
+        }
+        ip += off;
+    }
+    DISPATCH();
+}
+
+L_jmp_true: {
+    int16_t off = SBX_OF(w);
+    if (ch_inline_truthy(vm, regs[A_OF(w)])) {
+        if (off < 0 && vm->hasFuelLimit) {
+            vm->fuelSpent++;
+            if (--vm->fuelBudgetLeft <= 0) {
+                vm->entryFp = prevEntry;
+                return CH_DISPATCH_BUDGET;
+            }
+        }
+        ip += off;
+    }
+    DISPATCH();
+}
+
+L_new_object: {
+    uint8_t a = A_OF(w);
+    uint8_t cap = B_OF(w);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(ch_new_object_fast(vm, cap, &out), 1)) {
+        regs[a] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.newObject(vm, cap, &out));
+    regs[a] = out;
+    DISPATCH();
+}
+
+L_new_array: {
+    uint8_t a = A_OF(w);
+    uint8_t len = B_OF(w);
+    uint8_t elemKind = C_OF(w);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(ch_new_array_fast(vm, len, elemKind, &out), 1)) {
+        regs[a] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.newArray(vm, len, elemKind, &out));
+    regs[a] = out;
+    DISPATCH();
+}
+
+L_get_prop: {
+    uint32_t ext = *ip++;
+    uint32_t atomId = ext & 0xffffu;
+    uint32_t icIdx = ext >> 16;
+    uint64_t obj = regs[B_OF(w)];
+    uint64_t out = CH_ETAG_UNDEFINED;
+    uint32_t accFnId = 0;
+    ChPic4 *ic = &ics[icIdx];
+    int hit = ch_pic_get_prop_fast(vm, vm->cageBase, vm->picEpoch, obj, ic, &out, &accFnId);
+    if (__builtin_expect(hit == 1, 1)) {
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    if (hit == 2) {
+        HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, obj, NULL, 0, &out));
+    } else {
+        HANDLE_STATUS(vm->ops.getProp(vm, obj, atomId, ic, &out));
+    }
+    regs[A_OF(w)] = out;
+    DISPATCH();
+}
+
+L_set_prop: {
+    uint32_t ext = *ip++;
+    uint32_t atomId = ext & 0xffffu;
+    uint32_t icIdx = ext >> 16;
+    uint64_t obj = regs[A_OF(w)];
+    uint64_t val = regs[B_OF(w)];
+    uint32_t accFnId = 0;
+    ChPic4 *ic = &ics[icIdx];
+    int hit = ch_pic_set_prop_fast(vm, vm->picEpoch, obj, val, ic, &accFnId);
+    if (__builtin_expect(hit == 1, 1)) {
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    if (hit == 2) {
+        uint64_t ignored = CH_ETAG_UNDEFINED;
+        HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, obj, &val, 1, &ignored));
+    } else {
+        HANDLE_STATUS(vm->ops.setProp(vm, obj, atomId, val, ic));
+    }
+    DISPATCH();
+}
+
+L_get_elem: {
+    uint64_t obj = regs[B_OF(w)];
+    uint64_t key = regs[C_OF(w)];
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(ch_get_elem_fast(vm, vm->cageBase, obj, key, &out), 1)) {
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.getElem(vm, obj, key, &out));
+    regs[A_OF(w)] = out;
+    DISPATCH();
+}
+
+L_set_elem: {
+    uint64_t obj = regs[A_OF(w)];
+    uint64_t key = regs[B_OF(w)];
+    uint64_t val = regs[C_OF(w)];
+    if (__builtin_expect(ch_set_elem_fast(vm, obj, key, val), 1)) {
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.setElem(vm, obj, key, val));
+    DISPATCH();
+}
+
+L_get_length: {
+    uint64_t obj = regs[B_OF(w)];
+    if (__builtin_expect(ch_is_object(obj), 1)) {
+        uint32_t off = ch_as_ptr(obj);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_ARRAY || hdr.kind == CH_CELL_TYPED_ARRAY) {
+                regs[A_OF(w)] = ch_f64_to_u64((double)hdr.extra);
+                DISPATCH();
+            }
+        }
+    } else if (ch_is_string(obj)) {
+        uint32_t off = ch_as_ptr(obj);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
+            if (hdr.flags & CH_FLAG_ASCII) {
+                regs[A_OF(w)] = ch_f64_to_u64((double)hdr.extra);
+                DISPATCH();
+            }
+        }
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    HANDLE_STATUS(vm->ops.getLength(vm, obj, &out));
+    regs[A_OF(w)] = out;
+    DISPATCH();
+}
+
+L_array_push: {
+    if (__builtin_expect(ch_array_push_fast(vm, regs[A_OF(w)], regs[B_OF(w)]), 1)) {
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.arrayPush(vm, regs[A_OF(w)], regs[B_OF(w)]));
+    DISPATCH();
+}
+
+L_new_closure: {
+    uint8_t a = A_OF(w);
+    uint16_t fnId = BX_OF(w);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(ch_new_closure_fast(vm, fnId, &out), 1)) {
+        regs[a] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.newClosure(vm, fnId, &out));
+    regs[a] = out;
+    DISPATCH();
+}
+
+L_set_cl_upval: {
+    uint64_t cl = regs[A_OF(w)];
+    uint8_t idx = B_OF(w);
+    uint64_t val = regs[C_OF(w)];
+    uint32_t sv;
+    if (!ch_try_pack_sv_fast(vm, val, &sv)) {
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.boxDouble(vm, ch_u64_to_f64(val), &sv));
+        cl = regs[A_OF(w)];
+    }
+    uint32_t off = ch_as_ptr(cl);
+    memcpy(vm->cageBase + off + sizeof(ChClosureCell) + (size_t)idx * 4u, &sv, 4);
+    ch_check_write_barrier(vm, off, sv);
+    DISPATCH();
+}
+
+L_get_upval: {
+    uint32_t clOff = fp->closure;
+    uint8_t idx = B_OF(w);
+    uint32_t sv;
+    memcpy(&sv, vm->cageBase + clOff + sizeof(ChClosureCell) + (size_t)idx * 4u, 4);
+    regs[A_OF(w)] = ch_unpack_sv(vm->cageBase, sv);
+    DISPATCH();
+}
+
+L_new_cell: {
+    uint8_t a = A_OF(w);
+    uint64_t initVal = regs[B_OF(w)];
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(ch_new_cell_fast(vm, initVal, &out), 1)) {
+        regs[a] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.newCell(vm, initVal, &out));
+    regs[a] = out;
+    DISPATCH();
+}
+
+L_load_cell: {
+    uint32_t off = ch_as_ptr(regs[B_OF(w)]);
+    uint32_t sv;
+    memcpy(&sv, vm->cageBase + off + offsetof(ChUpvalCell, slot), 4);
+    regs[A_OF(w)] = ch_unpack_sv(vm->cageBase, sv);
+    DISPATCH();
+}
+
+L_store_cell: {
+    uint64_t cellVal = regs[A_OF(w)];
+    uint64_t val = regs[B_OF(w)];
+    uint32_t sv;
+    if (!ch_try_pack_sv_fast(vm, val, &sv)) {
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.boxDouble(vm, ch_u64_to_f64(val), &sv));
+        cellVal = regs[A_OF(w)];
+    }
+    uint32_t off = ch_as_ptr(cellVal);
+    memcpy(vm->cageBase + off + offsetof(ChUpvalCell, slot), &sv, 4);
+    ch_check_write_barrier(vm, off, sv);
+    DISPATCH();
+}
+
+L_get_global: {
+    uint32_t ext = *ip++;
+    uint32_t atomId = ext & 0xffffu;
+    uint32_t icIdx = ext >> 16;
+    uint64_t gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+    uint64_t out = CH_ETAG_UNDEFINED;
+    uint32_t accFnId = 0;
+    ChPic4 *ic = &ics[icIdx];
+    int hit = ch_pic_get_prop_fast(vm, vm->cageBase, vm->picEpoch, gObj, ic, &out, &accFnId);
+    if (__builtin_expect(hit == 1, 1)) {
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.getGlobal(vm, atomId, ic, &out));
+    regs[A_OF(w)] = out;
+    DISPATCH();
+}
+
+L_set_global: {
+    uint32_t ext = *ip++;
+    uint32_t atomId = ext & 0xffffu;
+    uint32_t icIdx = ext >> 16;
+    uint64_t val = regs[A_OF(w)];
+    uint64_t gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+    uint32_t accFnId = 0;
+    ChPic4 *ic = &ics[icIdx];
+    int hit = ch_pic_set_prop_fast(vm, vm->picEpoch, gObj, val, ic, &accFnId);
+    if (__builtin_expect(hit == 1, 1)) {
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.setGlobal(vm, atomId, val, ic));
+    DISPATCH();
+}
+
+/*
+ * In-loop JS -> JS call with zero-copy register-window overlap and
+ * transparent dispatch into AOT-compiled functions (FuncMeta.aotFn).
+ */
+L_call: {
+    callDst = A_OF(w);
+    callReg = B_OF(w);
+    callArgc = C_OF(w);
+    callCallee = regs[callReg];
+    callThis = CH_ETAG_UNDEFINED;
+    goto L_do_call;
+}
+
+L_do_call: {
+    uint8_t dst = callDst;
+    uint8_t calleeReg = callReg;
+    uint8_t argc = callArgc;
+    uint64_t callee = callCallee;
+    uint64_t thisVal = callThis;
+
+    if (vm->hasFuelLimit) {
+        vm->fuelSpent++;
+        if (--vm->fuelBudgetLeft <= 0) {
+            vm->entryFp = prevEntry;
+            return CH_DISPATCH_BUDGET;
+        }
+    }
+
+    if (__builtin_expect(ch_is_closure(callee), 1)) {
+        uint32_t clOff = ch_as_ptr(callee);
+        ChCellHeader hdr;
+        memcpy(&hdr, vm->cageBase + clOff, sizeof(hdr));
+        uint32_t calleeFnId = hdr.extra;
+        ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+
+        ChCallFrame *nxt = fp + 1;
+        /* Contiguous disjoint register window on the single VM register stack */
+        uint64_t *newRegs = regs + fm->numRegs;
+        if (__builtin_expect(nxt >= vm->frameEnd || newRegs + cfm->numRegs > vm->regEnd, 0)) {
+            vm->exception = CH_ETAG_UNDEFINED;
+            goto L_unwind_throw;
+        }
+        uint32_t copyCount = argc < cfm->numRegs ? argc : cfm->numRegs;
+        for (uint32_t i = 0; i < copyCount; i++) {
+            newRegs[i] = regs[calleeReg + 1 + i];
+        }
+        for (uint32_t i = copyCount; i < cfm->numRegs; i++) {
+            newRegs[i] = CH_ETAG_UNDEFINED;
+        }
+
+        nxt->savedIp = ip;
+        nxt->savedRegs = regs;
+        nxt->savedIcs = ics;
+        nxt->regs = newRegs;
+        nxt->fnId = calleeFnId;
+        nxt->closure = clOff;
+        nxt->thisVal = thisVal;
+        nxt->argc = argc;
+        nxt->dstReg = dst;
+        nxt->tryDepth = 0;
+
+        /* Transparent mixed-mode dispatch: call native AOT function if compiled! */
+        if (cfm->aotFn != NULL) {
+            if (vm->aotDepth >= CH_AOT_MAX_DEPTH) {
+                vm->exception = CH_ETAG_UNDEFINED;
+                goto L_unwind_throw;
+            }
+            vm->fp = nxt;
+            vm->curIp = ip;
+            vm->aotDepth++;
+            uint64_t aotRet = CH_ETAG_UNDEFINED;
+            int32_t st = cfm->aotFn(vm, nxt, &aotRet);
+            vm->aotDepth--;
+            vm->fp = fp;
+            HANDLE_STATUS(st);
+            regs[dst] = aotRet;
+            DISPATCH();
+        }
+
+        fp = nxt;
+        vm->fp = fp;
+        fm = cfm;
+        ip = cfm->code;
+        regs = newRegs;
+        ics = cfm->ics;
+        consts = cfm->consts;
+        DISPATCH();
+    }
+
+    /* Native Swift host function / HostCap call */
+    ch_sync_before_slow(vm, fp, ip);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    HANDLE_STATUS(vm->ops.callNative(vm, callee, thisVal, &regs[calleeReg + 1], argc, &out));
+    regs[dst] = out;
+    DISPATCH();
+}
+
+L_call_method: {
+    uint32_t ext = *ip++;
+    uint32_t atomId = ext & 0xffffu;
+    uint32_t icIdx = ext >> 16;
+    callDst = A_OF(w);
+    callReg = B_OF(w); /* holds receiver `this`; args in calleeReg+1..calleeReg+argc */
+    callArgc = C_OF(w);
+    callThis = regs[callReg];
+    callCallee = CH_ETAG_UNDEFINED;
+    uint32_t accFnId = 0;
+    ChPic4 *ic = &ics[icIdx];
+    int hit = ch_pic_get_prop_fast(vm, vm->cageBase, vm->picEpoch, callThis, ic, &callCallee, &accFnId);
+    if (__builtin_expect(hit != 1, 0)) {
+        ch_sync_before_slow(vm, fp, ip);
+        if (hit == 2) {
+            HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, callThis, NULL, 0, &callCallee));
+        } else {
+            HANDLE_STATUS(vm->ops.getProp(vm, callThis, atomId, ic, &callCallee));
+        }
+        callThis = regs[callReg]; /* reload in case GC moved receiver */
+    }
+    goto L_do_call;
+}
+
+L_construct: {
+    uint8_t dst = A_OF(w);
+    uint8_t calleeReg = B_OF(w);
+    uint8_t argc = C_OF(w);
+    ch_sync_before_slow(vm, fp, ip);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    HANDLE_STATUS(vm->ops.construct(vm, regs[calleeReg], &regs[calleeReg + 1], argc, &out));
+    regs[dst] = out;
+    DISPATCH();
+}
+
+L_typeof: {
+    regs[A_OF(w)] = ch_typeof_fast(vm, vm->cageBase, regs[B_OF(w)]);
+    DISPATCH();
+}
+
+L_ret: {
+    uint64_t retVal = regs[A_OF(w)];
+    if (fp == entryFp) {
+        *outRet = retVal;
+        vm->entryFp = prevEntry;
+        return CH_DISPATCH_OK;
+    }
+    uint8_t dst = fp->dstReg;
+    ip = fp->savedIp;
+    regs = fp->savedRegs;
+    ics = fp->savedIcs;
+    fp--;
+    vm->fp = fp;
+    fm = &vm->funcs[fp->fnId];
+    consts = fm->consts;
+    regs[dst] = retVal;
+    DISPATCH();
+}
+
+L_enter_try: {
+    if (fp->tryDepth < CH_MAX_TRY_DEPTH) {
+        ChTryHandler *h = &fp->tryStack[fp->tryDepth++];
+        h->excReg = A_OF(w);
+        h->catchPc = (uint32_t)((ip - fm->code) + SBX_OF(w));
+    }
+    DISPATCH();
+}
+
+L_leave_try: {
+    if (fp->tryDepth > 0) {
+        fp->tryDepth--;
+    }
+    DISPATCH();
+}
+
+L_throw: {
+    vm->exception = regs[A_OF(w)];
+    goto L_unwind_throw;
+}
+
+L_unwind_throw: {
+    while (1) {
+        if (fp->tryDepth > 0) {
+            ChTryHandler h = fp->tryStack[--fp->tryDepth];
+            regs[h.excReg] = vm->exception;
+            ip = fm->code + h.catchPc;
+            DISPATCH();
+        }
+        if (fp == entryFp) {
+            vm->entryFp = prevEntry;
+            return CH_DISPATCH_THROW;
+        }
+        ip = fp->savedIp;
+        regs = fp->savedRegs;
+        ics = fp->savedIcs;
+        fp--;
+        vm->fp = fp;
+        fm = &vm->funcs[fp->fnId];
+        consts = fm->consts;
+    }
+}
+
+L_inc_reg: {
+    uint8_t a = A_OF(w);
+    uint64_t v = regs[a];
+    if (__builtin_expect(ch_is_number(v), 1)) {
+        regs[a] = ch_f64_to_u64(ch_u64_to_f64(v) + 1.0);
+        DISPATCH();
+    }
+    double n;
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.toNumber(vm, v, &n));
+    regs[a] = ch_f64_to_u64(n + 1.0);
+    DISPATCH();
+}
+
+L_load_this:
+    regs[A_OF(w)] = fp->thisVal;
+    DISPATCH();
+
+L_instanceof: {
+    ch_sync_before_slow(vm, fp, ip);
+    regs[A_OF(w)] = vm->ops.instanceOf(vm, regs[B_OF(w)], regs[C_OF(w)]) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    DISPATCH();
+}
+
+L_set_proto: {
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.setProto(vm, regs[A_OF(w)], regs[B_OF(w)]));
+    DISPATCH();
+}
+
+L_super_init: {
+    ch_sync_before_slow(vm, fp, ip);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    HANDLE_STATUS(vm->ops.superInit(vm, regs[B_OF(w)], regs[C_OF(w)], &out));
+    regs[A_OF(w)] = out;
+    DISPATCH();
+}
+
+#undef DISPATCH
+#undef HANDLE_STATUS
+}
