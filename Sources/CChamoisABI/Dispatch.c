@@ -11,6 +11,68 @@
 
 #include "include/DispatchABI.h"
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
+uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff) {
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + strOff, sizeof(hdr));
+    uint32_t byteLen = hdr.extra;
+    if (byteLen == 0 || (hdr.flags & CH_FLAG_ASCII)) {
+        return byteLen;
+    }
+    const uint8_t *bytes = NULL;
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        uint32_t cached = 0;
+        memcpy(&cached, cage + strOff + offsetof(ChStringInlineCell, pad), sizeof(cached));
+        if (cached != 0) return cached;
+        bytes = cage + strOff + sizeof(ChStringInlineCell);
+    } else if (hdr.kind == CH_CELL_STRING_EXT) {
+        ChStringExternalCell ext;
+        memcpy(&ext, cage + strOff, sizeof(ext));
+        bytes = ext.ptr;
+    } else {
+        return 0;
+    }
+    if (!bytes) return 0;
+
+    uint32_t i = 0;
+    uint32_t cont = 0;
+    uint32_t four = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const int8x16_t vCont = vdupq_n_s8(-64);
+    const uint8x16_t vFour = vdupq_n_u8(0xF0u);
+    while (i + 256u <= byteLen) {
+        uint8x16_t cAcc = vdupq_n_u8(0);
+        uint8x16_t fAcc = vdupq_n_u8(0);
+        for (int k = 0; k < 16; k++, i += 16u) {
+            uint8x16_t v = vld1q_u8(bytes + i);
+            cAcc = vsubq_u8(cAcc, vcltq_s8(vreinterpretq_s8_u8(v), vCont));
+            fAcc = vsubq_u8(fAcc, vcgeq_u8(v, vFour));
+        }
+        cont += (uint32_t)vaddlvq_u8(cAcc);
+        four += (uint32_t)vaddlvq_u8(fAcc);
+    }
+    while (i + 16u <= byteLen) {
+        uint8x16_t v = vld1q_u8(bytes + i);
+        cont += (uint32_t)vaddlvq_u8(vshrq_n_u8(vcltq_s8(vreinterpretq_s8_u8(v), vCont), 7));
+        four += (uint32_t)vaddlvq_u8(vshrq_n_u8(vcgeq_u8(v, vFour), 7));
+        i += 16u;
+    }
+#endif
+    while (i < byteLen) {
+        uint8_t b = bytes[i++];
+        if ((int8_t)b < -64) cont++;
+        else if (b >= 0xF0u) four++;
+    }
+    uint32_t utf16Len = byteLen - cont + four;
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        memcpy(cage + strOff + offsetof(ChStringInlineCell, pad), &utf16Len, sizeof(utf16Len));
+    }
+    return utf16Len;
+}
+
 #define OP_OF(w)   ((uint8_t)((w) & 0xffu))
 #define A_OF(w)    ((uint8_t)(((w) >> 8) & 0xffu))
 #define B_OF(w)    ((uint8_t)(((w) >> 16) & 0xffu))
@@ -619,10 +681,12 @@ L_get_length: {
         if (off != 0) {
             ChCellHeader hdr;
             memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
-            if (hdr.flags & CH_FLAG_ASCII) {
+            if (__builtin_expect(hdr.flags & CH_FLAG_ASCII, 1)) {
                 regs[A_OF(w)] = ch_f64_to_u64((double)hdr.extra);
                 DISPATCH();
             }
+            regs[A_OF(w)] = ch_f64_to_u64((double)ch_string_utf16_len(vm->cageBase, off));
+            DISPATCH();
         }
     }
     ch_sync_before_slow(vm, fp, ip);

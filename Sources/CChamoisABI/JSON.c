@@ -11,6 +11,7 @@
  */
 
 #include "DispatchABI.h"
+#include "RyuDtoa.h"
 
 #include <errno.h>
 #include <math.h>
@@ -1561,40 +1562,191 @@ static inline int js_write_i64(JsonStringifier *s, int64_t v) {
     return js_write_u64(s, (uint64_t)v);
 }
 
-static int js_write_double(JsonStringifier *s, double d) {
+static inline uint8_t *js_emit_u64_unchecked(uint8_t *dst, uint64_t v) {
+    if (v < 10u) {
+        *dst++ = (uint8_t)('0' + v);
+        return dst;
+    }
+    if (v < 100u) {
+        uint32_t idx = (uint32_t)v * 2u;
+        dst[0] = (uint8_t)CH_DIGITS2[idx];
+        dst[1] = (uint8_t)CH_DIGITS2[idx + 1u];
+        return dst + 2u;
+    }
+    if (v < 10000u) {
+        uint32_t q = (uint32_t)(v / 100u);
+        uint32_t r = (uint32_t)(v % 100u);
+        if (q >= 10u) {
+            dst[0] = (uint8_t)CH_DIGITS2[q * 2u];
+            dst[1] = (uint8_t)CH_DIGITS2[q * 2u + 1u];
+            dst += 2u;
+        } else {
+            *dst++ = (uint8_t)('0' + q);
+        }
+        dst[0] = (uint8_t)CH_DIGITS2[r * 2u];
+        dst[1] = (uint8_t)CH_DIGITS2[r * 2u + 1u];
+        return dst + 2u;
+    }
+    char tmp[24];
+    char *end = tmp + sizeof(tmp);
+    char *p = end;
+    while (v >= 100u) {
+        uint32_t r = (uint32_t)(v % 100u) * 2u;
+        v /= 100u;
+        *--p = CH_DIGITS2[r + 1u];
+        *--p = CH_DIGITS2[r];
+    }
+    if (v >= 10u) {
+        uint32_t r = (uint32_t)v * 2u;
+        *--p = CH_DIGITS2[r + 1u];
+        *--p = CH_DIGITS2[r];
+    } else {
+        *--p = (char)('0' + v);
+    }
+    size_t n = (size_t)(end - p);
+    memcpy(dst, p, n);
+    return dst + n;
+}
+
+static inline uint8_t *js_emit_i64_unchecked(uint8_t *dst, int64_t v) {
+    if (v < 0) {
+        *dst++ = '-';
+        return js_emit_u64_unchecked(dst, (uint64_t)(-(v + 1)) + 1u);
+    }
+    return js_emit_u64_unchecked(dst, (uint64_t)v);
+}
+
+static inline uint8_t *js_emit_double_unchecked(uint8_t *dst, double d) {
     if (__builtin_expect(!isfinite(d), 0)) {
-        return js_puts(s, "null", 4u);
+        memcpy(dst, "null", 4u);
+        return dst + 4u;
     }
     if (d == 0.0) {
-        return js_putc(s, '0');
+        *dst++ = '0';
+        return dst;
     }
     if (d >= -9007199254740991.0 && d <= 9007199254740991.0) {
         int64_t iv = (int64_t)d;
         if ((double)iv == d) {
-            return js_write_i64(s, iv);
+            return js_emit_i64_unchecked(dst, iv);
         }
     }
-    char tmp[48];
-    int n = snprintf(tmp, sizeof(tmp), "%.15g", d);
-    if (strtod(tmp, NULL) != d) {
-        n = snprintf(tmp, sizeof(tmp), "%.16g", d);
-        if (strtod(tmp, NULL) != d) {
-            n = snprintf(tmp, sizeof(tmp), "%.17g", d);
+    return dst + ch_dtoa_ecma(d, dst);
+}
+
+static inline int js_write_double(JsonStringifier *s, double d) {
+    if (!js_reserve(s, 36u)) return 0;
+    uint8_t *start = s->buf + s->len;
+    uint8_t *end = js_emit_double_unchecked(start, d);
+    s->len += (size_t)(end - start);
+    return 1;
+}
+
+static inline uint8_t *js_emit_escape_unchecked(uint8_t *dst, uint8_t c) {
+    switch (c) {
+        case '"':  dst[0] = '\\'; dst[1] = '"';  return dst + 2u;
+        case '\\': dst[0] = '\\'; dst[1] = '\\'; return dst + 2u;
+        case '\b': dst[0] = '\\'; dst[1] = 'b';  return dst + 2u;
+        case '\f': dst[0] = '\\'; dst[1] = 'f';  return dst + 2u;
+        case '\n': dst[0] = '\\'; dst[1] = 'n';  return dst + 2u;
+        case '\r': dst[0] = '\\'; dst[1] = 'r';  return dst + 2u;
+        case '\t': dst[0] = '\\'; dst[1] = 't';  return dst + 2u;
+        default:
+            dst[0] = '\\';
+            dst[1] = 'u';
+            dst[2] = '0';
+            dst[3] = '0';
+            dst[4] = (uint8_t)CH_HEX_LOWER[(c >> 4) & 0xFu];
+            dst[5] = (uint8_t)CH_HEX_LOWER[c & 0xFu];
+            return dst + 6u;
+    }
+}
+
+static __attribute__((noinline)) int js_write_quoted_escaped(
+    JsonStringifier *s,
+    const uint8_t *bytes,
+    uint32_t len,
+    uint32_t i
+) {
+    /* Already wrote opening '"' and clean prefix bytes[0..i); bytes[i] is the first escape char. */
+    if (__builtin_expect(len - i > 65536u, 0)) {
+        while (i < len) {
+            if (!js_reserve(s, 24u)) return 0;
+#if CH_JSON_NEON
+            const uint8x16_t vQuote = vdupq_n_u8('"');
+            const uint8x16_t vSlash = vdupq_n_u8('\\');
+            const uint8x16_t vCtrl  = vdupq_n_u8(0x20u);
+            if (i + 16u <= len) {
+                uint8x16_t chunk = vld1q_u8(bytes + i);
+                uint8x16_t special = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, vQuote), vceqq_u8(chunk, vSlash)),
+                    vcltq_u8(chunk, vCtrl)
+                );
+                vst1q_u8(s->buf + s->len, chunk);
+                uint8x8_t narrow = vshrn_n_u16(vreinterpretq_u16_u8(special), 4);
+                uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrow), 0);
+                if (mask == 0) {
+                    s->len += 16u;
+                    i += 16u;
+                    continue;
+                }
+                uint32_t off = (uint32_t)(__builtin_ctzll(mask) >> 2);
+                s->len += off;
+                i += off;
+            }
+#endif
+            uint8_t c = bytes[i++];
+            if (c == '"' || c == '\\' || c < 0x20u) {
+                uint8_t *end = js_emit_escape_unchecked(s->buf + s->len, c);
+                s->len = (size_t)(end - s->buf);
+            } else {
+                s->buf[s->len++] = c;
+            }
+        }
+        return js_putc(s, '"');
+    }
+
+    /* Upfront worst-case reserve for remainder: zero bounds checks inside continuous NEON loop! */
+    if (!js_reserve(s, (size_t)(len - i) * 6u + 18u)) return 0;
+    uint8_t * __restrict dst = s->buf + s->len;
+    dst = js_emit_escape_unchecked(dst, bytes[i++]);
+
+#if CH_JSON_NEON
+    const uint8x16_t vQuote = vdupq_n_u8('"');
+    const uint8x16_t vSlash = vdupq_n_u8('\\');
+    const uint8x16_t vCtrl  = vdupq_n_u8(0x20u);
+    while (i + 16u <= len) {
+        uint8x16_t chunk = vld1q_u8(bytes + i);
+        uint8x16_t special = vorrq_u8(
+            vorrq_u8(vceqq_u8(chunk, vQuote), vceqq_u8(chunk, vSlash)),
+            vcltq_u8(chunk, vCtrl)
+        );
+        vst1q_u8(dst, chunk);
+        uint8x8_t narrow = vshrn_n_u16(vreinterpretq_u16_u8(special), 4);
+        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrow), 0);
+        if (__builtin_expect(mask == 0, 1)) {
+            dst += 16u;
+            i += 16u;
+            continue;
+        }
+        uint32_t off = (uint32_t)(__builtin_ctzll(mask) >> 2);
+        dst += off;
+        i += off;
+        dst = js_emit_escape_unchecked(dst, bytes[i++]);
+    }
+#endif
+
+    while (i < len) {
+        uint8_t c = bytes[i++];
+        if (__builtin_expect(c == '"' || c == '\\' || c < 0x20u, 0)) {
+            dst = js_emit_escape_unchecked(dst, c);
+        } else {
+            *dst++ = c;
         }
     }
-    /* Normalize C exponent "e+07" / "e-07" -> JS "e+7" / "e-7" */
-    char out[48];
-    int oi = 0;
-    for (int i = 0; i < n; i++) {
-        out[oi++] = tmp[i];
-        if ((tmp[i] == 'e' || tmp[i] == 'E') && i + 2 < n && (tmp[i + 1] == '+' || tmp[i + 1] == '-')) {
-            out[oi++] = tmp[i + 1];
-            i += 2;
-            while (i + 1 < n && tmp[i] == '0') i++;
-            out[oi++] = tmp[i];
-        }
-    }
-    return js_puts(s, out, (size_t)oi);
+    *dst++ = '"';
+    s->len = (size_t)(dst - s->buf);
+    return 1;
 }
 
 static int js_write_quoted_bytes(JsonStringifier *s, const uint8_t *bytes, uint32_t len, uint8_t bytesAscii) {
@@ -1623,7 +1775,7 @@ static int js_write_quoted_bytes(JsonStringifier *s, const uint8_t *bytes, uint3
                 uint32_t off = (uint32_t)(__builtin_ctzll(mask) >> 2);
                 i += off;
                 s->len += 1u + (size_t)i;
-                goto handle_escape;
+                return js_write_quoted_escaped(s, bytes, len, i);
             }
             i += 16u;
         }
@@ -1634,7 +1786,7 @@ static int js_write_quoted_bytes(JsonStringifier *s, const uint8_t *bytes, uint3
         uint8_t c = bytes[i];
         if (__builtin_expect(c == '"' || c == '\\' || c < 0x20u, 0)) {
             s->len += 1u + (size_t)i;
-            goto handle_escape;
+            return js_write_quoted_escaped(s, bytes, len, i);
         }
         dst[i] = c;
         i++;
@@ -1643,46 +1795,6 @@ static int js_write_quoted_bytes(JsonStringifier *s, const uint8_t *bytes, uint3
     dst[len] = '"';
     s->len += (size_t)len + 2u;
     return 1;
-
-handle_escape:;
-    uint32_t chunkStart = i;
-    for (;;) {
-        uint32_t run = i - chunkStart;
-        if (run > 0) {
-            if (!js_reserve(s, (size_t)run + 8u)) return 0;
-            memcpy(s->buf + s->len, bytes + chunkStart, run);
-            s->len += run;
-        }
-        if (i >= len) break;
-
-        uint8_t c = bytes[i++];
-        chunkStart = i;
-        if (!js_reserve(s, 8u)) return 0;
-        switch (c) {
-            case '"':  s->buf[s->len++] = '\\'; s->buf[s->len++] = '"';  break;
-            case '\\': s->buf[s->len++] = '\\'; s->buf[s->len++] = '\\'; break;
-            case '\b': s->buf[s->len++] = '\\'; s->buf[s->len++] = 'b';  break;
-            case '\f': s->buf[s->len++] = '\\'; s->buf[s->len++] = 'f';  break;
-            case '\n': s->buf[s->len++] = '\\'; s->buf[s->len++] = 'n';  break;
-            case '\r': s->buf[s->len++] = '\\'; s->buf[s->len++] = 'r';  break;
-            case '\t': s->buf[s->len++] = '\\'; s->buf[s->len++] = 't';  break;
-            default:
-                s->buf[s->len++] = '\\';
-                s->buf[s->len++] = 'u';
-                s->buf[s->len++] = '0';
-                s->buf[s->len++] = '0';
-                s->buf[s->len++] = (uint8_t)CH_HEX_LOWER[(c >> 4) & 0xFu];
-                s->buf[s->len++] = (uint8_t)CH_HEX_LOWER[c & 0xFu];
-                break;
-        }
-        while (i < len) {
-            uint8_t nc = bytes[i];
-            if (__builtin_expect(nc == '"' || nc == '\\' || nc < 0x20u, 0)) break;
-            i++;
-        }
-    }
-
-    return js_putc(s, '"');
 }
 
 /* Build pre-quoted JSON key "\"<escaped>\":" once per shape property */
@@ -1954,14 +2066,29 @@ static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
 
     if (arr.header.aux == CH_ELEM_PACKED_DOUBLE) {
         const double *elems = (const double *)(cage + arr.storage + sizeof(ChDoubleArrayCell));
-        for (uint32_t i = 0; i < len; i++) {
-            if (i > 0) {
-                if (!js_putc(s, ',')) { s->depth--; js_pop_stack(s); return 0; }
+        if (__builtin_expect(s->spaceLen == 0, 1)) {
+            if (!js_reserve(s, (size_t)len * 28u + 4u)) { s->depth--; js_pop_stack(s); return 0; }
+            uint8_t * __restrict dst = s->buf + s->len;
+            uint8_t *limit = s->buf + s->cap - 40u;
+            for (uint32_t i = 0; i < len; i++) {
+                if (__builtin_expect(dst >= limit, 0)) {
+                    s->len = (size_t)(dst - s->buf);
+                    if (!js_reserve(s, (size_t)(len - i) * 32u + 64u)) { s->depth--; js_pop_stack(s); return 0; }
+                    dst = s->buf + s->len;
+                    limit = s->buf + s->cap - 40u;
+                }
+                if (i > 0) *dst++ = ',';
+                dst = js_emit_double_unchecked(dst, elems[i]);
             }
-            if (s->spaceLen > 0) {
+            s->len = (size_t)(dst - s->buf);
+        } else {
+            for (uint32_t i = 0; i < len; i++) {
+                if (i > 0) {
+                    if (!js_putc(s, ',')) { s->depth--; js_pop_stack(s); return 0; }
+                }
                 if (!js_write_indent(s, s->depth)) { s->depth--; js_pop_stack(s); return 0; }
+                if (!js_write_double(s, elems[i])) { s->depth--; js_pop_stack(s); return 0; }
             }
-            if (!js_write_double(s, elems[i])) { s->depth--; js_pop_stack(s); return 0; }
         }
     } else if (__builtin_expect(s->spaceLen == 0, 1)) {
         const uint32_t *slots = (const uint32_t *)(cage + arr.storage + sizeof(ChSmallValueArrayCell));

@@ -512,6 +512,9 @@ int32_t ch_json_stringify(
 
 void ch_json_cache_destroy(ChVmState *vm);
 
+/* Fast ARM64 NEON UTF-8 -> UTF-16 code unit length (caches result in ChStringInlineCell.pad) */
+uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff);
+
 /* Descriptor exported by every AOT-compiled C11 module */
 typedef struct {
     uint32_t abiVersion;

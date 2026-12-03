@@ -684,6 +684,22 @@ struct ChamoisTests {
             if (JSON.stringify(-0) !== "0") throw "neg zero";
             if (JSON.stringify(0 / 0) !== "null") throw "nan";
 
+            // 3b. Ryu shortest-roundtrip double formatting (ECMA-262 edge cases)
+            if (JSON.stringify(0.1) !== "0.1") throw "0.1";
+            if (JSON.stringify(0.1 + 0.2) !== "0.30000000000000004") throw "0.1+0.2";
+            if (JSON.stringify(3.141592653589793) !== "3.141592653589793") throw "pi";
+            if (JSON.stringify(1e-6) !== "0.000001") throw "1e-6";
+            if (JSON.stringify(1e-7) !== "1e-7") throw "1e-7";
+            if (JSON.stringify(1e20) !== "100000000000000000000") throw "1e20";
+            if (JSON.stringify(1e21) !== "1e+21") throw "1e21";
+            if (JSON.stringify(5e-324) !== "5e-324") throw "min subnormal";
+            if (JSON.stringify([0.125, -42, 3.14159265, 1e-7, 1e21]) !== "[0.125,-42,3.14159265,1e-7,1e+21]") throw "num arr";
+
+            // 3c. Multi-escape long string NEON copy+escape round-trip
+            const multiEsc = 'Line 1: "hello" from café — item #0\\n\\tpath=C:\\\\tmp\\\\data_0 🚀 and "more" \\\\ escapes\\r\\nend';
+            const multiEscJson = JSON.stringify(multiEsc);
+            if (JSON.parse(multiEscJson) !== multiEsc) throw "multiEsc roundtrip";
+
             // 4. toJSON() protocol (object, nested omission, root omission)
             const withToJson = { a: 1, toJSON: function(k) { return { key: k, v: this.a * 10 }; } };
             const tjOut = JSON.stringify({ item: withToJson });

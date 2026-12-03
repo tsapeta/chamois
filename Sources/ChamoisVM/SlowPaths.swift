@@ -265,8 +265,9 @@ extension JSVM {
         ops.getLength = { state, objRaw, outVal in
             let vm = recoverVM(state)
             let obj = JSValue(raw: objRaw)
-            if obj.isString, let s = vm.readString(obj) {
-                outVal!.pointee = JSValue.number(Double(s.utf16.count)).raw
+            if obj.isString, let ptr = obj.asPtr, !ptr.isNull {
+                let len = ch_string_utf16_len(vm.statePtr.pointee.cageBase, ptr.raw)
+                outVal!.pointee = JSValue.number(Double(len)).raw
                 return CH_DISPATCH_OK
             }
             let atom = vm.internAtom("length")
