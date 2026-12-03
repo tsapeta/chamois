@@ -412,6 +412,7 @@ public final class HeapCage {
         case CH_CELL_CLOSURE:
             let cl = raw.assumingMemoryBound(to: ChClosureCell.self)
             visitPtr(&cl.pointee.env)
+            visitPtr(&cl.pointee.pad)
             let slots = raw.advanced(by: MemoryLayout<ChClosureCell>.stride)
                 .assumingMemoryBound(to: UInt32.self)
             for i in 0..<Int(hdr.aux) {
@@ -433,6 +434,7 @@ public final class HeapCage {
             visitPtr(&ho.pointee.expando)
         case CH_CELL_NATIVE_FN:
             let nf = raw.assumingMemoryBound(to: ChNativeFnCell.self)
+            visitPtr(&nf.pointee.hostId)
             visitPtr(&nf.pointee.proto)
         default:
             break

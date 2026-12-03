@@ -64,13 +64,38 @@ public final class ShapeTable {
         return (newId, newSlot)
     }
 
+    /// Create a shape with `atomId` removed (keeps existing slot indices valid).
+    public func transitionDelete(from shapeId: UInt32, atomId: UInt32) -> UInt32 {
+        let idx = Int(shapeId)
+        guard shapes[idx].slotMap[atomId] != nil else { return shapeId }
+        var newMap = shapes[idx].slotMap
+        newMap.removeValue(forKey: atomId)
+        let newId = UInt32(shapes.count)
+        shapes.append(Shape(
+            id: newId,
+            parent: shapeId,
+            atomId: 0,
+            slot: 0,
+            propCount: shapes[idx].propCount,
+            transitions: [:],
+            slotMap: newMap
+        ))
+        return newId
+    }
+
     /// Return ordered `(atomId, slot)` pairs for `Object.keys`.
     public func orderedEntries(of shapeId: UInt32) -> [(atomId: UInt32, slot: UInt16)] {
+        let finalMap = shapes[Int(shapeId)].slotMap
+        if finalMap.isEmpty { return [] }
         var result: [(UInt32, UInt16)] = []
+        var seen: Set<UInt32> = []
         var cur = shapeId
         while cur != rootShapeId {
             let s = shapes[Int(cur)]
-            result.append((s.atomId, s.slot))
+            if s.atomId != 0, let liveSlot = finalMap[s.atomId], liveSlot == s.slot, !seen.contains(s.atomId) {
+                seen.insert(s.atomId)
+                result.append((s.atomId, s.slot))
+            }
             cur = s.parent
         }
         result.reverse()

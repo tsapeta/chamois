@@ -13,6 +13,7 @@ let package = Package(
         .library(name: "ChamoisCompile", targets: ["ChamoisCompile"]),
         .library(name: "ChamoisAOT", targets: ["ChamoisAOT"]),
         .executable(name: "chamois-bench", targets: ["ChamoisBench"]),
+        .executable(name: "chamois-test262", targets: ["ChamoisTest262"]),
     ],
     targets: [
         .target(
@@ -49,6 +50,10 @@ let package = Package(
         .executableTarget(
             name: "ChamoisBench",
             dependencies: ["CChamoisABI", "Chamois"]
+        ),
+        .executableTarget(
+            name: "ChamoisTest262",
+            dependencies: ["Chamois"]
         ),
         .testTarget(
             name: "ChamoisTests",

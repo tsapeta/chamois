@@ -73,6 +73,7 @@ public final class JSCompiler {
             let isBoxed: Bool               // false for read-only captures (stored directly in ChClosureCell!)
         }
         struct LoopPatch {
+            let isSwitch: Bool
             var breakJumps: [Int] = []
             var continueJumps: [Int] = []
         }
@@ -210,6 +211,8 @@ public final class JSCompiler {
                 scanExpr(o, inNested: inNested)
             case .index(let o, let k):
                 scanExpr(o, inNested: inNested); scanExpr(k, inNested: inNested)
+            case .sequence(let es):
+                es.forEach { scanExpr($0, inNested: inNested) }
             case .call(let c, let args), .newExpr(let c, let args):
                 scanExpr(c, inNested: inNested)
                 args.forEach { scanExpr($0, inNested: inNested) }
@@ -227,25 +230,40 @@ public final class JSCompiler {
             case .expr(let e): scanExpr(e, inNested: inNested)
             case .varDecl(_, let initE):
                 if let initE { scanExpr(initE, inNested: inNested) }
-            case .block(let bs): bs.forEach { scanStmt($0, inNested: inNested) }
+            case .block(let bs), .seq(let bs): bs.forEach { scanStmt($0, inNested: inNested) }
             case .ifStmt(let c, let t, let e):
                 scanExpr(c, inNested: inNested)
                 scanStmt(t, inNested: inNested)
                 if let e { scanStmt(e, inNested: inNested) }
             case .whileStmt(let c, let b):
                 scanExpr(c, inNested: inNested); scanStmt(b, inNested: inNested)
+            case .doWhileStmt(let b, let c):
+                scanStmt(b, inNested: inNested); scanExpr(c, inNested: inNested)
+            case .switchStmt(let d, let cases):
+                scanExpr(d, inNested: inNested)
+                for c in cases {
+                    if let t = c.test { scanExpr(t, inNested: inNested) }
+                    c.body.forEach { scanStmt($0, inNested: inNested) }
+                }
             case .forStmt(let i, let c, let u, let b):
                 if let i { scanStmt(i, inNested: inNested) }
                 if let c { scanExpr(c, inNested: inNested) }
                 if let u { scanExpr(u, inNested: inNested) }
                 scanStmt(b, inNested: inNested)
+            case .forInStmt(_, let target, let iterable, let b),
+                 .forOfStmt(_, let target, let iterable, let b):
+                if case .identifier(let n) = target { mutatedIdents.insert(n) }
+                scanExpr(target, inNested: inNested)
+                scanExpr(iterable, inNested: inNested)
+                scanStmt(b, inNested: inNested)
             case .returnStmt(let e):
                 if let e { scanExpr(e, inNested: inNested) }
             case .throwStmt(let e):
                 scanExpr(e, inNested: inNested)
-            case .tryCatch(let tb, _, let cb):
+            case .tryCatch(let tb, _, let cb, let fb):
                 tb.forEach { scanStmt($0, inNested: inNested) }
-                cb.forEach { scanStmt($0, inNested: inNested) }
+                cb?.forEach { scanStmt($0, inNested: inNested) }
+                fb?.forEach { scanStmt($0, inNested: inNested) }
             case .funcDecl(let fname, _, let body):
                 mutatedIdents.insert(fname)
                 body.forEach { scanStmt($0, inNested: true) }
@@ -321,11 +339,18 @@ public final class JSCompiler {
                 }
             }
         }
+        // Emit hoisted function declarations before executable statements
+        for stmt in body {
+            if case .funcDecl = stmt {
+                try emitStmt(stmt, fb: fb)
+            }
+        }
 
         let lastExprReg = try fb.allocReg()
         fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: lastExprReg, b: 0)) // undefined
 
         for (idx, stmt) in body.enumerated() {
+            if case .funcDecl = stmt { continue }
             let isLast = idx == body.count - 1
             if isTopLevel && isLast, case .expr(let e) = stmt {
                 try emitExpr(e, into: lastExprReg, fb: fb)
@@ -399,6 +424,11 @@ public final class JSCompiler {
                 fb.locals.append(.init(name: name, reg: r, isBoxed: boxed, depth: fb.scopeDepth))
             }
 
+        case .seq(let stmts):
+            for s in stmts {
+                try emitStmt(s, fb: fb)
+            }
+
         case .block(let stmts):
             fb.scopeDepth += 1
             let localCount = fb.locals.count
@@ -426,7 +456,7 @@ public final class JSCompiler {
 
         case .whileStmt(let cond, let body):
             let loopStart = fb.code.count
-            fb.loopStack.append(.init())
+            fb.loopStack.append(.init(isSwitch: false))
             let condReg = try fb.allocReg()
             try emitExpr(cond, into: condReg, fb: fb)
             let jmpExit = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: condReg, sbx: 0))
@@ -441,12 +471,68 @@ public final class JSCompiler {
             for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
             for j in patch.continueJumps { fb.patchJump(at: j, target: continueTarget) }
 
+        case .doWhileStmt(let body, let cond):
+            let loopStart = fb.code.count
+            fb.loopStack.append(.init(isSwitch: false))
+            try emitStmt(body, fb: fb)
+            let continueTarget = fb.code.count
+            let condReg = try fb.allocReg()
+            try emitExpr(cond, into: condReg, fb: fb)
+            let backJmp = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: condReg, sbx: 0))
+            fb.patchJump(at: backJmp, target: loopStart)
+            fb.nextReg = savedReg
+            let exitTarget = fb.code.count
+            let patch = fb.loopStack.removeLast()
+            for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
+            for j in patch.continueJumps { fb.patchJump(at: j, target: continueTarget) }
+
+        case .switchStmt(let discriminant, let cases):
+            let discReg = try fb.allocReg()
+            try emitExpr(discriminant, into: discReg, fb: fb)
+            fb.loopStack.append(.init(isSwitch: true))
+            var caseBodyJumps: [(caseIdx: Int, jmpPc: Int)] = []
+            var defaultIdx: Int? = nil
+            let testReg = try fb.allocReg()
+            let cmpReg = try fb.allocReg()
+            for (idx, c) in cases.enumerated() {
+                if let test = c.test {
+                    try emitExpr(test, into: testReg, fb: fb)
+                    fb.emit(Insn.abc(CH_OP_STRICT_EQ, a: cmpReg, b: discReg, c: testReg))
+                    let j = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: cmpReg, sbx: 0))
+                    caseBodyJumps.append((idx, j))
+                } else {
+                    defaultIdx = idx
+                }
+            }
+            let jmpDefaultOrEnd = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
+            fb.nextReg = discReg + 1 // release testReg & cmpReg while keeping discReg reserved
+
+            var caseTargets: [Int] = Array(repeating: 0, count: cases.count)
+            for (idx, c) in cases.enumerated() {
+                caseTargets[idx] = fb.code.count
+                for stmt in c.body {
+                    try emitStmt(stmt, fb: fb)
+                }
+            }
+            let exitTarget = fb.code.count
+            for (cIdx, jPc) in caseBodyJumps {
+                fb.patchJump(at: jPc, target: caseTargets[cIdx])
+            }
+            if let dIdx = defaultIdx {
+                fb.patchJump(at: jmpDefaultOrEnd, target: caseTargets[dIdx])
+            } else {
+                fb.patchJump(at: jmpDefaultOrEnd, target: exitTarget)
+            }
+            let patch = fb.loopStack.removeLast()
+            for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
+            fb.nextReg = savedReg
+
         case .forStmt(let initStmt, let cond, let update, let body):
             fb.scopeDepth += 1
             let localCount = fb.locals.count
             if let initStmt { try emitStmt(initStmt, fb: fb) }
             let loopStart = fb.code.count
-            fb.loopStack.append(.init())
+            fb.loopStack.append(.init(isSwitch: false))
             var jmpExit: Int? = nil
             if let cond {
                 let condReg = try fb.allocReg()
@@ -472,19 +558,25 @@ public final class JSCompiler {
             fb.scopeDepth -= 1
             fb.nextReg = savedReg
 
+        case .forInStmt(let isDecl, let target, let iterable, let body):
+            try emitIterLoop(isForIn: true, isDecl: isDecl, target: target, iterable: iterable, body: body, fb: fb, savedReg: savedReg)
+
+        case .forOfStmt(let isDecl, let target, let iterable, let body):
+            try emitIterLoop(isForIn: false, isDecl: isDecl, target: target, iterable: iterable, body: body, fb: fb, savedReg: savedReg)
+
         case .breakStmt:
             guard !fb.loopStack.isEmpty else {
-                throw CompileError.codegenError("'break' outside loop")
+                throw CompileError.codegenError("'break' outside loop or switch")
             }
             let j = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
             fb.loopStack[fb.loopStack.count - 1].breakJumps.append(j)
 
         case .continueStmt:
-            guard !fb.loopStack.isEmpty else {
+            guard let loopIdx = fb.loopStack.lastIndex(where: { !$0.isSwitch }) else {
                 throw CompileError.codegenError("'continue' outside loop")
             }
             let j = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
-            fb.loopStack[fb.loopStack.count - 1].continueJumps.append(j)
+            fb.loopStack[loopIdx].continueJumps.append(j)
 
         case .returnStmt(let expr):
             let r = try fb.allocReg()
@@ -502,34 +594,60 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_THROW, a: r))
             fb.nextReg = savedReg
 
-        case .tryCatch(let tryBody, let catchVar, let catchBody):
-            let excReg = try fb.allocReg()
-            let enterPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
-            fb.scopeDepth += 1
-            let preTryLocals = fb.locals.count
-            for s in tryBody { try emitStmt(s, fb: fb) }
-            fb.locals.removeLast(fb.locals.count - preTryLocals)
-            fb.scopeDepth -= 1
-            fb.emit(Insn.abc(CH_OP_LEAVE_TRY))
-            let jmpAfter = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
+        case .tryCatch(let tryBody, let catchVar, let catchBody, let finallyBody):
+            if let catchBody {
+                let excReg = try fb.allocReg()
+                let enterPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
+                fb.scopeDepth += 1
+                let preTryLocals = fb.locals.count
+                for s in tryBody { try emitStmt(s, fb: fb) }
+                fb.locals.removeLast(fb.locals.count - preTryLocals)
+                fb.scopeDepth -= 1
+                fb.emit(Insn.abc(CH_OP_LEAVE_TRY))
+                let jmpAfter = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
 
-            fb.patchJump(at: enterPc, target: fb.code.count)
-            fb.scopeDepth += 1
-            let preCatchLocals = fb.locals.count
-            if let catchVar {
-                let boxed = fb.capturedNames.contains(catchVar)
-                if boxed {
-                    let cellReg = try fb.allocReg()
-                    fb.emit(Insn.abc(CH_OP_NEW_CELL, a: cellReg, b: excReg))
-                    fb.locals.append(.init(name: catchVar, reg: cellReg, isBoxed: true, depth: fb.scopeDepth))
-                } else {
-                    fb.locals.append(.init(name: catchVar, reg: excReg, isBoxed: false, depth: fb.scopeDepth))
+                fb.patchJump(at: enterPc, target: fb.code.count)
+                fb.scopeDepth += 1
+                let preCatchLocals = fb.locals.count
+                if let catchVar {
+                    let boxed = fb.capturedNames.contains(catchVar)
+                    if boxed {
+                        let cellReg = try fb.allocReg()
+                        fb.emit(Insn.abc(CH_OP_NEW_CELL, a: cellReg, b: excReg))
+                        fb.locals.append(.init(name: catchVar, reg: cellReg, isBoxed: true, depth: fb.scopeDepth))
+                    } else {
+                        fb.locals.append(.init(name: catchVar, reg: excReg, isBoxed: false, depth: fb.scopeDepth))
+                    }
                 }
+                for s in catchBody { try emitStmt(s, fb: fb) }
+                fb.locals.removeLast(fb.locals.count - preCatchLocals)
+                fb.scopeDepth -= 1
+                fb.patchJump(at: jmpAfter, target: fb.code.count)
+                if let finallyBody {
+                    fb.scopeDepth += 1
+                    let preFin = fb.locals.count
+                    for s in finallyBody { try emitStmt(s, fb: fb) }
+                    fb.locals.removeLast(fb.locals.count - preFin)
+                    fb.scopeDepth -= 1
+                }
+            } else if let finallyBody {
+                let excReg = try fb.allocReg()
+                let enterPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
+                fb.scopeDepth += 1
+                let preTry = fb.locals.count
+                for s in tryBody { try emitStmt(s, fb: fb) }
+                fb.locals.removeLast(fb.locals.count - preTry)
+                fb.scopeDepth -= 1
+                fb.emit(Insn.abc(CH_OP_LEAVE_TRY))
+                // Normal path: run finally
+                for s in finallyBody { try emitStmt(s, fb: fb) }
+                let jmpEnd = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
+                // Exception path: run finally then rethrow
+                fb.patchJump(at: enterPc, target: fb.code.count)
+                for s in finallyBody { try emitStmt(s, fb: fb) }
+                fb.emit(Insn.abc(CH_OP_THROW, a: excReg))
+                fb.patchJump(at: jmpEnd, target: fb.code.count)
             }
-            for s in catchBody { try emitStmt(s, fb: fb) }
-            fb.locals.removeLast(fb.locals.count - preCatchLocals)
-            fb.scopeDepth -= 1
-            fb.patchJump(at: jmpAfter, target: fb.code.count)
             fb.nextReg = savedReg
 
         case .funcDecl(let name, let params, let body):
@@ -609,6 +727,108 @@ public final class JSCompiler {
         }
     }
 
+    private func emitIterLoop(
+        isForIn: Bool,
+        isDecl: Bool,
+        target: Expr,
+        iterable: Expr,
+        body: Stmt,
+        fb: FuncBuilder,
+        savedReg: UInt8
+    ) throws {
+        fb.scopeDepth += 1
+        let localCount = fb.locals.count
+
+        let arrReg = try fb.allocReg()
+        if isForIn {
+            try emitExpr(.call(.identifier("__ch_for_in_keys"), [iterable]), into: arrReg, fb: fb)
+        } else {
+            try emitExpr(iterable, into: arrReg, fb: fb)
+        }
+        let lenReg = try fb.allocReg()
+        fb.emit(Insn.abc(CH_OP_GET_LENGTH, a: lenReg, b: arrReg))
+        let idxReg = try fb.allocReg()
+        fb.emit(Insn.asbx(CH_OP_LOAD_INT, a: idxReg, sbx: 0))
+        let oneReg = try fb.allocReg()
+        fb.emit(Insn.asbx(CH_OP_LOAD_INT, a: oneReg, sbx: 1))
+
+        if isDecl, case .identifier(let name) = target {
+            try emitStmt(.varDecl(name: name, initExpr: nil), fb: fb)
+        }
+
+        let loopStart = fb.code.count
+        fb.loopStack.append(.init(isSwitch: false))
+        let cmpReg = try fb.allocReg()
+        fb.emit(Insn.abc(CH_OP_LT, a: cmpReg, b: idxReg, c: lenReg))
+        let jmpExit = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: cmpReg, sbx: 0))
+        fb.nextReg -= 1
+
+        let elemReg = try fb.allocReg()
+        fb.emit(Insn.abc(CH_OP_GET_ELEM, a: elemReg, b: arrReg, c: idxReg))
+        try storeToTarget(target, from: elemReg, fb: fb)
+        fb.nextReg -= 1
+
+        try emitStmt(body, fb: fb)
+
+        let continueTarget = fb.code.count
+        fb.emit(Insn.abc(CH_OP_ADD, a: idxReg, b: idxReg, c: oneReg))
+        let backJmp = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
+        fb.patchJump(at: backJmp, target: loopStart)
+
+        let exitTarget = fb.code.count
+        fb.patchJump(at: jmpExit, target: exitTarget)
+        let patch = fb.loopStack.removeLast()
+        for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
+        for j in patch.continueJumps { fb.patchJump(at: j, target: continueTarget) }
+
+        fb.locals.removeLast(fb.locals.count - localCount)
+        fb.scopeDepth -= 1
+        fb.nextReg = savedReg
+    }
+
+    private func storeToTarget(_ target: Expr, from valReg: UInt8, fb: FuncBuilder) throws {
+        let saved = fb.nextReg
+        switch target {
+        case .identifier(let name):
+            if let local = fb.lookupLocal(name) {
+                if local.isBoxed {
+                    fb.emit(Insn.abc(CH_OP_STORE_CELL, a: local.reg, b: valReg))
+                } else if local.reg != valReg {
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: valReg))
+                }
+            } else if let uv = fb.resolveUpvalue(name) {
+                if uv.isBoxed {
+                    let cellReg = try fb.allocReg()
+                    fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: cellReg, b: uv.index))
+                    fb.emit(Insn.abc(CH_OP_STORE_CELL, a: cellReg, b: valReg))
+                } else {
+                    throw CompileError.codegenError("Cannot assign to read-only upvalue '\(name)'")
+                }
+            } else {
+                let atom = internAtom(name)
+                let ic = fb.allocIC()
+                fb.emit(Insn.abc(CH_OP_SET_GLOBAL, a: valReg))
+                fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+            }
+        case .member(let obj, let prop):
+            let objReg = try fb.allocReg()
+            try emitExpr(obj, into: objReg, fb: fb)
+            let atom = internAtom(prop)
+            let ic = fb.allocIC()
+            fb.emit(Insn.abc(CH_OP_SET_PROP, a: objReg, b: valReg))
+            fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+        case .index(let obj, let idx):
+            let objReg = try fb.allocReg()
+            let idxReg = try fb.allocReg()
+            try emitExpr(obj, into: objReg, fb: fb)
+            try emitExpr(idx, into: idxReg, fb: fb)
+            fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: idxReg, c: valReg))
+        default:
+            throw CompileError.codegenError("Invalid for-in/of assignment target")
+        }
+        fb.nextReg = saved
+    }
+
     private func emitNewClosure(fnId: Int, into dst: UInt8, fb: FuncBuilder) throws {
         fb.emit(Insn.abx(CH_OP_NEW_CLOSURE, a: dst, bx: UInt16(fnId)))
         if let upvals = upvalueTables[fnId] {
@@ -652,7 +872,24 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: dst, b: 1))
 
         case .undefined:
-            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: dst, b: 0))
+            if let local = fb.lookupLocal("undefined") {
+                if local.isBoxed {
+                    fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: dst, b: local.reg))
+                } else if local.reg != dst {
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
+                }
+            } else if let uv = fb.resolveUpvalue("undefined") {
+                if uv.isBoxed {
+                    let cellReg = try fb.allocReg()
+                    fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: cellReg, b: uv.index))
+                    fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: dst, b: cellReg))
+                    fb.nextReg = savedReg
+                } else {
+                    fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: dst, b: uv.index))
+                }
+            } else {
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: dst, b: 0))
+            }
 
         case .this:
             if let tr = fb.derivedThisReg {
@@ -734,16 +971,51 @@ public final class JSCompiler {
             fb.nextReg = savedReg
 
         case .unary(let op, let inner):
+            if op == .deleteOp {
+                switch inner {
+                case .member(let obj, let prop):
+                    try emitExpr(.call(.identifier("__ch_delete"), [obj, .string(prop)]), into: dst, fb: fb)
+                case .index(let obj, let idx):
+                    try emitExpr(.call(.identifier("__ch_delete"), [obj, idx]), into: dst, fb: fb)
+                case .identifier:
+                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: dst, b: 3)) // true
+                default:
+                    let tmp = try fb.allocReg()
+                    try emitExpr(inner, into: tmp, fb: fb)
+                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: dst, b: 3)) // true
+                    fb.nextReg = savedReg
+                }
+                return
+            }
             let r = try fb.allocReg()
             try emitExpr(inner, into: r, fb: fb)
             switch op {
-            case .neg: fb.emit(Insn.abc(CH_OP_NEG, a: dst, b: r))
-            case .not: fb.emit(Insn.abc(CH_OP_NOT, a: dst, b: r))
-            case .typeOf: fb.emit(Insn.abc(CH_OP_TYPEOF, a: dst, b: r))
+            case .neg:
+                fb.emit(Insn.abc(CH_OP_NEG, a: dst, b: r))
+            case .pos:
+                let oneReg = try fb.allocReg()
+                fb.emit(Insn.asbx(CH_OP_LOAD_INT, a: oneReg, sbx: 1))
+                fb.emit(Insn.abc(CH_OP_MUL, a: dst, b: r, c: oneReg))
+            case .not:
+                fb.emit(Insn.abc(CH_OP_NOT, a: dst, b: r))
+            case .bitNot:
+                let negOne = try fb.allocReg()
+                fb.emit(Insn.asbx(CH_OP_LOAD_INT, a: negOne, sbx: -1))
+                fb.emit(Insn.abc(CH_OP_BIT_XOR, a: dst, b: r, c: negOne))
+            case .typeOf:
+                fb.emit(Insn.abc(CH_OP_TYPEOF, a: dst, b: r))
+            case .voidOp:
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: dst, b: 0))
+            case .deleteOp:
+                break
             }
             fb.nextReg = savedReg
 
         case .binary(let op, let lhs, let rhs):
+            if op == .inOp {
+                try emitExpr(.call(.identifier("__ch_in"), [lhs, rhs]), into: dst, fb: fb)
+                return
+            }
             if op == .logicalAnd {
                 try emitExpr(lhs, into: dst, fb: fb)
                 let j = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: dst, sbx: 0))
@@ -826,6 +1098,13 @@ public final class JSCompiler {
                 case .subAssign: CH_OP_SUB
                 case .mulAssign: CH_OP_MUL
                 case .divAssign: CH_OP_DIV
+                case .modAssign: CH_OP_MOD
+                case .bitAndAssign: CH_OP_BIT_AND
+                case .bitOrAssign: CH_OP_BIT_OR
+                case .bitXorAssign: CH_OP_BIT_XOR
+                case .shlAssign: CH_OP_SHL
+                case .shrAssign: CH_OP_SHR
+                case .ushrAssign: CH_OP_USHR
                 case .assign: CH_OP_NOP
                 }
                 fb.emit(Insn.abc(binOp, a: valReg, b: curReg, c: rhsReg))
@@ -877,6 +1156,17 @@ public final class JSCompiler {
             try emitExpr(idx, into: idxReg, fb: fb)
             fb.emit(Insn.abc(CH_OP_GET_ELEM, a: dst, b: objReg, c: idxReg))
             fb.nextReg = savedReg
+
+        case .sequence(let exprs):
+            for (i, e) in exprs.enumerated() {
+                if i == exprs.count - 1 {
+                    try emitExpr(e, into: dst, fb: fb)
+                } else {
+                    let tmp = try fb.allocReg()
+                    try emitExpr(e, into: tmp, fb: fb)
+                    fb.nextReg = savedReg
+                }
+            }
 
         case .call(let callee, let args):
             if case .member(let receiver, let method) = callee {

@@ -3,6 +3,7 @@ import Foundation
 public struct Parser {
     private let tokens: [Token]
     private var pos: Int = 0
+    private var allowIn: Bool = true
 
     public init(_ tokens: [Token]) {
         self.tokens = tokens
@@ -42,6 +43,10 @@ public struct Parser {
             advance()
             return s
         }
+        if current.kind == .kwUndefined {
+            advance()
+            return "undefined"
+        }
         throw CompileError.parseError("Expected \(msg), got \(current.kind)", current.line, current.col)
     }
 
@@ -71,8 +76,12 @@ public struct Parser {
             return try parseIfStmt()
         case .kwWhile:
             return try parseWhileStmt()
+        case .kwDo:
+            return try parseDoWhileStmt()
         case .kwFor:
             return try parseForStmt()
+        case .kwSwitch:
+            return try parseSwitchStmt()
         case .kwBreak:
             advance()
             consumeOptionalSemicolon()
@@ -82,8 +91,9 @@ public struct Parser {
             consumeOptionalSemicolon()
             return .continueStmt
         case .kwReturn:
+            let retLine = current.line
             advance()
-            if current.kind == .semicolon || current.kind == .rBrace || current.kind == .eof {
+            if current.kind == .semicolon || current.kind == .rBrace || current.kind == .eof || current.line != retLine {
                 consumeOptionalSemicolon()
                 return .returnStmt(nil)
             }
@@ -124,12 +134,12 @@ public struct Parser {
             let name = try expectIdent("variable name")
             var initExpr: Expr? = nil
             if match(.assign) {
-                initExpr = try parseExpression()
+                initExpr = try parseAssignment()
             }
             decls.append(.varDecl(name: name, initExpr: initExpr))
         } while match(.comma)
         if consumeSemi { consumeOptionalSemicolon() }
-        return decls.count == 1 ? decls[0] : .block(decls)
+        return decls.count == 1 ? decls[0] : .seq(decls)
     }
 
     private mutating func parseParamList() throws -> [String] {
@@ -200,17 +210,95 @@ public struct Parser {
         return .whileStmt(cond: cond, body: body)
     }
 
+    private mutating func parseDoWhileStmt() throws -> Stmt {
+        advance() // do
+        let body = try parseStatement()
+        try expect(.kwWhile, "'while'")
+        try expect(.lParen, "'('")
+        let cond = try parseExpression()
+        try expect(.rParen, "')'")
+        consumeOptionalSemicolon()
+        return .doWhileStmt(body: body, cond: cond)
+    }
+
+    private mutating func parseSwitchStmt() throws -> Stmt {
+        advance() // switch
+        try expect(.lParen, "'('")
+        let disc = try parseExpression()
+        try expect(.rParen, "')'")
+        try expect(.lBrace, "'{'")
+        var cases: [SwitchCase] = []
+        while current.kind != .rBrace && current.kind != .eof {
+            let test: Expr?
+            if match(.kwCase) {
+                test = try parseExpression()
+                try expect(.colon, "':'")
+            } else if match(.kwDefault) {
+                test = nil
+                try expect(.colon, "':'")
+            } else {
+                throw CompileError.parseError("Expected 'case' or 'default' in switch, got \(current.kind)", current.line, current.col)
+            }
+            var body: [Stmt] = []
+            while current.kind != .kwCase && current.kind != .kwDefault && current.kind != .rBrace && current.kind != .eof {
+                body.append(try parseStatement())
+            }
+            cases.append(SwitchCase(test: test, body: body))
+        }
+        try expect(.rBrace, "'}'")
+        return .switchStmt(discriminant: disc, cases: cases)
+    }
+
     private mutating func parseForStmt() throws -> Stmt {
         advance() // for
         try expect(.lParen, "'('")
         var initStmt: Stmt? = nil
         if !match(.semicolon) {
             if current.kind == .kwLet || current.kind == .kwConst || current.kind == .kwVar {
+                let next1 = peek(1).kind
+                let next2 = peek(2).kind
+                let isSimpleIdent: Bool = {
+                    if case .identifier = next1 { return true }
+                    return next1 == .kwUndefined
+                }()
+                if isSimpleIdent && (next2 == .kwIn || next2 == .identifier("of")) {
+                    advance() // let/const/var
+                    let name = try expectIdent("loop variable")
+                    let isIn = match(.kwIn)
+                    if !isIn { advance() } // 'of'
+                    let iterable = try parseExpression()
+                    try expect(.rParen, "')'")
+                    let body = try parseStatement()
+                    return isIn
+                        ? .forInStmt(isDecl: true, target: .identifier(name), iterable: iterable, body: body)
+                        : .forOfStmt(isDecl: true, target: .identifier(name), iterable: iterable, body: body)
+                }
+                let prevAllowIn = allowIn
+                allowIn = false
                 initStmt = try parseVarDecl(consumeSemi: false)
+                allowIn = prevAllowIn
+                try expect(.semicolon, "';'")
             } else {
-                initStmt = .expr(try parseExpression())
+                let prevAllowIn = allowIn
+                allowIn = false
+                let initExpr = try parseExpression()
+                allowIn = prevAllowIn
+                if match(.kwIn) {
+                    let iterable = try parseExpression()
+                    try expect(.rParen, "')'")
+                    let body = try parseStatement()
+                    return .forInStmt(isDecl: false, target: initExpr, iterable: iterable, body: body)
+                }
+                if case .identifier("of") = current.kind {
+                    advance()
+                    let iterable = try parseExpression()
+                    try expect(.rParen, "')'")
+                    let body = try parseStatement()
+                    return .forOfStmt(isDecl: false, target: initExpr, iterable: iterable, body: body)
+                }
+                initStmt = .expr(initExpr)
+                try expect(.semicolon, "';'")
             }
-            try expect(.semicolon, "';'")
         }
         var cond: Expr? = nil
         if current.kind != .semicolon {
@@ -229,20 +317,37 @@ public struct Parser {
     private mutating func parseTryStmt() throws -> Stmt {
         advance() // try
         let tryBody = try parseBlock()
-        try expect(.kwCatch, "'catch'")
         var catchVar: String? = nil
-        if match(.lParen) {
-            catchVar = try expectIdent("catch variable")
-            try expect(.rParen, "')'")
+        var catchBody: [Stmt]? = nil
+        var finallyBody: [Stmt]? = nil
+        if match(.kwCatch) {
+            if match(.lParen) {
+                catchVar = try expectIdent("catch variable")
+                try expect(.rParen, "')'")
+            }
+            catchBody = try parseBlock()
         }
-        let catchBody = try parseBlock()
-        return .tryCatch(tryBody: tryBody, catchVar: catchVar, catchBody: catchBody)
+        if match(.kwFinally) {
+            finallyBody = try parseBlock()
+        }
+        if catchBody == nil && finallyBody == nil {
+            throw CompileError.parseError("Expected 'catch' or 'finally' after try block", current.line, current.col)
+        }
+        return .tryCatch(tryBody: tryBody, catchVar: catchVar, catchBody: catchBody, finallyBody: finallyBody)
     }
 
     // MARK: - Expressions
 
     private mutating func parseExpression() throws -> Expr {
-        try parseAssignment()
+        let first = try parseAssignment()
+        if current.kind != .comma {
+            return first
+        }
+        var items: [Expr] = [first]
+        while match(.comma) {
+            items.append(try parseAssignment())
+        }
+        return .sequence(items)
     }
 
     private mutating func parseAssignment() throws -> Expr {
@@ -259,6 +364,13 @@ public struct Parser {
         case .minusAssign: op = .subAssign
         case .starAssign: op = .mulAssign
         case .slashAssign: op = .divAssign
+        case .percentAssign: op = .modAssign
+        case .bitAndAssign: op = .bitAndAssign
+        case .bitOrAssign: op = .bitOrAssign
+        case .bitXorAssign: op = .bitXorAssign
+        case .shlAssign: op = .shlAssign
+        case .shrAssign: op = .shrAssign
+        case .ushrAssign: op = .ushrAssign
         default: op = nil
         }
         if let op {
@@ -312,9 +424,9 @@ public struct Parser {
     private mutating func parseTernary() throws -> Expr {
         let cond = try parseNullish()
         if match(.question) {
-            let t = try parseExpression()
+            let t = try parseAssignment()
             try expect(.colon, "':'")
-            let f = try parseTernary()
+            let f = try parseAssignment()
             return .ternary(cond, t, f)
         }
         return cond
@@ -390,6 +502,7 @@ public struct Parser {
             case .gt: advance(); expr = .binary(.gt, expr, try parseShift())
             case .ge: advance(); expr = .binary(.ge, expr, try parseShift())
             case .kwInstanceof: advance(); expr = .binary(.instanceOf, expr, try parseShift())
+            case .kwIn where allowIn: advance(); expr = .binary(.inOp, expr, try parseShift())
             default: return expr
             }
         }
@@ -433,13 +546,25 @@ public struct Parser {
     private mutating func parseUnary() throws -> Expr {
         switch current.kind {
         case .minus: advance(); return .unary(.neg, try parseUnary())
-        case .plus: advance(); return try parseUnary()
+        case .plus: advance(); return .unary(.pos, try parseUnary())
         case .bang: advance(); return .unary(.not, try parseUnary())
+        case .bitNot: advance(); return .unary(.bitNot, try parseUnary())
         case .kwTypeof: advance(); return .unary(.typeOf, try parseUnary())
+        case .kwVoid: advance(); return .unary(.voidOp, try parseUnary())
+        case .kwDelete: advance(); return .unary(.deleteOp, try parseUnary())
         case .plusPlus: advance(); return .update(isPrefix: true, isIncrement: true, target: try parseUnary())
         case .minusMinus: advance(); return .update(isPrefix: true, isIncrement: false, target: try parseUnary())
-        default: return try parsePostfix()
+        default: return try parseExponent()
         }
+    }
+
+    private mutating func parseExponent() throws -> Expr {
+        let lhs = try parsePostfix()
+        if match(.starStar) {
+            let rhs = try parseUnary()
+            return .call(.member(.identifier("Math"), "pow"), [lhs, rhs])
+        }
+        return lhs
     }
 
     private mutating func parsePostfix() throws -> Expr {
@@ -468,7 +593,8 @@ public struct Parser {
                 var args: [Expr] = []
                 if current.kind != .rParen {
                     repeat {
-                        args.append(try parseExpression())
+                        if current.kind == .rParen { break } // trailing comma
+                        args.append(try parseAssignment())
                     } while match(.comma)
                 }
                 try expect(.rParen, "')'")
@@ -484,13 +610,43 @@ public struct Parser {
         switch current.kind {
         case .identifier(let s): advance(); return s
         case .string(let s): advance(); return s
-        case .kwNew: advance(); return "new"
+        case .number(let n):
+            advance()
+            if n.isFinite && abs(n) < 1e15 && n.rounded() == n { return String(Int64(n)) }
+            return String(n)
+        case .kwLet: advance(); return "let"
+        case .kwConst: advance(); return "const"
+        case .kwVar: advance(); return "var"
+        case .kwFunction: advance(); return "function"
         case .kwReturn: advance(); return "return"
-        case .kwClass: advance(); return "class"
-        case .kwCatch: advance(); return "catch"
-        case .kwNull: advance(); return "null"
+        case .kwIf: advance(); return "if"
+        case .kwElse: advance(); return "else"
+        case .kwWhile: advance(); return "while"
+        case .kwDo: advance(); return "do"
+        case .kwFor: advance(); return "for"
+        case .kwSwitch: advance(); return "switch"
+        case .kwCase: advance(); return "case"
+        case .kwDefault: advance(); return "default"
+        case .kwBreak: advance(); return "break"
+        case .kwContinue: advance(); return "continue"
         case .kwTrue: advance(); return "true"
         case .kwFalse: advance(); return "false"
+        case .kwNull: advance(); return "null"
+        case .kwUndefined: advance(); return "undefined"
+        case .kwNew: advance(); return "new"
+        case .kwThis: advance(); return "this"
+        case .kwTypeof: advance(); return "typeof"
+        case .kwVoid: advance(); return "void"
+        case .kwDelete: advance(); return "delete"
+        case .kwIn: advance(); return "in"
+        case .kwThrow: advance(); return "throw"
+        case .kwTry: advance(); return "try"
+        case .kwCatch: advance(); return "catch"
+        case .kwFinally: advance(); return "finally"
+        case .kwClass: advance(); return "class"
+        case .kwExtends: advance(); return "extends"
+        case .kwSuper: advance(); return "super"
+        case .kwInstanceof: advance(); return "instanceof"
         default:
             throw CompileError.parseError("Expected property name, got \(current.kind)", current.line, current.col)
         }
@@ -525,7 +681,8 @@ public struct Parser {
             var args: [Expr] = []
             if current.kind != .rParen {
                 repeat {
-                    args.append(try parseExpression())
+                    if current.kind == .rParen { break }
+                    args.append(try parseAssignment())
                 } while match(.comma)
             }
             try expect(.rParen, "')'")
@@ -544,7 +701,11 @@ public struct Parser {
             if current.kind != .rBracket {
                 repeat {
                     if current.kind == .rBracket { break } // trailing comma
-                    elems.append(try parseExpression())
+                    if current.kind == .comma {
+                        elems.append(.undefined) // elision [,]
+                        continue
+                    }
+                    elems.append(try parseAssignment())
                 } while match(.comma)
             }
             try expect(.rBracket, "']'")
@@ -556,8 +717,13 @@ public struct Parser {
                 repeat {
                     if current.kind == .rBrace { break } // trailing comma
                     let key = try parsePropertyName()
-                    if match(.colon) {
-                        let val = try parseExpression()
+                    if current.kind == .lParen {
+                        // Object method shorthand: `{ m(a, b) { ... } }`
+                        let params = try parseParamList()
+                        let body = try parseBlock()
+                        entries.append((key, .functionExpr(name: key, params: params, body: body)))
+                    } else if match(.colon) {
+                        let val = try parseAssignment()
                         entries.append((key, val))
                     } else {
                         entries.append((key, .identifier(key)))
@@ -583,7 +749,8 @@ public struct Parser {
             if match(.lParen) {
                 if current.kind != .rParen {
                     repeat {
-                        args.append(try parseExpression())
+                        if current.kind == .rParen { break }
+                        args.append(try parseAssignment())
                     } while match(.comma)
                 }
                 try expect(.rParen, "')'")

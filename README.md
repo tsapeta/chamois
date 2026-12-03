@@ -21,9 +21,37 @@ A Swift-native JavaScript engine with ahead-of-time (AOT) bytecode and selective
 ## Building & Testing
 
 ```bash
+# Unit tests (interpreter, C11 AOT with Clang UBSan, and gcStress)
 swift test
+
+# Benchmarks (release mode)
 swift run -c release chamois-bench
 swift run -c release chamois-bench --ibex3 --median
 swift run -c release chamois-bench --json
 swift run -c release chamois-bench --app-seam
 ```
+
+## Test262 Conformance Suite
+
+Fetch a pinned checkout of `tc39/test262` into `.test262/` (git-ignored) and run the parallel `chamois-test262` runner:
+
+```bash
+# 1. Clone pinned tc39/test262 into .test262/ (one-time setup)
+./scripts/fetch-test262.sh
+
+# 2. Run the default suites (built-ins/JSON, language/types, built-ins/Math)
+swift run -c release chamois-test262
+
+# 3. Run specific suites, filter by path, or inspect failing tests
+swift run -c release chamois-test262 \
+  --suite built-ins/JSON \
+  --suite language/types \
+  --suite built-ins/Math \
+  --suite language/statements \
+  --suite language/expressions \
+  --failures 20
+
+swift run -c release chamois-test262 --suite built-ins/JSON --filter parse --samples 15
+```
+
+Runner options: `--suite <path>` (repeatable), `--filter <substring>`, `--failures <n>` (top clustered failure reasons), `--samples <n>` (sample failing test paths), `--aot` (compile each test via C11 AOT), `--fuel <n>` (per-test instruction budget, default `5000000`), and `--root <dir>` (default `.test262`).

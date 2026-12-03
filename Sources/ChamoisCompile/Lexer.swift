@@ -7,9 +7,9 @@ public enum TokenKind: Equatable, Sendable {
 
     // Keywords
     case kwLet, kwConst, kwVar, kwFunction, kwReturn
-    case kwIf, kwElse, kwWhile, kwFor, kwBreak, kwContinue
+    case kwIf, kwElse, kwWhile, kwDo, kwFor, kwSwitch, kwCase, kwDefault, kwBreak, kwContinue
     case kwTrue, kwFalse, kwNull, kwUndefined
-    case kwNew, kwThis, kwTypeof, kwThrow, kwTry, kwCatch
+    case kwNew, kwThis, kwTypeof, kwVoid, kwDelete, kwIn, kwThrow, kwTry, kwCatch, kwFinally
     case kwClass, kwExtends, kwSuper, kwInstanceof
 
     // Punctuation
@@ -17,12 +17,13 @@ public enum TokenKind: Equatable, Sendable {
     case comma, dot, semicolon, colon, question, arrow
 
     // Operators
-    case plus, minus, star, slash, percent
+    case plus, minus, star, starStar, slash, percent
     case plusPlus, minusMinus
-    case assign, plusAssign, minusAssign, starAssign, slashAssign
+    case assign, plusAssign, minusAssign, starAssign, slashAssign, percentAssign
+    case bitAndAssign, bitOrAssign, bitXorAssign, shlAssign, shrAssign, ushrAssign
     case eq, neq, strictEq, strictNeq
     case lt, le, gt, ge
-    case andAnd, orOr, nullish, bang
+    case andAnd, orOr, nullish, bang, bitNot
     case bitAnd, bitOr, bitXor, shl, shr, ushr
 
     case eof
@@ -141,12 +142,15 @@ public struct Lexer {
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .minusAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .minus, line: startLine, col: startCol)) }
             case 42: // '*'
-                if peek() == 61 { advance(); tokens.append(Token(kind: .starAssign, line: startLine, col: startCol)) }
+                if peek() == 42 { advance(); tokens.append(Token(kind: .starStar, line: startLine, col: startCol)) }
+                else if peek() == 61 { advance(); tokens.append(Token(kind: .starAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .star, line: startLine, col: startCol)) }
             case 47: // '/'
                 if peek() == 61 { advance(); tokens.append(Token(kind: .slashAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .slash, line: startLine, col: startCol)) }
-            case 37: tokens.append(Token(kind: .percent, line: startLine, col: startCol))
+            case 37: // '%'
+                if peek() == 61 { advance(); tokens.append(Token(kind: .percentAssign, line: startLine, col: startCol)) }
+                else { tokens.append(Token(kind: .percent, line: startLine, col: startCol)) }
             case 61: // '='
                 if peek() == 62 { advance(); tokens.append(Token(kind: .arrow, line: startLine, col: startCol)) }
                 else if peek() == 61 {
@@ -164,14 +168,25 @@ public struct Lexer {
                 } else {
                     tokens.append(Token(kind: .bang, line: startLine, col: startCol))
                 }
+            case 126: // '~'
+                tokens.append(Token(kind: .bitNot, line: startLine, col: startCol))
             case 60: // '<'
-                if peek() == 60 { advance(); tokens.append(Token(kind: .shl, line: startLine, col: startCol)) }
+                if peek() == 60 {
+                    advance()
+                    if peek() == 61 { advance(); tokens.append(Token(kind: .shlAssign, line: startLine, col: startCol)) }
+                    else { tokens.append(Token(kind: .shl, line: startLine, col: startCol)) }
+                }
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .le, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .lt, line: startLine, col: startCol)) }
             case 62: // '>'
                 if peek() == 62 {
                     advance()
-                    if peek() == 62 { advance(); tokens.append(Token(kind: .ushr, line: startLine, col: startCol)) }
+                    if peek() == 62 {
+                        advance()
+                        if peek() == 61 { advance(); tokens.append(Token(kind: .ushrAssign, line: startLine, col: startCol)) }
+                        else { tokens.append(Token(kind: .ushr, line: startLine, col: startCol)) }
+                    }
+                    else if peek() == 61 { advance(); tokens.append(Token(kind: .shrAssign, line: startLine, col: startCol)) }
                     else { tokens.append(Token(kind: .shr, line: startLine, col: startCol)) }
                 } else if peek() == 61 {
                     advance(); tokens.append(Token(kind: .ge, line: startLine, col: startCol))
@@ -180,12 +195,15 @@ public struct Lexer {
                 }
             case 38: // '&'
                 if peek() == 38 { advance(); tokens.append(Token(kind: .andAnd, line: startLine, col: startCol)) }
+                else if peek() == 61 { advance(); tokens.append(Token(kind: .bitAndAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .bitAnd, line: startLine, col: startCol)) }
             case 124: // '|'
                 if peek() == 124 { advance(); tokens.append(Token(kind: .orOr, line: startLine, col: startCol)) }
+                else if peek() == 61 { advance(); tokens.append(Token(kind: .bitOrAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .bitOr, line: startLine, col: startCol)) }
             case 94: // '^'
-                tokens.append(Token(kind: .bitXor, line: startLine, col: startCol))
+                if peek() == 61 { advance(); tokens.append(Token(kind: .bitXorAssign, line: startLine, col: startCol)) }
+                else { tokens.append(Token(kind: .bitXor, line: startLine, col: startCol)) }
             default:
                 throw CompileError.lexError("Unexpected character '\(UnicodeScalar(ch))'", startLine, startCol)
             }
@@ -194,11 +212,17 @@ public struct Lexer {
 
     private mutating func skipWhitespaceAndComments() {
         while let ch = peek() {
-            if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 11 || ch == 12 {
                 advance()
+            } else if ch == 0xC2 && peek(1) == 0xA0 { // NBSP \u00A0
+                advance(); advance()
+            } else if ch == 0xEF && peek(1) == 0xBB && peek(2) == 0xBF { // BOM \uFEFF
+                advance(); advance(); advance()
+            } else if ch == 0xE2 && peek(1) == 0x80 && (peek(2) == 0xA8 || peek(2) == 0xA9) { // LS/PS
+                advance(); advance(); advance(); line += 1; col = 1
             } else if ch == 47 && peek(1) == 47 { // //
                 advance(); advance()
-                while let c = peek(), c != 10 { advance() }
+                while let c = peek(), c != 10 && c != 13 { advance() }
             } else if ch == 47 && peek(1) == 42 { // /*
                 advance(); advance()
                 while !isEOF {
@@ -218,29 +242,94 @@ public struct Lexer {
         let start = idx
         let startLine = line
         let startCol = col
-        if peek() == 48 && (peek(1) == 120 || peek(1) == 88) { // 0x / 0X
-            advance(); advance()
-            let hexStart = idx
-            while let c = peek(), isHexDigit(c) { advance() }
-            let hexStr = String(decoding: bytes[hexStart..<idx], as: UTF8.self)
-            guard let v = UInt64(hexStr, radix: 16) else {
-                throw CompileError.lexError("Invalid hex literal", startLine, startCol)
+        if peek() == 48, let next = peek(1) {
+            if next == 120 || next == 88 { // 0x / 0X
+                advance(); advance()
+                var acc: Double = 0
+                var count = 0
+                while let c = peek() {
+                    if c == 95 { advance(); continue }
+                    guard let d = hexVal(c) else { break }
+                    advance()
+                    acc = acc * 16.0 + Double(d)
+                    count += 1
+                }
+                guard count > 0 else {
+                    throw CompileError.lexError("Invalid hex literal", startLine, startCol)
+                }
+                return acc
+            } else if next == 98 || next == 66 { // 0b / 0B
+                advance(); advance()
+                var acc: Double = 0
+                var count = 0
+                while let c = peek() {
+                    if c == 95 { advance(); continue }
+                    guard c == 48 || c == 49 else { break }
+                    advance()
+                    acc = acc * 2.0 + Double(c - 48)
+                    count += 1
+                }
+                guard count > 0 else {
+                    throw CompileError.lexError("Invalid binary literal", startLine, startCol)
+                }
+                return acc
+            } else if next == 111 || next == 79 { // 0o / 0O
+                advance(); advance()
+                var acc: Double = 0
+                var count = 0
+                while let c = peek() {
+                    if c == 95 { advance(); continue }
+                    guard c >= 48 && c <= 55 else { break }
+                    advance()
+                    acc = acc * 8.0 + Double(c - 48)
+                    count += 1
+                }
+                guard count > 0 else {
+                    throw CompileError.lexError("Invalid octal literal", startLine, startCol)
+                }
+                return acc
             }
-            return Double(v)
         }
-        while let c = peek(), isDigit(c) { advance() }
-        if peek() == 46 && peek(1).map(isDigit) == true {
+        while let c = peek(), isDigit(c) || c == 95 { advance() }
+        if peek() == 46 {
             advance()
-            while let c = peek(), isDigit(c) { advance() }
+            while let c = peek(), isDigit(c) || c == 95 { advance() }
         }
         if let e = peek(), e == 101 || e == 69 {
             advance()
             if let s = peek(), s == 43 || s == 45 { advance() }
-            while let c = peek(), isDigit(c) { advance() }
+            while let c = peek(), isDigit(c) || c == 95 { advance() }
         }
-        let s = String(decoding: bytes[start..<idx], as: UTF8.self)
+        let s = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
         guard let val = Double(s) else {
             throw CompileError.lexError("Invalid number '\(s)'", startLine, startCol)
+        }
+        return val
+    }
+
+    private func hexVal(_ b: UInt8) -> Int? {
+        if b >= 48 && b <= 57 { return Int(b - 48) }
+        if b >= 65 && b <= 70 { return Int(b - 55) }
+        if b >= 97 && b <= 102 { return Int(b - 87) }
+        return nil
+    }
+
+    private func appendCodePoint(_ cp: UInt32, to out: inout [UInt8]) {
+        if let scalar = UnicodeScalar(cp) {
+            out.append(contentsOf: String(scalar).utf8)
+        } else {
+            out.append(contentsOf: [0xEF, 0xBF, 0xBD])
+        }
+    }
+
+    private mutating func readHexDigits(_ count: Int, line: Int, col: Int) throws -> UInt32 {
+        var val: UInt32 = 0
+        for _ in 0..<count {
+            guard let b = peek(), let d = hexVal(b) else {
+                throw CompileError.lexError("Invalid hex escape", line, col)
+            }
+            advance()
+            val = (val << 4) | UInt32(d)
         }
         return val
     }
@@ -262,13 +351,55 @@ public struct Lexer {
                 }
                 advance()
                 switch esc {
+                case 10: break // line continuation \LF
+                case 13: if peek() == 10 { advance() } // line continuation \CRLF
                 case 110: out.append(10) // \n
                 case 114: out.append(13) // \r
                 case 116: out.append(9)  // \t
+                case 98: out.append(8)   // \b
+                case 102: out.append(12) // \f
+                case 118: out.append(11) // \v
                 case 92: out.append(92)
                 case 39: out.append(39)
                 case 34: out.append(34)
                 case 48: out.append(0)
+                case 120: // \xHH
+                    let cp = try readHexDigits(2, line: startLine, col: startCol)
+                    appendCodePoint(cp, to: &out)
+                case 117: // \uXXXX or \u{...}
+                    if peek() == 123 { // {
+                        advance()
+                        var cp: UInt32 = 0
+                        var cnt = 0
+                        while let b = peek(), b != 125 {
+                            guard let d = hexVal(b) else {
+                                throw CompileError.lexError("Invalid unicode escape", startLine, startCol)
+                            }
+                            advance()
+                            cp = (cp << 4) | UInt32(d)
+                            cnt += 1
+                            if cp > 0x10FFFF {
+                                throw CompileError.lexError("Unicode code point out of range", startLine, startCol)
+                            }
+                        }
+                        guard cnt > 0 && peek() == 125 else {
+                            throw CompileError.lexError("Unterminated unicode escape", startLine, startCol)
+                        }
+                        advance()
+                        appendCodePoint(cp, to: &out)
+                    } else {
+                        var cp = try readHexDigits(4, line: startLine, col: startCol)
+                        if cp >= 0xD800 && cp <= 0xDBFF, peek() == 92 && peek(1) == 117 {
+                            let savedIdx = idx, savedLine = line, savedCol = col
+                            advance(); advance()
+                            if let lo = try? readHexDigits(4, line: startLine, col: startCol), lo >= 0xDC00 && lo <= 0xDFFF {
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                            } else {
+                                idx = savedIdx; line = savedLine; col = savedCol
+                            }
+                        }
+                        appendCodePoint(cp, to: &out)
+                    }
                 default: out.append(esc)
                 }
             } else {
@@ -358,7 +489,11 @@ public struct Lexer {
         case "if": return .kwIf
         case "else": return .kwElse
         case "while": return .kwWhile
+        case "do": return .kwDo
         case "for": return .kwFor
+        case "switch": return .kwSwitch
+        case "case": return .kwCase
+        case "default": return .kwDefault
         case "break": return .kwBreak
         case "continue": return .kwContinue
         case "true": return .kwTrue
@@ -368,9 +503,13 @@ public struct Lexer {
         case "new": return .kwNew
         case "this": return .kwThis
         case "typeof": return .kwTypeof
+        case "void": return .kwVoid
+        case "delete": return .kwDelete
+        case "in": return .kwIn
         case "throw": return .kwThrow
         case "try": return .kwTry
         case "catch": return .kwCatch
+        case "finally": return .kwFinally
         case "class": return .kwClass
         case "extends": return .kwExtends
         case "super": return .kwSuper

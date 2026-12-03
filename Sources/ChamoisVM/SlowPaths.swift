@@ -140,17 +140,24 @@ extension JSVM {
         ops.getProp = { state, objRaw, localAtomId, ic, outVal in
             let vm = recoverVM(state)
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
+            vm.hasPendingJSException = false
             do {
                 let val = try vm.getPropertyThrowing(JSValue(raw: objRaw), atomId: atomId, ic: ic)
                 outVal!.pointee = val.raw
                 return CH_DISPATCH_OK
             } catch VMError.jsException(let msg) {
-                if let s = try? vm.allocString(msg) { state!.pointee.exception = s.raw }
+                if vm.hasPendingJSException {
+                    vm.hasPendingJSException = false
+                } else if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
+                    state!.pointee.exception = errVal.raw
+                }
+                vm.syncToC()
                 return CH_DISPATCH_THROW
             } catch VMError.outOfMemory, HeapError.outOfMemory {
                 return CH_DISPATCH_OOM
             } catch {
                 if let s = try? vm.allocString(String(describing: error)) { state!.pointee.exception = s.raw }
+                vm.syncToC()
                 return CH_DISPATCH_THROW
             }
         }
@@ -176,18 +183,22 @@ extension JSVM {
                 outVal!.pointee = vm.getProperty(obj, atomId: atom).raw
                 return CH_DISPATCH_OK
             }
-            if obj.isString, let n = key.asNumber, let buf = vm.readStringBytes(obj) {
+            if obj.isString, let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n, let buf = vm.readStringBytes(obj), n < Double(buf.count) {
                 let i = Int(n)
-                if i >= 0 && i < buf.count {
-                    do {
-                        var byte = buf[i]
-                        let ch = try withUnsafeBufferPointer(to: &byte) { try vm.allocStringInline(bytes: $0) }
-                        outVal!.pointee = ch.raw
-                        return CH_DISPATCH_OK
-                    } catch {
-                        return CH_DISPATCH_OOM
-                    }
+                do {
+                    var byte = buf[i]
+                    let ch = try withUnsafeBufferPointer(to: &byte) { try vm.allocStringInline(bytes: $0) }
+                    outVal!.pointee = ch.raw
+                    return CH_DISPATCH_OK
+                } catch {
+                    return CH_DISPATCH_OOM
                 }
+            }
+            if obj.isObject || obj.isClosure {
+                let keyStr = vm.toDisplayString(key)
+                let atom = vm.internAtom(keyStr)
+                outVal!.pointee = vm.getProperty(obj, atomId: atom).raw
+                return CH_DISPATCH_OK
             }
             outVal!.pointee = CH_ETAG_UNDEFINED
             return CH_DISPATCH_OK
@@ -225,7 +236,7 @@ extension JSVM {
                 }
             }
             // Handle Array growth / PackedDouble -> PackedSV transition on indexed write
-            if obj.isObject, let ptr = obj.asPtr, !ptr.isNull, let kd = key.asNumber, kd >= 0 {
+            if obj.isObject, let ptr = obj.asPtr, !ptr.isNull, let kd = key.asNumber, kd.isFinite, kd >= 0, kd < Double(1 << 22), trunc(kd) == kd {
                 let idx = Int(kd)
                 let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
                 if UInt32(hdr.kind) == CH_CELL_ARRAY {
@@ -257,6 +268,16 @@ extension JSVM {
                     } catch {
                         return CH_DISPATCH_OOM
                     }
+                }
+            }
+            if obj.isObject || obj.isClosure {
+                let keyStr = vm.toDisplayString(key)
+                let atom = vm.internAtom(keyStr)
+                do {
+                    try vm.setProperty(obj, atomId: atom, value: val)
+                    return CH_DISPATCH_OK
+                } catch {
+                    return CH_DISPATCH_OOM
                 }
             }
             return CH_DISPATCH_OK
@@ -341,6 +362,7 @@ extension JSVM {
         ops.callNative = { state, calleeRaw, thisRaw, argsPtr, argc, outRet in
             let vm = recoverVM(state)
             vm.syncFromC()
+            vm.hasPendingJSException = false
             let count = Int(argc)
             do {
                 let ret: JSValue
@@ -363,9 +385,12 @@ extension JSVM {
                 outRet!.pointee = ret.raw
                 return CH_DISPATCH_OK
             } catch VMError.jsException(let msg) {
-                if let s = try? vm.allocString(msg) {
-                    state!.pointee.exception = s.raw
+                if vm.hasPendingJSException {
+                    vm.hasPendingJSException = false
+                } else if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
+                    state!.pointee.exception = errVal.raw
                 }
+                vm.syncToC()
                 return CH_DISPATCH_THROW
             } catch VMError.outOfMemory, HeapError.outOfMemory {
                 return CH_DISPATCH_OOM
@@ -373,6 +398,7 @@ extension JSVM {
                 if let s = try? vm.allocString(String(describing: error)) {
                     state!.pointee.exception = s.raw
                 }
+                vm.syncToC()
                 return CH_DISPATCH_THROW
             }
         }
@@ -380,6 +406,7 @@ extension JSVM {
         ops.construct = { state, calleeRaw, argsPtr, argc, outRet in
             let vm = recoverVM(state)
             vm.syncFromC()
+            vm.hasPendingJSException = false
             let count = Int(argc)
             do {
                 let ret: JSValue
@@ -399,12 +426,21 @@ extension JSVM {
                 vm.syncToC()
                 outRet!.pointee = ret.raw
                 return CH_DISPATCH_OK
+            } catch VMError.jsException(let msg) {
+                if vm.hasPendingJSException {
+                    vm.hasPendingJSException = false
+                } else if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
+                    state!.pointee.exception = errVal.raw
+                }
+                vm.syncToC()
+                return CH_DISPATCH_THROW
             } catch VMError.outOfMemory, HeapError.outOfMemory {
                 return CH_DISPATCH_OOM
             } catch {
                 if let s = try? vm.allocString(String(describing: error)) {
                     state!.pointee.exception = s.raw
                 }
+                vm.syncToC()
                 return CH_DISPATCH_THROW
             }
         }
@@ -435,6 +471,7 @@ extension JSVM {
         ops.callNativeId = { state, fnId, thisRaw, argsPtr, argc, outRet in
             let vm = recoverVM(state)
             vm.syncFromC()
+            vm.hasPendingJSException = false
             let count = Int(argc)
             do {
                 let ret: JSValue
@@ -457,12 +494,18 @@ extension JSVM {
                 outRet!.pointee = ret.raw
                 return CH_DISPATCH_OK
             } catch VMError.jsException(let msg) {
-                if let s = try? vm.allocString(msg) { state!.pointee.exception = s.raw }
+                if vm.hasPendingJSException {
+                    vm.hasPendingJSException = false
+                } else if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
+                    state!.pointee.exception = errVal.raw
+                }
+                vm.syncToC()
                 return CH_DISPATCH_THROW
             } catch VMError.outOfMemory, HeapError.outOfMemory {
                 return CH_DISPATCH_OOM
             } catch {
                 if let s = try? vm.allocString(String(describing: error)) { state!.pointee.exception = s.raw }
+                vm.syncToC()
                 return CH_DISPATCH_THROW
             }
         }

@@ -792,4 +792,98 @@ struct ChamoisTests {
         #expect(stressVal.asNumber == 32.0)
         #expect(stressVm.heap.minorGCs > 20)
     }
+
+    @Test("ES language constructs (switch, do-while, for-in/of, delete, in, try-finally, Errors, Function.call/apply/bind, Math) pass interpreter, AOT UBSan, and GC stress")
+    func test262Phase1LanguageAndBuiltins() throws {
+        let script = """
+            // 1. switch with fallthrough & break
+            function classify(x) {
+                let out = "";
+                switch (x) {
+                    case 1:
+                    case 2:
+                        out += "low";
+                        break;
+                    case 3:
+                        out += "mid-";
+                    default:
+                        out += "end";
+                }
+                return out;
+            }
+            if (classify(1) !== "low" || classify(2) !== "low" || classify(3) !== "mid-end" || classify(9) !== "end") throw "switch";
+
+            // 2. do-while & compound assigns & comma sequence & unary ops
+            let dw = 0, acc = 1;
+            do {
+                dw += 1;
+                acc <<= 1;
+            } while (dw < 4);
+            if (dw !== 4 || acc !== 16 || (~0) !== -1 || void 42 !== undefined || (1, 2, 3) !== 3) throw "dowhile";
+
+            // 3. try/catch/finally & Error hierarchy & instanceof
+            let fin = 0;
+            let caughtType = false;
+            try {
+                try {
+                    JSON.parse("{bad");
+                } finally {
+                    fin += 1;
+                }
+            } catch (e) {
+                caughtType = (e instanceof SyntaxError) && (e instanceof Error) && (e.constructor === SyntaxError);
+            }
+            if (!caughtType || fin !== 1) throw "errors";
+
+            // 4. Function properties, prototype, call/apply/bind
+            function Greeter(prefix) { this.prefix = prefix; }
+            Greeter.tag = "v1";
+            Greeter.prototype.say = function(who) { return this.prefix + ":" + who; };
+            const g = new Greeter("hi");
+            const bound = g.say.bind(g, "world");
+            if (Greeter.tag !== "v1" || g.say.call({ prefix: "yo" }, "js") !== "yo:js" || g.say.apply(g, ["all"]) !== "hi:all" || bound() !== "hi:world") {
+                throw "fn";
+            }
+
+            // 5. delete, in, for-in, for-of
+            const obj = { a: 1, b: 2, c: 3 };
+            if (!("b" in obj)) throw "in1";
+            delete obj.b;
+            if (("b" in obj) || obj.hasOwnProperty("b")) throw "del";
+            let keys = "";
+            for (var k in obj) keys += k;
+            if (keys !== "ac") throw "forin:" + keys;
+            let sum = 0;
+            for (const v of [10, 20, 30]) sum += v;
+            if (sum !== 60) throw "forof";
+
+            // 6. Object.prototype.toString, Array-like map/join, Math edge cases
+            if (Object.prototype.toString.call([1]) !== "[object Array]" || Object.prototype.toString.call(null) !== "[object Null]") throw "toString";
+            const joined = Array.prototype.map.call({ 0: "a", 1: "b", length: 2 }, String).join("-");
+            if (joined !== "a-b") throw "arraylike";
+            if (!Number.isNaN(Math.pow(1, Infinity)) || Math.round(0.49999999999999994) !== 0 || Math.clz32(1) !== 31 || Math.hypot(3, 4) !== 5) throw "math";
+
+            // 7. Non-constructor throws TypeError
+            let ctorErr = false;
+            try { new Math.abs(); } catch (e) { ctorErr = (e instanceof TypeError); }
+            if (!ctorErr) throw "notctor";
+
+            100;
+            """
+
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script)
+        #expect(interpVal.asNumber == 100.0)
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        _ = aotLib
+        #expect(aotVal.asNumber == 100.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVal.asNumber == 100.0)
+        #expect(stressVm.heap.minorGCs > 10)
+    }
 }

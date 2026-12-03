@@ -39,6 +39,8 @@ Chamois is a zero-JIT, Swift-native JavaScript engine (Swift 6.0, macOS 14+ / iO
   - `Ibex3Suite.swift`: Exact `expo/ibex3` benchmark workloads (`--ibex3 --median`, optional `--filter <id>` and `--profile`).
   - `JsonBenchSuite.swift`: Standalone `JSON.parse` and `JSON.stringify` benchmark suite (`--json`).
   - `AppSeamSuite.swift`: Real-world Swift <-> JS timeline hydration and 1 MiB binary frame seam benchmarks (`--app-seam`).
+- `Sources/ChamoisTest262/main.swift`: Parallel Test262 conformance runner (`--suite`, `--filter`, `--failures`, `--samples`, `--aot`, `--fuel`).
+- `scripts/fetch-test262.sh`: Clones pinned `tc39/test262` checkout into `.test262/` (git-ignored).
 - `Tests/ChamoisTests/ChamoisTests.swift`: Swift Testing suite covering interpreter, AOT parity, UBSan, `gcStress`, Swift classes, seam types, and JSON.
 
 ## Build, Test, and Benchmark Commands
@@ -50,6 +52,15 @@ swift build -c release
 
 # Run the full test suite (includes Clang UBSan and gcStress = true)
 swift test
+
+# Test262 conformance suite (one-time clone into .test262/)
+./scripts/fetch-test262.sh
+# Default suites: built-ins/JSON, language/types, built-ins/Math
+swift run -c release chamois-test262
+# Custom suites, substring filter, failure clusters, sample failures, or AOT mode
+swift run -c release chamois-test262 --suite built-ins/JSON --suite language/types --suite built-ins/Math --suite language/statements --suite language/expressions --failures 20
+swift run -c release chamois-test262 --suite built-ins/JSON --filter parse --samples 15 --fuel 5000000
+swift run -c release chamois-test262 --suite built-ins/Math --filter abs --aot
 
 # Benchmarks (always run in release mode)
 swift run -c release chamois-bench

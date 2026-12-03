@@ -213,12 +213,6 @@ extension JSVM {
         return false
     }
 
-    private func isArrayValue(_ v: JSValue) -> Bool {
-        guard v.isObject, let ptr = v.asPtr, !ptr.isNull else { return false }
-        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-        return UInt32(hdr.kind) == CH_CELL_ARRAY
-    }
-
     private func computeJsonSpace(_ space: JSValue) -> String {
         if let n = space.asNumber, n.isFinite {
             let count = min(max(Int(n), 0), 10)
