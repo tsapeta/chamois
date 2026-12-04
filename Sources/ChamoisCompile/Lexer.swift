@@ -172,12 +172,14 @@ public struct Token: Equatable, Sendable {
     public let line: Int
     public let col: Int
     public let escaped: Bool
+    public let legacyStrictError: Bool
 
-    public init(kind: TokenKind, line: Int, col: Int, escaped: Bool = false) {
+    public init(kind: TokenKind, line: Int, col: Int, escaped: Bool = false, legacyStrictError: Bool = false) {
         self.kind = kind
         self.line = line
         self.col = col
         self.escaped = escaped
+        self.legacyStrictError = legacyStrictError
     }
 }
 
@@ -332,15 +334,15 @@ public struct Lexer {
 
             // Numbers & BigInt literals
             if isDigit(ch) || (ch == 46 /* '.' */ && peek(1).map(isDigit) == true) {
-                let kind = try readNumberOrBigInt()
-                tokens.append(Token(kind: kind, line: startLine, col: startCol))
+                let (kind, legacyStrict) = try readNumberOrBigInt()
+                tokens.append(Token(kind: kind, line: startLine, col: startCol, legacyStrictError: legacyStrict))
                 continue
             }
 
             // Strings
             if ch == 34 /* '"' */ || ch == 39 /* '\'' */ {
-                let (str, hadEscape) = try readString(quote: ch)
-                tokens.append(Token(kind: .string(str), line: startLine, col: startCol, escaped: hadEscape))
+                let (str, hadEscape, legacyStrict) = try readString(quote: ch)
+                tokens.append(Token(kind: .string(str), line: startLine, col: startCol, escaped: hadEscape, legacyStrictError: legacyStrict))
                 continue
             }
 
@@ -574,7 +576,7 @@ public struct Lexer {
         }
     }
 
-    private mutating func readNumberOrBigInt() throws -> TokenKind {
+    private mutating func readNumberOrBigInt() throws -> (TokenKind, Bool) {
         let start = idx
         let startLine = line
         let startCol = col
@@ -604,10 +606,10 @@ public struct Lexer {
                     let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
                     advance()
                     try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                    return .bigInt(lit)
+                    return (.bigInt(lit), false)
                 }
                 try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                return .number(acc)
+                return (.number(acc), false)
             } else if next == 98 || next == 66 { // 0b / 0B
                 advance(); advance()
                 var acc: Double = 0
@@ -633,10 +635,10 @@ public struct Lexer {
                     let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
                     advance()
                     try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                    return .bigInt(lit)
+                    return (.bigInt(lit), false)
                 }
                 try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                return .number(acc)
+                return (.number(acc), false)
             } else if next == 111 || next == 79 { // 0o / 0O
                 advance(); advance()
                 var acc: Double = 0
@@ -662,10 +664,10 @@ public struct Lexer {
                     let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
                     advance()
                     try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                    return .bigInt(lit)
+                    return (.bigInt(lit), false)
                 }
                 try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                return .number(acc)
+                return (.number(acc), false)
             } else if next == 95 { // 0_1 is always invalid
                 throw CompileError.lexError("Invalid numeric separator after leading zero", startLine, startCol)
             } else if isDigit(next) {
@@ -686,10 +688,13 @@ public struct Lexer {
                     isOctal = false
                 }
                 if isOctal {
+                    if peek() == 110 {
+                        throw CompileError.lexError("Invalid BigInt literal with leading zero", startLine, startCol)
+                    }
                     try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                    return .number(octVal)
+                    return (.number(octVal), true)
                 }
-                // Fall through to parse decimal/float from `start`
+                // Fall through to parse decimal/float from `start` (non-octal decimal integer `08`/`09` is also disallowed in strict mode)
                 idx = start; line = startLine; col = startCol
             }
         }
@@ -720,7 +725,7 @@ public struct Lexer {
             let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
             advance()
             try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-            return .bigInt(lit)
+            return (.bigInt(lit), false)
         }
 
         if peek() == 46 { // '.'
@@ -774,7 +779,7 @@ public struct Lexer {
         guard let val = Double(s) else {
             throw CompileError.lexError("Invalid number '\(s)'", startLine, startCol)
         }
-        return .number(val)
+        return (.number(val), startsWithZero && intDigits > 1)
     }
 
     private func hexVal(_ b: UInt8) -> Int? {
@@ -860,6 +865,37 @@ public struct Lexer {
              .kwTrue, .kwFalse, .kwNull, .kwUndefined, .kwThis,
              .rBracket, .plusPlus, .minusMinus:
             return true
+        case .rBrace:
+            // If matching '{' started an object literal / expression, '/' is division, not a regex
+            var depth = 0
+            var i = tokens.count - 1
+            while i >= 0 {
+                if tokens[i].kind == .rBrace { depth += 1 }
+                else if tokens[i].kind == .lBrace {
+                    depth -= 1
+                    if depth == 0 {
+                        if i == 0 { return false }
+                        switch tokens[i - 1].kind {
+                        case .lParen, .lBracket, .comma, .colon, .question, .arrow,
+                             .assign, .plusAssign, .minusAssign, .starAssign, .slashAssign,
+                             .percentAssign, .starStarAssign, .bitAndAssign, .bitOrAssign, .bitXorAssign,
+                             .shlAssign, .shrAssign, .ushrAssign, .andAndAssign, .orOrAssign, .nullishAssign,
+                             .plus, .minus, .star, .slash, .percent, .starStar,
+                             .eq, .neq, .strictEq, .strictNeq, .lt, .le, .gt, .ge,
+                             .andAnd, .orOr, .nullish, .bitAnd, .bitOr, .bitXor, .shl, .shr, .ushr,
+                             .bang, .bitNot, .ellipsis,
+                             .kwReturn, .kwThrow, .kwCase, .kwTypeof, .kwVoid, .kwDelete, .kwIn, .kwInstanceof, .kwNew:
+                            return true
+                        case .identifier(let kw) where !tokens[i - 1].escaped && (kw == "yield" || kw == "await" || kw == "of"):
+                            return true
+                        default:
+                            return false
+                        }
+                    }
+                }
+                i -= 1
+            }
+            return false
         case .rParen:
             // If matching '(' was preceded by `if`, `while`, `for`, or `with`, then `/` starts a regex
             var depth = 0
@@ -938,7 +974,7 @@ public struct Lexer {
         return (pattern, flags)
     }
 
-    private mutating func readEscapeSequence(into out: inout [UInt8], startLine: Int, startCol: Int, isTemplate: Bool) throws {
+    private mutating func readEscapeSequence(into out: inout [UInt8], startLine: Int, startCol: Int, isTemplate: Bool, legacyStrictError: inout Bool) throws {
         // Leading '\' already consumed
         if isLineSepAt(idx) {
             idx += 3; line += 1; col = 1
@@ -961,14 +997,29 @@ public struct Lexer {
         case 39: out.append(39)
         case 34: out.append(34)
         case 48: // \0
-            if isTemplate, let next = peek(), isDigit(next) {
-                throw CompileError.lexError("Octal escape sequences are not allowed in template strings", startLine, startCol)
+            if let next = peek(), isDigit(next) {
+                if isTemplate {
+                    throw CompileError.lexError("Octal escape sequences are not allowed in template strings", startLine, startCol)
+                }
+                legacyStrictError = true
+                if next >= 48 && next <= 55 {
+                    var oct = 0
+                    advance()
+                    oct = Int(next - 48)
+                    if let d2 = peek(), d2 >= 48 && d2 <= 55 {
+                        advance()
+                        oct = oct * 8 + Int(d2 - 48)
+                    }
+                    appendCodePoint(UInt32(oct), to: &out)
+                    return
+                }
             }
             out.append(0)
         case 49...55: // \1..\7
             if isTemplate {
                 throw CompileError.lexError("Octal escape sequences are not allowed in template strings", startLine, startCol)
             }
+            legacyStrictError = true
             var oct = Int(esc - 48)
             if let d1 = peek(), d1 >= 48 && d1 <= 55 {
                 advance()
@@ -983,6 +1034,7 @@ public struct Lexer {
             if isTemplate {
                 throw CompileError.lexError("Invalid decimal escape sequence in template string", startLine, startCol)
             }
+            legacyStrictError = true
             out.append(esc)
         case 120: // \xHH
             let cp = try readHexDigits(2, line: startLine, col: startCol)
@@ -1026,16 +1078,17 @@ public struct Lexer {
         }
     }
 
-    private mutating func readString(quote: UInt8) throws -> (String, Bool) {
+    private mutating func readString(quote: UInt8) throws -> (String, Bool, Bool) {
         let startLine = line
         let startCol = col
         advance() // opening quote
         var out: [UInt8] = []
         var hadEscape = false
+        var legacyStrict = false
         while let c = peek() {
             if c == quote {
                 advance()
-                return (String(decoding: out, as: UTF8.self), hadEscape)
+                return (String(decoding: out, as: UTF8.self), hadEscape, legacyStrict)
             }
             if c == 10 || c == 13 {
                 throw CompileError.lexError("Unterminated string literal", startLine, startCol)
@@ -1043,7 +1096,7 @@ public struct Lexer {
             if c == 92 { // '\'
                 hadEscape = true
                 advance()
-                try readEscapeSequence(into: &out, startLine: startLine, startCol: startCol, isTemplate: false)
+                try readEscapeSequence(into: &out, startLine: startLine, startCol: startCol, isTemplate: false, legacyStrictError: &legacyStrict)
             } else {
                 out.append(advance())
             }
@@ -1114,7 +1167,8 @@ public struct Lexer {
                     let escStartLine = line
                     let escStartCol = col
                     do {
-                        try readEscapeSequence(into: &cookedBytes, startLine: startLine, startCol: startCol, isTemplate: true)
+                        var dummyLegacy = false
+                        try readEscapeSequence(into: &cookedBytes, startLine: startLine, startCol: startCol, isTemplate: true, legacyStrictError: &dummyLegacy)
                         var r = escStartIdx
                         while r < idx {
                             let rb = bytes[r]

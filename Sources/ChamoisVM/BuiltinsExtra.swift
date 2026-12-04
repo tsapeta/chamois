@@ -279,6 +279,12 @@ extension JSVM {
 
         case .data(let curVal, let curAttrs):
             let curValIdx = pushTempRoot(curVal)
+            let mappedCellVal: JSValue? = {
+                let t = tempRoot(at: mark)
+                guard t.isObject, let p = t.asPtr, !p.isNull else { return nil }
+                return mappedArgCellValue(objPtr: p, key: keyStr)
+            }()
+            let mappedCellIdx = mappedCellVal.map { pushTempRoot($0) }
             if !curAttrs.contains(.configurable) {
                 if reqConfig == true { return try reject() }
                 if let reqEnum, reqEnum != curAttrs.contains(.enumerable) { return try reject() }
@@ -292,12 +298,26 @@ extension JSVM {
                 }
                 var a = curAttrs
                 if reqWritable == false { a.remove(.writable) }
-                let writeVal = valIdx.map { tempRoot(at: $0) }
-                try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(keyStr), value: writeVal, attrs: a)
+                if let cellIdx = mappedCellIdx {
+                    if let vIdx = valIdx {
+                        try writeUpvalCellValue(tempRoot(at: cellIdx), value: tempRoot(at: vIdx))
+                    }
+                    let liveVal = readUpvalCellValue(tempRoot(at: cellIdx))
+                    try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(keyStr), value: liveVal, attrs: a)
+                    if reqWritable == false, let p = tempRoot(at: mark).asPtr {
+                        unmapArgumentIndex(objPtr: p, key: keyStr)
+                    }
+                } else {
+                    let writeVal = valIdx.map { tempRoot(at: $0) }
+                    try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(keyStr), value: writeVal, attrs: a)
+                }
                 return true
             }
             if hasGet || hasSet {
-                // Convert configurable data -> accessor property
+                // Convert configurable data -> accessor property (ES 10.4.4.3 unmaps mapped arguments)
+                if mappedCellIdx != nil, let p = tempRoot(at: mark).asPtr {
+                    unmapArgumentIndex(objPtr: p, key: keyStr)
+                }
                 var a: PropAttrs = []
                 if (reqEnum ?? curAttrs.contains(.enumerable)) { a.insert(.enumerable) }
                 if (reqConfig ?? curAttrs.contains(.configurable)) { a.insert(.configurable) }
@@ -315,8 +335,19 @@ extension JSVM {
             if let reqWritable { if reqWritable { a.insert(.writable) } else { a.remove(.writable) } }
             if let reqEnum { if reqEnum { a.insert(.enumerable) } else { a.remove(.enumerable) } }
             if let reqConfig { if reqConfig { a.insert(.configurable) } else { a.remove(.configurable) } }
-            let writeVal = valIdx.map { tempRoot(at: $0) }
-            try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(keyStr), value: writeVal, attrs: a)
+            if let cellIdx = mappedCellIdx {
+                if let vIdx = valIdx {
+                    try writeUpvalCellValue(tempRoot(at: cellIdx), value: tempRoot(at: vIdx))
+                }
+                let liveVal = readUpvalCellValue(tempRoot(at: cellIdx))
+                try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(keyStr), value: liveVal, attrs: a)
+                if reqWritable == false, let p = tempRoot(at: mark).asPtr {
+                    unmapArgumentIndex(objPtr: p, key: keyStr)
+                }
+            } else {
+                let writeVal = valIdx.map { tempRoot(at: $0) }
+                try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(keyStr), value: writeVal, attrs: a)
+            }
             return true
         }
     }

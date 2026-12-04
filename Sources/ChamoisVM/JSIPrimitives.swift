@@ -647,37 +647,38 @@ extension JSVM {
         let rIdx = pushTempRoot(rhs)
         defer { popTempRoots(to: mark) }
 
-        // Unary BigInt ops
-        if op == UInt32(CH_OP_NEG.rawValue) {
-            let v = tempRoot(at: lIdx)
-            guard var p = readBigIntParts(v) else {
-                let n = try toNumberThrowing(v)
-                return .number(-n)
+        // Unary BigInt ops (apply ToPrimitive(hint: number) first for wrapped BigInt objects)
+        if op == UInt32(CH_OP_NEG.rawValue) || op == UInt32(CH_OP_BIT_NOT.rawValue) ||
+           op == UInt32(CH_OP_INC_REG.rawValue) || op == UInt32(CH_OP_DEC_REG.rawValue) {
+            var v = tempRoot(at: lIdx)
+            if v.isObject || v.isClosure {
+                v = try toPrimitiveThrowing(v, hint: .number)
+                tempRoots[lIdx] = v
             }
-            if !p.isZero { p.isNegative.toggle() }
-            return try allocBigIntParts(p)
-        }
-        if op == UInt32(CH_OP_BIT_NOT.rawValue) {
-            let v = tempRoot(at: lIdx)
-            guard let p = readBigIntParts(v) else {
-                let n = try toNumberThrowing(v)
-                return .number(Double(~ch_f64_to_i32(n)))
+            if op == UInt32(CH_OP_NEG.rawValue) {
+                guard var p = readBigIntParts(v) else {
+                    let n = try toNumberThrowing(v)
+                    return .number(-n)
+                }
+                if !p.isZero { p.isNegative.toggle() }
+                return try allocBigIntParts(p)
             }
-            // ~x == -(x + 1)
-            var plusOne = Self.addParts(p, BigIntParts(isNegative: false, limbs: [1]))
-            if !plusOne.isZero { plusOne.isNegative.toggle() }
-            return try allocBigIntParts(plusOne)
-        }
-        if op == UInt32(CH_OP_INC_REG.rawValue) {
-            let v = tempRoot(at: lIdx)
-            guard let p = readBigIntParts(v) else {
-                let n = try toNumberThrowing(v)
-                return .number(n + 1.0)
+            if op == UInt32(CH_OP_BIT_NOT.rawValue) {
+                guard let p = readBigIntParts(v) else {
+                    let n = try toNumberThrowing(v)
+                    return .number(Double(~ch_f64_to_i32(n)))
+                }
+                var plusOne = Self.addParts(p, BigIntParts(isNegative: false, limbs: [1]))
+                if !plusOne.isZero { plusOne.isNegative.toggle() }
+                return try allocBigIntParts(plusOne)
             }
-            return try allocBigIntParts(Self.addParts(p, BigIntParts(isNegative: false, limbs: [1])))
-        }
-        if op == UInt32(CH_OP_DEC_REG.rawValue) {
-            let v = tempRoot(at: lIdx)
+            if op == UInt32(CH_OP_INC_REG.rawValue) {
+                guard let p = readBigIntParts(v) else {
+                    let n = try toNumberThrowing(v)
+                    return .number(n + 1.0)
+                }
+                return try allocBigIntParts(Self.addParts(p, BigIntParts(isNegative: false, limbs: [1])))
+            }
             guard let p = readBigIntParts(v) else {
                 let n = try toNumberThrowing(v)
                 return .number(n - 1.0)
@@ -685,11 +686,16 @@ extension JSVM {
             return try allocBigIntParts(Self.subParts(p, BigIntParts(isNegative: false, limbs: [1])))
         }
 
-        // Binary ops: convert object operands to primitive first
+        // Binary ops: ES ApplyStringOrNumericBinaryOperator evaluates ToNumeric(lhs) BEFORE ToNumeric(rhs)
         var lv = tempRoot(at: lIdx)
         if lv.isObject || lv.isClosure {
             lv = try toPrimitiveThrowing(lv, hint: .number)
             tempRoots[lIdx] = lv
+        }
+        let lIsBI = isBigIntValue(lv)
+        var ln: Double = 0.0
+        if !lIsBI {
+            ln = try toNumberThrowing(lv)
         }
         var rv = tempRoot(at: rIdx)
         if rv.isObject || rv.isClosure {
@@ -699,11 +705,8 @@ extension JSVM {
         lv = tempRoot(at: lIdx)
         rv = tempRoot(at: rIdx)
 
-        let lIsBI = isBigIntValue(lv)
         let rIsBI = isBigIntValue(rv)
         if !lIsBI && !rIsBI {
-            // Neither is BigInt (e.g. Symbol): fall back to numeric conversion (throws TypeError for Symbol)
-            let ln = try toNumberThrowing(lv)
             let rn = try toNumberThrowing(rv)
             switch op {
             case UInt32(CH_OP_SUB.rawValue): return .number(ln - rn)
@@ -718,6 +721,9 @@ extension JSVM {
             case UInt32(CH_OP_USHR.rawValue): return .number(Double(ch_f64_to_u32(ln) >> (ch_f64_to_u32(rn) & 31)))
             default: return .nan
             }
+        }
+        if !rIsBI {
+            _ = try toNumberThrowing(rv)
         }
         guard lIsBI && rIsBI, let a = readBigIntParts(lv), let b = readBigIntParts(rv) else {
             throw VMError.jsException("TypeError: Cannot mix BigInt and other types, use explicit conversions")
@@ -3101,20 +3107,45 @@ extension JSVM {
                     }
                     return readString(v)
                 }
-                let name = readOwnString("name") ?? {
+                let name = readOwnString("name") ?? ({ () -> String? in
                     let oc = raw.load(as: ChObjectCell.self)
                     if oc.proto != 0 {
                         let pRaw = heap.rawPtr(HeapPtr32(unchecked: oc.proto))
                         let pHdr = pRaw.load(as: ChCellHeader.self)
-                        if UInt32(pHdr.kind) == CH_CELL_OBJECT,
-                           let slot = shapes.lookupSlot(shapeId: pHdr.extra, atomId: internAtom("name")),
-                           slot < pHdr.aux {
-                            let slots = pRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
-                            return readString(heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)])))
+                        if UInt32(pHdr.kind) == CH_CELL_OBJECT {
+                            func readProtoSlot(_ atomName: String) -> JSValue? {
+                                guard let slot = shapes.lookupSlot(shapeId: pHdr.extra, atomId: internAtom(atomName)) else { return nil }
+                                if slot < pHdr.aux {
+                                    let slots = pRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                                    return heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
+                                }
+                                let pOc = pRaw.load(as: ChObjectCell.self)
+                                guard pOc.overflow != 0 else { return nil }
+                                let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: pOc.overflow))
+                                let ovf = ovfRaw.load(as: ChSmallValueArrayCell.self)
+                                let ovIdx = Int(slot - pHdr.aux)
+                                guard ovIdx < Int(ovf.len) else { return nil }
+                                let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                                return heap.unpackSmallValue(SmallValue(raw: slots[ovIdx]))
+                            }
+                            if let nv = readProtoSlot("name"), let ns = readString(nv), !ns.isEmpty {
+                                return ns
+                            }
+                            if let ctorV = readProtoSlot("constructor"), ctorV.isClosure, let cp = ctorV.asPtr, !cp.isNull {
+                                let fnId = Int(heap.rawPtr(cp).load(as: ChCellHeader.self).extra)
+                                if fnId < fnToModule.count {
+                                    let mod = fnToModule[fnId]
+                                    let localId = fnId - Int(mod.baseFnId)
+                                    if localId >= 0 && localId < mod.bytecode.functions.count {
+                                        let fnName = mod.bytecode.functions[localId].name
+                                        if !fnName.isEmpty && fnName != "<anonymous>" { return fnName }
+                                    }
+                                }
+                            }
                         }
                     }
                     return nil
-                }()
+                })()
                 let msg = readOwnString("message")
                 if let name, !name.isEmpty {
                     if let msg, !msg.isEmpty { return "\(name): \(msg)" }

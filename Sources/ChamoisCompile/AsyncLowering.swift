@@ -8,9 +8,30 @@ import Foundation
 ///   machine driven by `Promise.resolve(v).then($ch_a_onF, $ch_a_onR)` so `await` loops execute
 ///   with O(1) native stack depth.
 enum AsyncLowering {
-    static func lower(body: [Stmt], isArrow: Bool) -> [Stmt] {
+    static func lower(preamble: [Stmt] = [], body: [Stmt], isArrow: Bool) -> [Stmt] {
         if !containsAwait(stmts: body) {
             let rewritten = rewriteReturnsNoAwait(stmts: body)
+            if !preamble.isEmpty {
+                let innerFn = Expr.functionExpr(
+                    name: nil,
+                    params: [],
+                    formalLength: 0,
+                    restParam: nil,
+                    body: rewritten + [.returnStmt(promiseResolve(.undefined))],
+                    isArrow: true
+                )
+                return [
+                    .tryCatch(
+                        tryBody: [.varDecl(kind: .varKind, name: "__ch_param_scope_start", initExpr: nil)]
+                            + preamble
+                            + [.varDecl(kind: .varKind, name: "__ch_param_scope_end", initExpr: nil),
+                               .returnStmt(.call(innerFn, []))],
+                        catchVar: "$ch_a_err",
+                        catchBody: [.returnStmt(promiseReject(.identifier("$ch_a_err")))],
+                        finallyBody: nil
+                    )
+                ]
+            }
             let tryBody = rewritten + [.returnStmt(promiseResolve(.undefined))]
             return [
                 .tryCatch(
@@ -24,7 +45,21 @@ enum AsyncLowering {
 
         let lexPrepared = prepareLexicalScopes(body)
         var builder = StateMachineBuilder()
-        return builder.build(body: lexPrepared, isArrow: isArrow)
+        let lowered = builder.build(body: lexPrepared, isArrow: isArrow)
+        if !preamble.isEmpty {
+            return [
+                .tryCatch(
+                    tryBody: [.varDecl(kind: .varKind, name: "__ch_param_scope_start", initExpr: nil)]
+                        + preamble
+                        + [.varDecl(kind: .varKind, name: "__ch_param_scope_end", initExpr: nil)],
+                    catchVar: "$ch_a_pe",
+                    catchBody: [.returnStmt(promiseReject(.identifier("$ch_a_pe")))],
+                    finallyBody: nil
+                ),
+                .varDecl(kind: .varKind, name: "__ch_param_body_split", initExpr: nil),
+            ] + lowered
+        }
+        return lowered
     }
 
     /// Pre-pass for async state-machine lowering: preserves block-scoped lexical shadowing (via alpha-renaming),
@@ -657,12 +692,22 @@ enum AsyncLowering {
             let tryCatchDepth: Int
         }
 
+        private struct FinallyTarget {
+            let finallyState: Int
+            let modeVar: String    // 0 = normal, 1 = return, 2 = throw, 3 = break/continue jump
+            let valVar: String     // return value, thrown error, or target loop index (mode 3)
+            let targetVar: String  // target state id (mode 3)
+            let tryCatchDepth: Int // tryCatchDepth inside the guarded try(+catch) region
+            let loopDepth: Int     // loopTargets.count when entering the try/finally
+        }
+
         private var states: [[Stmt]] = [[]]
         private var currentState: Int = 0
         private var hoistedVars: [String] = []
         private var hoistedVarSet: Set<String> = []
         private var tempSeq: Int = 0
         private var loopTargets: [LoopTarget] = []
+        private var finallyStack: [FinallyTarget] = []
         private var usesCatchStack: Bool = false
         private var tryCatchDepth: Int = 0
 
@@ -706,6 +751,32 @@ enum AsyncLowering {
         private mutating func jumpTo(_ target: Int) {
             emit(.expr(.assign(.identifier("$ch_a_st"), .assign, .number(Double(target)))))
             emit(.breakStmt(nil))
+        }
+
+        private mutating func emitReturnValue(_ val: Expr) {
+            if let fin = finallyStack.last {
+                let retTmp = freshTemp()
+                emit(.expr(.assign(.identifier(retTmp), .assign, val)))
+                emitPopCatchHandlers(tryCatchDepth - (fin.tryCatchDepth - 1))
+                emit(.expr(.assign(.identifier(fin.modeVar), .assign, .number(1))))
+                emit(.expr(.assign(.identifier(fin.valVar), .assign, .identifier(retTmp))))
+                jumpTo(fin.finallyState)
+                return
+            }
+            let hasAsyncIters = loopTargets.contains { $0.asyncIterVar != nil }
+            if hasAsyncIters {
+                let retTmp = freshTemp()
+                emit(.expr(.assign(.identifier(retTmp), .assign, val)))
+                if let firstTarget = loopTargets.first {
+                    emitPopCatchHandlers(tryCatchDepth - firstTarget.tryCatchDepth)
+                }
+                closeAsyncIterators(from: 0)
+                emit(.expr(.call(.identifier("$ch_a_res"), [.identifier(retTmp)])))
+                emit(.returnStmt(nil))
+            } else {
+                emit(.expr(.call(.identifier("$ch_a_res"), [val])))
+                emit(.returnStmt(nil))
+            }
         }
 
         mutating func build(body: [Stmt], isArrow: Bool) -> [Stmt] {
@@ -907,9 +978,18 @@ enum AsyncLowering {
                     ? loopTargets.lastIndex(where: { $0.label == lbl })
                     : (loopTargets.isEmpty ? nil : loopTargets.count - 1) {
                     let target = loopTargets[targetIdx]
-                    emitPopCatchHandlers(tryCatchDepth - target.tryCatchDepth)
-                    closeAsyncIterators(from: targetIdx)
-                    jumpTo(target.breakState)
+                    if let fin = finallyStack.last, fin.loopDepth > targetIdx {
+                        emitPopCatchHandlers(tryCatchDepth - (fin.tryCatchDepth - 1))
+                        closeAsyncIterators(from: max(targetIdx, fin.loopDepth))
+                        emit(.expr(.assign(.identifier(fin.modeVar), .assign, .number(3))))
+                        emit(.expr(.assign(.identifier(fin.valVar), .assign, .number(Double(targetIdx)))))
+                        emit(.expr(.assign(.identifier(fin.targetVar), .assign, .number(Double(target.breakState)))))
+                        jumpTo(fin.finallyState)
+                    } else {
+                        emitPopCatchHandlers(tryCatchDepth - target.tryCatchDepth)
+                        closeAsyncIterators(from: targetIdx)
+                        jumpTo(target.breakState)
+                    }
                 }
 
             case .continueStmt(let lbl):
@@ -918,34 +998,157 @@ enum AsyncLowering {
                     : loopTargets.lastIndex(where: { $0.continueState != nil }),
                    let cont = loopTargets[targetIdx].continueState {
                     let target = loopTargets[targetIdx]
-                    emitPopCatchHandlers(tryCatchDepth - target.tryCatchDepth)
-                    closeAsyncIterators(from: targetIdx + 1)
-                    jumpTo(cont)
+                    if let fin = finallyStack.last, fin.loopDepth > targetIdx {
+                        emitPopCatchHandlers(tryCatchDepth - (fin.tryCatchDepth - 1))
+                        closeAsyncIterators(from: max(targetIdx + 1, fin.loopDepth))
+                        emit(.expr(.assign(.identifier(fin.modeVar), .assign, .number(3))))
+                        emit(.expr(.assign(.identifier(fin.valVar), .assign, .number(Double(targetIdx)))))
+                        emit(.expr(.assign(.identifier(fin.targetVar), .assign, .number(Double(cont)))))
+                        jumpTo(fin.finallyState)
+                    } else {
+                        emitPopCatchHandlers(tryCatchDepth - target.tryCatchDepth)
+                        closeAsyncIterators(from: targetIdx + 1)
+                        jumpTo(cont)
+                    }
                 }
 
             case .returnStmt(let expr):
                 let val = expr.map { lowerExpr($0) } ?? .undefined
-                let hasAsyncIters = loopTargets.contains { $0.asyncIterVar != nil }
-                if hasAsyncIters {
-                    let retTmp = freshTemp()
-                    emit(.expr(.assign(.identifier(retTmp), .assign, val)))
-                    if let firstTarget = loopTargets.first {
-                        emitPopCatchHandlers(tryCatchDepth - firstTarget.tryCatchDepth)
-                    }
-                    closeAsyncIterators(from: 0)
-                    emit(.expr(.call(.identifier("$ch_a_res"), [.identifier(retTmp)])))
-                    emit(.returnStmt(nil))
-                } else {
-                    emit(.expr(.call(.identifier("$ch_a_res"), [val])))
-                    emit(.returnStmt(nil))
-                }
+                emitReturnValue(val)
 
             case .throwStmt(let expr):
                 let val = lowerExpr(expr)
                 emit(.throwStmt(val))
 
-            case .tryCatch(let tryBody, let catchVar, let catchBody, let finallyBody, _):
-                if let catchBody {
+            case .tryCatch(let tryBody, let catchVar, let catchBody, let finallyBody, let keepOuterScope):
+                let tryHasAwait = containsAwait(stmts: tryBody)
+                let catchHasAwait = catchBody.map { containsAwait(stmts: $0) } ?? false
+                let finHasAwait = finallyBody.map { containsAwait(stmts: $0) } ?? false
+                let tryHasJump = tryBody.contains { hasNonLocalJump($0) }
+                let catchHasJump = catchBody?.contains { hasNonLocalJump($0) } ?? false
+                let finHasJump = finallyBody?.contains { hasNonLocalJump($0) } ?? false
+                if !tryHasAwait && !catchHasAwait && !finHasAwait && !tryHasJump && !catchHasJump && !finHasJump {
+                    emit(.tryCatch(
+                        tryBody: tryBody.map { rewritePureStmt($0) },
+                        catchVar: catchVar,
+                        catchBody: catchBody?.map { rewritePureStmt($0) },
+                        finallyBody: finallyBody?.map { rewritePureStmt($0) },
+                        keepOuterScope: keepOuterScope
+                    ))
+                    return
+                }
+                if let finallyBody {
+                    usesCatchStack = true
+                    let modeVar = freshTemp()
+                    let valVar = freshTemp()
+                    let targetVar = freshTemp()
+                    let finThrowState = newState()
+                    let finState = newState()
+                    let afterState = newState()
+
+                    emit(.expr(.call(.member(.identifier("$ch_a_cs"), "push"), [.number(Double(finThrowState))])))
+                    tryCatchDepth += 1
+                    let finInfo = FinallyTarget(
+                        finallyState: finState,
+                        modeVar: modeVar,
+                        valVar: valVar,
+                        targetVar: targetVar,
+                        tryCatchDepth: tryCatchDepth,
+                        loopDepth: loopTargets.count
+                    )
+                    finallyStack.append(finInfo)
+
+                    if let catchBody {
+                        let catchState = newState()
+                        emit(.expr(.call(.member(.identifier("$ch_a_cs"), "push"), [.number(Double(catchState))])))
+                        tryCatchDepth += 1
+                        for s in tryBody { lowerStmt(s) }
+                        tryCatchDepth -= 1
+                        emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                        emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                        emit(.expr(.assign(.identifier(modeVar), .assign, .number(0))))
+                        jumpTo(finState)
+
+                        currentState = catchState
+                        if let catchVar {
+                            addHoistedVar(catchVar)
+                            emit(.expr(.assign(.identifier(catchVar), .assign, .identifier("$ch_a_ev"))))
+                        }
+                        for s in catchBody { lowerStmt(s) }
+                        emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                        emit(.expr(.assign(.identifier(modeVar), .assign, .number(0))))
+                        jumpTo(finState)
+                    } else {
+                        for s in tryBody { lowerStmt(s) }
+                        emit(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                        emit(.expr(.assign(.identifier(modeVar), .assign, .number(0))))
+                        jumpTo(finState)
+                    }
+
+                    finallyStack.removeLast()
+                    tryCatchDepth -= 1
+
+                    currentState = finThrowState
+                    emit(.expr(.assign(.identifier(modeVar), .assign, .number(2))))
+                    emit(.expr(.assign(.identifier(valVar), .assign, .identifier("$ch_a_ev"))))
+                    jumpTo(finState)
+
+                    currentState = finState
+                    for s in finallyBody { lowerStmt(s) }
+                    // Re-dispatch pending completion if finally completed normally
+                    let retState = newState()
+                    let jmpState = newState()
+                    emit(.ifStmt(
+                        cond: .binary(.strictEq, .identifier(modeVar), .number(2)),
+                        thenBranch: .throwStmt(.identifier(valVar)),
+                        elseBranch: nil
+                    ))
+                    emit(.ifStmt(
+                        cond: .binary(.strictEq, .identifier(modeVar), .number(1)),
+                        thenBranch: .block([
+                            .expr(.assign(.identifier("$ch_a_st"), .assign, .number(Double(retState)))),
+                            .breakStmt(nil),
+                        ]),
+                        elseBranch: nil
+                    ))
+                    emit(.ifStmt(
+                        cond: .binary(.strictEq, .identifier(modeVar), .number(3)),
+                        thenBranch: .block([
+                            .expr(.assign(.identifier("$ch_a_st"), .assign, .number(Double(jmpState)))),
+                            .breakStmt(nil),
+                        ]),
+                        elseBranch: nil
+                    ))
+                    jumpTo(afterState)
+
+                    currentState = retState
+                    emitReturnValue(.identifier(valVar))
+
+                    currentState = jmpState
+                    if let outerFin = finallyStack.last {
+                        var propStmts: [Stmt] = []
+                        let popCount = tryCatchDepth - (outerFin.tryCatchDepth - 1)
+                        if popCount > 0 {
+                            for _ in 0..<popCount {
+                                propStmts.append(.expr(.call(.member(.identifier("$ch_a_cs"), "pop"), [])))
+                            }
+                        }
+                        propStmts.append(.expr(.assign(.identifier(outerFin.modeVar), .assign, .number(3))))
+                        propStmts.append(.expr(.assign(.identifier(outerFin.valVar), .assign, .identifier(valVar))))
+                        propStmts.append(.expr(.assign(.identifier(outerFin.targetVar), .assign, .identifier(targetVar))))
+                        propStmts.append(.expr(.assign(.identifier("$ch_a_st"), .assign, .number(Double(outerFin.finallyState)))))
+                        propStmts.append(.breakStmt(nil))
+                        emit(.ifStmt(
+                            cond: .binary(.lt, .identifier(valVar), .number(Double(outerFin.loopDepth))),
+                            thenBranch: .block(propStmts),
+                            elseBranch: nil
+                        ))
+                    }
+                    emit(.expr(.assign(.identifier("$ch_a_st"), .assign, .identifier(targetVar))))
+                    emit(.breakStmt(nil))
+
+                    currentState = afterState
+                } else if let catchBody {
                     usesCatchStack = true
                     let catchState = newState()
                     let afterState = newState()
@@ -965,12 +1168,8 @@ enum AsyncLowering {
                     jumpTo(afterState)
 
                     currentState = afterState
-                    if let finallyBody {
-                        for s in finallyBody { lowerStmt(s) }
-                    }
-                } else if let finallyBody {
+                } else {
                     for s in tryBody { lowerStmt(s) }
-                    for s in finallyBody { lowerStmt(s) }
                 }
 
             case .withStmt(let obj, let body):
@@ -1559,10 +1758,15 @@ enum AsyncLowering {
                 return true
             case .seq(let ss), .block(let ss):
                 return ss.contains { hasNonLocalJump($0) }
-            case .labeled(_, let b):
+            case .labeled(_, let b), .whileStmt(_, let b), .doWhileStmt(let b, _),
+                 .forStmt(_, _, _, let b), .forInStmt(_, _, _, _, let b),
+                 .forOfStmt(_, _, _, _, let b), .forAwaitOfStmt(_, _, _, _, let b),
+                 .withStmt(_, let b):
                 return hasNonLocalJump(b)
             case .ifStmt(_, let t, let e):
                 return hasNonLocalJump(t) || (e.map { hasNonLocalJump($0) } ?? false)
+            case .switchStmt(_, let cases):
+                return cases.contains { c in c.body.contains { hasNonLocalJump($0) } }
             case .tryCatch(let tb, _, let cb, let fb, _):
                 return tb.contains { hasNonLocalJump($0) }
                     || (cb?.contains { hasNonLocalJump($0) } ?? false)
@@ -1583,6 +1787,8 @@ enum AsyncLowering {
                 return .seq([])
             case .seq(let ss): return .seq(ss.map { rewritePureStmt($0) })
             case .block(let ss): return .block(ss.map { rewritePureStmt($0) })
+            case .labeled(let lbl, let b):
+                return .labeled(label: lbl, body: rewritePureStmt(b))
             case .ifStmt(let c, let t, let e):
                 return .ifStmt(cond: rewriteThis(c), thenBranch: rewritePureStmt(t), elseBranch: e.map { rewritePureStmt($0) })
             case .whileStmt(let c, let b):
@@ -1591,6 +1797,33 @@ enum AsyncLowering {
                 return .doWhileStmt(body: rewritePureStmt(b), cond: rewriteThis(c))
             case .forStmt(let i, let c, let u, let b):
                 return .forStmt(initStmt: i.map { rewritePureStmt($0) }, cond: c.map { rewriteThis($0) }, update: u.map { rewriteThis($0) }, body: rewritePureStmt(b))
+            case .forInStmt(let isD, let dk, let t, let it, let b):
+                if isD, case .identifier(let n) = t { addHoistedVar(n) }
+                return .forInStmt(isDecl: isD, declKind: dk, target: rewriteThis(t), iterable: rewriteThis(it), body: rewritePureStmt(b))
+            case .forOfStmt(let isD, let dk, let t, let it, let b):
+                if isD, case .identifier(let n) = t { addHoistedVar(n) }
+                return .forOfStmt(isDecl: isD, declKind: dk, target: rewriteThis(t), iterable: rewriteThis(it), body: rewritePureStmt(b))
+            case .switchStmt(let d, let cases):
+                return .switchStmt(
+                    discriminant: rewriteThis(d),
+                    cases: cases.map { SwitchCase(test: $0.test.map { rewriteThis($0) }, body: $0.body.map { rewritePureStmt($0) }) }
+                )
+            case .withStmt(let obj, let b):
+                return .withStmt(object: rewriteThis(obj), body: rewritePureStmt(b))
+            case .funcDecl(let name, let params, let fl, let rp, let body, let isNC, let nonS, let genK):
+                addHoistedVar(name)
+                return .expr(.assign(
+                    .identifier(name),
+                    .assign,
+                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK)
+                ))
+            case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):
+                addHoistedVar(name)
+                return .expr(.assign(
+                    .identifier(name),
+                    .assign,
+                    rewriteThis(.classExpr(name: name, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sb))
+                ))
             case .returnStmt(let e):
                 return .block([
                     .expr(.call(.identifier("$ch_a_res"), [e.map { rewriteThis($0) } ?? .undefined])),

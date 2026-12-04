@@ -473,6 +473,9 @@ enum GeneratorLowering {
             ]
 
             var outer: [Stmt] = preamble
+            if !preamble.isEmpty {
+                outer.append(.varDecl(kind: .varKind, name: "__ch_param_body_split", initExpr: nil))
+            }
             outer.append(.varDecl(kind: .varKind, name: "$ch_g_this", initExpr: .this))
             if captureArguments {
                 outer.append(.varDecl(kind: .varKind, name: "$ch_g_args", initExpr: .identifier("arguments")))
@@ -1609,6 +1612,145 @@ enum GeneratorLowering {
                 return .identifier(resTmp)
 
             case .assign(let lhs, let op, let rhs):
+                if op == .assign, case .array(let elems) = lhs, containsSuspend(expr: lhs) {
+                    let rhsVal = lowerExpr(rhs)
+                    let rhsTmp = freshTemp()
+                    let iterTmp = freshTemp()
+                    let nextTmp = freshTemp()
+                    let doneTmp = freshTemp()
+                    let errTmp = freshTemp()
+                    let iterId = Expr.identifier(iterTmp)
+                    let nextId = Expr.identifier(nextTmp)
+                    let doneId = Expr.identifier(doneTmp)
+                    emit(.expr(.assign(.identifier(rhsTmp), .assign, rhsVal)))
+                    emit(.expr(.assign(iterId, .assign, .call(.identifier("__ch_get_iter"), [.identifier(rhsTmp)]))))
+                    emit(.expr(.assign(nextId, .assign, .member(iterId, "next"))))
+                    emit(.expr(.assign(doneId, .assign, .bool(false))))
+
+                    var tryStmts: [Stmt] = []
+                    func preEvalDestructTarget(_ tgt: Expr) -> Expr {
+                        switch tgt {
+                        case .member(let o, let p):
+                            let oTmp = freshTemp()
+                            tryStmts.append(.expr(.assign(.identifier(oTmp), .assign, o)))
+                            return .member(.identifier(oTmp), p)
+                        case .index(let o, let k):
+                            let oTmp = freshTemp()
+                            let kTmp = freshTemp()
+                            tryStmts.append(.expr(.assign(.identifier(oTmp), .assign, o)))
+                            tryStmts.append(.expr(.assign(.identifier(kTmp), .assign, k)))
+                            return .index(.identifier(oTmp), .identifier(kTmp))
+                        default:
+                            return tgt
+                        }
+                    }
+                    for el in elems {
+                        if case .spread(let restTarget) = el {
+                            let evalRestTarget = preEvalDestructTarget(restTarget)
+                            let restTmp = freshTemp()
+                            let stepTmp = freshTemp()
+                            tryStmts.append(.expr(.assign(.identifier(restTmp), .assign, .array([]))))
+                            tryStmts.append(.whileStmt(
+                                cond: .unary(.not, doneId),
+                                body: .block([
+                                    .expr(.assign(doneId, .assign, .bool(true))),
+                                    .expr(.assign(.identifier(stepTmp), .assign, .call(.identifier("__ch_iter_step"), [iterId, nextId]))),
+                                    .ifStmt(
+                                        cond: .unary(.not, .member(.identifier(stepTmp), "done")),
+                                        thenBranch: .block([
+                                            .expr(.assign(doneId, .assign, .bool(false))),
+                                            .expr(.call(.member(.identifier(restTmp), "push"), [.member(.identifier(stepTmp), "value")])),
+                                        ]),
+                                        elseBranch: nil
+                                    ),
+                                ])
+                            ))
+                            tryStmts.append(.expr(.assign(evalRestTarget, .assign, .identifier(restTmp))))
+                            continue
+                        }
+                        if case .hole = el {
+                            let stepTmp = freshTemp()
+                            tryStmts.append(.ifStmt(
+                                cond: .unary(.not, doneId),
+                                thenBranch: .block([
+                                    .expr(.assign(doneId, .assign, .bool(true))),
+                                    .expr(.assign(.identifier(stepTmp), .assign, .call(.identifier("__ch_iter_step"), [iterId, nextId]))),
+                                    .ifStmt(
+                                        cond: .unary(.not, .member(.identifier(stepTmp), "done")),
+                                        thenBranch: .expr(.assign(doneId, .assign, .bool(false))),
+                                        elseBranch: nil
+                                    ),
+                                ]),
+                                elseBranch: nil
+                            ))
+                            continue
+                        }
+                        let subTarget: Expr
+                        let defExpr: Expr?
+                        if case .assign(let st, .assign, let df) = el {
+                            subTarget = st
+                            defExpr = df
+                        } else {
+                            subTarget = el
+                            defExpr = nil
+                        }
+                        let evalSubTarget = preEvalDestructTarget(subTarget)
+                        let itemTmp = freshTemp()
+                        let stepTmp = freshTemp()
+                        tryStmts.append(.expr(.assign(.identifier(itemTmp), .assign, .undefined)))
+                        tryStmts.append(.ifStmt(
+                            cond: .unary(.not, doneId),
+                            thenBranch: .block([
+                                .expr(.assign(doneId, .assign, .bool(true))),
+                                .expr(.assign(.identifier(stepTmp), .assign, .call(.identifier("__ch_iter_step"), [iterId, nextId]))),
+                                .ifStmt(
+                                    cond: .unary(.not, .member(.identifier(stepTmp), "done")),
+                                    thenBranch: .block([
+                                        .expr(.assign(doneId, .assign, .bool(false))),
+                                        .expr(.assign(.identifier(itemTmp), .assign, .member(.identifier(stepTmp), "value"))),
+                                    ]),
+                                    elseBranch: nil
+                                ),
+                            ]),
+                            elseBranch: nil
+                        ))
+                        if let defExpr {
+                            tryStmts.append(.ifStmt(
+                                cond: .binary(.strictEq, .identifier(itemTmp), .undefined),
+                                thenBranch: .expr(.assign(.identifier(itemTmp), .assign, defExpr)),
+                                elseBranch: nil
+                            ))
+                        }
+                        tryStmts.append(.expr(.assign(evalSubTarget, .assign, .identifier(itemTmp))))
+                    }
+
+                    lowerStmt(.tryCatch(
+                        tryBody: tryStmts,
+                        catchVar: errTmp,
+                        catchBody: [
+                            .ifStmt(
+                                cond: .unary(.not, doneId),
+                                thenBranch: .block([
+                                    .expr(.assign(doneId, .assign, .bool(true))),
+                                    .expr(.call(.identifier("__ch_iter_close_quiet"), [iterId])),
+                                ]),
+                                elseBranch: nil
+                            ),
+                            .throwStmt(.identifier(errTmp)),
+                        ],
+                        finallyBody: [
+                            .ifStmt(
+                                cond: .unary(.not, doneId),
+                                thenBranch: .block([
+                                    .expr(.assign(doneId, .assign, .bool(true))),
+                                    .expr(.call(.identifier("__ch_iter_close"), [iterId])),
+                                ]),
+                                elseBranch: nil
+                            ),
+                        ]
+                    ))
+                    return .identifier(rhsTmp)
+                }
                 let lVal = lowerExpr(lhs)
                 let rVal = lowerExpr(rhs)
                 return .assign(lVal, op, rVal)

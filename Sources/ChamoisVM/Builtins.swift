@@ -2368,7 +2368,8 @@ extension JSVM {
         // 10. Object & Object.prototype
         let objCtor = try registerNativeFunction({ vm, _, args in
             if !vm.currentNewTarget.isUndefined && vm.currentNewTarget != vm.getGlobal("Object") {
-                let p = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+                let proto = try vm.resolveNewTargetPrototype(defaultProtoKind: .object) ?? vm.objectProto
+                let p = try vm.allocObjectCell(inlineCap: 4, proto: proto)
                 return .object(p)
             }
             if args.isEmpty || args[0].isUndefined || args[0].isNull {
@@ -2820,11 +2821,28 @@ extension JSVM {
                 return JSValue(raw: vm.statePtr.pointee.typeofUndefined)
             }
             let atom = vm.internAtom(name)
+            if !vm.globalLexAtoms.isEmpty && vm.globalLexAtoms.contains(atom) {
+                if vm.globalLexTDZ.contains(atom) {
+                    throw VMError.jsException("ReferenceError: Cannot access '\(name)' before initialization")
+                }
+                let val = try vm.getPropertyThrowing(.object(vm.globalLexEnv), atomId: atom)
+                return JSValue(raw: ch_typeof_fast(vm.statePtr, vm.statePtr.pointee.cageBase, val.raw))
+            }
             if !vm.hasPropertyAtom(.object(vm.globalObject), atomId: atom) {
                 return JSValue(raw: vm.statePtr.pointee.typeofUndefined)
             }
             let val = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: atom)
             return JSValue(raw: ch_typeof_fast(vm.statePtr, vm.statePtr.pointee.cageBase, val.raw))
+        })
+        try setGlobal("__ch_delete_global", try registerNativeFunction { vm, _, args in
+            guard let first = args.first, let name = vm.readString(first) else { return .bool(true) }
+            let atom = vm.internAtom(name)
+            if !vm.globalLexAtoms.isEmpty && vm.globalLexAtoms.contains(atom) {
+                return .bool(false)
+            }
+            let ok = try vm.deletePropertyThrowing(.object(vm.globalObject), atomId: atom)
+            if ok { vm.globalVarAtoms.remove(atom) }
+            return .bool(ok)
         })
         try setGlobal("__ch_tdz_err", try registerNativeFunction { vm, _, args in
             let name = args.first.flatMap { vm.readString($0) } ?? ""
@@ -2840,6 +2858,67 @@ extension JSVM {
             let proto = args[1]
             if proto.isNull || proto.isObject || proto.isClosure {
                 _ = try vm.setPrototypeOfThrowing(args[0], proto)
+            }
+            return .undefined
+        })
+        try setGlobal("__ch_priv_key", try registerNativeFunction { vm, _, args in
+            let pName = args.first.flatMap { vm.readString($0) } ?? ""
+            let id = vm.nextPrivateKeyId
+            vm.nextPrivateKeyId &+= 1
+            return try vm.allocString("\(JSVM.privPrefix)#\(id)_\(pName)")
+        })
+        try setGlobal("__ch_rest_from_args", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else { return try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV)) }
+            let mark = vm.pushTempRoot(args[0])
+            defer { vm.popTempRoots(to: mark) }
+            let start = max(0, Int(trunc(args[1].asNumber ?? 0.0)))
+            let lenVal = vm.getProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("length"))
+            let argc = max(0, Int(trunc(lenVal.asNumber ?? 0.0)))
+            let count = max(argc - start, 0)
+            let arr = try vm.allocArray(capacity: count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let arrIdx = vm.pushTempRoot(arr)
+            if start < argc {
+                for i in start..<argc {
+                    let v = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(String(i)))
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: v)
+                }
+            }
+            return vm.tempRoot(at: arrIdx)
+        })
+        try setGlobal("__ch_bind_mapped_arg", try registerNativeFunction { vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let cellIdx = vm.pushTempRoot(args[2])
+            defer { vm.popTempRoots(to: mark) }
+            let idx = Int(trunc(args[1].asNumber ?? -1.0))
+            guard idx >= 0 else { return .undefined }
+            let curArgs = vm.tempRoot(at: mark)
+            guard curArgs.isObject, let ptr = curArgs.asPtr, !ptr.isNull else { return .undefined }
+            let lenVal = vm.getProperty(curArgs, atomId: vm.internAtom("length"))
+            let argc = Int(trunc(lenVal.asNumber ?? 0.0))
+            guard idx < argc else { return .undefined }
+            let mapAtom = vm.internAtom("\(JSVM.internalPrefix)am_\(idx)")
+            try vm.defineOwnProperty(curArgs, atomId: mapAtom, value: vm.tempRoot(at: cellIdx), attrs: [])
+            return .undefined
+        })
+        try setGlobal("__ch_to_numeric", try registerNativeFunction { vm, _, args in
+            let v = args.first ?? .undefined
+            if v.isNumber || vm.isBigIntValue(v) { return v }
+            let prim = try vm.toPrimitiveThrowing(v, hint: .number)
+            if vm.isBigIntValue(prim) { return prim }
+            return .number(try vm.toNumberThrowing(prim))
+        })
+        try setGlobal("__ch_assert_global", try registerNativeFunction { vm, _, args in
+            guard let first = args.first, let name = vm.readString(first) else { return .undefined }
+            let atom = vm.internAtom(name)
+            if !vm.globalLexAtoms.isEmpty && vm.globalLexAtoms.contains(atom) {
+                if vm.globalLexTDZ.contains(atom) {
+                    throw VMError.jsException("ReferenceError: Cannot access '\(name)' before initialization")
+                }
+                return .undefined
+            }
+            if !vm.hasPropertyAtom(.object(vm.globalObject), atomId: atom) {
+                throw VMError.jsException("ReferenceError: \(name) is not defined")
             }
             return .undefined
         })
@@ -2904,18 +2983,154 @@ extension JSVM {
             _ = try vm.setPrototypeOfThrowing(vm.tempRoot(at: mark), vm.tempRoot(at: sIdx))
             return .undefined
         })
+        try setGlobal("__ch_script_init", try registerNativeFunction { vm, _, args in
+            // ES 16.1.7 GlobalDeclarationInstantiation (atomic validation before any mutation)
+            func splitNames(_ idx: Int) -> [String] {
+                guard idx < args.count, let s = vm.readString(args[idx]), !s.isEmpty else { return [] }
+                return s.split(separator: ",").map(String.init)
+            }
+            let lexNames = splitNames(0)
+            let constNames = Set(splitNames(1))
+            let varNames = splitNames(2)
+            let funcNames = splitNames(3)
+            let globalVal = JSValue.object(vm.globalObject)
+
+            // Step 5: Check lexical names against existing var/lex declarations & restricted global properties
+            for name in lexNames {
+                let atom = vm.internAtom(name)
+                if vm.globalVarAtoms.contains(atom) || vm.globalLexAtoms.contains(atom) {
+                    throw VMError.jsException("SyntaxError: Identifier '\(name)' has already been declared")
+                }
+                if let desc = try vm.getOwnPropertyDescriptorInfo(globalVal, key: name) {
+                    let isConfig: Bool
+                    switch desc {
+                    case .data(_, let attrs): isConfig = attrs.contains(.configurable)
+                    case .accessor(_, _, let attrs): isConfig = attrs.contains(.configurable)
+                    }
+                    if !isConfig {
+                        throw VMError.jsException("SyntaxError: Identifier '\(name)' has already been declared")
+                    }
+                }
+            }
+            // Step 6: Check var & function names against existing global lexical declarations
+            let funcSet = Set(funcNames)
+            for name in funcNames {
+                if vm.globalLexAtoms.contains(vm.internAtom(name)) {
+                    throw VMError.jsException("SyntaxError: Identifier '\(name)' has already been declared")
+                }
+            }
+            for name in varNames {
+                if vm.globalLexAtoms.contains(vm.internAtom(name)) {
+                    throw VMError.jsException("SyntaxError: Identifier '\(name)' has already been declared")
+                }
+            }
+            // Step 10: CanDeclareGlobalFunction for each function declaration
+            for name in funcNames {
+                if let desc = try vm.getOwnPropertyDescriptorInfo(globalVal, key: name) {
+                    switch desc {
+                    case .data(_, let attrs):
+                        if !attrs.contains(.configurable) && !(attrs.contains(.writable) && attrs.contains(.enumerable)) {
+                            throw VMError.jsException("TypeError: Cannot declare global function '\(name)'")
+                        }
+                    case .accessor(_, _, let attrs):
+                        if !attrs.contains(.configurable) {
+                            throw VMError.jsException("TypeError: Cannot declare global function '\(name)'")
+                        }
+                    }
+                } else if !vm.isObjectExtensible(globalVal) {
+                    throw VMError.jsException("TypeError: Cannot declare global function '\(name)' on non-extensible global object")
+                }
+            }
+            // Step 12: CanDeclareGlobalVar for each var declaration (not already a function declaration)
+            for name in varNames where !funcSet.contains(name) {
+                if !vm.hasOwnProperty(globalVal, key: name) && !vm.isObjectExtensible(globalVal) {
+                    throw VMError.jsException("TypeError: Cannot declare global variable '\(name)' on non-extensible global object")
+                }
+            }
+
+            // All checks passed! Now instantiate bindings atomically.
+            if !lexNames.isEmpty {
+                if vm.globalLexEnv.isNull {
+                    vm.globalLexEnv = try vm.allocObjectCell(inlineCap: 16, proto: .null, oldGen: true)
+                }
+                for name in lexNames {
+                    let atom = vm.internAtom(name)
+                    vm.globalLexAtoms.insert(atom)
+                    vm.globalLexTDZ.insert(atom)
+                    if constNames.contains(name) {
+                        vm.globalLexConsts.insert(atom)
+                    }
+                    try vm.defineOwnProperty(.object(vm.globalLexEnv), atomId: atom, value: .undefined, attrs: .defaultData)
+                }
+                vm.invalidatePICs()
+            }
+            for name in funcNames {
+                vm.globalVarAtoms.insert(vm.internAtom(name))
+            }
+            for name in varNames where !funcSet.contains(name) {
+                let atom = vm.internAtom(name)
+                if !vm.hasOwnProperty(.object(vm.globalObject), key: name) {
+                    try vm.defineOwnProperty(.object(vm.globalObject), atomId: atom, value: .undefined, attrs: [.writable, .enumerable])
+                }
+                vm.globalVarAtoms.insert(atom)
+            }
+            return .undefined
+        })
+        try setGlobal("__ch_decl_func", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2, let name = vm.readString(args[0]) else { return .undefined }
+            let isConfigurable = args.count >= 3 && vm.isTruthy(args[2])
+            let valIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: valIdx) }
+            let globalVal = JSValue.object(vm.globalObject)
+            let atom = vm.internAtom(name)
+            if let desc = try vm.getOwnPropertyDescriptorInfo(globalVal, key: name) {
+                let existingConfig: Bool
+                let existingAttrs: PropAttrs
+                switch desc {
+                case .data(_, let a): existingConfig = a.contains(.configurable); existingAttrs = a
+                case .accessor(_, _, let a): existingConfig = a.contains(.configurable); existingAttrs = a
+                }
+                if existingConfig {
+                    let attrs: PropAttrs = isConfigurable ? .defaultData : [.writable, .enumerable]
+                    try vm.defineOwnProperty(.object(vm.globalObject), atomId: atom, value: vm.tempRoot(at: valIdx), attrs: attrs)
+                } else {
+                    try vm.defineOwnProperty(.object(vm.globalObject), atomId: atom, value: vm.tempRoot(at: valIdx), attrs: existingAttrs)
+                }
+            } else {
+                let attrs: PropAttrs = isConfigurable ? .defaultData : [.writable, .enumerable]
+                try vm.defineOwnProperty(.object(vm.globalObject), atomId: atom, value: vm.tempRoot(at: valIdx), attrs: attrs)
+            }
+            return .undefined
+        })
         try setGlobal("__ch_decl_var", try registerNativeFunction { vm, _, args in
             guard let first = args.first, let name = vm.readString(first) else { return .undefined }
+            let isConfigurable = args.count >= 2 && vm.isTruthy(args[1])
+            let atom = vm.internAtom(name)
             if !vm.hasOwnProperty(.object(vm.globalObject), key: name) {
-                try vm.defineOwnProperty(.object(vm.globalObject), atomId: vm.internAtom(name), value: .undefined, attrs: [.writable, .enumerable])
+                let attrs: PropAttrs = isConfigurable ? .defaultData : [.writable, .enumerable]
+                try vm.defineOwnProperty(.object(vm.globalObject), atomId: atom, value: .undefined, attrs: attrs)
+            }
+            if !isConfigurable {
+                vm.globalVarAtoms.insert(atom)
             }
             return .undefined
         })
         try setGlobal("__ch_decl_lex", try registerNativeFunction { vm, _, args in
             guard args.count >= 2, let name = vm.readString(args[0]) else { return .undefined }
             let isConst = args.count >= 3 && vm.isTruthy(args[2])
-            let attrs: PropAttrs = isConst ? [.enumerable] : [.writable, .enumerable]
-            try vm.defineOwnProperty(.object(vm.globalObject), atomId: vm.internAtom(name), value: args[1], attrs: attrs)
+            let valIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: valIdx) }
+            if vm.globalLexEnv.isNull {
+                vm.globalLexEnv = try vm.allocObjectCell(inlineCap: 16, proto: .null, oldGen: true)
+            }
+            let atom = vm.internAtom(name)
+            vm.globalLexAtoms.insert(atom)
+            vm.globalLexTDZ.remove(atom)
+            if isConst {
+                vm.globalLexConsts.insert(atom)
+            }
+            try vm.defineOwnProperty(.object(vm.globalLexEnv), atomId: atom, value: vm.tempRoot(at: valIdx), attrs: .defaultData)
+            vm.invalidatePICs()
             return .undefined
         })
         try setGlobal("__ch_for_in_keys", try registerNativeFunction { vm, _, args in
@@ -3267,10 +3482,54 @@ extension JSVM {
                 if let ks = vm.readString(kVal), !excluded.contains(ks) {
                     let atom = vm.internAtom(ks)
                     let v = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: atom)
-                    try vm.setProperty(vm.tempRoot(at: outIdx), atomId: atom, value: v)
+                    try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: atom, value: v, attrs: .defaultData)
+                }
+            }
+            let symsArr = try vm.ownPropertySymbolsArray(vm.tempRoot(at: mark))
+            let symsIdx = vm.pushTempRoot(symsArr)
+            let slen = vm.getArrayLikeLength(symsArr)
+            for i in 0..<slen {
+                let sym = vm.getIndexedElement(vm.tempRoot(at: symsIdx), index: i)
+                let ks = try vm.toPropertyKey(sym)
+                if !excluded.contains(ks),
+                   let attrs = vm.getOwnPropertyAttrs(vm.tempRoot(at: mark), key: ks),
+                   attrs.contains(.enumerable) {
+                    let atom = vm.internAtom(ks)
+                    let v = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: atom)
+                    try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: atom, value: v, attrs: .defaultData)
                 }
             }
             return vm.tempRoot(at: outIdx)
+        })
+        try setGlobal("__ch_def_field", try registerNativeFunction { vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let keyIdx = vm.pushTempRoot(args[1])
+            let valIdx = vm.pushTempRoot(args[2])
+            defer { vm.popTempRoots(to: mark) }
+            let ks = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
+            let obj = vm.tempRoot(at: mark)
+            if vm.isProxyValue(obj) {
+                let dPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+                let dIdx = vm.pushTempRoot(.object(dPtr))
+                try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: valIdx), attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("writable"), value: .bool(true), attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("enumerable"), value: .bool(true), attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("configurable"), value: .bool(true), attrs: .defaultData)
+                _ = try vm.proxyDefineProperty(proxy: vm.tempRoot(at: mark), key: ks, desc: vm.tempRoot(at: dIdx), throwOnReject: true)
+                return .undefined
+            }
+            if ks == "prototype", obj.isClosure, let ptr = obj.asPtr, !ptr.isNull {
+                let flags = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).flags
+                if (flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 {
+                    throw VMError.jsException("TypeError: Cannot redefine property: prototype")
+                }
+            }
+            if !vm.hasOwnProperty(obj, key: ks) && !vm.isObjectExtensible(obj) {
+                throw VMError.jsException("TypeError: Cannot define property '\(ks)', object is not extensible")
+            }
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(ks), value: vm.tempRoot(at: valIdx), attrs: .defaultData)
+            return .undefined
         })
         try setGlobal("__ch_def_accessor", try registerNativeFunction { vm, _, args in
             guard args.count >= 4 else { return .undefined }
@@ -3281,17 +3540,59 @@ extension JSVM {
             let getIdx = vm.pushTempRoot(args[2])
             let setIdx = vm.pushTempRoot(args[3])
             defer { vm.popTempRoots(to: mark) }
-            let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
+            let rawKey = vm.tempRoot(at: keyIdx)
+            let keyStr = try vm.toPropertyKey(rawKey)
+            let targetNow = vm.tempRoot(at: mark)
+            if keyStr == "prototype", targetNow.isClosure, let ptr = targetNow.asPtr, !ptr.isNull {
+                let flags = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).flags
+                if (flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 {
+                    throw VMError.jsException("TypeError: Cannot redefine property: prototype")
+                }
+            }
+            let baseFnName: String = {
+                let rk = vm.tempRoot(at: keyIdx)
+                if vm.isSymbolValue(rk) {
+                    if let desc = vm.symbolDescription(rk) { return "[\(desc)]" }
+                    return ""
+                }
+                return keyStr
+            }()
             let getter = vm.tempRoot(at: getIdx)
+            if getter.isClosure {
+                let nameVal = try vm.allocString("get \(baseFnName)")
+                try vm.defineOwnProperty(vm.tempRoot(at: getIdx), atomId: vm.internAtom("name"), value: nameVal, attrs: .builtinMeta)
+            }
             let setter = vm.tempRoot(at: setIdx)
+            if setter.isClosure {
+                let nameVal = try vm.allocString("set \(baseFnName)")
+                try vm.defineOwnProperty(vm.tempRoot(at: setIdx), atomId: vm.internAtom("name"), value: nameVal, attrs: .builtinMeta)
+            }
+            let gNow = vm.tempRoot(at: getIdx)
+            let sNow = vm.tempRoot(at: setIdx)
             var attrs: PropAttrs = []
             if isEnum { attrs.insert(.enumerable) }
             if isConfig { attrs.insert(.configurable) }
+            var defTarget = vm.tempRoot(at: mark)
+            if keyStr.hasPrefix(JSVM.privPrefix) {
+                if vm.isProxyValue(defTarget) {
+                    let expPtr = try vm.ensureGenericExpando(defTarget)
+                    defTarget = .object(expPtr)
+                }
+                if let existing = try vm.getOwnPropertyDescriptorInfo(defTarget, key: keyStr) {
+                    if case .accessor(let curG, let curS, _) = existing {
+                        if (!gNow.isUndefined && !curG.isUndefined) || (!sNow.isUndefined && !curS.isUndefined) {
+                            throw VMError.jsException("TypeError: Cannot initialize private member twice on the same object")
+                        }
+                    } else {
+                        throw VMError.jsException("TypeError: Cannot initialize private member twice on the same object")
+                    }
+                }
+            }
             try vm.defineJSAccessor(
-                on: vm.tempRoot(at: mark),
+                on: defTarget,
                 name: keyStr,
-                getter: getter.isUndefined ? nil : getter,
-                setter: setter.isUndefined ? nil : setter,
+                getter: gNow.isUndefined ? nil : gNow,
+                setter: sNow.isUndefined ? nil : sNow,
                 mergeExisting: true,
                 attrs: attrs
             )
@@ -3303,8 +3604,42 @@ extension JSVM {
             let keyIdx = vm.pushTempRoot(args[1])
             let fnIdx = vm.pushTempRoot(args[2])
             defer { vm.popTempRoots(to: mark) }
-            let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
+            let rawKey = vm.tempRoot(at: keyIdx)
+            let keyStr = try vm.toPropertyKey(rawKey)
+            let targetNow = vm.tempRoot(at: mark)
+            if keyStr == "prototype", targetNow.isClosure, let ptr = targetNow.asPtr, !ptr.isNull {
+                let flags = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).flags
+                if (flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 {
+                    throw VMError.jsException("TypeError: Cannot redefine property: prototype")
+                }
+            }
+            let fnNow = vm.tempRoot(at: fnIdx)
+            if fnNow.isClosure {
+                let rk = vm.tempRoot(at: keyIdx)
+                let fnName: String = vm.isSymbolValue(rk) ? (vm.symbolDescription(rk).map { "[\($0)]" } ?? "") : keyStr
+                let nameVal = try vm.allocString(fnName)
+                try vm.defineOwnProperty(vm.tempRoot(at: fnIdx), atomId: vm.internAtom("name"), value: nameVal, attrs: .builtinMeta)
+            }
             try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: fnIdx), attrs: .builtinMethod)
+            return vm.tempRoot(at: mark)
+        })
+        try setGlobal("__ch_def_computed_prop", try registerNativeFunction { vm, _, args in
+            guard args.count >= 4 else { return .undefined }
+            let isAnonFn = vm.isTruthy(args[3])
+            let mark = vm.pushTempRoot(args[0])
+            let keyIdx = vm.pushTempRoot(args[1])
+            let valIdx = vm.pushTempRoot(args[2])
+            defer { vm.popTempRoots(to: mark) }
+            let rawKey = vm.tempRoot(at: keyIdx)
+            let keyStr = try vm.toPropertyKey(rawKey)
+            let valNow = vm.tempRoot(at: valIdx)
+            if isAnonFn && valNow.isClosure {
+                let rk = vm.tempRoot(at: keyIdx)
+                let fnName: String = vm.isSymbolValue(rk) ? (vm.symbolDescription(rk).map { "[\($0)]" } ?? "") : keyStr
+                let nameVal = try vm.allocString(fnName)
+                try vm.defineOwnProperty(vm.tempRoot(at: valIdx), atomId: vm.internAtom("name"), value: nameVal, attrs: .builtinMeta)
+            }
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx), attrs: .defaultData)
             return vm.tempRoot(at: mark)
         })
         try setGlobal("__ch_def_priv", try registerNativeFunction { vm, _, args in
@@ -3319,11 +3654,16 @@ extension JSVM {
             let valIdx = vm.pushTempRoot(args[2])
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
-            if vm.hasOwnProperty(vm.tempRoot(at: mark), key: keyStr) {
+            var storeTarget = vm.tempRoot(at: mark)
+            if vm.isProxyValue(storeTarget) {
+                let expPtr = try vm.ensureGenericExpando(storeTarget)
+                storeTarget = .object(expPtr)
+            }
+            if vm.hasOwnProperty(storeTarget, key: keyStr) {
                 throw VMError.jsException("TypeError: Cannot initialize private member twice on the same object")
             }
             let attrs: PropAttrs = writable ? [.writable] : []
-            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx), attrs: attrs)
+            try vm.defineOwnProperty(storeTarget, atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx), attrs: attrs)
             return vm.tempRoot(at: mark)
         })
         try setGlobal("__ch_priv_get", try registerNativeFunction { vm, _, args in
@@ -3336,8 +3676,28 @@ extension JSVM {
             let keyIdx = vm.pushTempRoot(args[1])
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
-            guard vm.hasOwnProperty(vm.tempRoot(at: mark), key: keyStr) else {
+            let curTarget = vm.tempRoot(at: mark)
+            if vm.isProxyValue(curTarget) {
+                guard let ptr = curTarget.asPtr, !ptr.isNull,
+                      let expVal = vm.arrayExpandos[ptr.raw],
+                      let info = try vm.getOwnPropertyDescriptorInfo(expVal, key: keyStr) else {
+                    throw VMError.jsException("TypeError: Cannot read private member from an object whose class did not declare it")
+                }
+                switch info {
+                case .data(let v, _):
+                    return v
+                case .accessor(let getter, _, _):
+                    if getter.isUndefined {
+                        throw VMError.jsException("TypeError: Private property was defined without a getter")
+                    }
+                    return try vm.call(getter, thisVal: vm.tempRoot(at: mark), args: [])
+                }
+            }
+            guard let info = try vm.getOwnPropertyDescriptorInfo(curTarget, key: keyStr) else {
                 throw VMError.jsException("TypeError: Cannot read private member from an object whose class did not declare it")
+            }
+            if case .accessor(let getter, _, _) = info, getter.isUndefined {
+                throw VMError.jsException("TypeError: Private property was defined without a getter")
             }
             return try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr))
         })
@@ -3353,6 +3713,27 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
             let curTarget = vm.tempRoot(at: mark)
+            if vm.isProxyValue(curTarget) {
+                guard let ptr = curTarget.asPtr, !ptr.isNull,
+                      let expVal = vm.arrayExpandos[ptr.raw],
+                      let info = try vm.getOwnPropertyDescriptorInfo(expVal, key: keyStr) else {
+                    throw VMError.jsException("TypeError: Cannot write private member to an object whose class did not declare it")
+                }
+                let expIdx = vm.pushTempRoot(expVal)
+                switch info {
+                case .data(_, let attrs):
+                    if !attrs.contains(.writable) {
+                        throw VMError.jsException("TypeError: Private method is not writable")
+                    }
+                    try vm.setProperty(vm.tempRoot(at: expIdx), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx))
+                case .accessor(_, let setter, _):
+                    if setter.isUndefined {
+                        throw VMError.jsException("TypeError: Private property was defined without a setter")
+                    }
+                    _ = try vm.call(setter, thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: valIdx)])
+                }
+                return vm.tempRoot(at: valIdx)
+            }
             guard let info = try vm.getOwnPropertyDescriptorInfo(curTarget, key: keyStr) else {
                 throw VMError.jsException("TypeError: Cannot write private member to an object whose class did not declare it")
             }
@@ -3379,7 +3760,14 @@ extension JSVM {
             let keyIdx = vm.pushTempRoot(args[1])
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
-            return .bool(vm.hasOwnProperty(vm.tempRoot(at: mark), key: keyStr))
+            let curTarget = vm.tempRoot(at: mark)
+            if vm.isProxyValue(curTarget) {
+                guard let ptr = curTarget.asPtr, !ptr.isNull, let expVal = vm.arrayExpandos[ptr.raw] else {
+                    return .bool(false)
+                }
+                return .bool(vm.hasOwnProperty(expVal, key: keyStr))
+            }
+            return .bool(vm.hasOwnProperty(curTarget, key: keyStr))
         })
         try setGlobal("__ch_super_get", try registerNativeFunction { vm, _, args in
             guard args.count >= 3 else { return .undefined }
@@ -3403,6 +3791,9 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
             let superProto = try vm.getPrototypeOfThrowing(vm.tempRoot(at: mark))
+            if superProto.isNull || superProto.isUndefined {
+                throw VMError.jsException("TypeError: Cannot set properties of null (setting '\(keyStr)')")
+            }
             let atomId = vm.internAtom(keyStr)
             let ok = try vm.setPropertyWithReceiver(
                 target: superProto,
@@ -3636,10 +4027,10 @@ extension JSVM {
                         let s = try allocString(n)
                         try arrayPush(arrayVal: tempRoot(at: mark), element: s)
                     }
-                }
-                if hasProtoProp {
-                    let s = try allocString("prototype")
-                    try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                    if hasProtoProp {
+                        let s = try allocString("prototype")
+                        try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                    }
                 }
             }
             return tempRoot(at: mark)

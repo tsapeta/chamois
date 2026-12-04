@@ -734,6 +734,10 @@ static inline int ch_is_cell(uint64_t v) {
     return (v & CH_PTAG_MASK) == CH_PTAG_CELL;
 }
 
+static inline int ch_may_be_bigint(uint64_t v) {
+    return ch_is_cell(v) || ch_is_object(v) || ch_is_closure(v);
+}
+
 static inline uint32_t ch_as_ptr(uint64_t v) {
     return (uint32_t)v;
 }
@@ -1452,7 +1456,7 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
     if (ch_is_string(keyVal) && vm->byValGet != NULL) {
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
-        if (hdr.kind == CH_CELL_OBJECT) {
+        if (hdr.kind == CH_CELL_OBJECT && !(hdr.flags & CH_FLAG_ARGUMENTS)) {
             uint32_t shapeId = hdr.extra;
             uint64_t lo, hi; uint32_t len, cIdx;
             if (ch_byval_pack_key(cage, keyVal, &lo, &hi, &len, &cIdx, shapeId)) {
@@ -1583,7 +1587,7 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
     if (ch_is_string(keyVal) && vm->byValSet != NULL) {
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
-        if (hdr.kind == CH_CELL_OBJECT && !(hdr.flags & CH_FLAG_FROZEN)) {
+        if (hdr.kind == CH_CELL_OBJECT && !(hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS))) {
             uint32_t shapeId = hdr.extra;
             uint64_t lo, hi; uint32_t len, cIdx;
             if (ch_byval_pack_key(cage, keyVal, &lo, &hi, &len, &cIdx, shapeId)) {

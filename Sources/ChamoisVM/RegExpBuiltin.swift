@@ -228,21 +228,54 @@ extension JSVM {
         return compiled
     }
 
-    func createRegExpObject(pattern: String, flags: String, proto: HeapPtr32? = nil) throws -> JSValue {
-        let compiled = try compileRegExpCached(pattern: pattern, flags: flags)
+    func compileRegExpCached(units: [UInt16], flags: String) throws -> CompiledJSRegExp {
+        var hasLoneSurrogate = false
+        var i = 0
+        while i < units.count {
+            let u = units[i]
+            if u >= 0xD800 && u <= 0xDBFF {
+                if i + 1 < units.count && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF {
+                    i += 2
+                    continue
+                }
+                hasLoneSurrogate = true
+                break
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+                hasLoneSurrogate = true
+                break
+            }
+            i += 1
+        }
+        if !hasLoneSurrogate {
+            return try compileRegExpCached(pattern: String(decoding: units, as: UTF16.self), flags: flags)
+        }
+        do {
+            return try JSRegExpCompiler.compile(units: units, flags: flags)
+        } catch {
+            throw VMError.jsException("SyntaxError: \(error)")
+        }
+    }
+
+    func createRegExpObject(patternVal: JSValue, flags: String, proto: HeapPtr32? = nil) throws -> JSValue {
+        let patRoot = pushTempRoot(patternVal)
+        defer { popTempRoots(to: patRoot) }
+        let units = readStringUTF16(tempRoot(at: patRoot))
+        let compiled = try compileRegExpCached(units: units, flags: flags)
         let canonicalFlags = compiled.flags.canonicalString
         let protoPtr = proto ?? regexpProto
         let objPtr = try allocObjectCell(inlineCap: 4, proto: protoPtr)
         let mark = pushTempRoot(.object(objPtr))
-        defer { popTempRoots(to: mark) }
-        let patVal = try allocString(pattern)
-        let patIdx = pushTempRoot(patVal)
         let flgVal = try allocString(canonicalFlags)
         let flgIdx = pushTempRoot(flgVal)
-        try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reSourceAtomName), value: tempRoot(at: patIdx), attrs: [])
+        try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reSourceAtomName), value: tempRoot(at: patRoot), attrs: [])
         try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reFlagsAtomName), value: tempRoot(at: flgIdx), attrs: [])
         try defineOwnProperty(tempRoot(at: mark), atomId: internAtom("lastIndex"), value: .number(0), attrs: [.writable])
         return tempRoot(at: mark)
+    }
+
+    func createRegExpObject(pattern: String, flags: String, proto: HeapPtr32? = nil) throws -> JSValue {
+        let patVal = try allocString(pattern)
+        return try createRegExpObject(patternVal: patVal, flags: flags, proto: proto)
     }
 
     /// ECMA-262 22.2.6.2.1 RegExpExec(R, S)
@@ -276,9 +309,9 @@ extension JSVM {
 
         let srcVal = getProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reSourceAtomName))
         let flgVal = getProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reFlagsAtomName))
-        let rawPat = readString(srcVal) ?? ""
+        let rawUnits = readStringUTF16(srcVal)
         let rawFlags = readString(flgVal) ?? ""
-        let compiled = try compileRegExpCached(pattern: rawPat, flags: rawFlags)
+        let compiled = try compileRegExpCached(units: rawUnits, flags: rawFlags)
         let flags = compiled.flags
         let isGlobal = flags.contains(.global)
         let isSticky = flags.contains(.sticky)
@@ -301,8 +334,8 @@ extension JSVM {
         }
 
         let matchOpts: NSRegularExpression.MatchingOptions = isSticky
-            ? [.withTransparentBounds, .anchored]
-            : [.withTransparentBounds]
+            ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
+            : [.withTransparentBounds, .withoutAnchoringBounds]
         let searchRange = NSRange(location: startIdx, length: strLen - startIdx)
         let foundMatch = compiled.icuRegex.firstMatch(in: nsStr as String, options: matchOpts, range: searchRange)
         guard let match = foundMatch, (!isSticky || match.range.location == startIdx) else {
@@ -524,8 +557,11 @@ extension JSVM {
             guard vm.isRegExpObject(thisVal) else {
                 throw VMError.jsException("TypeError: RegExp.prototype.source getter called on incompatible receiver")
             }
-            let raw = vm.readString(vm.getProperty(thisVal, atomId: reSrcAtom)) ?? ""
-            return try vm.allocString(JSRegExpCompiler.escapePattern(raw))
+            let rawUnits = vm.readStringUTF16(vm.getProperty(thisVal, atomId: reSrcAtom))
+            let escapedUnits = JSRegExpCompiler.escapePatternUTF16(rawUnits)
+            return try escapedUnits.withUnsafeBufferPointer { buf in
+                try vm.allocStringFromUTF16(buf.baseAddress, count: buf.count)
+            }
         }
 
         // RegExp.prototype.flags (generic over any Object, reads properties in exact "dgimsuvy" order)
@@ -1078,15 +1114,18 @@ extension JSVM {
 
             let curPat = pIdx >= 0 ? vm.tempRoot(at: pIdx) : .undefined
             let curFlg = fIdx >= 0 ? vm.tempRoot(at: fIdx) : .undefined
-            let rawPat: String
+            let rawPatVal: JSValue
             let rawFlags: String
             if vm.isRegExpObject(curPat) {
-                rawPat = vm.readString(vm.getProperty(curPat, atomId: reSrcAtom)) ?? ""
+                rawPatVal = vm.getProperty(curPat, atomId: reSrcAtom)
+                let patRoot = vm.pushTempRoot(rawPatVal)
                 if curFlg.isUndefined {
-                    rawFlags = vm.readString(vm.getProperty(curPat, atomId: reFlgAtom)) ?? ""
+                    rawFlags = vm.readString(vm.getProperty(vm.tempRoot(at: pIdx), atomId: reFlgAtom)) ?? ""
                 } else {
                     rawFlags = try vm.toJSString(curFlg)
                 }
+                let finalPat = vm.tempRoot(at: patRoot)
+                return try vm.createRegExpObject(patternVal: finalPat, flags: rawFlags, proto: vm.regexpProto)
             } else if patternIsRegExp {
                 let pProp = try vm.getPropertyThrowing(curPat, atomId: vm.internAtom("source"))
                 let pPropIdx = vm.pushTempRoot(pProp)
@@ -1098,15 +1137,20 @@ extension JSVM {
                 }
                 let fPropIdx = vm.pushTempRoot(fProp)
                 let pv = vm.tempRoot(at: pPropIdx)
+                let patStrVal = pv.isUndefined ? (try vm.allocString("")) : (try vm.toJSStringValue(pv))
+                let patStrIdx = vm.pushTempRoot(patStrVal)
                 let fv = vm.tempRoot(at: fPropIdx)
-                rawPat = pv.isUndefined ? "" : try vm.toJSString(pv)
                 rawFlags = fv.isUndefined ? "" : try vm.toJSString(fv)
+                rawPatVal = vm.tempRoot(at: patStrIdx)
             } else {
-                rawPat = curPat.isUndefined ? "" : try vm.toJSString(curPat)
-                rawFlags = curFlg.isUndefined ? "" : try vm.toJSString(curFlg)
+                let patStrVal = curPat.isUndefined ? (try vm.allocString("")) : (try vm.toJSStringValue(curPat))
+                let patStrIdx = vm.pushTempRoot(patStrVal)
+                let fv = fIdx >= 0 ? vm.tempRoot(at: fIdx) : .undefined
+                rawFlags = fv.isUndefined ? "" : try vm.toJSString(fv)
+                rawPatVal = vm.tempRoot(at: patStrIdx)
             }
 
-            return try vm.createRegExpObject(pattern: rawPat, flags: rawFlags, proto: vm.regexpProto)
+            return try vm.createRegExpObject(patternVal: rawPatVal, flags: rawFlags, proto: vm.regexpProto)
         }
 
         let regexpCtor = try registerNativeFunction(

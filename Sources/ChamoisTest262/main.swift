@@ -92,46 +92,185 @@ final class AsyncTestState: @unchecked Sendable {
 
 @discardableResult
 func installTest262RealmGlobals(on vm: JSVM) throws -> JSValue {
+    func readEvalSource(_ vm: JSVM, _ val: JSValue) -> String {
+        let units = vm.readStringUTF16(val)
+        var hasLoneSurrogate = false
+        var i = 0
+        while i < units.count {
+            let u = units[i]
+            if u >= 0xD800 && u <= 0xDBFF {
+                if i + 1 < units.count && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF {
+                    i += 2
+                    continue
+                }
+                hasLoneSurrogate = true
+                break
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+                hasLoneSurrogate = true
+                break
+            }
+            i += 1
+        }
+        if !hasLoneSurrogate {
+            return vm.readString(val) ?? ""
+        }
+        var out = ""
+        out.reserveCapacity(units.count + 8)
+        i = 0
+        while i < units.count {
+            let u = units[i]
+            if u >= 0xD800 && u <= 0xDBFF && i + 1 < units.count && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF {
+                let cp = 0x10000 + ((UInt32(u) - 0xD800) << 10) + (UInt32(units[i + 1]) - 0xDC00)
+                if let sc = Unicode.Scalar(cp) { out.unicodeScalars.append(sc) }
+                i += 2
+            } else if u >= 0xD800 && u <= 0xDFFF {
+                out.append("\u{E004}")
+                out.append(String(format: "%04X", u))
+                i += 1
+            } else if let sc = Unicode.Scalar(u) {
+                out.unicodeScalars.append(sc)
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        return out
+    }
+
     // Runner-only dynamic `eval(src)` (keeps core ChamoisVM zero-JIT)
     let evalFn = try vm.registerNativeFunction({ vm, _, args in
         guard !args.isEmpty else { return .undefined }
         let arg = args[0]
         guard arg.isString else { return arg }
-        let src = vm.readString(arg) ?? ""
+        let src = readEvalSource(vm, arg)
         let mod: BytecodeModule
         do {
-            mod = try JSCompiler.compile(src, moduleName: "<eval>")
+            mod = try JSCompiler.compileEval(
+                src,
+                moduleName: "<eval>",
+                context: EvalCompileContext(isDirect: false, isStrictCaller: false, isGlobalVarEnv: true)
+            )
         } catch {
             throw VMError.jsException("SyntaxError: \(error)")
         }
         let loaded = try vm.loadModule(mod)
-        return try vm.run(loaded)
+        return try vm.runEval(loaded, thisVal: .object(vm.globalObject), envObj: .undefined)
     }, name: "eval", length: 1)
     let evalFnPin = vm.pinRoot(evalFn)
     try vm.defineBuiltin(.object(vm.globalObject), name: "eval", value: evalFn, attrs: .builtinMethod)
 
-    // Strict direct eval helper: if `callee === globalEval`, compile with `"use strict";\n`
-    let directEvalFn = try vm.registerNativeFunction({ vm, _, args in
-        guard !args.isEmpty else { return .undefined }
-        let callee = args[0]
-        let callArgs = args.count > 1 ? Array(args[1...]) : []
+    let evalFlagsAtom = vm.internAtom("__flags")
+    let evalForbidAtom = vm.internAtom("__forbid")
+    let evalPrivAtom = vm.internAtom("__priv")
+    let evalThisAtom = vm.internAtom("__this")
+    let evalEvarsAtom = vm.internAtom("__evars")
+    let evalParentAtom = vm.internAtom("__parent")
+    let evalLenAtom = vm.internAtom("length")
+
+    func executeDirectEval(
+        vm: JSVM,
+        callee: JSValue,
+        nonEvalThis: JSValue,
+        envObj: JSValue,
+        callArgs: [JSValue]
+    ) throws -> JSValue {
         if callee == vm.getRoot(evalFnPin) {
             guard !callArgs.isEmpty else { return .undefined }
             let arg = callArgs[0]
             guard arg.isString else { return arg }
-            let src = "\"use strict\";\n" + (vm.readString(arg) ?? "")
+            let envPin = vm.pinRoot(envObj)
+            defer { vm.unpinRoot(envPin) }
+            let src = readEvalSource(vm, arg)
+            let env = vm.getRoot(envPin)
+            let flags = env.isObject ? Int(vm.getProperty(env, atomId: evalFlagsAtom).asNumber ?? 0) : 0
+            var forbidSet: Set<String> = []
+            let baseEvars = env.isObject ? vm.getProperty(env, atomId: evalEvarsAtom) : .undefined
+            var curEnv = env
+            while curEnv.isObject {
+                if let fStr = vm.readString(vm.getProperty(curEnv, atomId: evalForbidAtom)), !fStr.isEmpty {
+                    for part in fStr.split(separator: ",") {
+                        forbidSet.insert(String(part))
+                    }
+                }
+                let pEnv = vm.getProperty(curEnv, atomId: evalParentAtom)
+                if pEnv.isObject && baseEvars.isObject && vm.getProperty(pEnv, atomId: evalEvarsAtom) == baseEvars {
+                    curEnv = pEnv
+                } else {
+                    break
+                }
+            }
+            var privSet: Set<String> = []
+            if env.isObject {
+                let privObj = vm.getProperty(env, atomId: evalPrivAtom)
+                if privObj.isObject {
+                    privSet = Set(try vm.ownEnumerableKeys(privObj))
+                }
+            }
+            let ctx = EvalCompileContext(
+                isDirect: true,
+                isStrictCaller: (flags & 1) != 0,
+                isGlobalVarEnv: (flags & 2) != 0,
+                allowSuperProp: (flags & 4) != 0,
+                allowSuperCall: (flags & 8) != 0,
+                allowNewTarget: (flags & 16) != 0,
+                inClassField: (flags & 32) != 0,
+                isDerivedCtor: (flags & 64) != 0,
+                forbiddenVarNames: forbidSet,
+                privateNames: privSet
+            )
             let mod: BytecodeModule
             do {
-                mod = try JSCompiler.compile(src, moduleName: "<eval>")
+                mod = try JSCompiler.compileEval(src, moduleName: "<eval>", context: ctx)
             } catch {
                 throw VMError.jsException("SyntaxError: \(error)")
             }
             let loaded = try vm.loadModule(mod)
-            return try vm.run(loaded)
+            let liveEnv = vm.getRoot(envPin)
+            let callerThis = liveEnv.isObject ? vm.getProperty(liveEnv, atomId: evalThisAtom) : .object(vm.globalObject)
+            return try vm.runEval(loaded, thisVal: callerThis, envObj: liveEnv)
         }
-        return try vm.call(callee, thisVal: .undefined, args: callArgs)
-    }, name: "__ch_direct_eval", length: 2)
+        return try vm.call(callee, thisVal: nonEvalThis, args: callArgs)
+    }
+
+    // Full ES 19.2.1.1 direct eval dispatcher
+    let directEvalFn = try vm.registerNativeFunction({ vm, _, args in
+        guard !args.isEmpty else { return .undefined }
+        let callee = args[0]
+        let nonEvalThis = args.count > 1 ? args[1] : .undefined
+        let envObj = args.count > 2 ? args[2] : .undefined
+        let callArgs = args.count > 3 ? Array(args[3...]) : []
+        return try executeDirectEval(vm: vm, callee: callee, nonEvalThis: nonEvalThis, envObj: envObj, callArgs: callArgs)
+    }, name: "__ch_direct_eval", length: 3)
     try vm.defineBuiltin(.object(vm.globalObject), name: "__ch_direct_eval", value: directEvalFn, attrs: .builtinMethod)
+
+    let directEvalSpreadFn = try vm.registerNativeFunction({ vm, _, args in
+        guard args.count >= 4 else { return .undefined }
+        let calleePin = vm.pinRoot(args[0])
+        let thisPin = vm.pinRoot(args[1])
+        let envPin = vm.pinRoot(args[2])
+        let arrPin = vm.pinRoot(args[3])
+        defer {
+            vm.unpinRoot(arrPin)
+            vm.unpinRoot(envPin)
+            vm.unpinRoot(thisPin)
+            vm.unpinRoot(calleePin)
+        }
+        let arr = vm.getRoot(arrPin)
+        let len = Int(vm.getProperty(arr, atomId: evalLenAtom).asNumber ?? 0)
+        var callArgs: [JSValue] = []
+        callArgs.reserveCapacity(max(0, len))
+        for i in 0..<max(0, len) {
+            callArgs.append(vm.getProperty(vm.getRoot(arrPin), atomId: vm.internAtom(String(i))))
+        }
+        return try executeDirectEval(
+            vm: vm,
+            callee: vm.getRoot(calleePin),
+            nonEvalThis: vm.getRoot(thisPin),
+            envObj: vm.getRoot(envPin),
+            callArgs: callArgs
+        )
+    }, name: "__ch_direct_eval_spread", length: 4)
+    try vm.defineBuiltin(.object(vm.globalObject), name: "__ch_direct_eval_spread", value: directEvalSpreadFn, attrs: .builtinMethod)
 
     // Runner-only dynamic `Function(...params, body)` (keeps core ChamoisVM zero-JIT)
     func makeDynamicFnImpl(prefix: String) -> NativeFunction {

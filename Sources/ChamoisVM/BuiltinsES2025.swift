@@ -316,10 +316,476 @@ extension JSVM {
         let directEvalFallback = try registerNativeFunction({ vm, _, args in
             guard !args.isEmpty else { return .undefined }
             let fn = args[0]
-            let callArgs = args.count > 1 ? Array(args[1...]) : []
-            return try vm.call(fn, thisVal: .undefined, args: callArgs)
-        }, name: "__ch_direct_eval", length: 2)
+            let thisArg = args.count > 1 ? args[1] : .undefined
+            let callArgs = args.count > 3 ? Array(args[3...]) : []
+            return try vm.call(fn, thisVal: thisArg, args: callArgs)
+        }, name: "__ch_direct_eval", length: 3)
         try defineBuiltin(.object(globalObject), name: "__ch_direct_eval", value: directEvalFallback, attrs: .builtinMethod)
+
+        let directEvalSpreadFallback = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 4 else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let thisIdx = vm.pushTempRoot(args[1])
+            let arrIdx = vm.pushTempRoot(args[3])
+            defer { vm.popTempRoots(to: mark) }
+            let len = vm.getArrayLikeLength(vm.tempRoot(at: arrIdx))
+            var callArgs: [JSValue] = []
+            callArgs.reserveCapacity(len)
+            for i in 0..<len {
+                callArgs.append(vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i))
+            }
+            return try vm.call(vm.tempRoot(at: mark), thisVal: vm.tempRoot(at: thisIdx), args: callArgs)
+        }, name: "__ch_direct_eval_spread", length: 4)
+        try defineBuiltin(.object(globalObject), name: "__ch_direct_eval_spread", value: directEvalSpreadFallback, attrs: .builtinMethod)
+
+        let newNullObjFn = try registerNativeFunction({ vm, _, _ in
+            let ptr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+            return .object(ptr)
+        }, name: "__ch_new_null_obj", length: 0)
+        try defineBuiltin(.object(globalObject), name: "__ch_new_null_obj", value: newNullObjFn, attrs: .builtinMethod)
+
+        let withDepthAtom = internAtom("withDepth")
+        let evarPushFn = try registerNativeFunction({ vm, _, args in
+            let prev = args.count > 0 ? args[0] : .undefined
+            let obj = args.count > 1 ? args[1] : .undefined
+            let depth = args.count > 2 ? args[2] : .number(1)
+            let wDepth = args.count > 3 ? args[3] : .number(0)
+            let mark = vm.pushTempRoot(prev)
+            let objIdx = vm.pushTempRoot(obj)
+            defer { vm.popTempRoots(to: mark) }
+            let nodePtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+            let nodeIdx = vm.pushTempRoot(.object(nodePtr))
+            try vm.defineOwnProperty(vm.tempRoot(at: nodeIdx), atomId: objAtom, value: vm.tempRoot(at: objIdx), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: nodeIdx), atomId: prevAtom, value: vm.tempRoot(at: mark), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: nodeIdx), atomId: depthAtom, value: depth, attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: nodeIdx), atomId: withDepthAtom, value: wDepth, attrs: .defaultData)
+            return vm.tempRoot(at: nodeIdx)
+        }, name: "__ch_evar_push", length: 4)
+        try defineBuiltin(.object(globalObject), name: "__ch_evar_push", value: evarPushFn, attrs: .builtinMethod)
+
+        let evarFindFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let curEnv = args[0]
+            let minDepth = Int(args[1].asNumber ?? 0)
+            guard let nameStr = vm.readString(args[2]) else { return .undefined }
+            var cur = curEnv
+            while cur.isObject {
+                let d = Int(vm.getProperty(cur, atomId: depthAtom).asNumber ?? 0)
+                if d <= minDepth { break }
+                let evObj = vm.getProperty(cur, atomId: objAtom)
+                if evObj.isObject && vm.hasOwnProperty(evObj, key: nameStr) {
+                    return evObj
+                }
+                cur = vm.getProperty(cur, atomId: prevAtom)
+            }
+            return .undefined
+        }, name: "__ch_evar_find", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_evar_find", value: evarFindFn, attrs: .builtinMethod)
+
+        let cellsAtom = internAtom("__cells")
+        let metaAtom = internAtom("__meta")
+        let withFieldAtom = internAtom("__with")
+        let evarEnvFieldAtom = internAtom("__evarEnv")
+        let evarsFieldAtom = internAtom("__evars")
+        let ownVarsFieldAtom = internAtom("__ownVars")
+        let parentFieldAtom = internAtom("__parent")
+        let thisFieldAtom = internAtom("__this")
+        let thisCellFieldAtom = internAtom("__thisCell")
+        let superCtorFieldAtom = internAtom("__superCtor")
+        let ntFieldAtom = internAtom("__nt")
+        let fieldInitFieldAtom = internAtom("__fieldInit")
+
+        enum EvalBindOp {
+            case get
+            case set(valIdx: Int, isStrict: Bool)
+            case typeOf
+            case delete
+            case assertExists
+        }
+
+        func execEvalBindOp(vm: JSVM, envIdx: Int, name: String, op: EvalBindOp) throws -> JSValue {
+            let atom = vm.internAtom(name)
+            var curEnvIdx = envIdx
+            while vm.tempRoot(at: curEnvIdx).isObject {
+                let envVal = vm.tempRoot(at: curEnvIdx)
+                let cellsVal = vm.getProperty(envVal, atomId: cellsAtom)
+                let metaVal = vm.getProperty(envVal, atomId: metaAtom)
+                var hasCell = false
+                var cellIdx = -1
+                var metaBits = 0
+                var cellWithDepth = 0
+                var cellEvarDepth = 0
+                if cellsVal.isObject && vm.hasOwnProperty(cellsVal, key: name) {
+                    let c = vm.getProperty(cellsVal, atomId: atom)
+                    if c.asPtr != nil {
+                        hasCell = true
+                        cellIdx = vm.pushTempRoot(c)
+                        if metaVal.isObject {
+                            metaBits = Int(vm.getProperty(metaVal, atomId: atom).asNumber ?? 0)
+                        }
+                        cellWithDepth = metaBits & 0xFF
+                        cellEvarDepth = (metaBits >> 8) & 0xFF
+                    }
+                }
+
+                var curWithIdx = vm.pushTempRoot(vm.getProperty(vm.tempRoot(at: curEnvIdx), atomId: withFieldAtom))
+                var curEvarIdx = vm.pushTempRoot(vm.getProperty(vm.tempRoot(at: curEnvIdx), atomId: evarEnvFieldAtom))
+
+                while true {
+                    let wNode = vm.tempRoot(at: curWithIdx)
+                    let eNode = vm.tempRoot(at: curEvarIdx)
+                    let wDepth = wNode.isObject ? Int(vm.getProperty(wNode, atomId: depthAtom).asNumber ?? 0) : 0
+                    let eDepth = eNode.isObject ? Int(vm.getProperty(eNode, atomId: depthAtom).asNumber ?? 0) : 0
+                    let wActive = wNode.isObject && wDepth > cellWithDepth
+                    let eActive = eNode.isObject && eDepth > cellEvarDepth
+                    if !wActive && !eActive { break }
+
+                    let eWithDepth = eActive ? Int(vm.getProperty(eNode, atomId: withDepthAtom).asNumber ?? 0) : 0
+                    if wActive && (!eActive || wDepth > eWithDepth) {
+                        let targetObj = vm.getProperty(wNode, atomId: objAtom)
+                        let prevWith = vm.getProperty(wNode, atomId: prevAtom)
+                        let targetIdx = vm.pushTempRoot(targetObj)
+                        let prevWIdx = vm.pushTempRoot(prevWith)
+                        let found = try vm.hasPropertyInThrowing(vm.tempRoot(at: targetIdx), key: name)
+                        if found {
+                            let unscopables = try vm.getPropertyThrowing(vm.tempRoot(at: targetIdx), atomId: unscopablesAtom)
+                            var blocked = false
+                            if unscopables.isObject || unscopables.isClosure {
+                                let uIdx = vm.pushTempRoot(unscopables)
+                                let flag = try vm.getPropertyThrowing(vm.tempRoot(at: uIdx), atomId: atom)
+                                blocked = vm.isTruthy(flag)
+                            }
+                            if !blocked {
+                                switch op {
+                                case .get:
+                                    return try vm.getPropertyThrowing(vm.tempRoot(at: targetIdx), atomId: atom)
+                                case .set(let valIdx, let isStrict):
+                                    try vm.setProperty(vm.tempRoot(at: targetIdx), atomId: atom, value: vm.tempRoot(at: valIdx), strict: isStrict)
+                                    return .undefined
+                                case .typeOf:
+                                    let v = try vm.getPropertyThrowing(vm.tempRoot(at: targetIdx), atomId: atom)
+                                    return JSValue(raw: ch_typeof_fast(vm.statePtr, vm.statePtr.pointee.cageBase, v.raw))
+                                case .delete:
+                                    return .bool(try vm.deletePropertyThrowing(vm.tempRoot(at: targetIdx), atomId: atom))
+                                case .assertExists:
+                                    return .undefined
+                                }
+                            }
+                        }
+                        curWithIdx = prevWIdx
+                    } else {
+                        let evObj = vm.getProperty(eNode, atomId: objAtom)
+                        let prevE = vm.getProperty(eNode, atomId: prevAtom)
+                        let evObjIdx = vm.pushTempRoot(evObj)
+                        let prevEIdx = vm.pushTempRoot(prevE)
+                        if evObj.isObject && vm.hasOwnProperty(evObj, key: name) {
+                            switch op {
+                            case .get:
+                                return try vm.getPropertyThrowing(vm.tempRoot(at: evObjIdx), atomId: atom)
+                            case .set(let valIdx, _):
+                                try vm.defineOwnProperty(vm.tempRoot(at: evObjIdx), atomId: atom, value: vm.tempRoot(at: valIdx), attrs: .defaultData)
+                                return .undefined
+                            case .typeOf:
+                                let v = try vm.getPropertyThrowing(vm.tempRoot(at: evObjIdx), atomId: atom)
+                                return JSValue(raw: ch_typeof_fast(vm.statePtr, vm.statePtr.pointee.cageBase, v.raw))
+                            case .delete:
+                                return .bool(try vm.deletePropertyThrowing(vm.tempRoot(at: evObjIdx), atomId: atom))
+                            case .assertExists:
+                                return .undefined
+                            }
+                        }
+                        curEvarIdx = prevEIdx
+                    }
+                }
+
+                if hasCell {
+                    let curVal = vm.readUpvalCellValue(vm.tempRoot(at: cellIdx))
+                    if curVal.isEmpty {
+                        switch op {
+                        case .delete:
+                            return .bool(false)
+                        default:
+                            throw VMError.jsException("ReferenceError: Cannot access '\(name)' before initialization")
+                        }
+                    }
+                    switch op {
+                    case .get:
+                        return curVal
+                    case .set(let valIdx, let isStrict):
+                        if (metaBits & 0x10000) != 0 {
+                            if (metaBits & 0x20000) != 0 && !isStrict {
+                                return .undefined
+                            }
+                            throw VMError.jsException("TypeError: Assignment to constant variable.")
+                        }
+                        try vm.writeUpvalCellValue(vm.tempRoot(at: cellIdx), value: vm.tempRoot(at: valIdx))
+                        return .undefined
+                    case .typeOf:
+                        return JSValue(raw: ch_typeof_fast(vm.statePtr, vm.statePtr.pointee.cageBase, curVal.raw))
+                    case .delete:
+                        return .bool(false)
+                    case .assertExists:
+                        return .undefined
+                    }
+                }
+
+                let parentEnv = vm.getProperty(vm.tempRoot(at: curEnvIdx), atomId: parentFieldAtom)
+                if parentEnv.isObject {
+                    curEnvIdx = vm.pushTempRoot(parentEnv)
+                } else {
+                    break
+                }
+            }
+
+            // Global Environment fallback (globalLexEnv -> globalObject)
+            if !vm.globalLexAtoms.isEmpty && vm.globalLexAtoms.contains(atom) {
+                if vm.globalLexTDZ.contains(atom) {
+                    if case .delete = op { return .bool(false) }
+                    throw VMError.jsException("ReferenceError: Cannot access '\(name)' before initialization")
+                }
+                switch op {
+                case .get:
+                    return try vm.getPropertyThrowing(.object(vm.globalLexEnv), atomId: atom)
+                case .set(let valIdx, _):
+                    if vm.globalLexConsts.contains(atom) {
+                        throw VMError.jsException("TypeError: Assignment to constant variable.")
+                    }
+                    try vm.defineOwnProperty(.object(vm.globalLexEnv), atomId: atom, value: vm.tempRoot(at: valIdx), attrs: .defaultData)
+                    return .undefined
+                case .typeOf:
+                    let v = try vm.getPropertyThrowing(.object(vm.globalLexEnv), atomId: atom)
+                    return JSValue(raw: ch_typeof_fast(vm.statePtr, vm.statePtr.pointee.cageBase, v.raw))
+                case .delete:
+                    return .bool(false)
+                case .assertExists:
+                    return .undefined
+                }
+            }
+            let globalVal = JSValue.object(vm.globalObject)
+            switch op {
+            case .get:
+                if !vm.hasPropertyAtom(globalVal, atomId: atom) {
+                    throw VMError.jsException("ReferenceError: \(name) is not defined")
+                }
+                return try vm.getPropertyThrowing(globalVal, atomId: atom)
+            case .set(let valIdx, let isStrict):
+                if isStrict && !vm.hasPropertyAtom(globalVal, atomId: atom) {
+                    throw VMError.jsException("ReferenceError: \(name) is not defined")
+                }
+                try vm.setProperty(globalVal, atomId: atom, value: vm.tempRoot(at: valIdx), strict: isStrict)
+                return .undefined
+            case .typeOf:
+                if !vm.hasPropertyAtom(globalVal, atomId: atom) {
+                    return JSValue(raw: vm.statePtr.pointee.typeofUndefined)
+                }
+                let v = try vm.getPropertyThrowing(globalVal, atomId: atom)
+                return JSValue(raw: ch_typeof_fast(vm.statePtr, vm.statePtr.pointee.cageBase, v.raw))
+            case .delete:
+                let ok = try vm.deletePropertyThrowing(globalVal, atomId: atom)
+                if ok { vm.globalVarAtoms.remove(atom) }
+                return .bool(ok)
+            case .assertExists:
+                if !vm.hasPropertyAtom(globalVal, atomId: atom) {
+                    throw VMError.jsException("ReferenceError: \(name) is not defined")
+                }
+                return .undefined
+            }
+        }
+
+        let evalGetFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 2, let name = vm.readString(args[1]) else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            defer { vm.popTempRoots(to: mark) }
+            return try execEvalBindOp(vm: vm, envIdx: mark, name: name, op: .get)
+        }, name: "__ch_eval_get", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_eval_get", value: evalGetFn, attrs: .builtinMethod)
+
+        let evalSetFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 4, let name = vm.readString(args[1]) else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let valIdx = vm.pushTempRoot(args[2])
+            let isStrict = vm.isTruthy(args[3])
+            defer { vm.popTempRoots(to: mark) }
+            return try execEvalBindOp(vm: vm, envIdx: mark, name: name, op: .set(valIdx: valIdx, isStrict: isStrict))
+        }, name: "__ch_eval_set", length: 4)
+        try defineBuiltin(.object(globalObject), name: "__ch_eval_set", value: evalSetFn, attrs: .builtinMethod)
+
+        let evalTypeofFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 2, let name = vm.readString(args[1]) else {
+                return JSValue(raw: vm.statePtr.pointee.typeofUndefined)
+            }
+            let mark = vm.pushTempRoot(args[0])
+            defer { vm.popTempRoots(to: mark) }
+            return try execEvalBindOp(vm: vm, envIdx: mark, name: name, op: .typeOf)
+        }, name: "__ch_eval_typeof", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_eval_typeof", value: evalTypeofFn, attrs: .builtinMethod)
+
+        let evalDeleteFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 2, let name = vm.readString(args[1]) else { return .bool(true) }
+            let mark = vm.pushTempRoot(args[0])
+            defer { vm.popTempRoots(to: mark) }
+            return try execEvalBindOp(vm: vm, envIdx: mark, name: name, op: .delete)
+        }, name: "__ch_eval_delete", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_eval_delete", value: evalDeleteFn, attrs: .builtinMethod)
+
+        let evalAssertFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 2, let name = vm.readString(args[1]) else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            defer { vm.popTempRoots(to: mark) }
+            return try execEvalBindOp(vm: vm, envIdx: mark, name: name, op: .assertExists)
+        }, name: "__ch_eval_assert", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_eval_assert", value: evalAssertFn, attrs: .builtinMethod)
+
+        let evalGlobalInitFn = try registerNativeFunction({ vm, _, args in
+            func splitNames(_ idx: Int) -> [String] {
+                guard idx < args.count, let s = vm.readString(args[idx]), !s.isEmpty else { return [] }
+                return s.split(separator: ",").map(String.init)
+            }
+            let varNames = splitNames(0)
+            let funcNames = splitNames(1)
+            let funcSet = Set(funcNames)
+            let globalVal = JSValue.object(vm.globalObject)
+            for name in funcNames {
+                if vm.globalLexAtoms.contains(vm.internAtom(name)) {
+                    throw VMError.jsException("SyntaxError: Identifier '\(name)' has already been declared")
+                }
+            }
+            for name in varNames {
+                if vm.globalLexAtoms.contains(vm.internAtom(name)) {
+                    throw VMError.jsException("SyntaxError: Identifier '\(name)' has already been declared")
+                }
+            }
+            for name in funcNames {
+                if let desc = try vm.getOwnPropertyDescriptorInfo(globalVal, key: name) {
+                    switch desc {
+                    case .data(_, let attrs):
+                        if !attrs.contains(.configurable) && !(attrs.contains(.writable) && attrs.contains(.enumerable)) {
+                            throw VMError.jsException("TypeError: Cannot declare global function '\(name)'")
+                        }
+                    case .accessor(_, _, let attrs):
+                        if !attrs.contains(.configurable) {
+                            throw VMError.jsException("TypeError: Cannot declare global function '\(name)'")
+                        }
+                    }
+                } else if !vm.isObjectExtensible(globalVal) {
+                    throw VMError.jsException("TypeError: Cannot declare global function '\(name)' on non-extensible global object")
+                }
+            }
+            for name in varNames where !funcSet.contains(name) {
+                if !vm.hasOwnProperty(globalVal, key: name) && !vm.isObjectExtensible(globalVal) {
+                    throw VMError.jsException("TypeError: Cannot declare global variable '\(name)' on non-extensible global object")
+                }
+            }
+            for name in varNames where !funcSet.contains(name) {
+                if !vm.hasOwnProperty(.object(vm.globalObject), key: name) {
+                    try vm.defineOwnProperty(.object(vm.globalObject), atomId: vm.internAtom(name), value: .undefined, attrs: .defaultData)
+                }
+            }
+            return .undefined
+        }, name: "__ch_eval_global_init", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_eval_global_init", value: evalGlobalInitFn, attrs: .builtinMethod)
+
+        let evalLocalInitFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let envMark = vm.pushTempRoot(args[0])
+            defer { vm.popTempRoots(to: envMark) }
+            let varStr = vm.readString(args[1]) ?? ""
+            let funcStr = vm.readString(args[2]) ?? ""
+            let varNames = varStr.isEmpty ? [] : varStr.split(separator: ",").map(String.init)
+            let funcSet = Set(funcStr.isEmpty ? [] : funcStr.split(separator: ",").map(String.init))
+            let envVal = vm.tempRoot(at: envMark)
+            let ownStr = vm.readString(vm.getProperty(envVal, atomId: ownVarsFieldAtom)) ?? ""
+            let ownVars = Set(ownStr.isEmpty ? [] : ownStr.split(separator: ",").map(String.init))
+            let evars = vm.getProperty(envVal, atomId: evarsFieldAtom)
+            guard evars.isObject else { return .undefined }
+            let evIdx = vm.pushTempRoot(evars)
+            for name in varNames where !funcSet.contains(name) {
+                if !ownVars.contains(name) && !vm.hasOwnProperty(vm.tempRoot(at: evIdx), key: name) {
+                    try vm.defineOwnProperty(vm.tempRoot(at: evIdx), atomId: vm.internAtom(name), value: .undefined, attrs: .defaultData)
+                }
+            }
+            return .undefined
+        }, name: "__ch_eval_local_init", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_eval_local_init", value: evalLocalInitFn, attrs: .builtinMethod)
+
+        let evalDeclFuncFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 3, let name = vm.readString(args[1]) else { return .undefined }
+            let envMark = vm.pushTempRoot(args[0])
+            let fnIdx = vm.pushTempRoot(args[2])
+            defer { vm.popTempRoots(to: envMark) }
+            let envVal = vm.tempRoot(at: envMark)
+            let ownStr = vm.readString(vm.getProperty(envVal, atomId: ownVarsFieldAtom)) ?? ""
+            let ownVars = Set(ownStr.isEmpty ? [] : ownStr.split(separator: ",").map(String.init))
+            let atom = vm.internAtom(name)
+            if ownVars.contains(name) {
+                let cellsVal = vm.getProperty(envVal, atomId: cellsAtom)
+                if cellsVal.isObject && vm.hasOwnProperty(cellsVal, key: name) {
+                    let cellVal = vm.getProperty(cellsVal, atomId: atom)
+                    try vm.writeUpvalCellValue(cellVal, value: vm.tempRoot(at: fnIdx))
+                    return .undefined
+                }
+            }
+            let evars = vm.getProperty(vm.tempRoot(at: envMark), atomId: evarsFieldAtom)
+            if evars.isObject {
+                let evIdx = vm.pushTempRoot(evars)
+                try vm.defineOwnProperty(vm.tempRoot(at: evIdx), atomId: atom, value: vm.tempRoot(at: fnIdx), attrs: .defaultData)
+            }
+            return .undefined
+        }, name: "__ch_eval_decl_func", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_eval_decl_func", value: evalDeclFuncFn, attrs: .builtinMethod)
+
+        let evalGetThisFn = try registerNativeFunction({ vm, _, args in
+            guard let envVal = args.first, envVal.isObject else { return .undefined }
+            let cellVal = vm.getProperty(envVal, atomId: thisCellFieldAtom)
+            if cellVal.asPtr != nil {
+                let v = vm.readUpvalCellValue(cellVal)
+                if v.isEmpty {
+                    throw VMError.jsException("ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+                }
+                return v
+            }
+            return vm.getProperty(envVal, atomId: thisFieldAtom)
+        }, name: "__ch_eval_get_this", length: 1)
+        try defineBuiltin(.object(globalObject), name: "__ch_eval_get_this", value: evalGetThisFn, attrs: .builtinMethod)
+
+        let evalSuperCallFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 2 else {
+                throw VMError.jsException("ReferenceError: 'super()' is not allowed here")
+            }
+            let envMark = vm.pushTempRoot(args[0])
+            let arrIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: envMark) }
+            let envVal = vm.tempRoot(at: envMark)
+            let superCtor = vm.getProperty(envVal, atomId: superCtorFieldAtom)
+            let ntVal = vm.getProperty(envVal, atomId: ntFieldAtom)
+            let scIdx = vm.pushTempRoot(superCtor)
+            let ntIdx = vm.pushTempRoot(ntVal)
+            let arr = vm.tempRoot(at: arrIdx)
+            let len = vm.getArrayLikeLength(arr)
+            var callArgs: [JSValue] = []
+            callArgs.reserveCapacity(len)
+            for i in 0..<len {
+                callArgs.append(vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i))
+            }
+            let inst = try callArgs.withUnsafeBufferPointer { buf in
+                try vm.constructValue(vm.tempRoot(at: scIdx), args: buf, newTarget: vm.tempRoot(at: ntIdx))
+            }
+            let instIdx = vm.pushTempRoot(inst)
+            let thisCell = vm.getProperty(vm.tempRoot(at: envMark), atomId: thisCellFieldAtom)
+            if thisCell.asPtr != nil {
+                let cur = vm.readUpvalCellValue(thisCell)
+                if !cur.isEmpty {
+                    throw VMError.jsException("ReferenceError: Super constructor may only be called once")
+                }
+                try vm.writeUpvalCellValue(thisCell, value: vm.tempRoot(at: instIdx))
+            }
+            let fieldInit = vm.getProperty(vm.tempRoot(at: envMark), atomId: fieldInitFieldAtom)
+            if vm.isCallable(fieldInit) {
+                _ = try vm.call(fieldInit, thisVal: vm.tempRoot(at: instIdx), args: [])
+            }
+            return vm.tempRoot(at: instIdx)
+        }, name: "__ch_eval_super_call", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_eval_super_call", value: evalSuperCallFn, attrs: .builtinMethod)
 
         let toObjFn = try registerNativeFunction({ vm, _, args in
             let v = args.first ?? .undefined

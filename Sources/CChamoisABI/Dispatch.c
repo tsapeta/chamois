@@ -255,7 +255,7 @@ L_sub: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+    if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_SUB, lb, rb, &out));
         cage = vm->cageBase;
@@ -277,7 +277,7 @@ L_mul: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+    if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_MUL, lb, rb, &out));
         cage = vm->cageBase;
@@ -299,7 +299,7 @@ L_div: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+    if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_DIV, lb, rb, &out));
         cage = vm->cageBase;
@@ -321,7 +321,7 @@ L_mod: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+    if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_MOD, lb, rb, &out));
         cage = vm->cageBase;
@@ -342,7 +342,7 @@ L_neg: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    if (__builtin_expect(ch_is_cell(lb), 0)) {
+    if (__builtin_expect(ch_may_be_bigint(lb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_NEG, lb, CH_ETAG_UNDEFINED, &out));
         cage = vm->cageBase;
@@ -368,7 +368,7 @@ L_bit_and: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
-        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+        if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
             HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_BIT_AND, lb, rb, &out));
             cage = vm->cageBase;
@@ -391,7 +391,7 @@ L_bit_or: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
-        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+        if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
             HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_BIT_OR, lb, rb, &out));
             cage = vm->cageBase;
@@ -414,7 +414,7 @@ L_bit_xor: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
-        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+        if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
             HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_BIT_XOR, lb, rb, &out));
             cage = vm->cageBase;
@@ -437,7 +437,7 @@ L_shl: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
-        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+        if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
             HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_SHL, lb, rb, &out));
             cage = vm->cageBase;
@@ -462,7 +462,7 @@ L_shr: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
-        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+        if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
             HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_SHR, lb, rb, &out));
             cage = vm->cageBase;
@@ -486,7 +486,7 @@ L_ushr: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
-        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+        if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
             HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_USHR, lb, rb, &out));
             cage = vm->cageBase;
@@ -1121,6 +1121,7 @@ L_do_call: {
                     uint64_t out = CH_ETAG_UNDEFINED;
                     HANDLE_STATUS(vm->jsiHostCallFast(vm, ctx, thisVal, &regs[calleeReg + 1], argc, &out));
                     cage = vm->cageBase;
+                    fm = &vm->funcs[fp->fnId];
                     regs[dst] = out;
                     DISPATCH();
                 }
@@ -1134,6 +1135,7 @@ L_call_slow:
     uint64_t out = CH_ETAG_UNDEFINED;
     HANDLE_STATUS(vm->ops.callNative(vm, callee, thisVal, &regs[calleeReg + 1], argc, &out));
     cage = vm->cageBase;
+    fm = &vm->funcs[fp->fnId];
     regs[dst] = out;
     DISPATCH();
 }
@@ -1255,10 +1257,11 @@ L_inc_reg: {
         regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) + 1.0);
         DISPATCH();
     }
-    if (__builtin_expect(ch_is_cell(v), 0)) {
+    if (__builtin_expect(ch_may_be_bigint(v), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_INC_REG, v, CH_ETAG_UNDEFINED, &out));
+        cage = vm->cageBase;
         regs[a] = out;
         DISPATCH();
     }
@@ -1337,9 +1340,10 @@ L_bit_not: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    if (ch_is_cell(lb)) {
+    if (ch_may_be_bigint(lb)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_BIT_NOT, lb, CH_ETAG_UNDEFINED, &out));
+        cage = vm->cageBase;
         regs[A_OF(w)] = out;
         DISPATCH();
     }
@@ -1356,10 +1360,11 @@ L_dec_reg: {
         regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) - 1.0);
         DISPATCH();
     }
-    if (__builtin_expect(ch_is_cell(v), 0)) {
+    if (__builtin_expect(ch_may_be_bigint(v), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_DEC_REG, v, CH_ETAG_UNDEFINED, &out));
+        cage = vm->cageBase;
         regs[a] = out;
         DISPATCH();
     }

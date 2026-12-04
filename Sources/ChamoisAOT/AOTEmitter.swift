@@ -100,6 +100,8 @@ public enum AOTEmitter {
 
     private static func emitFunction(_ fn: FunctionBytecode, fnId: Int, module: BytecodeModule, prefix: String, leafSpec: NumericLeafSpec?, inlineLeaves: [InlineLeafSpec], into out: inout String) {
         let nregs = Int(fn.numRegs)
+        let useScalarRegs = (nregs <= 24 && fn.code.count <= 450)
+        var needsTdzThrowLabel = false
         out += "/* JS function '\(fn.name)' (id=\(fnId), regs=\(nregs), params=\(fn.numParams)) */\n"
         out += "static int32_t \(prefix)_fn_\(fnId)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet) {\n"
         out += "    ChFuncMeta * __restrict fm = &vm->funcs[fp->fnId];\n"
@@ -108,23 +110,30 @@ public enum AOTEmitter {
         out += "    const double * __restrict consts = fm->consts;\n"
         out += "    uint64_t * __restrict fregs = fp->regs;\n"
 
-        // Declare scalar local registers so Clang keeps loop counters & values in arm64 CPU registers
-        for r in 0..<nregs {
-            out += "    uint64_t r\(r) = fregs[\(r)];\n"
+        if useScalarRegs {
+            // Declare scalar local registers so Clang keeps loop counters & values in arm64 CPU registers
+            for r in 0..<nregs {
+                out += "    uint64_t r\(r) = fregs[\(r)];\n"
+            }
+        } else {
+            // Large or high-register functions read/write fp->regs directly to avoid O(nregs * safepoints) spill bloat
+            for r in 0..<nregs {
+                out += "#define r\(r) fregs[\(r)]\n"
+            }
         }
         out += "\n"
 
-        if let leafSpec {
+        if let leafSpec, useScalarRegs {
             FastLeaf.emitEntryGuard(leafSpec, prefix: prefix, into: &out)
         }
 
         // Helper lambdas for safepoint spill/reload
         func emitSpill(_ indent: String = "        ") {
-            out += Self.spillCode(nregs: nregs, indent: indent)
+            out += Self.spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: indent)
         }
 
         func emitReload(_ indent: String = "        ") {
-            out += Self.reloadCode(nregs: nregs, indent: indent)
+            out += Self.reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: indent)
         }
 
         func emitCheckStatus(_ stVar: String, indent: String = "        ") {
@@ -169,15 +178,17 @@ public enum AOTEmitter {
         // Detect fused object & array literal construction sequences (1 nursery bump, final shape/length directly)
         let fusedLiterals = detectFusedLiterals(insts: decodedInsts, module: module, labelPcs: &labelPcs)
         // Detect allocating / global-accessing hot loops for zero-clobber LICM + unboxed int64 fast loop versioning
-        let allocLoops = AllocLoopOpt.detectLoops(
-            insts: decodedInsts,
-            consts: fn.consts,
-            fusedLiterals: fusedLiterals,
-            existingLoopPcs: Set(specializedLoops.keys),
-            inlineLeaves: inlineLeaves,
-            nregs: nregs,
-            labelPcs: &labelPcs
-        )
+        let allocLoops = useScalarRegs
+            ? AllocLoopOpt.detectLoops(
+                insts: decodedInsts,
+                consts: fn.consts,
+                fusedLiterals: fusedLiterals,
+                existingLoopPcs: Set(specializedLoops.keys),
+                inlineLeaves: inlineLeaves,
+                nregs: nregs,
+                labelPcs: &labelPcs
+            )
+            : [:]
 
         // Emit each instruction
         var pc = 0
@@ -271,7 +282,7 @@ public enum AOTEmitter {
                 }
                 out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
                 out += "        r\(a) = ch_f64_to_u64(\(exprFast));\n"
-                out += "    } else if (__builtin_expect(ch_is_cell(r\(b)) || ch_is_cell(r\(c)), 0)) {\n"
+                out += "    } else if (__builtin_expect(ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c)), 0)) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), r\(c), &_out);\n"
@@ -291,7 +302,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_NEG.rawValue):
                 out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
                 out += "        r\(a) = ch_f64_to_u64(-ch_u64_to_f64(r\(b)));\n"
-                out += "    } else if (__builtin_expect(ch_is_cell(r\(b)), 0)) {\n"
+                out += "    } else if (__builtin_expect(ch_may_be_bigint(r\(b)), 0)) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
@@ -312,7 +323,7 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
                  UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue), UInt32(CH_OP_USHR.rawValue):
-                out += "    if (__builtin_expect(ch_is_cell(r\(b)) || ch_is_cell(r\(c)), 0)) {\n"
+                out += "    if (__builtin_expect(ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c)), 0)) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), r\(c), &_out);\n"
@@ -596,31 +607,21 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_LOAD_CELL.rawValue):
+                needsTdzThrowLabel = true
                 out += "    {\n"
                 out += "        uint32_t _sv;\n"
                 out += "        memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4);\n"
-                out += "        if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) {\n"
-                out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                emitSpill("            ")
-                out += "            int32_t _st = vm->ops.binaryOp(vm, CH_OP_LOAD_CELL, CH_ETAG_EMPTY, CH_ETAG_EMPTY, &_out);\n"
-                emitReload("            ")
-                emitCheckStatus("_st", indent: "            ")
-                out += "        }\n"
+                out += "        if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) goto L_tdz_throw;\n"
                 out += "        r\(a) = ch_unpack_sv(cage, _sv);\n"
                 out += "    }\n"
 
             case UInt32(CH_OP_STORE_CELL.rawValue):
                 out += "    {\n"
                 if c != 0 {
+                    needsTdzThrowLabel = true
                     out += "        uint32_t _prevSv;\n"
                     out += "        memcpy(&_prevSv, cage + ch_as_ptr(r\(a)) + offsetof(ChUpvalCell, slot), 4);\n"
-                    out += "        if (__builtin_expect(_prevSv == CH_SV_EMPTY, 0)) {\n"
-                    out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    emitSpill("            ")
-                    out += "            int32_t _st = vm->ops.binaryOp(vm, CH_OP_LOAD_CELL, CH_ETAG_EMPTY, CH_ETAG_EMPTY, &_out);\n"
-                    emitReload("            ")
-                    emitCheckStatus("_st", indent: "            ")
-                    out += "        }\n"
+                    out += "        if (__builtin_expect(_prevSv == CH_SV_EMPTY, 0)) goto L_tdz_throw;\n"
                 }
                 out += "        uint32_t _sv;\n"
                 out += "        if (!ch_try_pack_sv_fast(vm, r\(b), &_sv)) {\n"
@@ -671,7 +672,7 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_CALL.rawValue):
-                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, nregs: nregs, curFnId: fnId, callPc: pc, prefix: prefix, inlineLeaves: inlineLeaves, into: &out)
+                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, nregs: nregs, useScalarRegs: useScalarRegs, curFnId: fnId, callPc: pc, prefix: prefix, inlineLeaves: inlineLeaves, into: &out)
 
             case UInt32(CH_OP_CALL_METHOD.rawValue):
                 let callPc = pc
@@ -679,7 +680,7 @@ public enum AOTEmitter {
                 let ext = fn.code[pc]
                 let atomId = ext & 0xffff
                 let icIdx = ext >> 16
-                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: atomId, icIdx: icIdx, nregs: nregs, curFnId: fnId, callPc: callPc, prefix: prefix, inlineLeaves: inlineLeaves, into: &out)
+                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: atomId, icIdx: icIdx, nregs: nregs, useScalarRegs: useScalarRegs, curFnId: fnId, callPc: callPc, prefix: prefix, inlineLeaves: inlineLeaves, into: &out)
 
             case UInt32(CH_OP_CONSTRUCT.rawValue):
                 out += "    {\n"
@@ -716,7 +717,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_INC_REG.rawValue):
                 out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
                 out += "        r\(a) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(a)) + 1.0);\n"
-                out += "    } else if (ch_is_cell(r\(a))) {\n"
+                out += "    } else if (ch_may_be_bigint(r\(a))) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_INC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
@@ -796,7 +797,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_BIT_NOT.rawValue):
                 out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
                 out += "        r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ch_u64_to_f64(r\(b)))));\n"
-                out += "    } else if (ch_is_cell(r\(b))) {\n"
+                out += "    } else if (ch_may_be_bigint(r\(b))) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_BIT_NOT, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
@@ -814,7 +815,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_DEC_REG.rawValue):
                 out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
                 out += "        r\(a) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(a)) - 1.0);\n"
-                out += "    } else if (ch_is_cell(r\(a))) {\n"
+                out += "    } else if (ch_may_be_bigint(r\(a))) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_DEC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
@@ -853,19 +854,39 @@ public enum AOTEmitter {
             out += "    }\n"
         }
         out += "    return CH_DISPATCH_THROW;\n"
+        if needsTdzThrowLabel {
+            out += "L_tdz_throw:\n"
+            out += "    {\n"
+            out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+            emitSpill("        ")
+            out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_LOAD_CELL, CH_ETAG_EMPTY, CH_ETAG_EMPTY, &_out);\n"
+            emitReload("        ")
+            out += "        if (_st == CH_DISPATCH_THROW) goto L_unwind_throw;\n"
+            out += "        return _st;\n"
+            out += "    }\n"
+        }
+        if !useScalarRegs {
+            for r in 0..<nregs {
+                out += "#undef r\(r)\n"
+            }
+        }
         out += "}\n\n"
     }
 
-    private static func spillCode(nregs: Int, indent: String) -> String {
+    private static func spillCode(nregs: Int, useScalarRegs: Bool, indent: String) -> String {
         var s = ""
-        for r in 0..<nregs { s += "\(indent)fregs[\(r)] = r\(r);\n" }
+        if useScalarRegs {
+            for r in 0..<nregs { s += "\(indent)fregs[\(r)] = r\(r);\n" }
+        }
         s += "\(indent)vm->fp = fp;\n"
         return s
     }
 
-    private static func reloadCode(nregs: Int, indent: String) -> String {
+    private static func reloadCode(nregs: Int, useScalarRegs: Bool, indent: String) -> String {
         var s = "\(indent)cage = vm->cageBase;\n"
-        for r in 0..<nregs { s += "\(indent)r\(r) = fregs[\(r)];\n" }
+        if useScalarRegs {
+            for r in 0..<nregs { s += "\(indent)r\(r) = fregs[\(r)];\n" }
+        }
         return s
     }
 
@@ -886,6 +907,7 @@ public enum AOTEmitter {
         methodAtom: UInt32?,
         icIdx: UInt32?,
         nregs: Int,
+        useScalarRegs: Bool,
         curFnId: Int,
         callPc: Int,
         prefix: String,
@@ -900,11 +922,11 @@ public enum AOTEmitter {
             out += "        uint32_t _accFn = 0;\n"
             out += "        int _hit = ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _thisVal, &ics[\(ic)], &_callee, &_accFn);\n"
             out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
-            out += spillCode(nregs: nregs, indent: "            ")
+            out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "            ")
             out += "            int32_t _st0 = (_hit == 2)\n"
             out += "                ? vm->ops.callNativeId(vm, _accFn, _thisVal, NULL, 0, &_callee)\n"
             out += "                : vm->ops.getProp(vm, _thisVal, \(atomId)u, &ics[\(ic)], &_callee);\n"
-            out += reloadCode(nregs: nregs, indent: "            ")
+            out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "            ")
             out += checkStatusCode("_st0", indent: "            ")
             out += "            _thisVal = r\(calleeReg);\n"
             out += "        }\n"
@@ -933,7 +955,7 @@ public enum AOTEmitter {
             out += "        }\n"
         }
 
-        out += spillCode(nregs: nregs, indent: "        ")
+        out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "        ")
         out += "        uint64_t _ret = CH_ETAG_UNDEFINED;\n"
         out += "        int32_t _st = CH_DISPATCH_OK;\n"
         out += "        if (__builtin_expect(ch_is_closure(_callee), 1)) {\n"
@@ -974,7 +996,7 @@ public enum AOTEmitter {
         out += "        } else {\n"
         out += "            _st = vm->ops.callNative(vm, _callee, _thisVal, &fregs[\(calleeReg + 1)], \(argc)u, &_ret);\n"
         out += "        }\n"
-        out += reloadCode(nregs: nregs, indent: "        ")
+        out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "        ")
         out += checkStatusCode("_st", indent: "        ")
         out += "        r\(dst) = _ret;\n"
         if !matchingLeaves.isEmpty {

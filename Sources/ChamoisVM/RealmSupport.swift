@@ -57,6 +57,11 @@ public enum RealmProtoKind: UInt8, Sendable {
 struct JSRealmState {
     var realmId: UInt32
     var globalObject: HeapPtr32 = .null
+    var globalLexEnv: HeapPtr32 = .null
+    var globalLexAtoms: Set<UInt32> = []
+    var globalLexConsts: Set<UInt32> = []
+    var globalLexTDZ: Set<UInt32> = []
+    var globalVarAtoms: Set<UInt32> = []
     var objectProto: HeapPtr32 = .null
     var arrayProto: HeapPtr32 = .null
     var stringProto: HeapPtr32 = .null
@@ -118,6 +123,9 @@ struct JSRealmState {
 
     mutating func visitRoots(_ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void) {
         visitPtr(&globalObject)
+        if !globalLexEnv.isNull {
+            visitPtr(&globalLexEnv)
+        }
         visitPtr(&objectProto)
         visitPtr(&arrayProto)
         visitPtr(&stringProto)
@@ -244,6 +252,11 @@ extension JSVM {
     func captureActiveRealmState() -> JSRealmState {
         var r = JSRealmState(realmId: activeRealmId)
         r.globalObject = globalObject
+        r.globalLexEnv = globalLexEnv
+        r.globalLexAtoms = globalLexAtoms
+        r.globalLexConsts = globalLexConsts
+        r.globalLexTDZ = globalLexTDZ
+        r.globalVarAtoms = globalVarAtoms
         r.objectProto = objectProto
         r.arrayProto = arrayProto
         r.stringProto = stringProto
@@ -309,6 +322,11 @@ extension JSVM {
     func applyRealmState(_ r: JSRealmState) {
         activeRealmId = r.realmId
         globalObject = r.globalObject
+        globalLexEnv = r.globalLexEnv
+        globalLexAtoms = r.globalLexAtoms
+        globalLexConsts = r.globalLexConsts
+        globalLexTDZ = r.globalLexTDZ
+        globalVarAtoms = r.globalVarAtoms
         objectProto = r.objectProto
         arrayProto = r.arrayProto
         stringProto = r.stringProto
@@ -486,6 +504,11 @@ extension JSVM {
                 self.asyncGeneratorProto = try allocObjectCell(inlineCap: 8, proto: self.asyncIteratorProto, oldGen: true)
                 self.asyncGeneratorFunctionProto = try allocObjectCell(inlineCap: 4, proto: self.functionProto, oldGen: true)
                 self.globalObject = try allocObjectCell(inlineCap: 96, proto: self.objectProto, oldGen: true)
+                self.globalLexEnv = .null
+                self.globalLexAtoms = []
+                self.globalLexConsts = []
+                self.globalLexTDZ = []
+                self.globalVarAtoms = []
                 self.errorCtors = [:]
                 self.errorProtos = [:]
                 self.throwTypeErrorFn = .undefined

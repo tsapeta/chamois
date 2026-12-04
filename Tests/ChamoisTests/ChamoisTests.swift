@@ -3418,7 +3418,7 @@ struct ChamoisTests {
             if (!tdzHit) throw "boxed-tdz";
 
             // 5. Async `await using` + AsyncDisposableStack
-            let asyncOk = false;
+            var asyncOk = false;
             (async () => {
                 const alog = [];
                 {
@@ -3639,6 +3639,192 @@ struct ChamoisTests {
         try stressVm.drainMicrotasks()
         #expect(stressRes.asNumber == 1100.0)
         #expect(stressVm.getProperty(.object(stressVm.globalObject), atomId: stressVm.internAtom("__p11")).asNumber == 10.0)
+        #expect(stressVm.heap.minorGCs > 20)
+    }
+
+    @Test("Phase 12: Mapped arguments, private brands/Proxy, param-body var split, globalLexEnv, BigInt ToNumeric, ByVal overflow accessors, destructuring order, async super/finally, and direct eval pass interpreter, AOT UBSan, and gcStress")
+    func testLanguageSemanticsAndDirectEvalPhase12() throws {
+        let script = """
+            // 1. Mapped arguments (ES 10.4.4)
+            function mappedArgs(a, b) {
+                a = 10;
+                if (arguments[0] !== 10) throw "map-a-to-args";
+                arguments[1] = 20;
+                if (b !== 20) throw "map-args-to-b";
+                delete arguments[0];
+                a = 99;
+                if (arguments[0] !== undefined || a !== 99) throw "map-deleted";
+                return a + b;
+            }
+            if (mappedArgs(1, 2) !== 119) throw "mapped-args-sum";
+
+            // 2. Runtime-unique private brands, private accessors on Proxy, public field DefineOwnProperty
+            function makeBrandClass() {
+                return class {
+                    #x = 1;
+                    get #v() { return this.#x * 2; }
+                    set #v(val) { this.#x = val; }
+                    read(o) { return o.#v; }
+                    write(o, val) { o.#v = val; }
+                    has(o) { return #x in o; }
+                };
+            }
+            const C1 = makeBrandClass();
+            const C2 = makeBrandClass();
+            const c1 = new C1();
+            const c2 = new C2();
+            if (!c1.has(c1) || c1.has(c2)) throw "priv-brand";
+            let crossBrandThrew = false;
+            try { c1.read(c2); } catch (e) { crossBrandThrew = e instanceof TypeError; }
+            if (!crossBrandThrew) throw "priv-brand-throw";
+
+            class ProxyBase { constructor(o) { return o; } }
+            class ProxyPriv extends ProxyBase {
+                #p = 7;
+                get #g() { return this.#p + 1; }
+                read() { return this.#g; }
+            }
+            let proxyTrapHits = 0;
+            const px = new Proxy({}, {
+                get(t, k, r) { proxyTrapHits++; return Reflect.get(t, k, r); },
+                set(t, k, v, r) { proxyTrapHits++; return Reflect.set(t, k, v, r); },
+                defineProperty(t, k, d) { proxyTrapHits++; return Reflect.defineProperty(t, k, d); }
+            });
+            const pp = new ProxyPriv(px);
+            if (ProxyPriv.prototype.read.call(pp) !== 8 || proxyTrapHits !== 0) throw "priv-proxy:" + proxyTrapHits;
+
+            let superSetterHit = false;
+            class SuperWithSetter { set f(v) { superSetterHit = true; } }
+            class SubWithField extends SuperWithSetter { f = 42; }
+            const sf = new SubWithField();
+            if (sf.f !== 42 || superSetterHit) throw "field-define";
+
+            // 3. Per-iteration capture in for-of and for-in
+            const fnsOf = [];
+            for (const x of [1, 2, 3]) { fnsOf.push(() => x); }
+            if (fnsOf.map(f => f()).join(",") !== "1,2,3") throw "for-of-cap";
+            const fnsIn = [];
+            for (const k in { a: 1, b: 2 }) { fnsIn.push(() => k); }
+            if (fnsIn.map(f => f()).join(",") !== "a,b") throw "for-in-cap";
+
+            // 4. Separate parameter-expression and body variable environments
+            function paramBodySplit(a = 1, f = () => a) {
+                var a = 2;
+                return [a, f()];
+            }
+            if (paramBodySplit().join(",") !== "2,1") throw "param-body-split";
+
+            // 5. BigInt non-primitive ToNumeric + strict LHS-before-RHS evaluation order
+            const biObj = { valueOf() { return 5n; } };
+            if (biObj + 3n !== 8n || 10n - biObj !== 5n) throw "bigint-obj";
+            const biOrder = [];
+            try {
+                ({ valueOf() { biOrder.push("L"); return 1n; } }) + ({ valueOf() { biOrder.push("R"); return 2; } });
+            } catch (e) {
+                if (!(e instanceof TypeError)) throw "bigint-mix-err";
+            }
+            if (biOrder.join(",") !== "L,R") throw "bigint-order:" + biOrder.join(",");
+
+            // 6. ByVal overflow accessor safety (inline + overflow properties)
+            const wide = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 };
+            let ovfVal = 100;
+            Object.defineProperty(wide, "ovfAcc", {
+                get() { return ovfVal; },
+                set(v) { ovfVal = v + 1; },
+                enumerable: true,
+                configurable: true
+            });
+            const kAcc = "ovfAcc";
+            for (let t = 0; t < 16; t++) {
+                wide[kAcc] = t;
+                if (wide[kAcc] !== t + 1) throw "ovf-acc:" + t;
+            }
+
+            // 7. Destructuring LHS target evaluation order & object rest Symbols
+            const dLog = [];
+            const dTarget = {};
+            const dIter = {
+                [Symbol.iterator]() {
+                    dLog.push("iter");
+                    return {
+                        next() { dLog.push("next"); return { value: 9, done: false }; },
+                        return() { dLog.push("close"); return { done: true }; }
+                    };
+                }
+            };
+            const dKey = { toString() { dLog.push("keyToStr"); return "k"; } };
+            [ (dLog.push("tgt"), dTarget)[(dLog.push("key"), dKey)] ] = dIter;
+            if (dLog.join(",") !== "iter,tgt,key,next,keyToStr,close" || dTarget.k !== 9) {
+                throw "dstr-order:" + dLog.join(",");
+            }
+            const symR = Symbol("r");
+            const { a: _om, ...restWithSym } = { a: 1, b: 2, [symR]: 3 };
+            if (restWithSym.b !== 2 || restWithSym[symR] !== 3 || ("a" in restWithSym)) throw "obj-rest-sym";
+
+            // 8. Async try/finally return override & async method super.m()
+            globalThis.__p12 = "";
+            class AsyncBase { async m() { return "base"; } }
+            class AsyncSub extends AsyncBase {
+                async m() {
+                    const s = await super.m();
+                    try {
+                        await Promise.resolve(1);
+                        return s + ":try";
+                    } finally {
+                        await Promise.resolve(2);
+                        return s + ":fin";
+                    }
+                }
+            }
+            new AsyncSub().m().then(v => { globalThis.__p12 = v; });
+
+            1200;
+            """
+
+        // 1. Interpreter + globalLexEnv + dynamic eval + funcMetaPtr growth stress
+        let vm = JSVM()
+        let interpRes = try vm.evaluate(script)
+        try vm.drainMicrotasks()
+        #expect(interpRes.asNumber == 1200.0)
+        #expect(vm.readString(vm.getProperty(.object(vm.globalObject), atomId: vm.internAtom("__p12"))) == "base:fin")
+
+        // Cross-script globalLexEnv isolation and collision check
+        _ = try vm.evaluate("let __gLex12 = 10; const __gConst12 = 20;")
+        #expect(try vm.evaluate("__gLex12 + __gConst12").asNumber == 30.0)
+        #expect(throws: Error.self) {
+            _ = try vm.evaluate("let __gLex12 = 99;")
+        }
+        #expect(throws: Error.self) {
+            _ = try vm.evaluate("__gConst12 = 99;")
+        }
+
+        // Eval compilation + funcMetaPtr growth across >300 dynamic modules (verifies no UAF on `fm`)
+        for i in 0..<300 {
+            let mod = try JSCompiler.compileEval(
+                "let __e = \(i); __e * 2;",
+                moduleName: "<eval-\(i)>",
+                context: EvalCompileContext(isDirect: false, isStrictCaller: false, isGlobalVarEnv: true)
+            )
+            let loaded = try vm.loadModule(mod)
+            let out = try vm.runEval(loaded, thisVal: .object(vm.globalObject), envObj: .undefined)
+            #expect(out.asNumber == Double(i * 2))
+        }
+
+        // 2. Full C11 AOT with Clang UBSan
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        try aotVm.drainMicrotasks()
+        #expect(aotRes.asNumber == 1200.0)
+        #expect(aotVm.readString(aotVm.getProperty(.object(aotVm.globalObject), atomId: aotVm.internAtom("__p12"))) == "base:fin")
+        withExtendedLifetime(aotLib) {}
+
+        // 3. GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(script)
+        try stressVm.drainMicrotasks()
+        #expect(stressRes.asNumber == 1200.0)
+        #expect(stressVm.readString(stressVm.getProperty(.object(stressVm.globalObject), atomId: stressVm.internAtom("__p12"))) == "base:fin")
         #expect(stressVm.heap.minorGCs > 20)
     }
 }

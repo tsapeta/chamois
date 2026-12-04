@@ -523,6 +523,15 @@ extension JSVM {
             vm.hasPendingJSException = false
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
             do {
+                if !vm.globalLexAtoms.isEmpty && vm.globalLexAtoms.contains(atomId) {
+                    if vm.globalLexTDZ.contains(atomId) {
+                        throw VMError.jsException("ReferenceError: Cannot access '\(vm.atomName(atomId))' before initialization")
+                    }
+                    let val = try vm.getPropertyThrowing(.object(vm.globalLexEnv), atomId: atomId, ic: nil)
+                    vm.syncToC()
+                    outVal!.pointee = val.raw
+                    return CH_DISPATCH_OK
+                }
                 if !vm.hasPropertyAtom(.object(vm.globalObject), atomId: atomId) {
                     throw VMError.jsException("ReferenceError: \(vm.atomName(atomId)) is not defined")
                 }
@@ -542,6 +551,17 @@ extension JSVM {
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
             let strict = vm.isCurrentFrameStrict()
             do {
+                if !vm.globalLexAtoms.isEmpty && vm.globalLexAtoms.contains(atomId) {
+                    if vm.globalLexTDZ.contains(atomId) {
+                        throw VMError.jsException("ReferenceError: Cannot access '\(vm.atomName(atomId))' before initialization")
+                    }
+                    if vm.globalLexConsts.contains(atomId) {
+                        throw VMError.jsException("TypeError: Assignment to constant variable.")
+                    }
+                    try vm.setProperty(.object(vm.globalLexEnv), atomId: atomId, value: JSValue(raw: valRaw), ic: nil, strict: true)
+                    vm.syncToC()
+                    return CH_DISPATCH_OK
+                }
                 if strict && !vm.hasPropertyAtom(.object(vm.globalObject), atomId: atomId) {
                     throw VMError.jsException("ReferenceError: \(vm.atomName(atomId)) is not defined")
                 }
@@ -745,7 +765,7 @@ extension JSVM {
                     let objIdx = vm.pushTempRoot(.object(objPtr))
                     for i in 0..<argc {
                         let atom = vm.internAtom(String(i))
-                        try vm.setProperty(vm.tempRoot(at: objIdx), atomId: atom, value: vm.tempRoot(at: mark + i))
+                        try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: atom, value: vm.tempRoot(at: mark + i), attrs: .defaultData)
                     }
                     let lenAtom = vm.internAtom("length")
                     try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: lenAtom, value: .number(Double(argc)), attrs: .builtinMethod)

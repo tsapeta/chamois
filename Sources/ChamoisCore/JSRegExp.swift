@@ -103,10 +103,9 @@ public final class CompiledJSRegExp: @unchecked Sendable {
 }
 
 public enum JSRegExpCompiler {
-    /// ECMA-262 22.2.3.2.4 EscapeRegExpPattern(P, F)
-    public static func escapePattern(_ pattern: String) -> String {
-        if pattern.isEmpty { return "(?:)" }
-        let units = Array(pattern.utf16)
+    /// ECMA-262 22.2.3.2.4 EscapeRegExpPattern(P, F) operating losslessly on UTF-16 code units.
+    public static func escapePatternUTF16(_ units: [UInt16]) -> [UInt16] {
+        if units.isEmpty { return [0x28, 0x3F, 0x3A, 0x29] } // "(?:)"
         var out: [UInt16] = []
         out.reserveCapacity(units.count + 8)
         var inClass = false
@@ -156,16 +155,30 @@ public enum JSRegExpCompiler {
             }
             i += 1
         }
-        return String(decoding: out, as: UTF16.self)
+        return out
+    }
+
+    /// ECMA-262 22.2.3.2.4 EscapeRegExpPattern(P, F)
+    public static func escapePattern(_ pattern: String) -> String {
+        if pattern.isEmpty { return "(?:)" }
+        return String(decoding: escapePatternUTF16(Array(pattern.utf16)), as: UTF16.self)
     }
 
     public static func compile(pattern: String, flags flagsStr: String) throws -> CompiledJSRegExp {
         let flags = try JSRegExpFlags.parse(flagsStr)
-        return try compile(pattern: pattern, flags: flags)
+        return try compile(units: Array(pattern.utf16), pattern: pattern, flags: flags)
+    }
+
+    public static func compile(units: [UInt16], flags flagsStr: String) throws -> CompiledJSRegExp {
+        let flags = try JSRegExpFlags.parse(flagsStr)
+        return try compile(units: units, pattern: String(decoding: units, as: UTF16.self), flags: flags)
     }
 
     public static func compile(pattern: String, flags: JSRegExpFlags) throws -> CompiledJSRegExp {
-        let units = Array(pattern.utf16)
+        return try compile(units: Array(pattern.utf16), pattern: pattern, flags: flags)
+    }
+
+    public static func compile(units: [UInt16], pattern: String, flags: JSRegExpFlags) throws -> CompiledJSRegExp {
         var translator = Translator(units: units, flags: flags)
         let (icuPattern, totalCaptures, namedGroups) = try translator.translate()
         var opts: NSRegularExpression.Options = []
@@ -847,7 +860,17 @@ public enum JSRegExpCompiler {
                     out.append(Self.icuEscapeScalar(cp))
                     pos += 2
                 } else {
-                    out.append(Self.icuEmitUnit(u))
+                    if !isUnicode && ignoreCase {
+                        switch u {
+                        case 0x212A: out.append("(?-i:\\u212A)")
+                        case 0x017F: out.append("(?-i:\\u017F)")
+                        case 0x4B, 0x6B: out.append("(?-i:[Kk])")
+                        case 0x53, 0x73: out.append("(?-i:[Ss])")
+                        default: out.append(Self.icuEmitUnit(u))
+                        }
+                    } else {
+                        out.append(Self.icuEmitUnit(u))
+                    }
                     pos += 1
                 }
                 canQuantify = true
@@ -1041,6 +1064,15 @@ public enum JSRegExpCompiler {
                    let d3 = Self.hexDigit(units[pos + 3]) {
                     pos += 4
                     let cp = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+                    if ignoreCase {
+                        switch cp {
+                        case 0x212A: return ("(?-i:\\u212A)", false)
+                        case 0x017F: return ("(?-i:\\u017F)", false)
+                        case 0x4B, 0x6B: return ("(?-i:[Kk])", false)
+                        case 0x53, 0x73: return ("(?-i:[Ss])", false)
+                        default: break
+                        }
+                    }
                     return (Self.icuEscapeScalar(cp), false)
                 }
                 return ("u", false)
