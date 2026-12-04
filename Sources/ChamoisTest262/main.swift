@@ -83,6 +83,152 @@ enum TestOutcome: Sendable {
     case fail(String)
 }
 
+final class AsyncTestState: @unchecked Sendable {
+    var done: Bool = false
+    var error: String? = nil
+}
+
+func installTest262HostHelpers(on vm: JSVM, asyncState: AsyncTestState, isAsync: Bool) throws {
+    // Runner-only dynamic `eval(src)` (keeps core ChamoisVM zero-JIT)
+    let evalFn = try vm.registerNativeFunction({ vm, _, args in
+        guard !args.isEmpty else { return .undefined }
+        let arg = args[0]
+        guard arg.isString else { return arg }
+        let src = vm.readString(arg) ?? ""
+        let mod: BytecodeModule
+        do {
+            mod = try JSCompiler.compile(src, moduleName: "<eval>")
+        } catch {
+            throw VMError.jsException("SyntaxError: \(error)")
+        }
+        let loaded = try vm.loadModule(mod)
+        return try vm.run(loaded)
+    }, name: "eval", length: 1)
+    try vm.defineBuiltin(.object(vm.globalObject), name: "eval", value: evalFn, attrs: .builtinMethod)
+
+    // Runner-only dynamic `Function(...params, body)` (keeps core ChamoisVM zero-JIT)
+    let dynamicFnImpl: NativeFunction = { vm, _, args in
+        var argRoots: [HostRoot] = []
+        argRoots.reserveCapacity(args.count)
+        for i in 0..<args.count {
+            argRoots.append(vm.pinRoot(args[i]))
+        }
+        defer {
+            for r in argRoots { vm.unpinRoot(r) }
+        }
+
+        var paramParts: [String] = []
+        var bodyStr = ""
+        if args.count >= 1 {
+            for i in 0..<(args.count - 1) {
+                paramParts.append(try vm.toJSString(vm.getRoot(argRoots[i])))
+            }
+            bodyStr = try vm.toJSString(vm.getRoot(argRoots[args.count - 1]))
+        }
+        let paramsJoined = paramParts.joined(separator: ",")
+        let paramCheck = "function _(\(paramsJoined)\n) {}"
+        do {
+            _ = try JSCompiler.compile(paramCheck, moduleName: "<Function-params>")
+        } catch {
+            throw VMError.jsException("SyntaxError: \(error)")
+        }
+        let fullSrc = "(function anonymous(\(paramsJoined)\n) {\n\(bodyStr)\n})"
+        let mod: BytecodeModule
+        do {
+            mod = try JSCompiler.compile(fullSrc, moduleName: "<Function>")
+        } catch {
+            throw VMError.jsException("SyntaxError: \(error)")
+        }
+        let loaded = try vm.loadModule(mod)
+        return try vm.run(loaded)
+    }
+    let fnCtor = try vm.registerNativeFunction(
+        dynamicFnImpl,
+        name: "Function",
+        length: 1,
+        isConstructor: true,
+        constructor: dynamicFnImpl,
+        prototype: vm.functionProto
+    )
+    try vm.defineBuiltin(.object(vm.functionProto), name: "constructor", value: fnCtor, attrs: .builtinMethod)
+    try vm.defineBuiltin(.object(vm.globalObject), name: "Function", value: fnCtor, attrs: .builtinMethod)
+
+    // Test262 `$262` host harness object
+    let obj262 = try vm.allocObjectCell(inlineCap: 8, oldGen: true)
+    let r262 = vm.pinRoot(.object(obj262))
+    defer { vm.unpinRoot(r262) }
+
+    try vm.defineBuiltin(vm.getRoot(r262), name: "global", value: .object(vm.globalObject), attrs: .builtinMethod)
+    let gcFn = try vm.registerNativeFunction({ vm, _, _ in
+        try vm.collectMinorGC()
+        try vm.collectMajorGC()
+        return .undefined
+    }, name: "gc", length: 0)
+    try vm.defineBuiltin(vm.getRoot(r262), name: "gc", value: gcFn, attrs: .builtinMethod)
+
+    let detachFn = try vm.registerNativeFunction({ vm, _, args in
+        if !args.isEmpty {
+            vm.detachArrayBuffer(args[0])
+        }
+        return .undefined
+    }, name: "detachArrayBuffer", length: 1)
+    try vm.defineBuiltin(vm.getRoot(r262), name: "detachArrayBuffer", value: detachFn, attrs: .builtinMethod)
+
+    let evalScriptFn = try vm.registerNativeFunction({ vm, _, args in
+        let src = args.isEmpty ? "" : (try vm.toJSString(args[0]))
+        let mod: BytecodeModule
+        do {
+            mod = try JSCompiler.compile(src, moduleName: "<evalScript>")
+        } catch {
+            throw VMError.jsException("SyntaxError: \(error)")
+        }
+        let loaded = try vm.loadModule(mod)
+        return try vm.run(loaded)
+    }, name: "evalScript", length: 1)
+    try vm.defineBuiltin(vm.getRoot(r262), name: "evalScript", value: evalScriptFn, attrs: .builtinMethod)
+
+    let createRealmFn = try vm.registerNativeFunction({ _, _, _ in
+        throw VMError.jsException("Error: $262.createRealm is not supported")
+    }, name: "createRealm", length: 0)
+    try vm.defineBuiltin(vm.getRoot(r262), name: "createRealm", value: createRealmFn, attrs: .builtinMethod)
+
+    try vm.defineBuiltin(.object(vm.globalObject), name: "$262", value: vm.getRoot(r262), attrs: .builtinMethod)
+
+    // `print` + `$DONE` for async tests (`flags: [async]`)
+    let printFn = try vm.registerNativeFunction({ _, _, _ in .undefined }, name: "print", length: 1)
+    try vm.defineBuiltin(.object(vm.globalObject), name: "print", value: printFn, attrs: .builtinMethod)
+
+    if isAsync {
+        let doneFn = try vm.registerNativeFunction({ vm, _, args in
+            let errVal = args.isEmpty ? .undefined : args[0]
+            if vm.isTruthy(errVal) {
+                let msg: String
+                if errVal.isObject || errVal.isClosure {
+                    let r = vm.pinRoot(errVal)
+                    defer { vm.unpinRoot(r) }
+                    let nameV = (try? vm.getPropertyThrowing(vm.getRoot(r), atomId: vm.internAtom("name"))) ?? .undefined
+                    let msgV = (try? vm.getPropertyThrowing(vm.getRoot(r), atomId: vm.internAtom("message"))) ?? .undefined
+                    if !nameV.isUndefined {
+                        let nStr = (try? vm.toJSString(nameV)) ?? "Error"
+                        let mStr = msgV.isUndefined ? "" : ((try? vm.toJSString(msgV)) ?? "")
+                        msg = mStr.isEmpty ? nStr : "\(nStr): \(mStr)"
+                    } else {
+                        msg = (try? vm.toJSString(vm.getRoot(r))) ?? "AsyncTestFailure"
+                    }
+                } else {
+                    msg = (try? vm.toJSString(errVal)) ?? "AsyncTestFailure"
+                }
+                if asyncState.error == nil {
+                    asyncState.error = msg
+                }
+            }
+            asyncState.done = true
+            return .undefined
+        }, name: "$DONE", length: 1)
+        try vm.defineBuiltin(.object(vm.globalObject), name: "$DONE", value: doneFn, attrs: .builtinMethod)
+    }
+}
+
 func runSingleTest(
     path: String,
     relPath: String,
@@ -97,10 +243,8 @@ func runSingleTest(
     if meta.flags.contains("module") {
         return .skip("module")
     }
-    if meta.flags.contains("async") {
-        return .skip("async")
-    }
 
+    let isAsync = meta.flags.contains("async")
     let testSource = meta.flags.contains("onlyStrict") ? "\"use strict\";\n" + src : src
     let expectParseError = (meta.negativePhase == "parse" || meta.negativePhase == "early")
     let expectRuntimeError = (meta.negativePhase == "runtime")
@@ -121,8 +265,10 @@ func runSingleTest(
 
     let vm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
     vm.setFuelBudget(fuelLimit)
+    let asyncState = AsyncTestState()
 
     do {
+        try installTest262HostHelpers(on: vm, asyncState: asyncState, isAsync: isAsync)
         if !meta.flags.contains("raw") {
             if let staMod = compiledHarness["sta.js"] {
                 let l = try vm.loadModule(staMod)
@@ -151,6 +297,23 @@ func runSingleTest(
             _ = lib
         } else {
             _ = try vm.run(loaded)
+        }
+        try vm.drainMicrotasks()
+        if isAsync {
+            if let asyncErr = asyncState.error {
+                if expectRuntimeError {
+                    if let expectedType = meta.negativeType {
+                        return asyncErr.contains(expectedType)
+                            ? .pass
+                            : .fail("Wrong async error (expected \(expectedType)): \(asyncErr)")
+                    }
+                    return .pass
+                }
+                return .fail("VMError: JSException: \(asyncErr)")
+            }
+            if !asyncState.done {
+                return .fail("AsyncError: $DONE was never called")
+            }
         }
         if expectRuntimeError {
             return .fail("Expected runtime \(meta.negativeType ?? "Error"), but finished cleanly")

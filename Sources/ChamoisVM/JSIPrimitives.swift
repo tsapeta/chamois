@@ -213,7 +213,9 @@ extension JSVM {
             }
             let desc = try vm.toJSString(args[0])
             return try vm.allocSymbol(description: desc)
-        }, name: "Symbol", length: 0, isConstructor: false, prototype: symbolProto)
+        }, name: "Symbol", length: 0, isConstructor: true, constructor: { _, _, _ in
+            throw VMError.jsException("TypeError: Symbol is not a constructor")
+        }, prototype: symbolProto)
 
         let symProtoVal = JSValue.object(symbolProto)
         try defineBuiltin(symProtoVal, name: "constructor", value: symbolCtor, attrs: .builtinMethod)
@@ -264,6 +266,8 @@ extension JSVM {
             ("species", "\(JSVM.symPrefix)species"),
             ("split", "\(JSVM.symPrefix)split"),
             ("unscopables", "\(JSVM.symPrefix)unscopables"),
+            ("dispose", "\(JSVM.symPrefix)dispose"),
+            ("asyncDispose", "\(JSVM.symPrefix)asyncDispose"),
         ]
         for (propName, atomKey) in wellKnownPairs {
             let sym = try allocSymbolLocked(

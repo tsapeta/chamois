@@ -77,7 +77,7 @@ public enum Expr: Sendable {
     case superCall([Expr])
     case superMember(String)
     indirect case superIndex(Expr)
-    indirect case functionExpr(name: String?, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isArrow: Bool = false, isNonConstructor: Bool = false, isMethod: Bool = false)
+    indirect case functionExpr(name: String?, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isArrow: Bool = false, isNonConstructor: Bool = false, isMethod: Bool = false, hasExplicitName: Bool = false)
     indirect case classExpr(name: String?, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])
 }
 
@@ -144,6 +144,7 @@ public enum Stmt: Sendable {
     indirect case forStmt(initStmt: Stmt?, cond: Expr?, update: Expr?, body: Stmt)
     indirect case forInStmt(isDecl: Bool, declKind: VarDeclKind = .varKind, target: Expr, iterable: Expr, body: Stmt)
     indirect case forOfStmt(isDecl: Bool, declKind: VarDeclKind = .varKind, target: Expr, iterable: Expr, body: Stmt)
+    indirect case forAwaitOfStmt(isDecl: Bool, declKind: VarDeclKind = .varKind, target: Expr, iterable: Expr, body: Stmt)
     case breakStmt(String? = nil)
     case continueStmt(String? = nil)
     indirect case returnStmt(Expr?)

@@ -2686,4 +2686,258 @@ struct ChamoisTests {
         #expect(stressRes.asNumber == 600.0)
         #expect(stressVm.heap.minorGCs > 10)
     }
+
+    @Test("Async iteration (for await, async function* yield*/await), Array.fromAsync, Object/JSON/Symbol/Number conformance pass interpreter, AOT UBSan, and GC stress")
+    func testAsyncIterationAndBuiltinConformancePhase5() throws {
+        // Early SyntaxErrors for invalid for-await forms
+        let badForAwaitSources = [
+            "for await (let x of []) {}",
+            "function f() { for await (let x of []) {} }",
+            "async function f() { for await (var x in {}) {} }",
+            "async function f() { for await (;;) {} }",
+            "async function f() { for await (let x = 1 of []) {} }",
+        ]
+        for bad in badForAwaitSources {
+            #expect(throws: Error.self) {
+                _ = try JSCompiler.compile(bad)
+            }
+        }
+
+        let script = """
+            globalThis.__p5Done = false;
+            globalThis.__p5Err = null;
+
+            // 1. ECMAScript Number::toString formatting
+            if (String(100000000000000000000) !== "100000000000000000000") throw "num-1e20:" + String(1e20);
+            if (String(1e21) !== "1e+21") throw "num-1e21:" + String(1e21);
+            if (String(0.000012345) !== "0.000012345") throw "num-1e-5:" + String(0.000012345);
+            if (String(0.000001) !== "0.000001") throw "num-1e-6:" + String(0.000001);
+            if (String(0.00000012345) !== "1.2345e-7") throw "num-1e-7:" + String(0.00000012345);
+            if (String(-1e-7) !== "-1e-7") throw "num-neg-1e-7:" + String(-1e-7);
+
+            // 2. ES6 OrdinaryOwnPropertyKeys ordering + Array delete/defineProperty/expando
+            const ordObj = { b: 1, "2": 2, a: 3, "0": 4, "1": 5 };
+            if (Object.keys(ordObj).join(",") !== "0,1,2,b,a") throw "key-order:" + Object.keys(ordObj).join(",");
+
+            const arrDel = [10, 20, 30];
+            if (!delete arrDel[1] || (1 in arrDel) || Object.keys(arrDel).join(",") !== "0,2") throw "arr-del";
+            const arrDef = [];
+            arrDef[0] = 101;
+            Object.defineProperty(arrDef, "0", {});
+            if (arrDef[0] !== 101 || !delete arrDef[0] || (0 in arrDef)) throw "arr-def-preserve";
+            Object.defineProperty(arrDef, "length", { writable: false });
+            let lenRo = false;
+            try { (function() { "use strict"; arrDef.length = 5; })(); } catch (e) { lenRo = e instanceof TypeError; }
+            if (!lenRo || Object.getOwnPropertyDescriptor(arrDef, "length").writable !== false) throw "arr-len-ro";
+
+            // 3. Object.assign (boxed target, string source, Symbol, single-ownKeys Proxy), frozen setter, Annex B
+            const boxedTarget = Object.assign("hi", { x: 9 });
+            if (typeof boxedTarget !== "object" || boxedTarget.x !== 9 || boxedTarget[0] !== "h") throw "assign-boxed";
+            const fromStr = Object.assign({}, "ab");
+            if (fromStr[0] !== "a" || fromStr[1] !== "b") throw "assign-str";
+            let ownKeysCount = 0;
+            const pSrc = new Proxy({ k: 42 }, {
+                ownKeys(t) { ownKeysCount++; return Reflect.ownKeys(t); }
+            });
+            const assignedP = Object.assign({}, pSrc);
+            if (assignedP.k !== 42 || ownKeysCount !== 1) throw "assign-proxy:" + ownKeysCount;
+
+            let frozenSetVal = 0;
+            const frozenAcc = {};
+            Object.defineProperty(frozenAcc, "v", {
+                get() { return frozenSetVal; },
+                set(x) { frozenSetVal = x; },
+                enumerable: true,
+                configurable: true
+            });
+            Object.freeze(frozenAcc);
+            frozenAcc.v = 55;
+            if (frozenSetVal !== 55) throw "frozen-setter:" + frozenSetVal;
+
+            const annObj = {};
+            let annBacking = 7;
+            annObj.__defineGetter__("g", function() { return annBacking; });
+            annObj.__defineSetter__("g", function(v) { annBacking = v * 2; });
+            annObj.g = 11;
+            if (annObj.g !== 22 || typeof annObj.__lookupGetter__("g") !== "function" || typeof annObj.__lookupSetter__("g") !== "function") {
+                throw "annexb-acc";
+            }
+
+            // 4. Array[Symbol.species], Array.prototype[Symbol.unscopables], Array.from
+            if (Array[Symbol.species] !== Array) throw "arr-species";
+            if (Array.prototype[Symbol.unscopables].at !== true || Object.getPrototypeOf(Array.prototype[Symbol.unscopables]) !== null) {
+                throw "arr-unscopables";
+            }
+            class CustomArr {
+                constructor(n) { this.initLen = n; }
+            }
+            const customFrom = Array.from.call(CustomArr, [10, 20], (x, i) => x + i);
+            if (!(customFrom instanceof CustomArr) || customFrom[0] !== 10 || customFrom[1] !== 21 || customFrom.length !== 2) {
+                throw "arr-from-ctor";
+            }
+            let iterClosedOnFromErr = false;
+            const badIter = {
+                [Symbol.iterator]() {
+                    return {
+                        next() { return { value: 1, done: false }; },
+                        return() { iterClosedOnFromErr = true; return { done: true }; }
+                    };
+                }
+            };
+            let customErrCaught = false;
+            try { Array.from(badIter, () => { throw new RangeError("boom"); }); } catch (e) { customErrCaught = e instanceof RangeError; }
+            if (!iterClosedOnFromErr || !customErrCaught) throw "arr-from-close";
+
+            // 5. JSON.parse reviver + JSON.stringify edge cases
+            const lone = JSON.stringify("\\ud834");
+            if (lone !== '"\\\\ud834"') throw "json-surrogate:" + lone;
+            const symObj = { a: 1, [Symbol("s")]: 2 };
+            if (JSON.stringify(symObj) !== '{"a":1}') throw "json-sym:" + JSON.stringify(symObj);
+            const ordJson = JSON.stringify({ p2: 2, 1: 1, 0: 0, p1: 3 });
+            if (ordJson !== '{"0":0,"1":1,"p2":2,"p1":3}') throw "json-order:" + ordJson;
+            const repNumObj = JSON.stringify({ toString: 2, x: 1 }, [new Number(1), new String("toString")]);
+            if (repNumObj !== '{"toString":2}') throw "json-rep-num:" + repNumObj;
+            const pJson = JSON.stringify(new Proxy({ a: 1, b: 2 }, {}));
+            if (pJson !== '{"a":1,"b":2}') throw "json-proxy:" + pJson;
+            const revOrder = [];
+            JSON.parse('{"b":1,"2":2,"a":3,"0":4}', function(k, v) { revOrder.push(k); return v; });
+            if (revOrder.join(",") !== "0,2,b,a,") throw "json-rev-order:" + revOrder.join(",");
+            let revokedErr = false;
+            const revPair = Proxy.revocable([], {});
+            revPair.revoke();
+            try {
+                JSON.parse('[1, 2]', function(k, v) { if (k === "0") this[1] = revPair.proxy; return v; });
+            } catch (e) { revokedErr = e instanceof TypeError; }
+            if (!revokedErr) throw "json-rev-revoked";
+
+            // 6. Function.prototype.caller/arguments + Symbol.dispose/asyncDispose + isConstructor(Symbol)
+            let callerThrow = 0;
+            try { void (function(){}).caller; } catch (e) { if (e instanceof TypeError) callerThrow++; }
+            try { void (function(){}).arguments; } catch (e) { if (e instanceof TypeError) callerThrow++; }
+            if (callerThrow !== 2) throw "fn-caller:" + callerThrow;
+            if (typeof Symbol.dispose !== "symbol" || typeof Symbol.asyncDispose !== "symbol") throw "sym-dispose";
+            let symNewErr = false;
+            try { new Symbol(); } catch (e) { symNewErr = e instanceof TypeError; }
+            if (!symNewErr) throw "sym-new";
+            const rcSym = Reflect.construct(function() {}, [], Symbol);
+            if (Object.getPrototypeOf(rcSym) !== Symbol.prototype) throw "sym-is-ctor";
+
+            // 7. Async iteration: for await, async function* await/yield*, Array.fromAsync
+            async function runAsyncChecks() {
+                // for-await over sync iterable with Promise elements + destructuring + break AsyncIteratorClose
+                let closedAsync = 0;
+                const asyncSrc = {
+                    [Symbol.asyncIterator]() {
+                        let i = 0;
+                        return {
+                            next() {
+                                i++;
+                                return Promise.resolve(i <= 4 ? { value: [i, i * 10], done: false } : { value: undefined, done: true });
+                            },
+                            return() {
+                                closedAsync++;
+                                return Promise.resolve({ done: true });
+                            }
+                        };
+                    }
+                };
+                let sumA = 0;
+                for await (const [a, b] of asyncSrc) {
+                    sumA += a + b;
+                    if (a === 2) break;
+                }
+                if (sumA !== 33 || closedAsync !== 1) throw "for-await-break:" + sumA + ":" + closedAsync;
+
+                // async function* with await, yield Promise, and yield* Symbol.asyncIterator precedence
+                const precObj = {
+                    get [Symbol.iterator]() { throw new Error("must-not-read-sync-iter"); },
+                    [Symbol.asyncIterator]() {
+                        let n = 0;
+                        return {
+                            next() {
+                                n++;
+                                return Promise.resolve(n <= 2 ? { value: Promise.resolve(n * 5), done: false } : { value: 99, done: true });
+                            }
+                        };
+                    }
+                };
+                async function* ag() {
+                    const a = await Promise.resolve(3);
+                    yield Promise.resolve(a);
+                    const starRet = yield* precObj;
+                    return starRet + a;
+                }
+                const g = ag();
+                const r1 = await g.next();
+                const r2 = await g.next();
+                const r3 = await g.next();
+                const r4 = await g.next();
+                if (r1.value !== 3 || r2.value !== 5 || r3.value !== 10 || r4.value !== 102 || r4.done !== true) {
+                    throw "ag-vals:" + r1.value + "," + r2.value + "," + r3.value + "," + r4.value + "," + r4.done;
+                }
+
+                // for await inside async function*
+                async function* agForAwait() {
+                    for await (const x of [Promise.resolve(1), Promise.resolve(2), Promise.resolve(3)]) {
+                        yield x * 2;
+                    }
+                }
+                const faOut = await Array.fromAsync(agForAwait(), async (x, i) => x + i);
+                if (faOut.join(",") !== "2,5,8") throw "fromAsync-gen:" + faOut.join(",");
+
+                // Array.fromAsync array-like + RangeError on 2^32 length
+                const faLike = await Array.fromAsync({ length: 2, 0: Promise.resolve(7), 1: Promise.resolve(8) });
+                if (faLike.join(",") !== "7,8") throw "fromAsync-like:" + faLike.join(",");
+                let tooLongRej = false;
+                try {
+                    await Array.fromAsync({ length: 4294967296 });
+                } catch (e) {
+                    tooLongRej = e instanceof RangeError;
+                }
+                if (!tooLongRej) throw "fromAsync-too-long";
+
+                // for-await destructuring with `in` operator inside default initializer
+                let inVal = false;
+                for await (const [flag = "a" in { a: 1 }] of [[undefined]]) {
+                    inVal = flag;
+                }
+                if (!inVal) throw "for-await-in-default";
+
+                return 700;
+            }
+
+            runAsyncChecks().then(
+                v => { globalThis.__p5Done = v; },
+                e => { globalThis.__p5Err = String(e); }
+            );
+            700;
+            """
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        let interpRes = try interpVm.evaluate(script)
+        #expect(interpRes.asNumber == 700.0)
+        _ = try interpVm.drainMicrotasks()
+        #expect(interpVm.getGlobal("__p5Err").isNull)
+        #expect(interpVm.getGlobal("__p5Done").asNumber == 700.0)
+
+        // 2. Full C11 AOT with UBSan
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        #expect(aotRes.asNumber == 700.0)
+        _ = try aotVm.drainMicrotasks()
+        withExtendedLifetime(aotLib) {}
+        #expect(aotVm.getGlobal("__p5Err").isNull)
+        #expect(aotVm.getGlobal("__p5Done").asNumber == 700.0)
+
+        // 3. GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(script)
+        #expect(stressRes.asNumber == 700.0)
+        _ = try stressVm.drainMicrotasks()
+        #expect(stressVm.getGlobal("__p5Err").isNull)
+        #expect(stressVm.getGlobal("__p5Done").asNumber == 700.0)
+        #expect(stressVm.heap.minorGCs > 20)
+    }
 }

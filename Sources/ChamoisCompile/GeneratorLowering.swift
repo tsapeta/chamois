@@ -56,6 +56,8 @@ enum GeneratorLowering {
                 || containsSuspend(stmt: b)
         case .forInStmt(_, _, let t, let it, let b), .forOfStmt(_, _, let t, let it, let b):
             return containsSuspend(expr: t) || containsSuspend(expr: it) || containsSuspend(stmt: b)
+        case .forAwaitOfStmt:
+            return true
         case .returnStmt(let e):
             return e.map { containsSuspend(expr: $0) } ?? false
         case .throwStmt(let e):
@@ -140,7 +142,9 @@ enum GeneratorLowering {
             return cs.contains { ($0.test.map { usesIdentifier(name, in: $0) } ?? false) || usesIdentifier(name, in: $0.body) }
         case .forStmt(let i, let c, let u, let b):
             return (i.map { usesIdentifier(name, in: $0) } ?? false) || (c.map { usesIdentifier(name, in: $0) } ?? false) || (u.map { usesIdentifier(name, in: $0) } ?? false) || usesIdentifier(name, in: b)
-        case .forInStmt(_, _, let t, let it, let b), .forOfStmt(_, _, let t, let it, let b):
+        case .forInStmt(_, _, let t, let it, let b),
+             .forOfStmt(_, _, let t, let it, let b),
+             .forAwaitOfStmt(_, _, let t, let it, let b):
             return usesIdentifier(name, in: t) || usesIdentifier(name, in: it) || usesIdentifier(name, in: b)
         case .returnStmt(let e): return e.map { usesIdentifier(name, in: $0) } ?? false
         case .throwStmt(let e): return usesIdentifier(name, in: e)
@@ -202,7 +206,7 @@ enum GeneratorLowering {
         case .seq(let ss), .block(let ss): return containsFinally(stmts: ss)
         case .labeled(_, let b): return containsFinally(stmt: b)
         case .ifStmt(_, let t, let e): return containsFinally(stmt: t) || (e.map { containsFinally(stmt: $0) } ?? false)
-        case .whileStmt(_, let b), .doWhileStmt(let b, _), .forStmt(_, _, _, let b), .forInStmt(_, _, _, _, let b), .forOfStmt(_, _, _, _, let b):
+        case .whileStmt(_, let b), .doWhileStmt(let b, _), .forStmt(_, _, _, let b), .forInStmt(_, _, _, _, let b), .forOfStmt(_, _, _, _, let b), .forAwaitOfStmt(_, _, _, _, let b):
             return containsFinally(stmt: b)
         case .switchStmt(_, let cs): return cs.contains { containsFinally(stmts: $0.body) }
         default: return false
@@ -217,7 +221,9 @@ enum GeneratorLowering {
             let breakState: Int
             let continueState: Int?
             let iterVar: String?
+            let isAsyncIter: Bool
             let finallyDepth: Int
+            let handlerDepth: Int
         }
 
         private let isAsync: Bool
@@ -231,6 +237,7 @@ enum GeneratorLowering {
         private var usesHandlers: Bool = false
         private var usesFinally: Bool = false
         private var activeFinallyStates: [Int] = []
+        private var handlerDepth: Int = 0
         private var captureArguments: Bool = false
         private var scopeStack: [[String: String]] = [[:]]
 
@@ -501,11 +508,11 @@ enum GeneratorLowering {
 
             case .labeled(let label, let body):
                 switch body {
-                case .whileStmt, .doWhileStmt, .forStmt, .forInStmt, .forOfStmt:
+                case .whileStmt, .doWhileStmt, .forStmt, .forInStmt, .forOfStmt, .forAwaitOfStmt:
                     lowerLoop(body, label: label)
                 default:
                     let exitState = newState()
-                    loopTargets.append(.init(label: label, breakState: exitState, continueState: nil, iterVar: nil, finallyDepth: activeFinallyStates.count))
+                    loopTargets.append(.init(label: label, breakState: exitState, continueState: nil, iterVar: nil, isAsyncIter: false, finallyDepth: activeFinallyStates.count, handlerDepth: handlerDepth))
                     lowerStmt(body)
                     loopTargets.removeLast()
                     jumpTo(exitState)
@@ -562,7 +569,7 @@ enum GeneratorLowering {
                 }
                 currentState = joinState
 
-            case .whileStmt, .doWhileStmt, .forStmt, .forInStmt, .forOfStmt:
+            case .whileStmt, .doWhileStmt, .forStmt, .forInStmt, .forOfStmt, .forAwaitOfStmt:
                 lowerLoop(stmt, label: nil)
 
             case .switchStmt(let disc, let cases):
@@ -602,7 +609,7 @@ enum GeneratorLowering {
                     }
                 }
                 jumpTo(defaultIdx.map { caseStates[$0] } ?? exitState)
-                loopTargets.append(.init(label: nil, breakState: exitState, continueState: nil, iterVar: nil, finallyDepth: activeFinallyStates.count))
+                loopTargets.append(.init(label: nil, breakState: exitState, continueState: nil, iterVar: nil, isAsyncIter: false, finallyDepth: activeFinallyStates.count, handlerDepth: handlerDepth))
                 for (i, c) in cases.enumerated() {
                     currentState = caseStates[i]
                     for s in c.body { lowerStmt(s) }
@@ -614,6 +621,9 @@ enum GeneratorLowering {
             case .breakStmt(let lbl):
                 if let targetIdx = lbl != nil ? loopTargets.lastIndex(where: { $0.label == lbl }) : (loopTargets.isEmpty ? nil : loopTargets.count - 1) {
                     let target = loopTargets[targetIdx]
+                    if usesHandlers && activeFinallyStates.count == target.finallyDepth && handlerDepth > target.handlerDepth {
+                        emitPopHandlersDownTo(target.handlerDepth)
+                    }
                     closeIterators(from: targetIdx)
                     emitJumpThroughFinally(to: target.breakState, targetFinallyDepth: target.finallyDepth)
                 }
@@ -624,14 +634,23 @@ enum GeneratorLowering {
                     : loopTargets.lastIndex(where: { $0.continueState != nil }),
                    let cont = loopTargets[targetIdx].continueState {
                     let target = loopTargets[targetIdx]
+                    if usesHandlers && activeFinallyStates.count == target.finallyDepth && handlerDepth > target.handlerDepth {
+                        emitPopHandlersDownTo(target.handlerDepth)
+                    }
                     closeIterators(from: targetIdx + 1)
                     emitJumpThroughFinally(to: cont, targetFinallyDepth: target.finallyDepth)
                 }
 
             case .returnStmt(let expr):
-                let val = expr.map { lowerExpr($0) } ?? .undefined
+                let rawVal = expr.map { lowerExpr($0) } ?? .undefined
+                let val = isAsync ? emitAsyncAwait(rawVal) : rawVal
+                let retTmp = freshTemp()
+                emit(.expr(.assign(.identifier(retTmp), .assign, val)))
+                if usesHandlers, let firstTarget = loopTargets.first, activeFinallyStates.count == firstTarget.finallyDepth, handlerDepth > firstTarget.handlerDepth {
+                    emitPopHandlersDownTo(firstTarget.handlerDepth)
+                }
                 closeIterators(from: 0)
-                emitGenReturn(val)
+                emitGenReturn(.identifier(retTmp))
 
             case .throwStmt(let expr):
                 let val = lowerExpr(expr)
@@ -649,15 +668,18 @@ enum GeneratorLowering {
                     emit(.expr(.call(.member(.identifier("$ch_g_hk"), "push"), [.number(2)])))
                     emit(.expr(.call(.member(.identifier("$ch_g_ht"), "push"), [.number(Double(finallyState))])))
                     activeFinallyStates.append(finallyState)
+                    handlerDepth += 1
 
                     if catchBody != nil {
                         emit(.expr(.call(.member(.identifier("$ch_g_hk"), "push"), [.number(1)])))
                         emit(.expr(.call(.member(.identifier("$ch_g_ht"), "push"), [.number(Double(catchState))])))
+                        handlerDepth += 1
                     }
                     if !keepOuterScope { scopeStack.append([:]) }
                     for s in tryBody { lowerStmt(s) }
                     if !keepOuterScope { scopeStack.removeLast() }
                     if catchBody != nil {
+                        handlerDepth -= 1
                         emit(.expr(.call(.member(.identifier("$ch_g_hk"), "pop"), [])))
                         emit(.expr(.call(.member(.identifier("$ch_g_ht"), "pop"), [])))
                     }
@@ -681,6 +703,7 @@ enum GeneratorLowering {
                         jumpTo(finallyState)
                     }
 
+                    handlerDepth -= 1
                     activeFinallyStates.removeLast()
                     currentState = finallyState
                     // Save pending completion across finally body (in case finally contains nested try-finally)
@@ -767,9 +790,11 @@ enum GeneratorLowering {
                     let afterState = newState()
                     emit(.expr(.call(.member(.identifier("$ch_g_hk"), "push"), [.number(1)])))
                     emit(.expr(.call(.member(.identifier("$ch_g_ht"), "push"), [.number(Double(catchState))])))
+                    handlerDepth += 1
                     if !keepOuterScope { scopeStack.append([:]) }
                     for s in tryBody { lowerStmt(s) }
                     if !keepOuterScope { scopeStack.removeLast() }
+                    handlerDepth -= 1
                     emit(.expr(.call(.member(.identifier("$ch_g_hk"), "pop"), [])))
                     emit(.expr(.call(.member(.identifier("$ch_g_ht"), "pop"), [])))
                     jumpTo(afterState)
@@ -852,12 +877,93 @@ enum GeneratorLowering {
             return .classExpr(name: name, superClass: loweredSc, constructor: ctor, methods: loweredMethods, fields: loweredFields, staticBlocks: sb)
         }
 
+        private mutating func emitPopHandlersDownTo(_ depth: Int) {
+            emit(.whileStmt(
+                cond: .binary(.gt, .member(.identifier("$ch_g_hk"), "length"), .number(Double(depth))),
+                body: .block([
+                    .expr(.call(.member(.identifier("$ch_g_hk"), "pop"), [])),
+                    .expr(.call(.member(.identifier("$ch_g_ht"), "pop"), [])),
+                ])
+            ))
+        }
+
+        private mutating func emitAsyncAwait(_ valExpr: Expr) -> Expr {
+            let resumeState = newState()
+            let resTmp = freshTemp()
+            emit(.expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(resumeState)))))
+            emit(.returnStmt(.object([("value", valExpr), ("__ch_await", .bool(true))])))
+            currentState = resumeState
+            emit(.ifStmt(
+                cond: .binary(.strictEq, .identifier("$ch_g_cmd"), .number(4)),
+                thenBranch: .block([
+                    .expr(.assign(.identifier("$ch_g_cmd"), .assign, .number(0))),
+                    .throwStmt(.identifier("$ch_g_arg")),
+                ]),
+                elseBranch: nil
+            ))
+            emit(.expr(.assign(.identifier(resTmp), .assign, .identifier("$ch_g_arg"))))
+            return .identifier(resTmp)
+        }
+
+        private mutating func emitAsyncIterClose(_ iterVar: String) {
+            let retFn = freshTemp()
+            let retRaw = freshTemp()
+            let closeDoneState = newState()
+            emit(.expr(.assign(.identifier(retFn), .assign, .call(.identifier("__ch_async_get_method"), [.identifier(iterVar), .string("return")]))))
+            emit(.ifStmt(
+                cond: .binary(.strictEq, .identifier(retFn), .undefined),
+                thenBranch: .block([
+                    .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(closeDoneState)))),
+                    .breakStmt(nil),
+                ]),
+                elseBranch: nil
+            ))
+            emit(.expr(.assign(.identifier(retRaw), .assign, .call(.identifier("__ch_async_call_method"), [.identifier(iterVar), .identifier(retFn)]))))
+            let retAwaited = emitAsyncAwait(.identifier(retRaw))
+            emit(.expr(.call(.identifier("__ch_async_iter_step_check"), [retAwaited])))
+            jumpTo(closeDoneState)
+            currentState = closeDoneState
+        }
+
+        private mutating func emitAsyncIterCloseQuiet(_ iterVar: String) {
+            usesHandlers = true
+            let swallowState = newState()
+            let afterCloseState = newState()
+            let retFn = freshTemp()
+            let retRaw = freshTemp()
+            emit(.expr(.call(.member(.identifier("$ch_g_hk"), "push"), [.number(1)])))
+            emit(.expr(.call(.member(.identifier("$ch_g_ht"), "push"), [.number(Double(swallowState))])))
+            emit(.expr(.assign(.identifier(retFn), .assign, .call(.identifier("__ch_async_get_method"), [.identifier(iterVar), .string("return")]))))
+            emit(.ifStmt(
+                cond: .binary(.strictEq, .identifier(retFn), .undefined),
+                thenBranch: .block([
+                    .expr(.call(.member(.identifier("$ch_g_hk"), "pop"), [])),
+                    .expr(.call(.member(.identifier("$ch_g_ht"), "pop"), [])),
+                    .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(afterCloseState)))),
+                    .breakStmt(nil),
+                ]),
+                elseBranch: nil
+            ))
+            emit(.expr(.assign(.identifier(retRaw), .assign, .call(.identifier("__ch_async_call_method"), [.identifier(iterVar), .identifier(retFn)]))))
+            _ = emitAsyncAwait(.identifier(retRaw))
+            emit(.expr(.call(.member(.identifier("$ch_g_hk"), "pop"), [])))
+            emit(.expr(.call(.member(.identifier("$ch_g_ht"), "pop"), [])))
+            jumpTo(afterCloseState)
+            currentState = swallowState
+            jumpTo(afterCloseState)
+            currentState = afterCloseState
+        }
+
         private mutating func closeIterators(from minIdx: Int) {
             if minIdx >= loopTargets.count { return }
             var i = loopTargets.count - 1
             while i >= minIdx {
                 if let iv = loopTargets[i].iterVar {
-                    emit(.expr(.call(.identifier("__ch_iter_close"), [.identifier(iv)])))
+                    if loopTargets[i].isAsyncIter {
+                        emitAsyncIterClose(iv)
+                    } else {
+                        emit(.expr(.call(.identifier("__ch_iter_close"), [.identifier(iv)])))
+                    }
                 }
                 i -= 1
             }
@@ -885,7 +991,7 @@ enum GeneratorLowering {
                         elseBranch: nil
                     ))
                 }
-                loopTargets.append(.init(label: label, breakState: exitState, continueState: updateState, iterVar: nil, finallyDepth: activeFinallyStates.count))
+                loopTargets.append(.init(label: label, breakState: exitState, continueState: updateState, iterVar: nil, isAsyncIter: false, finallyDepth: activeFinallyStates.count, handlerDepth: handlerDepth))
                 lowerStmt(body)
                 loopTargets.removeLast()
                 jumpTo(updateState)
@@ -914,7 +1020,7 @@ enum GeneratorLowering {
                     ]),
                     elseBranch: nil
                 ))
-                loopTargets.append(.init(label: label, breakState: exitState, continueState: condState, iterVar: nil, finallyDepth: activeFinallyStates.count))
+                loopTargets.append(.init(label: label, breakState: exitState, continueState: condState, iterVar: nil, isAsyncIter: false, finallyDepth: activeFinallyStates.count, handlerDepth: handlerDepth))
                 lowerStmt(body)
                 loopTargets.removeLast()
                 jumpTo(condState)
@@ -927,7 +1033,7 @@ enum GeneratorLowering {
                 jumpTo(bodyState)
 
                 currentState = bodyState
-                loopTargets.append(.init(label: label, breakState: exitState, continueState: condState, iterVar: nil, finallyDepth: activeFinallyStates.count))
+                loopTargets.append(.init(label: label, breakState: exitState, continueState: condState, iterVar: nil, isAsyncIter: false, finallyDepth: activeFinallyStates.count, handlerDepth: handlerDepth))
                 lowerStmt(body)
                 loopTargets.removeLast()
                 jumpTo(condState)
@@ -974,7 +1080,7 @@ enum GeneratorLowering {
                 } else {
                     emit(.expr(.assign(lowerExpr(target), .assign, .index(.identifier(keysVar), .identifier(idxVar)))))
                 }
-                loopTargets.append(.init(label: label, breakState: exitState, continueState: updateState, iterVar: nil, finallyDepth: activeFinallyStates.count))
+                loopTargets.append(.init(label: label, breakState: exitState, continueState: updateState, iterVar: nil, isAsyncIter: false, finallyDepth: activeFinallyStates.count, handlerDepth: handlerDepth))
                 lowerStmt(body)
                 loopTargets.removeLast()
                 jumpTo(updateState)
@@ -1013,11 +1119,71 @@ enum GeneratorLowering {
                 } else {
                     emit(.expr(.assign(lowerExpr(target), .assign, .member(.identifier(stepVar), "value"))))
                 }
-                loopTargets.append(.init(label: label, breakState: exitState, continueState: condState, iterVar: iterVar, finallyDepth: activeFinallyStates.count))
+                loopTargets.append(.init(label: label, breakState: exitState, continueState: condState, iterVar: iterVar, isAsyncIter: false, finallyDepth: activeFinallyStates.count, handlerDepth: handlerDepth))
                 lowerStmt(body)
                 loopTargets.removeLast()
                 jumpTo(condState)
                 currentState = exitState
+                scopeStack.removeLast()
+
+            case .forAwaitOfStmt(let isDecl, let dk, let target, let iterable, let body):
+                usesHandlers = true
+                scopeStack.append([:])
+                let itExpr = lowerExpr(iterable)
+                let iterVar = freshTemp()
+                let nextVar = freshTemp()
+                let stepRawVar = freshTemp()
+                let stepVar = freshTemp()
+                let valVar = freshTemp()
+                emit(.expr(.assign(.identifier(iterVar), .assign, .call(.identifier("__ch_get_async_iter"), [itExpr]))))
+                emit(.expr(.assign(.identifier(nextVar), .assign, .member(.identifier(iterVar), "next"))))
+                let condState = newState()
+                let bodyCatchState = newState()
+                let exitState = newState()
+                let outerHandlerDepth = handlerDepth
+                jumpTo(condState)
+
+                currentState = condState
+                emit(.expr(.assign(.identifier(stepRawVar), .assign, .call(.identifier("__ch_async_call_method"), [.identifier(iterVar), .identifier(nextVar)]))))
+                let stepAwaited = emitAsyncAwait(.identifier(stepRawVar))
+                emit(.expr(.assign(.identifier(stepVar), .assign, .call(.identifier("__ch_async_iter_step_check"), [stepAwaited]))))
+                emit(.ifStmt(
+                    cond: .member(.identifier(stepVar), "done"),
+                    thenBranch: .block([
+                        .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(exitState)))),
+                        .breakStmt(nil),
+                    ]),
+                    elseBranch: nil
+                ))
+                emit(.expr(.assign(.identifier(valVar), .assign, .member(.identifier(stepVar), "value"))))
+
+                emit(.expr(.call(.member(.identifier("$ch_g_hk"), "push"), [.number(1)])))
+                emit(.expr(.call(.member(.identifier("$ch_g_ht"), "push"), [.number(Double(bodyCatchState))])))
+                handlerDepth += 1
+                if case .identifier(let vn) = target {
+                    let bound = isDecl ? declareLocal(kind: dk, name: vn) : resolveIdent(vn)
+                    emit(.expr(.assign(.identifier(bound), .assign, .identifier(valVar))))
+                } else {
+                    emit(.expr(.assign(lowerExpr(target), .assign, .identifier(valVar))))
+                }
+                loopTargets.append(.init(label: label, breakState: exitState, continueState: condState, iterVar: iterVar, isAsyncIter: true, finallyDepth: activeFinallyStates.count, handlerDepth: outerHandlerDepth))
+                lowerStmt(body)
+                loopTargets.removeLast()
+                handlerDepth -= 1
+                emit(.expr(.call(.member(.identifier("$ch_g_hk"), "pop"), [])))
+                emit(.expr(.call(.member(.identifier("$ch_g_ht"), "pop"), [])))
+                jumpTo(condState)
+
+                currentState = bodyCatchState
+                let savedErr = freshTemp()
+                emit(.expr(.assign(.identifier(savedErr), .assign, .identifier("$ch_g_ev"))))
+                emitAsyncIterCloseQuiet(iterVar)
+                emit(.throwStmt(.identifier(savedErr)))
+
+                currentState = exitState
+                if usesFinally {
+                    emitPopHandlersDownTo(outerHandlerDepth)
+                }
                 scopeStack.removeLast()
 
             default:
@@ -1034,7 +1200,8 @@ enum GeneratorLowering {
             switch expr {
             case .yieldExpr(let inner, let delegate):
                 if !delegate {
-                    let yVal = inner.map { lowerExpr($0) } ?? .undefined
+                    let rawVal = inner.map { lowerExpr($0) } ?? .undefined
+                    let yVal = isAsync ? emitAsyncAwait(rawVal) : rawVal
                     let resumeState = newState()
                     let resTmp = freshTemp()
                     emit(.expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(resumeState)))))
@@ -1064,12 +1231,182 @@ enum GeneratorLowering {
                         ])
                     ))
                     currentState = retState
-                    emitGenReturn(.identifier("$ch_g_arg"))
+                    if isAsync {
+                        let retArg = emitAsyncAwait(.identifier("$ch_g_arg"))
+                        emitGenReturn(retArg)
+                    } else {
+                        emitGenReturn(.identifier("$ch_g_arg"))
+                    }
                     currentState = normState
                     return .identifier(resTmp)
                 }
 
                 // `yield* iterable` delegation with .next(v) / .throw(e) / .return(v) forwarding
+                if isAsync {
+                    let itExpr = inner.map { lowerExpr($0) } ?? .undefined
+                    let iterVar = freshTemp()
+                    let nextVar = freshTemp()
+                    let stepRawVar = freshTemp()
+                    let stepVar = freshTemp()
+                    let valVar = freshTemp()
+                    let argSaveVar = freshTemp()
+                    let methodVar = freshTemp()
+                    let resTmp = freshTemp()
+
+                    emit(.expr(.assign(.identifier(iterVar), .assign, .call(.identifier("__ch_get_async_iter"), [itExpr]))))
+                    emit(.expr(.assign(.identifier(nextVar), .assign, .member(.identifier(iterVar), "next"))))
+                    emit(.expr(.assign(.identifier(stepRawVar), .assign, .call(.identifier("__ch_async_call_method"), [.identifier(iterVar), .identifier(nextVar), .undefined]))))
+                    let firstAwaited = emitAsyncAwait(.identifier(stepRawVar))
+                    emit(.expr(.assign(.identifier(stepVar), .assign, .call(.identifier("__ch_async_iter_step_check"), [firstAwaited]))))
+
+                    let checkState = newState()
+                    let resumeState = newState()
+                    let throwBranchState = newState()
+                    let throwCloseCallState = newState()
+                    let throwTypeErrState = newState()
+                    let retBranchState = newState()
+                    let retFinishState = newState()
+                    let doneState = newState()
+
+                    jumpTo(checkState)
+
+                    currentState = checkState
+                    emit(.ifStmt(
+                        cond: .member(.identifier(stepVar), "done"),
+                        thenBranch: .block([
+                            .expr(.assign(.identifier(resTmp), .assign, .member(.identifier(stepVar), "value"))),
+                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(doneState)))),
+                            .breakStmt(nil),
+                        ]),
+                        elseBranch: nil
+                    ))
+                    emit(.expr(.assign(.identifier(valVar), .assign, .member(.identifier(stepVar), "value"))))
+                    let awaitedYield = emitAsyncAwait(.identifier(valVar))
+                    emit(.expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(resumeState)))))
+                    emit(.returnStmt(iterResult(value: awaitedYield, done: false)))
+
+                    currentState = resumeState
+                    emit(.ifStmt(
+                        cond: .binary(.strictEq, .identifier("$ch_g_cmd"), .number(2)),
+                        thenBranch: .block([
+                            .expr(.assign(.identifier("$ch_g_cmd"), .assign, .number(0))),
+                            .expr(.assign(.identifier(argSaveVar), .assign, .identifier("$ch_g_arg"))),
+                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(throwBranchState)))),
+                            .breakStmt(nil),
+                        ]),
+                        elseBranch: nil
+                    ))
+                    emit(.ifStmt(
+                        cond: .binary(.strictEq, .identifier("$ch_g_cmd"), .number(1)),
+                        thenBranch: .block([
+                            .expr(.assign(.identifier("$ch_g_cmd"), .assign, .number(0))),
+                            .expr(.assign(.identifier(argSaveVar), .assign, .identifier("$ch_g_arg"))),
+                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(retBranchState)))),
+                            .breakStmt(nil),
+                        ]),
+                        elseBranch: nil
+                    ))
+                    emit(.expr(.assign(.identifier(argSaveVar), .assign, .identifier("$ch_g_arg"))))
+                    emit(.expr(.assign(.identifier(stepRawVar), .assign, .call(.identifier("__ch_async_call_method"), [.identifier(iterVar), .identifier(nextVar), .identifier(argSaveVar)]))))
+                    let nextAwaited = emitAsyncAwait(.identifier(stepRawVar))
+                    emit(.expr(.assign(.identifier(stepVar), .assign, .call(.identifier("__ch_async_iter_step_check"), [nextAwaited]))))
+                    jumpTo(checkState)
+
+                    currentState = throwBranchState
+                    emit(.expr(.assign(.identifier(methodVar), .assign, .call(.identifier("__ch_async_get_method"), [.identifier(iterVar), .string("throw")]))))
+                    let throwCallState = newState()
+                    emit(.ifStmt(
+                        cond: .binary(.strictEq, .identifier(methodVar), .undefined),
+                        thenBranch: .block([
+                            .expr(.assign(.identifier(methodVar), .assign, .call(.identifier("__ch_async_get_method"), [.identifier(iterVar), .string("return")]))),
+                            .ifStmt(
+                                cond: .binary(.strictEq, .identifier(methodVar), .undefined),
+                                thenBranch: .block([
+                                    .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(throwTypeErrState)))),
+                                    .breakStmt(nil),
+                                ]),
+                                elseBranch: .block([
+                                    .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(throwCloseCallState)))),
+                                    .breakStmt(nil),
+                                ])
+                            ),
+                        ]),
+                        elseBranch: .block([
+                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(throwCallState)))),
+                            .breakStmt(nil),
+                        ])
+                    ))
+
+                    currentState = throwCloseCallState
+                    emit(.expr(.assign(.identifier(stepRawVar), .assign, .call(.identifier("__ch_async_call_method"), [.identifier(iterVar), .identifier(methodVar)]))))
+                    let closeAwaited = emitAsyncAwait(.identifier(stepRawVar))
+                    emit(.expr(.call(.identifier("__ch_async_iter_step_check"), [closeAwaited])))
+                    jumpTo(throwTypeErrState)
+
+                    currentState = throwTypeErrState
+                    emit(.throwStmt(.newExpr(.identifier("TypeError"), [.string("The iterator does not provide a 'throw' method")])))
+
+                    currentState = throwCallState
+                    emit(.expr(.assign(.identifier(stepRawVar), .assign, .call(.identifier("__ch_async_call_method"), [.identifier(iterVar), .identifier(methodVar), .identifier(argSaveVar)]))))
+                    let throwAwaited = emitAsyncAwait(.identifier(stepRawVar))
+                    emit(.expr(.assign(.identifier(stepVar), .assign, .call(.identifier("__ch_async_iter_step_check"), [throwAwaited]))))
+                    jumpTo(checkState)
+
+                    currentState = retBranchState
+                    let awaitedRetArg = emitAsyncAwait(.identifier(argSaveVar))
+                    emit(.expr(.assign(.identifier(argSaveVar), .assign, awaitedRetArg)))
+                    emit(.expr(.assign(.identifier(methodVar), .assign, .call(.identifier("__ch_async_get_method"), [.identifier(iterVar), .string("return")]))))
+                    let retCallState = newState()
+                    emit(.ifStmt(
+                        cond: .binary(.strictEq, .identifier(methodVar), .undefined),
+                        thenBranch: .block([
+                            .expr(.assign(.identifier(resTmp), .assign, .identifier(argSaveVar))),
+                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(retFinishState)))),
+                            .breakStmt(nil),
+                        ]),
+                        elseBranch: .block([
+                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(retCallState)))),
+                            .breakStmt(nil),
+                        ])
+                    ))
+
+                    currentState = retCallState
+                    emit(.expr(.assign(.identifier(stepRawVar), .assign, .call(.identifier("__ch_async_call_method"), [.identifier(iterVar), .identifier(methodVar), .identifier(argSaveVar)]))))
+                    let retStepAwaited = emitAsyncAwait(.identifier(stepRawVar))
+                    emit(.expr(.assign(.identifier(stepVar), .assign, .call(.identifier("__ch_async_iter_step_check"), [retStepAwaited]))))
+                    let retDoneState = newState()
+                    let retYieldState = newState()
+                    emit(.ifStmt(
+                        cond: .member(.identifier(stepVar), "done"),
+                        thenBranch: .block([
+                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(retDoneState)))),
+                            .breakStmt(nil),
+                        ]),
+                        elseBranch: .block([
+                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(retYieldState)))),
+                            .breakStmt(nil),
+                        ])
+                    ))
+
+                    currentState = retDoneState
+                    emit(.expr(.assign(.identifier(valVar), .assign, .member(.identifier(stepVar), "value"))))
+                    let awaitedRetDone = emitAsyncAwait(.identifier(valVar))
+                    emit(.expr(.assign(.identifier(resTmp), .assign, awaitedRetDone)))
+                    jumpTo(retFinishState)
+
+                    currentState = retYieldState
+                    emit(.expr(.assign(.identifier(valVar), .assign, .member(.identifier(stepVar), "value"))))
+                    let awaitedRetYield = emitAsyncAwait(.identifier(valVar))
+                    emit(.expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(resumeState)))))
+                    emit(.returnStmt(iterResult(value: awaitedRetYield, done: false)))
+
+                    currentState = retFinishState
+                    emitGenReturn(.identifier(resTmp))
+
+                    currentState = doneState
+                    return .identifier(resTmp)
+                }
+
                 let itExpr = inner.map { lowerExpr($0) } ?? .undefined
                 let iterVar = freshTemp()
                 let nextVar = freshTemp()
@@ -1153,8 +1490,11 @@ enum GeneratorLowering {
                 return .identifier(resTmp)
 
             case .awaitExpr(let inner):
-                // Inside async generator: evaluate inner expression (synchronous Promise unwrap path)
-                return lowerExpr(inner)
+                let awaited = lowerExpr(inner)
+                if isAsync {
+                    return emitAsyncAwait(awaited)
+                }
+                return awaited
 
             case .unary(let op, let e):
                 return .unary(op, lowerExpr(e))

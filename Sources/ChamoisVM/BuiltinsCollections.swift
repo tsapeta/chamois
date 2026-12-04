@@ -975,7 +975,7 @@ extension JSVM {
             }, prototype: spec.proto)
             if let ctorPtr = ctor.asPtr {
                 let ctorId = heap.rawPtr(ctorPtr).load(as: ChCellHeader.self).extra
-                nativeFnCustomProto[ctorId] = taSuperCtor
+                setNativeFnCustomProto(ctorId, taSuperCtor)
             }
             try defineBuiltin(ctor, name: "BYTES_PER_ELEMENT", value: .number(elemSize), attrs: [])
             try defineBuiltin(.object(spec.proto), name: "constructor", value: ctor, attrs: .builtinMethod)

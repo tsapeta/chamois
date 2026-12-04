@@ -50,8 +50,45 @@ extension JSVM {
                 return -1
             }
             let entries = vm.shapes.orderedEntries(of: shapeId, enumerableOnly: true)
+            var idxProps: [(UInt32, String, UInt16)] = []
+            var strProps: [(String, UInt16)] = []
+            strProps.reserveCapacity(entries.count)
             for (atomId, slot) in entries {
-                var name = vm.atomName(atomId)
+                let name = vm.atomName(atomId)
+                if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) || name.hasPrefix(JSVM.internalPrefix) {
+                    continue
+                }
+                let utf8 = name.utf8
+                var parsedIdx: UInt32? = nil
+                if !utf8.isEmpty && utf8.count <= 10 {
+                    let first = utf8[utf8.startIndex]
+                    if first == UInt8(ascii: "0") {
+                        if utf8.count == 1 { parsedIdx = 0 }
+                    } else if first >= UInt8(ascii: "1") && first <= UInt8(ascii: "9") {
+                        var acc: UInt64 = 0
+                        var ok = true
+                        for b in utf8 {
+                            if b < UInt8(ascii: "0") || b > UInt8(ascii: "9") { ok = false; break }
+                            acc = acc * 10 + UInt64(b - UInt8(ascii: "0"))
+                        }
+                        if ok && acc < UInt64(UInt32.max) { parsedIdx = UInt32(acc) }
+                    }
+                }
+                if let idx = parsedIdx {
+                    idxProps.append((idx, name, slot))
+                } else {
+                    strProps.append((name, slot))
+                }
+            }
+            if idxProps.count > 1 {
+                idxProps.sort { $0.0 < $1.0 }
+            }
+            for (_, var name, slot) in idxProps {
+                name.withUTF8 { buf in
+                    addProp(ctx, buf.baseAddress, UInt32(buf.count), slot, 0)
+                }
+            }
+            for (var name, slot) in strProps {
                 let isToJson: UInt8 = (name == "toJSON") ? 1 : 0
                 name.withUTF8 { buf in
                     addProp(ctx, buf.baseAddress, UInt32(buf.count), slot, isToJson)
@@ -141,7 +178,7 @@ extension JSVM {
 
         let parsed = JSValue(raw: outRaw)
         let rev = tempRoot(at: revIdx)
-        if isCallableValue(rev) {
+        if isCallable(rev) {
             let rawText = readString(tempRoot(at: mark)) ?? ""
             return try applyJsonReviver(parsed, reviver: rev, rawText: rawText)
         }
@@ -169,16 +206,19 @@ extension JSVM {
         replacer: JSValue,
         space: JSValue
     ) throws -> JSValue {
-        let spaceStr = try computeJsonSpace(space)
-
-        let hasFuncReplacer = isCallableValue(replacer)
-        let hasArrayReplacer = isArrayValue(replacer)
-        if hasFuncReplacer || hasArrayReplacer {
-            return try jsonStringifyWithReplacer(value, replacer: replacer, space: spaceStr)
-        }
-
         let mark = pushTempRoot(value)
+        let repIdx = pushTempRoot(replacer)
+        let spIdx = pushTempRoot(space)
         defer { popTempRoots(to: mark) }
+
+        let hasFuncReplacer = isCallable(tempRoot(at: repIdx))
+        let hasArrayReplacer = try !hasFuncReplacer && isArrayThrowing(tempRoot(at: repIdx))
+        let spaceStr = try computeJsonSpace(tempRoot(at: spIdx))
+        let curVal = tempRoot(at: mark)
+
+        if hasFuncReplacer || hasArrayReplacer || isProxyValue(curVal) || isBigIntValue(curVal) {
+            return try jsonStringifyWithReplacer(curVal, replacer: tempRoot(at: repIdx), space: spaceStr)
+        }
 
         jsonSawBoxedPrimitive = false
         syncToC()
@@ -200,7 +240,7 @@ extension JSVM {
         }
         syncFromC()
 
-        if jsonSawBoxedPrimitive {
+        if jsonSawBoxedPrimitive || status == CH_JSON_ERR_FALLBACK {
             jsonSawBoxedPrimitive = false
             return try jsonStringifyWithReplacer(tempRoot(at: mark), replacer: .undefined, space: spaceStr)
         }
@@ -450,16 +490,22 @@ extension JSVM {
         return try internalizeJsonProperty(holderIdx: holderIdx, name: "", reviverIdx: revIdx, sourceNode: srcNode)
     }
 
+    private func createDataPropertyQuiet(_ target: JSValue, key: String, value: JSValue) throws {
+        let mark = pushTempRoot(target)
+        let valIdx = pushTempRoot(value)
+        defer { popTempRoots(to: mark) }
+        let descPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
+        let descIdx = pushTempRoot(.object(descPtr))
+        try setProperty(tempRoot(at: descIdx), atomId: internAtom("value"), value: tempRoot(at: valIdx))
+        try setProperty(tempRoot(at: descIdx), atomId: internAtom("writable"), value: .bool(true))
+        try setProperty(tempRoot(at: descIdx), atomId: internAtom("enumerable"), value: .bool(true))
+        try setProperty(tempRoot(at: descIdx), atomId: internAtom("configurable"), value: .bool(true))
+        _ = try definePropertyWithDescriptor(target: tempRoot(at: mark), key: key, desc: tempRoot(at: descIdx), throwOnReject: false)
+    }
+
     private func internalizeJsonProperty(holderIdx: Int, name: String, reviverIdx: Int, sourceNode: JsonSourceNode?) throws -> JSValue {
         let holder = tempRoot(at: holderIdx)
-        let val: JSValue
-        if isArrayValue(holder), let idx = Int(name) {
-            var elemRaw: UInt64 = CH_ETAG_UNDEFINED
-            _ = ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, holder.raw, JSValue.number(Double(idx)).raw, &elemRaw)
-            val = JSValue(raw: elemRaw)
-        } else {
-            val = try getPropertyThrowing(holder, atomId: internAtom(name))
-        }
+        let val = try getPropertyThrowing(holder, atomId: internAtom(name))
 
         let valMark = pushTempRoot(val)
         defer { popTempRoots(to: valMark) }
@@ -472,36 +518,43 @@ extension JSVM {
         }
 
         let curVal = tempRoot(at: valMark)
-        if curVal.isObject, let ptr = curVal.asPtr, !ptr.isNull {
-            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-            if UInt32(hdr.kind) == CH_CELL_ARRAY {
-                let len = Int(hdr.extra)
+        if curVal.isObject || curVal.isClosure {
+            let isArr = try isArrayThrowing(curVal)
+            if isArr {
+                let lenVal = try getPropertyThrowing(tempRoot(at: valMark), atomId: internAtom("length"))
+                let len = Int(min(try toLengthThrowing(lenVal), Double(Int.max)))
                 let arrSrcs: [JsonSourceNode]? = if case .array(let xs) = sourceNode { xs } else { nil }
                 for i in 0..<len {
                     let elemSrc = (arrSrcs != nil && i < arrSrcs!.count) ? arrSrcs![i] : nil
-                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: String(i), reviverIdx: reviverIdx, sourceNode: elemSrc)
+                    let elemKey = String(i)
+                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: elemKey, reviverIdx: reviverIdx, sourceNode: elemSrc)
                     let curArr = tempRoot(at: valMark)
-                    syncToC()
-                    let st = statePtr.pointee.ops.setElem(statePtr, curArr.raw, JSValue.number(Double(i)).raw, newElem.raw)
-                    syncFromC()
-                    if st == CH_DISPATCH_OOM { throw HeapError.outOfMemory }
+                    if newElem.isUndefined {
+                        _ = try deletePropertyThrowing(curArr, atomId: internAtom(elemKey))
+                    } else {
+                        try createDataPropertyQuiet(curArr, key: elemKey, value: newElem)
+                    }
                 }
-            } else if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            } else {
                 var objSrcMap: [String: JsonSourceNode] = [:]
                 if case .object(let pairs) = sourceNode {
                     for (k, v) in pairs { objSrcMap[k] = v }
                 }
-                let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: true)
-                for (atomId, _) in entries {
-                    let propName = atomName(atomId)
+                let keysArr = try ownPropertyNamesArray(tempRoot(at: valMark), onlyEnumerable: true)
+                let keysIdx = pushTempRoot(keysArr)
+                let kLen = getArrayLikeLength(keysArr)
+                for i in 0..<kLen {
+                    let kVal = getIndexedElement(tempRoot(at: keysIdx), index: i)
+                    guard let propName = readString(kVal) else { continue }
                     let newElem = try internalizeJsonProperty(holderIdx: valMark, name: propName, reviverIdx: reviverIdx, sourceNode: objSrcMap[propName])
                     let curObj = tempRoot(at: valMark)
                     if newElem.isUndefined {
-                        _ = deleteProperty(curObj, atomId: atomId)
+                        _ = try deletePropertyThrowing(curObj, atomId: internAtom(propName))
                     } else {
-                        try defineOwnProperty(curObj, atomId: atomId, value: newElem, attrs: .defaultData)
+                        try createDataPropertyQuiet(curObj, key: propName, value: newElem)
                     }
                 }
+                popTempRoots(to: keysIdx)
             }
         }
 
@@ -519,19 +572,31 @@ extension JSVM {
         defer { popTempRoots(to: valIdx) }
 
         var allowedKeys: [String]? = nil
-        let isFunc = isCallableValue(tempRoot(at: repIdx))
-        if !isFunc && isArrayValue(tempRoot(at: repIdx)), let ptr = tempRoot(at: repIdx).asPtr {
-            let len = Int(heap.rawPtr(ptr).load(as: ChCellHeader.self).extra)
+        let isFunc = isCallable(tempRoot(at: repIdx))
+        if try !isFunc && isArrayThrowing(tempRoot(at: repIdx)) {
+            let lenVal = try getPropertyThrowing(tempRoot(at: repIdx), atomId: internAtom("length"))
+            let len = Int(min(try toLengthThrowing(lenVal), Double(Int.max)))
             var seen: Set<String> = []
             var list: [String] = []
             for i in 0..<len {
-                var elemRaw: UInt64 = CH_ETAG_UNDEFINED
-                _ = ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, tempRoot(at: repIdx).raw, JSValue.number(Double(i)).raw, &elemRaw)
-                let ev = JSValue(raw: elemRaw)
+                let ev = try getPropertyThrowing(tempRoot(at: repIdx), atomId: internAtom(String(i)))
+                let evIdx = pushTempRoot(ev)
                 let s: String?
-                if ev.isString { s = readString(ev) }
-                else if ev.isNumber { s = toDisplayString(ev) }
-                else { s = nil }
+                if ev.isString {
+                    s = readString(ev)
+                } else if ev.isNumber {
+                    s = toDisplayString(ev)
+                } else if ev.isObject && hasOwnProperty(ev, key: JSVM.symPrim) {
+                    let pv = getProperty(ev, atomId: internAtom(JSVM.symPrim))
+                    if pv.isString || pv.isNumber {
+                        s = try toJSString(tempRoot(at: evIdx))
+                    } else {
+                        s = nil
+                    }
+                } else {
+                    s = nil
+                }
+                popTempRoots(to: evIdx)
                 if let s, !seen.contains(s) {
                     seen.insert(s)
                     list.append(s)
@@ -576,17 +641,14 @@ extension JSVM {
         defer { popTempRoots(to: vMark) }
 
         var cur = tempRoot(at: vMark)
-        if cur.isObject, let ptr = cur.asPtr, !ptr.isNull {
-            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-            if UInt32(hdr.kind) == CH_CELL_OBJECT {
-                let toJsonFn = getProperty(cur, atomId: internAtom("toJSON"))
-                if isCallableValue(toJsonFn) {
-                    let fnIdx = pushTempRoot(toJsonFn)
-                    let keyVal = try allocString(key)
-                    cur = try call(tempRoot(at: fnIdx), thisVal: tempRoot(at: vMark), args: [keyVal])
-                    popTempRoots(to: fnIdx)
-                    tempRoots[vMark] = cur
-                }
+        if cur.isObject || cur.isClosure || isBigIntValue(cur) {
+            let toJsonFn = try getPropertyThrowing(cur, atomId: internAtom("toJSON"))
+            if isCallable(toJsonFn) {
+                let fnIdx = pushTempRoot(toJsonFn)
+                let keyVal = try allocString(key)
+                cur = try call(tempRoot(at: fnIdx), thisVal: tempRoot(at: vMark), args: [keyVal])
+                popTempRoots(to: fnIdx)
+                tempRoots[vMark] = cur
             }
         }
         if isFunc {
@@ -612,7 +674,7 @@ extension JSVM {
             }
         }
 
-        if cur.isUndefined || cur.isEmpty || isSymbolValue(cur) || isCallableValue(cur) {
+        if cur.isUndefined || cur.isEmpty || isSymbolValue(cur) || isCallable(cur) {
             return nil
         }
         if isBigIntValue(cur) {
@@ -633,23 +695,22 @@ extension JSVM {
         active.append(vMark)
         defer { active.removeLast() }
 
-        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
         let indent = space.isEmpty ? "" : "\n" + String(repeating: space, count: depth + 1)
         let closeIndent = space.isEmpty ? "" : "\n" + String(repeating: space, count: depth)
         let sep = space.isEmpty ? ":" : ": "
 
-        if UInt32(hdr.kind) == CH_CELL_ARRAY {
-            let len = Int(hdr.extra)
+        if try isArrayThrowing(tempRoot(at: vMark)) {
+            let lenVal = try getPropertyThrowing(tempRoot(at: vMark), atomId: internAtom("length"))
+            let len = Int(min(try toLengthThrowing(lenVal), Double(Int.max)))
             if len == 0 { return "[]" }
             var parts: [String] = []
             parts.reserveCapacity(len)
             for i in 0..<len {
-                var elemRaw: UInt64 = CH_ETAG_UNDEFINED
-                _ = ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, tempRoot(at: vMark).raw, JSValue.number(Double(i)).raw, &elemRaw)
+                let elemVal = try getPropertyThrowing(tempRoot(at: vMark), atomId: internAtom(String(i)))
                 let piece = try serializeWithReplacer(
                     holderIdx: vMark,
                     key: String(i),
-                    val: JSValue(raw: elemRaw),
+                    val: elemVal,
                     isFunc: isFunc,
                     repIdx: repIdx,
                     allowedKeys: allowedKeys,
@@ -665,41 +726,46 @@ extension JSVM {
             return "[" + indent + parts.joined(separator: "," + indent) + closeIndent + "]"
         }
 
-        if UInt32(hdr.kind) == CH_CELL_OBJECT {
-            let keys: [String]
-            if let allowedKeys {
-                keys = allowedKeys
-            } else {
-                keys = shapes.orderedEntries(of: hdr.extra, enumerableOnly: true)
-                    .map { atomName($0.atomId) }
-                    .filter { !$0.hasPrefix(JSVM.symPrefix) && !$0.hasPrefix(JSVM.privPrefix) && !$0.hasPrefix(JSVM.internalPrefix) }
-            }
-            var parts: [String] = []
-            for k in keys {
-                let obj = tempRoot(at: vMark)
-                let propVal = getProperty(obj, atomId: internAtom(k))
-                if let piece = try serializeWithReplacer(
-                    holderIdx: vMark,
-                    key: k,
-                    val: propVal,
-                    isFunc: isFunc,
-                    repIdx: repIdx,
-                    allowedKeys: allowedKeys,
-                    space: space,
-                    depth: depth + 1,
-                    active: &active
-                ) {
-                    let qKey = readString(try jsonStringify(try allocString(k))) ?? "\"\""
-                    parts.append("\(qKey)\(sep)\(piece)")
+        let keys: [String]
+        if let allowedKeys {
+            keys = allowedKeys
+        } else {
+            let keysArr = try ownPropertyNamesArray(tempRoot(at: vMark), onlyEnumerable: true)
+            let kIdx = pushTempRoot(keysArr)
+            let kLen = getArrayLikeLength(keysArr)
+            var list: [String] = []
+            list.reserveCapacity(kLen)
+            for i in 0..<kLen {
+                if let ks = readString(getIndexedElement(tempRoot(at: kIdx), index: i)) {
+                    list.append(ks)
                 }
             }
-            if parts.isEmpty { return "{}" }
-            if space.isEmpty {
-                return "{" + parts.joined(separator: ",") + "}"
-            }
-            return "{" + indent + parts.joined(separator: "," + indent) + closeIndent + "}"
+            popTempRoots(to: kIdx)
+            keys = list
         }
-
-        return "{}"
+        var parts: [String] = []
+        for k in keys {
+            let obj = tempRoot(at: vMark)
+            let propVal = try getPropertyThrowing(obj, atomId: internAtom(k))
+            if let piece = try serializeWithReplacer(
+                holderIdx: vMark,
+                key: k,
+                val: propVal,
+                isFunc: isFunc,
+                repIdx: repIdx,
+                allowedKeys: allowedKeys,
+                space: space,
+                depth: depth + 1,
+                active: &active
+            ) {
+                let qKey = readString(try jsonStringify(try allocString(k))) ?? "\"\""
+                parts.append("\(qKey)\(sep)\(piece)")
+            }
+        }
+        if parts.isEmpty { return "{}" }
+        if space.isEmpty {
+            return "{" + parts.joined(separator: ",") + "}"
+        }
+        return "{" + indent + parts.joined(separator: "," + indent) + closeIndent + "}"
     }
 }

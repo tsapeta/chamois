@@ -228,7 +228,8 @@ public struct Parser {
                 if let initS { collectNestedVars(initS) }
                 collectNestedVars(b)
             case .forInStmt(let isDecl, let dk, let target, _, let b),
-                 .forOfStmt(let isDecl, let dk, let target, _, let b):
+                 .forOfStmt(let isDecl, let dk, let target, _, let b),
+                 .forAwaitOfStmt(let isDecl, let dk, let target, _, let b):
                 if isDecl && dk == .varKind, case .identifier(let n) = target, !isSynthetic(n) {
                     varNames.insert(n)
                 }
@@ -397,7 +398,7 @@ public struct Parser {
                 case .call(let args, _): return args.contains(where: exprContainsDirectArguments)
                 }
             }
-        case .functionExpr(_, _, _, _, let body, let isArrow, _, _):
+        case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _):
             // Arrow functions inherit `arguments` from enclosing scope!
             if isArrow {
                 return stmtsContainDirectArguments(body)
@@ -442,7 +443,9 @@ public struct Parser {
                 if let c, exprContainsDirectArguments(c) { return true }
                 if let u, exprContainsDirectArguments(u) { return true }
                 if stmtsContainDirectArguments([b]) { return true }
-            case .forInStmt(_, _, let t, let it, let b), .forOfStmt(_, _, let t, let it, let b):
+            case .forInStmt(_, _, let t, let it, let b),
+                 .forOfStmt(_, _, let t, let it, let b),
+                 .forAwaitOfStmt(_, _, let t, let it, let b):
                 if exprContainsDirectArguments(t) || exprContainsDirectArguments(it) || stmtsContainDirectArguments([b]) { return true }
             case .tryCatch(let tb, _, let cb, let fb, _):
                 if stmtsContainDirectArguments(tb) { return true }
@@ -629,8 +632,8 @@ public struct Parser {
     /// Infer `.name` for anonymous function/arrow/class expressions when bound to a static name.
     private static func inferName(_ expr: Expr, name: String) -> Expr {
         switch expr {
-        case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod):
-            return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod)
+        case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod, _):
+            return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod, hasExplicitName: false)
         case .classExpr(nil, let sc, let ctor, let methods, let fields, let sbs):
             return .classExpr(name: name, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sbs)
         default:
@@ -1763,9 +1766,20 @@ public struct Parser {
 
     private mutating func parseForStmt() throws -> Stmt {
         let forTok = advance() // for
+        var isForAwait = false
+        if case .identifier("await") = current.kind, !current.escaped {
+            if asyncDepth == 0 {
+                throw CompileError.parseError("for await is only valid in async functions", current.line, current.col)
+            }
+            advance()
+            isForAwait = true
+        }
         try expect(.lParen, "'('")
         var initStmt: Stmt? = nil
         var headerLexNames: Set<String> = []
+        if isForAwait && current.kind == .semicolon {
+            throw CompileError.parseError("Invalid for-await-of loop", current.line, current.col)
+        }
         if !match(.semicolon) {
             let isLetDecl = current.kind == .kwLet && (inStrictMode || isLetDeclStart())
             if isLetDecl || current.kind == .kwConst || current.kind == .kwVar {
@@ -1787,7 +1801,13 @@ public struct Parser {
                         throw CompileError.parseError("let is disallowed as a lexically bound name", nameTok.line, nameTok.col)
                     }
                     let isIn = match(.kwIn)
-                    if !isIn { advance() } // 'of'
+                    if isIn {
+                        if isForAwait {
+                            throw CompileError.parseError("Invalid for-await-in loop", current.line, current.col)
+                        }
+                    } else {
+                        advance() // 'of'
+                    }
                     let iterable = isIn ? (try parseExpression()) : (try parseAssignment())
                     try ensureNoUncoveredInits()
                     try expect(.rParen, "')'")
@@ -1802,8 +1822,11 @@ public struct Parser {
                     if declKind == .letKind || declKind == .constKind {
                         try validateScopeDeclarations([body], isFunctionOrScript: false, extraLexNames: [name], checkExtraAgainstVar: true, line: forTok.line, col: forTok.col)
                     }
-                    return isIn
-                        ? .forInStmt(isDecl: true, declKind: declKind, target: .identifier(name), iterable: iterable, body: body)
+                    if isIn {
+                        return .forInStmt(isDecl: true, declKind: declKind, target: .identifier(name), iterable: iterable, body: body)
+                    }
+                    return isForAwait
+                        ? .forAwaitOfStmt(isDecl: true, declKind: declKind, target: .identifier(name), iterable: iterable, body: body)
                         : .forOfStmt(isDecl: true, declKind: declKind, target: .identifier(name), iterable: iterable, body: body)
                 }
                 if next1 == .lBracket || next1 == .lBrace {
@@ -1825,7 +1848,13 @@ public struct Parser {
                             }
                         }
                         let isIn = match(.kwIn)
-                        if !isIn { advance() } // 'of'
+                        if isIn {
+                            if isForAwait {
+                                throw CompileError.parseError("Invalid for-await-in loop", current.line, current.col)
+                            }
+                        } else {
+                            advance() // 'of'
+                        }
                         let iterable = isIn ? (try parseExpression()) : (try parseAssignment())
                         try ensureNoUncoveredInits()
                         try expect(.rParen, "')'")
@@ -1843,8 +1872,11 @@ public struct Parser {
                         let tmp = freshTemp("__ch_for")
                         let desugared = desugarBinding(pat, from: .identifier(tmp), isDecl: true, declKind: declKind)
                         let wrappedBody = Stmt.block(desugared + [body])
-                        return isIn
-                            ? .forInStmt(isDecl: true, declKind: .varKind, target: .identifier(tmp), iterable: iterable, body: wrappedBody)
+                        if isIn {
+                            return .forInStmt(isDecl: true, declKind: .varKind, target: .identifier(tmp), iterable: iterable, body: wrappedBody)
+                        }
+                        return isForAwait
+                            ? .forAwaitOfStmt(isDecl: true, declKind: .varKind, target: .identifier(tmp), iterable: iterable, body: wrappedBody)
                             : .forOfStmt(isDecl: true, declKind: .varKind, target: .identifier(tmp), iterable: iterable, body: wrappedBody)
                     }
                     pos = saved
@@ -1858,6 +1890,9 @@ public struct Parser {
                 allowIn = prevAllowIn
                 if current.kind == .kwIn || (current.kind == .identifier("of") && !current.escaped) {
                     throw CompileError.parseError("Invalid initializer in for-in/of loop", current.line, current.col)
+                }
+                if isForAwait {
+                    throw CompileError.parseError("Expected 'of' in for-await-of loop", current.line, current.col)
                 }
                 if declKind == .letKind || declKind == .constKind {
                     try validateScopeDeclarations([declStmt], isFunctionOrScript: false, line: forTok.line, col: forTok.col)
@@ -1885,6 +1920,9 @@ public struct Parser {
                 allowIn = prevAllowIn
                 let lhsEnd = pos
                 if match(.kwIn) {
+                    if isForAwait {
+                        throw CompileError.parseError("Invalid for-await-in loop", current.line, current.col)
+                    }
                     try validateAssignmentTarget(initExpr, isCompound: false, lhsStartPos: lhsStart, lhsEndPos: lhsEnd, line: lhsTok.line, col: lhsTok.col)
                     consumeCoverInits(in: lhsStart..<lhsEnd)
                     let iterable = try parseExpression()
@@ -1901,7 +1939,7 @@ public struct Parser {
                     return .forInStmt(isDecl: false, target: initExpr, iterable: iterable, body: body)
                 }
                 if case .identifier("of") = current.kind, !current.escaped {
-                    if case .identifier("async") = initExpr, lhsEnd - lhsStart == 1, !tokens[lhsStart].escaped {
+                    if !isForAwait, case .identifier("async") = initExpr, lhsEnd - lhsStart == 1, !tokens[lhsStart].escaped {
                         throw CompileError.parseError("The left-hand side of a for-of loop may not be 'async'", lhsTok.line, lhsTok.col)
                     }
                     advance()
@@ -1918,7 +1956,12 @@ public struct Parser {
                         loopDepth -= 1; throw error
                     }
                     loopDepth -= 1
-                    return .forOfStmt(isDecl: false, target: initExpr, iterable: iterable, body: body)
+                    return isForAwait
+                        ? .forAwaitOfStmt(isDecl: false, target: initExpr, iterable: iterable, body: body)
+                        : .forOfStmt(isDecl: false, target: initExpr, iterable: iterable, body: body)
+                }
+                if isForAwait {
+                    throw CompileError.parseError("Expected 'of' in for-await-of loop", current.line, current.col)
                 }
                 try ensureNoUncoveredInits()
                 initStmt = .expr(initExpr)
@@ -2725,6 +2768,9 @@ public struct Parser {
     private mutating func parseArrayLiteral() throws -> Expr {
         let lBracketPos = pos
         advance()
+        let prevAllowIn = allowIn
+        allowIn = true
+        defer { allowIn = prevAllowIn }
         var elems: [Expr] = []
         var sawSpread = false
         if current.kind != .rBracket {
@@ -2833,6 +2879,9 @@ public struct Parser {
     private mutating func parseObjectLiteral() throws -> Expr {
         let lBracePos = pos
         advance()
+        let prevAllowIn = allowIn
+        allowIn = true
+        defer { allowIn = prevAllowIn }
         var staticEntries: [(String, Expr)] = []
         var richItems: [ObjectPropItem] = []
         var isRich = false
@@ -3074,7 +3123,8 @@ public struct Parser {
             body: body,
             isArrow: false,
             isNonConstructor: isAsync || isGen,
-            isMethod: false
+            isMethod: false,
+            hasExplicitName: name != nil
         )
     }
 }

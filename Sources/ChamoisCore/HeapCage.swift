@@ -227,6 +227,10 @@ public final class HeapCage {
     /// Optional ephemeron fixpoint hook invoked after Cheney BFS scan for WeakMap value tracing.
     public var onVisitEphemerons: ((_ resolveAlive: (UInt32) -> UInt32?, _ visitValue: (inout JSValue) -> Void) -> Bool)?
 
+    /// Fast flags toggled by JSVM so minor/major GC skips closure allocation and weak/ephemeron passes when empty.
+    public var hasActiveEphemerons: Bool = false
+    public var hasActiveWeakRefs: Bool = false
+
     /// Optional stress flag: triggers minor GC on every allocation to test rooting invariants.
     public var gcStress: Bool = false
     public private(set) var minorGCs: Int = 0
@@ -777,7 +781,7 @@ public final class HeapCage {
         }
 
         // 3b. Ephemeron fixpoint pass (WeakMap values whose keys survived)
-        if let traceEphemerons = onVisitEphemerons {
+        if hasActiveEphemerons, let traceEphemerons = onVisitEphemerons {
             let resolveMinor: (UInt32) -> UInt32? = { [self] off in
                 if !isInNursery(off) { return off }
                 let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
@@ -797,23 +801,27 @@ public final class HeapCage {
         }
 
         // 4. Sweep nursery finalizers (promote surviving ones, finalize dead ones)
-        let pendingFinalizers = nurseryFinalizers
-        nurseryFinalizers.removeAll(keepingCapacity: true)
-        for off in pendingFinalizers {
-            let raw = base.advanced(by: Int(off))
-            let hdr = raw.load(as: ChCellHeader.self)
-            if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
-                oldFinalizers.append(hdr.extra)
-            } else {
-                finalizeCell(at: raw, header: hdr)
+        if !nurseryFinalizers.isEmpty {
+            let pendingFinalizers = nurseryFinalizers
+            nurseryFinalizers.removeAll(keepingCapacity: true)
+            for off in pendingFinalizers {
+                let raw = base.advanced(by: Int(off))
+                let hdr = raw.load(as: ChCellHeader.self)
+                if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 {
+                    oldFinalizers.append(hdr.extra)
+                } else {
+                    finalizeCell(at: raw, header: hdr)
+                }
             }
         }
 
         // 4b. Update weak identity references before resetting nursery
-        onUpdateWeakRefs? { [self] off in
-            if !isInNursery(off) { return off }
-            let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
-            return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
+        if hasActiveWeakRefs, let updateWeak = onUpdateWeakRefs {
+            updateWeak { [self] off in
+                if !isInNursery(off) { return off }
+                let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
+                return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
+            }
         }
 
         // 5. Reset nursery & clear HostArena (all live arena strings were copied on promotion)
@@ -921,7 +929,7 @@ public final class HeapCage {
         }
 
         // Ephemeron fixpoint pass (WeakMap values whose keys survived)
-        if let traceEphemerons = onVisitEphemerons {
+        if hasActiveEphemerons, let traceEphemerons = onVisitEphemerons {
             let resolveMajor: (UInt32) -> UInt32? = { [self] off in
                 if off >= oldToStart && off < oldToEnd { return off }
                 let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
@@ -964,10 +972,12 @@ public final class HeapCage {
         oldFinalizers = survivingOldFinalizers
 
         // Update weak identity references before swapping semi-spaces
-        onUpdateWeakRefs? { [self] off in
-            if off >= oldToStart && off < oldToEnd { return off }
-            let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
-            return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
+        if hasActiveWeakRefs, let updateWeak = onUpdateWeakRefs {
+            updateWeak { [self] off in
+                if off >= oldToStart && off < oldToEnd { return off }
+                let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
+                return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
+            }
         }
 
         // Swap old semi-spaces

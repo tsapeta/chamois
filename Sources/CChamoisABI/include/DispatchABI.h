@@ -635,6 +635,7 @@ typedef struct {
 #define CH_JSON_ERR_CIRCULAR    3
 #define CH_JSON_ERR_OOM         4
 #define CH_JSON_ERR_THROWN      5
+#define CH_JSON_ERR_FALLBACK    6
 
 int32_t ch_json_parse(
     ChVmState *vm,

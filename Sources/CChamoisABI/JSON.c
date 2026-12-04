@@ -1749,8 +1749,49 @@ static __attribute__((noinline)) int js_write_quoted_escaped(
     return 1;
 }
 
+static int js_write_quoted_wtf8(JsonStringifier *s, const uint8_t *bytes, uint32_t len) {
+    if (!js_reserve(s, (size_t)len * 6u + 4u)) return 0;
+    uint8_t * __restrict dst = s->buf + s->len;
+    *dst++ = '"';
+    uint32_t i = 0;
+    static const uint8_t hex[] = "0123456789abcdef";
+    while (i < len) {
+        uint8_t c = bytes[i];
+        if (c == '"' || c == '\\' || c < 0x20u) {
+            dst = js_emit_escape_unchecked(dst, c);
+            i++;
+        } else if (c == 0xEDu && i + 2u < len &&
+                   (bytes[i + 1u] >= 0xA0u && bytes[i + 1u] <= 0xBFu) &&
+                   (bytes[i + 2u] >= 0x80u && bytes[i + 2u] <= 0xBFu)) {
+            uint32_t cp = ((uint32_t)(c & 0x0Fu) << 12u)
+                        | ((uint32_t)(bytes[i + 1u] & 0x3Fu) << 6u)
+                        | (uint32_t)(bytes[i + 2u] & 0x3Fu);
+            *dst++ = '\\';
+            *dst++ = 'u';
+            *dst++ = hex[(cp >> 12u) & 0xFu];
+            *dst++ = hex[(cp >> 8u) & 0xFu];
+            *dst++ = hex[(cp >> 4u) & 0xFu];
+            *dst++ = hex[cp & 0xFu];
+            i += 3u;
+        } else {
+            *dst++ = c;
+            i++;
+        }
+    }
+    *dst++ = '"';
+    s->len = (size_t)(dst - s->buf);
+    return 1;
+}
+
 static int js_write_quoted_bytes(JsonStringifier *s, const uint8_t *bytes, uint32_t len, uint8_t bytesAscii) {
-    if (!bytesAscii) s->isAscii = 0;
+    if (!bytesAscii) {
+        s->isAscii = 0;
+        for (uint32_t k = 0; k + 2u < len; k++) {
+            if (bytes[k] == 0xEDu && bytes[k + 1u] >= 0xA0u && bytes[k + 1u] <= 0xBFu) {
+                return js_write_quoted_wtf8(s, bytes, len);
+            }
+        }
+    }
     if (!js_reserve(s, (size_t)len + 2u)) return 0;
 
     uint8_t * __restrict dst = s->buf + s->len;
@@ -2064,6 +2105,11 @@ static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
     uint32_t arrOff = (uint32_t)arrVal;
     ChArrayCell arr;
     memcpy(&arr, cage + arrOff, sizeof(arr));
+    if (__builtin_expect((arr.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0, 0)) {
+        js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
+        js_pop_stack(s);
+        return 0;
+    }
     uint32_t len = arr.header.extra;
 
     if (len == 0) {
@@ -2273,7 +2319,7 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
                 memcpy(&chdr, cage + coff, sizeof(chdr));
                 if (chdr.kind == CH_CELL_SYMBOL) continue;
                 if (chdr.kind == CH_CELL_BIGINT) {
-                    js_set_err(s, CH_JSON_ERR_CIRCULAR, "Do not know how to serialize a BigInt");
+                    js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
                     s->depth--; js_pop_stack(s);
                     return 0;
                 }
@@ -2286,6 +2332,11 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
                 ChCellHeader vhdr;
                 memcpy(&vhdr, cage + voff, sizeof(vhdr));
                 if (__builtin_expect(vhdr.kind == CH_CELL_NATIVE_FN, 0)) continue;
+                if (__builtin_expect(vhdr.kind == CH_CELL_PROXY || vhdr.kind == CH_CELL_ACCESSOR, 0)) {
+                    js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
+                    s->depth--; js_pop_stack(s);
+                    return 0;
+                }
                 if (vhdr.kind == CH_CELL_OBJECT) {
                     ChJsonShapeDesc *cd = js_get_shape_desc(s, vhdr.extra);
                     if (!cd) { s->depth--; js_pop_stack(s); return 0; }
@@ -2388,7 +2439,7 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
             memcpy(&chdr, cage + coff, sizeof(chdr));
             if (chdr.kind == CH_CELL_SYMBOL) continue;
             if (chdr.kind == CH_CELL_BIGINT) {
-                js_set_err(s, CH_JSON_ERR_CIRCULAR, "Do not know how to serialize a BigInt");
+                js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
                 s->depth--; js_pop_stack(s);
                 return 0;
             }
@@ -2400,6 +2451,11 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
             ChCellHeader vhdr;
             memcpy(&vhdr, cage + voff, sizeof(vhdr));
             if (vhdr.kind == CH_CELL_NATIVE_FN) continue;
+            if (vhdr.kind == CH_CELL_PROXY || vhdr.kind == CH_CELL_ACCESSOR) {
+                js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
+                s->depth--; js_pop_stack(s);
+                return 0;
+            }
             if (vhdr.kind == CH_CELL_OBJECT) {
                 const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
                 uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
@@ -2552,7 +2608,7 @@ static int js_write_value(JsonStringifier *s, uint64_t v, const uint8_t *keyByte
             ChCellHeader hdr;
             memcpy(&hdr, s->vm->cageBase + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_BIGINT) {
-                js_set_err(s, CH_JSON_ERR_CIRCULAR, "Do not know how to serialize a BigInt");
+                js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
                 return 0;
             }
         }
@@ -2561,6 +2617,10 @@ static int js_write_value(JsonStringifier *s, uint64_t v, const uint8_t *keyByte
         uint32_t off = (uint32_t)v;
         ChCellHeader hdr;
         memcpy(&hdr, s->vm->cageBase + off, sizeof(hdr));
+        if (hdr.kind == CH_CELL_PROXY || hdr.kind == CH_CELL_ACCESSOR) {
+            js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
+            return 0;
+        }
         if (hdr.kind == CH_CELL_OBJECT) {
             return js_write_object(s, v, keyBytes, keyLen);
         }
