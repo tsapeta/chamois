@@ -61,6 +61,7 @@ public indirect enum Expr: Sendable {
     case spread(Expr)
     case unary(UnaryOp, Expr)
     case awaitExpr(Expr)
+    case yieldExpr(Expr?, delegate: Bool)
     case binary(BinaryOp, Expr, Expr)
     case ternary(Expr, Expr, Expr)
     case assign(Expr, AssignOp, Expr)
@@ -147,7 +148,7 @@ public indirect enum Stmt: Sendable {
     case continueStmt(String? = nil)
     case returnStmt(Expr?)
     case throwStmt(Expr)
-    case tryCatch(tryBody: [Stmt], catchVar: String?, catchBody: [Stmt]?, finallyBody: [Stmt]?)
+    case tryCatch(tryBody: [Stmt], catchVar: String?, catchBody: [Stmt]?, finallyBody: [Stmt]?, keepOuterScope: Bool = false)
     case debuggerStmt
     case funcDecl(name: String, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt])
     case classDecl(name: String, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])

@@ -7,6 +7,8 @@ public struct Parser {
     private var tmpSeq: Int = 0
     private var functionDepth: Int = 0
     private var asyncDepth: Int = 0
+    private var generatorDepth: Int = 0
+    private var inGeneratorParams: Bool = false
     private var classDepth: Int = 0
 
     private mutating func freshTemp(_ prefix: String = "__ch_d") -> String {
@@ -65,6 +67,8 @@ public struct Parser {
     private func isIllegalIdent(_ s: String, escaped: Bool) -> Bool {
         if s == "enum" || s == "export" || s == "import" { return true }
         if escaped && Self.reservedWords.contains(s) { return true }
+        if (generatorDepth > 0 || inGeneratorParams) && s == "yield" { return true }
+        if asyncDepth > 0 && s == "await" { return true }
         return false
     }
 
@@ -296,30 +300,96 @@ public struct Parser {
                 return [.expr(.assign(.identifier(name), .assign, Self.inferName(srcExpr, name: name)))]
             }
         case .array(let elems, let rest):
-            let tmp = freshTemp("__ch_arr")
-            var stmts: [Stmt] = [.varDecl(kind: .varKind, name: tmp, initExpr: srcExpr)]
-            let srcId = Expr.identifier(tmp)
-            for (i, (subPat, defExpr)) in elems.enumerated() {
-                guard let subPat else { continue }
-                let elemExpr = Expr.index(srcId, .number(Double(i)))
+            // ES6 IteratorDestructuringAssignmentEvaluation: GetIterator -> cached next -> IteratorClose on abrupt/normal exit
+            let iterTmp = freshTemp("__ch_it")
+            let nextTmp = freshTemp("__ch_nx")
+            let doneTmp = freshTemp("__ch_dn")
+            let errTmp = freshTemp("__ch_ie")
+            let iterId = Expr.identifier(iterTmp)
+            let nextId = Expr.identifier(nextTmp)
+            let doneId = Expr.identifier(doneTmp)
+
+            var stmts: [Stmt] = [
+                .varDecl(kind: .varKind, name: iterTmp, initExpr: .call(.identifier("__ch_get_iter"), [srcExpr])),
+                .varDecl(kind: .varKind, name: nextTmp, initExpr: .member(iterId, "next")),
+                .varDecl(kind: .varKind, name: doneTmp, initExpr: .bool(false)),
+            ]
+
+            var tryStmts: [Stmt] = []
+            for (subPat, defExpr) in elems {
+                let itemTmp = freshTemp("__ch_el")
+                let stepTmp = freshTemp("__ch_st")
+                tryStmts.append(.varDecl(kind: .varKind, name: itemTmp, initExpr: .undefined))
+                // Set done = true before step() so if next() or step.done throws, IteratorClose is NOT invoked per ES6
+                tryStmts.append(.ifStmt(
+                    cond: .unary(.not, doneId),
+                    thenBranch: .block([
+                        .expr(.assign(doneId, .assign, .bool(true))),
+                        .varDecl(kind: .varKind, name: stepTmp, initExpr: .call(.identifier("__ch_iter_step"), [iterId, nextId])),
+                        .ifStmt(
+                            cond: .unary(.not, .member(.identifier(stepTmp), "done")),
+                            thenBranch: .block([
+                                .expr(.assign(doneId, .assign, .bool(false))),
+                                .expr(.assign(.identifier(itemTmp), .assign, .member(.identifier(stepTmp), "value"))),
+                            ]),
+                            elseBranch: nil
+                        ),
+                    ]),
+                    elseBranch: nil
+                ))
+                guard let subPat else { continue } // elision advances iterator without binding
                 if let defExpr {
-                    let itemTmp = freshTemp("__ch_el")
-                    stmts.append(.varDecl(kind: .varKind, name: itemTmp, initExpr: elemExpr))
                     let cond = Expr.binary(.strictEq, .identifier(itemTmp), .undefined)
                     let namedDef: Expr = {
                         if case .ident(let n) = subPat { return Self.inferName(defExpr, name: n) }
                         return defExpr
                     }()
-                    stmts.append(.ifStmt(cond: cond, thenBranch: .expr(.assign(.identifier(itemTmp), .assign, namedDef)), elseBranch: nil))
-                    stmts.append(contentsOf: desugarBinding(subPat, from: .identifier(itemTmp), isDecl: isDecl, declKind: declKind))
-                } else {
-                    stmts.append(contentsOf: desugarBinding(subPat, from: elemExpr, isDecl: isDecl, declKind: declKind))
+                    tryStmts.append(.ifStmt(cond: cond, thenBranch: .expr(.assign(.identifier(itemTmp), .assign, namedDef)), elseBranch: nil))
                 }
+                tryStmts.append(contentsOf: desugarBinding(subPat, from: .identifier(itemTmp), isDecl: isDecl, declKind: declKind))
             }
+
             if let rest {
-                let sliceCall = Expr.call(.identifier("__ch_slice"), [srcId, .number(Double(elems.count))])
-                stmts.append(contentsOf: desugarBinding(rest, from: sliceCall, isDecl: isDecl, declKind: declKind))
+                let restTmp = freshTemp("__ch_rs")
+                let stepTmp = freshTemp("__ch_st")
+                tryStmts.append(.varDecl(kind: .varKind, name: restTmp, initExpr: .array([])))
+                tryStmts.append(.whileStmt(
+                    cond: .unary(.not, doneId),
+                    body: .block([
+                        .expr(.assign(doneId, .assign, .bool(true))),
+                        .varDecl(kind: .varKind, name: stepTmp, initExpr: .call(.identifier("__ch_iter_step"), [iterId, nextId])),
+                        .ifStmt(
+                            cond: .unary(.not, .member(.identifier(stepTmp), "done")),
+                            thenBranch: .block([
+                                .expr(.assign(doneId, .assign, .bool(false))),
+                                .expr(.call(.member(.identifier(restTmp), "push"), [.member(.identifier(stepTmp), "value")])),
+                            ]),
+                            elseBranch: nil
+                        ),
+                    ])
+                ))
+                tryStmts.append(contentsOf: desugarBinding(rest, from: .identifier(restTmp), isDecl: isDecl, declKind: declKind))
             }
+
+            stmts.append(.tryCatch(
+                tryBody: tryStmts,
+                catchVar: errTmp,
+                catchBody: [
+                    .ifStmt(
+                        cond: .unary(.not, doneId),
+                        thenBranch: .expr(.call(.identifier("__ch_iter_close_quiet"), [iterId])),
+                        elseBranch: nil
+                    ),
+                    .throwStmt(.identifier(errTmp)),
+                ],
+                finallyBody: nil,
+                keepOuterScope: true
+            ))
+            stmts.append(.ifStmt(
+                cond: .unary(.not, doneId),
+                thenBranch: .expr(.call(.identifier("__ch_iter_close"), [iterId])),
+                elseBranch: nil
+            ))
             return stmts
         case .object(let props, let rest):
             let tmp = freshTemp("__ch_obj")
@@ -469,17 +539,33 @@ public struct Parser {
 
     private mutating func parseFuncDecl(isAsync: Bool = false) throws -> Stmt {
         advance() // function
+        let isGen = match(.star)
         let name = try expectIdent("function name")
-        let (params, formalLength, restParam, preamble) = try parseParamList()
         let prevAsync = asyncDepth
-        asyncDepth = isAsync ? prevAsync + 1 : 0
+        let prevGen = generatorDepth
+        let prevInGenParams = inGeneratorParams
+        asyncDepth = isAsync ? 1 : 0
+        generatorDepth = 0
+        inGeneratorParams = isGen
+        let (params, formalLength, restParam, preamble) = try parseParamList()
+        inGeneratorParams = false
+        generatorDepth = isGen ? 1 : 0
         functionDepth += 1
         defer {
             functionDepth -= 1
             asyncDepth = prevAsync
+            generatorDepth = prevGen
+            inGeneratorParams = prevInGenParams
         }
-        let rawBody = preamble + (try parseBlock())
-        let body = isAsync ? AsyncLowering.lower(body: rawBody, isArrow: false) : rawBody
+        let blockBody = try parseBlock()
+        let body: [Stmt]
+        if isGen {
+            body = GeneratorLowering.lower(preamble: preamble, body: blockBody, isAsync: isAsync)
+        } else if isAsync {
+            body = AsyncLowering.lower(body: preamble + blockBody, isArrow: false)
+        } else {
+            body = preamble + blockBody
+        }
         return .funcDecl(name: name, params: params, formalLength: formalLength, restParam: restParam, body: body)
     }
 
@@ -547,10 +633,22 @@ public struct Parser {
             }
 
             var memberKind: ClassMemberKind = .method
+            var isMethodAsync = false
+            var isMethodGen = false
             if case .identifier(let mod) = current.kind, !current.escaped, (mod == "get" || mod == "set"),
                peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace {
                 memberKind = (mod == "get") ? .getter : .setter
                 advance()
+            } else {
+                if case .identifier("async") = current.kind, !current.escaped,
+                   peek(1).line == current.line,
+                   peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace {
+                    isMethodAsync = true
+                    advance()
+                }
+                if match(.star) {
+                    isMethodGen = true
+                }
             }
 
             let keyTok = current
@@ -570,16 +668,44 @@ public struct Parser {
             }
 
             if current.kind == .lParen {
+                let prevAsync = asyncDepth
+                let prevGen = generatorDepth
+                let prevInGenParams = inGeneratorParams
+                asyncDepth = isMethodAsync ? 1 : 0
+                generatorDepth = 0
+                inGeneratorParams = isMethodGen
                 let (params, formalLength, restParam, preamble) = try parseParamList(disallowDuplicates: true)
+                inGeneratorParams = false
+                generatorDepth = isMethodGen ? 1 : 0
                 if memberKind == .getter && (!params.isEmpty || restParam != nil) {
+                    asyncDepth = prevAsync; generatorDepth = prevGen; inGeneratorParams = prevInGenParams
                     throw CompileError.parseError("Getter must not have any formal parameters", keyTok.line, keyTok.col)
                 }
                 if memberKind == .setter && (params.count != 1 || restParam != nil) {
+                    asyncDepth = prevAsync; generatorDepth = prevGen; inGeneratorParams = prevInGenParams
                     throw CompileError.parseError("Setter must have exactly one formal parameter", keyTok.line, keyTok.col)
                 }
                 functionDepth += 1
-                let body = preamble + (try parseBlock())
+                let blockBody: [Stmt]
+                do {
+                    blockBody = try parseBlock()
+                } catch {
+                    functionDepth -= 1; asyncDepth = prevAsync; generatorDepth = prevGen; inGeneratorParams = prevInGenParams
+                    throw error
+                }
                 functionDepth -= 1
+                asyncDepth = prevAsync
+                generatorDepth = prevGen
+                inGeneratorParams = prevInGenParams
+
+                let body: [Stmt]
+                if isMethodGen {
+                    body = GeneratorLowering.lower(preamble: preamble, body: blockBody, isAsync: isMethodAsync)
+                } else if isMethodAsync {
+                    body = AsyncLowering.lower(body: preamble + blockBody, isArrow: false)
+                } else {
+                    body = preamble + blockBody
+                }
 
                 if isPrivate, let pName = staticName {
                     let mask: UInt8 = memberKind == .getter ? 2 : (memberKind == .setter ? 4 : 1)
@@ -589,8 +715,8 @@ public struct Parser {
                     throw CompileError.parseError("Classes may not have a static property named 'prototype'", keyTok.line, keyTok.col)
                 }
                 if !isStatic && !isPrivate && staticName == "constructor" {
-                    if memberKind != .method {
-                        throw CompileError.parseError("Class constructor may not be an accessor", keyTok.line, keyTok.col)
+                    if memberKind != .method || isMethodAsync || isMethodGen {
+                        throw CompileError.parseError("Class constructor may not be an accessor, async, or generator", keyTok.line, keyTok.col)
                     }
                     if ctor != nil {
                         throw CompileError.parseError("A class may only have one constructor", keyTok.line, keyTok.col)
@@ -622,7 +748,7 @@ public struct Parser {
                 }
             } else {
                 // Class field declaration: `x = expr;`, `#x = expr;`, `[k] = expr;`, or `x;`
-                if memberKind != .method {
+                if memberKind != .method || isMethodAsync || isMethodGen {
                     throw CompileError.parseError("Unexpected class field modifier", elemTok.line, elemTok.col)
                 }
                 if staticName == "constructor" || (isStatic && staticName == "prototype") {
@@ -853,6 +979,20 @@ public struct Parser {
     }
 
     private mutating func parseAssignment() throws -> Expr {
+        // ES6 YieldExpression inside generator functions (`yield`, `yield expr`, `yield* expr`)
+        if generatorDepth > 0, case .identifier("yield") = current.kind, !current.escaped {
+            let yieldTok = advance()
+            if current.kind == .star && current.line == yieldTok.line {
+                advance()
+                let rhs = try parseAssignment()
+                return .yieldExpr(rhs, delegate: true)
+            }
+            if current.line == yieldTok.line && !Self.isYieldTerminator(current.kind) {
+                let rhs = try parseAssignment()
+                return .yieldExpr(rhs, delegate: false)
+            }
+            return .yieldExpr(nil, delegate: false)
+        }
         // Check arrow function: `ident => ...` or `(a, b) => ...`
         if let arrow = try tryParseArrowFunction() {
             return arrow
@@ -939,13 +1079,28 @@ public struct Parser {
         return nil
     }
 
+    private static func isYieldTerminator(_ kind: TokenKind) -> Bool {
+        switch kind {
+        case .semicolon, .rParen, .rBracket, .rBrace, .comma, .colon, .eof, .question:
+            return true
+        default:
+            return false
+        }
+    }
+
     private mutating func parseArrowBody(params: [String], formalLength: Int, restParam: String?, preamble: [Stmt], isAsync: Bool = false) throws -> Expr {
         let prevAsync = asyncDepth
-        asyncDepth = isAsync ? prevAsync + 1 : 0
+        let prevGen = generatorDepth
+        let prevInGenParams = inGeneratorParams
+        asyncDepth = isAsync ? 1 : 0
+        generatorDepth = 0
+        inGeneratorParams = false
         functionDepth += 1
         defer {
             functionDepth -= 1
             asyncDepth = prevAsync
+            generatorDepth = prevGen
+            inGeneratorParams = prevInGenParams
         }
         let rawBody: [Stmt]
         if current.kind == .lBrace {
@@ -1384,7 +1539,7 @@ public struct Parser {
                     // Getter / Setter shorthand: `{ get foo() { ... }, set foo(v) { ... } }`
                     if case .identifier(let accKind) = current.kind, !current.escaped,
                        (accKind == "get" || accKind == "set"),
-                       peek(1).kind != .colon && peek(1).kind != .lParen && peek(1).kind != .comma && peek(1).kind != .rBrace {
+                       peek(1).kind != .colon && peek(1).kind != .lParen && peek(1).kind != .comma && peek(1).kind != .rBrace && peek(1).kind != .assign {
                         let accTok = advance()
                         promoteToRich()
                         let keyExpr: Expr
@@ -1398,16 +1553,23 @@ public struct Parser {
                             keyExpr = .string(k)
                             fnName = "\(accKind) \(k)"
                         }
+                        let prevAsync = asyncDepth
+                        let prevGen = generatorDepth
+                        let prevInGenParams = inGeneratorParams
+                        asyncDepth = 0; generatorDepth = 0; inGeneratorParams = false
                         let (params, formalLength, restParam, preamble) = try parseParamList(disallowDuplicates: true)
                         if accKind == "get" && (!params.isEmpty || restParam != nil) {
+                            asyncDepth = prevAsync; generatorDepth = prevGen; inGeneratorParams = prevInGenParams
                             throw CompileError.parseError("Getter must not have any formal parameters", accTok.line, accTok.col)
                         }
                         if accKind == "set" && (params.count != 1 || restParam != nil) {
+                            asyncDepth = prevAsync; generatorDepth = prevGen; inGeneratorParams = prevInGenParams
                             throw CompileError.parseError("Setter must have exactly one formal parameter", accTok.line, accTok.col)
                         }
                         functionDepth += 1
                         let body = preamble + (try parseBlock())
                         functionDepth -= 1
+                        asyncDepth = prevAsync; generatorDepth = prevGen; inGeneratorParams = prevInGenParams
                         let fnExpr = Expr.functionExpr(name: fnName, params: params, formalLength: formalLength, restParam: restParam, body: body)
                         if accKind == "get" {
                             richItems.append(.getter(keyExpr, fnExpr))
@@ -1416,15 +1578,50 @@ public struct Parser {
                         }
                         continue
                     }
+                    // Async / Generator object methods: `{ *m() {}, async m() {}, async *m() {}, *[k]() {} }`
+                    var isObjMethodAsync = false
+                    var isObjMethodGen = false
+                    if case .identifier("async") = current.kind, !current.escaped,
+                       peek(1).line == current.line,
+                       peek(1).kind != .colon && peek(1).kind != .lParen && peek(1).kind != .comma && peek(1).kind != .rBrace && peek(1).kind != .assign {
+                        isObjMethodAsync = true
+                        advance()
+                    }
+                    if match(.star) {
+                        isObjMethodGen = true
+                    }
                     if match(.lBracket) {
                         promoteToRich()
                         let keyExpr = try parseAssignment()
                         try expect(.rBracket, "']'")
-                        if current.kind == .lParen {
+                        if current.kind == .lParen || isObjMethodAsync || isObjMethodGen {
+                            let prevAsync = asyncDepth
+                            let prevGen = generatorDepth
+                            let prevInGenParams = inGeneratorParams
+                            asyncDepth = isObjMethodAsync ? 1 : 0
+                            generatorDepth = 0
+                            inGeneratorParams = isObjMethodGen
                             let (params, formalLength, restParam, preamble) = try parseParamList(disallowDuplicates: true)
+                            inGeneratorParams = false
+                            generatorDepth = isObjMethodGen ? 1 : 0
                             functionDepth += 1
-                            let body = preamble + (try parseBlock())
+                            let blockBody: [Stmt]
+                            do {
+                                blockBody = try parseBlock()
+                            } catch {
+                                functionDepth -= 1; asyncDepth = prevAsync; generatorDepth = prevGen; inGeneratorParams = prevInGenParams
+                                throw error
+                            }
                             functionDepth -= 1
+                            asyncDepth = prevAsync; generatorDepth = prevGen; inGeneratorParams = prevInGenParams
+                            let body: [Stmt]
+                            if isObjMethodGen {
+                                body = GeneratorLowering.lower(preamble: preamble, body: blockBody, isAsync: isObjMethodAsync)
+                            } else if isObjMethodAsync {
+                                body = AsyncLowering.lower(body: preamble + blockBody, isArrow: false)
+                            } else {
+                                body = preamble + blockBody
+                            }
                             richItems.append(.computedProp(keyExpr, .functionExpr(name: nil, params: params, formalLength: formalLength, restParam: restParam, body: body)))
                         } else {
                             try expect(.colon, "':'")
@@ -1436,12 +1633,35 @@ public struct Parser {
                     let keyTok = current
                     let key = try parsePropertyName()
                     let valExpr: Expr
-                    if current.kind == .lParen {
-                        // Object method shorthand: `{ m(a, b) { ... } }`
+                    if current.kind == .lParen || isObjMethodAsync || isObjMethodGen {
+                        // Object method shorthand: `{ m(a, b) {}, *m() {}, async m() {}, async *m() {} }`
+                        let prevAsync = asyncDepth
+                        let prevGen = generatorDepth
+                        let prevInGenParams = inGeneratorParams
+                        asyncDepth = isObjMethodAsync ? 1 : 0
+                        generatorDepth = 0
+                        inGeneratorParams = isObjMethodGen
                         let (params, formalLength, restParam, preamble) = try parseParamList(disallowDuplicates: true)
+                        inGeneratorParams = false
+                        generatorDepth = isObjMethodGen ? 1 : 0
                         functionDepth += 1
-                        let body = preamble + (try parseBlock())
+                        let blockBody: [Stmt]
+                        do {
+                            blockBody = try parseBlock()
+                        } catch {
+                            functionDepth -= 1; asyncDepth = prevAsync; generatorDepth = prevGen; inGeneratorParams = prevInGenParams
+                            throw error
+                        }
                         functionDepth -= 1
+                        asyncDepth = prevAsync; generatorDepth = prevGen; inGeneratorParams = prevInGenParams
+                        let body: [Stmt]
+                        if isObjMethodGen {
+                            body = GeneratorLowering.lower(preamble: preamble, body: blockBody, isAsync: isObjMethodAsync)
+                        } else if isObjMethodAsync {
+                            body = AsyncLowering.lower(body: preamble + blockBody, isArrow: false)
+                        } else {
+                            body = preamble + blockBody
+                        }
                         valExpr = .functionExpr(name: key, params: params, formalLength: formalLength, restParam: restParam, body: body)
                     } else if match(.colon) {
                         let rhs = try parseAssignment()
@@ -1499,21 +1719,39 @@ public struct Parser {
 
     private mutating func parseFuncExpr(isAsync: Bool) throws -> Expr {
         advance() // function
+        let isGen = match(.star)
         var name: String? = nil
         if case .identifier(let s) = current.kind, !isIllegalIdent(s, escaped: current.escaped) {
-            name = s
-            advance()
+            if !(isGen && s == "yield") && !(isAsync && s == "await") {
+                name = s
+                advance()
+            }
         }
-        let (params, formalLength, restParam, preamble) = try parseParamList()
         let prevAsync = asyncDepth
-        asyncDepth = isAsync ? prevAsync + 1 : 0
+        let prevGen = generatorDepth
+        let prevInGenParams = inGeneratorParams
+        asyncDepth = isAsync ? 1 : 0
+        generatorDepth = 0
+        inGeneratorParams = isGen
+        let (params, formalLength, restParam, preamble) = try parseParamList()
+        inGeneratorParams = false
+        generatorDepth = isGen ? 1 : 0
         functionDepth += 1
         defer {
             functionDepth -= 1
             asyncDepth = prevAsync
+            generatorDepth = prevGen
+            inGeneratorParams = prevInGenParams
         }
-        let rawBody = preamble + (try parseBlock())
-        let body = isAsync ? AsyncLowering.lower(body: rawBody, isArrow: false) : rawBody
+        let blockBody = try parseBlock()
+        let body: [Stmt]
+        if isGen {
+            body = GeneratorLowering.lower(preamble: preamble, body: blockBody, isAsync: isAsync)
+        } else if isAsync {
+            body = AsyncLowering.lower(body: preamble + blockBody, isArrow: false)
+        } else {
+            body = preamble + blockBody
+        }
         return .functionExpr(name: name, params: params, formalLength: formalLength, restParam: restParam, body: body)
     }
 }

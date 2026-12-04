@@ -2268,6 +2268,209 @@ extension JSVM {
             }
             return step
         })
+        try setGlobal("__ch_iter_step_arg", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else {
+                throw VMError.jsException("TypeError: Iterator next is not callable")
+            }
+            let callArgs: [JSValue] = args.count >= 3 ? [args[2]] : []
+            let step = try vm.call(args[1], thisVal: args[0], args: callArgs)
+            guard step.isObject || step.isClosure else {
+                throw VMError.jsException("TypeError: Iterator result is not an object")
+            }
+            return step
+        })
+        try setGlobal("__ch_iter_throw_or_close", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else {
+                throw VMError.jsException("TypeError: The iterator does not provide a 'throw' method")
+            }
+            let mark = vm.pushTempRoot(args[0])
+            let argIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: mark) }
+            let throwFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("throw"))
+            if throwFn.isUndefined || throwFn.isNull {
+                let retFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("return"))
+                if !retFn.isUndefined && !retFn.isNull {
+                    guard retFn.isClosure || vm.isNativeFunction(retFn) else {
+                        throw VMError.jsException("TypeError: Iterator return is not a function")
+                    }
+                    let res = try vm.call(retFn, thisVal: vm.tempRoot(at: mark), args: [])
+                    guard res.isObject || res.isClosure else {
+                        throw VMError.jsException("TypeError: Iterator result is not an object")
+                    }
+                }
+                throw VMError.jsException("TypeError: The iterator does not provide a 'throw' method")
+            }
+            guard throwFn.isClosure || vm.isNativeFunction(throwFn) else {
+                throw VMError.jsException("TypeError: Iterator throw is not a function")
+            }
+            let step = try vm.call(throwFn, thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: argIdx)])
+            guard step.isObject || step.isClosure else {
+                throw VMError.jsException("TypeError: Iterator result is not an object")
+            }
+            return step
+        })
+        try setGlobal("__ch_iter_return_or_done", try registerNativeFunction { vm, _, args in
+            guard let iter = args.first else { return .undefined }
+            let mark = vm.pushTempRoot(iter)
+            let valIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
+            defer { vm.popTempRoots(to: mark) }
+            let retFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("return"))
+            if retFn.isUndefined || retFn.isNull {
+                return .undefined // sentinel: no return method on delegated iterator
+            }
+            guard retFn.isClosure || vm.isNativeFunction(retFn) else {
+                throw VMError.jsException("TypeError: Iterator return is not a function")
+            }
+            let step = try vm.call(retFn, thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: valIdx)])
+            guard step.isObject || step.isClosure else {
+                throw VMError.jsException("TypeError: Iterator result is not an object")
+            }
+            return step
+        })
+
+        // %IteratorPrototype%, %GeneratorPrototype%, %AsyncIteratorPrototype%, %AsyncGeneratorPrototype%
+        let iterProtoVal = JSValue.object(iteratorProto)
+        try defineBuiltin(iterProtoVal, name: JSVM.symIterator, value: try registerNativeFunction({ _, thisVal, _ in
+            thisVal
+        }, name: "[Symbol.iterator]", length: 0), attrs: .builtinMethod)
+
+        let genProtoVal = JSValue.object(generatorProto)
+        try defineBuiltin(genProtoVal, name: JSVM.symToStringTag, value: try allocString("Generator", oldGen: true), attrs: .builtinMeta)
+        let genStepAtom = internAtom("\(JSVM.internalPrefix)gen_step")
+        let genStateAtom = internAtom("\(JSVM.internalPrefix)gen_state")
+
+        func makeIterResult(_ vm: JSVM, value: JSValue, done: Bool) throws -> JSValue {
+            let vIdx = vm.pushTempRoot(value)
+            let obj = try vm.allocObjectCell(inlineCap: 2, proto: vm.objectProto)
+            let oIdx = vm.pushTempRoot(.object(obj))
+            defer { vm.popTempRoots(to: vIdx) }
+            try vm.setProperty(vm.tempRoot(at: oIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: vIdx))
+            try vm.setProperty(vm.tempRoot(at: oIdx), atomId: vm.internAtom("done"), value: .bool(done))
+            return vm.tempRoot(at: oIdx)
+        }
+
+        func generatorResume(_ vm: JSVM, _ thisVal: JSValue, cmd: Int, arg: JSValue, method: String) throws -> JSValue {
+            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
+                throw VMError.jsException("TypeError: Method Generator.prototype.\(method) called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            let argIdx = vm.pushTempRoot(arg)
+            defer { vm.popTempRoots(to: mark) }
+            let stepFn = vm.getProperty(vm.tempRoot(at: mark), atomId: genStepAtom)
+            guard stepFn.isClosure || vm.isNativeFunction(stepFn) else {
+                throw VMError.jsException("TypeError: Method Generator.prototype.\(method) called on incompatible receiver")
+            }
+            let stepIdx = vm.pushTempRoot(stepFn)
+            let state = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: genStateAtom).asNumber ?? 3)
+            if state == 1 {
+                throw VMError.jsException("TypeError: Generator is already running")
+            }
+            if state == 3 {
+                if cmd == 2 {
+                    let thrown = vm.tempRoot(at: argIdx)
+                    vm.statePtr.pointee.exception = thrown.raw
+                    vm.hasPendingJSException = true
+                    throw VMError.jsException(vm.toDisplayString(thrown))
+                }
+                if cmd == 1 { return try makeIterResult(vm, value: vm.tempRoot(at: argIdx), done: true) }
+                return try makeIterResult(vm, value: .undefined, done: true)
+            }
+            if state == 0 && cmd != 0 {
+                try vm.setProperty(vm.tempRoot(at: mark), atomId: genStateAtom, value: .number(3))
+                if cmd == 2 {
+                    let thrown = vm.tempRoot(at: argIdx)
+                    vm.statePtr.pointee.exception = thrown.raw
+                    vm.hasPendingJSException = true
+                    throw VMError.jsException(vm.toDisplayString(thrown))
+                }
+                return try makeIterResult(vm, value: vm.tempRoot(at: argIdx), done: true)
+            }
+            try vm.setProperty(vm.tempRoot(at: mark), atomId: genStateAtom, value: .number(1))
+            do {
+                let res = try vm.call(vm.tempRoot(at: stepIdx), thisVal: .undefined, args: [.number(Double(cmd)), vm.tempRoot(at: argIdx)])
+                let resIdx = vm.pushTempRoot(res)
+                let doneVal = try vm.getPropertyThrowing(vm.tempRoot(at: resIdx), atomId: vm.internAtom("done"))
+                let nextState: Double = vm.isTruthy(doneVal) ? 3.0 : 2.0
+                try vm.setProperty(vm.tempRoot(at: mark), atomId: genStateAtom, value: .number(nextState))
+                return vm.tempRoot(at: resIdx)
+            } catch {
+                try? vm.setProperty(vm.tempRoot(at: mark), atomId: genStateAtom, value: .number(3))
+                throw error
+            }
+        }
+
+        try defineBuiltin(genProtoVal, name: "next", value: try registerNativeFunction({ vm, tv, args in
+            try generatorResume(vm, tv, cmd: 0, arg: args.first ?? .undefined, method: "next")
+        }, name: "next", length: 1), attrs: .builtinMethod)
+        try defineBuiltin(genProtoVal, name: "return", value: try registerNativeFunction({ vm, tv, args in
+            try generatorResume(vm, tv, cmd: 1, arg: args.first ?? .undefined, method: "return")
+        }, name: "return", length: 1), attrs: .builtinMethod)
+        try defineBuiltin(genProtoVal, name: "throw", value: try registerNativeFunction({ vm, tv, args in
+            try generatorResume(vm, tv, cmd: 2, arg: args.first ?? .undefined, method: "throw")
+        }, name: "throw", length: 1), attrs: .builtinMethod)
+
+        try setGlobal("__ch_make_generator", try registerNativeFunction { vm, _, args in
+            let stepFn = args.first ?? .undefined
+            let mark = vm.pushTempRoot(stepFn)
+            let genPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.generatorProto)
+            let genIdx = vm.pushTempRoot(.object(genPtr))
+            defer { vm.popTempRoots(to: mark) }
+            try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStepAtom, value: vm.tempRoot(at: mark))
+            try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStateAtom, value: .number(0))
+            return vm.tempRoot(at: genIdx)
+        })
+
+        let asyncIterProtoVal = JSValue.object(asyncIteratorProto)
+        try defineBuiltin(asyncIterProtoVal, name: "\(JSVM.symPrefix)asyncIterator", value: try registerNativeFunction({ _, thisVal, _ in
+            thisVal
+        }, name: "[Symbol.asyncIterator]", length: 0), attrs: .builtinMethod)
+
+        let asyncGenProtoVal = JSValue.object(asyncGeneratorProto)
+        try defineBuiltin(asyncGenProtoVal, name: JSVM.symToStringTag, value: try allocString("AsyncGenerator", oldGen: true), attrs: .builtinMeta)
+
+        func asyncGeneratorResume(_ vm: JSVM, _ thisVal: JSValue, cmd: Int, arg: JSValue, method: String) throws -> JSValue {
+            let promiseCtor = vm.getGlobal("Promise")
+            let resolveFn = vm.getProperty(promiseCtor, atomId: vm.internAtom("resolve"))
+            let rejectFn = vm.getProperty(promiseCtor, atomId: vm.internAtom("reject"))
+            let rIdx = vm.pushTempRoot(resolveFn)
+            let jIdx = vm.pushTempRoot(rejectFn)
+            let pIdx = vm.pushTempRoot(promiseCtor)
+            defer { vm.popTempRoots(to: rIdx) }
+            do {
+                let res = try generatorResume(vm, thisVal, cmd: cmd, arg: arg, method: method)
+                return try vm.call(vm.tempRoot(at: rIdx), thisVal: vm.tempRoot(at: pIdx), args: [res])
+            } catch VMError.jsException(let msg) {
+                let errVal: JSValue
+                if vm.hasPendingJSException {
+                    vm.hasPendingJSException = false
+                    errVal = JSValue(raw: vm.statePtr.pointee.exception)
+                } else {
+                    errVal = try vm.makeErrorFromExceptionMessage(msg)
+                }
+                return try vm.call(vm.tempRoot(at: jIdx), thisVal: vm.tempRoot(at: pIdx), args: [errVal])
+            }
+        }
+
+        try defineBuiltin(asyncGenProtoVal, name: "next", value: try registerNativeFunction({ vm, tv, args in
+            try asyncGeneratorResume(vm, tv, cmd: 0, arg: args.first ?? .undefined, method: "next")
+        }, name: "next", length: 1), attrs: .builtinMethod)
+        try defineBuiltin(asyncGenProtoVal, name: "return", value: try registerNativeFunction({ vm, tv, args in
+            try asyncGeneratorResume(vm, tv, cmd: 1, arg: args.first ?? .undefined, method: "return")
+        }, name: "return", length: 1), attrs: .builtinMethod)
+        try defineBuiltin(asyncGenProtoVal, name: "throw", value: try registerNativeFunction({ vm, tv, args in
+            try asyncGeneratorResume(vm, tv, cmd: 2, arg: args.first ?? .undefined, method: "throw")
+        }, name: "throw", length: 1), attrs: .builtinMethod)
+
+        try setGlobal("__ch_make_async_generator", try registerNativeFunction { vm, _, args in
+            let stepFn = args.first ?? .undefined
+            let mark = vm.pushTempRoot(stepFn)
+            let genPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.asyncGeneratorProto)
+            let genIdx = vm.pushTempRoot(.object(genPtr))
+            defer { vm.popTempRoots(to: mark) }
+            try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStepAtom, value: vm.tempRoot(at: mark))
+            try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStateAtom, value: .number(0))
+            return vm.tempRoot(at: genIdx)
+        })
         try setGlobal("__ch_iter_close", try registerNativeFunction { vm, _, args in
             guard let iter = args.first, iter.isObject || iter.isClosure else { return .undefined }
             let mark = vm.pushTempRoot(iter)

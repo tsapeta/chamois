@@ -2182,4 +2182,131 @@ struct ChamoisTests {
         #expect(try stressVm.evaluate(script).asNumber == 300.0)
         #expect(stressVm.heap.minorGCs > 10)
     }
+
+    @Test("ES6 generators (function*, *method, yield, yield*, return/throw/finally) and iterator destructuring pass interpreter, AOT UBSan, and gcStress")
+    func testES6GeneratorsAndIteratorDestructuring() throws {
+        let script = """
+            // 1. Basic generator, bidirectional .next(v), lazy execution, eager default params
+            let eagerCount = 0;
+            function* counter(start = (++eagerCount, 1)) {
+                let x = yield start;
+                let y = yield (start + x);
+                return x + y;
+            }
+            const g1 = counter();
+            if (eagerCount !== 1) throw "eager-default";
+            const s1 = g1.next(999);
+            const s2 = g1.next(10);
+            const s3 = g1.next(20);
+            const s4 = g1.next(30);
+            if (s1.value !== 1 || s1.done || s2.value !== 11 || s2.done || s3.value !== 30 || !s3.done || s4.value !== undefined || !s4.done) {
+                throw "gen-basic:" + JSON.stringify([s1, s2, s3, s4]);
+            }
+
+            // 2. yield* delegation with return value and .throw()/.return() forwarding
+            function* inner() {
+                try {
+                    const a = yield "a";
+                    yield "b:" + a;
+                    return 42;
+                } catch (e) {
+                    yield "caught:" + e;
+                    return 99;
+                }
+            }
+            function* outer() {
+                const r = yield* inner();
+                yield r;
+            }
+            const o1 = outer();
+            if (o1.next().value !== "a" || o1.next("ok").value !== "b:ok" || o1.next().value !== 42 || !o1.next().done) {
+                throw "yield-star-normal";
+            }
+            const o2 = outer();
+            if (o2.next().value !== "a" || o2.throw("boom").value !== "caught:boom" || o2.next().value !== 99 || !o2.next().done) {
+                throw "yield-star-throw";
+            }
+
+            // 3. try/finally unwinding on .return() and for-of break
+            const log = [];
+            function* withFinally() {
+                try {
+                    yield 1;
+                    yield 2;
+                    yield 3;
+                } finally {
+                    log.push("fin");
+                }
+            }
+            const gf = withFinally();
+            if (gf.next().value !== 1) throw "fin-1";
+            const rf = gf.return(77);
+            if (rf.value !== 77 || !rf.done || log.join(",") !== "fin") throw "fin-ret:" + JSON.stringify(rf) + ":" + log;
+
+            // Infinite generator + for-of break triggers finally
+            function* naturals() {
+                let n = 0;
+                try {
+                    while (true) yield n++;
+                } finally {
+                    log.push("nat-closed");
+                }
+            }
+            let natSum = 0;
+            for (const n of naturals()) {
+                if (n === 5) break;
+                natSum += n;
+            }
+            if (natSum !== 10 || log.join(",") !== "fin,nat-closed") throw "for-of-infinite:" + natSum + ":" + log;
+
+            // 4. Object & class generator methods (*method)
+            const obj = {
+                base: 10,
+                *gen(k) {
+                    yield this.base + k;
+                    yield this.base + k * 2;
+                }
+            };
+            class Seq {
+                constructor(v) { this.v = v; }
+                *items() { yield this.v; yield this.v + 1; }
+                static *pair() { yield "p1"; yield "p2"; }
+            }
+            if ([...obj.gen(3)].join(",") !== "13,16") throw "obj-gen";
+            if ([...new Seq(7).items()].join(",") !== "7,8") throw "cls-gen";
+            if ([...Seq.pair()].join(",") !== "p1,p2") throw "cls-static-gen";
+
+            // 5. Iterator protocol array destructuring + IteratorClose
+            let closed = 0;
+            const customIter = {
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return {
+                        next() { i++; return { value: i * 10, done: false }; },
+                        return() { closed++; return { value: undefined, done: true }; }
+                    };
+                }
+            };
+            const [d1, , d3 = 99] = customIter;
+            if (d1 !== 10 || d3 !== 30 || closed !== 1) throw "dstr-decl:" + d1 + "," + d3 + "," + closed;
+            let a1, a2;
+            [a1, a2] = customIter;
+            if (a1 !== 10 || a2 !== 20 || closed !== 2) throw "dstr-assign:" + a1 + "," + a2 + "," + closed;
+
+            400;
+            """
+
+        let interpVm = JSVM()
+        #expect(try interpVm.evaluate(script).asNumber == 400.0)
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        withExtendedLifetime(aotLib) {}
+        #expect(aotVal.asNumber == 400.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        #expect(try stressVm.evaluate(script).asNumber == 400.0)
+        #expect(stressVm.heap.minorGCs > 10)
+    }
 }

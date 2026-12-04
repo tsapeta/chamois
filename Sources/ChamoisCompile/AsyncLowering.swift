@@ -79,7 +79,7 @@ enum AsyncLowering {
             return e.map { containsAwait(expr: $0) } ?? false
         case .throwStmt(let e):
             return containsAwait(expr: e)
-        case .tryCatch(let tb, _, let cb, let fb):
+        case .tryCatch(let tb, _, let cb, let fb, _):
             return containsAwait(stmts: tb)
                 || (cb.map { containsAwait(stmts: $0) } ?? false)
                 || (fb.map { containsAwait(stmts: $0) } ?? false)
@@ -92,6 +92,8 @@ enum AsyncLowering {
         switch expr {
         case .awaitExpr:
             return true
+        case .yieldExpr(let e, _):
+            return e.map { containsAwait(expr: $0) } ?? false
         case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .identifier, .superMember:
             return false
         case .functionExpr, .classExpr:
@@ -169,12 +171,13 @@ enum AsyncLowering {
             return .forInStmt(isDecl: isD, declKind: dk, target: t, iterable: it, body: rewriteReturnsNoAwait(stmt: b))
         case .forOfStmt(let isD, let dk, let t, let it, let b):
             return .forOfStmt(isDecl: isD, declKind: dk, target: t, iterable: it, body: rewriteReturnsNoAwait(stmt: b))
-        case .tryCatch(let tb, let cv, let cb, let fb):
+        case .tryCatch(let tb, let cv, let cb, let fb, let keep):
             return .tryCatch(
                 tryBody: rewriteReturnsNoAwait(stmts: tb),
                 catchVar: cv,
                 catchBody: cb.map { rewriteReturnsNoAwait(stmts: $0) },
-                finallyBody: fb.map { rewriteReturnsNoAwait(stmts: $0) }
+                finallyBody: fb.map { rewriteReturnsNoAwait(stmts: $0) },
+                keepOuterScope: keep
             )
         default:
             return stmt
@@ -514,7 +517,7 @@ enum AsyncLowering {
                 let val = lowerExpr(expr)
                 emit(.throwStmt(val))
 
-            case .tryCatch(let tryBody, let catchVar, let catchBody, let finallyBody):
+            case .tryCatch(let tryBody, let catchVar, let catchBody, let finallyBody, _):
                 if let catchBody {
                     usesCatchStack = true
                     let catchState = newState()
@@ -840,7 +843,7 @@ enum AsyncLowering {
                 return hasNonLocalJump(b)
             case .ifStmt(_, let t, let e):
                 return hasNonLocalJump(t) || (e.map { hasNonLocalJump($0) } ?? false)
-            case .tryCatch(let tb, _, let cb, let fb):
+            case .tryCatch(let tb, _, let cb, let fb, _):
                 return tb.contains { hasNonLocalJump($0) }
                     || (cb?.contains { hasNonLocalJump($0) } ?? false)
                     || (fb?.contains { hasNonLocalJump($0) } ?? false)
@@ -875,12 +878,13 @@ enum AsyncLowering {
                 ])
             case .throwStmt(let e):
                 return .throwStmt(rewriteThis(e))
-            case .tryCatch(let tb, let cv, let cb, let fb):
+            case .tryCatch(let tb, let cv, let cb, let fb, let keep):
                 return .tryCatch(
                     tryBody: tb.map { rewritePureStmt($0) },
                     catchVar: cv,
                     catchBody: cb?.map { rewritePureStmt($0) },
-                    finallyBody: fb?.map { rewritePureStmt($0) }
+                    finallyBody: fb?.map { rewritePureStmt($0) },
+                    keepOuterScope: keep
                 )
             default:
                 return stmt
@@ -906,6 +910,7 @@ enum AsyncLowering {
             case .spread(let e): return .spread(rewriteThis(e))
             case .unary(let op, let e): return .unary(op, rewriteThis(e))
             case .awaitExpr(let e): return .awaitExpr(rewriteThis(e))
+            case .yieldExpr(let e, let del): return .yieldExpr(e.map { rewriteThis($0) }, delegate: del)
             case .binary(let op, let l, let r): return .binary(op, rewriteThis(l), rewriteThis(r))
             case .ternary(let c, let t, let f): return .ternary(rewriteThis(c), rewriteThis(t), rewriteThis(f))
             case .assign(let l, let op, let r): return .assign(rewriteThis(l), op, rewriteThis(r))

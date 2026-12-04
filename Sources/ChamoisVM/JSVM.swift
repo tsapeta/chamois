@@ -154,6 +154,10 @@ public final class JSVM: GCRootVisitor {
     public var weakSetProto: HeapPtr32 = .null
     public var errorProto: HeapPtr32 = .null
     public var dateProto: HeapPtr32 = .null
+    public var iteratorProto: HeapPtr32 = .null
+    public var generatorProto: HeapPtr32 = .null
+    public var asyncIteratorProto: HeapPtr32 = .null
+    public var asyncGeneratorProto: HeapPtr32 = .null
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
     var hasPendingJSException: Bool = false
@@ -427,6 +431,10 @@ public final class JSVM: GCRootVisitor {
             self.weakSetProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.errorProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.dateProto = try allocObjectCell(inlineCap: 16, proto: self.objectProto, oldGen: true)
+            self.iteratorProto = try allocObjectCell(inlineCap: 4, proto: self.objectProto, oldGen: true)
+            self.generatorProto = try allocObjectCell(inlineCap: 8, proto: self.iteratorProto, oldGen: true)
+            self.asyncIteratorProto = try allocObjectCell(inlineCap: 4, proto: self.objectProto, oldGen: true)
+            self.asyncGeneratorProto = try allocObjectCell(inlineCap: 8, proto: self.asyncIteratorProto, oldGen: true)
             self.globalObject = try allocObjectCell(inlineCap: 96, proto: self.objectProto, oldGen: true)
             self.statePtr.pointee.globalObj = self.globalObject.raw
             self.statePtr.pointee.objectProto = self.objectProto.raw
@@ -822,6 +830,10 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&weakSetProto)
         visitPtr(&errorProto)
         visitPtr(&dateProto)
+        visitPtr(&iteratorProto)
+        visitPtr(&generatorProto)
+        visitPtr(&asyncIteratorProto)
+        visitPtr(&asyncGeneratorProto)
         for key in errorCtors.keys {
             if var v = errorCtors[key] {
                 visitValue(&v)
