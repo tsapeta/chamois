@@ -3,7 +3,9 @@ import Foundation
 public enum TokenKind: Equatable, Sendable {
     case number(Double)
     case string(String)
+    case regex(String, String)
     case identifier(String)
+    case privateIdent(String)
 
     // Keywords
     case kwLet, kwConst, kwVar, kwFunction, kwReturn
@@ -11,16 +13,18 @@ public enum TokenKind: Equatable, Sendable {
     case kwTrue, kwFalse, kwNull, kwUndefined
     case kwNew, kwThis, kwTypeof, kwVoid, kwDelete, kwIn, kwThrow, kwTry, kwCatch, kwFinally
     case kwClass, kwExtends, kwSuper, kwInstanceof
+    case kwDebugger, kwWith
 
     // Punctuation
     case lParen, rParen, lBrace, rBrace, lBracket, rBracket
-    case comma, dot, ellipsis, semicolon, colon, question, arrow
+    case comma, dot, ellipsis, semicolon, colon, question, questionDot, arrow
 
     // Operators
     case plus, minus, star, starStar, slash, percent
     case plusPlus, minusMinus
     case assign, plusAssign, minusAssign, starAssign, starStarAssign, slashAssign, percentAssign
     case bitAndAssign, bitOrAssign, bitXorAssign, shlAssign, shrAssign, ushrAssign
+    case andAndAssign, orOrAssign, nullishAssign
     case eq, neq, strictEq, strictNeq
     case lt, le, gt, ge
     case andAnd, orOr, nullish, bang, bitNot
@@ -33,6 +37,14 @@ public struct Token: Equatable, Sendable {
     public let kind: TokenKind
     public let line: Int
     public let col: Int
+    public let escaped: Bool
+
+    public init(kind: TokenKind, line: Int, col: Int, escaped: Bool = false) {
+        self.kind = kind
+        self.line = line
+        self.col = col
+        self.escaped = escaped
+    }
 }
 
 public enum CompileError: Error, CustomStringConvertible, Equatable {
@@ -61,28 +73,114 @@ public struct Lexer {
 
     private var isEOF: Bool { idx >= bytes.count }
 
+    @inline(__always)
     private func peek(_ offset: Int = 0) -> UInt8? {
-        let i = idx + offset
+        let i = idx &+ offset
         return i < bytes.count ? bytes[i] : nil
     }
 
+    @inline(__always)
     @discardableResult
     private mutating func advance() -> UInt8 {
         let b = bytes[idx]
-        idx += 1
+        idx &+= 1
         if b == 10 { // '\n'
             line += 1
             col = 1
+        } else if b == 13 { // '\r'
+            if idx < bytes.count && bytes[idx] == 10 {
+                // Count CRLF as a single line increment when '\n' is consumed
+                col += 1
+            } else {
+                line += 1
+                col = 1
+            }
         } else {
             col += 1
         }
         return b
     }
 
+    /// Check if `bytes[idx...]` starts with UTF-8 U+2028 (LS) or U+2029 (PS).
+    @inline(__always)
+    private func isLineSepAt(_ pos: Int) -> Bool {
+        pos + 2 < bytes.count && bytes[pos] == 0xE2 && bytes[pos + 1] == 0x80 &&
+            (bytes[pos + 2] == 0xA8 || bytes[pos + 2] == 0xA9)
+    }
+
+    @inline(__always)
+    private func isLineTerminatorAt(_ pos: Int) -> Bool {
+        guard pos < bytes.count else { return false }
+        let b = bytes[pos]
+        if b == 10 || b == 13 { return true }
+        return b == 0xE2 && isLineSepAt(pos)
+    }
+
+    /// Decode one UTF-8 scalar at `pos`, returning `(scalar, byteLength)` or `nil` on invalid UTF-8.
+    private func decodeUTF8(at pos: Int) -> (UnicodeScalar, Int)? {
+        guard pos < bytes.count else { return nil }
+        let b0 = bytes[pos]
+        if b0 < 0x80 {
+            return (UnicodeScalar(b0), 1)
+        }
+        if (b0 & 0xE0) == 0xC0 && pos + 1 < bytes.count {
+            let b1 = bytes[pos + 1]
+            guard (b1 & 0xC0) == 0x80 else { return nil }
+            let cp = (UInt32(b0 & 0x1F) << 6) | UInt32(b1 & 0x3F)
+            guard cp >= 0x80, let s = UnicodeScalar(cp) else { return nil }
+            return (s, 2)
+        }
+        if (b0 & 0xF0) == 0xE0 && pos + 2 < bytes.count {
+            let b1 = bytes[pos + 1], b2 = bytes[pos + 2]
+            guard (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 else { return nil }
+            let cp = (UInt32(b0 & 0x0F) << 12) | (UInt32(b1 & 0x3F) << 6) | UInt32(b2 & 0x3F)
+            guard cp >= 0x800, let s = UnicodeScalar(cp) else { return nil }
+            return (s, 3)
+        }
+        if (b0 & 0xF8) == 0xF0 && pos + 3 < bytes.count {
+            let b1 = bytes[pos + 1], b2 = bytes[pos + 2], b3 = bytes[pos + 3]
+            guard (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 else { return nil }
+            let cp = (UInt32(b0 & 0x07) << 18) | (UInt32(b1 & 0x3F) << 12) | (UInt32(b2 & 0x3F) << 6) | UInt32(b3 & 0x3F)
+            guard cp >= 0x10000 && cp <= 0x10FFFF, let s = UnicodeScalar(cp) else { return nil }
+            return (s, 4)
+        }
+        return nil
+    }
+
+    private func isUnicodeWhitespace(_ cp: UInt32) -> Bool {
+        switch cp {
+        case 0x00A0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000, 0xFEFF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func isUnicodeIdentStart(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        if v < 0x80 { return isAsciiIdentStart(UInt8(v)) }
+        if isUnicodeWhitespace(v) || v == 0x2028 || v == 0x2029 { return false }
+        return scalar.properties.isIDStart
+    }
+
+    private func isUnicodeIdentPart(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        if v < 0x80 { return isAsciiIdentPart(UInt8(v)) }
+        if v == 0x200C || v == 0x200D { return true } // ZWNJ / ZWJ
+        if isUnicodeWhitespace(v) || v == 0x2028 || v == 0x2029 { return false }
+        return scalar.properties.isIDContinue
+    }
+
     public mutating func tokenize() throws -> [Token] {
         var tokens: [Token] = []
+        // Hashbang comment `#!...` only permitted at start of file (offset 0)
+        if idx == 0 && peek(0) == 35 && peek(1) == 33 {
+            advance(); advance()
+            while !isEOF && !isLineTerminatorAt(idx) { advance() }
+        }
+
         while true {
-            skipWhitespaceAndComments()
+            try skipWhitespaceAndComments()
             let startLine = line
             let startCol = col
             guard let ch = peek() else {
@@ -104,16 +202,43 @@ public struct Lexer {
                 continue
             }
 
-            // Template literals (desugared into string + expression tokens)
+            // Template literals
             if ch == 96 /* '`' */ {
                 try readTemplateLiteral(into: &tokens, startLine: startLine, startCol: startCol)
                 continue
             }
 
-            // Identifiers & keywords
-            if isIdentStart(ch) {
-                let ident = readIdentifier()
-                tokens.append(Token(kind: keywordOrIdent(ident), line: startLine, col: startCol))
+            // Private identifier `#name`
+            if ch == 35 /* '#' */ {
+                advance()
+                guard let next = peek() else {
+                    throw CompileError.lexError("Unexpected character '#'", startLine, startCol)
+                }
+                if isAsciiIdentStart(next) || next == 92 || (next >= 0x80 && decodeUTF8(at: idx).map({ isUnicodeIdentStart($0.0) }) == true) {
+                    let (ident, escaped) = try readIdentifier(startLine: startLine, startCol: startCol)
+                    tokens.append(Token(kind: .privateIdent("#" + ident), line: startLine, col: startCol, escaped: escaped))
+                    continue
+                }
+                throw CompileError.lexError("Unexpected character '#'", startLine, startCol)
+            }
+
+            // Identifiers & keywords (ASCII fast path + Unicode + `\u` escapes)
+            if isAsciiIdentStart(ch) {
+                let (ident, escaped) = try readIdentifier(startLine: startLine, startCol: startCol)
+                if escaped {
+                    tokens.append(Token(kind: .identifier(ident), line: startLine, col: startCol, escaped: true))
+                } else {
+                    tokens.append(Token(kind: keywordOrIdent(ident), line: startLine, col: startCol))
+                }
+                continue
+            }
+            if ch == 92 /* '\' */ || (ch >= 0x80 && decodeUTF8(at: idx).map({ isUnicodeIdentStart($0.0) }) == true) {
+                let (ident, escaped) = try readIdentifier(startLine: startLine, startCol: startCol)
+                if escaped {
+                    tokens.append(Token(kind: .identifier(ident), line: startLine, col: startCol, escaped: true))
+                } else {
+                    tokens.append(Token(kind: keywordOrIdent(ident), line: startLine, col: startCol))
+                }
                 continue
             }
 
@@ -136,9 +261,21 @@ public struct Lexer {
                 }
             case 59: tokens.append(Token(kind: .semicolon, line: startLine, col: startCol))
             case 58: tokens.append(Token(kind: .colon, line: startLine, col: startCol))
-            case 63: // '?'
-                if peek() == 63 { advance(); tokens.append(Token(kind: .nullish, line: startLine, col: startCol)) }
-                else { tokens.append(Token(kind: .question, line: startLine, col: startCol)) }
+            case 63: // '?', '??', '??=', '?.'
+                if peek() == 63 {
+                    advance()
+                    if peek() == 61 {
+                        advance()
+                        tokens.append(Token(kind: .nullishAssign, line: startLine, col: startCol))
+                    } else {
+                        tokens.append(Token(kind: .nullish, line: startLine, col: startCol))
+                    }
+                } else if peek() == 46 && !(peek(1).map(isDigit) ?? false) {
+                    advance()
+                    tokens.append(Token(kind: .questionDot, line: startLine, col: startCol))
+                } else {
+                    tokens.append(Token(kind: .question, line: startLine, col: startCol))
+                }
             case 43: // '+'
                 if peek() == 43 { advance(); tokens.append(Token(kind: .plusPlus, line: startLine, col: startCol)) }
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .plusAssign, line: startLine, col: startCol)) }
@@ -155,9 +292,15 @@ public struct Lexer {
                 }
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .starAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .star, line: startLine, col: startCol)) }
-            case 47: // '/'
-                if peek() == 61 { advance(); tokens.append(Token(kind: .slashAssign, line: startLine, col: startCol)) }
-                else { tokens.append(Token(kind: .slash, line: startLine, col: startCol)) }
+            case 47: // '/' or regex literal
+                if !Self.canFollowWithDivision(tokens) {
+                    let (pat, flags) = try readRegexLiteral(startLine: startLine, startCol: startCol)
+                    tokens.append(Token(kind: .regex(pat, flags), line: startLine, col: startCol))
+                } else if peek() == 61 {
+                    advance(); tokens.append(Token(kind: .slashAssign, line: startLine, col: startCol))
+                } else {
+                    tokens.append(Token(kind: .slash, line: startLine, col: startCol))
+                }
             case 37: // '%'
                 if peek() == 61 { advance(); tokens.append(Token(kind: .percentAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .percent, line: startLine, col: startCol)) }
@@ -204,11 +347,19 @@ public struct Lexer {
                     tokens.append(Token(kind: .gt, line: startLine, col: startCol))
                 }
             case 38: // '&'
-                if peek() == 38 { advance(); tokens.append(Token(kind: .andAnd, line: startLine, col: startCol)) }
+                if peek() == 38 {
+                    advance()
+                    if peek() == 61 { advance(); tokens.append(Token(kind: .andAndAssign, line: startLine, col: startCol)) }
+                    else { tokens.append(Token(kind: .andAnd, line: startLine, col: startCol)) }
+                }
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .bitAndAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .bitAnd, line: startLine, col: startCol)) }
             case 124: // '|'
-                if peek() == 124 { advance(); tokens.append(Token(kind: .orOr, line: startLine, col: startCol)) }
+                if peek() == 124 {
+                    advance()
+                    if peek() == 61 { advance(); tokens.append(Token(kind: .orOrAssign, line: startLine, col: startCol)) }
+                    else { tokens.append(Token(kind: .orOr, line: startLine, col: startCol)) }
+                }
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .bitOrAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .bitOr, line: startLine, col: startCol)) }
             case 94: // '^'
@@ -220,31 +371,57 @@ public struct Lexer {
         }
     }
 
-    private mutating func skipWhitespaceAndComments() {
+    private mutating func skipWhitespaceAndComments() throws {
         while let ch = peek() {
             if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 11 || ch == 12 {
                 advance()
-            } else if ch == 0xC2 && peek(1) == 0xA0 { // NBSP \u00A0
-                advance(); advance()
-            } else if ch == 0xEF && peek(1) == 0xBB && peek(2) == 0xBF { // BOM \uFEFF
-                advance(); advance(); advance()
-            } else if ch == 0xE2 && peek(1) == 0x80 && (peek(2) == 0xA8 || peek(2) == 0xA9) { // LS/PS
-                advance(); advance(); advance(); line += 1; col = 1
+            } else if ch >= 0xC2 {
+                if isLineSepAt(idx) {
+                    idx += 3
+                    line += 1
+                    col = 1
+                } else if let (scalar, len) = decodeUTF8(at: idx), isUnicodeWhitespace(scalar.value) {
+                    idx += len
+                    col += 1
+                } else {
+                    break
+                }
             } else if ch == 47 && peek(1) == 47 { // //
                 advance(); advance()
-                while let c = peek(), c != 10 && c != 13 { advance() }
+                while !isEOF && !isLineTerminatorAt(idx) { advance() }
             } else if ch == 47 && peek(1) == 42 { // /*
+                let startLine = line
+                let startCol = col
                 advance(); advance()
+                var closed = false
                 while !isEOF {
                     if peek() == 42 && peek(1) == 47 {
                         advance(); advance()
+                        closed = true
                         break
                     }
-                    advance()
+                    if isLineSepAt(idx) {
+                        idx += 3
+                        line += 1
+                        col = 1
+                    } else {
+                        advance()
+                    }
+                }
+                if !closed {
+                    throw CompileError.lexError("Unterminated block comment", startLine, startCol)
                 }
             } else {
                 break
             }
+        }
+    }
+
+    private mutating func checkNoTrailingIdentAfterNumber(line: Int, col: Int) throws {
+        guard let next = peek() else { return }
+        if isAsciiIdentStart(next) || isDigit(next) || next == 92 ||
+           (next >= 0x80 && decodeUTF8(at: idx).map({ isUnicodeIdentStart($0.0) }) == true) {
+            throw CompileError.lexError("Identifier directly after number", line, col)
         }
     }
 
@@ -257,59 +434,164 @@ public struct Lexer {
                 advance(); advance()
                 var acc: Double = 0
                 var count = 0
+                var prevSep = true // disallow 0x_1
                 while let c = peek() {
-                    if c == 95 { advance(); continue }
+                    if c == 95 {
+                        if prevSep { throw CompileError.lexError("Invalid numeric separator", startLine, startCol) }
+                        prevSep = true
+                        advance()
+                        continue
+                    }
                     guard let d = hexVal(c) else { break }
+                    prevSep = false
                     advance()
                     acc = acc * 16.0 + Double(d)
                     count += 1
                 }
-                guard count > 0 else {
+                guard count > 0 && !prevSep else {
                     throw CompileError.lexError("Invalid hex literal", startLine, startCol)
                 }
+                try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
                 return acc
             } else if next == 98 || next == 66 { // 0b / 0B
                 advance(); advance()
                 var acc: Double = 0
                 var count = 0
+                var prevSep = true
                 while let c = peek() {
-                    if c == 95 { advance(); continue }
+                    if c == 95 {
+                        if prevSep { throw CompileError.lexError("Invalid numeric separator", startLine, startCol) }
+                        prevSep = true
+                        advance()
+                        continue
+                    }
                     guard c == 48 || c == 49 else { break }
+                    prevSep = false
                     advance()
                     acc = acc * 2.0 + Double(c - 48)
                     count += 1
                 }
-                guard count > 0 else {
+                guard count > 0 && !prevSep else {
                     throw CompileError.lexError("Invalid binary literal", startLine, startCol)
                 }
+                try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
                 return acc
             } else if next == 111 || next == 79 { // 0o / 0O
                 advance(); advance()
                 var acc: Double = 0
                 var count = 0
+                var prevSep = true
                 while let c = peek() {
-                    if c == 95 { advance(); continue }
+                    if c == 95 {
+                        if prevSep { throw CompileError.lexError("Invalid numeric separator", startLine, startCol) }
+                        prevSep = true
+                        advance()
+                        continue
+                    }
                     guard c >= 48 && c <= 55 else { break }
+                    prevSep = false
                     advance()
                     acc = acc * 8.0 + Double(c - 48)
                     count += 1
                 }
-                guard count > 0 else {
+                guard count > 0 && !prevSep else {
                     throw CompileError.lexError("Invalid octal literal", startLine, startCol)
                 }
+                try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
                 return acc
+            } else if next == 95 { // 0_1 is always invalid
+                throw CompileError.lexError("Invalid numeric separator after leading zero", startLine, startCol)
+            } else if isDigit(next) {
+                // Legacy octal or non-octal decimal integer (00..07 vs 08/09)
+                advance() // leading '0'
+                var isOctal = true
+                var octVal: Double = 0
+                while let c = peek() {
+                    if c == 95 {
+                        throw CompileError.lexError("Numeric separator not allowed in legacy octal", startLine, startCol)
+                    }
+                    guard isDigit(c) else { break }
+                    if c >= 56 { isOctal = false }
+                    octVal = octVal * 8.0 + Double(c - 48)
+                    advance()
+                }
+                if peek() == 46 || peek() == 101 || peek() == 69 {
+                    isOctal = false
+                }
+                if isOctal {
+                    try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
+                    return octVal
+                }
+                // Fall through to parse decimal/float from `start`
+                idx = start; line = startLine; col = startCol
             }
         }
-        while let c = peek(), isDigit(c) || c == 95 { advance() }
-        if peek() == 46 {
-            advance()
-            while let c = peek(), isDigit(c) || c == 95 { advance() }
+
+        // Decimal integer part
+        var intDigits = 0
+        var prevSep = false
+        while let c = peek() {
+            if c == 95 {
+                if intDigits == 0 || prevSep { throw CompileError.lexError("Invalid numeric separator", startLine, startCol) }
+                prevSep = true
+                advance()
+            } else if isDigit(c) {
+                prevSep = false
+                intDigits += 1
+                advance()
+            } else {
+                break
+            }
         }
+        if prevSep { throw CompileError.lexError("Trailing numeric separator", startLine, startCol) }
+
+        if peek() == 46 { // '.'
+            advance()
+            var fracDigits = 0
+            prevSep = false
+            while let c = peek() {
+                if c == 95 {
+                    if fracDigits == 0 || prevSep { throw CompileError.lexError("Invalid numeric separator", startLine, startCol) }
+                    prevSep = true
+                    advance()
+                } else if isDigit(c) {
+                    prevSep = false
+                    fracDigits += 1
+                    advance()
+                } else {
+                    break
+                }
+            }
+            if prevSep { throw CompileError.lexError("Trailing numeric separator", startLine, startCol) }
+            if intDigits == 0 && fracDigits == 0 {
+                throw CompileError.lexError("Invalid number", startLine, startCol)
+            }
+        }
+
         if let e = peek(), e == 101 || e == 69 {
             advance()
             if let s = peek(), s == 43 || s == 45 { advance() }
-            while let c = peek(), isDigit(c) || c == 95 { advance() }
+            var expDigits = 0
+            prevSep = false
+            while let c = peek() {
+                if c == 95 {
+                    if expDigits == 0 || prevSep { throw CompileError.lexError("Invalid numeric separator", startLine, startCol) }
+                    prevSep = true
+                    advance()
+                } else if isDigit(c) {
+                    prevSep = false
+                    expDigits += 1
+                    advance()
+                } else {
+                    break
+                }
+            }
+            if expDigits == 0 || prevSep {
+                throw CompileError.lexError("Invalid exponent in numeric literal", startLine, startCol)
+            }
         }
+
+        try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
         let s = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
         guard let val = Double(s) else {
             throw CompileError.lexError("Invalid number '\(s)'", startLine, startCol)
@@ -344,6 +626,217 @@ public struct Lexer {
         return val
     }
 
+    /// Read `\uXXXX` or `\u{...}` after the leading `\` has been checked (NOT yet consumed).
+    private mutating func readIdentUnicodeEscape(line: Int, col: Int) throws -> UnicodeScalar {
+        guard peek() == 92 && peek(1) == 117 else {
+            throw CompileError.lexError("Unexpected character '\\'", line, col)
+        }
+        advance(); advance() // \u
+        let cp: UInt32
+        if peek() == 123 { // {
+            advance()
+            var v: UInt32 = 0
+            var cnt = 0
+            while let b = peek(), b != 125 {
+                guard let d = hexVal(b) else {
+                    throw CompileError.lexError("Invalid unicode escape in identifier", line, col)
+                }
+                advance()
+                v = (v << 4) | UInt32(d)
+                cnt += 1
+                if v > 0x10FFFF {
+                    throw CompileError.lexError("Unicode code point out of range", line, col)
+                }
+            }
+            guard cnt > 0 && peek() == 125 else {
+                throw CompileError.lexError("Unterminated unicode escape in identifier", line, col)
+            }
+            advance()
+            cp = v
+        } else {
+            cp = try readHexDigits(4, line: line, col: col)
+        }
+        guard let scalar = UnicodeScalar(cp) else {
+            throw CompileError.lexError("Invalid surrogate code point in identifier", line, col)
+        }
+        return scalar
+    }
+
+    private static func canFollowWithDivision(_ tokens: [Token]) -> Bool {
+        guard let last = tokens.last else { return false }
+        switch last.kind {
+        case .identifier, .privateIdent, .number, .string, .regex,
+             .kwTrue, .kwFalse, .kwNull, .kwUndefined, .kwThis,
+             .rBracket, .plusPlus, .minusMinus:
+            return true
+        case .rParen:
+            // If matching '(' was preceded by `if`, `while`, `for`, or `with`, then `/` starts a regex
+            var depth = 0
+            var i = tokens.count - 1
+            while i >= 0 {
+                if tokens[i].kind == .rParen { depth += 1 }
+                else if tokens[i].kind == .lParen {
+                    depth -= 1
+                    if depth == 0 {
+                        if i > 0 {
+                            let before = tokens[i - 1].kind
+                            if before == .kwIf || before == .kwWhile || before == .kwFor || before == .kwWith {
+                                return false
+                            }
+                        }
+                        return true
+                    }
+                }
+                i -= 1
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private mutating func readRegexLiteral(startLine: Int, startCol: Int) throws -> (String, String) {
+        // Leading '/' already consumed
+        var patBytes: [UInt8] = []
+        var inCharClass = false
+        var closed = false
+        while let c = peek() {
+            if c == 10 || c == 13 || isLineSepAt(idx) {
+                throw CompileError.lexError("Unterminated regular expression literal", startLine, startCol)
+            }
+            if c == 92 { // '\'
+                patBytes.append(advance())
+                guard let esc = peek(), esc != 10 && esc != 13 && !isLineSepAt(idx) else {
+                    throw CompileError.lexError("Unterminated regular expression escape", startLine, startCol)
+                }
+                patBytes.append(advance())
+                continue
+            }
+            if c == 91 { // '['
+                inCharClass = true
+                patBytes.append(advance())
+                continue
+            }
+            if c == 93 { // ']'
+                inCharClass = false
+                patBytes.append(advance())
+                continue
+            }
+            if c == 47 && !inCharClass { // closing '/'
+                advance()
+                closed = true
+                break
+            }
+            patBytes.append(advance())
+        }
+        guard closed else {
+            throw CompileError.lexError("Unterminated regular expression literal", startLine, startCol)
+        }
+        var flagBytes: [UInt8] = []
+        while let c = peek(), isAsciiIdentPart(c) || c == 92 {
+            flagBytes.append(advance())
+        }
+        let pattern = String(decoding: patBytes, as: UTF8.self)
+        let flags = String(decoding: flagBytes, as: UTF8.self)
+        // Validate ECMAScript RegExp literal flags at parse/lex time (early SyntaxError)
+        var seenFlags: Set<Character> = []
+        for ch in flags {
+            guard "dgimsuvy".contains(ch), seenFlags.insert(ch).inserted else {
+                throw CompileError.lexError("Invalid regular expression flags '\(flags)'", startLine, startCol)
+            }
+        }
+        if seenFlags.contains("u") && seenFlags.contains("v") {
+            throw CompileError.lexError("Invalid regular expression flags '\(flags)'", startLine, startCol)
+        }
+        if (try? NSRegularExpression(pattern: pattern, options: [])) == nil {
+            throw CompileError.lexError("Invalid regular expression literal '/\(pattern)/\(flags)'", startLine, startCol)
+        }
+        return (pattern, flags)
+    }
+
+    private mutating func readEscapeSequence(into out: inout [UInt8], startLine: Int, startCol: Int, isTemplate: Bool) throws {
+        // Leading '\' already consumed
+        if isLineSepAt(idx) {
+            idx += 3; line += 1; col = 1
+            return
+        }
+        guard let esc = peek() else {
+            throw CompileError.lexError("Unterminated escape sequence", startLine, startCol)
+        }
+        advance()
+        switch esc {
+        case 10: break // line continuation \LF
+        case 13: if peek() == 10 { advance() } // line continuation \CRLF
+        case 110: out.append(10) // \n
+        case 114: out.append(13) // \r
+        case 116: out.append(9)  // \t
+        case 98: out.append(8)   // \b
+        case 102: out.append(12) // \f
+        case 118: out.append(11) // \v
+        case 92: out.append(92)
+        case 39: out.append(39)
+        case 34: out.append(34)
+        case 48: // \0
+            if isTemplate, let next = peek(), isDigit(next) {
+                throw CompileError.lexError("Octal escape sequences are not allowed in template strings", startLine, startCol)
+            }
+            out.append(0)
+        case 49...55: // \1..\7
+            if isTemplate {
+                throw CompileError.lexError("Octal escape sequences are not allowed in template strings", startLine, startCol)
+            }
+            var oct = Int(esc - 48)
+            if let d1 = peek(), d1 >= 48 && d1 <= 55 {
+                advance()
+                oct = oct * 8 + Int(d1 - 48)
+                if oct <= 31, let d2 = peek(), d2 >= 48 && d2 <= 55 {
+                    advance()
+                    oct = oct * 8 + Int(d2 - 48)
+                }
+            }
+            appendCodePoint(UInt32(oct), to: &out)
+        case 120: // \xHH
+            let cp = try readHexDigits(2, line: startLine, col: startCol)
+            appendCodePoint(cp, to: &out)
+        case 117: // \uXXXX or \u{...}
+            if peek() == 123 { // {
+                advance()
+                var cp: UInt32 = 0
+                var cnt = 0
+                while let b = peek(), b != 125 {
+                    guard let d = hexVal(b) else {
+                        throw CompileError.lexError("Invalid unicode escape", startLine, startCol)
+                    }
+                    advance()
+                    cp = (cp << 4) | UInt32(d)
+                    cnt += 1
+                    if cp > 0x10FFFF {
+                        throw CompileError.lexError("Unicode code point out of range", startLine, startCol)
+                    }
+                }
+                guard cnt > 0 && peek() == 125 else {
+                    throw CompileError.lexError("Unterminated unicode escape", startLine, startCol)
+                }
+                advance()
+                appendCodePoint(cp, to: &out)
+            } else {
+                var cp = try readHexDigits(4, line: startLine, col: startCol)
+                if cp >= 0xD800 && cp <= 0xDBFF, peek() == 92 && peek(1) == 117 {
+                    let savedIdx = idx, savedLine = line, savedCol = col
+                    advance(); advance()
+                    if let lo = try? readHexDigits(4, line: startLine, col: startCol), lo >= 0xDC00 && lo <= 0xDFFF {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    } else {
+                        idx = savedIdx; line = savedLine; col = savedCol
+                    }
+                }
+                appendCodePoint(cp, to: &out)
+            }
+        default:
+            out.append(esc)
+        }
+    }
+
     private mutating func readString(quote: UInt8) throws -> String {
         let startLine = line
         let startCol = col
@@ -354,64 +847,12 @@ public struct Lexer {
                 advance()
                 return String(decoding: out, as: UTF8.self)
             }
+            if c == 10 || c == 13 {
+                throw CompileError.lexError("Unterminated string literal", startLine, startCol)
+            }
             if c == 92 { // '\'
                 advance()
-                guard let esc = peek() else {
-                    throw CompileError.lexError("Unterminated escape sequence", startLine, startCol)
-                }
-                advance()
-                switch esc {
-                case 10: break // line continuation \LF
-                case 13: if peek() == 10 { advance() } // line continuation \CRLF
-                case 110: out.append(10) // \n
-                case 114: out.append(13) // \r
-                case 116: out.append(9)  // \t
-                case 98: out.append(8)   // \b
-                case 102: out.append(12) // \f
-                case 118: out.append(11) // \v
-                case 92: out.append(92)
-                case 39: out.append(39)
-                case 34: out.append(34)
-                case 48: out.append(0)
-                case 120: // \xHH
-                    let cp = try readHexDigits(2, line: startLine, col: startCol)
-                    appendCodePoint(cp, to: &out)
-                case 117: // \uXXXX or \u{...}
-                    if peek() == 123 { // {
-                        advance()
-                        var cp: UInt32 = 0
-                        var cnt = 0
-                        while let b = peek(), b != 125 {
-                            guard let d = hexVal(b) else {
-                                throw CompileError.lexError("Invalid unicode escape", startLine, startCol)
-                            }
-                            advance()
-                            cp = (cp << 4) | UInt32(d)
-                            cnt += 1
-                            if cp > 0x10FFFF {
-                                throw CompileError.lexError("Unicode code point out of range", startLine, startCol)
-                            }
-                        }
-                        guard cnt > 0 && peek() == 125 else {
-                            throw CompileError.lexError("Unterminated unicode escape", startLine, startCol)
-                        }
-                        advance()
-                        appendCodePoint(cp, to: &out)
-                    } else {
-                        var cp = try readHexDigits(4, line: startLine, col: startCol)
-                        if cp >= 0xD800 && cp <= 0xDBFF, peek() == 92 && peek(1) == 117 {
-                            let savedIdx = idx, savedLine = line, savedCol = col
-                            advance(); advance()
-                            if let lo = try? readHexDigits(4, line: startLine, col: startCol), lo >= 0xDC00 && lo <= 0xDFFF {
-                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-                            } else {
-                                idx = savedIdx; line = savedLine; col = savedCol
-                            }
-                        }
-                        appendCodePoint(cp, to: &out)
-                    }
-                default: out.append(esc)
-                }
+                try readEscapeSequence(into: &out, startLine: startLine, startCol: startCol, isTemplate: false)
             } else {
                 out.append(advance())
             }
@@ -446,10 +887,63 @@ public struct Lexer {
                 advance(); advance()
                 tokens.append(Token(kind: .plus, line: line, col: col))
                 tokens.append(Token(kind: .lParen, line: line, col: col))
-                // Collect expression bytes up to matching '}'
+                // Collect expression bytes up to matching '}' (respecting nested strings, templates, and comments)
                 var depth = 1
                 var exprBytes: [UInt8] = []
                 while let ec = peek() {
+                    if ec == 34 || ec == 39 { // string literal inside ${}
+                        let q = advance()
+                        exprBytes.append(q)
+                        while let sc = peek() {
+                            exprBytes.append(advance())
+                            if sc == 92, let _ = peek() {
+                                exprBytes.append(advance())
+                            } else if sc == q {
+                                break
+                            }
+                        }
+                        continue
+                    }
+                    if ec == 96 { // nested template literal inside ${}
+                        exprBytes.append(advance())
+                        var tDepth = 0
+                        while let tc = peek() {
+                            if tc == 92 && peek(1) != nil {
+                                exprBytes.append(advance())
+                                exprBytes.append(advance())
+                            } else if tc == 36 && peek(1) == 123 {
+                                tDepth += 1
+                                exprBytes.append(advance())
+                                exprBytes.append(advance())
+                            } else if tc == 125 && tDepth > 0 {
+                                tDepth -= 1
+                                exprBytes.append(advance())
+                            } else if tc == 96 && tDepth == 0 {
+                                exprBytes.append(advance())
+                                break
+                            } else {
+                                exprBytes.append(advance())
+                            }
+                        }
+                        continue
+                    }
+                    if ec == 47 && peek(1) == 47 { // // comment
+                        while !isEOF && !isLineTerminatorAt(idx) {
+                            exprBytes.append(advance())
+                        }
+                        continue
+                    }
+                    if ec == 47 && peek(1) == 42 { // /* comment */
+                        exprBytes.append(advance()); exprBytes.append(advance())
+                        while !isEOF {
+                            if peek() == 42 && peek(1) == 47 {
+                                exprBytes.append(advance()); exprBytes.append(advance())
+                                break
+                            }
+                            exprBytes.append(advance())
+                        }
+                        continue
+                    }
                     if ec == 123 { depth += 1 }
                     else if ec == 125 {
                         depth -= 1
@@ -460,6 +954,9 @@ public struct Lexer {
                     }
                     exprBytes.append(advance())
                 }
+                if depth != 0 {
+                    throw CompileError.lexError("Unterminated template expression", startLine, startCol)
+                }
                 var subLexer = Lexer(String(decoding: exprBytes, as: UTF8.self))
                 let subTokens = try subLexer.tokenize()
                 for t in subTokens where t.kind != .eof {
@@ -468,14 +965,11 @@ public struct Lexer {
                 tokens.append(Token(kind: .rParen, line: line, col: col))
             } else if c == 92 {
                 advance()
-                if let esc = peek() {
-                    advance()
-                    switch esc {
-                    case 110: chunk.append(10)
-                    case 116: chunk.append(9)
-                    default: chunk.append(esc)
-                    }
-                }
+                try readEscapeSequence(into: &chunk, startLine: startLine, startCol: startCol, isTemplate: true)
+            } else if c == 13 { // CR or CRLF normalized to LF in templates
+                advance()
+                if peek() == 10 { advance() }
+                chunk.append(10)
             } else {
                 chunk.append(advance())
             }
@@ -483,10 +977,62 @@ public struct Lexer {
         throw CompileError.lexError("Unterminated template literal", startLine, startCol)
     }
 
-    private mutating func readIdentifier() -> String {
+    private mutating func readIdentifier(startLine: Int, startCol: Int) throws -> (String, Bool) {
+        // Fast path: pure ASCII identifier with no escapes or UTF-8 multibyte chars
         let start = idx
-        while let c = peek(), isIdentPart(c) { advance() }
-        return String(decoding: bytes[start..<idx], as: UTF8.self)
+        if let first = peek(), isAsciiIdentStart(first) {
+            advance()
+            while let c = peek(), isAsciiIdentPart(c) { advance() }
+            if let next = peek(), next == 92 || next >= 0x80 {
+                // Continue via general path
+                var out = Array(bytes[start..<idx])
+                var escaped = false
+                try readIdentifierTail(into: &out, escaped: &escaped, startLine: startLine, startCol: startCol)
+                return (String(decoding: out, as: UTF8.self), escaped)
+            }
+            return (String(decoding: bytes[start..<idx], as: UTF8.self), false)
+        }
+
+        // General path: starts with `\u` escape or non-ASCII UTF-8 scalar
+        var out: [UInt8] = []
+        var escaped = false
+        if peek() == 92 {
+            let scalar = try readIdentUnicodeEscape(line: startLine, col: startCol)
+            guard isUnicodeIdentStart(scalar) else {
+                throw CompileError.lexError("Invalid identifier start escape", startLine, startCol)
+            }
+            escaped = true
+            out.append(contentsOf: String(scalar).utf8)
+        } else if let (scalar, len) = decodeUTF8(at: idx), isUnicodeIdentStart(scalar) {
+            out.append(contentsOf: bytes[idx..<(idx + len)])
+            idx += len
+            col += 1
+        } else {
+            throw CompileError.lexError("Invalid identifier start", startLine, startCol)
+        }
+        try readIdentifierTail(into: &out, escaped: &escaped, startLine: startLine, startCol: startCol)
+        return (String(decoding: out, as: UTF8.self), escaped)
+    }
+
+    private mutating func readIdentifierTail(into out: inout [UInt8], escaped: inout Bool, startLine: Int, startCol: Int) throws {
+        while let c = peek() {
+            if isAsciiIdentPart(c) {
+                out.append(advance())
+            } else if c == 92 {
+                let scalar = try readIdentUnicodeEscape(line: startLine, col: startCol)
+                guard isUnicodeIdentPart(scalar) else {
+                    throw CompileError.lexError("Invalid identifier part escape", startLine, startCol)
+                }
+                escaped = true
+                out.append(contentsOf: String(scalar).utf8)
+            } else if c >= 0x80, let (scalar, len) = decodeUTF8(at: idx), isUnicodeIdentPart(scalar) {
+                out.append(contentsOf: bytes[idx..<(idx + len)])
+                idx += len
+                col += 1
+            } else {
+                break
+            }
+        }
     }
 
     private func keywordOrIdent(_ s: String) -> TokenKind {
@@ -524,18 +1070,17 @@ public struct Lexer {
         case "extends": return .kwExtends
         case "super": return .kwSuper
         case "instanceof": return .kwInstanceof
+        case "debugger": return .kwDebugger
+        case "with": return .kwWith
         default: return .identifier(s)
         }
     }
 
-    private func isDigit(_ b: UInt8) -> Bool { b >= 48 && b <= 57 }
-    private func isHexDigit(_ b: UInt8) -> Bool {
-        isDigit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
-    }
-    private func isIdentStart(_ b: UInt8) -> Bool {
+    @inline(__always) private func isDigit(_ b: UInt8) -> Bool { b >= 48 && b <= 57 }
+    @inline(__always) private func isAsciiIdentStart(_ b: UInt8) -> Bool {
         (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
     }
-    private func isIdentPart(_ b: UInt8) -> Bool {
-        isIdentStart(b) || isDigit(b)
+    @inline(__always) private func isAsciiIdentPart(_ b: UInt8) -> Bool {
+        isAsciiIdentStart(b) || isDigit(b)
     }
 }

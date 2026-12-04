@@ -1677,7 +1677,7 @@ public final class JSVM: GCRootVisitor {
 
         let protoPtr = try allocObjectCell(inlineCap: 8, proto: objectProto, oldGen: true)
         let protoIdx = pushTempRoot(.object(protoPtr))
-        try setProperty(tempRoot(at: protoIdx), atomId: internAtom("constructor"), value: tempRoot(at: clIdx))
+        try defineOwnProperty(tempRoot(at: protoIdx), atomId: internAtom("constructor"), value: tempRoot(at: clIdx), attrs: .builtinMethod)
 
         let movedCl = tempRoot(at: clIdx).asPtr!
         let movedProto = tempRoot(at: protoIdx).asPtr!
@@ -1685,6 +1685,17 @@ public final class JSVM: GCRootVisitor {
         cl.pointee.env = movedProto.raw
         heap.writeBarrier(container: movedCl.raw, stored: .object(movedProto))
         return movedProto
+    }
+
+    func closureFormalLength(fnId: Int) -> Int {
+        if fnId < fnToModule.count {
+            let mod = fnToModule[fnId]
+            let localId = fnId - Int(mod.baseFnId)
+            if localId >= 0 && localId < mod.bytecode.functions.count {
+                return Int(mod.bytecode.functions[localId].formalLength)
+            }
+        }
+        return fnId < funcCount ? Int(funcMetaPtr[fnId].numParams) : 0
     }
 
     func ensureClosureProps(_ closureVal: JSValue) throws -> HeapPtr32 {
@@ -1701,7 +1712,7 @@ public final class JSVM: GCRootVisitor {
 
         let cl0 = heap.rawPtr(ptr).load(as: ChClosureCell.self)
         let fnId = Int(cl0.header.extra)
-        let paramLen = fnId < funcCount ? Int(funcMetaPtr[fnId].numParams) : 0
+        let paramLen = closureFormalLength(fnId: fnId)
         var fnName = ""
         if fnId < fnToModule.count {
             let mod = fnToModule[fnId]
@@ -1834,10 +1845,7 @@ public final class JSVM: GCRootVisitor {
             }
             if propName == "length" {
                 let fnId = Int(cl.header.extra)
-                if fnId < funcCount {
-                    return .number(Double(funcMetaPtr[fnId].numParams))
-                }
-                return .number(0)
+                return .number(Double(closureFormalLength(fnId: fnId)))
             }
             return try lookupProtoProperty(receiver: objVal, proto: functionProto, atomId: atomId, receiverShape: nil, ic: nil)
         }
@@ -2030,6 +2038,13 @@ public final class JSVM: GCRootVisitor {
             cur = HeapPtr32(unchecked: obj.proto)
         }
         return nil
+    }
+
+    func lookupPropertyWithReceiver(on startObj: JSValue, receiver: JSValue, atomId: UInt32) throws -> JSValue {
+        guard startObj.isObject, let ptr = startObj.asPtr, !ptr.isNull else {
+            return .undefined
+        }
+        return try lookupProtoProperty(receiver: receiver, proto: ptr, atomId: atomId, receiverShape: nil, ic: nil)
     }
 
     private func lookupProtoProperty(
@@ -2444,8 +2459,7 @@ public final class JSVM: GCRootVisitor {
             }
             if key == "length" {
                 let fnId = Int(cl.header.extra)
-                let len = fnId < funcCount ? Double(funcMetaPtr[fnId].numParams) : 0.0
-                return .data(value: .number(len), attrs: .builtinMeta)
+                return .data(value: .number(Double(closureFormalLength(fnId: fnId))), attrs: .builtinMeta)
             }
             return nil
         }

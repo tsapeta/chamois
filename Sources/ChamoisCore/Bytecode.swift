@@ -6,6 +6,7 @@ public struct FunctionBytecode: Sendable {
     public let name: String
     public let numRegs: UInt16
     public let numParams: UInt16
+    public let formalLength: UInt16
     public let numUpvalues: UInt16
     public let numICs: UInt16
     public let code: [UInt32]
@@ -15,6 +16,7 @@ public struct FunctionBytecode: Sendable {
         name: String,
         numRegs: UInt16,
         numParams: UInt16,
+        formalLength: UInt16? = nil,
         numUpvalues: UInt16,
         numICs: UInt16,
         code: [UInt32],
@@ -23,6 +25,7 @@ public struct FunctionBytecode: Sendable {
         self.name = name
         self.numRegs = numRegs
         self.numParams = numParams
+        self.formalLength = formalLength ?? numParams
         self.numUpvalues = numUpvalues
         self.numICs = numICs
         self.code = code

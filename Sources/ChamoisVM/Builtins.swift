@@ -4,6 +4,7 @@ import Foundation
 
 extension JSVM {
     static let symPrefix = "\u{E000}@@"
+    static let privPrefix = "\u{E001}#"
     static let symToStringTag = "\u{E000}@@toStringTag"
     static let symIterator = "\u{E000}@@iterator"
     static let symToPrimitive = "\u{E000}@@toPrimitive"
@@ -1820,6 +1821,8 @@ extension JSVM {
         })
         try setGlobal("__ch_def_accessor", try registerNativeFunction { vm, _, args in
             guard args.count >= 4 else { return .undefined }
+            let isEnum = args.count < 5 || vm.isTruthy(args[4])
+            let isConfig = args.count < 6 || vm.isTruthy(args[5])
             let mark = vm.pushTempRoot(args[0])
             let keyIdx = vm.pushTempRoot(args[1])
             let getIdx = vm.pushTempRoot(args[2])
@@ -1828,7 +1831,9 @@ extension JSVM {
             let keyStr = try vm.toJSString(vm.tempRoot(at: keyIdx))
             let getter = vm.tempRoot(at: getIdx)
             let setter = vm.tempRoot(at: setIdx)
-            let attrs: PropAttrs = (args.count >= 5 && !vm.isTruthy(args[4])) ? [.configurable] : [.enumerable, .configurable]
+            var attrs: PropAttrs = []
+            if isEnum { attrs.insert(.enumerable) }
+            if isConfig { attrs.insert(.configurable) }
             try vm.defineJSAccessor(
                 on: vm.tempRoot(at: mark),
                 name: keyStr,
@@ -1838,6 +1843,129 @@ extension JSVM {
                 attrs: attrs
             )
             return vm.tempRoot(at: mark)
+        })
+        try setGlobal("__ch_def_method", try registerNativeFunction { vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let keyIdx = vm.pushTempRoot(args[1])
+            let fnIdx = vm.pushTempRoot(args[2])
+            defer { vm.popTempRoots(to: mark) }
+            let keyStr = try vm.toJSString(vm.tempRoot(at: keyIdx))
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: fnIdx), attrs: .builtinMethod)
+            return vm.tempRoot(at: mark)
+        })
+        try setGlobal("__ch_def_priv", try registerNativeFunction { vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let writable = args.count < 4 || vm.isTruthy(args[3])
+            let target = args[0]
+            guard target.isObject || target.isClosure else {
+                throw VMError.jsException("TypeError: Cannot define private member on non-object")
+            }
+            let mark = vm.pushTempRoot(target)
+            let keyIdx = vm.pushTempRoot(args[1])
+            let valIdx = vm.pushTempRoot(args[2])
+            defer { vm.popTempRoots(to: mark) }
+            let keyStr = try vm.toJSString(vm.tempRoot(at: keyIdx))
+            if vm.hasOwnProperty(vm.tempRoot(at: mark), key: keyStr) {
+                throw VMError.jsException("TypeError: Cannot initialize private member twice on the same object")
+            }
+            let attrs: PropAttrs = writable ? [.writable] : []
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx), attrs: attrs)
+            return vm.tempRoot(at: mark)
+        })
+        try setGlobal("__ch_priv_get", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else { return .undefined }
+            let target = args[0]
+            guard target.isObject || target.isClosure else {
+                throw VMError.jsException("TypeError: Cannot read private member from non-object")
+            }
+            let mark = vm.pushTempRoot(target)
+            let keyIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: mark) }
+            let keyStr = try vm.toJSString(vm.tempRoot(at: keyIdx))
+            guard vm.hasOwnProperty(vm.tempRoot(at: mark), key: keyStr) else {
+                throw VMError.jsException("TypeError: Cannot read private member from an object whose class did not declare it")
+            }
+            return try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr))
+        })
+        try setGlobal("__ch_priv_set", try registerNativeFunction { vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let target = args[0]
+            guard target.isObject || target.isClosure else {
+                throw VMError.jsException("TypeError: Cannot write private member on non-object")
+            }
+            let mark = vm.pushTempRoot(target)
+            let keyIdx = vm.pushTempRoot(args[1])
+            let valIdx = vm.pushTempRoot(args[2])
+            defer { vm.popTempRoots(to: mark) }
+            let keyStr = try vm.toJSString(vm.tempRoot(at: keyIdx))
+            let curTarget = vm.tempRoot(at: mark)
+            guard let info = try vm.getOwnPropertyDescriptorInfo(curTarget, key: keyStr) else {
+                throw VMError.jsException("TypeError: Cannot write private member to an object whose class did not declare it")
+            }
+            switch info {
+            case .data(_, let attrs):
+                if !attrs.contains(.writable) {
+                    throw VMError.jsException("TypeError: Private method is not writable")
+                }
+            case .accessor(_, let setter, _):
+                if setter.isUndefined {
+                    throw VMError.jsException("TypeError: Private property was defined without a setter")
+                }
+            }
+            try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx))
+            return vm.tempRoot(at: valIdx)
+        })
+        try setGlobal("__ch_priv_in", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else { return .bool(false) }
+            let target = args[0]
+            guard target.isObject || target.isClosure else {
+                throw VMError.jsException("TypeError: Cannot use 'in' operator to search for private field in non-object")
+            }
+            let mark = vm.pushTempRoot(target)
+            let keyIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: mark) }
+            let keyStr = try vm.toJSString(vm.tempRoot(at: keyIdx))
+            return .bool(vm.hasOwnProperty(vm.tempRoot(at: mark), key: keyStr))
+        })
+        try setGlobal("__ch_super_get", try registerNativeFunction { vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let recvIdx = vm.pushTempRoot(args[1])
+            let keyIdx = vm.pushTempRoot(args[2])
+            defer { vm.popTempRoots(to: mark) }
+            let keyStr = try vm.toJSString(vm.tempRoot(at: keyIdx))
+            let superProto = vm.getPrototypeOfValue(vm.tempRoot(at: mark))
+            if superProto.isNull || superProto.isUndefined { return .undefined }
+            return try vm.lookupPropertyWithReceiver(on: superProto, receiver: vm.tempRoot(at: recvIdx), atomId: vm.internAtom(keyStr))
+        })
+        try setGlobal("__ch_super_set", try registerNativeFunction { vm, _, args in
+            guard args.count >= 4 else { return .undefined }
+            let mark = vm.pushTempRoot(args[1])
+            let keyIdx = vm.pushTempRoot(args[2])
+            let valIdx = vm.pushTempRoot(args[3])
+            defer { vm.popTempRoots(to: mark) }
+            let keyStr = try vm.toJSString(vm.tempRoot(at: keyIdx))
+            try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx))
+            return vm.tempRoot(at: valIdx)
+        })
+        try setGlobal("__ch_construct", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else {
+                throw VMError.jsException("TypeError: Value is not a constructor")
+            }
+            let mark = vm.pushTempRoot(args[0])
+            let arrIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: mark) }
+            let arr = vm.tempRoot(at: arrIdx)
+            let len = vm.getArrayLikeLength(arr)
+            var callArgs: [JSValue] = []
+            callArgs.reserveCapacity(len)
+            for i in 0..<len {
+                callArgs.append(vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i))
+            }
+            return try callArgs.withUnsafeBufferPointer { buf in
+                try vm.constructValue(vm.tempRoot(at: mark), args: buf)
+            }
         })
 
         // 13. Symbol (well-known symbols for toStringTag, iterator, toPrimitive)
@@ -1853,7 +1981,133 @@ extension JSVM {
         try defineBuiltin(symbolCtor, name: "toPrimitive", value: try allocString(JSVM.symToPrimitive, oldGen: true), attrs: .builtinConst)
         try defineBuiltin(.object(globalObject), name: "Symbol", value: symbolCtor, attrs: .builtinMethod)
 
-        // 14. JSON (native C11 JSON.parse & JSON.stringify)
+        // 14. RegExp (NSRegularExpression-backed)
+        let regexpProto = try allocObjectCell(inlineCap: 8, proto: objectProto, oldGen: true)
+        let regexpProtoVal = JSValue.object(regexpProto)
+        try defineBuiltin(regexpProtoVal, name: JSVM.symToStringTag, value: try allocString("RegExp", oldGen: true), attrs: .builtinMeta)
+
+        func compileNSRegex(pattern: String, flags: String) throws -> NSRegularExpression {
+            var seen: Set<Character> = []
+            var opts: NSRegularExpression.Options = []
+            for ch in flags {
+                guard "dgimsuvy".contains(ch), seen.insert(ch).inserted else {
+                    throw VMError.jsException("SyntaxError: Invalid regular expression flags '\(flags)'")
+                }
+                if ch == "i" { opts.insert(.caseInsensitive) }
+                if ch == "m" { opts.insert(.anchorsMatchLines) }
+                if ch == "s" { opts.insert(.dotMatchesLineSeparators) }
+            }
+            do {
+                return try NSRegularExpression(pattern: pattern, options: opts)
+            } catch {
+                throw VMError.jsException("SyntaxError: Invalid regular expression: /\(pattern)/\(flags)")
+            }
+        }
+
+        try defineBuiltin(regexpProtoVal, name: "exec", value: try registerNativeFunction({ vm, thisVal, args in
+            guard thisVal.isObject else {
+                throw VMError.jsException("TypeError: RegExp.prototype.exec called on non-object")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            let strArg = args.isEmpty ? "undefined" : try vm.toJSString(args[0])
+            defer { vm.popTempRoots(to: mark) }
+            let reObj = vm.tempRoot(at: mark)
+            let pat = try vm.toJSString(try vm.getPropertyThrowing(reObj, atomId: vm.internAtom("source")))
+            let flg = try vm.toJSString(try vm.getPropertyThrowing(reObj, atomId: vm.internAtom("flags")))
+            let regex = try compileNSRegex(pattern: pat == "(?:)" ? "" : pat, flags: flg)
+            let nsStr = strArg as NSString
+            let isGlobalOrSticky = flg.contains("g") || flg.contains("y")
+            var startIdx = 0
+            if isGlobalOrSticky {
+                let li = vm.toNumber(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("lastIndex")))
+                if li.isFinite && li >= 0 { startIdx = Int(trunc(li)) }
+                if startIdx > nsStr.length {
+                    try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("lastIndex"), value: .number(0))
+                    return .null
+                }
+            }
+            let searchRange = NSRange(location: startIdx, length: nsStr.length - startIdx)
+            guard let match = regex.firstMatch(in: strArg, options: [], range: searchRange) else {
+                if isGlobalOrSticky {
+                    try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("lastIndex"), value: .number(0))
+                }
+                return .null
+            }
+            if flg.contains("y") && match.range.location != startIdx {
+                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("lastIndex"), value: .number(0))
+                return .null
+            }
+            if isGlobalOrSticky {
+                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("lastIndex"), value: .number(Double(match.range.location + match.range.length)))
+            }
+            let arr = try vm.allocArray(capacity: match.numberOfRanges, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let arrIdx = vm.pushTempRoot(arr)
+            for i in 0..<match.numberOfRanges {
+                let r = match.range(at: i)
+                if r.location == NSNotFound {
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: .undefined)
+                } else {
+                    let s = try vm.allocString(nsStr.substring(with: r))
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: s)
+                }
+            }
+            return vm.tempRoot(at: arrIdx)
+        }, name: "exec", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(regexpProtoVal, name: "test", value: try registerNativeFunction({ vm, thisVal, args in
+            let execFn = try vm.getPropertyThrowing(thisVal, atomId: vm.internAtom("exec"))
+            let res = try vm.call(execFn, thisVal: thisVal, args: Array(args))
+            return .bool(!res.isNull)
+        }, name: "test", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(regexpProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let src = try vm.toJSString(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("source")))
+            let flg = try vm.toJSString(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("flags")))
+            return try vm.allocString("/\(src)/\(flg)")
+        }, name: "toString", length: 0), attrs: .builtinMethod)
+
+        let regexpCtor = try registerNativeFunction({ vm, _, args in
+            let mark = vm.tempRoots.count
+            let pIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
+            let fIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
+            defer { vm.popTempRoots(to: mark) }
+            let rawPat: String
+            if pIdx < 0 || vm.tempRoot(at: pIdx).isUndefined {
+                rawPat = ""
+            } else {
+                rawPat = try vm.toJSString(vm.tempRoot(at: pIdx))
+            }
+            let rawFlags: String
+            if fIdx < 0 || vm.tempRoot(at: fIdx).isUndefined {
+                rawFlags = ""
+            } else {
+                rawFlags = try vm.toJSString(vm.tempRoot(at: fIdx))
+            }
+            _ = try compileNSRegex(pattern: rawPat, flags: rawFlags)
+            let sortedFlags = String(rawFlags.sorted())
+            let protoVal = vm.getProperty(vm.getGlobal("RegExp"), atomId: vm.internAtom("prototype"))
+            let protoPtr = protoVal.asPtr ?? vm.objectProto
+            let objPtr = try vm.allocObjectCell(inlineCap: 8, proto: protoPtr)
+            let objIdx = vm.pushTempRoot(.object(objPtr))
+            let srcStr = try vm.allocString(rawPat.isEmpty ? "(?:)" : rawPat)
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("source"), value: srcStr, attrs: [.configurable])
+            let flgStr = try vm.allocString(sortedFlags)
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("flags"), value: flgStr, attrs: [.configurable])
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("global"), value: .bool(sortedFlags.contains("g")), attrs: [.configurable])
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("ignoreCase"), value: .bool(sortedFlags.contains("i")), attrs: [.configurable])
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("multiline"), value: .bool(sortedFlags.contains("m")), attrs: [.configurable])
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("dotAll"), value: .bool(sortedFlags.contains("s")), attrs: [.configurable])
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("unicode"), value: .bool(sortedFlags.contains("u")), attrs: [.configurable])
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("sticky"), value: .bool(sortedFlags.contains("y")), attrs: [.configurable])
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("lastIndex"), value: .number(0), attrs: [.writable])
+            return vm.tempRoot(at: objIdx)
+        }, name: "RegExp", length: 2, isConstructor: true, prototype: regexpProto)
+        try defineBuiltin(regexpProtoVal, name: "constructor", value: regexpCtor, attrs: .builtinMethod)
+        try defineBuiltin(.object(globalObject), name: "RegExp", value: regexpCtor, attrs: .builtinMethod)
+
+        // 15. JSON (native C11 JSON.parse & JSON.stringify)
         try installJSONBuiltin()
     }
 
@@ -1939,7 +2193,7 @@ extension JSVM {
             defer { popTempRoots(to: mark) }
             for (atomId, _) in entries {
                 let name = atomName(atomId)
-                if name.hasPrefix(JSVM.symPrefix) { continue }
+                if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) { continue }
                 let s = try allocString(name)
                 try arrayPush(arrayVal: tempRoot(at: mark), element: s)
             }
@@ -1968,7 +2222,7 @@ extension JSVM {
             defer { popTempRoots(to: mark) }
             for (atomId, _) in entries {
                 let name = atomName(atomId)
-                if name.hasPrefix(JSVM.symPrefix) { continue }
+                if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) { continue }
                 let s = try allocString(name)
                 try arrayPush(arrayVal: tempRoot(at: mark), element: s)
             }
@@ -1997,7 +2251,7 @@ extension JSVM {
                 let entries = shapes.orderedEntries(of: pHdr.extra, enumerableOnly: onlyEnumerable)
                 for (atomId, _) in entries {
                     let name = atomName(atomId)
-                    if name.hasPrefix(JSVM.symPrefix) { continue }
+                    if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) { continue }
                     let s = try allocString(name)
                     try arrayPush(arrayVal: tempRoot(at: mark), element: s)
                 }

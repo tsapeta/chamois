@@ -1142,4 +1142,107 @@ struct ChamoisTests {
         #expect(stressVal.asNumber == 100.0)
         #expect(stressVm.heap.minorGCs > 10)
     }
+
+    @Test("ES2022 frontend (Unicode idents, private fields/methods, super.prop, labels, optional chaining, logical assign, RegExp) passes interpreter, AOT UBSan, and GC stress")
+    func testFrontendES2022Features() throws {
+        let script = """
+            // 1. Unicode identifiers and \\u escapes
+            const \\u0061lpha = 10;
+            const β = 32;
+            if (alpha + β !== 42) throw "unicode";
+
+            // 2. Private class fields, methods, accessors, static blocks, computed methods, non-enumerable methods, super.prop
+            const dynKey = "compute";
+            class Base {
+                #secret = 10;
+                static #count = 0;
+                static {
+                    Base.#count = 5;
+                }
+                baseVal = 7;
+                get #doubleSecret() { return this.#secret * 2; }
+                set #doubleSecret(v) { this.#secret = v / 2; }
+                #add(x) { return this.#doubleSecret + x; }
+                read(x) { return this.#add(x); }
+                write(v) { this.#doubleSecret = v; }
+                static hasSecret(o) { return #secret in o; }
+                static getCount() { return Base.#count; }
+                greet() { return "hi:" + this.baseVal; }
+                [dynKey](n) { return n * 3; }
+            }
+            const Sub = class extends Base {
+                extra = 1;
+                greet() { return super.greet() + "+" + this.extra; }
+            };
+            const s = new Sub();
+            if (s.read(3) !== 23) throw "privread:" + s.read(3);
+            s.write(40);
+            if (s.read(1) !== 41) throw "privwrite";
+            if (!Base.hasSecret(s) || Base.hasSecret({})) throw "privin";
+            if (Base.getCount() !== 5) throw "staticblock";
+            if (s.greet() !== "hi:7+1") throw "superprop:" + s.greet();
+            if (s.compute(4) !== 12) throw "computed";
+            if (Object.getOwnPropertyDescriptor(Base.prototype, "read").enumerable) throw "nonenum";
+            if (Object.keys(s).indexOf("#secret") !== -1) throw "privleak";
+            let brandThrew = false;
+            try { Base.prototype.read.call({}, 1); } catch (e) { brandThrew = (e instanceof TypeError); }
+            if (!brandThrew) throw "brand";
+
+            // 3. Labeled break / continue
+            let sum = 0;
+            outer: for (let i = 0; i < 5; i++) {
+                for (let j = 0; j < 5; j++) {
+                    if (j === 2) continue outer;
+                    if (i === 3) break outer;
+                    sum += 1;
+                }
+            }
+            if (sum !== 6) throw "label:" + sum;
+
+            // 4. Optional chaining & logical assignment
+            const deep = { a: { b: (x) => x + 1 } };
+            const missing = null;
+            if (deep?.a?.b?.(41) !== 42 || missing?.a?.b !== undefined) throw "optchain";
+            let la = 0; la ||= 5; la &&= 9;
+            let ln = null; ln ??= 11; ln ??= 99;
+            if (la !== 9 || ln !== 11) throw "logassign";
+
+            // 5. Function/class name inference & default-param length
+            const fn = function() {};
+            const arrFn = (a, b = 1, c) => a + b;
+            const AnonCls = class {};
+            if (fn.name !== "fn" || arrFn.name !== "arrFn" || arrFn.length !== 1 || AnonCls.name !== "AnonCls") throw "nameinfer";
+
+            // 6. RegExp literals and destructuring defaults
+            const re = /^ch[a-z]+$/i;
+            if (!re.test("Chamois") || re.test("123")) throw "regexp";
+            let da, db;
+            ({ a: da = 10, b: db = 20 } = { a: 7 });
+            if (da !== 7 || db !== 20) throw "dstrdef";
+
+            debugger;
+            300;
+            """
+
+        let interpVal = try JSVM().evaluate(script)
+        #expect(interpVal.asNumber == 300.0)
+
+        let (aotVal, aotLib) = try JSVM().evaluateAOT(script, moduleName: "frontend_es2022_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVal.asNumber == 300.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVal.asNumber == 300.0)
+        #expect(stressVm.heap.minorGCs > 10)
+
+        // Early SyntaxError checks
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("const x;") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("return 1;") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("-2 ** 2;") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("a ?? b || c;") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("let a = 1; let a = 2;") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("class C { #x; m() { delete this.#x; } }") }
+    }
 }
