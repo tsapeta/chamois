@@ -71,6 +71,8 @@ typedef int32_t (*ChJsiHostFunctionCallCallback)(
     uint64_t* outVal
 );
 
+typedef void (*ChJsiU32SinkFn)(void* ctx, const uint32_t* items, size_t count);
+
 typedef struct ChJsiBridgeOps {
     // Lifecycle & GC
     void* (*vmCreate)(const ChJsiRuntimeConfig* config);
@@ -153,6 +155,8 @@ typedef struct ChJsiBridgeOps {
     int32_t (*deletePropAtom)(void* swiftVm, uint64_t objRaw, uint32_t atomId);
     int32_t (*deletePropVal)(void* swiftVm, uint64_t objRaw, uint64_t nameRaw);
     int32_t (*getPropertyNames)(void* swiftVm, uint64_t objRaw, uint64_t* outArrRaw);
+    int32_t (*lookupShapeSlot)(void* swiftVm, uint32_t shapeId, uint32_t atomId, uint8_t* outWritable);
+    void (*readShapeEnumerableKeys)(void* swiftVm, uint32_t shapeId, void* ctx, ChJsiU32SinkFn sink);
     uint64_t (*allocWeakObject)(void* swiftVm, uint64_t objRaw);
     uint64_t (*lockWeakObject)(void* swiftVm, uint64_t packedHandle);
     void (*releaseWeakObject)(void* swiftVm, uint64_t packedHandle);

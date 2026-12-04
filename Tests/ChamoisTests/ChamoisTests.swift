@@ -1974,4 +1974,129 @@ struct ChamoisTests {
         try vm.setGlobal("surStr", sVal)
         #expect(try vm.evaluate("surStr.length").asNumber == 6.0)
     }
+
+    @Test("Phase 3 ExpoModulesJSI compatibility and performance invariants (proto PIC guard, async/await lowering, ISO Date, Set O(1), top-level try/catch, frozen NativeState, external buffer GC)")
+    func testPhase3ExpoCompatibilityAndPerfInvariants() throws {
+        // 1. Interpreter + C11 AOT (UBSan) + gcStress parity for core language additions
+        let script = """
+            // Proto PIC guard: distinct prototypes sharing empty shapeId = 0
+            function makeClass(tag) {
+                function C() {}
+                C.prototype.tag = tag;
+                return C;
+            }
+            const First = makeClass("first");
+            const Second = makeClass("second");
+            function readTag(o) { return o.tag; }
+            const a = new First();
+            const b = new Second();
+            for (let i = 0; i < 8; i++) {
+                if (readTag(a) !== "first" || readTag(b) !== "second") throw "proto-pic";
+            }
+
+            // Empty string property key gets a real non-zero atomId
+            const emptyKeyObj = { "": 77 };
+            if (emptyKeyObj[""] !== 77 || Object.keys(emptyKeyObj).length !== 1 || Object.keys(emptyKeyObj)[0] !== "") {
+                throw "empty-key";
+            }
+
+            // Symbol.hasInstance support in instanceof
+            const EvenChecker = { [Symbol.hasInstance](v) { return typeof v === "number" && (v % 2) === 0; } };
+            if (!(4 instanceof EvenChecker) || (5 instanceof EvenChecker)) throw "hasInstance";
+
+            // Pure-integer ISO-8601 Date parsing (date-only UTC midnight + date-time with offset + fractional ms)
+            if (Date.parse("2024-02-29") !== Date.UTC(2024, 1, 29, 0, 0, 0, 0)) throw "date-leap";
+            if (Date.parse("1970-01-01") !== 0) throw "date-epoch";
+            if (Date.parse("2024") !== Date.UTC(2024, 0, 1)) throw "date-year";
+            if (Date.parse("2024-06") !== Date.UTC(2024, 5, 1)) throw "date-ym";
+            if (Date.parse("2024-06-15T12:30:45.125Z") !== Date.UTC(2024, 5, 15, 12, 30, 45, 125)) throw "date-ms";
+            if (Date.parse("2024-06-15T14:30:45+02:00") !== Date.UTC(2024, 5, 15, 12, 30, 45, 0)) throw "date-tz";
+
+            // Set O(1) prim/string indexing, new Set(array) fast path, and Array.from(set) fast path
+            const arr = [];
+            for (let i = 0; i < 200; i++) arr.push(i % 100);
+            const s = new Set(arr);
+            if (s.size !== 100 || !s.has(0) || !s.has(99) || s.has(100)) throw "set-num";
+            s.add(-0);
+            if (s.size !== 100) throw "set-negzero";
+            s.add("hello");
+            s.add("world");
+            if (s.size !== 102 || !s.has("hello") || !s.delete("hello") || s.has("hello")) throw "set-str";
+            const back = Array.from(s);
+            if (back.length !== 101 || back[0] !== 0 || back[100] !== "world") throw "set-array-from";
+
+            // Async function declarations, expressions, arrows, and await loops
+            let asyncSum = 0;
+            async function addLoop(n) {
+                let acc = 0;
+                for (let i = 1; i <= n; i++) {
+                    acc += await Promise.resolve(i);
+                }
+                return acc;
+            }
+            const asyncArrow = async (x) => (await Promise.resolve(x)) * 2;
+            const asyncCatch = async () => {
+                try {
+                    await Promise.reject(new Error("boom"));
+                    return 0;
+                } catch (e) {
+                    return e.message === "boom" ? 1 : -1;
+                }
+            };
+            addLoop(50).then((v) => { asyncSum += v; });
+            asyncArrow(21).then((v) => { asyncSum += v; });
+            asyncCatch().then((v) => { asyncSum += v; });
+
+            "setup-ok";
+            """
+
+        // Interpreter run
+        let vmInterp = JSVM()
+        #expect(vmInterp.readString(try vmInterp.evaluate(script)) == "setup-ok")
+        #expect(try vmInterp.drainMicrotasks())
+        #expect(try vmInterp.evaluate("asyncSum").asNumber == Double(1275 + 42 + 1))
+
+        // C11 AOT run with Clang UBSan enabled
+        let vmAot = JSVM()
+        let (aotRes, aotLib) = try vmAot.evaluateAOT(script, ubsan: true)
+        #expect(vmAot.readString(aotRes) == "setup-ok")
+        #expect(try vmAot.drainMicrotasks())
+        #expect(try vmAot.evaluate("asyncSum").asNumber == Double(1275 + 42 + 1))
+        withExtendedLifetime(aotLib) {}
+
+        // Interpreter under gcStress = true
+        let vmStress = JSVM()
+        vmStress.heap.gcStress = true
+        #expect(vmStress.readString(try vmStress.evaluate(script)) == "setup-ok")
+        #expect(try vmStress.drainMicrotasks())
+        #expect(try vmStress.evaluate("asyncSum").asNumber == Double(1275 + 42 + 1))
+        vmStress.heap.gcStress = false
+
+        // 2. Top-level try/catch completion value
+        #expect(try vmInterp.evaluate("try { 10 + 32; } catch (e) { -1; }").asNumber == 42.0)
+        #expect(try vmInterp.evaluate("try { throw new Error('x'); } catch (e) { e.message; }") != .undefined)
+        #expect(vmInterp.readString(try vmInterp.evaluate("try { throw new Error('x'); } catch (e) { e.message; }")) == "x")
+
+        // 3. Frozen object rejects setNativeState
+        let frozenObj = try vmInterp.evaluate("Object.freeze({ a: 1 })")
+        let dummyState = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { dummyState.deallocate() }
+        #expect(throws: VMError.self) {
+            try vmInterp.setNativeState(frozenObj, context: dummyState) { _ in }
+        }
+
+        // 4. External ArrayBuffer pressure triggers GC reclamation instead of premature OOM
+        let smallVm = JSVM(nurseryBytes: 256 * 1024, oldSemiSpaceBytes: 1024 * 1024)
+        // maxExternalBytes = 4 * 1 MiB = 4 MiB; allocate 10 transient 1 MiB Uint8Arrays sequentially
+        let extOk = try smallVm.evaluate("""
+            let total = 0;
+            for (let i = 0; i < 10; i++) {
+                const u = new Uint8Array(1024 * 1024);
+                u[0] = i + 1;
+                total += u[0];
+            }
+            total;
+            """)
+        #expect(extOk.asNumber == 55.0)
+    }
 }

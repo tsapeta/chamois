@@ -241,7 +241,7 @@ public final class JSCompiler {
                 }
             case .spread(let e):
                 scanExpr(e, inNested: inNested)
-            case .unary(_, let x):
+            case .unary(_, let x), .awaitExpr(let x):
                 scanExpr(x, inNested: inNested)
             case .binary(_, let l, let r):
                 scanExpr(l, inNested: inNested); scanExpr(r, inNested: inNested)
@@ -378,7 +378,7 @@ public final class JSCompiler {
                     }
                 }
             case .spread(let e): return scanExpr(e)
-            case .unary(_, let x): return scanExpr(x)
+            case .unary(_, let x), .awaitExpr(let x): return scanExpr(x)
             case .binary(_, let l, let r): return scanExpr(l) || scanExpr(r)
             case .ternary(let c, let t, let f): return scanExpr(c) || scanExpr(t) || scanExpr(f)
             case .assign(let l, _, let r): return scanExpr(l) || scanExpr(r)
@@ -519,7 +519,7 @@ public final class JSCompiler {
                     case .getter(let k, let f), .setter(let k, let f): return scanExpr(k, inArrow: inArrow) || scanExpr(f, inArrow: inArrow)
                     }
                 }
-            case .spread(let e), .unary(_, let e), .update(_, _, let e), .member(let e, _), .privateMember(let e, _), .privateIn(_, let e):
+            case .spread(let e), .unary(_, let e), .awaitExpr(let e), .update(_, _, let e), .member(let e, _), .privateMember(let e, _), .privateIn(_, let e):
                 return scanExpr(e, inArrow: inArrow)
             case .binary(_, let l, let r), .assign(let l, _, let r), .index(let l, let r):
                 return scanExpr(l, inArrow: inArrow) || scanExpr(r, inArrow: inArrow)
@@ -780,14 +780,23 @@ public final class JSCompiler {
         let lastExprReg = try fb.allocReg()
         fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: lastExprReg, b: 0)) // undefined
 
+        // Determine the last unconditional top-level expression statement so earlier
+        // setup loops (e.g. benchmark kernels followed by a trailing result expression)
+        // avoid unnecessary completion-register writes while try/catch, if, blocks, etc.
+        // preserve ES6 script completion values.
+        var lastUncondExprIdx = -1
+        if isTopLevel {
+            for (idx, stmt) in body.enumerated() {
+                if case .expr = stmt {
+                    lastUncondExprIdx = idx
+                }
+            }
+        }
+
         for (idx, stmt) in body.enumerated() {
             if case .funcDecl = stmt { continue }
-            let isLast = idx == body.count - 1
-            if isTopLevel && isLast, case .expr(let e) = stmt {
-                try emitExpr(e, into: lastExprReg, fb: fb)
-            } else {
-                try emitStmt(stmt, fb: fb)
-            }
+            let compReg: UInt8? = (isTopLevel && (lastUncondExprIdx < 0 || idx >= lastUncondExprIdx)) ? lastExprReg : nil
+            try emitStmt(stmt, fb: fb, completionReg: compReg)
         }
 
         if isTopLevel {
@@ -872,10 +881,15 @@ public final class JSCompiler {
         fb.tryStack = savedTryStack
     }
 
-    private func emitStmt(_ stmt: Stmt, fb: FuncBuilder) throws {
+    private func emitStmt(_ stmt: Stmt, fb: FuncBuilder, completionReg: UInt8? = nil) throws {
         let savedReg = fb.nextReg
         switch stmt {
         case .expr(let e):
+            if let cr = completionReg {
+                try emitExpr(e, into: cr, fb: fb)
+                fb.nextReg = savedReg
+                return
+            }
             if case .update(_, true, .identifier(let name)) = e,
                let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst,
                !(fb.isStrict && (name == "eval" || name == "arguments")) {
@@ -984,7 +998,7 @@ public final class JSCompiler {
 
         case .seq(let stmts):
             for s in stmts {
-                try emitStmt(s, fb: fb)
+                try emitStmt(s, fb: fb, completionReg: completionReg)
             }
 
         case .block(let stmts):
@@ -992,7 +1006,7 @@ public final class JSCompiler {
             fb.scopeDepth += 1
             let localCount = fb.locals.count
             for s in stmts {
-                try emitStmt(s, fb: fb)
+                try emitStmt(s, fb: fb, completionReg: completionReg)
             }
             fb.locals.removeLast(fb.locals.count - localCount)
             fb.scopeDepth -= 1
@@ -1007,11 +1021,11 @@ public final class JSCompiler {
             case .whileStmt, .doWhileStmt, .forStmt, .forInStmt, .forOfStmt, .switchStmt:
                 let prevPending = fb.pendingLabel
                 fb.pendingLabel = label
-                try emitStmt(body, fb: fb)
+                try emitStmt(body, fb: fb, completionReg: completionReg)
                 fb.pendingLabel = prevPending
             default:
                 fb.loopStack.append(.init(isSwitch: false, isBlock: true, label: label))
-                try emitStmt(body, fb: fb)
+                try emitStmt(body, fb: fb, completionReg: completionReg)
                 let exitTarget = fb.code.count
                 let patch = fb.loopStack.removeLast()
                 for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
@@ -1023,13 +1037,16 @@ public final class JSCompiler {
         case .ifStmt(let cond, let thenBranch, let elseBranch):
             let condReg = try fb.allocReg()
             try emitExpr(cond, into: condReg, fb: fb)
+            if let cr = completionReg {
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
+            }
             let jmpFalse = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: condReg, sbx: 0))
             fb.nextReg = savedReg
-            try emitStmt(thenBranch, fb: fb)
+            try emitStmt(thenBranch, fb: fb, completionReg: completionReg)
             if let elseBranch {
                 let jmpEnd = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
                 fb.patchJump(at: jmpFalse, target: fb.code.count)
-                try emitStmt(elseBranch, fb: fb)
+                try emitStmt(elseBranch, fb: fb, completionReg: completionReg)
                 fb.patchJump(at: jmpEnd, target: fb.code.count)
             } else {
                 fb.patchJump(at: jmpFalse, target: fb.code.count)
@@ -1037,13 +1054,16 @@ public final class JSCompiler {
 
         case .whileStmt(let cond, let body):
             let lbl = fb.pendingLabel; fb.pendingLabel = nil
+            if let cr = completionReg {
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
+            }
             let loopStart = fb.code.count
             fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
             let condReg = try fb.allocReg()
             try emitExpr(cond, into: condReg, fb: fb)
             let jmpExit = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: condReg, sbx: 0))
             fb.nextReg = savedReg
-            try emitStmt(body, fb: fb)
+            try emitStmt(body, fb: fb, completionReg: completionReg)
             let continueTarget = loopStart
             let backJmp = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
             fb.patchJump(at: backJmp, target: loopStart)
@@ -1055,9 +1075,12 @@ public final class JSCompiler {
 
         case .doWhileStmt(let body, let cond):
             let lbl = fb.pendingLabel; fb.pendingLabel = nil
+            if let cr = completionReg {
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
+            }
             let loopStart = fb.code.count
             fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
-            try emitStmt(body, fb: fb)
+            try emitStmt(body, fb: fb, completionReg: completionReg)
             let continueTarget = fb.code.count
             let condReg = try fb.allocReg()
             try emitExpr(cond, into: condReg, fb: fb)
@@ -1071,6 +1094,9 @@ public final class JSCompiler {
 
         case .switchStmt(let discriminant, let cases):
             let lbl = fb.pendingLabel; fb.pendingLabel = nil
+            if let cr = completionReg {
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
+            }
             let discReg = try fb.allocReg()
             try emitExpr(discriminant, into: discReg, fb: fb)
             fb.loopStack.append(.init(isSwitch: true, isBlock: false, label: lbl))
@@ -1095,7 +1121,7 @@ public final class JSCompiler {
             for (idx, c) in cases.enumerated() {
                 caseTargets[idx] = fb.code.count
                 for stmt in c.body {
-                    try emitStmt(stmt, fb: fb)
+                    try emitStmt(stmt, fb: fb, completionReg: completionReg)
                 }
             }
             let exitTarget = fb.code.count
@@ -1113,6 +1139,9 @@ public final class JSCompiler {
 
         case .forStmt(let initStmt, let cond, let update, let body):
             let lbl = fb.pendingLabel; fb.pendingLabel = nil
+            if let cr = completionReg {
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
+            }
             fb.scopeDepth += 1
             let localCount = fb.locals.count
             if let initStmt { try emitStmt(initStmt, fb: fb) }
@@ -1125,7 +1154,7 @@ public final class JSCompiler {
                 jmpExit = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: condReg, sbx: 0))
                 fb.nextReg -= 1
             }
-            try emitStmt(body, fb: fb)
+            try emitStmt(body, fb: fb, completionReg: completionReg)
             let continueTarget = fb.code.count
             if let update {
                 try emitStmt(.expr(update), fb: fb)
@@ -1205,7 +1234,10 @@ public final class JSCompiler {
                 fb.tryStack.append(.init(loopDepth: fb.loopStack.count, hasTryHandler: true, finallyBody: finallyBody))
                 fb.scopeDepth += 1
                 let preTryLocals = fb.locals.count
-                for s in tryBody { try emitStmt(s, fb: fb) }
+                if let cr = completionReg {
+                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
+                }
+                for s in tryBody { try emitStmt(s, fb: fb, completionReg: completionReg) }
                 fb.locals.removeLast(fb.locals.count - preTryLocals)
                 fb.scopeDepth -= 1
                 fb.tryStack.removeLast()
@@ -1231,7 +1263,10 @@ public final class JSCompiler {
                         fb.locals.append(.init(name: catchVar, reg: excReg, isBoxed: false, isConst: false, declKind: .letKind, depth: fb.scopeDepth))
                     }
                 }
-                for s in catchBody { try emitStmt(s, fb: fb) }
+                if let cr = completionReg {
+                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
+                }
+                for s in catchBody { try emitStmt(s, fb: fb, completionReg: completionReg) }
                 fb.locals.removeLast(fb.locals.count - preCatchLocals)
                 fb.scopeDepth -= 1
                 if finallyBody != nil {
@@ -1251,7 +1286,10 @@ public final class JSCompiler {
                 fb.tryStack.append(.init(loopDepth: fb.loopStack.count, hasTryHandler: true, finallyBody: finallyBody))
                 fb.scopeDepth += 1
                 let preTry = fb.locals.count
-                for s in tryBody { try emitStmt(s, fb: fb) }
+                if let cr = completionReg {
+                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
+                }
+                for s in tryBody { try emitStmt(s, fb: fb, completionReg: completionReg) }
                 fb.locals.removeLast(fb.locals.count - preTry)
                 fb.scopeDepth -= 1
                 fb.tryStack.removeLast()
@@ -2010,6 +2048,9 @@ public final class JSCompiler {
         case .spread(let inner):
             try emitExpr(inner, into: dst, fb: fb)
 
+        case .awaitExpr:
+            throw CompileError.codegenError("SyntaxError: 'await' is only valid in async functions")
+
         case .unary(let op, let inner):
             if op == .deleteOp {
                 switch inner {
@@ -2338,6 +2379,24 @@ public final class JSCompiler {
                 }
                 let fnExpr = Expr.call(.identifier("__ch_super_get"), [homeObj, .this, idx])
                 try emitExpr(.call(.member(fnExpr, "apply"), [.this, .array(args)]), into: dst, fb: fb)
+            } else if case .index(let receiver, let idx) = callee {
+                let recvReg = try fb.allocReg()
+                try emitExpr(receiver, into: recvReg, fb: fb)
+                let keyReg = try fb.allocReg()
+                try emitExpr(idx, into: keyReg, fb: fb)
+                let fnReg = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_GET_ELEM, a: fnReg, b: recvReg, c: keyReg))
+                let argsReg = try fb.allocReg()
+                try emitExpr(.array(args), into: argsReg, fb: fb)
+                let callBase = try fb.allocContiguous(3)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase, b: fnReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: recvReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: argsReg))
+                let applyAtom = internAtom("apply")
+                let icA = fb.allocIC()
+                fb.emit(Insn.abc(CH_OP_CALL_METHOD, a: dst, b: callBase, c: 2))
+                fb.emit(Insn.propExt(atomId: applyAtom, icIdx: icA))
+                fb.nextReg = savedReg
             } else if hasSpread {
                 if case .member(let receiver, let method) = callee {
                     let recvReg = try fb.allocReg()

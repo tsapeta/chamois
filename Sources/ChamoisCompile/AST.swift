@@ -60,6 +60,7 @@ public indirect enum Expr: Sendable {
     case objectRich([ObjectPropItem])
     case spread(Expr)
     case unary(UnaryOp, Expr)
+    case awaitExpr(Expr)
     case binary(BinaryOp, Expr, Expr)
     case ternary(Expr, Expr, Expr)
     case assign(Expr, AssignOp, Expr)

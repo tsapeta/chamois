@@ -717,10 +717,41 @@ L_get_prop: {
         regs[A_OF(w)] = out;
         DISPATCH();
     }
-    ch_sync_before_slow(vm, fp, ip);
     if (hit == 2) {
+        ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, obj, NULL, 0, &out));
     } else {
+        /* Direct C-to-C++ JSI HostObject get fast path */
+        if (ch_is_object(obj) && vm->jsiHostObjGetFast != NULL) {
+            uint32_t off = ch_as_ptr(obj);
+            if (off != 0) {
+                ChCellHeader hdr;
+                memcpy(&hdr, cage + off, sizeof(hdr));
+                if (hdr.kind == CH_CELL_JSI_HOST_OBJ && hdr.extra < vm->jsiHostObjCount) {
+                    void *ctx = vm->jsiHostObjCtxs[hdr.extra];
+                    if (ctx != NULL) {
+                        uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+                        ch_sync_before_slow(vm, fp, ip);
+                        HANDLE_STATUS(vm->jsiHostObjGetFast(vm, ctx, globalAtom, &out));
+                        cage = vm->cageBase;
+                        if (out == CH_ETAG_UNDEFINED) {
+                            uint64_t curObj = regs[B_OF(w)];
+                            if (ch_is_object(curObj)) {
+                                ChJsiHostObjectCell hoc;
+                                memcpy(&hoc, cage + ch_as_ptr(curObj), sizeof(hoc));
+                                if (hoc.proto != 0) {
+                                    HANDLE_STATUS(vm->ops.getProtoProp(vm, curObj, hoc.proto, atomId, &out));
+                                    cage = vm->cageBase;
+                                }
+                            }
+                        }
+                        regs[A_OF(w)] = out;
+                        DISPATCH();
+                    }
+                }
+            }
+        }
+        ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.getProp(vm, obj, atomId, ic, &out));
     }
     cage = vm->cageBase;
@@ -740,13 +771,33 @@ L_set_prop: {
     if (__builtin_expect(hit == 1, 1)) {
         DISPATCH();
     }
-    ch_sync_before_slow(vm, fp, ip);
     if (hit == 2) {
+        ch_sync_before_slow(vm, fp, ip);
         uint64_t ignored = CH_ETAG_UNDEFINED;
         HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, obj, &val, 1, &ignored));
     } else {
+        /* Direct C-to-C++ JSI HostObject set fast path */
+        if (ch_is_object(obj) && vm->jsiHostObjSetFast != NULL) {
+            uint32_t off = ch_as_ptr(obj);
+            if (off != 0) {
+                ChCellHeader hdr;
+                memcpy(&hdr, cage + off, sizeof(hdr));
+                if (hdr.kind == CH_CELL_JSI_HOST_OBJ && hdr.extra < vm->jsiHostObjCount) {
+                    void *ctx = vm->jsiHostObjCtxs[hdr.extra];
+                    if (ctx != NULL) {
+                        uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+                        ch_sync_before_slow(vm, fp, ip);
+                        HANDLE_STATUS(vm->jsiHostObjSetFast(vm, ctx, globalAtom, val));
+                        cage = vm->cageBase;
+                        DISPATCH();
+                    }
+                }
+            }
+        }
+        ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.setProp(vm, obj, atomId, val, ic));
     }
+    cage = vm->cageBase;
     DISPATCH();
 }
 
@@ -1029,10 +1080,32 @@ L_do_call: {
         DISPATCH();
     }
 
+    /* Direct C-to-C++ JSI HostFunction fast path (avoids C -> Swift -> C++ bounce) */
+    if (ch_is_object(callee) && vm->jsiHostCallFast != NULL) {
+        uint32_t off = ch_as_ptr(callee);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) != 0 &&
+                hdr.extra < vm->jsiHostFnCount) {
+                void *ctx = vm->jsiHostFnCtxs[hdr.extra];
+                if (ctx != NULL) {
+                    ch_sync_before_slow(vm, fp, ip);
+                    uint64_t out = CH_ETAG_UNDEFINED;
+                    HANDLE_STATUS(vm->jsiHostCallFast(vm, ctx, thisVal, &regs[calleeReg + 1], argc, &out));
+                    cage = vm->cageBase;
+                    regs[dst] = out;
+                    DISPATCH();
+                }
+            }
+        }
+    }
+
     /* Native Swift host function / HostCap call */
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
     HANDLE_STATUS(vm->ops.callNative(vm, callee, thisVal, &regs[calleeReg + 1], argc, &out));
+    cage = vm->cageBase;
     regs[dst] = out;
     DISPATCH();
 }

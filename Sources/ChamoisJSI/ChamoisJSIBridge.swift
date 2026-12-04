@@ -44,8 +44,8 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
 
     ops.vmCreate = { configPtr in
         let cfg = configPtr?.pointee ?? ChJsiRuntimeConfig()
-        let nursery = cfg.nurseryBytes > 0 ? cfg.nurseryBytes : 2 * 1024 * 1024
-        let oldSpace = cfg.oldSemiSpaceBytes > 0 ? cfg.oldSemiSpaceBytes : 6 * 1024 * 1024
+        let nursery = cfg.nurseryBytes > 0 ? cfg.nurseryBytes : 4 * 1024 * 1024
+        let oldSpace = cfg.oldSemiSpaceBytes > 0 ? cfg.oldSemiSpaceBytes : 64 * 1024 * 1024
         let mode = VMThreadSafetyMode(rawValue: cfg.threadSafetyMode) ?? .unchecked
         let vmConfig = JSVMConfiguration(
             threadSafety: mode,
@@ -404,6 +404,20 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         let (st, res) = unwrapVM(swiftVm).jsiGetPropertyNames(JSValue(raw: objRaw))
         outArrRaw?.pointee = res.raw
         return st
+    }
+
+    ops.lookupShapeSlot = { swiftVm, shapeId, atomId, outWritable in
+        let (slot, writable) = unwrapVM(swiftVm).jsiLookupShapeSlot(shapeId: shapeId, atomId: atomId)
+        outWritable?.pointee = writable ? 1 : 0
+        return slot
+    }
+
+    ops.readShapeEnumerableKeys = { swiftVm, shapeId, ctx, sink in
+        guard let sink else { return }
+        let atoms = unwrapVM(swiftVm).jsiReadShapeEnumerableKeys(shapeId: shapeId)
+        atoms.withUnsafeBufferPointer { buf in
+            sink(ctx, buf.baseAddress, buf.count)
+        }
     }
 
     ops.allocWeakObject = { swiftVm, objRaw in

@@ -6,6 +6,7 @@ public struct Parser {
     private var allowIn: Bool = true
     private var tmpSeq: Int = 0
     private var functionDepth: Int = 0
+    private var asyncDepth: Int = 0
     private var classDepth: Int = 0
 
     private mutating func freshTemp(_ prefix: String = "__ch_d") -> String {
@@ -113,7 +114,10 @@ public struct Parser {
         case .kwLet, .kwConst, .kwVar:
             return try parseVarDecl(consumeSemi: true)
         case .kwFunction:
-            return try parseFuncDecl()
+            return try parseFuncDecl(isAsync: false)
+        case .identifier("async") where !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line:
+            advance() // async
+            return try parseFuncDecl(isAsync: true)
         case .kwClass:
             return try parseClassDecl()
         case .kwIf:
@@ -463,13 +467,19 @@ public struct Parser {
         return (params, formalLength ?? params.count, restParam, preamble)
     }
 
-    private mutating func parseFuncDecl() throws -> Stmt {
+    private mutating func parseFuncDecl(isAsync: Bool = false) throws -> Stmt {
         advance() // function
         let name = try expectIdent("function name")
         let (params, formalLength, restParam, preamble) = try parseParamList()
+        let prevAsync = asyncDepth
+        asyncDepth = isAsync ? prevAsync + 1 : 0
         functionDepth += 1
-        let body = preamble + (try parseBlock())
-        functionDepth -= 1
+        defer {
+            functionDepth -= 1
+            asyncDepth = prevAsync
+        }
+        let rawBody = preamble + (try parseBlock())
+        let body = isAsync ? AsyncLowering.lower(body: rawBody, isArrow: false) : rawBody
         return .funcDecl(name: name, params: params, formalLength: formalLength, restParam: restParam, body: body)
     }
 
@@ -882,10 +892,21 @@ public struct Parser {
 
     private mutating func tryParseArrowFunction() throws -> Expr? {
         let saved = pos
+        var isAsync = false
+        if case .identifier("async") = current.kind, !current.escaped {
+            let nextTok = peek(1)
+            if nextTok.line == current.line && (nextTok.kind == .lParen || {
+                if case .identifier = nextTok.kind { return true }
+                return false
+            }()) {
+                isAsync = true
+                advance()
+            }
+        }
         if case .identifier(let p) = current.kind, !isIllegalIdent(p, escaped: current.escaped),
            peek(1).kind == .arrow, peek(1).line == current.line {
             advance(); advance()
-            return try parseArrowBody(params: [p], formalLength: 1, restParam: nil, preamble: [])
+            return try parseArrowBody(params: [p], formalLength: 1, restParam: nil, preamble: [], isAsync: isAsync)
         }
         if current.kind == .lParen {
             // Scan ahead cheaply to find matching ')' followed by '=>' on the same line
@@ -911,23 +932,30 @@ public struct Parser {
             if isArrowHeader {
                 let (params, formalLength, restParam, preamble) = try parseParamList(disallowDuplicates: true)
                 try expect(.arrow, "'=>'")
-                return try parseArrowBody(params: params, formalLength: formalLength, restParam: restParam, preamble: preamble)
+                return try parseArrowBody(params: params, formalLength: formalLength, restParam: restParam, preamble: preamble, isAsync: isAsync)
             }
-            pos = saved
         }
+        pos = saved
         return nil
     }
 
-    private mutating func parseArrowBody(params: [String], formalLength: Int, restParam: String?, preamble: [Stmt]) throws -> Expr {
+    private mutating func parseArrowBody(params: [String], formalLength: Int, restParam: String?, preamble: [Stmt], isAsync: Bool = false) throws -> Expr {
+        let prevAsync = asyncDepth
+        asyncDepth = isAsync ? prevAsync + 1 : 0
         functionDepth += 1
-        defer { functionDepth -= 1 }
+        defer {
+            functionDepth -= 1
+            asyncDepth = prevAsync
+        }
+        let rawBody: [Stmt]
         if current.kind == .lBrace {
-            let body = preamble + (try parseBlock())
-            return .functionExpr(name: nil, params: params, formalLength: formalLength, restParam: restParam, body: body, isArrow: true)
+            rawBody = preamble + (try parseBlock())
         } else {
             let expr = try parseAssignment()
-            return .functionExpr(name: nil, params: params, formalLength: formalLength, restParam: restParam, body: preamble + [.returnStmt(expr)], isArrow: true)
+            rawBody = preamble + [.returnStmt(expr)]
         }
+        let body = isAsync ? AsyncLowering.lower(body: rawBody, isArrow: true) : rawBody
+        return .functionExpr(name: nil, params: params, formalLength: formalLength, restParam: restParam, body: body, isArrow: true)
     }
 
     private mutating func parseTernary() throws -> Expr {
@@ -1077,6 +1105,9 @@ public struct Parser {
         case .bitNot: advance(); res = .unary(.bitNot, try parseUnary(isUnaryOperand: true))
         case .kwTypeof: advance(); res = .unary(.typeOf, try parseUnary(isUnaryOperand: true))
         case .kwVoid: advance(); res = .unary(.voidOp, try parseUnary(isUnaryOperand: true))
+        case .identifier("await") where asyncDepth > 0 && !tok.escaped:
+            advance()
+            res = .awaitExpr(try parseUnary(isUnaryOperand: true))
         case .kwDelete:
             advance()
             let inner = try parseUnary(isUnaryOperand: true)
@@ -1296,6 +1327,9 @@ public struct Parser {
             try expect(.lParen, "'(' after super")
             let args = try parseCallArgs()
             return .superCall(args)
+        case .identifier("async") where !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line:
+            advance() // async
+            return try parseFuncExpr(isAsync: true)
         case .identifier(let s):
             if isIllegalIdent(s, escaped: current.escaped) {
                 throw CompileError.parseError("Unexpected reserved word '\(s)'", current.line, current.col)
@@ -1432,17 +1466,7 @@ public struct Parser {
             try expect(.rBrace, "'}'")
             return isRich ? .objectRich(richItems) : .object(staticEntries)
         case .kwFunction:
-            advance()
-            var name: String? = nil
-            if case .identifier(let s) = current.kind, !isIllegalIdent(s, escaped: current.escaped) {
-                name = s
-                advance()
-            }
-            let (params, formalLength, restParam, preamble) = try parseParamList()
-            functionDepth += 1
-            let body = preamble + (try parseBlock())
-            functionDepth -= 1
-            return .functionExpr(name: name, params: params, formalLength: formalLength, restParam: restParam, body: body)
+            return try parseFuncExpr(isAsync: false)
         case .kwClass:
             advance()
             let (name, superClass, ctor, methods, fields, staticBlocks) = try parseClassTail(requireName: false)
@@ -1471,5 +1495,25 @@ public struct Parser {
         default:
             throw CompileError.parseError("Unexpected token \(current.kind)", current.line, current.col)
         }
+    }
+
+    private mutating func parseFuncExpr(isAsync: Bool) throws -> Expr {
+        advance() // function
+        var name: String? = nil
+        if case .identifier(let s) = current.kind, !isIllegalIdent(s, escaped: current.escaped) {
+            name = s
+            advance()
+        }
+        let (params, formalLength, restParam, preamble) = try parseParamList()
+        let prevAsync = asyncDepth
+        asyncDepth = isAsync ? prevAsync + 1 : 0
+        functionDepth += 1
+        defer {
+            functionDepth -= 1
+            asyncDepth = prevAsync
+        }
+        let rawBody = preamble + (try parseBlock())
+        let body = isAsync ? AsyncLowering.lower(body: rawBody, isArrow: false) : rawBody
+        return .functionExpr(name: name, params: params, formalLength: formalLength, restParam: restParam, body: body)
     }
 }

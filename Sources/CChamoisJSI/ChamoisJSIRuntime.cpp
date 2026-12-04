@@ -28,16 +28,6 @@ namespace {
 constexpr uint32_t kHandleChunkSize = 1024;
 constexpr uint32_t kMaxJsErrorDepth = 4;
 
-// FNV-1a 32-bit hash matching ChamoisCore/JSValue.swift and DispatchABI.h.
-inline uint32_t chamoisFnv1a32(const uint8_t* data, size_t len) noexcept {
-  uint32_t h = 2166136261u;
-  for (size_t i = 0; i < len; ++i) {
-    h ^= static_cast<uint32_t>(data[i]);
-    h *= 16777619u;
-  }
-  return h;
-}
-
 // Decode WTF-8 bytes into UTF-16 code units (preserving lone surrogates).
 inline std::u16string decodeWtf8ToUtf16(const uint8_t* data, size_t len) {
   std::u16string out;
@@ -167,7 +157,27 @@ class ChJsiHandlePool {
   }
 
   void setShuttingDown(bool v) noexcept {
+    os_unfair_lock_lock(&lock_);
     shuttingDown_.store(v, std::memory_order_release);
+    os_unfair_lock_unlock(&lock_);
+  }
+
+  void detachRuntimeAndRelease() noexcept {
+    bool deleteSelf = false;
+    {
+      os_unfair_lock_lock(&lock_);
+      shuttingDown_.store(true, std::memory_order_release);
+      ops_ = nullptr;
+      swiftVm_ = nullptr;
+      runtimeDestroyed_ = true;
+      if (liveSlots_ == 0) {
+        deleteSelf = true;
+      }
+      os_unfair_lock_unlock(&lock_);
+    }
+    if (deleteSelf) {
+      delete this;
+    }
   }
 
   ChJsiHandle* allocValue(uint64_t rawVal) {
@@ -190,22 +200,25 @@ class ChJsiHandlePool {
   }
 
   void releaseSlot(ChJsiHandle* h) noexcept {
-    uint64_t weakToRelease = 0;
-    bool isWeak = false;
+    bool deleteSelf = false;
     {
       os_unfair_lock_lock(&lock_);
       if (h->kind == HandleKind::WeakObject &&
-          !shuttingDown_.load(std::memory_order_acquire)) {
-        weakToRelease = h->raw;
-        isWeak = true;
+          !shuttingDown_.load(std::memory_order_acquire) &&
+          ops_ && ops_->releaseWeakObject && swiftVm_) {
+        ops_->releaseWeakObject(swiftVm_, h->raw);
       }
       h->kind = HandleKind::Free;
       h->raw = CH_ETAG_UNDEFINED;
       freeList_.push_back(h->slotIndex);
+      --liveSlots_;
+      if (liveSlots_ == 0 && runtimeDestroyed_) {
+        deleteSelf = true;
+      }
       os_unfair_lock_unlock(&lock_);
     }
-    if (isWeak && ops_ && ops_->releaseWeakObject && swiftVm_) {
-      ops_->releaseWeakObject(swiftVm_, weakToRelease);
+    if (deleteSelf) {
+      delete this;
     }
   }
 
@@ -255,6 +268,7 @@ class ChJsiHandlePool {
     slot->raw = rawVal;
     slot->kind = kind;
     slot->refCount.store(1, std::memory_order_release);
+    ++liveSlots_;
     os_unfair_lock_unlock(&lock_);
     return slot;
   }
@@ -262,6 +276,8 @@ class ChJsiHandlePool {
   const ChJsiBridgeOps* ops_;
   void* swiftVm_;
   std::atomic<bool> shuttingDown_{false};
+  bool runtimeDestroyed_ = false;
+  uint32_t liveSlots_ = 0;
   os_unfair_lock lock_;
   std::vector<std::unique_ptr<Chunk>> chunks_;
   std::vector<uint32_t> freeList_;
@@ -394,18 +410,26 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     chamois_jsi_get_bridge_ops(&ops_);
     swiftVm_ = ops_.vmCreate(&config);
     vmState_ = ops_.vmGetState(swiftVm_);
-    pool_ = std::make_unique<ChJsiHandlePool>(&ops_, swiftVm_);
+    pool_ = new ChJsiHandlePool(&ops_, swiftVm_);
     instrumentation_ = std::make_unique<ChamoisInstrumentation>(&ops_, swiftVm_);
 
-    vmState_->jsiHandlePool = pool_.get();
+    vmState_->jsiHandlePool = pool_;
     vmState_->visitJsiHandles = &ChJsiHandlePool::visitCallback;
+    if (canUseInlineFastPath()) {
+      vmState_->jsiHostCallFast = &hostFunctionCallTrampoline;
+      vmState_->jsiHostObjGetFast = &hostObjectGetTrampoline;
+      vmState_->jsiHostObjSetFast = &hostObjectSetTrampoline;
+    }
   }
 
   ~ChamoisJSIRuntime() override {
-    // 1. Detach GC handle root callback before teardown.
+    // 1. Detach GC handle root & direct C++ dispatch callbacks before teardown.
     if (vmState_) {
       vmState_->visitJsiHandles = nullptr;
       vmState_->jsiHandlePool = nullptr;
+      vmState_->jsiHostCallFast = nullptr;
+      vmState_->jsiHostObjGetFast = nullptr;
+      vmState_->jsiHostObjSetFast = nullptr;
     }
 
     // 2. Release custom runtime data while handlePool_ and swiftVm_ are alive.
@@ -441,9 +465,15 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       vmState_ = nullptr;
     }
 
-    // 5. Destroy instrumentation and handle pool last.
+    // 5. Destroy instrumentation and detach handle pool last.
+    //    If any jsi::Value / PropNameID handles outlive this runtime (e.g. Swift -O
+    //    releasing a local JavaScriptRuntime before a local ~Copyable JavaScriptValue),
+    //    the handle pool stays alive until the last handle invalidates and frees itself.
     instrumentation_.reset();
-    pool_.reset();
+    if (pool_) {
+      pool_->detachRuntimeAndRelease();
+      pool_ = nullptr;
+    }
   }
 
   // MARK: IChamoisRuntime
@@ -603,15 +633,15 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   fjsi::PropNameID createPropNameIDFromAscii(
       const char* str,
       size_t length) override {
-    uint32_t atom = ops_.internAtomUtf8(
-        swiftVm_, reinterpret_cast<const uint8_t*>(str), length);
+    uint32_t atom = internAtomUtf8Fast(
+        reinterpret_cast<const uint8_t*>(str), length);
     return make<fjsi::PropNameID>(pool_->allocPropNameID(atom));
   }
 
   fjsi::PropNameID createPropNameIDFromUtf8(
       const uint8_t* utf8,
       size_t length) override {
-    uint32_t atom = ops_.internAtomUtf8(swiftVm_, utf8, length);
+    uint32_t atom = internAtomUtf8Fast(utf8, length);
     return make<fjsi::PropNameID>(pool_->allocPropNameID(atom));
   }
 
@@ -624,6 +654,16 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   fjsi::PropNameID createPropNameIDFromString(const fjsi::String& str) override {
+    if (canUseInlineFastPath()) {
+      const uint8_t* ptr = nullptr;
+      size_t len = 0;
+      bool isAscii = false;
+      if (readStringSpan(vmState_->cageBase, rawOf(str), ptr, len, isAscii) &&
+          isAscii && len <= kUtf8AtomMaxLen) {
+        uint32_t atom = internAtomUtf8Fast(ptr, len);
+        return make<fjsi::PropNameID>(pool_->allocPropNameID(atom));
+      }
+    }
     uint32_t atom = ops_.internAtomFromString(swiftVm_, rawOf(str));
     return make<fjsi::PropNameID>(pool_->allocPropNameID(atom));
   }
@@ -634,53 +674,43 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   std::string utf8(const fjsi::PropNameID& sym) override {
-    std::string out;
-    ops_.readAtomUtf8(
-        swiftVm_,
-        atomOf(sym),
-        &out,
-        [](void* ctx, const uint8_t* bytes, size_t len) {
-          if (bytes && len > 0) {
-            static_cast<std::string*>(ctx)->assign(
-                reinterpret_cast<const char*>(bytes), len);
-          }
-        });
-    return out;
+    const AtomCacheEntry& e = getAtomCacheEntry(atomOf(sym));
+    return e.u8;
   }
 
   std::u16string utf16(const fjsi::PropNameID& sym) override {
-    std::u16string out;
-    ops_.readAtomUtf16(
-        swiftVm_,
-        atomOf(sym),
-        &out,
-        [](void* ctx, const uint16_t* units, size_t len) {
-          if (units && len > 0) {
-            static_cast<std::u16string*>(ctx)->assign(
-                reinterpret_cast<const char16_t*>(units), len);
-          }
-        });
-    return out;
+    const AtomCacheEntry& e = getAtomCacheEntry(atomOf(sym));
+    if (!e.hasU16) {
+      auto& mut = const_cast<AtomCacheEntry&>(e);
+      if (mut.isAscii) {
+        mut.u16.resize(mut.u8.size());
+        for (size_t i = 0; i < mut.u8.size(); ++i) {
+          mut.u16[i] = static_cast<char16_t>(static_cast<uint8_t>(mut.u8[i]));
+        }
+      } else {
+        mut.u16 = decodeWtf8ToUtf16(
+            reinterpret_cast<const uint8_t*>(mut.u8.data()), mut.u8.size());
+      }
+      mut.hasU16 = true;
+    }
+    return e.u16;
   }
 
   void getPropNameIdData(
       const fjsi::PropNameID& sym,
       void* ctx,
       void (*cb)(void* ctx, bool ascii, const void* data, size_t num)) override {
-    std::string u8 = utf8(sym);
-    bool isAscii = true;
-    for (unsigned char c : u8) {
-      if (c >= 0x80) {
-        isAscii = false;
-        break;
-      }
-    }
-    if (isAscii) {
-      cb(ctx, true, u8.data(), u8.size());
+    const AtomCacheEntry& e = getAtomCacheEntry(atomOf(sym));
+    if (e.isAscii) {
+      cb(ctx, true, e.u8.data(), e.u8.size());
     } else {
-      std::u16string u16 = decodeWtf8ToUtf16(
-          reinterpret_cast<const uint8_t*>(u8.data()), u8.size());
-      cb(ctx, false, u16.data(), u16.size());
+      if (!e.hasU16) {
+        auto& mut = const_cast<AtomCacheEntry&>(e);
+        mut.u16 = decodeWtf8ToUtf16(
+            reinterpret_cast<const uint8_t*>(mut.u8.data()), mut.u8.size());
+        mut.hasU16 = true;
+      }
+      cb(ctx, false, e.u16.data(), e.u16.size());
     }
   }
 
@@ -708,12 +738,25 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   // MARK: BigInt
 
   fjsi::BigInt createBigIntFromInt64(int64_t val) override {
+    if (canUseInlineFastPath()) {
+      bool neg = val < 0;
+      uint64_t mag = neg ? (0ULL - static_cast<uint64_t>(val))
+                         : static_cast<uint64_t>(val);
+      if (uint64_t fastRaw = tryAllocBigIntFast(mag, neg)) {
+        return make<fjsi::BigInt>(pool_->allocValue(fastRaw));
+      }
+    }
     uint64_t outRaw = CH_ETAG_UNDEFINED;
     checkStatus(ops_.allocBigIntI64(swiftVm_, val, &outRaw));
     return make<fjsi::BigInt>(pool_->allocValue(outRaw));
   }
 
   fjsi::BigInt createBigIntFromUint64(uint64_t val) override {
+    if (canUseInlineFastPath()) {
+      if (uint64_t fastRaw = tryAllocBigIntFast(val, false)) {
+        return make<fjsi::BigInt>(pool_->allocValue(fastRaw));
+      }
+    }
     uint64_t outRaw = CH_ETAG_UNDEFINED;
     checkStatus(ops_.allocBigIntU64(swiftVm_, val, &outRaw));
     return make<fjsi::BigInt>(pool_->allocValue(outRaw));
@@ -802,10 +845,22 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       size_t length) override {
     if (canUseInlineFastPath() && length <= 4096) {
       bool isAscii = true;
-      for (size_t i = 0; i < length; ++i) {
-        if (utf8[i] >= 0x80) {
+      size_t i = 0;
+      while (i + 8 <= length) {
+        uint64_t w = 0;
+        std::memcpy(&w, utf8 + i, 8);
+        if ((w & 0x8080808080808080ULL) != 0) {
           isAscii = false;
           break;
+        }
+        i += 8;
+      }
+      if (isAscii) {
+        for (; i < length; ++i) {
+          if (utf8[i] >= 0x80) {
+            isAscii = false;
+            break;
+          }
         }
       }
       if (uint64_t fastRaw = tryAllocInlineStringFast(utf8, length, isAscii)) {
@@ -884,6 +939,10 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     }
     if (isAscii) {
       cb(ctx, true, ptr, len);
+    } else if (len <= 512) {
+      char16_t stackBuf[512];
+      size_t outLen = decodeWtf8ToUtf16Buf(ptr, len, stackBuf);
+      cb(ctx, false, stackBuf, outLen);
     } else {
       std::u16string u16 = decodeWtf8ToUtf16(ptr, len);
       cb(ctx, false, u16.data(), u16.size());
@@ -902,7 +961,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   fjsi::Object createObject() override {
     uint64_t outRaw = CH_ETAG_UNDEFINED;
-    if (canUseInlineFastPath() && ch_new_object_fast(vmState_, 4, &outRaw)) {
+    if (canUseInlineFastPath() && ch_new_object_fast(vmState_, 8, &outRaw)) {
       return make<fjsi::Object>(pool_->allocValue(outRaw));
     }
     checkStatus(ops_.allocObject(swiftVm_, &outRaw));
@@ -945,9 +1004,26 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   fjsi::Object createObjectWithPrototype(const fjsi::Value& prototype) override {
+    uint64_t protoRaw = rawFromValue(prototype);
+    if (canUseInlineFastPath() &&
+        (protoRaw == CH_ETAG_NULL || ch_is_object(protoRaw))) {
+      uint32_t protoOff = (protoRaw == CH_ETAG_NULL) ? 0u : ch_as_ptr(protoRaw);
+      uint32_t sz = (uint32_t)sizeof(ChObjectCell) + 4u * 4u;
+      uint32_t ptr = vmState_->nurseryPtr;
+      if (static_cast<uint64_t>(ptr) + sz <= vmState_->nurseryEnd) {
+        vmState_->nurseryPtr = ptr + sz;
+        ChObjectCell cell = {{CH_CELL_OBJECT, 0, 4, 0}, 0, protoOff};
+        uint8_t* dst = vmState_->cageBase + ptr;
+        std::memcpy(dst, &cell, sizeof(cell));
+        uint32_t emptySlots[4] = {
+            CH_SV_EMPTY, CH_SV_EMPTY, CH_SV_EMPTY, CH_SV_EMPTY};
+        std::memcpy(dst + sizeof(ChObjectCell), emptySlots, sizeof(emptySlots));
+        return make<fjsi::Object>(
+            pool_->allocValue(CH_PTAG_OBJECT | static_cast<uint64_t>(ptr)));
+      }
+    }
     uint64_t outRaw = CH_ETAG_UNDEFINED;
-    checkStatus(
-        ops_.allocObjectWithProto(swiftVm_, rawFromValue(prototype), &outRaw));
+    checkStatus(ops_.allocObjectWithProto(swiftVm_, protoRaw, &outRaw));
     return make<fjsi::Object>(pool_->allocValue(outRaw));
   }
 
@@ -1007,8 +1083,94 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   fjsi::Value getProperty(
       const fjsi::Object& obj,
       const fjsi::PropNameID& name) override {
+    uint64_t objRaw = rawOf(obj);
+    uint32_t atom = atomOf(name);
+    if (canUseInlineFastPath() && ch_is_object(objRaw)) {
+      uint32_t off = ch_as_ptr(objRaw);
+      const uint8_t* cage = vmState_->cageBase;
+      ChObjectCell oc;
+      std::memcpy(&oc, cage + off, sizeof(oc));
+      if (oc.header.kind == CH_CELL_OBJECT) {
+        uint32_t shapeId = oc.header.extra;
+        const PropGetCacheEntry& ce =
+            propGetCache_[propCacheHash(shapeId, atom)];
+        if (ce.valid && ce.shapeId == shapeId && ce.atomId == atom) {
+          uint32_t sv = CH_SV_EMPTY;
+          if (ce.slot < oc.header.aux) {
+            std::memcpy(
+                &sv,
+                cage + off + sizeof(ChObjectCell) +
+                    static_cast<size_t>(ce.slot) * 4u,
+                4);
+          } else if (oc.overflow != 0) {
+            uint32_t ovIdx = static_cast<uint32_t>(ce.slot - oc.header.aux);
+            ChSmallValueArrayCell sa;
+            std::memcpy(&sa, cage + oc.overflow, sizeof(sa));
+            if (ovIdx < sa.len) {
+              std::memcpy(
+                  &sv,
+                  cage + oc.overflow + sizeof(ChSmallValueArrayCell) +
+                      static_cast<size_t>(ovIdx) * 4u,
+                  4);
+            }
+          }
+          if (sv != CH_SV_EMPTY) {
+            uint64_t valRaw = ch_unpack_sv(cage, sv);
+            if (!isAccessorRaw(cage, valRaw)) {
+              return valueFromRaw(valRaw);
+            }
+          }
+        }
+      }
+    }
     uint64_t outRaw = CH_ETAG_UNDEFINED;
-    checkStatus(ops_.getPropAtom(swiftVm_, rawOf(obj), atomOf(name), &outRaw));
+    checkStatus(ops_.getPropAtom(swiftVm_, objRaw, atom, &outRaw));
+    if (canUseInlineFastPath()) {
+      uint64_t afterRaw = rawOf(obj);
+      if (ch_is_object(afterRaw)) {
+        uint32_t afterOff = ch_as_ptr(afterRaw);
+        const uint8_t* cage = vmState_->cageBase;
+        ChObjectCell oc;
+        std::memcpy(&oc, cage + afterOff, sizeof(oc));
+        if (oc.header.kind == CH_CELL_OBJECT) {
+          uint8_t writable = 0;
+          int32_t slot = ops_.lookupShapeSlot(
+              swiftVm_, oc.header.extra, atom, &writable);
+          if (slot >= 0 && slot <= 0xFFFF) {
+            // Do not cache accessor slots so getter invocations always go via Swift
+            uint32_t sv = CH_SV_EMPTY;
+            if (static_cast<uint32_t>(slot) < oc.header.aux) {
+              std::memcpy(
+                  &sv,
+                  cage + afterOff + sizeof(ChObjectCell) +
+                      static_cast<size_t>(slot) * 4u,
+                  4);
+            } else if (oc.overflow != 0) {
+              uint32_t ovIdx = static_cast<uint32_t>(slot) - oc.header.aux;
+              ChSmallValueArrayCell sa;
+              std::memcpy(&sa, cage + oc.overflow, sizeof(sa));
+              if (ovIdx < sa.len) {
+                std::memcpy(
+                    &sv,
+                    cage + oc.overflow + sizeof(ChSmallValueArrayCell) +
+                        static_cast<size_t>(ovIdx) * 4u,
+                    4);
+              }
+            }
+            if (sv != CH_SV_EMPTY &&
+                !isAccessorRaw(cage, ch_unpack_sv(cage, sv))) {
+              PropGetCacheEntry& ce =
+                  propGetCache_[propCacheHash(oc.header.extra, atom)];
+              ce.shapeId = oc.header.extra;
+              ce.atomId = atom;
+              ce.slot = static_cast<uint16_t>(slot);
+              ce.writable = writable;
+              ce.valid = 1;
+            }
+          }
+        }
+      }
+    }
     return valueFromRaw(outRaw);
   }
 
@@ -1032,8 +1194,67 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   bool hasProperty(
       const fjsi::Object& obj,
       const fjsi::PropNameID& name) override {
+    uint64_t objRaw = rawOf(obj);
+    uint32_t atom = atomOf(name);
+    if (canUseInlineFastPath() && ch_is_object(objRaw)) {
+      uint32_t off = ch_as_ptr(objRaw);
+      ChCellHeader hdr;
+      std::memcpy(&hdr, vmState_->cageBase + off, sizeof(hdr));
+      if (hdr.kind == CH_CELL_OBJECT) {
+        const PropGetCacheEntry& ce =
+            propGetCache_[propCacheHash(hdr.extra, atom)];
+        if (ce.valid && ce.shapeId == hdr.extra && ce.atomId == atom) {
+          return true;
+        }
+      }
+    }
     uint8_t outHas = 0;
-    checkStatus(ops_.hasPropAtom(swiftVm_, rawOf(obj), atomOf(name), &outHas));
+    checkStatus(ops_.hasPropAtom(swiftVm_, objRaw, atom, &outHas));
+    if (outHas != 0 && canUseInlineFastPath()) {
+      uint64_t afterRaw = rawOf(obj);
+      if (ch_is_object(afterRaw)) {
+        uint32_t afterOff = ch_as_ptr(afterRaw);
+        const uint8_t* cage = vmState_->cageBase;
+        ChObjectCell oc;
+        std::memcpy(&oc, cage + afterOff, sizeof(oc));
+        if (oc.header.kind == CH_CELL_OBJECT) {
+          uint8_t writable = 0;
+          int32_t slot = ops_.lookupShapeSlot(
+              swiftVm_, oc.header.extra, atom, &writable);
+          if (slot >= 0 && slot <= 0xFFFF) {
+            uint32_t sv = CH_SV_EMPTY;
+            if (static_cast<uint32_t>(slot) < oc.header.aux) {
+              std::memcpy(
+                  &sv,
+                  cage + afterOff + sizeof(ChObjectCell) +
+                      static_cast<size_t>(slot) * 4u,
+                  4);
+            } else if (oc.overflow != 0) {
+              uint32_t ovIdx = static_cast<uint32_t>(slot) - oc.header.aux;
+              ChSmallValueArrayCell sa;
+              std::memcpy(&sa, cage + oc.overflow, sizeof(sa));
+              if (ovIdx < sa.len) {
+                std::memcpy(
+                    &sv,
+                    cage + oc.overflow + sizeof(ChSmallValueArrayCell) +
+                        static_cast<size_t>(ovIdx) * 4u,
+                    4);
+              }
+            }
+            if (sv != CH_SV_EMPTY &&
+                !isAccessorRaw(cage, ch_unpack_sv(cage, sv))) {
+              PropGetCacheEntry& ce =
+                  propGetCache_[propCacheHash(oc.header.extra, atom)];
+              ce.shapeId = oc.header.extra;
+              ce.atomId = atom;
+              ce.slot = static_cast<uint16_t>(slot);
+              ce.writable = writable;
+              ce.valid = 1;
+            }
+          }
+        }
+      }
+    }
     return outHas != 0;
   }
 
@@ -1058,8 +1279,146 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       const fjsi::Object& obj,
       const fjsi::PropNameID& name,
       const fjsi::Value& value) override {
-    checkStatus(ops_.setPropAtom(
-        swiftVm_, rawOf(obj), atomOf(name), rawFromValue(value)));
+    uint64_t objRaw = rawOf(obj);
+    uint32_t atom = atomOf(name);
+    uint64_t valRaw = rawFromValue(value);
+    bool trackedPlain = false;
+    uint32_t beforeShape = 0;
+    uint32_t beforeProto = 0;
+    uint8_t beforeFlags = 0;
+    uint32_t beforeEpoch = 0;
+    uint32_t beforeObjProtoShape = 0;
+
+    if (canUseInlineFastPath() && ch_is_object(objRaw)) {
+      uint32_t off = ch_as_ptr(objRaw);
+      uint8_t* cage = vmState_->cageBase;
+      ChObjectCell oc;
+      std::memcpy(&oc, cage + off, sizeof(oc));
+      if (oc.header.kind == CH_CELL_OBJECT) {
+        trackedPlain = true;
+        beforeShape = oc.header.extra;
+        beforeProto = oc.proto;
+        beforeFlags = oc.header.flags;
+        beforeEpoch = vmState_->picEpoch;
+        beforeObjProtoShape =
+            (beforeProto == vmState_->objectProto && vmState_->objectProto != 0)
+            ? readCellShape(cage, vmState_->objectProto)
+            : 0u;
+
+        if ((beforeFlags & CH_FLAG_FROZEN) == 0) {
+          // 1. Existing writable inline data slot hit
+          const PropGetCacheEntry& ce =
+              propGetCache_[propCacheHash(beforeShape, atom)];
+          if (ce.valid && ce.shapeId == beforeShape && ce.atomId == atom &&
+              ce.writable != 0 && ce.slot < oc.header.aux) {
+            uint32_t oldSv = CH_SV_EMPTY;
+            std::memcpy(
+                &oldSv,
+                cage + off + sizeof(ChObjectCell) +
+                    static_cast<size_t>(ce.slot) * 4u,
+                4);
+            if (!isAccessorSv(cage, oldSv)) {
+              uint32_t newSv = 0;
+              if (ch_try_pack_sv_fast(vmState_, valRaw, &newSv)) {
+                std::memcpy(
+                    cage + off + sizeof(ChObjectCell) +
+                        static_cast<size_t>(ce.slot) * 4u,
+                    &newSv,
+                    4);
+                ch_check_write_barrier(vmState_, off, newSv);
+                return;
+              }
+            }
+          }
+
+          // 2. Shape-transition inline add hit (plain extensible object with null or unmodified Object.prototype)
+          if ((beforeFlags & CH_FLAG_NON_EXTENSIBLE) == 0 &&
+              (beforeProto == 0 || beforeProto == vmState_->objectProto)) {
+            const PropTransCacheEntry& te =
+                propTransCache_[propCacheHash(beforeShape, atom)];
+            if (te.valid && te.fromShape == beforeShape &&
+                te.atomId == atom && te.epoch == beforeEpoch &&
+                te.objProtoShape == beforeObjProtoShape &&
+                te.slot < oc.header.aux) {
+              uint32_t newSv = 0;
+              if (ch_try_pack_sv_fast(vmState_, valRaw, &newSv)) {
+                std::memcpy(
+                    cage + off + sizeof(ChObjectCell) +
+                        static_cast<size_t>(te.slot) * 4u,
+                    &newSv,
+                    4);
+                std::memcpy(
+                    cage + off + offsetof(ChCellHeader, extra),
+                    &te.toShape,
+                    4);
+                ch_check_write_barrier(vmState_, off, newSv);
+                return;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    checkStatus(ops_.setPropAtom(swiftVm_, objRaw, atom, valRaw));
+
+    if (trackedPlain && canUseInlineFastPath()) {
+      uint64_t afterRaw = rawOf(obj);
+      if (ch_is_object(afterRaw)) {
+        uint32_t afterOff = ch_as_ptr(afterRaw);
+        const uint8_t* cage = vmState_->cageBase;
+        ChObjectCell afterOc;
+        std::memcpy(&afterOc, cage + afterOff, sizeof(afterOc));
+        if (afterOc.header.kind == CH_CELL_OBJECT) {
+          uint8_t writable = 0;
+          int32_t slot = ops_.lookupShapeSlot(
+              swiftVm_, afterOc.header.extra, atom, &writable);
+          if (slot >= 0 && slot <= 0xFFFF && writable != 0) {
+            if (afterOc.header.extra == beforeShape) {
+              uint32_t sv = CH_SV_EMPTY;
+              if (static_cast<uint32_t>(slot) < afterOc.header.aux) {
+                std::memcpy(
+                    &sv,
+                    cage + afterOff + sizeof(ChObjectCell) +
+                        static_cast<size_t>(slot) * 4u,
+                    4);
+              }
+              if (sv != CH_SV_EMPTY && !isAccessorSv(cage, sv)) {
+                PropGetCacheEntry& ce =
+                    propGetCache_[propCacheHash(afterOc.header.extra, atom)];
+                ce.shapeId = afterOc.header.extra;
+                ce.atomId = atom;
+                ce.slot = static_cast<uint16_t>(slot);
+                ce.writable = writable;
+                ce.valid = 1;
+              }
+            } else if (
+                (beforeFlags & (CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) ==
+                    0 &&
+                (beforeProto == 0 || beforeProto == vmState_->objectProto) &&
+                beforeEpoch == vmState_->picEpoch &&
+                static_cast<uint32_t>(slot) < afterOc.header.aux) {
+              uint32_t curObjProtoShape =
+                  (beforeProto == vmState_->objectProto &&
+                   vmState_->objectProto != 0)
+                  ? readCellShape(cage, vmState_->objectProto)
+                  : 0u;
+              if (curObjProtoShape == beforeObjProtoShape) {
+                PropTransCacheEntry& te =
+                    propTransCache_[propCacheHash(beforeShape, atom)];
+                te.fromShape = beforeShape;
+                te.atomId = atom;
+                te.toShape = afterOc.header.extra;
+                te.epoch = beforeEpoch;
+                te.objProtoShape = beforeObjProtoShape;
+                te.slot = static_cast<uint16_t>(slot);
+                te.valid = 1;
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   void setPropertyValue(
@@ -1192,8 +1551,105 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   fjsi::Array getPropertyNames(const fjsi::Object& obj) override {
+    uint64_t objRaw = rawOf(obj);
+    if (canUseInlineFastPath() && ch_is_object(objRaw)) {
+      uint32_t off = ch_as_ptr(objRaw);
+      uint8_t* cage = vmState_->cageBase;
+      ChObjectCell oc;
+      std::memcpy(&oc, cage + off, sizeof(oc));
+      if (oc.header.kind == CH_CELL_OBJECT &&
+          (oc.proto == 0 || oc.proto == vmState_->objectProto)) {
+        bool protoEmpty = true;
+        if (oc.proto != 0) {
+          uint32_t opShape = readCellShape(cage, vmState_->objectProto);
+          protoEmpty = getShapeKeys(opShape).empty();
+        }
+        if (protoEmpty) {
+          const std::vector<uint32_t>& keys = getShapeKeys(oc.header.extra);
+          size_t count = keys.size();
+          if (count <= 256) {
+            // Ensure all atom cache entries are populated before bumping nursery
+            for (size_t i = 0; i < count; ++i) {
+              (void)getAtomCacheEntry(keys[i]);
+            }
+            uint32_t savedNursery = vmState_->nurseryPtr;
+            uint32_t cap = (count == 0) ? 4u : static_cast<uint32_t>(count);
+            uint32_t stSz =
+                static_cast<uint32_t>((sizeof(ChSmallValueArrayCell) +
+                                       static_cast<size_t>(cap) * 4u + 7u) &
+                                      ~size_t{7});
+            uint32_t arrSz = static_cast<uint32_t>(sizeof(ChArrayCell));
+            uint32_t curPtr = vmState_->nurseryPtr;
+            if (static_cast<uint64_t>(curPtr) + stSz + arrSz <=
+                vmState_->nurseryEnd) {
+              uint32_t stOff = curPtr;
+              uint32_t arrOff = curPtr + stSz;
+              curPtr += stSz + arrSz;
+
+              ChSmallValueArrayCell sa = {
+                  {CH_CELL_SV_ARRAY, 0, 0, cap},
+                  static_cast<uint32_t>(count),
+                  0};
+              std::memcpy(cage + stOff, &sa, sizeof(sa));
+
+              bool ok = true;
+              for (size_t i = 0; i < count; ++i) {
+                const AtomCacheEntry& ae = atomCache_[keys[i]];
+                size_t len = ae.u8.size();
+                if (len > 4096) {
+                  ok = false;
+                  break;
+                }
+                uint32_t strSz = static_cast<uint32_t>(
+                    (sizeof(ChStringInlineCell) + len + 7u) & ~size_t{7});
+                if (static_cast<uint64_t>(curPtr) + strSz >
+                    vmState_->nurseryEnd) {
+                  ok = false;
+                  break;
+                }
+                uint32_t strOff = curPtr;
+                curPtr += strSz;
+                ChStringInlineCell sc;
+                sc.header.kind = CH_CELL_STRING_INLINE;
+                sc.header.flags = ae.isAscii ? CH_FLAG_ASCII : 0;
+                sc.header.aux = 0;
+                sc.header.extra = static_cast<uint32_t>(len);
+                sc.hash = 0;
+                sc.pad = 0;
+                std::memcpy(cage + strOff, &sc, sizeof(sc));
+                if (len > 0) {
+                  std::memcpy(
+                      cage + strOff + sizeof(ChStringInlineCell),
+                      ae.u8.data(),
+                      len);
+                }
+                uint32_t strSv = strOff | CH_STAG_STRING;
+                std::memcpy(
+                    cage + stOff + sizeof(ChSmallValueArrayCell) + i * 4u,
+                    &strSv,
+                    4);
+              }
+              if (ok) {
+                ChArrayCell ac = {
+                    {CH_CELL_ARRAY,
+                     0,
+                     CH_ELEM_PACKED_SV,
+                     static_cast<uint32_t>(count)},
+                    stOff,
+                    vmState_->arrayProto};
+                std::memcpy(cage + arrOff, &ac, sizeof(ac));
+                vmState_->nurseryPtr = curPtr;
+                return make<fjsi::Array>(pool_->allocValue(
+                    CH_PTAG_OBJECT | static_cast<uint64_t>(arrOff)));
+              }
+            }
+            vmState_->nurseryPtr = savedNursery;
+          }
+        }
+      }
+    }
     uint64_t outArr = CH_ETAG_UNDEFINED;
-    checkStatus(ops_.getPropertyNames(swiftVm_, rawOf(obj), &outArr));
+    checkStatus(ops_.getPropertyNames(swiftVm_, objRaw, &outArr));
     return make<fjsi::Array>(pool_->allocValue(outArr));
   }
 
@@ -1212,6 +1668,41 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   // MARK: Arrays, ArrayBuffers, TypedArrays
 
   fjsi::Array createArray(size_t length) override {
+    if (canUseInlineFastPath() && length <= 128) {
+      uint32_t cap = (length == 0) ? 16u : static_cast<uint32_t>(length);
+      uint32_t stSz =
+          static_cast<uint32_t>((sizeof(ChSmallValueArrayCell) +
+                                 static_cast<size_t>(cap) * 4u + 7u) &
+                                ~size_t{7});
+      uint32_t arrSz = static_cast<uint32_t>(sizeof(ChArrayCell));
+      uint32_t ptr = vmState_->nurseryPtr;
+      if (static_cast<uint64_t>(ptr) + stSz + arrSz <= vmState_->nurseryEnd) {
+        vmState_->nurseryPtr = ptr + stSz + arrSz;
+        uint32_t stOff = ptr;
+        uint32_t arrOff = ptr + stSz;
+        uint8_t* cage = vmState_->cageBase;
+
+        ChSmallValueArrayCell sa = {
+            {CH_CELL_SV_ARRAY, 0, 0, cap}, static_cast<uint32_t>(length), 0};
+        std::memcpy(cage + stOff, &sa, sizeof(sa));
+        if (length > 0) {
+          uint32_t undefSv = CH_SV_UNDEFINED;
+          for (size_t i = 0; i < length; ++i) {
+            std::memcpy(
+                cage + stOff + sizeof(ChSmallValueArrayCell) + i * 4u,
+                &undefSv,
+                4);
+          }
+        }
+        ChArrayCell ac = {
+            {CH_CELL_ARRAY, 0, CH_ELEM_PACKED_SV, static_cast<uint32_t>(length)},
+            stOff,
+            vmState_->arrayProto};
+        std::memcpy(cage + arrOff, &ac, sizeof(ac));
+        return make<fjsi::Array>(
+            pool_->allocValue(CH_PTAG_OBJECT | static_cast<uint64_t>(arrOff)));
+      }
+    }
     uint64_t outArr = CH_ETAG_UNDEFINED;
     checkStatus(ops_.allocArray(swiftVm_, length, &outArr));
     return make<fjsi::Array>(pool_->allocValue(outArr));
@@ -1348,10 +1839,125 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       const fjsi::Array& arr,
       const fjsi::Value* elements,
       size_t count) override {
-    uint64_t stackRaw[8];
+    uint64_t arrRaw = rawOf(arr);
+    if (canUseInlineFastPath() && count > 0 && count <= 128 &&
+        ch_is_object(arrRaw)) {
+      uint32_t arrOff = ch_as_ptr(arrRaw);
+      uint8_t* cage = vmState_->cageBase;
+      ChArrayCell ac;
+      std::memcpy(&ac, cage + arrOff, sizeof(ac));
+      if (ac.header.kind == CH_CELL_ARRAY &&
+          (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0 &&
+          ac.header.aux == CH_ELEM_PACKED_SV && ac.storage != 0) {
+        uint32_t curLen = ac.header.extra;
+        uint64_t newLen64 = static_cast<uint64_t>(curLen) + count;
+        if (newLen64 <= 65536u) {
+          uint32_t newLen = static_cast<uint32_t>(newLen64);
+          uint32_t stOff = ac.storage;
+          ChSmallValueArrayCell sa;
+          std::memcpy(&sa, cage + stOff, sizeof(sa));
+          if (sa.header.kind == CH_CELL_SV_ARRAY && sa.len == curLen) {
+            uint32_t savedNursery = vmState_->nurseryPtr;
+            bool needGrow = newLen > sa.header.extra;
+            bool ok = true;
+            uint32_t dstStOff = stOff;
+            uint8_t dstStFlags = sa.header.flags;
+
+            if (needGrow) {
+              uint32_t newCap = sa.header.extra * 2u;
+              if (newCap < newLen) {
+                newCap = newLen;
+              }
+              if (newCap < 16u) {
+                newCap = 16u;
+              }
+              uint32_t stSz =
+                  static_cast<uint32_t>((sizeof(ChSmallValueArrayCell) +
+                                         static_cast<size_t>(newCap) * 4u + 7u) &
+                                        ~size_t{7});
+              if (static_cast<uint64_t>(vmState_->nurseryPtr) + stSz <=
+                  vmState_->nurseryEnd) {
+                dstStOff = vmState_->nurseryPtr;
+                vmState_->nurseryPtr = dstStOff + stSz;
+                dstStFlags = 0;
+                ChSmallValueArrayCell newSa = {
+                    {CH_CELL_SV_ARRAY, 0, 0, newCap}, curLen, 0};
+                std::memcpy(cage + dstStOff, &newSa, sizeof(newSa));
+                if (curLen > 0) {
+                  std::memcpy(
+                      cage + dstStOff + sizeof(ChSmallValueArrayCell),
+                      cage + stOff + sizeof(ChSmallValueArrayCell),
+                      static_cast<size_t>(curLen) * 4u);
+                }
+              } else {
+                ok = false;
+              }
+            }
+
+            if (ok) {
+              uint32_t packed[128];
+              uint32_t nurseryPtrSv = 0;
+              for (size_t i = 0; i < count; ++i) {
+                uint32_t sv = 0;
+                if (!ch_try_pack_sv_fast(
+                        vmState_, rawFromValue(elements[i]), &sv)) {
+                  ok = false;
+                  break;
+                }
+                packed[i] = sv;
+                if (nurseryPtrSv == 0 && ch_sv_is_ptr(sv)) {
+                  uint32_t p = sv & ~7u;
+                  if (p != 0 && p < vmState_->nurseryEnd) {
+                    nurseryPtrSv = sv;
+                  }
+                }
+              }
+              if (ok) {
+                std::memcpy(
+                    cage + dstStOff + sizeof(ChSmallValueArrayCell) +
+                        static_cast<size_t>(curLen) * 4u,
+                    packed,
+                    count * 4u);
+                std::memcpy(
+                    cage + dstStOff + offsetof(ChSmallValueArrayCell, len),
+                    &newLen,
+                    4);
+                ac.header.extra = newLen;
+                if (needGrow) {
+                  ac.storage = dstStOff;
+                  std::memcpy(cage + arrOff, &ac, sizeof(ac));
+                  if ((ac.header.flags &
+                       (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) ==
+                      CH_FLAG_OLD_GEN) {
+                    vmState_->ops.writeBarrier(
+                        vmState_, arrOff, dstStOff | CH_STAG_OBJECT);
+                  }
+                } else {
+                  std::memcpy(
+                      cage + arrOff + offsetof(ChCellHeader, extra),
+                      &newLen,
+                      4);
+                  if (nurseryPtrSv != 0 &&
+                      (dstStFlags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) ==
+                          CH_FLAG_OLD_GEN) {
+                    vmState_->ops.writeBarrier(
+                        vmState_, dstStOff, nurseryPtrSv);
+                  }
+                }
+                return static_cast<size_t>(newLen);
+              }
+            }
+            // Roll back speculative nursery bumps on exhaustion and take slow path
+            vmState_->nurseryPtr = savedNursery;
+          }
+        }
+      }
+    }
+
+    uint64_t stackRaw[128];
     std::vector<uint64_t> heapRaw;
     const uint64_t* rawPtr = nullptr;
-    if (count <= 8) {
+    if (count <= 128) {
       for (size_t i = 0; i < count; ++i) {
         stackRaw[i] = rawFromValue(elements[i]);
       }
@@ -1364,8 +1970,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       rawPtr = heapRaw.data();
     }
     size_t newLen = 0;
-    checkStatus(
-        ops_.arrayPushMany(swiftVm_, rawOf(arr), rawPtr, count, &newLen));
+    checkStatus(ops_.arrayPushMany(swiftVm_, arrRaw, rawPtr, count, &newLen));
     return newLen;
   }
 
@@ -1679,6 +2284,28 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return fjsi::Value::undefined();
   }
 
+  uint64_t tryAllocBigIntFast(uint64_t mag, bool neg) noexcept {
+    uint32_t limbs = (mag == 0) ? 0u : 1u;
+    uint32_t totalBytes =
+        static_cast<uint32_t>(sizeof(ChBigIntCell) + limbs * sizeof(uint64_t));
+    uint32_t ptr = vmState_->nurseryPtr;
+    if (static_cast<uint64_t>(ptr) + totalBytes > vmState_->nurseryEnd) {
+      return 0;
+    }
+    vmState_->nurseryPtr = ptr + totalBytes;
+    ChBigIntCell cell;
+    cell.header.kind = CH_CELL_BIGINT;
+    cell.header.flags = 0;
+    cell.header.aux = (neg && limbs > 0) ? 1u : 0u;
+    cell.header.extra = limbs;
+    std::memcpy(vmState_->cageBase + ptr, &cell, sizeof(cell));
+    if (limbs > 0) {
+      std::memcpy(
+          vmState_->cageBase + ptr + sizeof(ChBigIntCell), &mag, sizeof(mag));
+    }
+    return CH_PTAG_CELL | static_cast<uint64_t>(ptr);
+  }
+
   uint64_t tryAllocInlineStringFast(
       const uint8_t* bytes,
       size_t len,
@@ -1697,7 +2324,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     cell.header.flags = isAscii ? CH_FLAG_ASCII : 0;
     cell.header.aux = 0;
     cell.header.extra = static_cast<uint32_t>(len);
-    cell.hash = chamoisFnv1a32(bytes, len);
+    cell.hash = 0;
     cell.pad = 0;
     std::memcpy(vmState_->cageBase + ptr, &cell, sizeof(cell));
     if (len > 0 && bytes) {
@@ -1705,6 +2332,213 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
           vmState_->cageBase + ptr + sizeof(ChStringInlineCell), bytes, len);
     }
     return CH_PTAG_STRING | static_cast<uint64_t>(ptr);
+  }
+
+  static constexpr size_t kUtf8AtomCacheSize = 256;
+  static constexpr size_t kUtf8AtomMaxLen = 32;
+
+  struct Utf8AtomCacheEntry {
+    uint32_t atomId = 0;
+    uint8_t len = 0;
+    uint8_t valid = 0;
+    uint8_t key[kUtf8AtomMaxLen]{};
+  };
+
+  static inline size_t hashBytes(const uint8_t* bytes, size_t len) noexcept {
+    uint32_t h = 2166136261u ^ static_cast<uint32_t>(len);
+    for (size_t i = 0; i < len; ++i) {
+      h ^= bytes[i];
+      h *= 16777619u;
+    }
+    return static_cast<size_t>(h ^ (h >> 8)) & (kUtf8AtomCacheSize - 1u);
+  }
+
+  uint32_t internAtomUtf8Fast(const uint8_t* bytes, size_t len) {
+    if (canUseInlineFastPath() && len <= kUtf8AtomMaxLen) {
+      Utf8AtomCacheEntry& entry = utf8AtomCache_[hashBytes(bytes, len)];
+      if (entry.valid && entry.len == len &&
+          (len == 0 || std::memcmp(entry.key, bytes, len) == 0)) {
+        return entry.atomId;
+      }
+      uint32_t atom = ops_.internAtomUtf8(swiftVm_, bytes, len);
+      entry.atomId = atom;
+      entry.len = static_cast<uint8_t>(len);
+      if (len > 0) {
+        std::memcpy(entry.key, bytes, len);
+      }
+      entry.valid = 1;
+      return atom;
+    }
+    return ops_.internAtomUtf8(swiftVm_, bytes, len);
+  }
+
+  static inline size_t decodeWtf8ToUtf16Buf(
+      const uint8_t* data,
+      size_t len,
+      char16_t* out) noexcept {
+    size_t outLen = 0;
+    size_t i = 0;
+    while (i < len) {
+      uint8_t b0 = data[i];
+      if (b0 < 0x80) {
+        out[outLen++] = static_cast<char16_t>(b0);
+        i += 1;
+      } else if ((b0 & 0xE0) == 0xC0 && i + 1 < len) {
+        uint32_t cp = (static_cast<uint32_t>(b0 & 0x1F) << 6) |
+            static_cast<uint32_t>(data[i + 1] & 0x3F);
+        out[outLen++] = static_cast<char16_t>(cp);
+        i += 2;
+      } else if ((b0 & 0xF0) == 0xE0 && i + 2 < len) {
+        uint32_t cp = (static_cast<uint32_t>(b0 & 0x0F) << 12) |
+            (static_cast<uint32_t>(data[i + 1] & 0x3F) << 6) |
+            static_cast<uint32_t>(data[i + 2] & 0x3F);
+        out[outLen++] = static_cast<char16_t>(cp);
+        i += 3;
+      } else if ((b0 & 0xF8) == 0xF0 && i + 3 < len) {
+        uint32_t cp = (static_cast<uint32_t>(b0 & 0x07) << 18) |
+            (static_cast<uint32_t>(data[i + 1] & 0x3F) << 12) |
+            (static_cast<uint32_t>(data[i + 2] & 0x3F) << 6) |
+            static_cast<uint32_t>(data[i + 3] & 0x3F);
+        if (cp >= 0x10000 && cp <= 0x10FFFF) {
+          uint32_t v = cp - 0x10000;
+          out[outLen++] = static_cast<char16_t>(0xD800 + (v >> 10));
+          out[outLen++] = static_cast<char16_t>(0xDC00 + (v & 0x3FF));
+        } else {
+          out[outLen++] = static_cast<char16_t>(0xFFFD);
+        }
+        i += 4;
+      } else {
+        out[outLen++] = static_cast<char16_t>(0xFFFD);
+        i += 1;
+      }
+    }
+    return outLen;
+  }
+
+  struct AtomCacheEntry {
+    bool populated = false;
+    bool isAscii = true;
+    bool hasU16 = false;
+    std::string u8;
+    std::u16string u16;
+  };
+
+  struct ShapeKeysCacheEntry {
+    bool populated = false;
+    std::vector<uint32_t> atoms;
+  };
+
+  static constexpr size_t kPropCacheSize = 512;
+
+  struct PropGetCacheEntry {
+    uint32_t shapeId = UINT32_MAX;
+    uint32_t atomId = 0;
+    uint16_t slot = 0;
+    uint8_t writable = 0;
+    uint8_t valid = 0;
+  };
+
+  struct PropTransCacheEntry {
+    uint32_t fromShape = UINT32_MAX;
+    uint32_t atomId = 0;
+    uint32_t toShape = 0;
+    uint32_t epoch = 0;
+    uint32_t objProtoShape = 0;
+    uint16_t slot = 0;
+    uint8_t valid = 0;
+  };
+
+  static inline size_t propCacheHash(uint32_t shapeId, uint32_t atomId) noexcept {
+    return static_cast<size_t>((shapeId * 2654435761u) ^ (atomId * 40503u)) &
+        (kPropCacheSize - 1u);
+  }
+
+  static inline uint32_t readCellShape(
+      const uint8_t* cage,
+      uint32_t off) noexcept {
+    ChCellHeader hdr;
+    std::memcpy(&hdr, cage + off, sizeof(hdr));
+    return hdr.extra;
+  }
+
+  static inline bool isAccessorRaw(
+      const uint8_t* cage,
+      uint64_t valRaw) noexcept {
+    if (!ch_is_object(valRaw)) {
+      return false;
+    }
+    uint32_t off = ch_as_ptr(valRaw);
+    if (off == 0) {
+      return false;
+    }
+    ChCellHeader hdr;
+    std::memcpy(&hdr, cage + off, sizeof(hdr));
+    return hdr.kind == CH_CELL_ACCESSOR;
+  }
+
+  static inline bool isAccessorSv(
+      const uint8_t* cage,
+      uint32_t sv) noexcept {
+    if (!ch_sv_is_ptr(sv) || (sv & 7u) != CH_STAG_OBJECT) {
+      return false;
+    }
+    uint32_t off = sv & ~7u;
+    if (off == 0) {
+      return false;
+    }
+    ChCellHeader hdr;
+    std::memcpy(&hdr, cage + off, sizeof(hdr));
+    return hdr.kind == CH_CELL_ACCESSOR;
+  }
+
+  const std::vector<uint32_t>& getShapeKeys(uint32_t shapeId) {
+    if (shapeId >= shapeKeysCache_.size()) {
+      shapeKeysCache_.resize(static_cast<size_t>(shapeId) + 1);
+    }
+    ShapeKeysCacheEntry& entry = shapeKeysCache_[shapeId];
+    if (!entry.populated) {
+      ops_.readShapeEnumerableKeys(
+          swiftVm_,
+          shapeId,
+          &entry.atoms,
+          [](void* ctx, const uint32_t* items, size_t count) {
+            if (items && count > 0) {
+              static_cast<std::vector<uint32_t>*>(ctx)->assign(
+                  items, items + count);
+            }
+          });
+      entry.populated = true;
+    }
+    return entry.atoms;
+  }
+
+  const AtomCacheEntry& getAtomCacheEntry(uint32_t atomId) {
+    if (atomId >= atomCache_.size()) {
+      atomCache_.resize(static_cast<size_t>(atomId) + 1);
+    }
+    AtomCacheEntry& entry = atomCache_[atomId];
+    if (!entry.populated) {
+      ops_.readAtomUtf8(
+          swiftVm_,
+          atomId,
+          &entry.u8,
+          [](void* ctx, const uint8_t* bytes, size_t len) {
+            if (bytes && len > 0) {
+              static_cast<std::string*>(ctx)->assign(
+                  reinterpret_cast<const char*>(bytes), len);
+            }
+          });
+      bool ascii = true;
+      for (unsigned char c : entry.u8) {
+        if (c >= 0x80) {
+          ascii = false;
+          break;
+        }
+      }
+      entry.isAscii = ascii;
+      entry.populated = true;
+    }
+    return entry;
   }
 
   fjsi::Value createErrorImpl(int32_t kind, const fjsi::String& msg) {
@@ -1945,8 +2779,13 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   bool gcStress_ = false;
   uint8_t threadSafetyMode_ = 0;
   uint32_t jsErrorDepth_ = 0;
-  std::unique_ptr<ChJsiHandlePool> pool_;
+  ChJsiHandlePool* pool_ = nullptr;
   std::unique_ptr<ChamoisInstrumentation> instrumentation_;
+  std::vector<AtomCacheEntry> atomCache_;
+  std::vector<ShapeKeysCacheEntry> shapeKeysCache_;
+  std::array<PropGetCacheEntry, kPropCacheSize> propGetCache_{};
+  std::array<PropTransCacheEntry, kPropCacheSize> propTransCache_{};
+  std::array<Utf8AtomCacheEntry, kUtf8AtomCacheSize> utf8AtomCache_{};
   std::mutex runtimeDataMutex_;
   std::unordered_map<
       fjsi::UUID,

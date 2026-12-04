@@ -142,6 +142,7 @@ public final class HostStringArena {
 public final class HeapCage {
     public let base: UnsafeMutableRawPointer
     public let totalBytes: Int
+    private let isMmapBacked: Bool
     public let nurseryStart: UInt32
     public let nurseryEnd: UInt32
     public var nurseryPtr: UInt32
@@ -206,7 +207,14 @@ public final class HeapCage {
         precondition(total < Int(UInt32.max), "HeapCage exceeds 4 GiB 32-bit offset limit")
 
         self.totalBytes = total
-        self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 4096)
+        let mapped = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        if mapped != MAP_FAILED, let ptr = mapped {
+            self.base = ptr
+            self.isMmapBacked = true
+        } else {
+            self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 4096)
+            self.isMmapBacked = false
+        }
         self.base.initializeMemory(as: UInt8.self, repeating: 0, count: 8 + Int(stagger))
 
         self.nurseryStart = 8 + stagger
@@ -226,7 +234,11 @@ public final class HeapCage {
     deinit {
         hostArena.clear()
         externalBuffers.removeAll()
-        base.deallocate()
+        if isMmapBacked {
+            munmap(base, totalBytes)
+        } else {
+            base.deallocate()
+        }
     }
 
     @inline(__always)
@@ -377,10 +389,19 @@ public final class HeapCage {
     }
 
     /// Register an external byte buffer owned by an `ArrayBufferCell`.
-    public func registerExternalBuffer(_ box: ExternalBufferBox) throws -> UInt32 {
+    /// When external memory exceeds `maxExternalBytes`, runs minor/major GC first to reclaim dead buffers.
+    public func registerExternalBuffer(_ box: ExternalBufferBox, roots: GCRootVisitor? = nil) throws -> UInt32 {
         if externalBytes + box.byteLength > maxExternalBytes {
-            isPoisoned = true
-            throw HeapError.outOfMemory
+            if let roots {
+                try collectMinor(roots: roots)
+                if externalBytes + box.byteLength > maxExternalBytes {
+                    try collectMajor(roots: roots)
+                }
+            }
+            if externalBytes + box.byteLength > maxExternalBytes {
+                isPoisoned = true
+                throw HeapError.outOfMemory
+            }
         }
         let id = nextExternalId
         nextExternalId &+= 1

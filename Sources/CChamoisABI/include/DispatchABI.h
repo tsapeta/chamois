@@ -453,9 +453,11 @@ typedef struct {
     ChPic4 *ics;
     const double *consts;
     const uint64_t *strPool;
+    const uint32_t *atomMap;
     ChAotFn aotFn;
     uint32_t codeLen;
     uint32_t numStrings;
+    uint32_t atomMapCount;
     uint16_t numRegs;
     uint16_t numParams;
     uint16_t numUpvalues;
@@ -496,6 +498,7 @@ typedef struct {
     int32_t (*newObject)(ChVmState *vm, uint32_t inlineCap, uint64_t *outVal);
     int32_t (*newArray)(ChVmState *vm, uint32_t len, uint32_t elemKind, uint64_t *outVal);
     int32_t (*getProp)(ChVmState *vm, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal);
+    int32_t (*getProtoProp)(ChVmState *vm, uint64_t receiver, uint32_t protoOff, uint32_t localAtomId, uint64_t *outVal);
     int32_t (*setProp)(ChVmState *vm, uint64_t obj, uint32_t atomId, uint64_t val, ChPic4 *ic);
     int32_t (*getElem)(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t *outVal);
     int32_t (*setElem)(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t val);
@@ -572,6 +575,14 @@ struct ChVmState {
     /* Optional JSI handle pool (set by CChamoisJSI; NULL when JSI is not attached) */
     void *jsiHandlePool;
     ChJsiVisitHandlesFn visitJsiHandles;
+    /* Direct C-to-C++ JSI HostFunction & HostObject fast dispatch (bypasses SlowPaths Swift bridge) */
+    void **jsiHostFnCtxs;
+    void **jsiHostObjCtxs;
+    uint32_t jsiHostFnCount;
+    uint32_t jsiHostObjCount;
+    int32_t (*jsiHostCallFast)(struct ChVmState *vm, void *ctx, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
+    int32_t (*jsiHostObjGetFast)(struct ChVmState *vm, void *ctx, uint32_t atomId, uint64_t *outVal);
+    int32_t (*jsiHostObjSetFast)(struct ChVmState *vm, void *ctx, uint32_t atomId, uint64_t val);
     ChSlowOps ops;
 };
 
@@ -901,15 +912,22 @@ static __attribute__((noinline)) int ch_pic_get_prop_poly(const ChVmState *vm, c
                     }
                 } else if (kind == CH_PIC_PROTO_INLINE) {
                     uint32_t protoOff = ic->entries[i].aux;
-                    if (protoOff != 0) {
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    if (protoOff != 0 && objProto == protoOff) {
                         uint32_t sv;
                         memcpy(&sv, cage + protoOff + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
                         *outVal = ch_unpack_sv(cage, sv);
                         return 1;
                     }
                 } else if (kind == CH_PIC_PROTO_ACCESSOR) {
-                    *outAccFnId = slot;
-                    return 2;
+                    uint32_t protoGuard = ic->entries[i].aux;
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    if (protoGuard != 0 && objProto == protoGuard) {
+                        *outAccFnId = slot;
+                        return 2;
+                    }
                 }
             }
         }
@@ -996,8 +1014,13 @@ static __attribute__((noinline)) int ch_pic_set_prop_poly(ChVmState *vm, uint32_
                     }
                     return 1;
                 } else if (kind == CH_PIC_PROTO_ACCESSOR) {
-                    *outAccFnId = slot;
-                    return 2;
+                    uint32_t protoGuard = ic->entries[i].aux;
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    if (protoGuard != 0 && objProto == protoGuard) {
+                        *outAccFnId = slot;
+                        return 2;
+                    }
                 }
             }
         }

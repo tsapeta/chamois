@@ -1208,17 +1208,222 @@ extension JSVM {
         let resultAtom = internAtom(JSVM.promiseResultAtomName)
         let reactionsAtom = internAtom(JSVM.promiseReactionsAtomName)
 
-        // Promise states: 0 = pending, 1 = fulfilled, 2 = rejected
-        func allocPromiseObject(_ vm: JSVM, proto: HeapPtr32? = nil) throws -> JSValue {
-            let p = try vm.allocObjectCell(inlineCap: 6, proto: proto ?? vm.promiseProto)
-            let mark = vm.pushTempRoot(.object(p))
+        // Pre-interned internal box property atoms for fast Promise operations
+        let atomS = internAtom("s")
+        let atomV = internAtom("v")
+        let atomF = internAtom("f")
+        let atomR = internAtom("r")
+        let atomChild = internAtom("c")
+        let atomP = internAtom("p")
+        let atomDone = internAtom("done")
+        let atomRem = internAtom("rem")
+        let atomArr = internAtom("arr")
+        let atomRes = internAtom("res")
+
+        // Tiny pre-built bytecode module for zero-leak, nursery-allocated Promise helper closures.
+        // Avoids per-promise pinRoot and registerNativeFunction leaks.
+        let promiseHelperMod = BytecodeModule(
+            functions: [
+                // 0: resolve(v) -> uv[1](uv[0], 1, v)
+                FunctionBytecode(
+                    name: "",
+                    numRegs: 5,
+                    numParams: 1,
+                    formalLength: 1,
+                    numUpvalues: 2,
+                    numICs: 0,
+                    code: [
+                        Insn.abc(CH_OP_GET_UPVAL, a: 1, b: 1),
+                        Insn.abc(CH_OP_GET_UPVAL, a: 2, b: 0),
+                        Insn.asbx(CH_OP_LOAD_INT, a: 3, sbx: 1),
+                        Insn.abc(CH_OP_MOVE, a: 4, b: 0),
+                        Insn.abc(CH_OP_CALL, a: 1, b: 1, c: 3),
+                        Insn.abc(CH_OP_RET, a: 1),
+                    ],
+                    consts: []
+                ),
+                // 1: reject(r) -> uv[1](uv[0], 2, r)
+                FunctionBytecode(
+                    name: "",
+                    numRegs: 5,
+                    numParams: 1,
+                    formalLength: 1,
+                    numUpvalues: 2,
+                    numICs: 0,
+                    code: [
+                        Insn.abc(CH_OP_GET_UPVAL, a: 1, b: 1),
+                        Insn.abc(CH_OP_GET_UPVAL, a: 2, b: 0),
+                        Insn.asbx(CH_OP_LOAD_INT, a: 3, sbx: 2),
+                        Insn.abc(CH_OP_MOVE, a: 4, b: 0),
+                        Insn.abc(CH_OP_CALL, a: 1, b: 1, c: 3),
+                        Insn.abc(CH_OP_RET, a: 1),
+                    ],
+                    consts: []
+                ),
+                // 2: finallyFul(v) -> uv[0](); return v
+                FunctionBytecode(
+                    name: "",
+                    numRegs: 2,
+                    numParams: 1,
+                    formalLength: 1,
+                    numUpvalues: 1,
+                    numICs: 0,
+                    code: [
+                        Insn.abc(CH_OP_GET_UPVAL, a: 1, b: 0),
+                        Insn.abc(CH_OP_CALL, a: 1, b: 1, c: 0),
+                        Insn.abc(CH_OP_RET, a: 0),
+                    ],
+                    consts: []
+                ),
+                // 3: finallyRej(e) -> uv[0](); throw e
+                FunctionBytecode(
+                    name: "",
+                    numRegs: 2,
+                    numParams: 1,
+                    formalLength: 1,
+                    numUpvalues: 1,
+                    numICs: 0,
+                    code: [
+                        Insn.abc(CH_OP_GET_UPVAL, a: 1, b: 0),
+                        Insn.abc(CH_OP_CALL, a: 1, b: 1, c: 0),
+                        Insn.abc(CH_OP_THROW, a: 0),
+                    ],
+                    consts: []
+                ),
+                // 4: allItem(v) -> uv[2](uv[0], uv[1], v)
+                FunctionBytecode(
+                    name: "",
+                    numRegs: 5,
+                    numParams: 1,
+                    formalLength: 1,
+                    numUpvalues: 3,
+                    numICs: 0,
+                    code: [
+                        Insn.abc(CH_OP_GET_UPVAL, a: 1, b: 2),
+                        Insn.abc(CH_OP_GET_UPVAL, a: 2, b: 0),
+                        Insn.abc(CH_OP_GET_UPVAL, a: 3, b: 1),
+                        Insn.abc(CH_OP_MOVE, a: 4, b: 0),
+                        Insn.abc(CH_OP_CALL, a: 1, b: 1, c: 3),
+                        Insn.abc(CH_OP_RET, a: 1),
+                    ],
+                    consts: []
+                ),
+            ],
+            strings: [],
+            atoms: [],
+            entryFunctionId: 0
+        )
+        let loadedPromiseMod = try loadModule(promiseHelperMod, sourceURL: "<chamois:promise>")
+        let resolveFnId = loadedPromiseMod.baseFnId + 0
+        let rejectFnId = loadedPromiseMod.baseFnId + 1
+        let finallyFulFnId = loadedPromiseMod.baseFnId + 2
+        let finallyRejFnId = loadedPromiseMod.baseFnId + 3
+        let allItemFnId = loadedPromiseMod.baseFnId + 4
+
+        func allocClosureWithUpvalues(_ vm: JSVM, fnId: UInt32, upvalues: [JSValue]) throws -> JSValue {
+            let mark = vm.tempRoots.count
+            var uvRoots: [Int] = []
+            uvRoots.reserveCapacity(upvalues.count)
+            for u in upvalues { uvRoots.append(vm.pushTempRoot(u)) }
             defer { vm.popTempRoots(to: mark) }
-            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: stateAtom, value: .number(0), attrs: [.writable])
-            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: resultAtom, value: .undefined, attrs: [.writable])
-            let rx = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: reactionsAtom, value: rx, attrs: [.writable])
-            return vm.tempRoot(at: mark)
+            let clVal = try vm.allocClosure(fnId: fnId)
+            let clIdx = vm.pushTempRoot(clVal)
+            vm.syncFromC()
+            for (i, rIdx) in uvRoots.enumerated() {
+                let sv = try vm.heap.packSmallValue(vm.tempRoot(at: rIdx), roots: vm)
+                let curClPtr = vm.tempRoot(at: clIdx).asPtr!
+                let slots = vm.heap.rawPtr(curClPtr)
+                    .advanced(by: MemoryLayout<ChClosureCell>.stride)
+                    .assumingMemoryBound(to: UInt32.self)
+                slots[i] = sv.raw
+                vm.heap.writeBarrier(container: curClPtr.raw, stored: sv)
+            }
+            vm.syncToC()
+            return vm.tempRoot(at: clIdx)
         }
+
+        // Pre-built shapes for fast zero-transition Promise / settle-box / reaction-job allocations
+        let pS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: stateAtom, attrs: [.writable]).nextShape
+        let pS2 = shapes.transitionAdd(from: pS1, atomId: resultAtom, attrs: [.writable]).nextShape
+        let promiseShapeId = shapes.transitionAdd(from: pS2, atomId: reactionsAtom, attrs: [.writable]).nextShape
+
+        let bS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomP, attrs: .defaultData).nextShape
+        let boxShapeId = shapes.transitionAdd(from: bS1, atomId: atomDone, attrs: .defaultData).nextShape
+
+        let jS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomS, attrs: .defaultData).nextShape
+        let jS2 = shapes.transitionAdd(from: jS1, atomId: atomV, attrs: .defaultData).nextShape
+        let jS3 = shapes.transitionAdd(from: jS2, atomId: atomF, attrs: .defaultData).nextShape
+        let jS4 = shapes.transitionAdd(from: jS3, atomId: atomR, attrs: .defaultData).nextShape
+        let jobShapeId = shapes.transitionAdd(from: jS4, atomId: atomChild, attrs: .defaultData).nextShape
+
+        let recS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomF, attrs: .defaultData).nextShape
+        let recS2 = shapes.transitionAdd(from: recS1, atomId: atomR, attrs: .defaultData).nextShape
+        let recShapeId = shapes.transitionAdd(from: recS2, atomId: atomChild, attrs: .defaultData).nextShape
+
+        let thenAtom = internAtom("then")
+
+        @inline(__always)
+        func readInlineSlot(_ vm: JSVM, _ objVal: JSValue, expectedShape: UInt32, slot: Int) -> JSValue? {
+            guard objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull else { return nil }
+            let raw = vm.heap.rawPtr(ptr)
+            let hdr = raw.load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_OBJECT && hdr.extra == expectedShape && slot < Int(hdr.aux) else { return nil }
+            let sv = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[slot]
+            return vm.heap.unpackSmallValue(SmallValue(raw: sv))
+        }
+
+        func writeInlineSlot(_ vm: JSVM, objRootIdx: Int, expectedShape: UInt32, slot: Int, value: JSValue) throws -> Bool {
+            let cur = vm.tempRoot(at: objRootIdx)
+            guard cur.isObject, let ptr = cur.asPtr, !ptr.isNull else { return false }
+            let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_OBJECT && hdr.extra == expectedShape && slot < Int(hdr.aux) else { return false }
+            vm.syncFromC()
+            let sv = try vm.heap.packSmallValue(value, roots: vm)
+            let movedPtr = vm.tempRoot(at: objRootIdx).asPtr!
+            let raw = vm.heap.rawPtr(movedPtr)
+            raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[slot] = sv.raw
+            vm.heap.writeBarrier(container: movedPtr.raw, stored: sv)
+            vm.syncToC()
+            return true
+        }
+
+        func allocClosure2(_ vm: JSVM, fnId: UInt32, uv0: JSValue, uv1: JSValue) throws -> JSValue {
+            let mark = vm.tempRoots.count
+            let u0Idx = vm.pushTempRoot(uv0)
+            let u1Idx = vm.pushTempRoot(uv1)
+            defer { vm.popTempRoots(to: mark) }
+            let clVal = try vm.allocClosure(fnId: fnId)
+            let clIdx = vm.pushTempRoot(clVal)
+            vm.syncFromC()
+            let sv0 = try vm.heap.packSmallValue(vm.tempRoot(at: u0Idx), roots: vm)
+            let sv1 = try vm.heap.packSmallValue(vm.tempRoot(at: u1Idx), roots: vm)
+            let curClPtr = vm.tempRoot(at: clIdx).asPtr!
+            let slots = vm.heap.rawPtr(curClPtr)
+                .advanced(by: MemoryLayout<ChClosureCell>.stride)
+                .assumingMemoryBound(to: UInt32.self)
+            slots[0] = sv0.raw
+            slots[1] = sv1.raw
+            vm.heap.writeBarrier(container: curClPtr.raw, stored: sv0)
+            vm.heap.writeBarrier(container: curClPtr.raw, stored: sv1)
+            vm.syncToC()
+            return vm.tempRoot(at: clIdx)
+        }
+
+        // Promise states: 0 = pending, 1 = fulfilled, 2 = rejected (reactions lazily allocated on pending .then)
+        func allocPromiseObject(_ vm: JSVM, proto: HeapPtr32? = nil) throws -> JSValue {
+            let p = try vm.allocObjectCell(inlineCap: 4, proto: proto ?? vm.promiseProto)
+            let raw = vm.heap.rawPtr(p)
+            raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = promiseShapeId
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[0] = SmallValue.smi(0)!.raw
+            slots[1] = CH_SV_UNDEFINED
+            slots[2] = CH_SV_UNDEFINED
+            return .object(p)
+        }
+
+        // Fixed VM-scoped pinned root IDs (3 slots total for the VM's lifetime)
+        var settleBoxRoot: HostRoot!
+        var reactionRunnerRoot: HostRoot!
 
         func scheduleReaction(
             _ vm: JSVM,
@@ -1226,28 +1431,61 @@ extension JSVM {
             result: JSValue,
             onFulfilled: JSValue,
             onRejected: JSValue,
-            childResolve: JSValue,
-            childReject: JSValue
+            child: JSValue
         ) throws {
             let mark = vm.tempRoots.count
             let resIdx = vm.pushTempRoot(result)
             let onFIdx = vm.pushTempRoot(onFulfilled)
             let onRIdx = vm.pushTempRoot(onRejected)
-            let cResIdx = vm.pushTempRoot(childResolve)
-            let cRejIdx = vm.pushTempRoot(childReject)
+            let childIdx = vm.pushTempRoot(child)
             defer { vm.popTempRoots(to: mark) }
 
             let jobBox = try vm.allocObjectCell(inlineCap: 6, proto: .null)
             let boxIdx = vm.pushTempRoot(.object(jobBox))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("s"), value: .number(Double(state)))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("v"), value: vm.tempRoot(at: resIdx))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("f"), value: vm.tempRoot(at: onFIdx))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("r"), value: vm.tempRoot(at: onRIdx))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("res"), value: vm.tempRoot(at: cResIdx))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("rej"), value: vm.tempRoot(at: cRejIdx))
+            vm.syncFromC()
+            let svV = try vm.heap.packSmallValue(vm.tempRoot(at: resIdx), roots: vm)
+            let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
+            let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
+            let svC = try vm.heap.packSmallValue(vm.tempRoot(at: childIdx), roots: vm)
+            let curPtr = vm.tempRoot(at: boxIdx).asPtr!
+            let raw = vm.heap.rawPtr(curPtr)
+            raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = jobShapeId
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[0] = SmallValue.smi(Int32(state))!.raw
+            slots[1] = svV.raw
+            slots[2] = svF.raw
+            slots[3] = svR.raw
+            slots[4] = svC.raw
+            vm.heap.writeBarrier(container: curPtr.raw, stored: svV)
+            vm.heap.writeBarrier(container: curPtr.raw, stored: svF)
+            vm.heap.writeBarrier(container: curPtr.raw, stored: svR)
+            vm.heap.writeBarrier(container: curPtr.raw, stored: svC)
+            vm.syncToC()
 
-            let runner = vm.getGlobal("__ch_promise_run_reaction")
+            let runner = vm.getRoot(reactionRunnerRoot)
             vm.queueMicrotask(runner, arg0: vm.tempRoot(at: boxIdx))
+        }
+
+        func makeResolveRejectPair(_ vm: JSVM, promise: JSValue) throws -> (JSValue, JSValue) {
+            let mark = vm.pushTempRoot(promise)
+            defer { vm.popTempRoots(to: mark) }
+            let boxPtr = try vm.allocObjectCell(inlineCap: 2, proto: .null)
+            let boxIdx = vm.pushTempRoot(.object(boxPtr))
+            vm.syncFromC()
+            let svP = try vm.heap.packSmallValue(vm.tempRoot(at: mark), roots: vm)
+            let curBoxPtr = vm.tempRoot(at: boxIdx).asPtr!
+            let raw = vm.heap.rawPtr(curBoxPtr)
+            raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = boxShapeId
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[0] = svP.raw
+            slots[1] = CH_SV_FALSE
+            vm.heap.writeBarrier(container: curBoxPtr.raw, stored: svP)
+            vm.syncToC()
+
+            let resFn = try allocClosure2(vm, fnId: resolveFnId, uv0: vm.tempRoot(at: boxIdx), uv1: vm.getRoot(settleBoxRoot))
+            let rIdx = vm.pushTempRoot(resFn)
+            let rejFn = try allocClosure2(vm, fnId: rejectFnId, uv0: vm.tempRoot(at: boxIdx), uv1: vm.getRoot(settleBoxRoot))
+            return (vm.tempRoot(at: rIdx), rejFn)
         }
 
         func settlePromise(_ vm: JSVM, promise: JSValue, newState: Int, value: JSValue) throws {
@@ -1255,8 +1493,9 @@ extension JSVM {
             let valIdx = vm.pushTempRoot(value)
             defer { vm.popTempRoots(to: mark) }
 
-            let curState = vm.getProperty(vm.tempRoot(at: mark), atomId: stateAtom).asNumber ?? 0
-            if curState != 0 { return }
+            let curStateVal = readInlineSlot(vm, vm.tempRoot(at: mark), expectedShape: promiseShapeId, slot: 0)
+                ?? vm.getProperty(vm.tempRoot(at: mark), atomId: stateAtom)
+            if (curStateVal.asNumber ?? 0) != 0 { return }
 
             // Handle thenable resolution when fulfilling with an object/function
             if newState == 1 {
@@ -1267,7 +1506,7 @@ extension JSVM {
                     return
                 }
                 if curVal.isObject || curVal.isClosure {
-                    let (okThen, thenVal) = vm.getPropertyPreservingException(curVal, atomId: vm.internAtom("then"))
+                    let (okThen, thenVal) = vm.getPropertyPreservingException(curVal, atomId: thenAtom)
                     if !okThen {
                         try settlePromise(vm, promise: vm.tempRoot(at: mark), newState: 2, value: thenVal)
                         return
@@ -1290,90 +1529,132 @@ extension JSVM {
                 }
             }
 
-            let curP = vm.tempRoot(at: mark)
-            try vm.defineOwnProperty(curP, atomId: stateAtom, value: .number(Double(newState)), attrs: [.writable])
-            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: resultAtom, value: vm.tempRoot(at: valIdx), attrs: [.writable])
+            let reactions: JSValue
+            if try writeInlineSlot(vm, objRootIdx: mark, expectedShape: promiseShapeId, slot: 0, value: .number(Double(newState))) {
+                _ = try writeInlineSlot(vm, objRootIdx: mark, expectedShape: promiseShapeId, slot: 1, value: vm.tempRoot(at: valIdx))
+                reactions = readInlineSlot(vm, vm.tempRoot(at: mark), expectedShape: promiseShapeId, slot: 2) ?? .undefined
+                if !reactions.isUndefined {
+                    _ = try writeInlineSlot(vm, objRootIdx: mark, expectedShape: promiseShapeId, slot: 2, value: .undefined)
+                }
+            } else {
+                try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: stateAtom, value: .number(Double(newState)), attrs: [.writable])
+                try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: resultAtom, value: vm.tempRoot(at: valIdx), attrs: [.writable])
+                reactions = vm.getProperty(vm.tempRoot(at: mark), atomId: reactionsAtom)
+                if !reactions.isUndefined {
+                    try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: reactionsAtom, value: .undefined, attrs: [.writable])
+                }
+            }
 
-            let reactions = vm.getProperty(vm.tempRoot(at: mark), atomId: reactionsAtom)
+            if reactions.isUndefined { return }
             let rxIdx = vm.pushTempRoot(reactions)
-            let emptyRx = try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: reactionsAtom, value: emptyRx, attrs: [.writable])
-
             let len = vm.getArrayLikeLength(vm.tempRoot(at: rxIdx))
             for i in 0..<len {
                 let rec = vm.getIndexedElement(vm.tempRoot(at: rxIdx), index: i)
                 let recIdx = vm.pushTempRoot(rec)
-                let onF = vm.getProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("f"))
-                let onR = vm.getProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("r"))
-                let cRes = vm.getProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("res"))
-                let cRej = vm.getProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("rej"))
-                try scheduleReaction(vm, state: newState, result: vm.tempRoot(at: valIdx), onFulfilled: onF, onRejected: onR, childResolve: cRes, childReject: cRej)
+                let curRec = vm.tempRoot(at: recIdx)
+                let onF = readInlineSlot(vm, curRec, expectedShape: recShapeId, slot: 0) ?? vm.getProperty(curRec, atomId: atomF)
+                let onR = readInlineSlot(vm, curRec, expectedShape: recShapeId, slot: 1) ?? vm.getProperty(curRec, atomId: atomR)
+                let child = readInlineSlot(vm, curRec, expectedShape: recShapeId, slot: 2) ?? vm.getProperty(curRec, atomId: atomChild)
+                try scheduleReaction(vm, state: newState, result: vm.tempRoot(at: valIdx), onFulfilled: onF, onRejected: onR, child: child)
                 vm.popTempRoots(to: recIdx)
             }
         }
 
-        func makeResolveRejectPair(_ vm: JSVM, promise: JSValue) throws -> (JSValue, JSValue) {
-            let mark = vm.pushTempRoot(promise)
-            defer { vm.popTempRoots(to: mark) }
-            let boxPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
-            let boxIdx = vm.pushTempRoot(.object(boxPtr))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("p"), value: vm.tempRoot(at: mark))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("done"), value: .bool(false))
-
-            let resRoot = vm.pinRoot(vm.tempRoot(at: boxIdx))
-            let resolveFn = try vm.registerNativeFunction({ vm2, _, args in
-                let b = vm2.getRoot(resRoot)
-                if vm2.isTruthy(vm2.getProperty(b, atomId: vm2.internAtom("done"))) { return .undefined }
-                try vm2.setProperty(b, atomId: vm2.internAtom("done"), value: .bool(true))
-                let p = vm2.getProperty(b, atomId: vm2.internAtom("p"))
-                let v = args.isEmpty ? .undefined : args[0]
-                try settlePromise(vm2, promise: p, newState: 1, value: v)
+        // Single VM-scoped settle native helper (releases promise reference from box upon settling)
+        let settleBoxNative = try registerNativeFunction({ vm2, _, args in
+            guard args.count >= 2 else { return .undefined }
+            let b = args[0]
+            let st = Int(args[1].asNumber ?? 1)
+            let v = args.count > 2 ? args[2] : .undefined
+            let mark = vm2.pushTempRoot(b)
+            let valIdx = vm2.pushTempRoot(v)
+            defer { vm2.popTempRoots(to: mark) }
+            let curB = vm2.tempRoot(at: mark)
+            if let doneVal = readInlineSlot(vm2, curB, expectedShape: boxShapeId, slot: 1) {
+                if vm2.isTruthy(doneVal) { return .undefined }
+                let p = readInlineSlot(vm2, curB, expectedShape: boxShapeId, slot: 0) ?? .undefined
+                let pIdx = vm2.pushTempRoot(p)
+                let bPtr = vm2.tempRoot(at: mark).asPtr!
+                let slots = vm2.heap.rawPtr(bPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slots[1] = CH_SV_TRUE
+                slots[0] = CH_SV_UNDEFINED
+                try settlePromise(vm2, promise: vm2.tempRoot(at: pIdx), newState: st, value: vm2.tempRoot(at: valIdx))
                 return .undefined
-            }, name: "", length: 1)
-            let rIdx = vm.pushTempRoot(resolveFn)
-            let rejectFn = try vm.registerNativeFunction({ vm2, _, args in
-                let b = vm2.getRoot(resRoot)
-                if vm2.isTruthy(vm2.getProperty(b, atomId: vm2.internAtom("done"))) { return .undefined }
-                try vm2.setProperty(b, atomId: vm2.internAtom("done"), value: .bool(true))
-                let p = vm2.getProperty(b, atomId: vm2.internAtom("p"))
-                let v = args.isEmpty ? .undefined : args[0]
-                try settlePromise(vm2, promise: p, newState: 2, value: v)
-                return .undefined
-            }, name: "", length: 1)
-            return (vm.tempRoot(at: rIdx), rejectFn)
-        }
+            }
+            if vm2.isTruthy(vm2.getProperty(curB, atomId: atomDone)) { return .undefined }
+            let p = vm2.getProperty(curB, atomId: atomP)
+            let pIdx = vm2.pushTempRoot(p)
+            try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomDone, value: .bool(true))
+            try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomP, value: .undefined)
+            try settlePromise(vm2, promise: vm2.tempRoot(at: pIdx), newState: st, value: vm2.tempRoot(at: valIdx))
+            return .undefined
+        }, name: "", length: 3)
+        settleBoxRoot = pinRoot(settleBoxNative)
 
-        // Reaction microtask runner (stored globally to avoid per-reaction closure allocations)
-        try setGlobal("__ch_promise_run_reaction", try registerNativeFunction { vm, _, args in
+        // Single VM-scoped reaction microtask runner (no per-then closure allocation)
+        let reactionRunnerNative = try registerNativeFunction({ vm, _, args in
             guard let box = args.first else { return .undefined }
             let mark = vm.pushTempRoot(box)
             defer { vm.popTempRoots(to: mark) }
             let b = vm.tempRoot(at: mark)
-            let st = Int(vm.getProperty(b, atomId: vm.internAtom("s")).asNumber ?? 0)
-            let val = vm.getProperty(b, atomId: vm.internAtom("v"))
-            let handler = vm.getProperty(b, atomId: vm.internAtom(st == 1 ? "f" : "r"))
-            let childRes = vm.getProperty(b, atomId: vm.internAtom("res"))
-            let childRej = vm.getProperty(b, atomId: vm.internAtom("rej"))
+            let st: Int
+            let val: JSValue
+            let handler: JSValue
+            let child: JSValue
+            if let sVal = readInlineSlot(vm, b, expectedShape: jobShapeId, slot: 0) {
+                st = Int(sVal.asNumber ?? 0)
+                val = readInlineSlot(vm, b, expectedShape: jobShapeId, slot: 1) ?? .undefined
+                handler = readInlineSlot(vm, b, expectedShape: jobShapeId, slot: st == 1 ? 2 : 3) ?? .undefined
+                child = readInlineSlot(vm, b, expectedShape: jobShapeId, slot: 4) ?? .undefined
+            } else {
+                st = Int(vm.getProperty(b, atomId: atomS).asNumber ?? 0)
+                val = vm.getProperty(b, atomId: atomV)
+                handler = vm.getProperty(b, atomId: st == 1 ? atomF : atomR)
+                child = vm.getProperty(b, atomId: atomChild)
+            }
             let valIdx = vm.pushTempRoot(val)
             let hIdx = vm.pushTempRoot(handler)
-            let cResIdx = vm.pushTempRoot(childRes)
-            let cRejIdx = vm.pushTempRoot(childRej)
+            let childIdx = vm.pushTempRoot(child)
 
             let h = vm.tempRoot(at: hIdx)
             if h.isClosure || vm.isNativeFunction(h) {
                 let (ok, out) = vm.callPreservingException(h, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
-                if ok {
-                    _ = try vm.call(vm.tempRoot(at: cResIdx), thisVal: .undefined, args: [out])
-                } else {
-                    _ = try vm.call(vm.tempRoot(at: cRejIdx), thisVal: .undefined, args: [out])
-                }
-            } else if st == 1 {
-                _ = try vm.call(vm.tempRoot(at: cResIdx), thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
+                try settlePromise(vm, promise: vm.tempRoot(at: childIdx), newState: ok ? 1 : 2, value: out)
             } else {
-                _ = try vm.call(vm.tempRoot(at: cRejIdx), thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
+                try settlePromise(vm, promise: vm.tempRoot(at: childIdx), newState: st == 1 ? 1 : 2, value: vm.tempRoot(at: valIdx))
             }
             return .undefined
-        })
+        }, name: "", length: 1)
+        reactionRunnerRoot = pinRoot(reactionRunnerNative)
+
+        // Single VM-scoped Promise.all item fulfillment handler
+        let allItemNative = try registerNativeFunction({ vm2, _, args in
+            guard args.count >= 2 else { return .undefined }
+            let b = args[0]
+            let idxNum = args[1]
+            let v = args.count > 2 ? args[2] : .undefined
+            let mark = vm2.pushTempRoot(b)
+            let vIdx = vm2.pushTempRoot(v)
+            defer { vm2.popTempRoots(to: mark) }
+            let arr = vm2.getProperty(vm2.tempRoot(at: mark), atomId: atomArr)
+            vm2.syncToC()
+            _ = vm2.statePtr.pointee.ops.setElem(vm2.statePtr, arr.raw, idxNum.raw, vm2.tempRoot(at: vIdx).raw)
+            vm2.syncFromC()
+            let bNow = vm2.tempRoot(at: mark)
+            let rem = (vm2.getProperty(bNow, atomId: atomRem).asNumber ?? 1) - 1
+            try vm2.setProperty(bNow, atomId: atomRem, value: .number(rem))
+            if rem == 0 {
+                let fn = vm2.getProperty(vm2.tempRoot(at: mark), atomId: atomRes)
+                let finalArr = vm2.getProperty(vm2.tempRoot(at: mark), atomId: atomArr)
+                let fnIdx = vm2.pushTempRoot(fn)
+                let faIdx = vm2.pushTempRoot(finalArr)
+                try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomArr, value: .undefined)
+                try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomRes, value: .undefined)
+                _ = try vm2.call(vm2.tempRoot(at: fnIdx), thisVal: .undefined, args: [vm2.tempRoot(at: faIdx)])
+            }
+            return .undefined
+        }, name: "", length: 3)
+        let allItemRoot = pinRoot(allItemNative)
 
         let promiseCtor = try registerNativeFunction({ vm, _, args in
             guard let executor = args.first, executor.isClosure || vm.isNativeFunction(executor) else {
@@ -1407,30 +1688,50 @@ extension JSVM {
 
             let child = try allocPromiseObject(vm)
             let childIdx = vm.pushTempRoot(child)
-            let (cRes, cRej) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: childIdx))
-            let cResIdx = vm.pushTempRoot(cRes)
-            let cRejIdx = vm.pushTempRoot(cRej)
 
-            let st = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: stateAtom).asNumber ?? 0)
+            let stVal = readInlineSlot(vm, vm.tempRoot(at: mark), expectedShape: promiseShapeId, slot: 0)
+                ?? vm.getProperty(vm.tempRoot(at: mark), atomId: stateAtom)
+            let st = Int(stVal.asNumber ?? 0)
             if st == 0 {
                 let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
                 let recIdx = vm.pushTempRoot(.object(recPtr))
-                try vm.setProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("f"), value: vm.tempRoot(at: onFIdx))
-                try vm.setProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("r"), value: vm.tempRoot(at: onRIdx))
-                try vm.setProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("res"), value: vm.tempRoot(at: cResIdx))
-                try vm.setProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("rej"), value: vm.tempRoot(at: cRejIdx))
-                let rx = vm.getProperty(vm.tempRoot(at: mark), atomId: reactionsAtom)
+                vm.syncFromC()
+                let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
+                let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
+                let svC = try vm.heap.packSmallValue(vm.tempRoot(at: childIdx), roots: vm)
+                let curRecPtr = vm.tempRoot(at: recIdx).asPtr!
+                let rawRec = vm.heap.rawPtr(curRecPtr)
+                rawRec.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = recShapeId
+                let slots = rawRec.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slots[0] = svF.raw
+                slots[1] = svR.raw
+                slots[2] = svC.raw
+                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svF)
+                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svR)
+                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svC)
+                vm.syncToC()
+
+                var rx = readInlineSlot(vm, vm.tempRoot(at: mark), expectedShape: promiseShapeId, slot: 2)
+                    ?? vm.getProperty(vm.tempRoot(at: mark), atomId: reactionsAtom)
+                if rx.isUndefined {
+                    rx = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                    let rxRootIdx = vm.pushTempRoot(rx)
+                    if !(try writeInlineSlot(vm, objRootIdx: mark, expectedShape: promiseShapeId, slot: 2, value: vm.tempRoot(at: rxRootIdx))) {
+                        try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: reactionsAtom, value: vm.tempRoot(at: rxRootIdx), attrs: [.writable])
+                    }
+                    rx = vm.tempRoot(at: rxRootIdx)
+                }
                 try vm.arrayPush(arrayVal: rx, element: vm.tempRoot(at: recIdx))
             } else {
-                let resVal = vm.getProperty(vm.tempRoot(at: mark), atomId: resultAtom)
+                let resVal = readInlineSlot(vm, vm.tempRoot(at: mark), expectedShape: promiseShapeId, slot: 1)
+                    ?? vm.getProperty(vm.tempRoot(at: mark), atomId: resultAtom)
                 try scheduleReaction(
                     vm,
                     state: st,
                     result: resVal,
                     onFulfilled: vm.tempRoot(at: onFIdx),
                     onRejected: vm.tempRoot(at: onRIdx),
-                    childResolve: vm.tempRoot(at: cResIdx),
-                    childReject: vm.tempRoot(at: cRejIdx)
+                    child: vm.tempRoot(at: childIdx)
                 )
             }
             return vm.tempRoot(at: childIdx)
@@ -1451,22 +1752,9 @@ extension JSVM {
                 let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("then"))
                 return try vm.call(thenFn, thisVal: vm.tempRoot(at: mark), args: [onFinally, onFinally])
             }
-            let fRoot = vm.pinRoot(vm.tempRoot(at: fIdx))
-            let onFul = try vm.registerNativeFunction { vm2, _, a in
-                let v = a.isEmpty ? .undefined : a[0]
-                let vMark = vm2.pushTempRoot(v)
-                defer { vm2.popTempRoots(to: vMark) }
-                _ = try vm2.call(vm2.getRoot(fRoot), thisVal: .undefined, args: [])
-                return vm2.tempRoot(at: vMark)
-            }
+            let onFul = try allocClosureWithUpvalues(vm, fnId: finallyFulFnId, upvalues: [vm.tempRoot(at: fIdx)])
             let onFulIdx = vm.pushTempRoot(onFul)
-            let onRej = try vm.registerNativeFunction { vm2, _, a in
-                let reason = a.isEmpty ? .undefined : a[0]
-                let rMark = vm2.pushTempRoot(reason)
-                defer { vm2.popTempRoots(to: rMark) }
-                _ = try vm2.call(vm2.getRoot(fRoot), thisVal: .undefined, args: [])
-                try vm2.throwRawJSValue(vm2.tempRoot(at: rMark))
-            }
+            let onRej = try allocClosureWithUpvalues(vm, fnId: finallyRejFnId, upvalues: [vm.tempRoot(at: fIdx)])
             let onRejIdx = vm.pushTempRoot(onRej)
             let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("then"))
             return try vm.call(thenFn, thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: onFulIdx), vm.tempRoot(at: onRejIdx)])
@@ -1532,10 +1820,9 @@ extension JSVM {
             let rejFnIdx = vm.pushTempRoot(rejFn)
             let stateBox = try vm.allocObjectCell(inlineCap: 4, proto: .null)
             let boxIdx = vm.pushTempRoot(.object(stateBox))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("rem"), value: .number(Double(len)))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("arr"), value: vm.tempRoot(at: resArrIdx))
-            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("res"), value: vm.tempRoot(at: resFnIdx))
-            let boxRoot = vm.pinRoot(vm.tempRoot(at: boxIdx))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRem, value: .number(Double(len)))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomArr, value: vm.tempRoot(at: resArrIdx))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRes, value: vm.tempRoot(at: resFnIdx))
 
             let pResolve = vm.getProperty(vm.getGlobal("Promise"), atomId: vm.internAtom("resolve"))
             let pResIdx = vm.pushTempRoot(pResolve)
@@ -1543,24 +1830,11 @@ extension JSVM {
                 let item = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
                 let wrapped = try vm.call(vm.tempRoot(at: pResIdx), thisVal: vm.getGlobal("Promise"), args: [item])
                 let wIdx = vm.pushTempRoot(wrapped)
-                let idxCapture = i
-                let onItemFul = try vm.registerNativeFunction { vm2, _, a in
-                    let v = a.isEmpty ? .undefined : a[0]
-                    let b = vm2.getRoot(boxRoot)
-                    let arr = vm2.getProperty(b, atomId: vm2.internAtom("arr"))
-                    vm2.syncToC()
-                    _ = vm2.statePtr.pointee.ops.setElem(vm2.statePtr, arr.raw, JSValue.number(Double(idxCapture)).raw, v.raw)
-                    vm2.syncFromC()
-                    let bNow = vm2.getRoot(boxRoot)
-                    let rem = (vm2.getProperty(bNow, atomId: vm2.internAtom("rem")).asNumber ?? 1) - 1
-                    try vm2.setProperty(bNow, atomId: vm2.internAtom("rem"), value: .number(rem))
-                    if rem == 0 {
-                        let fn = vm2.getProperty(vm2.getRoot(boxRoot), atomId: vm2.internAtom("res"))
-                        let finalArr = vm2.getProperty(vm2.getRoot(boxRoot), atomId: vm2.internAtom("arr"))
-                        _ = try vm2.call(fn, thisVal: .undefined, args: [finalArr])
-                    }
-                    return .undefined
-                }
+                let onItemFul = try allocClosureWithUpvalues(
+                    vm,
+                    fnId: allItemFnId,
+                    upvalues: [vm.tempRoot(at: boxIdx), .number(Double(i)), vm.getRoot(allItemRoot)]
+                )
                 let fIdx = vm.pushTempRoot(onItemFul)
                 let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: vm.internAtom("then"))
                 _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: rejFnIdx)])
@@ -1615,6 +1889,7 @@ extension JSVM {
                 id = UInt32(jsiHostObjects.count)
                 jsiHostObjects.append(entry)
             }
+            setJsiHostObjCtx(id: id, ctx: context)
             let actualProto = proto ?? objectProto
             let mark = pushTempRoot(actualProto.isNull ? .undefined : .object(actualProto))
             defer { popTempRoots(to: mark) }
@@ -1830,16 +2105,23 @@ extension JSVM {
         release: JsiNativeStateReleaseFn?
     ) throws {
         try withBoundary {
-            if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
-                let k = UInt32(heap.rawPtr(ptr).load(as: ChCellHeader.self).kind)
+            if objVal.isObject || objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull {
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                let k = UInt32(hdr.kind)
                 if k == CH_CELL_JSI_HOST_OBJ || k == CH_CELL_PROXY {
                     throw VMError.runtimeError("Cannot set native state on HostObject or Proxy")
+                }
+                if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
+                    throw VMError.jsException("TypeError: Cannot modify native state on a frozen object")
                 }
             }
             let mark = pushTempRoot(objVal)
             defer { popTempRoots(to: mark) }
             guard let container = try resolveNativeStateContainer(tempRoot(at: mark), createIfNeeded: true) else {
                 throw VMError.runtimeError("Cannot set native state on non-object")
+            }
+            if (heap.rawPtr(container).load(as: ChCellHeader.self).flags & UInt8(CH_FLAG_FROZEN)) != 0 {
+                throw VMError.jsException("TypeError: Cannot modify native state on a frozen object")
             }
             let containerIdx = pushTempRoot(.object(container))
             let atom = internAtom(JSVM.nativeStateAtomName)
@@ -1942,6 +2224,7 @@ extension JSVM {
                 id = UInt32(jsiHostFunctions.count)
                 jsiHostFunctions.append(entry)
             }
+            setJsiHostFnCtx(id: id, ctx: context)
             syncFromC()
             let ptr = try heap.alloc(bytes: MemoryLayout<ChNativeFnCell>.stride, roots: self)
             syncToC()
@@ -2087,8 +2370,8 @@ extension JSVM {
                 owner: owner,
                 dealloc: dealloc
             )
-            let extId = try heap.registerExternalBuffer(box)
             syncFromC()
+            let extId = try heap.registerExternalBuffer(box, roots: self)
             let ptr = try heap.alloc(bytes: MemoryLayout<ChArrayBufferCell>.stride, roots: self)
             syncToC()
             let isOld = !heap.isInNursery(ptr.raw)
@@ -2688,7 +2971,69 @@ extension JSVM {
 
     public func jsiGetPropertyNames(_ objVal: JSValue) -> (status: Int32, result: JSValue) {
         let (st, val) = jsiCapture {
-            // JSI Object::getPropertyNames returns all enumerable string properties (own + prototype chain, deduplicated)
+            // Fast path: plain CH_CELL_OBJECT whose prototype is null or default Object.prototype (no enumerable props)
+            if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
+                let raw = heap.rawPtr(ptr)
+                let hdr = raw.load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_OBJECT {
+                    let obj = raw.load(as: ChObjectCell.self)
+                    let simpleProto: Bool
+                    if obj.proto == 0 {
+                        simpleProto = true
+                    } else if obj.proto == objectProto.raw {
+                        let pHdr = heap.rawPtr(objectProto).load(as: ChCellHeader.self)
+                        simpleProto = shapes.orderedEntries(of: pHdr.extra, enumerableOnly: true).isEmpty
+                    } else {
+                        simpleProto = false
+                    }
+                    if simpleProto {
+                        let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: true)
+                        var idxKeys: [(UInt32, String)] = []
+                        var strKeys: [String] = []
+                        strKeys.reserveCapacity(entries.count)
+                        for entry in entries {
+                            let name = atomName(entry.atomId)
+                            if name.hasPrefix(JSVM.internalPrefix) || name.hasPrefix(JSVM.symPrefix) { continue }
+                            if let first = name.utf8.first, first >= 0x30 && first <= 0x39,
+                               let u = UInt32(name), u < UInt32.max, String(u) == name {
+                                idxKeys.append((u, name))
+                            } else {
+                                strKeys.append(name)
+                            }
+                        }
+                        if idxKeys.count > 1 { idxKeys.sort { $0.0 < $1.0 } }
+                        let total = idxKeys.count + strKeys.count
+                        let outArr = try allocArray(capacity: total, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                        if total == 0 { return outArr }
+                        let outIdx = pushTempRoot(outArr)
+                        defer { popTempRoots(to: outIdx) }
+                        var writePos = 0
+                        @inline(__always)
+                        func writeKey(_ keyStr: String) throws {
+                            let sVal = try allocString(keyStr)
+                            let sIdx = pushTempRoot(sVal)
+                            syncFromC()
+                            let sv = try heap.packSmallValue(tempRoot(at: sIdx), roots: self)
+                            let arrPtr = tempRoot(at: outIdx).asPtr!
+                            let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                            let stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+                            let slots = heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                            slots[writePos] = sv.raw
+                            heap.writeBarrier(container: stPtr.raw, stored: sv)
+                            writePos += 1
+                            heap.rawPtr(stPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self).pointee.len = UInt32(writePos)
+                            arrCell.pointee.header.extra = UInt32(writePos)
+                            syncToC()
+                            popTempRoots(to: sIdx)
+                        }
+                        for (_, k) in idxKeys { try writeKey(k) }
+                        for k in strKeys { try writeKey(k) }
+                        return tempRoot(at: outIdx)
+                    }
+                }
+            }
+
+            // General path: all enumerable string properties across prototype chain (deduplicated)
             let mark = tempRoots.count
             let startIdx = pushTempRoot(objVal)
             let outArr = try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
@@ -2849,9 +3194,66 @@ extension JSVM {
             // Fast path for plain non-proxy ChArrayCell without overflow past 2^32 - 1
             if curArr.isObject, let ptr = curArr.asPtr, !ptr.isNull {
                 let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-                if UInt32(hdr.kind) == CH_CELL_ARRAY {
-                    let curLen = UInt64(hdr.extra)
-                    if curLen + UInt64(elements.count) <= 65_536 && heap.rawPtr(ptr).load(as: ChArrayCell.self).storage != 0 {
+                if UInt32(hdr.kind) == CH_CELL_ARRAY && (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 {
+                    let curLen = Int(hdr.extra)
+                    let addCount = elemRoots.count
+                    let newLen = curLen + addCount
+                    let ac0 = heap.rawPtr(ptr).load(as: ChArrayCell.self)
+                    if newLen <= 65_536 && ac0.storage != 0 {
+                        if hdr.aux == UInt16(CH_ELEM_PACKED_SV) {
+                            syncFromC()
+                            var arrPtr = tempRoot(at: arrIdx).asPtr!
+                            var arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                            var stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+                            var sa = heap.rawPtr(stPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                            let curCap = Int(sa.pointee.header.extra)
+                            if newLen > curCap {
+                                let newCap = max(curCap * 2, newLen)
+                                let newSt = try heap.alloc(bytes: MemoryLayout<ChSmallValueArrayCell>.stride + newCap * 4, roots: self)
+                                arrPtr = tempRoot(at: arrIdx).asPtr!
+                                arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                                let oldSt = HeapPtr32(unchecked: arrCell.pointee.storage)
+                                let oldLen = Int(heap.rawPtr(oldSt).load(as: ChSmallValueArrayCell.self).len)
+                                let isOld = !heap.isInNursery(newSt.raw)
+                                let nRaw = heap.rawPtr(newSt)
+                                let nSa = nRaw.assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                                nSa.pointee.header = ChCellHeader(
+                                    kind: UInt8(CH_CELL_SV_ARRAY),
+                                    flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                                    aux: 0,
+                                    extra: UInt32(newCap)
+                                )
+                                nSa.pointee.len = UInt32(oldLen)
+                                nSa.pointee.pad = 0
+                                if oldLen > 0 {
+                                    memcpy(
+                                        nRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride),
+                                        heap.rawPtr(oldSt).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride),
+                                        oldLen * 4
+                                    )
+                                }
+                                arrCell.pointee.storage = newSt.raw
+                                heap.writeBarrier(container: arrPtr.raw, stored: .object(newSt))
+                                stPtr = newSt
+                                sa = nSa
+                            }
+                            var writeIdx = curLen
+                            for rIdx in elemRoots {
+                                let sv = try heap.packSmallValue(tempRoot(at: rIdx), roots: self)
+                                arrPtr = tempRoot(at: arrIdx).asPtr!
+                                arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                                stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+                                sa = heap.rawPtr(stPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                                let slots = heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                                slots[writeIdx] = sv.raw
+                                writeIdx += 1
+                                sa.pointee.len = UInt32(writeIdx)
+                                arrCell.pointee.header.extra = UInt32(writeIdx)
+                                heap.writeBarrier(container: stPtr.raw, stored: sv)
+                            }
+                            syncToC()
+                            return newLen
+                        }
                         for rIdx in elemRoots {
                             try arrayPush(arrayVal: tempRoot(at: arrIdx), element: tempRoot(at: rIdx))
                         }
@@ -2927,10 +3329,9 @@ extension JSVM {
         args: UnsafeBufferPointer<UInt64>
     ) -> (status: Int32, result: JSValue) {
         let (st, val) = jsiCapture {
-            var jsArgs: [JSValue] = []
-            jsArgs.reserveCapacity(args.count)
-            for raw in args { jsArgs.append(JSValue(raw: raw)) }
-            return try call(callee, thisVal: thisVal, args: jsArgs)
+            try args.withMemoryRebound(to: JSValue.self) { buf in
+                try call(callee, thisVal: thisVal, argsBuf: buf)
+            }
         }
         return (st, val ?? .undefined)
     }
@@ -2940,10 +3341,7 @@ extension JSVM {
         args: UnsafeBufferPointer<UInt64>
     ) -> (status: Int32, result: JSValue) {
         let (st, val) = jsiCapture {
-            var jsArgs: [JSValue] = []
-            jsArgs.reserveCapacity(args.count)
-            for raw in args { jsArgs.append(JSValue(raw: raw)) }
-            return try jsArgs.withUnsafeBufferPointer { buf in
+            try args.withMemoryRebound(to: JSValue.self) { buf in
                 try constructValue(callee, args: buf)
             }
         }
@@ -3073,6 +3471,45 @@ extension JSVM {
                 statePtr.pointee.exception = CH_ETAG_UNDEFINED
             }
             syncToC()
+        }
+    }
+
+    public func jsiLookupShapeSlot(shapeId: UInt32, atomId: UInt32) -> (slot: Int32, writable: Bool) {
+        withBoundary {
+            guard Int(shapeId) < shapes.shapes.count else { return (-1, false) }
+            guard let slot = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) else {
+                return (-1, false)
+            }
+            let attrs = shapes.attrs(of: shapeId, atomId: atomId)
+            return (Int32(slot), attrs.contains(.writable))
+        }
+    }
+
+    public func jsiReadShapeEnumerableKeys(shapeId: UInt32) -> [UInt32] {
+        withBoundary {
+            guard Int(shapeId) < shapes.shapes.count else { return [] }
+            let entries = shapes.orderedEntries(of: shapeId, enumerableOnly: true)
+            if entries.isEmpty { return [] }
+            var idxKeys: [(UInt32, UInt32)] = []
+            var strKeys: [UInt32] = []
+            strKeys.reserveCapacity(entries.count)
+            for entry in entries {
+                let name = atomName(entry.atomId)
+                if name.hasPrefix(JSVM.internalPrefix) || name.hasPrefix(JSVM.symPrefix) { continue }
+                if let first = name.utf8.first, first >= 0x30 && first <= 0x39,
+                   let u = UInt32(name), u < UInt32.max, String(u) == name {
+                    idxKeys.append((u, entry.atomId))
+                } else {
+                    strKeys.append(entry.atomId)
+                }
+            }
+            if idxKeys.count > 1 { idxKeys.sort { $0.0 < $1.0 } }
+            if idxKeys.isEmpty { return strKeys }
+            var out: [UInt32] = []
+            out.reserveCapacity(idxKeys.count + strKeys.count)
+            for (_, a) in idxKeys { out.append(a) }
+            out.append(contentsOf: strKeys)
+            return out
         }
     }
 

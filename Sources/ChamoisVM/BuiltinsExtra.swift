@@ -252,6 +252,43 @@ extension JSVM {
             return tempRoot(at: outIdx)
         }
 
+        // Fast path for native ES6 Set with unmodified [Symbol.iterator] (used by Array.from(set))
+        if let sid = collectionIdOf(tempRoot(at: mark)), let sb = setBackings[sid] {
+            let iterFn = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom(JSVM.symIterator))
+            let defaultIter = getProperty(.object(setProto), atomId: internAtom(JSVM.symIterator))
+            if iterFn.isUndefined || iterFn == defaultIter {
+                let count = sb.liveCount
+                let out = try allocArray(capacity: count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                let outIdx = pushTempRoot(out)
+                if count > 0, let curSb = setBackings[sid] {
+                    // Bulk-pack live entries directly into the pre-allocated ChSmallValueArrayCell
+                    syncFromC()
+                    var writeIdx = 0
+                    for i in 0..<curSb.entries.count {
+                        // Reload backing in case GC relocated entries
+                        guard let liveSb = setBackings[sid], i < liveSb.entries.count else { break }
+                        let e = liveSb.entries[i]
+                        if !e.alive { continue }
+                        let sv = try heap.packSmallValue(e.value, roots: self)
+                        let arrPtr = tempRoot(at: outIdx).asPtr!
+                        let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                        let stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+                        let slots = heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                        slots[writeIdx] = sv.raw
+                        heap.writeBarrier(container: stPtr.raw, stored: sv)
+                        writeIdx += 1
+                    }
+                    let arrPtr = tempRoot(at: outIdx).asPtr!
+                    let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                    let stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+                    heap.rawPtr(stPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self).pointee.len = UInt32(writeIdx)
+                    arrCell.pointee.header.extra = UInt32(writeIdx)
+                    syncToC()
+                }
+                return tempRoot(at: outIdx)
+            }
+        }
+
         if isArrayValue(src) {
             // Check if custom [Symbol.iterator] was overridden
             let iterFn = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom(JSVM.symIterator))
@@ -1819,22 +1856,63 @@ extension JSVM {
 
     private func installDateBuiltin() throws {
         let dateProtoVal = JSValue.object(dateProto)
+        let symPrimAtom = internAtom(JSVM.symPrim)
+        let (dateShapeId, datePrimSlot) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: symPrimAtom, attrs: [])
 
+        @inline(__always)
         func makeDateObj(_ vm: JSVM, ms: Double) throws -> JSValue {
             let clamped = (ms.isFinite && fabs(ms) <= 8.64e15) ? trunc(ms) : Double.nan
             let p = try vm.allocObjectCell(inlineCap: 4, proto: vm.dateProto)
             let mark = vm.pushTempRoot(.object(p))
             defer { vm.popTempRoots(to: mark) }
-            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(JSVM.symPrim), value: .number(clamped), attrs: [])
+            vm.syncFromC()
+            let sv = try vm.heap.packSmallValue(.number(clamped), roots: vm)
+            let curPtr = vm.tempRoot(at: mark).asPtr!
+            let raw = vm.heap.rawPtr(curPtr)
+            raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = dateShapeId
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[Int(datePrimSlot)] = sv.raw
+            vm.heap.writeBarrier(container: curPtr.raw, stored: sv)
+            vm.syncToC()
             return vm.tempRoot(at: mark)
         }
 
+        @inline(__always)
         func unwrapDateMs(_ vm: JSVM, _ thisVal: JSValue) throws -> Double {
-            if thisVal.isObject && vm.hasOwnProperty(thisVal, key: JSVM.symPrim) {
-                let pv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim))
-                if let n = pv.asNumber { return n }
+            if thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull {
+                let raw = vm.heap.rawPtr(ptr)
+                let hdr = raw.load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_OBJECT {
+                    if hdr.extra == dateShapeId {
+                        let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                        if let n = vm.heap.unpackSmallValue(SmallValue(raw: slots[Int(datePrimSlot)])).asNumber {
+                            return n
+                        }
+                    } else if let slot = vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: symPrimAtom) {
+                        if slot < hdr.aux {
+                            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                            if let n = vm.heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)])).asNumber {
+                                return n
+                            }
+                        } else {
+                            let pv = vm.getProperty(thisVal, atomId: symPrimAtom)
+                            if let n = pv.asNumber { return n }
+                        }
+                    }
+                }
             }
             throw VMError.jsException("TypeError: this is not a Date object.")
+        }
+
+        // Pure-integer Howard Hinnant Gregorian civil date -> days since 1970-01-01 (zero Foundation/ICU overhead)
+        @inline(__always)
+        func daysFromCivil(year y0: Int64, month m0: Int64, day d: Int64) -> Int64 {
+            let y = y0 - (m0 <= 2 ? 1 : 0)
+            let era = (y >= 0 ? y : y - 399) / 400
+            let yoe = y - era * 400
+            let doy = (153 * (m0 + (m0 > 2 ? -3 : 9)) + 2) / 5 + d - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            return era * 146097 + doe - 719468
         }
 
         func formatISO(_ ms: Double) -> String {
@@ -1860,19 +1938,148 @@ extension JSVM {
             if fabs(year) > 1e7 || fabs(month) > 1e8 || fabs(day) > 1e8 || fabs(hour) > 1e9 || fabs(min) > 1e10 || fabs(sec) > 1e11 || fabs(ms) > 1e16 {
                 return .nan
             }
-            var y = Int(trunc(year))
+            var y = Int64(trunc(year))
             if y >= 0 && y <= 99 { y += 1900 }
-            var cal = Calendar(identifier: .gregorian)
-            cal.timeZone = TimeZone(secondsFromGMT: 0)!
-            var comps = DateComponents()
-            comps.year = y
-            comps.month = Int(trunc(month)) + 1
-            comps.day = Int(trunc(day))
-            comps.hour = Int(trunc(hour))
-            comps.minute = Int(trunc(min))
-            comps.second = Int(trunc(sec))
-            guard let date = cal.date(from: comps) else { return .nan }
-            return floor(date.timeIntervalSince1970 * 1000.0) + trunc(ms)
+            let mTotal = Int64(trunc(month))
+            let yAdj = y + (mTotal >= 0 ? mTotal / 12 : (mTotal - 11) / 12)
+            let mNorm = ((mTotal % 12) + 12) % 12 + 1 // 1...12
+            let days = daysFromCivil(year: yAdj, month: mNorm, day: 1) + (Int64(trunc(day)) - 1)
+            let totalMs = Double(days) * 86_400_000.0
+                + trunc(hour) * 3_600_000.0
+                + trunc(min) * 60_000.0
+                + trunc(sec) * 1_000.0
+                + trunc(ms)
+            return totalMs
+        }
+
+        // Fast zero-allocation ISO-8601 date string parser (handles YYYY, YYYY-MM, YYYY-MM-DD,
+        // and YYYY-MM-DDTHH:mm[:ss[.sss...]][Z|±HH:mm] without Foundation/ICU overhead)
+        func parseJSDateString(_ raw: String) -> Double {
+            let utf8 = raw.utf8
+            guard !utf8.isEmpty else { return .nan }
+            return raw.withCString { cstr in
+                var p = UnsafeRawPointer(cstr).assumingMemoryBound(to: UInt8.self)
+                var len = raw.utf8.count
+                // Trim leading/trailing ASCII whitespace
+                while len > 0 && (p[0] == 0x20 || p[0] == 0x09 || p[0] == 0x0A || p[0] == 0x0D) {
+                    p += 1; len -= 1
+                }
+                while len > 0 && (p[len - 1] == 0x20 || p[len - 1] == 0x09 || p[len - 1] == 0x0A || p[len - 1] == 0x0D) {
+                    len -= 1
+                }
+                guard len >= 4 else { return .nan }
+
+                @inline(__always)
+                func readDigits(_ idx: Int, _ count: Int) -> Int64? {
+                    guard idx + count <= len else { return nil }
+                    var v: Int64 = 0
+                    for k in 0..<count {
+                        let b = p[idx + k]
+                        guard b >= 0x30 && b <= 0x39 else { return nil }
+                        v = v * 10 + Int64(b - 0x30)
+                    }
+                    return v
+                }
+
+                // Parse year: YYYY or ±YYYYYY
+                var idx = 0
+                let year: Int64
+                if p[0] == 0x2B || p[0] == 0x2D { // + or -
+                    let neg = (p[0] == 0x2D)
+                    guard let y6 = readDigits(1, 6) else { return .nan }
+                    if neg && y6 == 0 { return .nan }
+                    year = neg ? -y6 : y6
+                    idx = 7
+                } else {
+                    guard let y4 = readDigits(0, 4) else { return .nan }
+                    year = y4
+                    idx = 4
+                }
+
+                var month: Int64 = 1
+                var day: Int64 = 1
+                if idx < len && p[idx] == 0x2D {
+                    guard let m = readDigits(idx + 1, 2), (1...12).contains(m) else { return .nan }
+                    month = m
+                    idx += 3
+                    if idx < len && p[idx] == 0x2D {
+                        guard let d = readDigits(idx + 1, 2), (1...31).contains(d) else { return .nan }
+                        day = d
+                        idx += 3
+                    }
+                }
+
+                // Date-only forms (YYYY, YYYY-MM, YYYY-MM-DD) are UTC midnight per ES spec
+                if idx == len {
+                    return Double(daysFromCivil(year: year, month: month, day: day)) * 86_400_000.0
+                }
+
+                // Time part: T or t followed by HH:mm[:ss[.sss...]][Z|±HH:mm]
+                guard p[idx] == 0x54 || p[idx] == 0x74 else { return .nan }
+                idx += 1
+                guard let hh = readDigits(idx, 2), idx + 2 < len, p[idx + 2] == 0x3A,
+                      let mm = readDigits(idx + 3, 2),
+                      (0...24).contains(hh), (0...59).contains(mm) else { return .nan }
+                idx += 5
+
+                var ss: Int64 = 0
+                var ms: Int64 = 0
+                if idx < len && p[idx] == 0x3A {
+                    guard let sVal = readDigits(idx + 1, 2), (0...59).contains(sVal) else { return .nan }
+                    ss = sVal
+                    idx += 3
+                    if idx < len && p[idx] == 0x2E {
+                        idx += 1
+                        var frac: Int64 = 0
+                        var digits = 0
+                        while idx < len && p[idx] >= 0x30 && p[idx] <= 0x39 {
+                            if digits < 3 {
+                                frac = frac * 10 + Int64(p[idx] - 0x30)
+                                digits += 1
+                            }
+                            idx += 1
+                        }
+                        if digits == 0 { return .nan }
+                        while digits < 3 { frac *= 10; digits += 1 }
+                        ms = frac
+                    }
+                }
+                if hh == 24 && (mm != 0 || ss != 0 || ms != 0) { return .nan }
+
+                // Timezone suffix
+                if idx < len {
+                    var tzOffsetMs: Int64 = 0
+                    if p[idx] == 0x5A || p[idx] == 0x7A { // Z / z
+                        idx += 1
+                    } else if p[idx] == 0x2B || p[idx] == 0x2D { // +HH:mm or -HH:mm (or ±HHmm)
+                        let sign: Int64 = (p[idx] == 0x2D) ? -1 : 1
+                        idx += 1
+                        guard let tzh = readDigits(idx, 2), (0...23).contains(tzh) else { return .nan }
+                        idx += 2
+                        if idx < len && p[idx] == 0x3A { idx += 1 }
+                        guard let tzm = readDigits(idx, 2), (0...59).contains(tzm) else { return .nan }
+                        idx += 2
+                        tzOffsetMs = sign * (tzh * 60 + tzm) * 60_000
+                    } else {
+                        return .nan
+                    }
+                    guard idx == len else { return .nan }
+                    let days = daysFromCivil(year: year, month: month, day: day)
+                    let utcMs = days * 86_400_000 + (hh * 3600 + mm * 60 + ss) * 1000 + ms - tzOffsetMs
+                    return Double(utcMs)
+                }
+
+                // Zone-less ISO date-time -> local timezone per ES spec
+                var comps = DateComponents()
+                comps.calendar = Calendar(identifier: .gregorian)
+                comps.timeZone = TimeZone.current
+                comps.year = Int(year); comps.month = Int(month); comps.day = Int(day)
+                comps.hour = Int(hh); comps.minute = Int(mm); comps.second = Int(ss)
+                if let dt = comps.calendar?.date(from: comps) {
+                    return floor(dt.timeIntervalSince1970 * 1000.0) + Double(ms)
+                }
+                return .nan
+            }
         }
 
         let dateCtor = try registerNativeFunction({ vm, _, _ in
@@ -1890,12 +2097,7 @@ extension JSVM {
                 }
                 let prim = try vm.toPrimitiveThrowing(v, hint: .default)
                 if prim.isString, let s = vm.readString(prim) {
-                    let fmt = ISO8601DateFormatter()
-                    fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                    if let d = fmt.date(from: s) { return try makeDateObj(vm, ms: floor(d.timeIntervalSince1970 * 1000.0)) }
-                    fmt.formatOptions = [.withInternetDateTime]
-                    if let d = fmt.date(from: s) { return try makeDateObj(vm, ms: floor(d.timeIntervalSince1970 * 1000.0)) }
-                    return try makeDateObj(vm, ms: .nan)
+                    return try makeDateObj(vm, ms: parseJSDateString(s))
                 }
                 let n = try vm.toNumberThrowing(prim)
                 return try makeDateObj(vm, ms: n)
@@ -1935,12 +2137,7 @@ extension JSVM {
         try defineBuiltin(dateCtor, name: "parse", value: try registerNativeFunction({ vm, _, args in
             guard let a0 = args.first else { return .nan }
             let s = try vm.toJSString(a0)
-            let fmt = ISO8601DateFormatter()
-            fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let d = fmt.date(from: s) { return .number(floor(d.timeIntervalSince1970 * 1000.0)) }
-            fmt.formatOptions = [.withInternetDateTime]
-            if let d = fmt.date(from: s) { return .number(floor(d.timeIntervalSince1970 * 1000.0)) }
-            return .nan
+            return .number(parseJSDateString(s))
         }, name: "parse", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(dateProtoVal, name: "constructor", value: dateCtor, attrs: .builtinMethod)

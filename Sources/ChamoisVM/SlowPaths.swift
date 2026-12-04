@@ -219,6 +219,25 @@ extension JSVM {
             }
         }
 
+        ops.getProtoProp = { state, receiverRaw, protoOff, localAtomId, outVal in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            let atomId = vm.resolveCurrentModuleAtom(localAtomId)
+            vm.hasPendingJSException = false
+            do {
+                let val = try vm.lookupPropertyWithReceiver(
+                    on: .object(HeapPtr32(unchecked: protoOff)),
+                    receiver: JSValue(raw: receiverRaw),
+                    atomId: atomId
+                )
+                vm.syncToC()
+                outVal!.pointee = val.raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
+        }
+
         ops.setProp = { state, objRaw, localAtomId, valRaw, ic in
             let vm = recoverVM(state)
             vm.syncFromC()
