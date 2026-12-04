@@ -226,6 +226,10 @@ public final class HeapCage {
     /// Allocate `byteCount` bytes in the nursery, running minor / major GC if needed.
     public func alloc(bytes: Int, roots: GCRootVisitor?) throws -> HeapPtr32 {
         guard !isPoisoned else { throw HeapError.outOfMemory }
+        guard bytes >= 0 && bytes <= Int(UInt32.max) - 16 else {
+            isPoisoned = true
+            throw HeapError.outOfMemory
+        }
         let sz = UInt32(align8(max(bytes, 8)))
 
         if gcStress, let roots {
@@ -267,6 +271,10 @@ public final class HeapCage {
     /// Allocate directly in old gen (used for long-lived prototypes and large arrays).
     public func allocOld(bytes: Int, roots: GCRootVisitor?) throws -> HeapPtr32 {
         guard !isPoisoned else { throw HeapError.outOfMemory }
+        guard bytes >= 0 && bytes <= Int(UInt32.max) - 16 else {
+            isPoisoned = true
+            throw HeapError.outOfMemory
+        }
         let sz = UInt32(align8(max(bytes, 8)))
         if oldPtr &+ sz > oldFromEnd {
             if let roots {

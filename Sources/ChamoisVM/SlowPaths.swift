@@ -245,6 +245,9 @@ extension JSVM {
                         let arrIdx = vm.pushTempRoot(obj)
                         let valIdx = vm.pushTempRoot(val)
                         defer { vm.popTempRoots(to: rootMark) }
+                        if vm.heap.rawPtr(vm.tempRoot(at: arrIdx).asPtr!).load(as: ChArrayCell.self).storage == 0 {
+                            return CH_DISPATCH_OOM
+                        }
                         while Int(vm.heap.rawPtr(vm.tempRoot(at: arrIdx).asPtr!).load(as: ChCellHeader.self).extra) <= idx {
                             try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: .undefined)
                         }

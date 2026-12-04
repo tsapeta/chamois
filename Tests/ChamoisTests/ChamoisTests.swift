@@ -1083,4 +1083,63 @@ struct ChamoisTests {
         #expect(aotStress.asNumber == interpStress.asNumber)
         #expect(stressVm.heap.minorGCs > 50)
     }
+
+    @Test("Prototype cycle guards, sparse large Array, accessor descriptors, and RangeError stack guard pass interpreter, AOT UBSan, and GC stress")
+    func testSafetyAndDescriptors() throws {
+        let script = """
+            // 1. Sparse large Array(2^32 - 1) does not OOM or trap
+            const big = new Array(4294967295);
+            if (big.length !== 4294967295) throw "biglen";
+            if (big[0] !== undefined) throw "big0";
+
+            // 2. Object.setPrototypeOf rejects cycles and immutable Object.prototype mutation
+            let threwImmutable = false;
+            try { Object.setPrototypeOf(Object.prototype, {}); } catch (e) { threwImmutable = (e instanceof TypeError); }
+            if (!threwImmutable) throw "immutable";
+
+            let threwCycle = false;
+            const a = {};
+            const b = Object.create(a);
+            try { Object.setPrototypeOf(a, b); } catch (e) { threwCycle = (e instanceof TypeError); }
+            if (!threwCycle) throw "cycle";
+
+            // 3. Object.getOwnPropertyDescriptor returns accessor descriptor without invoking getter
+            let getterHits = 0;
+            const accObj = {
+                get val() {
+                    getterHits++;
+                    const d = Object.getOwnPropertyDescriptor(accObj, "val");
+                    return typeof d.get === "function" ? 42 : -1;
+                }
+            };
+            const desc = Object.getOwnPropertyDescriptor(accObj, "val");
+            if (getterHits !== 0) throw "invoked";
+            if (typeof desc.get !== "function" || desc.set !== undefined || !desc.enumerable || !desc.configurable) throw "accdesc";
+            if (accObj.val !== 42 || getterHits !== 1) throw "accval";
+
+            const protoDesc = Object.getOwnPropertyDescriptor(Object.prototype, "__proto__");
+            if (typeof protoDesc.get !== "function" || typeof protoDesc.set !== "function" || protoDesc.enumerable) throw "protodesc";
+
+            // 4. Deep Swift-reentrant recursion throws RangeError cleanly
+            let threwStack = false;
+            function boom() { return boom.call(null); }
+            try { boom(); } catch (e) { threwStack = (e instanceof RangeError); }
+            if (!threwStack) throw "stack";
+
+            100;
+            """
+
+        let interpVal = try JSVM().evaluate(script)
+        #expect(interpVal.asNumber == 100.0)
+
+        let (aotVal, aotLib) = try JSVM().evaluateAOT(script, moduleName: "safety_desc_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVal.asNumber == 100.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVal.asNumber == 100.0)
+        #expect(stressVm.heap.minorGCs > 10)
+    }
 }

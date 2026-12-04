@@ -566,6 +566,9 @@ extension JSVM {
                     throw VMError.jsException("RangeError: Invalid array length")
                 }
                 let len = Int(n)
+                if len > 65536 {
+                    return try vm.allocSparseArray(length: UInt32(len))
+                }
                 let arr = try vm.allocArray(capacity: max(len, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
                 if len > 0, let ptr = arr.asPtr {
                     let ac = vm.heap.rawPtr(ptr).assumingMemoryBound(to: ChArrayCell.self)
@@ -618,6 +621,10 @@ extension JSVM {
             let len = Int(ac.pointee.header.extra)
             guard len > 0 else { return .undefined }
             let idx = len - 1
+            if ac.pointee.storage == 0 {
+                ac.pointee.header.extra = UInt32(idx)
+                return .undefined
+            }
             var out: UInt64 = CH_ETAG_UNDEFINED
             _ = ch_get_elem_fast(vm.statePtr, vm.statePtr.pointee.cageBase, thisVal.raw, JSValue.number(Double(idx)).raw, &out)
             ac.pointee.header.extra = UInt32(idx)
@@ -871,6 +878,7 @@ extension JSVM {
             let len = vm.getArrayLikeLength(thisVal)
             if len <= 1 { return thisVal }
             let ac = vm.heap.rawPtr(ptr).load(as: ChArrayCell.self)
+            guard ac.storage != 0 else { return thisVal }
             let stPtr = HeapPtr32(unchecked: ac.storage)
             if ac.header.aux == UInt16(CH_ELEM_PACKED_DOUBLE) {
                 let elems = vm.heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChDoubleArrayCell>.stride).assumingMemoryBound(to: Double.self)
@@ -1349,6 +1357,40 @@ extension JSVM {
             return .bool(false)
         })
 
+        let protoGetterFn: NativeFunction = { vm, thisVal, _ in
+            if thisVal.isUndefined || thisVal.isNull {
+                throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
+            }
+            return vm.getPrototypeOfValue(thisVal)
+        }
+        let protoSetterFn: NativeFunction = { vm, thisVal, args in
+            if thisVal.isUndefined || thisVal.isNull {
+                throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
+            }
+            let protoArg = args.isEmpty ? .undefined : args[0]
+            guard protoArg.isNull || protoArg.isObject || protoArg.isClosure else {
+                return .undefined
+            }
+            guard thisVal.isObject || thisVal.isClosure else {
+                return .undefined
+            }
+            if !vm.setProtoChecked(thisVal, protoArg) {
+                throw VMError.jsException("TypeError: Cyclic __proto__ value")
+            }
+            return .undefined
+        }
+        let protoGetterVal = try registerNativeFunction(protoGetterFn, name: "get __proto__", length: 0)
+        let protoSetterVal = try registerNativeFunction(protoSetterFn, name: "set __proto__", length: 1)
+        try defineAccessor(
+            on: objectProto,
+            name: "__proto__",
+            getter: protoGetterFn,
+            setter: protoSetterFn,
+            getterValue: protoGetterVal,
+            setterValue: protoSetterVal,
+            attrs: [.configurable]
+        )
+
         try setProperty(objCtor, atomId: internAtom("keys"), value: try registerNativeFunction { vm, _, args in
             guard let arg = args.first else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -1436,13 +1478,23 @@ extension JSVM {
             }
             return vm.getPrototypeOfValue(arg)
         })
-        try setProperty(objCtor, atomId: internAtom("setPrototypeOf"), value: try registerNativeFunction { vm, _, args in
-            guard args.count >= 2 else {
-                throw VMError.jsException("TypeError: Object.setPrototypeOf requires 2 arguments")
+        try setProperty(objCtor, atomId: internAtom("setPrototypeOf"), value: try registerNativeFunction({ vm, _, args in
+            let objArg = args.count > 0 ? args[0] : .undefined
+            let protoArg = args.count > 1 ? args[1] : .undefined
+            if objArg.isUndefined || objArg.isNull {
+                throw VMError.jsException("TypeError: Object.setPrototypeOf called on null or undefined")
             }
-            vm.setProto(args[0], args[1])
-            return args[0]
-        })
+            guard protoArg.isNull || protoArg.isObject || protoArg.isClosure else {
+                throw VMError.jsException("TypeError: Object prototype may only be an Object or null")
+            }
+            guard objArg.isObject || objArg.isClosure else {
+                return objArg
+            }
+            if !vm.setProtoChecked(objArg, protoArg) {
+                throw VMError.jsException("TypeError: Cyclic __proto__ value")
+            }
+            return objArg
+        }, name: "setPrototypeOf", length: 2))
         try setProperty(objCtor, atomId: internAtom("defineProperty"), value: try registerNativeFunction({ vm, _, args in
             guard args.count >= 3 else {
                 throw VMError.jsException("TypeError: Object.defineProperty requires 3 arguments")
@@ -1463,30 +1515,49 @@ extension JSVM {
             let existingAttrs = vm.getOwnPropertyAttrs(curTarget, key: keyStr)
             let hasGet = vm.hasPropertyIn(desc, key: "get")
             let hasSet = vm.hasPropertyIn(desc, key: "set")
-            let getter = hasGet ? try vm.getPropertyThrowing(desc, atomId: vm.internAtom("get")) : .undefined
-            let setter = hasSet ? try vm.getPropertyThrowing(desc, atomId: vm.internAtom("set")) : .undefined
-            if hasGet || hasSet {
-                if let cur = existingAttrs, !cur.contains(.configurable) {
-                    throw VMError.jsException("TypeError: Cannot redefine property: \(keyStr)")
-                }
-                if let ptr = vm.tempRoot(at: mark).asPtr {
-                    let gRoot = getter.isUndefined ? nil : vm.pinRoot(getter)
-                    let sRoot = setter.isUndefined ? nil : vm.pinRoot(setter)
-                    try vm.defineAccessor(
-                        on: ptr,
-                        name: keyStr,
-                        getter: gRoot.map { r in { vm2, tv, _ in try vm2.call(vm2.getRoot(r), thisVal: tv, args: []) } },
-                        setter: sRoot.map { r in { vm2, tv, a in try vm2.call(vm2.getRoot(r), thisVal: tv, args: Array(a)) } }
-                    )
-                }
-                return vm.tempRoot(at: mark)
-            }
             let hasValue = vm.hasPropertyIn(desc, key: "value")
             let hasWritable = vm.hasPropertyIn(desc, key: "writable")
             let hasEnum = vm.hasPropertyIn(desc, key: "enumerable")
             let hasConfig = vm.hasPropertyIn(desc, key: "configurable")
 
-            let newVal: JSValue? = hasValue ? try vm.getPropertyThrowing(desc, atomId: vm.internAtom("value")) : nil
+            if (hasGet || hasSet) && (hasValue || hasWritable) {
+                throw VMError.jsException("TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+            }
+
+            if hasGet || hasSet {
+                let getter = hasGet ? try vm.getPropertyThrowing(vm.tempRoot(at: descIdx), atomId: vm.internAtom("get")) : .undefined
+                let getIdx = vm.pushTempRoot(getter)
+                let setter = hasSet ? try vm.getPropertyThrowing(vm.tempRoot(at: descIdx), atomId: vm.internAtom("set")) : .undefined
+                let setIdx = vm.pushTempRoot(setter)
+                let gNow = vm.tempRoot(at: getIdx)
+                let sNow = vm.tempRoot(at: setIdx)
+                if hasGet && !gNow.isUndefined && !gNow.isClosure && !vm.isNativeFunction(gNow) {
+                    throw VMError.jsException("TypeError: Getter must be a function")
+                }
+                if hasSet && !sNow.isUndefined && !sNow.isClosure && !vm.isNativeFunction(sNow) {
+                    throw VMError.jsException("TypeError: Setter must be a function")
+                }
+                let dNow = vm.tempRoot(at: descIdx)
+                let reqEnum = hasEnum ? vm.isTruthy(try vm.getPropertyThrowing(dNow, atomId: vm.internAtom("enumerable"))) : nil
+                let reqConfig = hasConfig ? vm.isTruthy(try vm.getPropertyThrowing(dNow, atomId: vm.internAtom("configurable"))) : nil
+                if let cur = existingAttrs, !cur.contains(.configurable) {
+                    throw VMError.jsException("TypeError: Cannot redefine property: \(keyStr)")
+                }
+                var a: PropAttrs = existingAttrs ?? []
+                if let reqEnum { if reqEnum { a.insert(.enumerable) } else { a.remove(.enumerable) } }
+                if let reqConfig { if reqConfig { a.insert(.configurable) } else { a.remove(.configurable) } }
+                try vm.defineJSAccessor(
+                    on: vm.tempRoot(at: mark),
+                    name: keyStr,
+                    getter: hasGet ? vm.tempRoot(at: getIdx) : nil,
+                    setter: hasSet ? vm.tempRoot(at: setIdx) : nil,
+                    mergeExisting: existingAttrs != nil,
+                    attrs: a
+                )
+                return vm.tempRoot(at: mark)
+            }
+
+            let newVal: JSValue? = hasValue ? try vm.getPropertyThrowing(vm.tempRoot(at: descIdx), atomId: vm.internAtom("value")) : nil
             let newValIdx = newVal.map { vm.pushTempRoot($0) }
             let dNow = vm.tempRoot(at: descIdx)
             let reqWritable = hasWritable ? vm.isTruthy(try vm.getPropertyThrowing(dNow, atomId: vm.internAtom("writable"))) : nil
@@ -1508,9 +1579,10 @@ extension JSVM {
                             throw VMError.jsException("TypeError: Cannot redefine property: \(keyStr)")
                         }
                         if let newValIdx {
-                            let curVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr))
-                            if !vm.sameValue(curVal, vm.tempRoot(at: newValIdx)) {
-                                throw VMError.jsException("TypeError: Cannot redefine property: \(keyStr)")
+                            if case .data(let curVal, _) = try vm.getOwnPropertyDescriptorInfo(vm.tempRoot(at: mark), key: keyStr) {
+                                if !vm.sameValue(curVal, vm.tempRoot(at: newValIdx)) {
+                                    throw VMError.jsException("TypeError: Cannot redefine property: \(keyStr)")
+                                }
                             }
                         }
                     }
@@ -1538,16 +1610,30 @@ extension JSVM {
             let mark = vm.pushTempRoot(obj)
             let keyStr = args.count > 1 ? try vm.toJSString(args[1]) : "undefined"
             defer { vm.popTempRoots(to: mark) }
-            guard let attrs = vm.getOwnPropertyAttrs(vm.tempRoot(at: mark), key: keyStr) else { return .undefined }
-            let val = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr))
-            let valIdx = vm.pushTempRoot(val)
-            let descPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
-            let descIdx = vm.pushTempRoot(.object(descPtr))
-            try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: valIdx))
-            try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("writable"), value: .bool(attrs.contains(.writable)))
-            try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("enumerable"), value: .bool(attrs.contains(.enumerable)))
-            try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("configurable"), value: .bool(attrs.contains(.configurable)))
-            return vm.tempRoot(at: descIdx)
+            guard let info = try vm.getOwnPropertyDescriptorInfo(vm.tempRoot(at: mark), key: keyStr) else {
+                return .undefined
+            }
+            switch info {
+            case .data(let val, let attrs):
+                let valIdx = vm.pushTempRoot(val)
+                let descPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+                let descIdx = vm.pushTempRoot(.object(descPtr))
+                try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: valIdx))
+                try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("writable"), value: .bool(attrs.contains(.writable)))
+                try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("enumerable"), value: .bool(attrs.contains(.enumerable)))
+                try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("configurable"), value: .bool(attrs.contains(.configurable)))
+                return vm.tempRoot(at: descIdx)
+            case .accessor(let gVal, let sVal, let attrs):
+                let gIdx = vm.pushTempRoot(gVal)
+                let sIdx = vm.pushTempRoot(sVal)
+                let descPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+                let descIdx = vm.pushTempRoot(.object(descPtr))
+                try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("get"), value: vm.tempRoot(at: gIdx))
+                try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("set"), value: vm.tempRoot(at: sIdx))
+                try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("enumerable"), value: .bool(attrs.contains(.enumerable)))
+                try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("configurable"), value: .bool(attrs.contains(.configurable)))
+                return vm.tempRoot(at: descIdx)
+            }
         }, name: "getOwnPropertyDescriptor", length: 2))
         try setProperty(objCtor, atomId: internAtom("is"), value: try registerNativeFunction { vm, _, args in
             let a = args.count > 0 ? args[0] : .undefined
@@ -1742,17 +1828,15 @@ extension JSVM {
             let keyStr = try vm.toJSString(vm.tempRoot(at: keyIdx))
             let getter = vm.tempRoot(at: getIdx)
             let setter = vm.tempRoot(at: setIdx)
-            if let ptr = vm.tempRoot(at: mark).asPtr {
-                let gRoot = getter.isUndefined ? nil : vm.pinRoot(getter)
-                let sRoot = setter.isUndefined ? nil : vm.pinRoot(setter)
-                try vm.defineAccessor(
-                    on: ptr,
-                    name: keyStr,
-                    getter: gRoot.map { r in { vm2, tv, _ in try vm2.call(vm2.getRoot(r), thisVal: tv, args: []) } },
-                    setter: sRoot.map { r in { vm2, tv, a in try vm2.call(vm2.getRoot(r), thisVal: tv, args: Array(a)) } },
-                    mergeExisting: true
-                )
-            }
+            let attrs: PropAttrs = (args.count >= 5 && !vm.isTruthy(args[4])) ? [.configurable] : [.enumerable, .configurable]
+            try vm.defineJSAccessor(
+                on: vm.tempRoot(at: mark),
+                name: keyStr,
+                getter: getter.isUndefined ? nil : getter,
+                setter: setter.isUndefined ? nil : setter,
+                mergeExisting: true,
+                attrs: attrs
+            )
             return vm.tempRoot(at: mark)
         })
 

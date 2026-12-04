@@ -2060,6 +2060,24 @@ static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
         js_pop_stack(s);
         return js_puts(s, "[]", 2u);
     }
+    if (__builtin_expect(arr.storage == 0, 0)) {
+        if (len > 65536u) {
+            js_set_err(s, CH_JSON_ERR_OOM, "Out of memory");
+            js_pop_stack(s);
+            return 0;
+        }
+        if (!js_putc(s, '[')) { js_pop_stack(s); return 0; }
+        s->depth++;
+        for (uint32_t i = 0; i < len; i++) {
+            if (i > 0 && !js_putc(s, ',')) { s->depth--; js_pop_stack(s); return 0; }
+            if (s->spaceLen > 0 && !js_write_indent(s, s->depth)) { s->depth--; js_pop_stack(s); return 0; }
+            if (!js_puts(s, "null", 4u)) { s->depth--; js_pop_stack(s); return 0; }
+        }
+        s->depth--;
+        if (s->spaceLen > 0 && !js_write_indent(s, s->depth)) { js_pop_stack(s); return 0; }
+        js_pop_stack(s);
+        return js_putc(s, ']');
+    }
 
     if (!js_putc(s, '[')) { js_pop_stack(s); return 0; }
     s->depth++;
