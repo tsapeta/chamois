@@ -14,12 +14,12 @@ public enum TokenKind: Equatable, Sendable {
 
     // Punctuation
     case lParen, rParen, lBrace, rBrace, lBracket, rBracket
-    case comma, dot, semicolon, colon, question, arrow
+    case comma, dot, ellipsis, semicolon, colon, question, arrow
 
     // Operators
     case plus, minus, star, starStar, slash, percent
     case plusPlus, minusMinus
-    case assign, plusAssign, minusAssign, starAssign, slashAssign, percentAssign
+    case assign, plusAssign, minusAssign, starAssign, starStarAssign, slashAssign, percentAssign
     case bitAndAssign, bitOrAssign, bitXorAssign, shlAssign, shrAssign, ushrAssign
     case eq, neq, strictEq, strictNeq
     case lt, le, gt, ge
@@ -127,7 +127,13 @@ public struct Lexer {
             case 91: tokens.append(Token(kind: .lBracket, line: startLine, col: startCol))
             case 93: tokens.append(Token(kind: .rBracket, line: startLine, col: startCol))
             case 44: tokens.append(Token(kind: .comma, line: startLine, col: startCol))
-            case 46: tokens.append(Token(kind: .dot, line: startLine, col: startCol))
+            case 46: // '.' or '...'
+                if peek() == 46 && peek(1) == 46 {
+                    advance(); advance()
+                    tokens.append(Token(kind: .ellipsis, line: startLine, col: startCol))
+                } else {
+                    tokens.append(Token(kind: .dot, line: startLine, col: startCol))
+                }
             case 59: tokens.append(Token(kind: .semicolon, line: startLine, col: startCol))
             case 58: tokens.append(Token(kind: .colon, line: startLine, col: startCol))
             case 63: // '?'
@@ -142,7 +148,11 @@ public struct Lexer {
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .minusAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .minus, line: startLine, col: startCol)) }
             case 42: // '*'
-                if peek() == 42 { advance(); tokens.append(Token(kind: .starStar, line: startLine, col: startCol)) }
+                if peek() == 42 {
+                    advance()
+                    if peek() == 61 { advance(); tokens.append(Token(kind: .starStarAssign, line: startLine, col: startCol)) }
+                    else { tokens.append(Token(kind: .starStar, line: startLine, col: startCol)) }
+                }
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .starAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .star, line: startLine, col: startCol)) }
             case 47: // '/'

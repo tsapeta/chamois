@@ -4,6 +4,18 @@ public struct Parser {
     private let tokens: [Token]
     private var pos: Int = 0
     private var allowIn: Bool = true
+    private var tmpSeq: Int = 0
+
+    private mutating func freshTemp(_ prefix: String = "__ch_d") -> String {
+        tmpSeq += 1
+        return "\(prefix)\(tmpSeq)"
+    }
+
+    private indirect enum BindingPattern {
+        case ident(String)
+        case array([(BindingPattern?, Expr?)], rest: BindingPattern?)
+        case object([(keyExpr: Expr, staticKey: String?, target: BindingPattern, defaultExpr: Expr?)], rest: String?)
+    }
 
     public init(_ tokens: [Token]) {
         self.tokens = tokens
@@ -127,44 +139,220 @@ public struct Parser {
         return stmts
     }
 
+    private mutating func parseBindingPattern() throws -> BindingPattern {
+        if match(.lBracket) {
+            var elems: [(BindingPattern?, Expr?)] = []
+            var rest: BindingPattern? = nil
+            while current.kind != .rBracket && current.kind != .eof {
+                if match(.comma) {
+                    elems.append((nil, nil))
+                    continue
+                }
+                if match(.ellipsis) {
+                    rest = try parseBindingPattern()
+                    _ = match(.comma)
+                    break
+                }
+                let pat = try parseBindingPattern()
+                var def: Expr? = nil
+                if match(.assign) {
+                    def = try parseAssignment()
+                }
+                elems.append((pat, def))
+                if !match(.comma) { break }
+            }
+            try expect(.rBracket, "']'")
+            return .array(elems, rest: rest)
+        }
+        if match(.lBrace) {
+            var props: [(keyExpr: Expr, staticKey: String?, target: BindingPattern, defaultExpr: Expr?)] = []
+            var rest: String? = nil
+            while current.kind != .rBrace && current.kind != .eof {
+                if match(.ellipsis) {
+                    rest = try expectIdent("rest property name")
+                    _ = match(.comma)
+                    break
+                }
+                if match(.lBracket) {
+                    let keyExpr = try parseExpression()
+                    try expect(.rBracket, "']'")
+                    try expect(.colon, "':'")
+                    let target = try parseBindingPattern()
+                    var def: Expr? = nil
+                    if match(.assign) { def = try parseAssignment() }
+                    props.append((keyExpr, nil, target, def))
+                } else {
+                    let keyName = try parsePropertyName()
+                    let target: BindingPattern
+                    var def: Expr? = nil
+                    if match(.colon) {
+                        target = try parseBindingPattern()
+                        if match(.assign) { def = try parseAssignment() }
+                    } else {
+                        target = .ident(keyName)
+                        if match(.assign) { def = try parseAssignment() }
+                    }
+                    props.append((.string(keyName), keyName, target, def))
+                }
+                if !match(.comma) { break }
+            }
+            try expect(.rBrace, "'}'")
+            return .object(props, rest: rest)
+        }
+        return .ident(try expectIdent("variable name"))
+    }
+
+    private mutating func desugarBinding(_ pat: BindingPattern, from srcExpr: Expr, isDecl: Bool) -> [Stmt] {
+        switch pat {
+        case .ident(let name):
+            if isDecl {
+                return [.varDecl(name: name, initExpr: srcExpr)]
+            } else {
+                return [.expr(.assign(.identifier(name), .assign, srcExpr))]
+            }
+        case .array(let elems, let rest):
+            let tmp = freshTemp("__ch_arr")
+            var stmts: [Stmt] = [.varDecl(name: tmp, initExpr: srcExpr)]
+            let srcId = Expr.identifier(tmp)
+            for (i, (subPat, defExpr)) in elems.enumerated() {
+                guard let subPat else { continue }
+                let elemExpr = Expr.index(srcId, .number(Double(i)))
+                if let defExpr {
+                    let itemTmp = freshTemp("__ch_el")
+                    stmts.append(.varDecl(name: itemTmp, initExpr: elemExpr))
+                    let cond = Expr.binary(.strictEq, .identifier(itemTmp), .undefined)
+                    stmts.append(.ifStmt(cond: cond, thenBranch: .expr(.assign(.identifier(itemTmp), .assign, defExpr)), elseBranch: nil))
+                    stmts.append(contentsOf: desugarBinding(subPat, from: .identifier(itemTmp), isDecl: isDecl))
+                } else {
+                    stmts.append(contentsOf: desugarBinding(subPat, from: elemExpr, isDecl: isDecl))
+                }
+            }
+            if let rest {
+                let sliceCall = Expr.call(.identifier("__ch_slice"), [srcId, .number(Double(elems.count))])
+                stmts.append(contentsOf: desugarBinding(rest, from: sliceCall, isDecl: isDecl))
+            }
+            return stmts
+        case .object(let props, let rest):
+            let tmp = freshTemp("__ch_obj")
+            var stmts: [Stmt] = [.varDecl(name: tmp, initExpr: srcExpr)]
+            let srcId = Expr.identifier(tmp)
+            var excluded: [Expr] = []
+            for (keyExpr, staticKey, target, defExpr) in props {
+                let propExpr: Expr
+                if let sk = staticKey {
+                    propExpr = .member(srcId, sk)
+                    excluded.append(.string(sk))
+                } else {
+                    let kTmp = freshTemp("__ch_k")
+                    stmts.append(.varDecl(name: kTmp, initExpr: keyExpr))
+                    propExpr = .index(srcId, .identifier(kTmp))
+                    excluded.append(.identifier(kTmp))
+                }
+                if let defExpr {
+                    let valTmp = freshTemp("__ch_v")
+                    stmts.append(.varDecl(name: valTmp, initExpr: propExpr))
+                    let cond = Expr.binary(.strictEq, .identifier(valTmp), .undefined)
+                    stmts.append(.ifStmt(cond: cond, thenBranch: .expr(.assign(.identifier(valTmp), .assign, defExpr)), elseBranch: nil))
+                    stmts.append(contentsOf: desugarBinding(target, from: .identifier(valTmp), isDecl: isDecl))
+                } else {
+                    stmts.append(contentsOf: desugarBinding(target, from: propExpr, isDecl: isDecl))
+                }
+            }
+            if let rest {
+                let restCall = Expr.call(.identifier("__ch_obj_rest"), [srcId, .array(excluded)])
+                if isDecl {
+                    stmts.append(.varDecl(name: rest, initExpr: restCall))
+                } else {
+                    stmts.append(.expr(.assign(.identifier(rest), .assign, restCall)))
+                }
+            }
+            return stmts
+        }
+    }
+
     private mutating func parseVarDecl(consumeSemi: Bool) throws -> Stmt {
         advance() // let / const / var
         var decls: [Stmt] = []
         repeat {
-            let name = try expectIdent("variable name")
-            var initExpr: Expr? = nil
-            if match(.assign) {
-                initExpr = try parseAssignment()
+            if current.kind == .lBracket || current.kind == .lBrace {
+                let pat = try parseBindingPattern()
+                try expect(.assign, "'=' after destructuring pattern")
+                let initExpr = try parseAssignment()
+                decls.append(contentsOf: desugarBinding(pat, from: initExpr, isDecl: true))
+            } else {
+                let name = try expectIdent("variable name")
+                var initExpr: Expr? = nil
+                if match(.assign) {
+                    initExpr = try parseAssignment()
+                }
+                decls.append(.varDecl(name: name, initExpr: initExpr))
             }
-            decls.append(.varDecl(name: name, initExpr: initExpr))
         } while match(.comma)
         if consumeSemi { consumeOptionalSemicolon() }
         return decls.count == 1 ? decls[0] : .seq(decls)
     }
 
-    private mutating func parseParamList() throws -> [String] {
+    private mutating func parseParamList() throws -> (params: [String], restParam: String?, preamble: [Stmt]) {
         try expect(.lParen, "'('")
         var params: [String] = []
+        var restParam: String? = nil
+        var preamble: [Stmt] = []
         if current.kind != .rParen {
             repeat {
-                params.append(try expectIdent("parameter name"))
+                if current.kind == .rParen { break } // trailing comma
+                if match(.ellipsis) {
+                    if current.kind == .lBracket || current.kind == .lBrace {
+                        let pat = try parseBindingPattern()
+                        let rName = freshTemp("__ch_rest")
+                        restParam = rName
+                        preamble.append(contentsOf: desugarBinding(pat, from: .identifier(rName), isDecl: true))
+                    } else {
+                        restParam = try expectIdent("rest parameter name")
+                    }
+                    _ = match(.comma)
+                    break
+                }
+                if current.kind == .lBracket || current.kind == .lBrace {
+                    let pat = try parseBindingPattern()
+                    let pName = freshTemp("__ch_p")
+                    params.append(pName)
+                    if match(.assign) {
+                        let def = try parseAssignment()
+                        let cond = Expr.binary(.strictEq, .identifier(pName), .undefined)
+                        preamble.append(.ifStmt(cond: cond, thenBranch: .expr(.assign(.identifier(pName), .assign, def)), elseBranch: nil))
+                    }
+                    preamble.append(contentsOf: desugarBinding(pat, from: .identifier(pName), isDecl: true))
+                } else {
+                    let pName = try expectIdent("parameter name")
+                    params.append(pName)
+                    if match(.assign) {
+                        let def = try parseAssignment()
+                        let cond = Expr.binary(.strictEq, .identifier(pName), .undefined)
+                        preamble.append(.ifStmt(cond: cond, thenBranch: .expr(.assign(.identifier(pName), .assign, def)), elseBranch: nil))
+                    }
+                }
             } while match(.comma)
         }
         try expect(.rParen, "')'")
-        return params
+        return (params, restParam, preamble)
     }
 
     private mutating func parseFuncDecl() throws -> Stmt {
         advance() // function
         let name = try expectIdent("function name")
-        let params = try parseParamList()
-        let body = try parseBlock()
-        return .funcDecl(name: name, params: params, body: body)
+        let (params, restParam, preamble) = try parseParamList()
+        let body = preamble + (try parseBlock())
+        return .funcDecl(name: name, params: params, restParam: restParam, body: body)
     }
 
-    private mutating func parseClassDecl() throws -> Stmt {
-        advance() // class
-        let name = try expectIdent("class name")
+    private mutating func parseClassTail(requireName: Bool) throws -> (name: String?, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod]) {
+        var name: String? = nil
+        if requireName {
+            name = try expectIdent("class name")
+        } else if case .identifier(let s) = current.kind {
+            name = s
+            advance()
+        }
         var superClass: Expr? = nil
         if match(.kwExtends) {
             superClass = try parseCallOrMember(allowCall: false)
@@ -174,18 +362,49 @@ public struct Parser {
         var methods: [ClassMethod] = []
         while current.kind != .rBrace && current.kind != .eof {
             if match(.semicolon) { continue }
-            let mName = try expectIdent("method name")
-            let params = try parseParamList()
-            let body = try parseBlock()
-            let m = ClassMethod(name: mName, params: params, body: body)
-            if mName == "constructor" {
-                ctor = m
+            var isStatic = false
+            if case .identifier("static") = current.kind, peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon {
+                isStatic = true
+                advance()
+            }
+            // Skip `get` / `set` modifier before method name if followed by another property name
+            if case .identifier(let mod) = current.kind, (mod == "get" || mod == "set"),
+               peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon {
+                advance()
+            }
+            let mName: String
+            if match(.lBracket) {
+                _ = try parseExpression()
+                try expect(.rBracket, "']'")
+                mName = freshTemp("__ch_cm")
             } else {
-                methods.append(m)
+                mName = try parsePropertyName()
+            }
+            if current.kind == .lParen {
+                let (params, restParam, preamble) = try parseParamList()
+                let body = preamble + (try parseBlock())
+                let m = ClassMethod(name: mName, params: params, restParam: restParam, body: body, isStatic: isStatic)
+                if !isStatic && mName == "constructor" {
+                    ctor = m
+                } else {
+                    methods.append(m)
+                }
+            } else {
+                // Class field declaration: `x = expr;` or `x;`
+                if match(.assign) {
+                    _ = try parseAssignment()
+                }
+                consumeOptionalSemicolon()
             }
         }
         try expect(.rBrace, "'}'")
-        return .classDecl(name: name, superClass: superClass, constructor: ctor, methods: methods)
+        return (name, superClass, ctor, methods)
+    }
+
+    private mutating func parseClassDecl() throws -> Stmt {
+        advance() // class
+        let (name, superClass, ctor, methods) = try parseClassTail(requireName: true)
+        return .classDecl(name: name!, superClass: superClass, constructor: ctor, methods: methods)
     }
 
     private mutating func parseIfStmt() throws -> Stmt {
@@ -273,6 +492,25 @@ public struct Parser {
                         ? .forInStmt(isDecl: true, target: .identifier(name), iterable: iterable, body: body)
                         : .forOfStmt(isDecl: true, target: .identifier(name), iterable: iterable, body: body)
                 }
+                if next1 == .lBracket || next1 == .lBrace {
+                    let saved = pos
+                    advance() // let/const/var
+                    if let pat = try? parseBindingPattern(),
+                       (current.kind == .kwIn || current.kind == .identifier("of")) {
+                        let isIn = match(.kwIn)
+                        if !isIn { advance() } // 'of'
+                        let iterable = try parseExpression()
+                        try expect(.rParen, "')'")
+                        let body = try parseStatement()
+                        let tmp = freshTemp("__ch_for")
+                        let desugared = desugarBinding(pat, from: .identifier(tmp), isDecl: true)
+                        let wrappedBody = Stmt.block(desugared + [body])
+                        return isIn
+                            ? .forInStmt(isDecl: true, target: .identifier(tmp), iterable: iterable, body: wrappedBody)
+                            : .forOfStmt(isDecl: true, target: .identifier(tmp), iterable: iterable, body: wrappedBody)
+                    }
+                    pos = saved
+                }
                 let prevAllowIn = allowIn
                 allowIn = false
                 initStmt = try parseVarDecl(consumeSemi: false)
@@ -321,11 +559,19 @@ public struct Parser {
         var catchBody: [Stmt]? = nil
         var finallyBody: [Stmt]? = nil
         if match(.kwCatch) {
+            var catchPreamble: [Stmt] = []
             if match(.lParen) {
-                catchVar = try expectIdent("catch variable")
+                if current.kind == .lBracket || current.kind == .lBrace {
+                    let pat = try parseBindingPattern()
+                    let tmp = freshTemp("__ch_exc")
+                    catchVar = tmp
+                    catchPreamble = desugarBinding(pat, from: .identifier(tmp), isDecl: true)
+                } else {
+                    catchVar = try expectIdent("catch variable")
+                }
                 try expect(.rParen, "')'")
             }
-            catchBody = try parseBlock()
+            catchBody = catchPreamble + (try parseBlock())
         }
         if match(.kwFinally) {
             finallyBody = try parseBlock()
@@ -363,6 +609,7 @@ public struct Parser {
         case .plusAssign: op = .addAssign
         case .minusAssign: op = .subAssign
         case .starAssign: op = .mulAssign
+        case .starStarAssign: op = .expAssign
         case .slashAssign: op = .divAssign
         case .percentAssign: op = .modAssign
         case .bitAndAssign: op = .bitAndAssign
@@ -385,39 +632,46 @@ public struct Parser {
         let saved = pos
         if case .identifier(let p) = current.kind, peek(1).kind == .arrow {
             advance(); advance()
-            return try parseArrowBody(params: [p])
+            return try parseArrowBody(params: [p], restParam: nil, preamble: [])
         }
         if current.kind == .lParen {
-            advance()
-            var params: [String] = []
-            var valid = true
-            if current.kind != .rParen {
-                while true {
-                    if case .identifier(let p) = current.kind {
-                        params.append(p)
-                        advance()
-                        if !match(.comma) { break }
-                    } else {
-                        valid = false
+            // Scan ahead cheaply to find matching ')' followed by '=>' before committing to rich param parsing
+            var depth = 0
+            var scan = pos
+            var isArrowHeader = false
+            while scan < tokens.count {
+                let k = tokens[scan].kind
+                if k == .lParen { depth += 1 }
+                else if k == .rParen {
+                    depth -= 1
+                    if depth == 0 {
+                        if scan + 1 < tokens.count && tokens[scan + 1].kind == .arrow {
+                            isArrowHeader = true
+                        }
                         break
                     }
+                } else if k == .eof || k == .semicolon {
+                    break
                 }
+                scan += 1
             }
-            if valid && match(.rParen) && match(.arrow) {
-                return try parseArrowBody(params: params)
+            if isArrowHeader {
+                let (params, restParam, preamble) = try parseParamList()
+                try expect(.arrow, "'=>'")
+                return try parseArrowBody(params: params, restParam: restParam, preamble: preamble)
             }
             pos = saved
         }
         return nil
     }
 
-    private mutating func parseArrowBody(params: [String]) throws -> Expr {
+    private mutating func parseArrowBody(params: [String], restParam: String?, preamble: [Stmt]) throws -> Expr {
         if current.kind == .lBrace {
-            let body = try parseBlock()
-            return .functionExpr(name: nil, params: params, body: body, isArrow: true)
+            let body = preamble + (try parseBlock())
+            return .functionExpr(name: nil, params: params, restParam: restParam, body: body, isArrow: true)
         } else {
             let expr = try parseAssignment()
-            return .functionExpr(name: nil, params: params, body: [.returnStmt(expr)], isArrow: true)
+            return .functionExpr(name: nil, params: params, restParam: restParam, body: preamble + [.returnStmt(expr)], isArrow: true)
         }
     }
 
@@ -594,7 +848,11 @@ public struct Parser {
                 if current.kind != .rParen {
                     repeat {
                         if current.kind == .rParen { break } // trailing comma
-                        args.append(try parseAssignment())
+                        if match(.ellipsis) {
+                            args.append(.spread(try parseAssignment()))
+                        } else {
+                            args.append(try parseAssignment())
+                        }
                     } while match(.comma)
                 }
                 try expect(.rParen, "')'")
@@ -682,7 +940,11 @@ public struct Parser {
             if current.kind != .rParen {
                 repeat {
                     if current.kind == .rParen { break }
-                    args.append(try parseAssignment())
+                    if match(.ellipsis) {
+                        args.append(.spread(try parseAssignment()))
+                    } else {
+                        args.append(try parseAssignment())
+                    }
                 } while match(.comma)
             }
             try expect(.rParen, "')'")
@@ -705,33 +967,99 @@ public struct Parser {
                         elems.append(.undefined) // elision [,]
                         continue
                     }
-                    elems.append(try parseAssignment())
+                    if match(.ellipsis) {
+                        elems.append(.spread(try parseAssignment()))
+                    } else {
+                        elems.append(try parseAssignment())
+                    }
                 } while match(.comma)
             }
             try expect(.rBracket, "']'")
             return .array(elems)
         case .lBrace:
             advance()
-            var entries: [(String, Expr)] = []
+            var staticEntries: [(String, Expr)] = []
+            var richItems: [ObjectPropItem] = []
+            var isRich = false
+            func promoteToRich() {
+                if !isRich {
+                    isRich = true
+                    for (k, v) in staticEntries {
+                        richItems.append(.staticProp(k, v))
+                    }
+                }
+            }
             if current.kind != .rBrace {
                 repeat {
                     if current.kind == .rBrace { break } // trailing comma
+                    if match(.ellipsis) {
+                        promoteToRich()
+                        richItems.append(.spread(try parseAssignment()))
+                        continue
+                    }
+                    // Getter / Setter shorthand: `{ get foo() { ... }, set foo(v) { ... } }`
+                    if case .identifier(let accKind) = current.kind,
+                       (accKind == "get" || accKind == "set"),
+                       peek(1).kind != .colon && peek(1).kind != .lParen && peek(1).kind != .comma && peek(1).kind != .rBrace {
+                        advance()
+                        promoteToRich()
+                        let keyExpr: Expr
+                        let fnName: String
+                        if match(.lBracket) {
+                            keyExpr = try parseExpression()
+                            try expect(.rBracket, "']'")
+                            fnName = accKind
+                        } else {
+                            let k = try parsePropertyName()
+                            keyExpr = .string(k)
+                            fnName = "\(accKind) \(k)"
+                        }
+                        let (params, restParam, preamble) = try parseParamList()
+                        let body = preamble + (try parseBlock())
+                        let fnExpr = Expr.functionExpr(name: fnName, params: params, restParam: restParam, body: body)
+                        if accKind == "get" {
+                            richItems.append(.getter(keyExpr, fnExpr))
+                        } else {
+                            richItems.append(.setter(keyExpr, fnExpr))
+                        }
+                        continue
+                    }
+                    if match(.lBracket) {
+                        promoteToRich()
+                        let keyExpr = try parseExpression()
+                        try expect(.rBracket, "']'")
+                        if current.kind == .lParen {
+                            let (params, restParam, preamble) = try parseParamList()
+                            let body = preamble + (try parseBlock())
+                            richItems.append(.computedProp(keyExpr, .functionExpr(name: nil, params: params, restParam: restParam, body: body)))
+                        } else {
+                            try expect(.colon, "':'")
+                            let val = try parseAssignment()
+                            richItems.append(.computedProp(keyExpr, val))
+                        }
+                        continue
+                    }
                     let key = try parsePropertyName()
+                    let valExpr: Expr
                     if current.kind == .lParen {
                         // Object method shorthand: `{ m(a, b) { ... } }`
-                        let params = try parseParamList()
-                        let body = try parseBlock()
-                        entries.append((key, .functionExpr(name: key, params: params, body: body)))
+                        let (params, restParam, preamble) = try parseParamList()
+                        let body = preamble + (try parseBlock())
+                        valExpr = .functionExpr(name: key, params: params, restParam: restParam, body: body)
                     } else if match(.colon) {
-                        let val = try parseAssignment()
-                        entries.append((key, val))
+                        valExpr = try parseAssignment()
                     } else {
-                        entries.append((key, .identifier(key)))
+                        valExpr = .identifier(key)
+                    }
+                    if isRich {
+                        richItems.append(.staticProp(key, valExpr))
+                    } else {
+                        staticEntries.append((key, valExpr))
                     }
                 } while match(.comma)
             }
             try expect(.rBrace, "'}'")
-            return .object(entries)
+            return isRich ? .objectRich(richItems) : .object(staticEntries)
         case .kwFunction:
             advance()
             var name: String? = nil
@@ -739,9 +1067,13 @@ public struct Parser {
                 name = s
                 advance()
             }
-            let params = try parseParamList()
-            let body = try parseBlock()
-            return .functionExpr(name: name, params: params, body: body)
+            let (params, restParam, preamble) = try parseParamList()
+            let body = preamble + (try parseBlock())
+            return .functionExpr(name: name, params: params, restParam: restParam, body: body)
+        case .kwClass:
+            advance()
+            let (name, superClass, ctor, methods) = try parseClassTail(requireName: false)
+            return .classExpr(name: name, superClass: superClass, constructor: ctor, methods: methods)
         case .kwNew:
             advance()
             let callee = try parseCallOrMember(allowCall: false)
@@ -750,7 +1082,11 @@ public struct Parser {
                 if current.kind != .rParen {
                     repeat {
                         if current.kind == .rParen { break }
-                        args.append(try parseAssignment())
+                        if match(.ellipsis) {
+                            args.append(.spread(try parseAssignment()))
+                        } else {
+                            args.append(try parseAssignment())
+                        }
                     } while match(.comma)
                 }
                 try expect(.rParen, "')'")

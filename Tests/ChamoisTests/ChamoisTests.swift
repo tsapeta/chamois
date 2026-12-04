@@ -886,4 +886,86 @@ struct ChamoisTests {
         #expect(stressVal.asNumber == 100.0)
         #expect(stressVm.heap.minorGCs > 10)
     }
+
+    @Test("ES Phase 2 (arguments, property descriptors, destructuring, rest/default params, spread, class expr, JSON.rawJSON) passes interpreter, AOT UBSan, and GC stress")
+    func testESPhase2Conformance() throws {
+        let script = """
+            // 1. arguments object & lexical arrow capture
+            function argSum(a) {
+                const arrow = () => arguments.length;
+                let total = 0;
+                for (let i = 0; i < arguments.length; i++) total += arguments[i];
+                return total * 10 + arrow();
+            }
+            if (argSum(1, 2, 3, 4) !== 104) throw "arguments";
+            if (Object.prototype.toString.call((function() { return arguments; })()) !== "[object Arguments]") throw "argtag";
+
+            // 2. Rest & default parameters
+            function mix(a = 10, b = a + 5, ...rest) {
+                return a + b + rest.length;
+            }
+            if (mix() !== 25 || mix(2, undefined, 9, 8) !== 11) throw "params";
+
+            // 3. Array & object destructuring (decl, params, assignment, for-of)
+            const [first, , third = 30, ...tail] = [1, 2, undefined, 4, 5];
+            if (first !== 1 || third !== 30 || tail.length !== 2 || tail[1] !== 5) throw "arrdestr";
+            const { x, y: renamed = 99, ...objRest } = { x: 7, z: 8 };
+            if (x !== 7 || renamed !== 99 || objRest.z !== 8 || ("x" in objRest)) throw "objdestr";
+            let swA = 1, swB = 2;
+            [swA, swB] = [swB, swA];
+            if (swA !== 2 || swB !== 1) throw "swap";
+            let pairSum = 0;
+            for (const [k, v] of [[1, 10], [2, 20]]) pairSum += k + v;
+            if (pairSum !== 33) throw "forofdestr";
+
+            // 4. Spread in arrays & calls, computed properties, object getters/setters, class expressions
+            const merged = [0, ...[1, 2], 3];
+            if (merged.length !== 4 || Math.max(...merged) !== 3) throw "spread";
+            const keyName = "dyn";
+            let backing = 5;
+            const rich = { [keyName]: 42, get v() { return backing; }, set v(n) { backing = n * 2; } };
+            rich.v = 6;
+            if (rich.dyn !== 42 || rich.v !== 12) throw "richobj";
+            const Box = class {
+                static kind() { return "box"; }
+                constructor(v = 3) { this.v = v; }
+                getVal() { return this.v; }
+            };
+            if (Box.kind() !== "box" || new Box().getVal() !== 3 || new Box(9).getVal() !== 9) throw "classexpr";
+
+            // 5. Property descriptors, builtin attrs, Symbol.toStringTag, Math.f16round/sumPrecise
+            const piDesc = Object.getOwnPropertyDescriptor(Math, "PI");
+            if (piDesc.writable || piDesc.enumerable || piDesc.configurable) throw "pidesc";
+            const absName = Object.getOwnPropertyDescriptor(Math.abs, "name");
+            if (absName.value !== "abs" || absName.writable || absName.enumerable || !absName.configurable) throw "fnmeta";
+            if (Math[Symbol.toStringTag] !== "Math" || Object.prototype.toString.call(Math) !== "[object Math]") throw "tag";
+            if (Math.f16round(1.5) !== 1.5 || Math.sumPrecise([1e20, 0.1, -1e20]) !== 0.1) throw "math2025";
+
+            // 6. Boxed wrapper objects & JSON.rawJSON / isRawJSON
+            const sObj = new String("abc");
+            const nObj = new Number(42);
+            const bObj = new Boolean(false);
+            const jw = JSON.stringify([sObj, nObj, bObj]);
+            if (typeof sObj !== "object" || sObj.valueOf() !== "abc" || jw !== '["abc",42,false]') throw "wrappers:" + typeof sObj + ":" + sObj.valueOf() + ":" + jw;
+            const raw = JSON.rawJSON("12345678901234567890");
+            if (!JSON.isRawJSON(raw) || JSON.isRawJSON({}) || JSON.stringify({ n: raw }) !== '{"n":12345678901234567890}') throw "rawjson";
+
+            200;
+            """
+
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script)
+        #expect(interpVal.asNumber == 200.0)
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        _ = aotLib
+        #expect(aotVal.asNumber == 200.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVal.asNumber == 200.0)
+        #expect(stressVm.heap.minorGCs > 10)
+    }
 }

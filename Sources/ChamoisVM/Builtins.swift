@@ -1666,6 +1666,95 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         })
+        try setGlobal("__ch_slice", try registerNativeFunction { vm, _, args in
+            guard let src = args.first else {
+                return try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            }
+            let start = args.count > 1 ? max(Int(vm.toNumber(args[1])), 0) : 0
+            let mark = vm.pushTempRoot(src)
+            let len = vm.getArrayLikeLength(src)
+            let count = max(len - start, 0)
+            let outArr = try vm.allocArray(capacity: count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let outIdx = vm.pushTempRoot(outArr)
+            defer { vm.popTempRoots(to: mark) }
+            if start < len {
+                for i in start..<len {
+                    let el = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: el)
+                }
+            }
+            return vm.tempRoot(at: outIdx)
+        })
+        try setGlobal("__ch_spread_into", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let srcIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: mark) }
+            let src = vm.tempRoot(at: srcIdx)
+            if src.isUndefined || src.isNull {
+                throw VMError.jsException("TypeError: Cannot spread null or undefined")
+            }
+            let len = vm.getArrayLikeLength(src)
+            for i in 0..<len {
+                let el = vm.getIndexedElement(vm.tempRoot(at: srcIdx), index: i)
+                try vm.arrayPush(arrayVal: vm.tempRoot(at: mark), element: el)
+            }
+            return vm.tempRoot(at: mark)
+        })
+        try setGlobal("__ch_obj_rest", try registerNativeFunction { vm, _, args in
+            guard let src = args.first, !src.isUndefined && !src.isNull else {
+                throw VMError.jsException("TypeError: Cannot destructure null or undefined")
+            }
+            let mark = vm.pushTempRoot(src)
+            let exclIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
+            let outPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+            let outIdx = vm.pushTempRoot(.object(outPtr))
+            defer { vm.popTempRoots(to: mark) }
+            var excluded: Set<String> = []
+            if exclIdx >= 0 {
+                let exclArr = vm.tempRoot(at: exclIdx)
+                let elen = vm.getArrayLikeLength(exclArr)
+                for i in 0..<elen {
+                    let k = vm.getIndexedElement(vm.tempRoot(at: exclIdx), index: i)
+                    excluded.insert(try vm.toJSString(k))
+                }
+            }
+            let keysArr = try vm.ownPropertyNamesArray(vm.tempRoot(at: mark), onlyEnumerable: true)
+            let keysIdx = vm.pushTempRoot(keysArr)
+            let klen = vm.getArrayLikeLength(keysArr)
+            for i in 0..<klen {
+                let kVal = vm.getIndexedElement(vm.tempRoot(at: keysIdx), index: i)
+                if let ks = vm.readString(kVal), !excluded.contains(ks) {
+                    let atom = vm.internAtom(ks)
+                    let v = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: atom)
+                    try vm.setProperty(vm.tempRoot(at: outIdx), atomId: atom, value: v)
+                }
+            }
+            return vm.tempRoot(at: outIdx)
+        })
+        try setGlobal("__ch_def_accessor", try registerNativeFunction { vm, _, args in
+            guard args.count >= 4 else { return .undefined }
+            let mark = vm.pushTempRoot(args[0])
+            let keyIdx = vm.pushTempRoot(args[1])
+            let getIdx = vm.pushTempRoot(args[2])
+            let setIdx = vm.pushTempRoot(args[3])
+            defer { vm.popTempRoots(to: mark) }
+            let keyStr = try vm.toJSString(vm.tempRoot(at: keyIdx))
+            let getter = vm.tempRoot(at: getIdx)
+            let setter = vm.tempRoot(at: setIdx)
+            if let ptr = vm.tempRoot(at: mark).asPtr {
+                let gRoot = getter.isUndefined ? nil : vm.pinRoot(getter)
+                let sRoot = setter.isUndefined ? nil : vm.pinRoot(setter)
+                try vm.defineAccessor(
+                    on: ptr,
+                    name: keyStr,
+                    getter: gRoot.map { r in { vm2, tv, _ in try vm2.call(vm2.getRoot(r), thisVal: tv, args: []) } },
+                    setter: sRoot.map { r in { vm2, tv, a in try vm2.call(vm2.getRoot(r), thisVal: tv, args: Array(a)) } },
+                    mergeExisting: true
+                )
+            }
+            return vm.tempRoot(at: mark)
+        })
 
         // 13. Symbol (well-known symbols for toStringTag, iterator, toPrimitive)
         var nextSymId = 1
