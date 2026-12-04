@@ -604,9 +604,9 @@ extension JSVM {
         try setGlobal("console", consoleObj)
 
         // 5. ArrayBuffer & TypedArray constructors
-        func safeTypedLength(_ arg: JSValue?) throws -> Int {
+        func safeTypedLength(_ vm: JSVM, _ arg: JSValue?) throws -> Int {
             guard let arg else { return 0 }
-            let n = toNumber(arg)
+            let n = vm.toNumber(arg)
             if n.isNaN || n == 0.0 { return 0 }
             if !n.isFinite || n < 0 || n > Double(1 << 26) {
                 throw VMError.jsException("RangeError: Invalid typed array length")
@@ -615,7 +615,7 @@ extension JSVM {
         }
 
         try setGlobal("ArrayBuffer", try registerNativeFunction({ vm, _, args in
-            let len = try safeTypedLength(args.first)
+            let len = try safeTypedLength(vm, args.first)
             return try vm.allocArrayBuffer(byteLength: len)
         }, name: "ArrayBuffer", length: 1, isConstructor: true))
 
@@ -1103,11 +1103,11 @@ extension JSVM {
         }, name: "valueOf", length: 0), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "charCodeAt", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.charCodeAt called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let units = Array(s.utf16)
+            let curThis = vm.tempRoot(at: mark)
+            let units: [UInt16] = curThis.isString ? vm.readStringUTF16(curThis) : Array(try vm.toJSString(curThis).utf16)
             let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let idx = idxD.isNaN ? 0 : safeBoundedInt(idxD, min: -1, max: units.count)
             guard idx >= 0 && idx < units.count else { return .nan }
@@ -1115,15 +1115,18 @@ extension JSVM {
         }, name: "charCodeAt", length: 1), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "charAt", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.charAt called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let units = Array(s.utf16)
+            let curThis = vm.tempRoot(at: mark)
+            let units: [UInt16] = curThis.isString ? vm.readStringUTF16(curThis) : Array(try vm.toJSString(curThis).utf16)
             let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let idx = idxD.isNaN ? 0 : safeBoundedInt(idxD, min: -1, max: units.count)
             guard idx >= 0 && idx < units.count else { return try vm.allocString("") }
-            return try vm.allocString(String(decoding: [units[idx]], as: UTF16.self))
+            var u = units[idx]
+            return try withUnsafePointer(to: &u) { ptr in
+                try vm.allocStringFromUTF16(ptr, count: 1)
+            }
         }, name: "charAt", length: 1), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "slice", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.slice called on null or undefined") }
@@ -2470,10 +2473,14 @@ extension JSVM {
             let outIdx = pushTempRoot(out)
             defer { popTempRoots(to: akIdx) }
             let len = getArrayLikeLength(tempRoot(at: akIdx))
+            var seen = Set<String>()
+            seen.reserveCapacity(len)
             for i in 0..<len {
                 let k = getIndexedElement(tempRoot(at: akIdx), index: i)
-                if k.isString {
-                    try arrayPush(arrayVal: tempRoot(at: outIdx), element: k)
+                if k.isString, let s = readString(k) {
+                    if seen.insert(s).inserted {
+                        try arrayPush(arrayVal: tempRoot(at: outIdx), element: k)
+                    }
                 }
             }
             return tempRoot(at: outIdx)

@@ -2385,4 +2385,709 @@ extension JSVM {
             return Self.decodeWTF8ToUTF16(bytes)
         }
     }
+
+    // MARK: - JSI Bridge Helpers
+
+    private func jsiRecordError(_ error: Error) -> Int32 {
+        if case VMError.outOfMemory = error { return CH_DISPATCH_OOM }
+        if case HeapError.outOfMemory = error { return CH_DISPATCH_OOM }
+        if case VMError.jsException(let msg) = error {
+            if hasPendingJSException {
+                hasPendingJSException = false
+                return CH_DISPATCH_THROW
+            }
+            if let errObj = try? makeErrorFromExceptionMessage(msg) {
+                statePtr.pointee.exception = errObj.raw
+            } else {
+                statePtr.pointee.exception = CH_ETAG_UNDEFINED
+            }
+            return CH_DISPATCH_THROW
+        }
+        if let errObj = try? makeError(name: "Error", message: String(describing: error)) {
+            statePtr.pointee.exception = errObj.raw
+        } else {
+            statePtr.pointee.exception = CH_ETAG_UNDEFINED
+        }
+        return CH_DISPATCH_THROW
+    }
+
+    @inline(__always)
+    private func jsiCapture<T>(_ body: () throws -> T) -> (status: Int32, value: T?) {
+        withBoundary {
+            syncFromC()
+            hasPendingJSException = false
+            do {
+                let v = try body()
+                syncToC()
+                return (CH_DISPATCH_OK, v)
+            } catch {
+                let st = jsiRecordError(error)
+                syncToC()
+                return (st, nil)
+            }
+        }
+    }
+
+    public func jsiRunLoadedModule(_ loaded: LoadedModule) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture { try run(loaded) }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiDrainMicrotasks(maxTasks: Int) -> (status: Int32, done: Bool) {
+        let (st, done) = jsiCapture { try drainMicrotasks(maxTasks: maxTasks) }
+        return (st, done ?? false)
+    }
+
+    public func jsiInternAtom(utf8: UnsafeBufferPointer<UInt8>) -> UInt32 {
+        withBoundary {
+            if utf8.isEmpty { return internAtom("") }
+            return internAtom(String(decoding: utf8, as: UTF8.self))
+        }
+    }
+
+    public func jsiInternAtom(utf16: UnsafeBufferPointer<UInt16>) -> UInt32 {
+        withBoundary {
+            if utf16.isEmpty { return internAtom("") }
+            return internAtom(String(decoding: utf16, as: UTF16.self))
+        }
+    }
+
+    public func jsiInternAtom(fromString val: JSValue) -> UInt32 {
+        withBoundary {
+            syncFromC()
+            guard let s = readString(val) else { return internAtom("") }
+            return internAtom(s)
+        }
+    }
+
+    public func jsiInternAtom(fromSymbol val: JSValue) -> UInt32 {
+        withBoundary {
+            syncFromC()
+            if let atom = symbolAtomId(val) { return atom }
+            return internAtom("")
+        }
+    }
+
+    public func jsiReadAtomUTF8(_ atomId: UInt32) -> String {
+        withBoundary {
+            let name = atomName(atomId)
+            if name.hasPrefix(JSVM.symPrefix) {
+                if let sym = lookupSymbolByAtomId(atomId) {
+                    return symbolDescription(sym) ?? ""
+                }
+            }
+            return name
+        }
+    }
+
+    public func jsiReadAtomUTF16(_ atomId: UInt32) -> [UInt16] {
+        Array(jsiReadAtomUTF8(atomId).utf16)
+    }
+
+    public func jsiSymbolToString(_ symVal: JSValue) -> String {
+        withBoundary {
+            syncFromC()
+            let desc = symbolDescription(symVal) ?? ""
+            return "Symbol(\(desc))"
+        }
+    }
+
+    public func jsiBigIntToString(_ biVal: JSValue, radix: Int32) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            let r = Int(radix)
+            guard r >= 2 && r <= 36 else {
+                throw VMError.jsException("RangeError: toString() radix must be between 2 and 36")
+            }
+            let s = bigIntToString(biVal, radix: r)
+            return try allocString(s)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiJsonParse(utf8: UnsafeBufferPointer<UInt8>) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            let strVal = try allocStringInline(bytes: utf8)
+            return try jsonParse(strVal)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiAllocObject() -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            let ptr = try allocObjectCell(inlineCap: 4)
+            return JSValue.object(ptr)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiAllocObjectWithProto(_ protoVal: JSValue) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            let protoPtr: HeapPtr32
+            if protoVal.isNull {
+                protoPtr = .null
+            } else if protoVal.isObject || protoVal.isClosure, let p = protoVal.asPtr, !p.isNull {
+                protoPtr = p
+            } else {
+                throw VMError.jsException("TypeError: Object prototype may only be an Object or null")
+            }
+            let objPtr = try allocObjectCell(inlineCap: 4, proto: protoPtr)
+            return JSValue.object(objPtr)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiSetPrototypeOf(_ objVal: JSValue, _ protoVal: JSValue) -> Int32 {
+        let (st, _) = jsiCapture {
+            guard protoVal.isNull || protoVal.isObject || protoVal.isClosure else {
+                throw VMError.jsException("TypeError: Object prototype may only be an Object or null")
+            }
+            if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_PROXY {
+                    let ok = try proxySetPrototypeOf(proxy: objVal, proto: protoVal)
+                    if !ok {
+                        throw VMError.jsException("TypeError: 'setPrototypeOf' on proxy: trap returned falsish")
+                    }
+                    return
+                }
+            }
+            if !setProtoChecked(objVal, protoVal) {
+                throw VMError.jsException("TypeError: Cyclic __proto__ value or non-extensible object")
+            }
+        }
+        return st
+    }
+
+    public func jsiGetPrototypeOf(_ objVal: JSValue) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_PROXY {
+                    return try proxyGetPrototypeOf(proxy: objVal)
+                }
+            }
+            return getPrototypeOfValue(objVal)
+        }
+        return (st, val ?? .null)
+    }
+
+    public func jsiGetProperty(_ objVal: JSValue, atomId: UInt32) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            try getPropertyThrowing(objVal, atomId: atomId)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiGetProperty(_ objVal: JSValue, nameVal: JSValue) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            let mark = tempRoots.count
+            let objIdx = pushTempRoot(objVal)
+            let nameIdx = pushTempRoot(nameVal)
+            defer { popTempRoots(to: mark) }
+            let atom = try toPropertyAtom(tempRoot(at: nameIdx))
+            return try getPropertyThrowing(tempRoot(at: objIdx), atomId: atom)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiHasProperty(_ objVal: JSValue, atomId: UInt32) -> (status: Int32, has: Bool) {
+        let (st, val) = jsiCapture {
+            if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_PROXY {
+                    return try proxyHas(proxy: objVal, key: atomName(atomId))
+                }
+            }
+            return hasPropertyAtom(objVal, atomId: atomId)
+        }
+        return (st, val ?? false)
+    }
+
+    public func jsiHasProperty(_ objVal: JSValue, nameVal: JSValue) -> (status: Int32, has: Bool) {
+        let (st, val) = jsiCapture {
+            let mark = tempRoots.count
+            let objIdx = pushTempRoot(objVal)
+            let nameIdx = pushTempRoot(nameVal)
+            defer { popTempRoots(to: mark) }
+            let atom = try toPropertyAtom(tempRoot(at: nameIdx))
+            let curObj = tempRoot(at: objIdx)
+            if curObj.isObject, let ptr = curObj.asPtr, !ptr.isNull {
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_PROXY {
+                    return try proxyHas(proxy: curObj, key: atomName(atom))
+                }
+            }
+            return hasPropertyAtom(curObj, atomId: atom)
+        }
+        return (st, val ?? false)
+    }
+
+    public func jsiSetProperty(_ objVal: JSValue, atomId: UInt32, value: JSValue) -> Int32 {
+        let (st, _) = jsiCapture {
+            try setProperty(objVal, atomId: atomId, value: value, strict: true)
+        }
+        return st
+    }
+
+    public func jsiSetProperty(_ objVal: JSValue, nameVal: JSValue, value: JSValue) -> Int32 {
+        let (st, _) = jsiCapture {
+            let mark = tempRoots.count
+            let objIdx = pushTempRoot(objVal)
+            let nameIdx = pushTempRoot(nameVal)
+            let valIdx = pushTempRoot(value)
+            defer { popTempRoots(to: mark) }
+            let atom = try toPropertyAtom(tempRoot(at: nameIdx))
+            try setProperty(tempRoot(at: objIdx), atomId: atom, value: tempRoot(at: valIdx), strict: true)
+        }
+        return st
+    }
+
+    public func jsiDeleteProperty(_ objVal: JSValue, atomId: UInt32) -> Int32 {
+        let (st, _) = jsiCapture {
+            if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_PROXY {
+                    let ok = try proxyDeleteProperty(proxy: objVal, atomId: atomId)
+                    if !ok {
+                        throw VMError.jsException("TypeError: Failed to delete property")
+                    }
+                    return
+                }
+            }
+            if !deleteProperty(objVal, atomId: atomId) {
+                throw VMError.jsException("TypeError: Failed to delete property")
+            }
+        }
+        return st
+    }
+
+    public func jsiDeleteProperty(_ objVal: JSValue, nameVal: JSValue) -> Int32 {
+        let (st, _) = jsiCapture {
+            let mark = tempRoots.count
+            let objIdx = pushTempRoot(objVal)
+            let nameIdx = pushTempRoot(nameVal)
+            defer { popTempRoots(to: mark) }
+            let atom = try toPropertyAtom(tempRoot(at: nameIdx))
+            let curObj = tempRoot(at: objIdx)
+            if curObj.isObject, let ptr = curObj.asPtr, !ptr.isNull {
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_PROXY {
+                    let ok = try proxyDeleteProperty(proxy: curObj, atomId: atom)
+                    if !ok {
+                        throw VMError.jsException("TypeError: Failed to delete property")
+                    }
+                    return
+                }
+            }
+            if !deleteProperty(curObj, atomId: atom) {
+                throw VMError.jsException("TypeError: Failed to delete property")
+            }
+        }
+        return st
+    }
+
+    public func jsiGetPropertyNames(_ objVal: JSValue) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            // JSI Object::getPropertyNames returns all enumerable string properties (own + prototype chain, deduplicated)
+            let mark = tempRoots.count
+            let startIdx = pushTempRoot(objVal)
+            let outArr = try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let outIdx = pushTempRoot(outArr)
+            defer { popTempRoots(to: mark) }
+
+            var seen = Set<String>()
+            var cur = tempRoot(at: startIdx)
+            var depth = 0
+            while depth < 64 && !cur.isNull && !cur.isUndefined {
+                let curIdx = pushTempRoot(cur)
+                let namesArr = try ownPropertyNamesArray(tempRoot(at: curIdx), onlyEnumerable: true)
+                let namesIdx = pushTempRoot(namesArr)
+                let len = getArrayLikeLength(tempRoot(at: namesIdx))
+                for i in 0..<len {
+                    let k = getIndexedElement(tempRoot(at: namesIdx), index: i)
+                    if k.isString, let s = readString(k), seen.insert(s).inserted {
+                        try arrayPush(arrayVal: tempRoot(at: outIdx), element: k)
+                    }
+                }
+                let curNow = tempRoot(at: curIdx)
+                popTempRoots(to: curIdx)
+                let nextProto = getPrototypeOfValue(curNow)
+                if nextProto.isNull || nextProto.isUndefined { break }
+                // Stop walking once we reach Object.prototype (none of its builtins are enumerable anyway)
+                if let np = nextProto.asPtr, np == objectProto {
+                    let pHdr = heap.rawPtr(np).load(as: ChCellHeader.self)
+                    if shapes.orderedEntries(of: pHdr.extra, enumerableOnly: true).isEmpty { break }
+                }
+                cur = nextProto
+                depth += 1
+            }
+            return tempRoot(at: outIdx)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiIsArray(_ objVal: JSValue) -> Bool {
+        withBoundary {
+            syncFromC()
+            var cur = objVal
+            var steps = 0
+            while steps < 32 {
+                guard cur.isObject, let ptr = cur.asPtr, !ptr.isNull else { return false }
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                let kind = UInt32(hdr.kind)
+                if kind == CH_CELL_ARRAY { return true }
+                if kind == CH_CELL_PROXY {
+                    let px = heap.rawPtr(ptr).load(as: ChProxyCell.self)
+                    if px.target == 0 { return false }
+                    cur = .object(HeapPtr32(unchecked: px.target))
+                    steps += 1
+                    continue
+                }
+                return false
+            }
+            return false
+        }
+    }
+
+    public func jsiIsFunction(_ objVal: JSValue) -> Bool {
+        withBoundary {
+            syncFromC()
+            if objVal.isClosure { return true }
+            var cur = objVal
+            var steps = 0
+            while steps < 32 {
+                guard cur.isObject, let ptr = cur.asPtr, !ptr.isNull else { return false }
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                let kind = UInt32(hdr.kind)
+                if kind == CH_CELL_NATIVE_FN { return true }
+                if kind == CH_CELL_PROXY {
+                    let px = heap.rawPtr(ptr).load(as: ChProxyCell.self)
+                    if px.target == 0 { return false }
+                    if (hdr.aux & 1) != 0 { return true } // proxy wrapping closure
+                    cur = .object(HeapPtr32(unchecked: px.target))
+                    steps += 1
+                    continue
+                }
+                return false
+            }
+            return false
+        }
+    }
+
+    public func jsiAllocArray(length: Int) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            if length == 0 {
+                return try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            }
+            if length > 65_536 {
+                return try allocSparseArray(length: UInt32(min(length, Int(UInt32.max))))
+            }
+            let arr = try allocArray(capacity: length, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            if let arrPtr = arr.asPtr {
+                let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                arrCell.pointee.header.extra = UInt32(length)
+                let stOff = arrCell.pointee.storage
+                if stOff != 0 {
+                    let stRaw = heap.rawPtr(HeapPtr32(unchecked: stOff))
+                    let sa = stRaw.assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                    sa.pointee.len = UInt32(length)
+                    let slots = stRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                    for i in 0..<length {
+                        slots[i] = CH_SV_UNDEFINED
+                    }
+                }
+            }
+            return arr
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiArraySize(_ arrVal: JSValue) -> (status: Int32, length: Int) {
+        let (st, val) = jsiCapture {
+            if arrVal.isObject, let ptr = arrVal.asPtr, !ptr.isNull {
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_ARRAY {
+                    return Int(hdr.extra)
+                }
+            }
+            let lenVal = try getPropertyThrowing(arrVal, atomId: internAtom("length"))
+            let n = try toNumberThrowing(lenVal)
+            if !n.isFinite || n <= 0 { return 0 }
+            return Int(trunc(min(n, Double(UInt32.max))))
+        }
+        return (st, val ?? 0)
+    }
+
+    public func jsiArrayGetIndex(_ arrVal: JSValue, index: Int) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            let atom = internAtom(String(index))
+            return try getPropertyThrowing(arrVal, atomId: atom)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiArraySetIndex(_ arrVal: JSValue, index: Int, value: JSValue) -> Int32 {
+        let (st, _) = jsiCapture {
+            let atom = internAtom(String(index))
+            try setProperty(arrVal, atomId: atom, value: value, strict: true)
+        }
+        return st
+    }
+
+    public func jsiArrayPushMany(_ arrVal: JSValue, elements: UnsafeBufferPointer<UInt64>) -> (status: Int32, newLength: Int) {
+        let (st, val) = jsiCapture {
+            let mark = tempRoots.count
+            let arrIdx = pushTempRoot(arrVal)
+            var elemRoots: [Int] = []
+            elemRoots.reserveCapacity(elements.count)
+            for raw in elements {
+                elemRoots.append(pushTempRoot(JSValue(raw: raw)))
+            }
+            defer { popTempRoots(to: mark) }
+
+            let curArr = tempRoot(at: arrIdx)
+            // Fast path for plain non-proxy ChArrayCell without overflow past 2^32 - 1
+            if curArr.isObject, let ptr = curArr.asPtr, !ptr.isNull {
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_ARRAY {
+                    let curLen = UInt64(hdr.extra)
+                    if curLen + UInt64(elements.count) <= 65_536 && heap.rawPtr(ptr).load(as: ChArrayCell.self).storage != 0 {
+                        for rIdx in elemRoots {
+                            try arrayPush(arrayVal: tempRoot(at: arrIdx), element: tempRoot(at: rIdx))
+                        }
+                        let finalPtr = tempRoot(at: arrIdx).asPtr!
+                        return Int(heap.rawPtr(finalPtr).load(as: ChCellHeader.self).extra)
+                    }
+                }
+            }
+            // General spec-compliant path (works for Proxies, sparse huge lengths, and RangeError at 2^32)
+            let lenVal = try getPropertyThrowing(tempRoot(at: arrIdx), atomId: internAtom("length"))
+            let lenNum = try toNumberThrowing(lenVal)
+            var newSize: UInt64 = (lenNum.isFinite && lenNum > 0) ? UInt64(trunc(lenNum)) : 0
+            for rIdx in elemRoots {
+                let keyAtom = internAtom(String(newSize))
+                try setProperty(tempRoot(at: arrIdx), atomId: keyAtom, value: tempRoot(at: rIdx), strict: true)
+                newSize &+= 1
+            }
+            if newSize > UInt64(UInt32.max) {
+                throw VMError.jsException("RangeError: Invalid array length")
+            }
+            try setProperty(tempRoot(at: arrIdx), atomId: internAtom("length"), value: .number(Double(newSize)), strict: true)
+            return Int(newSize)
+        }
+        return (st, val ?? 0)
+    }
+
+    public func jsiAllocUint8Array(length: Int) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            let (ta, _) = try allocTypedArray(kind: UInt16(CH_TA_UINT8), length: length)
+            return ta
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiAllocUint8Array(buffer: JSValue, byteOffset: Int, length: Int) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            guard buffer.isObject, let abPtr = buffer.asPtr, !abPtr.isNull else {
+                throw VMError.jsException("TypeError: Expected ArrayBuffer")
+            }
+            let abCell = heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self)
+            guard UInt32(abCell.header.kind) == CH_CELL_ARRAY_BUFFER else {
+                throw VMError.jsException("TypeError: Expected ArrayBuffer")
+            }
+            let abLen = (abCell.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 ? 0 : Int(abCell.header.extra)
+            guard byteOffset >= 0 && length >= 0 && byteOffset + length <= abLen else {
+                throw VMError.jsException("RangeError: Invalid typed array length or offset")
+            }
+            let mark = pushTempRoot(buffer)
+            defer { popTempRoots(to: mark) }
+            syncFromC()
+            let taPtr = try heap.alloc(bytes: MemoryLayout<ChTypedArrayCell>.stride, roots: self)
+            syncToC()
+            let movedAb = tempRoot(at: mark).asPtr!
+            let isOld = !heap.isInNursery(taPtr.raw)
+            let ta = heap.rawPtr(taPtr).assumingMemoryBound(to: ChTypedArrayCell.self)
+            ta.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_TYPED_ARRAY),
+                flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: UInt16(CH_TA_UINT8),
+                extra: UInt32(length)
+            )
+            ta.pointee.buffer = movedAb.raw
+            ta.pointee.byteOffset = UInt32(byteOffset)
+            heap.writeBarrier(container: taPtr.raw, stored: .object(movedAb))
+            return JSValue.object(taPtr)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiCall(
+        _ callee: JSValue,
+        thisVal: JSValue,
+        args: UnsafeBufferPointer<UInt64>
+    ) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            var jsArgs: [JSValue] = []
+            jsArgs.reserveCapacity(args.count)
+            for raw in args { jsArgs.append(JSValue(raw: raw)) }
+            return try call(callee, thisVal: thisVal, args: jsArgs)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiConstruct(
+        _ callee: JSValue,
+        args: UnsafeBufferPointer<UInt64>
+    ) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            var jsArgs: [JSValue] = []
+            jsArgs.reserveCapacity(args.count)
+            for raw in args { jsArgs.append(JSValue(raw: raw)) }
+            return try jsArgs.withUnsafeBufferPointer { buf in
+                try constructValue(callee, args: buf)
+            }
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiInstanceOf(_ objVal: JSValue, _ ctorVal: JSValue) -> (status: Int32, result: Bool) {
+        let (st, val) = jsiCapture {
+            instanceOf(objVal, ctorVal)
+        }
+        return (st, val ?? false)
+    }
+
+    private static func jsiErrorName(for kind: Int32) -> String {
+        switch kind {
+        case Int32(CH_JSI_ERR_EVAL.rawValue): return "EvalError"
+        case Int32(CH_JSI_ERR_RANGE.rawValue): return "RangeError"
+        case Int32(CH_JSI_ERR_REFERENCE.rawValue): return "ReferenceError"
+        case Int32(CH_JSI_ERR_SYNTAX.rawValue): return "SyntaxError"
+        case Int32(CH_JSI_ERR_TYPE.rawValue): return "TypeError"
+        case Int32(CH_JSI_ERR_URI.rawValue): return "URIError"
+        default: return "Error"
+        }
+    }
+
+    public func jsiCreateError(kind: Int32, messageVal: JSValue) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            let msg = try readString(messageVal) ?? toJSString(messageVal)
+            return try makeError(name: Self.jsiErrorName(for: kind), message: msg)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiCreateError(kind: Int32, utf8: UnsafeBufferPointer<UInt8>) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            let msg = utf8.isEmpty ? "" : String(decoding: utf8, as: UTF8.self)
+            return try makeError(name: Self.jsiErrorName(for: kind), message: msg)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiAllocHostFunction(
+        nameAtomId: UInt32,
+        paramCount: Int,
+        context: UnsafeMutableRawPointer,
+        call: @escaping JsiHostFunctionCallFn,
+        release: @escaping JsiHostFunctionReleaseFn
+    ) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            try allocJsiHostFunction(
+                name: atomName(nameAtomId),
+                paramCount: paramCount,
+                context: context,
+                call: call,
+                release: release
+            )
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiAllocHostObject(
+        context: UnsafeMutableRawPointer,
+        get: @escaping JsiHostObjectGetFn,
+        set: @escaping JsiHostObjectSetFn,
+        keys: @escaping JsiHostObjectKeysFn,
+        release: @escaping JsiHostObjectReleaseFn
+    ) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            try allocJsiHostObject(context: context, get: get, set: set, keys: keys, release: release)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiSetNativeState(
+        _ objVal: JSValue,
+        context: UnsafeMutableRawPointer?,
+        release: JsiNativeStateReleaseFn?
+    ) -> Int32 {
+        let (st, _) = jsiCapture {
+            try setNativeState(objVal, context: context, release: release)
+        }
+        return st
+    }
+
+    public func jsiAllocExternalArrayBuffer(
+        data: UnsafeMutablePointer<UInt8>?,
+        byteLength: Int,
+        owner: UnsafeMutableRawPointer,
+        dealloc: @escaping @convention(c) (UnsafeMutableRawPointer) -> Void
+    ) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            try allocExternalArrayBuffer(data: data, byteLength: byteLength, owner: owner, dealloc: dealloc)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiAllocStringUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            try allocStringInline(bytes: bytes)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiAllocStringUTF16(_ ptr: UnsafePointer<UInt16>?, count: Int) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture {
+            try allocStringFromUTF16(ptr, count: count)
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiAllocBigInt(int64 value: Int64) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture { try allocBigInt(int64: value) }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiAllocBigInt(uint64 value: UInt64) -> (status: Int32, result: JSValue) {
+        let (st, val) = jsiCapture { try allocBigInt(uint64: value) }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiSetSyntaxError(_ message: String) {
+        withBoundary {
+            syncFromC()
+            if let err = try? makeError(name: "SyntaxError", message: message) {
+                statePtr.pointee.exception = err.raw
+            } else {
+                statePtr.pointee.exception = CH_ETAG_UNDEFINED
+            }
+            syncToC()
+        }
+    }
+
+    public func jsiHeapInfo() -> ChJsiHeapInfo {
+        withBoundary {
+            syncFromC()
+            return ChJsiHeapInfo(
+                nurseryUsedBytes: Int64(heap.nurseryUsedBytes),
+                nurseryCapacityBytes: Int64(heap.nurseryCapacityBytes),
+                oldUsedBytes: Int64(heap.oldUsedBytes),
+                oldCapacityBytes: Int64(heap.oldCapacityBytes),
+                externalBytes: Int64(heap.externalBytes + externalMemoryPressureBytes),
+                minorGcCount: Int64(heap.minorGCs),
+                majorGcCount: Int64(heap.majorGCs)
+            )
+        }
+    }
 }

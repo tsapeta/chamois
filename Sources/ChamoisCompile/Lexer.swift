@@ -637,7 +637,11 @@ public struct Lexer {
     }
 
     private func appendCodePoint(_ cp: UInt32, to out: inout [UInt8]) {
-        if let scalar = UnicodeScalar(cp) {
+        if (cp >= 0xD800 && cp <= 0xDFFF) || cp == 0xE004 {
+            // Lossless sentinel for lone UTF-16 surrogates (and escaped U+E004) across Swift String AST -> BytecodeModule
+            let hex = String(format: "%04x", cp)
+            out.append(contentsOf: "\u{E004}\(hex)".utf8)
+        } else if let scalar = UnicodeScalar(cp) {
             out.append(contentsOf: String(scalar).utf8)
         } else {
             out.append(contentsOf: [0xEF, 0xBF, 0xBD])

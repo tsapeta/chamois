@@ -605,7 +605,8 @@ public final class JSCompiler {
         superClassExpr: Expr? = nil,
         homeObjectExpr: Expr? = nil,
         derivedFieldInitStmts: [Stmt] = [],
-        currentClassCtorName: String? = nil
+        currentClassCtorName: String? = nil,
+        selfBindingName: String? = nil
     ) throws -> Int {
         let isStrict = forceStrict || (parent?.isStrict ?? false) || Self.hasUseStrictDirective(body)
         if isStrict {
@@ -747,6 +748,32 @@ public final class JSCompiler {
         for stmt in body {
             if case .funcDecl = stmt {
                 try emitStmt(stmt, fb: fb)
+            }
+        }
+
+        // Bind named function expression identifier inside its own body (if not shadowed)
+        if let selfName = selfBindingName, !isTopLevel, fb.lookupLocal(selfName) == nil {
+            var shadowedLexically = false
+            for stmt in body {
+                if case .varDecl(let k, let n, _) = stmt, k != .varKind, n == selfName {
+                    shadowedLexically = true; break
+                }
+                if case .classDecl(let n, _, _, _, _, _) = stmt, n == selfName {
+                    shadowedLexically = true; break
+                }
+            }
+            if !shadowedLexically {
+                let r = try fb.allocReg()
+                let boxed = captured.contains(selfName)
+                if boxed {
+                    let tmp = try fb.allocReg()
+                    fb.emit(Insn.abc(CH_OP_LOAD_THIS, a: tmp, b: 2))
+                    fb.emit(Insn.abc(CH_OP_NEW_CELL, a: r, b: tmp))
+                    fb.nextReg -= 1
+                } else {
+                    fb.emit(Insn.abc(CH_OP_LOAD_THIS, a: r, b: 2))
+                }
+                fb.locals.append(.init(name: selfName, reg: r, isBoxed: boxed, isConst: true, declKind: .constKind, depth: 0))
             }
         }
 
@@ -2378,7 +2405,8 @@ public final class JSCompiler {
                 body: body,
                 parent: fb,
                 isTopLevel: false,
-                isArrow: isArrow
+                isArrow: isArrow,
+                selfBindingName: name
             )
             try emitNewClosure(fnId: fnId, into: dst, fb: fb)
 

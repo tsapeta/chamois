@@ -1169,9 +1169,15 @@ L_inc_reg: {
 }
 
 L_load_this: {
-    uint64_t tv = fp->thisVal;
-    if (__builtin_expect(B_OF(w) == 0 && (tv == CH_ETAG_UNDEFINED || tv == CH_ETAG_NULL), 0)) {
-        tv = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+    uint32_t kind = B_OF(w);
+    uint64_t tv;
+    if (__builtin_expect(kind == 2, 0)) {
+        tv = CH_PTAG_CLOSURE | (uint64_t)fp->closure;
+    } else {
+        tv = fp->thisVal;
+        if (__builtin_expect(kind == 0 && (tv == CH_ETAG_UNDEFINED || tv == CH_ETAG_NULL), 0)) {
+            tv = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+        }
     }
     regs[A_OF(w)] = tv;
     DISPATCH();

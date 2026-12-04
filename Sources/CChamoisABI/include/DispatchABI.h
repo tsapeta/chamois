@@ -102,6 +102,7 @@ extern "C" {
 #define CH_FLAG_ASCII          0x80u /* on CH_CELL_STRING_* only */
 #define CH_FLAG_NATIVE_STATE   0x80u /* on CH_CELL_OBJECT only */
 #define CH_FLAG_JSI_HOST_FN    0x80u /* on CH_CELL_NATIVE_FN only */
+#define CH_FLAG_ARRAY_HAS_PROPS 0x80u /* on CH_CELL_ARRAY only (has lazy expando/accessors) */
 
 /* ElementsKind for ArrayCell.header.aux */
 #define CH_ELEM_PACKED_DOUBLE  0u
@@ -1295,6 +1296,7 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
         if (hdr.kind == CH_CELL_ARRAY) {
+            if ((hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
             if (idx >= hdr.extra) {
                 *outVal = CH_ETAG_UNDEFINED;
                 return 1;
@@ -1413,6 +1415,7 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
         if (hdr.kind == CH_CELL_ARRAY) {
+            if ((hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
             if (idx >= hdr.extra) return 0;
             uint32_t stOff;
             memcpy(&stOff, cage + off + offsetof(ChArrayCell, storage), 4);

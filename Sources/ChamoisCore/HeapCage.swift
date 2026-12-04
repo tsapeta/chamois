@@ -189,6 +189,11 @@ public final class HeapCage {
     public private(set) var majorGCs: Int = 0
     public private(set) var isPoisoned: Bool = false
 
+    public var nurseryUsedBytes: Int { Int(nurseryPtr &- nurseryStart) }
+    public var nurseryCapacityBytes: Int { Int(nurseryEnd &- nurseryStart) }
+    public var oldUsedBytes: Int { Int(oldPtr &- oldFromStart) }
+    public var oldCapacityBytes: Int { Int(oldFromEnd &- oldFromStart) }
+
     public init(
         nurseryBytes: Int = 2 * 1024 * 1024,
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,

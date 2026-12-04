@@ -710,7 +710,9 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_LOAD_THIS.rawValue):
-                if b != 0 {
+                if b == 2 {
+                    out += "    r\(a) = CH_PTAG_CLOSURE | (uint64_t)fp->closure;\n"
+                } else if b != 0 {
                     out += "    r\(a) = fp->thisVal;\n"
                 } else {
                     out += "    r\(a) = (fp->thisVal == CH_ETAG_UNDEFINED || fp->thisVal == CH_ETAG_NULL) ? (CH_PTAG_OBJECT | (uint64_t)vm->globalObj) : fp->thisVal;\n"

@@ -373,7 +373,9 @@ extension JSVM {
                 if obj.isObject, let ptr = obj.asPtr, !ptr.isNull, let kd = key.asNumber, kd.isFinite, kd >= 0, kd < Double(1 << 22), trunc(kd) == kd {
                     let idx = Int(kd)
                     let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
-                    if UInt32(hdr.kind) == CH_CELL_ARRAY {
+                    if UInt32(hdr.kind) == CH_CELL_ARRAY &&
+                       (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 &&
+                       vm.heap.rawPtr(ptr).load(as: ChArrayCell.self).storage != 0 {
                         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
                             if strict {
                                 throw VMError.jsException("TypeError: Cannot assign to read only property '\(idx)' of object")
@@ -385,10 +387,6 @@ extension JSVM {
                         let arrIdx = vm.pushTempRoot(obj)
                         let valIdx = vm.pushTempRoot(val)
                         defer { vm.popTempRoots(to: rootMark) }
-                        if vm.heap.rawPtr(vm.tempRoot(at: arrIdx).asPtr!).load(as: ChArrayCell.self).storage == 0 {
-                            vm.syncToC()
-                            return CH_DISPATCH_OOM
-                        }
                         while Int(vm.heap.rawPtr(vm.tempRoot(at: arrIdx).asPtr!).load(as: ChCellHeader.self).extra) <= idx {
                             try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: .undefined)
                         }

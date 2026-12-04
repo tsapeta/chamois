@@ -371,7 +371,9 @@ enum FastLeaf {
             case UInt32(CH_OP_MOVE.rawValue):
                 if a != b { out += "    r\(a) = r\(b);\n" }
             case UInt32(CH_OP_LOAD_THIS.rawValue):
-                if b != 0 {
+                if b == 2 {
+                    out += "    r\(a) = CH_PTAG_CLOSURE | (uint64_t)clOff;\n"
+                } else if b != 0 {
                     out += "    r\(a) = thisVal;\n"
                 } else {
                     out += "    r\(a) = (thisVal == CH_ETAG_UNDEFINED || thisVal == CH_ETAG_NULL) ? (CH_PTAG_OBJECT | (uint64_t)vm->globalObj) : thisVal;\n"

@@ -55,10 +55,18 @@ extension JSVM {
         resolveAlive: (UInt32) -> UInt32?,
         visitValue: (inout JSValue) -> Void
     ) -> Bool {
-        if mapBackings.isEmpty && setBackings.isEmpty && weakMapBackings.isEmpty {
+        if mapBackings.isEmpty && setBackings.isEmpty && weakMapBackings.isEmpty && arrayExpandos.isEmpty {
             return false
         }
         var visitedAny = false
+        if !arrayExpandos.isEmpty {
+            for arrOff in arrayExpandos.keys {
+                guard var expVal = arrayExpandos[arrOff], resolveAlive(arrOff) != nil else { continue }
+                visitValue(&expVal)
+                arrayExpandos[arrOff] = expVal
+                visitedAny = true
+            }
+        }
         if !mapBackings.isEmpty {
             for id in mapBackings.keys {
                 guard var backing = mapBackings[id], resolveAlive(backing.ownerPtr.raw) != nil else { continue }
@@ -96,6 +104,16 @@ extension JSVM {
     }
 
     func updateCollectionWeakRefs(resolveAlive: (UInt32) -> UInt32?) {
+        if !arrayExpandos.isEmpty {
+            var next: [UInt32: JSValue] = [:]
+            next.reserveCapacity(arrayExpandos.count)
+            for (arrOff, expVal) in arrayExpandos {
+                if let newArrOff = resolveAlive(arrOff) {
+                    next[newArrOff] = expVal
+                }
+            }
+            arrayExpandos = next
+        }
         if !mapBackings.isEmpty {
             var next: [UInt32: JSMapBacking] = [:]
             next.reserveCapacity(mapBackings.count)
@@ -230,9 +248,9 @@ extension JSVM {
     }
 
     private func installAllTypedArraysAndDataView() throws {
-        func safeTypedLength(_ arg: JSValue?) throws -> Int {
+        func safeTypedLength(_ vm: JSVM, _ arg: JSValue?) throws -> Int {
             guard let arg else { return 0 }
-            let n = try toNumberThrowing(arg)
+            let n = try vm.toNumberThrowing(arg)
             if n.isNaN || n == 0.0 { return 0 }
             if !n.isFinite || n < 0 || n > Double(1 << 26) {
                 throw VMError.jsException("RangeError: Invalid typed array length")
@@ -310,13 +328,13 @@ extension JSVM {
                         throw VMError.jsException("TypeError: Cannot construct TypedArray on a detached ArrayBuffer")
                     }
                     let totalBytes = Int(ab0.header.extra)
-                    let byteOffset = (offIdx >= 0 && !vm.tempRoot(at: offIdx).isUndefined) ? try safeTypedLength(vm.tempRoot(at: offIdx)) : 0
+                    let byteOffset = (offIdx >= 0 && !vm.tempRoot(at: offIdx).isUndefined) ? try safeTypedLength(vm, vm.tempRoot(at: offIdx)) : 0
                     guard byteOffset % elemSize == 0 && byteOffset <= totalBytes else {
                         throw VMError.jsException("RangeError: Invalid typed array byteOffset")
                     }
                     let count: Int
                     if lenIdx >= 0 && !vm.tempRoot(at: lenIdx).isUndefined {
-                        count = try safeTypedLength(vm.tempRoot(at: lenIdx))
+                        count = try safeTypedLength(vm, vm.tempRoot(at: lenIdx))
                         guard byteOffset + count * elemSize <= totalBytes else {
                             throw VMError.jsException("RangeError: Invalid typed array length")
                         }
@@ -368,7 +386,7 @@ extension JSVM {
                     return vm.tempRoot(at: taIdx)
                 }
             }
-            let len = try safeTypedLength(first)
+            let len = try safeTypedLength(vm, first)
             return try vm.allocTypedArray(kind: kind, length: len).typedArray
         }
 
@@ -563,7 +581,7 @@ extension JSVM {
             let srcIdx = vm.pushTempRoot(src)
             let offIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let offset = (offIdx >= 0 && !vm.tempRoot(at: offIdx).isUndefined) ? try safeTypedLength(vm.tempRoot(at: offIdx)) : 0
+            let offset = (offIdx >= 0 && !vm.tempRoot(at: offIdx).isUndefined) ? try safeTypedLength(vm, vm.tempRoot(at: offIdx)) : 0
             let ta = vm.heap.rawPtr(vm.tempRoot(at: mark).asPtr!).load(as: ChTypedArrayCell.self)
             let dstLen = Int(ta.header.extra)
             let kind = ta.header.aux
@@ -653,13 +671,13 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let ab = vm.heap.rawPtr(vm.tempRoot(at: mark).asPtr!).load(as: ChArrayBufferCell.self)
             let totalBytes = Int(ab.header.extra)
-            let byteOffset = (offIdx >= 0 && !vm.tempRoot(at: offIdx).isUndefined) ? try safeTypedLength(vm.tempRoot(at: offIdx)) : 0
+            let byteOffset = (offIdx >= 0 && !vm.tempRoot(at: offIdx).isUndefined) ? try safeTypedLength(vm, vm.tempRoot(at: offIdx)) : 0
             guard byteOffset <= totalBytes else {
                 throw VMError.jsException("RangeError: Start offset is outside the bounds of the buffer")
             }
             let byteLength: Int
             if lenIdx >= 0 && !vm.tempRoot(at: lenIdx).isUndefined {
-                byteLength = try safeTypedLength(vm.tempRoot(at: lenIdx))
+                byteLength = try safeTypedLength(vm, vm.tempRoot(at: lenIdx))
                 guard byteOffset + byteLength <= totalBytes else {
                     throw VMError.jsException("RangeError: Invalid DataView length")
                 }
@@ -702,34 +720,34 @@ extension JSVM {
         }
 
         try defineBuiltin(dvProtoVal, name: "getUint8", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             return .number(Double(try dvResolve(vm, tv, byteOffset: off, width: 1)[0]))
         }, name: "getUint8", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "setUint8", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let v = args.count > 1 ? ch_f64_to_u32(try vm.toNumberThrowing(args[1])) : 0
             try dvResolve(vm, tv, byteOffset: off, width: 1)[0] = UInt8(truncatingIfNeeded: v)
             return .undefined
         }, name: "setUint8", length: 2), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "getInt8", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             return .number(Double(Int8(bitPattern: try dvResolve(vm, tv, byteOffset: off, width: 1)[0])))
         }, name: "getInt8", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "setInt8", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let v = args.count > 1 ? ch_f64_to_i32(try vm.toNumberThrowing(args[1])) : 0
             try dvResolve(vm, tv, byteOffset: off, width: 1)[0] = UInt8(bitPattern: Int8(truncatingIfNeeded: v))
             return .undefined
         }, name: "setInt8", length: 2), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "getInt16", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let le = args.count > 1 && vm.isTruthy(args[1])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 2)
             var bits: UInt16 = 0; memcpy(&bits, p, 2)
             return .number(Double(Int16(bitPattern: le ? UInt16(littleEndian: bits) : UInt16(bigEndian: bits))))
         }, name: "getInt16", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "setInt16", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let val = args.count > 1 ? Int16(truncatingIfNeeded: ch_f64_to_i32(try vm.toNumberThrowing(args[1]))) : 0
             let le = args.count > 2 && vm.isTruthy(args[2])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 2)
@@ -738,14 +756,14 @@ extension JSVM {
             return .undefined
         }, name: "setInt16", length: 2), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "getUint16", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let le = args.count > 1 && vm.isTruthy(args[1])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 2)
             var bits: UInt16 = 0; memcpy(&bits, p, 2)
             return .number(Double(le ? UInt16(littleEndian: bits) : UInt16(bigEndian: bits)))
         }, name: "getUint16", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "setUint16", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let val = args.count > 1 ? UInt16(truncatingIfNeeded: ch_f64_to_u32(try vm.toNumberThrowing(args[1]))) : 0
             let le = args.count > 2 && vm.isTruthy(args[2])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 2)
@@ -754,14 +772,14 @@ extension JSVM {
             return .undefined
         }, name: "setUint16", length: 2), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "getInt32", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let le = args.count > 1 && vm.isTruthy(args[1])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 4)
             var bits: UInt32 = 0; memcpy(&bits, p, 4)
             return .number(Double(Int32(bitPattern: le ? UInt32(littleEndian: bits) : UInt32(bigEndian: bits))))
         }, name: "getInt32", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "setInt32", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let val = args.count > 1 ? ch_f64_to_i32(try vm.toNumberThrowing(args[1])) : 0
             let le = args.count > 2 && vm.isTruthy(args[2])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 4)
@@ -770,14 +788,14 @@ extension JSVM {
             return .undefined
         }, name: "setInt32", length: 2), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "getUint32", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let le = args.count > 1 && vm.isTruthy(args[1])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 4)
             var bits: UInt32 = 0; memcpy(&bits, p, 4)
             return .number(Double(le ? UInt32(littleEndian: bits) : UInt32(bigEndian: bits)))
         }, name: "getUint32", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "setUint32", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let val = args.count > 1 ? ch_f64_to_u32(try vm.toNumberThrowing(args[1])) : 0
             let le = args.count > 2 && vm.isTruthy(args[2])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 4)
@@ -786,14 +804,14 @@ extension JSVM {
             return .undefined
         }, name: "setUint32", length: 2), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "getFloat32", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let le = args.count > 1 && vm.isTruthy(args[1])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 4)
             var bits: UInt32 = 0; memcpy(&bits, p, 4)
             return .number(Double(Float(bitPattern: le ? UInt32(littleEndian: bits) : UInt32(bigEndian: bits))))
         }, name: "getFloat32", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "setFloat32", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let val = args.count > 1 ? Float(try vm.toNumberThrowing(args[1])) : 0
             let le = args.count > 2 && vm.isTruthy(args[2])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 4)
@@ -802,14 +820,14 @@ extension JSVM {
             return .undefined
         }, name: "setFloat32", length: 2), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "getFloat64", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let le = args.count > 1 && vm.isTruthy(args[1])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 8)
             var bits: UInt64 = 0; memcpy(&bits, p, 8)
             return .number(Double(bitPattern: le ? UInt64(littleEndian: bits) : UInt64(bigEndian: bits)))
         }, name: "getFloat64", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "setFloat64", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let val = args.count > 1 ? try vm.toNumberThrowing(args[1]) : 0.0
             let le = args.count > 2 && vm.isTruthy(args[2])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 8)
@@ -818,7 +836,7 @@ extension JSVM {
             return .undefined
         }, name: "setFloat64", length: 2), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "getBigInt64", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let le = args.count > 1 && vm.isTruthy(args[1])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 8)
             var bits: UInt64 = 0; memcpy(&bits, p, 8)
@@ -826,7 +844,7 @@ extension JSVM {
             return try vm.allocBigInt(int64: v)
         }, name: "getBigInt64", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "setBigInt64", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let mark = vm.pushTempRoot(tv)
             defer { vm.popTempRoots(to: mark) }
             let bi = try vm.toBigIntThrowing(args.count > 1 ? args[1] : .undefined)
@@ -838,14 +856,14 @@ extension JSVM {
             return .undefined
         }, name: "setBigInt64", length: 2), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "getBigUint64", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let le = args.count > 1 && vm.isTruthy(args[1])
             let p = try dvResolve(vm, tv, byteOffset: off, width: 8)
             var bits: UInt64 = 0; memcpy(&bits, p, 8)
             return try vm.allocBigInt(uint64: le ? UInt64(littleEndian: bits) : UInt64(bigEndian: bits))
         }, name: "getBigUint64", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dvProtoVal, name: "setBigUint64", value: try registerNativeFunction({ vm, tv, args in
-            let off = try safeTypedLength(args.first)
+            let off = try safeTypedLength(vm, args.first)
             let mark = vm.pushTempRoot(tv)
             defer { vm.popTempRoots(to: mark) }
             let bi = try vm.toBigIntThrowing(args.count > 1 ? args[1] : .undefined)
