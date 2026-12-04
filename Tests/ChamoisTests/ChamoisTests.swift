@@ -3251,4 +3251,109 @@ struct ChamoisTests {
         #expect(stressRes.asNumber == 1000.0)
         #expect(stressVm.heap.minorGCs > 20)
     }
+
+    @Test("Phase 9: %ArrayIteratorPrototype% and ES2025/ES2026 Iterator Helpers (from, concat, zip, zipKeyed, map, filter, take, drop, flatMap, chunks, windows, reduce, toArray, forEach, some, every, find, join, includes, Symbol.dispose) pass interpreter, major GC, AOT UBSan, and gcStress")
+    func testPhase9IteratorHelpersConformance() throws {
+        let script = """
+            // 1. %ArrayIteratorPrototype% identity, Symbol.toStringTag, and exhaustion semantics
+            const arrIt = [10, 20].values();
+            const taIt = new Uint8Array([1, 2]).values();
+            const arrIterProto = Object.getPrototypeOf(arrIt);
+            if (Object.getPrototypeOf(taIt) !== arrIterProto) throw "ai-ta-proto";
+            if (arrIterProto[Symbol.toStringTag] !== "Array Iterator") throw "ai-tag";
+            if (Object.getPrototypeOf(arrIterProto) !== Iterator.prototype) throw "ai-iter-proto";
+            const mut = [1];
+            const mutIt = mut.values();
+            if (mutIt.next().value !== 1 || !mutIt.next().done) throw "ai-exhaust-1";
+            mut.push(2);
+            if (!mutIt.next().done) throw "ai-exhaust-stays-done";
+
+            // 2. Abstract subclassable Iterator constructor & Iterator.prototype accessors
+            let threwDirect = false;
+            try { new Iterator(); } catch (e) { threwDirect = (e instanceof TypeError); }
+            if (!threwDirect) throw "iter-abstract";
+            class SubIter extends Iterator {
+                constructor(n) { super(); this.i = 0; this.n = n; }
+                next() { return this.i < this.n ? { value: this.i++, done: false } : { value: undefined, done: true }; }
+            }
+            const sub = new SubIter(4);
+            if (!(sub instanceof SubIter) || !(sub instanceof Iterator)) throw "iter-subclass";
+            if (Iterator.prototype.constructor !== Iterator || Iterator.prototype[Symbol.toStringTag] !== "Iterator") throw "iter-proto-acc";
+
+            // 3. Iterator.from, map, filter, take, drop, flatMap, reduce, toArray, forEach, some, every, find, join, includes
+            const chained = Iterator.from([1, 2, 3, 4, 5, 6])
+                .drop(1)
+                .filter(x => x % 2 === 0)
+                .map(x => x * 10)
+                .take(2)
+                .toArray();
+            if (chained.join(",") !== "20,40") throw "iter-chain";
+
+            const flat = Iterator.from([1, 2, 3]).flatMap(x => [x, x * 2]).toArray();
+            if (flat.join(",") !== "1,2,2,4,3,6") throw "iter-flatmap";
+
+            const sum = Iterator.from([1, 2, 3, 4]).reduce((a, b) => a + b, 0);
+            if (sum !== 10) throw "iter-reduce";
+            if (!Iterator.from([1, 2, 3]).some(x => x === 2) || Iterator.from([1, 2, 3]).every(x => x < 3)) throw "iter-some-every";
+            if (Iterator.from([5, 10, 15]).find(x => x > 6) !== 10) throw "iter-find";
+            if (Iterator.from(["a", null, "b"]).join("-") !== "a--b") throw "iter-join";
+            if (!Iterator.from([NaN, 1, 2]).includes(NaN) || Iterator.from([1, 2, 3]).includes(1, 1)) throw "iter-includes";
+
+            // 4. Iterator.concat, chunks, windows
+            const conc = Iterator.concat([1, 2], new Set([3, 4])).toArray();
+            if (conc.join(",") !== "1,2,3,4") throw "iter-concat";
+
+            const ch = Iterator.from([1, 2, 3, 4, 5]).chunks(2).toArray();
+            if (ch.length !== 3 || ch[0].join(",") !== "1,2" || ch[2].join(",") !== "5") throw "iter-chunks";
+
+            const win = Iterator.from([1, 2, 3, 4]).windows(3).toArray();
+            if (win.length !== 2 || win[0].join(",") !== "1,2,3" || win[1].join(",") !== "2,3,4") throw "iter-windows";
+            const winPart = Iterator.from([1, 2]).windows(3, "allow-partial").toArray();
+            if (winPart.length !== 1 || winPart[0].join(",") !== "1,2") throw "iter-windows-partial";
+
+            // 5. Iterator.zip & Iterator.zipKeyed (shortest, longest+padding, strict)
+            const zShort = Iterator.zip([[1, 2, 3], ["a", "b"]]).toArray();
+            if (zShort.length !== 2 || zShort[1][0] !== 2 || zShort[1][1] !== "b") throw "iter-zip-short";
+            const zLong = Iterator.zip([[1], ["a", "b"]], { mode: "longest", padding: [99] }).toArray();
+            if (zLong.length !== 2 || zLong[1][0] !== 99 || zLong[1][1] !== "b") throw "iter-zip-long";
+            let threwStrict = false;
+            try { Iterator.zip([[1], [1, 2]], { mode: "strict" }).toArray(); } catch (e) { threwStrict = (e instanceof TypeError); }
+            if (!threwStrict) throw "iter-zip-strict";
+
+            const zk = Iterator.zipKeyed({ a: [1, 2], b: ["x", "y"] }).toArray();
+            if (zk.length !== 2 || Object.getPrototypeOf(zk[0]) !== null || zk[1].a !== 2 || zk[1].b !== "y") throw "iter-zipkeyed";
+
+            // 6. Symbol.dispose & abrupt close on bad callback
+            let closedCount = 0;
+            const custom = { __proto__: Iterator.prototype, next() { return { value: 1, done: false }; }, return() { closedCount++; return {}; } };
+            custom[Symbol.dispose]();
+            let threwBadMap = false;
+            try { custom.map(123); } catch (e) { threwBadMap = (e instanceof TypeError); }
+            if (!threwBadMap || closedCount !== 2) throw "iter-close";
+
+            1100;
+            """
+
+        // 1. Interpreter + Major GC rooting check for arrayIterProto, iteratorHelperProto, wrapForValidIteratorProto
+        let interpVm = JSVM()
+        let interpRes = try interpVm.evaluate(script)
+        #expect(interpRes.asNumber == 1100.0)
+        try interpVm.collectMajorGC()
+        try interpVm.collectMajorGC()
+        let postGc = try interpVm.evaluate("Iterator.from([1, 2, 3]).map(x => x * 2).toArray().join(',')")
+        #expect(interpVm.readString(postGc) == "2,4,6")
+
+        // 2. Full C11 AOT with Clang UBSan
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        #expect(aotRes.asNumber == 1100.0)
+        withExtendedLifetime(aotLib) {}
+
+        // 3. GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(script)
+        #expect(stressRes.asNumber == 1100.0)
+        #expect(stressVm.heap.minorGCs > 20)
+    }
 }

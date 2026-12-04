@@ -836,66 +836,6 @@ extension JSVM {
             return newTA
         }
 
-        func makeTypedArrayIterator(_ vm: JSVM, taIdx: Int, mode: Int) throws -> JSValue {
-            // mode: 0 = keys, 1 = values, 2 = entries
-            let iterPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
-            let iterIdx = vm.pushTempRoot(.object(iterPtr))
-            let taAtom = vm.internAtom("\(JSVM.internalPrefix)ta")
-            let idxAtom = vm.internAtom("\(JSVM.internalPrefix)idx")
-            try vm.setProperty(vm.tempRoot(at: iterIdx), atomId: taAtom, value: vm.tempRoot(at: taIdx))
-            try vm.setProperty(vm.tempRoot(at: iterIdx), atomId: idxAtom, value: .number(0))
-            let nextFn = try vm.registerNativeFunction({ vm2, iterThis, _ in
-                let mark = vm2.pushTempRoot(iterThis)
-                defer { vm2.popTempRoots(to: mark) }
-                let taVal = vm2.getProperty(vm2.tempRoot(at: mark), atomId: taAtom)
-                let curIdxVal = vm2.getProperty(vm2.tempRoot(at: mark), atomId: idxAtom)
-                let cursor = Int(curIdxVal.asNumber ?? 0)
-                guard taVal.isObject, let ptr = taVal.asPtr, !ptr.isNull else {
-                    let r = try vm2.allocObjectCell(inlineCap: 2, proto: vm2.objectProto)
-                    let ri = vm2.pushTempRoot(.object(r))
-                    try vm2.setProperty(vm2.tempRoot(at: ri), atomId: vm2.internAtom("value"), value: .undefined)
-                    try vm2.setProperty(vm2.tempRoot(at: ri), atomId: vm2.internAtom("done"), value: .bool(true))
-                    return vm2.tempRoot(at: ri)
-                }
-                let taRoot = vm2.pushTempRoot(taVal)
-                let (_, kind, liveLen) = try validateTypedArray(vm2, vm2.tempRoot(at: taRoot), method: "%ArrayIteratorPrototype%.next")
-                let done = cursor >= liveLen
-                let val: JSValue
-                if done {
-                    val = .undefined
-                } else {
-                    try vm2.setProperty(vm2.tempRoot(at: mark), atomId: idxAtom, value: .number(Double(cursor + 1)))
-                    if mode == 0 {
-                        val = .number(Double(cursor))
-                    } else if mode == 1 {
-                        val = try readTAElem(vm2, vm2.tempRoot(at: taRoot), kind: kind, index: cursor)
-                    } else {
-                        let elem = try readTAElem(vm2, vm2.tempRoot(at: taRoot), kind: kind, index: cursor)
-                        let eIdx = vm2.pushTempRoot(elem)
-                        let pair = try vm2.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                        let pIdx = vm2.pushTempRoot(pair)
-                        try vm2.arrayPush(arrayVal: vm2.tempRoot(at: pIdx), element: .number(Double(cursor)))
-                        try vm2.arrayPush(arrayVal: vm2.tempRoot(at: pIdx), element: vm2.tempRoot(at: eIdx))
-                        val = vm2.tempRoot(at: pIdx)
-                        vm2.popTempRoots(to: eIdx)
-                    }
-                }
-                let vIdx = vm2.pushTempRoot(val)
-                let r = try vm2.allocObjectCell(inlineCap: 2, proto: vm2.objectProto)
-                let rIdx = vm2.pushTempRoot(.object(r))
-                try vm2.setProperty(vm2.tempRoot(at: rIdx), atomId: vm2.internAtom("value"), value: vm2.tempRoot(at: vIdx))
-                try vm2.setProperty(vm2.tempRoot(at: rIdx), atomId: vm2.internAtom("done"), value: .bool(done))
-                return vm2.tempRoot(at: rIdx)
-            }, name: "next", length: 0)
-            let nextIdx = vm.pushTempRoot(nextFn)
-            let selfIter = try vm.registerNativeFunction({ _, thisV, _ in thisV }, name: "[Symbol.iterator]", length: 0)
-            try vm.defineOwnProperty(vm.tempRoot(at: iterIdx), atomId: vm.internAtom("next"), value: vm.tempRoot(at: nextIdx), attrs: .builtinMethod)
-            try vm.defineOwnProperty(vm.tempRoot(at: iterIdx), atomId: vm.internAtom("\(JSVM.symPrefix)iterator"), value: selfIter, attrs: .builtinMethod)
-            let res = vm.tempRoot(at: iterIdx)
-            vm.popTempRoots(to: iterIdx)
-            return res
-        }
-
         let taSuperCtor = try registerNativeFunction({ _, _, _ in
             throw VMError.jsException("TypeError: Abstract class TypedArray not directly constructable")
         }, name: "TypedArray", length: 0, isConstructor: true, constructor: { _, _, _ in
@@ -2030,7 +1970,7 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             _ = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.values")
-            return try makeTypedArrayIterator(vm, taIdx: mark, mode: 1)
+            return try vm.createArrayIterator(target: vm.tempRoot(at: mark), kind: 1)
         }, name: "values", length: 0)
         try defineBuiltin(taProtoVal, name: "values", value: taValuesFn, attrs: .builtinMethod)
         try defineBuiltin(taProtoVal, name: "\(JSVM.symPrefix)iterator", value: taValuesFn, attrs: .builtinMethod)
@@ -2039,14 +1979,14 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             _ = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.keys")
-            return try makeTypedArrayIterator(vm, taIdx: mark, mode: 0)
+            return try vm.createArrayIterator(target: vm.tempRoot(at: mark), kind: 0)
         }, name: "keys", length: 0), attrs: .builtinMethod)
 
         try defineBuiltin(taProtoVal, name: "entries", value: try registerNativeFunction({ vm, thisVal, _ in
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             _ = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.entries")
-            return try makeTypedArrayIterator(vm, taIdx: mark, mode: 2)
+            return try vm.createArrayIterator(target: vm.tempRoot(at: mark), kind: 2)
         }, name: "entries", length: 0), attrs: .builtinMethod)
 
         // MARK: DataView & DataView.prototype

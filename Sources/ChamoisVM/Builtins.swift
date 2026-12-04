@@ -437,31 +437,7 @@ extension JSVM {
             guard val.isString else {
                 throw VMError.jsException("TypeError: Error.prototype.stack setter requires a string value")
             }
-            if thisVal.isObject, thisVal.asPtr == vm.errorProto {
-                throw VMError.jsException("TypeError: Cannot set 'stack' directly on Error.prototype")
-            }
-            let mark = vm.pushTempRoot(thisVal)
-            let valIdx = vm.pushTempRoot(val)
-            defer { vm.popTempRoots(to: mark) }
-            let desc = try vm.getOwnPropertyDescriptorInfo(vm.tempRoot(at: mark), key: "stack")
-            if desc == nil {
-                if vm.isProxyValue(vm.tempRoot(at: mark)) {
-                    let dPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
-                    let dIdx = vm.pushTempRoot(.object(dPtr))
-                    try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: valIdx))
-                    try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("writable"), value: .bool(true))
-                    try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("enumerable"), value: .bool(true))
-                    try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("configurable"), value: .bool(true))
-                    _ = try vm.proxyDefineProperty(proxy: vm.tempRoot(at: mark), key: "stack", desc: vm.tempRoot(at: dIdx), throwOnReject: true)
-                } else {
-                    guard try vm.isObjectExtensibleThrowing(vm.tempRoot(at: mark)) else {
-                        throw VMError.jsException("TypeError: Cannot define property stack, object is not extensible")
-                    }
-                    try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("stack"), value: vm.tempRoot(at: valIdx), attrs: .defaultData)
-                }
-            } else {
-                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("stack"), value: vm.tempRoot(at: valIdx), strict: true)
-            }
+            try vm.setterThatIgnoresPrototypeProperties(thisVal: thisVal, homePtr: vm.errorProto, key: "stack", value: val)
             return .undefined
         }, name: "set stack", length: 1)
         try defineJSAccessor(on: errProtoVal, name: "stack", getter: errStackGetter, setter: errStackSetter, mergeExisting: false, attrs: [.configurable])
@@ -3134,6 +3110,7 @@ extension JSVM {
             }
             let mark = vm.pushTempRoot(args[0])
             let arrIdx = vm.pushTempRoot(args[1])
+            let ntIdx = args.count >= 3 ? vm.pushTempRoot(args[2]) : -1
             defer { vm.popTempRoots(to: mark) }
             let arr = vm.tempRoot(at: arrIdx)
             let len = vm.getArrayLikeLength(arr)
@@ -3142,8 +3119,9 @@ extension JSVM {
             for i in 0..<len {
                 callArgs.append(vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i))
             }
+            let nt: JSValue? = ntIdx >= 0 ? vm.tempRoot(at: ntIdx) : nil
             return try callArgs.withUnsafeBufferPointer { buf in
-                try vm.constructValue(vm.tempRoot(at: mark), args: buf)
+                try vm.constructValue(vm.tempRoot(at: mark), args: buf, newTarget: nt)
             }
         })
 
@@ -3152,6 +3130,7 @@ extension JSVM {
         try installBigIntBuiltin()
         try installPromiseBuiltin()
         try installAsyncIterationRuntime()
+        try installIteratorHelpersBuiltins()
 
         // 14. RegExp (spec-compliant RegExp + Symbol.match/matchAll/replace/search/split)
         try installRegExpBuiltin()

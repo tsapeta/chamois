@@ -158,6 +158,9 @@ public final class JSVM: GCRootVisitor {
     public var dateProto: HeapPtr32 = .null
     public var regexpProto: HeapPtr32 = .null
     public var iteratorProto: HeapPtr32 = .null
+    public var arrayIterProto: HeapPtr32 = .null
+    public var iteratorHelperProto: HeapPtr32 = .null
+    public var wrapForValidIteratorProto: HeapPtr32 = .null
     public var stringIterProto: HeapPtr32 = .null
     public var regexpStringIterProto: HeapPtr32 = .null
     public var mapIterProto: HeapPtr32 = .null
@@ -168,6 +171,12 @@ public final class JSVM: GCRootVisitor {
     public var asyncGeneratorProto: HeapPtr32 = .null
     public var asyncGeneratorFunctionProto: HeapPtr32 = .null
     public var throwTypeErrorFn: JSValue = .undefined
+    var defaultIteratorCtor: JSValue = .undefined
+    var activeNewTargetRootIdx: Int = -1
+    @inline(__always)
+    var currentNewTarget: JSValue {
+        activeNewTargetRootIdx >= 0 ? tempRoot(at: activeNewTargetRootIdx) : .undefined
+    }
     var defaultSetValuesFn: JSValue = .undefined
     var defaultSetIterNextFn: JSValue = .undefined
     var defaultRegExpCtor: JSValue = .undefined
@@ -534,7 +543,10 @@ public final class JSVM: GCRootVisitor {
             self.errorProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.dateProto = try allocObjectCell(inlineCap: 16, proto: self.objectProto, oldGen: true)
             self.regexpProto = try allocObjectCell(inlineCap: 24, proto: self.objectProto, oldGen: true)
-            self.iteratorProto = try allocObjectCell(inlineCap: 4, proto: self.objectProto, oldGen: true)
+            self.iteratorProto = try allocObjectCell(inlineCap: 24, proto: self.objectProto, oldGen: true)
+            self.arrayIterProto = try allocObjectCell(inlineCap: 4, proto: self.iteratorProto, oldGen: true)
+            self.iteratorHelperProto = try allocObjectCell(inlineCap: 4, proto: self.iteratorProto, oldGen: true)
+            self.wrapForValidIteratorProto = try allocObjectCell(inlineCap: 4, proto: self.iteratorProto, oldGen: true)
             self.stringIterProto = try allocObjectCell(inlineCap: 4, proto: self.iteratorProto, oldGen: true)
             self.regexpStringIterProto = try allocObjectCell(inlineCap: 4, proto: self.iteratorProto, oldGen: true)
             self.generatorProto = try allocObjectCell(inlineCap: 8, proto: self.iteratorProto, oldGen: true)
@@ -966,6 +978,9 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&dateProto)
         visitPtr(&regexpProto)
         visitPtr(&iteratorProto)
+        visitPtr(&arrayIterProto)
+        visitPtr(&iteratorHelperProto)
+        visitPtr(&wrapForValidIteratorProto)
         visitPtr(&stringIterProto)
         visitPtr(&regexpStringIterProto)
         visitPtr(&mapIterProto)
@@ -976,6 +991,7 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&asyncGeneratorProto)
         visitPtr(&asyncGeneratorFunctionProto)
         visitValue(&throwTypeErrorFn)
+        visitValue(&defaultIteratorCtor)
         visitValue(&defaultSetValuesFn)
         visitValue(&defaultSetIterNextFn)
         visitValue(&defaultRegExpCtor)
@@ -2852,12 +2868,12 @@ public final class JSVM: GCRootVisitor {
         return lines.joined(separator: "\n")
     }
 
-    func getErrorDataValue(_ val: JSValue) -> JSValue? {
+    func readOwnInternalSlot(_ val: JSValue, atomId: UInt32) -> JSValue? {
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
         let raw = heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT else { return nil }
-        guard let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: internAtom(JSVM.errorDataAtomName)) else { return nil }
+        guard let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) else { return nil }
         if slot < hdr.aux {
             let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
             return heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
@@ -2867,6 +2883,41 @@ public final class JSVM: GCRootVisitor {
         let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
         let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
         return heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+    }
+
+    func setterThatIgnoresPrototypeProperties(thisVal: JSValue, homePtr: HeapPtr32, key: String, value: JSValue) throws {
+        guard thisVal.isObject || thisVal.isClosure else {
+            throw VMError.jsException("TypeError: Setter called on non-object")
+        }
+        if thisVal.isObject, thisVal.asPtr == homePtr {
+            throw VMError.jsException("TypeError: Cannot assign to property '\(key)' on prototype object")
+        }
+        let mark = pushTempRoot(thisVal)
+        let valIdx = pushTempRoot(value)
+        defer { popTempRoots(to: mark) }
+        let desc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: key)
+        if desc == nil {
+            if isProxyValue(tempRoot(at: mark)) {
+                let dPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
+                let dIdx = pushTempRoot(.object(dPtr))
+                try setProperty(tempRoot(at: dIdx), atomId: internAtom("value"), value: tempRoot(at: valIdx))
+                try setProperty(tempRoot(at: dIdx), atomId: internAtom("writable"), value: .bool(true))
+                try setProperty(tempRoot(at: dIdx), atomId: internAtom("enumerable"), value: .bool(true))
+                try setProperty(tempRoot(at: dIdx), atomId: internAtom("configurable"), value: .bool(true))
+                _ = try proxyDefineProperty(proxy: tempRoot(at: mark), key: key, desc: tempRoot(at: dIdx), throwOnReject: true)
+            } else {
+                guard try isObjectExtensibleThrowing(tempRoot(at: mark)) else {
+                    throw VMError.jsException("TypeError: Cannot define property \(key), object is not extensible")
+                }
+                try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(key), value: tempRoot(at: valIdx), attrs: .defaultData)
+            }
+        } else {
+            try setProperty(tempRoot(at: mark), atomId: internAtom(key), value: tempRoot(at: valIdx), strict: true)
+        }
+    }
+
+    func getErrorDataValue(_ val: JSValue) -> JSValue? {
+        readOwnInternalSlot(val, atomId: internAtom(JSVM.errorDataAtomName))
     }
 
     func hasErrorDataSlot(_ val: JSValue) -> Bool {
@@ -6118,11 +6169,19 @@ public final class JSVM: GCRootVisitor {
                     return tempRoot(at: instIdx)
                 }
                 if let ctor = nativeConstructors[hdr.extra] {
-                    if let nt = newTarget, nt != callee {
-                        let rootMark = tempRoots.count
-                        let ntIdx = pushTempRoot(nt)
-                        defer { popTempRoots(to: rootMark) }
-                        let res = try ctor(self, .undefined, args)
+                    let prevNTIdx = activeNewTargetRootIdx
+                    let rootMark = tempRoots.count
+                    let ntIdx = pushTempRoot(newTarget ?? callee)
+                    let calleeIdx = pushTempRoot(callee)
+                    activeNewTargetRootIdx = ntIdx
+                    defer {
+                        activeNewTargetRootIdx = prevNTIdx
+                        popTempRoots(to: rootMark)
+                    }
+                    let res = try ctor(self, .undefined, args)
+                    let curNT = tempRoot(at: ntIdx)
+                    let curCallee = tempRoot(at: calleeIdx)
+                    if curNT != curCallee {
                         let resIdx = pushTempRoot(res)
                         let ntProto = try getPropertyThrowing(tempRoot(at: ntIdx), atomId: internAtom("prototype"))
                         if ntProto.isObject && (tempRoot(at: resIdx).isObject || tempRoot(at: resIdx).isClosure) {
@@ -6130,7 +6189,7 @@ public final class JSVM: GCRootVisitor {
                         }
                         return tempRoot(at: resIdx)
                     }
-                    return try ctor(self, .undefined, args)
+                    return res
                 }
             }
         }

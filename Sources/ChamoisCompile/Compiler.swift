@@ -2506,19 +2506,8 @@ public final class JSCompiler {
               let className = fb.derivedClassName else {
             throw CompileError.codegenError("'super()' used outside derived class constructor")
         }
-        let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
         let superInstReg = try fb.allocReg()
-        if hasSpread {
-            try emitExpr(.call(.identifier("__ch_construct"), [superExpr, .array(args)]), into: superInstReg, fb: fb)
-        } else {
-            let base = try fb.allocContiguous(1 + args.count)
-            try emitExpr(superExpr, into: base, fb: fb)
-            for (i, arg) in args.enumerated() {
-                try emitExpr(arg, into: base &+ UInt8(1 + i), fb: fb)
-            }
-            fb.emit(Insn.abc(CH_OP_CONSTRUCT, a: superInstReg, b: base, c: UInt8(args.count)))
-            fb.nextReg = superInstReg &+ 1
-        }
+        try emitExpr(.call(.identifier("__ch_construct"), [superExpr, .array(args), .identifier(className)]), into: superInstReg, fb: fb)
         let targetCtorReg = try fb.allocReg()
         try emitExpr(.identifier(className), into: targetCtorReg, fb: fb)
         let outThisReg: UInt8

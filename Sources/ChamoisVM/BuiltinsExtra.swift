@@ -1718,62 +1718,18 @@ extension JSVM {
             return try vm.allocString(parts.joined(separator: ","))
         }, name: "toLocaleString", length: 0), attrs: .builtinMethod)
 
-        // Array iterators: keys(), values(), entries(), [Symbol.iterator]
-        func makeArrayIterator(_ vm: JSVM, target: JSValue, kind: Int) throws -> JSValue {
-            // kind: 0 = keys, 1 = values, 2 = entries
-            let arrRoot = vm.pinRoot(target)
-            var idx = 0
-            let iterObjPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
-            let iterIdx = vm.pushTempRoot(.object(iterObjPtr))
-            defer { vm.popTempRoots(to: iterIdx) }
-            let nextFn = try vm.registerNativeFunction({ vm2, _, _ in
-                let arr = vm2.getRoot(arrRoot)
-                let len = vm2.getArrayLikeLength(arr)
-                let resPtr = try vm2.allocObjectCell(inlineCap: 4, proto: vm2.objectProto)
-                let resIdx = vm2.pushTempRoot(.object(resPtr))
-                defer { vm2.popTempRoots(to: resIdx) }
-                if idx >= len {
-                    try vm2.setProperty(vm2.tempRoot(at: resIdx), atomId: vm2.internAtom("value"), value: .undefined)
-                    try vm2.setProperty(vm2.tempRoot(at: resIdx), atomId: vm2.internAtom("done"), value: .bool(true))
-                    return vm2.tempRoot(at: resIdx)
-                }
-                let curIdx = idx
-                idx += 1
-                let val: JSValue
-                if kind == 0 {
-                    val = .number(Double(curIdx))
-                } else if kind == 1 {
-                    val = vm2.getIndexedElement(vm2.getRoot(arrRoot), index: curIdx)
-                } else {
-                    let el = vm2.getIndexedElement(vm2.getRoot(arrRoot), index: curIdx)
-                    let elIdx = vm2.pushTempRoot(el)
-                    let pair = try vm2.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                    let pIdx = vm2.pushTempRoot(pair)
-                    try vm2.arrayPush(arrayVal: vm2.tempRoot(at: pIdx), element: .number(Double(curIdx)))
-                    try vm2.arrayPush(arrayVal: vm2.tempRoot(at: pIdx), element: vm2.tempRoot(at: elIdx))
-                    val = vm2.tempRoot(at: pIdx)
-                    vm2.popTempRoots(to: elIdx)
-                }
-                try vm2.setProperty(vm2.tempRoot(at: resIdx), atomId: vm2.internAtom("value"), value: val)
-                try vm2.setProperty(vm2.tempRoot(at: resIdx), atomId: vm2.internAtom("done"), value: .bool(false))
-                return vm2.tempRoot(at: resIdx)
-            }, name: "next", length: 0)
-            try vm.defineBuiltin(vm.tempRoot(at: iterIdx), name: "next", value: nextFn, attrs: .builtinMethod)
-            try vm.defineBuiltin(vm.tempRoot(at: iterIdx), name: JSVM.symIterator, value: try vm.registerNativeFunction({ _, thisV, _ in thisV }, name: "[Symbol.iterator]", length: 0), attrs: .builtinMethod)
-            return vm.tempRoot(at: iterIdx)
-        }
-
+        // Array iterators: keys(), values(), entries(), [Symbol.iterator] (shared %ArrayIteratorPrototype%)
         let keysFn = try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: Cannot convert undefined or null to object") }
-            return try makeArrayIterator(vm, target: thisVal, kind: 0)
+            return try vm.createArrayIterator(target: thisVal, kind: 0)
         }, name: "keys", length: 0)
         let valuesFn = try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: Cannot convert undefined or null to object") }
-            return try makeArrayIterator(vm, target: thisVal, kind: 1)
+            return try vm.createArrayIterator(target: thisVal, kind: 1)
         }, name: "values", length: 0)
         let entriesFn = try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: Cannot convert undefined or null to object") }
-            return try makeArrayIterator(vm, target: thisVal, kind: 2)
+            return try vm.createArrayIterator(target: thisVal, kind: 2)
         }, name: "entries", length: 0)
         try defineBuiltin(arrProtoVal, name: "keys", value: keysFn, attrs: .builtinMethod)
         try defineBuiltin(arrProtoVal, name: "values", value: valuesFn, attrs: .builtinMethod)
