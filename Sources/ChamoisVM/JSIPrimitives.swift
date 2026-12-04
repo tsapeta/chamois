@@ -2421,7 +2421,7 @@ extension JSVM {
             if n.isNaN { return "NaN" }
             if n.isInfinite { return n > 0 ? "Infinity" : "-Infinity" }
             if n == 0 { return "0" }
-            if n.rounded() == n && abs(n) < 1e15 { return String(Int64(n)) }
+            if n.rounded() == n && abs(n) < 1e18 { return String(Int64(n)) }
             return String(n)
         }
         if let s = readString(exc) { return s }

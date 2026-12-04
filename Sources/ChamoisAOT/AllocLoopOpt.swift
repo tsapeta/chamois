@@ -1187,9 +1187,13 @@ enum AllocLoopOpt {
                     out += "                if (__builtin_expect(!(_h.flags & CH_FLAG_ASCII), 0)) \(bail);\n"
                     out += "                _glen_\(ins.pc) = _h.extra;\n"
                     out += "            } else if (ch_is_object(r\(ins.b)) && ch_as_ptr(r\(ins.b)) != 0) {\n"
-                    out += "                ChCellHeader _h; memcpy(&_h, _cage + ch_as_ptr(r\(ins.b)), sizeof(_h));\n"
-                    out += "                if (__builtin_expect(_h.kind != CH_CELL_ARRAY && _h.kind != CH_CELL_TYPED_ARRAY, 0)) \(bail);\n"
-                    out += "                _glen_\(ins.pc) = _h.extra;\n"
+                    out += "                uint32_t _goff_\(ins.pc) = ch_as_ptr(r\(ins.b));\n"
+                    out += "                ChCellHeader _h; memcpy(&_h, _cage + _goff_\(ins.pc), sizeof(_h));\n"
+                    out += "                if (__builtin_expect(_h.kind == CH_CELL_ARRAY, 1)) {\n"
+                    out += "                    _glen_\(ins.pc) = _h.extra;\n"
+                    out += "                } else if (_h.kind == CH_CELL_TYPED_ARRAY) {\n"
+                    out += "                    _glen_\(ins.pc) = ch_typed_array_live_len(_cage, _goff_\(ins.pc));\n"
+                    out += "                } else { \(bail); }\n"
                     out += "            } else { \(bail); }\n"
                     writeInt(ins.a, expr: "(int64_t)_glen_\(ins.pc)", pc: ins.pc)
                 }

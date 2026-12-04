@@ -454,8 +454,9 @@ enum FastLeaf {
                 out += "    { uint32_t _sv; memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4); r\(a) = ch_unpack_sv(cage, _sv); }\n"
             case UInt32(CH_OP_GET_LENGTH.rawValue):
                 out += "    if (ch_is_object(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
-                out += "        ChCellHeader _h; memcpy(&_h, cage + ch_as_ptr(r\(b)), sizeof(_h));\n"
-                out += "        if (_h.kind == CH_CELL_ARRAY || _h.kind == CH_CELL_TYPED_ARRAY) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else \(bail)\n"
+                out += "        uint32_t _lo = ch_as_ptr(r\(b));\n"
+                out += "        ChCellHeader _h; memcpy(&_h, cage + _lo, sizeof(_h));\n"
+                out += "        if (_h.kind == CH_CELL_ARRAY) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else if (_h.kind == CH_CELL_TYPED_ARRAY) { r\(a) = ch_f64_to_u64_nonan((double)ch_typed_array_live_len(cage, _lo)); } else \(bail)\n"
                 out += "    } else if (ch_is_string(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
                 out += "        ChCellHeader _h; memcpy(&_h, cage + ch_as_ptr(r\(b)), sizeof(_h));\n"
                 out += "        if (_h.flags & CH_FLAG_ASCII) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else \(bail)\n"

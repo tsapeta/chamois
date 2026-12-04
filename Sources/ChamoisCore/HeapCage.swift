@@ -14,13 +14,19 @@ public protocol GCRootVisitor: AnyObject {
 public final class ExternalBufferBox {
     public var pointer: UnsafeMutablePointer<UInt8>?
     public var byteLength: Int
+    public var maxByteLength: Int?
+    private var capacity: Int
     /// Optional opaque owner (e.g. heap-allocated `std::shared_ptr<jsi::MutableBuffer>*`).
     public var externalOwner: UnsafeMutableRawPointer?
     /// Custom deallocator invoked for `externalOwner` instead of `free(pointer)`.
     public var externalDealloc: (@convention(c) (UnsafeMutableRawPointer) -> Void)?
 
-    public init(byteLength: Int) {
+    public var isResizable: Bool { maxByteLength != nil }
+
+    public init(byteLength: Int, maxByteLength: Int? = nil) {
         self.byteLength = byteLength
+        self.maxByteLength = maxByteLength
+        self.capacity = byteLength
         if byteLength > 0 {
             // Use OS calloc so large buffers (e.g. 16 MB Uint8Array) use demand-zero VM pages
             // without a redundant eager zero-fill pass before TypedArray.prototype.fill!
@@ -31,8 +37,10 @@ public final class ExternalBufferBox {
         }
     }
 
-    public init(copying bytes: UnsafeBufferPointer<UInt8>) {
+    public init(copying bytes: UnsafeBufferPointer<UInt8>, maxByteLength: Int? = nil) {
         self.byteLength = bytes.count
+        self.maxByteLength = maxByteLength
+        self.capacity = bytes.count
         if bytes.count > 0, let base = bytes.baseAddress, let raw = malloc(bytes.count) {
             memcpy(raw, base, bytes.count)
             self.pointer = raw.assumingMemoryBound(to: UInt8.self)
@@ -50,8 +58,41 @@ public final class ExternalBufferBox {
     ) {
         self.pointer = externalPointer
         self.byteLength = byteLength
+        self.maxByteLength = nil
+        self.capacity = byteLength
         self.externalOwner = owner
         self.externalDealloc = dealloc
+    }
+
+    /// Resize a resizable buffer in place, zero-filling any newly exposed byte range.
+    public func resize(to newByteLength: Int) -> Bool {
+        guard externalOwner == nil, let maxLen = maxByteLength,
+              newByteLength >= 0, newByteLength <= maxLen else {
+            return false
+        }
+        let oldLen = byteLength
+        if newByteLength == oldLen { return true }
+        if newByteLength < oldLen {
+            byteLength = newByteLength
+            return true
+        }
+        if newByteLength <= capacity, let p = pointer {
+            memset(p.advanced(by: oldLen), 0, newByteLength - oldLen)
+            byteLength = newByteLength
+            return true
+        }
+        if let p = pointer {
+            guard let np = realloc(p, newByteLength) else { return false }
+            let typed = np.assumingMemoryBound(to: UInt8.self)
+            memset(typed.advanced(by: oldLen), 0, newByteLength - oldLen)
+            pointer = typed
+        } else {
+            guard let np = calloc(1, newByteLength) else { return false }
+            pointer = np.assumingMemoryBound(to: UInt8.self)
+        }
+        capacity = newByteLength
+        byteLength = newByteLength
+        return true
     }
 
     public func detach() {
@@ -60,6 +101,7 @@ public final class ExternalBufferBox {
             externalDealloc = nil
             pointer = nil
             byteLength = 0
+            capacity = 0
             dealloc(owner)
             return
         }
@@ -68,6 +110,7 @@ public final class ExternalBufferBox {
             pointer = nil
         }
         byteLength = 0
+        capacity = 0
     }
 
     deinit {
@@ -433,6 +476,28 @@ public final class HeapCage {
     /// Look up an owned external buffer box by id without detaching it.
     public func externalBufferBox(id: UInt32) -> ExternalBufferBox? {
         externalBuffers[id]
+    }
+
+    /// Resize a registered resizable external buffer, tracking external memory pressure.
+    public func resizeExternalBuffer(id: UInt32, to newByteLength: Int, roots: GCRootVisitor? = nil) throws -> UnsafeMutablePointer<UInt8>? {
+        guard let box = externalBuffers[id] else { return nil }
+        let delta = newByteLength - box.byteLength
+        if delta > 0 && externalBytes + delta > maxExternalBytes {
+            if let roots {
+                try collectMinor(roots: roots)
+                if externalBytes + delta > maxExternalBytes {
+                    try collectMajor(roots: roots)
+                }
+            }
+            if externalBytes + delta > maxExternalBytes {
+                throw HeapError.outOfMemory
+            }
+        }
+        guard box.resize(to: newByteLength) else {
+            throw HeapError.outOfMemory
+        }
+        externalBytes = max(0, externalBytes + delta)
+        return box.pointer
     }
 
     /// Pack a `JSValue` into a 32-bit `SmallValue`, boxing non-SMI doubles in the cage.

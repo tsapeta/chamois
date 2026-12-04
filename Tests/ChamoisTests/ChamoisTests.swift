@@ -2099,4 +2099,87 @@ struct ChamoisTests {
             """)
         #expect(extOk.asNumber == 55.0)
     }
+
+    @Test("ArrayBuffer (resizable/transfer/slice), %TypedArray% hierarchy & methods, DataView, and sparse Array holes pass interpreter, AOT UBSan, and gcStress")
+    func testArrayBufferTypedArrayDataViewAndSparseArrayConformance() throws {
+        let script = """
+            // 1. Resizable ArrayBuffer + transfer + slice + auto-length views
+            const rab = new ArrayBuffer(8, { maxByteLength: 32 });
+            if (!rab.resizable || rab.detached || rab.byteLength !== 8 || rab.maxByteLength !== 32) throw "rab-init";
+            const u16 = new Uint16Array(rab);
+            if (u16.length !== 4 || u16.byteLength !== 8) throw "u16-init";
+            u16.set([10, 20, 30, 40]);
+            rab.resize(16);
+            if (u16.length !== 8 || u16[4] !== 0 || u16[3] !== 40) throw "u16-grow";
+            rab.resize(4);
+            if (u16.length !== 2 || u16[2] !== undefined) throw "u16-shrink";
+            const dv = new DataView(rab);
+            if (dv.byteLength !== 4 || dv.getUint16(2, true) !== 20) throw "dv-auto";
+            const sliced = rab.slice(2, 4);
+            if (sliced.byteLength !== 2 || new Uint16Array(sliced)[0] !== 20) throw "ab-slice";
+            const moved = rab.transfer(12);
+            if (!rab.detached || rab.byteLength !== 0 || u16.length !== 0) throw "ab-transfer-old";
+            if (!moved.resizable || moved.byteLength !== 12 || moved.maxByteLength !== 32) throw "ab-transfer-new";
+            const fixed = moved.transferToFixedLength(4);
+            if (!moved.detached || fixed.resizable || fixed.byteLength !== 4) throw "ab-transfer-fixed";
+
+            // 2. %TypedArray% prototype hierarchy, static from/of, and prototype methods
+            const TypedArray = Object.getPrototypeOf(Int8Array);
+            if (Object.getPrototypeOf(Uint8Array) !== TypedArray || TypedArray.prototype !== Object.getPrototypeOf(Int8Array.prototype)) throw "ta-hier";
+            const a = Int32Array.of(5, -2, 10, 0, 3);
+            const b = Int32Array.from([1, 2, 3], (x, i) => x * 10 + i);
+            if (b.join(",") !== "10,21,32") throw "ta-from:" + b.join(",");
+            if (a.toSorted().join(",") !== "-2,0,3,5,10") throw "ta-tosorted";
+            if (a.toReversed().join(",") !== "3,0,10,-2,5") throw "ta-toreversed";
+            if (a.with(-1, 99).at(-1) !== 99 || a.at(-1) !== 3) throw "ta-with-at";
+            if (a.filter(x => x > 0).map(x => x * 2).reduce((s, v) => s + v, 0) !== 36) throw "ta-hof";
+            if (a.findLast(x => x > 0) !== 3 || a.findLastIndex(x => x > 0) !== 4) throw "ta-findlast";
+            if (!a.includes(10) || a.indexOf(10) !== 2 || a.lastIndexOf(10) !== 2) throw "ta-search";
+            a.copyWithin(0, 3, 5);
+            if (a[0] !== 0 || a[1] !== 3) throw "ta-copywithin";
+            let iterSum = 0;
+            for (const [k, v] of Int16Array.of(4, 5, 6).entries()) iterSum += k * 10 + v;
+            if (iterSum !== 45) throw "ta-entries:" + iterSum;
+
+            // 3. BigInt64Array resizable & sorting
+            const brab = new ArrayBuffer(16, { maxByteLength: 32 });
+            const bi = new BigInt64Array(brab);
+            bi[0] = 30n; bi[1] = -5n;
+            brab.resize(24);
+            bi[2] = 7n;
+            bi.sort();
+            if (bi[0] !== -5n || bi[1] !== 7n || bi[2] !== 30n) throw "bi-sort";
+
+            // 4. Sparse Array holes & 64-bit reduceRight near MAX_SAFE_INTEGER
+            const holes = new Array(5);
+            holes[1] = 10;
+            holes[3] = 30;
+            let seen = 0;
+            holes.forEach(v => { seen += v; });
+            if (seen !== 40 || (0 in holes) || !(1 in holes)) throw "sparse-holes";
+            holes.length = 10;
+            holes.push(99);
+            if (holes.length !== 11 || holes[10] !== 99 || (9 in holes)) throw "sparse-push";
+            const bigLike = { length: Number.MAX_SAFE_INTEGER };
+            bigLike[Number.MAX_SAFE_INTEGER - 1] = 1;
+            bigLike[Number.MAX_SAFE_INTEGER - 3] = 3;
+            const rr = Array.prototype.reduceRight.call(bigLike, (acc, v, idx) => acc + v + (idx === Number.MAX_SAFE_INTEGER - 1 ? 10 : 20), 0);
+            if (rr !== 34) throw "reduceRight-max:" + rr;
+
+            300;
+            """
+
+        let interpVm = JSVM()
+        #expect(try interpVm.evaluate(script).asNumber == 300.0)
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        withExtendedLifetime(aotLib) {}
+        #expect(aotVal.asNumber == 300.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        #expect(try stressVm.evaluate(script).asNumber == 300.0)
+        #expect(stressVm.heap.minorGCs > 10)
+    }
 }

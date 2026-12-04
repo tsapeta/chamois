@@ -87,6 +87,7 @@ public final class JSCompiler {
             let isSwitch: Bool
             let isBlock: Bool
             let label: String?
+            var iterReg: UInt8? = nil
             var breakJumps: [Int] = []
             var continueJumps: [Int] = []
         }
@@ -857,7 +858,7 @@ public final class JSCompiler {
 
     // MARK: - Statement Emission
 
-    private func emitAbruptTryCleanup(targetLoopIdx: Int, fb: FuncBuilder) throws {
+    private func emitAbruptTryCleanup(targetLoopIdx: Int, isContinue: Bool = false, fb: FuncBuilder) throws {
         let savedTryStack = fb.tryStack
         var idx = savedTryStack.count - 1
         while idx >= 0 {
@@ -879,6 +880,26 @@ public final class JSCompiler {
             idx -= 1
         }
         fb.tryStack = savedTryStack
+
+        // Close any active for-of iterators being exited by break/return/labelled-continue
+        let minCloseIdx = targetLoopIdx < 0 ? 0 : (isContinue ? targetLoopIdx + 1 : targetLoopIdx)
+        if minCloseIdx < fb.loopStack.count {
+            var li = fb.loopStack.count - 1
+            while li >= minCloseIdx {
+                if let iterReg = fb.loopStack[li].iterReg {
+                    let saved = fb.nextReg
+                    let fnReg = try fb.allocReg()
+                    try emitExpr(.identifier("__ch_iter_close"), into: fnReg, fb: fb)
+                    let base = try fb.allocContiguous(2)
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: base, b: fnReg))
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: iterReg))
+                    let tmp = try fb.allocReg()
+                    fb.emit(Insn.abc(CH_OP_CALL, a: tmp, b: base, c: 1))
+                    fb.nextReg = saved
+                }
+                li -= 1
+            }
+        }
     }
 
     private func emitStmt(_ stmt: Stmt, fb: FuncBuilder, completionReg: UInt8? = nil) throws {
@@ -1206,7 +1227,7 @@ public final class JSCompiler {
                 }
                 targetIdx = idx
             }
-            try emitAbruptTryCleanup(targetLoopIdx: targetIdx, fb: fb)
+            try emitAbruptTryCleanup(targetLoopIdx: targetIdx, isContinue: true, fb: fb)
             let j = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
             fb.loopStack[targetIdx].continueJumps.append(j)
 
@@ -1663,12 +1684,88 @@ public final class JSCompiler {
         fb.scopeDepth += 1
         let localCount = fb.locals.count
 
-        let arrReg = try fb.allocReg()
-        if isForIn {
-            try emitExpr(.call(.identifier("__ch_for_in_keys"), [iterable]), into: arrReg, fb: fb)
-        } else {
-            try emitExpr(iterable, into: arrReg, fb: fb)
+        if !isForIn {
+            // ES6 for-of iterator protocol: GetIterator -> cached next() -> IteratorClose on break/return/throw
+            let iterReg = try fb.allocReg()
+            try emitExpr(.call(.identifier("__ch_get_iter"), [iterable]), into: iterReg, fb: fb)
+            let nextFnReg = try fb.allocReg()
+            let nextAtom = internAtom("next")
+            let icNext = fb.allocIC()
+            fb.emit(Insn.abc(CH_OP_GET_PROP, a: nextFnReg, b: iterReg))
+            fb.emit(Insn.propExt(atomId: nextAtom, icIdx: icNext))
+            let stepHelperReg = try fb.allocReg()
+            try emitExpr(.identifier("__ch_iter_step"), into: stepHelperReg, fb: fb)
+
+            if isDecl, case .identifier(let name) = target {
+                try emitStmt(.varDecl(kind: declKind, name: name, initExpr: nil), fb: fb)
+            }
+
+            let loopStart = fb.code.count
+            fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl, iterReg: iterReg))
+
+            let stepReg = try fb.allocReg()
+            let callBase = try fb.allocContiguous(3)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase, b: stepHelperReg))
+            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: iterReg))
+            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: nextFnReg))
+            fb.emit(Insn.abc(CH_OP_CALL, a: stepReg, b: callBase, c: 2))
+            fb.nextReg = stepReg &+ 1
+
+            let doneReg = try fb.allocReg()
+            let doneAtom = internAtom("done")
+            let icDone = fb.allocIC()
+            fb.emit(Insn.abc(CH_OP_GET_PROP, a: doneReg, b: stepReg))
+            fb.emit(Insn.propExt(atomId: doneAtom, icIdx: icDone))
+            let jmpExit = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: doneReg, sbx: 0))
+            fb.nextReg -= 1
+
+            let elemReg = try fb.allocReg()
+            let valAtom = internAtom("value")
+            let icVal = fb.allocIC()
+            fb.emit(Insn.abc(CH_OP_GET_PROP, a: elemReg, b: stepReg))
+            fb.emit(Insn.propExt(atomId: valAtom, icIdx: icVal))
+
+            let excReg = try fb.allocReg()
+            let enterTryPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
+            fb.tryStack.append(.init(loopDepth: fb.loopStack.count, hasTryHandler: true, finallyBody: nil))
+
+            try emitStore(target: target, valueReg: elemReg, fb: fb, allowConstInit: isDecl)
+            try emitStmt(body, fb: fb)
+
+            fb.tryStack.removeLast()
+            fb.emit(Insn.abc(CH_OP_LEAVE_TRY))
+            let continueTarget = fb.code.count
+            let backJmp = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
+            fb.patchJump(at: backJmp, target: loopStart)
+
+            // Exception handler: close iterator quietly and rethrow original error
+            let catchTarget = fb.code.count
+            fb.patchJump(at: enterTryPc, target: catchTarget)
+            let closeSaved = fb.nextReg
+            let closeFnReg = try fb.allocReg()
+            try emitExpr(.identifier("__ch_iter_close_quiet"), into: closeFnReg, fb: fb)
+            let closeBase = try fb.allocContiguous(2)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: closeBase, b: closeFnReg))
+            fb.emit(Insn.abc(CH_OP_MOVE, a: closeBase &+ 1, b: iterReg))
+            let closeTmp = try fb.allocReg()
+            fb.emit(Insn.abc(CH_OP_CALL, a: closeTmp, b: closeBase, c: 1))
+            fb.nextReg = closeSaved
+            fb.emit(Insn.abc(CH_OP_THROW, a: excReg))
+
+            let exitTarget = fb.code.count
+            fb.patchJump(at: jmpExit, target: exitTarget)
+            let patch = fb.loopStack.removeLast()
+            for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
+            for j in patch.continueJumps { fb.patchJump(at: j, target: continueTarget) }
+
+            fb.locals.removeLast(fb.locals.count - localCount)
+            fb.scopeDepth -= 1
+            fb.nextReg = savedReg
+            return
         }
+
+        let arrReg = try fb.allocReg()
+        try emitExpr(.call(.identifier("__ch_for_in_keys"), [iterable]), into: arrReg, fb: fb)
         let lenReg = try fb.allocReg()
         fb.emit(Insn.abc(CH_OP_GET_LENGTH, a: lenReg, b: arrReg))
         let idxReg = try fb.allocReg()

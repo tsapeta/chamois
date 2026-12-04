@@ -297,7 +297,8 @@ extension JSVM {
                     if UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY &&
                        (hdr.aux == UInt16(CH_TA_BIGINT64) || hdr.aux == UInt16(CH_TA_BIGUINT64)) {
                         let i = Int(n)
-                        let val = i < Int(hdr.extra) ? try vm.readBigIntTypedArrayElement(obj, index: i) : .undefined
+                        let liveLen = Int(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, ptr.raw))
+                        let val = i < liveLen ? try vm.readBigIntTypedArrayElement(obj, index: i) : .undefined
                         vm.syncToC()
                         outVal!.pointee = val.raw
                         return CH_DISPATCH_OK
@@ -741,6 +742,11 @@ extension JSVM {
                     let calleeVal = JSValue.closure(HeapPtr32(unchecked: fp.pointee.closure))
                     let calleeAtom = vm.internAtom("callee")
                     try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: calleeAtom, value: calleeVal, attrs: .builtinMethod)
+                    let symIterAtom = vm.internAtom(JSVM.symIterator)
+                    let arrIterVal = vm.getProperty(.object(vm.arrayProto), atomId: symIterAtom)
+                    if !arrIterVal.isUndefined {
+                        try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: symIterAtom, value: arrIterVal, attrs: .builtinMethod)
+                    }
                     outVal!.pointee = vm.tempRoot(at: objIdx).raw
                 } else {
                     let start = Int(restStart)

@@ -103,6 +103,8 @@ extern "C" {
 #define CH_FLAG_NATIVE_STATE   0x80u /* on CH_CELL_OBJECT only */
 #define CH_FLAG_JSI_HOST_FN    0x80u /* on CH_CELL_NATIVE_FN only */
 #define CH_FLAG_ARRAY_HAS_PROPS 0x80u /* on CH_CELL_ARRAY only (has lazy expando/accessors) */
+#define CH_FLAG_AB_RESIZABLE   0x80u /* on CH_CELL_ARRAY_BUFFER only */
+#define CH_FLAG_VIEW_AUTO_LEN  0x80u /* on CH_CELL_TYPED_ARRAY / CH_CELL_DATA_VIEW only */
 
 /* ElementsKind for ArrayCell.header.aux */
 #define CH_ELEM_PACKED_DOUBLE  0u
@@ -231,6 +233,28 @@ typedef struct {
     uint32_t buffer;     /* HeapPtr32 to ArrayBufferCell */
     uint32_t byteOffset;
 } ChTypedArrayCell;
+
+/* Compute live TypedArray element length (0 when detached or out-of-bounds on a shrunk resizable ArrayBuffer). */
+static inline uint32_t ch_typed_array_live_len(const uint8_t *cage, uint32_t off) {
+    ChTypedArrayCell ta;
+    memcpy(&ta, cage + off, sizeof(ta));
+    if (__builtin_expect(ta.buffer == 0, 0)) return 0u;
+    ChCellHeader abHdr;
+    memcpy(&abHdr, cage + ta.buffer, sizeof(abHdr));
+    if (__builtin_expect((abHdr.flags & CH_FLAG_DETACHED) != 0, 0)) return 0u;
+    if (__builtin_expect((abHdr.flags & CH_FLAG_AB_RESIZABLE) == 0, 1)) {
+        return ta.header.extra;
+    }
+    uint32_t abLen = abHdr.extra;
+    if (ta.byteOffset > abLen) return 0u;
+    uint32_t elemSize = ch_typed_array_elem_size(ta.header.aux);
+    if ((ta.header.flags & CH_FLAG_VIEW_AUTO_LEN) != 0) {
+        return (abLen - ta.byteOffset) / elemSize;
+    }
+    uint64_t endByte = (uint64_t)ta.byteOffset + (uint64_t)ta.header.extra * (uint64_t)elemSize;
+    if (endByte > (uint64_t)abLen) return 0u;
+    return ta.header.extra;
+}
 
 /* header.extra = shapeId; maps directly to Swift class instance in HostObjectTable */
 typedef struct {
@@ -1320,26 +1344,31 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
         memcpy(&hdr, cage + off, sizeof(hdr));
         if (hdr.kind == CH_CELL_ARRAY) {
             if ((hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
-            if (idx >= hdr.extra) {
-                *outVal = CH_ETAG_UNDEFINED;
-                return 1;
-            }
+            if (idx >= hdr.extra) return 0;
             uint32_t stOff;
             memcpy(&stOff, cage + off + offsetof(ChArrayCell, storage), 4);
             if (stOff == 0) return 0;
             if (hdr.aux == CH_ELEM_PACKED_DOUBLE) {
+                uint32_t dlen;
+                memcpy(&dlen, cage + stOff + offsetof(ChDoubleArrayCell, len), 4);
+                if (idx >= dlen) return 0;
                 double d;
                 memcpy(&d, cage + stOff + sizeof(ChDoubleArrayCell) + (size_t)idx * 8u, 8);
                 *outVal = ch_f64_to_u64(d);
                 return 1;
             } else {
+                uint32_t slen;
+                memcpy(&slen, cage + stOff + offsetof(ChSmallValueArrayCell, len), 4);
+                if (idx >= slen) return 0;
                 uint32_t sv;
                 memcpy(&sv, cage + stOff + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
+                if (sv == CH_SV_EMPTY) return 0;
                 *outVal = ch_unpack_sv(cage, sv);
                 return 1;
             }
         } else if (hdr.kind == CH_CELL_TYPED_ARRAY) {
-            if (idx >= hdr.extra) {
+            uint32_t liveLen = ch_typed_array_live_len(cage, off);
+            if (idx >= liveLen) {
                 *outVal = CH_ETAG_UNDEFINED;
                 return 1;
             }
@@ -1348,7 +1377,10 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
             if (ta.buffer == 0) return 0;
             ChArrayBufferCell ab;
             memcpy(&ab, cage + ta.buffer, sizeof(ab));
-            if ((ab.header.flags & CH_FLAG_DETACHED) || ab.data == NULL) return 0;
+            if ((ab.header.flags & CH_FLAG_DETACHED) || ab.data == NULL) {
+                *outVal = CH_ETAG_UNDEFINED;
+                return 1;
+            }
             if (__builtin_expect(hdr.aux == CH_TA_UINT8 || hdr.aux == CH_TA_UINT8_CLAMPED, 1)) {
                 uint8_t b = ab.data[ta.byteOffset + idx];
                 *outVal = ch_f64_to_u64_nonan((double)b);
@@ -1438,17 +1470,23 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
         if (hdr.kind == CH_CELL_ARRAY) {
-            if ((hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
+            if ((hdr.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN)) != 0) return 0;
             if (idx >= hdr.extra) return 0;
             uint32_t stOff;
             memcpy(&stOff, cage + off + offsetof(ChArrayCell, storage), 4);
             if (stOff == 0) return 0;
             if (hdr.aux == CH_ELEM_PACKED_DOUBLE) {
                 if (!ch_is_number(val)) return 0;
+                uint32_t dlen;
+                memcpy(&dlen, cage + stOff + offsetof(ChDoubleArrayCell, len), 4);
+                if (idx >= dlen) return 0;
                 double d = ch_u64_to_f64(val);
                 memcpy(cage + stOff + sizeof(ChDoubleArrayCell) + (size_t)idx * 8u, &d, 8);
                 return 1;
             } else {
+                uint32_t slen;
+                memcpy(&slen, cage + stOff + offsetof(ChSmallValueArrayCell, len), 4);
+                if (idx >= slen) return 0;
                 uint32_t sv;
                 if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                 memcpy(cage + stOff + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, &sv, 4);
@@ -1456,13 +1494,15 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
                 return 1;
             }
         } else if (hdr.kind == CH_CELL_TYPED_ARRAY) {
-            if (idx >= hdr.extra || !ch_is_number(val)) return 0;
+            if (hdr.aux == CH_TA_BIGINT64 || hdr.aux == CH_TA_BIGUINT64 || !ch_is_number(val)) return 0;
+            uint32_t liveLen = ch_typed_array_live_len(cage, off);
+            if (idx >= liveLen) return 1;
             ChTypedArrayCell ta;
             memcpy(&ta, cage + off, sizeof(ta));
-            if (ta.buffer == 0) return 0;
+            if (ta.buffer == 0) return 1;
             ChArrayBufferCell ab;
             memcpy(&ab, cage + ta.buffer, sizeof(ab));
-            if ((ab.header.flags & CH_FLAG_DETACHED) || ab.data == NULL) return 0;
+            if ((ab.header.flags & CH_FLAG_DETACHED) || ab.data == NULL) return 1;
             double d = ch_u64_to_f64(val);
             if (hdr.aux == CH_TA_UINT8) {
                 ab.data[ta.byteOffset + idx] = (uint8_t)ch_f64_to_i32(d);

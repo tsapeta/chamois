@@ -836,8 +836,12 @@ L_get_length: {
         if (off != 0) {
             ChCellHeader hdr;
             memcpy(&hdr, cage + off, sizeof(hdr));
-            if (__builtin_expect(hdr.kind == CH_CELL_ARRAY || hdr.kind == CH_CELL_TYPED_ARRAY, 1)) {
+            if (__builtin_expect(hdr.kind == CH_CELL_ARRAY, 1)) {
                 regs[A_OF(w)] = ch_f64_to_u64_nonan((double)hdr.extra);
+                DISPATCH();
+            }
+            if (hdr.kind == CH_CELL_TYPED_ARRAY) {
+                regs[A_OF(w)] = ch_f64_to_u64_nonan((double)ch_typed_array_live_len(cage, off));
                 DISPATCH();
             }
         }

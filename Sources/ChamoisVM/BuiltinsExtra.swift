@@ -6,8 +6,11 @@ extension JSVM {
     func getArrayLikeRawLength(_ obj: JSValue) throws -> Double {
         if obj.isObject, let ptr = obj.asPtr, !ptr.isNull {
             let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-            if UInt32(hdr.kind) == CH_CELL_ARRAY || UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY {
+            if UInt32(hdr.kind) == CH_CELL_ARRAY {
                 return Double(hdr.extra)
+            }
+            if UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY {
+                return Double(ch_typed_array_live_len(statePtr.pointee.cageBase, ptr.raw))
             }
         }
         if obj.isString && !isSymbolValue(obj), let ptr = obj.asPtr, !ptr.isNull {
@@ -18,6 +21,10 @@ extension JSVM {
         if n.isNaN || n <= 0.0 { return 0.0 }
         if !n.isFinite || n >= 9007199254740991.0 { return 9007199254740991.0 }
         return trunc(n)
+    }
+
+    func getArrayLikeLength64Throwing(_ obj: JSValue) throws -> Int64 {
+        Int64(try getArrayLikeRawLength(obj))
     }
 
     func getArrayLikeLengthThrowing(_ obj: JSValue) throws -> Int {
@@ -909,34 +916,25 @@ extension JSVM {
             if fromD < 0.0 { return .number(-1) }
             let search = sIdx >= 0 ? vm.tempRoot(at: sIdx) : .undefined
             let curTarget = vm.tempRoot(at: mark)
-            if vm.isSparseArray(curTarget) {
-                return .number(-1)
-            }
-            if !vm.isArrayValue(curTarget) && fromD > 65536.0 {
-                // Sparse/large array-like object: scan populated own integer keys in descending order
-                let names = try vm.ownPropertyNamesArray(curTarget, onlyEnumerable: false)
-                let nIdx = vm.pushTempRoot(names)
-                let nLen = vm.getArrayLikeLength(names)
-                var idxs: [Int64] = []
-                for j in 0..<nLen {
-                    if let ks = vm.readString(vm.getIndexedElement(vm.tempRoot(at: nIdx), index: j)),
-                       let k = Int64(ks), k >= 0, Double(k) <= fromD, String(k) == ks {
-                        idxs.append(k)
-                    }
-                }
-                idxs.sort(by: >)
-                for k in idxs {
-                    let elem = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(String(k)))
-                    if vm.strictEqual(elem, vm.tempRoot(at: sIdx >= 0 ? sIdx : mark)) && (sIdx >= 0 || elem.isUndefined) {
+            let from = Int64(fromD)
+            if from > 65_536 && !vm.isProxyValue(curTarget) {
+                let keys = try vm.collectSparseIntegerKeys(curTarget, minInclusive: 0, maxExclusive: from + 1).sorted(by: >)
+                for k in keys {
+                    if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
+                    let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: k)
+                    if vm.strictEqual(elem, sIdx >= 0 ? vm.tempRoot(at: sIdx) : .undefined) {
                         return .number(Double(k))
                     }
                 }
                 return .number(-1)
             }
-            let from = Int(min(fromD, Double(1 << 20)))
-            for i in stride(from: from, through: 0, by: -1) {
-                let elem = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
-                if vm.strictEqual(elem, search) { return .number(Double(i)) }
+            var i = min(from, Int64(1 << 20))
+            while i >= 0 {
+                if try vm.hasIndexedElement(vm.tempRoot(at: mark), index: i) {
+                    let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: i)
+                    if vm.strictEqual(elem, sIdx >= 0 ? vm.tempRoot(at: sIdx) : search) { return .number(Double(i)) }
+                }
+                i -= 1
             }
             return .number(-1)
         }, name: "lastIndexOf", length: 1), attrs: .builtinMethod)
@@ -947,27 +945,45 @@ extension JSVM {
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let initIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
+            let len64 = try vm.getArrayLikeLength64Throwing(vm.tempRoot(at: mark))
             guard cbIdx >= 0, (vm.tempRoot(at: cbIdx).isClosure || vm.isNativeFunction(vm.tempRoot(at: cbIdx))) else {
                 throw VMError.jsException("TypeError: Array.prototype.reduceRight callback is not a function")
             }
-            var startIdx = len - 1
-            let accVal: JSValue
-            if initIdx >= 0 {
-                accVal = vm.tempRoot(at: initIdx)
-            } else {
-                if len == 0 { throw VMError.jsException("TypeError: Reduce of empty array with no initial value") }
-                accVal = vm.getIndexedElement(vm.tempRoot(at: mark), index: len - 1)
-                startIdx = len - 2
+            var hasAcc = initIdx >= 0
+            let accIdx = vm.pushTempRoot(hasAcc ? vm.tempRoot(at: initIdx) : .undefined)
+            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+                let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted(by: >)
+                for k in keys {
+                    if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
+                    let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: k)
+                    if !hasAcc {
+                        vm.tempRoots[accIdx] = elem
+                        hasAcc = true
+                    } else {
+                        let next = try vm.call(vm.tempRoot(at: cbIdx), thisVal: .undefined, args: [vm.tempRoot(at: accIdx), elem, .number(Double(k)), vm.tempRoot(at: mark)])
+                        vm.tempRoots[accIdx] = next
+                    }
+                }
+                if !hasAcc { throw VMError.jsException("TypeError: Reduce of empty array with no initial value") }
+                return vm.tempRoot(at: accIdx)
             }
-            let accIdx = vm.pushTempRoot(accVal)
-            var i = startIdx
-            while i >= 0 {
-                let elem = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
-                let next = try vm.call(vm.tempRoot(at: cbIdx), thisVal: .undefined, args: [vm.tempRoot(at: accIdx), elem, .number(Double(i)), vm.tempRoot(at: mark)])
-                vm.tempRoots[accIdx] = next
+            var i = len64 - 1
+            var steps = 0
+            while i >= 0 && steps < (1 << 20) {
+                steps += 1
+                if try vm.hasIndexedElement(vm.tempRoot(at: mark), index: i) {
+                    let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: i)
+                    if !hasAcc {
+                        vm.tempRoots[accIdx] = elem
+                        hasAcc = true
+                    } else {
+                        let next = try vm.call(vm.tempRoot(at: cbIdx), thisVal: .undefined, args: [vm.tempRoot(at: accIdx), elem, .number(Double(i)), vm.tempRoot(at: mark)])
+                        vm.tempRoots[accIdx] = next
+                    }
+                }
                 i -= 1
             }
+            if !hasAcc { throw VMError.jsException("TypeError: Reduce of empty array with no initial value") }
             return vm.tempRoot(at: accIdx)
         }, name: "reduceRight", length: 1), attrs: .builtinMethod)
 
@@ -988,7 +1004,8 @@ extension JSVM {
             func flattenInto(_ srcIdx: Int, depth curDepth: Int) throws {
                 let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: srcIdx))
                 for i in 0..<len {
-                    let elem = vm.getIndexedElement(vm.tempRoot(at: srcIdx), index: i)
+                    if !(try vm.hasIndexedElement(vm.tempRoot(at: srcIdx), index: Int64(i))) { continue }
+                    let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: srcIdx), index: Int64(i))
                     if curDepth > 0 && vm.isArrayValue(elem) {
                         let subIdx = vm.pushTempRoot(elem)
                         try flattenInto(subIdx, depth: curDepth - 1)
@@ -1015,13 +1032,15 @@ extension JSVM {
             let out = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let outIdx = vm.pushTempRoot(out)
             for i in 0..<len {
-                let elem = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
+                if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(i))) { continue }
+                let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
                 let mapped = try vm.call(vm.tempRoot(at: cbIdx), thisVal: vm.tempRoot(at: thisArgIdx), args: [elem, .number(Double(i)), vm.tempRoot(at: mark)])
                 if vm.isArrayValue(mapped) {
                     let mIdx = vm.pushTempRoot(mapped)
                     let mLen = vm.getArrayLikeLength(mapped)
                     for j in 0..<mLen {
-                        let sub = vm.getIndexedElement(vm.tempRoot(at: mIdx), index: j)
+                        if !(try vm.hasIndexedElement(vm.tempRoot(at: mIdx), index: Int64(j))) { continue }
+                        let sub = try vm.getIndexedElementThrowing(vm.tempRoot(at: mIdx), index: Int64(j))
                         try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: sub)
                     }
                     vm.popTempRoots(to: mIdx)
