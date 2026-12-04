@@ -254,7 +254,7 @@ L_sub: {
     double l, r;
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
-    HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     regs[A_OF(w)] = ch_f64_to_u64(l - r);
     DISPATCH();
 }
@@ -269,7 +269,7 @@ L_mul: {
     double l, r;
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
-    HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     regs[A_OF(w)] = ch_f64_to_u64(l * r);
     DISPATCH();
 }
@@ -284,7 +284,7 @@ L_div: {
     double l, r;
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
-    HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     regs[A_OF(w)] = ch_f64_to_u64(l / r);
     DISPATCH();
 }
@@ -299,7 +299,7 @@ L_mod: {
     double l, r;
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
-    HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+    HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     regs[A_OF(w)] = ch_f64_to_u64(fmod(l, r));
     DISPATCH();
 }
@@ -331,7 +331,7 @@ L_bit_and: {
     } else {
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
-        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+        HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
     regs[A_OF(w)] = ch_f64_to_u64((double)(ch_f64_to_i32(l) & ch_f64_to_i32(r)));
     DISPATCH();
@@ -347,7 +347,7 @@ L_bit_or: {
     } else {
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
-        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+        HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
     regs[A_OF(w)] = ch_f64_to_u64((double)(ch_f64_to_i32(l) | ch_f64_to_i32(r)));
     DISPATCH();
@@ -363,7 +363,7 @@ L_bit_xor: {
     } else {
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
-        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+        HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
     regs[A_OF(w)] = ch_f64_to_u64((double)(ch_f64_to_i32(l) ^ ch_f64_to_i32(r)));
     DISPATCH();
@@ -379,7 +379,7 @@ L_shl: {
     } else {
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
-        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+        HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
     uint32_t shift = ch_f64_to_u32(r) & 31u;
     int32_t res = (int32_t)((uint32_t)ch_f64_to_i32(l) << shift);
@@ -397,7 +397,7 @@ L_shr: {
     } else {
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
-        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+        HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
     uint32_t shift = ch_f64_to_u32(r) & 31u;
     regs[A_OF(w)] = ch_f64_to_u64((double)(ch_f64_to_i32(l) >> shift));
@@ -414,7 +414,7 @@ L_ushr: {
     } else {
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
-        HANDLE_STATUS(vm->ops.toNumber(vm, rb, &r));
+        HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
     uint32_t shift = ch_f64_to_u32(r) & 31u;
     regs[A_OF(w)] = ch_f64_to_u64((double)(ch_f64_to_u32(l) >> shift));
@@ -429,7 +429,9 @@ L_lt: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    regs[A_OF(w)] = vm->ops.compareLt(vm, lb, rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    int32_t cr = vm->ops.compareLt(vm, lb, rb);
+    if (__builtin_expect(cr < 0, 0)) { HANDLE_STATUS(CH_DISPATCH_THROW); }
+    regs[A_OF(w)] = cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;
     DISPATCH();
 }
 
@@ -441,7 +443,9 @@ L_le: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    regs[A_OF(w)] = vm->ops.compareLe(vm, lb, rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    int32_t cr = vm->ops.compareLe(vm, lb, rb);
+    if (__builtin_expect(cr < 0, 0)) { HANDLE_STATUS(CH_DISPATCH_THROW); }
+    regs[A_OF(w)] = cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;
     DISPATCH();
 }
 
@@ -453,7 +457,9 @@ L_gt: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    regs[A_OF(w)] = vm->ops.compareLt(vm, rb, lb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    int32_t cr = vm->ops.compareLt(vm, rb, lb);
+    if (__builtin_expect(cr < 0, 0)) { HANDLE_STATUS(CH_DISPATCH_THROW); }
+    regs[A_OF(w)] = cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;
     DISPATCH();
 }
 
@@ -465,7 +471,9 @@ L_ge: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    regs[A_OF(w)] = vm->ops.compareLe(vm, rb, lb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    int32_t cr = vm->ops.compareLe(vm, rb, lb);
+    if (__builtin_expect(cr < 0, 0)) { HANDLE_STATUS(CH_DISPATCH_THROW); }
+    regs[A_OF(w)] = cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;
     DISPATCH();
 }
 
@@ -477,7 +485,9 @@ L_eq: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    regs[A_OF(w)] = vm->ops.abstractEq(vm, lb, rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    int32_t cr = vm->ops.abstractEq(vm, lb, rb);
+    if (__builtin_expect(cr < 0, 0)) { HANDLE_STATUS(CH_DISPATCH_THROW); }
+    regs[A_OF(w)] = cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;
     DISPATCH();
 }
 
@@ -489,7 +499,9 @@ L_neq: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    regs[A_OF(w)] = vm->ops.abstractEq(vm, lb, rb) ? CH_ETAG_FALSE : CH_ETAG_TRUE;
+    int32_t cr = vm->ops.abstractEq(vm, lb, rb);
+    if (__builtin_expect(cr < 0, 0)) { HANDLE_STATUS(CH_DISPATCH_THROW); }
+    regs[A_OF(w)] = cr ? CH_ETAG_FALSE : CH_ETAG_TRUE;
     DISPATCH();
 }
 
@@ -692,8 +704,10 @@ L_get_length: {
                 regs[A_OF(w)] = ch_f64_to_u64_nonan((double)hdr.extra);
                 DISPATCH();
             }
-            regs[A_OF(w)] = ch_f64_to_u64_nonan((double)ch_string_utf16_len(cage, off));
-            DISPATCH();
+            if (!ch_is_symbol_header(cage, off, hdr)) {
+                regs[A_OF(w)] = ch_f64_to_u64_nonan((double)ch_string_utf16_len(cage, off));
+                DISPATCH();
+            }
         }
     }
     ch_sync_before_slow(vm, fp, ip);
@@ -1013,6 +1027,14 @@ L_throw: {
 L_unwind_throw: {
     while (1) {
         if (fp->tryDepth > 0) {
+            if (__builtin_expect(vm->hasFuelLimit != 0, 0)) {
+                vm->fuelSpent++;
+                if (--vm->fuelBudgetLeft <= 0) {
+                    vm->fp = fp;
+                    vm->curIp = ip;
+                    return CH_DISPATCH_BUDGET;
+                }
+            }
             ChTryHandler h = fp->tryStack[--fp->tryDepth];
             regs[h.excReg] = vm->exception;
             ip = fm->code + h.catchPc;
@@ -1046,9 +1068,14 @@ L_inc_reg: {
     DISPATCH();
 }
 
-L_load_this:
-    regs[A_OF(w)] = fp->thisVal;
+L_load_this: {
+    uint64_t tv = fp->thisVal;
+    if (__builtin_expect(B_OF(w) == 0 && (tv == CH_ETAG_UNDEFINED || tv == CH_ETAG_NULL), 0)) {
+        tv = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+    }
+    regs[A_OF(w)] = tv;
     DISPATCH();
+}
 
 L_instanceof: {
     ch_sync_before_slow(vm, fp, ip);

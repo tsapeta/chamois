@@ -7,6 +7,32 @@ private func recoverVM(_ state: UnsafeMutablePointer<ChVmState>?) -> JSVM {
     Unmanaged<JSVM>.fromOpaque(state!.pointee.swiftVm!).takeUnretainedValue()
 }
 
+@inline(__always)
+private func handleSlowError(_ error: Error, vm: JSVM, state: UnsafeMutablePointer<ChVmState>?) -> Int32 {
+    if case VMError.jsException(let msg) = error {
+        if vm.hasPendingJSException {
+            vm.hasPendingJSException = false
+        } else if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
+            state!.pointee.exception = errVal.raw
+        }
+        vm.syncToC()
+        return CH_DISPATCH_THROW
+    }
+    if error is HeapError {
+        vm.syncToC()
+        return CH_DISPATCH_OOM
+    }
+    if case VMError.outOfMemory = error {
+        vm.syncToC()
+        return CH_DISPATCH_OOM
+    }
+    if let s = try? vm.allocString(String(describing: error)) {
+        state!.pointee.exception = s.raw
+    }
+    vm.syncToC()
+    return CH_DISPATCH_THROW
+}
+
 extension JSVM {
     static func makeSlowOps() -> ChSlowOps {
         var ops = ChSlowOps()
@@ -43,43 +69,67 @@ extension JSVM {
 
         ops.add = { state, lhsRaw, rhsRaw, outVal in
             let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
             let lhs = JSValue(raw: lhsRaw)
             let rhs = JSValue(raw: rhsRaw)
-            if lhs.isString || rhs.isString {
-                let combined = vm.toDisplayString(lhs) + vm.toDisplayString(rhs)
-                do {
-                    let s = try vm.allocString(combined)
+            let mark = vm.tempRoots.count
+            let lIdx = vm.pushTempRoot(lhs)
+            let rIdx = vm.pushTempRoot(rhs)
+            defer { vm.popTempRoots(to: mark) }
+            do {
+                if lhs.isObject || lhs.isClosure {
+                    vm.tempRoots[lIdx] = try vm.toPrimitiveThrowing(vm.tempRoot(at: lIdx), hint: .default)
+                }
+                let curRhs = vm.tempRoot(at: rIdx)
+                if curRhs.isObject || curRhs.isClosure {
+                    vm.tempRoots[rIdx] = try vm.toPrimitiveThrowing(curRhs, hint: .default)
+                }
+                let lp = vm.tempRoot(at: lIdx)
+                let rp = vm.tempRoot(at: rIdx)
+                if (lp.isString && !vm.isSymbolValue(lp)) || (rp.isString && !vm.isSymbolValue(rp)) {
+                    let ls = try vm.toJSString(lp)
+                    let rs = try vm.toJSString(vm.tempRoot(at: rIdx))
+                    let s = try vm.allocString(ls + rs)
+                    vm.syncToC()
                     outVal!.pointee = s.raw
                     return CH_DISPATCH_OK
-                } catch {
-                    return CH_DISPATCH_OOM
                 }
+                let ln = try vm.toNumberThrowing(lp)
+                let rn = try vm.toNumberThrowing(vm.tempRoot(at: rIdx))
+                vm.syncToC()
+                outVal!.pointee = JSValue.number(ln + rn).raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
             }
-            let sum = vm.toNumber(lhs) + vm.toNumber(rhs)
-            outVal!.pointee = JSValue.number(sum).raw
-            return CH_DISPATCH_OK
         }
 
         ops.toNumber = { state, valRaw, outNum in
             let vm = recoverVM(state)
-            outNum!.pointee = vm.toNumber(JSValue(raw: valRaw))
-            return CH_DISPATCH_OK
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            do {
+                outNum!.pointee = try vm.toNumberThrowing(JSValue(raw: valRaw))
+                vm.syncToC()
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
         }
 
         ops.abstractEq = { state, lhsRaw, rhsRaw in
             let vm = recoverVM(state)
-            let a = JSValue(raw: lhsRaw)
-            let b = JSValue(raw: rhsRaw)
-            if a == b {
-                if let n = a.asNumber { return n == n ? 1 : 0 }
-                return 1
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            do {
+                let eq = try vm.abstractEqualThrowing(JSValue(raw: lhsRaw), JSValue(raw: rhsRaw))
+                vm.syncToC()
+                return eq ? 1 : 0
+            } catch {
+                _ = handleSlowError(error, vm: vm, state: state)
+                return -1
             }
-            if (a.isNull && b.isUndefined) || (a.isUndefined && b.isNull) { return 1 }
-            if a.isString && b.isString { return vm.stringsEqual(a, b) ? 1 : 0 }
-            if (a.isNumber && b.isString) || (a.isString && b.isNumber) || a.isBool || b.isBool {
-                return vm.toNumber(a) == vm.toNumber(b) ? 1 : 0
-            }
-            return 0
         }
 
         ops.strictEq = { state, lhsRaw, rhsRaw in
@@ -97,22 +147,30 @@ extension JSVM {
 
         ops.compareLt = { state, lhsRaw, rhsRaw in
             let vm = recoverVM(state)
-            let a = JSValue(raw: lhsRaw)
-            let b = JSValue(raw: rhsRaw)
-            if a.isString && b.isString {
-                return (vm.readString(a) ?? "") < (vm.readString(b) ?? "") ? 1 : 0
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            do {
+                let res = try vm.compareLessThanThrowing(JSValue(raw: lhsRaw), JSValue(raw: rhsRaw), leftFirst: true)
+                vm.syncToC()
+                return res == true ? 1 : 0
+            } catch {
+                _ = handleSlowError(error, vm: vm, state: state)
+                return -1
             }
-            return vm.toNumber(a) < vm.toNumber(b) ? 1 : 0
         }
 
         ops.compareLe = { state, lhsRaw, rhsRaw in
             let vm = recoverVM(state)
-            let a = JSValue(raw: lhsRaw)
-            let b = JSValue(raw: rhsRaw)
-            if a.isString && b.isString {
-                return (vm.readString(a) ?? "") <= (vm.readString(b) ?? "") ? 1 : 0
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            do {
+                let res = try vm.compareLessThanThrowing(JSValue(raw: rhsRaw), JSValue(raw: lhsRaw), leftFirst: false)
+                vm.syncToC()
+                return res == false ? 1 : 0
+            } catch {
+                _ = handleSlowError(error, vm: vm, state: state)
+                return -1
             }
-            return vm.toNumber(a) <= vm.toNumber(b) ? 1 : 0
         }
 
         ops.newObject = { state, inlineCap, outVal in
@@ -139,89 +197,125 @@ extension JSVM {
 
         ops.getProp = { state, objRaw, localAtomId, ic, outVal in
             let vm = recoverVM(state)
+            vm.syncFromC()
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
             vm.hasPendingJSException = false
             do {
                 let val = try vm.getPropertyThrowing(JSValue(raw: objRaw), atomId: atomId, ic: ic)
+                vm.syncToC()
                 outVal!.pointee = val.raw
                 return CH_DISPATCH_OK
-            } catch VMError.jsException(let msg) {
-                if vm.hasPendingJSException {
-                    vm.hasPendingJSException = false
-                } else if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
-                    state!.pointee.exception = errVal.raw
-                }
-                vm.syncToC()
-                return CH_DISPATCH_THROW
-            } catch VMError.outOfMemory, HeapError.outOfMemory {
-                return CH_DISPATCH_OOM
             } catch {
-                if let s = try? vm.allocString(String(describing: error)) { state!.pointee.exception = s.raw }
-                vm.syncToC()
-                return CH_DISPATCH_THROW
+                return handleSlowError(error, vm: vm, state: state)
             }
         }
 
         ops.setProp = { state, objRaw, localAtomId, valRaw, ic in
             let vm = recoverVM(state)
+            vm.syncFromC()
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
+            vm.hasPendingJSException = false
             do {
-                try vm.setProperty(JSValue(raw: objRaw), atomId: atomId, value: JSValue(raw: valRaw), ic: ic)
+                try vm.setProperty(
+                    JSValue(raw: objRaw),
+                    atomId: atomId,
+                    value: JSValue(raw: valRaw),
+                    ic: ic,
+                    strict: vm.isCurrentFrameStrict()
+                )
+                vm.syncToC()
                 return CH_DISPATCH_OK
             } catch {
-                return CH_DISPATCH_OOM
+                return handleSlowError(error, vm: vm, state: state)
             }
         }
 
         ops.getElem = { state, objRaw, keyRaw, outVal in
             let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
             let obj = JSValue(raw: objRaw)
             let key = JSValue(raw: keyRaw)
-            if let keyStr = vm.readString(key) {
-                let atom = vm.internAtom(keyStr)
-                vm.recordByValGet(obj: obj, key: key, atomId: atom)
-                outVal!.pointee = vm.getProperty(obj, atomId: atom).raw
-                return CH_DISPATCH_OK
-            }
-            if obj.isString, let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n, let buf = vm.readStringBytes(obj), n < Double(buf.count) {
-                let i = Int(n)
-                do {
-                    var byte = buf[i]
-                    let ch = try withUnsafeBufferPointer(to: &byte) { try vm.allocStringInline(bytes: $0) }
-                    outVal!.pointee = ch.raw
-                    return CH_DISPATCH_OK
-                } catch {
-                    return CH_DISPATCH_OOM
+            do {
+                if obj.isNull || obj.isUndefined {
+                    throw VMError.jsException("TypeError: Cannot read properties of \(obj.isNull ? "null" : "undefined")")
                 }
-            }
-            if obj.isObject || obj.isClosure {
-                let keyStr = vm.toDisplayString(key)
-                let atom = vm.internAtom(keyStr)
-                outVal!.pointee = vm.getProperty(obj, atomId: atom).raw
-                return CH_DISPATCH_OK
-            }
-            outVal!.pointee = CH_ETAG_UNDEFINED
-            return CH_DISPATCH_OK
-        }
-
-        ops.setElem = { state, objRaw, keyRaw, valRaw in
-            let vm = recoverVM(state)
-            let obj = JSValue(raw: objRaw)
-            let key = JSValue(raw: keyRaw)
-            let val = JSValue(raw: valRaw)
-            if let keyStr = vm.readString(key) {
-                let atom = vm.internAtom(keyStr)
-                let oldShape: UInt32? = {
-                    guard obj.isObject, let p = obj.asPtr, !p.isNull else { return nil }
-                    let h = vm.heap.rawPtr(p).load(as: ChCellHeader.self)
-                    return UInt32(h.kind) == CH_CELL_OBJECT ? h.extra : nil
-                }()
+                if let keyStr = vm.readString(key) {
+                    if obj.isString && !vm.isSymbolValue(obj), let idx = Int(keyStr), idx >= 0, String(idx) == keyStr, let s = vm.readString(obj) {
+                        let units = Array(s.utf16)
+                        if idx < units.count {
+                            let ch = try vm.allocString(String(decoding: [units[idx]], as: UTF16.self))
+                            vm.syncToC()
+                            outVal!.pointee = ch.raw
+                            return CH_DISPATCH_OK
+                        }
+                    }
+                    let atom = vm.internAtom(keyStr)
+                    vm.recordByValGet(obj: obj, key: key, atomId: atom)
+                    let val = try vm.getPropertyThrowing(obj, atomId: atom)
+                    vm.syncToC()
+                    outVal!.pointee = val.raw
+                    return CH_DISPATCH_OK
+                }
+                if obj.isString && !vm.isSymbolValue(obj), let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n, let s = vm.readString(obj) {
+                    let units = Array(s.utf16)
+                    let i = Int(n)
+                    if i < units.count {
+                        let ch = try vm.allocString(String(decoding: [units[i]], as: UTF16.self))
+                        vm.syncToC()
+                        outVal!.pointee = ch.raw
+                        return CH_DISPATCH_OK
+                    }
+                }
                 let mark = vm.tempRoots.count
                 let objIdx = vm.pushTempRoot(obj)
                 let keyIdx = vm.pushTempRoot(key)
                 defer { vm.popTempRoots(to: mark) }
-                do {
-                    try vm.setProperty(obj, atomId: atom, value: val)
+                let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
+                let curObj = vm.tempRoot(at: objIdx)
+                if curObj.isString && !vm.isSymbolValue(curObj), let idx = Int(keyStr), idx >= 0, String(idx) == keyStr, let s = vm.readString(curObj) {
+                    let units = Array(s.utf16)
+                    if idx < units.count {
+                        let ch = try vm.allocString(String(decoding: [units[idx]], as: UTF16.self))
+                        vm.syncToC()
+                        outVal!.pointee = ch.raw
+                        return CH_DISPATCH_OK
+                    }
+                }
+                let atom = vm.internAtom(keyStr)
+                let val = try vm.getPropertyThrowing(curObj, atomId: atom)
+                vm.syncToC()
+                outVal!.pointee = val.raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
+        }
+
+        ops.setElem = { state, objRaw, keyRaw, valRaw in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            let obj = JSValue(raw: objRaw)
+            let key = JSValue(raw: keyRaw)
+            let val = JSValue(raw: valRaw)
+            let strict = vm.isCurrentFrameStrict()
+            do {
+                if obj.isNull || obj.isUndefined {
+                    throw VMError.jsException("TypeError: Cannot set properties of \(obj.isNull ? "null" : "undefined")")
+                }
+                if let keyStr = vm.readString(key) {
+                    let atom = vm.internAtom(keyStr)
+                    let oldShape: UInt32? = {
+                        guard obj.isObject, let p = obj.asPtr, !p.isNull else { return nil }
+                        let h = vm.heap.rawPtr(p).load(as: ChCellHeader.self)
+                        return UInt32(h.kind) == CH_CELL_OBJECT ? h.extra : nil
+                    }()
+                    let mark = vm.tempRoots.count
+                    let objIdx = vm.pushTempRoot(obj)
+                    let keyIdx = vm.pushTempRoot(key)
+                    defer { vm.popTempRoots(to: mark) }
+                    try vm.setProperty(obj, atomId: atom, value: val, strict: strict)
                     if let oldShape {
                         let curObj = vm.tempRoot(at: objIdx)
                         let curKey = vm.tempRoot(at: keyIdx)
@@ -230,22 +324,27 @@ extension JSVM {
                             vm.recordByValSet(oldShape: oldShape, newShape: newShape, obj: curObj, key: curKey, atomId: atom)
                         }
                     }
+                    vm.syncToC()
                     return CH_DISPATCH_OK
-                } catch {
-                    return CH_DISPATCH_OOM
                 }
-            }
-            // Handle Array growth / PackedDouble -> PackedSV transition on indexed write
-            if obj.isObject, let ptr = obj.asPtr, !ptr.isNull, let kd = key.asNumber, kd.isFinite, kd >= 0, kd < Double(1 << 22), trunc(kd) == kd {
-                let idx = Int(kd)
-                let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
-                if UInt32(hdr.kind) == CH_CELL_ARRAY {
-                    do {
+                // Handle Array growth / PackedDouble -> PackedSV transition on indexed write
+                if obj.isObject, let ptr = obj.asPtr, !ptr.isNull, let kd = key.asNumber, kd.isFinite, kd >= 0, kd < Double(1 << 22), trunc(kd) == kd {
+                    let idx = Int(kd)
+                    let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                    if UInt32(hdr.kind) == CH_CELL_ARRAY {
+                        if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
+                            if strict {
+                                throw VMError.jsException("TypeError: Cannot assign to read only property '\(idx)' of object")
+                            }
+                            vm.syncToC()
+                            return CH_DISPATCH_OK
+                        }
                         let rootMark = vm.tempRoots.count
                         let arrIdx = vm.pushTempRoot(obj)
                         let valIdx = vm.pushTempRoot(val)
                         defer { vm.popTempRoots(to: rootMark) }
                         if vm.heap.rawPtr(vm.tempRoot(at: arrIdx).asPtr!).load(as: ChArrayCell.self).storage == 0 {
+                            vm.syncToC()
                             return CH_DISPATCH_OOM
                         }
                         while Int(vm.heap.rawPtr(vm.tempRoot(at: arrIdx).asPtr!).load(as: ChCellHeader.self).extra) <= idx {
@@ -253,50 +352,63 @@ extension JSVM {
                         }
                         let curArr = vm.tempRoot(at: arrIdx)
                         let curVal = vm.tempRoot(at: valIdx)
+                        vm.syncToC()
                         if ch_set_elem_fast(state, curArr.raw, key.raw, curVal.raw) != 0 {
                             return CH_DISPATCH_OK
                         }
                         // Fallback if PackedDouble needs transition to PackedSV
                         if !curVal.isNumber {
-                            // Push and pop forces transition
-                            try vm.arrayPush(arrayVal: curArr, element: curVal)
+                            vm.syncFromC()
+                            try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: vm.tempRoot(at: valIdx))
                             let p = vm.tempRoot(at: arrIdx).asPtr!
                             let ac = vm.heap.rawPtr(p).assumingMemoryBound(to: ChArrayCell.self)
                             ac.pointee.header.extra &-= 1
                             let st = vm.heap.rawPtr(HeapPtr32(unchecked: ac.pointee.storage)).assumingMemoryBound(to: ChSmallValueArrayCell.self)
                             st.pointee.len &-= 1
+                            vm.syncToC()
                             _ = ch_set_elem_fast(state, vm.tempRoot(at: arrIdx).raw, key.raw, vm.tempRoot(at: valIdx).raw)
                         }
                         return CH_DISPATCH_OK
-                    } catch {
-                        return CH_DISPATCH_OOM
                     }
                 }
-            }
-            if obj.isObject || obj.isClosure {
-                let keyStr = vm.toDisplayString(key)
+                let mark = vm.tempRoots.count
+                let objIdx = vm.pushTempRoot(obj)
+                let keyIdx = vm.pushTempRoot(key)
+                let valIdx = vm.pushTempRoot(val)
+                defer { vm.popTempRoots(to: mark) }
+                let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
                 let atom = vm.internAtom(keyStr)
-                do {
-                    try vm.setProperty(obj, atomId: atom, value: val)
-                    return CH_DISPATCH_OK
-                } catch {
-                    return CH_DISPATCH_OOM
-                }
+                try vm.setProperty(vm.tempRoot(at: objIdx), atomId: atom, value: vm.tempRoot(at: valIdx), strict: strict)
+                vm.syncToC()
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
             }
-            return CH_DISPATCH_OK
         }
 
         ops.getLength = { state, objRaw, outVal in
             let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
             let obj = JSValue(raw: objRaw)
-            if obj.isString, let ptr = obj.asPtr, !ptr.isNull {
-                let len = ch_string_utf16_len(vm.statePtr.pointee.cageBase, ptr.raw)
-                outVal!.pointee = JSValue.number(Double(len)).raw
+            do {
+                if obj.isNull || obj.isUndefined {
+                    throw VMError.jsException("TypeError: Cannot read properties of \(obj.isNull ? "null" : "undefined") (reading 'length')")
+                }
+                if obj.isString && !vm.isSymbolValue(obj), let ptr = obj.asPtr, !ptr.isNull {
+                    let len = ch_string_utf16_len(vm.statePtr.pointee.cageBase, ptr.raw)
+                    vm.syncToC()
+                    outVal!.pointee = JSValue.number(Double(len)).raw
+                    return CH_DISPATCH_OK
+                }
+                let atom = vm.internAtom("length")
+                let val = try vm.getPropertyThrowing(obj, atomId: atom)
+                vm.syncToC()
+                outVal!.pointee = val.raw
                 return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
             }
-            let atom = vm.internAtom("length")
-            outVal!.pointee = vm.getProperty(obj, atomId: atom).raw
-            return CH_DISPATCH_OK
         }
 
         ops.arrayPush = { state, arrRaw, valRaw in
@@ -346,19 +458,43 @@ extension JSVM {
 
         ops.getGlobal = { state, localAtomId, ic, outVal in
             let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
-            outVal!.pointee = vm.getProperty(.object(vm.globalObject), atomId: atomId, ic: ic).raw
-            return CH_DISPATCH_OK
+            do {
+                if !vm.hasPropertyAtom(.object(vm.globalObject), atomId: atomId) {
+                    throw VMError.jsException("ReferenceError: \(vm.atomName(atomId)) is not defined")
+                }
+                let val = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: atomId, ic: ic)
+                vm.syncToC()
+                outVal!.pointee = val.raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
         }
 
         ops.setGlobal = { state, localAtomId, valRaw, ic in
             let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
             let atomId = vm.resolveCurrentModuleAtom(localAtomId)
+            let strict = vm.isCurrentFrameStrict()
             do {
-                try vm.setProperty(.object(vm.globalObject), atomId: atomId, value: JSValue(raw: valRaw), ic: ic)
+                if strict && !vm.hasPropertyAtom(.object(vm.globalObject), atomId: atomId) {
+                    throw VMError.jsException("ReferenceError: \(vm.atomName(atomId)) is not defined")
+                }
+                try vm.setProperty(
+                    .object(vm.globalObject),
+                    atomId: atomId,
+                    value: JSValue(raw: valRaw),
+                    ic: ic,
+                    strict: strict
+                )
+                vm.syncToC()
                 return CH_DISPATCH_OK
             } catch {
-                return CH_DISPATCH_OOM
+                return handleSlowError(error, vm: vm, state: state)
             }
         }
 
@@ -455,7 +591,7 @@ extension JSVM {
             if v.isUndefined { name = "undefined" }
             else if v.isBool { name = "boolean" }
             else if v.isNumber { name = "number" }
-            else if v.isString { name = "string" }
+            else if v.isString { name = vm.isSymbolValue(v) ? "symbol" : "string" }
             else if v.isClosure { name = "function" }
             else if v.isObject, let p = v.asPtr, !p.isNull,
                     UInt32(vm.heap.rawPtr(p).load(as: ChCellHeader.self).kind) == CH_CELL_NATIVE_FN {

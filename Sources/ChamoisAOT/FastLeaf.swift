@@ -371,7 +371,11 @@ enum FastLeaf {
             case UInt32(CH_OP_MOVE.rawValue):
                 if a != b { out += "    r\(a) = r\(b);\n" }
             case UInt32(CH_OP_LOAD_THIS.rawValue):
-                out += "    r\(a) = thisVal;\n"
+                if b != 0 {
+                    out += "    r\(a) = thisVal;\n"
+                } else {
+                    out += "    r\(a) = (thisVal == CH_ETAG_UNDEFINED || thisVal == CH_ETAG_NULL) ? (CH_PTAG_OBJECT | (uint64_t)vm->globalObj) : thisVal;\n"
+                }
             case UInt32(CH_OP_ADD.rawValue):
                 out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
                 out += "    r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"

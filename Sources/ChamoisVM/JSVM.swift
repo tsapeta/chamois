@@ -95,9 +95,13 @@ public final class JSVM: GCRootVisitor {
     public var arrayProto: HeapPtr32 = .null
     public var stringProto: HeapPtr32 = .null
     public var typedArrayProto: HeapPtr32 = .null
+    public var uint8ArrayProto: HeapPtr32 = .null
+    public var int32ArrayProto: HeapPtr32 = .null
+    public var float64ArrayProto: HeapPtr32 = .null
     public var functionProto: HeapPtr32 = .null
     public var numberProto: HeapPtr32 = .null
     public var booleanProto: HeapPtr32 = .null
+    public var symbolProto: HeapPtr32 = .null
     public var errorProto: HeapPtr32 = .null
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
@@ -236,10 +240,14 @@ public final class JSVM: GCRootVisitor {
             self.objectProto = try allocObjectCell(inlineCap: 12, proto: .null, oldGen: true)
             self.arrayProto = try allocObjectCell(inlineCap: 24, proto: self.objectProto, oldGen: true)
             self.stringProto = try allocObjectCell(inlineCap: 24, proto: self.objectProto, oldGen: true)
-            self.typedArrayProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
+            self.typedArrayProto = try allocObjectCell(inlineCap: 16, proto: self.objectProto, oldGen: true)
+            self.uint8ArrayProto = try allocObjectCell(inlineCap: 4, proto: self.typedArrayProto, oldGen: true)
+            self.int32ArrayProto = try allocObjectCell(inlineCap: 4, proto: self.typedArrayProto, oldGen: true)
+            self.float64ArrayProto = try allocObjectCell(inlineCap: 4, proto: self.typedArrayProto, oldGen: true)
             self.functionProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.numberProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.booleanProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
+            self.symbolProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.errorProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.globalObject = try allocObjectCell(inlineCap: 64, proto: self.objectProto, oldGen: true)
             self.statePtr.pointee.globalObj = self.globalObject.raw
@@ -251,6 +259,7 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.typeofString = try allocString("string", oldGen: true).raw
             self.statePtr.pointee.typeofObject = try allocString("object", oldGen: true).raw
             self.statePtr.pointee.typeofFunction = try allocString("function", oldGen: true).raw
+            self.statePtr.pointee.typeofSymbol = try allocString("symbol", oldGen: true).raw
             try installBuiltins()
         } catch {
             fatalError("Failed to initialize Chamois VM: \(error)")
@@ -443,9 +452,13 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&arrayProto)
         visitPtr(&stringProto)
         visitPtr(&typedArrayProto)
+        visitPtr(&uint8ArrayProto)
+        visitPtr(&int32ArrayProto)
+        visitPtr(&float64ArrayProto)
         visitPtr(&functionProto)
         visitPtr(&numberProto)
         visitPtr(&booleanProto)
+        visitPtr(&symbolProto)
         visitPtr(&errorProto)
         for key in errorCtors.keys {
             if var v = errorCtors[key] {
@@ -466,6 +479,7 @@ public final class JSVM: GCRootVisitor {
             s = JSValue(raw: statePtr.pointee.typeofString); visitValue(&s); statePtr.pointee.typeofString = s.raw
             s = JSValue(raw: statePtr.pointee.typeofObject); visitValue(&s); statePtr.pointee.typeofObject = s.raw
             s = JSValue(raw: statePtr.pointee.typeofFunction); visitValue(&s); statePtr.pointee.typeofFunction = s.raw
+            s = JSValue(raw: statePtr.pointee.typeofSymbol); visitValue(&s); statePtr.pointee.typeofSymbol = s.raw
         }
 
         // 4. Module string caches (always allocated in oldGen)
@@ -1802,8 +1816,54 @@ public final class JSVM: GCRootVisitor {
         (try? getPropertyThrowing(objVal, atomId: atomId, ic: ic)) ?? .undefined
     }
 
+    @inline(__always)
+    func isSymbolValue(_ val: JSValue) -> Bool {
+        guard val.isString, let ptr = val.asPtr, !ptr.isNull else { return false }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard (hdr.flags & UInt8(CH_FLAG_ASCII)) == 0 && hdr.extra >= 5 else { return false }
+        guard let buf = readStringBytes(val), buf.count >= 5 else { return false }
+        return buf[0] == 0xEE && buf[1] == 0x80 && buf[2] == 0x80 && buf[3] == 0x40 && buf[4] == 0x40
+    }
+
+    func symbolDescription(_ val: JSValue) -> String? {
+        guard isSymbolValue(val), let s = readString(val) else { return nil }
+        let body = String(s.dropFirst(JSVM.symPrefix.count))
+        if body.hasPrefix("sym_") {
+            let afterPrefix = body.dropFirst(4)
+            if let us = afterPrefix.firstIndex(of: "_") {
+                return String(afterPrefix[afterPrefix.index(after: us)...])
+            }
+            return nil
+        }
+        if body.hasPrefix("for_") {
+            return String(body.dropFirst(4))
+        }
+        return "Symbol.\(body)"
+    }
+
+    @inline(__always)
+    func isCurrentFrameStrict() -> Bool {
+        guard let fp = statePtr.pointee.fp else { return false }
+        let fnId = Int(fp.pointee.fnId)
+        if fnId < fnToModule.count {
+            let mod = fnToModule[fnId]
+            let localId = fnId - Int(mod.baseFnId)
+            if localId >= 0 && localId < mod.bytecode.functions.count {
+                return mod.bytecode.functions[localId].isStrict
+            }
+        }
+        return false
+    }
+
     public func getPropertyThrowing(_ objVal: JSValue, atomId: UInt32, ic: UnsafeMutablePointer<ChPic4>? = nil) throws -> JSValue {
+        if objVal.isNull || objVal.isUndefined {
+            throw VMError.jsException("TypeError: Cannot read properties of \(objVal.isNull ? "null" : "undefined") (reading '\(atomName(atomId))')")
+        }
         if objVal.isString {
+            if isSymbolValue(objVal) {
+                return try lookupProtoProperty(receiver: objVal, proto: symbolProto, atomId: atomId, receiverShape: nil, ic: nil)
+            }
             if atomName(atomId) == "length", let ptr = objVal.asPtr, !ptr.isNull {
                 let len = ch_string_utf16_len(statePtr.pointee.cageBase, ptr.raw)
                 return .number(Double(len))
@@ -1963,7 +2023,7 @@ public final class JSVM: GCRootVisitor {
                 let elemSize: UInt32 = hdr.aux == UInt16(CH_TA_FLOAT64) ? 8 : (hdr.aux == UInt16(CH_TA_INT32) ? 4 : 1)
                 return .number(Double(ta.header.extra * elemSize))
             }
-            return try lookupProtoProperty(receiver: objVal, proto: typedArrayProto, atomId: atomId, receiverShape: nil, ic: nil)
+            return try lookupProtoProperty(receiver: objVal, proto: typedArraySubProto(for: hdr.aux), atomId: atomId, receiverShape: nil, ic: nil)
 
         case CH_CELL_ARRAY_BUFFER:
             if atomName(atomId) == "byteLength" {
@@ -2093,7 +2153,10 @@ public final class JSVM: GCRootVisitor {
         return .undefined
     }
 
-    public func setProperty(_ objVal: JSValue, atomId: UInt32, value: JSValue, ic: UnsafeMutablePointer<ChPic4>? = nil) throws {
+    public func setProperty(_ objVal: JSValue, atomId: UInt32, value: JSValue, ic: UnsafeMutablePointer<ChPic4>? = nil, strict: Bool = false) throws {
+        if objVal.isNull || objVal.isUndefined {
+            throw VMError.jsException("TypeError: Cannot set properties of \(objVal.isNull ? "null" : "undefined") (setting '\(atomName(atomId))')")
+        }
         if objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull {
             if atomName(atomId) == "prototype" {
                 guard let protoPtr = value.asPtr, !protoPtr.isNull else { return }
@@ -2107,10 +2170,15 @@ public final class JSVM: GCRootVisitor {
             let valIdx = pushTempRoot(value)
             defer { popTempRoots(to: mark) }
             let propsPtr = try ensureClosureProps(objVal)
-            try setProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx))
+            try setProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), strict: strict)
             return
         }
-        guard objVal.isObject, let ptr0 = objVal.asPtr, !ptr0.isNull else { return }
+        guard objVal.isObject, let ptr0 = objVal.asPtr, !ptr0.isNull else {
+            if strict {
+                throw VMError.jsException("TypeError: Cannot create property '\(atomName(atomId))' on primitive")
+            }
+            return
+        }
         let kind0 = UInt32(heap.rawPtr(ptr0).load(as: ChCellHeader.self).kind)
         if kind0 == CH_CELL_NATIVE_FN {
             if atomName(atomId) == "prototype", let protoPtr = value.asPtr, !protoPtr.isNull {
@@ -2123,7 +2191,7 @@ public final class JSVM: GCRootVisitor {
             let valIdx = pushTempRoot(value)
             defer { popTempRoots(to: mark) }
             let propsPtr = try ensureNativeFnProps(objVal)
-            try setProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx))
+            try setProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), strict: strict)
             return
         }
 
@@ -2176,7 +2244,15 @@ public final class JSVM: GCRootVisitor {
             return
         }
 
-        guard UInt32(hdr.kind) == CH_CELL_OBJECT && (hdr.flags & UInt8(CH_FLAG_FROZEN)) == 0 else { return }
+        if UInt32(hdr.kind) != CH_CELL_OBJECT {
+            return
+        }
+        if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
+            if strict {
+                throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))' of object")
+            }
+            return
+        }
 
         // Check prototype accessor setter if not already an own property
         if shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) == nil {
@@ -2190,6 +2266,9 @@ public final class JSVM: GCRootVisitor {
                     _ = try withUnsafePointer(to: &argVal) { p in
                         try invokeNativeId(found.acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
                     }
+                } else if strict {
+                    syncToC()
+                    throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
                 }
                 syncToC()
                 return
@@ -2204,6 +2283,9 @@ public final class JSVM: GCRootVisitor {
                     _ = try withUnsafePointer(to: &argVal) { p in
                         try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
                     }
+                } else if strict {
+                    syncToC()
+                    throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
                 }
                 syncToC()
                 return
@@ -2211,6 +2293,9 @@ public final class JSVM: GCRootVisitor {
             _ = existingSlot
             if !shapes.attrs(of: oldShape, atomId: atomId).contains(.writable) {
                 syncToC()
+                if strict {
+                    throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
+                }
                 return
             }
         }
@@ -2723,34 +2808,155 @@ public final class JSVM: GCRootVisitor {
         return .nan
     }
 
-    /// ECMAScript ToNumber with ToPrimitive (calls `valueOf()` / `toString()` on objects and propagates exceptions).
+    enum PrimitiveHint {
+        case `default`
+        case number
+        case string
+    }
+
+    /// Full ECMAScript ToPrimitive (7.1.1): checks `Symbol.toPrimitive`, then `valueOf`/`toString`.
+    func toPrimitiveThrowing(_ val: JSValue, hint: PrimitiveHint = .default) throws -> JSValue {
+        guard val.isObject || val.isClosure else { return val }
+        let mark = tempRoots.count
+        let valIdx = pushTempRoot(val)
+        defer { popTempRoots(to: mark) }
+
+        let exotic = try getPropertyThrowing(tempRoot(at: valIdx), atomId: internAtom(JSVM.symToPrimitive))
+        if !exotic.isUndefined && !exotic.isNull {
+            guard exotic.isClosure || isNativeFunction(exotic) else {
+                throw VMError.jsException("TypeError: @@toPrimitive is not a function")
+            }
+            let exoticIdx = pushTempRoot(exotic)
+            let hintStr: String = (hint == .string) ? "string" : ((hint == .number) ? "number" : "default")
+            let hintVal = try allocString(hintStr)
+            let res = try call(tempRoot(at: exoticIdx), thisVal: tempRoot(at: valIdx), args: [hintVal])
+            if res.isObject || res.isClosure {
+                throw VMError.jsException("TypeError: Cannot convert object to primitive value")
+            }
+            return res
+        }
+
+        let order = (hint == .string) ? ["toString", "valueOf"] : ["valueOf", "toString"]
+        for methodName in order {
+            let fn = try getPropertyThrowing(tempRoot(at: valIdx), atomId: internAtom(methodName))
+            if fn.isClosure || isNativeFunction(fn) {
+                let res = try call(fn, thisVal: tempRoot(at: valIdx), args: [])
+                if !res.isObject && !res.isClosure {
+                    return res
+                }
+            }
+        }
+        throw VMError.jsException("TypeError: Cannot convert object to primitive value")
+    }
+
+    /// ECMAScript ToNumber with ToPrimitive (calls `Symbol.toPrimitive` / `valueOf()` / `toString()`).
     public func toNumberThrowing(_ val: JSValue) throws -> Double {
         if let n = val.asNumber { return n }
         if val.isUndefined { return .nan }
         if val.isNull { return 0.0 }
         if let b = val.asBool { return b ? 1.0 : 0.0 }
-        if val.isString { return toNumber(val) }
-        if val.isObject || val.isClosure {
-            let mark = tempRoots.count
-            let valIdx = pushTempRoot(val)
-            defer { popTempRoots(to: mark) }
-            let voFn = try getPropertyThrowing(tempRoot(at: valIdx), atomId: internAtom("valueOf"))
-            if voFn.isClosure || isNativeFunction(voFn) {
-                let res = try call(voFn, thisVal: tempRoot(at: valIdx), args: [])
-                if !res.isObject && !res.isClosure {
-                    return toNumber(res)
-                }
+        if val.isString {
+            if isSymbolValue(val) {
+                throw VMError.jsException("TypeError: Cannot convert a Symbol value to a number")
             }
-            let tsFn = try getPropertyThrowing(tempRoot(at: valIdx), atomId: internAtom("toString"))
-            if tsFn.isClosure || isNativeFunction(tsFn) {
-                let res = try call(tsFn, thisVal: tempRoot(at: valIdx), args: [])
-                if !res.isObject && !res.isClosure {
-                    return toNumber(res)
-                }
-            }
-            throw VMError.jsException("TypeError: Cannot convert object to primitive value")
+            return toNumber(val)
         }
-        return .nan
+        let prim = try toPrimitiveThrowing(val, hint: .number)
+        return try toNumberThrowing(prim)
+    }
+
+    /// ECMAScript IsLooselyEqual (`==`, 7.2.15).
+    func abstractEqualThrowing(_ lhs: JSValue, _ rhs: JSValue) throws -> Bool {
+        var a = lhs
+        var b = rhs
+        let mark = tempRoots.count
+        let aIdx = pushTempRoot(a)
+        let bIdx = pushTempRoot(b)
+        defer { popTempRoots(to: mark) }
+
+        for _ in 0..<8 {
+            a = tempRoot(at: aIdx)
+            b = tempRoot(at: bIdx)
+            if a.isNumber && b.isNumber {
+                return a.asNumber! == b.asNumber!
+            }
+            if a.isString && b.isString {
+                return stringsEqual(a, b)
+            }
+            if a.isUndefined && b.isUndefined { return true }
+            if a.isNull && b.isNull { return true }
+            if a.isBool && b.isBool { return a == b }
+            if (a.isObject || a.isClosure) && (b.isObject || b.isClosure) {
+                return a == b
+            }
+            if (a.isNull && b.isUndefined) || (a.isUndefined && b.isNull) { return true }
+            if a.isNull || b.isNull || a.isUndefined || b.isUndefined { return false }
+            if a.isBool {
+                tempRoots[aIdx] = .number(a.asBool! ? 1.0 : 0.0)
+                continue
+            }
+            if b.isBool {
+                tempRoots[bIdx] = .number(b.asBool! ? 1.0 : 0.0)
+                continue
+            }
+            if a.isNumber && b.isString {
+                if isSymbolValue(b) { return false }
+                return a.asNumber! == toNumber(b)
+            }
+            if a.isString && b.isNumber {
+                if isSymbolValue(a) { return false }
+                return toNumber(a) == b.asNumber!
+            }
+            if (a.isObject || a.isClosure) && (b.isNumber || b.isString) {
+                let p = try toPrimitiveThrowing(a, hint: .default)
+                tempRoots[aIdx] = p
+                continue
+            }
+            if (b.isObject || b.isClosure) && (a.isNumber || a.isString) {
+                let p = try toPrimitiveThrowing(b, hint: .default)
+                tempRoots[bIdx] = p
+                continue
+            }
+            return false
+        }
+        return false
+    }
+
+    /// ECMAScript IsLessThan (7.2.13): evaluates `lhs` then `rhs` (or `rhs` then `lhs` if `leftFirst == false`).
+    /// Returns `nil` when either numeric operand is `NaN`.
+    func compareLessThanThrowing(_ lhs: JSValue, _ rhs: JSValue, leftFirst: Bool = true) throws -> Bool? {
+        let mark = tempRoots.count
+        let lIdx = pushTempRoot(lhs)
+        let rIdx = pushTempRoot(rhs)
+        defer { popTempRoots(to: mark) }
+
+        let pl: JSValue
+        let pr: JSValue
+        if leftFirst {
+            let p1 = try toPrimitiveThrowing(tempRoot(at: lIdx), hint: .number)
+            tempRoots[lIdx] = p1
+            let p2 = try toPrimitiveThrowing(tempRoot(at: rIdx), hint: .number)
+            tempRoots[rIdx] = p2
+            pl = tempRoot(at: lIdx)
+            pr = tempRoot(at: rIdx)
+        } else {
+            let p2 = try toPrimitiveThrowing(tempRoot(at: rIdx), hint: .number)
+            tempRoots[rIdx] = p2
+            let p1 = try toPrimitiveThrowing(tempRoot(at: lIdx), hint: .number)
+            tempRoots[lIdx] = p1
+            pl = tempRoot(at: lIdx)
+            pr = tempRoot(at: rIdx)
+        }
+
+        if pl.isString && pr.isString && !isSymbolValue(pl) && !isSymbolValue(pr) {
+            let sa = readString(pl) ?? ""
+            let sb = readString(pr) ?? ""
+            return sa.utf16.lexicographicallyPrecedes(sb.utf16)
+        }
+        let na = try toNumberThrowing(pl)
+        let nb = try toNumberThrowing(pr)
+        if na.isNaN || nb.isNaN { return nil }
+        return na < nb
     }
 
     public func stringsEqual(_ a: JSValue, _ b: JSValue) -> Bool {
@@ -2861,6 +3067,48 @@ public final class JSVM: GCRootVisitor {
         return false
     }
 
+    func hasPropertyAtom(_ objVal: JSValue, atomId: UInt32) -> Bool {
+        var cur = objVal
+        var steps = 0
+        while steps < 512 {
+            if cur.isObject, let ptr = cur.asPtr, !ptr.isNull {
+                let raw = heap.rawPtr(ptr)
+                let hdr = raw.load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_OBJECT {
+                    if shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) != nil { return true }
+                    let p = raw.load(as: ChObjectCell.self).proto
+                    if p == 0 { return false }
+                    cur = .object(HeapPtr32(unchecked: p))
+                    steps += 1
+                    continue
+                }
+            }
+            return hasPropertyIn(cur, key: atomName(atomId))
+        }
+        return false
+    }
+
+    func toPropertyKey(_ val: JSValue) throws -> String {
+        if let s = readString(val) { return s }
+        if val.isUndefined { return "undefined" }
+        if val.isNull { return "null" }
+        if let b = val.asBool { return b ? "true" : "false" }
+        if val.isNumber { return toDisplayString(val) }
+        let prim = try toPrimitiveThrowing(val, hint: .string)
+        if let s = readString(prim) { return s }
+        return try toJSString(prim)
+    }
+
+    @inline(__always)
+    func typedArraySubProto(for kind: UInt16) -> HeapPtr32 {
+        switch UInt32(kind) {
+        case CH_TA_UINT8: return uint8ArrayProto
+        case CH_TA_INT32: return int32ArrayProto
+        case CH_TA_FLOAT64: return float64ArrayProto
+        default: return typedArrayProto
+        }
+    }
+
     public func instanceOf(_ lhs: JSValue, _ rhs: JSValue) -> Bool {
         // Resolve constructor `.prototype`
         var targetProto: UInt32 = 0
@@ -2886,7 +3134,7 @@ public final class JSVM: GCRootVisitor {
         case CH_CELL_OBJECT: cur = lRaw.load(as: ChObjectCell.self).proto
         case CH_CELL_HOST_OBJECT: cur = lRaw.load(as: ChHostObjectCell.self).proto
         case CH_CELL_ARRAY: cur = lRaw.load(as: ChArrayCell.self).proto
-        case CH_CELL_TYPED_ARRAY: cur = typedArrayProto.raw
+        case CH_CELL_TYPED_ARRAY: cur = typedArraySubProto(for: lHdr.aux).raw
         default: cur = 0
         }
         var guardSteps = 0

@@ -273,8 +273,10 @@ public enum AOTEmitter {
                 out += "    } else {\n"
                 emitSpill()
                 out += "        double _l = 0.0, _r = 0.0;\n"
-                out += "        vm->ops.toNumber(vm, r\(b), &_l);\n"
-                out += "        vm->ops.toNumber(vm, r\(c), &_r);\n"
+                out += "        int32_t _st = vm->ops.toNumber(vm, r\(b), &_l);\n"
+                out += "        if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = vm->ops.toNumber(vm, fregs[\(c)], &_r);\n"
+                emitReload()
+                emitCheckStatus("_st")
                 out += "        r\(a) = ch_f64_to_u64(\(exprSlow));\n"
                 out += "    }\n"
 
@@ -282,8 +284,11 @@ public enum AOTEmitter {
                 out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
                 out += "        r\(a) = ch_f64_to_u64(-ch_u64_to_f64(r\(b)));\n"
                 out += "    } else {\n"
+                emitSpill()
                 out += "        double _l = 0.0;\n"
-                out += "        vm->ops.toNumber(vm, r\(b), &_l);\n"
+                out += "        int32_t _st = vm->ops.toNumber(vm, r\(b), &_l);\n"
+                emitReload()
+                emitCheckStatus("_st")
                 out += "        r\(a) = ch_f64_to_u64(-_l);\n"
                 out += "    }\n"
 
@@ -293,11 +298,15 @@ public enum AOTEmitter {
             case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
                  UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue), UInt32(CH_OP_USHR.rawValue):
                 out += "    {\n"
-                out += "        double _l, _r;\n"
+                out += "        double _l = 0.0, _r = 0.0;\n"
                 out += "        if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
                 out += "            _l = ch_u64_to_f64(r\(b)); _r = ch_u64_to_f64(r\(c));\n"
                 out += "        } else {\n"
-                out += "            vm->ops.toNumber(vm, r\(b), &_l); vm->ops.toNumber(vm, r\(c), &_r);\n"
+                emitSpill()
+                out += "            int32_t _st = vm->ops.toNumber(vm, r\(b), &_l);\n"
+                out += "            if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = vm->ops.toNumber(vm, fregs[\(c)], &_r);\n"
+                emitReload()
+                emitCheckStatus("_st")
                 out += "        }\n"
                 switch op {
                 case UInt32(CH_OP_BIT_AND.rawValue):
@@ -327,7 +336,11 @@ public enum AOTEmitter {
                 out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
                 out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 out += "    } else {\n"
-                out += "        r\(a) = \(slowCall) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                emitSpill()
+                out += "        int32_t _cr = \(slowCall);\n"
+                emitReload()
+                out += "        if (__builtin_expect(_cr < 0, 0)) { goto L_unwind_throw; }\n"
+                out += "        r\(a) = _cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 out += "    }\n"
 
             case UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue):
@@ -338,7 +351,11 @@ public enum AOTEmitter {
                 out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
                 out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(fastOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 out += "    } else {\n"
-                out += "        r\(a) = vm->ops.abstractEq(vm, r\(b), r\(c)) ? \(tVal) : \(fVal);\n"
+                emitSpill()
+                out += "        int32_t _cr = vm->ops.abstractEq(vm, r\(b), r\(c));\n"
+                emitReload()
+                out += "        if (__builtin_expect(_cr < 0, 0)) { goto L_unwind_throw; }\n"
+                out += "        r\(a) = _cr ? \(tVal) : \(fVal);\n"
                 out += "    }\n"
 
             case UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
@@ -653,12 +670,19 @@ public enum AOTEmitter {
                 out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
                 out += "        r\(a) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(a)) + 1.0);\n"
                 out += "    } else {\n"
-                out += "        double _n = 0.0; vm->ops.toNumber(vm, r\(a), &_n);\n"
+                emitSpill()
+                out += "        double _n = 0.0; int32_t _st = vm->ops.toNumber(vm, r\(a), &_n);\n"
+                emitReload()
+                emitCheckStatus("_st")
                 out += "        r\(a) = ch_f64_to_u64(_n + 1.0);\n"
                 out += "    }\n"
 
             case UInt32(CH_OP_LOAD_THIS.rawValue):
-                out += "    r\(a) = fp->thisVal;\n"
+                if b != 0 {
+                    out += "    r\(a) = fp->thisVal;\n"
+                } else {
+                    out += "    r\(a) = (fp->thisVal == CH_ETAG_UNDEFINED || fp->thisVal == CH_ETAG_NULL) ? (CH_PTAG_OBJECT | (uint64_t)vm->globalObj) : fp->thisVal;\n"
+                }
 
             case UInt32(CH_OP_INSTANCEOF.rawValue):
                 out += "    {\n"

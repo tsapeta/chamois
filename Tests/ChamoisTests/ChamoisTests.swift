@@ -1245,4 +1245,124 @@ struct ChamoisTests {
         #expect(throws: Error.self) { _ = try JSCompiler.compile("let a = 1; let a = 2;") }
         #expect(throws: Error.self) { _ = try JSCompiler.compile("class C { #x; m() { delete this.#x; } }") }
     }
+
+    @Test("Core JS semantics (strict mode, ReferenceError, typeof, var hoisting, arrow this, ToPrimitive, Symbol, try-finally abrupt completion) pass interpreter, AOT UBSan, and GC stress")
+    func testCoreSemanticsPhase3() throws {
+        let script = """
+            // 1. ReferenceError on undeclared global read & safe typeof
+            if (typeof neverDeclaredGlobal !== "undefined") throw "typeof-undef";
+            let refThrew = false;
+            try { let _ = neverDeclaredGlobal; } catch (e) { refThrew = (e instanceof ReferenceError); }
+            if (!refThrew) throw "ref-read";
+
+            // 2. Null/undefined property access throws TypeError
+            let nullReadThrew = false;
+            try { let _ = null.x; } catch (e) { nullReadThrew = (e instanceof TypeError); }
+            if (!nullReadThrew) throw "null-read";
+            let undefSetThrew = false;
+            try { undefined.x = 1; } catch (e) { undefSetThrew = (e instanceof TypeError); }
+            if (!undefSetThrew) throw "undef-set";
+
+            // 3. Strict mode semantics (undeclared write, non-writable write, strict/sloppy this)
+            function strictTests() {
+                "use strict";
+                if (this !== undefined) throw "strict-this";
+                let undeclWrite = false;
+                try { strictUndeclared = 1; } catch (e) { undeclWrite = (e instanceof ReferenceError); }
+                if (!undeclWrite) throw "strict-undecl";
+                const ro = {};
+                Object.defineProperty(ro, "x", { value: 1, writable: false });
+                let roThrew = false;
+                try { ro.x = 2; } catch (e) { roThrew = (e instanceof TypeError); }
+                if (!roThrew) throw "strict-ro";
+                let primThrew = false;
+                try { (42).foo = 1; } catch (e) { primThrew = (e instanceof TypeError); }
+                if (!primThrew) throw "strict-prim";
+                return true;
+            }
+            if (!strictTests()) throw "strict-fn";
+
+            function sloppyThis() { return this === globalThis; }
+            if (!sloppyThis() || !sloppyThis.call(null)) throw "sloppy-this";
+
+            // 4. Lexical `this` in arrow functions
+            const hostObj = {
+                val: 77,
+                makeArrow() { return () => () => this.val; }
+            };
+            if (hostObj.makeArrow()()() !== 77) throw "arrow-this";
+
+            // 5. `var` hoisting across blocks and loops
+            function hoistTest() {
+                const before = v;
+                if (true) { var v = 123; }
+                for (var k = 0; k < 3; k++) {}
+                return before === undefined && v === 123 && k === 3;
+            }
+            if (!hoistTest()) throw "hoist";
+
+            // 6. ToPrimitive / Symbol.toPrimitive / valueOf / toString in +, ==, <, <=
+            const custom = {
+                [Symbol.toPrimitive](hint) {
+                    return hint === "string" ? "str" : 10;
+                }
+            };
+            if (custom + 5 !== 15 || String(custom) !== "str" || !(custom == 10) || !(custom < 11) || !(custom <= 10)) throw "toprim";
+            const withValOf = { valueOf() { return 4; } };
+            if (withValOf + 6 !== 10 || !(withValOf == 4) || !(withValOf < 5)) throw "valueof";
+
+            // 7. Symbol typeof, prototype, description, Symbol.for/keyFor, and coercion TypeErrors
+            const s1 = Symbol("desc");
+            const s2 = Symbol();
+            const sf1 = Symbol.for("shared");
+            const sf2 = Symbol.for("shared");
+            if (typeof s1 !== "symbol" || s1.description !== "desc" || s2.description !== undefined) throw "sym-desc";
+            if (s1.toString() !== "Symbol(desc)" || String(s1) !== "Symbol(desc)") throw "sym-str";
+            if (sf1 !== sf2 || Symbol.keyFor(sf1) !== "shared" || Symbol.keyFor(s1) !== undefined) throw "sym-for";
+            if (Object.prototype.toString.call(s1) !== "[object Symbol]") throw "sym-tag";
+            let symAddThrew = false;
+            try { let _ = s1 + ""; } catch (e) { symAddThrew = (e instanceof TypeError); }
+            if (!symAddThrew) throw "sym-add";
+            let symNumThrew = false;
+            try { let _ = +s1; } catch (e) { symNumThrew = (e instanceof TypeError); }
+            if (!symNumThrew) throw "sym-num";
+
+            // 8. try-finally runs on continue/break/return without leaking try handlers
+            let finCount = 0;
+            for (let i = 0; i < 3; i++) {
+                try { continue; } catch (e) {} finally { finCount += 1; }
+            }
+            function retFin() {
+                try { return 99; } finally { finCount += 10; }
+            }
+            if (retFin() !== 99 || finCount !== 13) throw "try-fin:" + finCount;
+
+            // 9. %TypedArray%.prototype hierarchy and byteLength getter
+            const u8 = new Uint8Array(8);
+            const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+            const blGetter = Object.getOwnPropertyDescriptor(taProto, "byteLength").get;
+            if (blGetter.call(u8) !== 8 || !(u8 instanceof Uint8Array) || (u8 instanceof Int32Array)) throw "ta-proto";
+
+            400;
+            """
+
+        let interpVal = try JSVM().evaluate(script)
+        #expect(interpVal.asNumber == 400.0)
+
+        let (aotVal, aotLib) = try JSVM().evaluateAOT(script, moduleName: "core_semantics_p3_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVal.asNumber == 400.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVal.asNumber == 400.0)
+        #expect(stressVm.heap.minorGCs > 10)
+
+        // Strict-mode early SyntaxError checks
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("'use strict'; var x = 1; delete x;") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("'use strict'; function f(a, a) {}") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("'use strict'; var eval = 1;") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("'use strict'; arguments = 1;") }
+    }
 }

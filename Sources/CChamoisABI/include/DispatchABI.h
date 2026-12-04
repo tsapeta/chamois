@@ -466,6 +466,7 @@ struct ChVmState {
     uint64_t typeofString;
     uint64_t typeofObject;
     uint64_t typeofFunction;
+    uint64_t typeofSymbol;
     /* Direct-mapped 256-entry string-key ByVal property caches */
     ChByValEntry *byValGet;
     ChByValEntry *byValSet;
@@ -1019,13 +1020,40 @@ static inline int ch_pic_set_global_fast(ChVmState *vm, uint32_t epoch, uint64_t
     return 0;
 }
 
+static inline int ch_is_symbol_header(const uint8_t *cage, uint32_t off, ChCellHeader hdr) {
+    if (__builtin_expect(!(hdr.flags & CH_FLAG_ASCII) && hdr.extra >= 5u, 0)) {
+        const uint8_t *p = NULL;
+        if (hdr.kind == CH_CELL_STRING_INLINE) {
+            p = cage + off + sizeof(ChStringInlineCell);
+        } else if (hdr.kind == CH_CELL_STRING_EXT) {
+            ChStringExternalCell ext;
+            memcpy(&ext, cage + off, sizeof(ext));
+            p = ext.ptr;
+        }
+        if (p && p[0] == 0xEEu && p[1] == 0x80u && p[2] == 0x80u && p[3] == '@' && p[4] == '@') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Zero-allocation typeof using pre-interned old-gen strings on ChVmState */
 static inline uint64_t ch_typeof_fast(const ChVmState *vm, const uint8_t *cage, uint64_t val) {
     if (ch_is_number(val)) return vm->typeofNumber;
     if (val == CH_ETAG_UNDEFINED) return vm->typeofUndefined;
     if (val == CH_ETAG_FALSE || val == CH_ETAG_TRUE) return vm->typeofBoolean;
     if (val == CH_ETAG_NULL) return vm->typeofObject;
-    if (ch_is_string(val)) return vm->typeofString;
+    if (ch_is_string(val)) {
+        uint32_t off = ch_as_ptr(val);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (__builtin_expect(ch_is_symbol_header(cage, off, hdr), 0)) {
+                return vm->typeofSymbol;
+            }
+        }
+        return vm->typeofString;
+    }
     if (ch_is_closure(val)) return vm->typeofFunction;
     if (ch_is_object(val)) {
         uint32_t off = ch_as_ptr(val);
@@ -1436,6 +1464,7 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
     memcpy(&lhdr, cage + loff, sizeof(lhdr));
     memcpy(&rhdr, cage + roff, sizeof(rhdr));
     if (__builtin_expect(lhdr.kind != CH_CELL_STRING_INLINE || rhdr.kind != CH_CELL_STRING_INLINE, 0)) return 0;
+    if (__builtin_expect(ch_is_symbol_header(cage, loff, lhdr) || ch_is_symbol_header(cage, roff, rhdr), 0)) return 0;
     uint32_t llen = lhdr.extra, rlen = rhdr.extra;
     uint32_t totalLen = llen + rlen;
     if (__builtin_expect(totalLen > 256u, 0)) return 0;
