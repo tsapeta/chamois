@@ -94,16 +94,18 @@ extension JSVM {
 
     /// Parse a JSON string value directly into Chamois heap values via C11 `ch_json_parse`.
     public func jsonParse(_ inputVal: JSValue, reviver: JSValue = .undefined) throws -> JSValue {
+        let revMark = pushTempRoot(reviver)
+        defer { popTempRoots(to: revMark) }
+
         let strVal: JSValue
-        if inputVal.isString {
+        if inputVal.isString && !isSymbolValue(inputVal) {
             strVal = inputVal
         } else {
-            strVal = try allocString(toDisplayString(inputVal))
+            strVal = try allocString(try toJSString(inputVal))
         }
 
         let mark = pushTempRoot(strVal)
-        let revIdx = pushTempRoot(reviver)
-        defer { popTempRoots(to: mark) }
+        let revIdx = revMark
 
         syncToC()
         var outRaw: UInt64 = CH_ETAG_UNDEFINED
@@ -130,7 +132,8 @@ extension JSVM {
         let parsed = JSValue(raw: outRaw)
         let rev = tempRoot(at: revIdx)
         if isCallableValue(rev) {
-            return try applyJsonReviver(parsed, reviver: rev)
+            let rawText = readString(tempRoot(at: mark)) ?? ""
+            return try applyJsonReviver(parsed, reviver: rev, rawText: rawText)
         }
         return parsed
     }
@@ -237,7 +240,7 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("rawJSON"), value: vm.tempRoot(at: mark), attrs: [.enumerable])
             try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom(JSVM.symRawJSON), value: .bool(true), attrs: .builtinConst)
             if let curPtr = vm.tempRoot(at: objIdx).asPtr {
-                vm.heap.rawPtr(curPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_FROZEN)
+                vm.heap.rawPtr(curPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)
             }
             return vm.tempRoot(at: objIdx)
         }, name: "rawJSON", length: 1)
@@ -291,17 +294,138 @@ extension JSVM {
         return ""
     }
 
-    private func applyJsonReviver(_ root: JSValue, reviver: JSValue) throws -> JSValue {
+    private enum JsonSourceNode {
+        case primitive(String)
+        case array([JsonSourceNode])
+        case object([(String, JsonSourceNode)])
+    }
+
+    private static func parseJsonSourceTree(_ text: String) -> JsonSourceNode? {
+        let bytes = Array(text.utf8)
+        var i = 0
+        func skipWS() {
+            while i < bytes.count {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { i += 1 } else { break }
+            }
+        }
+        func readStringLiteral() -> (raw: String, decoded: String)? {
+            guard i < bytes.count && bytes[i] == 0x22 else { return nil }
+            let start = i
+            i += 1
+            var out: [UInt16] = []
+            while i < bytes.count {
+                let b = bytes[i]
+                if b == 0x22 {
+                    i += 1
+                    let raw = String(decoding: bytes[start..<i], as: UTF8.self)
+                    let dec = String(decoding: out, as: UTF16.self)
+                    return (raw, dec)
+                }
+                if b == 0x5C {
+                    i += 1
+                    guard i < bytes.count else { return nil }
+                    let esc = bytes[i]; i += 1
+                    switch esc {
+                    case 0x22: out.append(0x22)
+                    case 0x5C: out.append(0x5C)
+                    case 0x2F: out.append(0x2F)
+                    case 0x62: out.append(0x08)
+                    case 0x66: out.append(0x0C)
+                    case 0x6E: out.append(0x0A)
+                    case 0x72: out.append(0x0D)
+                    case 0x74: out.append(0x09)
+                    case 0x75:
+                        guard i + 4 <= bytes.count else { return nil }
+                        let hex = String(decoding: bytes[i..<(i + 4)], as: UTF8.self)
+                        guard let cp = UInt16(hex, radix: 16) else { return nil }
+                        out.append(cp)
+                        i += 4
+                    default: return nil
+                    }
+                } else {
+                    // Decode UTF-8 char into UTF-16 units
+                    let chStart = i
+                    if b < 0x80 {
+                        out.append(UInt16(b)); i += 1
+                    } else {
+                        let len = b < 0xE0 ? 2 : (b < 0xF0 ? 3 : 4)
+                        guard i + len <= bytes.count else { return nil }
+                        let s = String(decoding: bytes[chStart..<(i + len)], as: UTF8.self)
+                        out.append(contentsOf: s.utf16)
+                        i += len
+                    }
+                }
+            }
+            return nil
+        }
+        func parseVal() -> JsonSourceNode? {
+            skipWS()
+            guard i < bytes.count else { return nil }
+            let b = bytes[i]
+            if b == 0x22 {
+                guard let (raw, _) = readStringLiteral() else { return nil }
+                return .primitive(raw)
+            }
+            if b == 0x5B {
+                i += 1
+                var elems: [JsonSourceNode] = []
+                skipWS()
+                if i < bytes.count && bytes[i] == 0x5D { i += 1; return .array(elems) }
+                while i < bytes.count {
+                    guard let el = parseVal() else { return nil }
+                    elems.append(el)
+                    skipWS()
+                    if i < bytes.count && bytes[i] == 0x2C { i += 1; continue }
+                    if i < bytes.count && bytes[i] == 0x5D { i += 1; return .array(elems) }
+                    return nil
+                }
+                return nil
+            }
+            if b == 0x7B {
+                i += 1
+                var props: [(String, JsonSourceNode)] = []
+                skipWS()
+                if i < bytes.count && bytes[i] == 0x7D { i += 1; return .object(props) }
+                while i < bytes.count {
+                    skipWS()
+                    guard let (_, key) = readStringLiteral() else { return nil }
+                    skipWS()
+                    guard i < bytes.count && bytes[i] == 0x3A else { return nil }
+                    i += 1
+                    guard let val = parseVal() else { return nil }
+                    props.append((key, val))
+                    skipWS()
+                    if i < bytes.count && bytes[i] == 0x2C { i += 1; continue }
+                    if i < bytes.count && bytes[i] == 0x7D { i += 1; return .object(props) }
+                    return nil
+                }
+                return nil
+            }
+            let start = i
+            while i < bytes.count {
+                let c = bytes[i]
+                if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x2C || c == 0x5D || c == 0x7D { break }
+                i += 1
+            }
+            guard i > start else { return nil }
+            return .primitive(String(decoding: bytes[start..<i], as: UTF8.self))
+        }
+        return parseVal()
+    }
+
+    private func applyJsonReviver(_ root: JSValue, reviver: JSValue, rawText: String) throws -> JSValue {
         let rootIdx = pushTempRoot(root)
         let revIdx = pushTempRoot(reviver)
         defer { popTempRoots(to: rootIdx) }
         let holderPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
         let holderIdx = pushTempRoot(.object(holderPtr))
-        try setProperty(tempRoot(at: holderIdx), atomId: internAtom(""), value: tempRoot(at: rootIdx))
-        return try internalizeJsonProperty(holderIdx: holderIdx, name: "", reviverIdx: revIdx)
+        try defineOwnProperty(tempRoot(at: holderIdx), atomId: internAtom(""), value: tempRoot(at: rootIdx), attrs: .defaultData)
+        let srcNode = Self.parseJsonSourceTree(rawText)
+        return try internalizeJsonProperty(holderIdx: holderIdx, name: "", reviverIdx: revIdx, sourceNode: srcNode)
     }
 
-    private func internalizeJsonProperty(holderIdx: Int, name: String, reviverIdx: Int) throws -> JSValue {
+    private func internalizeJsonProperty(holderIdx: Int, name: String, reviverIdx: Int, sourceNode: JsonSourceNode?) throws -> JSValue {
         let holder = tempRoot(at: holderIdx)
         let val: JSValue
         if isArrayValue(holder), let idx = Int(name) {
@@ -309,18 +433,28 @@ extension JSVM {
             _ = ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, holder.raw, JSValue.number(Double(idx)).raw, &elemRaw)
             val = JSValue(raw: elemRaw)
         } else {
-            val = getProperty(holder, atomId: internAtom(name))
+            val = try getPropertyThrowing(holder, atomId: internAtom(name))
         }
 
         let valMark = pushTempRoot(val)
         defer { popTempRoots(to: valMark) }
 
-        if val.isObject, let ptr = val.asPtr, !ptr.isNull {
+        let contextPtr = try allocObjectCell(inlineCap: 2, proto: objectProto)
+        let contextIdx = pushTempRoot(.object(contextPtr))
+        if !val.isObject && !val.isClosure, case .primitive(let rawSrc) = sourceNode {
+            let srcStr = try allocString(rawSrc)
+            try defineOwnProperty(tempRoot(at: contextIdx), atomId: internAtom("source"), value: srcStr, attrs: .defaultData)
+        }
+
+        let curVal = tempRoot(at: valMark)
+        if curVal.isObject, let ptr = curVal.asPtr, !ptr.isNull {
             let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
             if UInt32(hdr.kind) == CH_CELL_ARRAY {
                 let len = Int(hdr.extra)
+                let arrSrcs: [JsonSourceNode]? = if case .array(let xs) = sourceNode { xs } else { nil }
                 for i in 0..<len {
-                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: String(i), reviverIdx: reviverIdx)
+                    let elemSrc = (arrSrcs != nil && i < arrSrcs!.count) ? arrSrcs![i] : nil
+                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: String(i), reviverIdx: reviverIdx, sourceNode: elemSrc)
                     let curArr = tempRoot(at: valMark)
                     syncToC()
                     let st = statePtr.pointee.ops.setElem(statePtr, curArr.raw, JSValue.number(Double(i)).raw, newElem.raw)
@@ -328,18 +462,30 @@ extension JSVM {
                     if st == CH_DISPATCH_OOM { throw HeapError.outOfMemory }
                 }
             } else if UInt32(hdr.kind) == CH_CELL_OBJECT {
+                var objSrcMap: [String: JsonSourceNode] = [:]
+                if case .object(let pairs) = sourceNode {
+                    for (k, v) in pairs { objSrcMap[k] = v }
+                }
                 let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: true)
                 for (atomId, _) in entries {
                     let propName = atomName(atomId)
-                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: propName, reviverIdx: reviverIdx)
+                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: propName, reviverIdx: reviverIdx, sourceNode: objSrcMap[propName])
                     let curObj = tempRoot(at: valMark)
-                    try setProperty(curObj, atomId: atomId, value: newElem)
+                    if newElem.isUndefined {
+                        _ = deleteProperty(curObj, atomId: atomId)
+                    } else {
+                        try defineOwnProperty(curObj, atomId: atomId, value: newElem, attrs: .defaultData)
+                    }
                 }
             }
         }
 
         let keyVal = try allocString(name)
-        return try call(tempRoot(at: reviverIdx), thisVal: tempRoot(at: holderIdx), args: [keyVal, tempRoot(at: valMark)])
+        return try call(
+            tempRoot(at: reviverIdx),
+            thisVal: tempRoot(at: holderIdx),
+            args: [keyVal, tempRoot(at: valMark), tempRoot(at: contextIdx)]
+        )
     }
 
     private func jsonStringifyWithReplacer(_ rootVal: JSValue, replacer: JSValue, space: String) throws -> JSValue {

@@ -1365,4 +1365,84 @@ struct ChamoisTests {
         #expect(throws: Error.self) { _ = try JSCompiler.compile("'use strict'; var eval = 1;") }
         #expect(throws: Error.self) { _ = try JSCompiler.compile("'use strict'; arguments = 1;") }
     }
+
+    @Test("Extended built-ins (Math.sumPrecise, Object freeze/seal/defineProperties/fromEntries/groupBy, Reflect, Array ES6-ES2023, String, Number, Date, JSON reviver context) pass interpreter, AOT UBSan, and GC stress")
+    func testBuiltinsPhase4() throws {
+        let script = """
+            // 1. Exact Kulisch Math.sumPrecise with massive cancellation
+            if (Math.sumPrecise([1e308, 1e308, 0.1, 0.1, 1e30, 0.1, -1e30, -1e308, -1e308]) !== 0.30000000000000004) throw "sumPrecise";
+
+            // 2. Object extensibility, seal, freeze, defineProperties, create(p, props), fromEntries, hasOwn, groupBy
+            const base = { inherited: 1 };
+            const created = Object.create(base, {
+                a: { value: 10, writable: true, enumerable: true, configurable: true },
+                b: { get() { return this.a * 2; }, enumerable: true, configurable: true }
+            });
+            if (created.inherited !== 1 || created.a !== 10 || created.b !== 20 || !Object.hasOwn(created, "a") || Object.hasOwn(created, "inherited")) throw "obj-create";
+            Object.seal(created);
+            if (!Object.isSealed(created) || Object.isExtensible(created) || Object.isFrozen(created)) throw "obj-seal";
+            Object.freeze(created);
+            if (!Object.isFrozen(created)) throw "obj-freeze";
+            const fromEnt = Object.fromEntries([["x", 1], ["y", 2]]);
+            if (fromEnt.x !== 1 || fromEnt.y !== 2) throw "fromEntries";
+            const grouped = Object.groupBy([1, 2, 3, 4], (n) => (n & 1) ? "odd" : "even");
+            if (grouped.odd.length !== 2 || grouped.even[1] !== 4) throw "groupBy";
+
+            // 3. Reflect namespace
+            const rt = { k: 5 };
+            if (!Reflect.has(rt, "k") || Reflect.get(rt, "k") !== 5) throw "refl-get";
+            if (!Reflect.set(rt, "k", 9) || rt.k !== 9) throw "refl-set";
+            if (!Reflect.deleteProperty(rt, "k") || Reflect.has(rt, "k")) throw "refl-del";
+            if (!Reflect.preventExtensions(rt) || Reflect.isExtensible(rt) || Reflect.set(rt, "z", 1)) throw "refl-ext";
+            if (Reflect.apply(Math.max, null, [3, 7, 2]) !== 7) throw "refl-apply";
+
+            // 4. Array ES6-ES2023 methods
+            const a1 = Array.from("abc");
+            const a2 = Array.of(3, 1, 4, 1, 5);
+            if (a1.join("") !== "abc" || a2.at(-1) !== 5) throw "arr-from-at";
+            if (a2.find((x) => x > 3) !== 4 || a2.findLastIndex((x) => x === 1) !== 3) throw "arr-find";
+            if ([[1, [2]], 3].flat(2).join(",") !== "1,2,3") throw "arr-flat";
+            if ([1, 2].flatMap((x) => [x, x * 10]).join(",") !== "1,10,2,20") throw "arr-flatMap";
+            const mut = [1, 2, 3, 4];
+            if (mut.shift() !== 1 || mut.unshift(9, 8) !== 5 || mut.join(",") !== "9,8,2,3,4") throw "arr-shift";
+            const del = mut.splice(1, 2, 77);
+            if (del.join(",") !== "8,2" || mut.join(",") !== "9,77,3,4") throw "arr-splice";
+            if (mut.toSorted((x, y) => x - y).join(",") !== "3,4,9,77" || mut[0] !== 9) throw "arr-toSorted";
+            if (mut.toReversed().join(",") !== "4,3,77,9" || mut.with(1, 5).join(",") !== "9,5,3,4") throw "arr-immutable";
+            if ([1, 2, 3, 4, 5].copyWithin(0, 3).join(",") !== "4,5,3,4,5") throw "arr-copyWithin";
+            if ([1, 2, 3].fill(0, 1, 3).join(",") !== "1,0,0") throw "arr-fill";
+
+            // 5. String, Number, Date, global functions
+            if (String.fromCodePoint(65, 66) !== "AB" || "hi".padStart(5, "0") !== "000hi" || "hi".padEnd(4, "!") !== "hi!!") throw "str-pad";
+            if ("  x  ".trimStart() !== "x  " || "  x  ".trimEnd() !== "  x" || "a-b-a".replaceAll("a", "z") !== "z-b-z") throw "str-trim-rep";
+            if ((3.14159).toFixed(2) !== "3.14" || Number.prototype.valueOf() !== 0 || Boolean.prototype.toString() !== "false") throw "num-bool-proto";
+            const d = new Date(Date.UTC(2025, 0, 15, 12, 30, 0));
+            if (d.toISOString() !== "2025-01-15T12:30:00.000Z" || d.getTime() !== Date.UTC(2025, 0, 15, 12, 30, 0)) throw "date";
+            if (isNaN("foo") !== true || isFinite("42") !== true || parseFloat("\\uFEFF3.5") !== 3.5) throw "globals";
+
+            // 6. JSON.parse reviver ES2025 context.source & deletion
+            let sawSrc = "";
+            const parsed = JSON.parse('{"keep": 1.00, "drop": 2}', (k, v, ctx) => {
+                if (k === "keep") sawSrc = ctx.source;
+                if (k === "drop") return undefined;
+                return v;
+            });
+            if (sawSrc !== "1.00" || parsed.keep !== 1 || ("drop" in parsed)) throw "json-reviver:" + sawSrc;
+
+            500;
+            """
+
+        let interpVal = try JSVM().evaluate(script)
+        #expect(interpVal.asNumber == 500.0)
+
+        let (aotVal, aotLib) = try JSVM().evaluateAOT(script, moduleName: "builtins_p4_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVal.asNumber == 500.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVal.asNumber == 500.0)
+        #expect(stressVm.heap.minorGCs > 10)
+    }
 }

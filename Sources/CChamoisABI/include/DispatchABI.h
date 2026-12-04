@@ -89,6 +89,7 @@ extern "C" {
 #define CH_FLAG_REMEMBERED     0x04u
 #define CH_FLAG_OLD_GEN        0x08u
 #define CH_FLAG_HOST_ARENA     0x10u
+#define CH_FLAG_NON_EXTENSIBLE 0x10u /* on objects/arrays/functions only */
 #define CH_FLAG_FROZEN         0x20u
 #define CH_FLAG_DETACHED       0x40u
 #define CH_FLAG_ARGUMENTS      0x40u /* on CH_CELL_OBJECT only */
@@ -879,7 +880,7 @@ static __attribute__((noinline)) int ch_pic_set_prop_poly(ChVmState *vm, uint32_
                         ch_check_write_barrier(vm, ovfOff, sv);
                         return 1;
                     }
-                } else if (kind == CH_PIC_ADD_INLINE && slot < hdr.aux) {
+                } else if (kind == CH_PIC_ADD_INLINE && slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE)) {
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                     uint32_t newShape = ic->entries[i].aux;
@@ -970,7 +971,7 @@ static inline int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
                     }
                     return 1;
                 }
-                if (__builtin_expect(e0->shapeId == hdr.extra && e0ke == ((epoch << 8) | CH_PIC_ADD_INLINE) && e0->slot < hdr.aux, 1)) {
+                if (__builtin_expect(e0->shapeId == hdr.extra && e0ke == ((epoch << 8) | CH_PIC_ADD_INLINE) && e0->slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE), 1)) {
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
@@ -1309,7 +1310,7 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
                         memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
                         ch_check_write_barrier(vm, off, sv);
                         return 1;
-                    } else if (kind == CH_PIC_ADD_INLINE && e->slot < hdr.aux) {
+                    } else if (kind == CH_PIC_ADD_INLINE && e->slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE)) {
                         uint32_t sv;
                         if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                         memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);

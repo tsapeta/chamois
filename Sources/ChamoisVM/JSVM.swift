@@ -103,6 +103,7 @@ public final class JSVM: GCRootVisitor {
     public var booleanProto: HeapPtr32 = .null
     public var symbolProto: HeapPtr32 = .null
     public var errorProto: HeapPtr32 = .null
+    public var dateProto: HeapPtr32 = .null
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
     var hasPendingJSException: Bool = false
@@ -249,6 +250,7 @@ public final class JSVM: GCRootVisitor {
             self.booleanProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.symbolProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.errorProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
+            self.dateProto = try allocObjectCell(inlineCap: 16, proto: self.objectProto, oldGen: true)
             self.globalObject = try allocObjectCell(inlineCap: 64, proto: self.objectProto, oldGen: true)
             self.statePtr.pointee.globalObj = self.globalObject.raw
             self.statePtr.pointee.objectProto = self.objectProto.raw
@@ -460,6 +462,7 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&booleanProto)
         visitPtr(&symbolProto)
         visitPtr(&errorProto)
+        visitPtr(&dateProto)
         for key in errorCtors.keys {
             if var v = errorCtors[key] {
                 visitValue(&v)
@@ -1553,7 +1556,7 @@ public final class JSVM: GCRootVisitor {
         invalidatePICs()
     }
 
-    private func lookupOwnAccessor(_ objPtr: HeapPtr32, atomId: UInt32) -> ChAccessorCell? {
+    func lookupOwnAccessor(_ objPtr: HeapPtr32, atomId: UInt32) -> ChAccessorCell? {
         let raw = heap.rawPtr(objPtr)
         let hdr = raw.load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT, let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) else {
@@ -2008,20 +2011,34 @@ public final class JSVM: GCRootVisitor {
             return try lookupProtoProperty(receiver: objVal, proto: functionProto, atomId: atomId, receiverShape: nil, ic: nil)
 
         case CH_CELL_ARRAY:
-            if atomName(atomId) == "length" {
+            let propName = atomName(atomId)
+            if propName == "length" {
                 return .number(Double(hdr.extra))
+            }
+            if let idx = Int(propName), idx >= 0, idx < Int(hdr.extra), String(idx) == propName {
+                var out: UInt64 = CH_ETAG_UNDEFINED
+                if ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, objVal.raw, JSValue.number(Double(idx)).raw, &out) != 0 {
+                    return JSValue(raw: out)
+                }
             }
             let arr = raw.load(as: ChArrayCell.self)
             return try lookupProtoProperty(receiver: objVal, proto: HeapPtr32(unchecked: arr.proto), atomId: atomId, receiverShape: nil, ic: nil)
 
         case CH_CELL_TYPED_ARRAY:
-            if atomName(atomId) == "length" {
+            let propName = atomName(atomId)
+            if propName == "length" {
                 return .number(Double(hdr.extra))
             }
-            if atomName(atomId) == "byteLength" {
+            if propName == "byteLength" {
                 let ta = raw.load(as: ChTypedArrayCell.self)
                 let elemSize: UInt32 = hdr.aux == UInt16(CH_TA_FLOAT64) ? 8 : (hdr.aux == UInt16(CH_TA_INT32) ? 4 : 1)
                 return .number(Double(ta.header.extra * elemSize))
+            }
+            if let idx = Int(propName), idx >= 0, idx < Int(hdr.extra), String(idx) == propName {
+                var out: UInt64 = CH_ETAG_UNDEFINED
+                if ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, objVal.raw, JSValue.number(Double(idx)).raw, &out) != 0 {
+                    return JSValue(raw: out)
+                }
             }
             return try lookupProtoProperty(receiver: objVal, proto: typedArraySubProto(for: hdr.aux), atomId: atomId, receiverShape: nil, ic: nil)
 
@@ -2298,6 +2315,12 @@ public final class JSVM: GCRootVisitor {
                 }
                 return
             }
+        } else if (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE)) != 0 {
+            syncToC()
+            if strict {
+                throw VMError.jsException("TypeError: Cannot add property \(atomName(atomId)), object is not extensible")
+            }
+            return
         }
         let (targetShape, slot) = shapes.transitionAdd(from: oldShape, atomId: atomId)
         let isNewProp = targetShape != oldShape
@@ -2787,25 +2810,113 @@ public final class JSVM: GCRootVisitor {
         if val.isNull { return 0.0 }
         if let b = val.asBool { return b ? 1.0 : 0.0 }
         if let s = readString(val) {
-            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = Self.trimJSWhitespace(s)
             if trimmed.isEmpty { return 0.0 }
             if trimmed == "Infinity" || trimmed == "+Infinity" { return .infinity }
             if trimmed == "-Infinity" { return -.infinity }
             if trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X") {
-                if let u = UInt64(trimmed.dropFirst(2), radix: 16) { return Double(u) }
-                return .nan
+                let digits = trimmed.dropFirst(2)
+                if digits.isEmpty { return .nan }
+                if let u = UInt64(digits, radix: 16) { return Double(u) }
+                // Support hex integers larger than UInt64
+                var acc = 0.0
+                for b in digits.utf8 {
+                    let d: Double
+                    if b >= 0x30 && b <= 0x39 { d = Double(b - 0x30) }
+                    else if b >= 0x41 && b <= 0x46 { d = Double(b - 0x41 + 10) }
+                    else if b >= 0x61 && b <= 0x66 { d = Double(b - 0x61 + 10) }
+                    else { return .nan }
+                    acc = acc * 16.0 + d
+                }
+                return acc
             }
             if trimmed.hasPrefix("0b") || trimmed.hasPrefix("0B") {
-                if let u = UInt64(trimmed.dropFirst(2), radix: 2) { return Double(u) }
-                return .nan
+                let digits = trimmed.dropFirst(2)
+                if digits.isEmpty { return .nan }
+                var acc = 0.0
+                for b in digits.utf8 {
+                    if b == 0x30 { acc *= 2.0 }
+                    else if b == 0x31 { acc = acc * 2.0 + 1.0 }
+                    else { return .nan }
+                }
+                return acc
             }
             if trimmed.hasPrefix("0o") || trimmed.hasPrefix("0O") {
-                if let u = UInt64(trimmed.dropFirst(2), radix: 8) { return Double(u) }
-                return .nan
+                let digits = trimmed.dropFirst(2)
+                if digits.isEmpty { return .nan }
+                var acc = 0.0
+                for b in digits.utf8 {
+                    if b >= 0x30 && b <= 0x37 { acc = acc * 8.0 + Double(b - 0x30) }
+                    else { return .nan }
+                }
+                return acc
             }
+            // Reject Swift Double forms that JS forbids (e.g. "+0x1", "inf", "nan", hex floats)
+            let bytes = Array(trimmed.utf8)
+            var idx = 0
+            if bytes[idx] == 0x2B || bytes[idx] == 0x2D { idx += 1 }
+            if idx >= bytes.count { return .nan }
+            var sawDigit = false
+            while idx < bytes.count && bytes[idx] >= 0x30 && bytes[idx] <= 0x39 { sawDigit = true; idx += 1 }
+            if idx < bytes.count && bytes[idx] == 0x2E {
+                idx += 1
+                while idx < bytes.count && bytes[idx] >= 0x30 && bytes[idx] <= 0x39 { sawDigit = true; idx += 1 }
+            }
+            guard sawDigit else { return .nan }
+            if idx < bytes.count && (bytes[idx] == 0x65 || bytes[idx] == 0x45) {
+                idx += 1
+                if idx < bytes.count && (bytes[idx] == 0x2B || bytes[idx] == 0x2D) { idx += 1 }
+                var sawExp = false
+                while idx < bytes.count && bytes[idx] >= 0x30 && bytes[idx] <= 0x39 { sawExp = true; idx += 1 }
+                guard sawExp else { return .nan }
+            }
+            guard idx == bytes.count else { return .nan }
             return Double(trimmed) ?? .nan
         }
         return .nan
+    }
+
+    static func isJSWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        if v <= 0x20 {
+            return v == 0x20 || (v >= 0x09 && v <= 0x0D)
+        }
+        return v == 0x00A0 || v == 0x1680 || (v >= 0x2000 && v <= 0x200A) ||
+               v == 0x2028 || v == 0x2029 || v == 0x202F || v == 0x205F ||
+               v == 0x3000 || v == 0xFEFF
+    }
+
+    static func trimJSWhitespace(_ s: String) -> String {
+        let scalars = s.unicodeScalars
+        var start = scalars.startIndex
+        while start < scalars.endIndex && isJSWhitespace(scalars[start]) {
+            start = scalars.index(after: start)
+        }
+        var end = scalars.endIndex
+        while end > start {
+            let prev = scalars.index(before: end)
+            if isJSWhitespace(scalars[prev]) { end = prev } else { break }
+        }
+        return String(scalars[start..<end])
+    }
+
+    static func trimJSWhitespaceStart(_ s: String) -> String {
+        let scalars = s.unicodeScalars
+        var start = scalars.startIndex
+        while start < scalars.endIndex && isJSWhitespace(scalars[start]) {
+            start = scalars.index(after: start)
+        }
+        return String(scalars[start..<scalars.endIndex])
+    }
+
+    static func trimJSWhitespaceEnd(_ s: String) -> String {
+        let scalars = s.unicodeScalars
+        var end = scalars.endIndex
+        while end > scalars.startIndex {
+            let prev = scalars.index(before: end)
+            if isJSWhitespace(scalars[prev]) { end = prev } else { break }
+        }
+        return String(scalars[scalars.startIndex..<end])
     }
 
     enum PrimitiveHint {
@@ -3153,6 +3264,99 @@ public final class JSVM: GCRootVisitor {
         _ = setProtoChecked(objVal, protoVal)
     }
 
+    func isObjectExtensible(_ val: JSValue) -> Bool {
+        if val.isClosure, let ptr = val.asPtr, !ptr.isNull {
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            return (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN)) == 0
+        }
+        guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        return (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN)) == 0
+    }
+
+    func preventObjectExtensions(_ val: JSValue) {
+        guard (val.isObject || val.isClosure), let ptr = val.asPtr, !ptr.isNull else { return }
+        let hdrPtr = heap.rawPtr(ptr).assumingMemoryBound(to: ChCellHeader.self)
+        hdrPtr.pointee.flags |= UInt8(CH_FLAG_NON_EXTENSIBLE)
+        invalidatePICs()
+    }
+
+    func sealObject(_ val: JSValue) throws {
+        guard (val.isObject || val.isClosure), let ptr = val.asPtr, !ptr.isNull else { return }
+        let mark = pushTempRoot(val)
+        defer { popTempRoots(to: mark) }
+        let cur = tempRoot(at: mark)
+        let hdr = heap.rawPtr(cur.asPtr!).load(as: ChCellHeader.self)
+        if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: false)
+            for (atomId, _) in entries {
+                let oldAttrs = shapes.attrs(of: heap.rawPtr(tempRoot(at: mark).asPtr!).load(as: ChCellHeader.self).extra, atomId: atomId)
+                var newAttrs = oldAttrs
+                newAttrs.remove(.configurable)
+                try defineOwnProperty(tempRoot(at: mark), atomId: atomId, value: nil, attrs: newAttrs)
+            }
+        }
+        preventObjectExtensions(tempRoot(at: mark))
+    }
+
+    func freezeObject(_ val: JSValue) throws {
+        guard (val.isObject || val.isClosure), let ptr = val.asPtr, !ptr.isNull else { return }
+        let mark = pushTempRoot(val)
+        defer { popTempRoots(to: mark) }
+        let cur = tempRoot(at: mark)
+        let hdr = heap.rawPtr(cur.asPtr!).load(as: ChCellHeader.self)
+        if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: false)
+            for (atomId, _) in entries {
+                let curPtr = tempRoot(at: mark).asPtr!
+                let oldAttrs = shapes.attrs(of: heap.rawPtr(curPtr).load(as: ChCellHeader.self).extra, atomId: atomId)
+                var newAttrs = oldAttrs
+                newAttrs.remove(.configurable)
+                if lookupOwnAccessor(curPtr, atomId: atomId) == nil {
+                    newAttrs.remove(.writable)
+                }
+                try defineOwnProperty(tempRoot(at: mark), atomId: atomId, value: nil, attrs: newAttrs)
+            }
+        }
+        let finalPtr = tempRoot(at: mark).asPtr!
+        let hdrPtr = heap.rawPtr(finalPtr).assumingMemoryBound(to: ChCellHeader.self)
+        hdrPtr.pointee.flags |= UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN)
+        invalidatePICs()
+    }
+
+    func isObjectSealed(_ val: JSValue) -> Bool {
+        guard val.isObject || val.isClosure else { return true }
+        if isObjectExtensible(val) { return false }
+        guard let ptr = val.asPtr, !ptr.isNull else { return true }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) {
+                if shapes.attrs(of: hdr.extra, atomId: atomId).contains(.configurable) { return false }
+            }
+        }
+        return true
+    }
+
+    func isObjectFrozen(_ val: JSValue) -> Bool {
+        guard val.isObject || val.isClosure else { return true }
+        if isObjectExtensible(val) { return false }
+        guard let ptr = val.asPtr, !ptr.isNull else { return true }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 { return true }
+        if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) {
+                let a = shapes.attrs(of: hdr.extra, atomId: atomId)
+                if a.contains(.configurable) { return false }
+                if lookupOwnAccessor(ptr, atomId: atomId) == nil && a.contains(.writable) { return false }
+            }
+            return true
+        }
+        if UInt32(hdr.kind) == CH_CELL_ARRAY {
+            return hdr.extra == 0
+        }
+        return true
+    }
+
     /// Ordinary `[[SetPrototypeOf]]` with immutable-prototype and cycle detection.
     /// Returns `false` if setting the prototype would violate immutability or create a cycle.
     @discardableResult
@@ -3185,6 +3389,9 @@ public final class JSVM: GCRootVisitor {
         }
         if currentProto == protoOff {
             return true
+        }
+        if (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN)) != 0 {
+            return false
         }
         // Cycle detection: walk from candidate `protoOff` to make sure `op` is not reachable
         var cur = protoOff
