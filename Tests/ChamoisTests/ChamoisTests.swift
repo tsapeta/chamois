@@ -3929,4 +3929,223 @@ struct ChamoisTests {
         #expect(stressVm.readString(stressVm.getGlobal("__p13Async")) == "v:11:0")
         #expect(stressVm.heap.minorGCs > 20)
     }
+
+    @Test("Phase 14: globalLexEnv PIC, CALL_THIS, sunk-result/lazy-arg leaves and object-mapper loops, dead-concat/closure loops, FusedPropLeaf unroll, and JSON.c caches pass interpreter, AOT UBSan, and gcStress")
+    func testPhase14AOTAndJSONOptimizations() throws {
+        let script = """
+            // 1. globalLexEnv PIC: const/let hot access, TDZ, and const assignment TypeError
+            let tdzHit = false;
+            function readBeforeInit() { return laterLet; }
+            try { readBeforeInit(); } catch (e) { tdzHit = e instanceof ReferenceError; }
+            let laterLet = 7;
+            if (!tdzHit || readBeforeInit() !== 7) throw "lex-tdz";
+
+            const G_CONST = 10;
+            let gLet = 0;
+            function bumpGlobalLex(n) {
+                for (let i = 0; i < n; i++) {
+                    gLet += G_CONST;
+                }
+                return gLet;
+            }
+            if (bumpGlobalLex(50) !== 500) throw "lex-pic-sum";
+            let constErr = false;
+            try { G_CONST = 99; } catch (e) { constErr = e instanceof TypeError; }
+            if (!constErr || G_CONST !== 10) throw "lex-const-assign";
+
+            // 2. CH_OP_CALL_THIS: preserves `this`, ignores monkey-patched Function.prototype.apply, works on primitives
+            let applyMonkeyHits = 0;
+            const origApply = Function.prototype.apply;
+            Function.prototype.apply = function() { applyMonkeyHits++; return origApply.apply(this, arguments); };
+            const receiver = {
+                base: 100,
+                add(a, b) { return this.base + a + b; }
+            };
+            const mKey = "add";
+            if (receiver[mKey](20, 3) !== 123 || applyMonkeyHits !== 0) throw "call-this-monkey";
+            const sKey = "slice";
+            if ("abcdef"[sKey](1, 4) !== "bcd" || applyMonkeyHits !== 0) throw "call-this-prim";
+            let nonCallErr = false;
+            try { receiver["base"](1); } catch (e) { nonCallErr = e instanceof TypeError; }
+            Function.prototype.apply = origApply;
+            if (!nonCallErr) throw "call-this-noncallable";
+
+            // 3. Sunk-result + lazy-arg InlineLeaf & SunkObjLoop + plan cache + bailouts (error path, side-effect path, getter, GC)
+            function vStr(min, max) {
+                return (v, path) => {
+                    if (typeof v !== "string" || v.length < min || v.length > max) return { ok: false, path };
+                    return { ok: true, value: v };
+                };
+            }
+            function vNum(min, max) {
+                return (v, path) => {
+                    if (typeof v !== "number" || v < min || v > max) return { ok: false, path };
+                    return { ok: true, value: v };
+                };
+            }
+            function vBool() {
+                return (v, path) => {
+                    if (typeof v !== "boolean") return { ok: false, path };
+                    return { ok: true, value: v };
+                };
+            }
+            function vObj(shape) {
+                const keys = Object.keys(shape);
+                return (v, path) => {
+                    if (typeof v !== "object" || v === null) return { ok: false, path };
+                    const out = {};
+                    for (let i = 0; i < keys.length; i++) {
+                        const k = keys[i];
+                        const r = shape[k](v[k], path + "." + k);
+                        if (!r.ok) return r;
+                        out[k] = r.value;
+                    }
+                    return { ok: true, value: out };
+                };
+            }
+            const Schema = vObj({
+                id: vNum(0, 10000),
+                name: vStr(2, 32),
+                active: vBool(),
+                meta: vObj({ platform: vNum(1, 16), code: vStr(2, 8) })
+            });
+            const recs = [];
+            for (let i = 0; i < 120; i++) {
+                recs.push({
+                    id: i,
+                    name: "rec_" + i,
+                    active: (i & 1) === 0,
+                    meta: { platform: (i & 7) + 1, code: "C" + (10 + (i & 7)) }
+                });
+            }
+            function runSchema(list) {
+                let okCount = 0, idSum = 0;
+                for (let i = 0; i < list.length; i++) {
+                    const r = Schema(list[i], "root");
+                    if (r.ok) {
+                        okCount++;
+                        idSum += r.value.id + r.value.meta.platform;
+                    }
+                }
+                return okCount * 100000 + idSum;
+            }
+            const expSchema = 120 * 100000 + (119 * 120 / 2) + 15 * 36;
+            if (runSchema(recs) !== expSchema) throw "schema-happy:" + runSchema(recs);
+
+            // Error path must construct exact full path string
+            const badRec = { id: 1, name: "ok", active: true, meta: { platform: 999, code: "C10" } };
+            const badRes = Schema(badRec, "root");
+            if (badRes.ok !== false || badRes.path !== "root.meta.platform") throw "schema-err-path:" + badRes.path;
+
+            // Side-effectful path object must bail out of lazy guard and call toString()
+            let pathEffects = 0;
+            const effPath = { toString() { pathEffects++; return "p"; } };
+            const effRes = Schema(recs[0], effPath);
+            if (!effRes.ok || pathEffects < 1) throw "schema-path-effect:" + pathEffects;
+
+            // Getter on input object must bail out of plan cache and execute getter
+            let getterHits = 0;
+            const getterRec = {
+                id: 5,
+                name: "get",
+                active: true,
+                meta: { get platform() { getterHits++; return 4; }, code: "C10" }
+            };
+            const getterRes = Schema(getterRec, "root");
+            if (!getterRes.ok || getterRes.value.meta.platform !== 4 || getterHits !== 1) throw "schema-getter:" + getterHits;
+
+            // 4. Dead-concat sinking (ASCII fast path + non-ASCII UTF-8 bailout) & Int64UpvalLeaf closure flush
+            const asciiParts = ["ab", "cd", "ef", "gh"];
+            function concatBench(p, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += (p[i & 3] + p[(i + 1) & 3]).length - 3;
+                return s;
+            }
+            if (concatBench(asciiParts, 200) !== 200) throw "concat-ascii";
+            const utf8Parts = ["a", "\\u00e9", "b", "c"]; // "é" is 2 UTF-8 bytes, 1 UTF-16 code unit
+            if (concatBench(utf8Parts, 4) !== -4) throw "concat-utf8:" + concatBench(utf8Parts, 4);
+
+            let lastClosure = null;
+            function closureLoop(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const c = () => i & 1;
+                    if (c !== lastClosure) s += c();
+                    lastClosure = c;
+                }
+                return s;
+            }
+            if (closureLoop(100) !== 50 || lastClosure() !== 0) throw "closure-flush:" + lastClosure();
+
+            // 5. FusedPropLeaf 2x unroll: odd length, negative SMIs, and boxed-double bailout
+            function dot(o) { return o.x * o.y + o.y * o.z + o.z * o.x; }
+            const items1 = [];
+            for (let i = 0; i < 101; i++) {
+                items1.push({ x: (i % 7) - 3, y: (i % 5) - 2, z: (i % 3) - 1 });
+            }
+            items1[97] = { x: 1.5, y: 2.0, z: 3.0 }; // forces SMI bailout -> double fallback mid-loop
+            function sumDots(arr) {
+                let s = 0;
+                for (let i = 0; i < arr.length; i++) s += dot(arr[i]);
+                return s;
+            }
+            let expectedDots = 0;
+            for (let i = 0; i < items1.length; i++) {
+                const o = items1[i];
+                expectedDots += o.x * o.y + o.y * o.z + o.z * o.x;
+            }
+            if (sumDots(items1) !== expectedDots) throw "fused-dot-bailout";
+
+            // 6. JSON.c short-string intern cache, localSvs object parse, duplicate keys, >32 keys, escapes, non-ASCII
+            const jRows = [];
+            for (let i = 0; i < 40; i++) {
+                jRows.push({
+                    id: i,
+                    name: "station_entry_" + i + "_express",
+                    active: (i & 1) === 0,
+                    score: (i * 17) % 1000,
+                    tags: ["north", "local", "zone_" + (i & 3)],
+                    meta: { platform: (i & 3) + 1, minute: i % 60 }
+                });
+            }
+            const jStr = JSON.stringify(jRows);
+            const jParsed = JSON.parse(jStr);
+            if (JSON.stringify(jParsed) !== jStr) throw "json-roundtrip";
+            const dup1 = JSON.parse('{"a":"hi","a":5,"b":true,"c":false,"d":null}');
+            const dup2 = JSON.parse('{"a":5,"a":"hi"}');
+            if (dup1.a !== 5 || dup1.b !== true || dup1.c !== false || dup1.d !== null || dup2.a !== "hi") throw "json-dup";
+            let bigObj = {};
+            for (let i = 0; i < 40; i++) bigObj["k" + i] = (i === 10) ? 1.5 : i;
+            const bigRT = JSON.parse(JSON.stringify(bigObj));
+            if (bigRT.k0 !== 0 || bigRT.k10 !== 1.5 || bigRT.k39 !== 39) throw "json-big-obj";
+            const escRT = JSON.parse(JSON.stringify({ s: "line1\\n\\"quoted\\"\\t\\u00e9\\u2603", n: -0.0, f: 1e20 }));
+            if (escRT.s !== "line1\\n\\"quoted\\"\\t\\u00e9\\u2603" || escRT.f !== 1e20) throw "json-esc-utf8";
+
+            1400;
+            """
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        #expect(try interpVm.evaluate(script).asNumber == 1400.0)
+
+        // 2. Full C11 AOT with Clang UBSan (and small nursery to exercise mid-loop GC + gcEpoch invalidation!)
+        let aotVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        #expect(aotRes.asNumber == 1400.0)
+        #expect(aotVm.heap.minorGCs > 0)
+        withExtendedLifetime(aotLib) {}
+
+        // 3. GC stress (interpreter + AOT UBSan)
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        #expect(try stressVm.evaluate(script).asNumber == 1400.0)
+        #expect(stressVm.heap.minorGCs > 20)
+
+        let aotStressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        aotStressVm.heap.gcStress = true
+        let (aotStressRes, aotStressLib) = try aotStressVm.evaluateAOT(script, ubsan: true)
+        #expect(aotStressRes.asNumber == 1400.0)
+        #expect(aotStressVm.heap.minorGCs > 20)
+        withExtendedLifetime(aotStressLib) {}
+    }
 }

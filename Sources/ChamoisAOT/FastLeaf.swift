@@ -15,6 +15,20 @@ struct NumericLeafSpec {
     let selfCallRegSources: [Int: UInt32] // pc of CALL -> global IC of callee
 }
 
+struct SunkObjProp {
+    let atomId: UInt32
+    let constExpr: String? // e.g. "CH_ETAG_TRUE", "CH_ETAG_FALSE"
+    let srcReg: Int?       // register holding the property value
+}
+
+struct SunkObjReturn {
+    let startIdx: Int      // index of CH_OP_NEW_OBJECT in spec.insts
+    let retIdx: Int        // index of CH_OP_RET in spec.insts
+    let prop0: SunkObjProp
+    let prop1: SunkObjProp
+    let isTruthyProp0: Bool
+}
+
 /// Small leaf function (read-only or nursery-allocating with watermark rollback) that can be
 /// speculatively inlined directly at AOT callsites with zero `ChCallFrame` setup and zero spilling.
 struct InlineLeafSpec {
@@ -23,6 +37,29 @@ struct InlineLeafSpec {
     let numRegs: Int
     let insts: [DecodedInst]
     let allocates: Bool
+    /// Sunk 2-property object returns eligible for allocation-free return unpacking.
+    let sunkReturns: [SunkObjReturn]
+    /// Parameter indices (`0..<numParams`) that may be read on paths reaching a truthy sunk return.
+    let sunkUsedParams: Set<Int>
+    /// True if every allocation in the function belongs exclusively to a sunk/cold object return
+    /// so `_inlsunk_<fnId>` is 100% allocation-free and side-effect-free.
+    let supportsSunkFastPath: Bool
+}
+
+/// Speculative zero-wrapper, nursery-rollback C helper for dynamic object-mapping / schema-validator
+/// functions of the form:
+/// `const out = {}; for (let i = 0; i < keys.length; i++) { const k = keys[i]; const r = shape[k](v[k], ...); if (!r.ok) return r; out[k] = r.value; } return { ok: true, value: out };`
+struct SunkObjLoopSpec {
+    let fnId: Int
+    let numParams: Int
+    let keysUvIdx: Int
+    let shapeUvIdx: Int
+    let okAtomId: UInt32
+    let valAtomId: UInt32
+    let callArgc: Int
+    /// Optional parameter index (e.g. `1` for `path`) that is ONLY used in a lazy string concat
+    /// `param + constStr + k` passed to child validators and never read on the happy path.
+    let lazyStringParam: Int?
 }
 
 enum FastLeaf {
@@ -176,10 +213,9 @@ enum FastLeaf {
         out += "    /* Direct native C fast-leaf entry guard (100% sound via global closure PIC check) */\n"
         out += "    if (__builtin_expect(!vm->hasFuelLimit && \(paramChecks), 1)) {\n"
         out += "        uint64_t _selfCl = CH_PTAG_CLOSURE | (uint64_t)fp->closure;\n"
-        out += "        uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
-        out += "        uint64_t _gv = CH_ETAG_UNDEFINED; uint32_t _ga = 0;\n"
+        out += "        uint64_t _gv = CH_ETAG_UNDEFINED;\n"
         let firstIC = spec.selfGlobalICs[0]
-        out += "        if (__builtin_expect(ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _gObj, &ics[\(firstIC)], &_gv, &_ga) == 1 && _gv == _selfCl, 1)) {\n"
+        out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(firstIC)], &_gv) && _gv == _selfCl, 1)) {\n"
         let argList = (0..<spec.numParams).map { "ch_u64_to_f64(r\($0))" }.joined(separator: ", ")
         out += "            double _res = \(prefix)_numleaf_\(spec.fnId)(\(cArg)\(argList), 250);\n"
         out += "            if (__builtin_expect(!isnan(_res), 1)) { *outRet = ch_f64_to_u64(_res); return CH_DISPATCH_OK; }\n"
@@ -246,10 +282,187 @@ enum FastLeaf {
                 return nil
             }
         }
-        return InlineLeafSpec(fnId: fnId, numParams: Int(fn.numParams), numRegs: Int(fn.numRegs), insts: insts, allocates: allocates)
+        // Detect 2-property sunk object returns: NEW_OBJECT rObj -> (val + SET_PROP) x2 -> RET rObj
+        var sunkReturns: [SunkObjReturn] = []
+        var sunkCoveredIndices: Set<Int> = []
+        var coldReturnIndices: Set<Int> = []
+        var i = 0
+        while i < insts.count {
+            let ins = insts[i]
+            if ins.op == UInt32(CH_OP_NEW_OBJECT.rawValue), i + 5 < insts.count {
+                let objReg = ins.a
+                var props: [SunkObjProp] = []
+                var scan = i + 1
+                var ok = true
+                while props.count < 2 && scan + 1 < insts.count {
+                    let valIns = insts[scan]
+                    let setIns = insts[scan + 1]
+                    if jumpTargets.contains(valIns.pc) || jumpTargets.contains(setIns.pc) { ok = false; break }
+                    guard setIns.op == UInt32(CH_OP_SET_PROP.rawValue),
+                          setIns.a == objReg,
+                          setIns.b == valIns.a,
+                          valIns.a != objReg else { ok = false; break }
+                    if valIns.op == UInt32(CH_OP_LOAD_IMM.rawValue) {
+                        let expr = valIns.b == 1 ? "CH_ETAG_NULL" : (valIns.b == 2 ? "CH_ETAG_FALSE" : (valIns.b == 3 ? "CH_ETAG_TRUE" : (valIns.b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
+                        props.append(SunkObjProp(atomId: setIns.extAtom, constExpr: expr, srcReg: nil))
+                        scan += 2
+                    } else if valIns.op == UInt32(CH_OP_LOAD_INT.rawValue) {
+                        props.append(SunkObjProp(atomId: setIns.extAtom, constExpr: "ch_f64_to_u64_nonan((double)\(valIns.sbx))", srcReg: nil))
+                        scan += 2
+                    } else if valIns.op == UInt32(CH_OP_MOVE.rawValue), valIns.b != objReg {
+                        props.append(SunkObjProp(atomId: setIns.extAtom, constExpr: nil, srcReg: valIns.b))
+                        scan += 2
+                    } else {
+                        ok = false; break
+                    }
+                }
+                if ok && props.count == 2 && scan < insts.count && !jumpTargets.contains(insts[scan].pc) {
+                    var retIdx = scan
+                    var retOk = false
+                    if insts[scan].op == UInt32(CH_OP_RET.rawValue) && insts[scan].a == objReg {
+                        retOk = true
+                    } else if scan + 1 < insts.count &&
+                              !jumpTargets.contains(insts[scan + 1].pc) &&
+                              insts[scan].op == UInt32(CH_OP_MOVE.rawValue) &&
+                              insts[scan].b == objReg &&
+                              insts[scan + 1].op == UInt32(CH_OP_RET.rawValue) &&
+                              insts[scan + 1].a == insts[scan].a {
+                        retIdx = scan + 1
+                        retOk = true
+                    }
+                    if retOk {
+                        let isTruthy0 = props[0].constExpr == "CH_ETAG_TRUE"
+                        sunkReturns.append(SunkObjReturn(
+                            startIdx: i,
+                            retIdx: retIdx,
+                            prop0: props[0],
+                            prop1: props[1],
+                            isTruthyProp0: isTruthy0
+                        ))
+                        for k in i...retIdx {
+                            sunkCoveredIndices.insert(k)
+                            if !isTruthy0 { coldReturnIndices.insert(k) }
+                        }
+                        i = retIdx + 1
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+
+        // Check if EVERY allocating instruction is inside a sunk/cold object return AND there is >= 1 truthy sunk return
+        let hasTruthySunk = sunkReturns.contains { $0.isTruthyProp0 }
+        var allAllocsCovered = hasTruthySunk
+        if allAllocsCovered {
+            for (idx, ins) in insts.enumerated() {
+                if (ins.op == UInt32(CH_OP_NEW_OBJECT.rawValue) || ins.op == UInt32(CH_OP_SET_PROP.rawValue)) &&
+                   !sunkCoveredIndices.contains(idx) {
+                    allAllocsCovered = false
+                    break
+                }
+            }
+        }
+
+        // Compute which parameter regs (0..<numParams) are read outside cold return blocks
+        var sunkUsedParams: Set<Int> = []
+        if allAllocsCovered {
+            let np = Int(fn.numParams)
+            var overwrittenParams: Set<Int> = []
+            for (idx, ins) in insts.enumerated() {
+                if coldReturnIndices.contains(idx) { continue }
+                if jumpTargets.contains(ins.pc) { overwrittenParams.removeAll() }
+                let markRead: (Int) -> Void = { r in
+                    if r >= 0 && r < np && !overwrittenParams.contains(r) { sunkUsedParams.insert(r) }
+                }
+                switch ins.op {
+                case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue), UInt32(CH_OP_NOT.rawValue),
+                     UInt32(CH_OP_TYPEOF.rawValue), UInt32(CH_OP_GET_PROP.rawValue),
+                     UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue):
+                    markRead(ins.b)
+                    if ins.a < np { overwrittenParams.insert(ins.a) }
+                case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue),
+                     UInt32(CH_OP_DIV.rawValue), UInt32(CH_OP_MOD.rawValue),
+                     UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
+                     UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue), UInt32(CH_OP_USHR.rawValue),
+                     UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue),
+                     UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue),
+                     UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
+                    markRead(ins.b); markRead(ins.c)
+                    if ins.a < np { overwrittenParams.insert(ins.a) }
+                case UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue),
+                     UInt32(CH_OP_JMP_TRUE.rawValue), UInt32(CH_OP_RET.rawValue):
+                    markRead(ins.a)
+                case UInt32(CH_OP_SET_PROP.rawValue):
+                    markRead(ins.a); markRead(ins.b)
+                case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
+                     UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
+                     UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_NEW_OBJECT.rawValue),
+                     UInt32(CH_OP_GET_UPVAL.rawValue):
+                    if ins.a < np { overwrittenParams.insert(ins.a) }
+                default:
+                    break
+                }
+            }
+        } else {
+            for p in 0..<Int(fn.numParams) { sunkUsedParams.insert(p) }
+        }
+
+        return InlineLeafSpec(
+            fnId: fnId,
+            numParams: Int(fn.numParams),
+            numRegs: Int(fn.numRegs),
+            insts: insts,
+            allocates: allocates,
+            sunkReturns: sunkReturns,
+            sunkUsedParams: sunkUsedParams,
+            supportsSunkFastPath: allAllocsCovered
+        )
     }
 
-    static func emitInlineLeafHelper(_ spec: InlineLeafSpec, prefix: String, into out: inout String) {
+    /// Fold `TYPEOF dstT, srcX` + `LOAD_STR dstS, strConst` + `STRICT_EQ/STRICT_NEQ dstCmp, dstT, dstS`
+    /// into a 1-instruction tag test whenever `strConst` is `"string"|"number"|"boolean"|"undefined"`
+    /// and neither `dstT` nor `dstS` is live after `STRICT_EQ/NEQ`.
+    private static func tryFoldTypeof(
+        insts: [DecodedInst],
+        idx: Int,
+        labelPcs: Set<Int>,
+        liveAtPc: [Int: UInt32],
+        strings: [String]
+    ) -> String? {
+        guard idx + 2 < insts.count else { return nil }
+        let i0 = insts[idx]
+        let i1 = insts[idx + 1]
+        let i2 = insts[idx + 2]
+        guard i0.op == UInt32(CH_OP_TYPEOF.rawValue),
+              i1.op == UInt32(CH_OP_LOAD_STR.rawValue),
+              (i2.op == UInt32(CH_OP_STRICT_EQ.rawValue) || i2.op == UInt32(CH_OP_STRICT_NEQ.rawValue)),
+              !labelPcs.contains(i1.pc), !labelPcs.contains(i2.pc),
+              i1.bx < strings.count else { return nil }
+        let tReg = i0.a
+        let sReg = i1.a
+        guard tReg != sReg,
+              (i2.b == tReg && i2.c == sReg) || (i2.b == sReg && i2.c == tReg) else { return nil }
+        let nextLive: UInt32 = (idx + 3 < insts.count) ? (liveAtPc[insts[idx + 3].pc] ?? 0) : 0
+        let tBit: UInt32 = tReg < 32 ? (1 << tReg) : 0
+        let sBit: UInt32 = sReg < 32 ? (1 << sReg) : 0
+        if tReg != i2.a && (nextLive & tBit) != 0 { return nil }
+        if sReg != i2.a && (nextLive & sBit) != 0 { return nil }
+        let condExpr: String
+        switch strings[i1.bx] {
+        case "string":    condExpr = "ch_is_string(r\(i0.b))"
+        case "number":    condExpr = "ch_is_number(r\(i0.b))"
+        case "boolean":   condExpr = "(r\(i0.b) == CH_ETAG_TRUE || r\(i0.b) == CH_ETAG_FALSE)"
+        case "undefined": condExpr = "(r\(i0.b) == CH_ETAG_UNDEFINED)"
+        default:          return nil
+        }
+        let isNeq = i2.op == UInt32(CH_OP_STRICT_NEQ.rawValue)
+        let tTag = isNeq ? "CH_ETAG_FALSE" : "CH_ETAG_TRUE"
+        let fTag = isNeq ? "CH_ETAG_TRUE" : "CH_ETAG_FALSE"
+        return "    r\(i2.a) = (\(condExpr)) ? \(tTag) : \(fTag);\n"
+    }
+
+    static func emitInlineLeafHelper(_ spec: InlineLeafSpec, strings: [String], prefix: String, into out: inout String) {
         var params = "ChVmState * __restrict vm, const uint8_t * __restrict cage, const ChFuncMeta * __restrict fm, uint32_t clOff, uint64_t thisVal"
         for p in 0..<spec.numParams { params += ", uint64_t a\(p)" }
         params += ", uint64_t *outRet"
@@ -270,19 +483,28 @@ enum FastLeaf {
         }
 
         var labelPcs: Set<Int> = []
-        for ins in spec.insts {
+        var pcToIdx: [Int: Int] = [:]
+        for (i, ins) in spec.insts.enumerated() {
+            pcToIdx[ins.pc] = i
             if ins.op == UInt32(CH_OP_JMP.rawValue) ||
                ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
                ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) {
                 labelPcs.insert(ins.pc + ins.len + ins.sbx)
             }
         }
+        let liveAtPc = AllocLoopOpt.computeLiveness(insts: spec.insts, pcToIdx: pcToIdx, nregs: spec.numRegs)
 
         var idx = 0
         while idx < spec.insts.count {
             let ins = spec.insts[idx]
             if labelPcs.contains(ins.pc) { out += "L_fl_\(ins.pc):\n" }
             let a = ins.a, b = ins.b, c = ins.c
+
+            if let folded = tryFoldTypeof(insts: spec.insts, idx: idx, labelPcs: labelPcs, liveAtPc: liveAtPc, strings: strings) {
+                out += folded
+                idx += 3
+                continue
+            }
 
             // Fused object literal inside inline leaf (e.g. `return { ok: true, value: v }`):
             // 1 nursery bump, final shape directly, zero redundant CH_SV_UNDEFINED fills or PIC set calls.
@@ -482,6 +704,633 @@ enum FastLeaf {
             idx += 1
         }
         out += "    *outRet = CH_ETAG_UNDEFINED; return 1;\n"
+        out += "}\n\n"
+    }
+
+    /// Emit zero-allocation sunk-result helper `\(prefix)_inlsunk_\(spec.fnId)`.
+    /// Returns 1 with `(*outV0, *outV1)` ONLY on a matching truthy 2-property sunk return
+    /// (with ZERO nursery allocations and ZERO reads of unused params!). Returns 0 on any
+    /// failure return or bailout with ZERO side effects.
+    static func emitSunkInlineLeafHelper(_ spec: InlineLeafSpec, strings: [String], prefix: String, into out: inout String) {
+        guard spec.supportsSunkFastPath else { return }
+        var params = "ChVmState * __restrict vm, const uint8_t * __restrict cage, const ChFuncMeta * __restrict fm, uint32_t clOff, uint64_t thisVal"
+        for p in 0..<spec.numParams where spec.sunkUsedParams.contains(p) {
+            params += ", uint64_t a\(p)"
+        }
+        params += ", uint32_t wantAtom0, uint32_t wantAtom1, uint64_t *outV0, uint64_t *outV1"
+        out += "static __attribute__((always_inline)) inline int \(prefix)_inlsunk_\(spec.fnId)(\(params)) {\n"
+        out += "    const ChPic4 *ics = fm->ics;\n"
+        out += "    const double *consts = fm->consts;\n"
+        out += "    (void)vm; (void)cage; (void)ics; (void)consts; (void)clOff; (void)thisVal; (void)wantAtom0; (void)wantAtom1;\n"
+        for r in 0..<spec.numRegs {
+            if r < spec.numParams && spec.sunkUsedParams.contains(r) {
+                out += "    uint64_t r\(r) = a\(r);\n"
+            } else {
+                out += "    uint64_t r\(r) = CH_ETAG_UNDEFINED;\n"
+            }
+        }
+
+        var labelPcs: Set<Int> = []
+        var pcToIdx: [Int: Int] = [:]
+        for (i, ins) in spec.insts.enumerated() {
+            pcToIdx[ins.pc] = i
+            if ins.op == UInt32(CH_OP_JMP.rawValue) ||
+               ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+               ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) {
+                labelPcs.insert(ins.pc + ins.len + ins.sbx)
+            }
+        }
+        let liveAtPc = AllocLoopOpt.computeLiveness(insts: spec.insts, pcToIdx: pcToIdx, nregs: spec.numRegs)
+        var sunkByStart: [Int: SunkObjReturn] = [:]
+        for sr in spec.sunkReturns { sunkByStart[sr.startIdx] = sr }
+
+        var idx = 0
+        while idx < spec.insts.count {
+            let ins = spec.insts[idx]
+            if labelPcs.contains(ins.pc) { out += "L_sf_\(ins.pc):\n" }
+            if let sr = sunkByStart[idx] {
+                if sr.isTruthyProp0 {
+                    let v0Expr = sr.prop0.constExpr ?? "r\(sr.prop0.srcReg!)"
+                    let v1Expr = sr.prop1.constExpr ?? "r\(sr.prop1.srcReg!)"
+                    out += "    if (__builtin_expect(wantAtom0 == \(sr.prop0.atomId)u && wantAtom1 == \(sr.prop1.atomId)u, 1)) {\n"
+                    out += "        *outV0 = \(v0Expr); *outV1 = \(v1Expr); return 1;\n"
+                    out += "    }\n"
+                    out += "    return 0;\n"
+                } else {
+                    out += "    return 0;\n"
+                }
+                idx = sr.retIdx + 1
+                continue
+            }
+            if let folded = tryFoldTypeof(insts: spec.insts, idx: idx, labelPcs: labelPcs, liveAtPc: liveAtPc, strings: strings) {
+                out += folded
+                idx += 3
+                continue
+            }
+            let a = ins.a, b = ins.b, c = ins.c
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue): break
+            case UInt32(CH_OP_LOAD_CONST.rawValue):
+                out += "    r\(a) = ch_f64_to_u64(consts[\(ins.bx)]);\n"
+            case UInt32(CH_OP_LOAD_INT.rawValue):
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)\(ins.sbx));\n"
+            case UInt32(CH_OP_LOAD_IMM.rawValue):
+                let tag = b == 1 ? "CH_ETAG_NULL" : (b == 2 ? "CH_ETAG_FALSE" : (b == 3 ? "CH_ETAG_TRUE" : (b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
+                out += "    r\(a) = \(tag);\n"
+            case UInt32(CH_OP_LOAD_STR.rawValue):
+                out += "    if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings, 0)) return 0;\n"
+                out += "    r\(a) = fm->strPool[\(ins.bx)];\n"
+            case UInt32(CH_OP_TYPEOF.rawValue):
+                out += "    r\(a) = ch_typeof_fast(vm, cage, r\(b));\n"
+            case UInt32(CH_OP_MOVE.rawValue):
+                if a != b { out += "    r\(a) = r\(b);\n" }
+            case UInt32(CH_OP_LOAD_THIS.rawValue):
+                if b == 3 {
+                    out += "    r\(a) = CH_ETAG_UNDEFINED;\n"
+                } else if b == 2 {
+                    out += "    r\(a) = CH_PTAG_CLOSURE | (uint64_t)clOff;\n"
+                } else if b != 0 {
+                    out += "    r\(a) = thisVal;\n"
+                } else {
+                    out += "    if (thisVal == CH_ETAG_UNDEFINED || thisVal == CH_ETAG_NULL) { r\(a) = CH_PTAG_OBJECT | (uint64_t)vm->globalObj; }\n"
+                    out += "    else if (__builtin_expect(ch_is_object(thisVal) || ch_is_closure(thisVal), 1)) { r\(a) = thisVal; }\n"
+                    out += "    else return 0;\n"
+                }
+            case UInt32(CH_OP_ADD.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
+            case UInt32(CH_OP_SUB.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) - ch_u64_to_f64(r\(c)));\n"
+            case UInt32(CH_OP_MUL.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) * ch_u64_to_f64(r\(c)));\n"
+            case UInt32(CH_OP_DIV.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) / ch_u64_to_f64(r\(c)));\n"
+            case UInt32(CH_OP_MOD.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64(fmod(ch_u64_to_f64(r\(b)), ch_u64_to_f64(r\(c))));\n"
+            case UInt32(CH_OP_NEG.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64(-ch_u64_to_f64(r\(b)));\n"
+            case UInt32(CH_OP_NOT.rawValue):
+                out += "    r\(a) = ch_inline_truthy(vm, r\(b)) ? CH_ETAG_FALSE : CH_ETAG_TRUE;\n"
+            case UInt32(CH_OP_BIT_AND.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) & ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
+            case UInt32(CH_OP_BIT_OR.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) | ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
+            case UInt32(CH_OP_BIT_XOR.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) ^ ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
+            case UInt32(CH_OP_SHL.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(int32_t)((uint32_t)ch_f64_to_i32(ch_u64_to_f64(r\(b))) << (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
+            case UInt32(CH_OP_SHR.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) >> (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
+            case UInt32(CH_OP_USHR.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_u32(ch_u64_to_f64(r\(b))) >> (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
+            case UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue):
+                let opS = ins.op == UInt32(CH_OP_LT.rawValue) ? "<" : (ins.op == UInt32(CH_OP_LE.rawValue) ? "<=" : (ins.op == UInt32(CH_OP_GT.rawValue) ? ">" : ">="))
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) return 0;\n"
+                out += "    r\(a) = (ch_u64_to_f64(r\(b)) \(opS) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+            case UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
+                let inv = ins.op == UInt32(CH_OP_NEQ.rawValue) || ins.op == UInt32(CH_OP_STRICT_NEQ.rawValue)
+                let opS = inv ? "!=" : "=="
+                let tVal = inv ? "CH_ETAG_FALSE" : "CH_ETAG_TRUE"
+                let fVal = inv ? "CH_ETAG_TRUE" : "CH_ETAG_FALSE"
+                out += "    if (ch_is_number(r\(b)) && ch_is_number(r\(c))) { r\(a) = (ch_u64_to_f64(r\(b)) \(opS) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE; }\n"
+                out += "    else if (!ch_is_string(r\(b)) && !ch_is_string(r\(c))) { r\(a) = (r\(b) \(opS) r\(c)) ? CH_ETAG_TRUE : CH_ETAG_FALSE; }\n"
+                out += "    else if (ch_is_string(r\(b)) && ch_is_string(r\(c))) { r\(a) = ch_str_eq_fast(cage, r\(b), r\(c)) ? \(tVal) : \(fVal); }\n"
+                out += "    else return 0;\n"
+            case UInt32(CH_OP_JMP.rawValue):
+                out += "    goto L_sf_\(ins.pc + ins.len + ins.sbx);\n"
+            case UInt32(CH_OP_JMP_FALSE.rawValue):
+                out += "    if (r\(a) == CH_ETAG_FALSE || (r\(a) != CH_ETAG_TRUE && !ch_inline_truthy(vm, r\(a)))) goto L_sf_\(ins.pc + ins.len + ins.sbx);\n"
+            case UInt32(CH_OP_JMP_TRUE.rawValue):
+                out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_inline_truthy(vm, r\(a)))) goto L_sf_\(ins.pc + ins.len + ins.sbx);\n"
+            case UInt32(CH_OP_GET_PROP.rawValue):
+                out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
+                out += "      if (__builtin_expect(ch_pic_get_prop_fast(vm, cage, vm->picEpoch, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) return 0;\n"
+                out += "      r\(a) = _p; }\n"
+            case UInt32(CH_OP_GET_UPVAL.rawValue):
+                if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
+                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_unpack_sv(cage, _sv); }\n"
+                } else {
+                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = ch_unpack_sv(cage, _sv); }\n"
+                }
+            case UInt32(CH_OP_LOAD_CELL.rawValue):
+                out += "    { uint32_t _sv; memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4); if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) return 0; r\(a) = ch_unpack_sv(cage, _sv); }\n"
+            case UInt32(CH_OP_GET_LENGTH.rawValue):
+                out += "    if (ch_is_string(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
+                out += "        ChCellHeader _h; memcpy(&_h, cage + ch_as_ptr(r\(b)), sizeof(_h));\n"
+                out += "        if (_h.flags & CH_FLAG_ASCII) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else return 0;\n"
+                out += "    } else if (ch_is_object(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
+                out += "        uint32_t _lo = ch_as_ptr(r\(b));\n"
+                out += "        ChCellHeader _h; memcpy(&_h, cage + _lo, sizeof(_h));\n"
+                out += "        if (_h.kind == CH_CELL_ARRAY) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else if (_h.kind == CH_CELL_TYPED_ARRAY) { r\(a) = ch_f64_to_u64_nonan((double)ch_typed_array_live_len(cage, _lo)); } else return 0;\n"
+                out += "    } else return 0;\n"
+            case UInt32(CH_OP_INC_REG.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(a)), 0)) return 0;\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(a)) + 1.0);\n"
+            case UInt32(CH_OP_RET.rawValue):
+                out += "    return 0;\n"
+            default:
+                out += "    return 0;\n"
+            }
+            idx += 1
+        }
+        out += "    return 0;\n"
+        out += "}\n\n"
+    }
+
+    // MARK: - Sunk-Result Object-Mapper Loop Specialization (`vObj`-style validators)
+
+    static func analyzeSunkObjLoop(fn: FunctionBytecode, fnId: Int, strings: [String]) -> SunkObjLoopSpec? {
+        guard !fn.isClassConstructor else { return nil }
+        guard fn.numParams >= 1 && fn.numParams <= 4 && fn.numRegs <= 24 && fn.numUpvalues >= 2 else { return nil }
+        let insts = decodeInstructions(fn.code)
+        guard insts.count >= 20 && insts.count <= 96 else { return nil }
+
+        var pcToIdx: [Int: Int] = [:]
+        for (i, ins) in insts.enumerated() { pcToIdx[ins.pc] = i }
+
+        // Locate the single backward JMP
+        var backIdx = -1
+        for (i, ins) in insts.enumerated() {
+            if ins.op == UInt32(CH_OP_JMP.rawValue) && ins.sbx < 0 {
+                if backIdx >= 0 { return nil }
+                backIdx = i
+            } else if (ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) || ins.op == UInt32(CH_OP_JMP_TRUE.rawValue)) && ins.sbx < 0 {
+                return nil
+            }
+        }
+        guard backIdx > 0 else { return nil }
+        let loopTopPc = insts[backIdx].pc + insts[backIdx].len + insts[backIdx].sbx
+        guard let loopTopIdx = pcToIdx[loopTopPc], loopTopIdx >= 2, backIdx - loopTopIdx >= 12 else { return nil }
+
+        // Match loop header: GET_UPVAL keysReg, keysUv; GET_LENGTH lenReg, keysReg; LT cmpReg, iReg, lenReg; JMP_FALSE cmpReg, afterLoopPc
+        guard loopTopIdx + 3 < backIdx else { return nil }
+        let h0 = insts[loopTopIdx]
+        let h1 = insts[loopTopIdx + 1]
+        let h2 = insts[loopTopIdx + 2]
+        let h3 = insts[loopTopIdx + 3]
+        guard h0.op == UInt32(CH_OP_GET_UPVAL.rawValue),
+              h1.op == UInt32(CH_OP_GET_LENGTH.rawValue), h1.b == h0.a,
+              h2.op == UInt32(CH_OP_LT.rawValue), h2.c == h1.a,
+              h3.op == UInt32(CH_OP_JMP_FALSE.rawValue), h3.a == h2.a else { return nil }
+        let keysUvIdx = h0.b
+        let iReg = h2.b
+        let afterLoopPc = h3.pc + h3.len + h3.sbx
+        guard let afterLoopIdx = pcToIdx[afterLoopPc], afterLoopIdx == backIdx + 1 else { return nil }
+
+        // Verify prologue before loopTopIdx:
+        // Must create `out = {}` (`NEW_OBJECT outReg`), init `iReg = 0` (`LOAD_INT iReg, 0`),
+        // and any guard before `out = {}` must ONLY check `typeof r0 !== "object" || r0 === null` -> early return.
+        var outReg = -1
+        var initIdx = loopTopIdx - 1
+        while initIdx >= 0 && insts[initIdx].op == UInt32(CH_OP_LOAD_IMM.rawValue) { initIdx -= 1 }
+        guard initIdx >= 1,
+              insts[initIdx].op == UInt32(CH_OP_LOAD_INT.rawValue),
+              insts[initIdx].a == iReg,
+              insts[initIdx].sbx == 0 else { return nil }
+        var outInitIdx = initIdx - 1
+        while outInitIdx >= 0 && insts[outInitIdx].op == UInt32(CH_OP_LOAD_IMM.rawValue) { outInitIdx -= 1 }
+        guard outInitIdx >= 0, insts[outInitIdx].op == UInt32(CH_OP_NEW_OBJECT.rawValue) else { return nil }
+        outReg = insts[outInitIdx].a
+
+        // Verify prologue before outInitIdx: either empty (just LOAD_IMM declarations) or pure `typeof r0 !== "object" || r0 === null` guard
+        var prologueSawGuard = false
+        var freshPreObjs: Set<Int> = []
+        var pi = 0
+        while pi < outInitIdx {
+            let ins = insts[pi]
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_MOVE.rawValue):
+                break
+            case UInt32(CH_OP_TYPEOF.rawValue):
+                // Must only inspect r0 (or a copy of r0)
+                prologueSawGuard = true
+            case UInt32(CH_OP_LOAD_STR.rawValue):
+                guard ins.bx < strings.count && strings[ins.bx] == "object" else { return nil }
+            case UInt32(CH_OP_STRICT_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue):
+                prologueSawGuard = true
+            case UInt32(CH_OP_JMP_TRUE.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue):
+                let target = ins.pc + ins.len + ins.sbx
+                guard target <= insts[outInitIdx].pc else { return nil }
+            case UInt32(CH_OP_NEW_OBJECT.rawValue):
+                freshPreObjs.insert(ins.a)
+            case UInt32(CH_OP_SET_PROP.rawValue):
+                guard freshPreObjs.contains(ins.a) else { return nil }
+            case UInt32(CH_OP_RET.rawValue):
+                break
+            default:
+                return nil
+            }
+            pi += 1
+        }
+        _ = prologueSawGuard
+
+        // Parse loop body: [loopTopIdx + 4 ..< backIdx]
+        guard insts[backIdx - 1].op == UInt32(CH_OP_INC_REG.rawValue),
+              insts[backIdx - 1].a == iReg else { return nil }
+        let bodyEnd = backIdx - 1
+        var bi = loopTopIdx + 4
+        while bi < bodyEnd && insts[bi].op == UInt32(CH_OP_LOAD_IMM.rawValue) && insts[bi].b == 4 { bi += 1 }
+
+        // 1. k = keys[i]
+        guard bi + 1 < bodyEnd,
+              insts[bi].op == UInt32(CH_OP_GET_UPVAL.rawValue), insts[bi].b == keysUvIdx,
+              insts[bi + 1].op == UInt32(CH_OP_GET_ELEM.rawValue),
+              insts[bi + 1].b == insts[bi].a, insts[bi + 1].c == iReg else { return nil }
+        let kReg = insts[bi + 1].a
+        bi += 2
+
+        // 2. callee = shape[k]
+        guard bi < bodyEnd, insts[bi].op == UInt32(CH_OP_GET_UPVAL.rawValue) else { return nil }
+        let shapeReg = insts[bi].a
+        let shapeUvIdx = insts[bi].b
+        guard shapeUvIdx != keysUvIdx else { return nil }
+        bi += 1
+        var kAlias = kReg
+        if bi < bodyEnd && insts[bi].op == UInt32(CH_OP_MOVE.rawValue) && insts[bi].b == kReg {
+            kAlias = insts[bi].a
+            bi += 1
+        }
+        guard bi < bodyEnd,
+              insts[bi].op == UInt32(CH_OP_GET_ELEM.rawValue),
+              insts[bi].b == shapeReg, insts[bi].c == kAlias else { return nil }
+        let calleeReg = insts[bi].a
+        bi += 1
+
+        // 3. val = v[k] (reading parameter r0!)
+        guard bi < bodyEnd,
+              insts[bi].op == UInt32(CH_OP_GET_ELEM.rawValue),
+              insts[bi].b == 0, insts[bi].c == kReg else { return nil }
+        let arg0Reg = insts[bi].a
+        bi += 1
+
+        // 4. Optional lazy string concat for arg1 (e.g. `path + "." + k` or `path + k`)
+        var lazyStringParam: Int? = nil
+        var arg1Reg = -1
+        if bi + 2 < bodyEnd,
+           insts[bi].op == UInt32(CH_OP_LOAD_STR.rawValue),
+           insts[bi + 1].op == UInt32(CH_OP_ADD.rawValue),
+           insts[bi + 1].b >= 1 && insts[bi + 1].b < Int(fn.numParams),
+           insts[bi + 1].c == insts[bi].a,
+           insts[bi + 2].op == UInt32(CH_OP_ADD.rawValue),
+           insts[bi + 2].b == insts[bi + 1].a,
+           insts[bi + 2].c == kReg {
+            lazyStringParam = insts[bi + 1].b
+            arg1Reg = insts[bi + 2].a
+            bi += 3
+        } else if bi < bodyEnd,
+                  insts[bi].op == UInt32(CH_OP_ADD.rawValue),
+                  insts[bi].b >= 1 && insts[bi].b < Int(fn.numParams),
+                  insts[bi].c == kReg {
+            lazyStringParam = insts[bi].b
+            arg1Reg = insts[bi].a
+            bi += 1
+        }
+
+        // 5. CALL_THIS or CALL: r = shape[k](v[k], path + "." + k)
+        guard bi < bodyEnd else { return nil }
+        let callIns = insts[bi]
+        let argBase: Int
+        if callIns.op == UInt32(CH_OP_CALL_THIS.rawValue) {
+            guard callIns.b == calleeReg, callIns.b + 1 == shapeReg else { return nil }
+            argBase = callIns.b + 2
+        } else if callIns.op == UInt32(CH_OP_CALL.rawValue) {
+            guard callIns.b == calleeReg else { return nil }
+            argBase = callIns.b + 1
+        } else {
+            return nil
+        }
+        let callArgc = callIns.c
+        guard callArgc >= 1 && callArgc <= 2, arg0Reg == argBase else { return nil }
+        if callArgc == 2 {
+            guard arg1Reg == argBase + 1 else { return nil }
+        }
+        let resReg = callIns.a
+        bi += 1
+
+        // 6. if (!r.ok) return r;
+        guard bi + 2 < bodyEnd,
+              insts[bi].op == UInt32(CH_OP_GET_PROP.rawValue),
+              insts[bi].b == resReg else { return nil }
+        let okReg = insts[bi].a
+        let okAtomId = insts[bi].extAtom
+        bi += 1
+
+        let okTargetPc: Int
+        if bi + 1 < bodyEnd &&
+           insts[bi].op == UInt32(CH_OP_NOT.rawValue) && insts[bi].b == okReg &&
+           insts[bi + 1].op == UInt32(CH_OP_JMP_FALSE.rawValue) && insts[bi + 1].a == insts[bi].a {
+            okTargetPc = insts[bi + 1].pc + insts[bi + 1].len + insts[bi + 1].sbx
+            bi += 2
+        } else if insts[bi].op == UInt32(CH_OP_JMP_TRUE.rawValue) && insts[bi].a == okReg {
+            okTargetPc = insts[bi].pc + insts[bi].len + insts[bi].sbx
+            bi += 1
+        } else {
+            return nil
+        }
+
+        // Skip cold `return r;` before okTargetPc
+        guard let okTargetIdx = pcToIdx[okTargetPc], okTargetIdx > bi, okTargetIdx < bodyEnd else { return nil }
+        let ci = bi
+        var coldRetOk = false
+        if ci == okTargetIdx - 1 && insts[ci].op == UInt32(CH_OP_RET.rawValue) && insts[ci].a == resReg {
+            coldRetOk = true
+        } else if ci == okTargetIdx - 2 &&
+                  insts[ci].op == UInt32(CH_OP_MOVE.rawValue) && insts[ci].b == resReg &&
+                  insts[ci + 1].op == UInt32(CH_OP_RET.rawValue) && insts[ci + 1].a == insts[ci].a {
+            coldRetOk = true
+        }
+        guard coldRetOk else { return nil }
+
+        // 7. At okTargetIdx: GET_PROP valReg, resReg, valAtom; SET_ELEM outReg, kReg, valReg
+        guard okTargetIdx + 2 == bodyEnd,
+              insts[okTargetIdx].op == UInt32(CH_OP_GET_PROP.rawValue),
+              insts[okTargetIdx].b == resReg,
+              insts[okTargetIdx + 1].op == UInt32(CH_OP_SET_ELEM.rawValue),
+              insts[okTargetIdx + 1].a == outReg,
+              insts[okTargetIdx + 1].b == kReg,
+              insts[okTargetIdx + 1].c == insts[okTargetIdx].a else { return nil }
+        let valAtomId = insts[okTargetIdx].extAtom
+
+        // 8. Epilogue at afterLoopIdx: return { [okAtomId]: true, [valAtomId]: out }
+        guard afterLoopIdx + 5 < insts.count,
+              insts[afterLoopIdx].op == UInt32(CH_OP_NEW_OBJECT.rawValue) else { return nil }
+        let retObjReg = insts[afterLoopIdx].a
+        guard insts[afterLoopIdx + 1].op == UInt32(CH_OP_LOAD_IMM.rawValue),
+              insts[afterLoopIdx + 1].b == 3, // true
+              insts[afterLoopIdx + 2].op == UInt32(CH_OP_SET_PROP.rawValue),
+              insts[afterLoopIdx + 2].a == retObjReg,
+              insts[afterLoopIdx + 2].b == insts[afterLoopIdx + 1].a,
+              insts[afterLoopIdx + 2].extAtom == okAtomId else { return nil }
+        guard insts[afterLoopIdx + 3].op == UInt32(CH_OP_MOVE.rawValue),
+              insts[afterLoopIdx + 3].b == outReg,
+              insts[afterLoopIdx + 4].op == UInt32(CH_OP_SET_PROP.rawValue),
+              insts[afterLoopIdx + 4].a == retObjReg,
+              insts[afterLoopIdx + 4].b == insts[afterLoopIdx + 3].a,
+              insts[afterLoopIdx + 4].extAtom == valAtomId,
+              insts[afterLoopIdx + 5].op == UInt32(CH_OP_RET.rawValue),
+              insts[afterLoopIdx + 5].a == retObjReg else { return nil }
+
+        return SunkObjLoopSpec(
+            fnId: fnId,
+            numParams: Int(fn.numParams),
+            keysUvIdx: keysUvIdx,
+            shapeUvIdx: shapeUvIdx,
+            okAtomId: okAtomId,
+            valAtomId: valAtomId,
+            callArgc: callArgc,
+            lazyStringParam: lazyStringParam
+        )
+    }
+
+    static func emitSunkObjLoopPlanTypes(prefix: String, into out: inout String) {
+        out += "typedef struct {\n"
+        out += "    uint32_t gcEpoch;\n"
+        out += "    uint32_t picEpoch;\n"
+        out += "    uint32_t sShape;\n"
+        out += "    uint32_t vShape;\n"
+        out += "    uint32_t kLen;\n"
+        out += "    uint32_t outShape;\n"
+        out += "    uint32_t kSvs[16];\n"
+        out += "    uint16_t sSlot[16];\n"
+        out += "    uint16_t vSlot[16];\n"
+        out += "    uint16_t outSlot[16];\n"
+        out += "} \(prefix)_SunkPlan;\n"
+        out += "typedef struct {\n"
+        out += "    uint32_t nextIdx;\n"
+        out += "    \(prefix)_SunkPlan entries[4];\n"
+        out += "} \(prefix)_SunkPlanCache;\n\n"
+    }
+
+    static func emitSunkObjLoopDecl(_ spec: SunkObjLoopSpec, prefix: String, into out: inout String) {
+        out += "static int \(prefix)_sunkloop_\(spec.fnId)(ChVmState * __restrict vm, uint8_t * __restrict cage, uint32_t baseFn, uint32_t clOff, uint64_t vVal, uint32_t wantAtom0, uint32_t wantAtom1, uint64_t *outV0, uint64_t *outV1, \(prefix)_SunkPlanCache *plans, int _depth);\n"
+    }
+
+    static func emitSunkObjLoopHelper(
+        _ spec: SunkObjLoopSpec,
+        sunkLeaves: [InlineLeafSpec],
+        allSunkLoops: [SunkObjLoopSpec],
+        prefix: String,
+        into out: inout String
+    ) {
+        // Eligible child leaves: matching argc, supportsSunkFastPath, and never reads any skipped param (only param 0)
+        let eligibleLeaves = sunkLeaves.filter {
+            $0.supportsSunkFastPath && $0.numParams == spec.callArgc && $0.sunkUsedParams.isSubset(of: [0])
+        }
+        let eligibleLoops = allSunkLoops.filter { $0.numParams == spec.callArgc }
+
+        func emitChildDispatch(_ indent: String) -> String {
+            var d = ""
+            d += "\(indent)ChCellHeader _ch; memcpy(&_ch, cage + _calOff, sizeof(_ch));\n"
+            d += "\(indent)uint32_t _cLocal = _ch.extra - baseFn;\n"
+            d += "\(indent)uint64_t _rOk = CH_ETAG_FALSE, _rVal = CH_ETAG_UNDEFINED;\n"
+            d += "\(indent)int _ok = 0;\n"
+            var firstBranch = true
+            for leaf in eligibleLeaves {
+                let kw = firstBranch ? "if" : "else if"
+                firstBranch = false
+                let a0Part = leaf.sunkUsedParams.contains(0) ? ", _arg0" : ""
+                d += "\(indent)\(kw) (_cLocal == \(leaf.fnId)u) { _ok = \(prefix)_inlsunk_\(leaf.fnId)(vm, cage, &vm->funcs[_ch.extra], _calOff, _shapeThis\(a0Part), \(spec.okAtomId)u, \(spec.valAtomId)u, &_rOk, &_rVal); }\n"
+            }
+            for loopSpec in eligibleLoops {
+                let kw = firstBranch ? "if" : "else if"
+                firstBranch = false
+                d += "\(indent)\(kw) (_cLocal == \(loopSpec.fnId)u) { _ok = \(prefix)_sunkloop_\(loopSpec.fnId)(vm, cage, baseFn, _calOff, _arg0, \(spec.okAtomId)u, \(spec.valAtomId)u, &_rOk, &_rVal, plans, _depth - 1); }\n"
+            }
+            d += "\(indent)if (__builtin_expect(!_ok || _rOk != CH_ETAG_TRUE, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+            return d
+        }
+
+        out += "static int \(prefix)_sunkloop_\(spec.fnId)(ChVmState * __restrict vm, uint8_t * __restrict cage, uint32_t baseFn, uint32_t clOff, uint64_t vVal, uint32_t wantAtom0, uint32_t wantAtom1, uint64_t *outV0, uint64_t *outV1, \(prefix)_SunkPlanCache *plans, int _depth) {\n"
+        out += "    if (__builtin_expect(_depth <= 0 || vm->hasFuelLimit || vm->gcStress != 0, 0)) return 0;\n"
+        out += "    if (__builtin_expect(wantAtom0 != \(spec.okAtomId)u || wantAtom1 != \(spec.valAtomId)u, 0)) return 0;\n"
+        out += "    if (__builtin_expect(!ch_is_object(vVal), 0)) return 0;\n"
+        out += "    uint32_t _vOff = ch_as_ptr(vVal);\n"
+        out += "    if (__builtin_expect(_vOff == 0 || _vOff == vm->functionProto || vm->allFunctionProtoCount > 0, 0)) return 0;\n"
+        out += "    ChCellHeader _vhdr; memcpy(&_vhdr, cage + _vOff, sizeof(_vhdr));\n"
+        out += "    if (__builtin_expect(_vhdr.kind != CH_CELL_OBJECT || (_vhdr.flags & CH_FLAG_ARGUMENTS) != 0, 0)) return 0;\n"
+        out += "    uint32_t _vShape = _vhdr.extra;\n"
+        out += "    uint32_t _kUv, _sUv;\n"
+        out += "    memcpy(&_kUv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(spec.keysUvIdx)u * 4u, 4);\n"
+        out += "    memcpy(&_sUv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(spec.shapeUvIdx)u * 4u, 4);\n"
+        out += "    if (__builtin_expect((_kUv & CH_STAG_MASK) != CH_STAG_OBJECT || (_sUv & CH_STAG_MASK) != CH_STAG_OBJECT, 0)) return 0;\n"
+        out += "    uint32_t _kOff = _kUv, _sOff = _sUv;\n"
+        out += "    if (__builtin_expect(_kOff == 0 || _sOff == 0, 0)) return 0;\n"
+        out += "    ChArrayCell _kArr; memcpy(&_kArr, cage + _kOff, sizeof(_kArr));\n"
+        out += "    if (__builtin_expect(_kArr.header.kind != CH_CELL_ARRAY || _kArr.header.aux != CH_ELEM_PACKED_SV || (_kArr.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || _kArr.storage == 0, 0)) return 0;\n"
+        out += "    uint32_t _kLen = _kArr.header.extra;\n"
+        out += "    ChSmallValueArrayCell _kSa; memcpy(&_kSa, cage + _kArr.storage, sizeof(_kSa));\n"
+        out += "    if (__builtin_expect(_kLen > _kSa.len || _kLen > 16u, 0)) return 0;\n"
+        out += "    ChCellHeader _shdr; memcpy(&_shdr, cage + _sOff, sizeof(_shdr));\n"
+        out += "    if (__builtin_expect(_shdr.kind != CH_CELL_OBJECT || (_shdr.flags & CH_FLAG_ARGUMENTS) != 0, 0)) return 0;\n"
+        out += "    uint32_t _sShape = _shdr.extra;\n"
+        out += "    uint32_t _savedNursery = vm->nurseryPtr;\n"
+        out += "    uint32_t _outCap = _kLen < 4u ? 4u : _kLen;\n"
+        out += "    uint32_t _outSz = (uint32_t)(((sizeof(ChObjectCell) + (size_t)_outCap * 4u) + 7u) & ~7u);\n"
+        out += "    uint32_t _outOff = _savedNursery;\n"
+        out += "    if (__builtin_expect(_outOff + _outSz > vm->nurseryEnd || _outOff + _outSz < _outOff, 0)) return 0;\n"
+        out += "    vm->nurseryPtr = _outOff + _outSz;\n"
+        out += "    uint32_t _outSvs[16];\n"
+        out += "    for (uint32_t _u = _kLen; _u < _outCap; _u++) _outSvs[_u] = CH_SV_UNDEFINED;\n"
+        out += "    uint32_t _epoch = vm->picEpoch;\n"
+        out += "    uint32_t _gcEp = vm->gcEpoch;\n"
+        out += "    const uint32_t *_kSvs = (const uint32_t *)(cage + _kArr.storage + sizeof(ChSmallValueArrayCell));\n"
+        out += "    const uint8_t *_sSlots = cage + _sOff + sizeof(ChObjectCell);\n"
+        out += "    const uint8_t *_vSlots = cage + _vOff + sizeof(ChObjectCell);\n"
+        out += "    uint64_t _shapeThis = CH_PTAG_OBJECT | (uint64_t)_sOff;\n"
+        out += "    (void)_shapeThis;\n"
+
+        // Ultra-fast plan-cache hit path: zero key hashing, zero byValGet, zero byValSet!
+        out += "    if (__builtin_expect(plans != NULL && _gcEp != 0u, 1)) {\n"
+        out += "        const \(prefix)_SunkPlan *_hitPlan = NULL;\n"
+        out += "        for (int _pi = 0; _pi < 4; _pi++) {\n"
+        out += "            const \(prefix)_SunkPlan *_pe = &plans->entries[_pi];\n"
+        out += "            if (_pe->gcEpoch == _gcEp && _pe->picEpoch == _epoch && _pe->sShape == _sShape && _pe->vShape == _vShape && _pe->kLen == _kLen && (_kLen == 0 || memcmp(_pe->kSvs, _kSvs, (size_t)_kLen * 4u) == 0)) {\n"
+        out += "                _hitPlan = _pe; break;\n"
+        out += "            }\n"
+        out += "        }\n"
+        out += "        if (__builtin_expect(_hitPlan != NULL, 1)) {\n"
+        out += "            for (uint32_t _i = 0; _i < _kLen; _i++) {\n"
+        out += "                uint32_t _calSv; memcpy(&_calSv, _sSlots + (size_t)_hitPlan->sSlot[_i] * 4u, 4);\n"
+        out += "                if (__builtin_expect((_calSv & CH_STAG_MASK) != CH_STAG_CLOSURE, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "                uint32_t _calOff = _calSv & ~7u;\n"
+        out += "                uint32_t _valSv; memcpy(&_valSv, _vSlots + (size_t)_hitPlan->vSlot[_i] * 4u, 4);\n"
+        out += "                uint64_t _arg0 = ch_unpack_sv(cage, _valSv);\n"
+        out += emitChildDispatch("                ")
+        out += "                uint32_t _packSv;\n"
+        out += "                if (__builtin_expect(_rVal == _arg0 && _valSv != CH_SV_EMPTY, 1)) { _packSv = _valSv; }\n"
+        out += "                else if (__builtin_expect(!ch_try_pack_sv_fast(vm, _rVal, &_packSv), 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "                _outSvs[_hitPlan->outSlot[_i]] = _packSv;\n"
+        out += "            }\n"
+        out += "            ChObjectCell _outCell = { { CH_CELL_OBJECT, 0, (uint16_t)_outCap, _hitPlan->outShape }, 0, vm->objectProto };\n"
+        out += "            uint8_t *_outDst = cage + _outOff;\n"
+        out += "            memcpy(_outDst, &_outCell, sizeof(_outCell));\n"
+        out += "            memcpy(_outDst + sizeof(ChObjectCell), _outSvs, (size_t)_outCap * 4u);\n"
+        out += "            *outV0 = CH_ETAG_TRUE;\n"
+        out += "            *outV1 = CH_PTAG_OBJECT | (uint64_t)_outOff;\n"
+        out += "            return 1;\n"
+        out += "        }\n"
+        out += "    }\n"
+
+        // Plan-miss path: resolve via byValGet/byValSet and populate stack plan cache on success
+        out += "    const ChByValEntry * __restrict _bvg = vm->byValGet;\n"
+        out += "    const ChByValEntry * __restrict _bvs = vm->byValSet;\n"
+        out += "    if (__builtin_expect(_bvg == NULL || _bvs == NULL, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "    for (uint32_t _u = 0; _u < _kLen; _u++) _outSvs[_u] = CH_SV_UNDEFINED;\n"
+        out += "    uint32_t _outShape = 0;\n"
+        out += "    uint32_t _ownKe = (_epoch << 8) | CH_PIC_OWN_INLINE;\n"
+        out += "    uint32_t _addKe = (_epoch << 8) | CH_PIC_ADD_INLINE;\n"
+        out += "    \(prefix)_SunkPlan _tmpPlan;\n"
+        out += "    _tmpPlan.gcEpoch = _gcEp; _tmpPlan.picEpoch = _epoch; _tmpPlan.sShape = _sShape; _tmpPlan.vShape = _vShape; _tmpPlan.kLen = _kLen;\n"
+        out += "    for (uint32_t _i = 0; _i < _kLen; _i++) {\n"
+        out += "        uint32_t _ksv = _kSvs[_i];\n"
+        out += "        if (__builtin_expect((_ksv & CH_STAG_MASK) != CH_STAG_STRING, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "        _tmpPlan.kSvs[_i] = _ksv;\n"
+        out += "        uint32_t _kStrOff = _ksv & ~7u;\n"
+        out += "        if (__builtin_expect(_kStrOff == 0, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "        ChCellHeader _kh; memcpy(&_kh, cage + _kStrOff, sizeof(_kh));\n"
+        out += "        uint32_t _slen = _kh.extra;\n"
+        out += "        if (__builtin_expect(_kh.kind != CH_CELL_STRING_INLINE || _slen > 16u, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "        uint64_t _lo = 0, _hi = 0;\n"
+        out += "        const uint8_t *_kp = cage + _kStrOff + sizeof(ChStringInlineCell);\n"
+        out += "        if (__builtin_expect(_slen <= 8u, 1)) {\n"
+        out += "            if (_slen > 0) { uint64_t _w0; memcpy(&_w0, _kp, 8u); _lo = (_slen == 8u) ? _w0 : (_w0 & ((UINT64_C(1) << (_slen * 8u)) - 1u)); }\n"
+        out += "        } else {\n"
+        out += "            memcpy(&_lo, _kp, 8u);\n"
+        out += "            uint64_t _w1; memcpy(&_w1, _kp + 8u, 8u);\n"
+        out += "            uint32_t _rem = _slen - 8u;\n"
+        out += "            _hi = (_rem == 8u) ? _w1 : (_w1 & ((UINT64_C(1) << (_rem * 8u)) - 1u));\n"
+        out += "        }\n"
+        out += "        uint32_t _kHashBase = (uint32_t)((_lo ^ (_lo >> 32) ^ _hi ^ (_hi >> 32)) * 2654435761u) ^ _slen;\n"
+        out += "        uint32_t _sh = _kHashBase ^ (_sShape * 2246822519u);\n"
+        out += "        const ChByValEntry *_es = &_bvg[(_sh ^ (_sh >> 16)) & CH_BYVAL_CACHE_MASK];\n"
+        out += "        if (__builtin_expect(_es->shapeId != _sShape || _es->keyLo != _lo || _es->keyHi != _hi || _es->keyLen != _slen || _es->kindEpoch != _ownKe, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "        _tmpPlan.sSlot[_i] = (uint16_t)_es->slot;\n"
+        out += "        uint32_t _calSv; memcpy(&_calSv, _sSlots + (size_t)_es->slot * 4u, 4);\n"
+        out += "        if (__builtin_expect((_calSv & CH_STAG_MASK) != CH_STAG_CLOSURE, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "        uint32_t _calOff = _calSv & ~7u;\n"
+        out += "        uint32_t _vh = _kHashBase ^ (_vShape * 2246822519u);\n"
+        out += "        const ChByValEntry *_ev = &_bvg[(_vh ^ (_vh >> 16)) & CH_BYVAL_CACHE_MASK];\n"
+        out += "        if (__builtin_expect(_ev->shapeId != _vShape || _ev->keyLo != _lo || _ev->keyHi != _hi || _ev->keyLen != _slen || _ev->kindEpoch != _ownKe, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "        _tmpPlan.vSlot[_i] = (uint16_t)_ev->slot;\n"
+        out += "        uint32_t _valSv; memcpy(&_valSv, _vSlots + (size_t)_ev->slot * 4u, 4);\n"
+        out += "        uint64_t _arg0 = ch_unpack_sv(cage, _valSv);\n"
+        out += emitChildDispatch("        ")
+        out += "        uint32_t _oh = _kHashBase ^ (_outShape * 2246822519u);\n"
+        out += "        const ChByValEntry *_eo = &_bvs[(_oh ^ (_oh >> 16)) & CH_BYVAL_CACHE_MASK];\n"
+        out += "        uint32_t _eoKe = _eo->kindEpoch;\n"
+        out += "        if (__builtin_expect(_eo->shapeId != _outShape || _eo->keyLo != _lo || _eo->keyHi != _hi || _eo->keyLen != _slen || _eo->slot >= _outCap, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "        if (__builtin_expect(_eoKe == _addKe, 1)) { _outShape = _eo->aux; }\n"
+        out += "        else if (_eoKe != _ownKe) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "        _tmpPlan.outSlot[_i] = (uint16_t)_eo->slot;\n"
+        out += "        uint32_t _packSv;\n"
+        out += "        if (__builtin_expect(_rVal == _arg0 && _valSv != CH_SV_EMPTY, 1)) { _packSv = _valSv; }\n"
+        out += "        else if (__builtin_expect(!ch_try_pack_sv_fast(vm, _rVal, &_packSv), 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
+        out += "        _outSvs[_eo->slot] = _packSv;\n"
+        out += "    }\n"
+        out += "    _tmpPlan.outShape = _outShape;\n"
+        out += "    if (plans != NULL && _gcEp != 0u) {\n"
+        out += "        uint32_t _idx = plans->nextIdx & 3u;\n"
+        out += "        plans->entries[_idx] = _tmpPlan;\n"
+        out += "        plans->nextIdx = _idx + 1u;\n"
+        out += "    }\n"
+        out += "    ChObjectCell _outCell = { { CH_CELL_OBJECT, 0, (uint16_t)_outCap, _outShape }, 0, vm->objectProto };\n"
+        out += "    uint8_t *_outDst = cage + _outOff;\n"
+        out += "    memcpy(_outDst, &_outCell, sizeof(_outCell));\n"
+        out += "    memcpy(_outDst + sizeof(ChObjectCell), _outSvs, (size_t)_outCap * 4u);\n"
+        out += "    *outV0 = CH_ETAG_TRUE;\n"
+        out += "    *outV1 = CH_PTAG_OBJECT | (uint64_t)_outOff;\n"
+        out += "    return 1;\n"
         out += "}\n\n"
     }
 }

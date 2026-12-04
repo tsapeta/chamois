@@ -46,6 +46,10 @@ typedef struct {
     uint16_t rawLen;        /* length of "\"key\":" */
     uint8_t valid;
     uint8_t pad[3];
+    uint64_t rawLo;
+    uint64_t rawHi;
+    uint64_t maskLo;
+    uint64_t maskHi;
     uint8_t rawBytes[CH_JSON_PRED_KEY_MAX];
 } ChJsonKeyPred;
 
@@ -77,13 +81,29 @@ typedef struct {
     uint32_t propCount;
     uint32_t propCap;
     int32_t toJsonSlot;    /* -1 if no own toJSON property */
+    uint32_t minKeyBytes;  /* sum of (quotedLen + 1) + 2 */
     uint8_t populated;
-    uint8_t pad[3];
+    uint8_t allAsciiKeys;
+    uint8_t pad[2];
 } ChJsonShapeDesc;
+
+#define CH_JSON_VALSTR_CAP      64u
+#define CH_JSON_VALSTR_MASK     (CH_JSON_VALSTR_CAP - 1u)
+
+typedef struct {
+    uint64_t lo;
+    uint64_t hi;
+    uint64_t val;
+    uint32_t epoch;
+    uint32_t len;
+} ChJsonValStrEntry;
 
 typedef struct {
     ChJsonTransEntry trans[CH_JSON_TRANS_CAP];
     ChJsonKeyPred nextPred[CH_JSON_PRED_CAP];
+    ChJsonValStrEntry valStrs[CH_JSON_VALSTR_CAP];
+    uint32_t valStrEpoch;
+    uint32_t padValStr;
     ChJsonShapeDesc *shapes;
     uint32_t shapesCap;
     /* Reusable warm buffers across JSON.parse / JSON.stringify calls (zero page-fault churn) */
@@ -178,6 +198,16 @@ static inline void ch_json_copy_bytes(uint8_t * __restrict dst, const uint8_t * 
         return;
     }
     if (__builtin_expect(len <= 64u, 1)) {
+#if CH_JSON_NEON
+        uint32_t i = 0;
+        while (i + 16u <= len) {
+            vst1q_u8(dst + i, vld1q_u8(src + i));
+            i += 16u;
+        }
+        if (i < len) {
+            vst1q_u8(dst + len - 16u, vld1q_u8(src + len - 16u));
+        }
+#else
         uint32_t i = 0;
         while (i + 16u <= len) {
             uint64_t v0, v1;
@@ -194,6 +224,7 @@ static inline void ch_json_copy_bytes(uint8_t * __restrict dst, const uint8_t * 
             memcpy(dst + len - 16u, &v0, 8u);
             memcpy(dst + len - 8u, &v1, 8u);
         }
+#endif
         return;
     }
     memcpy(dst, src, len);
@@ -330,6 +361,15 @@ static int jp_ensure_scratch(JsonParser *p, uint32_t need) {
     return 1;
 }
 
+static inline void jp_bump_valstr_epoch(ChJsonCache *cache) {
+    uint32_t next = cache->valStrEpoch + 1u;
+    if (__builtin_expect(next == 0u, 0)) {
+        memset(cache->valStrs, 0, sizeof(cache->valStrs));
+        next = 1u;
+    }
+    cache->valStrEpoch = next;
+}
+
 /* Inline nursery bump allocation with automatic GC safepoint + src refresh. */
 static __attribute__((noinline)) uint32_t jp_alloc_slow(JsonParser *p, uint32_t sz, uint8_t *outIsOld) {
     ChVmState *vm = p->vm;
@@ -337,6 +377,7 @@ static __attribute__((noinline)) uint32_t jp_alloc_slow(JsonParser *p, uint32_t 
     vm->cTempRootCount = p->rootCount;
     uint8_t isOld = 0;
     uint32_t res = p->host->allocBytes(vm, sz, &isOld);
+    jp_bump_valstr_epoch(p->cache);
     jp_refresh_src(p);
     if (__builtin_expect(res == 0, 0)) {
         jp_set_err(p, CH_JSON_ERR_OOM, "Heap out of memory");
@@ -463,14 +504,11 @@ static int jp_emit_utf8(JsonParser *p, uint32_t *outLen, uint32_t cp) {
     return 1;
 }
 
-/*
- * Scan a JSON string starting right AFTER the opening '"'.
- * If the string has no escapes, sets *outIsRaw = 1, *outStart = startPos, *outByteLen = len
- * (caller reads directly from p->src + *outStart, zero intermediate copy!).
- * If it contains escapes, unescapes into p->scratch and sets *outIsRaw = 0, *outByteLen = len.
- */
-static int jp_scan_string(
+static __attribute__((noinline)) int jp_scan_string_escaped(
     JsonParser *p,
+    uint32_t start,
+    uint32_t i,
+    uint8_t nonAscii,
     uint8_t *outIsRaw,
     uint32_t *outStart,
     uint32_t *outByteLen,
@@ -478,85 +516,6 @@ static int jp_scan_string(
 ) {
     const uint8_t * __restrict s = p->src;
     uint32_t n = p->len;
-    uint32_t start = p->pos;
-    uint32_t i = start;
-    uint8_t nonAscii = 0;
-
-#if CH_JSON_NEON
-    const uint8x16_t vQuote = vdupq_n_u8('"');
-    const uint8x16_t vSlash = vdupq_n_u8('\\');
-    const uint8x16_t vCtrl  = vdupq_n_u8(0x20u);
-    while (i + 16u <= n) {
-        uint8x16_t chunk = vld1q_u8(s + i);
-        uint8x16_t special = vorrq_u8(
-            vorrq_u8(vceqq_u8(chunk, vQuote), vceqq_u8(chunk, vSlash)),
-            vcltq_u8(chunk, vCtrl)
-        );
-        uint8x8_t narrow = vshrn_n_u16(vreinterpretq_u16_u8(special), 4);
-        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrow), 0);
-        uint64_t lo64 = vgetq_lane_u64(vreinterpretq_u64_u8(chunk), 0);
-        uint64_t hi64 = vgetq_lane_u64(vreinterpretq_u64_u8(chunk), 1);
-        uint64_t anyNonAscii = (lo64 | hi64) & 0x8080808080808080ULL;
-        if (__builtin_expect(mask != 0, 1)) {
-            uint32_t tz = (uint32_t)__builtin_ctzll(mask);
-            uint32_t off = tz >> 2;
-            uint32_t hit = i + off;
-            if (__builtin_expect(anyNonAscii != 0 && off > 0, 0)) {
-                for (uint32_t k = 0; k < off; k++) {
-                    if (s[i + k] >= 0x80u) { nonAscii = 1; break; }
-                }
-            }
-            uint8_t c = s[hit];
-            if (__builtin_expect(c == '"', 1)) {
-                p->pos = hit + 1u;
-                *outIsRaw = 1;
-                *outStart = start;
-                *outByteLen = hit - start;
-                *outIsAscii = nonAscii ? 0u : 1u;
-                return 1;
-            }
-            i = hit;
-            if (__builtin_expect(c < 0x20u, 0)) {
-                p->pos = i;
-                jp_set_err(p, CH_JSON_ERR_SYNTAX, "Unescaped control character in string");
-                return 0;
-            }
-            goto escaped_path;
-        }
-        if (__builtin_expect(anyNonAscii != 0, 0)) nonAscii = 1;
-        i += 16u;
-    }
-#endif
-
-    while (i < n) {
-        uint8_t c = s[i];
-        if (c == '"') {
-            p->pos = i + 1u;
-            *outIsRaw = 1;
-            *outStart = start;
-            *outByteLen = i - start;
-            *outIsAscii = nonAscii ? 0u : 1u;
-            return 1;
-        }
-        if (c == '\\') {
-            goto escaped_path;
-        }
-        if (__builtin_expect(c < 0x20u, 0)) {
-            p->pos = i;
-            jp_set_err(p, CH_JSON_ERR_SYNTAX, "Unescaped control character in string");
-            return 0;
-        }
-        if (c >= 0x80u) nonAscii = 1;
-        i++;
-    }
-
-    if (__builtin_expect(i >= n, 0)) {
-        p->pos = n;
-        jp_set_err(p, CH_JSON_ERR_SYNTAX, "Unterminated string");
-        return 0;
-    }
-
-escaped_path:;
     /* Escaped string slow path: copy prefix into p->scratch, then unescape remainder */
     uint32_t outLen = i - start;
     if (!jp_ensure_scratch(p, outLen + 64u)) {
@@ -651,6 +610,94 @@ escaped_path:;
     return 0;
 }
 
+/*
+ * Scan a JSON string starting right AFTER the opening '"'.
+ * If the string has no escapes, sets *outIsRaw = 1, *outStart = startPos, *outByteLen = len
+ * (caller reads directly from p->src + *outStart, zero intermediate copy!).
+ * If it contains escapes, unescapes into p->scratch and sets *outIsRaw = 0, *outByteLen = len.
+ */
+static inline int jp_scan_string(
+    JsonParser *p,
+    uint8_t *outIsRaw,
+    uint32_t *outStart,
+    uint32_t *outByteLen,
+    uint8_t *outIsAscii
+) {
+    const uint8_t * __restrict s = p->src;
+    uint32_t n = p->len;
+    uint32_t start = p->pos;
+    uint32_t i = start;
+    uint8_t nonAscii = 0;
+
+#if CH_JSON_NEON
+    const uint8x16_t vQuote = vdupq_n_u8('"');
+    const uint8x16_t vSlash = vdupq_n_u8('\\');
+    const int8x16_t vCtrlOrHi = vdupq_n_s8(0x20);
+    while (i + 16u <= n) {
+        uint8x16_t chunk = vld1q_u8(s + i);
+        /* Signed < 0x20 matches BOTH control chars (0x00..0x1F) AND non-ASCII (>= 0x80) in 1 op */
+        uint8x16_t special = vorrq_u8(
+            vorrq_u8(vceqq_u8(chunk, vQuote), vceqq_u8(chunk, vSlash)),
+            vcltq_s8(vreinterpretq_s8_u8(chunk), vCtrlOrHi)
+        );
+        uint8x8_t narrow = vshrn_n_u16(vreinterpretq_u16_u8(special), 4);
+        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrow), 0);
+        if (__builtin_expect(mask != 0, 1)) {
+            uint32_t off = (uint32_t)(__builtin_ctzll(mask) >> 2);
+            uint32_t hit = i + off;
+            uint8_t c = s[hit];
+            if (__builtin_expect(c == '"', 1)) {
+                p->pos = hit + 1u;
+                *outIsRaw = 1;
+                *outStart = start;
+                *outByteLen = hit - start;
+                *outIsAscii = nonAscii ? 0u : 1u;
+                return 1;
+            }
+            if (c >= 0x80u) {
+                nonAscii = 1;
+                i = hit + 1u;
+                while (i < n && s[i] >= 0x80u) i++;
+                continue;
+            }
+            if (__builtin_expect(c < 0x20u, 0)) {
+                p->pos = hit;
+                jp_set_err(p, CH_JSON_ERR_SYNTAX, "Unescaped control character in string");
+                return 0;
+            }
+            return jp_scan_string_escaped(p, start, hit, nonAscii, outIsRaw, outStart, outByteLen, outIsAscii);
+        }
+        i += 16u;
+    }
+#endif
+
+    while (i < n) {
+        uint8_t c = s[i];
+        if (c == '"') {
+            p->pos = i + 1u;
+            *outIsRaw = 1;
+            *outStart = start;
+            *outByteLen = i - start;
+            *outIsAscii = nonAscii ? 0u : 1u;
+            return 1;
+        }
+        if (c == '\\') {
+            return jp_scan_string_escaped(p, start, i, nonAscii, outIsRaw, outStart, outByteLen, outIsAscii);
+        }
+        if (__builtin_expect(c < 0x20u, 0)) {
+            p->pos = i;
+            jp_set_err(p, CH_JSON_ERR_SYNTAX, "Unescaped control character in string");
+            return 0;
+        }
+        if (c >= 0x80u) nonAscii = 1;
+        i++;
+    }
+
+    p->pos = n;
+    jp_set_err(p, CH_JSON_ERR_SYNTAX, "Unterminated string");
+    return 0;
+}
+
 static inline int jp_parse_string_val(JsonParser *p, uint64_t *outVal) {
     p->pos++; /* skip opening '"' */
     uint8_t isRaw = 0;
@@ -658,6 +705,40 @@ static inline int jp_parse_string_val(JsonParser *p, uint64_t *outVal) {
     uint32_t byteLen = 0;
     uint8_t isAscii = 1;
     if (!jp_scan_string(p, &isRaw, &start, &byteLen, &isAscii)) return 0;
+
+    /* Fast per-parse intern cache for repeated short ASCII value strings (<= 16 bytes).
+     * Invalidated on every GC safepoint (jp_alloc_slow) so pointers are always valid and gcStress-clean. */
+    ChJsonValStrEntry *cacheSlot = NULL;
+    uint64_t cLo = 0, cHi = 0;
+    if (__builtin_expect(isRaw && isAscii && byteLen > 0u && byteLen <= 16u && !p->vm->gcStress, 1)) {
+        const uint8_t *srcBytes = p->src + start;
+        if (__builtin_expect(byteLen <= 8u, 1)) {
+            if (__builtin_expect(start + 8u <= p->len, 1)) {
+                uint64_t w0;
+                memcpy(&w0, srcBytes, 8u);
+                cLo = (byteLen == 8u) ? w0 : (w0 & ((UINT64_C(1) << (byteLen * 8u)) - 1u));
+            } else {
+                memcpy(&cLo, srcBytes, byteLen);
+            }
+        } else {
+            memcpy(&cLo, srcBytes, 8u);
+            uint32_t rem = byteLen - 8u;
+            if (__builtin_expect(start + 16u <= p->len, 1)) {
+                uint64_t w1;
+                memcpy(&w1, srcBytes + 8u, 8u);
+                cHi = (rem == 8u) ? w1 : (w1 & ((UINT64_C(1) << (rem * 8u)) - 1u));
+            } else {
+                memcpy(&cHi, srcBytes + 8u, rem);
+            }
+        }
+        uint32_t h = (uint32_t)((cLo ^ (cLo >> 32) ^ cHi ^ (cHi >> 32)) * 2654435761u) ^ (byteLen * 2246822519u);
+        cacheSlot = &p->cache->valStrs[(h ^ (h >> 16)) & CH_JSON_VALSTR_MASK];
+        uint32_t ep = p->cache->valStrEpoch;
+        if (__builtin_expect(cacheSlot->epoch == ep && cacheSlot->len == byteLen && cacheSlot->lo == cLo && cacheSlot->hi == cHi, 1)) {
+            *outVal = cacheSlot->val;
+            return 1;
+        }
+    }
 
     uint8_t isOld = 0;
     uint32_t cellBytes = (uint32_t)sizeof(ChStringInlineCell) + byteLen;
@@ -673,7 +754,15 @@ static inline int jp_parse_string_val(JsonParser *p, uint64_t *outVal) {
     if (byteLen > 0) {
         ch_json_copy_bytes(dst + sizeof(ChStringInlineCell), bytes, byteLen);
     }
-    *outVal = CH_PTAG_STRING | (uint64_t)off;
+    uint64_t resVal = CH_PTAG_STRING | (uint64_t)off;
+    if (cacheSlot) {
+        cacheSlot->lo = cLo;
+        cacheSlot->hi = cHi;
+        cacheSlot->val = resVal;
+        cacheSlot->len = byteLen;
+        cacheSlot->epoch = p->cache->valStrEpoch;
+    }
+    *outVal = resVal;
     return 1;
 }
 
@@ -884,24 +973,38 @@ static int jp_parse_array(JsonParser *p, uint64_t *outVal) {
         allNumbers = 0;
     } else {
         for (;;) {
-            uint64_t elem = CH_ETAG_UNDEFINED;
-            if (!jp_parse_value(p, &elem)) {
-                jp_pop_roots(p, base);
-                p->depth--;
-                return 0;
+            if (__builtin_expect(p->pos < p->len && p->src[p->pos] <= ' ', 0)) {
+                jp_skip_ws(p);
             }
-            if (elem >= CH_FIRST_TAG_BITS) {
+            uint64_t elem = CH_ETAG_UNDEFINED;
+            if (__builtin_expect(p->pos < p->len && p->src[p->pos] == '"', 1)) {
+                if (!jp_parse_string_val(p, &elem)) {
+                    jp_pop_roots(p, base);
+                    p->depth--;
+                    return 0;
+                }
                 allNumbers = 0;
-            } else if (jp_needs_box_double(elem)) {
-                hasBoxedDouble = 1;
+            } else {
+                if (!jp_parse_value(p, &elem)) {
+                    jp_pop_roots(p, base);
+                    p->depth--;
+                    return 0;
+                }
+                if (elem >= CH_FIRST_TAG_BITS) {
+                    allNumbers = 0;
+                } else if (jp_needs_box_double(elem)) {
+                    hasBoxedDouble = 1;
+                }
             }
             if (!jp_push_root(p, elem, NULL)) {
                 jp_pop_roots(p, base);
                 p->depth--;
                 return 0;
             }
-            jp_skip_ws(p);
-            if (p->pos >= p->len) {
+            if (__builtin_expect(p->pos < p->len && p->src[p->pos] <= ' ', 0)) {
+                jp_skip_ws(p);
+            }
+            if (__builtin_expect(p->pos >= p->len, 0)) {
                 jp_set_err(p, CH_JSON_ERR_SYNTAX, "Unterminated array");
                 jp_pop_roots(p, base);
                 p->depth--;
@@ -910,7 +1013,6 @@ static int jp_parse_array(JsonParser *p, uint64_t *outVal) {
             uint8_t c = p->src[p->pos];
             if (c == ',') {
                 p->pos++;
-                jp_skip_ws(p);
             } else if (c == ']') {
                 p->pos++;
                 break;
@@ -967,7 +1069,39 @@ static int jp_parse_array(JsonParser *p, uint64_t *outVal) {
         return 1;
     }
 
-    /* CH_ELEM_PACKED_SV array */
+    /* CH_ELEM_PACKED_SV array: fused single nursery bump when no boxed doubles and nursery has room */
+    if (__builtin_expect(!hasBoxedDouble && !vm->gcStress, 1)) {
+        uint32_t stSz = ch_json_align8((uint32_t)sizeof(ChSmallValueArrayCell) + cap * 4u);
+        uint32_t arrSz = ch_json_align8((uint32_t)sizeof(ChArrayCell));
+        uint32_t totalSz = stSz + arrSz;
+        uint32_t stOff = vm->nurseryPtr;
+        if (__builtin_expect(totalSz >= stSz && stOff + totalSz <= vm->nurseryEnd && stOff + totalSz >= stOff, 1)) {
+            vm->nurseryPtr = stOff + totalSz;
+            uint32_t arrOff = stOff + stSz;
+            uint8_t *cage = vm->cageBase;
+            ChSmallValueArrayCell stHdr = { { CH_CELL_SV_ARRAY, 0u, 0, cap }, count, 0 };
+            memcpy(cage + stOff, &stHdr, sizeof(stHdr));
+            uint32_t *slots = (uint32_t *)(cage + stOff + sizeof(ChSmallValueArrayCell));
+            const uint64_t *vals = p->roots + base;
+            for (uint32_t i = 0; i < count; i++) {
+                slots[i] = jp_pack_sv_noalloc(vals[i]);
+            }
+            ChArrayCell arrCell;
+            arrCell.header.kind = CH_CELL_ARRAY;
+            arrCell.header.flags = 0u;
+            arrCell.header.aux = CH_ELEM_PACKED_SV;
+            arrCell.header.extra = count;
+            arrCell.storage = stOff;
+            arrCell.proto = vm->arrayProto;
+            memcpy(cage + arrOff, &arrCell, sizeof(arrCell));
+            jp_pop_roots(p, base);
+            p->depth--;
+            *outVal = CH_PTAG_OBJECT | (uint64_t)arrOff;
+            return 1;
+        }
+    }
+
+    /* General CH_ELEM_PACKED_SV array path */
     uint8_t stOld = 0;
     uint32_t stOff = jp_alloc(p, (uint32_t)sizeof(ChSmallValueArrayCell) + cap * 4u, &stOld);
     if (!stOff) { jp_pop_roots(p, base); p->depth--; return 0; }
@@ -1038,6 +1172,21 @@ static int jp_parse_array(JsonParser *p, uint64_t *outVal) {
     return 1;
 }
 
+static __attribute__((noinline)) void jp_materialize_local_roots(
+    JsonParser *p,
+    uint32_t base,
+    uint32_t count,
+    const uint32_t *localSvs
+) {
+    const uint8_t *cage = p->vm->cageBase;
+    uint32_t lim = count < 32u ? count : 32u;
+    for (uint32_t k = 0; k < lim; k++) {
+        if (p->roots[base + k] == CH_ETAG_EMPTY && localSvs[k] != CH_SV_EMPTY) {
+            p->roots[base + k] = ch_unpack_sv(cage, localSvs[k]);
+        }
+    }
+}
+
 static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
     if (++p->depth > CH_JSON_MAX_DEPTH) {
         jp_set_err(p, CH_JSON_ERR_DEPTH, "Maximum JSON nesting depth exceeded");
@@ -1050,10 +1199,20 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
     uint32_t shapeId = 0;
     uint32_t propCount = 0;
     uint8_t hasBoxedDouble = 0;
+    uint8_t useLocalSvs = 1;
+    uint32_t startEpoch = p->cache->valStrEpoch;
+    uint32_t localSvs[32];
 
     if (p->pos < p->len && p->src[p->pos] == '}') {
         p->pos++;
     } else {
+        if (__builtin_expect(base + 32u > p->rootCap, 0)) {
+            if (!jp_grow_roots(p, base + 32u)) {
+                jp_set_err(p, CH_JSON_ERR_OOM, "Out of memory");
+                p->depth--;
+                return 0;
+            }
+        }
         for (;;) {
             if (__builtin_expect(p->pos >= p->len || p->src[p->pos] != '"', 0)) {
                 jp_set_err(p, CH_JSON_ERR_SYNTAX, "Expected property name string in object");
@@ -1065,11 +1224,26 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
             /* Predicted next-key fast path (depth-separated so nested objects don't thrash shape 0) */
             ChJsonKeyPred *pred = &p->cache->nextPred[(shapeId ^ (p->depth * 67u)) & CH_JSON_PRED_MASK];
             uint16_t slot = 0;
+            int predHit = 0;
             if (__builtin_expect(
                     pred->valid &&
                     pred->parentShapeId == shapeId &&
-                    p->pos + (uint32_t)pred->rawLen <= p->len &&
-                    ch_json_eq_small(p->src + p->pos, pred->rawBytes, pred->rawLen), 1)) {
+                    p->pos + (uint32_t)pred->rawLen <= p->len, 1)) {
+                uint32_t rlen = (uint32_t)pred->rawLen;
+                if (__builtin_expect(rlen <= 8u && p->pos + 8u <= p->len, 1)) {
+                    uint64_t w0;
+                    memcpy(&w0, p->src + p->pos, 8u);
+                    predHit = (((w0 ^ pred->rawLo) & pred->maskLo) == 0ULL);
+                } else if (__builtin_expect(rlen <= 16u && p->pos + 16u <= p->len, 1)) {
+                    uint64_t w0, w1;
+                    memcpy(&w0, p->src + p->pos, 8u);
+                    memcpy(&w1, p->src + p->pos + 8u, 8u);
+                    predHit = ((((w0 ^ pred->rawLo) & pred->maskLo) | ((w1 ^ pred->rawHi) & pred->maskHi)) == 0ULL);
+                } else {
+                    predHit = ch_json_eq_small(p->src + p->pos, pred->rawBytes, rlen);
+                }
+            }
+            if (__builtin_expect(predHit, 1)) {
                 p->pos += (uint32_t)pred->rawLen;
                 shapeId = pred->nextShapeId;
                 slot = pred->slot;
@@ -1112,6 +1286,24 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
                         pred->slot = slot;
                         pred->rawLen = (uint16_t)rawTotal;
                         memcpy(pred->rawBytes, p->src + keyQuotePos, rawTotal);
+                        if (rawTotal <= 16u) {
+                            uint64_t rLo = 0, rHi = 0;
+                            if (rawTotal <= 8u) {
+                                memcpy(&rLo, p->src + keyQuotePos, rawTotal);
+                                pred->rawLo = rLo;
+                                pred->rawHi = 0ULL;
+                                pred->maskLo = (rawTotal == 8u) ? ~UINT64_C(0) : ((UINT64_C(1) << (rawTotal * 8u)) - 1u);
+                                pred->maskHi = 0ULL;
+                            } else {
+                                uint32_t rem = rawTotal - 8u;
+                                memcpy(&rLo, p->src + keyQuotePos, 8u);
+                                memcpy(&rHi, p->src + keyQuotePos + 8u, rem);
+                                pred->rawLo = rLo;
+                                pred->rawHi = rHi;
+                                pred->maskLo = ~UINT64_C(0);
+                                pred->maskHi = (rem == 8u) ? ~UINT64_C(0) : ((UINT64_C(1) << (rem * 8u)) - 1u);
+                            }
+                        }
                         pred->valid = 1;
                     }
                 }
@@ -1119,25 +1311,139 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
             }
 
             /* Ensure root slot exists before parsing value (handles duplicate keys cleanly) */
-            while (propCount <= (uint32_t)slot) {
-                if (!jp_push_root(p, CH_ETAG_EMPTY, NULL)) {
-                    jp_pop_roots(p, base);
-                    p->depth--;
-                    return 0;
-                }
+            if (__builtin_expect((uint32_t)slot == propCount && propCount < 32u, 1)) {
+                p->roots[base + propCount] = CH_ETAG_EMPTY;
+                localSvs[propCount] = CH_SV_EMPTY;
                 propCount++;
+                p->rootCount = base + propCount;
+            } else {
+                if (useLocalSvs && (uint32_t)slot >= 32u) {
+                    jp_materialize_local_roots(p, base, propCount, localSvs);
+                    useLocalSvs = 0;
+                }
+                while (propCount <= (uint32_t)slot) {
+                    if (!jp_push_root(p, CH_ETAG_EMPTY, NULL)) {
+                        jp_pop_roots(p, base);
+                        p->depth--;
+                        return 0;
+                    }
+                    if (useLocalSvs && propCount < 32u) localSvs[propCount] = CH_SV_EMPTY;
+                    propCount++;
+                }
             }
 
-            uint64_t val = CH_ETAG_UNDEFINED;
-            if (!jp_parse_value(p, &val)) {
+            /* Fast inline value parsing directly into SmallValue (avoids int<->double round-trips) */
+            if (__builtin_expect(p->pos < p->len && p->src[p->pos] <= ' ', 0)) {
+                jp_skip_ws(p);
+            }
+            if (__builtin_expect(p->pos >= p->len, 0)) {
+                jp_set_err(p, CH_JSON_ERR_SYNTAX, "Unexpected end of JSON input");
                 jp_pop_roots(p, base);
                 p->depth--;
                 return 0;
             }
-            if (jp_needs_box_double(val)) hasBoxedDouble = 1;
-            p->roots[base + slot] = val;
+            uint8_t vc = p->src[p->pos];
+            if (useLocalSvs && (uint32_t)(vc - '0') <= 9u) {
+                const uint8_t *s = p->src;
+                uint32_t i = p->pos;
+                uint32_t n = p->len;
+                uint32_t intAcc = 0;
+                uint32_t digits = 0;
+                if (vc == '0') {
+                    i++;
+                    digits = 1;
+                    if (__builtin_expect(i < n && (uint32_t)(s[i] - '0') <= 9u, 0)) {
+                        goto slow_val_parse;
+                    }
+                } else {
+                    while (i < n && (uint32_t)(s[i] - '0') <= 9u && digits < 8u) {
+                        intAcc = intAcc * 10u + (uint32_t)(s[i] - '0');
+                        digits++;
+                        i++;
+                    }
+                }
+                if (__builtin_expect(i < n && (s[i] == ',' || s[i] == '}'), 1)) {
+                    p->pos = i;
+                    localSvs[slot] = (intAcc << 3) | CH_STAG_SMI;
+                    p->roots[base + slot] = CH_ETAG_EMPTY;
+                    goto after_val_parse;
+                }
+                goto slow_val_parse;
+            }
+            if (useLocalSvs && vc == 't' && p->pos + 4u <= p->len) {
+                uint32_t w;
+                memcpy(&w, p->src + p->pos, 4u);
+                uint32_t wTrue;
+                memcpy(&wTrue, "true", 4u);
+                if (__builtin_expect(w == wTrue, 1)) {
+                    p->pos += 4u;
+                    localSvs[slot] = CH_SV_TRUE;
+                    p->roots[base + slot] = CH_ETAG_EMPTY;
+                    goto after_val_parse;
+                }
+                goto slow_val_parse;
+            }
+            if (useLocalSvs && vc == 'f' && p->pos + 5u <= p->len) {
+                uint32_t w;
+                memcpy(&w, p->src + p->pos, 4u);
+                uint32_t wFals;
+                memcpy(&wFals, "fals", 4u);
+                if (__builtin_expect(w == wFals && p->src[p->pos + 4u] == 'e', 1)) {
+                    p->pos += 5u;
+                    localSvs[slot] = CH_SV_FALSE;
+                    p->roots[base + slot] = CH_ETAG_EMPTY;
+                    goto after_val_parse;
+                }
+                goto slow_val_parse;
+            }
+            if (useLocalSvs && vc == 'n' && p->pos + 4u <= p->len) {
+                uint32_t w;
+                memcpy(&w, p->src + p->pos, 4u);
+                uint32_t wNull;
+                memcpy(&wNull, "null", 4u);
+                if (__builtin_expect(w == wNull, 1)) {
+                    p->pos += 4u;
+                    localSvs[slot] = CH_SV_NULL;
+                    p->roots[base + slot] = CH_ETAG_EMPTY;
+                    goto after_val_parse;
+                }
+                goto slow_val_parse;
+            }
+            if (useLocalSvs && vc == '"') {
+                uint64_t val = CH_ETAG_UNDEFINED;
+                if (!jp_parse_string_val(p, &val)) {
+                    jp_pop_roots(p, base);
+                    p->depth--;
+                    return 0;
+                }
+                localSvs[slot] = ((uint32_t)val) | CH_STAG_STRING;
+                p->roots[base + slot] = val;
+                goto after_val_parse;
+            }
 
-            jp_skip_ws(p);
+        slow_val_parse: {
+                uint64_t val = CH_ETAG_UNDEFINED;
+                if (!jp_parse_value(p, &val)) {
+                    jp_pop_roots(p, base);
+                    p->depth--;
+                    return 0;
+                }
+                if (jp_needs_box_double(val)) {
+                    if (useLocalSvs) {
+                        jp_materialize_local_roots(p, base, propCount, localSvs);
+                        useLocalSvs = 0;
+                    }
+                    hasBoxedDouble = 1;
+                } else if (useLocalSvs) {
+                    localSvs[slot] = jp_pack_sv_noalloc(val);
+                }
+                p->roots[base + slot] = val;
+            }
+
+        after_val_parse:
+            if (__builtin_expect(p->pos < p->len && p->src[p->pos] <= ' ', 0)) {
+                jp_skip_ws(p);
+            }
             if (__builtin_expect(p->pos >= p->len, 0)) {
                 jp_set_err(p, CH_JSON_ERR_SYNTAX, "Unterminated object");
                 jp_pop_roots(p, base);
@@ -1147,7 +1453,9 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
             uint8_t c = p->src[p->pos];
             if (c == ',') {
                 p->pos++;
-                jp_skip_ws(p);
+                if (__builtin_expect(p->pos < p->len && p->src[p->pos] <= ' ', 0)) {
+                    jp_skip_ws(p);
+                }
             } else if (c == '}') {
                 p->pos++;
                 break;
@@ -1176,7 +1484,35 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
     uint8_t *objRaw = vm->cageBase + objOff;
     memcpy(objRaw, &objCell, sizeof(objCell));
 
-    /* Ultra-fast GC-free path: all properties fit inline and none require boxed-double alloc */
+    /* Ultra-fast zero-repack path when all slots fit in localSvs and no GC occurred */
+    if (__builtin_expect(useLocalSvs && !hasBoxedDouble, 1)) {
+        uint32_t *slots = (uint32_t *)(objRaw + sizeof(ChObjectCell));
+        if (__builtin_expect(p->cache->valStrEpoch == startEpoch && !objOld, 1)) {
+            if (propCount > 0) {
+                memcpy(slots, localSvs, (size_t)propCount * 4u);
+            }
+            for (uint32_t i = propCount; i < (uint32_t)inlineCap; i++) {
+                slots[i] = CH_SV_EMPTY;
+            }
+        } else {
+            if (objOld && vm->objectProto) ch_check_write_barrier(vm, objOff, vm->objectProto | CH_STAG_OBJECT);
+            const uint64_t *vals = p->roots + base;
+            for (uint32_t i = 0; i < propCount; i++) {
+                uint32_t sv = (vals[i] != CH_ETAG_EMPTY) ? jp_pack_sv_noalloc(vals[i]) : localSvs[i];
+                slots[i] = sv;
+                if (objOld) ch_check_write_barrier(vm, objOff, sv);
+            }
+            for (uint32_t i = propCount; i < (uint32_t)inlineCap; i++) {
+                slots[i] = CH_SV_EMPTY;
+            }
+        }
+        jp_pop_roots(p, base);
+        p->depth--;
+        *outVal = CH_PTAG_OBJECT | (uint64_t)objOff;
+        return 1;
+    }
+
+    /* Fast GC-free path for >32 inline properties with no boxed doubles */
     if (__builtin_expect(propCount <= (uint32_t)inlineCap && !hasBoxedDouble, 1)) {
         uint32_t *slots = (uint32_t *)(objRaw + sizeof(ChObjectCell));
         const uint64_t *vals = p->roots + base;
@@ -1317,6 +1653,7 @@ int32_t ch_json_parse(
 ) {
     ChJsonCache *cache = ch_json_get_cache(vm);
     if (!cache) return CH_JSON_ERR_OOM;
+    jp_bump_valstr_epoch(cache);
 
     JsonParser p;
     p.vm = vm;
@@ -1889,6 +2226,8 @@ static void ch_json_add_shape_prop(void *ctx, const uint8_t *keyBytes, uint32_t 
     pd->slot = slot;
     pd->isToJson = isToJson;
     pd->isAscii = isAscii;
+    if (!isAscii) desc->allAsciiKeys = 0;
+    desc->minKeyBytes += qi + 1u;
     if (isToJson) {
         desc->toJsonSlot = (int32_t)slot;
     }
@@ -1911,6 +2250,8 @@ static __attribute__((noinline)) ChJsonShapeDesc *js_get_shape_desc_slow(JsonStr
     ChJsonShapeDesc *desc = &c->shapes[shapeId];
     if (!desc->populated) {
         desc->toJsonSlot = -1;
+        desc->allAsciiKeys = 1;
+        desc->minKeyBytes = 2u;
         if (s->host->shapeDescribe(s->vm, shapeId, desc, ch_json_add_shape_prop) != 0) {
             js_set_err(s, CH_JSON_ERR_OOM, "Shape describe failed");
             return NULL;
@@ -2097,6 +2438,51 @@ static int js_write_sv(JsonStringifier *s, uint32_t sv, const uint8_t *keyBytes,
 
 static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShapeDesc *desc);
 
+/* Fast unchecked quoted ASCII string writer into pre-reserved dst (caller ensures >= len + 2 bytes).
+ * Returns updated dst on clean string, or NULL with *outEscPos set to first escape index (prefix already written). */
+static inline uint8_t *js_emit_quoted_ascii_unchecked(
+    uint8_t * __restrict dst,
+    const uint8_t * __restrict bytes,
+    uint32_t len,
+    uint32_t *outEscPos
+) {
+    *dst++ = '"';
+    uint32_t i = 0;
+#if CH_JSON_NEON
+    if (len >= 16u) {
+        const uint8x16_t vQuote = vdupq_n_u8('"');
+        const uint8x16_t vSlash = vdupq_n_u8('\\');
+        const uint8x16_t vCtrl  = vdupq_n_u8(0x20u);
+        while (i + 16u <= len) {
+            uint8x16_t chunk = vld1q_u8(bytes + i);
+            uint8x16_t special = vorrq_u8(
+                vorrq_u8(vceqq_u8(chunk, vQuote), vceqq_u8(chunk, vSlash)),
+                vcltq_u8(chunk, vCtrl)
+            );
+            vst1q_u8(dst + i, chunk);
+            uint8x8_t narrow = vshrn_n_u16(vreinterpretq_u16_u8(special), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrow), 0);
+            if (__builtin_expect(mask != 0, 0)) {
+                *outEscPos = i + (uint32_t)(__builtin_ctzll(mask) >> 2);
+                return NULL;
+            }
+            i += 16u;
+        }
+    }
+#endif
+    while (i < len) {
+        uint8_t c = bytes[i];
+        if (__builtin_expect(c == '"' || c == '\\' || c < 0x20u, 0)) {
+            *outEscPos = i;
+            return NULL;
+        }
+        dst[i] = c;
+        i++;
+    }
+    dst[len] = '"';
+    return dst + len + 1u;
+}
+
 static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
     if (!js_push_stack(s, arrVal)) return 0;
     uint32_t stackIdx = s->stackCount - 1u;
@@ -2169,7 +2555,9 @@ static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
         uint32_t seenToJson = s->toJsonCalls;
         for (uint32_t i = 0; i < len; i++) {
             if (i > 0) {
-                if (!js_putc(s, ',')) { s->depth--; js_pop_stack(s); return 0; }
+                if (__builtin_expect(s->len < s->cap, 1)) {
+                    s->buf[s->len++] = ',';
+                } else if (!js_putc(s, ',')) { s->depth--; js_pop_stack(s); return 0; }
             }
             if (__builtin_expect(s->toJsonCalls != seenToJson, 0)) {
                 seenToJson = s->toJsonCalls;
@@ -2184,7 +2572,16 @@ static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
                 uint32_t slen = 0;
                 uint8_t sflags = 0;
                 const uint8_t *bytes = ch_json_str_bytes(cage, CH_PTAG_STRING | (uint64_t)(sv & ~7u), &slen, &sflags);
-                if (!js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u)) {
+                if (__builtin_expect((sflags & CH_FLAG_ASCII) != 0 && s->cap - s->len >= (size_t)slen + 2u, 1)) {
+                    uint32_t escPos = 0;
+                    uint8_t *nextDst = js_emit_quoted_ascii_unchecked(s->buf + s->len, bytes, slen, &escPos);
+                    if (__builtin_expect(nextDst != NULL, 1)) {
+                        s->len = (size_t)(nextDst - s->buf);
+                    } else {
+                        s->len += 1u + (size_t)escPos;
+                        if (!js_write_quoted_escaped(s, bytes, slen, escPos)) { s->depth--; js_pop_stack(s); return 0; }
+                    }
+                } else if (!js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u)) {
                     s->depth--; js_pop_stack(s); return 0;
                 }
             } else if (tag == CH_STAG_OBJECT) {
@@ -2290,11 +2687,18 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
         return js_puts(s, "{}", 2u);
     }
 
-    if (!js_putc(s, '{')) { js_pop_stack(s); return 0; }
-    s->depth++;
-    uint8_t wroteAny = 0;
-
     if (__builtin_expect(s->spaceLen == 0, 1)) {
+        if (!desc->allAsciiKeys) s->isAscii = 0;
+        size_t needEst = (size_t)desc->minKeyBytes + (size_t)propCount * 64u + 64u;
+        if (__builtin_expect(s->cap - s->len < needEst, 0)) {
+            if (!js_reserve(s, needEst)) { js_pop_stack(s); return 0; }
+        }
+        s->depth++;
+        uint8_t * __restrict dst = s->buf + s->len;
+        uint8_t *limit = s->buf + s->cap;
+        *dst++ = '{';
+        uint8_t wroteAny = 0;
+
         const ChJsonPropDesc *props = desc->props;
         const uint32_t *inlineSlots = (const uint32_t *)(cage + objOff + sizeof(ChObjectCell));
         uint16_t inlineCap = obj.header.aux;
@@ -2319,6 +2723,7 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
                 memcpy(&chdr, cage + coff, sizeof(chdr));
                 if (chdr.kind == CH_CELL_SYMBOL) continue;
                 if (chdr.kind == CH_CELL_BIGINT) {
+                    s->len = (size_t)(dst - s->buf);
                     js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
                     s->depth--; js_pop_stack(s);
                     return 0;
@@ -2333,21 +2738,25 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
                 memcpy(&vhdr, cage + voff, sizeof(vhdr));
                 if (__builtin_expect(vhdr.kind == CH_CELL_NATIVE_FN, 0)) continue;
                 if (__builtin_expect(vhdr.kind == CH_CELL_PROXY || vhdr.kind == CH_CELL_ACCESSOR, 0)) {
+                    s->len = (size_t)(dst - s->buf);
                     js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
                     s->depth--; js_pop_stack(s);
                     return 0;
                 }
                 if (vhdr.kind == CH_CELL_OBJECT) {
                     ChJsonShapeDesc *cd = js_get_shape_desc(s, vhdr.extra);
-                    if (!cd) { s->depth--; js_pop_stack(s); return 0; }
+                    if (!cd) { s->len = (size_t)(dst - s->buf); s->depth--; js_pop_stack(s); return 0; }
                     if (__builtin_expect(cd->toJsonSlot < 0, 1)) {
                         childDesc = cd;
                     } else {
+                        s->len = (size_t)(dst - s->buf);
                         const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
                         uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
                         if (!js_resolve_tojson(s, CH_PTAG_OBJECT | (uint64_t)voff, rawKey, rawKeyLen, &resolvedObj)) {
                             s->depth--; js_pop_stack(s); return 0;
                         }
+                        dst = s->buf + s->len;
+                        limit = s->buf + s->cap;
                         seenToJson = s->toJsonCalls;
                         cage = s->vm->cageBase;
                         objOff = (uint32_t)s->stack[stackIdx];
@@ -2360,49 +2769,94 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
                 }
             }
 
-            if (!pd->isAscii) s->isAscii = 0;
-            if (!js_reserve(s, (size_t)pd->quotedLen + 17u)) { s->depth--; js_pop_stack(s); return 0; }
-            if (wroteAny) s->buf[s->len++] = ',';
+            size_t keyNeed = (size_t)pd->quotedLen + 18u;
+            if (__builtin_expect((size_t)(limit - dst) < keyNeed, 0)) {
+                s->len = (size_t)(dst - s->buf);
+                if (!js_reserve(s, keyNeed + 64u)) { s->depth--; js_pop_stack(s); return 0; }
+                dst = s->buf + s->len;
+                limit = s->buf + s->cap;
+            }
+            if (wroteAny) *dst++ = ',';
             if (__builtin_expect(pd->quotedLen <= 16u, 1)) {
-                /* Fixed 16-byte copy from zero-padded quotedKey (zero libc memcpy call!) */
                 uint64_t k0, k1;
                 memcpy(&k0, pd->quotedKey, 8u);
                 memcpy(&k1, pd->quotedKey + 8u, 8u);
-                memcpy(s->buf + s->len, &k0, 8u);
-                memcpy(s->buf + s->len + 8u, &k1, 8u);
+                memcpy(dst, &k0, 8u);
+                memcpy(dst + 8u, &k1, 8u);
             } else {
-                memcpy(s->buf + s->len, pd->quotedKey, pd->quotedLen);
+                memcpy(dst, pd->quotedKey, pd->quotedLen);
             }
-            s->len += pd->quotedLen;
+            dst += pd->quotedLen;
             wroteAny = 1;
 
-            if (childDesc) {
-                if (!js_write_object_desc(s, CH_PTAG_OBJECT | (uint64_t)(sv & ~7u), childDesc)) {
-                    s->depth--; js_pop_stack(s); return 0;
-                }
-            } else if (hasResolvedObj) {
-                const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
-                uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
-                if (!js_write_value(s, resolvedObj, rawKey, rawKeyLen)) { s->depth--; js_pop_stack(s); return 0; }
-            } else if (tag == CH_STAG_SMI) {
+            if (tag == CH_STAG_SMI) {
                 int32_t smi = ((int32_t)sv) >> 3;
-                if (!js_write_i64(s, (int64_t)smi)) { s->depth--; js_pop_stack(s); return 0; }
+                if (__builtin_expect((size_t)(limit - dst) < 24u, 0)) {
+                    s->len = (size_t)(dst - s->buf);
+                    if (!js_reserve(s, 64u)) { s->depth--; js_pop_stack(s); return 0; }
+                    dst = s->buf + s->len;
+                    limit = s->buf + s->cap;
+                }
+                dst = js_emit_i64_unchecked(dst, (int64_t)smi);
             } else if (tag == CH_STAG_STRING) {
                 uint32_t slen = 0;
                 uint8_t sflags = 0;
                 const uint8_t *bytes = ch_json_str_bytes(cage, CH_PTAG_STRING | (uint64_t)(sv & ~7u), &slen, &sflags);
-                if (!js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u)) {
-                    s->depth--; js_pop_stack(s); return 0;
+                if (__builtin_expect((sflags & CH_FLAG_ASCII) != 0 && (size_t)(limit - dst) >= (size_t)slen + 2u, 1)) {
+                    uint32_t escPos = 0;
+                    uint8_t *nextDst = js_emit_quoted_ascii_unchecked(dst, bytes, slen, &escPos);
+                    if (__builtin_expect(nextDst != NULL, 1)) {
+                        dst = nextDst;
+                    } else {
+                        s->len = (size_t)(dst - s->buf) + 1u + (size_t)escPos;
+                        if (!js_write_quoted_escaped(s, bytes, slen, escPos)) { s->depth--; js_pop_stack(s); return 0; }
+                        dst = s->buf + s->len;
+                        limit = s->buf + s->cap;
+                    }
+                } else {
+                    s->len = (size_t)(dst - s->buf);
+                    if (!js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u)) {
+                        s->depth--; js_pop_stack(s); return 0;
+                    }
+                    dst = s->buf + s->len;
+                    limit = s->buf + s->cap;
                 }
             } else if (tag == CH_STAG_IMMEDIATE) {
                 uint32_t imm = sv >> 3;
-                const char *lit = (imm == 4u) ? "true" : (imm == 3u) ? "false" : "null";
-                size_t litLen = (imm == 3u) ? 5u : 4u;
-                if (!js_puts(s, lit, litLen)) { s->depth--; js_pop_stack(s); return 0; }
+                if (__builtin_expect((size_t)(limit - dst) < 8u, 0)) {
+                    s->len = (size_t)(dst - s->buf);
+                    if (!js_reserve(s, 64u)) { s->depth--; js_pop_stack(s); return 0; }
+                    dst = s->buf + s->len;
+                    limit = s->buf + s->cap;
+                }
+                if (imm == 4u) {
+                    memcpy(dst, "true", 4u); dst += 4u;
+                } else if (imm == 3u) {
+                    memcpy(dst, "false", 5u); dst += 5u;
+                } else {
+                    memcpy(dst, "null", 4u); dst += 4u;
+                }
+            } else if (childDesc) {
+                s->len = (size_t)(dst - s->buf);
+                if (!js_write_object_desc(s, CH_PTAG_OBJECT | (uint64_t)(sv & ~7u), childDesc)) {
+                    s->depth--; js_pop_stack(s); return 0;
+                }
+                dst = s->buf + s->len;
+                limit = s->buf + s->cap;
+            } else if (hasResolvedObj) {
+                s->len = (size_t)(dst - s->buf);
+                const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
+                uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
+                if (!js_write_value(s, resolvedObj, rawKey, rawKeyLen)) { s->depth--; js_pop_stack(s); return 0; }
+                dst = s->buf + s->len;
+                limit = s->buf + s->cap;
             } else {
+                s->len = (size_t)(dst - s->buf);
                 const uint8_t *rawKey = pd->quotedLen >= 3u ? pd->quotedKey + 1u : (const uint8_t *)"";
                 uint32_t rawKeyLen = pd->quotedLen >= 3u ? pd->quotedLen - 3u : 0u;
                 if (!js_write_sv(s, sv, rawKey, rawKeyLen)) { s->depth--; js_pop_stack(s); return 0; }
+                dst = s->buf + s->len;
+                limit = s->buf + s->cap;
             }
             if (__builtin_expect(s->toJsonCalls != seenToJson, 0)) {
                 seenToJson = s->toJsonCalls;
@@ -2414,10 +2868,22 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
             }
         }
 
+        if (__builtin_expect(dst < limit, 1)) {
+            *dst++ = '}';
+            s->len = (size_t)(dst - s->buf);
+            s->depth--;
+            js_pop_stack(s);
+            return 1;
+        }
+        s->len = (size_t)(dst - s->buf);
         s->depth--;
         js_pop_stack(s);
         return js_putc(s, '}');
     }
+
+    if (!js_putc(s, '{')) { js_pop_stack(s); return 0; }
+    s->depth++;
+    uint8_t wroteAny = 0;
 
     for (uint32_t i = 0; i < propCount; i++) {
         /* Re-fetch obj in case a nested toJSON() ran GC */

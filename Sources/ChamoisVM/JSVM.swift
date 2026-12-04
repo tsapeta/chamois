@@ -719,10 +719,12 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.nurseryPtr = heap.nurseryPtr
         statePtr.pointee.nurseryEnd = heap.nurseryEnd
         statePtr.pointee.globalObj = globalObject.raw
+        statePtr.pointee.globalLexEnv = globalLexEnv.raw
         statePtr.pointee.objectProto = objectProto.raw
         statePtr.pointee.arrayProto = arrayProto.raw
         statePtr.pointee.functionProto = functionProto.raw
         statePtr.pointee.gcStress = heap.gcStress ? 1 : 0
+        statePtr.pointee.gcEpoch = UInt32(truncatingIfNeeded: heap.minorGCs &+ heap.majorGCs) &+ 1
         if !realms.isEmpty {
             syncRealmFunctionProtosToC()
         }
@@ -5645,6 +5647,23 @@ public final class JSVM: GCRootVisitor {
         )
     }
 
+    func recordGlobalLexPIC(ic: UnsafeMutablePointer<ChPic4>, atomId: UInt32) {
+        guard !globalLexEnv.isNull else { return }
+        let obj = heap.rawPtr(globalLexEnv).load(as: ChObjectCell.self)
+        let shapeId = obj.header.extra
+        guard let slotU16 = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) else { return }
+        let slot = Int(slotU16)
+        let inlineCap = Int(obj.header.aux)
+        let epoch = statePtr.pointee.picEpoch
+        if slot < inlineCap {
+            let ke = (epoch << 8) | (CH_PIC_GLOBAL_LEX_INLINE & 0xff)
+            ic.pointee.entries.0 = ChPicEntry(shapeId: shapeId, aux: 0, slot: UInt32(slot), kindEpoch: ke)
+        } else {
+            let ke = (epoch << 8) | (CH_PIC_GLOBAL_LEX_OVERFLOW & 0xff)
+            ic.pointee.entries.0 = ChPicEntry(shapeId: shapeId, aux: 0, slot: UInt32(slot - inlineCap), kindEpoch: ke)
+        }
+    }
+
     private func recordPIC(ic: UnsafeMutablePointer<ChPic4>, shapeId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32) {
         let epoch = statePtr.pointee.picEpoch
         let ke = (epoch << 8) | (kind & 0xff)
@@ -5684,6 +5703,9 @@ public final class JSVM: GCRootVisitor {
     public func getGlobal(_ name: String) -> JSValue {
         withBoundary {
             let atom = internAtom(name)
+            if !globalLexAtoms.isEmpty && globalLexAtoms.contains(atom) && !globalLexTDZ.contains(atom) {
+                return getProperty(.object(globalLexEnv), atomId: atom)
+            }
             return getProperty(.object(globalObject), atomId: atom)
         }
     }

@@ -423,20 +423,23 @@ enum ChOpcode {
     CH_OP_LOAD_ARGUMENTS = 59, /* a = arguments object (bx=0xffff) or rest array (bx=startIdx) */
     CH_OP_BIT_NOT = 60,        /* a = ~b */
     CH_OP_DEC_REG = 61,        /* a = a - 1 (Number or BigInt) */
-    CH_OP_COUNT = 62
+    CH_OP_CALL_THIS = 62,      /* a = call(callee=b, this=b+1, argc=c); args in regs[b+2..b+1+c] */
+    CH_OP_COUNT = 63
 };
 
 /* -------------------------------------------------------------------------
  * Inline Caches (4-entry Polymorphic Inline Cache)
  * ------------------------------------------------------------------------- */
 
-#define CH_PIC_EMPTY          0u
-#define CH_PIC_OWN_INLINE     1u
-#define CH_PIC_OWN_OVERFLOW   2u
-#define CH_PIC_PROTO_INLINE   3u
-#define CH_PIC_ADD_INLINE     4u
-#define CH_PIC_PROTO_ACCESSOR 5u
-#define CH_PIC_FAST_ACCESSOR  6u
+#define CH_PIC_EMPTY                0u
+#define CH_PIC_OWN_INLINE           1u
+#define CH_PIC_OWN_OVERFLOW         2u
+#define CH_PIC_PROTO_INLINE         3u
+#define CH_PIC_ADD_INLINE           4u
+#define CH_PIC_PROTO_ACCESSOR       5u
+#define CH_PIC_FAST_ACCESSOR        6u
+#define CH_PIC_GLOBAL_LEX_INLINE    7u
+#define CH_PIC_GLOBAL_LEX_OVERFLOW  8u
 
 typedef struct {
     uint32_t shapeId;
@@ -576,6 +579,7 @@ struct ChVmState {
     uint32_t picEpoch;
     uint32_t aotDepth;
     uint32_t globalObj;
+    uint32_t globalLexEnv;
     uint32_t objectProto;
     uint32_t arrayProto;
     uint32_t functionProto;
@@ -631,7 +635,7 @@ struct ChVmState {
     int32_t (*jsiHostObjSetFast)(struct ChVmState *vm, void *ctx, uint32_t atomId, uint64_t val);
     uint32_t *allFunctionProtos;
     uint32_t allFunctionProtoCount;
-    uint32_t padFnProtos;
+    uint32_t gcEpoch;
     ChSlowOps ops;
 };
 
@@ -1170,34 +1174,119 @@ static inline int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
     return 0;
 }
 
-/* Specialized fast paths for GET_GLOBAL / SET_GLOBAL (globalObj is always a non-frozen old-gen ChObjectCell) */
-static inline int ch_pic_get_global_fast(const uint8_t *cage, uint32_t epoch, uint32_t globalOff, const ChPic4 *ic, uint64_t *outVal) {
-    uint32_t shapeId;
-    memcpy(&shapeId, cage + globalOff + offsetof(ChCellHeader, extra), 4);
+/* Specialized fast paths for GET_GLOBAL / SET_GLOBAL (globalObj and globalLexEnv are non-frozen old-gen ChObjectCells) */
+static inline int ch_pic_get_global_fast(const uint8_t *cage, uint32_t epoch, uint32_t globalOff, uint32_t globalLexOff, const ChPic4 *ic, uint64_t *outVal) {
     const ChPicEntry *e0 = &ic->entries[0];
-    if (__builtin_expect(e0->shapeId == shapeId && e0->kindEpoch == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
-        uint32_t sv;
-        memcpy(&sv, cage + globalOff + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
-        *outVal = ch_unpack_sv(cage, sv);
-        return 1;
+    uint32_t ke = e0->kindEpoch;
+    if (__builtin_expect((ke >> 8) != epoch, 0)) return 0;
+    uint32_t kind = ke & 0xFFu;
+    if (kind == CH_PIC_OWN_INLINE) {
+        uint32_t shapeId;
+        memcpy(&shapeId, cage + globalOff + offsetof(ChCellHeader, extra), 4);
+        if (__builtin_expect(e0->shapeId == shapeId, 1)) {
+            uint32_t sv;
+            memcpy(&sv, cage + globalOff + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+            *outVal = ch_unpack_sv(cage, sv);
+            return 1;
+        }
+        return 0;
+    }
+    if (kind == CH_PIC_GLOBAL_LEX_INLINE) {
+        if (__builtin_expect(globalLexOff == 0, 0)) return 0;
+        uint32_t shapeId;
+        memcpy(&shapeId, cage + globalLexOff + offsetof(ChCellHeader, extra), 4);
+        if (__builtin_expect(e0->shapeId == shapeId, 1)) {
+            uint32_t sv;
+            memcpy(&sv, cage + globalLexOff + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+            if (__builtin_expect(sv == CH_SV_EMPTY, 0)) return 0;
+            *outVal = ch_unpack_sv(cage, sv);
+            return 1;
+        }
+        return 0;
+    }
+    if (kind == CH_PIC_GLOBAL_LEX_OVERFLOW) {
+        if (__builtin_expect(globalLexOff == 0, 0)) return 0;
+        ChObjectCell obj;
+        memcpy(&obj, cage + globalLexOff, sizeof(obj));
+        if (__builtin_expect(e0->shapeId == obj.header.extra && obj.overflow != 0, 1)) {
+            uint32_t sv;
+            memcpy(&sv, cage + obj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)e0->slot * 4u, 4);
+            if (__builtin_expect(sv == CH_SV_EMPTY, 0)) return 0;
+            *outVal = ch_unpack_sv(cage, sv);
+            return 1;
+        }
+        return 0;
+    }
+    if (kind == CH_PIC_OWN_OVERFLOW) {
+        ChObjectCell obj;
+        memcpy(&obj, cage + globalOff, sizeof(obj));
+        if (__builtin_expect(e0->shapeId == obj.header.extra && obj.overflow != 0, 1)) {
+            uint32_t sv;
+            memcpy(&sv, cage + obj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)e0->slot * 4u, 4);
+            *outVal = ch_unpack_sv(cage, sv);
+            return 1;
+        }
+        return 0;
     }
     return 0;
 }
 
 static inline int ch_pic_set_global_fast(ChVmState *vm, uint32_t epoch, uint64_t val, const ChPic4 *ic) {
-    uint32_t off = vm->globalObj;
-    uint8_t *cage = vm->cageBase;
-    ChCellHeader hdr;
-    memcpy(&hdr, cage + off, sizeof(hdr));
     const ChPicEntry *e0 = &ic->entries[0];
-    if (__builtin_expect(e0->shapeId == hdr.extra && e0->kindEpoch == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
-        uint32_t sv;
-        if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
-        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
-        if (__builtin_expect(!(hdr.flags & CH_FLAG_REMEMBERED) && ch_sv_is_ptr(sv), 0)) {
-            vm->ops.writeBarrier(vm, off, sv);
+    uint32_t ke = e0->kindEpoch;
+    if (__builtin_expect((ke >> 8) != epoch, 0)) return 0;
+    uint32_t kind = ke & 0xFFu;
+    uint8_t *cage = vm->cageBase;
+    if (kind == CH_PIC_OWN_INLINE) {
+        uint32_t off = vm->globalObj;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        if (__builtin_expect(e0->shapeId == hdr.extra, 1)) {
+            uint32_t sv;
+            if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
+            memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
+            if (__builtin_expect(!(hdr.flags & CH_FLAG_REMEMBERED) && ch_sv_is_ptr(sv), 0)) {
+                vm->ops.writeBarrier(vm, off, sv);
+            }
+            return 1;
         }
-        return 1;
+        return 0;
+    }
+    if (kind == CH_PIC_GLOBAL_LEX_INLINE) {
+        uint32_t off = vm->globalLexEnv;
+        if (__builtin_expect(off == 0, 0)) return 0;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        if (__builtin_expect(e0->shapeId == hdr.extra, 1)) {
+            uint32_t oldSv;
+            memcpy(&oldSv, cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+            if (__builtin_expect(oldSv == CH_SV_EMPTY, 0)) return 0;
+            uint32_t sv;
+            if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
+            memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
+            if (__builtin_expect(!(hdr.flags & CH_FLAG_REMEMBERED) && ch_sv_is_ptr(sv), 0)) {
+                vm->ops.writeBarrier(vm, off, sv);
+            }
+            return 1;
+        }
+        return 0;
+    }
+    if (kind == CH_PIC_GLOBAL_LEX_OVERFLOW) {
+        uint32_t off = vm->globalLexEnv;
+        if (__builtin_expect(off == 0, 0)) return 0;
+        ChObjectCell obj;
+        memcpy(&obj, cage + off, sizeof(obj));
+        if (__builtin_expect(e0->shapeId == obj.header.extra && obj.overflow != 0, 1)) {
+            uint32_t oldSv;
+            memcpy(&oldSv, cage + obj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)e0->slot * 4u, 4);
+            if (__builtin_expect(oldSv == CH_SV_EMPTY, 0)) return 0;
+            uint32_t sv;
+            if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
+            memcpy(cage + obj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)e0->slot * 4u, &sv, 4);
+            ch_check_write_barrier(vm, obj.overflow, sv);
+            return 1;
+        }
+        return 0;
     }
     return 0;
 }

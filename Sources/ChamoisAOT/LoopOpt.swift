@@ -984,7 +984,7 @@ enum LoopOpt {
 
     // MARK: - C11 Emission for Specialized Loops
 
-    static func emitSpecializedLoop(_ loop: SpecializedLoop, curFnId: Int, prefix: String, into out: inout String) {
+    static func emitSpecializedLoop(_ loop: SpecializedLoop, curFnId: Int, prefix: String, fnConsts: [Double] = [], into out: inout String) {
         switch loop {
         case .pureNumeric(let topPc, let afterPc, let header, let condReg, let body, let liveIn, let written):
             let allRegs = Array(Set(liveIn + written + [condReg])).sorted()
@@ -1029,12 +1029,12 @@ enum LoopOpt {
                 }
                 out += "            for (;;) {\n"
                 for ins in header.dropLast() {
-                    emitUnboxedInt64Inst(ins, into: &out, indent: "                ")
+                    emitUnboxedInt64Inst(ins, fnConsts: fnConsts, into: &out, indent: "                ")
                 }
                 let cmp = header.last!
                 out += "                if (!(_i\(cmp.b) < _i\(cmp.c))) break;\n"
                 for ins in body {
-                    emitUnboxedInt64Inst(ins, into: &out, indent: "                ")
+                    emitUnboxedInt64Inst(ins, fnConsts: fnConsts, into: &out, indent: "                ")
                 }
                 out += "            }\n"
                 for r in written {
@@ -1080,9 +1080,8 @@ enum LoopOpt {
             let needLimitRegCheck = (limitConst == nil && !limitIsArrLength)
             out += "    if (__builtin_expect(!vm->hasFuelLimit && ch_is_number(r\(counterReg)) && ch_is_number(r\(accReg))\(needLimitRegCheck ? " && ch_is_number(r\(limitReg))" : ""), 1)) {\n"
             if let gIC = arrGlobalIC {
-                out += "        uint64_t _arrV = CH_ETAG_UNDEFINED; uint32_t _gAcc = 0;\n"
-                out += "        uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
-                out += "        if (__builtin_expect(ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _gObj, &ics[\(gIC)], &_arrV, &_gAcc) == 1 && ch_is_object(_arrV), 1)) {\n"
+                out += "        uint64_t _arrV = CH_ETAG_UNDEFINED;\n"
+                out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_is_object(_arrV), 1)) {\n"
             } else {
                 out += "        uint64_t _arrV = r\(arrReg);\n"
                 out += "        if (__builtin_expect(ch_is_object(_arrV), 1)) {\n"
@@ -1142,9 +1141,8 @@ enum LoopOpt {
             out += "    /* Specialized hoisted object-array PIC loop @pc \(topPc) */\n"
             out += "    if (__builtin_expect(!vm->hasFuelLimit && ch_is_number(r\(counterReg)) && ch_is_number(r\(accReg))\(limitReg != nil ? " && ch_is_number(r\(limitReg!))" : ""), 1)) {\n"
             if let gIC = arrGlobalIC {
-                out += "        uint64_t _arrV = CH_ETAG_UNDEFINED; uint32_t _gAcc = 0;\n"
-                out += "        uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
-                out += "        if (__builtin_expect(ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _gObj, &ics[\(gIC)], &_arrV, &_gAcc) == 1 && ch_is_object(_arrV), 1)) {\n"
+                out += "        uint64_t _arrV = CH_ETAG_UNDEFINED;\n"
+                out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_is_object(_arrV), 1)) {\n"
             } else {
                 out += "        uint64_t _arrV = r\(arrReg);\n"
                 out += "        if (__builtin_expect(ch_is_object(_arrV), 1)) {\n"
@@ -1206,8 +1204,7 @@ enum LoopOpt {
             out += "    if (__builtin_expect(\(condCheck), 1)) {\n"
             out += "        uint64_t _baseV = CH_ETAG_UNDEFINED;\n"
             if let gIC = calleeGlobalIC {
-                out += "        uint32_t _gAcc = 0; uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
-                out += "        if (__builtin_expect(ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _gObj, &ics[\(gIC)], &_baseV, &_gAcc) == 1, 1)) {\n"
+                out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_baseV), 1)) {\n"
             } else {
                 out += "        _baseV = r\(callInst.b);\n"
                 out += "        if (1) {\n"
@@ -1267,11 +1264,11 @@ enum LoopOpt {
                     }
                     out += "                        for (;;) {\n"
                     for ins in header.dropLast() {
-                        emitUnboxedInt64Inst(ins, into: &out, indent: "                            ")
+                        emitUnboxedInt64Inst(ins, fnConsts: fnConsts, into: &out, indent: "                            ")
                     }
-                    out += "                            if (!(_i\(cmp.b) < _i\(cmp.c))) break;\n"
+                    out += "                            if (!(_i\(cmp.b) \(cmpOp) _i\(cmp.c))) break;\n"
                     for ins in preCall {
-                        emitUnboxedInt64Inst(ins, into: &out, indent: "                            ")
+                        emitUnboxedInt64Inst(ins, fnConsts: fnConsts, into: &out, indent: "                            ")
                     }
                     out += "                            {\n"
                     for lr in 0..<spec.numRegs {
@@ -1303,7 +1300,7 @@ enum LoopOpt {
                     out += "                                _i\(callInst.a) = _li\(i64Leaf.retReg);\n"
                     out += "                            }\n"
                     for ins in postCall {
-                        emitUnboxedInt64Inst(ins, into: &out, indent: "                            ")
+                        emitUnboxedInt64Inst(ins, fnConsts: fnConsts, into: &out, indent: "                            ")
                     }
                     out += "                        }\n"
                     for r in written {
@@ -1352,22 +1349,20 @@ enum LoopOpt {
             let needLimitReg = (limitConst == nil && !limitIsArrLength)
             out += "    /* Specialized hoisted array-element InlineLeaf loop (with fused-shape dispatch) @pc \(topPc) */\n"
             out += "    if (__builtin_expect(!vm->hasFuelLimit && ch_is_number(r\(counterReg)) && ch_is_number(r\(accReg))\(needLimitReg ? " && ch_is_number(r\(limitReg))" : ""), 1)) {\n"
-            out += "        uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
-            out += "        uint32_t _gAcc = 0; (void)_gObj; (void)_gAcc;\n"
             if let aIC = arrGlobalIC {
                 out += "        uint64_t _arrV = CH_ETAG_UNDEFINED;\n"
-                out += "        int _arrOk = (ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _gObj, &ics[\(aIC)], &_arrV, &_gAcc) == 1 && ch_is_object(_arrV));\n"
+                out += "        int _arrOk = (ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(aIC)], &_arrV) && ch_is_object(_arrV));\n"
             } else {
                 out += "        uint64_t _arrV = r\(arrReg);\n"
                 out += "        int _arrOk = ch_is_object(_arrV);\n"
             }
             if let lIC = lengthGlobalIC {
                 out += "        uint64_t _lenArrV = CH_ETAG_UNDEFINED;\n"
-                out += "        if (_arrOk) _arrOk = (ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _gObj, &ics[\(lIC)], &_lenArrV, &_gAcc) == 1 && _lenArrV == _arrV);\n"
+                out += "        if (_arrOk) _arrOk = (ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(lIC)], &_lenArrV) && _lenArrV == _arrV);\n"
             }
             if let fIC = fnGlobalIC {
                 out += "        uint64_t _fnV = CH_ETAG_UNDEFINED;\n"
-                out += "        int _fnOk = _arrOk && (ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _gObj, &ics[\(fIC)], &_fnV, &_gAcc) == 1 && ch_is_closure(_fnV));\n"
+                out += "        int _fnOk = _arrOk && (ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(fIC)], &_fnV) && ch_is_closure(_fnV));\n"
             } else {
                 out += "        uint64_t _fnV = r\(fnReg);\n"
                 out += "        int _fnOk = _arrOk && ch_is_closure(_fnV);\n"
@@ -1425,107 +1420,125 @@ enum LoopOpt {
                     out += "                            int _bailed = 0;\n"
                     out += "                            const double *_lconsts = _cfm->consts; (void)_lconsts;\n"
                     if fused.canUseSmiInt64 {
-                        // Fast SMI int64 loop (100% IEEE-754 exact: bounds each SMI to [-32768, 32767] and count <= 250_000)
-                        let smiTagCheck = (0..<kCount).map { "((_psv\($0) & 7u) ^ 3u)" }.joined(separator: " | ")
-                        let smiRangeCheck = (0..<kCount).map { "(uint32_t)(_iv\($0) + 32768)" }.joined(separator: " | ")
+                        // Fast SMI int64 loop: single bitwise check verifies BOTH CH_STAG_SMI (tag==3) AND signed range [-32768, 32767]
+                        let makeSmiCheck: (String) -> String = { pfx in
+                            let terms = (0..<kCount).map { "((\(pfx)\($0) + 0x40000u) ^ 3u)" }.joined(separator: " | ")
+                            return "((\(terms)) & ~0x7FFF8u)"
+                        }
+                        let smiCombinedCheck = makeSmiCheck("_psv")
+                        let smiUnrollCheck: String = {
+                            let t0 = (0..<kCount).map { "((_psvA\($0) + 0x40000u) ^ 3u)" }
+                            let t1 = (0..<kCount).map { "((_psvB\($0) + 0x40000u) ^ 3u)" }
+                            return "((\((t0 + t1).joined(separator: " | "))) & ~0x7FFF8u)"
+                        }()
+                        let emitSmiBody: (String, String, String, String) -> String = { indent, ivPfx, liPfx, accVar in
+                            var b = ""
+                            for lr in 0..<fused.numRegs {
+                                b += "\(indent)int64_t \(liPfx)\(lr) = 0; (void)\(liPfx)\(lr);\n"
+                            }
+                            for lins in fused.insts {
+                                switch lins.op {
+                                case UInt32(CH_OP_GET_PROP.rawValue):
+                                    let pk = fused.instToPropIdx[lins.pc]!
+                                    b += "\(indent)\(liPfx)\(lins.a) = (int64_t)\(ivPfx)\(pk);\n"
+                                case UInt32(CH_OP_LOAD_INT.rawValue):
+                                    b += "\(indent)\(liPfx)\(lins.a) = (int64_t)\(lins.sbx);\n"
+                                case UInt32(CH_OP_MOVE.rawValue):
+                                    if lins.a != lins.b && lins.b != 0 { b += "\(indent)\(liPfx)\(lins.a) = \(liPfx)\(lins.b);\n" }
+                                case UInt32(CH_OP_ADD.rawValue):
+                                    b += "\(indent)\(liPfx)\(lins.a) = \(liPfx)\(lins.b) + \(liPfx)\(lins.c);\n"
+                                case UInt32(CH_OP_SUB.rawValue):
+                                    b += "\(indent)\(liPfx)\(lins.a) = \(liPfx)\(lins.b) - \(liPfx)\(lins.c);\n"
+                                case UInt32(CH_OP_MUL.rawValue):
+                                    b += "\(indent)\(liPfx)\(lins.a) = \(liPfx)\(lins.b) * \(liPfx)\(lins.c);\n"
+                                case UInt32(CH_OP_NEG.rawValue):
+                                    b += "\(indent)\(liPfx)\(lins.a) = -\(liPfx)\(lins.b);\n"
+                                case UInt32(CH_OP_RET.rawValue):
+                                    b += "\(indent)\(accVar) += \(liPfx)\(lins.a);\n"
+                                default: break
+                                }
+                            }
+                            return b
+                        }
                         out += "                            if (__builtin_expect(_end - _start <= 250000u && fabs(_dsum) <= 1e14, 1)) {\n"
                         out += "                                int64_t _isum = 0;\n"
                         out += "                                if (_nSh == 1) {\n"
                         out += "                                    uint32_t _msh = _fShape[0];\n"
+                        out += "                                    uint64_t _expH64 = (uint64_t)CH_CELL_OBJECT | ((uint64_t)_msh << 32);\n"
                         for pk in 0..<kCount {
-                            out += "                                    uint32_t _ms\(pk) = _fSlot[0][\(pk)];\n"
+                            out += "                                    const uint8_t *_pBase\(pk) = cage + sizeof(ChObjectCell) + (size_t)_fSlot[0][\(pk)] * 4u;\n"
                         }
-                        out += "                                    for (; _i < _end; _i++) {\n"
-                        out += "                                        uint32_t _esv = _svs[_i];\n"
-                        out += "                                        if (__builtin_expect((_esv & CH_STAG_MASK) != CH_STAG_OBJECT, 0)) { _bailed = 1; break; }\n"
-                        out += "                                        uint32_t _ooff = _esv & ~7u;\n"
-                        out += "                                        ChCellHeader _ohdr; memcpy(&_ohdr, cage + _ooff, sizeof(_ohdr));\n"
-                        out += "                                        if (__builtin_expect(_ohdr.kind != CH_CELL_OBJECT || _ohdr.extra != _msh, 0)) { _bailed = 1; break; }\n"
-                        out += "                                        const uint32_t *_oslots = (const uint32_t *)(cage + _ooff + sizeof(ChObjectCell));\n"
+                        out += "                                    int64_t _isum0 = 0, _isum1 = 0;\n"
+                        out += "                                    for (; _i + 1u < _end; _i += 2u) {\n"
+                        out += "                                        uint64_t _esv01; memcpy(&_esv01, &_svs[_i], 8u);\n"
+                        out += "                                        if (__builtin_expect((_esv01 & UINT64_C(0x0000000700000007)) != 0ULL, 0)) { _bailed = 1; break; }\n"
+                        out += "                                        uint32_t _oA = (uint32_t)_esv01;\n"
+                        out += "                                        uint32_t _oB = (uint32_t)(_esv01 >> 32);\n"
+                        out += "                                        uint64_t _hA, _hB;\n"
+                        out += "                                        memcpy(&_hA, cage + _oA, 8u);\n"
+                        out += "                                        memcpy(&_hB, cage + _oB, 8u);\n"
+                        out += "                                        if (__builtin_expect(((((_hA ^ _expH64) | (_hB ^ _expH64)) & UINT64_C(0xFFFFFFFF000000FF)) != 0ULL), 0)) { _bailed = 1; break; }\n"
                         for pk in 0..<kCount {
-                            out += "                                        uint32_t _psv\(pk) = _oslots[_ms\(pk)];\n"
+                            out += "                                        uint32_t _psvA\(pk), _psvB\(pk); memcpy(&_psvA\(pk), _pBase\(pk) + _oA, 4u); memcpy(&_psvB\(pk), _pBase\(pk) + _oB, 4u);\n"
                         }
-                        out += "                                        if (__builtin_expect((\(smiTagCheck)) != 0u, 0)) { _bailed = 1; break; }\n"
+                        out += "                                        if (__builtin_expect(\(smiUnrollCheck) != 0u, 0)) { _bailed = 1; break; }\n"
                         for pk in 0..<kCount {
-                            out += "                                        int32_t _iv\(pk) = (int32_t)_psv\(pk) >> 3;\n"
+                            out += "                                        int32_t _ivA\(pk) = (int32_t)_psvA\(pk) >> 3;\n"
+                            out += "                                        int32_t _ivB\(pk) = (int32_t)_psvB\(pk) >> 3;\n"
                         }
-                        out += "                                        if (__builtin_expect((\(smiRangeCheck)) >= 65536u, 0)) { _bailed = 1; break; }\n"
-                        for lr in 0..<fused.numRegs {
-                            out += "                                        int64_t _li\(lr) = 0; (void)_li\(lr);\n"
+                        out += emitSmiBody("                                        ", "_ivA", "_liA", "_isum0")
+                        out += emitSmiBody("                                        ", "_ivB", "_liB", "_isum1")
+                        out += "                                    }\n"
+                        out += "                                    _isum = _isum0 + _isum1;\n"
+                        out += "                                    if (!_bailed) {\n"
+                        out += "                                        for (; _i < _end; _i++) {\n"
+                        out += "                                            uint32_t _esv = _svs[_i];\n"
+                        out += "                                            if (__builtin_expect((_esv & CH_STAG_MASK) != CH_STAG_OBJECT, 0)) { _bailed = 1; break; }\n"
+                        out += "                                            uint64_t _h64; memcpy(&_h64, cage + _esv, 8u);\n"
+                        out += "                                            if (__builtin_expect(((_h64 ^ _expH64) & UINT64_C(0xFFFFFFFF000000FF)) != 0ULL, 0)) { _bailed = 1; break; }\n"
+                        for pk in 0..<kCount {
+                            out += "                                            uint32_t _psv\(pk); memcpy(&_psv\(pk), _pBase\(pk) + _esv, 4u);\n"
                         }
-                        for lins in fused.insts {
-                            switch lins.op {
-                            case UInt32(CH_OP_GET_PROP.rawValue):
-                                let pk = fused.instToPropIdx[lins.pc]!
-                                out += "                                        _li\(lins.a) = (int64_t)_iv\(pk);\n"
-                            case UInt32(CH_OP_LOAD_INT.rawValue):
-                                out += "                                        _li\(lins.a) = (int64_t)\(lins.sbx);\n"
-                            case UInt32(CH_OP_MOVE.rawValue):
-                                if lins.a != lins.b && lins.b != 0 { out += "                                        _li\(lins.a) = _li\(lins.b);\n" }
-                            case UInt32(CH_OP_ADD.rawValue):
-                                out += "                                        _li\(lins.a) = _li\(lins.b) + _li\(lins.c);\n"
-                            case UInt32(CH_OP_SUB.rawValue):
-                                out += "                                        _li\(lins.a) = _li\(lins.b) - _li\(lins.c);\n"
-                            case UInt32(CH_OP_MUL.rawValue):
-                                out += "                                        _li\(lins.a) = _li\(lins.b) * _li\(lins.c);\n"
-                            case UInt32(CH_OP_NEG.rawValue):
-                                out += "                                        _li\(lins.a) = -_li\(lins.b);\n"
-                            case UInt32(CH_OP_RET.rawValue):
-                                out += "                                        _isum += _li\(lins.a);\n"
-                            default: break
-                            }
+                        out += "                                            if (__builtin_expect(\(smiCombinedCheck) != 0u, 0)) { _bailed = 1; break; }\n"
+                        for pk in 0..<kCount {
+                            out += "                                            int32_t _iv\(pk) = (int32_t)_psv\(pk) >> 3;\n"
                         }
+                        out += emitSmiBody("                                            ", "_iv", "_li", "_isum")
+                        out += "                                        }\n"
                         out += "                                    }\n"
                         out += "                                } else {\n"
                         out += "                                    uint32_t _sh0 = _fShape[0], _sh1 = _nSh > 1 ? _fShape[1] : 0xffffffffu;\n"
                         out += "                                    uint32_t _sh2 = _nSh > 2 ? _fShape[2] : 0xffffffffu, _sh3 = _nSh > 3 ? _fShape[3] : 0xffffffffu;\n"
+                        out += "                                    const uint8_t *_slotsBase = cage + sizeof(ChObjectCell);\n"
+                        for s in 0..<4 {
+                            for pk in 0..<kCount {
+                                out += "                                    uint32_t _s\(s)_\(pk) = (_nSh > \(s)) ? (uint32_t)_fSlot[\(s)][\(pk)] : 0u;\n"
+                            }
+                        }
                         out += "                                    for (; _i < _end; _i++) {\n"
                         out += "                                        uint32_t _esv = _svs[_i];\n"
                         out += "                                        if (__builtin_expect((_esv & CH_STAG_MASK) != CH_STAG_OBJECT, 0)) { _bailed = 1; break; }\n"
-                        out += "                                        uint32_t _ooff = _esv & ~7u;\n"
-                        out += "                                        ChCellHeader _ohdr; memcpy(&_ohdr, cage + _ooff, sizeof(_ohdr));\n"
-                        out += "                                        if (__builtin_expect(_ohdr.kind != CH_CELL_OBJECT, 0)) { _bailed = 1; break; }\n"
-                        out += "                                        uint32_t _osh = _ohdr.extra;\n"
-                        out += "                                        int _si;\n"
-                        out += "                                        if (_osh == _sh0) _si = 0;\n"
-                        out += "                                        else if (_osh == _sh1) _si = 1;\n"
-                        out += "                                        else if (_osh == _sh2) _si = 2;\n"
-                        out += "                                        else if (_osh == _sh3) _si = 3;\n"
-                        out += "                                        else { _bailed = 1; break; }\n"
-                        out += "                                        const uint32_t *_oslots = (const uint32_t *)(cage + _ooff + sizeof(ChObjectCell));\n"
+                        out += "                                        uint64_t _h64; memcpy(&_h64, cage + _esv, 8u);\n"
+                        out += "                                        if (__builtin_expect((_h64 & 0xFFu) != CH_CELL_OBJECT, 0)) { _bailed = 1; break; }\n"
+                        out += "                                        uint32_t _osh = (uint32_t)(_h64 >> 32);\n"
+                        out += "                                        const uint32_t *_oslots = (const uint32_t *)(_slotsBase + _esv);\n"
                         for pk in 0..<kCount {
-                            out += "                                        uint32_t _psv\(pk) = _oslots[_fSlot[_si][\(pk)]];\n"
+                            out += "                                        uint32_t _psv\(pk);\n"
                         }
-                        out += "                                        if (__builtin_expect((\(smiTagCheck)) != 0u, 0)) { _bailed = 1; break; }\n"
+                        out += "                                        if (_osh == _sh0) {\n"
+                        for pk in 0..<kCount { out += "                                            _psv\(pk) = _oslots[_s0_\(pk)];\n" }
+                        out += "                                        } else if (_osh == _sh1) {\n"
+                        for pk in 0..<kCount { out += "                                            _psv\(pk) = _oslots[_s1_\(pk)];\n" }
+                        out += "                                        } else if (_osh == _sh2) {\n"
+                        for pk in 0..<kCount { out += "                                            _psv\(pk) = _oslots[_s2_\(pk)];\n" }
+                        out += "                                        } else if (_osh == _sh3) {\n"
+                        for pk in 0..<kCount { out += "                                            _psv\(pk) = _oslots[_s3_\(pk)];\n" }
+                        out += "                                        } else { _bailed = 1; break; }\n"
+                        out += "                                        if (__builtin_expect(\(smiCombinedCheck) != 0u, 0)) { _bailed = 1; break; }\n"
                         for pk in 0..<kCount {
                             out += "                                        int32_t _iv\(pk) = (int32_t)_psv\(pk) >> 3;\n"
                         }
-                        out += "                                        if (__builtin_expect((\(smiRangeCheck)) >= 65536u, 0)) { _bailed = 1; break; }\n"
-                        for lr in 0..<fused.numRegs {
-                            out += "                                        int64_t _li\(lr) = 0; (void)_li\(lr);\n"
-                        }
-                        for lins in fused.insts {
-                            switch lins.op {
-                            case UInt32(CH_OP_GET_PROP.rawValue):
-                                let pk = fused.instToPropIdx[lins.pc]!
-                                out += "                                        _li\(lins.a) = (int64_t)_iv\(pk);\n"
-                            case UInt32(CH_OP_LOAD_INT.rawValue):
-                                out += "                                        _li\(lins.a) = (int64_t)\(lins.sbx);\n"
-                            case UInt32(CH_OP_MOVE.rawValue):
-                                if lins.a != lins.b && lins.b != 0 { out += "                                        _li\(lins.a) = _li\(lins.b);\n" }
-                            case UInt32(CH_OP_ADD.rawValue):
-                                out += "                                        _li\(lins.a) = _li\(lins.b) + _li\(lins.c);\n"
-                            case UInt32(CH_OP_SUB.rawValue):
-                                out += "                                        _li\(lins.a) = _li\(lins.b) - _li\(lins.c);\n"
-                            case UInt32(CH_OP_MUL.rawValue):
-                                out += "                                        _li\(lins.a) = _li\(lins.b) * _li\(lins.c);\n"
-                            case UInt32(CH_OP_NEG.rawValue):
-                                out += "                                        _li\(lins.a) = -_li\(lins.b);\n"
-                            case UInt32(CH_OP_RET.rawValue):
-                                out += "                                        _isum += _li\(lins.a);\n"
-                            default: break
-                            }
-                        }
+                        out += emitSmiBody("                                        ", "_iv", "_li", "_isum")
                         out += "                                    }\n"
                         out += "                                }\n"
                         out += "                                _dsum += (double)_isum;\n"
@@ -1621,9 +1634,16 @@ enum LoopOpt {
         }
     }
 
-    private static func emitUnboxedInt64Inst(_ ins: DecodedInst, into out: inout String, indent: String) {
+    private static func emitUnboxedInt64Inst(_ ins: DecodedInst, fnConsts: [Double] = [], into out: inout String, indent: String) {
         switch ins.op {
         case UInt32(CH_OP_LOAD_CONST.rawValue):
+            if ins.bx < fnConsts.count {
+                let d = fnConsts[ins.bx]
+                if d.isFinite && d >= -100_000_000.0 && d <= 100_000_000.0 && Double(Int32(d)) == d {
+                    out += "\(indent)_i\(ins.a) = \(Int64(Int32(d)))LL;\n"
+                    return
+                }
+            }
             out += "\(indent)_i\(ins.a) = (int64_t)(int32_t)consts[\(ins.bx)];\n"
         case UInt32(CH_OP_LOAD_INT.rawValue):
             out += "\(indent)_i\(ins.a) = (int64_t)\(ins.sbx);\n"

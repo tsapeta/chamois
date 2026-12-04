@@ -3072,7 +3072,7 @@ extension JSVM {
                     if constNames.contains(name) {
                         vm.globalLexConsts.insert(atom)
                     }
-                    try vm.defineOwnProperty(.object(vm.globalLexEnv), atomId: atom, value: .undefined, attrs: .defaultData)
+                    try vm.defineOwnProperty(.object(vm.globalLexEnv), atomId: atom, value: .empty, attrs: .defaultData)
                 }
                 vm.invalidatePICs()
             }
@@ -3141,7 +3141,8 @@ extension JSVM {
             if isConst {
                 vm.globalLexConsts.insert(atom)
             }
-            try vm.defineOwnProperty(.object(vm.globalLexEnv), atomId: atom, value: vm.tempRoot(at: valIdx), attrs: .defaultData)
+            let lexAttrs: PropAttrs = isConst ? [.enumerable] : .defaultData
+            try vm.defineOwnProperty(.object(vm.globalLexEnv), atomId: atom, value: vm.tempRoot(at: valIdx), attrs: lexAttrs)
             vm.invalidatePICs()
             return .undefined
         })

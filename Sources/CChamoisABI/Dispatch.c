@@ -170,10 +170,11 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_OP_LOAD_ARGUMENTS] = &&L_load_arguments,
         [CH_OP_BIT_NOT] = &&L_bit_not,
         [CH_OP_DEC_REG] = &&L_dec_reg,
+        [CH_OP_CALL_THIS] = &&L_call_this,
     };
 
     uint32_t w;
-    uint8_t callDst = 0, callReg = 0, callArgc = 0;
+    uint8_t callDst = 0, callReg = 0, callArgStart = 0, callArgc = 0;
     uint64_t callCallee = CH_ETAG_UNDEFINED, callThis = CH_ETAG_UNDEFINED;
 #define DISPATCH() do { w = *ip++; goto *dispatchTable[OP_OF(w)]; } while (0)
 
@@ -975,7 +976,7 @@ L_get_global: {
     uint32_t icIdx = ext >> 16;
     uint64_t out = CH_ETAG_UNDEFINED;
     ChPic4 *ic = &ics[icIdx];
-    if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, ic, &out), 1)) {
+    if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, ic, &out), 1)) {
         regs[A_OF(w)] = out;
         DISPATCH();
     }
@@ -1019,15 +1020,26 @@ L_set_global: {
 L_call: {
     callDst = A_OF(w);
     callReg = B_OF(w);
+    callArgStart = (uint8_t)(callReg + 1u);
     callArgc = C_OF(w);
     callCallee = regs[callReg];
     callThis = CH_ETAG_UNDEFINED;
     goto L_do_call;
 }
 
+L_call_this: {
+    callDst = A_OF(w);
+    callReg = B_OF(w);
+    callArgStart = (uint8_t)(callReg + 2u);
+    callArgc = C_OF(w);
+    callCallee = regs[callReg];
+    callThis = regs[callReg + 1];
+    goto L_do_call;
+}
+
 L_do_call: {
     uint8_t dst = callDst;
-    uint8_t calleeReg = callReg;
+    uint8_t argStart = callArgStart;
     uint8_t argc = callArgc;
     uint64_t callee = callCallee;
     uint64_t thisVal = callThis;
@@ -1062,7 +1074,7 @@ L_do_call: {
         }
         uint32_t copyCount = argc < cfm->numRegs ? argc : cfm->numRegs;
         for (uint32_t i = 0; i < copyCount; i++) {
-            newRegs[i] = regs[calleeReg + 1 + i];
+            newRegs[i] = regs[argStart + i];
         }
         for (uint32_t i = copyCount; i < cfm->numRegs; i++) {
             newRegs[i] = CH_ETAG_UNDEFINED;
@@ -1072,7 +1084,7 @@ L_do_call: {
         nxt->savedRegs = regs;
         nxt->savedIcs = ics;
         nxt->regs = newRegs;
-        nxt->argPtr = &regs[calleeReg + 1];
+        nxt->argPtr = &regs[argStart];
         nxt->fnId = calleeFnId;
         nxt->closure = clOff;
         nxt->thisVal = thisVal;
@@ -1121,7 +1133,7 @@ L_do_call: {
                 if (ctx != NULL) {
                     ch_sync_before_slow(vm, fp, ip);
                     uint64_t out = CH_ETAG_UNDEFINED;
-                    HANDLE_STATUS(vm->jsiHostCallFast(vm, ctx, thisVal, &regs[calleeReg + 1], argc, &out));
+                    HANDLE_STATUS(vm->jsiHostCallFast(vm, ctx, thisVal, &regs[argStart], argc, &out));
                     cage = vm->cageBase;
                     fm = &vm->funcs[fp->fnId];
                     regs[dst] = out;
@@ -1135,7 +1147,7 @@ L_do_call: {
 L_call_slow:
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
-    HANDLE_STATUS(vm->ops.callNative(vm, callee, thisVal, &regs[calleeReg + 1], argc, &out));
+    HANDLE_STATUS(vm->ops.callNative(vm, callee, thisVal, &regs[argStart], argc, &out));
     cage = vm->cageBase;
     fm = &vm->funcs[fp->fnId];
     regs[dst] = out;
@@ -1148,6 +1160,7 @@ L_call_method: {
     uint32_t icIdx = ext >> 16;
     callDst = A_OF(w);
     callReg = B_OF(w); /* holds receiver `this`; args in calleeReg+1..calleeReg+argc */
+    callArgStart = (uint8_t)(callReg + 1u);
     callArgc = C_OF(w);
     callThis = regs[callReg];
     callCallee = CH_ETAG_UNDEFINED;

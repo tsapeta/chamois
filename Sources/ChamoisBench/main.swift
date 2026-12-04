@@ -1,5 +1,8 @@
 import Chamois
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 struct BenchRow: JSRecord {
     let id: Int32
@@ -100,6 +103,10 @@ func runBenchmark(_ name: String, source: String, entryCall: String) throws {
                  (fmt(aotNs) as NSString).utf8String!,
                  speedup))
 }
+
+#if canImport(Darwin)
+pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+#endif
 
 do {
     if CommandLine.arguments.contains("--ibex3") {

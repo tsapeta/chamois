@@ -528,6 +528,9 @@ extension JSVM {
                         throw VMError.jsException("ReferenceError: Cannot access '\(vm.atomName(atomId))' before initialization")
                     }
                     let val = try vm.getPropertyThrowing(.object(vm.globalLexEnv), atomId: atomId, ic: nil)
+                    if let ic = ic {
+                        vm.recordGlobalLexPIC(ic: ic, atomId: atomId)
+                    }
                     vm.syncToC()
                     outVal!.pointee = val.raw
                     return CH_DISPATCH_OK
@@ -559,6 +562,9 @@ extension JSVM {
                         throw VMError.jsException("TypeError: Assignment to constant variable.")
                     }
                     try vm.setProperty(.object(vm.globalLexEnv), atomId: atomId, value: JSValue(raw: valRaw), ic: nil, strict: true)
+                    if let ic = ic {
+                        vm.recordGlobalLexPIC(ic: ic, atomId: atomId)
+                    }
                     vm.syncToC()
                     return CH_DISPATCH_OK
                 }

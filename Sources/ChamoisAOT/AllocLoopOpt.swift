@@ -163,11 +163,8 @@ enum AllocLoopOpt {
 
                 case UInt32(CH_OP_SET_GLOBAL.rawValue):
                     hasWorthwhileOp = true
-                    if let cur = globalAtoms[ins.extAtom] {
-                        globalAtoms[ins.extAtom] = (cur.repIC, true)
-                    } else {
-                        globalAtoms[ins.extAtom] = (ins.extIC, true)
-                    }
+                    // Always prefer the SET_GLOBAL IC as repIC so const/non-writable globals never enter the fast loop.
+                    globalAtoms[ins.extAtom] = (ins.extIC, true)
 
                 case UInt32(CH_OP_GET_PROP.rawValue):
                     if !seenPropICs.contains(ins.extIC) {
@@ -276,6 +273,9 @@ enum AllocLoopOpt {
                 bodyInsts: bodyInsts,
                 consts: consts,
                 fusedLiterals: fusedLiterals,
+                inlineLeaves: readOnlyLeaves,
+                upvalCells: cellRegs,
+                internalLabels: internalLabels,
                 loopCarriedSet: Set(loopCarried)
             )
 
@@ -314,7 +314,7 @@ enum AllocLoopOpt {
     }
 
     /// Exact backward bitmask liveness over `insts` (`nregs <= 24`).
-    private static func computeLiveness(
+    static func computeLiveness(
         insts: [DecodedInst],
         pcToIdx: [Int: Int],
         nregs: Int
@@ -367,6 +367,11 @@ enum AllocLoopOpt {
                  UInt32(CH_OP_CONSTRUCT.rawValue):
                 var u = bit(ins.b)
                 for k in 0..<ins.c { u |= bit(ins.b + 1 + k) }
+                useMask[i] = u
+                defMask[i] = bit(ins.a)
+            case UInt32(CH_OP_CALL_THIS.rawValue):
+                var u = bit(ins.b) | bit(ins.b + 1)
+                for k in 0..<ins.c { u |= bit(ins.b + 2 + k) }
                 useMask[i] = u
                 defMask[i] = bit(ins.a)
             default:
@@ -458,63 +463,78 @@ enum AllocLoopOpt {
         }
     }
 
+    private struct Int64UpvalLeaf {
+        let spec: InlineLeafSpec
+        let insts: [DecodedInst]
+        let retReg: Int
+    }
+
+    /// Analyze a 0-arg read-only `InlineLeafSpec` that computes a pure int64 expression from boxed upval cells
+    /// (e.g. `() => i & 1`), enabling direct register-only inlining without touching `_cage`.
+    private static func analyzeInt64UpvalLeaf(_ spec: InlineLeafSpec) -> Int64UpvalLeaf? {
+        guard !spec.allocates && spec.numParams == 0 else { return nil }
+        var cellUpvalReg: [Int: Int] = [:] // leaf reg -> upval index holding a ChUpvalCell
+        var intRegs: Set<Int> = []
+        var live: [DecodedInst] = []
+        for ins in spec.insts {
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_GET_UPVAL.rawValue):
+                cellUpvalReg[ins.a] = ins.b
+                intRegs.remove(ins.a)
+                live.append(ins)
+            case UInt32(CH_OP_LOAD_CELL.rawValue):
+                guard cellUpvalReg[ins.b] != nil else { return nil }
+                cellUpvalReg.removeValue(forKey: ins.a)
+                intRegs.insert(ins.a)
+                live.append(ins)
+            case UInt32(CH_OP_LOAD_INT.rawValue):
+                cellUpvalReg.removeValue(forKey: ins.a)
+                intRegs.insert(ins.a)
+                live.append(ins)
+            case UInt32(CH_OP_MOVE.rawValue):
+                guard intRegs.contains(ins.b) else { return nil }
+                cellUpvalReg.removeValue(forKey: ins.a)
+                intRegs.insert(ins.a)
+                live.append(ins)
+            case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+                 UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+                 UInt32(CH_OP_BIT_XOR.rawValue):
+                guard intRegs.contains(ins.b) && intRegs.contains(ins.c) else { return nil }
+                cellUpvalReg.removeValue(forKey: ins.a)
+                intRegs.insert(ins.a)
+                live.append(ins)
+            case UInt32(CH_OP_RET.rawValue):
+                guard intRegs.contains(ins.a) else { return nil }
+                return Int64UpvalLeaf(spec: spec, insts: live, retReg: ins.a)
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
     /// Find loop-carried registers (like `i` and `s`) that are ONLY written by integer-compatible
-    /// operations inside the loop (never overwritten by objects, closures, strings, or booleans).
+    /// operations inside the loop (flow-sensitive across temporary register reuse).
     private static func findLoopIntRegs(
         bodyInsts: [DecodedInst],
         consts: [Double],
         fusedLiterals: [Int: AOTEmitter.FusedLiteral],
+        inlineLeaves: [InlineLeafSpec],
+        upvalCells: Set<Int>,
+        internalLabels: Set<Int>,
         loopCarriedSet: Set<Int>
     ) -> Set<Int> {
+        var upvalLeafById: [Int: Int64UpvalLeaf] = [:]
+        for spec in inlineLeaves {
+            if let ul = analyzeInt64UpvalLeaf(spec) { upvalLeafById[spec.fnId] = ul }
+        }
+
         var disqualified: Set<Int> = []
         var candidates: Set<Int> = []
-        var moveEdges: [(dst: Int, src: Int)] = []
 
-        func checkInst(_ ins: DecodedInst) {
-            switch ins.op {
-            case UInt32(CH_OP_INC_REG.rawValue):
-                if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
-            case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
-                 UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
-                 UInt32(CH_OP_BIT_XOR.rawValue):
-                if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
-            case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue):
-                break
-            case UInt32(CH_OP_LOAD_CONST.rawValue):
-                let d = consts[ins.bx]
-                if !(d.isFinite && d == trunc(d) && abs(d) <= 1_000_000_000.0) {
-                    disqualified.insert(ins.a)
-                }
-            case UInt32(CH_OP_MOVE.rawValue):
-                moveEdges.append((dst: ins.a, src: ins.b))
-                if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
-            default:
-                // Any write from NEW_OBJECT, NEW_ARRAY, NEW_CLOSURE, GET_GLOBAL, LT, STRICT_NEQ, LOAD_IMM, LOAD_STR, etc.
-                var r: Set<Int> = []
-                var w: Set<Int> = []
-                collectRegUse(ins, read: &r, written: &w)
-                disqualified.formUnion(w)
-            }
-        }
-
-        for ins in bodyInsts {
-            if let fused = fusedLiterals[ins.pc] {
-                switch fused {
-                case .object(_, _, let objReg, _, let fields):
-                    disqualified.insert(objReg)
-                    for f in fields { for ci in f.compute { disqualified.insert(ci.a) } }
-                case .doubleArray(_, _, let arrReg, _, let elems),
-                     .svArray(_, _, let arrReg, _, let elems):
-                    disqualified.insert(arrReg)
-                    for e in elems { for ci in e.compute { disqualified.insert(ci.a) } }
-                case .closure(_, _, let dstReg, _, _, _):
-                    disqualified.insert(dstReg)
-                }
-            } else {
-                checkInst(ins)
-            }
-        }
-        // Disqualify any register used as the receiver of GET_PROP, GET_ELEM, GET_LENGTH, CALL, SET_GLOBAL, or STORE_CELL
+        // Disqualify any register used as the receiver of GET_PROP, GET_ELEM, GET_LENGTH, CALL, SET_GLOBAL, LOAD_CELL, or STORE_CELL
         for ins in bodyInsts where fusedLiterals[ins.pc] == nil {
             switch ins.op {
             case UInt32(CH_OP_GET_PROP.rawValue), UInt32(CH_OP_GET_ELEM.rawValue),
@@ -527,14 +547,116 @@ enum AllocLoopOpt {
                 break
             }
         }
-        // Propagate disqualification through MOVE edges (so `r1 = r4` is allowed only if `r4` is never written by non-int ops)
+
+        // Fixed-point flow-sensitive walk (converges in <= 3 iterations)
         var changed = true
         while changed {
             changed = false
-            for edge in moveEdges {
-                if disqualified.contains(edge.src) && !disqualified.contains(edge.dst) {
-                    disqualified.insert(edge.dst)
-                    changed = true
+            var regIsInt: Set<Int> = loopCarriedSet.subtracting(disqualified)
+            var knownCl: [Int: (fnId: Int, upvals: [Int])] = [:]
+            for (biIdx, ins) in bodyInsts.enumerated() {
+                if internalLabels.contains(ins.pc) {
+                    regIsInt = loopCarriedSet.subtracting(disqualified)
+                    knownCl.removeAll()
+                }
+                if let fused = fusedLiterals[ins.pc] {
+                    switch fused {
+                    case .object(_, _, let objReg, _, let fields):
+                        regIsInt.remove(objReg); knownCl.removeValue(forKey: objReg)
+                        if loopCarriedSet.contains(objReg) && disqualified.insert(objReg).inserted { changed = true }
+                        for f in fields {
+                            for ci in f.compute {
+                                regIsInt.remove(ci.a); knownCl.removeValue(forKey: ci.a)
+                                if loopCarriedSet.contains(ci.a) && disqualified.insert(ci.a).inserted { changed = true }
+                            }
+                        }
+                    case .doubleArray(_, _, let arrReg, _, let elems),
+                         .svArray(_, _, let arrReg, _, let elems):
+                        regIsInt.remove(arrReg); knownCl.removeValue(forKey: arrReg)
+                        if loopCarriedSet.contains(arrReg) && disqualified.insert(arrReg).inserted { changed = true }
+                        for e in elems {
+                            for ci in e.compute {
+                                regIsInt.remove(ci.a); knownCl.removeValue(forKey: ci.a)
+                                if loopCarriedSet.contains(ci.a) && disqualified.insert(ci.a).inserted { changed = true }
+                            }
+                        }
+                    case .closure(_, _, let dstReg, let fnId, _, let upvals):
+                        regIsInt.remove(dstReg)
+                        knownCl[dstReg] = (fnId, upvals.map { $0.srcReg })
+                        if loopCarriedSet.contains(dstReg) && disqualified.insert(dstReg).inserted { changed = true }
+                    }
+                    continue
+                }
+                switch ins.op {
+                case UInt32(CH_OP_INC_REG.rawValue):
+                    knownCl.removeValue(forKey: ins.a)
+                    if regIsInt.contains(ins.a) {
+                        if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
+                    } else if loopCarriedSet.contains(ins.a) && disqualified.insert(ins.a).inserted {
+                        changed = true
+                    }
+                case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue):
+                    knownCl.removeValue(forKey: ins.a)
+                    regIsInt.insert(ins.a)
+                    if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
+                case UInt32(CH_OP_GET_PROP.rawValue), UInt32(CH_OP_GET_ELEM.rawValue):
+                    knownCl.removeValue(forKey: ins.a)
+                    if isNextConsumedAsInt(bodyInsts: bodyInsts, from: biIdx + 1, reg: ins.a, internalLabels: internalLabels) {
+                        regIsInt.insert(ins.a)
+                        if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
+                    } else {
+                        regIsInt.remove(ins.a)
+                        if loopCarriedSet.contains(ins.a) && disqualified.insert(ins.a).inserted { changed = true }
+                    }
+                case UInt32(CH_OP_LOAD_CONST.rawValue):
+                    knownCl.removeValue(forKey: ins.a)
+                    let d = consts[ins.bx]
+                    if d.isFinite && d == trunc(d) && abs(d) <= 1_000_000_000.0 && !(d == 0.0 && d.sign == .minus) {
+                        regIsInt.insert(ins.a)
+                        if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
+                    } else {
+                        regIsInt.remove(ins.a)
+                        if loopCarriedSet.contains(ins.a) && disqualified.insert(ins.a).inserted { changed = true }
+                    }
+                case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+                     UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+                     UInt32(CH_OP_BIT_XOR.rawValue):
+                    knownCl.removeValue(forKey: ins.a)
+                    if regIsInt.contains(ins.b) && regIsInt.contains(ins.c) {
+                        regIsInt.insert(ins.a)
+                        if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
+                    } else {
+                        regIsInt.remove(ins.a)
+                        if loopCarriedSet.contains(ins.a) && disqualified.insert(ins.a).inserted { changed = true }
+                    }
+                case UInt32(CH_OP_MOVE.rawValue):
+                    if let kc = knownCl[ins.b] { knownCl[ins.a] = kc } else { knownCl.removeValue(forKey: ins.a) }
+                    if regIsInt.contains(ins.b) {
+                        regIsInt.insert(ins.a)
+                        if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
+                    } else {
+                        regIsInt.remove(ins.a)
+                        if loopCarriedSet.contains(ins.a) && disqualified.insert(ins.a).inserted { changed = true }
+                    }
+                case UInt32(CH_OP_CALL.rawValue):
+                    knownCl.removeValue(forKey: ins.a)
+                    if ins.c == 0, let kc = knownCl[ins.b], upvalLeafById[kc.fnId] != nil,
+                       kc.upvals.allSatisfy({ upvalCells.contains($0) }) {
+                        regIsInt.insert(ins.a)
+                        if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
+                    } else {
+                        regIsInt.remove(ins.a)
+                        if loopCarriedSet.contains(ins.a) && disqualified.insert(ins.a).inserted { changed = true }
+                    }
+                default:
+                    var r: Set<Int> = []
+                    var w: Set<Int> = []
+                    collectRegUse(ins, read: &r, written: &w)
+                    for wr in w {
+                        regIsInt.remove(wr)
+                        knownCl.removeValue(forKey: wr)
+                        if loopCarriedSet.contains(wr) && disqualified.insert(wr).inserted { changed = true }
+                    }
                 }
             }
         }
@@ -561,18 +683,29 @@ enum AllocLoopOpt {
         out += "        const uint32_t _arrProto = vm->arrayProto;\n"
         out += "        (void)_epoch; (void)_objProto; (void)_arrProto;\n"
 
-        // 1. Validate & hoist all GET_GLOBAL / SET_GLOBAL slots ONCE
+        // 1. Validate & hoist all GET_GLOBAL / SET_GLOBAL slots ONCE (supports both globalObj and globalLexEnv)
         if !loop.globals.isEmpty {
             out += "        const uint32_t _globalOff = vm->globalObj;\n"
+            out += "        const uint32_t _globalLexOff = vm->globalLexEnv;\n"
             out += "        ChCellHeader _gHdr; memcpy(&_gHdr, _cage + _globalOff, sizeof(_gHdr));\n"
             out += "        if (__builtin_expect(_gHdr.kind != CH_CELL_OBJECT || (_gHdr.flags & CH_FLAG_FROZEN), 0)) break;\n"
+            out += "        ChCellHeader _glHdr = { 0, 0, 0, 0 };\n"
+            out += "        if (_globalLexOff != 0) memcpy(&_glHdr, _cage + _globalLexOff, sizeof(_glHdr));\n"
             out += "        const uint32_t _gOwnKe = (_epoch << 8) | CH_PIC_OWN_INLINE;\n"
+            out += "        const uint32_t _gLexKe = (_epoch << 8) | CH_PIC_GLOBAL_LEX_INLINE;\n"
+            out += "        (void)_glHdr; (void)_gLexKe;\n"
             for g in loop.globals {
                 let a = g.atomId
                 out += "        const ChPicEntry *_ge_\(a) = &ics[\(g.repIC)].entries[0];\n"
-                out += "        if (__builtin_expect(_ge_\(a)->shapeId != _gHdr.extra || _ge_\(a)->kindEpoch != _gOwnKe, 0)) break;\n"
+                out += "        uint32_t _gbase_\(a) = 0;\n"
+                out += "        if (_ge_\(a)->kindEpoch == _gOwnKe && _ge_\(a)->shapeId == _gHdr.extra) {\n"
+                out += "            _gbase_\(a) = _globalOff;\n"
+                out += "        } else if (_ge_\(a)->kindEpoch == _gLexKe && _globalLexOff != 0 && _ge_\(a)->shapeId == _glHdr.extra) {\n"
+                out += "            _gbase_\(a) = _globalLexOff;\n"
+                out += "        } else { break; }\n"
                 out += "        const uint32_t _gslot_\(a) = _ge_\(a)->slot;\n"
-                out += "        uint32_t _ginitSv_\(a); memcpy(&_ginitSv_\(a), _cage + _globalOff + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, 4);\n"
+                out += "        uint32_t _ginitSv_\(a); memcpy(&_ginitSv_\(a), _cage + _gbase_\(a) + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, 4);\n"
+                out += "        if (__builtin_expect(_ginitSv_\(a) == CH_SV_EMPTY, 0)) break;\n"
                 if g.isWritten {
                     out += "        uint64_t _gv_\(a) = ch_unpack_sv(_cage, _ginitSv_\(a));\n"
                 } else {
@@ -588,6 +721,20 @@ enum AllocLoopOpt {
                     out += "            }\n"
                     out += "        }\n"
                     out += "        if (__builtin_expect(_garrData_\(a) == NULL, 0)) break;\n"
+                    // Pre-scan small read-only global string arrays (<= 16 elems) so dead-concat length loops avoid cage chasing!
+                    out += "        int _garrAllAscii_\(a) = (_garrLen_\(a) > 0u && _garrLen_\(a) <= 16u);\n"
+                    out += "        uint32_t _garrStrLen_\(a)[16];\n"
+                    out += "        if (_garrAllAscii_\(a)) {\n"
+                    out += "            for (uint32_t _gi = 0; _gi < _garrLen_\(a); _gi++) {\n"
+                    out += "                uint32_t _gsv; memcpy(&_gsv, _garrData_\(a) + (size_t)_gi * 4u, 4);\n"
+                    out += "                uint32_t _goff = _gsv & ~7u;\n"
+                    out += "                if ((_gsv & 7u) != CH_STAG_STRING || _goff == 0u) { _garrAllAscii_\(a) = 0; break; }\n"
+                    out += "                ChCellHeader _gh; memcpy(&_gh, _cage + _goff, sizeof(_gh));\n"
+                    out += "                if (!(_gh.flags & CH_FLAG_ASCII) || _gh.extra > 0x07FFFFFFu) { _garrAllAscii_\(a) = 0; break; }\n"
+                    out += "                _garrStrLen_\(a)[_gi] = _gh.extra;\n"
+                    out += "            }\n"
+                    out += "        }\n"
+                    out += "        (void)_garrAllAscii_\(a); (void)_garrStrLen_\(a);\n"
                 }
             }
         }
@@ -680,14 +827,57 @@ enum AllocLoopOpt {
             out += "            _snap_cell_\(cr) = ((uint32_t)(int32_t)_cellVal_\(cr) << 3) | CH_STAG_SMI;\n"
         }
 
+        // Pre-compute Int64UpvalLeaf table & whether EVERY CALL in the loop is provably inlined via register upval cells
+        // (if so, STORE_CELL updates to upval cells can be deferred until loop exit/bailout!).
+        var upvalLeafById: [Int: Int64UpvalLeaf] = [:]
+        for spec in loop.inlineLeaves {
+            if let ul = analyzeInt64UpvalLeaf(spec) { upvalLeafById[spec.fnId] = ul }
+        }
+        let upvalCellSet = Set(loop.upvalCells)
+        let deferUpvalCellStores: Bool = {
+            guard !loop.upvalCells.isEmpty else { return false }
+            var simCl: [Int: (fnId: Int, upvals: [Int])] = [:]
+            for ins in loop.bodyInsts {
+                if loop.internalLabels.contains(ins.pc) { simCl.removeAll() }
+                if let fused = loop.fusedLiterals[ins.pc] {
+                    switch fused {
+                    case .closure(_, _, let dstReg, let fnId, _, let upvals):
+                        simCl[dstReg] = (fnId, upvals.map { $0.srcReg })
+                    case .object(_, _, let objReg, _, _): simCl.removeValue(forKey: objReg)
+                    case .doubleArray(_, _, let arrReg, _, _), .svArray(_, _, let arrReg, _, _): simCl.removeValue(forKey: arrReg)
+                    }
+                    continue
+                }
+                if ins.op == UInt32(CH_OP_MOVE.rawValue) {
+                    if let kc = simCl[ins.b] { simCl[ins.a] = kc } else { simCl.removeValue(forKey: ins.a) }
+                } else if ins.op == UInt32(CH_OP_CALL.rawValue) {
+                    guard ins.c == 0, let kc = simCl[ins.b], upvalLeafById[kc.fnId] != nil,
+                          kc.upvals.allSatisfy({ upvalCellSet.contains($0) }) else { return false }
+                    simCl.removeValue(forKey: ins.a)
+                } else {
+                    var r: Set<Int> = []
+                    var w: Set<Int> = []
+                    collectRegUse(ins, read: &r, written: &w)
+                    for wr in w { simCl.removeValue(forKey: wr) }
+                }
+            }
+            return true
+        }()
+
         // Track basic-block integer shadows & known global-array sources for zero-overhead codegen
         var intShadow: [Int: String] = [:]
         var globalArrSource: [Int: UInt32] = [:]
         var knownAsciiStrLen: [Int: String] = [:]
+        var svShadow: [Int: String] = [:]
+        var globalStrArrElem: [Int: (gAtom: UInt32, idxVar: String)] = [:]
+        var knownClosure: [Int: (fnId: Int, upvals: [Int])] = [:]
         func resetBlockState() {
             intShadow.removeAll()
             globalArrSource.removeAll()
             knownAsciiStrLen.removeAll()
+            svShadow.removeAll()
+            globalStrArrElem.removeAll()
+            knownClosure.removeAll()
             for r in sortedIntRegs { intShadow[r] = "_ir\(r)" }
         }
         resetBlockState()
@@ -696,12 +886,18 @@ enum AllocLoopOpt {
             if let s = intShadow[reg] {
                 return "ch_f64_to_u64_nonan((double)(\(s)))"
             }
+            if let sv = svShadow[reg] {
+                return "ch_unpack_sv(_cage, \(sv))"
+            }
             return "r\(reg)"
         }
 
         func writeInt(_ reg: Int, expr: String, pc: Int) {
             globalArrSource.removeValue(forKey: reg)
             knownAsciiStrLen.removeValue(forKey: reg)
+            svShadow.removeValue(forKey: reg)
+            globalStrArrElem.removeValue(forKey: reg)
+            knownClosure.removeValue(forKey: reg)
             if loop.intRegs.contains(reg) {
                 out += "            _ir\(reg) = \(expr);\n"
                 intShadow[reg] = "_ir\(reg)"
@@ -715,6 +911,9 @@ enum AllocLoopOpt {
             intShadow.removeValue(forKey: reg)
             globalArrSource.removeValue(forKey: reg)
             knownAsciiStrLen.removeValue(forKey: reg)
+            svShadow.removeValue(forKey: reg)
+            globalStrArrElem.removeValue(forKey: reg)
+            knownClosure.removeValue(forKey: reg)
         }
 
         func emitFlushShadowForTarget(_ targetPc: Int, indent: String = "            ") {
@@ -722,6 +921,11 @@ enum AllocLoopOpt {
             for r in intShadow.keys.sorted() where !loop.intRegs.contains(r) {
                 if (liveMask & (UInt32(1) << UInt32(r))) != 0, let expr = intShadow[r] {
                     out += "\(indent)r\(r) = ch_f64_to_u64_nonan((double)(\(expr)));\n"
+                }
+            }
+            for r in svShadow.keys.sorted() {
+                if (liveMask & (UInt32(1) << UInt32(r))) != 0, let sv = svShadow[r] {
+                    out += "\(indent)r\(r) = ch_unpack_sv(_cage, \(sv));\n"
                 }
             }
         }
@@ -747,6 +951,9 @@ enum AllocLoopOpt {
                     into: &out
                 )
                 writeGeneral(dstReg)
+                if case .closure(_, _, _, let localFnId, _, let upvals) = fused {
+                    knownClosure[dstReg] = (localFnId, upvals.map { $0.srcReg })
+                }
                 idx += 1
                 continue
             }
@@ -836,10 +1043,12 @@ enum AllocLoopOpt {
                 } else {
                     let gSrc = globalArrSource[ins.b]
                     let sLen = knownAsciiStrLen[ins.b]
+                    let kCl = knownClosure[ins.b]
                     writeGeneral(ins.a)
                     out += "            r\(ins.a) = r\(ins.b);\n"
                     if let gSrc { globalArrSource[ins.a] = gSrc }
                     if let sLen { knownAsciiStrLen[ins.a] = sLen }
+                    if let kCl { knownClosure[ins.a] = kCl }
                 }
 
             case UInt32(CH_OP_INC_REG.rawValue):
@@ -903,61 +1112,113 @@ enum AllocLoopOpt {
                     knownAsciiStrLen.removeValue(forKey: ins.a)
                 } else if !loop.intRegs.contains(ins.a) && intShadow[ins.b] == nil && intShadow[ins.c] == nil {
                     // Fast inline string concat using hoisted `_nPtr` / `_nEnd` / `_cage` (zero vm->nurseryPtr traffic!)
+                    let svB = svShadow[ins.b]
+                    let svC = svShadow[ins.c]
+                    let gaB = globalStrArrElem[ins.b]
+                    let gaC = globalStrArrElem[ins.c]
                     writeGeneral(ins.a)
                     let lenVar = "_slen_\(tid)_\(ins.pc)"
-                    let preferStr = (idx + 1 < loop.bodyInsts.count &&
-                                     loop.bodyInsts[idx + 1].op == UInt32(CH_OP_GET_LENGTH.rawValue) &&
-                                     loop.bodyInsts[idx + 1].b == ins.a)
+                    let nextIns = (idx + 1 < loop.bodyInsts.count) ? loop.bodyInsts[idx + 1] : nil
+                    let preferStr = (nextIns != nil &&
+                                     nextIns!.op == UInt32(CH_OP_GET_LENGTH.rawValue) &&
+                                     nextIns!.b == ins.a)
+                    let afterLenPc = (idx + 2 < loop.bodyInsts.count) ? loop.bodyInsts[idx + 2].pc : loop.loopTopPc
+                    let liveAfterLen = loop.liveInByPc[afterLenPc] ?? 0xFFFF_FFFF
+                    let deadAfterLen = preferStr &&
+                        !loop.internalLabels.contains(nextIns!.pc) &&
+                        ((liveAfterLen & (UInt32(1) << UInt32(ins.a))) == 0 || nextIns!.a == ins.a)
                     out += "            uint32_t \(lenVar) = 0xFFFFFFFFu;\n"
-                    let strBody = """
-                                uint32_t _lo = ch_as_ptr(r\(ins.b)), _ro = ch_as_ptr(r\(ins.c));
-                                if (__builtin_expect(_lo == 0 || _ro == 0, 0)) \(bail);
-                                ChCellHeader _lh, _rh; memcpy(&_lh, _cage + _lo, sizeof(_lh)); memcpy(&_rh, _cage + _ro, sizeof(_rh));
-                                if (__builtin_expect(_lh.kind != CH_CELL_STRING_INLINE || _rh.kind != CH_CELL_STRING_INLINE, 0)) \(bail);
-                                uint32_t _ll = _lh.extra, _rl = _rh.extra, _tl = _ll + _rl;
-                                uint8_t _fl = (_lh.flags & _rh.flags) & CH_FLAG_ASCII;
-                                uint32_t _off = _nPtr;
-                                if (__builtin_expect(_tl <= 8u && _ll > 0u && _rl > 0u, 1)) {
-                                    uint32_t _next = _off + 24u;
-                                    if (__builtin_expect(_next > _nEnd, 0)) \(bail);
-                                    _nPtr = _next;
-                                    ChStringInlineCell _sh = { { CH_CELL_STRING_INLINE, _fl, 0, _tl }, 0, 0 };
-                                    uint8_t *_dst = _cage + _off;
-                                    memcpy(_dst, &_sh, sizeof(_sh));
-                                    uint64_t _wl, _wr;
-                                    memcpy(&_wl, _cage + _lo + sizeof(ChStringInlineCell), 8u);
-                                    memcpy(&_wr, _cage + _ro + sizeof(ChStringInlineCell), 8u);
-                                    uint32_t _shb = _ll * 8u;
-                                    uint64_t _w0 = (_wl & ((UINT64_C(1) << _shb) - 1u)) | (_wr << _shb);
-                                    memcpy(_dst + sizeof(ChStringInlineCell), &_w0, 8u);
-                                } else {
-                                    if (__builtin_expect(_tl > 256u, 0)) \(bail);
-                                    uint32_t _sz = (uint32_t)(((sizeof(ChStringInlineCell) + (size_t)_tl) + 7u) & ~7u);
-                                    uint32_t _next = _off + _sz;
-                                    if (__builtin_expect(_next > _nEnd, 0)) \(bail);
-                                    _nPtr = _next;
-                                    ChStringInlineCell _sh = { { CH_CELL_STRING_INLINE, _fl, 0, _tl }, 0, 0 };
-                                    uint8_t *_dst = _cage + _off;
-                                    memcpy(_dst, &_sh, sizeof(_sh));
-                                    uint8_t *_bd = _dst + sizeof(ChStringInlineCell);
-                                    if (_ll > 0) memcpy(_bd, _cage + _lo + sizeof(ChStringInlineCell), _ll);
-                                    if (_rl > 0) memcpy(_bd + _ll, _cage + _ro + sizeof(ChStringInlineCell), _rl);
-                                }
-                                r\(ins.a) = CH_PTAG_STRING | (uint64_t)_off;
-                                \(lenVar) = (_fl & CH_FLAG_ASCII) ? _tl : 0xFFFFFFFFu;
-                    """
-                    if preferStr {
-                        out += "            if (__builtin_expect(ch_is_string(r\(ins.b)) && ch_is_string(r\(ins.c)), 1)) {\n"
-                        out += strBody + "\n"
-                        out += "            } else if (ch_is_number(r\(ins.b)) && ch_is_number(r\(ins.c))) {\n"
-                        out += "                r\(ins.a) = ch_f64_to_u64(ch_u64_to_f64(r\(ins.b)) + ch_u64_to_f64(r\(ins.c)));\n"
-                        out += "            } else { \(bail); }\n"
+                    if deadAfterLen {
+                        // Allocation sinking: concatenated string register is dead immediately after GET_LENGTH.
+                        if let gaB, let gaC, let svB, let svC {
+                            out += "            if (__builtin_expect(_garrAllAscii_\(gaB.gAtom) && _garrAllAscii_\(gaC.gAtom), 1)) {\n"
+                            out += "                \(lenVar) = _garrStrLen_\(gaB.gAtom)[\(gaB.idxVar)] + _garrStrLen_\(gaC.gAtom)[\(gaC.idxVar)];\n"
+                            out += "            } else {\n"
+                            out += "                if (__builtin_expect(((((\(svB)) & 7u) ^ CH_STAG_STRING) | (((\(svC)) & 7u) ^ CH_STAG_STRING)) != 0u, 0)) \(bail);\n"
+                            out += "                uint32_t _lo = (\(svB)) & ~7u, _ro = (\(svC)) & ~7u;\n"
+                            out += "                if (__builtin_expect(_lo == 0 || _ro == 0, 0)) \(bail);\n"
+                            out += "                ChCellHeader _lh, _rh; memcpy(&_lh, _cage + _lo, sizeof(_lh)); memcpy(&_rh, _cage + _ro, sizeof(_rh));\n"
+                            out += "                if (__builtin_expect(((_lh.flags & _rh.flags) & CH_FLAG_ASCII) == 0, 0)) \(bail);\n"
+                            out += "                uint32_t _tl = _lh.extra + _rh.extra;\n"
+                            out += "                if (__builtin_expect(_tl > 0x0FFFFFFFu, 0)) \(bail);\n"
+                            out += "                \(lenVar) = _tl;\n"
+                            out += "            }\n"
+                        } else if let svB, let svC {
+                            out += "            if (__builtin_expect(((((\(svB)) & 7u) ^ CH_STAG_STRING) | (((\(svC)) & 7u) ^ CH_STAG_STRING)) != 0u, 0)) \(bail);\n"
+                            out += "            {\n"
+                            out += "                uint32_t _lo = (\(svB)) & ~7u, _ro = (\(svC)) & ~7u;\n"
+                            out += "                if (__builtin_expect(_lo == 0 || _ro == 0, 0)) \(bail);\n"
+                            out += "                ChCellHeader _lh, _rh; memcpy(&_lh, _cage + _lo, sizeof(_lh)); memcpy(&_rh, _cage + _ro, sizeof(_rh));\n"
+                            out += "                if (__builtin_expect(((_lh.flags & _rh.flags) & CH_FLAG_ASCII) == 0, 0)) \(bail);\n"
+                            out += "                uint32_t _tl = _lh.extra + _rh.extra;\n"
+                            out += "                if (__builtin_expect(_tl > 0x0FFFFFFFu, 0)) \(bail);\n"
+                            out += "                \(lenVar) = _tl;\n"
+                            out += "            }\n"
+                        } else {
+                            let rbExpr = svB.map { "ch_unpack_sv(_cage, \($0))" } ?? "r\(ins.b)"
+                            let rcExpr = svC.map { "ch_unpack_sv(_cage, \($0))" } ?? "r\(ins.c)"
+                            out += "            { uint64_t _sb = \(rbExpr), _sc = \(rcExpr);\n"
+                            out += "            if (__builtin_expect(ch_is_string(_sb) && ch_is_string(_sc), 1)) {\n"
+                            out += "                uint32_t _lo = ch_as_ptr(_sb), _ro = ch_as_ptr(_sc);\n"
+                            out += "                if (__builtin_expect(_lo == 0 || _ro == 0, 0)) \(bail);\n"
+                            out += "                ChCellHeader _lh, _rh; memcpy(&_lh, _cage + _lo, sizeof(_lh)); memcpy(&_rh, _cage + _ro, sizeof(_rh));\n"
+                            out += "                if (__builtin_expect(((_lh.flags & _rh.flags) & CH_FLAG_ASCII) == 0, 0)) \(bail);\n"
+                            out += "                uint32_t _tl = _lh.extra + _rh.extra;\n"
+                            out += "                if (__builtin_expect(_tl > 0x0FFFFFFFu, 0)) \(bail);\n"
+                            out += "                \(lenVar) = _tl;\n"
+                            out += "            } else { \(bail); } }\n"
+                        }
                     } else {
-                        out += "            if (ch_is_number(r\(ins.b)) && ch_is_number(r\(ins.c))) {\n"
-                        out += "                r\(ins.a) = ch_f64_to_u64(ch_u64_to_f64(r\(ins.b)) + ch_u64_to_f64(r\(ins.c)));\n"
-                        out += "            } else if (__builtin_expect(ch_is_string(r\(ins.b)) && ch_is_string(r\(ins.c)), 1)) {\n"
-                        out += strBody + "\n"
-                        out += "            } else { \(bail); }\n"
+                        let strBody = """
+                                    uint32_t _lo = ch_as_ptr(r\(ins.b)), _ro = ch_as_ptr(r\(ins.c));
+                                    if (__builtin_expect(_lo == 0 || _ro == 0, 0)) \(bail);
+                                    ChCellHeader _lh, _rh; memcpy(&_lh, _cage + _lo, sizeof(_lh)); memcpy(&_rh, _cage + _ro, sizeof(_rh));
+                                    if (__builtin_expect(_lh.kind != CH_CELL_STRING_INLINE || _rh.kind != CH_CELL_STRING_INLINE, 0)) \(bail);
+                                    uint32_t _ll = _lh.extra, _rl = _rh.extra, _tl = _ll + _rl;
+                                    uint8_t _fl = (_lh.flags & _rh.flags) & CH_FLAG_ASCII;
+                                    uint32_t _off = _nPtr;
+                                    if (__builtin_expect(_tl <= 8u && _ll > 0u && _rl > 0u, 1)) {
+                                        uint32_t _next = _off + 24u;
+                                        if (__builtin_expect(_next > _nEnd, 0)) \(bail);
+                                        _nPtr = _next;
+                                        ChStringInlineCell _sh = { { CH_CELL_STRING_INLINE, _fl, 0, _tl }, 0, 0 };
+                                        uint8_t *_dst = _cage + _off;
+                                        memcpy(_dst, &_sh, sizeof(_sh));
+                                        uint64_t _wl, _wr;
+                                        memcpy(&_wl, _cage + _lo + sizeof(ChStringInlineCell), 8u);
+                                        memcpy(&_wr, _cage + _ro + sizeof(ChStringInlineCell), 8u);
+                                        uint32_t _shb = _ll * 8u;
+                                        uint64_t _w0 = (_wl & ((UINT64_C(1) << _shb) - 1u)) | (_wr << _shb);
+                                        memcpy(_dst + sizeof(ChStringInlineCell), &_w0, 8u);
+                                    } else {
+                                        if (__builtin_expect(_tl > 256u, 0)) \(bail);
+                                        uint32_t _sz = (uint32_t)(((sizeof(ChStringInlineCell) + (size_t)_tl) + 7u) & ~7u);
+                                        uint32_t _next = _off + _sz;
+                                        if (__builtin_expect(_next > _nEnd, 0)) \(bail);
+                                        _nPtr = _next;
+                                        ChStringInlineCell _sh = { { CH_CELL_STRING_INLINE, _fl, 0, _tl }, 0, 0 };
+                                        uint8_t *_dst = _cage + _off;
+                                        memcpy(_dst, &_sh, sizeof(_sh));
+                                        uint8_t *_bd = _dst + sizeof(ChStringInlineCell);
+                                        if (_ll > 0) memcpy(_bd, _cage + _lo + sizeof(ChStringInlineCell), _ll);
+                                        if (_rl > 0) memcpy(_bd + _ll, _cage + _ro + sizeof(ChStringInlineCell), _rl);
+                                    }
+                                    r\(ins.a) = CH_PTAG_STRING | (uint64_t)_off;
+                                    \(lenVar) = (_fl & CH_FLAG_ASCII) ? _tl : 0xFFFFFFFFu;
+                        """
+                        if preferStr {
+                            out += "            if (__builtin_expect(ch_is_string(r\(ins.b)) && ch_is_string(r\(ins.c)), 1)) {\n"
+                            out += strBody + "\n"
+                            out += "            } else if (ch_is_number(r\(ins.b)) && ch_is_number(r\(ins.c))) {\n"
+                            out += "                r\(ins.a) = ch_f64_to_u64(ch_u64_to_f64(r\(ins.b)) + ch_u64_to_f64(r\(ins.c)));\n"
+                            out += "            } else { \(bail); }\n"
+                        } else {
+                            out += "            if (ch_is_number(r\(ins.b)) && ch_is_number(r\(ins.c))) {\n"
+                            out += "                r\(ins.a) = ch_f64_to_u64(ch_u64_to_f64(r\(ins.b)) + ch_u64_to_f64(r\(ins.c)));\n"
+                            out += "            } else if (__builtin_expect(ch_is_string(r\(ins.b)) && ch_is_string(r\(ins.c)), 1)) {\n"
+                            out += strBody + "\n"
+                            out += "            } else { \(bail); }\n"
+                        }
                     }
                     out += "            (void)\(lenVar);\n"
                     knownAsciiStrLen[ins.a] = lenVar
@@ -1142,16 +1403,35 @@ enum AllocLoopOpt {
                     idxExpr = "(int64_t)_kd_\(ins.pc)"
                 }
                 if let gAtom = globalArrSource[ins.b] {
-                    // Hoisted global PackedSV array lookup: 1 bounds check + 1 load!
+                    // Hoisted global PackedSV array lookup: 1 bounds check + 1 load (skipped when pre-scanned ASCII string table hits!)
+                    let onlyDeadStrLen = !consumedAsInt && isConsumedOnlyByDeadStrLenAdd(
+                        bodyInsts: loop.bodyInsts,
+                        from: idx + 1,
+                        reg: ins.a,
+                        internalLabels: loop.internalLabels,
+                        liveInByPc: loop.liveInByPc,
+                        loopTopPc: loop.loopTopPc
+                    )
                     out += "            uint32_t _esv_\(ins.pc) = 0;\n"
+                    out += "            uint32_t _eidx_\(ins.pc) = 0;\n"
                     out += "            {\n"
                     out += "                int64_t _ei = \(idxExpr);\n"
                     out += "                if (__builtin_expect((uint64_t)_ei >= (uint64_t)_garrLen_\(gAtom), 0)) \(bail);\n"
-                    out += "                memcpy(&_esv_\(ins.pc), _garrData_\(gAtom) + (size_t)_ei * 4u, 4);\n"
+                    out += "                _eidx_\(ins.pc) = (uint32_t)_ei;\n"
+                    if onlyDeadStrLen {
+                        out += "                if (__builtin_expect(!_garrAllAscii_\(gAtom), 0)) memcpy(&_esv_\(ins.pc), _garrData_\(gAtom) + (size_t)_ei * 4u, 4);\n"
+                    } else {
+                        out += "                memcpy(&_esv_\(ins.pc), _garrData_\(gAtom) + (size_t)_ei * 4u, 4);\n"
+                    }
                     out += "            }\n"
+                    out += "            (void)_eidx_\(ins.pc);\n"
                     if consumedAsInt {
                         out += "            if (__builtin_expect((_esv_\(ins.pc) & CH_STAG_MASK) != CH_STAG_SMI, 0)) \(bail);\n"
                         writeInt(ins.a, expr: "(int64_t)((int32_t)_esv_\(ins.pc) >> 3)", pc: ins.pc)
+                    } else if onlyDeadStrLen {
+                        writeGeneral(ins.a)
+                        svShadow[ins.a] = "_esv_\(ins.pc)"
+                        globalStrArrElem[ins.a] = (gAtom, "_eidx_\(ins.pc)")
                     } else {
                         writeGeneral(ins.a)
                         out += "            r\(ins.a) = ch_unpack_sv(_cage, _esv_\(ins.pc));\n"
@@ -1171,6 +1451,16 @@ enum AllocLoopOpt {
                     if consumedAsInt {
                         out += "            if (__builtin_expect((_esv_\(ins.pc) & CH_STAG_MASK) != CH_STAG_SMI, 0)) \(bail);\n"
                         writeInt(ins.a, expr: "(int64_t)((int32_t)_esv_\(ins.pc) >> 3)", pc: ins.pc)
+                    } else if isConsumedOnlyByDeadStrLenAdd(
+                        bodyInsts: loop.bodyInsts,
+                        from: idx + 1,
+                        reg: ins.a,
+                        internalLabels: loop.internalLabels,
+                        liveInByPc: loop.liveInByPc,
+                        loopTopPc: loop.loopTopPc
+                    ) {
+                        writeGeneral(ins.a)
+                        svShadow[ins.a] = "_esv_\(ins.pc)"
                     } else {
                         writeGeneral(ins.a)
                         out += "            r\(ins.a) = ch_unpack_sv(_cage, _esv_\(ins.pc));\n"
@@ -1207,42 +1497,84 @@ enum AllocLoopOpt {
                     out += "            { int64_t _cv = \(sb);\n"
                     out += "              if (__builtin_expect(_cv < -268435456LL || _cv > 268435455LL, 0)) \(bail);\n"
                     out += "              _cellVal_\(ins.a) = _cv;\n"
-                    out += "              uint32_t _csv = ((uint32_t)(int32_t)_cv << 3) | CH_STAG_SMI;\n"
-                    out += "              memcpy(_cage + _cellOff_\(ins.a) + offsetof(ChUpvalCell, slot), &_csv, 4);\n"
+                    if !deferUpvalCellStores {
+                        out += "              uint32_t _csv = ((uint32_t)(int32_t)_cv << 3) | CH_STAG_SMI;\n"
+                        out += "              memcpy(_cage + _cellOff_\(ins.a) + offsetof(ChUpvalCell, slot), &_csv, 4);\n"
+                    }
                     out += "            }\n"
                 } else {
                     out += "            {\n"
-                    out += "                uint32_t _csv = 0;\n"
                     out += "                if (__builtin_expect(!ch_is_number(r\(ins.b)), 0)) \(bail);\n"
                     out += "                double _cd = ch_u64_to_f64(r\(ins.b));\n"
                     out += "                int32_t _ci = (int32_t)_cd;\n"
                     out += "                if (__builtin_expect((double)_ci != _cd || _ci < -268435456 || _ci > 268435455 || (r\(ins.b) == UINT64_C(0x8000000000000000)), 0)) \(bail);\n"
                     out += "                _cellVal_\(ins.a) = (int64_t)_ci;\n"
-                    out += "                _csv = ((uint32_t)_ci << 3) | CH_STAG_SMI;\n"
-                    out += "                memcpy(_cage + _cellOff_\(ins.a) + offsetof(ChUpvalCell, slot), &_csv, 4);\n"
+                    if !deferUpvalCellStores {
+                        out += "                uint32_t _csv = ((uint32_t)_ci << 3) | CH_STAG_SMI;\n"
+                        out += "                memcpy(_cage + _cellOff_\(ins.a) + offsetof(ChUpvalCell, slot), &_csv, 4);\n"
+                    }
                     out += "            }\n"
                 }
 
             case UInt32(CH_OP_CALL.rawValue):
-                let matching = loop.inlineLeaves.filter { $0.numParams == ins.c }
-                writeGeneral(ins.a)
-                out += "            {\n"
-                out += "                uint64_t _callee = r\(ins.b);\n"
-                out += "                if (__builtin_expect(!ch_is_closure(_callee), 0)) \(bail);\n"
-                out += "                uint32_t _clOff = ch_as_ptr(_callee);\n"
-                out += "                ChCellHeader _ch; memcpy(&_ch, _cage + _clOff, sizeof(_ch));\n"
-                out += "                uint32_t _localId = _ch.extra - _fnBase;\n"
-                out += "                uint64_t _inlRet = CH_ETAG_UNDEFINED;\n"
-                out += "                int _ok = 0;\n"
-                for spec in matching {
-                    var argStr = "vm, _cage, &_funcs[_ch.extra], _clOff, CH_ETAG_UNDEFINED"
-                    for ai in 0..<ins.c { argStr += ", \(readU64(ins.b + 1 + ai))" }
-                    argStr += ", &_inlRet"
-                    out += "                if (_localId == \(spec.fnId)u) { _ok = \(prefix)_inl_\(spec.fnId)(\(argStr)); }\n"
+                if ins.c == 0, let kc = knownClosure[ins.b], let uleaf = upvalLeafById[kc.fnId],
+                   kc.upvals.allSatisfy({ upvalCellSet.contains($0) }) {
+                    // Direct register-only int64 inlining of known freshly-allocated closure (zero cage loads, zero boxing!)
+                    let pfx = "_ul_\(tid)_\(ins.pc)"
+                    out += "            int64_t \(pfx)_ret = 0;\n"
+                    out += "            {\n"
+                    for lr in 0..<uleaf.spec.numRegs {
+                        out += "                int64_t \(pfx)_r\(lr) = 0; (void)\(pfx)_r\(lr);\n"
+                    }
+                    var upvalRegMap: [Int: Int] = [:]
+                    for lins in uleaf.insts {
+                        switch lins.op {
+                        case UInt32(CH_OP_GET_UPVAL.rawValue):
+                            upvalRegMap[lins.a] = kc.upvals[lins.b]
+                        case UInt32(CH_OP_LOAD_CELL.rawValue):
+                            let cellReg = upvalRegMap[lins.b]!
+                            out += "                \(pfx)_r\(lins.a) = _cellVal_\(cellReg);\n"
+                        case UInt32(CH_OP_LOAD_INT.rawValue):
+                            out += "                \(pfx)_r\(lins.a) = (int64_t)\(lins.sbx);\n"
+                        case UInt32(CH_OP_MOVE.rawValue):
+                            out += "                \(pfx)_r\(lins.a) = \(pfx)_r\(lins.b);\n"
+                        case UInt32(CH_OP_ADD.rawValue):
+                            out += "                \(pfx)_r\(lins.a) = \(pfx)_r\(lins.b) + \(pfx)_r\(lins.c);\n"
+                        case UInt32(CH_OP_SUB.rawValue):
+                            out += "                \(pfx)_r\(lins.a) = \(pfx)_r\(lins.b) - \(pfx)_r\(lins.c);\n"
+                        case UInt32(CH_OP_BIT_AND.rawValue):
+                            out += "                \(pfx)_r\(lins.a) = (int64_t)((int32_t)\(pfx)_r\(lins.b) & (int32_t)\(pfx)_r\(lins.c));\n"
+                        case UInt32(CH_OP_BIT_OR.rawValue):
+                            out += "                \(pfx)_r\(lins.a) = (int64_t)((int32_t)\(pfx)_r\(lins.b) | (int32_t)\(pfx)_r\(lins.c));\n"
+                        case UInt32(CH_OP_BIT_XOR.rawValue):
+                            out += "                \(pfx)_r\(lins.a) = (int64_t)((int32_t)\(pfx)_r\(lins.b) ^ (int32_t)\(pfx)_r\(lins.c));\n"
+                        default: break
+                        }
+                    }
+                    out += "                \(pfx)_ret = \(pfx)_r\(uleaf.retReg);\n"
+                    out += "            }\n"
+                    writeInt(ins.a, expr: "\(pfx)_ret", pc: ins.pc)
+                } else {
+                    let matching = loop.inlineLeaves.filter { $0.numParams == ins.c }
+                    writeGeneral(ins.a)
+                    out += "            {\n"
+                    out += "                uint64_t _callee = r\(ins.b);\n"
+                    out += "                if (__builtin_expect(!ch_is_closure(_callee), 0)) \(bail);\n"
+                    out += "                uint32_t _clOff = ch_as_ptr(_callee);\n"
+                    out += "                ChCellHeader _ch; memcpy(&_ch, _cage + _clOff, sizeof(_ch));\n"
+                    out += "                uint32_t _localId = _ch.extra - _fnBase;\n"
+                    out += "                uint64_t _inlRet = CH_ETAG_UNDEFINED;\n"
+                    out += "                int _ok = 0;\n"
+                    for spec in matching {
+                        var argStr = "vm, _cage, &_funcs[_ch.extra], _clOff, CH_ETAG_UNDEFINED"
+                        for ai in 0..<ins.c { argStr += ", \(readU64(ins.b + 1 + ai))" }
+                        argStr += ", &_inlRet"
+                        out += "                if (_localId == \(spec.fnId)u) { _ok = \(prefix)_inl_\(spec.fnId)(\(argStr)); }\n"
+                    }
+                    out += "                if (__builtin_expect(!_ok, 0)) \(bail);\n"
+                    out += "                r\(ins.a) = _inlRet;\n"
+                    out += "            }\n"
                 }
-                out += "                if (__builtin_expect(!_ok, 0)) \(bail);\n"
-                out += "                r\(ins.a) = _inlRet;\n"
-                out += "            }\n"
 
             default:
                 out += "            \(bail);\n"
@@ -1252,9 +1584,14 @@ enum AllocLoopOpt {
         emitFlushShadowForTarget(loop.loopTopPc)
         out += "        }\n"
 
-        // 8. Normal loop exit: flush nurseryPtr, mutable globals, and unboxed int registers -> goto L_pc_<after>
+        // 8. Normal loop exit: flush nurseryPtr, deferred upval cells, mutable globals, and unboxed int registers -> goto L_pc_<after>
         out += "        \(exitLbl):\n"
         out += "        vm->nurseryPtr = _nPtr;\n"
+        if deferUpvalCellStores {
+            for cr in loop.upvalCells {
+                out += "        { uint32_t _fcsv = ((uint32_t)(int32_t)_cellVal_\(cr) << 3) | CH_STAG_SMI; memcpy(_cage + _cellOff_\(cr) + offsetof(ChUpvalCell, slot), &_fcsv, 4); }\n"
+            }
+        }
         for r in sortedIntRegs {
             out += "        r\(r) = ch_f64_to_u64_nonan((double)_ir\(r));\n"
         }
@@ -1263,8 +1600,8 @@ enum AllocLoopOpt {
             out += "        {\n"
             out += "            uint32_t _gsv;\n"
             out += "            if (__builtin_expect(ch_try_pack_sv_fast(vm, _gv_\(a), &_gsv), 1)) {\n"
-            out += "                memcpy(_cage + _globalOff + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, &_gsv, 4);\n"
-            out += "                ch_check_write_barrier(vm, _globalOff, _gsv);\n"
+            out += "                memcpy(_cage + _gbase_\(a) + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, &_gsv, 4);\n"
+            out += "                ch_check_write_barrier(vm, _gbase_\(a), _gsv);\n"
             out += "            } else {\n"
             for r in 0..<nregs { out += "                fregs[\(r)] = r\(r);\n" }
             out += "                vm->fp = fp;\n"
@@ -1297,8 +1634,8 @@ enum AllocLoopOpt {
             out += "        {\n"
             out += "            uint32_t _gsv;\n"
             out += "            if (__builtin_expect(ch_try_pack_sv_fast(vm, _snap_gv_\(a), &_gsv), 1)) {\n"
-            out += "                memcpy(_cage + _globalOff + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, &_gsv, 4);\n"
-            out += "                ch_check_write_barrier(vm, _globalOff, _gsv);\n"
+            out += "                memcpy(_cage + _gbase_\(a) + sizeof(ChObjectCell) + (size_t)_gslot_\(a) * 4u, &_gsv, 4);\n"
+            out += "                ch_check_write_barrier(vm, _gbase_\(a), _gsv);\n"
             out += "            } else {\n"
             for r in 0..<nregs { out += "                fregs[\(r)] = r\(r);\n" }
             out += "                vm->fp = fp;\n"
@@ -1310,6 +1647,43 @@ enum AllocLoopOpt {
             out += "        }\n"
         }
         out += "    } while (0);\n"
+    }
+
+    private static func isConsumedOnlyByDeadStrLenAdd(
+        bodyInsts: [DecodedInst],
+        from startIdx: Int,
+        reg: Int,
+        internalLabels: Set<Int>,
+        liveInByPc: [Int: UInt32],
+        loopTopPc: Int
+    ) -> Bool {
+        var i = startIdx
+        while i < bodyInsts.count {
+            let ins = bodyInsts[i]
+            if internalLabels.contains(ins.pc) { return false }
+            var r: Set<Int> = []
+            var w: Set<Int> = []
+            collectRegUse(ins, read: &r, written: &w)
+            if r.contains(reg) {
+                guard ins.op == UInt32(CH_OP_ADD.rawValue),
+                      i + 1 < bodyInsts.count,
+                      bodyInsts[i + 1].op == UInt32(CH_OP_GET_LENGTH.rawValue),
+                      bodyInsts[i + 1].b == ins.a,
+                      !internalLabels.contains(bodyInsts[i + 1].pc) else {
+                    return false
+                }
+                let afterAddPc = bodyInsts[i + 1].pc
+                let afterLenPc = (i + 2 < bodyInsts.count) ? bodyInsts[i + 2].pc : loopTopPc
+                let liveAtLen = liveInByPc[afterAddPc] ?? 0xFFFF_FFFF
+                let liveAfterLen = liveInByPc[afterLenPc] ?? 0xFFFF_FFFF
+                let addDstDead = ((liveAfterLen & (UInt32(1) << UInt32(ins.a))) == 0 || bodyInsts[i + 1].a == ins.a)
+                let srcDeadAfterAdd = (liveAtLen & (UInt32(1) << UInt32(reg))) == 0 || ins.a == reg
+                return addDstDead && srcDeadAfterAdd
+            }
+            if w.contains(reg) { return false }
+            i += 1
+        }
+        return false
     }
 
     private static func isNextConsumedAsInt(

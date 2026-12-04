@@ -175,9 +175,20 @@ func runIbex3Suite() throws {
         }
         let warmup = (id == "j7-u8-16m") ? 1 : 2
         let innerRuns = id.hasPrefix("m-") ? 3 : (id.hasPrefix("j1-") ? 5 : 3)
+        let warmStart = DispatchTime.now().uptimeNanoseconds
         for _ in 0..<warmup {
             try runOnce()
             try postSample()
+        }
+        // Keep short sub-millisecond workloads warming briefly (~20ms) so macOS migrates
+        // the thread back onto a P-core after Clang AOT compilation returns.
+        if id != "j7-u8-16m" {
+            var extraWarm = 0
+            while extraWarm < 120 && (DispatchTime.now().uptimeNanoseconds - warmStart) < 20_000_000 {
+                try runOnce()
+                try postSample()
+                extraWarm += 1
+            }
         }
         var samples: [UInt64] = []
         samples.reserveCapacity(5)

@@ -201,6 +201,10 @@ public struct BytecodeModule: Sendable {
                 try checkReg(a)
                 try checkReg(b)
                 if c > 0 { try checkReg(b + c) }
+            case UInt32(CH_OP_CALL_THIS.rawValue):
+                try checkReg(a)
+                try checkReg(b)
+                try checkReg(b + 1 + c)
             case UInt32(CH_OP_NEW_CLOSURE.rawValue):
                 try checkReg(a)
                 guard bx < functions.count else {
