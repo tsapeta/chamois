@@ -20,7 +20,8 @@ public enum AOTDriverError: Error, CustomStringConvertible {
 
 /// Handle to a compiled native AOT library loaded via `dlopen` (for macOS tests/benchmarks).
 /// On iOS, the exact same emitted `.c` file is compiled statically into the app binary.
-public final class CompiledAOTLibrary {
+/// Immutable read-only code and function pointers; safe to share across independent parallel `JSVM`s.
+public final class CompiledAOTLibrary: @unchecked Sendable {
     public let cSource: String
     public let dylibURL: URL
     private let dlHandle: UnsafeMutableRawPointer

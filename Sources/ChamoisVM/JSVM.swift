@@ -7,6 +7,7 @@ public enum VMError: Error, CustomStringConvertible {
     case outOfMemory
     case outOfFuel
     case aotMismatch(String)
+    case foreignValue(String)
     case runtimeError(String)
 
     public var description: String {
@@ -15,6 +16,7 @@ public enum VMError: Error, CustomStringConvertible {
         case .outOfMemory: return "OutOfMemory"
         case .outOfFuel: return "OutOfFuel"
         case .aotMismatch(let msg): return "AOTMismatch: \(msg)"
+        case .foreignValue(let msg): return "ForeignValue: \(msg)"
         case .runtimeError(let msg): return "RuntimeError: \(msg)"
         }
     }
@@ -61,13 +63,36 @@ public final class LoadedModule {
     }
 }
 
-/// Stable GC-rooted handle into the VM's host root table.
-public struct HostRoot: Hashable, Sendable {
-    public let id: Int
+/// Stable GC-rooted handle into a specific `JSVM`'s flat host root table.
+/// Embeds `vmId` and slot `generation` so cross-VM misuse and stale handles are detected in O(1).
+public struct HostRoot: Hashable, Sendable, BitwiseCopyable {
+    public let vmId: UInt32
+    @usableFromInline let slot: UInt32
+    @usableFromInline let generation: UInt32
+
+    @inline(__always)
+    init(vmId: UInt32, slot: UInt32, generation: UInt32) {
+        self.vmId = vmId
+        self.slot = slot
+        self.generation = generation
+    }
+}
+
+private struct HostRootSlot {
+    var value: JSValue
+    var generation: UInt32
+    var occupied: Bool
 }
 
 /// Core Chamois JavaScript Virtual Machine.
 public final class JSVM: GCRootVisitor {
+    public let vmId: UInt32
+    public let configuration: JSVMConfiguration
+    @usableFromInline let threadSafetyMode: VMThreadSafetyMode
+    public let validateForeignValues: Bool
+    @usableFromInline var ownerThreadId: UInt
+    @usableFromInline var reentrantLock: OpaquePointer?
+
     public let heap: HeapCage
     public let shapes = ShapeTable()
     public let statePtr: UnsafeMutablePointer<ChVmState>
@@ -109,9 +134,10 @@ public final class JSVM: GCRootVisitor {
     var hasPendingJSException: Bool = false
     var jsonSawBoxedPrimitive: Bool = false
 
-    // Host root table & temporary root stack
-    private var hostRoots: [Int: JSValue] = [:]
-    private var nextRootId: Int = 1
+    // Flat generational host root table & temporary root stack (zero Dictionary hashing)
+    private var hostRootSlots: ContiguousArray<HostRootSlot> = []
+    private var freeHostRootSlots: ContiguousArray<UInt32> = []
+    private var activeHostRootCount: Int = 0
     var tempRoots: [JSValue] = []
 
     // Host object table (flat O(1) index-addressed ARC storage + raw C pointer mirror)
@@ -158,9 +184,27 @@ public final class JSVM: GCRootVisitor {
         nurseryBytes: Int = 2 * 1024 * 1024,
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
         regStackCapacity: Int = 32_768,
-        frameStackCapacity: Int = 1024
+        frameStackCapacity: Int = 1024,
+        configuration: JSVMConfiguration = .init()
     ) {
-        self.heap = HeapCage(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: oldSemiSpaceBytes)
+        let mintedId = allocateNextVMId()
+        self.vmId = mintedId
+        self.configuration = configuration
+        self.threadSafetyMode = configuration.threadSafety
+        self.validateForeignValues = configuration.validateForeignValues
+        self.ownerThreadId = ch_current_thread_id()
+        if configuration.threadSafety == .locked {
+            self.reentrantLock = ch_reentrant_lock_create()
+        } else {
+            self.reentrantLock = nil
+        }
+
+        let stagger: UInt32 = configuration.validateForeignValues ? (((mintedId & 0x1F) + 1) * 8) : 0
+        self.heap = HeapCage(
+            nurseryBytes: nurseryBytes,
+            oldSemiSpaceBytes: oldSemiSpaceBytes,
+            nurseryOffsetStagger: stagger
+        )
         self.regCapacity = regStackCapacity
         self.frameCapacity = frameStackCapacity
         self.regStack = UnsafeMutablePointer<UInt64>.allocate(capacity: regStackCapacity)
@@ -211,9 +255,9 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.byValSet = byValSetBuf
         self.statePtr.pointee.ops = Self.makeSlowOps()
 
-        // Wire GC finalizer callback to release ARC-owned Swift instances when swept!
-        self.heap.onReleaseHostObject = { [weak self] hostId in
-            guard let self else { return }
+        // Wire GC finalizer callback using `unowned(unsafe)` so JSVM allocates zero Swift weak side tables.
+        // Both callbacks are explicitly cleared at the start of `JSVM.deinit`.
+        self.heap.onReleaseHostObject = { [unowned(unsafe) self] hostId in
             let idx = Int(hostId)
             if idx > 0 && idx < self.hostObjects.count && self.hostObjects[idx] != nil {
                 self.hostObjects[idx] = nil
@@ -223,9 +267,9 @@ public final class JSVM: GCRootVisitor {
             }
         }
 
-        // Wire GC weak-reference compaction callback to keep Swift <-> JS identity map accurate
-        self.heap.onUpdateWeakRefs = { [weak self] resolveAlive in
-            guard let self else { return }
+        // Wire GC identity-map compaction callback using `unowned(unsafe)` with empty-map fast exit.
+        self.heap.onUpdateWeakRefs = { [unowned(unsafe) self] resolveAlive in
+            if self.hostIdentityMap.isEmpty { return }
             var updated: [ObjectIdentifier: HeapPtr32] = [:]
             updated.reserveCapacity(self.hostIdentityMap.count)
             for (objId, ptr) in self.hostIdentityMap {
@@ -269,6 +313,8 @@ public final class JSVM: GCRootVisitor {
     }
 
     deinit {
+        heap.onReleaseHostObject = nil
+        heap.onUpdateWeakRefs = nil
         ch_json_cache_destroy(statePtr)
         hostObjects.removeAll()
         loadedModules.removeAll()
@@ -281,6 +327,10 @@ public final class JSVM: GCRootVisitor {
         frameStack.deallocate()
         regStack.deallocate()
         statePtr.deallocate()
+        if let lockPtr = reentrantLock {
+            ch_reentrant_lock_destroy(lockPtr)
+            reentrantLock = nil
+        }
     }
 
     // MARK: - Sync & GC Rooting
@@ -306,42 +356,106 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.picEpoch &+= 1
     }
 
+    // Internal metadata accessors for foreign-value validation in `VMSafety.swift`
+    @usableFromInline var hostObjectCapacity: Int { hostObjects.count }
+    @usableFromInline var registeredFunctionCount: Int { funcCount }
+    @usableFromInline var registeredNativeFunctionCount: Int { nativeFunctions.count }
+
+    @usableFromInline
+    func isValidHostObjectId(_ hostId: UInt32) -> Bool {
+        let idx = Int(hostId)
+        return idx > 0 && idx < hostObjects.count && hostObjects[idx] != nil
+    }
+
     public func setFuelBudget(_ budget: Int64?) {
-        if let budget {
-            statePtr.pointee.hasFuelLimit = 1
-            statePtr.pointee.fuelBudgetLeft = budget
-            statePtr.pointee.fuelSpent = 0
-        } else {
-            statePtr.pointee.hasFuelLimit = 0
-            statePtr.pointee.fuelBudgetLeft = 0
+        withBoundary {
+            if let budget {
+                statePtr.pointee.hasFuelLimit = 1
+                statePtr.pointee.fuelBudgetLeft = budget
+                statePtr.pointee.fuelSpent = 0
+            } else {
+                statePtr.pointee.hasFuelLimit = 0
+                statePtr.pointee.fuelBudgetLeft = 0
+            }
         }
     }
 
     public var fuelSpent: UInt64 {
-        statePtr.pointee.fuelSpent
+        withBoundary { statePtr.pointee.fuelSpent }
     }
 
     @inline(__always)
     public func pinRoot(_ val: JSValue) -> HostRoot {
-        let id = nextRootId
-        nextRootId += 1
-        hostRoots[id] = val
-        return HostRoot(id: id)
+        withBoundary {
+            if validateForeignValues {
+                precondition(isValidValue(val), "Foreign or stale JSValue passed to pinRoot on VM #\(vmId)")
+            }
+            activeHostRootCount += 1
+            if let recycled = freeHostRootSlots.popLast() {
+                let idx = Int(recycled)
+                let gen = hostRootSlots[idx].generation
+                hostRootSlots[idx].value = val
+                hostRootSlots[idx].occupied = true
+                return HostRoot(vmId: vmId, slot: recycled, generation: gen)
+            }
+            let slotIdx = UInt32(hostRootSlots.count)
+            hostRootSlots.append(HostRootSlot(value: val, generation: 1, occupied: true))
+            return HostRoot(vmId: vmId, slot: slotIdx, generation: 1)
+        }
     }
 
     @inline(__always)
     public func getRoot(_ root: HostRoot) -> JSValue {
-        hostRoots[root.id] ?? .undefined
+        withBoundary {
+            precondition(
+                root.vmId == vmId,
+                "Cross-VM HostRoot misuse: handle belongs to VM #\(root.vmId), not VM #\(vmId)"
+            )
+            let idx = Int(root.slot)
+            guard idx < hostRootSlots.count else { return .undefined }
+            let entry = hostRootSlots[idx]
+            guard entry.occupied && entry.generation == root.generation else { return .undefined }
+            return entry.value
+        }
     }
 
     @inline(__always)
     public func setRoot(_ root: HostRoot, _ val: JSValue) {
-        hostRoots[root.id] = val
+        withBoundary {
+            precondition(
+                root.vmId == vmId,
+                "Cross-VM HostRoot misuse: handle belongs to VM #\(root.vmId), not VM #\(vmId)"
+            )
+            if validateForeignValues {
+                precondition(isValidValue(val), "Foreign or stale JSValue passed to setRoot on VM #\(vmId)")
+            }
+            let idx = Int(root.slot)
+            guard idx < hostRootSlots.count else { return }
+            if hostRootSlots[idx].occupied && hostRootSlots[idx].generation == root.generation {
+                hostRootSlots[idx].value = val
+            }
+        }
     }
 
     @inline(__always)
     public func unpinRoot(_ root: HostRoot) {
-        hostRoots.removeValue(forKey: root.id)
+        withBoundary {
+            precondition(
+                root.vmId == vmId,
+                "Cross-VM HostRoot misuse: handle belongs to VM #\(root.vmId), not VM #\(vmId)"
+            )
+            let idx = Int(root.slot)
+            guard idx < hostRootSlots.count else { return }
+            if hostRootSlots[idx].occupied && hostRootSlots[idx].generation == root.generation {
+                hostRootSlots[idx].occupied = false
+                hostRootSlots[idx].value = .undefined
+                var nextGen = hostRootSlots[idx].generation &+ 1
+                if nextGen == 0 { nextGen = 1 }
+                hostRootSlots[idx].generation = nextGen
+                activeHostRootCount -= 1
+                freeHostRootSlots.append(root.slot)
+            }
+        }
     }
 
     @inline(__always)
@@ -364,15 +478,19 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func collectMinorGC() throws {
-        syncFromC()
-        try heap.collectMinor(roots: self)
-        syncToC()
+        try withBoundary {
+            syncFromC()
+            try heap.collectMinor(roots: self)
+            syncToC()
+        }
     }
 
     public func collectMajorGC() throws {
-        syncFromC()
-        try heap.collectMajor(roots: self)
-        syncToC()
+        try withBoundary {
+            syncFromC()
+            try heap.collectMajor(roots: self)
+            syncToC()
+        }
     }
 
     public func visitRoots(isMajor: Bool, _ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void) {
@@ -417,11 +535,10 @@ public final class JSVM: GCRootVisitor {
         visitValue(&exc)
         statePtr.pointee.exception = exc.raw
 
-        if !hostRoots.isEmpty {
-            for key in hostRoots.keys {
-                if var v = hostRoots[key] {
-                    visitValue(&v)
-                    hostRoots[key] = v
+        if activeHostRootCount > 0 {
+            for i in 0..<hostRootSlots.count {
+                if hostRootSlots[i].occupied {
+                    visitValue(&hostRootSlots[i].value)
                 }
             }
         }
@@ -517,16 +634,20 @@ public final class JSVM: GCRootVisitor {
 
     @discardableResult
     public func internAtom(_ name: String) -> UInt32 {
-        if let id = atomIds[name] { return id }
-        let id = UInt32(atomNames.count)
-        atomNames.append(name)
-        atomIds[name] = id
-        return id
+        withBoundary {
+            if let id = atomIds[name] { return id }
+            let id = UInt32(atomNames.count)
+            atomNames.append(name)
+            atomIds[name] = id
+            return id
+        }
     }
 
     public func atomName(_ id: UInt32) -> String {
-        let i = Int(id)
-        return i < atomNames.count ? atomNames[i] : ""
+        withBoundary {
+            let i = Int(id)
+            return i < atomNames.count ? atomNames[i] : ""
+        }
     }
 
     @inline(__always)
@@ -542,6 +663,12 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func loadModule(_ module: BytecodeModule) throws -> LoadedModule {
+        try withBoundary {
+            try loadModuleLocked(module)
+        }
+    }
+
+    private func loadModuleLocked(_ module: BytecodeModule) throws -> LoadedModule {
         let baseFnId = UInt32(funcCount)
         let needed = funcCount + module.functions.count
         if needed > funcMetaCap {
@@ -657,18 +784,20 @@ public final class JSVM: GCRootVisitor {
     /// Attach a compiled C11 AOT module (`ChAotModule`) onto a loaded bytecode module.
     /// Non-null function slots run natively; `nil` slots stay interpreted (transparent mixed-mode).
     public func registerAOTModule(_ aotMod: UnsafePointer<ChAotModule>, for loaded: LoadedModule) throws {
-        guard aotMod.pointee.abiVersion == CH_AOT_ABI_VERSION else {
-            throw VMError.aotMismatch("ABI version mismatch")
-        }
-        guard aotMod.pointee.moduleHash == loaded.bytecode.contentHash else {
-            throw VMError.aotMismatch("Module content hash mismatch")
-        }
-        guard Int(aotMod.pointee.numFunctions) == loaded.bytecode.functions.count else {
-            throw VMError.aotMismatch("Function count mismatch")
-        }
-        guard let fnTable = aotMod.pointee.functions else { return }
-        for i in 0..<loaded.bytecode.functions.count {
-            funcMetaPtr[Int(loaded.baseFnId) + i].aotFn = fnTable[i]
+        try withBoundary {
+            guard aotMod.pointee.abiVersion == CH_AOT_ABI_VERSION else {
+                throw VMError.aotMismatch("ABI version mismatch")
+            }
+            guard aotMod.pointee.moduleHash == loaded.bytecode.contentHash else {
+                throw VMError.aotMismatch("Module content hash mismatch")
+            }
+            guard Int(aotMod.pointee.numFunctions) == loaded.bytecode.functions.count else {
+                throw VMError.aotMismatch("Function count mismatch")
+            }
+            guard let fnTable = aotMod.pointee.functions else { return }
+            for i in 0..<loaded.bytecode.functions.count {
+                funcMetaPtr[Int(loaded.baseFnId) + i].aotFn = fnTable[i]
+            }
         }
     }
 
@@ -677,13 +806,26 @@ public final class JSVM: GCRootVisitor {
     /// Run a loaded module's top-level entry function and return its result.
     @discardableResult
     public func run(_ loaded: LoadedModule) throws -> JSValue {
-        let entryFnId = loaded.baseFnId + loaded.bytecode.entryFunctionId
-        let clVal = try allocClosure(fnId: entryFnId)
-        return try call(clVal, thisVal: .object(globalObject), args: [])
+        try withBoundary {
+            let entryFnId = loaded.baseFnId + loaded.bytecode.entryFunctionId
+            let clVal = try allocClosure(fnId: entryFnId)
+            return try call(clVal, thisVal: .object(globalObject), args: [])
+        }
     }
 
     /// Call any JS closure or native Swift function from Swift.
     public func call(_ callee: JSValue, thisVal: JSValue = .undefined, args: [JSValue] = []) throws -> JSValue {
+        try withBoundary {
+            if validateForeignValues {
+                try validateValue(callee)
+                try validateValue(thisVal)
+                for a in args { try validateValue(a) }
+            }
+            return try callLocked(callee, thisVal: thisVal, args: args)
+        }
+    }
+
+    private func callLocked(_ callee: JSValue, thisVal: JSValue, args: [JSValue]) throws -> JSValue {
         guard swiftCallDepth < 48 else {
             throw VMError.jsException("RangeError: Maximum call stack size exceeded")
         }
@@ -776,6 +918,12 @@ public final class JSVM: GCRootVisitor {
     // MARK: - Cell Allocators & Object Operations
 
     public func allocObjectCell(inlineCap: UInt16 = 4, shapeId: UInt32 = 0, proto: HeapPtr32? = nil, oldGen: Bool = false) throws -> HeapPtr32 {
+        try withBoundary {
+            try allocObjectCellLocked(inlineCap: inlineCap, shapeId: shapeId, proto: proto, oldGen: oldGen)
+        }
+    }
+
+    private func allocObjectCellLocked(inlineCap: UInt16, shapeId: UInt32, proto: HeapPtr32?, oldGen: Bool) throws -> HeapPtr32 {
         let cap = max(inlineCap, 4)
         let bytes = MemoryLayout<ChObjectCell>.stride + Int(cap) * 4
         let rootMark = tempRoots.count
@@ -805,6 +953,12 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func allocClosure(fnId: UInt32) throws -> JSValue {
+        try withBoundary {
+            try allocClosureLocked(fnId: fnId)
+        }
+    }
+
+    private func allocClosureLocked(fnId: UInt32) throws -> JSValue {
         let numUpvals = funcMetaPtr[Int(fnId)].numUpvalues
         let bytes = MemoryLayout<ChClosureCell>.stride + Int(numUpvals) * 4
         syncFromC()
@@ -827,6 +981,13 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func allocUpvalCell(initial: JSValue) throws -> JSValue {
+        try withBoundary {
+            try validateValueIfEnabled(initial)
+            return try allocUpvalCellLocked(initial: initial)
+        }
+    }
+
+    private func allocUpvalCellLocked(initial: JSValue) throws -> JSValue {
         let rootMark = tempRoots.count
         let valIdx = pushTempRoot(initial)
         defer { popTempRoots(to: rootMark) }
@@ -856,13 +1017,21 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func allocString(_ s: String, oldGen: Bool = false) throws -> JSValue {
-        var copy = s
-        return try copy.withUTF8 { buf in
-            try allocStringInline(bytes: buf, oldGen: oldGen)
+        try withBoundary {
+            var copy = s
+            return try copy.withUTF8 { buf in
+                try allocStringInlineLocked(bytes: buf, oldGen: oldGen)
+            }
         }
     }
 
     public func allocStringInline(bytes: UnsafeBufferPointer<UInt8>, oldGen: Bool = false) throws -> JSValue {
+        try withBoundary {
+            try allocStringInlineLocked(bytes: bytes, oldGen: oldGen)
+        }
+    }
+
+    private func allocStringInlineLocked(bytes: UnsafeBufferPointer<UInt8>, oldGen: Bool = false) throws -> JSValue {
         let len = bytes.count
         var isAscii = true
         for b in bytes {
@@ -892,6 +1061,12 @@ public final class JSVM: GCRootVisitor {
 
     /// Zero-copy borrowed ASCII string into the nursery (`HostArena`, copy-on-promotion on minor GC).
     public func allocBorrowedHostString(bytes: UnsafeBufferPointer<UInt8>) throws -> JSValue {
+        try withBoundary {
+            try allocBorrowedHostStringLocked(bytes: bytes)
+        }
+    }
+
+    private func allocBorrowedHostStringLocked(bytes: UnsafeBufferPointer<UInt8>) throws -> JSValue {
         var isAscii = true
         for b in bytes {
             if b >= 0x80 { isAscii = false; break }
@@ -916,28 +1091,39 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func readStringBytes(_ val: JSValue) -> UnsafeBufferPointer<UInt8>? {
-        guard val.isString, let ptr = val.asPtr, !ptr.isNull else { return nil }
-        let raw = heap.rawPtr(ptr)
-        let hdr = raw.load(as: ChCellHeader.self)
-        let len = Int(hdr.extra)
-        if UInt32(hdr.kind) == CH_CELL_STRING_INLINE {
-            let p = raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride).assumingMemoryBound(to: UInt8.self)
-            return UnsafeBufferPointer(start: p, count: len)
-        } else if UInt32(hdr.kind) == CH_CELL_STRING_EXT {
-            let ext = raw.load(as: ChStringExternalCell.self)
-            return UnsafeBufferPointer(start: ext.ptr, count: len)
+        withBoundary {
+            if validateForeignValues && !isValidValue(val) { return nil }
+            guard val.isString, let ptr = val.asPtr, !ptr.isNull else { return nil }
+            let raw = heap.rawPtr(ptr)
+            let hdr = raw.load(as: ChCellHeader.self)
+            let len = Int(hdr.extra)
+            if UInt32(hdr.kind) == CH_CELL_STRING_INLINE {
+                let p = raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride).assumingMemoryBound(to: UInt8.self)
+                return UnsafeBufferPointer(start: p, count: len)
+            } else if UInt32(hdr.kind) == CH_CELL_STRING_EXT {
+                let ext = raw.load(as: ChStringExternalCell.self)
+                return UnsafeBufferPointer(start: ext.ptr, count: len)
+            }
+            return nil
         }
-        return nil
     }
 
     public func readString(_ val: JSValue) -> String? {
-        guard let buf = readStringBytes(val) else { return nil }
-        return String(decoding: buf, as: UTF8.self)
+        withBoundary {
+            guard let buf = readStringBytes(val) else { return nil }
+            return String(decoding: buf, as: UTF8.self)
+        }
     }
 
     // MARK: - Arrays & TypedArrays
 
     public func allocArray(capacity: Int = 4, elementsKind: UInt16 = UInt16(CH_ELEM_PACKED_DOUBLE)) throws -> JSValue {
+        try withBoundary {
+            try allocArrayLocked(capacity: capacity, elementsKind: elementsKind)
+        }
+    }
+
+    private func allocArrayLocked(capacity: Int, elementsKind: UInt16) throws -> JSValue {
         let cap = max(capacity, 4)
         let rootMark = tempRoots.count
         defer { popTempRoots(to: rootMark) }
@@ -992,6 +1178,12 @@ public final class JSVM: GCRootVisitor {
 
     /// Allocate a sparse empty Array with logical `length` and null backing storage (O(1) memory).
     public func allocSparseArray(length: UInt32) throws -> JSValue {
+        try withBoundary {
+            try allocSparseArrayLocked(length: length)
+        }
+    }
+
+    private func allocSparseArrayLocked(length: UInt32) throws -> JSValue {
         syncFromC()
         let arrPtr = try heap.alloc(bytes: MemoryLayout<ChArrayCell>.stride, roots: self)
         syncToC()
@@ -1012,6 +1204,16 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func arrayPush(arrayVal: JSValue, element: JSValue) throws {
+        try withBoundary {
+            if validateForeignValues {
+                try validateValue(arrayVal)
+                try validateValue(element)
+            }
+            try arrayPushLocked(arrayVal: arrayVal, element: element)
+        }
+    }
+
+    private func arrayPushLocked(arrayVal: JSValue, element: JSValue) throws {
         guard arrayVal.isObject, let arrPtr0 = arrayVal.asPtr else {
             throw VMError.runtimeError("push called on non-array")
         }
@@ -1153,6 +1355,12 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func allocArrayBuffer(byteLength: Int) throws -> JSValue {
+        try withBoundary {
+            try allocArrayBufferLocked(byteLength: byteLength)
+        }
+    }
+
+    private func allocArrayBufferLocked(byteLength: Int) throws -> JSValue {
         let box = ExternalBufferBox(byteLength: byteLength)
         let extId = try heap.registerExternalBuffer(box)
         syncFromC()
@@ -1174,6 +1382,12 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func allocArrayBuffer(copying bytes: UnsafeBufferPointer<UInt8>) throws -> JSValue {
+        try withBoundary {
+            try allocArrayBufferCopyingLocked(bytes: bytes)
+        }
+    }
+
+    private func allocArrayBufferCopyingLocked(bytes: UnsafeBufferPointer<UInt8>) throws -> JSValue {
         let box = ExternalBufferBox(copying: bytes)
         let extId = try heap.registerExternalBuffer(box)
         syncFromC()
@@ -1195,21 +1409,30 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func detachArrayBuffer(_ abVal: JSValue) {
-        guard abVal.isObject, let ptr = abVal.asPtr, !ptr.isNull else { return }
-        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChArrayBufferCell.self)
-        guard UInt32(cell.pointee.header.kind) == CH_CELL_ARRAY_BUFFER else { return }
-        if (cell.pointee.header.flags & UInt8(CH_FLAG_DETACHED)) == 0 {
-            cell.pointee.header.flags |= UInt8(CH_FLAG_DETACHED)
-            cell.pointee.header.extra = 0
-            cell.pointee.data = nil
-            if cell.pointee.externalId != 0 {
-                heap.detachExternalBuffer(id: cell.pointee.externalId)
-                cell.pointee.externalId = 0
+        withBoundary {
+            if validateForeignValues && !isValidValue(abVal) { return }
+            guard abVal.isObject, let ptr = abVal.asPtr, !ptr.isNull else { return }
+            let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChArrayBufferCell.self)
+            guard UInt32(cell.pointee.header.kind) == CH_CELL_ARRAY_BUFFER else { return }
+            if (cell.pointee.header.flags & UInt8(CH_FLAG_DETACHED)) == 0 {
+                cell.pointee.header.flags |= UInt8(CH_FLAG_DETACHED)
+                cell.pointee.header.extra = 0
+                cell.pointee.data = nil
+                if cell.pointee.externalId != 0 {
+                    heap.detachExternalBuffer(id: cell.pointee.externalId)
+                    cell.pointee.externalId = 0
+                }
             }
         }
     }
 
     public func allocTypedArray(kind: UInt16, length: Int) throws -> (typedArray: JSValue, arrayBuffer: JSValue) {
+        try withBoundary {
+            try allocTypedArrayLocked(kind: kind, length: length)
+        }
+    }
+
+    private func allocTypedArrayLocked(kind: UInt16, length: Int) throws -> (typedArray: JSValue, arrayBuffer: JSValue) {
         let elemSize: Int = switch UInt32(kind) {
         case CH_TA_UINT8: 1
         case CH_TA_INT32: 4
@@ -1241,6 +1464,12 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func allocTypedArray(copying bytes: UnsafeBufferPointer<UInt8>) throws -> (typedArray: JSValue, arrayBuffer: JSValue) {
+        try withBoundary {
+            try allocTypedArrayCopyingLocked(bytes: bytes)
+        }
+    }
+
+    private func allocTypedArrayCopyingLocked(bytes: UnsafeBufferPointer<UInt8>) throws -> (typedArray: JSValue, arrayBuffer: JSValue) {
         let abVal = try allocArrayBuffer(copying: bytes)
         let rootMark = tempRoots.count
         let abIdx = pushTempRoot(abVal)
@@ -1268,6 +1497,12 @@ public final class JSVM: GCRootVisitor {
     /// Zero-copy borrowed Uint8Array view over caller-owned Swift memory.
     /// Caller MUST detach `arrayBuffer` (e.g. via `DetachedBufferScope`) before the pointer lifetime ends.
     public func allocBorrowedUint8Array(borrowing bytes: UnsafeMutableBufferPointer<UInt8>) throws -> (typedArray: JSValue, arrayBuffer: JSValue) {
+        try withBoundary {
+            try allocBorrowedUint8ArrayLocked(borrowing: bytes)
+        }
+    }
+
+    private func allocBorrowedUint8ArrayLocked(borrowing bytes: UnsafeMutableBufferPointer<UInt8>) throws -> (typedArray: JSValue, arrayBuffer: JSValue) {
         syncFromC()
         let abPtr = try heap.alloc(bytes: MemoryLayout<ChArrayBufferCell>.stride, roots: self)
         syncToC()
@@ -1315,6 +1550,26 @@ public final class JSVM: GCRootVisitor {
         isConstructor: Bool = false,
         constructor: NativeFunction? = nil,
         prototype: HeapPtr32 = .null
+    ) throws -> JSValue {
+        try withBoundary {
+            try registerNativeFunctionLocked(
+                fn,
+                name: name,
+                length: length,
+                isConstructor: isConstructor,
+                constructor: constructor,
+                prototype: prototype
+            )
+        }
+    }
+
+    private func registerNativeFunctionLocked(
+        _ fn: @escaping NativeFunction,
+        name: String,
+        length: Int,
+        isConstructor: Bool,
+        constructor: NativeFunction?,
+        prototype: HeapPtr32
     ) throws -> JSValue {
         let id = UInt32(nativeFunctions.count)
         nativeFunctions.append(fn)
@@ -1403,18 +1658,20 @@ public final class JSVM: GCRootVisitor {
         setterValue: JSValue? = nil,
         attrs: PropAttrs = .defaultData
     ) throws {
-        try defineAccessorValue(
-            on: .object(protoPtr),
-            name: name,
-            getter: getter,
-            setter: setter,
-            fastGetter: fastGetter,
-            fastSetter: fastSetter,
-            mergeExisting: mergeExisting,
-            getterValue: getterValue,
-            setterValue: setterValue,
-            attrs: attrs
-        )
+        try withBoundary {
+            try defineAccessorValue(
+                on: .object(protoPtr),
+                name: name,
+                getter: getter,
+                setter: setter,
+                fastGetter: fastGetter,
+                fastSetter: fastSetter,
+                mergeExisting: mergeExisting,
+                getterValue: getterValue,
+                setterValue: setterValue,
+                attrs: attrs
+            )
+        }
     }
 
     func defineAccessorValue(
@@ -1598,17 +1855,25 @@ public final class JSVM: GCRootVisitor {
 
     /// Bridge any Swift class instance to JS preserving 1:1 reference identity (`===`).
     public func bridgeObject(_ instance: AnyObject) throws -> JSValue {
-        let objId = ObjectIdentifier(instance)
-        if let existingPtr = hostIdentityMap[objId], !existingPtr.isNull {
-            return .object(existingPtr)
+        try withBoundary {
+            let objId = ObjectIdentifier(instance)
+            if let existingPtr = hostIdentityMap[objId], !existingPtr.isNull {
+                return .object(existingPtr)
+            }
+            if let meta = swiftClasses[ObjectIdentifier(type(of: instance))] {
+                return try allocHostObjectLocked(instance, shapeId: meta.shapeId, proto: meta.protoPtr)
+            }
+            return try allocHostObjectLocked(instance, shapeId: 0, proto: objectProto)
         }
-        if let meta = swiftClasses[ObjectIdentifier(type(of: instance))] {
-            return try allocHostObject(instance, shapeId: meta.shapeId, proto: meta.protoPtr)
-        }
-        return try allocHostObject(instance, shapeId: 0, proto: objectProto)
     }
 
     public func allocHostObject(_ instance: AnyObject, shapeId: UInt32 = 0, proto: HeapPtr32? = nil) throws -> JSValue {
+        try withBoundary {
+            try allocHostObjectLocked(instance, shapeId: shapeId, proto: proto)
+        }
+    }
+
+    private func allocHostObjectLocked(_ instance: AnyObject, shapeId: UInt32, proto: HeapPtr32?) throws -> JSValue {
         let objId = ObjectIdentifier(instance)
         if let existingPtr = hostIdentityMap[objId], !existingPtr.isNull {
             return .object(existingPtr)
@@ -1664,18 +1929,21 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     public func unwrapHostObject<T: AnyObject>(_ val: JSValue, as type: T.Type = T.self) -> T? {
-        guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
-        let raw = heap.rawPtr(ptr)
-        let hdr = raw.load(as: ChCellHeader.self)
-        guard UInt32(hdr.kind) == CH_CELL_HOST_OBJECT else { return nil }
-        let ho = raw.load(as: ChHostObjectCell.self)
-        let idx = Int(ho.hostId)
-        guard idx > 0 && idx < hostObjects.count else { return nil }
-        return hostObjects[idx] as? T
+        withBoundary {
+            if validateForeignValues && !isValidValue(val) { return nil }
+            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
+            let raw = heap.rawPtr(ptr)
+            let hdr = raw.load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_HOST_OBJECT else { return nil }
+            let ho = raw.load(as: ChHostObjectCell.self)
+            let idx = Int(ho.hostId)
+            guard idx > 0 && idx < hostObjects.count else { return nil }
+            return hostObjects[idx] as? T
+        }
     }
 
     public var liveHostObjectCount: Int {
-        liveHostCount
+        withBoundary { liveHostCount }
     }
 
     // MARK: - Closure / Function Helpers & JS Error Construction
@@ -1860,6 +2128,13 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func getPropertyThrowing(_ objVal: JSValue, atomId: UInt32, ic: UnsafeMutablePointer<ChPic4>? = nil) throws -> JSValue {
+        try withBoundary {
+            try validateValueIfEnabled(objVal)
+            return try getPropertyThrowingLocked(objVal, atomId: atomId, ic: ic)
+        }
+    }
+
+    private func getPropertyThrowingLocked(_ objVal: JSValue, atomId: UInt32, ic: UnsafeMutablePointer<ChPic4>? = nil) throws -> JSValue {
         if objVal.isNull || objVal.isUndefined {
             throw VMError.jsException("TypeError: Cannot read properties of \(objVal.isNull ? "null" : "undefined") (reading '\(atomName(atomId))')")
         }
@@ -2171,6 +2446,16 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func setProperty(_ objVal: JSValue, atomId: UInt32, value: JSValue, ic: UnsafeMutablePointer<ChPic4>? = nil, strict: Bool = false) throws {
+        try withBoundary {
+            if validateForeignValues {
+                try validateValue(objVal)
+                try validateValue(value)
+            }
+            try setPropertyLocked(objVal, atomId: atomId, value: value, ic: ic, strict: strict)
+        }
+    }
+
+    private func setPropertyLocked(_ objVal: JSValue, atomId: UInt32, value: JSValue, ic: UnsafeMutablePointer<ChPic4>? = nil, strict: Bool = false) throws {
         if objVal.isNull || objVal.isUndefined {
             throw VMError.jsException("TypeError: Cannot set properties of \(objVal.isNull ? "null" : "undefined") (setting '\(atomName(atomId))')")
         }
@@ -2403,6 +2688,21 @@ public final class JSVM: GCRootVisitor {
 
     /// Define or reconfigure an own data property with explicit ECMAScript descriptor attributes.
     public func defineOwnProperty(
+        _ objVal: JSValue,
+        atomId: UInt32,
+        value: JSValue?,
+        attrs: PropAttrs
+    ) throws {
+        try withBoundary {
+            if validateForeignValues {
+                try validateValue(objVal)
+                if let value { try validateValue(value) }
+            }
+            try defineOwnPropertyLocked(objVal, atomId: atomId, value: value, attrs: attrs)
+        }
+    }
+
+    private func defineOwnPropertyLocked(
         _ objVal: JSValue,
         atomId: UInt32,
         value: JSValue?,
@@ -2753,18 +3053,30 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func setGlobal(_ name: String, _ value: JSValue) throws {
-        let atom = internAtom(name)
-        try setProperty(.object(globalObject), atomId: atom, value: value)
+        try withBoundary {
+            try validateValueIfEnabled(value)
+            let atom = internAtom(name)
+            try setPropertyLocked(.object(globalObject), atomId: atom, value: value)
+        }
     }
 
     public func getGlobal(_ name: String) -> JSValue {
-        let atom = internAtom(name)
-        return getProperty(.object(globalObject), atomId: atom)
+        withBoundary {
+            let atom = internAtom(name)
+            return getProperty(.object(globalObject), atomId: atom)
+        }
     }
 
     // MARK: - Value Coercion & Formatting
 
     public func toDisplayString(_ val: JSValue) -> String {
+        withBoundary {
+            if validateForeignValues && !isValidValue(val) { return "[ForeignValue]" }
+            return toDisplayStringLocked(val)
+        }
+    }
+
+    private func toDisplayStringLocked(_ val: JSValue) -> String {
         if let n = val.asNumber {
             if n.isNaN { return "NaN" }
             if n.isInfinite { return n > 0 ? "Infinity" : "-Infinity" }
@@ -2805,6 +3117,13 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func toNumber(_ val: JSValue) -> Double {
+        withBoundary {
+            if validateForeignValues && !isValidValue(val) { return .nan }
+            return toNumberLocked(val)
+        }
+    }
+
+    private func toNumberLocked(_ val: JSValue) -> Double {
         if let n = val.asNumber { return n }
         if val.isUndefined { return .nan }
         if val.isNull { return 0.0 }
@@ -2962,6 +3281,13 @@ public final class JSVM: GCRootVisitor {
 
     /// ECMAScript ToNumber with ToPrimitive (calls `Symbol.toPrimitive` / `valueOf()` / `toString()`).
     public func toNumberThrowing(_ val: JSValue) throws -> Double {
+        try withBoundary {
+            try validateValueIfEnabled(val)
+            return try toNumberThrowingLocked(val)
+        }
+    }
+
+    private func toNumberThrowingLocked(_ val: JSValue) throws -> Double {
         if let n = val.asNumber { return n }
         if val.isUndefined { return .nan }
         if val.isNull { return 0.0 }
@@ -3071,11 +3397,14 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func stringsEqual(_ a: JSValue, _ b: JSValue) -> Bool {
-        if a == b { return true }
-        guard let ba = readStringBytes(a), let bb = readStringBytes(b) else { return false }
-        if ba.count != bb.count { return false }
-        if ba.count == 0 { return true }
-        return memcmp(ba.baseAddress!, bb.baseAddress!, ba.count) == 0
+        withBoundary {
+            if validateForeignValues && (!isValidValue(a) || !isValidValue(b)) { return false }
+            if a == b { return true }
+            guard let ba = readStringBytes(a), let bb = readStringBytes(b) else { return false }
+            if ba.count != bb.count { return false }
+            if ba.count == 0 { return true }
+            return memcmp(ba.baseAddress!, bb.baseAddress!, ba.count) == 0
+        }
     }
 
     func invokeNativeId(_ fnId: UInt32, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
@@ -3111,6 +3440,13 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func deleteProperty(_ objVal: JSValue, atomId: UInt32) -> Bool {
+        withBoundary {
+            if validateForeignValues && !isValidValue(objVal) { return false }
+            return deletePropertyLocked(objVal, atomId: atomId)
+        }
+    }
+
+    private func deletePropertyLocked(_ objVal: JSValue, atomId: UInt32) -> Bool {
         if objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull {
             let propName = atomName(atomId)
             if propName == "prototype" { return false }
@@ -3166,16 +3502,19 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func hasPropertyIn(_ objVal: JSValue, key: String) -> Bool {
-        var cur = objVal
-        var steps = 0
-        while steps < 64 {
-            if hasOwnProperty(cur, key: key) { return true }
-            let next = getPrototypeOfValue(cur)
-            if next.isNull || next.isUndefined { return false }
-            cur = next
-            steps += 1
+        withBoundary {
+            if validateForeignValues && !isValidValue(objVal) { return false }
+            var cur = objVal
+            var steps = 0
+            while steps < 64 {
+                if hasOwnProperty(cur, key: key) { return true }
+                let next = getPrototypeOfValue(cur)
+                if next.isNull || next.isUndefined { return false }
+                cur = next
+                steps += 1
+            }
+            return false
         }
-        return false
     }
 
     func hasPropertyAtom(_ objVal: JSValue, atomId: UInt32) -> Bool {
@@ -3221,6 +3560,13 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func instanceOf(_ lhs: JSValue, _ rhs: JSValue) -> Bool {
+        withBoundary {
+            if validateForeignValues && (!isValidValue(lhs) || !isValidValue(rhs)) { return false }
+            return instanceOfLocked(lhs, rhs)
+        }
+    }
+
+    private func instanceOfLocked(_ lhs: JSValue, _ rhs: JSValue) -> Bool {
         // Resolve constructor `.prototype`
         var targetProto: UInt32 = 0
         if rhs.isClosure, let p = rhs.asPtr, !p.isNull {
@@ -3361,6 +3707,13 @@ public final class JSVM: GCRootVisitor {
     /// Returns `false` if setting the prototype would violate immutability or create a cycle.
     @discardableResult
     public func setProtoChecked(_ objVal: JSValue, _ protoVal: JSValue) -> Bool {
+        withBoundary {
+            if validateForeignValues && (!isValidValue(objVal) || !isValidValue(protoVal)) { return false }
+            return setProtoCheckedLocked(objVal, protoVal)
+        }
+    }
+
+    private func setProtoCheckedLocked(_ objVal: JSValue, _ protoVal: JSValue) -> Bool {
         guard objVal.isObject, let op = objVal.asPtr, !op.isNull else { return true }
         let protoOff: UInt32
         if protoVal.isNull {

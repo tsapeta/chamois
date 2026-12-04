@@ -609,9 +609,100 @@ extension JSVM {
             return try vm.allocArrayBuffer(byteLength: len)
         }, isConstructor: true))
 
+        func constructTypedArray(_ vm: JSVM, kind: UInt16, elemSize: Int, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+            guard let first = args.first, !first.isUndefined else {
+                return try vm.allocTypedArray(kind: kind, length: 0).typedArray
+            }
+            if first.isObject, let ptr = first.asPtr, !ptr.isNull {
+                let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_ARRAY_BUFFER {
+                    let mark = vm.pushTempRoot(first)
+                    defer { vm.popTempRoots(to: mark) }
+                    let ab0 = vm.heap.rawPtr(ptr).load(as: ChArrayBufferCell.self)
+                    let totalBytes = Int(ab0.header.extra)
+                    let byteOffset = args.count > 1 && !args[1].isUndefined ? try safeTypedLength(args[1]) : 0
+                    guard byteOffset % elemSize == 0 && byteOffset <= totalBytes else {
+                        throw VMError.jsException("RangeError: Invalid typed array byteOffset")
+                    }
+                    let count: Int
+                    if args.count > 2 && !args[2].isUndefined {
+                        count = try safeTypedLength(args[2])
+                        guard byteOffset + count * elemSize <= totalBytes else {
+                            throw VMError.jsException("RangeError: Invalid typed array length")
+                        }
+                    } else {
+                        guard (totalBytes - byteOffset) % elemSize == 0 else {
+                            throw VMError.jsException("RangeError: Byte length is not a multiple of element size")
+                        }
+                        count = (totalBytes - byteOffset) / elemSize
+                    }
+                    vm.syncFromC()
+                    let taPtr = try vm.heap.alloc(bytes: MemoryLayout<ChTypedArrayCell>.stride, roots: vm)
+                    vm.syncToC()
+                    let movedAb = vm.tempRoot(at: mark).asPtr!
+                    let isOld = !vm.heap.isInNursery(taPtr.raw)
+                    let ta = vm.heap.rawPtr(taPtr).assumingMemoryBound(to: ChTypedArrayCell.self)
+                    ta.pointee.header = ChCellHeader(
+                        kind: UInt8(CH_CELL_TYPED_ARRAY),
+                        flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                        aux: kind,
+                        extra: UInt32(count)
+                    )
+                    ta.pointee.buffer = movedAb.raw
+                    ta.pointee.byteOffset = UInt32(byteOffset)
+                    vm.heap.writeBarrier(container: taPtr.raw, stored: .object(movedAb))
+                    return .object(taPtr)
+                }
+                if UInt32(hdr.kind) == CH_CELL_ARRAY || UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY || UInt32(hdr.kind) == CH_CELL_OBJECT {
+                    let mark = vm.pushTempRoot(first)
+                    defer { vm.popTempRoots(to: mark) }
+                    let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
+                    guard len >= 0 && len <= (1 << 26) else {
+                        throw VMError.jsException("RangeError: Invalid typed array length")
+                    }
+                    let (taVal, abVal) = try vm.allocTypedArray(kind: kind, length: len)
+                    let taIdx = vm.pushTempRoot(taVal)
+                    let abIdx = vm.pushTempRoot(abVal)
+                    for i in 0..<len {
+                        let elem = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
+                        let num = try vm.toNumberThrowing(elem)
+                        guard let abPtr = vm.tempRoot(at: abIdx).asPtr,
+                              let data = vm.heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self).data else { continue }
+                        switch UInt32(kind) {
+                        case CH_TA_UINT8:
+                            let b: UInt8
+                            if !num.isFinite || num == 0 {
+                                b = 0
+                            } else {
+                                let m = trunc(num).truncatingRemainder(dividingBy: 256.0)
+                                b = UInt8(m < 0 ? m + 256.0 : m)
+                            }
+                            data[i] = b
+                        case CH_TA_INT32:
+                            let v: Int32
+                            if !num.isFinite || num == 0 {
+                                v = 0
+                            } else {
+                                let m = trunc(num).truncatingRemainder(dividingBy: 4_294_967_296.0)
+                                let u = UInt32(m < 0 ? m + 4_294_967_296.0 : m)
+                                v = Int32(bitPattern: u)
+                            }
+                            UnsafeMutableRawPointer(data.advanced(by: i * 4)).storeBytes(of: v, as: Int32.self)
+                        case CH_TA_FLOAT64:
+                            UnsafeMutableRawPointer(data.advanced(by: i * 8)).storeBytes(of: num, as: Double.self)
+                        default:
+                            break
+                        }
+                    }
+                    return vm.tempRoot(at: taIdx)
+                }
+            }
+            let len = try safeTypedLength(first)
+            return try vm.allocTypedArray(kind: kind, length: len).typedArray
+        }
+
         let uint8Ctor = try registerNativeFunction({ vm, _, args in
-            let len = try safeTypedLength(args.first)
-            return try vm.allocTypedArray(kind: UInt16(CH_TA_UINT8), length: len).typedArray
+            try constructTypedArray(vm, kind: UInt16(CH_TA_UINT8), elemSize: 1, args: args)
         }, name: "Uint8Array", length: 3, isConstructor: true, prototype: uint8ArrayProto)
         try defineBuiltin(uint8Ctor, name: "BYTES_PER_ELEMENT", value: .number(1), attrs: [])
         try defineBuiltin(.object(uint8ArrayProto), name: "constructor", value: uint8Ctor, attrs: .builtinMethod)
@@ -619,8 +710,7 @@ extension JSVM {
         try defineBuiltin(.object(globalObject), name: "Uint8Array", value: uint8Ctor, attrs: .builtinMethod)
 
         let int32Ctor = try registerNativeFunction({ vm, _, args in
-            let len = try safeTypedLength(args.first)
-            return try vm.allocTypedArray(kind: UInt16(CH_TA_INT32), length: len).typedArray
+            try constructTypedArray(vm, kind: UInt16(CH_TA_INT32), elemSize: 4, args: args)
         }, name: "Int32Array", length: 3, isConstructor: true, prototype: int32ArrayProto)
         try defineBuiltin(int32Ctor, name: "BYTES_PER_ELEMENT", value: .number(4), attrs: [])
         try defineBuiltin(.object(int32ArrayProto), name: "constructor", value: int32Ctor, attrs: .builtinMethod)
@@ -628,8 +718,7 @@ extension JSVM {
         try defineBuiltin(.object(globalObject), name: "Int32Array", value: int32Ctor, attrs: .builtinMethod)
 
         let float64Ctor = try registerNativeFunction({ vm, _, args in
-            let len = try safeTypedLength(args.first)
-            return try vm.allocTypedArray(kind: UInt16(CH_TA_FLOAT64), length: len).typedArray
+            try constructTypedArray(vm, kind: UInt16(CH_TA_FLOAT64), elemSize: 8, args: args)
         }, name: "Float64Array", length: 3, isConstructor: true, prototype: float64ArrayProto)
         try defineBuiltin(float64Ctor, name: "BYTES_PER_ELEMENT", value: .number(8), attrs: [])
         try defineBuiltin(.object(float64ArrayProto), name: "constructor", value: float64Ctor, attrs: .builtinMethod)

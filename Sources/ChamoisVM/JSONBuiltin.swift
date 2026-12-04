@@ -94,6 +94,16 @@ extension JSVM {
 
     /// Parse a JSON string value directly into Chamois heap values via C11 `ch_json_parse`.
     public func jsonParse(_ inputVal: JSValue, reviver: JSValue = .undefined) throws -> JSValue {
+        try withBoundary {
+            if validateForeignValues {
+                try validateValue(inputVal)
+                try validateValue(reviver)
+            }
+            return try jsonParseLocked(inputVal, reviver: reviver)
+        }
+    }
+
+    private func jsonParseLocked(_ inputVal: JSValue, reviver: JSValue) throws -> JSValue {
         let revMark = pushTempRoot(reviver)
         defer { popTempRoots(to: revMark) }
 
@@ -143,6 +153,21 @@ extension JSVM {
         _ value: JSValue,
         replacer: JSValue = .undefined,
         space: JSValue = .undefined
+    ) throws -> JSValue {
+        try withBoundary {
+            if validateForeignValues {
+                try validateValue(value)
+                try validateValue(replacer)
+                try validateValue(space)
+            }
+            return try jsonStringifyLocked(value, replacer: replacer, space: space)
+        }
+    }
+
+    private func jsonStringifyLocked(
+        _ value: JSValue,
+        replacer: JSValue,
+        space: JSValue
     ) throws -> JSValue {
         let spaceStr = try computeJsonSpace(space)
 

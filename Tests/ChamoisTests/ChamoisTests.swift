@@ -1,5 +1,6 @@
 import Chamois
 import Foundation
+import os
 import Testing
 
 // MARK: - Sample JSRecord & JSSharedObject (Expo Modules v2 macro-ready patterns)
@@ -1444,5 +1445,228 @@ struct ChamoisTests {
         let stressVal = try stressVm.evaluate(script)
         #expect(stressVal.asNumber == 500.0)
         #expect(stressVm.heap.minorGCs > 10)
+    }
+
+    @Test("VM thread safety (.locked re-entrancy, parallel AOT VMs, .assertSingleThread handoff) works cleanly")
+    func testThreadSafetyModesAndReentrancy() throws {
+        // 1. Single LockedJSVM accessed concurrently from 8 threads with JS -> Swift -> JS re-entrant callbacks
+        let lockedVm = LockedJSVM(validateForeignValues: true)
+        try lockedVm.withVM { vm in
+            let bumpFn = try vm.registerNativeFunction({ innerVm, _, args in
+                // Re-entrant call into the same VM from inside JS execution must not deadlock!
+                let delta = args.count > 0 ? (args[0].asNumber ?? 0) : 0
+                let cur = innerVm.getGlobal("counter").asNumber ?? 0
+                let next = cur + delta
+                try innerVm.setGlobal("counter", .number(next))
+                _ = try innerVm.allocString("tick-\(Int(next))")
+                return .number(next)
+            }, name: "nativeBump", length: 1)
+            try vm.setGlobal("counter", .number(0))
+            try vm.setGlobal("nativeBump", bumpFn)
+            _ = try vm.evaluate("""
+                function step(k) {
+                    return nativeBump(k);
+                }
+                """)
+        }
+
+        let workerCount = 8
+        let itersPerWorker = 40
+        let errors = OSAllocatedUnfairLock<[String]>(initialState: [])
+        DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+            for i in 0..<itersPerWorker {
+                do {
+                    try lockedVm.withVM { vm in
+                        let fn = vm.getGlobal("step")
+                        let res = try vm.call(fn, args: [.number(Double((worker + i) % 3 + 1))])
+                        if res.asNumber == nil {
+                            errors.withLock { $0.append("non-number result") }
+                        }
+                    }
+                } catch {
+                    errors.withLock { $0.append("\(error)") }
+                }
+            }
+        }
+        #expect(errors.withLock { $0.isEmpty })
+
+        let expectedSum: Double = (0..<workerCount).reduce(0.0) { acc, w in
+            acc + (0..<itersPerWorker).reduce(0.0) { s, i in s + Double((w + i) % 3 + 1) }
+        }
+        let finalCounter = lockedVm.withVM { vm in vm.getGlobal("counter").asNumber }
+        #expect(finalCounter == expectedSum)
+
+        // 2. Parallel independent JSVMs sharing one BytecodeModule and one CompiledAOTLibrary
+        let sharedBytecode = try JSCompiler.compile("""
+            function fibSum(n) {
+                let a = 0, b = 1, s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += a;
+                    const t = a + b;
+                    a = b;
+                    b = t;
+                }
+                return s;
+            }
+            fibSum(20);
+            """, moduleName: "parallel_aot_shared")
+        let sharedAot = try ClangAOTDriver.compileAndLoad(sharedBytecode, ubsan: true)
+        let parallelResults = OSAllocatedUnfairLock<[Double]>(initialState: Array(repeating: -1, count: 4))
+        DispatchQueue.concurrentPerform(iterations: 4) { idx in
+            do {
+                let vm = JSVM()
+                let loaded = try vm.loadModule(sharedBytecode)
+                try vm.registerAOTModule(sharedAot.modulePointer, for: loaded)
+                let res = try vm.run(loaded)
+                parallelResults.withLock { $0[idx] = res.asNumber ?? -2 }
+            } catch {
+                parallelResults.withLock { $0[idx] = -3 }
+            }
+        }
+        let expectedFibSum = 10_945.0
+        for r in parallelResults.withLock({ $0 }) {
+            #expect(r == expectedFibSum)
+        }
+
+        // 3. .assertSingleThread mode with explicit bindToCurrentThread() handoff
+        nonisolated(unsafe) let singleVm = JSVM(configuration: JSVMConfiguration(threadSafety: .assertSingleThread))
+        let bgOk = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            singleVm.bindToCurrentThread()
+            let val = try? singleVm.evaluate("6 * 7")
+            bgOk.withLock { $0 = (val?.asNumber == 42.0) }
+            sem.signal()
+        }
+        sem.wait()
+        #expect(bgOk.withLock { $0 })
+    }
+
+    @Test("Cross-runtime safeguards (validateForeignValues, generational HostRoot, JSTransferValue, direct clone, zero-copy ArrayBuffer transfer)")
+    func testCrossRuntimeSafeguardsAndTransfer() throws {
+        let cfg = JSVMConfiguration(threadSafety: .locked, validateForeignValues: true)
+        let vmA = JSVM(configuration: cfg)
+        let vmB = JSVM(configuration: cfg)
+        #expect(vmA.vmId != vmB.vmId)
+
+        // 1. validateForeignValues rejects values allocated in vmA when passed into vmB
+        let foreignStr = try vmA.allocString("from-A")
+        let foreignObj = try vmA.evaluate("({ a: 1, b: 'hello' })")
+        let foreignFn = try vmA.evaluate("(function(x) { return x + 1; })")
+
+        #expect(throws: VMError.self) {
+            try vmB.setGlobal("badStr", foreignStr)
+        }
+        #expect(throws: VMError.self) {
+            try vmB.setGlobal("badObj", foreignObj)
+        }
+        #expect(throws: VMError.self) {
+            _ = try vmB.call(foreignFn, args: [.number(1)])
+        }
+        #expect(throws: VMError.self) {
+            _ = try vmB.getPropertyThrowing(foreignObj, atomId: vmB.internAtom("a"))
+        }
+        #expect(throws: VMError.self) {
+            _ = try vmB.jsonStringify(foreignObj)
+        }
+        #expect(vmB.readString(foreignStr) == nil)
+        #expect(vmB.withReadView { $0.asciiBytes(of: foreignStr) } == nil)
+
+        // 2. Generational flat HostRoot table invalidates unpinned handles even after slot reuse
+        let r1 = vmA.pinRoot(foreignStr)
+        #expect(vmA.readString(vmA.getRoot(r1)) == "from-A")
+        vmA.unpinRoot(r1)
+        let replacement = try vmA.allocString("new-slot-occupant")
+        let r2 = vmA.pinRoot(replacement)
+        #expect(vmA.getRoot(r1).isUndefined) // stale handle must NOT alias r2!
+        #expect(vmA.readString(vmA.getRoot(r2)) == "new-slot-occupant")
+        vmA.unpinRoot(r2)
+
+        // 3. JSTransferValue export/import roundtrip across VMs (including GC stress)
+        let payloadA = try vmA.evaluate("""
+            ({
+                title: "chamois",
+                nums: [1.5, 2.5, 3.5],
+                mixed: [true, null, "ok", { nested: 42 }],
+                u8: new Uint8Array([10, 20, 30, 40]),
+                i32: new Int32Array([-5, 0, 999]),
+                f64: new Float64Array([1.25, -3.5])
+            })
+            """)
+        let snapshot = try vmA.exportTransferValue(payloadA)
+        vmB.heap.gcStress = true
+        let importedB = try vmB.importTransferValue(snapshot)
+        try vmB.setGlobal("imported", importedB)
+        let checkImport = try vmB.evaluate("""
+            imported.title === "chamois" &&
+            imported.nums.length === 3 && imported.nums[2] === 3.5 &&
+            imported.mixed[0] === true && imported.mixed[1] === null &&
+            imported.mixed[2] === "ok" && imported.mixed[3].nested === 42 &&
+            imported.u8[3] === 40 && imported.i32[0] === -5 && imported.i32[2] === 999 &&
+            imported.f64[1] === -3.5;
+            """)
+        #expect(checkImport == .true)
+        vmB.heap.gcStress = false
+
+        // Reject cycles and closures cleanly
+        let cyclic = try vmA.evaluate("const c = {}; c.self = c; c;")
+        #expect(throws: VMError.self) { _ = try vmA.exportTransferValue(cyclic) }
+        #expect(throws: VMError.self) { _ = try vmA.exportTransferValue(foreignFn) }
+
+        // 4. Direct cage-to-cage clone (fast path without JSON or intermediate Swift boxes)
+        let clonedB = try vmB.clone(payloadA, from: vmA)
+        try vmB.setGlobal("cloned", clonedB)
+        let checkClone = try vmB.evaluate("""
+            cloned.title === "chamois" && cloned.nums[1] === 2.5 &&
+            cloned.mixed[3].nested === 42 && cloned.u8[1] === 20 &&
+            cloned.i32[2] === 999 && cloned.f64[0] === 1.25;
+            """)
+        #expect(checkClone == .true)
+
+        // Same-VM clone under gcStress
+        vmA.heap.gcStress = true
+        let sameClone = try vmA.clone(payloadA, from: vmA)
+        try vmA.setGlobal("sameClone", sameClone)
+        let checkSame = try vmA.evaluate("sameClone !== null && sameClone.title === 'chamois' && sameClone.nums[0] === 1.5;")
+        #expect(checkSame == .true)
+        vmA.heap.gcStress = false
+
+        // 5. Zero-copy ArrayBuffer & TypedArray ownership transfer with source detachment
+        let bytesA: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        let (taA, abA) = try bytesA.withUnsafeBufferPointer { try vmA.allocTypedArray(copying: $0) }
+        let originalAddr = vmA.withReadView { view -> UInt in
+            UInt(bitPattern: view.uint8Bytes(of: taA)?.baseAddress)
+        }
+        #expect(originalAddr != 0)
+
+        vmB.heap.gcStress = true
+        let taB = try vmB.transferTypedArray(taA, from: vmA)
+        vmB.heap.gcStress = false
+
+        // Source ArrayBuffer must be detached immediately; destination must point to exact same bytes!
+        #expect(vmA.getProperty(abA, atomId: vmA.internAtom("byteLength")).asNumber == 0.0)
+        #expect(vmA.withReadView { $0.uint8Bytes(of: taA) } == nil)
+        let movedAddr = vmB.withReadView { view -> UInt in
+            UInt(bitPattern: view.uint8Bytes(of: taB)?.baseAddress)
+        }
+        #expect(movedAddr == originalAddr) // Zero-copy verified!
+        try vmB.setGlobal("transferredU8", taB)
+        let sumMoved = try vmB.evaluate("""
+            let s = 0;
+            for (let i = 0; i < transferredU8.length; i++) s += transferredU8[i];
+            s;
+            """)
+        #expect(sumMoved.asNumber == 36.0)
+
+        // Borrowed non-owning buffer from DetachedBufferScope must be rejected on transfer
+        var stackBuf: [UInt8] = [9, 8, 7, 6]
+        try stackBuf.withUnsafeMutableBufferPointer { rawBuf in
+            try vmA.withDetachedBuffers { scope in
+                let borrowedTa = try scope.borrowUint8Array(rawBuf)
+                #expect(throws: VMError.self) {
+                    _ = try vmB.transferTypedArray(borrowedTa, from: vmA)
+                }
+            }
+        }
     }
 }

@@ -156,18 +156,23 @@ public final class HeapCage {
     public private(set) var majorGCs: Int = 0
     public private(set) var isPoisoned: Bool = false
 
-    public init(nurseryBytes: Int = 2 * 1024 * 1024, oldSemiSpaceBytes: Int = 6 * 1024 * 1024) {
+    public init(
+        nurseryBytes: Int = 2 * 1024 * 1024,
+        oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
+        nurseryOffsetStagger: UInt32 = 0
+    ) {
         let nBytes = max(align8(nurseryBytes), 4096)
         let oBytes = max(align8(oldSemiSpaceBytes), 16_384)
-        let total = 8 + nBytes + oBytes * 2
+        let stagger = min(UInt32(align8(Int(nurseryOffsetStagger))), 256)
+        let total = 8 + Int(stagger) + nBytes + oBytes * 2
         precondition(total < Int(UInt32.max), "HeapCage exceeds 4 GiB 32-bit offset limit")
 
         self.totalBytes = total
         self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 4096)
-        self.base.initializeMemory(as: UInt8.self, repeating: 0, count: 8)
+        self.base.initializeMemory(as: UInt8.self, repeating: 0, count: 8 + Int(stagger))
 
-        self.nurseryStart = 8
-        self.nurseryEnd = UInt32(8 + nBytes)
+        self.nurseryStart = 8 + stagger
+        self.nurseryEnd = self.nurseryStart + UInt32(nBytes)
         self.nurseryPtr = self.nurseryStart
 
         self.oldFromStart = self.nurseryEnd
@@ -199,6 +204,47 @@ public final class HeapCage {
     @inline(__always)
     public func isInOldFrom(_ off: UInt32) -> Bool {
         off >= oldFromStart && off < oldFromEnd
+    }
+
+    /// Validates that `off` is an 8-byte-aligned live cell in this cage matching `expectedTag`,
+    /// not marked forwarded, and whose full byte size lies within the active nursery or old from-space.
+    @inline(__always)
+    public func isValidLiveCellOffset(_ off: UInt32, liveNurseryPtr: UInt32, expectedTag: UInt64) -> Bool {
+        guard off >= nurseryStart && (off & 7) == 0 else { return false }
+        let regionEnd: UInt32
+        let effectiveNurseryPtr = min(max(nurseryPtr, liveNurseryPtr), nurseryEnd)
+        if off < effectiveNurseryPtr {
+            regionEnd = effectiveNurseryPtr
+        } else if off >= oldFromStart && off < oldPtr {
+            regionEnd = oldPtr
+        } else {
+            return false
+        }
+        guard off &+ UInt32(MemoryLayout<ChCellHeader>.stride) <= regionEnd else { return false }
+        let raw = base.advanced(by: Int(off))
+        let hdr = raw.load(as: ChCellHeader.self)
+        if (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 { return false }
+        let kind = UInt32(hdr.kind)
+        let matchesTag: Bool
+        switch expectedTag {
+        case CH_PTAG_STRING:
+            matchesTag = (kind == CH_CELL_STRING_INLINE || kind == CH_CELL_STRING_EXT)
+        case CH_PTAG_CLOSURE:
+            matchesTag = (kind == CH_CELL_CLOSURE)
+        case CH_PTAG_CELL:
+            matchesTag = (kind == CH_CELL_UPVAL_CELL)
+        case CH_PTAG_OBJECT:
+            matchesTag = (kind == CH_CELL_OBJECT || kind == CH_CELL_ARRAY ||
+                          kind == CH_CELL_ARRAY_BUFFER || kind == CH_CELL_TYPED_ARRAY ||
+                          kind == CH_CELL_HOST_OBJECT || kind == CH_CELL_NATIVE_FN ||
+                          kind == CH_CELL_ACCESSOR)
+        default:
+            matchesTag = false
+        }
+        guard matchesTag else { return false }
+        let cellSize = Self.cellByteSize(at: raw)
+        guard cellSize >= 8 && Int(off) + cellSize <= Int(regionEnd) else { return false }
+        return true
     }
 
     /// Register a nursery or old-gen cell that needs finalization when swept.
@@ -308,6 +354,24 @@ public final class HeapCage {
             externalBytes = max(0, externalBytes - box.byteLength)
             box.detach()
         }
+    }
+
+    /// Check whether registering `byteLength` external bytes would stay within `maxExternalBytes`.
+    @inline(__always)
+    public func canAcceptExternalBytes(_ byteLength: Int) -> Bool {
+        externalBytes + byteLength <= maxExternalBytes
+    }
+
+    /// Remove ownership of an external buffer box without freeing its memory (used by zero-copy cross-VM transfer).
+    public func takeExternalBuffer(id: UInt32) -> ExternalBufferBox? {
+        guard let box = externalBuffers.removeValue(forKey: id) else { return nil }
+        externalBytes = max(0, externalBytes - box.byteLength)
+        return box
+    }
+
+    /// Look up an owned external buffer box by id without detaching it.
+    public func externalBufferBox(id: UInt32) -> ExternalBufferBox? {
+        externalBuffers[id]
     }
 
     /// Pack a `JSValue` into a 32-bit `SmallValue`, boxing non-SMI doubles in the cage.

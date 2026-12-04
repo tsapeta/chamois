@@ -33,6 +33,7 @@ public struct JSReadView: ~Copyable {
     /// O(1) zero-copy borrow of a JS string's raw UTF-8 bytes when stored as ASCII.
     @inline(__always)
     public borrowing func asciiBytes(of val: JSValue) -> UnsafeBufferPointer<UInt8>? {
+        if vm.validateForeignValues && !vm.isValidValue(val) { return nil }
         guard val.isString, let ptr = val.asPtr, !ptr.isNull else { return nil }
         let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
         guard (hdr.flags & UInt8(CH_FLAG_ASCII)) != 0 else { return nil }
@@ -42,6 +43,7 @@ public struct JSReadView: ~Copyable {
     /// O(1) zero-copy borrow of a `PackedDouble` JS Array's contiguous `Double` elements.
     @inline(__always)
     public borrowing func packedDoubles(of val: JSValue) -> UnsafeBufferPointer<Double>? {
+        if vm.validateForeignValues && !vm.isValidValue(val) { return nil }
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
         let raw = vm.heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)
@@ -62,6 +64,7 @@ public struct JSReadView: ~Copyable {
     /// O(1) zero-copy borrow of a `Uint8Array`'s backing bytes.
     @inline(__always)
     public borrowing func uint8Bytes(of val: JSValue) -> UnsafeBufferPointer<UInt8>? {
+        if vm.validateForeignValues && !vm.isValidValue(val) { return nil }
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
         let raw = vm.heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)
@@ -82,6 +85,7 @@ public struct JSReadView: ~Copyable {
     /// O(1) zero-copy borrow of a `Float64Array`'s backing doubles.
     @inline(__always)
     public borrowing func float64Values(of val: JSValue) -> UnsafeBufferPointer<Double>? {
+        if vm.validateForeignValues && !vm.isValidValue(val) { return nil }
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
         let raw = vm.heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)
@@ -119,6 +123,7 @@ public struct JSReadView: ~Copyable {
     /// O(1) shape-guarded inline slot read on an object.
     @inline(__always)
     public borrowing func inlineSlot(of objVal: JSValue, expectedShapeId: UInt32, slot: Int) -> JSValue? {
+        if vm.validateForeignValues && !vm.isValidValue(objVal) { return nil }
         guard objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull else { return nil }
         let raw = vm.heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)
@@ -215,7 +220,9 @@ public struct DetachedBufferScope: ~Copyable {
 
 /// Pre-compiled hidden class shape registered once per `JSVM` realm for O(1)
 /// zero-JSON Swift struct <-> JS object materialization and extraction.
+/// Embeds `vmId` so cross-VM shape misuse is caught in O(1).
 public struct RegisteredRecordShape: Sendable {
+    public let vmId: UInt32
     public let shapeId: UInt32
     public let inlineCap: UInt16
     public let fieldAtoms: [UInt32]
@@ -376,19 +383,25 @@ extension Data: JSConvertible {
 public extension JSVM {
     @inline(__always)
     func withReadView<R>(_ body: (borrowing JSReadView) throws -> R) rethrows -> R {
-        syncFromC()
-        let view = JSReadView(vm: self)
-        return try body(view)
+        try withBoundary {
+            syncFromC()
+            let view = JSReadView(vm: self)
+            return try body(view)
+        }
     }
 
     func withRootScope<R>(_ body: (inout RootScope) throws -> R) rethrows -> R {
-        var scope = RootScope(vm: self)
-        return try body(&scope)
+        try withBoundary {
+            var scope = RootScope(vm: self)
+            return try body(&scope)
+        }
     }
 
     func withDetachedBuffers<R>(_ body: (inout DetachedBufferScope) throws -> R) rethrows -> R {
-        var scope = DetachedBufferScope(vm: self)
-        return try body(&scope)
+        try withBoundary {
+            var scope = DetachedBufferScope(vm: self)
+            return try body(&scope)
+        }
     }
 
     /// Pre-register a `JSRecord` type's hidden-class `ShapeId` once per realm.
@@ -397,26 +410,35 @@ public extension JSVM {
     }
 
     func registerRecordShape(fields: [String]) -> RegisteredRecordShape {
-        var shapeId = shapes.rootShapeId
-        var atoms: [UInt32] = []
-        atoms.reserveCapacity(fields.count)
-        for name in fields {
-            let atom = internAtom(name)
-            let (nextShape, _) = shapes.transitionAdd(from: shapeId, atomId: atom)
-            shapeId = nextShape
-            atoms.append(atom)
+        withBoundary {
+            var shapeId = shapes.rootShapeId
+            var atoms: [UInt32] = []
+            atoms.reserveCapacity(fields.count)
+            for name in fields {
+                let atom = internAtom(name)
+                let (nextShape, _) = shapes.transitionAdd(from: shapeId, atomId: atom)
+                shapeId = nextShape
+                atoms.append(atom)
+            }
+            return RegisteredRecordShape(
+                vmId: vmId,
+                shapeId: shapeId,
+                inlineCap: UInt16(max(fields.count, 4)),
+                fieldAtoms: atoms,
+                fieldNames: fields
+            )
         }
-        return RegisteredRecordShape(
-            shapeId: shapeId,
-            inlineCap: UInt16(max(fields.count, 4)),
-            fieldAtoms: atoms,
-            fieldNames: fields
-        )
     }
 
     /// Materialize a `JSRecord` directly into a pre-shaped nursery `ObjectCell` (zero JSON, zero key hashing).
     @inline(__always)
     func materializeRecord<R: JSRecord>(_ record: borrowing R, shape: RegisteredRecordShape) throws -> JSValue {
+        let token = acquireBoundaryToken()
+        defer { token.keepAlive() }
+        precondition(
+            shape.vmId == vmId,
+            "Cross-VM RegisteredRecordShape misuse: shape belongs to VM #\(shape.vmId), not VM #\(vmId)"
+        )
         let objPtr = try allocObjectCell(inlineCap: shape.inlineCap, shapeId: shape.shapeId)
         let root = pinRoot(.object(objPtr))
         defer { unpinRoot(root) }
@@ -429,7 +451,11 @@ public extension JSVM {
     /// Materialize an array of `JSRecord`s directly into a pre-allocated JS Array with direct slot writes
     /// (zero per-element `arrayPush`, zero `borrowing` String retain churn).
     func materializeRecordArray<R: JSRecord>(_ records: borrowing [R], shape: RegisteredRecordShape) throws -> JSValue {
-        try withRootScope { scope in
+        precondition(
+            shape.vmId == vmId,
+            "Cross-VM RegisteredRecordShape misuse: shape belongs to VM #\(shape.vmId), not VM #\(vmId)"
+        )
+        return try withRootScope { scope in
             let count = records.count
             let arr = try allocArray(capacity: Swift.max(count, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let arrRoot = scope.root(arr)
@@ -494,47 +520,61 @@ public extension JSVM {
     /// Extract a `JSRecord` from JS: O(1) inline slot read on shape match, graceful fallback on shape mismatch.
     @inline(__always)
     func readRecord<R: JSRecord>(_ val: JSValue, as type: R.Type = R.self, shape: RegisteredRecordShape) throws -> R {
-        guard val.isObject, let ptr = val.asPtr, !ptr.isNull else {
-            throw SeamError.typeMismatch(expected: String(describing: R.self), got: toDisplayString(val))
+        try withBoundary {
+            precondition(
+                shape.vmId == vmId,
+                "Cross-VM RegisteredRecordShape misuse: shape belongs to VM #\(shape.vmId), not VM #\(vmId)"
+            )
+            try validateValueIfEnabled(val)
+            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else {
+                throw SeamError.typeMismatch(expected: String(describing: R.self), got: toDisplayString(val))
+            }
+            let raw = heap.rawPtr(ptr)
+            let hdr = raw.load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_OBJECT && hdr.extra == shape.shapeId && Int(hdr.aux) >= shape.fieldAtoms.count {
+                let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                return try R(readingJSRecordSlots: UnsafePointer(slots), in: self)
+            }
+            return try R(readingJSObjectFallback: val, fieldAtoms: shape.fieldAtoms, in: self)
         }
-        let raw = heap.rawPtr(ptr)
-        let hdr = raw.load(as: ChCellHeader.self)
-        if UInt32(hdr.kind) == CH_CELL_OBJECT && hdr.extra == shape.shapeId && Int(hdr.aux) >= shape.fieldAtoms.count {
-            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
-            return try R(readingJSRecordSlots: UnsafePointer(slots), in: self)
-        }
-        return try R(readingJSObjectFallback: val, fieldAtoms: shape.fieldAtoms, in: self)
     }
 
     /// Extract an entire array of `JSRecord`s back into Swift without JSON.
     func readRecordArray<R: JSRecord>(_ val: JSValue, as type: R.Type = R.self, shape: RegisteredRecordShape) throws -> [R] {
-        guard val.isObject, let ptr = val.asPtr, !ptr.isNull else {
-            throw SeamError.typeMismatch(expected: "Array<\(R.self)>", got: toDisplayString(val))
-        }
-        let raw = heap.rawPtr(ptr)
-        let hdr = raw.load(as: ChCellHeader.self)
-        guard UInt32(hdr.kind) == CH_CELL_ARRAY else {
-            throw SeamError.typeMismatch(expected: "Array<\(R.self)>", got: toDisplayString(val))
-        }
-        let len = Int(hdr.extra)
-        var out: [R] = []
-        out.reserveCapacity(len)
-        let ac = raw.load(as: ChArrayCell.self)
-        if hdr.aux == UInt16(CH_ELEM_PACKED_SV), ac.storage != 0 {
-            let stPtr = HeapPtr32(unchecked: ac.storage)
-            let stSlots = heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+        try withBoundary {
+            precondition(
+                shape.vmId == vmId,
+                "Cross-VM RegisteredRecordShape misuse: shape belongs to VM #\(shape.vmId), not VM #\(vmId)"
+            )
+            try validateValueIfEnabled(val)
+            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else {
+                throw SeamError.typeMismatch(expected: "Array<\(R.self)>", got: toDisplayString(val))
+            }
+            let raw = heap.rawPtr(ptr)
+            let hdr = raw.load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_ARRAY else {
+                throw SeamError.typeMismatch(expected: "Array<\(R.self)>", got: toDisplayString(val))
+            }
+            let len = Int(hdr.extra)
+            var out: [R] = []
+            out.reserveCapacity(len)
+            let ac = raw.load(as: ChArrayCell.self)
+            if hdr.aux == UInt16(CH_ELEM_PACKED_SV), ac.storage != 0 {
+                let stPtr = HeapPtr32(unchecked: ac.storage)
+                let stSlots = heap.rawPtr(stPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                for i in 0..<len {
+                    let elemVal = heap.unpackSmallValue(SmallValue(raw: stSlots[i]))
+                    out.append(try readRecord(elemVal, as: R.self, shape: shape))
+                }
+                return out
+            }
             for i in 0..<len {
-                let elemVal = heap.unpackSmallValue(SmallValue(raw: stSlots[i]))
-                out.append(try readRecord(elemVal, as: R.self, shape: shape))
+                var elemRaw: UInt64 = CH_ETAG_UNDEFINED
+                _ = ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, val.raw, JSValue.number(Double(i)).raw, &elemRaw)
+                out.append(try readRecord(JSValue(raw: elemRaw), as: R.self, shape: shape))
             }
             return out
         }
-        for i in 0..<len {
-            var elemRaw: UInt64 = CH_ETAG_UNDEFINED
-            _ = ch_get_elem_fast(statePtr, statePtr.pointee.cageBase, val.raw, JSValue.number(Double(i)).raw, &elemRaw)
-            out.append(try readRecord(JSValue(raw: elemRaw), as: R.self, shape: shape))
-        }
-        return out
     }
 
     /// Helper for `JSRecord` implementers (and future `@JSRecord` macro): pack a Swift value into an inline slot.

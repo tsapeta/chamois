@@ -9,8 +9,10 @@ public extension JSVM {
     @discardableResult
     func evaluate(_ source: String, moduleName: String = "<eval>") throws -> JSValue {
         let bytecode = try JSCompiler.compile(source, moduleName: moduleName)
-        let loaded = try loadModule(bytecode)
-        return try run(loaded)
+        return try withBoundary {
+            let loaded = try loadModule(bytecode)
+            return try run(loaded)
+        }
     }
 
     /// Convenience helper: compile JS -> bytecode -> C11 native AOT, load, register, and execute.
@@ -23,14 +25,16 @@ public extension JSVM {
         ubsan: Bool = false
     ) throws -> (result: JSValue, library: CompiledAOTLibrary) {
         let bytecode = try JSCompiler.compile(source, moduleName: moduleName)
-        let loaded = try loadModule(bytecode)
         let lib = try ClangAOTDriver.compileAndLoad(
             bytecode,
             options: AOTEmitOptions(compileMask: compileMask),
             ubsan: ubsan
         )
-        try registerAOTModule(lib.modulePointer, for: loaded)
-        let res = try run(loaded)
+        let res = try withBoundary {
+            let loaded = try loadModule(bytecode)
+            try registerAOTModule(lib.modulePointer, for: loaded)
+            return try run(loaded)
+        }
         return (res, lib)
     }
 }
