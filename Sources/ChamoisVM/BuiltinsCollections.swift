@@ -3534,9 +3534,12 @@ extension JSVM {
     private func installWeakCollectionsBuiltins() throws {
         let cidAtom = internAtom(JSVM.collectionIdAtomName)
 
-        func weakKeyPtr(_ val: JSValue) -> (HeapPtr32, UInt64)? {
+        func weakKeyPtr(_ vm: JSVM, _ val: JSValue) -> (HeapPtr32, UInt64)? {
             if val.isObject, let p = val.asPtr, !p.isNull { return (p, CH_PTAG_OBJECT) }
             if val.isClosure, let p = val.asPtr, !p.isNull { return (p, CH_PTAG_CLOSURE) }
+            if val.isCell, vm.isSymbolValue(val), vm.symbolKeyFor(val) == nil, let p = val.asPtr, !p.isNull {
+                return (p, CH_PTAG_CELL)
+            }
             return nil
         }
 
@@ -3586,7 +3589,7 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBackings[id] else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.get called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(first) else { return .undefined }
+            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else { return .undefined }
             for e in b.entries where e.keyPtr == kp && e.keyTag == kt { return e.value }
             return .undefined
         }, name: "get", length: 1), attrs: .builtinMethod)
@@ -3595,7 +3598,7 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBackings[id] else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.has called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(first) else { return .bool(false) }
+            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else { return .bool(false) }
             for e in b.entries where e.keyPtr == kp && e.keyTag == kt { return .bool(true) }
             return .bool(false)
         }, name: "has", length: 1), attrs: .builtinMethod)
@@ -3604,7 +3607,7 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), var b = vm.weakMapBackings[id] else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.set called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(first) else {
+            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else {
                 throw VMError.jsException("TypeError: Invalid value used as weak map key")
             }
             let val = args.count > 1 ? args[1] : .undefined
@@ -3622,7 +3625,7 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), var b = vm.weakMapBackings[id] else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.delete called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(first) else { return .bool(false) }
+            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else { return .bool(false) }
             if let idx = b.entries.firstIndex(where: { $0.keyPtr == kp && $0.keyTag == kt }) {
                 b.entries.remove(at: idx)
                 vm.weakMapBackings[id] = b
@@ -3630,6 +3633,58 @@ extension JSVM {
             }
             return .bool(false)
         }, name: "delete", length: 1), attrs: .builtinMethod)
+
+        // ES2026 WeakMap.prototype.getOrInsert(key, value)
+        try defineBuiltin(wmProtoVal, name: "getOrInsert", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), var b = vm.weakMapBackings[id] else {
+                throw VMError.jsException("TypeError: Method WeakMap.prototype.getOrInsert called on incompatible receiver")
+            }
+            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else {
+                throw VMError.jsException("TypeError: Invalid value used as weak map key")
+            }
+            for e in b.entries where e.keyPtr == kp && e.keyTag == kt {
+                return e.value
+            }
+            let val = args.count > 1 ? args[1] : .undefined
+            b.entries.append(JSWeakMapEntry(keyPtr: kp, keyTag: kt, value: val))
+            vm.weakMapBackings[id] = b
+            return val
+        }, name: "getOrInsert", length: 2), attrs: .builtinMethod)
+
+        // ES2026 WeakMap.prototype.getOrInsertComputed(key, callbackfn)
+        try defineBuiltin(wmProtoVal, name: "getOrInsertComputed", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), let b0 = vm.weakMapBackings[id] else {
+                throw VMError.jsException("TypeError: Method WeakMap.prototype.getOrInsertComputed called on incompatible receiver")
+            }
+            guard let first = args.first, let (kp0, kt0) = weakKeyPtr(vm, first) else {
+                throw VMError.jsException("TypeError: Invalid value used as weak map key")
+            }
+            let cb = args.count > 1 ? args[1] : .undefined
+            guard vm.isCallable(cb) else {
+                throw VMError.jsException("TypeError: WeakMap.prototype.getOrInsertComputed callback is not a function")
+            }
+            for e in b0.entries where e.keyPtr == kp0 && e.keyTag == kt0 {
+                return e.value
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            let keyIdx = vm.pushTempRoot(first)
+            let cbIdx = vm.pushTempRoot(cb)
+            defer { vm.popTempRoots(to: mark) }
+            let computed = try vm.call(vm.tempRoot(at: cbIdx), thisVal: .undefined, args: [vm.tempRoot(at: keyIdx)])
+            let valIdx = vm.pushTempRoot(computed)
+            let curKey = vm.tempRoot(at: keyIdx)
+            let curVal = vm.tempRoot(at: valIdx)
+            if var b = vm.weakMapBackings[id], let (kp, kt) = weakKeyPtr(vm, curKey) {
+                if let idx = b.entries.firstIndex(where: { $0.keyPtr == kp && $0.keyTag == kt }) {
+                    b.entries[idx].value = curVal
+                } else {
+                    b.entries.append(JSWeakMapEntry(keyPtr: kp, keyTag: kt, value: curVal))
+                }
+                vm.weakMapBackings[id] = b
+            }
+            return curVal
+        }, name: "getOrInsertComputed", length: 2), attrs: .builtinMethod)
+
         try defineBuiltin(.object(globalObject), name: "WeakMap", value: wmCtor, attrs: .builtinMethod)
 
         // WeakSet
@@ -3670,7 +3725,7 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), let b = vm.weakSetBackings[id] else {
                 throw VMError.jsException("TypeError: Method WeakSet.prototype.has called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(first) else { return .bool(false) }
+            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else { return .bool(false) }
             return .bool(b.entries.contains { $0.keyPtr == kp && $0.keyTag == kt })
         }, name: "has", length: 1), attrs: .builtinMethod)
 
@@ -3678,7 +3733,7 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), var b = vm.weakSetBackings[id] else {
                 throw VMError.jsException("TypeError: Method WeakSet.prototype.add called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(first) else {
+            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else {
                 throw VMError.jsException("TypeError: Invalid value used in weak set")
             }
             if !b.entries.contains(where: { $0.keyPtr == kp && $0.keyTag == kt }) {
@@ -3692,7 +3747,7 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), var b = vm.weakSetBackings[id] else {
                 throw VMError.jsException("TypeError: Method WeakSet.prototype.delete called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(first) else { return .bool(false) }
+            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else { return .bool(false) }
             if let idx = b.entries.firstIndex(where: { $0.keyPtr == kp && $0.keyTag == kt }) {
                 b.entries.remove(at: idx)
                 vm.weakSetBackings[id] = b

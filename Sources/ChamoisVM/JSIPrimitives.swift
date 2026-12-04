@@ -1681,7 +1681,8 @@ extension JSVM {
         let atomCapRes = internAtom("\(JSVM.internalPrefix)capRes")
         let atomCapRej = internAtom("\(JSVM.internalPrefix)capRej")
         let atomCalled = internAtom("\(JSVM.internalPrefix)called")
-        let atomMode = internAtom("\(JSVM.internalPrefix)mode") // 0=all, 1=allSettled, 2=any
+        let atomMode = internAtom("\(JSVM.internalPrefix)mode") // 0=all, 1=allSettled, 2=any(unused), 3=anyRej, 4=allKeyed, 5=allSettledKeyed
+        let atomKeys = internAtom("\(JSVM.internalPrefix)keys")
         let capExecNative = try registerNativeFunction({ vm2, _, args in
             guard args.count >= 1 else { return .undefined }
             let box = args[0]
@@ -1721,9 +1722,32 @@ extension JSVM {
             return (try? vm.allocString(String(describing: error))) ?? .undefined
         }
 
-        // Single VM-scoped combinator item handler for Promise.all, Promise.allSettled, Promise.any
+        func buildKeyedCombinatorResult(_ vm2: JSVM, keysArr: JSValue, valsArr: JSValue) throws -> JSValue {
+            let mark = vm2.pushTempRoot(keysArr)
+            let vIdx = vm2.pushTempRoot(valsArr)
+            defer { vm2.popTempRoots(to: mark) }
+            let count = vm2.getArrayLikeLength(vm2.tempRoot(at: mark))
+            let objPtr = try vm2.allocObjectCell(inlineCap: UInt16(min(max(count, 4), 16)), proto: .null)
+            let objIdx = vm2.pushTempRoot(.object(objPtr))
+            for i in 0..<count {
+                let kVal = vm2.getIndexedElement(vm2.tempRoot(at: mark), index: i)
+                let val = vm2.getIndexedElement(vm2.tempRoot(at: vIdx), index: i)
+                let valRoot = vm2.pushTempRoot(val)
+                let keyStr = try vm2.toPropertyKey(kVal)
+                try vm2.defineOwnProperty(
+                    vm2.tempRoot(at: objIdx),
+                    atomId: vm2.internAtom(keyStr),
+                    value: vm2.tempRoot(at: valRoot),
+                    attrs: .defaultData
+                )
+                vm2.popTempRoots(to: valRoot)
+            }
+            return vm2.tempRoot(at: objIdx)
+        }
+
+        // Single VM-scoped combinator item handler for Promise.all, Promise.allSettled, Promise.any, Promise.allKeyed, Promise.allSettledKeyed
         // Args: (stateBox, idxNum, flagAndKindBox, val)
-        // flagAndKindBox: { called: Bool, mode: 0=allFul, 1=allSettledFul, 2=allSettledRej, 3=anyRej }
+        // flagAndKindBox: { called: Bool, mode: 0=allFul, 1=allSettled, 3=anyRej, 4=allKeyed, 5=allSettledKeyed }
         let combItemNative = try registerNativeFunction({ vm2, _, args in
             guard args.count >= 3 else { return .undefined }
             let b = args[0]
@@ -1741,10 +1765,11 @@ extension JSVM {
             let mode = Int(vm2.getProperty(vm2.tempRoot(at: gIdx), atomId: atomMode).asNumber ?? 0)
             let rawIdx = Int(idxNum.asNumber ?? 0)
             let actualIdx = rawIdx < 0 ? (-rawIdx - 1) : rawIdx
-            let isSettledRej = (mode == 1 && rawIdx < 0)
+            let isSettledMode = (mode == 1 || mode == 5)
+            let isSettledRej = (isSettledMode && rawIdx < 0)
 
             let storeVal: JSValue
-            if mode == 1 {
+            if isSettledMode {
                 let objPtr = try vm2.allocObjectCell(inlineCap: 4, proto: vm2.objectProto)
                 let oIdx = vm2.pushTempRoot(.object(objPtr))
                 let stStr = try vm2.allocString(isSettledRej ? "rejected" : "fulfilled")
@@ -1765,11 +1790,17 @@ extension JSVM {
             if rem == 0 {
                 let fn = vm2.getProperty(vm2.tempRoot(at: mark), atomId: atomRes)
                 let finalArr = vm2.getProperty(vm2.tempRoot(at: mark), atomId: atomArr)
+                let finalKeys = (mode == 4 || mode == 5) ? vm2.getProperty(vm2.tempRoot(at: mark), atomId: atomKeys) : .undefined
                 let fnIdx = vm2.pushTempRoot(fn)
                 let faIdx = vm2.pushTempRoot(finalArr)
+                let fkIdx = vm2.pushTempRoot(finalKeys)
                 try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomArr, value: .undefined)
                 try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomRes, value: .undefined)
-                if mode == 3 {
+                if mode == 4 || mode == 5 {
+                    try vm2.setProperty(vm2.tempRoot(at: mark), atomId: atomKeys, value: .undefined)
+                    let resObj = try buildKeyedCombinatorResult(vm2, keysArr: vm2.tempRoot(at: fkIdx), valsArr: vm2.tempRoot(at: faIdx))
+                    _ = try vm2.call(vm2.tempRoot(at: fnIdx), thisVal: .undefined, args: [resObj])
+                } else if mode == 3 {
                     let msgVal = try vm2.allocString("All promises were rejected")
                     let aggCtor = vm2.errorCtors["AggregateError"] ?? vm2.getGlobal("AggregateError")
                     let aggErr = try [vm2.tempRoot(at: faIdx), msgVal].withUnsafeBufferPointer { buf in
@@ -2174,6 +2205,132 @@ extension JSVM {
         try defineBuiltin(promiseCtor, name: "race", value: try registerNativeFunction({ vm, thisVal, args in
             try runPromiseCombinator(vm, thisVal: thisVal, iterableArg: args.first ?? .undefined, kind: 3)
         }, name: "race", length: 1), attrs: .builtinMethod)
+
+        func runPromiseKeyedCombinator(_ vm: JSVM, thisVal: JSValue, promisesArg: JSValue, settled: Bool) throws -> JSValue {
+            guard thisVal.isObject || thisVal.isClosure else {
+                throw VMError.jsException("TypeError: Promise combinator called on non-object")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            let argIdx = vm.pushTempRoot(promisesArg)
+            defer { vm.popTempRoots(to: mark) }
+            let cap = try newPromiseCapability(vm, ctor: vm.tempRoot(at: mark))
+
+            do {
+                let promiseResolve = try getPromiseResolve(vm, ctor: vm.tempRoot(at: mark))
+                let pResIdx = vm.pushTempRoot(promiseResolve)
+
+                let src = vm.tempRoot(at: argIdx)
+                guard src.isObject || src.isClosure else {
+                    throw VMError.jsException("TypeError: Argument to keyed Promise combinator must be an object")
+                }
+
+                // [[OwnPropertyKeys]]() (handles Proxy ownKeys trap + string + symbol keys)
+                let allKeys: JSValue
+                if vm.isProxyValue(src) {
+                    allKeys = try vm.proxyOwnKeys(proxy: src)
+                } else {
+                    let names = try vm.ownPropertyNamesArray(src, onlyEnumerable: false)
+                    let nIdx = vm.pushTempRoot(names)
+                    let syms = try vm.ownPropertySymbolsArray(vm.tempRoot(at: argIdx))
+                    let sIdx = vm.pushTempRoot(syms)
+                    let slen = vm.getArrayLikeLength(syms)
+                    for i in 0..<slen {
+                        let s = vm.getIndexedElement(vm.tempRoot(at: sIdx), index: i)
+                        try vm.arrayPush(arrayVal: vm.tempRoot(at: nIdx), element: s)
+                    }
+                    allKeys = vm.tempRoot(at: nIdx)
+                    vm.popTempRoots(to: nIdx)
+                }
+                let allKeysIdx = vm.pushTempRoot(allKeys)
+                let keyCount = vm.getArrayLikeLength(allKeys)
+
+                let keysArr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                let keysIdx = vm.pushTempRoot(keysArr)
+                let valuesArr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                let valsIdx = vm.pushTempRoot(valuesArr)
+                let stateBox = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+                let boxIdx = vm.pushTempRoot(.object(stateBox))
+                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRem, value: .number(1.0))
+                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomKeys, value: vm.tempRoot(at: keysIdx))
+                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomArr, value: vm.tempRoot(at: valsIdx))
+                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRes, value: vm.tempRoot(at: cap.resIdx))
+
+                var index = 0
+                let modeNum: Double = settled ? 5.0 : 4.0
+                for ki in 0..<keyCount {
+                    let kVal = vm.getIndexedElement(vm.tempRoot(at: allKeysIdx), index: ki)
+                    let kValIdx = vm.pushTempRoot(kVal)
+                    let keyStr = try vm.toPropertyKey(vm.tempRoot(at: kValIdx))
+                    guard let desc = try vm.getOwnPropertyDescriptorInfo(vm.tempRoot(at: argIdx), key: keyStr) else {
+                        vm.popTempRoots(to: kValIdx)
+                        continue
+                    }
+                    let isEnum: Bool
+                    switch desc {
+                    case .data(_, let attrs), .accessor(_, _, let attrs):
+                        isEnum = attrs.contains(.enumerable)
+                    }
+                    if !isEnum {
+                        vm.popTempRoots(to: kValIdx)
+                        continue
+                    }
+                    let propVal = try vm.getPropertyThrowing(vm.tempRoot(at: argIdx), atomId: vm.internAtom(keyStr))
+                    let propIdx = vm.pushTempRoot(propVal)
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: keysIdx), element: vm.tempRoot(at: kValIdx))
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: valsIdx), element: .undefined)
+                    let wrapped = try vm.call(vm.tempRoot(at: pResIdx), thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: propIdx)])
+                    let wIdx = vm.pushTempRoot(wrapped)
+                    let curRem = (vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomRem).asNumber ?? 1.0) + 1.0
+                    try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRem, value: .number(curRem))
+
+                    let gPtr = try vm.allocObjectCell(inlineCap: 2, proto: .null)
+                    let gIdx = vm.pushTempRoot(.object(gPtr))
+                    try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomCalled, value: .bool(false))
+                    try vm.setProperty(vm.tempRoot(at: gIdx), atomId: atomMode, value: .number(modeNum))
+                    let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(index)), vm.tempRoot(at: gIdx), vm.getRoot(combItemRoot)])
+                    let fIdx = vm.pushTempRoot(onFul)
+                    if settled {
+                        let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: boxIdx), .number(Double(-index - 1)), vm.tempRoot(at: gIdx), vm.getRoot(combItemRoot)])
+                        let rIdx = vm.pushTempRoot(onRej)
+                        let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
+                        _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: rIdx)])
+                    } else {
+                        let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: thenAtom)
+                        _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: cap.rejIdx)])
+                    }
+                    vm.popTempRoots(to: kValIdx)
+                    index += 1
+                }
+
+                let finalRem = (vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomRem).asNumber ?? 1.0) - 1.0
+                try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRem, value: .number(finalRem))
+                if finalRem == 0 {
+                    let finalKeys = vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomKeys)
+                    let finalArr = vm.getProperty(vm.tempRoot(at: boxIdx), atomId: atomArr)
+                    let fkIdx = vm.pushTempRoot(finalKeys)
+                    let faIdx = vm.pushTempRoot(finalArr)
+                    try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomKeys, value: .undefined)
+                    try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomArr, value: .undefined)
+                    try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: atomRes, value: .undefined)
+                    let resObj = try buildKeyedCombinatorResult(vm, keysArr: vm.tempRoot(at: fkIdx), valsArr: vm.tempRoot(at: faIdx))
+                    _ = try vm.call(vm.tempRoot(at: cap.resIdx), thisVal: .undefined, args: [resObj])
+                }
+                return vm.tempRoot(at: cap.pIdx)
+            } catch {
+                let errVal = captureThrownJSValue(vm, error)
+                let eIdx = vm.pushTempRoot(errVal)
+                _ = try vm.call(vm.tempRoot(at: cap.rejIdx), thisVal: .undefined, args: [vm.tempRoot(at: eIdx)])
+                return vm.tempRoot(at: cap.pIdx)
+            }
+        }
+
+        try defineBuiltin(promiseCtor, name: "allKeyed", value: try registerNativeFunction({ vm, thisVal, args in
+            try runPromiseKeyedCombinator(vm, thisVal: thisVal, promisesArg: args.first ?? .undefined, settled: false)
+        }, name: "allKeyed", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(promiseCtor, name: "allSettledKeyed", value: try registerNativeFunction({ vm, thisVal, args in
+            try runPromiseKeyedCombinator(vm, thisVal: thisVal, promisesArg: args.first ?? .undefined, settled: true)
+        }, name: "allSettledKeyed", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(promiseCtor, name: "try", value: try registerNativeFunction({ vm, thisVal, args in
             guard thisVal.isObject || thisVal.isClosure else {

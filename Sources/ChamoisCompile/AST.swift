@@ -77,7 +77,7 @@ public enum Expr: Sendable {
     case superCall([Expr])
     case superMember(String)
     indirect case superIndex(Expr)
-    indirect case functionExpr(name: String?, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isArrow: Bool = false, isNonConstructor: Bool = false, isMethod: Bool = false, hasExplicitName: Bool = false)
+    indirect case functionExpr(name: String?, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isArrow: Bool = false, isNonConstructor: Bool = false, isMethod: Bool = false, hasExplicitName: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0)
     indirect case classExpr(name: String?, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])
 }
 
@@ -91,6 +91,8 @@ public struct ClassMethod: Sendable {
     public let restParam: String?
     public let body: [Stmt]
     public let isStatic: Bool
+    public let hasNonSimpleParams: Bool
+    public let generatorKind: UInt8
 
     public init(
         name: String?,
@@ -101,7 +103,9 @@ public struct ClassMethod: Sendable {
         formalLength: Int? = nil,
         restParam: String? = nil,
         body: [Stmt],
-        isStatic: Bool = false
+        isStatic: Bool = false,
+        hasNonSimpleParams: Bool = false,
+        generatorKind: UInt8 = 0
     ) {
         self.name = name
         self.keyExpr = keyExpr
@@ -112,6 +116,8 @@ public struct ClassMethod: Sendable {
         self.restParam = restParam
         self.body = body
         self.isStatic = isStatic
+        self.hasNonSimpleParams = hasNonSimpleParams
+        self.generatorKind = generatorKind
     }
 }
 
@@ -151,6 +157,6 @@ public enum Stmt: Sendable {
     indirect case throwStmt(Expr)
     indirect case tryCatch(tryBody: [Stmt], catchVar: String?, catchBody: [Stmt]?, finallyBody: [Stmt]?, keepOuterScope: Bool = false)
     case debuggerStmt
-    indirect case funcDecl(name: String, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isNonConstructor: Bool = false)
+    indirect case funcDecl(name: String, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isNonConstructor: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0)
     indirect case classDecl(name: String, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])
 }

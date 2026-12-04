@@ -379,12 +379,12 @@ enum GeneratorLowering {
             // Hoist function declarations inside generator body (ES6 hoisting inside generator block)
             var hoistedFns: [Stmt] = []
             for s in body {
-                if case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor) = s {
+                if case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor, let hasNonSimple, let genKind) = s {
                     addHoistedVar(name)
                     hoistedFns.append(.expr(.assign(
                         .identifier(name),
                         .assign,
-                        .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor)
+                        .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind)
                     )))
                 }
             }
@@ -814,12 +814,12 @@ enum GeneratorLowering {
             case .debuggerStmt:
                 break
 
-            case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor):
+            case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor, let hasNonSimple, let genKind):
                 let targetName = declareLocal(kind: .varKind, name: name)
                 emit(.expr(.assign(
                     .identifier(targetName),
                     .assign,
-                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor)
+                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind)
                 )))
 
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):
@@ -858,7 +858,9 @@ enum GeneratorLowering {
                     formalLength: m.formalLength,
                     restParam: m.restParam,
                     body: m.body,
-                    isStatic: m.isStatic
+                    isStatic: m.isStatic,
+                    hasNonSimpleParams: m.hasNonSimpleParams,
+                    generatorKind: m.generatorKind
                 )
             }
             let loweredFields: [ClassField] = fields.map { f in

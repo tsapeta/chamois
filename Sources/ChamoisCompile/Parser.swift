@@ -185,7 +185,7 @@ public struct Parser {
                         throw CompileError.parseError("Identifier '\(name)' has already been declared", line, col)
                     }
                 }
-            case .funcDecl(let name, _, _, _, _, _):
+            case .funcDecl(let name, _, _, _, _, _, _, _):
                 if !isFunctionOrScript && !isSynthetic(name) {
                     if lexNames.contains(name) {
                         throw CompileError.parseError("Identifier '\(name)' has already been declared", line, col)
@@ -209,7 +209,7 @@ public struct Parser {
                 if kind == .varKind && !isSynthetic(name) {
                     varNames.insert(name)
                 }
-            case .funcDecl(let name, _, _, _, _, _):
+            case .funcDecl(let name, _, _, _, _, _, _, _):
                 if isFunctionOrScript && !isSynthetic(name) {
                     varNames.insert(name)
                 }
@@ -398,7 +398,7 @@ public struct Parser {
                 case .call(let args, _): return args.contains(where: exprContainsDirectArguments)
                 }
             }
-        case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _):
+        case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _, _, _):
             // Arrow functions inherit `arguments` from enclosing scope!
             if isArrow {
                 return stmtsContainDirectArguments(body)
@@ -632,8 +632,8 @@ public struct Parser {
     /// Infer `.name` for anonymous function/arrow/class expressions when bound to a static name.
     private static func inferName(_ expr: Expr, name: String) -> Expr {
         switch expr {
-        case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod, _):
-            return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod, hasExplicitName: false)
+        case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod, _, let hasNonSimple, let genKind):
+            return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod, hasExplicitName: false, hasNonSimpleParams: hasNonSimple, generatorKind: genKind)
         case .classExpr(nil, let sc, let ctor, let methods, let fields, let sbs):
             return .classExpr(name: name, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sbs)
         default:
@@ -1365,7 +1365,9 @@ public struct Parser {
             formalLength: paramRes.formalLength,
             restParam: paramRes.restParam,
             body: body,
-            isNonConstructor: isAsync || isGen
+            isNonConstructor: isAsync || isGen,
+            hasNonSimpleParams: !paramRes.isSimple,
+            generatorKind: isGen ? (isAsync ? 2 : 1) : 0
         )
     }
 
@@ -1604,7 +1606,8 @@ public struct Parser {
                         formalLength: paramRes.formalLength,
                         restParam: paramRes.restParam,
                         body: body,
-                        isStatic: false
+                        isStatic: false,
+                        hasNonSimpleParams: !paramRes.isSimple
                     )
                 } else {
                     let m = ClassMethod(
@@ -1616,7 +1619,9 @@ public struct Parser {
                         formalLength: paramRes.formalLength,
                         restParam: paramRes.restParam,
                         body: body,
-                        isStatic: isStatic
+                        isStatic: isStatic,
+                        hasNonSimpleParams: !paramRes.isSimple,
+                        generatorKind: isMethodGen ? (isMethodAsync ? 2 : 1) : 0
                     )
                     methods.append(m)
                 }
@@ -2302,7 +2307,8 @@ public struct Parser {
             body: body,
             isArrow: true,
             isNonConstructor: true,
-            isMethod: false
+            isMethod: false,
+            hasNonSimpleParams: !paramRes.isSimple
         )
     }
 
@@ -2871,7 +2877,9 @@ public struct Parser {
             body: body,
             isArrow: false,
             isNonConstructor: true,
-            isMethod: true
+            isMethod: true,
+            hasNonSimpleParams: !paramRes.isSimple,
+            generatorKind: isGen ? (isAsync ? 2 : 1) : 0
         )
     }
 
@@ -3124,7 +3132,9 @@ public struct Parser {
             isArrow: false,
             isNonConstructor: isAsync || isGen,
             isMethod: false,
-            hasExplicitName: name != nil
+            hasExplicitName: name != nil,
+            hasNonSimpleParams: !paramRes.isSimple,
+            generatorKind: isGen ? (isAsync ? 2 : 1) : 0
         )
     }
 }

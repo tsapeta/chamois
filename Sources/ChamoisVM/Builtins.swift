@@ -398,6 +398,8 @@ extension JSVM {
         let throwTypeErrorFn = try registerNativeFunction({ _, _, _ in
             throw VMError.jsException("TypeError: 'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
         }, name: "", length: 0)
+        self.throwTypeErrorFn = throwTypeErrorFn
+        try freezeObject(throwTypeErrorFn)
         try defineJSAccessor(on: fnProtoVal, name: "caller", getter: throwTypeErrorFn, setter: throwTypeErrorFn, mergeExisting: false, attrs: [.configurable])
         try defineJSAccessor(on: fnProtoVal, name: "arguments", getter: throwTypeErrorFn, setter: throwTypeErrorFn, mergeExisting: false, attrs: [.configurable])
         try defineBuiltin(.object(globalObject), name: "Function", value: fnCtor, attrs: .builtinMethod)
@@ -421,12 +423,60 @@ extension JSVM {
             if msgStr.isEmpty { return try vm.allocString(nameStr) }
             return try vm.allocString("\(nameStr): \(msgStr)")
         }, name: "toString", length: 0), attrs: .builtinMethod)
+        let errStackGetter = try registerNativeFunction({ vm, thisVal, _ in
+            guard thisVal.isObject || thisVal.isClosure else {
+                throw VMError.jsException("TypeError: Method get Error.prototype.stack called on non-object")
+            }
+            return vm.getErrorDataValue(thisVal) ?? .undefined
+        }, name: "get stack", length: 0)
+        let errStackSetter = try registerNativeFunction({ vm, thisVal, args in
+            guard thisVal.isObject || thisVal.isClosure else {
+                throw VMError.jsException("TypeError: Method set Error.prototype.stack called on non-object")
+            }
+            let val = args.first ?? .undefined
+            guard val.isString else {
+                throw VMError.jsException("TypeError: Error.prototype.stack setter requires a string value")
+            }
+            if thisVal.isObject, thisVal.asPtr == vm.errorProto {
+                throw VMError.jsException("TypeError: Cannot set 'stack' directly on Error.prototype")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            let valIdx = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: mark) }
+            let desc = try vm.getOwnPropertyDescriptorInfo(vm.tempRoot(at: mark), key: "stack")
+            if desc == nil {
+                if vm.isProxyValue(vm.tempRoot(at: mark)) {
+                    let dPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+                    let dIdx = vm.pushTempRoot(.object(dPtr))
+                    try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: valIdx))
+                    try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("writable"), value: .bool(true))
+                    try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("enumerable"), value: .bool(true))
+                    try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("configurable"), value: .bool(true))
+                    _ = try vm.proxyDefineProperty(proxy: vm.tempRoot(at: mark), key: "stack", desc: vm.tempRoot(at: dIdx), throwOnReject: true)
+                } else {
+                    guard try vm.isObjectExtensibleThrowing(vm.tempRoot(at: mark)) else {
+                        throw VMError.jsException("TypeError: Cannot define property stack, object is not extensible")
+                    }
+                    try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("stack"), value: vm.tempRoot(at: valIdx), attrs: .defaultData)
+                }
+            } else {
+                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("stack"), value: vm.tempRoot(at: valIdx), strict: true)
+            }
+            return .undefined
+        }, name: "set stack", length: 1)
+        try defineJSAccessor(on: errProtoVal, name: "stack", getter: errStackGetter, setter: errStackSetter, mergeExisting: false, attrs: [.configurable])
 
         func installErrorType(_ name: String, protoPtr: HeapPtr32) throws {
             let protoVal = JSValue.object(protoPtr)
             let ctor = try registerNativeFunction({ vm, _, args in
-                let msg = (args.isEmpty || args[0].isUndefined) ? "" : try vm.toJSString(args[0])
-                return try vm.makeError(name: name, message: msg)
+                let mark = vm.tempRoots.count
+                let msgArgIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
+                let optArgIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
+                defer { vm.popTempRoots(to: mark) }
+                let hasMsg = msgArgIdx >= 0 && !vm.tempRoot(at: msgArgIdx).isUndefined
+                let msg = hasMsg ? try vm.toJSString(vm.tempRoot(at: msgArgIdx)) : ""
+                let optVal = optArgIdx >= 0 ? vm.tempRoot(at: optArgIdx) : nil
+                return try vm.makeError(name: name, message: msg, hasMessage: hasMsg, options: optVal)
             }, name: name, length: 1, isConstructor: true, prototype: protoPtr)
             try defineBuiltin(protoVal, name: "name", value: try allocString(name, oldGen: true), attrs: .builtinMethod)
             try defineBuiltin(protoVal, name: "message", value: try allocString("", oldGen: true), attrs: .builtinMethod)
@@ -438,6 +488,11 @@ extension JSVM {
 
         try installErrorType("Error", protoPtr: errorProto)
         let baseErrorCtor = errorCtors["Error"]!
+        // ES2025 Error.isError(arg)
+        try defineBuiltin(baseErrorCtor, name: "isError", value: try registerNativeFunction({ vm, _, args in
+            guard let arg = args.first else { return .bool(false) }
+            return .bool(vm.hasErrorDataSlot(arg))
+        }, name: "isError", length: 1), attrs: .builtinMethod)
         for subName in ["TypeError", "SyntaxError", "ReferenceError", "RangeError", "URIError", "EvalError"] {
             let subProto = try allocObjectCell(inlineCap: 6, proto: errorProto, oldGen: true)
             try installErrorType(subName, protoPtr: subProto)
@@ -446,23 +501,30 @@ extension JSVM {
                 setNativeFnCustomProto(fid, baseErrorCtor)
             }
         }
-        // ES2021 AggregateError(errors, message)
+        // ES2021 AggregateError(errors, message, options)
         let aggErrProto = try allocObjectCell(inlineCap: 6, proto: errorProto, oldGen: true)
         let aggErrProtoVal = JSValue.object(aggErrProto)
         let aggErrCtor = try registerNativeFunction({ vm, _, args in
             let errorsArg = args.count > 0 ? args[0] : .undefined
             let msgArg = args.count > 1 ? args[1] : .undefined
+            let optArg = args.count > 2 ? args[2] : .undefined
             let mark = vm.pushTempRoot(errorsArg)
             let msgIdx = vm.pushTempRoot(msgArg)
+            let optIdx = vm.pushTempRoot(optArg)
             defer { vm.popTempRoots(to: mark) }
             let protoPtr = vm.errorProtos["AggregateError"] ?? vm.errorProto
             let errPtr = try vm.allocObjectCell(inlineCap: 6, proto: protoPtr)
             let errIdx = vm.pushTempRoot(.object(errPtr))
+            var msgStr = ""
             if !vm.tempRoot(at: msgIdx).isUndefined {
-                let msgStr = try vm.toJSString(vm.tempRoot(at: msgIdx))
+                msgStr = try vm.toJSString(vm.tempRoot(at: msgIdx))
                 let msgVal = try vm.allocString(msgStr)
                 try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom("message"), value: msgVal, attrs: .builtinMethod)
             }
+            let stackHeader = msgStr.isEmpty ? "AggregateError" : "AggregateError: \(msgStr)"
+            let stackVal = try vm.allocString(vm.captureStackTrace(header: stackHeader))
+            try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom(JSVM.errorDataAtomName), value: stackVal, attrs: [])
+            try vm.installErrorCause(vm.tempRoot(at: errIdx), options: vm.tempRoot(at: optIdx))
             let errList = try vm.collectIterableToArray(vm.tempRoot(at: mark))
             try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom("errors"), value: errList, attrs: .builtinMethod)
             return vm.tempRoot(at: errIdx)
@@ -981,10 +1043,30 @@ extension JSVM {
             let cbIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let thisArgIdx = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
             defer { vm.popTempRoots(to: mark) }
-            let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
+            let len64 = try vm.getArrayLikeLength64Throwing(vm.tempRoot(at: mark))
             guard cbIdx >= 0, (vm.tempRoot(at: cbIdx).isClosure || vm.isNativeFunction(vm.tempRoot(at: cbIdx))) else {
                 throw VMError.jsException("TypeError: Array.prototype.map callback is not a function")
             }
+            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+                let outArr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                let outIdx = vm.pushTempRoot(outArr)
+                if let outPtr = vm.tempRoot(at: outIdx).asPtr {
+                    vm.heap.rawPtr(outPtr).assumingMemoryBound(to: ChArrayCell.self).pointee.header.extra = UInt32(min(len64, Int64(UInt32.max)))
+                }
+                let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted()
+                for k in keys {
+                    if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
+                    let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: k)
+                    let mapped = try vm.call(
+                        vm.tempRoot(at: cbIdx),
+                        thisVal: vm.tempRoot(at: thisArgIdx),
+                        args: [elem, .number(Double(k)), vm.tempRoot(at: mark)]
+                    )
+                    try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom(String(k)), value: mapped, attrs: .defaultData)
+                }
+                return vm.tempRoot(at: outIdx)
+            }
+            let len = Int(min(len64, Int64(1 << 20)))
             let outArr = try vm.allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let outIdx = vm.pushTempRoot(outArr)
             if len > 0, let outPtr = vm.tempRoot(at: outIdx).asPtr, len <= 65536 {
@@ -1006,7 +1088,7 @@ extension JSVM {
                     thisVal: vm.tempRoot(at: thisArgIdx),
                     args: [elem, .number(Double(i)), vm.tempRoot(at: mark)]
                 )
-                try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom(String(i)), value: mapped, attrs: .defaultData)
+                try vm.arraySetDenseElement(arrayVal: vm.tempRoot(at: outIdx), index: i, value: mapped)
             }
             return vm.tempRoot(at: outIdx)
         }, name: "map", length: 1), attrs: .builtinMethod)
@@ -2049,7 +2131,7 @@ extension JSVM {
                 else if pv.isNumber { builtinTag = "Number" }
                 else if pv.isString && !vm.isSymbolValue(pv) { builtinTag = "String" }
                 else { builtinTag = "Object" }
-            } else if let errCtor = vm.errorCtors["Error"], vm.instanceOf(cur, errCtor) {
+            } else if vm.hasErrorDataSlot(cur) {
                 builtinTag = "Error"
             } else {
                 builtinTag = "Object"
@@ -2702,6 +2784,10 @@ extension JSVM {
         }, name: "[Symbol.iterator]", length: 0), attrs: .builtinMethod)
 
         let genProtoVal = JSValue.object(generatorProto)
+        let genFnProtoVal = JSValue.object(generatorFunctionProto)
+        try defineBuiltin(genFnProtoVal, name: "prototype", value: genProtoVal, attrs: .builtinMeta)
+        try defineBuiltin(genFnProtoVal, name: JSVM.symToStringTag, value: try allocString("GeneratorFunction", oldGen: true), attrs: .builtinMeta)
+        try defineBuiltin(genProtoVal, name: "constructor", value: genFnProtoVal, attrs: .builtinMeta)
         try defineBuiltin(genProtoVal, name: JSVM.symToStringTag, value: try allocString("Generator", oldGen: true), attrs: .builtinMeta)
         let genStepAtom = internAtom("\(JSVM.internalPrefix)gen_step")
         let genStateAtom = internAtom("\(JSVM.internalPrefix)gen_state")
@@ -2779,9 +2865,18 @@ extension JSVM {
         try setGlobal("__ch_make_generator", try registerNativeFunction { vm, _, args in
             let stepFn = args.first ?? .undefined
             let mark = vm.pushTempRoot(stepFn)
-            let genPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.generatorProto)
-            let genIdx = vm.pushTempRoot(.object(genPtr))
             defer { vm.popTempRoots(to: mark) }
+            var instProto = vm.generatorProto
+            if let fp = vm.statePtr.pointee.fp, fp.pointee.closure != 0 {
+                let genFn = JSValue.closure(HeapPtr32(unchecked: fp.pointee.closure))
+                if let pVal = try? vm.getPropertyThrowing(genFn, atomId: vm.internAtom("prototype")),
+                   pVal.isObject, let pPtr = pVal.asPtr, !pPtr.isNull {
+                    instProto = pPtr
+                }
+            }
+            let protoIdx = vm.pushTempRoot(.object(instProto))
+            let genPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.tempRoot(at: protoIdx).asPtr ?? vm.generatorProto)
+            let genIdx = vm.pushTempRoot(.object(genPtr))
             try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStepAtom, value: vm.tempRoot(at: mark))
             try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStateAtom, value: .number(0))
             return vm.tempRoot(at: genIdx)
@@ -3121,7 +3216,7 @@ extension JSVM {
                 let p = heap.rawPtr(HeapPtr32(unchecked: cl.pad)).load(as: ChObjectCell.self).proto
                 return wrapProtoPtr(p)
             }
-            return .object(functionProto)
+            return .object(closureDefaultProto(fnId: Int(cl.header.extra)))
         }
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return .null }
         let raw = heap.rawPtr(ptr)
@@ -3231,7 +3326,7 @@ extension JSVM {
         if obj.isClosure, let ptr = obj.asPtr, !ptr.isNull {
             let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
             let pad = cl.pad
-            let flags = cl.header.flags
+            let hasProtoProp = closureHasPrototypeProperty(cl)
             let arr = try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let mark = pushTempRoot(arr)
             defer { popTempRoots(to: mark) }
@@ -3246,7 +3341,7 @@ extension JSVM {
                         try arrayPush(arrayVal: tempRoot(at: mark), element: s)
                     }
                 }
-                if (flags & UInt8(CH_FLAG_NON_CTOR)) == 0 {
+                if hasProtoProp {
                     let s = try allocString("prototype")
                     try arrayPush(arrayVal: tempRoot(at: mark), element: s)
                 }
@@ -3479,7 +3574,45 @@ extension JSVM {
             thisVal
         }, name: "[Symbol.asyncIterator]", length: 0), attrs: .builtinMethod)
 
+        let asyncDisposeUnwrapRoot = pinOldIntrinsicRoot(try registerNativeFunction({ _, _, _ in
+            .undefined
+        }, name: "", length: 1))
+        try defineBuiltin(asyncIterProtoVal, name: "\(JSVM.symPrefix)asyncDispose", value: try registerNativeFunction({ vm, thisVal, _ in
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            do {
+                let retVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("return"))
+                if retVal.isUndefined || retVal.isNull {
+                    return try vm.call(vm.getOldIntrinsicRoot(promiseResolveRoot), thisVal: vm.getOldIntrinsicRoot(promiseCtorRoot), args: [.undefined])
+                }
+                guard vm.isCallable(retVal) else {
+                    throw VMError.jsException("TypeError: Property 'return' is not a function")
+                }
+                let result = try vm.call(retVal, thisVal: vm.tempRoot(at: mark), args: [])
+                let resIdx = vm.pushTempRoot(result)
+                let wrapped = try vm.call(vm.getOldIntrinsicRoot(promiseResolveRoot), thisVal: vm.getOldIntrinsicRoot(promiseCtorRoot), args: [vm.tempRoot(at: resIdx)])
+                let wrapIdx = vm.pushTempRoot(wrapped)
+                return try vm.call(vm.getOldIntrinsicRoot(promiseThenRoot), thisVal: vm.tempRoot(at: wrapIdx), args: [vm.getOldIntrinsicRoot(asyncDisposeUnwrapRoot)])
+            } catch {
+                let errVal: JSValue
+                if vm.hasPendingJSException {
+                    vm.hasPendingJSException = false
+                    errVal = JSValue(raw: vm.statePtr.pointee.exception)
+                } else if case VMError.jsException(let msg) = error, let eObj = try? vm.makeErrorFromExceptionMessage(msg) {
+                    errVal = eObj
+                } else {
+                    errVal = (try? vm.allocString(String(describing: error))) ?? .undefined
+                }
+                let errIdx = vm.pushTempRoot(errVal)
+                return try vm.call(vm.getOldIntrinsicRoot(promiseRejectRoot), thisVal: vm.getOldIntrinsicRoot(promiseCtorRoot), args: [vm.tempRoot(at: errIdx)])
+            }
+        }, name: "[Symbol.asyncDispose]", length: 0), attrs: .builtinMethod)
+
         let asyncGenProtoVal = JSValue.object(asyncGeneratorProto)
+        let asyncGenFnProtoVal = JSValue.object(asyncGeneratorFunctionProto)
+        try defineBuiltin(asyncGenFnProtoVal, name: "prototype", value: asyncGenProtoVal, attrs: .builtinMeta)
+        try defineBuiltin(asyncGenFnProtoVal, name: JSVM.symToStringTag, value: try allocString("AsyncGeneratorFunction", oldGen: true), attrs: .builtinMeta)
+        try defineBuiltin(asyncGenProtoVal, name: "constructor", value: asyncGenFnProtoVal, attrs: .builtinMeta)
         try defineBuiltin(asyncGenProtoVal, name: JSVM.symToStringTag, value: try allocString("AsyncGenerator", oldGen: true), attrs: .builtinMeta)
 
         // Pre-interned atoms for async generator state, O(1) FIFO queue, and AsyncFromSyncIterator
@@ -3798,7 +3931,8 @@ extension JSVM {
             let argIdx = vm.pushTempRoot(arg)
             defer { vm.popTempRoots(to: mark) }
             guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull,
-                  vm.isCallable(vm.getProperty(thisVal, atomId: genStepAtom)) else {
+                  vm.isCallable(vm.getProperty(thisVal, atomId: genStepAtom)),
+                  vm.isArrayValue(vm.getProperty(thisVal, atomId: genQueueAtom)) else {
                 let err = try vm.makeError(name: "TypeError", message: "Method AsyncGenerator.prototype.\(method) called on incompatible receiver")
                 return try rejectPromise(vm, err)
             }
@@ -3835,11 +3969,20 @@ extension JSVM {
         try setGlobal("__ch_make_async_generator", try registerNativeFunction { vm, _, args in
             let stepFn = args.first ?? .undefined
             let mark = vm.pushTempRoot(stepFn)
-            let genPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.asyncGeneratorProto)
+            defer { vm.popTempRoots(to: mark) }
+            var instProto = vm.asyncGeneratorProto
+            if let fp = vm.statePtr.pointee.fp, fp.pointee.closure != 0 {
+                let genFn = JSValue.closure(HeapPtr32(unchecked: fp.pointee.closure))
+                if let pVal = try? vm.getPropertyThrowing(genFn, atomId: vm.internAtom("prototype")),
+                   pVal.isObject, let pPtr = pVal.asPtr, !pPtr.isNull {
+                    instProto = pPtr
+                }
+            }
+            let protoIdx = vm.pushTempRoot(.object(instProto))
+            let genPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.tempRoot(at: protoIdx).asPtr ?? vm.asyncGeneratorProto)
             let genIdx = vm.pushTempRoot(.object(genPtr))
             let qVal = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let qIdx = vm.pushTempRoot(qVal)
-            defer { vm.popTempRoots(to: mark) }
             try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStepAtom, value: vm.tempRoot(at: mark))
             try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStateAtom, value: .number(0))
             try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genQueueAtom, value: vm.tempRoot(at: qIdx))

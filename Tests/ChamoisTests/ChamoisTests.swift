@@ -3126,4 +3126,129 @@ struct ChamoisTests {
         #expect(stressRes.asNumber == 900.0)
         #expect(stressVm.heap.minorGCs > 20)
     }
+
+    @Test("Phase 8: Promise keyed combinators, Error.isError/cause/stack accessor, WeakMap/WeakSet symbols & upsert, ThrowTypeError, generators, and sparse arrays pass interpreter, major GC, AOT UBSan, and gcStress")
+    func testPhase8BuiltinsConformance() throws {
+        let syncScript = """
+            // 1. %ThrowTypeError% identity, frozen state, property order, unmapped arguments
+            const tte1 = Object.getOwnPropertyDescriptor(Function.prototype, "caller").get;
+            const tte2 = Object.getOwnPropertyDescriptor(function() { "use strict"; return arguments; }(), "callee").get;
+            const tte3 = Object.getOwnPropertyDescriptor((function(a = 1) { return arguments; })(), "callee").set;
+            if (tte1 !== tte2 || tte2 !== tte3) throw "tte-identity";
+            if (!Object.isFrozen(tte1) || Object.isExtensible(tte1)) throw "tte-frozen";
+            const tteKeys = Object.getOwnPropertyNames(tte1);
+            if (tteKeys[0] !== "length" || tteKeys[1] !== "name") throw "tte-order";
+
+            // 2. Error.isError, cause option, own message omission, Error.prototype.stack accessor
+            const err1 = new Error();
+            if (!Error.isError(err1) || Object.prototype.hasOwnProperty.call(err1, "message")) throw "err-nomsg";
+            if (Object.prototype.hasOwnProperty.call(err1, "stack") || typeof err1.stack !== "string") throw "err-stack-getter";
+            const err2 = new TypeError("bad", { cause: 42 });
+            if (!Error.isError(err2) || err2.cause !== 42 || err2.message !== "bad") throw "err-cause";
+            const agg = new AggregateError([err1], "multi", { cause: err2 });
+            if (!Error.isError(agg) || agg.cause !== err2 || agg.errors.length !== 1) throw "err-agg";
+            if (Error.isError(Object.create(Error.prototype)) || Error.isError(new Proxy(err1, {}))) throw "err-fake";
+            if (Object.prototype.toString.call(TypeError.prototype) !== "[object Object]") throw "err-proto-tag";
+            err1.stack = "custom-stack";
+            if (!Object.prototype.hasOwnProperty.call(err1, "stack") || err1.stack !== "custom-stack") throw "err-stack-set";
+            let threwBadStack = false;
+            try { Object.getOwnPropertyDescriptor(Error.prototype, "stack").set.call({}, 123); } catch (e) { threwBadStack = (e instanceof TypeError); }
+            if (!threwBadStack) throw "err-stack-nonstring";
+
+            // 3. WeakMap / WeakSet non-registered Symbol keys + getOrInsert / getOrInsertComputed
+            const wm = new WeakMap();
+            const ws = new WeakSet();
+            const symLocal = Symbol("local");
+            const symWK = Symbol.hasInstance;
+            wm.set(symLocal, 11);
+            if (wm.get(symLocal) !== 11 || wm.getOrInsert(symLocal, 99) !== 11) throw "wm-sym-get";
+            if (wm.getOrInsert(symWK, 22) !== 22 || wm.get(symWK) !== 22) throw "wm-sym-insert";
+            const kObj = {};
+            if (wm.getOrInsertComputed(kObj, k => (k === kObj ? 33 : -1)) !== 33) throw "wm-computed";
+            if (wm.getOrInsertComputed(kObj, () => { throw "should-not-run"; }) !== 33) throw "wm-computed-hit";
+            ws.add(symLocal);
+            if (!ws.has(symLocal)) throw "ws-sym";
+            let threwRegSym = false;
+            try { wm.set(Symbol.for("reg"), 1); } catch (e) { threwRegSym = (e instanceof TypeError); }
+            if (!threwRegSym) throw "wm-reg-sym";
+
+            // 4. Generator & AsyncGenerator .prototype and %AsyncIteratorPrototype%
+            function* sg() { yield 1; }
+            async function* ag() { yield 2; }
+            const genProto = Object.getPrototypeOf(sg.prototype);
+            const asyncGenProto = Object.getPrototypeOf(ag.prototype);
+            const asyncIterProto = Object.getPrototypeOf(asyncGenProto);
+            if (genProto[Symbol.toStringTag] !== "Generator") throw "gen-proto-tag";
+            if (asyncGenProto[Symbol.toStringTag] !== "AsyncGenerator") throw "agen-proto-tag";
+            if (typeof asyncIterProto[Symbol.asyncDispose] !== "function") throw "aiter-dispose";
+            if (Object.getPrototypeOf(sg()) !== sg.prototype) throw "sg-inst-proto";
+
+            // 5. Sparse array holes and toSorted length limit
+            const sparse = [1, 2];
+            sparse[5] = 9;
+            if (("2" in sparse) || ("4" in sparse) || sparse[5] !== 9) throw "sparse-holes";
+            const big = [0, 1];
+            big[999999] = -6.6;
+            let mappedCount = 0;
+            const mapped = big.map(v => { mappedCount++; return v; });
+            if (mappedCount !== 3 || mapped.length !== 1000000 || mapped[999999] !== -6.6) throw "sparse-map";
+            let threwToSorted = false;
+            try { Array.prototype.toSorted.call({ length: 2 ** 32 }); } catch (e) { threwToSorted = (e instanceof RangeError); }
+            if (!threwToSorted) throw "tosorted-limit";
+
+            1000;
+            """
+
+        // 1. Interpreter + Major GC rooting check
+        let interpVm = JSVM()
+        let interpRes = try interpVm.evaluate(syncScript)
+        #expect(interpRes.asNumber == 1000.0)
+        try interpVm.collectMajorGC()
+        try interpVm.collectMajorGC()
+
+        // 1b. Async Promise.allKeyed, Promise.allSettledKeyed, AsyncIteratorPrototype[Symbol.asyncDispose], AsyncGenerator receiver check
+        _ = try interpVm.evaluate("""
+            globalThis.__p8Done = 0;
+            const symKey = Symbol("sk");
+            const input = { a: Promise.resolve(10), b: 20 };
+            input[symKey] = Promise.resolve(30);
+            Object.defineProperty(input, "hidden", { value: Promise.reject("boom"), enumerable: false });
+            Promise.allKeyed(input).then(res => {
+                if (Object.getPrototypeOf(res) === null && res.a === 10 && res.b === 20 && res[symKey] === 30 && !("hidden" in res)) {
+                    globalThis.__p8Done += 1;
+                }
+            });
+            Promise.allSettledKeyed({ ok: Promise.resolve(1), bad: Promise.reject("err") }).then(res => {
+                if (Object.getPrototypeOf(res) === null && res.ok.status === "fulfilled" && res.ok.value === 1 && res.bad.status === "rejected" && res.bad.reason === "err") {
+                    globalThis.__p8Done += 2;
+                }
+            });
+            async function* ag2() { yield 1; }
+            function* sg2() { yield 1; }
+            const aip = Object.getPrototypeOf(Object.getPrototypeOf(ag2.prototype));
+            let disposed = false;
+            const obj = { return() { disposed = true; return { value: 99, done: true }; } };
+            aip[Symbol.asyncDispose].call(obj).then(v => {
+                if (disposed && v === undefined) globalThis.__p8Done += 4;
+            });
+            Object.getPrototypeOf(ag2.prototype).next.call(sg2()).catch(e => {
+                if (e instanceof TypeError) globalThis.__p8Done += 8;
+            });
+        """)
+        try interpVm.drainMicrotasks()
+        #expect(interpVm.getGlobal("__p8Done").asNumber == 15.0)
+
+        // 2. Full C11 AOT with Clang UBSan
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(syncScript, ubsan: true)
+        #expect(aotRes.asNumber == 1000.0)
+        withExtendedLifetime(aotLib) {}
+
+        // 3. GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(syncScript)
+        #expect(stressRes.asNumber == 1000.0)
+        #expect(stressVm.heap.minorGCs > 20)
+    }
 }

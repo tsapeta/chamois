@@ -399,10 +399,12 @@ extension JSVM {
                     return CH_DISPATCH_OK
                 }
                 // Handle Array growth / PackedDouble -> PackedSV transition on indexed write
-                if obj.isObject, let ptr = obj.asPtr, !ptr.isNull, let kd = key.asNumber, kd.isFinite, kd >= 0, kd < Double(1 << 22), trunc(kd) == kd {
+                if obj.isObject, let ptr = obj.asPtr, !ptr.isNull, let kd = key.asNumber, kd.isFinite, kd >= 0, kd < 65_536, trunc(kd) == kd {
                     let idx = Int(kd)
                     let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                    let curLen = Int(hdr.extra)
                     if UInt32(hdr.kind) == CH_CELL_ARRAY &&
+                       (idx <= curLen || idx - curLen <= 4096) &&
                        (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 &&
                        vm.heap.rawPtr(ptr).load(as: ChArrayCell.self).storage != 0 {
                         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
@@ -412,31 +414,7 @@ extension JSVM {
                             vm.syncToC()
                             return CH_DISPATCH_OK
                         }
-                        let rootMark = vm.tempRoots.count
-                        let arrIdx = vm.pushTempRoot(obj)
-                        let valIdx = vm.pushTempRoot(val)
-                        defer { vm.popTempRoots(to: rootMark) }
-                        while Int(vm.heap.rawPtr(vm.tempRoot(at: arrIdx).asPtr!).load(as: ChCellHeader.self).extra) <= idx {
-                            try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: .undefined)
-                        }
-                        let curArr = vm.tempRoot(at: arrIdx)
-                        let curVal = vm.tempRoot(at: valIdx)
-                        vm.syncToC()
-                        if ch_set_elem_fast(state, curArr.raw, key.raw, curVal.raw) != 0 {
-                            return CH_DISPATCH_OK
-                        }
-                        // Fallback if PackedDouble needs transition to PackedSV
-                        if !curVal.isNumber {
-                            vm.syncFromC()
-                            try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: vm.tempRoot(at: valIdx))
-                            let p = vm.tempRoot(at: arrIdx).asPtr!
-                            let ac = vm.heap.rawPtr(p).assumingMemoryBound(to: ChArrayCell.self)
-                            ac.pointee.header.extra &-= 1
-                            let st = vm.heap.rawPtr(HeapPtr32(unchecked: ac.pointee.storage)).assumingMemoryBound(to: ChSmallValueArrayCell.self)
-                            st.pointee.len &-= 1
-                            vm.syncToC()
-                            _ = ch_set_elem_fast(state, vm.tempRoot(at: arrIdx).raw, key.raw, vm.tempRoot(at: valIdx).raw)
-                        }
+                        try vm.arraySetDenseElement(arrayVal: obj, index: idx, value: val)
                         return CH_DISPATCH_OK
                     }
                 }
@@ -748,9 +726,20 @@ extension JSVM {
                     }
                     let lenAtom = vm.internAtom("length")
                     try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: lenAtom, value: .number(Double(argc)), attrs: .builtinMethod)
-                    let calleeVal = JSValue.closure(HeapPtr32(unchecked: fp.pointee.closure))
-                    let calleeAtom = vm.internAtom("callee")
-                    try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: calleeAtom, value: calleeVal, attrs: .builtinMethod)
+                    if vm.closureIsUnmappedArguments(fnId: Int(fp.pointee.fnId)) {
+                        try vm.defineJSAccessor(
+                            on: vm.tempRoot(at: objIdx),
+                            name: "callee",
+                            getter: vm.throwTypeErrorFn,
+                            setter: vm.throwTypeErrorFn,
+                            mergeExisting: false,
+                            attrs: []
+                        )
+                    } else {
+                        let calleeVal = JSValue.closure(HeapPtr32(unchecked: fp.pointee.closure))
+                        let calleeAtom = vm.internAtom("callee")
+                        try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: calleeAtom, value: calleeVal, attrs: .builtinMethod)
+                    }
                     let symIterAtom = vm.internAtom(JSVM.symIterator)
                     let arrIterVal = vm.getProperty(.object(vm.arrayProto), atomId: symIterAtom)
                     if !arrIterVal.isUndefined {

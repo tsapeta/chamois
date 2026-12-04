@@ -1609,11 +1609,13 @@ extension JSVM {
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: Cannot convert undefined or null to object") }
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
-            let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
+            let len64 = try vm.getArrayLikeLength64Throwing(vm.tempRoot(at: mark))
+            if len64 > Int64(UInt32.max) { throw VMError.jsException("RangeError: Invalid array length") }
+            let len = Int(len64)
             let out = try vm.allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let outIdx = vm.pushTempRoot(out)
             for i in stride(from: len - 1, through: 0, by: -1) {
-                let el = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
+                let el = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
                 try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: el)
             }
             return vm.tempRoot(at: outIdx)
@@ -1628,11 +1630,13 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let cmpIdx = vm.pushTempRoot(cmp)
             defer { vm.popTempRoots(to: mark) }
-            let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
+            let len64 = try vm.getArrayLikeLength64Throwing(vm.tempRoot(at: mark))
+            if len64 > Int64(UInt32.max) { throw VMError.jsException("RangeError: Invalid array length") }
+            let len = Int(len64)
             let copy = try vm.allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let copyIdx = vm.pushTempRoot(copy)
             for i in 0..<len {
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: copyIdx), element: vm.getIndexedElement(vm.tempRoot(at: mark), index: i))
+                try vm.arrayPush(arrayVal: vm.tempRoot(at: copyIdx), element: try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i)))
             }
             let sortFn = vm.getProperty(.object(vm.arrayProto), atomId: vm.internAtom("sort"))
             let curCmp = vm.tempRoot(at: cmpIdx)
@@ -1645,11 +1649,13 @@ extension JSVM {
             var argRoots: [Int] = []
             for a in args { argRoots.append(vm.pushTempRoot(a)) }
             defer { vm.popTempRoots(to: mark) }
-            let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
+            let len64 = try vm.getArrayLikeLength64Throwing(vm.tempRoot(at: mark))
+            if len64 > Int64(UInt32.max) { throw VMError.jsException("RangeError: Invalid array length") }
+            let len = Int(len64)
             let copy = try vm.allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let copyIdx = vm.pushTempRoot(copy)
             for i in 0..<len {
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: copyIdx), element: vm.getIndexedElement(vm.tempRoot(at: mark), index: i))
+                try vm.arrayPush(arrayVal: vm.tempRoot(at: copyIdx), element: try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i)))
             }
             let spliceFn = vm.getProperty(.object(vm.arrayProto), atomId: vm.internAtom("splice"))
             let spliceArgs = argRoots.map { vm.tempRoot(at: $0) }
@@ -1663,17 +1669,28 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = vm.pushTempRoot(args.count > 1 ? args[1] : .undefined)
             defer { vm.popTempRoots(to: mark) }
-            let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
+            let len64 = try vm.getArrayLikeLength64Throwing(vm.tempRoot(at: mark))
             let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
-            let rel = extraBoundedInt(idxD, min: -len - 1, max: len)
-            let actualIdx = rel >= 0 ? rel : len + rel
-            guard actualIdx >= 0 && actualIdx < len else {
+            let rel64: Int64
+            if idxD.isNaN { rel64 = 0 }
+            else if !idxD.isFinite { rel64 = idxD < 0 ? -len64 - 1 : len64 }
+            else {
+                let t = trunc(idxD)
+                if t >= Double(len64) { rel64 = len64 }
+                else if t <= Double(-len64 - 1) { rel64 = -len64 - 1 }
+                else { rel64 = Int64(t) }
+            }
+            let actualIdx64 = rel64 >= 0 ? rel64 : len64 + rel64
+            guard actualIdx64 >= 0 && actualIdx64 < len64 else {
                 throw VMError.jsException("RangeError: Invalid index")
             }
+            if len64 > Int64(UInt32.max) { throw VMError.jsException("RangeError: Invalid array length") }
+            let len = Int(len64)
+            let actualIdx = Int(actualIdx64)
             let out = try vm.allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let outIdx = vm.pushTempRoot(out)
             for i in 0..<len {
-                let el = (i == actualIdx) ? vm.tempRoot(at: a1) : vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
+                let el = (i == actualIdx) ? vm.tempRoot(at: a1) : try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
                 try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: el)
             }
             return vm.tempRoot(at: outIdx)

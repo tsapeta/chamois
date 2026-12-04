@@ -504,12 +504,12 @@ enum AsyncLowering {
             case .debuggerStmt:
                 break
 
-            case .funcDecl(let name, let params, let fl, let rp, let body, let isNonCtor):
+            case .funcDecl(let name, let params, let fl, let rp, let body, let isNonCtor, let hasNonSimple, let genKind):
                 addHoistedVar(name)
                 emit(.expr(.assign(
                     .identifier(name),
                     .assign,
-                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNonCtor)
+                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind)
                 )))
 
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):
