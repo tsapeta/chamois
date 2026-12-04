@@ -1726,6 +1726,7 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
     memcpy(&lhdr, cage + loff, sizeof(lhdr));
     memcpy(&rhdr, cage + roff, sizeof(rhdr));
     if (__builtin_expect(lhdr.kind != CH_CELL_STRING_INLINE || rhdr.kind != CH_CELL_STRING_INLINE, 0)) return 0;
+    if (__builtin_expect(((lhdr.flags | rhdr.flags) & CH_FLAG_ASCII) == 0, 0)) return 0;
     uint32_t llen = lhdr.extra, rlen = rhdr.extra;
     uint32_t totalLen = llen + rlen;
     if (__builtin_expect(totalLen > 256u, 0)) return 0;

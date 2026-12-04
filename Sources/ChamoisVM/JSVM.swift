@@ -155,7 +155,10 @@ public final class JSVM: GCRootVisitor {
     public var weakSetProto: HeapPtr32 = .null
     public var errorProto: HeapPtr32 = .null
     public var dateProto: HeapPtr32 = .null
+    public var regexpProto: HeapPtr32 = .null
     public var iteratorProto: HeapPtr32 = .null
+    public var stringIterProto: HeapPtr32 = .null
+    public var regexpStringIterProto: HeapPtr32 = .null
     public var mapIterProto: HeapPtr32 = .null
     public var setIterProto: HeapPtr32 = .null
     public var generatorProto: HeapPtr32 = .null
@@ -163,6 +166,13 @@ public final class JSVM: GCRootVisitor {
     public var asyncGeneratorProto: HeapPtr32 = .null
     var defaultSetValuesFn: JSValue = .undefined
     var defaultSetIterNextFn: JSValue = .undefined
+    var defaultRegExpCtor: JSValue = .undefined
+
+    struct RegExpCacheKey: Hashable {
+        let pattern: String
+        let flags: String
+    }
+    var regExpCache: [RegExpCacheKey: CompiledJSRegExp] = [:]
     var defaultSetIterProtoShape: UInt32 = 0
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
@@ -517,7 +527,10 @@ public final class JSVM: GCRootVisitor {
             self.weakSetProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.errorProto = try allocObjectCell(inlineCap: 8, proto: self.objectProto, oldGen: true)
             self.dateProto = try allocObjectCell(inlineCap: 16, proto: self.objectProto, oldGen: true)
+            self.regexpProto = try allocObjectCell(inlineCap: 24, proto: self.objectProto, oldGen: true)
             self.iteratorProto = try allocObjectCell(inlineCap: 4, proto: self.objectProto, oldGen: true)
+            self.stringIterProto = try allocObjectCell(inlineCap: 4, proto: self.iteratorProto, oldGen: true)
+            self.regexpStringIterProto = try allocObjectCell(inlineCap: 4, proto: self.iteratorProto, oldGen: true)
             self.generatorProto = try allocObjectCell(inlineCap: 8, proto: self.iteratorProto, oldGen: true)
             self.asyncIteratorProto = try allocObjectCell(inlineCap: 4, proto: self.objectProto, oldGen: true)
             self.asyncGeneratorProto = try allocObjectCell(inlineCap: 8, proto: self.asyncIteratorProto, oldGen: true)
@@ -942,7 +955,10 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&weakSetProto)
         visitPtr(&errorProto)
         visitPtr(&dateProto)
+        visitPtr(&regexpProto)
         visitPtr(&iteratorProto)
+        visitPtr(&stringIterProto)
+        visitPtr(&regexpStringIterProto)
         visitPtr(&mapIterProto)
         visitPtr(&setIterProto)
         visitPtr(&generatorProto)
@@ -950,6 +966,7 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&asyncGeneratorProto)
         visitValue(&defaultSetValuesFn)
         visitValue(&defaultSetIterNextFn)
+        visitValue(&defaultRegExpCtor)
         for key in errorCtors.keys {
             if var v = errorCtors[key] {
                 visitValue(&v)
@@ -5660,6 +5677,18 @@ public final class JSVM: GCRootVisitor {
                     return tempRoot(at: instIdx)
                 }
                 if let ctor = nativeConstructors[hdr.extra] {
+                    if let nt = newTarget, nt != callee {
+                        let rootMark = tempRoots.count
+                        let ntIdx = pushTempRoot(nt)
+                        defer { popTempRoots(to: rootMark) }
+                        let res = try ctor(self, .undefined, args)
+                        let resIdx = pushTempRoot(res)
+                        let ntProto = try getPropertyThrowing(tempRoot(at: ntIdx), atomId: internAtom("prototype"))
+                        if ntProto.isObject && (tempRoot(at: resIdx).isObject || tempRoot(at: resIdx).isClosure) {
+                            _ = try setPrototypeOfThrowing(tempRoot(at: resIdx), ntProto)
+                        }
+                        return tempRoot(at: resIdx)
+                    }
                     return try ctor(self, .undefined, args)
                 }
             }

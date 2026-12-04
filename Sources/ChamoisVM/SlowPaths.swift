@@ -88,9 +88,7 @@ extension JSVM {
                 let lp = vm.tempRoot(at: lIdx)
                 let rp = vm.tempRoot(at: rIdx)
                 if lp.isString || rp.isString {
-                    let ls = try vm.toJSString(lp)
-                    let rs = try vm.toJSString(vm.tempRoot(at: rIdx))
-                    let s = try vm.allocString(ls + rs)
+                    let s = try vm.concatStringValues(lp, rp)
                     vm.syncToC()
                     outVal!.pointee = s.raw
                     return CH_DISPATCH_OK
@@ -275,10 +273,10 @@ extension JSVM {
                     return CH_DISPATCH_OK
                 }
                 if let keyStr = vm.readString(key) {
-                    if obj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr, let s = vm.readString(obj) {
-                        let units = Array(s.utf16)
+                    if obj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr {
+                        let units = vm.readStringUTF16(obj)
                         if idx < units.count {
-                            let ch = try vm.allocString(String(decoding: [units[idx]], as: UTF16.self))
+                            let ch = try vm.allocStringFromUTF16Slice(units, start: idx, end: idx + 1)
                             vm.syncToC()
                             outVal!.pointee = ch.raw
                             return CH_DISPATCH_OK
@@ -304,11 +302,11 @@ extension JSVM {
                         return CH_DISPATCH_OK
                     }
                 }
-                if obj.isString, let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n, let s = vm.readString(obj) {
-                    let units = Array(s.utf16)
+                if obj.isString, let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n {
+                    let units = vm.readStringUTF16(obj)
                     let i = Int(n)
                     if i < units.count {
-                        let ch = try vm.allocString(String(decoding: [units[i]], as: UTF16.self))
+                        let ch = try vm.allocStringFromUTF16Slice(units, start: i, end: i + 1)
                         vm.syncToC()
                         outVal!.pointee = ch.raw
                         return CH_DISPATCH_OK
@@ -321,10 +319,10 @@ extension JSVM {
                 let atom = try vm.toPropertyAtom(vm.tempRoot(at: keyIdx))
                 let curObj = vm.tempRoot(at: objIdx)
                 let keyStr = vm.atomName(atom)
-                if curObj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr, let s = vm.readString(curObj) {
-                    let units = Array(s.utf16)
+                if curObj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr {
+                    let units = vm.readStringUTF16(curObj)
                     if idx < units.count {
-                        let ch = try vm.allocString(String(decoding: [units[idx]], as: UTF16.self))
+                        let ch = try vm.allocStringFromUTF16Slice(units, start: idx, end: idx + 1)
                         vm.syncToC()
                         outVal!.pointee = ch.raw
                         return CH_DISPATCH_OK

@@ -1,3 +1,4 @@
+import ChamoisCore
 import Foundation
 
 public enum TokenKind: Equatable, Sendable {
@@ -892,18 +893,11 @@ public struct Lexer {
         }
         let pattern = String(decoding: patBytes, as: UTF8.self)
         let flags = String(decoding: flagBytes, as: UTF8.self)
-        // Validate ECMAScript RegExp literal flags at parse/lex time (early SyntaxError)
-        var seenFlags: Set<Character> = []
-        for ch in flags {
-            guard "dgimsuvy".contains(ch), seenFlags.insert(ch).inserted else {
-                throw CompileError.lexError("Invalid regular expression flags '\(flags)'", startLine, startCol)
-            }
-        }
-        if seenFlags.contains("u") && seenFlags.contains("v") {
-            throw CompileError.lexError("Invalid regular expression flags '\(flags)'", startLine, startCol)
-        }
-        if (try? NSRegularExpression(pattern: pattern, options: [])) == nil {
-            throw CompileError.lexError("Invalid regular expression literal '/\(pattern)/\(flags)'", startLine, startCol)
+        // Validate ECMAScript RegExp literal pattern and flags at parse/lex time (early SyntaxError)
+        do {
+            _ = try JSRegExpCompiler.compile(pattern: pattern, flags: flags)
+        } catch {
+            throw CompileError.lexError("\(error)", startLine, startCol)
         }
         return (pattern, flags)
     }

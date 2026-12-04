@@ -2953,4 +2953,89 @@ struct ChamoisTests {
         #expect(stressVm.getGlobal("__p5Done").asNumber == 700.0)
         #expect(stressVm.heap.minorGCs > 20)
     }
+
+    @Test("Phase 6: RegExp prototype/symbols/named groups/escape and WTF-8 String conformance pass interpreter, major GC, AOT UBSan, and gcStress")
+    func testRegExpAndStringConformancePhase6() throws {
+        let script = """
+            // 1. RegExp.prototype getters and Object.prototype.toString
+            if (Object.prototype.toString.call(RegExp.prototype) !== "[object Object]") throw "re-proto-tag";
+            if (Object.prototype.toString.call(/a/) !== "[object RegExp]") throw "re-inst-tag";
+            if (RegExp.prototype.source !== "(?:)" || RegExp.prototype.flags !== "") throw "re-proto-src-flg";
+            if (RegExp.prototype.global !== undefined || RegExp.prototype.unicode !== undefined) throw "re-proto-getters";
+            const descFlags = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags");
+            if (typeof descFlags.get !== "function" || descFlags.get.name !== "get flags" || descFlags.set !== undefined) throw "re-flags-desc";
+
+            // 2. exec: index, input, groups, duplicate named groups, indices (d flag), sticky, empty classes, \\s BOM
+            const reNamed = /(?<x>a)|(?<x>b)/d;
+            const m1 = reNamed.exec("zzb");
+            if (!m1 || m1[0] !== "b" || m1.index !== 2 || m1.input !== "zzb") throw "re-exec-basic";
+            if (m1.groups.x !== "b" || Object.getPrototypeOf(m1.groups) !== null) throw "re-exec-groups";
+            if (m1.indices[0][0] !== 2 || m1.indices[0][1] !== 3 || m1.indices.groups.x[0] !== 2) throw "re-exec-indices";
+            if (/[]a/.test("a") || !/[^]/.test("\\n")) throw "re-empty-class";
+            if (!/\\s/.test("\\uFEFF") || /\\S/.test("\\uFEFF")) throw "re-bom-ws";
+            if (!/\\0/.test("\\x00")) throw "re-nul";
+            const sticky = /a/y;
+            sticky.lastIndex = 1;
+            if (sticky.exec("ba").index !== 1 || sticky.lastIndex !== 2 || sticky.exec("ba") !== null || sticky.lastIndex !== 0) throw "re-sticky";
+
+            // 3. RegExp[Symbol.match/matchAll/replace/search/split] and String delegation
+            const gm = "a1b22c333".match(/\\d+/g);
+            if (gm.join(",") !== "1,22,333") throw "str-match-g";
+            const ma = Array.from("x1y2".matchAll(/(\\d)/g), m => m[1] + "@" + m.index);
+            if (ma.join(",") !== "1@1,2@3") throw "str-matchAll";
+            const rep1 = "foo-12 bar-34".replace(/(?<w>[a-z]+)-(\\d+)/g, "$2:$<w>($$)");
+            if (rep1 !== "12:foo($) 34:bar($)") throw "str-replace-subst";
+            const rep2 = "a-b-c".replaceAll("-", (m, pos) => String(pos));
+            if (rep2 !== "a1b3c") throw "str-replaceAll-fn";
+            if ("abc123".search(/\\d+/) !== 3) throw "str-search";
+            if ("a1b2c".split(/(\\d)/).join("|") !== "a|1|b|2|c") throw "str-split-re";
+
+            // 4. RegExp.escape (ES2025)
+            if (RegExp.escape("a.b+c?") !== "\\\\x61\\\\.b\\\\+c\\\\?") throw "re-escape";
+
+            // 5. String includes/startsWith/endsWith IsRegExp check
+            let threwReInc = false;
+            try { "abc".includes(/a/); } catch (e) { threwReInc = (e instanceof TypeError); }
+            if (!threwReInc) throw "str-inc-re";
+
+            // 6. WTF-8 lone surrogates across String built-ins and O(1)-step StringIterator
+            const hi = String.fromCodePoint(0xD800);
+            const lo = String.fromCharCode(0xDC00);
+            if (hi.codePointAt(0) !== 0xD800 || hi.at(0) !== hi) throw "str-surr-cp";
+            if (hi.isWellFormed() !== false || (hi + lo).isWellFormed() !== true) throw "str-wellformed";
+            if (("a" + hi + "b").toWellFormed() !== "a\\uFFFDb") throw "str-towellformed";
+            const iterated = Array.from("a" + hi + "\\u{1F600}b");
+            if (iterated.length !== 4 || iterated[1].codePointAt(0) !== 0xD800 || iterated[2].codePointAt(0) !== 0x1F600) throw "str-iter";
+
+            800;
+            """
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        let interpRes = try interpVm.evaluate(script)
+        #expect(interpRes.asNumber == 800.0)
+
+        // 1b. Major-GC rooting check for regexpProto, regexpStringIterProto, stringIterProto
+        try interpVm.collectMajorGC()
+        try interpVm.collectMajorGC()
+        let postGc = try interpVm.evaluate("""
+            const parts = [...("hi" + String.fromCodePoint(0xD800))];
+            const matches = [..."a1b2".matchAll(/\\d/g)].map(m => m[0]);
+            parts.length + ":" + matches.join(",");
+        """)
+        #expect(interpVm.readString(postGc) == "3:1,2")
+
+        // 2. Full C11 AOT with Clang UBSan
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        #expect(aotRes.asNumber == 800.0)
+        withExtendedLifetime(aotLib) {}
+
+        // 3. GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(script)
+        #expect(stressRes.asNumber == 800.0)
+        #expect(stressVm.heap.minorGCs > 20)
+    }
 }

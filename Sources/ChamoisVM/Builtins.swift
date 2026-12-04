@@ -1416,14 +1416,18 @@ extension JSVM {
             return vm.tempRoot(at: objIdx)
         }, prototype: stringProto)
         try defineBuiltin(strCtor, name: "fromCharCode", value: try registerNativeFunction({ vm, _, args in
+            let mark = vm.tempRoots.count
+            var roots: [Int] = []
+            roots.reserveCapacity(args.count)
+            for a in args { roots.append(vm.pushTempRoot(a)) }
+            defer { vm.popTempRoots(to: mark) }
             var units: [UInt16] = []
             units.reserveCapacity(args.count)
-            for a in args {
-                let n = ch_f64_to_i32(try vm.toNumberThrowing(a))
+            for r in roots {
+                let n = ch_f64_to_i32(try vm.toNumberThrowing(vm.tempRoot(at: r)))
                 units.append(UInt16(truncatingIfNeeded: n))
             }
-            let s = String(decoding: units, as: UTF16.self)
-            return try vm.allocString(s)
+            return try vm.allocStringFromUTF16Slice(units, start: 0, end: units.count)
         }, name: "fromCharCode", length: 1), attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "String", value: strCtor, attrs: .builtinMethod)
 
@@ -1476,28 +1480,26 @@ extension JSVM {
         }, name: "charAt", length: 1), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "slice", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.slice called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let units = Array(s.utf16)
+            let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
             let n = units.count
             let startD = a0 >= 0 && !vm.tempRoot(at: a0).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let endD = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double(n)
             let start = resolveRelativeIndex(startD, length: n)
             let end = resolveRelativeIndex(endD, length: n)
             if start >= end { return try vm.allocString("") }
-            return try vm.allocString(String(decoding: units[start..<end], as: UTF16.self))
+            return try vm.allocStringFromUTF16Slice(units, start: start, end: end)
         }, name: "slice", length: 2), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "substring", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.substring called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let units = Array(s.utf16)
+            let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
             let n = units.count
             let startD = a0 >= 0 && !vm.tempRoot(at: a0).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let endD = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double(n)
@@ -1505,18 +1507,16 @@ extension JSVM {
             var end = clampIndex(endD, limit: n)
             if start > end { swap(&start, &end) }
             if start == end { return try vm.allocString("") }
-            return try vm.allocString(String(decoding: units[start..<end], as: UTF16.self))
+            return try vm.allocStringFromUTF16Slice(units, start: start, end: end)
         }, name: "substring", length: 2), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "indexOf", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.indexOf called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let needle = a0 >= 0 ? try vm.toJSString(vm.tempRoot(at: a0)) : "undefined"
-            let sUnits = Array(s.utf16)
-            let nUnits = Array(needle.utf16)
+            let sUnits = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
+            let nUnits = a0 >= 0 ? try vm.toJSStringUTF16(vm.tempRoot(at: a0)) : Array("undefined".utf16)
             let posD = a1 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : 0.0
             let start = clampIndex(posD, limit: sUnits.count)
             if nUnits.isEmpty { return .number(Double(start)) }
@@ -1534,14 +1534,12 @@ extension JSVM {
         }, name: "indexOf", length: 1), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "lastIndexOf", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.lastIndexOf called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let needle = a0 >= 0 ? try vm.toJSString(vm.tempRoot(at: a0)) : "undefined"
-            let sUnits = Array(s.utf16)
-            let nUnits = Array(needle.utf16)
+            let sUnits = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
+            let nUnits = a0 >= 0 ? try vm.toJSStringUTF16(vm.tempRoot(at: a0)) : Array("undefined".utf16)
             let posD = a1 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double.infinity
             let maxStart = sUnits.count - nUnits.count
             if maxStart < 0 { return .number(-1) }
@@ -1558,14 +1556,15 @@ extension JSVM {
         }, name: "lastIndexOf", length: 1), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "includes", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.includes called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let needle = a0 >= 0 ? try vm.toJSString(vm.tempRoot(at: a0)) : "undefined"
-            let sUnits = Array(s.utf16)
-            let nUnits = Array(needle.utf16)
+            let sUnits = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
+            if a0 >= 0, try vm.isRegExpThrowing(vm.tempRoot(at: a0)) {
+                throw VMError.jsException("TypeError: First argument to String.prototype.includes must not be a regular expression")
+            }
+            let nUnits = a0 >= 0 ? try vm.toJSStringUTF16(vm.tempRoot(at: a0)) : Array("undefined".utf16)
             let pos = a1 >= 0 ? clampIndex(try vm.toNumberThrowing(vm.tempRoot(at: a1)), limit: sUnits.count) : 0
             if nUnits.isEmpty { return .bool(true) }
             if pos + nUnits.count > sUnits.count { return .bool(false) }
@@ -1580,14 +1579,15 @@ extension JSVM {
         }, name: "includes", length: 1), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "startsWith", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.startsWith called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let needle = a0 >= 0 ? try vm.toJSString(vm.tempRoot(at: a0)) : "undefined"
-            let sUnits = Array(s.utf16)
-            let nUnits = Array(needle.utf16)
+            let sUnits = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
+            if a0 >= 0, try vm.isRegExpThrowing(vm.tempRoot(at: a0)) {
+                throw VMError.jsException("TypeError: First argument to String.prototype.startsWith must not be a regular expression")
+            }
+            let nUnits = a0 >= 0 ? try vm.toJSStringUTF16(vm.tempRoot(at: a0)) : Array("undefined".utf16)
             let pos = a1 >= 0 ? clampIndex(try vm.toNumberThrowing(vm.tempRoot(at: a1)), limit: sUnits.count) : 0
             if pos + nUnits.count > sUnits.count { return .bool(false) }
             for j in 0..<nUnits.count {
@@ -1597,14 +1597,15 @@ extension JSVM {
         }, name: "startsWith", length: 1), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "endsWith", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.endsWith called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let needle = a0 >= 0 ? try vm.toJSString(vm.tempRoot(at: a0)) : "undefined"
-            let sUnits = Array(s.utf16)
-            let nUnits = Array(needle.utf16)
+            let sUnits = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
+            if a0 >= 0, try vm.isRegExpThrowing(vm.tempRoot(at: a0)) {
+                throw VMError.jsException("TypeError: First argument to String.prototype.endsWith must not be a regular expression")
+            }
+            let nUnits = a0 >= 0 ? try vm.toJSStringUTF16(vm.tempRoot(at: a0)) : Array("undefined".utf16)
             let endPos = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined
                 ? clampIndex(try vm.toNumberThrowing(vm.tempRoot(at: a1)), limit: sUnits.count)
                 : sUnits.count
@@ -1617,36 +1618,76 @@ extension JSVM {
         }, name: "endsWith", length: 1), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "split", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.split called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let limitNum: Int? = if a1 >= 0 && !vm.tempRoot(at: a1).isUndefined {
-                Int(ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: a1))))
-            } else { nil }
-            let sepOpt: String? = (a0 < 0 || vm.tempRoot(at: a0).isUndefined) ? nil : try vm.toJSString(vm.tempRoot(at: a0))
+
+            // Step 2: delegate to separator[Symbol.split] if separator is an Object
+            if a0 >= 0 {
+                let sepVal = vm.tempRoot(at: a0)
+                if sepVal.isObject || sepVal.isClosure {
+                    if let splitter = try vm.getMethodThrowing(sepVal, atomId: vm.internAtom(JSVM.symSplit)) {
+                        let spIdx = vm.pushTempRoot(splitter)
+                        let limArg = a1 >= 0 ? vm.tempRoot(at: a1) : .undefined
+                        return try vm.call(vm.tempRoot(at: spIdx), thisVal: vm.tempRoot(at: a0), args: [vm.tempRoot(at: mark), limArg])
+                    }
+                }
+            }
+
+            let sVal = try vm.toJSStringValue(vm.tempRoot(at: mark))
+            let sIdx = vm.pushTempRoot(sVal)
+            let lim: UInt32
+            if a1 < 0 || vm.tempRoot(at: a1).isUndefined {
+                lim = UInt32.max
+            } else {
+                lim = ch_f64_to_u32(try vm.toNumberThrowing(vm.tempRoot(at: a1)))
+            }
+            let sepIsUndefined = (a0 < 0 || vm.tempRoot(at: a0).isUndefined)
+            let sepUnits: [UInt16] = sepIsUndefined ? [] : try vm.toJSStringUTF16(vm.tempRoot(at: a0))
             let arr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let arrIdx = vm.pushTempRoot(arr)
-            if let lim = limitNum, lim == 0 { return vm.tempRoot(at: arrIdx) }
-            guard let sep = sepOpt else {
-                let sv = try vm.allocString(s)
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: sv)
+            if lim == 0 { return vm.tempRoot(at: arrIdx) }
+            if sepIsUndefined {
+                try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: vm.tempRoot(at: sIdx))
                 return vm.tempRoot(at: arrIdx)
             }
-            var parts: [String]
-            if sep.isEmpty {
-                parts = s.utf16.map { String(decoding: [$0], as: UTF16.self) }
-            } else {
-                parts = s.components(separatedBy: sep)
+            let sUnits = vm.readStringUTF16(vm.tempRoot(at: sIdx))
+            let sLen = sUnits.count
+            let rLen = sepUnits.count
+            if rLen == 0 {
+                let count = Int(min(UInt64(sLen), UInt64(lim)))
+                for i in 0..<count {
+                    let piece = try vm.allocStringFromUTF16Slice(sUnits, start: i, end: i + 1)
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: piece)
+                }
+                return vm.tempRoot(at: arrIdx)
             }
-            if let lim = limitNum, parts.count > lim {
-                parts = Array(parts.prefix(lim))
+            if sLen == 0 {
+                try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: vm.tempRoot(at: sIdx))
+                return vm.tempRoot(at: arrIdx)
             }
-            for p in parts {
-                let sv = try vm.allocString(p)
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: sv)
+            var count: UInt32 = 0
+            var p = 0
+            var q = 0
+            while q + rLen <= sLen {
+                var matched = true
+                for j in 0..<rLen {
+                    if sUnits[q + j] != sepUnits[j] { matched = false; break }
+                }
+                if matched {
+                    let piece = try vm.allocStringFromUTF16Slice(sUnits, start: p, end: q)
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: piece)
+                    count += 1
+                    if count == lim { return vm.tempRoot(at: arrIdx) }
+                    p = q + rLen
+                    q = p
+                } else {
+                    q += 1
+                }
             }
+            let tail = try vm.allocStringFromUTF16Slice(sUnits, start: p, end: sLen)
+            try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: tail)
             return vm.tempRoot(at: arrIdx)
         }, name: "split", length: 2), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "toLowerCase", value: try registerNativeFunction({ vm, thisVal, _ in
@@ -1661,44 +1702,73 @@ extension JSVM {
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.trim called on null or undefined") }
             return try vm.allocString(JSVM.trimJSWhitespace(try vm.toJSString(thisVal)))
         }, name: "trim", length: 0), attrs: .builtinMethod)
+        let strIterProtoVal = JSValue.object(stringIterProto)
+        let strIterStrAtom = internAtom("\(JSVM.internalPrefix)str")
+        let strIterPosAtom = internAtom("\(JSVM.internalPrefix)pos")
+        try defineBuiltin(strIterProtoVal, name: JSVM.symToStringTag, value: try allocString("String Iterator", oldGen: true), attrs: .builtinMeta)
+        try defineBuiltin(strIterProtoVal, name: "next", value: try registerNativeFunction({ vm, iterThis, _ in
+            guard iterThis.isObject,
+                  let ptr = iterThis.asPtr, !ptr.isNull,
+                  UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT,
+                  vm.shapes.lookupSlot(shapeId: vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).extra, atomId: strIterStrAtom) != nil else {
+                throw VMError.jsException("TypeError: %StringIteratorPrototype%.next called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(iterThis)
+            defer { vm.popTempRoots(to: mark) }
+            let strVal = vm.getProperty(vm.tempRoot(at: mark), atomId: strIterStrAtom)
+            if strVal.isUndefined {
+                return try vm.makeIterResult(value: .undefined, done: true)
+            }
+            let pos = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: strIterPosAtom).asNumber ?? 0)
+            guard let bytes = vm.readStringBytes(strVal), pos < bytes.count else {
+                try vm.setProperty(vm.tempRoot(at: mark), atomId: strIterStrAtom, value: .undefined)
+                return try vm.makeIterResult(value: .undefined, done: true)
+            }
+            let n = bytes.count
+            let b0 = bytes[pos]
+            var step = 1
+            if b0 < 0x80 {
+                step = 1
+            } else if (b0 & 0xE0) == 0xC0 && pos + 2 <= n {
+                step = 2
+            } else if (b0 & 0xF0) == 0xE0 && pos + 3 <= n {
+                step = 3
+                // Merge adjacent WTF-8 high surrogate + low surrogate into one code point if present
+                if b0 == 0xED && bytes[pos + 1] >= 0xA0 && bytes[pos + 1] <= 0xAF &&
+                   pos + 6 <= n && bytes[pos + 3] == 0xED && bytes[pos + 4] >= 0xB0 && bytes[pos + 4] <= 0xBF {
+                    let hi = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[pos + 1] & 0x3F) << 6) | UInt32(bytes[pos + 2] & 0x3F)
+                    let lo = (UInt32(bytes[pos + 3] & 0x0F) << 12) | (UInt32(bytes[pos + 4] & 0x3F) << 6) | UInt32(bytes[pos + 5] & 0x3F)
+                    let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                    let utf8Bytes: [UInt8] = [
+                        UInt8(0xF0 | (cp >> 18)),
+                        UInt8(0x80 | ((cp >> 12) & 0x3F)),
+                        UInt8(0x80 | ((cp >> 6) & 0x3F)),
+                        UInt8(0x80 | (cp & 0x3F)),
+                    ]
+                    try vm.setProperty(vm.tempRoot(at: mark), atomId: strIterPosAtom, value: .number(Double(pos + 6)))
+                    let val = try utf8Bytes.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
+                    return try vm.makeIterResult(value: val, done: false)
+                }
+            } else if (b0 & 0xF8) == 0xF0 && pos + 4 <= n {
+                step = 4
+            }
+            var chunk: [UInt8] = []
+            chunk.reserveCapacity(step)
+            for k in 0..<step { chunk.append(bytes[pos + k]) }
+            try vm.setProperty(vm.tempRoot(at: mark), atomId: strIterPosAtom, value: .number(Double(pos + step)))
+            let val = try chunk.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
+            return try vm.makeIterResult(value: val, done: false)
+        }, name: "next", length: 0), attrs: .builtinMethod)
+
         try defineBuiltin(strProtoVal, name: JSVM.symIterator, value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype[Symbol.iterator] called on null or undefined") }
-            let s = try vm.toJSString(thisVal)
-            let sVal = try vm.allocString(s)
+            let sVal = try vm.toJSStringValue(thisVal)
             let sIdx = vm.pushTempRoot(sVal)
-            let iterPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+            let iterPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.stringIterProto)
             let iterIdx = vm.pushTempRoot(.object(iterPtr))
             defer { vm.popTempRoots(to: sIdx) }
-            let strAtom = vm.internAtom("\(JSVM.internalPrefix)str")
-            let posAtom = vm.internAtom("\(JSVM.internalPrefix)pos")
-            try vm.setProperty(vm.tempRoot(at: iterIdx), atomId: strAtom, value: vm.tempRoot(at: sIdx))
-            try vm.setProperty(vm.tempRoot(at: iterIdx), atomId: posAtom, value: .number(0))
-            let nextFn = try vm.registerNativeFunction({ vm2, iterThis, _ in
-                let mark = vm2.pushTempRoot(iterThis)
-                defer { vm2.popTempRoots(to: mark) }
-                let strVal = vm2.getProperty(vm2.tempRoot(at: mark), atomId: strAtom)
-                let pos = Int(vm2.getProperty(vm2.tempRoot(at: mark), atomId: posAtom).asNumber ?? 0)
-                let str = vm2.readString(strVal) ?? ""
-                let scalars = Array(str.unicodeScalars)
-                let done = pos >= scalars.count
-                let val: JSValue
-                if done {
-                    val = .undefined
-                } else {
-                    try vm2.setProperty(vm2.tempRoot(at: mark), atomId: posAtom, value: .number(Double(pos + 1)))
-                    val = try vm2.allocString(String(scalars[pos]))
-                }
-                let vIdx = vm2.pushTempRoot(val)
-                let resPtr = try vm2.allocObjectCell(inlineCap: 2, proto: vm2.objectProto)
-                let resIdx = vm2.pushTempRoot(.object(resPtr))
-                try vm2.setProperty(vm2.tempRoot(at: resIdx), atomId: vm2.internAtom("value"), value: vm2.tempRoot(at: vIdx))
-                try vm2.setProperty(vm2.tempRoot(at: resIdx), atomId: vm2.internAtom("done"), value: .bool(done))
-                return vm2.tempRoot(at: resIdx)
-            }, name: "next", length: 0)
-            let nextIdx = vm.pushTempRoot(nextFn)
-            let selfIter = try vm.registerNativeFunction({ _, tv, _ in tv }, name: "[Symbol.iterator]", length: 0)
-            try vm.defineOwnProperty(vm.tempRoot(at: iterIdx), atomId: vm.internAtom("next"), value: vm.tempRoot(at: nextIdx), attrs: .builtinMethod)
-            try vm.defineOwnProperty(vm.tempRoot(at: iterIdx), atomId: vm.internAtom(JSVM.symIterator), value: selfIter, attrs: .builtinMethod)
+            try vm.defineOwnProperty(vm.tempRoot(at: iterIdx), atomId: strIterStrAtom, value: vm.tempRoot(at: sIdx), attrs: [.writable])
+            try vm.defineOwnProperty(vm.tempRoot(at: iterIdx), atomId: strIterPosAtom, value: .number(0), attrs: [.writable])
             return vm.tempRoot(at: iterIdx)
         }, name: "[Symbol.iterator]", length: 0), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "repeat", value: try registerNativeFunction({ vm, thisVal, args in
@@ -1728,37 +1798,75 @@ extension JSVM {
         }, name: "concat", length: 1), attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "replace", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.replace called on null or undefined") }
-            let mark = vm.tempRoots.count
+            let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let s = try vm.toJSString(thisVal)
-            let search = a0 >= 0 ? try vm.toJSString(vm.tempRoot(at: a0)) : "undefined"
+
+            // Step 2: delegate to searchValue[Symbol.replace] if searchValue is an Object
+            if a0 >= 0 {
+                let sv = vm.tempRoot(at: a0)
+                if sv.isObject || sv.isClosure {
+                    if let replacer = try vm.getMethodThrowing(sv, atomId: vm.internAtom(JSVM.symReplace)) {
+                        let rIdx = vm.pushTempRoot(replacer)
+                        let repArg = a1 >= 0 ? vm.tempRoot(at: a1) : .undefined
+                        return try vm.call(vm.tempRoot(at: rIdx), thisVal: vm.tempRoot(at: a0), args: [vm.tempRoot(at: mark), repArg])
+                    }
+                }
+            }
+
+            let sVal = try vm.toJSStringValue(vm.tempRoot(at: mark))
+            let sIdx = vm.pushTempRoot(sVal)
+            let searchVal = a0 >= 0 ? try vm.toJSStringValue(vm.tempRoot(at: a0)) : try vm.allocString("undefined")
+            let searchIdx = vm.pushTempRoot(searchVal)
             let repArg = a1 >= 0 ? vm.tempRoot(at: a1) : .undefined
-            if search.isEmpty {
-                let repStr: String
-                if repArg.isClosure || vm.isNativeFunction(repArg) {
-                    let r = try vm.call(repArg, thisVal: .undefined, args: [try vm.allocString(""), .number(0), try vm.allocString(s)])
-                    repStr = try vm.toJSString(r)
-                } else {
-                    repStr = try vm.toJSString(repArg)
-                }
-                return try vm.allocString(repStr + s)
+            let isFunctional = vm.isCallable(repArg)
+            var repTemplateUnits: [UInt16] = []
+            if !isFunctional {
+                repTemplateUnits = try vm.toJSStringUTF16(repArg)
             }
-            if let range = s.range(of: search) {
-                let repStr: String
-                if repArg.isClosure || vm.isNativeFunction(repArg) {
-                    let offset = s.utf16.distance(from: s.utf16.startIndex, to: range.lowerBound)
-                    let r = try vm.call(repArg, thisVal: .undefined, args: [try vm.allocString(search), .number(Double(offset)), try vm.allocString(s)])
-                    repStr = try vm.toJSString(r)
-                } else {
-                    repStr = try vm.toJSString(repArg)
+
+            let sUnits = vm.readStringUTF16(vm.tempRoot(at: sIdx))
+            let searchUnits = vm.readStringUTF16(vm.tempRoot(at: searchIdx))
+            var foundPos: Int? = nil
+            if searchUnits.isEmpty {
+                foundPos = 0
+            } else if searchUnits.count <= sUnits.count {
+                let limit = sUnits.count - searchUnits.count
+                for i in 0...limit {
+                    var ok = true
+                    for j in 0..<searchUnits.count {
+                        if sUnits[i + j] != searchUnits[j] { ok = false; break }
+                    }
+                    if ok { foundPos = i; break }
                 }
-                var out = s
-                out.replaceSubrange(range, with: repStr)
-                return try vm.allocString(out)
             }
-            return try vm.allocString(s)
+            guard let pos = foundPos else { return vm.tempRoot(at: sIdx) }
+            let replacementUnits: [UInt16]
+            if isFunctional {
+                let ret = try vm.call(vm.tempRoot(at: a1), thisVal: .undefined, args: [
+                    vm.tempRoot(at: searchIdx),
+                    .number(Double(pos)),
+                    vm.tempRoot(at: sIdx),
+                ])
+                replacementUnits = try vm.toJSStringUTF16(ret)
+            } else {
+                replacementUnits = try vm.getSubstitutionUTF16(
+                    matched: searchUnits,
+                    str: sUnits,
+                    position: pos,
+                    captures: [],
+                    namedCaptures: .undefined,
+                    template: repTemplateUnits
+                )
+            }
+            var out: [UInt16] = []
+            out.reserveCapacity(sUnits.count - searchUnits.count + replacementUnits.count)
+            if pos > 0 { out.append(contentsOf: sUnits[0..<pos]) }
+            out.append(contentsOf: replacementUnits)
+            let afterPos = pos + searchUnits.count
+            if afterPos < sUnits.count { out.append(contentsOf: sUnits[afterPos..<sUnits.count]) }
+            return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
         }, name: "replace", length: 2), attrs: .builtinMethod)
 
         // 8. Number & Number.prototype
@@ -1915,6 +2023,8 @@ extension JSVM {
                 builtinTag = "Array"
             } else if vm.isDateObject(cur) {
                 builtinTag = "Date"
+            } else if vm.isRegExpObject(cur) {
+                builtinTag = "RegExp"
             } else if cur.isObject, let ptr = cur.asPtr, !ptr.isNull,
                       UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT,
                       (vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).flags & UInt8(CH_FLAG_ARGUMENTS)) != 0 {
@@ -2936,132 +3046,8 @@ extension JSVM {
         try installPromiseBuiltin()
         try installAsyncIterationRuntime()
 
-        // 14. RegExp (NSRegularExpression-backed)
-        let regexpProto = try allocObjectCell(inlineCap: 8, proto: objectProto, oldGen: true)
-        let regexpProtoVal = JSValue.object(regexpProto)
-        try defineBuiltin(regexpProtoVal, name: JSVM.symToStringTag, value: try allocString("RegExp", oldGen: true), attrs: .builtinMeta)
-
-        func compileNSRegex(pattern: String, flags: String) throws -> NSRegularExpression {
-            var seen: Set<Character> = []
-            var opts: NSRegularExpression.Options = []
-            for ch in flags {
-                guard "dgimsuvy".contains(ch), seen.insert(ch).inserted else {
-                    throw VMError.jsException("SyntaxError: Invalid regular expression flags '\(flags)'")
-                }
-                if ch == "i" { opts.insert(.caseInsensitive) }
-                if ch == "m" { opts.insert(.anchorsMatchLines) }
-                if ch == "s" { opts.insert(.dotMatchesLineSeparators) }
-            }
-            let effectivePat = pattern.isEmpty ? "(?:)" : pattern
-            do {
-                return try NSRegularExpression(pattern: effectivePat, options: opts)
-            } catch {
-                throw VMError.jsException("SyntaxError: Invalid regular expression: /\(pattern)/\(flags)")
-            }
-        }
-
-        try defineBuiltin(regexpProtoVal, name: "exec", value: try registerNativeFunction({ vm, thisVal, args in
-            guard thisVal.isObject else {
-                throw VMError.jsException("TypeError: RegExp.prototype.exec called on non-object")
-            }
-            let mark = vm.pushTempRoot(thisVal)
-            let strArg = args.isEmpty ? "undefined" : try vm.toJSString(args[0])
-            defer { vm.popTempRoots(to: mark) }
-            let reObj = vm.tempRoot(at: mark)
-            let pat = try vm.toJSString(try vm.getPropertyThrowing(reObj, atomId: vm.internAtom("source")))
-            let flg = try vm.toJSString(try vm.getPropertyThrowing(reObj, atomId: vm.internAtom("flags")))
-            let regex = try compileNSRegex(pattern: pat == "(?:)" ? "" : pat, flags: flg)
-            let nsStr = strArg as NSString
-            let isGlobalOrSticky = flg.contains("g") || flg.contains("y")
-            var startIdx = 0
-            if isGlobalOrSticky {
-                let li = vm.toNumber(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("lastIndex")))
-                if !li.isFinite || li > Double(nsStr.length) {
-                    try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("lastIndex"), value: .number(0))
-                    return .null
-                }
-                if li >= 0 { startIdx = Int(trunc(li)) }
-            }
-            let searchRange = NSRange(location: startIdx, length: nsStr.length - startIdx)
-            guard let match = regex.firstMatch(in: strArg, options: [], range: searchRange) else {
-                if isGlobalOrSticky {
-                    try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("lastIndex"), value: .number(0))
-                }
-                return .null
-            }
-            if flg.contains("y") && match.range.location != startIdx {
-                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("lastIndex"), value: .number(0))
-                return .null
-            }
-            if isGlobalOrSticky {
-                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("lastIndex"), value: .number(Double(match.range.location + match.range.length)))
-            }
-            let arr = try vm.allocArray(capacity: match.numberOfRanges, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let arrIdx = vm.pushTempRoot(arr)
-            for i in 0..<match.numberOfRanges {
-                let r = match.range(at: i)
-                if r.location == NSNotFound {
-                    try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: .undefined)
-                } else {
-                    let s = try vm.allocString(nsStr.substring(with: r))
-                    try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: s)
-                }
-            }
-            return vm.tempRoot(at: arrIdx)
-        }, name: "exec", length: 1), attrs: .builtinMethod)
-
-        try defineBuiltin(regexpProtoVal, name: "test", value: try registerNativeFunction({ vm, thisVal, args in
-            let execFn = try vm.getPropertyThrowing(thisVal, atomId: vm.internAtom("exec"))
-            let res = try vm.call(execFn, thisVal: thisVal, args: Array(args))
-            return .bool(!res.isNull)
-        }, name: "test", length: 1), attrs: .builtinMethod)
-
-        try defineBuiltin(regexpProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
-            let mark = vm.pushTempRoot(thisVal)
-            defer { vm.popTempRoots(to: mark) }
-            let src = try vm.toJSString(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("source")))
-            let flg = try vm.toJSString(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("flags")))
-            return try vm.allocString("/\(src)/\(flg)")
-        }, name: "toString", length: 0), attrs: .builtinMethod)
-
-        let regexpCtor = try registerNativeFunction({ vm, _, args in
-            let mark = vm.tempRoots.count
-            let pIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
-            let fIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
-            defer { vm.popTempRoots(to: mark) }
-            let rawPat: String
-            if pIdx < 0 || vm.tempRoot(at: pIdx).isUndefined {
-                rawPat = ""
-            } else {
-                rawPat = try vm.toJSString(vm.tempRoot(at: pIdx))
-            }
-            let rawFlags: String
-            if fIdx < 0 || vm.tempRoot(at: fIdx).isUndefined {
-                rawFlags = ""
-            } else {
-                rawFlags = try vm.toJSString(vm.tempRoot(at: fIdx))
-            }
-            _ = try compileNSRegex(pattern: rawPat, flags: rawFlags)
-            let sortedFlags = String(rawFlags.sorted())
-            let protoVal = vm.getProperty(vm.getGlobal("RegExp"), atomId: vm.internAtom("prototype"))
-            let protoPtr = protoVal.asPtr ?? vm.objectProto
-            let objPtr = try vm.allocObjectCell(inlineCap: 8, proto: protoPtr)
-            let objIdx = vm.pushTempRoot(.object(objPtr))
-            let srcStr = try vm.allocString(rawPat.isEmpty ? "(?:)" : rawPat)
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("source"), value: srcStr, attrs: [.configurable])
-            let flgStr = try vm.allocString(sortedFlags)
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("flags"), value: flgStr, attrs: [.configurable])
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("global"), value: .bool(sortedFlags.contains("g")), attrs: [.configurable])
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("ignoreCase"), value: .bool(sortedFlags.contains("i")), attrs: [.configurable])
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("multiline"), value: .bool(sortedFlags.contains("m")), attrs: [.configurable])
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("dotAll"), value: .bool(sortedFlags.contains("s")), attrs: [.configurable])
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("unicode"), value: .bool(sortedFlags.contains("u")), attrs: [.configurable])
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("sticky"), value: .bool(sortedFlags.contains("y")), attrs: [.configurable])
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("lastIndex"), value: .number(0), attrs: [.writable])
-            return vm.tempRoot(at: objIdx)
-        }, name: "RegExp", length: 2, isConstructor: true, prototype: regexpProto)
-        try defineBuiltin(regexpProtoVal, name: "constructor", value: regexpCtor, attrs: .builtinMethod)
-        try defineBuiltin(.object(globalObject), name: "RegExp", value: regexpCtor, attrs: .builtinMethod)
+        // 14. RegExp (spec-compliant RegExp + Symbol.match/matchAll/replace/search/split)
+        try installRegExpBuiltin()
 
         // 15. JSON (native C11 JSON.parse & JSON.stringify)
         try installJSONBuiltin()

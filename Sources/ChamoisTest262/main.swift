@@ -263,7 +263,7 @@ func runSingleTest(
         return .fail("Expected parse/early \(meta.negativeType ?? "Error"), but compiled cleanly")
     }
 
-    let vm = JSVM(nurseryBytes: 2 * 1024 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+    let vm = JSVM(nurseryBytes: 4 * 1024 * 1024, oldSemiSpaceBytes: 32 * 1024 * 1024)
     vm.setFuelBudget(fuelLimit)
     let asyncState = AsyncTestState()
 
