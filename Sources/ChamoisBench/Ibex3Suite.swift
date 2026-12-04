@@ -247,6 +247,9 @@ func runIbex3Suite() throws {
                      (fmt(ins) as NSString).utf8String!,
                      (fmt(ans) as NSString).utf8String!,
                      sp))
+        if CommandLine.arguments.contains("--profile") {
+            print("  profile \(w.id): interp GC=\(ivm.heap.minorGCs)/\(ivm.heap.majorGCs), aot GC=\(avm.heap.minorGCs)/\(avm.heap.majorGCs)")
+        }
 
         if w.id == "j3-json-1m" && CommandLine.arguments.contains("--profile") {
             let pvm = JSVM(nurseryBytes: 16 * 1024 * 1024, oldSemiSpaceBytes: 32 * 1024 * 1024)

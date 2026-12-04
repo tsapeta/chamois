@@ -197,7 +197,7 @@ public enum AOTEmitter {
                 out += "    r\(a) = ch_f64_to_u64(consts[\(bx)]);\n"
 
             case UInt32(CH_OP_LOAD_INT.rawValue):
-                out += "    r\(a) = ch_f64_to_u64((double)\(sbx));\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)\(sbx));\n"
 
             case UInt32(CH_OP_LOAD_IMM.rawValue):
                 let tag: String = switch b {
@@ -226,11 +226,11 @@ public enum AOTEmitter {
                 }
 
             case UInt32(CH_OP_ADD.rawValue):
-                out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
+                out += "    if (ch_is_number(r\(b)) && ch_is_number(r\(c))) {\n"
                 out += "        r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
                 out += "    } else {\n"
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        if (!ch_concat_str_fast(vm, r\(b), r\(c), &_out)) {\n"
+                out += "        if (__builtin_expect(!ch_concat_str_fast(vm, r\(b), r\(c), &_out), 0)) {\n"
                 emitSpill("            ")
                 out += "            int32_t _st = vm->ops.add(vm, r\(b), r\(c), &_out);\n"
                 emitReload("            ")
@@ -289,17 +289,17 @@ public enum AOTEmitter {
                 out += "        }\n"
                 switch op {
                 case UInt32(CH_OP_BIT_AND.rawValue):
-                    out += "        r\(a) = ch_f64_to_u64((double)(ch_f64_to_i32(_l) & ch_f64_to_i32(_r)));\n"
+                    out += "        r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(_l) & ch_f64_to_i32(_r)));\n"
                 case UInt32(CH_OP_BIT_OR.rawValue):
-                    out += "        r\(a) = ch_f64_to_u64((double)(ch_f64_to_i32(_l) | ch_f64_to_i32(_r)));\n"
+                    out += "        r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(_l) | ch_f64_to_i32(_r)));\n"
                 case UInt32(CH_OP_BIT_XOR.rawValue):
-                    out += "        r\(a) = ch_f64_to_u64((double)(ch_f64_to_i32(_l) ^ ch_f64_to_i32(_r)));\n"
+                    out += "        r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(_l) ^ ch_f64_to_i32(_r)));\n"
                 case UInt32(CH_OP_SHL.rawValue):
-                    out += "        r\(a) = ch_f64_to_u64((double)(int32_t)((uint32_t)ch_f64_to_i32(_l) << (ch_f64_to_u32(_r) & 31u)));\n"
+                    out += "        r\(a) = ch_f64_to_u64_nonan((double)(int32_t)((uint32_t)ch_f64_to_i32(_l) << (ch_f64_to_u32(_r) & 31u)));\n"
                 case UInt32(CH_OP_SHR.rawValue):
-                    out += "        r\(a) = ch_f64_to_u64((double)(ch_f64_to_i32(_l) >> (ch_f64_to_u32(_r) & 31u)));\n"
+                    out += "        r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(_l) >> (ch_f64_to_u32(_r) & 31u)));\n"
                 default:
-                    out += "        r\(a) = ch_f64_to_u64((double)(ch_f64_to_u32(_l) >> (ch_f64_to_u32(_r) & 31u)));\n"
+                    out += "        r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_u32(_l) >> (ch_f64_to_u32(_r) & 31u)));\n"
                 }
                 out += "    }\n"
 
@@ -351,7 +351,7 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_JMP_FALSE.rawValue):
                 let target = pc + 1 + sbx
-                out += "    if (!ch_inline_truthy(vm, r\(a))) {\n"
+                out += "    if (r\(a) == CH_ETAG_FALSE || (r\(a) != CH_ETAG_TRUE && !ch_inline_truthy(vm, r\(a)))) {\n"
                 if sbx < 0 {
                     out += "        if (vm->hasFuelLimit) { vm->fuelSpent++; if (--vm->fuelBudgetLeft <= 0) return CH_DISPATCH_BUDGET; }\n"
                 }
@@ -360,7 +360,7 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_JMP_TRUE.rawValue):
                 let target = pc + 1 + sbx
-                out += "    if (ch_inline_truthy(vm, r\(a))) {\n"
+                out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_inline_truthy(vm, r\(a)))) {\n"
                 if sbx < 0 {
                     out += "        if (vm->hasFuelLimit) { vm->fuelSpent++; if (--vm->fuelBudgetLeft <= 0) return CH_DISPATCH_BUDGET; }\n"
                 }
@@ -461,7 +461,7 @@ public enum AOTEmitter {
                 out += "            if (_off != 0) {\n"
                 out += "                ChCellHeader _hdr; memcpy(&_hdr, cage + _off, sizeof(_hdr));\n"
                 out += "                if (_hdr.kind == CH_CELL_ARRAY || _hdr.kind == CH_CELL_TYPED_ARRAY) {\n"
-                out += "                    r\(a) = ch_f64_to_u64((double)_hdr.extra); _hit = 1;\n"
+                out += "                    r\(a) = ch_f64_to_u64_nonan((double)_hdr.extra); _hit = 1;\n"
                 out += "                }\n"
                 out += "            }\n"
                 out += "        } else if (ch_is_string(r\(b))) {\n"
@@ -469,7 +469,7 @@ public enum AOTEmitter {
                 out += "            if (_off != 0) {\n"
                 out += "                ChCellHeader _hdr; memcpy(&_hdr, cage + _off, sizeof(_hdr));\n"
                 out += "                if (_hdr.flags & CH_FLAG_ASCII) {\n"
-                out += "                    r\(a) = ch_f64_to_u64((double)_hdr.extra); _hit = 1;\n"
+                out += "                    r\(a) = ch_f64_to_u64_nonan((double)_hdr.extra); _hit = 1;\n"
                 out += "                }\n"
                 out += "            }\n"
                 out += "        }\n"
@@ -565,13 +565,15 @@ public enum AOTEmitter {
                 let icIdx = ext >> 16
                 out += "    {\n"
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        uint32_t _accFn = 0;\n"
-                out += "        uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
-                out += "        if (__builtin_expect(ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _gObj, &ics[\(icIdx)], &_out, &_accFn) != 1, 0)) {\n"
-                emitSpill("            ")
-                out += "            int32_t _st = vm->ops.getGlobal(vm, \(atomId)u, &ics[\(icIdx)], &_out);\n"
-                emitReload("            ")
-                emitCheckStatus("_st", indent: "            ")
+                out += "        if (__builtin_expect(!ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, &ics[\(icIdx)], &_out), 0)) {\n"
+                out += "            uint32_t _accFn = 0;\n"
+                out += "            uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
+                out += "            if (ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _gObj, &ics[\(icIdx)], &_out, &_accFn) != 1) {\n"
+                emitSpill("                ")
+                out += "                int32_t _st = vm->ops.getGlobal(vm, \(atomId)u, &ics[\(icIdx)], &_out);\n"
+                emitReload("                ")
+                emitCheckStatus("_st", indent: "                ")
+                out += "            }\n"
                 out += "        }\n"
                 out += "        r\(a) = _out;\n"
                 out += "    }\n"
@@ -581,10 +583,10 @@ public enum AOTEmitter {
                 let ext = fn.code[pc]
                 let atomId = ext & 0xffff
                 let icIdx = ext >> 16
-                out += "    {\n"
+                out += "    if (__builtin_expect(!ch_pic_set_global_fast(vm, vm->picEpoch, r\(a), &ics[\(icIdx)]), 0)) {\n"
                 out += "        uint32_t _accFn = 0;\n"
                 out += "        uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
-                out += "        if (__builtin_expect(ch_pic_set_prop_fast(vm, vm->picEpoch, _gObj, r\(a), &ics[\(icIdx)], &_accFn) != 1, 0)) {\n"
+                out += "        if (ch_pic_set_prop_fast(vm, vm->picEpoch, _gObj, r\(a), &ics[\(icIdx)], &_accFn) != 1) {\n"
                 emitSpill("            ")
                 out += "            int32_t _st = vm->ops.setGlobal(vm, \(atomId)u, r\(a), &ics[\(icIdx)]);\n"
                 emitReload("            ")
@@ -637,7 +639,7 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_INC_REG.rawValue):
                 out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
-                out += "        r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(a)) + 1.0);\n"
+                out += "        r\(a) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(a)) + 1.0);\n"
                 out += "    } else {\n"
                 out += "        double _n = 0.0; vm->ops.toNumber(vm, r\(a), &_n);\n"
                 out += "        r\(a) = ch_f64_to_u64(_n + 1.0);\n"

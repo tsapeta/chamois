@@ -7,7 +7,7 @@ public enum HeapError: Error, Equatable {
 
 /// Callback interface for tracing external roots (VM registers, frames, globals, host handles).
 public protocol GCRootVisitor: AnyObject {
-    func visitRoots(_ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void)
+    func visitRoots(isMajor: Bool, _ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void)
 }
 
 /// External byte buffer owned by an `ArrayBufferCell` (freed when GC sweeps the cell or detached).
@@ -533,8 +533,8 @@ public final class HeapCage {
             sv = sv.withReplacedPtr(HeapPtr32(unchecked: off))
         }
 
-        // 1. Trace external roots
-        roots.visitRoots(visitValue, visitPtr)
+        // 1. Trace external roots (minor GC skips permanently-old-gen roots)
+        roots.visitRoots(isMajor: false, visitValue, visitPtr)
 
         // 2. Trace remembered old-gen cells
         let remembered = rememberedSet
@@ -668,7 +668,7 @@ public final class HeapCage {
             sv = sv.withReplacedPtr(HeapPtr32(unchecked: off))
         }
 
-        roots.visitRoots(visitValue, visitPtr)
+        roots.visitRoots(isMajor: true, visitValue, visitPtr)
 
         while scanPtr < toPtr {
             let cellRaw = base.advanced(by: Int(scanPtr))

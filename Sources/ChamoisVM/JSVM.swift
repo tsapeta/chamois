@@ -359,31 +359,8 @@ public final class JSVM: GCRootVisitor {
         syncToC()
     }
 
-    public func visitRoots(_ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void) {
-        // 1. Prototypes & globals
-        visitPtr(&globalObject)
-        visitPtr(&objectProto)
-        visitPtr(&arrayProto)
-        visitPtr(&stringProto)
-        visitPtr(&typedArrayProto)
-        visitPtr(&functionProto)
-        visitPtr(&numberProto)
-        visitPtr(&booleanProto)
-        visitPtr(&errorProto)
-        for key in errorCtors.keys {
-            if var v = errorCtors[key] {
-                visitValue(&v)
-                errorCtors[key] = v
-            }
-        }
-        for key in errorProtos.keys {
-            if var p = errorProtos[key] {
-                visitPtr(&p)
-                errorProtos[key] = p
-            }
-        }
-
-        // 2. Active call frames & live register stack
+    public func visitRoots(isMajor: Bool, _ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void) {
+        // 1. Active call frames & live register stack (can always hold nursery pointers)
         if let topFp = statePtr.pointee.fp {
             var cur = frameStack
             while cur <= topFp {
@@ -407,10 +384,56 @@ public final class JSVM: GCRootVisitor {
             }
         }
 
-        // 3. Exception register & canonical typeof strings
+        // 2. Exception register, tempRoots, cTempRoots, and hostRoots (can hold nursery pointers)
         var exc = JSValue(raw: statePtr.pointee.exception)
         visitValue(&exc)
         statePtr.pointee.exception = exc.raw
+
+        if !hostRoots.isEmpty {
+            for key in hostRoots.keys {
+                if var v = hostRoots[key] {
+                    visitValue(&v)
+                    hostRoots[key] = v
+                }
+            }
+        }
+        for i in 0..<tempRoots.count {
+            visitValue(&tempRoots[i])
+        }
+        if let cRoots = statePtr.pointee.cTempRoots {
+            let cCount = Int(statePtr.pointee.cTempRootCount)
+            for i in 0..<cCount {
+                var v = JSValue(raw: cRoots[i])
+                visitValue(&v)
+                cRoots[i] = v.raw
+            }
+        }
+
+        // Permanently old-gen roots only relocate on major GC (nursery refs stored into them use write barriers)
+        guard isMajor else { return }
+
+        // 3. Prototypes, globals, & canonical typeof strings
+        visitPtr(&globalObject)
+        visitPtr(&objectProto)
+        visitPtr(&arrayProto)
+        visitPtr(&stringProto)
+        visitPtr(&typedArrayProto)
+        visitPtr(&functionProto)
+        visitPtr(&numberProto)
+        visitPtr(&booleanProto)
+        visitPtr(&errorProto)
+        for key in errorCtors.keys {
+            if var v = errorCtors[key] {
+                visitValue(&v)
+                errorCtors[key] = v
+            }
+        }
+        for key in errorProtos.keys {
+            if var p = errorProtos[key] {
+                visitPtr(&p)
+                errorProtos[key] = p
+            }
+        }
         do {
             var s = JSValue(raw: statePtr.pointee.typeofUndefined); visitValue(&s); statePtr.pointee.typeofUndefined = s.raw
             s = JSValue(raw: statePtr.pointee.typeofBoolean); visitValue(&s); statePtr.pointee.typeofBoolean = s.raw
@@ -420,7 +443,7 @@ public final class JSVM: GCRootVisitor {
             s = JSValue(raw: statePtr.pointee.typeofFunction); visitValue(&s); statePtr.pointee.typeofFunction = s.raw
         }
 
-        // 4. Module string caches
+        // 4. Module string caches (always allocated in oldGen)
         for mod in loadedModules {
             for i in 0..<mod.cachedStrings.count {
                 var s = mod.cachedStrings[i]
@@ -438,29 +461,12 @@ public final class JSVM: GCRootVisitor {
             }
         }
 
-        // 5. Host roots, Swift class metadata, & temp roots
+        // 5. Swift class metadata (prototypes & ctors always allocated in oldGen)
         for key in swiftClasses.keys {
             if var cls = swiftClasses[key] {
                 visitPtr(&cls.protoPtr)
                 visitValue(&cls.ctorValue)
                 swiftClasses[key] = cls
-            }
-        }
-        for key in hostRoots.keys {
-            if var v = hostRoots[key] {
-                visitValue(&v)
-                hostRoots[key] = v
-            }
-        }
-        for i in 0..<tempRoots.count {
-            visitValue(&tempRoots[i])
-        }
-        if let cRoots = statePtr.pointee.cTempRoots {
-            let cCount = Int(statePtr.pointee.cTempRootCount)
-            for i in 0..<cCount {
-                var v = JSValue(raw: cRoots[i])
-                visitValue(&v)
-                cRoots[i] = v.raw
             }
         }
     }

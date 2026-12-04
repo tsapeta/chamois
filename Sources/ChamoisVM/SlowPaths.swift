@@ -32,7 +32,7 @@ extension JSVM {
                 return CH_DISPATCH_OK
             }
             do {
-                let s = try vm.allocString(mod.bytecode.strings[i])
+                let s = try vm.allocString(mod.bytecode.strings[i], oldGen: true)
                 mod.cachedStrings[i] = s
                 outVal!.pointee = s.raw
                 return CH_DISPATCH_OK

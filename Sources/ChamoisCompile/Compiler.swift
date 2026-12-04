@@ -391,6 +391,25 @@ public final class JSCompiler {
         let savedReg = fb.nextReg
         switch stmt {
         case .expr(let e):
+            if case .update(_, true, .identifier(let name)) = e,
+               let local = fb.lookupLocal(name), !local.isBoxed {
+                fb.emit(Insn.abc(CH_OP_INC_REG, a: local.reg))
+                fb.nextReg = savedReg
+                return
+            }
+            if case .assign(.identifier(let name), let op, let rhs) = e,
+               let local = fb.lookupLocal(name), !local.isBoxed {
+                if op == .assign {
+                    try emitExpr(rhs, into: local.reg, fb: fb)
+                    fb.nextReg = savedReg
+                    return
+                } else if Self.isSideEffectFree(rhs) {
+                    let rr = try emitExprRead(rhs, fb: fb, allowDirectLocal: true)
+                    fb.emit(Insn.abc(Self.compoundOpcode(op), a: local.reg, b: local.reg, c: rr))
+                    fb.nextReg = savedReg
+                    return
+                }
+            }
             let tmp = try fb.allocReg()
             try emitExpr(e, into: tmp, fb: fb)
             fb.nextReg = savedReg
@@ -543,9 +562,7 @@ public final class JSCompiler {
             try emitStmt(body, fb: fb)
             let continueTarget = fb.code.count
             if let update {
-                let tmp = try fb.allocReg()
-                try emitExpr(update, into: tmp, fb: fb)
-                fb.nextReg -= 1
+                try emitStmt(.expr(update), fb: fb)
             }
             let backJmp = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
             fb.patchJump(at: backJmp, target: loopStart)
@@ -847,6 +864,50 @@ public final class JSCompiler {
 
     // MARK: - Expression Emission
 
+    private static func isSideEffectFree(_ expr: Expr) -> Bool {
+        switch expr {
+        case .number, .string, .bool, .null, .undefined, .this, .identifier:
+            return true
+        case .unary(let op, let inner):
+            return op != .deleteOp && isSideEffectFree(inner)
+        case .binary(let op, let lhs, let rhs):
+            return op != .inOp && isSideEffectFree(lhs) && isSideEffectFree(rhs)
+        case .member(let obj, _):
+            return isSideEffectFree(obj)
+        case .index(let obj, let idx):
+            return isSideEffectFree(obj) && isSideEffectFree(idx)
+        default:
+            return false
+        }
+    }
+
+    private static func compoundOpcode(_ op: AssignOp) -> ChOpcode {
+        switch op {
+        case .addAssign: return CH_OP_ADD
+        case .subAssign: return CH_OP_SUB
+        case .mulAssign: return CH_OP_MUL
+        case .divAssign: return CH_OP_DIV
+        case .modAssign: return CH_OP_MOD
+        case .bitAndAssign: return CH_OP_BIT_AND
+        case .bitOrAssign: return CH_OP_BIT_OR
+        case .bitXorAssign: return CH_OP_BIT_XOR
+        case .shlAssign: return CH_OP_SHL
+        case .shrAssign: return CH_OP_SHR
+        case .ushrAssign: return CH_OP_USHR
+        case .assign: return CH_OP_NOP
+        }
+    }
+
+    private func emitExprRead(_ expr: Expr, fb: FuncBuilder, allowDirectLocal: Bool) throws -> UInt8 {
+        if allowDirectLocal, case .identifier(let name) = expr,
+           let local = fb.lookupLocal(name), !local.isBoxed {
+            return local.reg
+        }
+        let r = try fb.allocReg()
+        try emitExpr(expr, into: r, fb: fb)
+        return r
+    }
+
     private func emitExpr(_ expr: Expr, into dst: UInt8, fb: FuncBuilder) throws {
         let savedReg = fb.nextReg
         switch expr {
@@ -1042,10 +1103,8 @@ public final class JSCompiler {
                 fb.nextReg = savedReg
                 return
             }
-            let lr = try fb.allocReg()
-            let rr = try fb.allocReg()
-            try emitExpr(lhs, into: lr, fb: fb)
-            try emitExpr(rhs, into: rr, fb: fb)
+            let lr = try emitExprRead(lhs, fb: fb, allowDirectLocal: Self.isSideEffectFree(rhs))
+            let rr = try emitExprRead(rhs, fb: fb, allowDirectLocal: true)
             let opcode: ChOpcode
             switch op {
             case .add: opcode = CH_OP_ADD
@@ -1137,8 +1196,7 @@ public final class JSCompiler {
             fb.nextReg = savedReg
 
         case .member(let obj, let prop):
-            let objReg = try fb.allocReg()
-            try emitExpr(obj, into: objReg, fb: fb)
+            let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: true)
             if prop == "length" {
                 fb.emit(Insn.abc(CH_OP_GET_LENGTH, a: dst, b: objReg))
             } else {
@@ -1150,10 +1208,8 @@ public final class JSCompiler {
             fb.nextReg = savedReg
 
         case .index(let obj, let idx):
-            let objReg = try fb.allocReg()
-            let idxReg = try fb.allocReg()
-            try emitExpr(obj, into: objReg, fb: fb)
-            try emitExpr(idx, into: idxReg, fb: fb)
+            let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: Self.isSideEffectFree(idx))
+            let idxReg = try emitExprRead(idx, fb: fb, allowDirectLocal: true)
             fb.emit(Insn.abc(CH_OP_GET_ELEM, a: dst, b: objReg, c: idxReg))
             fb.nextReg = savedReg
 

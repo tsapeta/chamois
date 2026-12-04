@@ -95,6 +95,7 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
     uint64_t *regs = fp->regs;
     ChPic4 *ics = fm->ics;
     const double *consts = fm->consts;
+    uint8_t *cage = vm->cageBase;
 
     static const void *dispatchTable[CH_OP_COUNT] = {
         [CH_OP_NOP] = &&L_nop,
@@ -192,7 +193,7 @@ L_load_const:
     DISPATCH();
 
 L_load_int:
-    regs[A_OF(w)] = ch_f64_to_u64((double)SBX_OF(w));
+    regs[A_OF(w)] = ch_f64_to_u64_nonan((double)SBX_OF(w));
     DISPATCH();
 
 L_load_imm: {
@@ -536,8 +537,9 @@ L_jmp: {
 
 L_jmp_false: {
     int16_t off = SBX_OF(w);
-    if (!ch_inline_truthy(vm, regs[A_OF(w)])) {
-        if (off < 0 && vm->hasFuelLimit) {
+    uint64_t v = regs[A_OF(w)];
+    if (v == CH_ETAG_FALSE || (v != CH_ETAG_TRUE && !ch_inline_truthy(vm, v))) {
+        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
             vm->fuelSpent++;
             if (--vm->fuelBudgetLeft <= 0) {
                 vm->entryFp = prevEntry;
@@ -551,8 +553,9 @@ L_jmp_false: {
 
 L_jmp_true: {
     int16_t off = SBX_OF(w);
-    if (ch_inline_truthy(vm, regs[A_OF(w)])) {
-        if (off < 0 && vm->hasFuelLimit) {
+    uint64_t v = regs[A_OF(w)];
+    if (v == CH_ETAG_TRUE || (v != CH_ETAG_FALSE && ch_inline_truthy(vm, v))) {
+        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
             vm->fuelSpent++;
             if (--vm->fuelBudgetLeft <= 0) {
                 vm->entryFp = prevEntry;
@@ -601,7 +604,7 @@ L_get_prop: {
     uint64_t out = CH_ETAG_UNDEFINED;
     uint32_t accFnId = 0;
     ChPic4 *ic = &ics[icIdx];
-    int hit = ch_pic_get_prop_fast(vm, vm->cageBase, vm->picEpoch, obj, ic, &out, &accFnId);
+    int hit = ch_pic_get_prop_fast(vm, cage, vm->picEpoch, obj, ic, &out, &accFnId);
     if (__builtin_expect(hit == 1, 1)) {
         regs[A_OF(w)] = out;
         DISPATCH();
@@ -612,6 +615,7 @@ L_get_prop: {
     } else {
         HANDLE_STATUS(vm->ops.getProp(vm, obj, atomId, ic, &out));
     }
+    cage = vm->cageBase;
     regs[A_OF(w)] = out;
     DISPATCH();
 }
@@ -642,12 +646,13 @@ L_get_elem: {
     uint64_t obj = regs[B_OF(w)];
     uint64_t key = regs[C_OF(w)];
     uint64_t out = CH_ETAG_UNDEFINED;
-    if (__builtin_expect(ch_get_elem_fast(vm, vm->cageBase, obj, key, &out), 1)) {
+    if (__builtin_expect(ch_get_elem_fast(vm, cage, obj, key, &out), 1)) {
         regs[A_OF(w)] = out;
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.getElem(vm, obj, key, &out));
+    cage = vm->cageBase;
     regs[A_OF(w)] = out;
     DISPATCH();
 }
@@ -661,6 +666,7 @@ L_set_elem: {
     }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.setElem(vm, obj, key, val));
+    cage = vm->cageBase;
     DISPATCH();
 }
 
@@ -670,9 +676,9 @@ L_get_length: {
         uint32_t off = ch_as_ptr(obj);
         if (off != 0) {
             ChCellHeader hdr;
-            memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
-            if (hdr.kind == CH_CELL_ARRAY || hdr.kind == CH_CELL_TYPED_ARRAY) {
-                regs[A_OF(w)] = ch_f64_to_u64((double)hdr.extra);
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (__builtin_expect(hdr.kind == CH_CELL_ARRAY || hdr.kind == CH_CELL_TYPED_ARRAY, 1)) {
+                regs[A_OF(w)] = ch_f64_to_u64_nonan((double)hdr.extra);
                 DISPATCH();
             }
         }
@@ -680,18 +686,19 @@ L_get_length: {
         uint32_t off = ch_as_ptr(obj);
         if (off != 0) {
             ChCellHeader hdr;
-            memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
+            memcpy(&hdr, cage + off, sizeof(hdr));
             if (__builtin_expect(hdr.flags & CH_FLAG_ASCII, 1)) {
-                regs[A_OF(w)] = ch_f64_to_u64((double)hdr.extra);
+                regs[A_OF(w)] = ch_f64_to_u64_nonan((double)hdr.extra);
                 DISPATCH();
             }
-            regs[A_OF(w)] = ch_f64_to_u64((double)ch_string_utf16_len(vm->cageBase, off));
+            regs[A_OF(w)] = ch_f64_to_u64_nonan((double)ch_string_utf16_len(cage, off));
             DISPATCH();
         }
     }
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
     HANDLE_STATUS(vm->ops.getLength(vm, obj, &out));
+    cage = vm->cageBase;
     regs[A_OF(w)] = out;
     DISPATCH();
 }
@@ -785,17 +792,21 @@ L_get_global: {
     uint32_t ext = *ip++;
     uint32_t atomId = ext & 0xffffu;
     uint32_t icIdx = ext >> 16;
-    uint64_t gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
     uint64_t out = CH_ETAG_UNDEFINED;
-    uint32_t accFnId = 0;
     ChPic4 *ic = &ics[icIdx];
-    int hit = ch_pic_get_prop_fast(vm, vm->cageBase, vm->picEpoch, gObj, ic, &out, &accFnId);
-    if (__builtin_expect(hit == 1, 1)) {
+    if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, ic, &out), 1)) {
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    uint64_t gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+    uint32_t accFnId = 0;
+    if (ch_pic_get_prop_fast(vm, cage, vm->picEpoch, gObj, ic, &out, &accFnId) == 1) {
         regs[A_OF(w)] = out;
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.getGlobal(vm, atomId, ic, &out));
+    cage = vm->cageBase;
     regs[A_OF(w)] = out;
     DISPATCH();
 }
@@ -805,15 +816,18 @@ L_set_global: {
     uint32_t atomId = ext & 0xffffu;
     uint32_t icIdx = ext >> 16;
     uint64_t val = regs[A_OF(w)];
+    ChPic4 *ic = &ics[icIdx];
+    if (__builtin_expect(ch_pic_set_global_fast(vm, vm->picEpoch, val, ic), 1)) {
+        DISPATCH();
+    }
     uint64_t gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
     uint32_t accFnId = 0;
-    ChPic4 *ic = &ics[icIdx];
-    int hit = ch_pic_set_prop_fast(vm, vm->picEpoch, gObj, val, ic, &accFnId);
-    if (__builtin_expect(hit == 1, 1)) {
+    if (ch_pic_set_prop_fast(vm, vm->picEpoch, gObj, val, ic, &accFnId) == 1) {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.setGlobal(vm, atomId, val, ic));
+    cage = vm->cageBase;
     DISPATCH();
 }
 
@@ -1020,7 +1034,7 @@ L_inc_reg: {
     uint8_t a = A_OF(w);
     uint64_t v = regs[a];
     if (__builtin_expect(ch_is_number(v), 1)) {
-        regs[a] = ch_f64_to_u64(ch_u64_to_f64(v) + 1.0);
+        regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) + 1.0);
         DISPATCH();
     }
     double n;

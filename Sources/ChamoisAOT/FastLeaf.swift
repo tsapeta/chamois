@@ -276,15 +276,90 @@ enum FastLeaf {
             }
         }
 
-        for ins in spec.insts {
+        var idx = 0
+        while idx < spec.insts.count {
+            let ins = spec.insts[idx]
             if labelPcs.contains(ins.pc) { out += "L_fl_\(ins.pc):\n" }
             let a = ins.a, b = ins.b, c = ins.c
+
+            // Fused object literal inside inline leaf (e.g. `return { ok: true, value: v }`):
+            // 1 nursery bump, final shape directly, zero redundant CH_SV_UNDEFINED fills or PIC set calls.
+            if ins.op == UInt32(CH_OP_NEW_OBJECT.rawValue) {
+                let objReg = a
+                let reqCap = max(b, 4)
+                var props: [(ic: UInt32, constSv: String?, srcReg: Int?)] = []
+                var scan = idx + 1
+                while scan + 1 < spec.insts.count && props.count < min(reqCap, 8) {
+                    let valIns = spec.insts[scan]
+                    let setIns = spec.insts[scan + 1]
+                    if labelPcs.contains(valIns.pc) || labelPcs.contains(setIns.pc) { break }
+                    guard setIns.op == UInt32(CH_OP_SET_PROP.rawValue),
+                          setIns.a == objReg,
+                          setIns.b == valIns.a,
+                          valIns.a != objReg else { break }
+                    if valIns.op == UInt32(CH_OP_LOAD_IMM.rawValue) {
+                        let svStr = valIns.b == 1 ? "CH_SV_NULL" : (valIns.b == 2 ? "CH_SV_FALSE" : (valIns.b == 3 ? "CH_SV_TRUE" : "CH_SV_UNDEFINED"))
+                        props.append((setIns.extIC, svStr, nil))
+                        scan += 2
+                    } else if valIns.op == UInt32(CH_OP_LOAD_INT.rawValue) {
+                        let smi = (UInt32(bitPattern: Int32(valIns.sbx)) &<< 3) | UInt32(CH_STAG_SMI)
+                        props.append((setIns.extIC, "\(smi)u", nil))
+                        scan += 2
+                    } else if valIns.op == UInt32(CH_OP_MOVE.rawValue), valIns.b != objReg {
+                        props.append((setIns.extIC, nil, valIns.b))
+                        scan += 2
+                    } else {
+                        break
+                    }
+                }
+                if !props.isEmpty {
+                    let allocCap = max(reqCap, props.count)
+                    out += "    {\n"
+                    out += "        if (__builtin_expect(vm->gcStress != 0, 0)) \(bail)\n"
+                    out += "        uint32_t _addKe = (vm->picEpoch << 8) | CH_PIC_ADD_INLINE;\n"
+                    out += "        uint32_t _curSh = 0;\n"
+                    for (k, p) in props.enumerated() {
+                        out += "        const ChPicEntry *_fe\(k) = &ics[\(p.ic)].entries[0];\n"
+                        out += "        if (__builtin_expect(_fe\(k)->kindEpoch != _addKe || _fe\(k)->shapeId != _curSh || _fe\(k)->slot != \(k)u, 0)) \(bail)\n"
+                        out += "        _curSh = _fe\(k)->aux;\n"
+                    }
+                    out += "        uint32_t _svs[\(props.count)];\n"
+                    for (k, p) in props.enumerated() {
+                        if let csv = p.constSv {
+                            out += "        _svs[\(k)] = \(csv);\n"
+                        } else if let sr = p.srcReg {
+                            out += "        if (__builtin_expect(!ch_try_pack_sv_fast(vm, r\(sr), &_svs[\(k)]), 0)) \(bail)\n"
+                        }
+                    }
+                    out += "        uint32_t _sz = (uint32_t)(((sizeof(ChObjectCell) + (size_t)\(allocCap)u * 4u) + 7u) & ~7u);\n"
+                    out += "        uint32_t _off = vm->nurseryPtr;\n"
+                    out += "        uint32_t _next = _off + _sz;\n"
+                    out += "        if (__builtin_expect(_next > vm->nurseryEnd, 0)) \(bail)\n"
+                    out += "        vm->nurseryPtr = _next;\n"
+                    out += "        uint8_t *_dst = vm->cageBase + _off;\n"
+                    out += "        ChObjectCell _cell = { { CH_CELL_OBJECT, 0, \(allocCap)u, _curSh }, 0, vm->objectProto };\n"
+                    out += "        memcpy(_dst, &_cell, sizeof(_cell));\n"
+                    out += "        uint8_t *_slots = _dst + sizeof(ChObjectCell);\n"
+                    out += "        memcpy(_slots, _svs, \(props.count * 4)u);\n"
+                    if props.count < allocCap {
+                        out += "        uint32_t _uSv = CH_SV_UNDEFINED;\n"
+                        for k in props.count..<allocCap {
+                            out += "        memcpy(_slots + \(k * 4)u, &_uSv, 4);\n"
+                        }
+                    }
+                    out += "        r\(objReg) = CH_PTAG_OBJECT | (uint64_t)_off;\n"
+                    out += "    }\n"
+                    idx = scan
+                    continue
+                }
+            }
+
             switch ins.op {
             case UInt32(CH_OP_NOP.rawValue): break
             case UInt32(CH_OP_LOAD_CONST.rawValue):
                 out += "    r\(a) = ch_f64_to_u64(consts[\(ins.bx)]);\n"
             case UInt32(CH_OP_LOAD_INT.rawValue):
-                out += "    r\(a) = ch_f64_to_u64((double)\(ins.sbx));\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)\(ins.sbx));\n"
             case UInt32(CH_OP_LOAD_IMM.rawValue):
                 let tag = b == 1 ? "CH_ETAG_NULL" : (b == 2 ? "CH_ETAG_FALSE" : (b == 3 ? "CH_ETAG_TRUE" : "CH_ETAG_UNDEFINED"))
                 out += "    r\(a) = \(tag);\n"
@@ -319,22 +394,22 @@ enum FastLeaf {
                 out += "    r\(a) = ch_inline_truthy(vm, r\(b)) ? CH_ETAG_FALSE : CH_ETAG_TRUE;\n"
             case UInt32(CH_OP_BIT_AND.rawValue):
                 out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
-                out += "    r\(a) = ch_f64_to_u64((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) & ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) & ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
             case UInt32(CH_OP_BIT_OR.rawValue):
                 out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
-                out += "    r\(a) = ch_f64_to_u64((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) | ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) | ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
             case UInt32(CH_OP_BIT_XOR.rawValue):
                 out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
-                out += "    r\(a) = ch_f64_to_u64((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) ^ ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) ^ ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
             case UInt32(CH_OP_SHL.rawValue):
                 out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
-                out += "    r\(a) = ch_f64_to_u64((double)(int32_t)((uint32_t)ch_f64_to_i32(ch_u64_to_f64(r\(b))) << (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(int32_t)((uint32_t)ch_f64_to_i32(ch_u64_to_f64(r\(b))) << (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
             case UInt32(CH_OP_SHR.rawValue):
                 out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
-                out += "    r\(a) = ch_f64_to_u64((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) >> (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) >> (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
             case UInt32(CH_OP_USHR.rawValue):
                 out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
-                out += "    r\(a) = ch_f64_to_u64((double)(ch_f64_to_u32(ch_u64_to_f64(r\(b))) >> (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_u32(ch_u64_to_f64(r\(b))) >> (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
             case UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue):
                 let opS = ins.op == UInt32(CH_OP_LT.rawValue) ? "<" : (ins.op == UInt32(CH_OP_LE.rawValue) ? "<=" : (ins.op == UInt32(CH_OP_GT.rawValue) ? ">" : ">="))
                 out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
@@ -351,9 +426,9 @@ enum FastLeaf {
             case UInt32(CH_OP_JMP.rawValue):
                 out += "    goto L_fl_\(ins.pc + ins.len + ins.sbx);\n"
             case UInt32(CH_OP_JMP_FALSE.rawValue):
-                out += "    if (!ch_inline_truthy(vm, r\(a))) goto L_fl_\(ins.pc + ins.len + ins.sbx);\n"
+                out += "    if (r\(a) == CH_ETAG_FALSE || (r\(a) != CH_ETAG_TRUE && !ch_inline_truthy(vm, r\(a)))) goto L_fl_\(ins.pc + ins.len + ins.sbx);\n"
             case UInt32(CH_OP_JMP_TRUE.rawValue):
-                out += "    if (ch_inline_truthy(vm, r\(a))) goto L_fl_\(ins.pc + ins.len + ins.sbx);\n"
+                out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_inline_truthy(vm, r\(a)))) goto L_fl_\(ins.pc + ins.len + ins.sbx);\n"
             case UInt32(CH_OP_NEW_OBJECT.rawValue):
                 out += "    { uint64_t _no = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_object_fast(vm, \(b)u, &_no), 0)) \(bail) r\(a) = _no; }\n"
             case UInt32(CH_OP_GET_PROP.rawValue):
@@ -370,19 +445,20 @@ enum FastLeaf {
             case UInt32(CH_OP_GET_LENGTH.rawValue):
                 out += "    if (ch_is_object(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
                 out += "        ChCellHeader _h; memcpy(&_h, cage + ch_as_ptr(r\(b)), sizeof(_h));\n"
-                out += "        if (_h.kind == CH_CELL_ARRAY || _h.kind == CH_CELL_TYPED_ARRAY) { r\(a) = ch_f64_to_u64((double)_h.extra); } else \(bail)\n"
+                out += "        if (_h.kind == CH_CELL_ARRAY || _h.kind == CH_CELL_TYPED_ARRAY) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else \(bail)\n"
                 out += "    } else if (ch_is_string(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
                 out += "        ChCellHeader _h; memcpy(&_h, cage + ch_as_ptr(r\(b)), sizeof(_h));\n"
-                out += "        if (_h.flags & CH_FLAG_ASCII) { r\(a) = ch_f64_to_u64((double)_h.extra); } else \(bail)\n"
+                out += "        if (_h.flags & CH_FLAG_ASCII) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else \(bail)\n"
                 out += "    } else \(bail)\n"
             case UInt32(CH_OP_INC_REG.rawValue):
                 out += "    if (__builtin_expect(!ch_is_number(r\(a)), 0)) \(bail)\n"
-                out += "    r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(a)) + 1.0);\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(a)) + 1.0);\n"
             case UInt32(CH_OP_RET.rawValue):
                 out += "    *outRet = r\(a); return 1;\n"
             default:
                 out += "    \(bail)\n"
             }
+            idx += 1
         }
         out += "    *outRet = CH_ETAG_UNDEFINED; return 1;\n"
         out += "}\n\n"
