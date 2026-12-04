@@ -93,7 +93,7 @@ public enum Expr: Sendable {
     case superCall([Expr])
     case superMember(String)
     indirect case superIndex(Expr)
-    indirect case functionExpr(name: String?, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isArrow: Bool = false, isNonConstructor: Bool = false, isMethod: Bool = false, hasExplicitName: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0)
+    indirect case functionExpr(name: String?, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isArrow: Bool = false, isNonConstructor: Bool = false, isMethod: Bool = false, hasExplicitName: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0, sourceText: String? = nil)
     indirect case classExpr(name: String?, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])
 }
 

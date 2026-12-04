@@ -499,6 +499,18 @@ extension JSVM {
             guard vm.isCallable(thisVal) else {
                 throw VMError.jsException("TypeError: Function.prototype.toString requires that 'this' be a Function")
             }
+            if thisVal.isClosure, let ptr = thisVal.asPtr {
+                let cl = vm.heap.rawPtr(ptr).load(as: ChClosureCell.self)
+                let fnId = Int(cl.header.extra)
+                if fnId < vm.fnToModule.count {
+                    let mod = vm.fnToModule[fnId]
+                    let localId = fnId - Int(mod.baseFnId)
+                    if localId >= 0 && localId < mod.bytecode.functions.count,
+                       let src = mod.bytecode.functions[localId].sourceText {
+                        return try vm.allocString(src)
+                    }
+                }
+            }
             return try vm.allocString("function () { [native code] }")
         }, name: "toString", length: 0), attrs: .builtinMethod)
         try defineBuiltin(fnProtoVal, name: "\(JSVM.symPrefix)hasInstance", value: try registerNativeFunction({ vm, thisVal, args in
@@ -3966,7 +3978,8 @@ extension JSVM {
     private func pushOrderedShapeKeys(
         shapeId: UInt32,
         onlyEnumerable: Bool,
-        into arrRootIdx: Int
+        into arrRootIdx: Int,
+        skipCompilerHelpers: Bool = false
     ) throws {
         let entries = shapes.orderedEntries(of: shapeId, enumerableOnly: onlyEnumerable)
         var indices: [(UInt32, String)] = []
@@ -3975,6 +3988,7 @@ extension JSVM {
         for (atomId, _) in entries {
             let name = atomName(atomId)
             if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) || name.hasPrefix(JSVM.internalPrefix) { continue }
+            if skipCompilerHelpers && name.hasPrefix("__ch_") { continue }
             if let idx = Self.parseCanonicalArrayIndex(name) {
                 indices.append((idx, name))
             } else {
@@ -4046,7 +4060,7 @@ extension JSVM {
             let arr = try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let mark = pushTempRoot(arr)
             defer { popTempRoots(to: mark) }
-            try pushOrderedShapeKeys(shapeId: shapeId, onlyEnumerable: onlyEnumerable, into: mark)
+            try pushOrderedShapeKeys(shapeId: shapeId, onlyEnumerable: onlyEnumerable, into: mark, skipCompilerHelpers: isAnyRealmGlobalObject(ptr))
             return tempRoot(at: mark)
         case CH_CELL_ARRAY:
             let len = Int(hdr.extra)

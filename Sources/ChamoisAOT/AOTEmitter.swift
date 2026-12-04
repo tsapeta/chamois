@@ -357,15 +357,10 @@ public enum AOTEmitter {
                 }
                 out += "    }\n"
 
-            case UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue):
-                let cmpOp: String
-                let slowCall: String
-                switch op {
-                case UInt32(CH_OP_LT.rawValue): cmpOp = "<"; slowCall = "vm->ops.compareLt(vm, r\(b), r\(c))"
-                case UInt32(CH_OP_LE.rawValue): cmpOp = "<="; slowCall = "vm->ops.compareLe(vm, r\(b), r\(c))"
-                case UInt32(CH_OP_GT.rawValue): cmpOp = ">"; slowCall = "vm->ops.compareLt(vm, r\(c), r\(b))"
-                default: cmpOp = ">="; slowCall = "vm->ops.compareLe(vm, r\(c), r\(b))"
-                }
+            case UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue):
+                let isLe = op == UInt32(CH_OP_LE.rawValue)
+                let cmpOp = isLe ? "<=" : "<"
+                let slowCall = isLe ? "vm->ops.compareLe(vm, r\(b), r\(c))" : "vm->ops.compareLt(vm, r\(b), r\(c))"
                 out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
                 out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 out += "    } else {\n"
@@ -374,6 +369,20 @@ public enum AOTEmitter {
                 emitReload()
                 out += "        if (__builtin_expect(_cr < 0, 0)) { goto L_unwind_throw; }\n"
                 out += "        r\(a) = _cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                out += "    }\n"
+
+            case UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue):
+                let isGe = op == UInt32(CH_OP_GE.rawValue)
+                let cmpOp = isGe ? ">=" : ">"
+                out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
+                out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                out += "    } else {\n"
+                emitSpill()
+                out += "        uint64_t _out = CH_ETAG_FALSE;\n"
+                out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                emitReload()
+                emitCheckStatus("_st")
+                out += "        r\(a) = _out;\n"
                 out += "    }\n"
 
             case UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue):

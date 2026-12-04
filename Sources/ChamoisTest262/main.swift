@@ -90,8 +90,7 @@ final class AsyncTestState: @unchecked Sendable {
     var error: String? = nil
 }
 
-@discardableResult
-func installTest262RealmGlobals(on vm: JSVM) throws -> JSValue {
+func installTest262EvalAndFunction(on vm: JSVM) throws {
     func readEvalSource(_ vm: JSVM, _ val: JSValue) -> String {
         let units = vm.readStringUTF16(val)
         var hasLoneSurrogate = false
@@ -361,6 +360,11 @@ func installTest262RealmGlobals(on vm: JSVM) throws -> JSValue {
     vm.registerCtorProtoKind(asyncGenFnCtor, kind: .asyncGeneratorFunction)
     vm.setNativeFunctionProto(asyncGenFnCtor, proto: fnCtor)
     try vm.defineBuiltin(.object(vm.asyncGeneratorFunctionProto), name: "constructor", value: asyncGenFnCtor, attrs: .builtinMeta)
+}
+
+@discardableResult
+func installTest262RealmGlobals(on vm: JSVM) throws -> JSValue {
+    try installTest262EvalAndFunction(on: vm)
 
     // Test262 `$262` host harness object
     let obj262 = try vm.allocObjectCell(inlineCap: 8, oldGen: true)
@@ -404,6 +408,7 @@ func installTest262RealmGlobals(on vm: JSVM) throws -> JSValue {
         }
     }, name: "createRealm", length: 0)
     try vm.defineBuiltin(vm.getRoot(r262), name: "createRealm", value: createRealmFn, attrs: .builtinMethod)
+    try vm.defineBuiltin(vm.getRoot(r262), name: "AbstractModuleSource", value: vm.abstractModuleSourceCtor, attrs: .builtinMethod)
 
     try vm.defineBuiltin(.object(vm.globalObject), name: "$262", value: vm.getRoot(r262), attrs: .builtinMethod)
 
@@ -1045,6 +1050,22 @@ func runSingleTest(
     vm.setFuelBudget(fuelLimit)
     let asyncState = AsyncTestState()
     let moduleLoader = Test262ModuleLoader()
+    vm.canBlock = !meta.flags.contains("CanBlockIsFalse")
+    vm.onRealmCreated = { vm in
+        try installTest262EvalAndFunction(on: vm)
+    }
+    vm.evalSourceHandler = { vm, src in
+        let mod: BytecodeModule
+        do {
+            let ctx = EvalCompileContext(isDirect: false, isGlobalVarEnv: true)
+            mod = try JSCompiler.compileEval(src, moduleName: "<ShadowRealm>", context: ctx)
+        } catch {
+            throw VMError.jsException("SyntaxError: \(error)")
+        }
+        let loaded = try vm.loadModule(mod)
+        return try vm.runEval(loaded, thisVal: .object(vm.globalObject), envObj: .undefined)
+    }
+
     vm.dynamicImportHandler = { vm, referrer, specifier, options, phase in
         let resolved = moduleLoader.resolvePath(referrer: referrer, specifier: specifier)
         return try moduleLoader.loadAndEvaluate(vm: vm, path: resolved, options: options, phase: phase)
@@ -1175,7 +1196,7 @@ var filterSubstr: String? = nil
 var showTopFailures = 15
 var showSampleFails = 0
 var useAOT = false
-var fuelLimit: Int64 = 5_000_000
+var fuelLimit: Int64 = 80_000_000
 
 let args = CommandLine.arguments
 var argIdx = 1

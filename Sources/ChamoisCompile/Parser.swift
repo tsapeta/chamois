@@ -34,6 +34,7 @@ public struct Parser {
         }
     }
     let tokens: [Token]
+    let sourceText: String
     var pos: Int = 0
     var allowIn: Bool = true
     var tmpSeq: Int = 0
@@ -67,9 +68,44 @@ public struct Parser {
         case object([(keyExpr: Expr, staticKey: String?, target: BindingPattern, defaultExpr: Expr?)], rest: String?)
     }
 
-    public init(_ tokens: [Token], isModule: Bool = false) {
+    public init(_ tokens: [Token], isModule: Bool = false, source: String = "") {
         self.tokens = tokens
         self.isModule = isModule
+        self.sourceText = source
+    }
+
+    private func sliceSource(from startTok: Token, toEndOf endTok: Token) -> String? {
+        guard !sourceText.isEmpty else { return nil }
+        let utf8 = Array(sourceText.utf8)
+        func byteOffset(line targetLine: Int, col targetCol: Int) -> Int? {
+            guard targetLine >= 1, targetCol >= 1 else { return nil }
+            var curLine = 1
+            var i = 0
+            while curLine < targetLine && i < utf8.count {
+                let b = utf8[i]
+                if b == 10 {
+                    curLine += 1
+                    i += 1
+                } else if b == 13 {
+                    curLine += 1
+                    i += 1
+                    if i < utf8.count && utf8[i] == 10 { i += 1 }
+                } else if b == 0xE2 && i + 2 < utf8.count && utf8[i + 1] == 0x80 && (utf8[i + 2] == 0xA8 || utf8[i + 2] == 0xA9) {
+                    curLine += 1
+                    i += 3
+                } else {
+                    i += 1
+                }
+            }
+            let off = i + (targetCol - 1)
+            return off <= utf8.count ? off : nil
+        }
+        guard let sOff = byteOffset(line: startTok.line, col: startTok.col),
+              let eOff = byteOffset(line: endTok.line, col: endTok.col),
+              sOff <= eOff, eOff < utf8.count else {
+            return nil
+        }
+        return String(decoding: utf8[sOff..<(eOff + 1)], as: UTF8.self)
     }
 
     var current: Token { tokens[pos] }
@@ -445,7 +481,7 @@ public struct Parser {
                 case .call(let args, _): return args.contains(where: exprContainsDirectArguments)
                 }
             }
-        case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _, _, _):
+        case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _, _, _, _):
             // Arrow functions inherit `arguments` from enclosing scope!
             if isArrow {
                 return stmtsContainDirectArguments(body)
@@ -681,8 +717,8 @@ public struct Parser {
     /// Infer `.name` for anonymous function/arrow/class expressions when bound to a static name.
     static func inferName(_ expr: Expr, name: String) -> Expr {
         switch expr {
-        case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod, _, let hasNonSimple, let genKind):
-            return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod, hasExplicitName: false, hasNonSimpleParams: hasNonSimple, generatorKind: genKind)
+        case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod, _, let hasNonSimple, let genKind, let srcText):
+            return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod, hasExplicitName: false, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, sourceText: srcText)
         case .classExpr(nil, let sc, let ctor, let methods, let fields, let sbs):
             return .classExpr(name: name, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sbs)
         default:
@@ -3527,6 +3563,8 @@ public struct Parser {
         } else {
             body = blockBody
         }
+        let endTok = previous
+        let methodSrc = sliceSource(from: tok, toEndOf: endTok)
         return .functionExpr(
             name: name,
             params: paramRes.params,
@@ -3537,7 +3575,8 @@ public struct Parser {
             isNonConstructor: true,
             isMethod: true,
             hasNonSimpleParams: !paramRes.isSimple,
-            generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0)
+            generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0),
+            sourceText: methodSrc
         )
     }
 
@@ -3612,17 +3651,19 @@ public struct Parser {
                 // Async / Generator object methods: `{ *m() {}, async m() {}, async *m() {}, *[k]() {} }`
                 var isObjMethodAsync = false
                 var isObjMethodGen = false
+                var methodStartTok: Token? = nil
                 if case .identifier("async") = current.kind, !current.escaped,
                    peek(1).line == current.line,
                    peek(1).kind != .colon && peek(1).kind != .lParen && peek(1).kind != .comma && peek(1).kind != .rBrace && peek(1).kind != .assign {
                     isObjMethodAsync = true
-                    advance()
+                    methodStartTok = advance()
                 }
                 if match(.star) {
                     isObjMethodGen = true
+                    if methodStartTok == nil { methodStartTok = previous }
                 }
                 if match(.lBracket) {
-                    let keyTok = previous
+                    let keyTok = methodStartTok ?? previous
                     promoteToRich()
                     let savedCovers = coverInitPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
                     coverInitPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
@@ -3650,7 +3691,7 @@ public struct Parser {
                 let key = try parsePropertyName()
                 let valExpr: Expr
                 if current.kind == .lParen || isObjMethodAsync || isObjMethodGen {
-                    valExpr = try parseObjectMethodExpr(name: key, isAsync: isObjMethodAsync, isGen: isObjMethodGen, tok: keyTok)
+                    valExpr = try parseObjectMethodExpr(name: key, isAsync: isObjMethodAsync, isGen: isObjMethodGen, tok: methodStartTok ?? keyTok)
                 } else if match(.colon) {
                     let rhs = try parseAssignment()
                     if key == "__proto__" {
@@ -3697,8 +3738,16 @@ public struct Parser {
         let isGen = match(.star)
         var name: String? = nil
         var nameTok: Token? = nil
-        if case .identifier(let s) = current.kind, !isIllegalIdent(s, escaped: current.escaped) {
-            if !(isGen && s == "yield") && !(isAsync && s == "await") {
+        if case .identifier(let s) = current.kind {
+            let isIllegalFuncExprName: Bool = {
+                if Self.reservedWords.contains(s) { return true }
+                if inStrictMode && Self.strictReservedWords.contains(s) { return true }
+                if isGen && s == "yield" { return true }
+                if (isAsync || isModule) && s == "await" { return true }
+                if current.escaped && (s == "yield" && isGen || s == "await" && (isAsync || isModule)) { return true }
+                return false
+            }()
+            if !isIllegalFuncExprName {
                 if inStrictMode && (s == "eval" || s == "arguments") {
                     throw CompileError.parseError("Unexpected '\(s)' in strict mode", current.line, current.col)
                 }

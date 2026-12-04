@@ -22,6 +22,29 @@ void ch_reentrant_lock_destroy(ChReentrantLock *l);
 void ch_reentrant_lock(ChReentrantLock *l);
 void ch_reentrant_unlock(ChReentrantLock *l);
 
+/* Seq-cst atomic primitives backing ECMAScript Atomics */
+uint8_t  ch_atomic_load_u8(const void *p);
+uint16_t ch_atomic_load_u16(const void *p);
+uint32_t ch_atomic_load_u32(const void *p);
+uint64_t ch_atomic_load_u64(const void *p);
+
+void ch_atomic_store_u8(void *p, uint8_t v);
+void ch_atomic_store_u16(void *p, uint16_t v);
+void ch_atomic_store_u32(void *p, uint32_t v);
+void ch_atomic_store_u64(void *p, uint64_t v);
+
+uint8_t  ch_atomic_rmw_u8(void *p, int32_t op, uint8_t v);
+uint16_t ch_atomic_rmw_u16(void *p, int32_t op, uint16_t v);
+uint32_t ch_atomic_rmw_u32(void *p, int32_t op, uint32_t v);
+uint64_t ch_atomic_rmw_u64(void *p, int32_t op, uint64_t v);
+
+uint8_t  ch_atomic_cmpxchg_u8(void *p, uint8_t expected, uint8_t replacement);
+uint16_t ch_atomic_cmpxchg_u16(void *p, uint16_t expected, uint16_t replacement);
+uint32_t ch_atomic_cmpxchg_u32(void *p, uint32_t expected, uint32_t replacement);
+uint64_t ch_atomic_cmpxchg_u64(void *p, uint64_t expected, uint64_t replacement);
+
+void ch_atomic_pause(void);
+
 #ifdef __cplusplus
 }
 #endif

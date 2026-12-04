@@ -80,7 +80,7 @@ public final class JSCompiler {
     public static func compile(_ source: String, moduleName: String = "<main>") throws -> BytecodeModule {
         var lexer = Lexer(source)
         let tokens = try lexer.tokenize()
-        var parser = Parser(tokens)
+        var parser = Parser(tokens, source: source)
         let stmts = try parser.parseProgram()
         let compiler = JSCompiler()
         return try compiler.compileProgram(stmts, moduleName: moduleName)
@@ -93,7 +93,7 @@ public final class JSCompiler {
     ) throws -> BytecodeModule {
         var lexer = Lexer(source)
         let tokens = try lexer.tokenize()
-        var parser = Parser(tokens)
+        var parser = Parser(tokens, source: source)
         let parseCtx = EvalParseContext(
             isStrict: context.isStrictCaller,
             allowSuperProp: context.allowSuperProp,
@@ -551,7 +551,7 @@ public final class JSCompiler {
                 if let opt { scanExpr(opt, inNested: inNested) }
             case .superCall(let args):
                 args.forEach { scanExpr($0, inNested: inNested) }
-            case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _):
+            case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _):
                 body.forEach { scanStmt($0, inNested: true) }
             case .classExpr(_, let superClass, let ctor, let methods, let fields, let staticBlocks):
                 if let superClass { scanExpr(superClass, inNested: inNested) }
@@ -719,7 +719,7 @@ public final class JSCompiler {
             case .dynamicImport(let spec, let opt, _):
                 return scanExpr(spec) || (opt.map(scanExpr) ?? false)
             case .superCall(let args): return args.contains(where: scanExpr)
-            case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _, _, _):
+            case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _, _, _, _):
                 return isArrow ? body.contains(where: scanStmt) : false
             case .classExpr(_, let superClass, _, let methods, let fields, _):
                 if let superClass, scanExpr(superClass) { return true }
@@ -881,7 +881,7 @@ public final class JSCompiler {
                 return scanExpr(c, inArrow: inArrow) || args.contains { scanExpr($0, inArrow: inArrow) }
             case .dynamicImport(let spec, let opt, _):
                 return scanExpr(spec, inArrow: inArrow) || (opt.map { scanExpr($0, inArrow: inArrow) } ?? false)
-            case .functionExpr(_, _, _, _, let body, let isArrowFn, _, _, _, _, _):
+            case .functionExpr(_, _, _, _, let body, let isArrowFn, _, _, _, _, _, _):
                 return isArrowFn ? body.contains { scanStmt($0, inArrow: true) } : false
             case .classExpr(_, let superClass, _, let methods, let fields, _):
                 if let superClass, scanExpr(superClass, inArrow: inArrow) { return true }
@@ -981,7 +981,7 @@ public final class JSCompiler {
                 return scanExpr(spec) || (opt.map(scanExpr) ?? false)
             case .superCall(let args):
                 return args.contains(where: scanExpr)
-            case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _):
+            case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _):
                 return recurseIntoFunctions && body.contains(where: scanStmt)
             case .classExpr(_, let superClass, let ctor, let methods, let fields, let staticBlocks):
                 if let superClass, scanExpr(superClass) { return true }
@@ -1098,7 +1098,8 @@ public final class JSCompiler {
         currentClassCtorName: String? = nil,
         selfBindingName: String? = nil,
         inClassField: Bool = false,
-        evalContext: EvalCompileContext? = nil
+        evalContext: EvalCompileContext? = nil,
+        sourceText: String? = nil
     ) throws -> Int {
         let isStrict = forceStrict || (parent?.isStrict ?? false) || Self.hasUseStrictDirective(body)
         if isStrict {
@@ -1597,14 +1598,15 @@ public final class JSCompiler {
             isStrict: fb.isStrict,
             isClassConstructor: isClassConstructor,
             isDerivedConstructor: isDerivedCtor,
-            isTopLevel: isTopLevel,
+            isTopLevel: isTopLevel || (evalContext != nil),
             isNonConstructor: isNonConstructor,
             hasNonSimpleParams: hasNonSimpleParams,
             generatorKind: generatorKind,
             numUpvalues: UInt16(fb.upvalues.count),
             numICs: fb.numICs,
             code: fb.code,
-            consts: fb.consts
+            consts: fb.consts,
+            sourceText: sourceText
         )
 
         upvalueTables[fnId] = fb.upvalues
@@ -2877,7 +2879,7 @@ public final class JSCompiler {
 
     private func emitObjMethodOrExpr(_ expr: Expr, into dst: UInt8, homeObjExpr: Expr?, fb: FuncBuilder) throws {
         if let homeObjExpr,
-           case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonCtor, true, _, let hasNonSimple, let genKind) = expr {
+           case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonCtor, true, _, let hasNonSimple, let genKind, let srcText) = expr {
             let fnId = try compileFunction(
                 name: name ?? "<anonymous>",
                 params: params,
@@ -2891,7 +2893,8 @@ public final class JSCompiler {
                 hasNonSimpleParams: hasNonSimple,
                 generatorKind: genKind,
                 homeObjectExpr: homeObjExpr,
-                selfBindingName: nil
+                selfBindingName: nil,
+                sourceText: srcText
             )
             try emitNewClosure(fnId: fnId, into: dst, fb: fb)
             return
@@ -3203,7 +3206,7 @@ public final class JSCompiler {
                 fb.nextReg = savedReg
             }
 
-        case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonConstructor, let isMethod, let hasExplicitName, let hasNonSimpleParams, let generatorKind):
+        case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonConstructor, let isMethod, let hasExplicitName, let hasNonSimpleParams, let generatorKind, let srcText):
             let isSynthLower = (name?.hasPrefix("$ch_") == true) || (params.first?.hasPrefix("$ch_") == true)
             let fnId = try compileFunction(
                 name: name ?? "<anonymous>",
@@ -3222,7 +3225,8 @@ public final class JSCompiler {
                 homeObjectExpr: (isArrow || isMethod || isSynthLower) ? fb.homeObjectExpr : nil,
                 derivedFieldInitStmts: isArrow ? fb.derivedFieldInitStmts : [],
                 currentClassCtorName: isArrow ? fb.currentClassCtorName : nil,
-                selfBindingName: (!isMethod && !isArrow && hasExplicitName) ? name : nil
+                selfBindingName: (!isMethod && !isArrow && hasExplicitName) ? name : nil,
+                sourceText: srcText
             )
             try emitNewClosure(fnId: fnId, into: dst, fb: fb)
 
@@ -3549,7 +3553,7 @@ public final class JSCompiler {
         let cap = UInt8(min(max(entries.count, 4), 64))
         fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
         let hasMethod = entries.contains {
-            if case .functionExpr(_, _, _, _, _, _, _, true, _, _, _) = $0.1 { return true }
+            if case .functionExpr(_, _, _, _, _, _, _, true, _, _, _, _) = $0.1 { return true }
             return false
         }
         var homeObjExpr: Expr? = nil
@@ -3585,7 +3589,7 @@ public final class JSCompiler {
         let hasMethod = items.contains { item in
             switch item {
             case .staticProp(_, let v), .computedProp(_, let v):
-                if case .functionExpr(_, _, _, _, _, _, _, true, _, _, _) = v { return true }
+                if case .functionExpr(_, _, _, _, _, _, _, true, _, _, _, _) = v { return true }
                 return false
             case .getter, .setter:
                 return true
@@ -3627,7 +3631,7 @@ public final class JSCompiler {
             case .computedProp(let ke, let v):
                 let isAnonFn: Bool = {
                     switch v {
-                    case .functionExpr(_, _, _, _, _, _, _, _, let hasExplicitName, _, _):
+                    case .functionExpr(_, _, _, _, _, _, _, _, let hasExplicitName, _, _, _):
                         return !hasExplicitName
                     case .classExpr(let clsName, _, _, _, _, _):
                         return clsName == nil || clsName!.isEmpty

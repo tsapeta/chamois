@@ -3827,4 +3827,106 @@ struct ChamoisTests {
         #expect(stressVm.readString(stressVm.getProperty(.object(stressVm.globalObject), atomId: stressVm.internAtom("__p12"))) == "base:fin")
         #expect(stressVm.heap.minorGCs > 20)
     }
+
+    @Test("Phase 13: Atomics, ShadowRealm, AbstractModuleSource, Function.toString source slices, relational order/surrogates, and intrinsic await pass interpreter, AOT UBSan, and gcStress")
+    func testPhase13AtomicsShadowRealmAndSemantics() throws {
+        let script = """
+            // 1. Atomics RMW, compareExchange, BigInt64Array, store return value, waitAsync + notify, isLockFree, pause
+            const sab = new SharedArrayBuffer(32);
+            const i32 = new Int32Array(sab);
+            const stored = Atomics.store(i32, 0, 10.9);
+            if (stored !== 10 || Atomics.load(i32, 0) !== 10) throw "atomics-store";
+            if (Atomics.add(i32, 0, 5) !== 10 || Atomics.load(i32, 0) !== 15) throw "atomics-add";
+            if (Atomics.sub(i32, 0, 3) !== 15 || Atomics.load(i32, 0) !== 12) throw "atomics-sub";
+            if (Atomics.and(i32, 0, 10) !== 12 || Atomics.load(i32, 0) !== 8) throw "atomics-and";
+            if (Atomics.or(i32, 0, 3) !== 8 || Atomics.load(i32, 0) !== 11) throw "atomics-or";
+            if (Atomics.xor(i32, 0, 1) !== 11 || Atomics.load(i32, 0) !== 10) throw "atomics-xor";
+            if (Atomics.exchange(i32, 0, 42) !== 10 || Atomics.load(i32, 0) !== 42) throw "atomics-xchg";
+            if (Atomics.compareExchange(i32, 0, 99, 7) !== 42 || Atomics.load(i32, 0) !== 42) throw "atomics-cmpxchg-miss";
+            if (Atomics.compareExchange(i32, 0, 42, 7) !== 42 || Atomics.load(i32, 0) !== 7) throw "atomics-cmpxchg-hit";
+            if (!Atomics.isLockFree(4) || !Atomics.isLockFree(8) || Atomics.isLockFree(3)) throw "atomics-lockfree";
+            Atomics.pause(2);
+
+            const bi64 = new BigInt64Array(sab, 8, 2);
+            if (Atomics.store(bi64, 0, 100n) !== 100n || Atomics.add(bi64, 0, 23n) !== 100n || Atomics.load(bi64, 0) !== 123n) {
+                throw "atomics-bigint";
+            }
+            const neWait = Atomics.waitAsync(i32, 0, 999);
+            if (neWait.async !== false || neWait.value !== "not-equal") throw "atomics-waitasync-ne";
+            globalThis.__p13Wait = "";
+            const asyncWait = Atomics.waitAsync(i32, 0, 7);
+            if (asyncWait.async !== true) throw "atomics-waitasync-true";
+            asyncWait.value.then(v => { globalThis.__p13Wait = v; });
+            if (Atomics.notify(i32, 0, 1) !== 1) throw "atomics-notify";
+
+            // 2. Function.prototype.toString source slice for object methods & eval caller
+            const objM = { a(){} };
+            if (objM.a.toString() !== "a(){}") throw "fn-tostring:" + objM.a.toString();
+
+            // 3. Relational > and >= LHS-before-RHS evaluation order + UTF-16 lone surrogate ordering
+            const relOrder = [];
+            const rL = { valueOf() { relOrder.push("L"); return 2; } };
+            const rR = { valueOf() { relOrder.push("R"); return 1; } };
+            if (!(rL > rR) || relOrder.join(",") !== "L,R") throw "gt-order:" + relOrder.join(",");
+            relOrder.length = 0;
+            if (!(rL >= rR) || relOrder.join(",") !== "L,R") throw "ge-order:" + relOrder.join(",");
+            if (!("\\uDC00" > "\\uD800") || !("\\uD800" < "\\uDC00")) throw "surrogate-cmp";
+
+            // 4. Intrinsic await (immune to monkey-patched Promise.then) + obj.method(await ...) receiver preservation
+            let monkeyHit = 0;
+            const pPatched = Promise.resolve(11);
+            pPatched.then = function(...a) { monkeyHit++; return Promise.prototype.then.apply(this, a); };
+            globalThis.__p13Async = "";
+            (async () => {
+                const log = [];
+                log.push("v:" + (await pPatched));
+                globalThis.__p13Async = log.join(",") + ":" + monkeyHit;
+            })();
+
+            1300;
+            """
+
+        // 1. Interpreter + ShadowRealm + AbstractModuleSource
+        let vm = JSVM()
+        vm.evalSourceHandler = { vm, src in
+            let mod = try JSCompiler.compileEval(src, moduleName: "<ShadowRealm>", context: EvalCompileContext(isDirect: false, isGlobalVarEnv: true))
+            let loaded = try vm.loadModule(mod)
+            return try vm.runEval(loaded, thisVal: .object(vm.globalObject), envObj: .undefined)
+        }
+        let interpRes = try vm.evaluate(script)
+        try vm.drainMicrotasks()
+        #expect(interpRes.asNumber == 1300.0)
+        #expect(vm.readString(vm.getGlobal("__p13Wait")) == "ok")
+        #expect(vm.readString(vm.getGlobal("__p13Async")) == "v:11:0")
+
+        let srCheck = try vm.evaluate("""
+            const sr = new ShadowRealm();
+            const add10 = sr.evaluate("globalThis.base = 10; (x) => globalThis.base + x");
+            let objThrew = false;
+            try { sr.evaluate("({})"); } catch (e) { objThrew = e instanceof TypeError; }
+            let rtThrew = false;
+            try { sr.evaluate("throw new RangeError('boom')"); } catch (e) { rtThrew = e instanceof TypeError; }
+            add10(32) === 42 && objThrew && rtThrew && typeof globalThis.base === "undefined";
+        """)
+        #expect(srCheck.asBool == true)
+
+        // 2. Full C11 AOT with Clang UBSan
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        try aotVm.drainMicrotasks()
+        #expect(aotRes.asNumber == 1300.0)
+        #expect(aotVm.readString(aotVm.getGlobal("__p13Wait")) == "ok")
+        #expect(aotVm.readString(aotVm.getGlobal("__p13Async")) == "v:11:0")
+        withExtendedLifetime(aotLib) {}
+
+        // 3. GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(script)
+        try stressVm.drainMicrotasks()
+        #expect(stressRes.asNumber == 1300.0)
+        #expect(stressVm.readString(stressVm.getGlobal("__p13Wait")) == "ok")
+        #expect(stressVm.readString(stressVm.getGlobal("__p13Async")) == "v:11:0")
+        #expect(stressVm.heap.minorGCs > 20)
+    }
 }

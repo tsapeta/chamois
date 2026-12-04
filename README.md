@@ -9,8 +9,8 @@ A Swift-native JavaScript engine with ahead-of-time (AOT) bytecode and selective
   - 64-bit NaN-boxed `JSValue` registers (`BitwiseCopyable`) and 32-bit `SmallValue` heap slots (compressed 8-byte aligned `HeapPtr32` + 29-bit SMIs + immediates).
   - Contiguous 32-bit offset heap cage with a stop-the-world generational copying GC (bump-allocated nursery, semi-space old gen, write barriers, `HostArena` string copy-on-promotion, and deterministic ARC finalization for swept host objects and `ArrayBuffer`s).
   - Register bytecode ISA, verifier, and ECMA-262 RegExp flag/pattern validator and translator.
-- **`ChamoisVM`** (`ShapeTable`, `JSVM`, `VMSafety`, `SlowPaths`, `Builtins`, `BuiltinsExtra`, `BuiltinsCollections`, `RegExpBuiltin`, `Uint8ArrayBase64Hex`, `IteratorHelpers`, `JSONBuiltin`, `JSIPrimitives`):
-  - Hidden-class shapes, 4-entry polymorphic inline caches (`ChPic4`) for properties and globals, `PackedDouble` arrays, resizable/immutable `ArrayBuffer` and `SharedArrayBuffer`, all 11 `TypedArray`s (`Int8Array` through `BigUint64Array`), ES2025 `Uint8Array` Base64/Hex, `DataView` (including ES2025 `Float16`), `BigInt`, `Symbol`, `Map`/`Set`/`WeakMap`/`WeakSet` (including Symbol weak keys and `getOrInsert`/`getOrInsertComputed`), `Proxy`/`Reflect`, `Promise` + microtask queue (`allKeyed`/`allSettledKeyed`), `RegExp` (named capture groups, `/d` indices, `/v` unicodeSets, `RegExp.escape`), lossless WTF-8 `String`, `Error.isError`/`cause`/`Error.prototype.stack` accessor, ES2025/ES2026 `Iterator` helpers (`from`, `concat`, `zip`, `zipKeyed`, `chunks`, `windows`, `map`, `filter`, `take`, `drop`, `flatMap`, `reduce`, `toArray`, `forEach`, `some`, `every`, `find`, `join`, `includes`), generators (`function*`), `async`/`await`, async iteration (`for await`, `async function*`, `Array.fromAsync`), deterministic fuel budgets, flat generational `HostRoot` table (zero weak side tables), opt-in concurrency and cross-runtime safeguards (`JSVMConfiguration`), and transparent mixed-mode AOT + interpreter execution.
+- **`ChamoisVM`** (`ShapeTable`, `JSVM`, `VMSafety`, `SlowPaths`, `Builtins`, `BuiltinsExtra`, `BuiltinsCollections`, `BuiltinsES2025`, `BuiltinsAtomics`, `BuiltinsShadowRealm`, `RealmSupport`, `RegExpBuiltin`, `Uint8ArrayBase64Hex`, `IteratorHelpers`, `JSONBuiltin`, `JSIPrimitives`):
+  - Hidden-class shapes, 4-entry polymorphic inline caches (`ChPic4`) for properties and globals, `PackedDouble` arrays, resizable/immutable `ArrayBuffer` and `SharedArrayBuffer`, `Atomics` (seq-cst C11 atomics, `wait`/`waitAsync`/`notify`, `pause`), all 11 `TypedArray`s (`Int8Array` through `BigUint64Array`), ES2025 `Uint8Array` Base64/Hex, `DataView` (including ES2025 `Float16`), `BigInt`, `Symbol`, `Map`/`Set`/`WeakMap`/`WeakSet` (including Symbol weak keys and `getOrInsert`/`getOrInsertComputed`), `WeakRef`/`FinalizationRegistry`, `Proxy`/`Reflect`, `Promise` + microtask queue (`allKeyed`/`allSettledKeyed`), `RegExp` (named capture groups, `/d` indices, `/v` unicodeSets, `RegExp.escape`), lossless WTF-8 `String`, `Error.isError`/`cause`/`Error.prototype.stack` accessor, `SuppressedError`, `DisposableStack`/`AsyncDisposableStack`, ES2025/ES2026 `Iterator` helpers (`from`, `concat`, `zip`, `zipKeyed`, `chunks`, `windows`, `map`, `filter`, `take`, `drop`, `flatMap`, `reduce`, `toArray`, `forEach`, `some`, `every`, `find`, `join`, `includes`), multi-realm execution and `ShadowRealm`, `AbstractModuleSource`, ES modules + dynamic `import()`, generators (`function*`), `async`/`await`, async iteration (`for await`, `async function*`, `Array.fromAsync`), deterministic fuel budgets, flat generational `HostRoot` table (zero weak side tables), opt-in concurrency and cross-runtime safeguards (`JSVMConfiguration`), and transparent mixed-mode AOT + interpreter execution.
 - **`ChamoisJSI`** (opt-in via `CHAMOIS_ENABLE_JSI=1`):
   - Optional C++ `facebook::jsi::Runtime` adapter (`ChamoisJSIRuntime`) and `ChamoisJSIBridge` C ABI for React Native and Expo Modules v2, with 2-way set-associative property lookup/transition caches, zero-copy `ArrayBuffer` interop, and a 108-test `chamois-jsi-tests` suite.
 - **`ChamoisSeam`** (`JSSeam`, `JSClass`, `JSModule`):
@@ -68,97 +68,117 @@ swift run -c release chamois-test262 \
 swift run -c release chamois-test262 --suite built-ins/JSON --filter parse --samples 15
 ```
 
-Runner options: `--suite <path>` (repeatable), `--filter <substring>`, `--failures <n>` (top clustered failure reasons), `--samples <n>` (sample failing test paths), `--aot` (compile each test via C11 AOT), `--fuel <n>` (per-test instruction budget, default `5000000`), and `--root <dir>` (default `.test262`).
+Runner options: `--suite <path>` (repeatable), `--filter <substring>`, `--failures <n>` (top clustered failure reasons), `--samples <n>` (sample failing test paths), `--aot` (compile each test via C11 AOT), `--fuel <n>` (per-test instruction budget, default `80000000`), and `--root <dir>` (default `.test262`).
 
 ### Conformance Summary
 
-Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` (default fuel `5,000,000`). Pass rate is `pass / (pass + fail)`; skipped tests are `flags: [module]` tests only.
+Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` across all 91 non-`Temporal` / non-`Intl` `built-ins/*` and `language/*` suites with zero skips (`pass / total`):
 
-- **Default 3 suites** (`built-ins/JSON`, `language/types`, `built-ins/Math`): **593 / 606 (97.9%)**
-- **5-suite core benchmark** (`built-ins/JSON`, `language/types`, `built-ins/Math`, `language/statements`, `language/expressions`): **19,340 / 21,072 (91.8%)**
-- **All 71 surveyed suites below**: **38,100 / 40,930 (93.1%)**
+- **Default 3 suites** (`built-ins/JSON`, `language/types`, `built-ins/Math`): **606 / 606 (100.0%)**
+- **5-suite core benchmark** (`built-ins/JSON`, `language/types`, `built-ins/Math`, `language/statements`, `language/expressions`): **20,976 / 21,161 (99.1%)**
+- **All 91 suites below (83 at 100.0%)**: **42,638 / 43,103 (98.9%)**
 
-#### Built-ins Suites (47 suites)
+#### Built-ins Suites (63 suites: 59 at 100.0%)
 
 | Suite | Pass | Fail | Skip | Pass Rate |
 | :---- | ---: | ---: | ---: | --------: |
+| `built-ins/Object` | 3,411 | 0 | 0 | 100.0% |
+| `built-ins/Array` | 3,084 | 0 | 0 | 100.0% |
+| `built-ins/TypedArray` | 1,453 | 0 | 0 | 100.0% |
+| `built-ins/TypedArrayConstructors` | 744 | 0 | 0 | 100.0% |
+| `built-ins/Promise` | 732 | 0 | 0 | 100.0% |
+| `built-ins/Iterator` | 684 | 0 | 0 | 100.0% |
+| `built-ins/DataView` | 560 | 0 | 0 | 100.0% |
+| `built-ins/Function` | 509 | 0 | 0 | 100.0% |
+| `built-ins/Set` | 383 | 0 | 0 | 100.0% |
+| `built-ins/Number` | 340 | 0 | 0 | 100.0% |
+| `built-ins/Math` | 327 | 0 | 0 | 100.0% |
+| `built-ins/Proxy` | 311 | 0 | 0 | 100.0% |
+| `built-ins/ArrayBuffer` | 221 | 0 | 0 | 100.0% |
+| `built-ins/Map` | 204 | 0 | 0 | 100.0% |
+| `built-ins/JSON` | 166 | 0 | 0 | 100.0% |
+| `built-ins/Reflect` | 153 | 0 | 0 | 100.0% |
+| `built-ins/WeakMap` | 141 | 0 | 0 | 100.0% |
+| `built-ins/AsyncDisposableStack` | 104 | 0 | 0 | 100.0% |
+| `built-ins/SharedArrayBuffer` | 104 | 0 | 0 | 100.0% |
+| `built-ins/Symbol` | 98 | 0 | 0 | 100.0% |
+| `built-ins/NativeErrors` | 94 | 0 | 0 | 100.0% |
+| `built-ins/DisposableStack` | 93 | 0 | 0 | 100.0% |
+| `built-ins/Error` | 93 | 0 | 0 | 100.0% |
+| `built-ins/WeakSet` | 85 | 0 | 0 | 100.0% |
+| `built-ins/BigInt` | 77 | 0 | 0 | 100.0% |
 | `built-ins/Uint8Array` | 70 | 0 | 0 | 100.0% |
+| `built-ins/ShadowRealm` | 64 | 0 | 0 | 100.0% |
 | `built-ins/GeneratorPrototype` | 61 | 0 | 0 | 100.0% |
+| `built-ins/decodeURIComponent` | 56 | 0 | 0 | 100.0% |
+| `built-ins/decodeURI` | 55 | 0 | 0 | 100.0% |
+| `built-ins/parseInt` | 55 | 0 | 0 | 100.0% |
 | `built-ins/parseFloat` | 54 | 0 | 0 | 100.0% |
+| `built-ins/Boolean` | 51 | 0 | 0 | 100.0% |
 | `built-ins/AsyncGeneratorPrototype` | 48 | 0 | 0 | 100.0% |
+| `built-ins/FinalizationRegistry` | 47 | 0 | 0 | 100.0% |
+| `built-ins/AsyncFromSyncIteratorPrototype` | 38 | 0 | 0 | 100.0% |
+| `built-ins/encodeURI` | 31 | 0 | 0 | 100.0% |
+| `built-ins/encodeURIComponent` | 31 | 0 | 0 | 100.0% |
+| `built-ins/global` | 29 | 0 | 0 | 100.0% |
+| `built-ins/WeakRef` | 29 | 0 | 0 | 100.0% |
 | `built-ins/ArrayIteratorPrototype` | 28 | 0 | 0 | 100.0% |
+| `built-ins/AggregateError` | 25 | 0 | 0 | 100.0% |
+| `built-ins/AsyncGeneratorFunction` | 23 | 0 | 0 | 100.0% |
+| `built-ins/GeneratorFunction` | 23 | 0 | 0 | 100.0% |
+| `built-ins/SuppressedError` | 22 | 0 | 0 | 100.0% |
+| `built-ins/AsyncFunction` | 18 | 0 | 0 | 100.0% |
 | `built-ins/RegExpStringIteratorPrototype` | 17 | 0 | 0 | 100.0% |
 | `built-ins/isFinite` | 15 | 0 | 0 | 100.0% |
 | `built-ins/isNaN` | 15 | 0 | 0 | 100.0% |
+| `built-ins/ThrowTypeError` | 14 | 0 | 0 | 100.0% |
 | `built-ins/AsyncIteratorPrototype` | 13 | 0 | 0 | 100.0% |
 | `built-ins/MapIteratorPrototype` | 11 | 0 | 0 | 100.0% |
 | `built-ins/SetIteratorPrototype` | 11 | 0 | 0 | 100.0% |
+| `built-ins/eval` | 10 | 0 | 0 | 100.0% |
+| `built-ins/AbstractModuleSource` | 8 | 0 | 0 | 100.0% |
+| `built-ins/undefined` | 8 | 0 | 0 | 100.0% |
 | `built-ins/StringIteratorPrototype` | 7 | 0 | 0 | 100.0% |
 | `built-ins/Infinity` | 6 | 0 | 0 | 100.0% |
 | `built-ins/NaN` | 6 | 0 | 0 | 100.0% |
-| `built-ins/Set` | 381 | 2 | 0 | 99.5% |
-| `built-ins/Iterator` | 680 | 4 | 0 | 99.4% |
-| `built-ins/Math` | 325 | 2 | 0 | 99.4% |
-| `built-ins/Reflect` | 152 | 1 | 0 | 99.3% |
-| `built-ins/Map` | 202 | 2 | 0 | 99.0% |
-| `built-ins/TypedArray` | 1,435 | 18 | 0 | 98.8% |
-| `built-ins/String` | 1,204 | 19 | 0 | 98.4% |
-| `built-ins/Date` | 599 | 11 | 0 | 98.2% |
-| `built-ins/parseInt` | 54 | 1 | 0 | 98.2% |
-| `built-ins/Boolean` | 50 | 1 | 0 | 98.0% |
-| `built-ins/DataView` | 546 | 14 | 0 | 97.5% |
-| `built-ins/Number` | 331 | 9 | 0 | 97.4% |
-| `built-ins/ArrayBuffer` | 215 | 6 | 0 | 97.3% |
-| `built-ins/Promise` | 709 | 23 | 0 | 96.9% |
-| `built-ins/WeakSet` | 82 | 3 | 0 | 96.5% |
-| `built-ins/JSON` | 160 | 6 | 0 | 96.4% |
-| `built-ins/SharedArrayBuffer` | 100 | 4 | 0 | 96.2% |
-| `built-ins/Object` | 3,278 | 133 | 0 | 96.1% |
-| `built-ins/AggregateError` | 24 | 1 | 0 | 96.0% |
-| `built-ins/WeakMap` | 135 | 6 | 0 | 95.7% |
-| `built-ins/Error` | 88 | 5 | 0 | 94.6% |
-| `built-ins/RegExp` | 1,758 | 121 | 0 | 93.6% |
-| `built-ins/NativeErrors` | 88 | 6 | 0 | 93.6% |
-| `built-ins/BigInt` | 72 | 5 | 0 | 93.5% |
-| `built-ins/ThrowTypeError` | 13 | 1 | 0 | 92.9% |
-| `built-ins/AsyncFromSyncIteratorPrototype` | 35 | 3 | 0 | 92.1% |
-| `built-ins/TypedArrayConstructors` | 683 | 61 | 0 | 91.8% |
-| `built-ins/Array` | 2,725 | 359 | 0 | 88.4% |
-| `built-ins/global` | 25 | 4 | 0 | 86.2% |
-| `built-ins/Function` | 433 | 76 | 0 | 85.1% |
-| `built-ins/Proxy` | 257 | 53 | 1 | 82.9% |
-| `built-ins/Symbol` | 79 | 19 | 0 | 80.6% |
-| `built-ins/undefined` | 5 | 3 | 0 | 62.5% |
-| **Built-ins Subtotal** | **17,285** | **982** | **1** | **94.6%** |
+| `built-ins/String` | 1,220 | 3 | 0 | 99.8% |
+| `built-ins/Date` | 602 | 8 | 0 | 98.7% |
+| `built-ins/RegExp` | 1,772 | 107 | 0 | 94.3% |
+| `built-ins/Atomics` | 277 | 112 | 0 | 71.2% |
+| **Built-ins Subtotal** | **19,041** | **230** | **0** | **98.8%** |
 
-#### Language Suites (24 suites)
+#### Language Suites (28 suites: 24 at 100.0%)
 
 | Suite | Pass | Fail | Skip | Pass Rate |
 | :---- | ---: | ---: | ---: | --------: |
+| `language/literals` | 536 | 0 | 0 | 100.0% |
+| `language/eval-code` | 347 | 0 | 0 | 100.0% |
 | `language/identifiers` | 268 | 0 | 0 | 100.0% |
+| `language/arguments-object` | 263 | 0 | 0 | 100.0% |
+| `language/function-code` | 217 | 0 | 0 | 100.0% |
+| `language/block-scope` | 145 | 0 | 0 | 100.0% |
+| `language/types` | 113 | 0 | 0 | 100.0% |
 | `language/asi` | 102 | 0 | 0 | 100.0% |
 | `language/statementList` | 80 | 0 | 0 | 100.0% |
 | `language/white-space` | 67 | 0 | 0 | 100.0% |
+| `language/directive-prologue` | 62 | 0 | 0 | 100.0% |
 | `language/future-reserved-words` | 55 | 0 | 0 | 100.0% |
-| `language/reserved-words` | 26 | 0 | 1 | 100.0% |
+| `language/comments` | 52 | 0 | 0 | 100.0% |
+| `language/computed-property-names` | 48 | 0 | 0 | 100.0% |
+| `language/global-code` | 42 | 0 | 0 | 100.0% |
+| `language/line-terminators` | 41 | 0 | 0 | 100.0% |
+| `language/reserved-words` | 27 | 0 | 0 | 100.0% |
 | `language/keywords` | 25 | 0 | 0 | 100.0% |
+| `language/destructuring` | 19 | 0 | 0 | 100.0% |
+| `language/identifier-resolution` | 14 | 0 | 0 | 100.0% |
 | `language/punctuators` | 11 | 0 | 0 | 100.0% |
+| `language/rest-parameters` | 11 | 0 | 0 | 100.0% |
+| `language/export` | 3 | 0 | 0 | 100.0% |
 | `language/source-text` | 1 | 0 | 0 | 100.0% |
-| `language/comments` | 50 | 1 | 1 | 98.0% |
-| `language/function-code` | 212 | 5 | 0 | 97.7% |
-| `language/types` | 108 | 5 | 0 | 95.6% |
-| `language/destructuring` | 18 | 1 | 0 | 94.7% |
-| `language/literals` | 502 | 34 | 0 | 93.7% |
-| `language/statements` | 8,765 | 614 | 20 | 93.5% |
-| `language/rest-parameters` | 10 | 1 | 0 | 90.9% |
-| `language/directive-prologue` | 56 | 6 | 0 | 90.3% |
-| `language/expressions` | 9,982 | 1,105 | 69 | 90.0% |
-| `language/arguments-object` | 235 | 28 | 0 | 89.4% |
-| `language/block-scope` | 129 | 16 | 0 | 89.0% |
-| `language/computed-property-names` | 41 | 7 | 0 | 85.4% |
-| `language/line-terminators` | 34 | 7 | 0 | 82.9% |
-| `language/global-code` | 30 | 12 | 0 | 71.4% |
-| `language/identifier-resolution` | 8 | 6 | 0 | 57.1% |
-| **Language Subtotal** | **20,815** | **1,848** | **91** | **91.8%** |
+| `language/expressions` | 11,068 | 88 | 0 | 99.2% |
+| `language/statements` | 9,302 | 97 | 0 | 99.0% |
+| `language/module-code` | 562 | 37 | 0 | 93.8% |
+| `language/import` | 116 | 13 | 0 | 89.9% |
+| **Language Subtotal** | **23,597** | **235** | **0** | **99.0%** |
 
-*(Remaining failures across the 71 suites are concentrated in dynamic `import()` / `import.meta`, `with` statements, `$262.createRealm`, `using` / `await using` syntax, and `Array` species/edge cases.)*
+*(Remaining failures across the 91 suites are concentrated in `$262.agent` worker-thread tests in `Atomics` (112), host `NSRegularExpression`/ICU pattern edge cases in `RegExp` and `String` (110), Stage 3 `Date.prototype.toTemporalInstant` (8), Stage 3 `@decorator` syntax, proper tail calls (TCO), and cyclic/deferred ES module edge cases.)*

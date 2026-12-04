@@ -216,7 +216,7 @@ enum AsyncLowering {
                 return .superCall(args.map { rwExpr($0, env: env, inNested: inNested) })
             case .superIndex(let i):
                 return .superIndex(rwExpr(i, env: env, inNested: inNested))
-            case .functionExpr(let name, let params, let fl, let rp, let body, let isA, let isNC, let isM, let hasExp, let nonS, let genK):
+            case .functionExpr(let name, let params, let fl, let rp, let body, let isA, let isNC, let isM, let hasExp, let nonS, let genK, let srcText):
                 var nextEnv = env
                 if let name { nextEnv.removeValue(forKey: name) }
                 for p in params { nextEnv.removeValue(forKey: p) }
@@ -227,7 +227,7 @@ enum AsyncLowering {
                 return .functionExpr(
                     name: name, params: params, formalLength: fl, restParam: rp,
                     body: body.map { rwNestedStmt($0, env: nextEnv) },
-                    isArrow: isA, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonS, generatorKind: genK
+                    isArrow: isA, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonS, generatorKind: genK, sourceText: srcText
                 )
             case .classExpr(let name, let sc, let ctor, let methods, let fields, let sbs):
                 var nextEnv = env
@@ -506,11 +506,11 @@ enum AsyncLowering {
     // MARK: - Helpers
 
     private static func promiseResolve(_ expr: Expr) -> Expr {
-        .call(.member(.identifier("Promise"), "resolve"), [expr])
+        .call(.identifier("__ch_promise_resolve"), [expr])
     }
 
     private static func promiseReject(_ expr: Expr) -> Expr {
-        .call(.member(.identifier("Promise"), "reject"), [expr])
+        .call(.identifier("__ch_promise_reject"), [expr])
     }
 
     // MARK: - Await Detection (does not enter nested functions/classes)
@@ -878,7 +878,7 @@ enum AsyncLowering {
             )
             var outer: [Stmt] = []
             outer.append(.varDecl(kind: .varKind, name: "$ch_a_this", initExpr: .this))
-            outer.append(.returnStmt(.newExpr(.identifier("Promise"), [executor])))
+            outer.append(.returnStmt(.call(.identifier("__ch_promise_new"), [executor])))
             return outer
         }
 
@@ -1280,8 +1280,8 @@ enum AsyncLowering {
             let tmp = freshTemp()
             emit(.expr(.assign(.identifier("$ch_a_st"), .assign, .number(Double(resumeState)))))
             emit(.expr(.call(
-                .member(promiseResolve(awaited), "then"),
-                [.identifier("$ch_a_onF"), .identifier("$ch_a_onR")]
+                .identifier("__ch_await_then"),
+                [awaited, .identifier("$ch_a_onF"), .identifier("$ch_a_onR")]
             )))
             emit(.returnStmt(nil))
             currentState = resumeState
@@ -1666,9 +1666,52 @@ enum AsyncLowering {
                 return .assign(lVal, op, rVal)
 
             case .call(let callee, let args):
+                let anyArgHasAwait = args.contains(where: { containsAwait(expr: $0) })
+                if anyArgHasAwait {
+                    if case .member(let obj, let prop) = callee {
+                        let oVal = lowerExpr(obj)
+                        let oTmp = freshTemp()
+                        emit(.expr(.assign(.identifier(oTmp), .assign, oVal)))
+                        let fTmp = freshTemp()
+                        emit(.expr(.assign(.identifier(fTmp), .assign, .member(.identifier(oTmp), prop))))
+                        var loweredArgs: [Expr] = []
+                        for (idx, arg) in args.enumerated() {
+                            let aVal = lowerExpr(arg)
+                            let laterHasAwait = args[(idx + 1)...].contains { containsAwait(expr: $0) }
+                            if laterHasAwait {
+                                let t = freshTemp()
+                                emit(.expr(.assign(.identifier(t), .assign, aVal)))
+                                loweredArgs.append(.identifier(t))
+                            } else {
+                                loweredArgs.append(aVal)
+                            }
+                        }
+                        return .call(.identifier("__ch_async_call_method"), [.identifier(oTmp), .identifier(fTmp)] + loweredArgs)
+                    } else if case .index(let obj, let idxExpr) = callee {
+                        let oVal = lowerExpr(obj)
+                        let oTmp = freshTemp()
+                        emit(.expr(.assign(.identifier(oTmp), .assign, oVal)))
+                        let kVal = lowerExpr(idxExpr)
+                        let fTmp = freshTemp()
+                        emit(.expr(.assign(.identifier(fTmp), .assign, .index(.identifier(oTmp), kVal))))
+                        var loweredArgs: [Expr] = []
+                        for (idx, arg) in args.enumerated() {
+                            let aVal = lowerExpr(arg)
+                            let laterHasAwait = args[(idx + 1)...].contains { containsAwait(expr: $0) }
+                            if laterHasAwait {
+                                let t = freshTemp()
+                                emit(.expr(.assign(.identifier(t), .assign, aVal)))
+                                loweredArgs.append(.identifier(t))
+                            } else {
+                                loweredArgs.append(aVal)
+                            }
+                        }
+                        return .call(.identifier("__ch_async_call_method"), [.identifier(oTmp), .identifier(fTmp)] + loweredArgs)
+                    }
+                }
                 let cVal = lowerExpr(callee)
                 let cSaved: Expr
-                if args.contains(where: { containsAwait(expr: $0) }) {
+                if anyArgHasAwait {
                     let t = freshTemp()
                     emit(.expr(.assign(.identifier(t), .assign, cVal)))
                     cSaved = .identifier(t)

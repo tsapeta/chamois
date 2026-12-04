@@ -68,3 +68,43 @@ void ch_reentrant_unlock(ChReentrantLock *l) {
 #endif
     }
 }
+
+/* Seq-cst atomic ops (op: 0=add, 1=sub, 2=and, 3=or, 4=xor, 5=xchg) */
+#define CH_DEF_ATOMIC_OPS(SUFFIX, T) \
+    T ch_atomic_load_##SUFFIX(const void *p) { \
+        return __atomic_load_n((const T *)p, __ATOMIC_SEQ_CST); \
+    } \
+    void ch_atomic_store_##SUFFIX(void *p, T v) { \
+        __atomic_store_n((T *)p, v, __ATOMIC_SEQ_CST); \
+    } \
+    T ch_atomic_rmw_##SUFFIX(void *p, int32_t op, T v) { \
+        T *tp = (T *)p; \
+        switch (op) { \
+        case 0: return __atomic_fetch_add(tp, v, __ATOMIC_SEQ_CST); \
+        case 1: return __atomic_fetch_sub(tp, v, __ATOMIC_SEQ_CST); \
+        case 2: return __atomic_fetch_and(tp, v, __ATOMIC_SEQ_CST); \
+        case 3: return __atomic_fetch_or(tp, v, __ATOMIC_SEQ_CST); \
+        case 4: return __atomic_fetch_xor(tp, v, __ATOMIC_SEQ_CST); \
+        default: return __atomic_exchange_n(tp, v, __ATOMIC_SEQ_CST); \
+        } \
+    } \
+    T ch_atomic_cmpxchg_##SUFFIX(void *p, T expected, T replacement) { \
+        T exp = expected; \
+        __atomic_compare_exchange_n((T *)p, &exp, replacement, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+        return exp; \
+    }
+
+CH_DEF_ATOMIC_OPS(u8, uint8_t)
+CH_DEF_ATOMIC_OPS(u16, uint16_t)
+CH_DEF_ATOMIC_OPS(u32, uint32_t)
+CH_DEF_ATOMIC_OPS(u64, uint64_t)
+
+void ch_atomic_pause(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#else
+    atomic_thread_fence(memory_order_seq_cst);
+#endif
+}

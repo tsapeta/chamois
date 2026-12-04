@@ -1734,7 +1734,11 @@ extension JSVM {
 
             let h = vm.tempRoot(at: hIdx)
             let curChild = vm.tempRoot(at: childIdx)
-            if isNativePromise(vm, curChild) {
+            if curChild.isUndefined {
+                if vm.isCallable(h) {
+                    _ = vm.callPreservingException(h, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
+                }
+            } else if isNativePromise(vm, curChild) {
                 if vm.isCallable(h) {
                     let (ok, out) = vm.callPreservingException(h, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
                     try settlePromise(vm, promise: vm.tempRoot(at: childIdx), newState: ok ? 1 : 2, value: out)
@@ -2185,6 +2189,89 @@ extension JSVM {
             _ = try vm.call(vm.tempRoot(at: cap.rejIdx), thisVal: .undefined, args: [vm.tempRoot(at: vIdx)])
             return vm.tempRoot(at: cap.pIdx)
         }, name: "reject", length: 1), attrs: .builtinMethod)
+
+        // Intrinsic Promise helpers for async/await lowering (immune to monkey-patched Promise or Promise.prototype.then)
+        try setGlobal("__ch_promise_new", try registerNativeFunction({ vm, _, args in
+            let exec = args.isEmpty ? .undefined : args[0]
+            let pCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
+            let pArgs = [exec]
+            return try pArgs.withUnsafeBufferPointer { buf in
+                try vm.constructValue(pCtor, args: buf)
+            }
+        }, name: "", length: 1))
+
+        try setGlobal("__ch_promise_resolve", try registerNativeFunction({ vm, _, args in
+            let val = args.isEmpty ? .undefined : args[0]
+            let pCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
+            return try promiseResolveHelper(vm, ctor: pCtor, value: val)
+        }, name: "", length: 1))
+
+        try setGlobal("__ch_promise_reject", try registerNativeFunction({ vm, _, args in
+            let val = args.isEmpty ? .undefined : args[0]
+            let mark = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: mark) }
+            let p = try allocPromiseObject(vm)
+            let pIdx = vm.pushTempRoot(p)
+            try settlePromise(vm, promise: vm.tempRoot(at: pIdx), newState: 2, value: vm.tempRoot(at: mark))
+            return vm.tempRoot(at: pIdx)
+        }, name: "", length: 1))
+
+        try setGlobal("__ch_await_then", try registerNativeFunction({ vm, _, args in
+            let awaited = args.isEmpty ? .undefined : args[0]
+            let onFulfilled = args.count > 1 ? args[1] : .undefined
+            let onRejected = args.count > 2 ? args[2] : .undefined
+            let mark = vm.pushTempRoot(awaited)
+            let onFIdx = vm.pushTempRoot(onFulfilled)
+            let onRIdx = vm.pushTempRoot(onRejected)
+            defer { vm.popTempRoots(to: mark) }
+            let pCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
+            let p = try promiseResolveHelper(vm, ctor: pCtor, value: vm.tempRoot(at: mark))
+            let pIdx = vm.pushTempRoot(p)
+            let stVal = readInlineSlot(vm, vm.tempRoot(at: pIdx), expectedShape: promiseShapeId, slot: 0)
+                ?? vm.getProperty(vm.tempRoot(at: pIdx), atomId: stateAtom)
+            let st = Int(stVal.asNumber ?? 0)
+            if st == 0 {
+                let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+                let recIdx = vm.pushTempRoot(.object(recPtr))
+                vm.syncFromC()
+                let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
+                let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
+                let curRecPtr = vm.tempRoot(at: recIdx).asPtr!
+                let rawRec = vm.heap.rawPtr(curRecPtr)
+                rawRec.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = recShapeId
+                let slots = rawRec.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slots[0] = svF.raw
+                slots[1] = svR.raw
+                slots[2] = CH_SV_UNDEFINED
+                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svF)
+                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svR)
+                vm.syncToC()
+
+                var rx = readInlineSlot(vm, vm.tempRoot(at: pIdx), expectedShape: promiseShapeId, slot: 2)
+                    ?? vm.getProperty(vm.tempRoot(at: pIdx), atomId: reactionsAtom)
+                if rx.isUndefined {
+                    rx = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                    let rxRootIdx = vm.pushTempRoot(rx)
+                    if !(try writeInlineSlot(vm, objRootIdx: pIdx, expectedShape: promiseShapeId, slot: 2, value: vm.tempRoot(at: rxRootIdx))) {
+                        try vm.defineOwnProperty(vm.tempRoot(at: pIdx), atomId: reactionsAtom, value: vm.tempRoot(at: rxRootIdx), attrs: [.writable])
+                    }
+                    rx = vm.tempRoot(at: rxRootIdx)
+                }
+                try vm.arrayPush(arrayVal: rx, element: vm.tempRoot(at: recIdx))
+            } else {
+                let resVal = readInlineSlot(vm, vm.tempRoot(at: pIdx), expectedShape: promiseShapeId, slot: 1)
+                    ?? vm.getProperty(vm.tempRoot(at: pIdx), atomId: resultAtom)
+                try scheduleReaction(
+                    vm,
+                    state: st,
+                    result: resVal,
+                    onFulfilled: vm.tempRoot(at: onFIdx),
+                    onRejected: vm.tempRoot(at: onRIdx),
+                    child: .undefined
+                )
+            }
+            return .undefined
+        }, name: "", length: 3))
 
         try defineBuiltin(promiseCtor, name: "withResolvers", value: try registerNativeFunction({ vm, thisVal, _ in
             guard thisVal.isObject || thisVal.isClosure else {

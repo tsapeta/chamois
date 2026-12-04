@@ -819,6 +819,18 @@ extension JSVM {
                 if op == UInt32(CH_OP_LOAD_CELL.rawValue) {
                     throw VMError.jsException("ReferenceError: Cannot access variable before initialization")
                 }
+                if op == UInt32(CH_OP_GT.rawValue) {
+                    let res = try vm.compareLessThanThrowing(JSValue(raw: rhsRaw), JSValue(raw: lhsRaw), leftFirst: false)
+                    vm.syncToC()
+                    outVal!.pointee = JSValue.bool(res == true).raw
+                    return CH_DISPATCH_OK
+                }
+                if op == UInt32(CH_OP_GE.rawValue) {
+                    let res = try vm.compareLessThanThrowing(JSValue(raw: lhsRaw), JSValue(raw: rhsRaw), leftFirst: true)
+                    vm.syncToC()
+                    outVal!.pointee = JSValue.bool(res == false).raw
+                    return CH_DISPATCH_OK
+                }
                 let res = try vm.bigIntBinaryOp(op: op, lhs: JSValue(raw: lhsRaw), rhs: JSValue(raw: rhsRaw))
                 vm.syncToC()
                 outVal!.pointee = res.raw

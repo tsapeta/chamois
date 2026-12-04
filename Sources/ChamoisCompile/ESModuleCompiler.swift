@@ -600,13 +600,13 @@ extension JSCompiler {
                     case .call(let args, let opt): return .call(args.map { rwExpr($0, shadowed: shadowed) }, isOptional: opt)
                     }
                 })
-            case .functionExpr(let name, let params, let fl, let rp, let body, let isArrow, let isNC, let isM, let hasExp, let nonSimple, let genK):
+            case .functionExpr(let name, let params, let fl, let rp, let body, let isArrow, let isNC, let isM, let hasExp, let nonSimple, let genK, let srcText):
                 var nextSh = shadowed
                 if let name, !isArrow && hasExp { nextSh.insert(name) }
                 for p in params { nextSh.insert(p) }
                 if let rp { nextSh.insert(rp) }
                 collectBlockDecls(body, into: &nextSh)
-                return .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: nextSh) }, isArrow: isArrow, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonSimple, generatorKind: genK)
+                return .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: nextSh) }, isArrow: isArrow, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonSimple, generatorKind: genK, sourceText: srcText)
             case .classExpr(let name, let sc, let ctor, let methods, let fields, let sbs):
                 var nextSh = shadowed
                 if let name { nextSh.insert(name) }

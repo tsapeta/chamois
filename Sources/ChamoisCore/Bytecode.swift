@@ -19,6 +19,7 @@ public struct FunctionBytecode: Sendable {
     public let numICs: UInt16
     public let code: [UInt32]
     public let consts: [Double]
+    public let sourceText: String?
 
     public init(
         name: String,
@@ -35,7 +36,8 @@ public struct FunctionBytecode: Sendable {
         numUpvalues: UInt16,
         numICs: UInt16,
         code: [UInt32],
-        consts: [Double]
+        consts: [Double],
+        sourceText: String? = nil
     ) {
         self.name = name
         self.numRegs = numRegs
@@ -52,6 +54,7 @@ public struct FunctionBytecode: Sendable {
         self.numICs = numICs
         self.code = code
         self.consts = consts
+        self.sourceText = sourceText
     }
 }
 

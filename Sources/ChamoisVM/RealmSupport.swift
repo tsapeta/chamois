@@ -24,6 +24,7 @@ public enum RealmProtoKind: UInt8, Sendable {
     case finalizationRegistry
     case disposableStack
     case asyncDisposableStack
+    case shadowRealm
     case arrayBuffer
     case sharedArrayBuffer
     case dataView
@@ -95,6 +96,7 @@ struct JSRealmState {
     var finalizationRegistryProto: HeapPtr32 = .null
     var disposableStackProto: HeapPtr32 = .null
     var asyncDisposableStackProto: HeapPtr32 = .null
+    var shadowRealmProto: HeapPtr32 = .null
     var errorProto: HeapPtr32 = .null
     var dateProto: HeapPtr32 = .null
     var regexpProto: HeapPtr32 = .null
@@ -113,6 +115,7 @@ struct JSRealmState {
     var asyncGeneratorProto: HeapPtr32 = .null
     var asyncGeneratorFunctionProto: HeapPtr32 = .null
     var throwTypeErrorFn: JSValue = .undefined
+    var abstractModuleSourceCtor: JSValue = .undefined
     var defaultIteratorCtor: JSValue = .undefined
     var defaultSetValuesFn: JSValue = .undefined
     var defaultSetIterNextFn: JSValue = .undefined
@@ -159,6 +162,7 @@ struct JSRealmState {
         visitPtr(&finalizationRegistryProto)
         visitPtr(&disposableStackProto)
         visitPtr(&asyncDisposableStackProto)
+        visitPtr(&shadowRealmProto)
         visitPtr(&errorProto)
         visitPtr(&dateProto)
         visitPtr(&regexpProto)
@@ -177,6 +181,7 @@ struct JSRealmState {
         visitPtr(&asyncGeneratorProto)
         visitPtr(&asyncGeneratorFunctionProto)
         visitValue(&throwTypeErrorFn)
+        visitValue(&abstractModuleSourceCtor)
         visitValue(&defaultIteratorCtor)
         visitValue(&defaultSetValuesFn)
         visitValue(&defaultSetIterNextFn)
@@ -216,6 +221,7 @@ struct JSRealmState {
         case .finalizationRegistry: return finalizationRegistryProto
         case .disposableStack: return disposableStackProto
         case .asyncDisposableStack: return asyncDisposableStackProto
+        case .shadowRealm: return shadowRealmProto
         case .arrayBuffer: return arrayBufferProto
         case .sharedArrayBuffer: return sharedArrayBufferProto
         case .dataView: return dataViewProto
@@ -290,6 +296,7 @@ extension JSVM {
         r.finalizationRegistryProto = finalizationRegistryProto
         r.disposableStackProto = disposableStackProto
         r.asyncDisposableStackProto = asyncDisposableStackProto
+        r.shadowRealmProto = shadowRealmProto
         r.errorProto = errorProto
         r.dateProto = dateProto
         r.regexpProto = regexpProto
@@ -308,6 +315,7 @@ extension JSVM {
         r.asyncGeneratorProto = asyncGeneratorProto
         r.asyncGeneratorFunctionProto = asyncGeneratorFunctionProto
         r.throwTypeErrorFn = throwTypeErrorFn
+        r.abstractModuleSourceCtor = abstractModuleSourceCtor
         r.defaultIteratorCtor = defaultIteratorCtor
         r.defaultSetValuesFn = defaultSetValuesFn
         r.defaultSetIterNextFn = defaultSetIterNextFn
@@ -360,6 +368,7 @@ extension JSVM {
         finalizationRegistryProto = r.finalizationRegistryProto
         disposableStackProto = r.disposableStackProto
         asyncDisposableStackProto = r.asyncDisposableStackProto
+        shadowRealmProto = r.shadowRealmProto
         errorProto = r.errorProto
         dateProto = r.dateProto
         regexpProto = r.regexpProto
@@ -378,6 +387,7 @@ extension JSVM {
         asyncGeneratorProto = r.asyncGeneratorProto
         asyncGeneratorFunctionProto = r.asyncGeneratorFunctionProto
         throwTypeErrorFn = r.throwTypeErrorFn
+        abstractModuleSourceCtor = r.abstractModuleSourceCtor
         defaultIteratorCtor = r.defaultIteratorCtor
         defaultSetValuesFn = r.defaultSetValuesFn
         defaultSetIterNextFn = r.defaultSetIterNextFn
@@ -512,6 +522,7 @@ extension JSVM {
                 self.errorCtors = [:]
                 self.errorProtos = [:]
                 self.throwTypeErrorFn = .undefined
+                self.abstractModuleSourceCtor = .undefined
                 self.typedArraySuperCtor = .undefined
                 self.defaultIteratorCtor = .undefined
                 self.defaultSetValuesFn = .undefined
@@ -522,6 +533,7 @@ extension JSVM {
                 self.finalizationRegistryProto = .null
                 self.disposableStackProto = .null
                 self.asyncDisposableStackProto = .null
+                self.shadowRealmProto = .null
                 self.mapIterProto = .null
                 self.setIterProto = .null
 
@@ -531,6 +543,9 @@ extension JSVM {
                 self.statePtr.pointee.picEpoch &+= 1
 
                 try installBuiltins()
+                if let hook = self.onRealmCreated {
+                    try hook(self)
+                }
             } catch {
                 realms.removeLast()
                 applyRealmState(realms[Int(prevRealm)])
@@ -589,6 +604,7 @@ extension JSVM {
             ("FinalizationRegistry", .finalizationRegistry),
             ("DisposableStack", .disposableStack),
             ("AsyncDisposableStack", .asyncDisposableStack),
+            ("ShadowRealm", .shadowRealm),
             ("ArrayBuffer", .arrayBuffer),
             ("SharedArrayBuffer", .sharedArrayBuffer),
             ("DataView", .dataView),

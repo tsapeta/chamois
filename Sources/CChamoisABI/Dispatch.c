@@ -537,9 +537,10 @@ L_gt: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    int32_t cr = vm->ops.compareLt(vm, rb, lb);
-    if (__builtin_expect(cr < 0, 0)) { HANDLE_STATUS(CH_DISPATCH_THROW); }
-    regs[A_OF(w)] = cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    uint64_t out = CH_ETAG_FALSE;
+    int32_t st = vm->ops.binaryOp(vm, CH_OP_GT, lb, rb, &out);
+    HANDLE_STATUS(st);
+    regs[A_OF(w)] = out;
     DISPATCH();
 }
 
@@ -551,9 +552,10 @@ L_ge: {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
-    int32_t cr = vm->ops.compareLe(vm, rb, lb);
-    if (__builtin_expect(cr < 0, 0)) { HANDLE_STATUS(CH_DISPATCH_THROW); }
-    regs[A_OF(w)] = cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    uint64_t out = CH_ETAG_FALSE;
+    int32_t st = vm->ops.binaryOp(vm, CH_OP_GE, lb, rb, &out);
+    HANDLE_STATUS(st);
+    regs[A_OF(w)] = out;
     DISPATCH();
 }
 

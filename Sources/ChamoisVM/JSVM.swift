@@ -181,6 +181,7 @@ public final class JSVM: GCRootVisitor {
     public var finalizationRegistryProto: HeapPtr32 = .null
     public var disposableStackProto: HeapPtr32 = .null
     public var asyncDisposableStackProto: HeapPtr32 = .null
+    public var shadowRealmProto: HeapPtr32 = .null
     public var errorProto: HeapPtr32 = .null
     public var dateProto: HeapPtr32 = .null
     public var regexpProto: HeapPtr32 = .null
@@ -201,6 +202,7 @@ public final class JSVM: GCRootVisitor {
     var templateSites: [UInt64: JSValue] = [:]
     var nextPrivateKeyId: UInt64 = 1
     public var throwTypeErrorFn: JSValue = .undefined
+    public var abstractModuleSourceCtor: JSValue = .undefined
     var defaultIteratorCtor: JSValue = .undefined
     var activeNewTargetRootIdx: Int = -1
     var ctorResolvedNewTargetProto: Bool = false
@@ -298,6 +300,37 @@ public final class JSVM: GCRootVisitor {
     /// Optional host callback for dynamic `import(specifier, options)`.
     /// Signature: `(vm, referrer, specifier, options, phase) throws -> JSValue` (returns Module Namespace Object or Promise).
     public var dynamicImportHandler: ((JSVM, String, String, JSValue, String) throws -> JSValue)? = nil
+    public var evalSourceHandler: ((JSVM, String) throws -> JSValue)? = nil
+    public var onRealmCreated: ((JSVM) throws -> Void)? = nil
+    public var canBlock: Bool = true
+    var atomicWaiters: [AtomicAsyncWaiter] = []
+
+    func isAnyRealmGlobalObject(_ ptr: HeapPtr32) -> Bool {
+        if ptr == globalObject { return true }
+        for r in realms where r.globalObject == ptr { return true }
+        return false
+    }
+
+    func currentCallReferrer() -> String {
+        guard let topFp = statePtr.pointee.fp else { return "<main>" }
+        var cur = topFp
+        while cur >= frameStack {
+            let fnId = Int(cur.pointee.fnId)
+            if fnId >= 0 && fnId < fnToModule.count {
+                let mod = fnToModule[fnId]
+                let entryIdx = Int(mod.bytecode.entryFunctionId)
+                if entryIdx >= 0 && entryIdx < mod.bytecode.functions.count {
+                    let name = mod.bytecode.functions[entryIdx].name
+                    if !name.isEmpty && !name.hasPrefix("<") {
+                        return name
+                    }
+                }
+            }
+            if cur == frameStack { break }
+            cur = cur.advanced(by: -1)
+        }
+        return "<main>"
+    }
     var moduleImportMetas: [String: JSValue] = [:]
     var moduleNamespaceCache: [String: JSValue] = [:]
     var nextCollectionId: UInt32 = 1
@@ -1078,6 +1111,7 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&finalizationRegistryProto)
         visitPtr(&disposableStackProto)
         visitPtr(&asyncDisposableStackProto)
+        visitPtr(&shadowRealmProto)
         visitPtr(&errorProto)
         visitPtr(&dateProto)
         visitPtr(&regexpProto)
@@ -1102,6 +1136,7 @@ public final class JSVM: GCRootVisitor {
             }
         }
         visitValue(&throwTypeErrorFn)
+        visitValue(&abstractModuleSourceCtor)
         visitValue(&defaultIteratorCtor)
         visitValue(&defaultSetValuesFn)
         visitValue(&defaultSetIterNextFn)
@@ -6141,9 +6176,9 @@ public final class JSVM: GCRootVisitor {
         }
 
         if pl.isString && pr.isString {
-            let sa = readString(pl) ?? ""
-            let sb = readString(pr) ?? ""
-            return sa.utf16.lexicographicallyPrecedes(sb.utf16)
+            let ua = readStringUTF16(pl)
+            let ub = readStringUTF16(pr)
+            return ua.lexicographicallyPrecedes(ub)
         }
         if isBigIntValue(pl) || isBigIntValue(pr) {
             return try compareBigIntLessThan(pl, pr)

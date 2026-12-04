@@ -186,7 +186,27 @@ extension JSVM {
                 if isSymLike(isSym, kName) {
                     if isSym && kName == tagKeyName {
                         // Allow no-op redefinition with identical attributes/value
-                        return .bool(false)
+                        let dIdx = vm.pushTempRoot(descArg)
+                        defer { vm.popTempRoots(to: dIdx) }
+                        let descObj = vm.tempRoot(at: dIdx)
+                        if try vm.hasPropertyInThrowing(descObj, key: "get") || vm.hasPropertyInThrowing(descObj, key: "set") {
+                            return .bool(false)
+                        }
+                        if try vm.hasPropertyInThrowing(descObj, key: "configurable") {
+                            if vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("configurable"))) { return .bool(false) }
+                        }
+                        if try vm.hasPropertyInThrowing(descObj, key: "enumerable") {
+                            if vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("enumerable"))) { return .bool(false) }
+                        }
+                        if try vm.hasPropertyInThrowing(descObj, key: "writable") {
+                            if vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("writable"))) { return .bool(false) }
+                        }
+                        if try vm.hasPropertyInThrowing(descObj, key: "value") {
+                            let reqVal = try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("value"))
+                            let expected = isDeferred ? "Deferred Module" : "Module"
+                            return .bool(reqVal.isString && vm.readString(reqVal) == expected)
+                        }
+                        return .bool(true)
                     }
                     return .bool(false)
                 }
@@ -244,6 +264,28 @@ extension JSVM {
         try installURIFunctions()
         try installWeakRefAndFinalizationRegistry()
         try installDynamicImportHelpers()
+        try installAbstractModuleSource()
+        try installAtomicsBuiltin()
+        try installShadowRealmBuiltin()
+    }
+
+    private func installAbstractModuleSource() throws {
+        let protoPtr = try allocObjectCell(inlineCap: 4, proto: objectProto, oldGen: true)
+        let protoVal = JSValue.object(protoPtr)
+        let protoIdx = pushTempRoot(protoVal)
+        defer { popTempRoots(to: protoIdx) }
+
+        let ctor = try registerNativeFunction({ _, _, _ in
+            throw VMError.jsException("TypeError: AbstractModuleSource cannot be constructed directly")
+        }, name: "AbstractModuleSource", length: 0, isConstructor: true, prototype: tempRoot(at: protoIdx).asPtr!)
+        let ctorIdx = pushTempRoot(ctor)
+        self.abstractModuleSourceCtor = tempRoot(at: ctorIdx)
+
+        try defineBuiltin(tempRoot(at: protoIdx), name: "constructor", value: tempRoot(at: ctorIdx), attrs: .builtinMethod)
+        let tagGetter = try registerNativeFunction({ _, _, _ in
+            return .undefined
+        }, name: "get [Symbol.toStringTag]", length: 0)
+        try defineJSAccessor(on: tempRoot(at: protoIdx), name: "\(JSVM.symPrefix)toStringTag", getter: tagGetter, setter: .undefined, mergeExisting: false, attrs: [.configurable])
     }
 
     // MARK: - 1. `with (obj)` Runtime Helpers
