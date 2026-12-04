@@ -216,6 +216,7 @@ public enum AOTEmitter {
                 case 1: "CH_ETAG_NULL"
                 case 2: "CH_ETAG_FALSE"
                 case 3: "CH_ETAG_TRUE"
+                case 4: "CH_ETAG_EMPTY"
                 default: "CH_ETAG_UNDEFINED"
                 }
                 out += "    r\(a) = \(tag);\n"
@@ -597,11 +598,29 @@ public enum AOTEmitter {
                 out += "    {\n"
                 out += "        uint32_t _sv;\n"
                 out += "        memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4);\n"
+                out += "        if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) {\n"
+                out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                emitSpill("            ")
+                out += "            int32_t _st = vm->ops.binaryOp(vm, CH_OP_LOAD_CELL, CH_ETAG_EMPTY, CH_ETAG_EMPTY, &_out);\n"
+                emitReload("            ")
+                emitCheckStatus("_st", indent: "            ")
+                out += "        }\n"
                 out += "        r\(a) = ch_unpack_sv(cage, _sv);\n"
                 out += "    }\n"
 
             case UInt32(CH_OP_STORE_CELL.rawValue):
                 out += "    {\n"
+                if c != 0 {
+                    out += "        uint32_t _prevSv;\n"
+                    out += "        memcpy(&_prevSv, cage + ch_as_ptr(r\(a)) + offsetof(ChUpvalCell, slot), 4);\n"
+                    out += "        if (__builtin_expect(_prevSv == CH_SV_EMPTY, 0)) {\n"
+                    out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    emitSpill("            ")
+                    out += "            int32_t _st = vm->ops.binaryOp(vm, CH_OP_LOAD_CELL, CH_ETAG_EMPTY, CH_ETAG_EMPTY, &_out);\n"
+                    emitReload("            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "        }\n"
+                }
                 out += "        uint32_t _sv;\n"
                 out += "        if (!ch_try_pack_sv_fast(vm, r\(b), &_sv)) {\n"
                 emitSpill("            ")

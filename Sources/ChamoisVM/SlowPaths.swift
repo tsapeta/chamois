@@ -773,6 +773,9 @@ extension JSVM {
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
+                if op == UInt32(CH_OP_LOAD_CELL.rawValue) {
+                    throw VMError.jsException("ReferenceError: Cannot access variable before initialization")
+                }
                 let res = try vm.bigIntBinaryOp(op: op, lhs: JSValue(raw: lhsRaw), rhs: JSValue(raw: rhsRaw))
                 vm.syncToC()
                 outVal!.pointee = res.raw

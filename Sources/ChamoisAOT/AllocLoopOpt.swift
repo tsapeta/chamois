@@ -1379,6 +1379,7 @@ enum AllocLoopOpt {
                 case 1: UInt32(CH_SV_NULL)
                 case 2: UInt32(CH_SV_FALSE)
                 case 3: UInt32(CH_SV_TRUE)
+                case 4: UInt32(CH_SV_EMPTY)
                 default: UInt32(CH_SV_UNDEFINED)
                 }
                 return (nil, sv)
@@ -1400,7 +1401,7 @@ enum AllocLoopOpt {
                 }
             case UInt32(CH_OP_LOAD_IMM.rawValue):
                 localInt.removeValue(forKey: ci.a)
-                let tag = ci.b == 1 ? "CH_ETAG_NULL" : (ci.b == 2 ? "CH_ETAG_FALSE" : (ci.b == 3 ? "CH_ETAG_TRUE" : "CH_ETAG_UNDEFINED"))
+                let tag = ci.b == 1 ? "CH_ETAG_NULL" : (ci.b == 2 ? "CH_ETAG_FALSE" : (ci.b == 3 ? "CH_ETAG_TRUE" : (ci.b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
                 out += "                r\(ci.a) = \(tag);\n"
             case UInt32(CH_OP_LOAD_STR.rawValue):
                 localInt.removeValue(forKey: ci.a)

@@ -104,7 +104,31 @@ func installTest262HostHelpers(on vm: JSVM, asyncState: AsyncTestState, isAsync:
         let loaded = try vm.loadModule(mod)
         return try vm.run(loaded)
     }, name: "eval", length: 1)
+    let evalFnPin = vm.pinRoot(evalFn)
     try vm.defineBuiltin(.object(vm.globalObject), name: "eval", value: evalFn, attrs: .builtinMethod)
+
+    // Strict direct eval helper: if `callee === globalEval`, compile with `"use strict";\n`
+    let directEvalFn = try vm.registerNativeFunction({ vm, _, args in
+        guard !args.isEmpty else { return .undefined }
+        let callee = args[0]
+        let callArgs = args.count > 1 ? Array(args[1...]) : []
+        if callee == vm.getRoot(evalFnPin) {
+            guard !callArgs.isEmpty else { return .undefined }
+            let arg = callArgs[0]
+            guard arg.isString else { return arg }
+            let src = "\"use strict\";\n" + (vm.readString(arg) ?? "")
+            let mod: BytecodeModule
+            do {
+                mod = try JSCompiler.compile(src, moduleName: "<eval>")
+            } catch {
+                throw VMError.jsException("SyntaxError: \(error)")
+            }
+            let loaded = try vm.loadModule(mod)
+            return try vm.run(loaded)
+        }
+        return try vm.call(callee, thisVal: .undefined, args: callArgs)
+    }, name: "__ch_direct_eval", length: 2)
+    try vm.defineBuiltin(.object(vm.globalObject), name: "__ch_direct_eval", value: directEvalFn, attrs: .builtinMethod)
 
     // Runner-only dynamic `Function(...params, body)` (keeps core ChamoisVM zero-JIT)
     let dynamicFnImpl: NativeFunction = { vm, _, args in
@@ -160,6 +184,7 @@ func installTest262HostHelpers(on vm: JSVM, asyncState: AsyncTestState, isAsync:
 
     try vm.defineBuiltin(vm.getRoot(r262), name: "global", value: .object(vm.globalObject), attrs: .builtinMethod)
     let gcFn = try vm.registerNativeFunction({ vm, _, _ in
+        vm.clearKeptObjects()
         try vm.collectMinorGC()
         try vm.collectMajorGC()
         return .undefined
@@ -229,6 +254,555 @@ func installTest262HostHelpers(on vm: JSVM, asyncState: AsyncTestState, isAsync:
     }
 }
 
+final class Test262ModuleLoader {
+    enum ExportResolution: Equatable {
+        case notFound
+        case ambiguous
+        case local(cacheKey: String, exportName: String)
+        case namespace(cacheKey: String)
+    }
+
+    final class ModuleState {
+        let cacheKey: String
+        let path: String
+        let moduleType: String // "js", "json", "text", "bytes"
+        let source: String
+        var compiled: CompiledESModule?
+        var liveGetters: [String: HostRoot] = [:]
+        var nsRoot: HostRoot? = nil
+        var deferredNsRoot: HostRoot? = nil
+        var linked: Bool = false
+        var evaluating: Bool = false
+        var evaluated: Bool = false
+        var evalPromiseRoot: HostRoot? = nil
+        var evalError: Error? = nil
+
+        var isAssetModule: Bool { moduleType != "js" }
+
+        init(cacheKey: String, path: String, moduleType: String, source: String, compiled: CompiledESModule?) {
+            self.cacheKey = cacheKey
+            self.path = path
+            self.moduleType = moduleType
+            self.source = source
+            self.compiled = compiled
+        }
+    }
+
+    private var states: [String: ModuleState] = [:]
+
+    func resolvePath(referrer: String, specifier: String) -> String {
+        if specifier.hasPrefix("/") {
+            return URL(fileURLWithPath: specifier).standardizedFileURL.path
+        }
+        let refURL = URL(fileURLWithPath: referrer)
+        let dirURL = refURL.deletingLastPathComponent()
+        return dirURL.appendingPathComponent(specifier).standardizedFileURL.path
+    }
+
+    private func moduleTypeFromAttributes(_ attrs: [String: String]) throws -> String {
+        if let t = attrs["type"] {
+            if t == "json" || t == "text" || t == "bytes" { return t }
+            throw VMError.jsException("TypeError: Unsupported import attribute type '\(t)'")
+        }
+        return "js"
+    }
+
+    private func parseGraph(vm: JSVM, path: String, moduleType: String) throws -> ModuleState {
+        let cacheKey = moduleType == "js" ? path : "\(moduleType):\(path)"
+        if let existing = states[cacheKey] {
+            return existing
+        }
+        if moduleType == "bytes" {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+                throw VMError.jsException("SyntaxError: Cannot find module '\(path)'")
+            }
+            let ab = try vm.allocArrayBuffer(byteLength: data.count, isImmutable: true)
+            let abPin = vm.pinRoot(ab)
+            defer { vm.unpinRoot(abPin) }
+            if data.count > 0 {
+                let u8Ctor = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Uint8Array"))
+                let u8CtorPin = vm.pinRoot(u8Ctor)
+                defer { vm.unpinRoot(u8CtorPin) }
+                // Populate immutable backing before exposing via Uint8Array
+                let tmpAb = try data.withUnsafeBytes { rawBuf -> JSValue in
+                    let u8Ptr = rawBuf.bindMemory(to: UInt8.self)
+                    return try vm.allocArrayBuffer(copying: u8Ptr)
+                }
+                let tmpPin = vm.pinRoot(tmpAb)
+                defer { vm.unpinRoot(tmpPin) }
+                // Transfer to immutable ArrayBuffer via transferToImmutable()
+                let ttiFn = try vm.getPropertyThrowing(vm.getRoot(tmpPin), atomId: vm.internAtom("transferToImmutable"))
+                let immAb = try vm.call(ttiFn, thisVal: vm.getRoot(tmpPin), args: [])
+                let immPin = vm.pinRoot(immAb)
+                defer { vm.unpinRoot(immPin) }
+                let reflectObj = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Reflect"))
+                let refPin = vm.pinRoot(reflectObj)
+                defer { vm.unpinRoot(refPin) }
+                let rcFn = try vm.getPropertyThrowing(vm.getRoot(refPin), atomId: vm.internAtom("construct"))
+                let rcPin = vm.pinRoot(rcFn)
+                defer { vm.unpinRoot(rcPin) }
+                let argArr = try vm.allocSVArray(capacity: 1)
+                let argArrPin = vm.pinRoot(argArr)
+                defer { vm.unpinRoot(argArrPin) }
+                try vm.arrayPush(arrayVal: vm.getRoot(argArrPin), element: vm.getRoot(immPin))
+                let view = try vm.call(vm.getRoot(rcPin), thisVal: vm.getRoot(refPin), args: [vm.getRoot(u8CtorPin), vm.getRoot(argArrPin)])
+                let valPin = vm.pinRoot(view)
+                let getter = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(valPin) }, name: "", length: 0)
+                let ns = try vm.buildModuleNamespace(exports: [("default", getter)])
+                let defNs = try vm.buildModuleNamespace(exports: [("default", getter)], isDeferred: true)
+                let st = ModuleState(cacheKey: cacheKey, path: path, moduleType: "bytes", source: "", compiled: nil)
+                st.nsRoot = vm.pinRoot(ns)
+                st.deferredNsRoot = vm.pinRoot(defNs)
+                st.linked = true
+                st.evaluated = true
+                states[cacheKey] = st
+                return st
+            } else {
+                let u8Ctor = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Uint8Array"))
+                let u8CtorPin = vm.pinRoot(u8Ctor)
+                defer { vm.unpinRoot(u8CtorPin) }
+                let reflectObj = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Reflect"))
+                let refPin = vm.pinRoot(reflectObj)
+                defer { vm.unpinRoot(refPin) }
+                let rcFn = try vm.getPropertyThrowing(vm.getRoot(refPin), atomId: vm.internAtom("construct"))
+                let rcPin = vm.pinRoot(rcFn)
+                defer { vm.unpinRoot(rcPin) }
+                let argArr = try vm.allocSVArray(capacity: 1)
+                let argArrPin = vm.pinRoot(argArr)
+                defer { vm.unpinRoot(argArrPin) }
+                try vm.arrayPush(arrayVal: vm.getRoot(argArrPin), element: vm.getRoot(abPin))
+                let view = try vm.call(vm.getRoot(rcPin), thisVal: vm.getRoot(refPin), args: [vm.getRoot(u8CtorPin), vm.getRoot(argArrPin)])
+                let valPin = vm.pinRoot(view)
+                let getter = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(valPin) }, name: "", length: 0)
+                let ns = try vm.buildModuleNamespace(exports: [("default", getter)])
+                let defNs = try vm.buildModuleNamespace(exports: [("default", getter)], isDeferred: true)
+                let st = ModuleState(cacheKey: cacheKey, path: path, moduleType: "bytes", source: "", compiled: nil)
+                st.nsRoot = vm.pinRoot(ns)
+                st.deferredNsRoot = vm.pinRoot(defNs)
+                st.linked = true
+                st.evaluated = true
+                states[cacheKey] = st
+                return st
+            }
+        }
+        guard let src = try? String(contentsOfFile: path, encoding: .utf8) else {
+            throw VMError.jsException("SyntaxError: Cannot find module '\(path)'")
+        }
+        if moduleType == "json" || moduleType == "text" {
+            let val: JSValue
+            if moduleType == "json" {
+                let strVal = try vm.allocString(src)
+                val = try vm.jsonParse(strVal)
+            } else {
+                val = try vm.allocString(src)
+            }
+            let valPin = vm.pinRoot(val)
+            let getter = try vm.registerNativeFunction({ vm, _, _ in
+                vm.getRoot(valPin)
+            }, name: "", length: 0)
+            let ns = try vm.buildModuleNamespace(exports: [("default", getter)])
+            let defNs = try vm.buildModuleNamespace(exports: [("default", getter)], isDeferred: true)
+            let st = ModuleState(cacheKey: cacheKey, path: path, moduleType: moduleType, source: src, compiled: nil)
+            st.nsRoot = vm.pinRoot(ns)
+            st.deferredNsRoot = vm.pinRoot(defNs)
+            st.linked = true
+            st.evaluated = true
+            states[cacheKey] = st
+            return st
+        }
+        let compiled: CompiledESModule
+        do {
+            compiled = try JSCompiler.compileModule(src, moduleName: path)
+        } catch {
+            throw VMError.jsException("SyntaxError: \(error)")
+        }
+        let st = ModuleState(cacheKey: cacheKey, path: path, moduleType: "js", source: src, compiled: compiled)
+        states[cacheKey] = st
+
+        for req in compiled.requestedModules {
+            let depPath = resolvePath(referrer: path, specifier: req.specifier)
+            let depType = try moduleTypeFromAttributes(req.attributes)
+            _ = try parseGraph(vm: vm, path: depPath, moduleType: depType)
+        }
+        return st
+    }
+
+    private func depState(for st: ModuleState, specifier: String, attributes: [String: String]) throws -> ModuleState {
+        let depPath = resolvePath(referrer: st.path, specifier: specifier)
+        let depType = try moduleTypeFromAttributes(attributes)
+        let key = depType == "js" ? depPath : "\(depType):\(depPath)"
+        guard let dep = states[key] else {
+            throw VMError.jsException("SyntaxError: Cannot find module '\(specifier)'")
+        }
+        return dep
+    }
+
+    private func resolveExport(_ st: ModuleState, exportName: String, resolveSet: inout Set<String>) throws -> ExportResolution {
+        let visitKey = "\(st.cacheKey)\0\(exportName)"
+        if !resolveSet.insert(visitKey).inserted {
+            return .notFound
+        }
+        if st.isAssetModule {
+            return exportName == "default" ? .local(cacheKey: st.cacheKey, exportName: "default") : .notFound
+        }
+        guard let compiled = st.compiled else { return .notFound }
+        for ex in compiled.localExports {
+            if ex.exportedName == exportName {
+                return .local(cacheKey: st.cacheKey, exportName: exportName)
+            }
+        }
+        for re in compiled.reexports {
+            if let expName = re.exportedName, expName == exportName {
+                let dep = try depState(for: st, specifier: re.specifier, attributes: re.attributes)
+                if let impName = re.importedName {
+                    return try resolveExport(dep, exportName: impName, resolveSet: &resolveSet)
+                } else {
+                    return .namespace(cacheKey: dep.cacheKey)
+                }
+            }
+        }
+        if exportName == "default" {
+            return .notFound
+        }
+        var starRes: ExportResolution = .notFound
+        for re in compiled.reexports where re.exportedName == nil {
+            let dep = try depState(for: st, specifier: re.specifier, attributes: re.attributes)
+            let r = try resolveExport(dep, exportName: exportName, resolveSet: &resolveSet)
+            if r == .ambiguous { return .ambiguous }
+            if r != .notFound {
+                if starRes == .notFound {
+                    starRes = r
+                } else if starRes != r {
+                    return .ambiguous
+                }
+            }
+        }
+        return starRes
+    }
+
+    private func collectExportedNames(_ st: ModuleState, visited: inout Set<String>) throws -> Set<String> {
+        if !visited.insert(st.cacheKey).inserted { return [] }
+        if st.isAssetModule { return ["default"] }
+        guard let compiled = st.compiled else { return [] }
+        var names: Set<String> = []
+        for ex in compiled.localExports {
+            names.insert(ex.exportedName)
+        }
+        for re in compiled.reexports {
+            if let expName = re.exportedName {
+                names.insert(expName)
+            } else {
+                let dep = try depState(for: st, specifier: re.specifier, attributes: re.attributes)
+                let starNames = try collectExportedNames(dep, visited: &visited)
+                for n in starNames where n != "default" {
+                    names.insert(n)
+                }
+            }
+        }
+        return names
+    }
+
+    private func linkGraph(vm: JSVM, _ st: ModuleState, visited: inout Set<String>) throws {
+        if st.linked || !visited.insert(st.cacheKey).inserted { return }
+        guard let compiled = st.compiled else {
+            st.linked = true
+            return
+        }
+        // Validate all named imports & named re-exports first
+        for imp in compiled.imports {
+            let dep = try depState(for: st, specifier: imp.specifier, attributes: imp.attributes)
+            for b in imp.bindings {
+                if let impName = b.importedName {
+                    var rs: Set<String> = []
+                    let res = try resolveExport(dep, exportName: impName, resolveSet: &rs)
+                    if res == .notFound || res == .ambiguous {
+                        throw VMError.jsException("SyntaxError: Module '\(imp.specifier)' does not provide an unambiguous export named '\(impName)'")
+                    }
+                }
+            }
+        }
+        for re in compiled.reexports {
+            if let impName = re.importedName {
+                let dep = try depState(for: st, specifier: re.specifier, attributes: re.attributes)
+                var rs: Set<String> = []
+                let res = try resolveExport(dep, exportName: impName, resolveSet: &rs)
+                if res == .notFound || res == .ambiguous {
+                    throw VMError.jsException("SyntaxError: Module '\(re.specifier)' does not provide an unambiguous export named '\(impName)'")
+                }
+            }
+        }
+
+        // Link dependencies first so their namespaces exist if needed
+        for req in compiled.requestedModules {
+            let dep = try depState(for: st, specifier: req.specifier, attributes: req.attributes)
+            try linkGraph(vm: vm, dep, visited: &visited)
+        }
+
+        // Build Module Namespace Object with live getters (sorted keys handled by buildModuleNamespace)
+        var visNames: Set<String> = []
+        let allNames = try collectExportedNames(st, visited: &visNames)
+        var exportGetters: [(name: String, getter: HostRoot)] = []
+        for name in allNames.sorted() {
+            var rs: Set<String> = []
+            let res = try resolveExport(st, exportName: name, resolveSet: &rs)
+            switch res {
+            case .notFound, .ambiguous:
+                continue
+            case .local(let targetKey, let targetExportName):
+                let g = try vm.registerNativeFunction({ [weak self] vm, _, _ in
+                    guard let target = self?.states[targetKey] else {
+                        throw VMError.jsException("ReferenceError: Module not linked")
+                    }
+                    if target.isAssetModule, let nsR = target.nsRoot {
+                        return try vm.getPropertyThrowing(vm.getRoot(nsR), atomId: vm.internAtom("default"))
+                    }
+                    guard let liveGetter = target.liveGetters[targetExportName] else {
+                        throw VMError.jsException("ReferenceError: Cannot access '\(name)' before initialization")
+                    }
+                    return try vm.call(vm.getRoot(liveGetter), thisVal: .undefined, args: [])
+                }, name: "", length: 0)
+                exportGetters.append((name: name, getter: vm.pinRoot(g)))
+            case .namespace(let targetKey):
+                let g = try vm.registerNativeFunction({ [weak self] vm, _, _ in
+                    guard let target = self?.states[targetKey], let nsR = target.nsRoot else {
+                        throw VMError.jsException("ReferenceError: Module namespace not linked")
+                    }
+                    return vm.getRoot(nsR)
+                }, name: "", length: 0)
+                exportGetters.append((name: name, getter: vm.pinRoot(g)))
+            }
+        }
+        let pairs: [(name: String, getter: JSValue)] = exportGetters.map { ($0.name, vm.getRoot($0.getter)) }
+        let nsObj = try vm.buildModuleNamespace(exports: pairs)
+        let defNsObj = try vm.buildModuleNamespace(exports: pairs, isDeferred: true, ensureEvaluated: { [weak self] vm in
+            guard let self else { return }
+            try self.ensureSyncEvaluated(vm: vm, st)
+        })
+        for eg in exportGetters { vm.unpinRoot(eg.getter) }
+        st.nsRoot = vm.pinRoot(nsObj)
+        st.deferredNsRoot = vm.pinRoot(defNsObj)
+        st.linked = true
+    }
+
+    private func isReadyForSyncExecution(_ st: ModuleState, visited: inout Set<String>) -> Bool {
+        if st.evaluated { return true }
+        if st.evaluating { return false }
+        if !visited.insert(st.cacheKey).inserted { return true }
+        guard let compiled = st.compiled else { return true }
+        if compiled.hasTopLevelAwait { return false }
+        for req in compiled.requestedModules where req.phase != "defer" {
+            if let dep = try? depState(for: st, specifier: req.specifier, attributes: req.attributes) {
+                if !isReadyForSyncExecution(dep, visited: &visited) { return false }
+            }
+        }
+        return true
+    }
+
+    private func ensureSyncEvaluated(vm: JSVM, _ st: ModuleState) throws {
+        if let err = st.evalError { throw err }
+        if st.evaluated { return }
+        var vis: Set<String> = []
+        guard isReadyForSyncExecution(st, visited: &vis) else {
+            throw VMError.jsException("TypeError: Deferred module is not ready for synchronous execution")
+        }
+        _ = try evaluateModule(vm: vm, st)
+    }
+
+    private func evaluateAsyncOnlyDeps(vm: JSVM, _ st: ModuleState, visited: inout Set<String>, outPromises: inout [HostRoot]) throws {
+        if st.evaluated || st.evaluating || !visited.insert(st.cacheKey).inserted { return }
+        guard let compiled = st.compiled else { return }
+        if compiled.hasTopLevelAwait {
+            let r = try evaluateModule(vm: vm, st)
+            if st.evalPromiseRoot != nil {
+                outPromises.append(vm.pinRoot(r))
+            }
+            return
+        }
+        for req in compiled.requestedModules {
+            let dep = try depState(for: st, specifier: req.specifier, attributes: req.attributes)
+            try evaluateAsyncOnlyDeps(vm: vm, dep, visited: &visited, outPromises: &outPromises)
+        }
+    }
+
+    private func hasAsyncSubgraph(_ st: ModuleState, visited: inout Set<String>) -> Bool {
+        if !visited.insert(st.cacheKey).inserted { return false }
+        guard let compiled = st.compiled else { return false }
+        if compiled.hasTopLevelAwait { return true }
+        for req in compiled.requestedModules where req.phase != "defer" {
+            if let dep = try? depState(for: st, specifier: req.specifier, attributes: req.attributes) {
+                if hasAsyncSubgraph(dep, visited: &visited) { return true }
+            }
+        }
+        return false
+    }
+
+    private func evaluateModule(vm: JSVM, _ st: ModuleState) throws -> JSValue {
+        if let err = st.evalError {
+            throw err
+        }
+        if st.evaluated || st.evaluating {
+            if let ep = st.evalPromiseRoot {
+                return vm.getRoot(ep)
+            }
+            return vm.getRoot(st.nsRoot!)
+        }
+        st.evaluating = true
+        guard var compiled = st.compiled else {
+            st.evaluated = true
+            return vm.getRoot(st.nsRoot!)
+        }
+        var asyncVis: Set<String> = []
+        let needsAsync = !compiled.hasTopLevelAwait && hasAsyncSubgraph(st, visited: &asyncVis)
+        if needsAsync {
+            compiled = try JSCompiler.compileModule(st.source, moduleName: st.path, forceAsync: true)
+            st.compiled = compiled
+        }
+
+        // Build importsArr from already-linked dependency namespaces (using deferredNsRoot for `import defer`)
+        let importsArr = try vm.allocSVArray(capacity: compiled.imports.count)
+        let impArrPin = vm.pinRoot(importsArr)
+        defer { vm.unpinRoot(impArrPin) }
+        for imp in compiled.imports {
+            let dep = try depState(for: st, specifier: imp.specifier, attributes: imp.attributes)
+            let nsToPass = (imp.phase == "defer") ? (dep.deferredNsRoot ?? dep.nsRoot!) : dep.nsRoot!
+            try vm.arrayPush(arrayVal: vm.getRoot(impArrPin), element: vm.getRoot(nsToPass))
+        }
+
+        let loaded = try vm.loadModule(compiled.bytecode)
+        let execFn = try vm.run(loaded)
+        let execPin = vm.pinRoot(execFn)
+        defer { vm.unpinRoot(execPin) }
+
+        let regExportFn = try vm.registerNativeFunction({ vm, _, args in
+            guard args.count >= 2, let name = vm.readString(args[0]) else { return .undefined }
+            st.liveGetters[name] = vm.pinRoot(args[1])
+            return .undefined
+        }, name: "__ch_mod_export", length: 2)
+        let regPin = vm.pinRoot(regExportFn)
+        defer { vm.unpinRoot(regPin) }
+
+        let evalDepsFn = try vm.registerNativeFunction({ [weak self] vm, _, _ in
+            guard let self else { return .undefined }
+            var depPromises: [HostRoot] = []
+            for req in compiled.requestedModules {
+                let dep = try self.depState(for: st, specifier: req.specifier, attributes: req.attributes)
+                if req.phase == "defer" {
+                    var vis: Set<String> = []
+                    try self.evaluateAsyncOnlyDeps(vm: vm, dep, visited: &vis, outPromises: &depPromises)
+                } else {
+                    let r = try self.evaluateModule(vm: vm, dep)
+                    if dep.evalPromiseRoot != nil {
+                        depPromises.append(vm.pinRoot(r))
+                    }
+                }
+            }
+            if depPromises.isEmpty {
+                return .undefined
+            }
+            let pArr = try vm.allocSVArray(capacity: depPromises.count)
+            let pArrPin = vm.pinRoot(pArr)
+            defer {
+                vm.unpinRoot(pArrPin)
+                for p in depPromises { vm.unpinRoot(p) }
+            }
+            for p in depPromises {
+                try vm.arrayPush(arrayVal: vm.getRoot(pArrPin), element: vm.getRoot(p))
+            }
+            let promiseCtor = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Promise"))
+            let allFn = try vm.getPropertyThrowing(promiseCtor, atomId: vm.internAtom("all"))
+            return try vm.call(allFn, thisVal: promiseCtor, args: [vm.getRoot(pArrPin)])
+        }, name: "__ch_mod_eval_deps", length: 0)
+        let evalDepsPin = vm.pinRoot(evalDepsFn)
+        defer { vm.unpinRoot(evalDepsPin) }
+
+        do {
+            let evalResult = try vm.call(vm.getRoot(execPin), thisVal: .undefined, args: [
+                vm.getRoot(impArrPin),
+                vm.getRoot(regPin),
+                vm.getRoot(evalDepsPin)
+            ])
+            let resPin = vm.pinRoot(evalResult)
+            defer { vm.unpinRoot(resPin) }
+            st.evaluated = true
+
+            if compiled.hasTopLevelAwait {
+                let curRes = vm.getRoot(resPin)
+                if curRes.isObject {
+                    let thenFn = try vm.getPropertyThrowing(curRes, atomId: vm.internAtom("then"))
+                    if vm.isCallable(thenFn), let nsPin = st.nsRoot {
+                        let returnNsFn = try vm.registerNativeFunction({ vm, _, _ in
+                            vm.getRoot(nsPin)
+                        }, name: "", length: 0)
+                        let rPin = vm.pinRoot(returnNsFn)
+                        defer { vm.unpinRoot(rPin) }
+                        let chained = try vm.call(thenFn, thisVal: curRes, args: [vm.getRoot(rPin)])
+                        st.evalPromiseRoot = vm.pinRoot(chained)
+                        return chained
+                    }
+                }
+            }
+            return vm.getRoot(st.nsRoot!)
+        } catch {
+            st.evalError = error
+            st.evaluated = true
+            throw error
+        }
+    }
+
+    func loadAndEvaluate(vm: JSVM, path: String, options: JSValue, phase: String) throws -> JSValue {
+        // Check import attributes (`with { type: "json" | "text" | "bytes" }`)
+        var moduleType = "js"
+        if options.isObject || options.isClosure {
+            let withVal = try vm.getPropertyThrowing(options, atomId: vm.internAtom("with"))
+            if withVal.isObject || withVal.isClosure {
+                let typeVal = try vm.getPropertyThrowing(withVal, atomId: vm.internAtom("type"))
+                if let t = vm.readString(typeVal) {
+                    if t == "json" || t == "text" || t == "bytes" {
+                        moduleType = t
+                    } else {
+                        throw VMError.jsException("TypeError: Unsupported import attribute type '\(t)'")
+                    }
+                }
+            }
+        }
+        let st = try parseGraph(vm: vm, path: path, moduleType: moduleType)
+        if phase == "source" {
+            throw VMError.jsException("SyntaxError: Source phase import is not available for JS source text modules")
+        }
+        var linkVis: Set<String> = []
+        try linkGraph(vm: vm, st, visited: &linkVis)
+        if phase == "defer" {
+            var vis: Set<String> = []
+            var asyncDeps: [HostRoot] = []
+            try evaluateAsyncOnlyDeps(vm: vm, st, visited: &vis, outPromises: &asyncDeps)
+            let defNsPin = st.deferredNsRoot ?? st.nsRoot!
+            if asyncDeps.isEmpty {
+                return vm.getRoot(defNsPin)
+            }
+            let pArr = try vm.allocSVArray(capacity: asyncDeps.count)
+            let pArrPin = vm.pinRoot(pArr)
+            defer {
+                vm.unpinRoot(pArrPin)
+                for p in asyncDeps { vm.unpinRoot(p) }
+            }
+            for p in asyncDeps {
+                try vm.arrayPush(arrayVal: vm.getRoot(pArrPin), element: vm.getRoot(p))
+            }
+            let promiseCtor = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Promise"))
+            let allFn = try vm.getPropertyThrowing(promiseCtor, atomId: vm.internAtom("all"))
+            let allP = try vm.call(allFn, thisVal: promiseCtor, args: [vm.getRoot(pArrPin)])
+            let allPin = vm.pinRoot(allP)
+            defer { vm.unpinRoot(allPin) }
+            let thenFn = try vm.getPropertyThrowing(vm.getRoot(allPin), atomId: vm.internAtom("then"))
+            let retDef = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(defNsPin) }, name: "", length: 0)
+            let retPin = vm.pinRoot(retDef)
+            defer { vm.unpinRoot(retPin) }
+            return try vm.call(thenFn, thisVal: vm.getRoot(allPin), args: [vm.getRoot(retPin)])
+        }
+        return try evaluateModule(vm: vm, st)
+    }
+}
+
 func runSingleTest(
     path: String,
     relPath: String,
@@ -240,23 +814,34 @@ func runSingleTest(
         return .fail("IOError: failed to read file")
     }
     let meta = parseFrontmatter(src)
-    if meta.flags.contains("module") {
-        return .skip("module")
-    }
+    let isModuleTest = meta.flags.contains("module")
 
     let isAsync = meta.flags.contains("async")
-    let testSource = meta.flags.contains("onlyStrict") ? "\"use strict\";\n" + src : src
+    let testSource = (!isModuleTest && meta.flags.contains("onlyStrict")) ? "\"use strict\";\n" + src : src
     let expectParseError = (meta.negativePhase == "parse" || meta.negativePhase == "early")
+    let expectResolutionError = (meta.negativePhase == "resolution")
     let expectRuntimeError = (meta.negativePhase == "runtime")
 
-    let bc: BytecodeModule
-    do {
-        bc = try JSCompiler.compile(testSource, moduleName: relPath)
-    } catch {
-        if expectParseError {
-            return .pass
+    let bc: BytecodeModule?
+    if isModuleTest {
+        do {
+            _ = try JSCompiler.compileModule(testSource, moduleName: path)
+            bc = nil
+        } catch {
+            if expectParseError {
+                return .pass
+            }
+            return .fail("CompileError: \(error)")
         }
-        return .fail("CompileError: \(error)")
+    } else {
+        do {
+            bc = try JSCompiler.compile(testSource, moduleName: path)
+        } catch {
+            if expectParseError {
+                return .pass
+            }
+            return .fail("CompileError: \(error)")
+        }
     }
 
     if expectParseError {
@@ -266,6 +851,11 @@ func runSingleTest(
     let vm = JSVM(nurseryBytes: 4 * 1024 * 1024, oldSemiSpaceBytes: 32 * 1024 * 1024)
     vm.setFuelBudget(fuelLimit)
     let asyncState = AsyncTestState()
+    let moduleLoader = Test262ModuleLoader()
+    vm.dynamicImportHandler = { vm, referrer, specifier, options, phase in
+        let resolved = moduleLoader.resolvePath(referrer: referrer, specifier: specifier)
+        return try moduleLoader.loadAndEvaluate(vm: vm, path: resolved, options: options, phase: phase)
+    }
 
     do {
         try installTest262HostHelpers(on: vm, asyncState: asyncState, isAsync: isAsync)
@@ -288,17 +878,45 @@ func runSingleTest(
                 }
             }
         }
-        let loaded = try vm.loadModule(bc)
-        if useAOT {
-            let sym = "t262_" + String(abs(relPath.hashValue))
-            let lib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: sym))
-            try vm.registerAOTModule(lib.modulePointer, for: loaded)
-            _ = try vm.run(loaded)
-            _ = lib
-        } else {
-            _ = try vm.run(loaded)
+        var topModuleRejection: String? = nil
+        if isModuleTest {
+            let modRes = try moduleLoader.loadAndEvaluate(vm: vm, path: path, options: .undefined, phase: "eval")
+            if modRes.isObject {
+                let thenFn = (try? vm.getPropertyThrowing(modRes, atomId: vm.internAtom("then"))) ?? .undefined
+                if vm.isCallable(thenFn) {
+                    let modPin = vm.pinRoot(modRes)
+                    let thenPin = vm.pinRoot(thenFn)
+                    defer {
+                        vm.unpinRoot(modPin)
+                        vm.unpinRoot(thenPin)
+                    }
+                    let onReject = try vm.registerNativeFunction({ vm, _, args in
+                        let reason = args.first ?? .undefined
+                        topModuleRejection = (try? vm.toJSString(reason)) ?? "Error"
+                        return .undefined
+                    }, name: "", length: 1)
+                    let rejPin = vm.pinRoot(onReject)
+                    defer { vm.unpinRoot(rejPin) }
+                    _ = try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(modPin), args: [.undefined, vm.getRoot(rejPin)])
+                }
+            }
+        } else if let bc {
+            let loaded = try vm.loadModule(bc)
+            if useAOT {
+                let sym = "t262_" + String(abs(relPath.hashValue))
+                let lib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: sym))
+                try vm.registerAOTModule(lib.modulePointer, for: loaded)
+                _ = try vm.run(loaded)
+                _ = lib
+            } else {
+                _ = try vm.run(loaded)
+            }
         }
         try vm.drainMicrotasks()
+        try vm.drainFinalizerJobs()
+        if let rejMsg = topModuleRejection {
+            throw VMError.jsException(rejMsg)
+        }
         if isAsync {
             if let asyncErr = asyncState.error {
                 if expectRuntimeError {
@@ -315,12 +933,12 @@ func runSingleTest(
                 return .fail("AsyncError: $DONE was never called")
             }
         }
-        if expectRuntimeError {
-            return .fail("Expected runtime \(meta.negativeType ?? "Error"), but finished cleanly")
+        if expectRuntimeError || expectResolutionError {
+            return .fail("Expected \(meta.negativePhase ?? "runtime") \(meta.negativeType ?? "Error"), but finished cleanly")
         }
         return .pass
     } catch let err as VMError {
-        if expectRuntimeError {
+        if expectRuntimeError || expectResolutionError {
             if let expectedType = meta.negativeType {
                 if case .jsException(let msg) = err, msg.contains(expectedType) {
                     return .pass

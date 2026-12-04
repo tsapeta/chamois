@@ -1,0 +1,1410 @@
+import CChamoisABI
+import ChamoisCore
+import Foundation
+
+// MARK: - ES2025 Built-ins & Runtime Helpers
+// (`with` env, Explicit Resource Management, SuppressedError, DisposableStack, AsyncDisposableStack,
+//  encodeURI/decodeURI/encodeURIComponent/decodeURIComponent, WeakRef, FinalizationRegistry, dynamic import)
+
+extension JSVM {
+    /// Clears objects kept alive by `WeakRef.prototype.deref()` for the current turn (called on explicit GC / turn end).
+    public func clearKeptObjects() {
+        withBoundary {
+            keptAliveValues.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// Runs any pending `FinalizationRegistry` cleanup jobs queued by GC.
+    public func drainFinalizerJobs() throws {
+        try withBoundary {
+            while !pendingFinalizerJobs.isEmpty {
+                let job = pendingFinalizerJobs.removeFirst()
+                let mark = pushTempRoot(job.callback)
+                let hIdx = pushTempRoot(job.heldValue)
+                defer { popTempRoots(to: mark) }
+                _ = try call(tempRoot(at: mark), thisVal: .undefined, args: [tempRoot(at: hIdx)])
+            }
+        }
+    }
+
+    /// Build a spec-compliant Module Namespace Exotic Object (`Object.create(null)`, `[Symbol.toStringTag] = "Module"` or `"Deferred Module"`,
+    /// sorted export names, live data-descriptor bindings, immutable, non-extensible).
+    public func buildModuleNamespace(
+        exports: [(name: String, getter: JSValue)],
+        isDeferred: Bool = false,
+        ensureEvaluated: ((JSVM) throws -> Void)? = nil
+    ) throws -> JSValue {
+        return try withBoundary {
+            let sorted = exports.sorted { a, b in
+                let au = Array(a.name.utf16)
+                let bu = Array(b.name.utf16)
+                let n = min(au.count, bu.count)
+                for i in 0..<n {
+                    if au[i] != bu[i] { return au[i] < bu[i] }
+                }
+                return au.count < bu.count
+            }
+            var getterPins: [String: HostRoot] = [:]
+            var exportNames: [String] = []
+            var exportSet: Set<String> = []
+            let baseMark = tempRoots.count
+            var tempIndices: [Int] = []
+            tempIndices.reserveCapacity(sorted.count)
+            for item in sorted {
+                tempIndices.append(pushTempRoot(item.getter))
+            }
+            defer { popTempRoots(to: baseMark) }
+
+            for (i, item) in sorted.enumerated() {
+                if exportSet.insert(item.name).inserted {
+                    exportNames.append(item.name)
+                    getterPins[item.name] = pinRoot(tempRoot(at: tempIndices[i]))
+                }
+            }
+
+            // Target object: Object.create(null) with non-configurable writable data props for each export
+            // and non-writable/non-enumerable/non-configurable Symbol.toStringTag, then marked non-extensible.
+            let targetPtr = try allocObjectCell(inlineCap: UInt16(min(64, max(4, exportNames.count + 2))), proto: .null)
+            let targetIdx = pushTempRoot(.object(targetPtr))
+            for name in exportNames {
+                if isDeferred && name == "then" { continue }
+                try defineOwnProperty(tempRoot(at: targetIdx), atomId: internAtom(name), value: .undefined, attrs: [.writable, .enumerable])
+            }
+            let tagAtom = internAtom("\(JSVM.symPrefix)toStringTag")
+            let tagKeyName = atomName(tagAtom)
+            let modStr = try allocString(isDeferred ? "Deferred Module" : "Module", oldGen: true)
+            try defineOwnProperty(tempRoot(at: targetIdx), atomId: tagAtom, value: modStr, attrs: [])
+            if let p = tempRoot(at: targetIdx).asPtr {
+                heap.rawPtr(p).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_NON_EXTENSIBLE)
+            }
+
+            func keyFromArg(_ vm: JSVM, _ arg: JSValue) -> (name: String, isSym: Bool) {
+                if let atom = vm.symbolAtomId(arg) {
+                    return (vm.atomName(atom), true)
+                }
+                return (vm.readString(arg) ?? "", false)
+            }
+
+            func isSymLike(_ isSym: Bool, _ name: String) -> Bool {
+                isSym || (isDeferred && name == "then")
+            }
+
+            func evalExport(_ vm: JSVM, _ name: String) throws -> JSValue {
+                if let ensure = ensureEvaluated {
+                    try ensure(vm)
+                }
+                guard let pin = getterPins[name] else { return .undefined }
+                return try vm.call(vm.getRoot(pin), thisVal: .undefined, args: [])
+            }
+
+            let handlerPtr = try allocObjectCell(inlineCap: 16, proto: objectProto)
+            let handlerIdx = pushTempRoot(.object(handlerPtr))
+
+            let getTrap = try registerNativeFunction({ vm, _, args in
+                let keyArg = args.count > 1 ? args[1] : .undefined
+                let (kName, isSym) = keyFromArg(vm, keyArg)
+                if isSymLike(isSym, kName) {
+                    if isSym && kName == tagKeyName {
+                        return try vm.allocString(isDeferred ? "Deferred Module" : "Module")
+                    }
+                    return .undefined
+                }
+                if let ensure = ensureEvaluated { try ensure(vm) }
+                guard exportSet.contains(kName) else { return .undefined }
+                return try evalExport(vm, kName)
+            }, name: "get", length: 3)
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom("get"), value: getTrap, attrs: .defaultData)
+
+            let hasTrap = try registerNativeFunction({ vm, _, args in
+                let keyArg = args.count > 1 ? args[1] : .undefined
+                let (kName, isSym) = keyFromArg(vm, keyArg)
+                if isSymLike(isSym, kName) {
+                    return .bool(isSym && kName == tagKeyName)
+                }
+                if let ensure = ensureEvaluated { try ensure(vm) }
+                return .bool(exportSet.contains(kName))
+            }, name: "has", length: 2)
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom("has"), value: hasTrap, attrs: .defaultData)
+
+            let gopdTrap = try registerNativeFunction({ vm, _, args in
+                let keyArg = args.count > 1 ? args[1] : .undefined
+                let (kName, isSym) = keyFromArg(vm, keyArg)
+                if isSymLike(isSym, kName) {
+                    if isSym && kName == tagKeyName {
+                        let dPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+                        let dIdx = vm.pushTempRoot(.object(dPtr))
+                        defer { vm.popTempRoots(to: dIdx) }
+                        let vStr = try vm.allocString(isDeferred ? "Deferred Module" : "Module")
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("value"), value: vStr, attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("writable"), value: .bool(false), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("enumerable"), value: .bool(false), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("configurable"), value: .bool(false), attrs: .defaultData)
+                        return vm.tempRoot(at: dIdx)
+                    }
+                    return .undefined
+                }
+                if let ensure = ensureEvaluated { try ensure(vm) }
+                guard exportSet.contains(kName) else { return .undefined }
+                let val = try evalExport(vm, kName)
+                let vIdx = vm.pushTempRoot(val)
+                defer { vm.popTempRoots(to: vIdx) }
+                let dPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+                let dIdx = vm.pushTempRoot(.object(dPtr))
+                try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: vIdx), attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("writable"), value: .bool(true), attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("enumerable"), value: .bool(true), attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("configurable"), value: .bool(false), attrs: .defaultData)
+                return vm.tempRoot(at: dIdx)
+            }, name: "getOwnPropertyDescriptor", length: 2)
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom("getOwnPropertyDescriptor"), value: gopdTrap, attrs: .defaultData)
+
+            let ownKeysTrap = try registerNativeFunction({ vm, _, _ in
+                if let ensure = ensureEvaluated { try ensure(vm) }
+                let arr = try vm.allocArray(capacity: exportNames.count + 1, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                let aIdx = vm.pushTempRoot(arr)
+                defer { vm.popTempRoots(to: aIdx) }
+                for name in exportNames {
+                    if isDeferred && name == "then" { continue }
+                    let s = try vm.allocString(name)
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: s)
+                }
+                let tagSym = try vm.atomToJSPropertyKey(tagAtom)
+                try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: tagSym)
+                return vm.tempRoot(at: aIdx)
+            }, name: "ownKeys", length: 1)
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom("ownKeys"), value: ownKeysTrap, attrs: .defaultData)
+
+            let setTrap = try registerNativeFunction({ _, _, _ in
+                return .bool(false)
+            }, name: "set", length: 4)
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom("set"), value: setTrap, attrs: .defaultData)
+
+            let defPropTrap = try registerNativeFunction({ vm, _, args in
+                let keyArg = args.count > 1 ? args[1] : .undefined
+                let descArg = args.count > 2 ? args[2] : .undefined
+                let (kName, isSym) = keyFromArg(vm, keyArg)
+                if isSymLike(isSym, kName) {
+                    if isSym && kName == tagKeyName {
+                        // Allow no-op redefinition with identical attributes/value
+                        return .bool(false)
+                    }
+                    return .bool(false)
+                }
+                if let ensure = ensureEvaluated { try ensure(vm) }
+                guard exportSet.contains(kName) else { return .bool(false) }
+                let curVal = try evalExport(vm, kName)
+                let vIdx = vm.pushTempRoot(curVal)
+                let dIdx = vm.pushTempRoot(descArg)
+                defer { vm.popTempRoots(to: vIdx) }
+                let descObj = vm.tempRoot(at: dIdx)
+                if try vm.hasPropertyInThrowing(descObj, key: "get") || vm.hasPropertyInThrowing(descObj, key: "set") {
+                    return .bool(false)
+                }
+                if try vm.hasPropertyInThrowing(descObj, key: "configurable") {
+                    if vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("configurable"))) { return .bool(false) }
+                }
+                if try vm.hasPropertyInThrowing(descObj, key: "enumerable") {
+                    if !vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("enumerable"))) { return .bool(false) }
+                }
+                if try vm.hasPropertyInThrowing(descObj, key: "writable") {
+                    if !vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("writable"))) { return .bool(false) }
+                }
+                if try vm.hasPropertyInThrowing(descObj, key: "value") {
+                    let reqVal = try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("value"))
+                    return .bool(vm.sameValue(reqVal, vm.tempRoot(at: vIdx)))
+                }
+                return .bool(true)
+            }, name: "defineProperty", length: 3)
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom("defineProperty"), value: defPropTrap, attrs: .defaultData)
+
+            let delTrap = try registerNativeFunction({ vm, _, args in
+                let keyArg = args.count > 1 ? args[1] : .undefined
+                let (kName, isSym) = keyFromArg(vm, keyArg)
+                if isSymLike(isSym, kName) {
+                    return .bool(!(isSym && kName == tagKeyName))
+                }
+                if let ensure = ensureEvaluated { try ensure(vm) }
+                return .bool(!exportSet.contains(kName))
+            }, name: "deleteProperty", length: 2)
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom("deleteProperty"), value: delTrap, attrs: .defaultData)
+
+            let setProtoTrap = try registerNativeFunction({ _, _, args in
+                let p = args.count > 1 ? args[1] : .undefined
+                return .bool(p.isNull)
+            }, name: "setPrototypeOf", length: 2)
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom("setPrototypeOf"), value: setProtoTrap, attrs: .defaultData)
+
+            return try allocProxy(target: tempRoot(at: targetIdx), handler: tempRoot(at: handlerIdx))
+        }
+    }
+
+    func installES2025AndRuntimeBuiltins() throws {
+        try installWithRuntimeHelpers()
+        try installSuppressedErrorAndDisposableStacks()
+        try installURIFunctions()
+        try installWeakRefAndFinalizationRegistry()
+        try installDynamicImportHelpers()
+    }
+
+    // MARK: - 1. `with (obj)` Runtime Helpers
+
+    private func installWithRuntimeHelpers() throws {
+        let objAtom = internAtom("obj")
+        let prevAtom = internAtom("prev")
+        let depthAtom = internAtom("depth")
+        let unscopablesAtom = internAtom("\(JSVM.symPrefix)unscopables")
+
+        let constErrFn = try registerNativeFunction({ _, _, args in
+            let n = args.first.flatMap { _ in "constant variable" } ?? "constant variable"
+            throw VMError.jsException("TypeError: Assignment to \(n).")
+        }, name: "__ch_const_err", length: 1)
+        try defineBuiltin(.object(globalObject), name: "__ch_const_err", value: constErrFn, attrs: .builtinMethod)
+
+        // Internal TDZ sentinel for AsyncLowering hoisted lexical variables
+        let tdzSentinelPtr = try allocObjectCell(inlineCap: 1, proto: .null, oldGen: true)
+        let tdzSentinelRoot = pinOldIntrinsicRoot(.object(tdzSentinelPtr))
+        try defineBuiltin(.object(globalObject), name: "__ch_tdz_sentinel", value: .object(tdzSentinelPtr), attrs: .builtinMethod)
+        let tdzGetFn = try registerNativeFunction({ vm, _, args in
+            let val = args.count > 0 ? args[0] : .undefined
+            if val == vm.getOldIntrinsicRoot(tdzSentinelRoot) {
+                let n = args.count > 1 ? (vm.readString(args[1]) ?? "variable") : "variable"
+                throw VMError.jsException("ReferenceError: Cannot access '\(n)' before initialization")
+            }
+            return val
+        }, name: "__ch_tdz_get", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_tdz_get", value: tdzGetFn, attrs: .builtinMethod)
+
+        // ES 9.1.1.2.6 ObjectEnvironmentRecord.GetBindingValue(N, S)
+        let withGetFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let obj = args[0]
+            let nameStr = try vm.toJSString(args[1])
+            let isStrict = vm.isTruthy(args[2])
+            let oIdx = vm.pushTempRoot(obj)
+            defer { vm.popTempRoots(to: oIdx) }
+            let stillHas = try vm.hasPropertyInThrowing(vm.tempRoot(at: oIdx), key: nameStr)
+            if !stillHas {
+                if isStrict {
+                    throw VMError.jsException("ReferenceError: \(nameStr) is not defined")
+                }
+                return .undefined
+            }
+            return try vm.getPropertyThrowing(vm.tempRoot(at: oIdx), atomId: vm.internAtom(nameStr))
+        }, name: "__ch_with_get", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_with_get", value: withGetFn, attrs: .builtinMethod)
+
+        // ES 9.1.1.2.5 ObjectEnvironmentRecord.SetMutableBinding(N, V, S)
+        let withSetFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 4 else { return .undefined }
+            let obj = args[0]
+            let nameStr = try vm.toJSString(args[1])
+            let val = args[2]
+            let isStrict = vm.isTruthy(args[3])
+            let oIdx = vm.pushTempRoot(obj)
+            let vIdx = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: oIdx) }
+            let stillHas = try vm.hasPropertyInThrowing(vm.tempRoot(at: oIdx), key: nameStr)
+            if !stillHas && isStrict {
+                throw VMError.jsException("ReferenceError: \(nameStr) is not defined")
+            }
+            try vm.setProperty(vm.tempRoot(at: oIdx), atomId: vm.internAtom(nameStr), value: vm.tempRoot(at: vIdx), strict: isStrict)
+            return .undefined
+        }, name: "__ch_with_set", length: 4)
+        try defineBuiltin(.object(globalObject), name: "__ch_with_set", value: withSetFn, attrs: .builtinMethod)
+
+        // Default direct eval fallback (overridden by host/test262 runner when dynamic eval is enabled)
+        let directEvalFallback = try registerNativeFunction({ vm, _, args in
+            guard !args.isEmpty else { return .undefined }
+            let fn = args[0]
+            let callArgs = args.count > 1 ? Array(args[1...]) : []
+            return try vm.call(fn, thisVal: .undefined, args: callArgs)
+        }, name: "__ch_direct_eval", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_direct_eval", value: directEvalFallback, attrs: .builtinMethod)
+
+        let toObjFn = try registerNativeFunction({ vm, _, args in
+            let v = args.first ?? .undefined
+            return try vm.toObjectThrowing(v)
+        }, name: "__ch_to_object", length: 1)
+        try defineBuiltin(.object(globalObject), name: "__ch_to_object", value: toObjFn, attrs: .builtinMethod)
+
+        let withPushFn = try registerNativeFunction({ vm, _, args in
+            let prev = args.count > 0 ? args[0] : .undefined
+            let rawObj = args.count > 1 ? args[1] : .undefined
+            let depth = args.count > 2 ? args[2] : .number(1)
+            let mark = vm.pushTempRoot(prev)
+            let objIdx = vm.pushTempRoot(rawObj)
+            defer { vm.popTempRoots(to: mark) }
+            let boxed = try vm.toObjectThrowing(vm.tempRoot(at: objIdx))
+            let boxedIdx = vm.pushTempRoot(boxed)
+            let nodePtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+            let nodeIdx = vm.pushTempRoot(.object(nodePtr))
+            try vm.defineOwnProperty(vm.tempRoot(at: nodeIdx), atomId: objAtom, value: vm.tempRoot(at: boxedIdx), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: nodeIdx), atomId: prevAtom, value: vm.tempRoot(at: mark), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: nodeIdx), atomId: depthAtom, value: depth, attrs: .defaultData)
+            return vm.tempRoot(at: nodeIdx)
+        }, name: "__ch_with_push", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_with_push", value: withPushFn, attrs: .builtinMethod)
+
+        let withFindFn = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let curEnv = args[0]
+            let minDepth = Int(args[1].asNumber ?? 0)
+            let nameStr = try vm.toJSString(args[2])
+            let mark = vm.pushTempRoot(curEnv)
+            defer { vm.popTempRoots(to: mark) }
+
+            var curIdx = mark
+            while vm.tempRoot(at: curIdx).isObject {
+                let node = vm.tempRoot(at: curIdx)
+                let d = Int(vm.getProperty(node, atomId: depthAtom).asNumber ?? 0)
+                if d <= minDepth { break }
+                let targetObj = vm.getProperty(node, atomId: objAtom)
+                let prevNode = vm.getProperty(node, atomId: prevAtom)
+                let targetIdx = vm.pushTempRoot(targetObj)
+                let prevIdx = vm.pushTempRoot(prevNode)
+
+                let found = try vm.hasPropertyInThrowing(vm.tempRoot(at: targetIdx), key: nameStr)
+                if found {
+                    let unscopables = try vm.getPropertyThrowing(vm.tempRoot(at: targetIdx), atomId: unscopablesAtom)
+                    var blocked = false
+                    if unscopables.isObject || unscopables.isClosure {
+                        let uIdx = vm.pushTempRoot(unscopables)
+                        let flag = try vm.getPropertyThrowing(vm.tempRoot(at: uIdx), atomId: vm.internAtom(nameStr))
+                        blocked = vm.isTruthy(flag)
+                    }
+                    if !blocked {
+                        return vm.tempRoot(at: targetIdx)
+                    }
+                }
+                curIdx = prevIdx
+            }
+            return .undefined
+        }, name: "__ch_with_find", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_with_find", value: withFindFn, attrs: .builtinMethod)
+
+        let callWithThisFn = try registerNativeFunction({ vm, _, args in
+            let fn = args.count > 0 ? args[0] : .undefined
+            let thisArg = args.count > 1 ? args[1] : .undefined
+            let argsArr = args.count > 2 ? args[2] : .undefined
+            guard vm.isCallable(fn) else {
+                throw VMError.jsException("TypeError: \(try vm.toJSString(fn)) is not a function")
+            }
+            let mark = vm.pushTempRoot(fn)
+            let thisIdx = vm.pushTempRoot(thisArg)
+            let arrIdx = vm.pushTempRoot(argsArr)
+            defer { vm.popTempRoots(to: mark) }
+            var callArgs: [JSValue] = []
+            if vm.isArrayValue(vm.tempRoot(at: arrIdx)) {
+                let len = vm.getArrayLikeLength(vm.tempRoot(at: arrIdx))
+                callArgs.reserveCapacity(len)
+                for i in 0..<len {
+                    let elem = vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i)
+                    callArgs.append(elem)
+                }
+            }
+            return try vm.call(vm.tempRoot(at: mark), thisVal: vm.tempRoot(at: thisIdx), args: callArgs)
+        }, name: "__ch_call_with_this", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_call_with_this", value: callWithThisFn, attrs: .builtinMethod)
+    }
+
+    // MARK: - 2. Explicit Resource Management (SuppressedError, DisposableStack, AsyncDisposableStack, using)
+
+    private func installSuppressedErrorAndDisposableStacks() throws {
+        let baseErrorCtor = errorCtors["Error"]!
+        let symDisposeAtom = internAtom("\(JSVM.symPrefix)dispose")
+        let symAsyncDisposeAtom = internAtom("\(JSVM.symPrefix)asyncDispose")
+        let symToStringTagAtom = internAtom("\(JSVM.symPrefix)toStringTag")
+        let errorAtom = internAtom("error")
+        let suppressedAtom = internAtom("suppressed")
+
+        // SuppressedError(error, suppressed, message)
+        let supProto = try allocObjectCell(inlineCap: 6, proto: errorProto, oldGen: true)
+        let supProtoVal = JSValue.object(supProto)
+        let supCtor = try registerNativeFunction({ vm, _, args in
+            let errArg = args.count > 0 ? args[0] : .undefined
+            let supArg = args.count > 1 ? args[1] : .undefined
+            let msgArg = args.count > 2 ? args[2] : .undefined
+            let mark = vm.pushTempRoot(errArg)
+            let supIdx = vm.pushTempRoot(supArg)
+            let msgIdx = vm.pushTempRoot(msgArg)
+            defer { vm.popTempRoots(to: mark) }
+            let protoPtr = vm.errorProtos["SuppressedError"] ?? vm.errorProto
+            let errPtr = try vm.allocObjectCell(inlineCap: 6, proto: protoPtr)
+            let errIdx = vm.pushTempRoot(.object(errPtr))
+            var msgStr = ""
+            if !vm.tempRoot(at: msgIdx).isUndefined {
+                msgStr = try vm.toJSString(vm.tempRoot(at: msgIdx))
+                let msgVal = try vm.allocString(msgStr)
+                try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom("message"), value: msgVal, attrs: .builtinMethod)
+            }
+            let stackHeader = msgStr.isEmpty ? "SuppressedError" : "SuppressedError: \(msgStr)"
+            let stackVal = try vm.allocString(vm.captureStackTrace(header: stackHeader))
+            try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: vm.internAtom(JSVM.errorDataAtomName), value: stackVal, attrs: [])
+            try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: errorAtom, value: vm.tempRoot(at: mark), attrs: .builtinMethod)
+            try vm.defineOwnProperty(vm.tempRoot(at: errIdx), atomId: suppressedAtom, value: vm.tempRoot(at: supIdx), attrs: .builtinMethod)
+            return vm.tempRoot(at: errIdx)
+        }, name: "SuppressedError", length: 3, isConstructor: true, prototype: supProto)
+        if let sp = supCtor.asPtr {
+            let fid = heap.rawPtr(sp).load(as: ChCellHeader.self).extra
+            setNativeFnCustomProto(fid, baseErrorCtor)
+        }
+        try defineBuiltin(supProtoVal, name: "name", value: try allocString("SuppressedError", oldGen: true), attrs: .builtinMethod)
+        try defineBuiltin(supProtoVal, name: "message", value: try allocString("", oldGen: true), attrs: .builtinMethod)
+        try defineBuiltin(supProtoVal, name: "constructor", value: supCtor, attrs: .builtinMethod)
+        errorCtors["SuppressedError"] = supCtor
+        errorProtos["SuppressedError"] = supProto
+        try defineBuiltin(.object(globalObject), name: "SuppressedError", value: supCtor, attrs: .builtinMethod)
+
+        let supCtorRoot = pinOldIntrinsicRoot(supCtor)
+
+        func constructArr(_ vm: JSVM, _ ctor: JSValue, _ args: [JSValue]) throws -> JSValue {
+            try args.withUnsafeBufferPointer { buf in
+                try vm.constructValue(ctor, args: buf)
+            }
+        }
+
+        func makeSuppressedError(_ vm: JSVM, error newErr: JSValue, suppressed prevErr: JSValue) throws -> JSValue {
+            let mark = vm.pushTempRoot(newErr)
+            let pIdx = vm.pushTempRoot(prevErr)
+            defer { vm.popTempRoots(to: mark) }
+            let msg = try vm.allocString("An error was suppressed during disposal.")
+            let mIdx = vm.pushTempRoot(msg)
+            return try constructArr(
+                vm,
+                vm.getOldIntrinsicRoot(supCtorRoot),
+                [vm.tempRoot(at: mark), vm.tempRoot(at: pIdx), vm.tempRoot(at: mIdx)]
+            )
+        }
+
+        func extractThrownValue(_ vm: JSVM, _ err: Error) throws -> JSValue {
+            if vm.hasPendingJSException {
+                vm.hasPendingJSException = false
+                return JSValue(raw: vm.statePtr.pointee.exception)
+            }
+            if case VMError.jsException(let msg) = err {
+                return try vm.makeErrorFromExceptionMessage(msg)
+            }
+            return try vm.makeErrorFromExceptionMessage("Error: \(err)")
+        }
+
+        func pushDisposableEntry(_ vm: JSVM, stackIdx: Int, valIdx: Int, methodIdx: Int, mode: Double) throws {
+            let entryArr = try vm.allocArray(capacity: 3, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let eIdx = vm.pushTempRoot(entryArr)
+            defer { vm.popTempRoots(to: eIdx) }
+            try vm.arrayPush(arrayVal: vm.tempRoot(at: eIdx), element: vm.tempRoot(at: valIdx))
+            try vm.arrayPush(arrayVal: vm.tempRoot(at: eIdx), element: vm.tempRoot(at: methodIdx))
+            try vm.arrayPush(arrayVal: vm.tempRoot(at: eIdx), element: .number(mode))
+            try vm.arrayPush(arrayVal: vm.tempRoot(at: stackIdx), element: vm.tempRoot(at: eIdx))
+        }
+
+        // __ch_add_disposable(stack, val, isAsync) -> val
+        let addDispFn = try registerNativeFunction({ vm, _, args in
+            let stack = args.count > 0 ? args[0] : .undefined
+            let val = args.count > 1 ? args[1] : .undefined
+            let isAsync = args.count > 2 ? vm.isTruthy(args[2]) : false
+            let mark = vm.pushTempRoot(stack)
+            let valIdx = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: mark) }
+
+            let curVal = vm.tempRoot(at: valIdx)
+            if curVal.isNull || curVal.isUndefined {
+                if isAsync {
+                    let uIdx = vm.pushTempRoot(.undefined)
+                    try pushDisposableEntry(vm, stackIdx: mark, valIdx: uIdx, methodIdx: uIdx, mode: 2.0)
+                }
+                return vm.tempRoot(at: valIdx)
+            }
+            guard curVal.isObject || curVal.isClosure else {
+                throw VMError.jsException("TypeError: Disposable resource must be an object")
+            }
+
+            if !isAsync {
+                let method = try vm.getPropertyThrowing(vm.tempRoot(at: valIdx), atomId: symDisposeAtom)
+                guard vm.isCallable(method) else {
+                    throw VMError.jsException("TypeError: Object is not disposable")
+                }
+                let mIdx = vm.pushTempRoot(method)
+                try pushDisposableEntry(vm, stackIdx: mark, valIdx: valIdx, methodIdx: mIdx, mode: 0.0)
+            } else {
+                let asyncMethod = try vm.getPropertyThrowing(vm.tempRoot(at: valIdx), atomId: symAsyncDisposeAtom)
+                if !asyncMethod.isNull && !asyncMethod.isUndefined {
+                    guard vm.isCallable(asyncMethod) else {
+                        throw VMError.jsException("TypeError: Symbol.asyncDispose is not callable")
+                    }
+                    let mIdx = vm.pushTempRoot(asyncMethod)
+                    try pushDisposableEntry(vm, stackIdx: mark, valIdx: valIdx, methodIdx: mIdx, mode: 1.0)
+                } else {
+                    let syncMethod = try vm.getPropertyThrowing(vm.tempRoot(at: valIdx), atomId: symDisposeAtom)
+                    guard vm.isCallable(syncMethod) else {
+                        throw VMError.jsException("TypeError: Object is not async disposable")
+                    }
+                    let mIdx = vm.pushTempRoot(syncMethod)
+                    try pushDisposableEntry(vm, stackIdx: mark, valIdx: valIdx, methodIdx: mIdx, mode: 2.0)
+                }
+            }
+            return vm.tempRoot(at: valIdx)
+        }, name: "__ch_add_disposable", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_add_disposable", value: addDispFn, attrs: .builtinMethod)
+
+        // __ch_dispose_sync(stack, hasErr, err)
+        let disposeSyncFn = try registerNativeFunction({ vm, _, args in
+            let stack = args.count > 0 ? args[0] : .undefined
+            var hasErr = args.count > 1 ? vm.isTruthy(args[1]) : false
+            let initErr = args.count > 2 ? args[2] : .undefined
+            let mark = vm.pushTempRoot(stack)
+            let errIdx = vm.pushTempRoot(initErr)
+            defer { vm.popTempRoots(to: mark) }
+
+            let len = vm.getArrayLikeLength(vm.tempRoot(at: mark))
+            for i in stride(from: len - 1, through: 0, by: -1) {
+                let entry = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
+                let eIdx = vm.pushTempRoot(entry)
+                let val = vm.getIndexedElement(vm.tempRoot(at: eIdx), index: 0)
+                let method = vm.getIndexedElement(vm.tempRoot(at: eIdx), index: 1)
+                let vIdx = vm.pushTempRoot(val)
+                let mIdx = vm.pushTempRoot(method)
+                do {
+                    _ = try vm.call(vm.tempRoot(at: mIdx), thisVal: vm.tempRoot(at: vIdx), args: [])
+                } catch {
+                    let newErr = try extractThrownValue(vm, error)
+                    if hasErr {
+                        let combined = try makeSuppressedError(vm, error: newErr, suppressed: vm.tempRoot(at: errIdx))
+                        vm.tempRoots[errIdx] = combined
+                    } else {
+                        hasErr = true
+                        vm.tempRoots[errIdx] = newErr
+                    }
+                }
+                vm.popTempRoots(to: eIdx)
+            }
+            // Clear stack
+            if vm.isArrayValue(vm.tempRoot(at: mark)) {
+                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("length"), value: .number(0))
+            }
+            if hasErr {
+                let finalErr = vm.tempRoot(at: errIdx)
+                vm.statePtr.pointee.exception = finalErr.raw
+                vm.hasPendingJSException = true
+                let msg = (try? vm.toJSString(finalErr)) ?? "Error"
+                throw VMError.jsException(msg)
+            }
+            return .undefined
+        }, name: "__ch_dispose_sync", length: 3)
+        try defineBuiltin(.object(globalObject), name: "__ch_dispose_sync", value: disposeSyncFn, attrs: .builtinMethod)
+
+        // DisposableStack & AsyncDisposableStack
+        let dsStackAtom = internAtom("\u{E002}@@ds_stack")
+        let dsStateAtom = internAtom("\u{E002}@@ds_state") // 0 = pending, 1 = disposed
+        let dsKindAtom = internAtom("\u{E002}@@ds_kind")   // 0 = sync, 1 = async
+
+        func requireDS(_ vm: JSVM, _ thisVal: JSValue, isAsync: Bool) throws {
+            guard thisVal.isObject,
+                  let k = vm.getProperty(thisVal, atomId: dsKindAtom).asNumber,
+                  Int(k) == (isAsync ? 1 : 0) else {
+                throw VMError.jsException("TypeError: Incompatible receiver for \(isAsync ? "AsyncDisposableStack" : "DisposableStack")")
+            }
+        }
+
+        // DisposableStack
+        let dsProto = try allocObjectCell(inlineCap: 12, proto: objectProto, oldGen: true)
+        self.disposableStackProto = dsProto
+        let dsProtoVal = JSValue.object(dsProto)
+        let dsCtor = try registerNativeFunction({ _, _, _ in
+            throw VMError.jsException("TypeError: Constructor DisposableStack requires 'new'")
+        }, name: "DisposableStack", length: 0, isConstructor: true, constructor: { vm, _, _ in
+            let obj = try vm.allocObjectCell(inlineCap: 4, proto: vm.disposableStackProto)
+            let oIdx = vm.pushTempRoot(.object(obj))
+            defer { vm.popTempRoots(to: oIdx) }
+            let arr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: dsStackAtom, value: arr, attrs: [])
+            try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: dsStateAtom, value: .number(0), attrs: [.writable])
+            try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: dsKindAtom, value: .number(0), attrs: [])
+            return vm.tempRoot(at: oIdx)
+        }, prototype: dsProto)
+
+        let dsDisposedGetterImpl: NativeFunction = { vm, thisVal, _ in
+            try requireDS(vm, thisVal, isAsync: false)
+            return .bool((vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0)
+        }
+        let dsDisposedGetterFn = try registerNativeFunction(dsDisposedGetterImpl, name: "get disposed", length: 0)
+        try defineAccessorValue(on: dsProtoVal, name: "disposed", getter: dsDisposedGetterImpl, setter: nil, getterValue: dsDisposedGetterFn, attrs: [.configurable])
+
+        let dsDisposeFn = try registerNativeFunction({ vm, thisVal, _ in
+            try requireDS(vm, thisVal, isAsync: false)
+            if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 { return .undefined }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStateAtom, value: .number(1), attrs: [.writable])
+            let stack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
+            _ = try vm.call(disposeSyncFn, thisVal: .undefined, args: [stack, .bool(false), .undefined])
+            return .undefined
+        }, name: "dispose", length: 0)
+        try defineBuiltin(dsProtoVal, name: "dispose", value: dsDisposeFn, attrs: .builtinMethod)
+        try defineOwnProperty(dsProtoVal, atomId: symDisposeAtom, value: dsDisposeFn, attrs: .builtinMethod)
+
+        try defineBuiltin(dsProtoVal, name: "use", value: try registerNativeFunction({ vm, thisVal, args in
+            try requireDS(vm, thisVal, isAsync: false)
+            if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
+                throw VMError.jsException("ReferenceError: DisposableStack is already disposed")
+            }
+            let val = args.first ?? .undefined
+            let mark = vm.pushTempRoot(thisVal)
+            let vIdx = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: mark) }
+            let stack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
+            return try vm.call(addDispFn, thisVal: .undefined, args: [stack, vm.tempRoot(at: vIdx), .bool(false)])
+        }, name: "use", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(dsProtoVal, name: "adopt", value: try registerNativeFunction({ vm, thisVal, args in
+            try requireDS(vm, thisVal, isAsync: false)
+            if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
+                throw VMError.jsException("ReferenceError: DisposableStack is already disposed")
+            }
+            let val = args.count > 0 ? args[0] : .undefined
+            let onDispose = args.count > 1 ? args[1] : .undefined
+            guard vm.isCallable(onDispose) else {
+                throw VMError.jsException("TypeError: onDispose must be callable")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            let vIdx = vm.pushTempRoot(val)
+            let cbIdx = vm.pushTempRoot(onDispose)
+            defer { vm.popTempRoots(to: mark) }
+            let capturedVal = vm.pinRoot(vm.tempRoot(at: vIdx))
+            let capturedCb = vm.pinRoot(vm.tempRoot(at: cbIdx))
+            let wrapper = try vm.registerNativeFunction({ vm, _, _ in
+                _ = try vm.call(vm.getRoot(capturedCb), thisVal: .undefined, args: [vm.getRoot(capturedVal)])
+                return .undefined
+            }, name: "", length: 0)
+            let wIdx = vm.pushTempRoot(wrapper)
+            let sIdx = vm.pushTempRoot(vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom))
+            let uIdx = vm.pushTempRoot(.undefined)
+            try pushDisposableEntry(vm, stackIdx: sIdx, valIdx: uIdx, methodIdx: wIdx, mode: 0.0)
+            return vm.tempRoot(at: vIdx)
+        }, name: "adopt", length: 2), attrs: .builtinMethod)
+
+        try defineBuiltin(dsProtoVal, name: "defer", value: try registerNativeFunction({ vm, thisVal, args in
+            try requireDS(vm, thisVal, isAsync: false)
+            if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
+                throw VMError.jsException("ReferenceError: DisposableStack is already disposed")
+            }
+            let onDispose = args.first ?? .undefined
+            guard vm.isCallable(onDispose) else {
+                throw VMError.jsException("TypeError: onDispose must be callable")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            let cbIdx = vm.pushTempRoot(onDispose)
+            defer { vm.popTempRoots(to: mark) }
+            let sIdx = vm.pushTempRoot(vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom))
+            let uIdx = vm.pushTempRoot(.undefined)
+            try pushDisposableEntry(vm, stackIdx: sIdx, valIdx: uIdx, methodIdx: cbIdx, mode: 0.0)
+            return .undefined
+        }, name: "defer", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(dsProtoVal, name: "move", value: try registerNativeFunction({ vm, thisVal, _ in
+            try requireDS(vm, thisVal, isAsync: false)
+            if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
+                throw VMError.jsException("ReferenceError: DisposableStack is already disposed")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let oldStack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
+            let osIdx = vm.pushTempRoot(oldStack)
+            let newObj = try vm.allocObjectCell(inlineCap: 4, proto: vm.disposableStackProto)
+            let noIdx = vm.pushTempRoot(.object(newObj))
+            let emptyArr = try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let eaIdx = vm.pushTempRoot(emptyArr)
+            try vm.defineOwnProperty(vm.tempRoot(at: noIdx), atomId: dsStackAtom, value: vm.tempRoot(at: osIdx), attrs: [])
+            try vm.defineOwnProperty(vm.tempRoot(at: noIdx), atomId: dsStateAtom, value: .number(0), attrs: [.writable])
+            try vm.defineOwnProperty(vm.tempRoot(at: noIdx), atomId: dsKindAtom, value: .number(0), attrs: [])
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStackAtom, value: vm.tempRoot(at: eaIdx), attrs: [])
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStateAtom, value: .number(1), attrs: [.writable])
+            return vm.tempRoot(at: noIdx)
+        }, name: "move", length: 0), attrs: .builtinMethod)
+
+        try defineBuiltin(dsProtoVal, name: "constructor", value: dsCtor, attrs: .builtinMethod)
+        try defineOwnProperty(dsProtoVal, atomId: symToStringTagAtom, value: try allocString("DisposableStack", oldGen: true), attrs: [.configurable])
+        try defineBuiltin(.object(globalObject), name: "DisposableStack", value: dsCtor, attrs: .builtinMethod)
+
+        // AsyncDisposableStack
+        let adsProto = try allocObjectCell(inlineCap: 12, proto: objectProto, oldGen: true)
+        self.asyncDisposableStackProto = adsProto
+        let adsProtoVal = JSValue.object(adsProto)
+        let promiseCtor = getProperty(.object(globalObject), atomId: internAtom("Promise"))
+        let promiseCtorRoot = pinOldIntrinsicRoot(promiseCtor)
+        let promiseResolveFn = getProperty(promiseCtor, atomId: internAtom("resolve"))
+        let promiseResolveRoot = pinOldIntrinsicRoot(promiseResolveFn)
+        let promiseRejectFn = getProperty(promiseCtor, atomId: internAtom("reject"))
+        let promiseRejectRoot = pinOldIntrinsicRoot(promiseRejectFn)
+
+        let adsCtor = try registerNativeFunction({ _, _, _ in
+            throw VMError.jsException("TypeError: Constructor AsyncDisposableStack requires 'new'")
+        }, name: "AsyncDisposableStack", length: 0, isConstructor: true, constructor: { vm, _, _ in
+            let obj = try vm.allocObjectCell(inlineCap: 4, proto: vm.asyncDisposableStackProto)
+            let oIdx = vm.pushTempRoot(.object(obj))
+            defer { vm.popTempRoots(to: oIdx) }
+            let arr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: dsStackAtom, value: arr, attrs: [])
+            try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: dsStateAtom, value: .number(0), attrs: [.writable])
+            try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: dsKindAtom, value: .number(1), attrs: [])
+            return vm.tempRoot(at: oIdx)
+        }, prototype: adsProto)
+
+        let adsDisposedGetterImpl: NativeFunction = { vm, thisVal, _ in
+            try requireDS(vm, thisVal, isAsync: true)
+            return .bool((vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0)
+        }
+        let adsDisposedGetterFn = try registerNativeFunction(adsDisposedGetterImpl, name: "get disposed", length: 0)
+        try defineAccessorValue(on: adsProtoVal, name: "disposed", getter: adsDisposedGetterImpl, setter: nil, getterValue: adsDisposedGetterFn, attrs: [.configurable])
+
+        let adsDisposeAsyncFn = try registerNativeFunction({ vm, thisVal, _ in
+            do {
+                try requireDS(vm, thisVal, isAsync: true)
+            } catch {
+                let errVal = try extractThrownValue(vm, error)
+                return try vm.call(vm.getOldIntrinsicRoot(promiseRejectRoot), thisVal: vm.getOldIntrinsicRoot(promiseCtorRoot), args: [errVal])
+            }
+            if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
+                return try vm.call(vm.getOldIntrinsicRoot(promiseResolveRoot), thisVal: vm.getOldIntrinsicRoot(promiseCtorRoot), args: [.undefined])
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStateAtom, value: .number(1), attrs: [.writable])
+            let stack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
+            let sIdx = vm.pushTempRoot(stack)
+            // Chain async disposals sequentially in LIFO order via Promise.then
+            let len = vm.getArrayLikeLength(vm.tempRoot(at: sIdx))
+            var entries: [(val: HostRoot, method: HostRoot, mode: Int)] = []
+            for i in stride(from: len - 1, through: 0, by: -1) {
+                let entry = vm.getIndexedElement(vm.tempRoot(at: sIdx), index: i)
+                let eIdx = vm.pushTempRoot(entry)
+                let v = vm.getIndexedElement(vm.tempRoot(at: eIdx), index: 0)
+                let m = vm.getIndexedElement(vm.tempRoot(at: eIdx), index: 1)
+                let md = Int(vm.getIndexedElement(vm.tempRoot(at: eIdx), index: 2).asNumber ?? 0)
+                entries.append((vm.pinRoot(v), vm.pinRoot(m), md))
+                vm.popTempRoots(to: eIdx)
+            }
+            if let sp = vm.tempRoot(at: sIdx).asPtr, vm.isArrayValue(vm.tempRoot(at: sIdx)) {
+                _ = sp
+                try vm.setProperty(vm.tempRoot(at: sIdx), atomId: vm.internAtom("length"), value: .number(0))
+            }
+            if entries.isEmpty {
+                return try vm.call(vm.getOldIntrinsicRoot(promiseResolveRoot), thisVal: vm.getOldIntrinsicRoot(promiseCtorRoot), args: [.undefined])
+            }
+
+            final class AsyncDispRunner {
+                var idx = 0
+                var hasErr = false
+                var errRoot: HostRoot? = nil
+                let entries: [(val: HostRoot, method: HostRoot, mode: Int)]
+                var resolveRoot: HostRoot? = nil
+                var rejectRoot: HostRoot? = nil
+                init(_ entries: [(val: HostRoot, method: HostRoot, mode: Int)]) { self.entries = entries }
+            }
+            let runner = AsyncDispRunner(entries)
+            let execFn = try vm.registerNativeFunction({ vm, _, pArgs in
+                let resFn = pArgs.count > 0 ? pArgs[0] : .undefined
+                let rejFn = pArgs.count > 1 ? pArgs[1] : .undefined
+                runner.resolveRoot = vm.pinRoot(resFn)
+                runner.rejectRoot = vm.pinRoot(rejFn)
+
+                func step(_ vm: JSVM) throws {
+                    if runner.idx >= runner.entries.count {
+                        for e in runner.entries {
+                            vm.unpinRoot(e.val)
+                            vm.unpinRoot(e.method)
+                        }
+                        let res = runner.resolveRoot.map { vm.getRoot($0) } ?? .undefined
+                        let rej = runner.rejectRoot.map { vm.getRoot($0) } ?? .undefined
+                        if let rr = runner.resolveRoot { vm.unpinRoot(rr); runner.resolveRoot = nil }
+                        if let rj = runner.rejectRoot { vm.unpinRoot(rj); runner.rejectRoot = nil }
+                        if runner.hasErr, let er = runner.errRoot {
+                            let ev = vm.getRoot(er)
+                            vm.unpinRoot(er); runner.errRoot = nil
+                            _ = try vm.call(rej, thisVal: .undefined, args: [ev])
+                        } else {
+                            _ = try vm.call(res, thisVal: .undefined, args: [.undefined])
+                        }
+                        return
+                    }
+                    let e = runner.entries[runner.idx]
+                    runner.idx += 1
+                    func recordError(_ vm: JSVM, _ newErr: JSValue) throws {
+                        if runner.hasErr, let prevRoot = runner.errRoot {
+                            let prev = vm.getRoot(prevRoot)
+                            let combined = try makeSuppressedError(vm, error: newErr, suppressed: prev)
+                            vm.unpinRoot(prevRoot)
+                            runner.errRoot = vm.pinRoot(combined)
+                        } else {
+                            runner.hasErr = true
+                            runner.errRoot = vm.pinRoot(newErr)
+                        }
+                    }
+                    var awaitedVal: JSValue = .undefined
+                    do {
+                        let m = vm.getRoot(e.method)
+                        let v = vm.getRoot(e.val)
+                        if !m.isUndefined {
+                            let r = try vm.call(m, thisVal: v, args: [])
+                            if e.mode == 1 { awaitedVal = r }
+                        }
+                    } catch {
+                        let ev = try extractThrownValue(vm, error)
+                        try recordError(vm, ev)
+                        try step(vm)
+                        return
+                    }
+                    let avIdx = vm.pushTempRoot(awaitedVal)
+                    defer { vm.popTempRoots(to: avIdx) }
+                    let p = try vm.call(vm.getOldIntrinsicRoot(promiseResolveRoot), thisVal: vm.getOldIntrinsicRoot(promiseCtorRoot), args: [vm.tempRoot(at: avIdx)])
+                    let pIdx = vm.pushTempRoot(p)
+                    let onOk = try vm.registerNativeFunction({ vm, _, _ in
+                        try step(vm)
+                        return .undefined
+                    }, name: "", length: 1)
+                    let okIdx = vm.pushTempRoot(onOk)
+                    let onErr = try vm.registerNativeFunction({ vm, _, rArgs in
+                        let reason = rArgs.first ?? .undefined
+                        try recordError(vm, reason)
+                        try step(vm)
+                        return .undefined
+                    }, name: "", length: 1)
+                    let erIdx = vm.pushTempRoot(onErr)
+                    let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: vm.internAtom("then"))
+                    _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: pIdx), args: [vm.tempRoot(at: okIdx), vm.tempRoot(at: erIdx)])
+                }
+
+                try step(vm)
+                return .undefined
+            }, name: "", length: 2)
+            let exIdx = vm.pushTempRoot(execFn)
+            return try constructArr(vm, vm.getOldIntrinsicRoot(promiseCtorRoot), [vm.tempRoot(at: exIdx)])
+        }, name: "disposeAsync", length: 0)
+        try defineBuiltin(adsProtoVal, name: "disposeAsync", value: adsDisposeAsyncFn, attrs: .builtinMethod)
+        try defineOwnProperty(adsProtoVal, atomId: symAsyncDisposeAtom, value: adsDisposeAsyncFn, attrs: .builtinMethod)
+
+        try defineBuiltin(adsProtoVal, name: "use", value: try registerNativeFunction({ vm, thisVal, args in
+            try requireDS(vm, thisVal, isAsync: true)
+            if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
+                throw VMError.jsException("ReferenceError: AsyncDisposableStack is already disposed")
+            }
+            let val = args.first ?? .undefined
+            let mark = vm.pushTempRoot(thisVal)
+            let vIdx = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: mark) }
+            let stack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
+            return try vm.call(addDispFn, thisVal: .undefined, args: [stack, vm.tempRoot(at: vIdx), .bool(true)])
+        }, name: "use", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(adsProtoVal, name: "adopt", value: try registerNativeFunction({ vm, thisVal, args in
+            try requireDS(vm, thisVal, isAsync: true)
+            if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
+                throw VMError.jsException("ReferenceError: AsyncDisposableStack is already disposed")
+            }
+            let val = args.count > 0 ? args[0] : .undefined
+            let onDispose = args.count > 1 ? args[1] : .undefined
+            guard vm.isCallable(onDispose) else {
+                throw VMError.jsException("TypeError: onDisposeAsync must be callable")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            let vIdx = vm.pushTempRoot(val)
+            let cbIdx = vm.pushTempRoot(onDispose)
+            defer { vm.popTempRoots(to: mark) }
+            let capturedVal = vm.pinRoot(vm.tempRoot(at: vIdx))
+            let capturedCb = vm.pinRoot(vm.tempRoot(at: cbIdx))
+            let wrapper = try vm.registerNativeFunction({ vm, _, _ in
+                return try vm.call(vm.getRoot(capturedCb), thisVal: .undefined, args: [vm.getRoot(capturedVal)])
+            }, name: "", length: 0)
+            let wIdx = vm.pushTempRoot(wrapper)
+            let sIdx = vm.pushTempRoot(vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom))
+            let uIdx = vm.pushTempRoot(.undefined)
+            try pushDisposableEntry(vm, stackIdx: sIdx, valIdx: uIdx, methodIdx: wIdx, mode: 1.0)
+            return vm.tempRoot(at: vIdx)
+        }, name: "adopt", length: 2), attrs: .builtinMethod)
+
+        try defineBuiltin(adsProtoVal, name: "defer", value: try registerNativeFunction({ vm, thisVal, args in
+            try requireDS(vm, thisVal, isAsync: true)
+            if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
+                throw VMError.jsException("ReferenceError: AsyncDisposableStack is already disposed")
+            }
+            let onDispose = args.first ?? .undefined
+            guard vm.isCallable(onDispose) else {
+                throw VMError.jsException("TypeError: onDisposeAsync must be callable")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            let cbIdx = vm.pushTempRoot(onDispose)
+            defer { vm.popTempRoots(to: mark) }
+            let sIdx = vm.pushTempRoot(vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom))
+            let uIdx = vm.pushTempRoot(.undefined)
+            try pushDisposableEntry(vm, stackIdx: sIdx, valIdx: uIdx, methodIdx: cbIdx, mode: 1.0)
+            return .undefined
+        }, name: "defer", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(adsProtoVal, name: "move", value: try registerNativeFunction({ vm, thisVal, _ in
+            try requireDS(vm, thisVal, isAsync: true)
+            if (vm.getProperty(thisVal, atomId: dsStateAtom).asNumber ?? 0) != 0 {
+                throw VMError.jsException("ReferenceError: AsyncDisposableStack is already disposed")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let oldStack = vm.getProperty(vm.tempRoot(at: mark), atomId: dsStackAtom)
+            let osIdx = vm.pushTempRoot(oldStack)
+            let newObj = try vm.allocObjectCell(inlineCap: 4, proto: vm.asyncDisposableStackProto)
+            let noIdx = vm.pushTempRoot(.object(newObj))
+            let emptyArr = try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let eaIdx = vm.pushTempRoot(emptyArr)
+            try vm.defineOwnProperty(vm.tempRoot(at: noIdx), atomId: dsStackAtom, value: vm.tempRoot(at: osIdx), attrs: [])
+            try vm.defineOwnProperty(vm.tempRoot(at: noIdx), atomId: dsStateAtom, value: .number(0), attrs: [.writable])
+            try vm.defineOwnProperty(vm.tempRoot(at: noIdx), atomId: dsKindAtom, value: .number(1), attrs: [])
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStackAtom, value: vm.tempRoot(at: eaIdx), attrs: [])
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: dsStateAtom, value: .number(1), attrs: [.writable])
+            return vm.tempRoot(at: noIdx)
+        }, name: "move", length: 0), attrs: .builtinMethod)
+
+        try defineBuiltin(adsProtoVal, name: "constructor", value: adsCtor, attrs: .builtinMethod)
+        try defineOwnProperty(adsProtoVal, atomId: symToStringTagAtom, value: try allocString("AsyncDisposableStack", oldGen: true), attrs: [.configurable])
+        try defineBuiltin(.object(globalObject), name: "AsyncDisposableStack", value: adsCtor, attrs: .builtinMethod)
+    }
+
+    // MARK: - 3. URI Encoding & Decoding (ECMA-262 19.2.6)
+
+    private func installURIFunctions() throws {
+        func isURIUnescaped(_ c: UInt16, keepReserved: Bool) -> Bool {
+            if (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) {
+                return true
+            }
+            switch c {
+            case 0x2D, 0x5F, 0x2E, 0x21, 0x7E, 0x2A, 0x27, 0x28, 0x29: // - _ . ! ~ * ' ( )
+                return true
+            case 0x3B, 0x2F, 0x3F, 0x3A, 0x40, 0x26, 0x3D, 0x2B, 0x24, 0x2C, 0x23: // ; / ? : @ & = + $ , #
+                return keepReserved
+            default:
+                return false
+            }
+        }
+
+        let hexDigits: [UInt8] = Array("0123456789ABCDEF".utf8)
+
+        func encodeURIStr(_ units: [UInt16], keepReserved: Bool) throws -> String {
+            var out: [UInt8] = []
+            out.reserveCapacity(units.count)
+            var k = 0
+            let len = units.count
+            while k < len {
+                let c = units[k]
+                if isURIUnescaped(c, keepReserved: keepReserved) {
+                    out.append(UInt8(c))
+                    k += 1
+                    continue
+                }
+                if c >= 0xDC00 && c <= 0xDFFF {
+                    throw VMError.jsException("URIError: URI malformed")
+                }
+                var cp: UInt32 = UInt32(c)
+                if c >= 0xD800 && c <= 0xDBFF {
+                    k += 1
+                    if k >= len { throw VMError.jsException("URIError: URI malformed") }
+                    let lo = units[k]
+                    if lo < 0xDC00 || lo > 0xDFFF {
+                        throw VMError.jsException("URIError: URI malformed")
+                    }
+                    cp = 0x10000 + ((UInt32(c) - 0xD800) << 10) + (UInt32(lo) - 0xDC00)
+                }
+                // Encode cp to UTF-8 bytes and percent-escape each byte
+                var utf8Bytes: [UInt8] = []
+                if cp < 0x80 {
+                    utf8Bytes.append(UInt8(cp))
+                } else if cp < 0x800 {
+                    utf8Bytes.append(UInt8(0xC0 | (cp >> 6)))
+                    utf8Bytes.append(UInt8(0x80 | (cp & 0x3F)))
+                } else if cp < 0x10000 {
+                    utf8Bytes.append(UInt8(0xE0 | (cp >> 12)))
+                    utf8Bytes.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+                    utf8Bytes.append(UInt8(0x80 | (cp & 0x3F)))
+                } else {
+                    utf8Bytes.append(UInt8(0xF0 | (cp >> 18)))
+                    utf8Bytes.append(UInt8(0x80 | ((cp >> 12) & 0x3F)))
+                    utf8Bytes.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+                    utf8Bytes.append(UInt8(0x80 | (cp & 0x3F)))
+                }
+                for b in utf8Bytes {
+                    out.append(0x25) // '%'
+                    out.append(hexDigits[Int(b >> 4)])
+                    out.append(hexDigits[Int(b & 0xF)])
+                }
+                k += 1
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
+
+        func hexVal(_ u: UInt16) -> UInt8? {
+            if u >= 0x30 && u <= 0x39 { return UInt8(u - 0x30) }
+            if u >= 0x41 && u <= 0x46 { return UInt8(u - 0x41 + 10) }
+            if u >= 0x61 && u <= 0x66 { return UInt8(u - 0x61 + 10) }
+            return nil
+        }
+
+        func isURIReservedOrHash(_ c: UInt8) -> Bool {
+            switch c {
+            case 0x3B, 0x2F, 0x3F, 0x3A, 0x40, 0x26, 0x3D, 0x2B, 0x24, 0x2C, 0x23:
+                return true
+            default:
+                return false
+            }
+        }
+
+        func decodeURIStr(_ units: [UInt16], preserveReserved: Bool) throws -> [UInt16] {
+            var out: [UInt16] = []
+            out.reserveCapacity(units.count)
+            var k = 0
+            let len = units.count
+            while k < len {
+                let c = units[k]
+                if c != 0x25 { // '%'
+                    out.append(c)
+                    k += 1
+                    continue
+                }
+                let start = k
+                if k + 2 >= len { throw VMError.jsException("URIError: URI malformed") }
+                guard let h1 = hexVal(units[k + 1]), let h2 = hexVal(units[k + 2]) else {
+                    throw VMError.jsException("URIError: URI malformed")
+                }
+                let b0 = (h1 << 4) | h2
+                k += 3
+                if (b0 & 0x80) == 0 {
+                    if preserveReserved && isURIReservedOrHash(b0) {
+                        for j in start..<k { out.append(units[j]) }
+                    } else {
+                        out.append(UInt16(b0))
+                    }
+                    continue
+                }
+                let n: Int
+                var cp: UInt32
+                if (b0 & 0xE0) == 0xC0 {
+                    n = 2; cp = UInt32(b0 & 0x1F)
+                } else if (b0 & 0xF0) == 0xE0 {
+                    n = 3; cp = UInt32(b0 & 0x0F)
+                } else if (b0 & 0xF8) == 0xF0 {
+                    n = 4; cp = UInt32(b0 & 0x07)
+                } else {
+                    throw VMError.jsException("URIError: URI malformed")
+                }
+                if k + 3 * (n - 1) > len { throw VMError.jsException("URIError: URI malformed") }
+                for _ in 1..<n {
+                    if units[k] != 0x25 { throw VMError.jsException("URIError: URI malformed") }
+                    guard let ch1 = hexVal(units[k + 1]), let ch2 = hexVal(units[k + 2]) else {
+                        throw VMError.jsException("URIError: URI malformed")
+                    }
+                    let bx = (ch1 << 4) | ch2
+                    if (bx & 0xC0) != 0x80 { throw VMError.jsException("URIError: URI malformed") }
+                    cp = (cp << 6) | UInt32(bx & 0x3F)
+                    k += 3
+                }
+                // Reject overlong encodings, UTF-16 surrogates, and > U+10FFFF
+                if (n == 2 && cp < 0x80) || (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) ||
+                   (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
+                    throw VMError.jsException("URIError: URI malformed")
+                }
+                if cp < 0x10000 {
+                    out.append(UInt16(cp))
+                } else {
+                    let u = cp - 0x10000
+                    out.append(UInt16(0xD800 + (u >> 10)))
+                    out.append(UInt16(0xDC00 + (u & 0x3FF)))
+                }
+            }
+            return out
+        }
+
+        try defineBuiltin(.object(globalObject), name: "encodeURI", value: try registerNativeFunction({ vm, _, args in
+            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
+            let encoded = try encodeURIStr(units, keepReserved: true)
+            return try vm.allocString(encoded)
+        }, name: "encodeURI", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(.object(globalObject), name: "encodeURIComponent", value: try registerNativeFunction({ vm, _, args in
+            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
+            let encoded = try encodeURIStr(units, keepReserved: false)
+            return try vm.allocString(encoded)
+        }, name: "encodeURIComponent", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(.object(globalObject), name: "decodeURI", value: try registerNativeFunction({ vm, _, args in
+            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
+            let decoded = try decodeURIStr(units, preserveReserved: true)
+            return try vm.allocStringFromUTF16Slice(decoded, start: 0, end: decoded.count)
+        }, name: "decodeURI", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(.object(globalObject), name: "decodeURIComponent", value: try registerNativeFunction({ vm, _, args in
+            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
+            let decoded = try decodeURIStr(units, preserveReserved: false)
+            return try vm.allocStringFromUTF16Slice(decoded, start: 0, end: decoded.count)
+        }, name: "decodeURIComponent", length: 1), attrs: .builtinMethod)
+    }
+
+    // MARK: - 4. WeakRef & FinalizationRegistry (GC-Integrated)
+
+    private func installWeakRefAndFinalizationRegistry() throws {
+        let cidAtom = internAtom(JSVM.collectionIdAtomName)
+        let symToStringTagAtom = internAtom("\(JSVM.symPrefix)toStringTag")
+
+        func canBeHeldWeakly(_ vm: JSVM, _ val: JSValue) -> (HeapPtr32, UInt64)? {
+            if val.isObject, let p = val.asPtr, !p.isNull { return (p, CH_PTAG_OBJECT) }
+            if val.isClosure, let p = val.asPtr, !p.isNull { return (p, CH_PTAG_CLOSURE) }
+            if val.isCell, vm.isSymbolValue(val), vm.symbolKeyFor(val) == nil, let p = val.asPtr, !p.isNull {
+                return (p, CH_PTAG_CELL)
+            }
+            return nil
+        }
+
+        // WeakRef
+        let wrProto = try allocObjectCell(inlineCap: 6, proto: objectProto, oldGen: true)
+        self.weakRefProto = wrProto
+        let wrProtoVal = JSValue.object(wrProto)
+        let wrCtor = try registerNativeFunction({ _, _, _ in
+            throw VMError.jsException("TypeError: Constructor WeakRef requires 'new'")
+        }, name: "WeakRef", length: 1, isConstructor: true, constructor: { vm, _, args in
+            let target = args.first ?? .undefined
+            guard canBeHeldWeakly(vm, target) != nil else {
+                throw VMError.jsException("TypeError: Invalid value used as WeakRef target")
+            }
+            let tIdx = vm.pushTempRoot(target)
+            defer { vm.popTempRoots(to: tIdx) }
+            let obj = try vm.allocObjectCell(inlineCap: 2, proto: vm.weakRefProto)
+            let oIdx = vm.pushTempRoot(.object(obj))
+            let id = vm.nextCollectionId
+            vm.nextCollectionId &+= 1
+            try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
+            guard let (tp, tt) = canBeHeldWeakly(vm, vm.tempRoot(at: tIdx)),
+                  let op = vm.tempRoot(at: oIdx).asPtr else {
+                throw VMError.jsException("TypeError: Invalid WeakRef target")
+            }
+            vm.weakRefBackings[id] = JSWeakRefBacking(ownerPtr: op, targetPtr: tp, targetTag: tt, isCleared: false)
+            vm.keptAliveValues.append(vm.tempRoot(at: tIdx))
+            return vm.tempRoot(at: oIdx)
+        }, prototype: wrProto)
+
+        try defineBuiltin(wrProtoVal, name: "deref", value: try registerNativeFunction({ vm, thisVal, _ in
+            guard thisVal.isObject,
+                  let idNum = vm.getProperty(thisVal, atomId: cidAtom).asNumber,
+                  let b = vm.weakRefBackings[UInt32(idNum)] else {
+                throw VMError.jsException("TypeError: WeakRef.prototype.deref called on incompatible receiver")
+            }
+            if b.isCleared || b.targetPtr.isNull { return .undefined }
+            let v = JSValue(raw: b.targetTag | UInt64(b.targetPtr.raw))
+            vm.keptAliveValues.append(v)
+            return v
+        }, name: "deref", length: 0), attrs: .builtinMethod)
+
+        try defineBuiltin(wrProtoVal, name: "constructor", value: wrCtor, attrs: .builtinMethod)
+        try defineOwnProperty(wrProtoVal, atomId: symToStringTagAtom, value: try allocString("WeakRef", oldGen: true), attrs: [.configurable])
+        try defineBuiltin(.object(globalObject), name: "WeakRef", value: wrCtor, attrs: .builtinMethod)
+
+        // FinalizationRegistry
+        let frProto = try allocObjectCell(inlineCap: 8, proto: objectProto, oldGen: true)
+        self.finalizationRegistryProto = frProto
+        let frProtoVal = JSValue.object(frProto)
+        let frCtor = try registerNativeFunction({ _, _, _ in
+            throw VMError.jsException("TypeError: Constructor FinalizationRegistry requires 'new'")
+        }, name: "FinalizationRegistry", length: 1, isConstructor: true, constructor: { vm, _, args in
+            let cb = args.first ?? .undefined
+            guard vm.isCallable(cb) else {
+                throw VMError.jsException("TypeError: FinalizationRegistry cleanup callback must be callable")
+            }
+            let cbIdx = vm.pushTempRoot(cb)
+            defer { vm.popTempRoots(to: cbIdx) }
+            let obj = try vm.allocObjectCell(inlineCap: 2, proto: vm.finalizationRegistryProto)
+            let oIdx = vm.pushTempRoot(.object(obj))
+            let id = vm.nextCollectionId
+            vm.nextCollectionId &+= 1
+            try vm.defineOwnProperty(vm.tempRoot(at: oIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
+            guard let op = vm.tempRoot(at: oIdx).asPtr else { return vm.tempRoot(at: oIdx) }
+            vm.finalizationRegistryBackings[id] = JSFinalizationRegistryBacking(
+                ownerPtr: op,
+                cleanupCallback: vm.tempRoot(at: cbIdx),
+                cells: []
+            )
+            return vm.tempRoot(at: oIdx)
+        }, prototype: frProto)
+
+        try defineBuiltin(frProtoVal, name: "register", value: try registerNativeFunction({ vm, thisVal, args in
+            guard thisVal.isObject,
+                  let idNum = vm.getProperty(thisVal, atomId: cidAtom).asNumber,
+                  var b = vm.finalizationRegistryBackings[UInt32(idNum)] else {
+                throw VMError.jsException("TypeError: FinalizationRegistry.prototype.register called on incompatible receiver")
+            }
+            let target = args.count > 0 ? args[0] : .undefined
+            let heldValue = args.count > 1 ? args[1] : .undefined
+            let unregToken = args.count > 2 ? args[2] : .undefined
+            guard let (tp, tt) = canBeHeldWeakly(vm, target) else {
+                throw VMError.jsException("TypeError: Invalid target for FinalizationRegistry.prototype.register")
+            }
+            if vm.sameValue(target, heldValue) {
+                throw VMError.jsException("TypeError: target and holdings must not be the same")
+            }
+            var up: HeapPtr32? = nil
+            var ut: UInt64 = 0
+            if !unregToken.isUndefined {
+                guard let (p, t) = canBeHeldWeakly(vm, unregToken) else {
+                    throw VMError.jsException("TypeError: Invalid unregisterToken for FinalizationRegistry.prototype.register")
+                }
+                up = p; ut = t
+            }
+            b.cells.append(JSFinalizationCell(targetPtr: tp, targetTag: tt, heldValue: heldValue, unregisterPtr: up, unregisterTag: ut))
+            vm.finalizationRegistryBackings[UInt32(idNum)] = b
+            return .undefined
+        }, name: "register", length: 2), attrs: .builtinMethod)
+
+        try defineBuiltin(frProtoVal, name: "unregister", value: try registerNativeFunction({ vm, thisVal, args in
+            guard thisVal.isObject,
+                  let idNum = vm.getProperty(thisVal, atomId: cidAtom).asNumber,
+                  var b = vm.finalizationRegistryBackings[UInt32(idNum)] else {
+                throw VMError.jsException("TypeError: FinalizationRegistry.prototype.unregister called on incompatible receiver")
+            }
+            let token = args.first ?? .undefined
+            guard let (up, ut) = canBeHeldWeakly(vm, token) else {
+                throw VMError.jsException("TypeError: Invalid unregisterToken for FinalizationRegistry.prototype.unregister")
+            }
+            var removed = false
+            b.cells.removeAll { c in
+                if c.unregisterPtr == up && c.unregisterTag == ut {
+                    removed = true
+                    return true
+                }
+                return false
+            }
+            vm.finalizationRegistryBackings[UInt32(idNum)] = b
+            return .bool(removed)
+        }, name: "unregister", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(frProtoVal, name: "constructor", value: frCtor, attrs: .builtinMethod)
+        try defineOwnProperty(frProtoVal, atomId: symToStringTagAtom, value: try allocString("FinalizationRegistry", oldGen: true), attrs: [.configurable])
+        try defineBuiltin(.object(globalObject), name: "FinalizationRegistry", value: frCtor, attrs: .builtinMethod)
+    }
+
+    // MARK: - 5. Dynamic `import()` & `import.meta`
+
+    private func installDynamicImportHelpers() throws {
+        let promiseCtor = getProperty(.object(globalObject), atomId: internAtom("Promise"))
+        let promiseCtorRoot = pinOldIntrinsicRoot(promiseCtor)
+        let withAtom = internAtom("with")
+
+        func extractThrown(_ vm: JSVM, _ err: Error) throws -> JSValue {
+            if vm.hasPendingJSException {
+                vm.hasPendingJSException = false
+                return JSValue(raw: vm.statePtr.pointee.exception)
+            }
+            if case VMError.jsException(let msg) = err {
+                return try vm.makeErrorFromExceptionMessage(msg)
+            }
+            return try vm.makeErrorFromExceptionMessage("Error: \(err)")
+        }
+
+        // __ch_import_meta(moduleName) -> ordinary object distinct per module
+        let importMetaFn = try registerNativeFunction({ vm, _, args in
+            let modName = args.first.flatMap { vm.readString($0) } ?? "<module>"
+            if let existing = vm.moduleImportMetas[modName] {
+                return existing
+            }
+            let metaPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+            let metaVal = JSValue.object(metaPtr)
+            vm.moduleImportMetas[modName] = metaVal
+            return metaVal
+        }, name: "__ch_import_meta", length: 1)
+        try defineBuiltin(.object(globalObject), name: "__ch_import_meta", value: importMetaFn, attrs: .builtinMethod)
+
+        // __ch_dynamic_import(specifier, options, hasOptions, phase, referrer) -> new Promise
+        let dynImportFn = try registerNativeFunction({ vm, _, args in
+            let specVal = args.count > 0 ? args[0] : .undefined
+            let optVal = args.count > 1 ? args[1] : .undefined
+            let hasOptions = args.count > 2 ? vm.isTruthy(args[2]) : false
+            let phase = (args.count > 3 ? vm.readString(args[3]) : nil) ?? "eval"
+            let referrer = (args.count > 4 ? vm.readString(args[4]) : nil) ?? "<main>"
+
+            let mark = vm.pushTempRoot(specVal)
+            let optIdx = vm.pushTempRoot(optVal)
+            defer { vm.popTempRoots(to: mark) }
+
+            let specPin = vm.pinRoot(vm.tempRoot(at: mark))
+            let optPin = vm.pinRoot(vm.tempRoot(at: optIdx))
+
+            let execFn = try vm.registerNativeFunction({ vm, _, pArgs in
+                defer {
+                    vm.unpinRoot(specPin)
+                    vm.unpinRoot(optPin)
+                }
+                let resolveFn = pArgs.count > 0 ? pArgs[0] : .undefined
+                let rejectFn = pArgs.count > 1 ? pArgs[1] : .undefined
+                let rMark = vm.pushTempRoot(resolveFn)
+                let rejIdx = vm.pushTempRoot(rejectFn)
+                defer { vm.popTempRoots(to: rMark) }
+
+                do {
+                    let specStr = try vm.toJSString(vm.getRoot(specPin))
+                    let curOpt = vm.getRoot(optPin)
+                    if hasOptions && !curOpt.isUndefined {
+                        guard curOpt.isObject || curOpt.isClosure else {
+                            throw VMError.jsException("TypeError: import() options must be an object")
+                        }
+                        let withVal = try vm.getPropertyThrowing(curOpt, atomId: withAtom)
+                        if !withVal.isUndefined {
+                            guard withVal.isObject || withVal.isClosure else {
+                                throw VMError.jsException("TypeError: import() options.with must be an object")
+                            }
+                            let wIdx = vm.pushTempRoot(withVal)
+                            let keysArr = try vm.ownPropertyNamesArray(vm.tempRoot(at: wIdx), onlyEnumerable: true)
+                            let kIdx = vm.pushTempRoot(keysArr)
+                            let kLen = vm.getArrayLikeLength(vm.tempRoot(at: kIdx))
+                            for i in 0..<kLen {
+                                let kVal = vm.getIndexedElement(vm.tempRoot(at: kIdx), index: i)
+                                if let k = vm.readString(kVal) {
+                                    let v = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: vm.internAtom(k))
+                                    guard v.isString else {
+                                        throw VMError.jsException("TypeError: import attribute value must be a string")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    guard let handler = vm.dynamicImportHandler else {
+                        throw VMError.jsException("TypeError: Dynamic import is not configured on this VM")
+                    }
+                    let nsOrPromise = try handler(vm, referrer, specStr, curOpt, phase)
+                    let nsIdx = vm.pushTempRoot(nsOrPromise)
+                    _ = try vm.call(vm.tempRoot(at: rMark), thisVal: .undefined, args: [vm.tempRoot(at: nsIdx)])
+                } catch {
+                    let errVal = try extractThrown(vm, error)
+                    let eIdx = vm.pushTempRoot(errVal)
+                    _ = try vm.call(vm.tempRoot(at: rejIdx), thisVal: .undefined, args: [vm.tempRoot(at: eIdx)])
+                }
+                return .undefined
+            }, name: "", length: 2)
+            let exIdx = vm.pushTempRoot(execFn)
+            let pArgs = [vm.tempRoot(at: exIdx)]
+            return try pArgs.withUnsafeBufferPointer { buf in
+                try vm.constructValue(vm.getOldIntrinsicRoot(promiseCtorRoot), args: buf)
+            }
+        }, name: "__ch_dynamic_import", length: 5)
+        try defineBuiltin(.object(globalObject), name: "__ch_dynamic_import", value: dynImportFn, attrs: .builtinMethod)
+    }
+
+    public func allocSVArray(capacity: Int = 4) throws -> JSValue {
+        try allocArray(capacity: capacity, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+    }
+
+    public func ownEnumerableKeys(_ obj: JSValue) throws -> [String] {
+        let keysArr = try ownPropertyNamesArray(obj, onlyEnumerable: true)
+        let kIdx = pushTempRoot(keysArr)
+        defer { popTempRoots(to: kIdx) }
+        let kLen = getArrayLikeLength(tempRoot(at: kIdx))
+        var out: [String] = []
+        out.reserveCapacity(kLen)
+        for i in 0..<kLen {
+            let kv = getIndexedElement(tempRoot(at: kIdx), index: i)
+            if let s = readString(kv) {
+                out.append(s)
+            }
+        }
+        return out
+    }
+}

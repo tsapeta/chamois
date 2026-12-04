@@ -206,6 +206,7 @@ L_load_imm: {
     if (k == 1) v = CH_ETAG_NULL;
     else if (k == 2) v = CH_ETAG_FALSE;
     else if (k == 3) v = CH_ETAG_TRUE;
+    else if (k == 4) v = CH_ETAG_EMPTY;
     regs[a] = v;
     DISPATCH();
 }
@@ -932,6 +933,11 @@ L_load_cell: {
     uint32_t off = ch_as_ptr(regs[B_OF(w)]);
     uint32_t sv;
     memcpy(&sv, vm->cageBase + off + offsetof(ChUpvalCell, slot), 4);
+    if (__builtin_expect(sv == CH_SV_EMPTY, 0)) {
+        uint64_t out = CH_ETAG_UNDEFINED;
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_LOAD_CELL, CH_ETAG_EMPTY, CH_ETAG_EMPTY, &out));
+    }
     regs[A_OF(w)] = ch_unpack_sv(vm->cageBase, sv);
     DISPATCH();
 }
@@ -939,6 +945,16 @@ L_load_cell: {
 L_store_cell: {
     uint64_t cellVal = regs[A_OF(w)];
     uint64_t val = regs[B_OF(w)];
+    uint8_t checkTdz = C_OF(w);
+    if (checkTdz) {
+        uint32_t prevSv;
+        memcpy(&prevSv, vm->cageBase + ch_as_ptr(cellVal) + offsetof(ChUpvalCell, slot), 4);
+        if (__builtin_expect(prevSv == CH_SV_EMPTY, 0)) {
+            uint64_t out = CH_ETAG_UNDEFINED;
+            ch_sync_before_slow(vm, fp, ip);
+            HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_LOAD_CELL, CH_ETAG_EMPTY, CH_ETAG_EMPTY, &out));
+        }
+    }
     uint32_t sv;
     if (!ch_try_pack_sv_fast(vm, val, &sv)) {
         ch_sync_before_slow(vm, fp, ip);

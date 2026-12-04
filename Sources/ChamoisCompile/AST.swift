@@ -18,7 +18,19 @@ public enum AssignOp: Equatable, Sendable {
 }
 
 public enum VarDeclKind: Equatable, Sendable {
-    case varKind, letKind, constKind
+    case varKind, letKind, constKind, usingKind, awaitUsingKind
+
+    public var isLexical: Bool {
+        self != .varKind
+    }
+
+    public var isConstLike: Bool {
+        self == .constKind || self == .usingKind || self == .awaitUsingKind
+    }
+
+    public var isUsing: Bool {
+        self == .usingKind || self == .awaitUsingKind
+    }
 }
 
 public enum ClassMemberKind: Equatable, Sendable {
@@ -54,6 +66,7 @@ public enum Expr: Sendable {
     case undefined
     case this
     case newTarget
+    case importMeta
     case identifier(String)
     case array([Expr])
     case object([(String, Expr)])
@@ -73,6 +86,7 @@ public enum Expr: Sendable {
     indirect case optionalChain(base: Expr, ops: [OptionalOp])
     case sequence([Expr])
     indirect case call(Expr, [Expr])
+    indirect case dynamicImport(specifier: Expr, options: Expr?, phase: String)
     indirect case newExpr(Expr, [Expr])
     case superCall([Expr])
     case superMember(String)
@@ -156,6 +170,7 @@ public enum Stmt: Sendable {
     indirect case returnStmt(Expr?)
     indirect case throwStmt(Expr)
     indirect case tryCatch(tryBody: [Stmt], catchVar: String?, catchBody: [Stmt]?, finallyBody: [Stmt]?, keepOuterScope: Bool = false)
+    indirect case withStmt(object: Expr, body: Stmt)
     case debuggerStmt
     indirect case funcDecl(name: String, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isNonConstructor: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0)
     indirect case classDecl(name: String, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])

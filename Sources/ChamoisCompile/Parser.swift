@@ -1,28 +1,29 @@
 import Foundation
 
 public struct Parser {
-    private let tokens: [Token]
-    private var pos: Int = 0
-    private var allowIn: Bool = true
-    private var tmpSeq: Int = 0
-    private var functionDepth: Int = 0
-    private var asyncDepth: Int = 0
-    private var inAsyncParams: Bool = false
-    private var generatorDepth: Int = 0
-    private var inGeneratorParams: Bool = false
-    private var classDepth: Int = 0
-    private var inStaticBlock: Bool = false
-    private var allowSuperCall: Bool = false
-    private var allowSuperProp: Bool = false
-    private var inStrictMode: Bool = false
-    private var loopDepth: Int = 0
-    private var switchDepth: Int = 0
-    private var activeLabels: [(name: String, isLoop: Bool)] = []
-    private var invalidDestructSpreadPositions: [Int] = []
-    private var parenPatternPositions: [Int] = []
-    private var coverInitPositions: [(pos: Int, line: Int, col: Int)] = []
+    let tokens: [Token]
+    var pos: Int = 0
+    var allowIn: Bool = true
+    var tmpSeq: Int = 0
+    var functionDepth: Int = 0
+    var asyncDepth: Int = 0
+    var inAsyncParams: Bool = false
+    var generatorDepth: Int = 0
+    var inGeneratorParams: Bool = false
+    var classDepth: Int = 0
+    var inStaticBlock: Bool = false
+    var allowSuperCall: Bool = false
+    var allowSuperProp: Bool = false
+    var inStrictMode: Bool = false
+    var isModule: Bool = false
+    var loopDepth: Int = 0
+    var switchDepth: Int = 0
+    var activeLabels: [(name: String, isLoop: Bool)] = []
+    var invalidDestructSpreadPositions: [Int] = []
+    var parenPatternPositions: [Int] = []
+    var coverInitPositions: [(pos: Int, line: Int, col: Int)] = []
 
-    private mutating func freshTemp(_ prefix: String = "__ch_d") -> String {
+    mutating func freshTemp(_ prefix: String = "__ch_d") -> String {
         tmpSeq += 1
         return "\(prefix)\(tmpSeq)"
     }
@@ -33,25 +34,26 @@ public struct Parser {
         case object([(keyExpr: Expr, staticKey: String?, target: BindingPattern, defaultExpr: Expr?)], rest: String?)
     }
 
-    public init(_ tokens: [Token]) {
+    public init(_ tokens: [Token], isModule: Bool = false) {
         self.tokens = tokens
+        self.isModule = isModule
     }
 
-    private var current: Token { tokens[pos] }
-    private var previous: Token { pos > 0 ? tokens[pos - 1] : tokens[0] }
-    private func peek(_ offset: Int = 0) -> Token {
+    var current: Token { tokens[pos] }
+    var previous: Token { pos > 0 ? tokens[pos - 1] : tokens[0] }
+    func peek(_ offset: Int = 0) -> Token {
         let i = min(pos + offset, tokens.count - 1)
         return tokens[i]
     }
 
     @discardableResult
-    private mutating func advance() -> Token {
+    mutating func advance() -> Token {
         let t = tokens[pos]
         if pos + 1 < tokens.count { pos += 1 }
         return t
     }
 
-    private mutating func match(_ kind: TokenKind) -> Bool {
+    mutating func match(_ kind: TokenKind) -> Bool {
         if current.kind == kind {
             advance()
             return true
@@ -60,7 +62,7 @@ public struct Parser {
     }
 
     @discardableResult
-    private mutating func expect(_ kind: TokenKind, _ msg: String) throws -> Token {
+    mutating func expect(_ kind: TokenKind, _ msg: String) throws -> Token {
         if current.kind == kind {
             return advance()
         }
@@ -79,7 +81,7 @@ public struct Parser {
         "implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"
     ]
 
-    private func isIllegalIdent(_ s: String, escaped: Bool) -> Bool {
+    func isIllegalIdent(_ s: String, escaped: Bool) -> Bool {
         if s == "enum" || s == "export" || s == "import" { return true }
         if escaped && Self.reservedWords.contains(s) { return true }
         if inStrictMode && Self.strictReservedWords.contains(s) { return true }
@@ -109,7 +111,7 @@ public struct Parser {
         return false
     }
 
-    private func validateStrictIdentifier(_ name: String, isBinding: Bool, line: Int, col: Int) throws {
+    func validateStrictIdentifier(_ name: String, isBinding: Bool, line: Int, col: Int) throws {
         if Self.strictReservedWords.contains(name) {
             throw CompileError.parseError("Unexpected strict mode reserved word '\(name)'", line, col)
         }
@@ -154,7 +156,7 @@ public struct Parser {
     }
 
     /// Validate block/switch/script/function lexical & var redeclaration early SyntaxErrors.
-    private func validateScopeDeclarations(
+    func validateScopeDeclarations(
         _ stmts: [Stmt],
         isFunctionOrScript: Bool,
         extraLexNames: Set<String> = [],
@@ -174,7 +176,7 @@ public struct Parser {
             switch s {
             case .varDecl(let kind, let name, _):
                 if isSynthetic(name) { return }
-                if kind == .letKind || kind == .constKind {
+                if kind.isLexical {
                     if !lexNames.insert(name).inserted || blockFuncNames.contains(name) {
                         throw CompileError.parseError("Identifier '\(name)' has already been declared", line, col)
                     }
@@ -238,6 +240,8 @@ public struct Parser {
                 for sub in tb { collectNestedVars(sub) }
                 if let cb { for sub in cb { collectNestedVars(sub) } }
                 if let fb { for sub in fb { collectNestedVars(sub) } }
+            case .withStmt(_, let b):
+                collectNestedVars(b)
             default:
                 break
             }
@@ -318,10 +322,11 @@ public struct Parser {
                 })
             case .sequence(let xs): return .sequence(xs.map(rw))
             case .call(let c, let args): return .call(rw(c), args.map(rw))
+            case .dynamicImport(let spec, let opt, let phase): return .dynamicImport(specifier: rw(spec), options: opt.map(rw), phase: phase)
             case .newExpr(let c, let args): return .newExpr(rw(c), args.map(rw))
             case .superCall(let args): return .superCall(args.map(rw))
             case .superIndex(let i): return .superIndex(rw(i))
-            case .functionExpr, .classExpr, .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .superMember:
+            case .functionExpr, .classExpr, .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .importMeta, .superMember:
                 return e
             }
         }
@@ -387,6 +392,8 @@ public struct Parser {
             return exprContainsDirectArguments(t)
         case .call(let c, let args), .newExpr(let c, let args):
             return exprContainsDirectArguments(c) || args.contains(where: exprContainsDirectArguments)
+        case .dynamicImport(let spec, let opt, _):
+            return exprContainsDirectArguments(spec) || (opt.map(exprContainsDirectArguments) ?? false)
         case .superCall(let args):
             return args.contains(where: exprContainsDirectArguments)
         case .optionalChain(let base, let ops):
@@ -451,6 +458,8 @@ public struct Parser {
                 if stmtsContainDirectArguments(tb) { return true }
                 if let cb, stmtsContainDirectArguments(cb) { return true }
                 if let fb, stmtsContainDirectArguments(fb) { return true }
+            case .withStmt(let obj, let b):
+                if exprContainsDirectArguments(obj) || stmtsContainDirectArguments([b]) { return true }
             case .classDecl(_, let sc, _, let methods, let fields, _):
                 if let sc, exprContainsDirectArguments(sc) { return true }
                 for m in methods { if let ke = m.keyExpr, exprContainsDirectArguments(ke) { return true } }
@@ -559,7 +568,7 @@ public struct Parser {
         }
     }
 
-    private func ensureNoUncoveredInits() throws {
+    func ensureNoUncoveredInits() throws {
         if let first = coverInitPositions.first {
             throw CompileError.parseError("Shorthand property initializer is only allowed in destructuring assignment", first.line, first.col)
         }
@@ -588,7 +597,7 @@ public struct Parser {
         }
     }
 
-    private mutating func expectIdent(_ msg: String = "identifier") throws -> String {
+    mutating func expectIdent(_ msg: String = "identifier") throws -> String {
         if case .identifier(let s) = current.kind {
             if isIllegalIdent(s, escaped: current.escaped) {
                 throw CompileError.parseError("Unexpected reserved word '\(s)'", current.line, current.col)
@@ -621,7 +630,7 @@ public struct Parser {
         _ = match(.semicolon)
     }
 
-    private mutating func expectSemicolonOrASI() throws {
+    mutating func expectSemicolonOrASI() throws {
         if match(.semicolon) { return }
         if current.kind == .rBrace || current.kind == .eof || current.line != previous.line {
             return
@@ -630,7 +639,7 @@ public struct Parser {
     }
 
     /// Infer `.name` for anonymous function/arrow/class expressions when bound to a static name.
-    private static func inferName(_ expr: Expr, name: String) -> Expr {
+    static func inferName(_ expr: Expr, name: String) -> Expr {
         switch expr {
         case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod, _, let hasNonSimple, let genKind):
             return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod, hasExplicitName: false, hasNonSimpleParams: hasNonSimple, generatorKind: genKind)
@@ -642,17 +651,49 @@ public struct Parser {
     }
 
     public mutating func parseProgram() throws -> [Stmt] {
-        inStrictMode = peekBodyHasUseStrict(at: pos)
+        inStrictMode = isModule || peekBodyHasUseStrict(at: pos)
         var stmts: [Stmt] = []
         while current.kind != .eof {
-            stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true))
+            stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: isModule))
         }
         try validateScopeDeclarations(stmts, isFunctionOrScript: true, line: 1, col: 1)
         try ensureNoUncoveredInits()
-        return stmts
+        return lowerUsingBlock(stmts)
     }
 
-    private mutating func parseStatement(allowLexDecl: Bool = true, allowFuncDecl: Bool = true) throws -> Stmt {
+    private func isUsingBindingStart(_ tok: Token) -> Bool {
+        switch tok.kind {
+        case .identifier(let s):
+            return !isIllegalIdent(s, escaped: tok.escaped)
+        case .kwUndefined, .kwLet:
+            return true
+        default:
+            return false
+        }
+    }
+
+    func isUsingDeclAhead(inForHeader: Bool = false) -> Bool {
+        guard case .identifier("using") = current.kind, !current.escaped else { return false }
+        let nxt = peek(1)
+        guard nxt.line == current.line else { return false }
+        if inForHeader, case .identifier("of") = nxt.kind, !nxt.escaped {
+            // `for (using of = ...;;)` is a C-style for loop with `using` binding named `of`;
+            // `for (using of iterable)` is a for-of loop assigning to identifier `using`.
+            return peek(2).kind == .assign
+        }
+        return isUsingBindingStart(nxt)
+    }
+
+    func isAwaitUsingDeclAhead() -> Bool {
+        guard case .identifier("await") = current.kind, !current.escaped else { return false }
+        let u = peek(1)
+        guard case .identifier("using") = u.kind, !u.escaped, u.line == current.line else { return false }
+        let nxt = peek(2)
+        guard nxt.line == u.line else { return false }
+        return isUsingBindingStart(nxt)
+    }
+
+    mutating func parseStatement(allowLexDecl: Bool = true, allowFuncDecl: Bool = true, allowUsingDecl: Bool = false) throws -> Stmt {
         switch current.kind {
         case .lBrace:
             return .block(try parseBlock())
@@ -665,6 +706,16 @@ public struct Parser {
             return try parseVarDecl(consumeSemi: true)
         case .kwVar:
             return try parseVarDecl(consumeSemi: true)
+        case .identifier("using") where isUsingDeclAhead():
+            if !allowLexDecl || !allowUsingDecl {
+                throw CompileError.parseError("'using' declaration is not allowed in this context", current.line, current.col)
+            }
+            return try parseUsingDecl(isAwait: false, consumeSemi: true)
+        case .identifier("await") where isAwaitUsingDeclAhead():
+            if (asyncDepth == 0 && !isModule) || !allowLexDecl || !allowUsingDecl {
+                throw CompileError.parseError("'await using' declaration is not allowed in this context", current.line, current.col)
+            }
+            return try parseUsingDecl(isAwait: true, consumeSemi: true)
         case .kwFunction:
             if peek(1).kind == .star {
                 if !allowLexDecl {
@@ -695,6 +746,8 @@ public struct Parser {
             return try parseForStmt()
         case .kwSwitch:
             return try parseSwitchStmt()
+        case .kwWith:
+            return try parseWithStmt()
         case .kwBreak:
             return try parseBreakContinueStmt(isContinue: false)
         case .kwContinue:
@@ -722,6 +775,173 @@ public struct Parser {
             try expectSemicolonOrASI()
             return .expr(e)
         }
+    }
+
+    @inline(never)
+    private mutating func parseWithStmt() throws -> Stmt {
+        let wTok = advance() // with
+        if inStrictMode {
+            throw CompileError.parseError("Strict mode code may not include a with statement", wTok.line, wTok.col)
+        }
+        try expect(.lParen, "'('")
+        let obj = try parseExpression()
+        try ensureNoUncoveredInits()
+        try expect(.rParen, "')'")
+        let body = try parseStatement(allowLexDecl: false, allowFuncDecl: false, allowUsingDecl: false)
+        return .withStmt(object: obj, body: body)
+    }
+
+    @inline(never)
+    mutating func parseUsingDecl(isAwait: Bool, consumeSemi: Bool) throws -> Stmt {
+        if isAwait { advance() } // await
+        advance() // using
+        let declKind: VarDeclKind = isAwait ? .awaitUsingKind : .usingKind
+        var decls: [Stmt] = []
+        repeat {
+            if current.kind == .lBracket || current.kind == .lBrace {
+                throw CompileError.parseError("Destructuring is not allowed in using declaration", current.line, current.col)
+            }
+            let nameTok = current
+            if nameTok.kind == .kwLet {
+                throw CompileError.parseError("let is disallowed as a lexically bound name", nameTok.line, nameTok.col)
+            }
+            let name = try expectIdent("variable name")
+            if inStrictMode && (name == "eval" || name == "arguments") {
+                throw CompileError.parseError("Unexpected '\(name)' in strict mode", nameTok.line, nameTok.col)
+            }
+            if name == "let" {
+                throw CompileError.parseError("let is disallowed as a lexically bound name", nameTok.line, nameTok.col)
+            }
+            if !match(.assign) {
+                throw CompileError.parseError("Missing initializer in using declaration", current.line, current.col)
+            }
+            let initExpr = Self.inferName(try parseAssignment(), name: name)
+            try ensureNoUncoveredInits()
+            decls.append(.varDecl(kind: declKind, name: name, initExpr: initExpr))
+        } while match(.comma)
+        if consumeSemi { try expectSemicolonOrASI() }
+        return decls.count == 1 ? decls[0] : .seq(decls)
+    }
+
+    /// Lower any direct `using` / `await using` declarations in a statement list into a LIFO disposal `try / catch / finally` block.
+    mutating func lowerUsingBlock(_ stmts: [Stmt]) -> [Stmt] {
+        var hasUsing = false
+        var hasAwaitUsing = false
+        func scan(_ s: Stmt) {
+            switch s {
+            case .varDecl(let k, _, _):
+                if k == .usingKind { hasUsing = true }
+                else if k == .awaitUsingKind { hasUsing = true; hasAwaitUsing = true }
+            case .seq(let list):
+                for sub in list { scan(sub) }
+            default:
+                break
+            }
+        }
+        for s in stmts { scan(s) }
+        guard hasUsing else { return stmts }
+
+        let dispName = freshTemp("__ch_disp")
+        let hasErrName = freshTemp("__ch_dherr")
+        let errName = freshTemp("__ch_derr")
+        let catchVar = freshTemp("__ch_de")
+
+        func rewrite(_ s: Stmt) -> Stmt {
+            switch s {
+            case .varDecl(let k, let name, let initExpr) where k.isUsing:
+                let isAsync = (k == .awaitUsingKind)
+                let wrapped = Expr.call(.identifier("__ch_add_disposable"), [
+                    .identifier(dispName),
+                    initExpr ?? .undefined,
+                    .bool(isAsync)
+                ])
+                return .varDecl(kind: .constKind, name: name, initExpr: wrapped)
+            case .seq(let list):
+                return .seq(list.map(rewrite))
+            default:
+                return s
+            }
+        }
+
+        let tryBody = stmts.map(rewrite)
+        let catchBody: [Stmt] = [
+            .expr(.assign(.identifier(hasErrName), .assign, .bool(true))),
+            .expr(.assign(.identifier(errName), .assign, .identifier(catchVar)))
+        ]
+        let finallyBody: [Stmt]
+        if !hasAwaitUsing {
+            finallyBody = [
+                .expr(.call(.identifier("__ch_dispose_sync"), [
+                    .identifier(dispName),
+                    .identifier(hasErrName),
+                    .identifier(errName)
+                ]))
+            ]
+        } else {
+            let entryVar = freshTemp("__ch_dent")
+            let resVar = freshTemp("__ch_dres")
+            let dErrVar = freshTemp("__ch_derr2")
+            let modeExpr = Expr.index(.identifier(entryVar), .number(2))
+            let valExpr = Expr.index(.identifier(entryVar), .number(0))
+            let methodExpr = Expr.index(.identifier(entryVar), .number(1))
+            let callDispose = Expr.call(.member(methodExpr, "call"), [valExpr])
+            let invokeBody: [Stmt] = [
+                .ifStmt(
+                    cond: .binary(.strictEq, modeExpr, .number(0)),
+                    thenBranch: .expr(callDispose),
+                    elseBranch: .ifStmt(
+                        cond: .binary(.strictEq, modeExpr, .number(1)),
+                        thenBranch: .block([
+                            .varDecl(kind: .letKind, name: resVar, initExpr: callDispose),
+                            .expr(.awaitExpr(.identifier(resVar)))
+                        ]),
+                        elseBranch: .block([
+                            .ifStmt(
+                                cond: .binary(.strictNeq, methodExpr, .undefined),
+                                thenBranch: .expr(callDispose),
+                                elseBranch: nil
+                            ),
+                            .expr(.awaitExpr(.undefined))
+                        ])
+                    )
+                )
+            ]
+            let combineCatch: [Stmt] = [
+                .ifStmt(
+                    cond: .identifier(hasErrName),
+                    thenBranch: .expr(.assign(.identifier(errName), .assign, .newExpr(.identifier("SuppressedError"), [
+                        .identifier(dErrVar),
+                        .identifier(errName),
+                        .string("An error was suppressed during disposal.")
+                    ]))),
+                    elseBranch: .block([
+                        .expr(.assign(.identifier(hasErrName), .assign, .bool(true))),
+                        .expr(.assign(.identifier(errName), .assign, .identifier(dErrVar)))
+                    ])
+                )
+            ]
+            finallyBody = [
+                .whileStmt(
+                    cond: .binary(.gt, .member(.identifier(dispName), "length"), .number(0)),
+                    body: .block([
+                        .varDecl(kind: .letKind, name: entryVar, initExpr: .call(.member(.identifier(dispName), "pop"), [])),
+                        .tryCatch(tryBody: invokeBody, catchVar: dErrVar, catchBody: combineCatch, finallyBody: nil)
+                    ])
+                ),
+                .ifStmt(
+                    cond: .identifier(hasErrName),
+                    thenBranch: .throwStmt(.identifier(errName)),
+                    elseBranch: nil
+                )
+            ]
+        }
+
+        return [
+            .varDecl(kind: .letKind, name: dispName, initExpr: .array([])),
+            .varDecl(kind: .letKind, name: hasErrName, initExpr: .bool(false)),
+            .varDecl(kind: .letKind, name: errName, initExpr: .undefined),
+            .tryCatch(tryBody: tryBody, catchVar: catchVar, catchBody: catchBody, finallyBody: finallyBody, keepOuterScope: true)
+        ]
     }
 
     @inline(never)
@@ -844,7 +1064,7 @@ public struct Parser {
         let openTok = try expect(.lBrace, "'{'")
         var stmts: [Stmt] = []
         while current.kind != .rBrace && current.kind != .eof {
-            stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true))
+            stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: true))
         }
         try expect(.rBrace, "'}'")
         try validateScopeDeclarations(
@@ -855,7 +1075,7 @@ public struct Parser {
             line: openTok.line,
             col: openTok.col
         )
-        return stmts
+        return lowerUsingBlock(stmts)
     }
 
     private mutating func parseBindingPattern(declKind: VarDeclKind?) throws -> BindingPattern {
@@ -1095,7 +1315,7 @@ public struct Parser {
         }
     }
 
-    private mutating func parseVarDecl(consumeSemi: Bool) throws -> Stmt {
+    mutating func parseVarDecl(consumeSemi: Bool) throws -> Stmt {
         let declTok = advance() // let / const / var
         let declKind: VarDeclKind = {
             switch declTok.kind {
@@ -1282,7 +1502,7 @@ public struct Parser {
         )
     }
 
-    private mutating func parseFuncDecl(isAsync: Bool = false) throws -> Stmt {
+    mutating func parseFuncDecl(isAsync: Bool = false) throws -> Stmt {
         let fnTok = advance() // function
         let isGen = match(.star)
         let nameTok = current
@@ -1676,7 +1896,7 @@ public struct Parser {
         return (name, superClass, ctor, methods, fields, staticBlocks)
     }
 
-    private mutating func parseClassDecl() throws -> Stmt {
+    mutating func parseClassDecl() throws -> Stmt {
         advance() // class
         let (name, superClass, ctor, methods, fields, staticBlocks) = try parseClassTail(requireName: true)
         return .classDecl(name: name!, superClass: superClass, constructor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks)
@@ -1786,6 +2006,104 @@ public struct Parser {
             throw CompileError.parseError("Invalid for-await-of loop", current.line, current.col)
         }
         if !match(.semicolon) {
+            let isUsingFor = isUsingDeclAhead(inForHeader: true)
+            let isAwaitUsingFor = isAwaitUsingDeclAhead()
+            if isUsingFor || isAwaitUsingFor {
+                if isAwaitUsingFor && asyncDepth == 0 && !isModule {
+                    throw CompileError.parseError("'await using' is only allowed in async functions or modules", current.line, current.col)
+                }
+                let declKind: VarDeclKind = isAwaitUsingFor ? .awaitUsingKind : .usingKind
+                let nameOffset = isAwaitUsingFor ? 2 : 1
+                let nextAfterName = peek(nameOffset + 1)
+                if nextAfterName.kind == .kwIn {
+                    throw CompileError.parseError("for-in loop head may not contain a using declaration", nextAfterName.line, nextAfterName.col)
+                }
+                if case .identifier("of") = nextAfterName.kind, !nextAfterName.escaped {
+                    if isAwaitUsingFor { advance() } // await
+                    advance() // using
+                    let nameTok = current
+                    if nameTok.kind == .kwLet {
+                        throw CompileError.parseError("let is disallowed as a lexically bound name", nameTok.line, nameTok.col)
+                    }
+                    let name = try expectIdent("loop variable")
+                    if inStrictMode && (name == "eval" || name == "arguments") {
+                        throw CompileError.parseError("Unexpected '\(name)' in strict mode", nameTok.line, nameTok.col)
+                    }
+                    if name == "let" {
+                        throw CompileError.parseError("let is disallowed as a lexically bound name", nameTok.line, nameTok.col)
+                    }
+                    advance() // 'of'
+                    let iterable = try parseAssignment()
+                    try ensureNoUncoveredInits()
+                    try expect(.rParen, "')'")
+                    loopDepth += 1
+                    let body: Stmt
+                    do {
+                        body = try parseStatement(allowLexDecl: false, allowFuncDecl: false)
+                    } catch {
+                        loopDepth -= 1; throw error
+                    }
+                    loopDepth -= 1
+                    try validateScopeDeclarations([body], isFunctionOrScript: false, extraLexNames: [name], checkExtraAgainstVar: true, line: forTok.line, col: forTok.col)
+                    let tmp = freshTemp("__ch_foru")
+                    let iterBlock = Stmt.block(lowerUsingBlock([
+                        .varDecl(kind: declKind, name: name, initExpr: .identifier(tmp)),
+                        body
+                    ]))
+                    return isForAwait
+                        ? .forAwaitOfStmt(isDecl: true, declKind: .constKind, target: .identifier(tmp), iterable: iterable, body: iterBlock)
+                        : .forOfStmt(isDecl: true, declKind: .constKind, target: .identifier(tmp), iterable: iterable, body: iterBlock)
+                }
+                let prevAllowIn = allowIn
+                allowIn = false
+                let declStmt = try parseUsingDecl(isAwait: isAwaitUsingFor, consumeSemi: false)
+                allowIn = prevAllowIn
+                if current.kind == .kwIn || (current.kind == .identifier("of") && !current.escaped) {
+                    throw CompileError.parseError("Invalid initializer in for-in/of loop", current.line, current.col)
+                }
+                if isForAwait {
+                    throw CompileError.parseError("Expected 'of' in for-await-of loop", current.line, current.col)
+                }
+                try validateScopeDeclarations([declStmt], isFunctionOrScript: false, line: forTok.line, col: forTok.col)
+                func collectUsingHeaderLex(_ s: Stmt) {
+                    switch s {
+                    case .varDecl(let k, let n, _) where k.isLexical && !n.hasPrefix("__ch_"):
+                        headerLexNames.insert(n)
+                    case .seq(let list):
+                        for sub in list { collectUsingHeaderLex(sub) }
+                    default: break
+                    }
+                }
+                collectUsingHeaderLex(declStmt)
+                try expect(.semicolon, "';'")
+                var cond: Expr? = nil
+                if current.kind != .semicolon {
+                    cond = try parseExpression()
+                    try ensureNoUncoveredInits()
+                }
+                try expect(.semicolon, "';'")
+                var update: Expr? = nil
+                if current.kind != .rParen {
+                    update = try parseExpression()
+                    try ensureNoUncoveredInits()
+                }
+                try expect(.rParen, "')'")
+                loopDepth += 1
+                let body: Stmt
+                do {
+                    body = try parseStatement(allowLexDecl: false, allowFuncDecl: false)
+                } catch {
+                    loopDepth -= 1; throw error
+                }
+                loopDepth -= 1
+                if !headerLexNames.isEmpty {
+                    try validateScopeDeclarations([body], isFunctionOrScript: false, extraLexNames: headerLexNames, checkExtraAgainstVar: true, line: forTok.line, col: forTok.col)
+                }
+                return .block(lowerUsingBlock([
+                    declStmt,
+                    .forStmt(initStmt: nil, cond: cond, update: update, body: body)
+                ]))
+            }
             let isLetDecl = current.kind == .kwLet && (inStrictMode || isLetDeclStart())
             if isLetDecl || current.kind == .kwConst || current.kind == .kwVar {
                 let declKind: VarDeclKind = current.kind == .kwLet ? .letKind : (current.kind == .kwConst ? .constKind : .varKind)
@@ -2062,7 +2380,7 @@ public struct Parser {
         return .sequence(items)
     }
 
-    private mutating func parseAssignment() throws -> Expr {
+    mutating func parseAssignment() throws -> Expr {
         // ES6 YieldExpression inside generator functions (`yield`, `yield expr`, `yield* expr`)
         if generatorDepth > 0, case .identifier("yield") = current.kind, !current.escaped {
             let yieldTok = advance()
@@ -2507,8 +2825,78 @@ public struct Parser {
         return args
     }
 
+    private mutating func parseDynamicImportArgs(phase: String, startTok: Token) throws -> Expr {
+        let prevAllowIn = allowIn
+        allowIn = true
+        let savedCovers = coverInitPositions
+        let savedSpreads = invalidDestructSpreadPositions
+        let savedParens = parenPatternPositions
+        coverInitPositions = []
+        invalidDestructSpreadPositions = []
+        parenPatternPositions = []
+        defer {
+            allowIn = prevAllowIn
+            coverInitPositions = savedCovers
+            invalidDestructSpreadPositions = savedSpreads
+            parenPatternPositions = savedParens
+        }
+        try expect(.lParen, "'('")
+        if current.kind == .rParen {
+            throw CompileError.parseError("import() requires a specifier argument", startTok.line, startTok.col)
+        }
+        if current.kind == .ellipsis {
+            throw CompileError.parseError("Spread syntax is not allowed in import()", current.line, current.col)
+        }
+        let spec = try parseAssignment()
+        try ensureNoUncoveredInits()
+        var options: Expr? = nil
+        if match(.comma) {
+            if current.kind != .rParen {
+                if current.kind == .ellipsis {
+                    throw CompileError.parseError("Spread syntax is not allowed in import()", current.line, current.col)
+                }
+                options = try parseAssignment()
+                try ensureNoUncoveredInits()
+                _ = match(.comma) // optional trailing comma after options
+            }
+        }
+        try expect(.rParen, "')'")
+        return .dynamicImport(specifier: spec, options: options, phase: phase)
+    }
+
     private mutating func parseCallOrMember(allowCall: Bool) throws -> Expr {
-        var expr = try parsePrimary()
+        var expr: Expr
+        if case .identifier("import") = current.kind, !current.escaped {
+            let impTok = current
+            if peek(1).kind == .lParen {
+                if !allowCall {
+                    throw CompileError.parseError("Cannot use new with import()", impTok.line, impTok.col)
+                }
+                advance() // import
+                expr = try parseDynamicImportArgs(phase: "eval", startTok: impTok)
+            } else if peek(1).kind == .dot {
+                let propTok = peek(2)
+                if case .identifier("meta") = propTok.kind, !propTok.escaped {
+                    if !isModule {
+                        throw CompileError.parseError("Cannot use 'import.meta' outside a module", impTok.line, impTok.col)
+                    }
+                    advance(); advance(); advance() // import . meta
+                    expr = .importMeta
+                } else if case .identifier(let phase) = propTok.kind, !propTok.escaped, (phase == "defer" || phase == "source") {
+                    if !allowCall {
+                        throw CompileError.parseError("Cannot use new with import.\(phase)()", impTok.line, impTok.col)
+                    }
+                    advance(); advance(); advance() // import . defer/source
+                    expr = try parseDynamicImportArgs(phase: phase, startTok: impTok)
+                } else {
+                    throw CompileError.parseError("Unexpected token after 'import.'", propTok.line, propTok.col)
+                }
+            } else {
+                expr = try parsePrimary()
+            }
+        } else {
+            expr = try parsePrimary()
+        }
         var optOps: [OptionalOp]? = nil
 
         while true {
@@ -2589,7 +2977,7 @@ public struct Parser {
         return expr
     }
 
-    private mutating func parsePropertyName() throws -> String {
+    mutating func parsePropertyName() throws -> String {
         switch current.kind {
         case .identifier(let s): advance(); return s
         case .string(let s): advance(); return s
@@ -2737,7 +3125,7 @@ public struct Parser {
     }
 
     @inline(never)
-    private mutating func parseClassExpr() throws -> Expr {
+    mutating func parseClassExpr() throws -> Expr {
         advance()
         let (name, superClass, ctor, methods, fields, staticBlocks) = try parseClassTail(requireName: false)
         return .classExpr(name: name, superClass: superClass, constructor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks)
@@ -3029,7 +3417,7 @@ public struct Parser {
         return isRich ? .objectRich(richItems) : .object(staticEntries)
     }
 
-    private mutating func parseFuncExpr(isAsync: Bool) throws -> Expr {
+    mutating func parseFuncExpr(isAsync: Bool) throws -> Expr {
         let fnTok = advance() // function
         let isGen = match(.star)
         var name: String? = nil

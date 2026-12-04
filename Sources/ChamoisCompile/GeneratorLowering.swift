@@ -66,6 +66,8 @@ enum GeneratorLowering {
             return containsSuspend(stmts: tb)
                 || (cb.map { containsSuspend(stmts: $0) } ?? false)
                 || (fb.map { containsSuspend(stmts: $0) } ?? false)
+        case .withStmt(let obj, let b):
+            return containsSuspend(expr: obj) || containsSuspend(stmt: b)
         case .classDecl(_, let sc, _, let methods, let fields, _):
             if let sc, containsSuspend(expr: sc) { return true }
             if methods.contains(where: { $0.keyExpr.map { containsSuspend(expr: $0) } ?? false }) { return true }
@@ -79,7 +81,7 @@ enum GeneratorLowering {
         switch expr {
         case .yieldExpr, .awaitExpr:
             return true
-        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .identifier, .superMember:
+        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .importMeta, .identifier, .superMember:
             return false
         case .functionExpr:
             return false
@@ -110,6 +112,8 @@ enum GeneratorLowering {
             return containsSuspend(expr: c) || containsSuspend(expr: t) || containsSuspend(expr: f)
         case .call(let c, let args), .newExpr(let c, let args):
             return containsSuspend(expr: c) || args.contains { containsSuspend(expr: $0) }
+        case .dynamicImport(let spec, let opt, _):
+            return containsSuspend(expr: spec) || (opt.map { containsSuspend(expr: $0) } ?? false)
         case .optionalChain(let base, let ops):
             if containsSuspend(expr: base) { return true }
             for op in ops {
@@ -150,6 +154,8 @@ enum GeneratorLowering {
         case .throwStmt(let e): return usesIdentifier(name, in: e)
         case .tryCatch(let tb, _, let cb, let fb, _):
             return usesIdentifier(name, in: tb) || (cb.map { usesIdentifier(name, in: $0) } ?? false) || (fb.map { usesIdentifier(name, in: $0) } ?? false)
+        case .withStmt(let obj, let b):
+            return usesIdentifier(name, in: obj) || usesIdentifier(name, in: b)
         case .breakStmt, .continueStmt, .debuggerStmt, .funcDecl, .classDecl: return false
         }
     }
@@ -157,7 +163,7 @@ enum GeneratorLowering {
     private static func usesIdentifier(_ name: String, in expr: Expr) -> Bool {
         switch expr {
         case .identifier(let id): return id == name
-        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .superMember, .functionExpr, .classExpr: return false
+        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .importMeta, .superMember, .functionExpr, .classExpr: return false
         case .yieldExpr(let e, _): return e.map { usesIdentifier(name, in: $0) } ?? false
         case .awaitExpr(let e), .spread(let e), .unary(_, let e), .update(_, _, let e), .member(let e, _), .privateMember(let e, _), .privateIn(_, let e), .superIndex(let e):
             return usesIdentifier(name, in: e)
@@ -180,6 +186,8 @@ enum GeneratorLowering {
             return false
         case .call(let c, let args), .newExpr(let c, let args):
             return usesIdentifier(name, in: c) || args.contains { usesIdentifier(name, in: $0) }
+        case .dynamicImport(let spec, let opt, _):
+            return usesIdentifier(name, in: spec) || (opt.map { usesIdentifier(name, in: $0) } ?? false)
         case .optionalChain(let b, let ops):
             if usesIdentifier(name, in: b) { return true }
             for op in ops {
@@ -206,7 +214,7 @@ enum GeneratorLowering {
         case .seq(let ss), .block(let ss): return containsFinally(stmts: ss)
         case .labeled(_, let b): return containsFinally(stmt: b)
         case .ifStmt(_, let t, let e): return containsFinally(stmt: t) || (e.map { containsFinally(stmt: $0) } ?? false)
-        case .whileStmt(_, let b), .doWhileStmt(let b, _), .forStmt(_, _, _, let b), .forInStmt(_, _, _, _, let b), .forOfStmt(_, _, _, _, let b), .forAwaitOfStmt(_, _, _, _, let b):
+        case .whileStmt(_, let b), .doWhileStmt(let b, _), .forStmt(_, _, _, let b), .forInStmt(_, _, _, _, let b), .forOfStmt(_, _, _, _, let b), .forAwaitOfStmt(_, _, _, _, let b), .withStmt(_, let b):
             return containsFinally(stmt: b)
         case .switchStmt(_, let cs): return cs.contains { containsFinally(stmts: $0.body) }
         default: return false
@@ -296,8 +304,22 @@ enum GeneratorLowering {
             return id
         }
 
+        private var activeWithObjs: [String] = []
+
         private mutating func emit(_ stmt: Stmt) {
-            states[currentState].append(stmt)
+            if activeWithObjs.isEmpty {
+                states[currentState].append(stmt)
+                return
+            }
+            if case .breakStmt(nil) = stmt {
+                states[currentState].append(stmt)
+                return
+            }
+            var wrapped = stmt
+            for w in activeWithObjs.reversed() {
+                wrapped = .withStmt(object: .identifier(w), body: wrapped)
+            }
+            states[currentState].append(wrapped)
         }
 
         private mutating func jumpTo(_ target: Int) {
@@ -810,6 +832,14 @@ enum GeneratorLowering {
                     jumpTo(afterState)
                     currentState = afterState
                 }
+
+            case .withStmt(let obj, let body):
+                let objVal = lowerExpr(obj)
+                let wTmp = freshTemp()
+                emit(.expr(.assign(.identifier(wTmp), .assign, .call(.identifier("__ch_to_object"), [objVal]))))
+                activeWithObjs.append(wTmp)
+                lowerStmt(body)
+                activeWithObjs.removeLast()
 
             case .debuggerStmt:
                 break
@@ -1626,6 +1656,22 @@ enum GeneratorLowering {
                 }
                 return .call(cSaved, loweredArgs)
 
+            case .dynamicImport(let spec, let opt, let phase):
+                let sVal = lowerExpr(spec)
+                if let opt {
+                    let sSaved: Expr
+                    if containsSuspend(expr: opt) {
+                        let t = freshTemp()
+                        emit(.expr(.assign(.identifier(t), .assign, sVal)))
+                        sSaved = .identifier(t)
+                    } else {
+                        sSaved = sVal
+                    }
+                    let oVal = lowerExpr(opt)
+                    return .dynamicImport(specifier: sSaved, options: oVal, phase: phase)
+                }
+                return .dynamicImport(specifier: sVal, options: nil, phase: phase)
+
             case .newExpr(let callee, let args):
                 let cVal = lowerExpr(callee)
                 let cSaved: Expr
@@ -1843,6 +1889,8 @@ enum GeneratorLowering {
                 })
             case .sequence(let es): return .sequence(es.map { rewriteExpr($0) })
             case .call(let c, let args): return .call(rewriteExpr(c), args.map { rewriteExpr($0) })
+            case .dynamicImport(let spec, let opt, let phase):
+                return .dynamicImport(specifier: rewriteExpr(spec), options: opt.map { rewriteExpr($0) }, phase: phase)
             case .newExpr(let c, let args): return .newExpr(rewriteExpr(c), args.map { rewriteExpr($0) })
             case .superCall(let args): return .superCall(args.map { rewriteExpr($0) })
             case .superIndex(let e): return .superIndex(rewriteExpr(e))

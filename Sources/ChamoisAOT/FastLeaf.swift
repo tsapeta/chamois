@@ -363,7 +363,7 @@ enum FastLeaf {
             case UInt32(CH_OP_LOAD_INT.rawValue):
                 out += "    r\(a) = ch_f64_to_u64_nonan((double)\(ins.sbx));\n"
             case UInt32(CH_OP_LOAD_IMM.rawValue):
-                let tag = b == 1 ? "CH_ETAG_NULL" : (b == 2 ? "CH_ETAG_FALSE" : (b == 3 ? "CH_ETAG_TRUE" : "CH_ETAG_UNDEFINED"))
+                let tag = b == 1 ? "CH_ETAG_NULL" : (b == 2 ? "CH_ETAG_FALSE" : (b == 3 ? "CH_ETAG_TRUE" : (b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
                 out += "    r\(a) = \(tag);\n"
             case UInt32(CH_OP_LOAD_STR.rawValue):
                 out += "    if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings, 0)) \(bail)\n"
@@ -453,7 +453,7 @@ enum FastLeaf {
                     out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = ch_unpack_sv(cage, _sv); }\n"
                 }
             case UInt32(CH_OP_LOAD_CELL.rawValue):
-                out += "    { uint32_t _sv; memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4); r\(a) = ch_unpack_sv(cage, _sv); }\n"
+                out += "    { uint32_t _sv; memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4); if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) \(bail) r\(a) = ch_unpack_sv(cage, _sv); }\n"
             case UInt32(CH_OP_GET_LENGTH.rawValue):
                 out += "    if (ch_is_object(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
                 out += "        uint32_t _lo = ch_as_ptr(r\(b));\n"

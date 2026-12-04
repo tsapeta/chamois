@@ -154,6 +154,10 @@ public final class JSVM: GCRootVisitor {
     public var setProto: HeapPtr32 = .null
     public var weakMapProto: HeapPtr32 = .null
     public var weakSetProto: HeapPtr32 = .null
+    public var weakRefProto: HeapPtr32 = .null
+    public var finalizationRegistryProto: HeapPtr32 = .null
+    public var disposableStackProto: HeapPtr32 = .null
+    public var asyncDisposableStackProto: HeapPtr32 = .null
     public var errorProto: HeapPtr32 = .null
     public var dateProto: HeapPtr32 = .null
     public var regexpProto: HeapPtr32 = .null
@@ -249,6 +253,24 @@ public final class JSVM: GCRootVisitor {
     var weakSetBackings: [UInt32: JSWeakSetBacking] = [:] {
         didSet { if !weakSetBackings.isEmpty { heap.hasActiveWeakRefs = true } }
     }
+    var weakRefBackings: [UInt32: JSWeakRefBacking] = [:] {
+        didSet { if !weakRefBackings.isEmpty { heap.hasActiveWeakRefs = true } }
+    }
+    var finalizationRegistryBackings: [UInt32: JSFinalizationRegistryBacking] = [:] {
+        didSet {
+            if !finalizationRegistryBackings.isEmpty {
+                heap.hasActiveEphemerons = true
+                heap.hasActiveWeakRefs = true
+            }
+        }
+    }
+    var keptAliveValues: [JSValue] = []
+    var pendingFinalizerJobs: [(callback: JSValue, heldValue: JSValue)] = []
+    /// Optional host callback for dynamic `import(specifier, options)`.
+    /// Signature: `(vm, referrer, specifier, options, phase) throws -> JSValue` (returns Module Namespace Object or Promise).
+    public var dynamicImportHandler: ((JSVM, String, String, JSValue, String) throws -> JSValue)? = nil
+    var moduleImportMetas: [String: JSValue] = [:]
+    var moduleNamespaceCache: [String: JSValue] = [:]
     var nextCollectionId: UInt32 = 1
     var externalMemoryPressureBytes: Int = 0
     /// Lazy expando objects for `CH_CELL_ARRAY` cells with custom properties, accessors, or sparse huge indices.
@@ -898,6 +920,33 @@ public final class JSVM: GCRootVisitor {
                 }
             }
         }
+        if !keptAliveValues.isEmpty {
+            for i in 0..<keptAliveValues.count {
+                visitValue(&keptAliveValues[i])
+            }
+        }
+        if !pendingFinalizerJobs.isEmpty {
+            for i in 0..<pendingFinalizerJobs.count {
+                visitValue(&pendingFinalizerJobs[i].callback)
+                visitValue(&pendingFinalizerJobs[i].heldValue)
+            }
+        }
+        if !moduleImportMetas.isEmpty {
+            for key in moduleImportMetas.keys {
+                if var v = moduleImportMetas[key] {
+                    visitValue(&v)
+                    moduleImportMetas[key] = v
+                }
+            }
+        }
+        if !moduleNamespaceCache.isEmpty {
+            for key in moduleNamespaceCache.keys {
+                if var v = moduleNamespaceCache[key] {
+                    visitValue(&v)
+                    moduleNamespaceCache[key] = v
+                }
+            }
+        }
         if !localSymbolByAtomId.isEmpty {
             for key in localSymbolByAtomId.keys {
                 if var v = localSymbolByAtomId[key] {
@@ -974,6 +1023,10 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&setProto)
         visitPtr(&weakMapProto)
         visitPtr(&weakSetProto)
+        visitPtr(&weakRefProto)
+        visitPtr(&finalizationRegistryProto)
+        visitPtr(&disposableStackProto)
+        visitPtr(&asyncDisposableStackProto)
         visitPtr(&errorProto)
         visitPtr(&dateProto)
         visitPtr(&regexpProto)
@@ -3173,8 +3226,8 @@ public final class JSVM: GCRootVisitor {
         case CH_CELL_NATIVE_FN:
             let nf = raw.load(as: ChNativeFnCell.self)
             let propName = atomName(atomId)
-            if propName == "prototype" {
-                return nf.proto != 0 ? .object(HeapPtr32(unchecked: nf.proto)) : .undefined
+            if propName == "prototype" && nf.proto != 0 {
+                return .object(HeapPtr32(unchecked: nf.proto))
             }
             let nfProtoPtr: HeapPtr32 = {
                 if (nf.header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0, let custom = nativeFnCustomProto[nf.header.extra] {
@@ -3901,6 +3954,23 @@ public final class JSVM: GCRootVisitor {
                     }
                     return
                 }
+                if pKind == CH_CELL_TYPED_ARRAY {
+                    let key = atomName(atomId)
+                    let numCheck = parseCanonicalNumericIndex(key)
+                    if numCheck.isNumeric {
+                        let valid: Bool
+                        if let idx = numCheck.validIndex {
+                            valid = idx < Int(ch_typed_array_live_len(statePtr.pointee.cageBase, pPtr.raw))
+                        } else {
+                            valid = false
+                        }
+                        if !valid {
+                            syncToC()
+                            return
+                        }
+                        break
+                    }
+                }
                 if pKind == CH_CELL_OBJECT {
                     if let pSlot = shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId) {
                         var pVal: JSValue = .empty
@@ -4518,8 +4588,8 @@ public final class JSVM: GCRootVisitor {
             return nil
         case CH_CELL_NATIVE_FN:
             let nf = raw.load(as: ChNativeFnCell.self)
-            if key == "prototype" {
-                return nf.proto != 0 ? .data(value: .object(HeapPtr32(unchecked: nf.proto)), attrs: []) : nil
+            if key == "prototype" && nf.proto != 0 {
+                return .data(value: .object(HeapPtr32(unchecked: nf.proto)), attrs: [])
             }
             if nf.hostId != 0 {
                 return try getOwnPropertyDescriptorInfo(.object(HeapPtr32(unchecked: nf.hostId)), key: key)
@@ -4630,7 +4700,7 @@ public final class JSVM: GCRootVisitor {
             return nil
         case CH_CELL_NATIVE_FN:
             let nf = raw.load(as: ChNativeFnCell.self)
-            if key == "prototype" { return nf.proto != 0 ? [] : nil }
+            if key == "prototype" && nf.proto != 0 { return [] }
             if nf.hostId != 0 {
                 return getOwnPropertyAttrs(.object(HeapPtr32(unchecked: nf.hostId)), key: key)
             }
@@ -6184,7 +6254,7 @@ public final class JSVM: GCRootVisitor {
                     if curNT != curCallee {
                         let resIdx = pushTempRoot(res)
                         let ntProto = try getPropertyThrowing(tempRoot(at: ntIdx), atomId: internAtom("prototype"))
-                        if ntProto.isObject && (tempRoot(at: resIdx).isObject || tempRoot(at: resIdx).isClosure) {
+                        if (ntProto.isObject || ntProto.isClosure) && (tempRoot(at: resIdx).isObject || tempRoot(at: resIdx).isClosure) {
                             _ = try setPrototypeOfThrowing(tempRoot(at: resIdx), ntProto)
                         }
                         return tempRoot(at: resIdx)

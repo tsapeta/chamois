@@ -22,8 +22,449 @@ enum AsyncLowering {
             ]
         }
 
+        let lexPrepared = prepareLexicalScopes(body)
         var builder = StateMachineBuilder()
-        return builder.build(body: body, isArrow: isArrow)
+        return builder.build(body: lexPrepared, isArrow: isArrow)
+    }
+
+    /// Pre-pass for async state-machine lowering: preserves block-scoped lexical shadowing (via alpha-renaming),
+    /// `const` / `using` / `await using` immutability (`__ch_const_err`), and TDZ (`__ch_tdz_sentinel` / `__ch_tdz_get`)
+    /// when `let`/`const`/`class` declarations are hoisted into `var` slots across `await` states.
+    private static func prepareLexicalScopes(_ body: [Stmt]) -> [Stmt] {
+        struct LexBinding {
+            let mangled: String
+            let origName: String
+            let isConst: Bool
+        }
+        var nextId = 0
+        var usedNames: Set<String> = []
+        var uninit: Set<String> = []
+
+        func collectScopeLexDecls(_ stmts: [Stmt]) -> [(name: String, isConst: Bool)] {
+            var out: [(name: String, isConst: Bool)] = []
+            var seen: Set<String> = []
+            func visit(_ s: Stmt) {
+                switch s {
+                case .varDecl(let k, let n, _):
+                    if k.isLexical && (!n.hasPrefix("__ch_") || n.hasPrefix("__ch_def")) && !n.hasPrefix("$ch_") {
+                        if seen.insert(n).inserted { out.append((n, k.isConstLike)) }
+                    }
+                case .classDecl(let n, _, _, _, _, _):
+                    if (!n.hasPrefix("__ch_") || n.hasPrefix("__ch_def")) && !n.hasPrefix("$ch_") {
+                        if seen.insert(n).inserted { out.append((n, false)) }
+                    }
+                case .seq(let list):
+                    for sub in list { visit(sub) }
+                case .tryCatch(let tb, _, _, _, let keepOuter) where keepOuter:
+                    for sub in tb { visit(sub) }
+                default:
+                    break
+                }
+            }
+            for s in stmts { visit(s) }
+            return out
+        }
+
+        func collectInnerBlockNames(_ stmts: [Stmt], into shadowed: inout Set<String>) {
+            for s in stmts {
+                switch s {
+                case .varDecl(_, let n, _): shadowed.insert(n)
+                case .funcDecl(let n, _, _, _, _, _, _, _): shadowed.insert(n)
+                case .classDecl(let n, _, _, _, _, _): shadowed.insert(n)
+                case .seq(let list): collectInnerBlockNames(list, into: &shadowed)
+                case .tryCatch(let tb, _, _, _, let keepOuter) where keepOuter:
+                    collectInnerBlockNames(tb, into: &shadowed)
+                default: break
+                }
+            }
+        }
+
+        func rwExpr(_ e: Expr, env: [String: LexBinding], inNested: Bool) -> Expr {
+            switch e {
+            case .identifier(let n):
+                if let b = env[n] {
+                    if uninit.contains(b.mangled) || inNested {
+                        return .call(.identifier("__ch_tdz_get"), [.identifier(b.mangled), .string(b.origName)])
+                    }
+                    return .identifier(b.mangled)
+                }
+                return e
+            case .assign(let lhs, let op, let rhs):
+                if case .identifier(let n) = lhs, let b = env[n] {
+                    let needsTdz = uninit.contains(b.mangled) || inNested
+                    let tdzCheck = Expr.call(.identifier("__ch_tdz_get"), [.identifier(b.mangled), .string(b.origName)])
+                    if op == .assign {
+                        let rVal = rwExpr(rhs, env: env, inNested: inNested)
+                        if b.isConst {
+                            var seq: [Expr] = [rVal]
+                            if needsTdz { seq.append(tdzCheck) }
+                            seq.append(.call(.identifier("__ch_const_err"), [.string(b.origName)]))
+                            return .sequence(seq)
+                        }
+                        if needsTdz {
+                            // Evaluate RHS first, check TDZ, then assign
+                            return .assign(.identifier(b.mangled), .assign, .sequence([tdzCheck, rVal]))
+                        }
+                        return .assign(.identifier(b.mangled), .assign, rVal)
+                    } else {
+                        let rVal = rwExpr(rhs, env: env, inNested: inNested)
+                        if b.isConst {
+                            var seq: [Expr] = []
+                            if needsTdz { seq.append(tdzCheck) }
+                            seq.append(rVal)
+                            seq.append(.call(.identifier("__ch_const_err"), [.string(b.origName)]))
+                            return .sequence(seq)
+                        }
+                        let assignExpr = Expr.assign(.identifier(b.mangled), op, rVal)
+                        return needsTdz ? .sequence([tdzCheck, assignExpr]) : assignExpr
+                    }
+                }
+                return .assign(rwExpr(lhs, env: env, inNested: inNested), op, rwExpr(rhs, env: env, inNested: inNested))
+            case .update(let isPrefix, let isIncrement, let target):
+                if case .identifier(let n) = target, let b = env[n] {
+                    let needsTdz = uninit.contains(b.mangled) || inNested
+                    let tdzCheck = Expr.call(.identifier("__ch_tdz_get"), [.identifier(b.mangled), .string(b.origName)])
+                    if b.isConst {
+                        var seq: [Expr] = []
+                        if needsTdz { seq.append(tdzCheck) }
+                        seq.append(.call(.identifier("__ch_const_err"), [.string(b.origName)]))
+                        return .sequence(seq)
+                    }
+                    let upd = Expr.update(isPrefix: isPrefix, isIncrement: isIncrement, target: .identifier(b.mangled))
+                    return needsTdz ? .sequence([tdzCheck, upd]) : upd
+                }
+                return .update(isPrefix: isPrefix, isIncrement: isIncrement, target: rwExpr(target, env: env, inNested: inNested))
+            case .unary(let op, let x):
+                return .unary(op, rwExpr(x, env: env, inNested: inNested))
+            case .binary(let op, let l, let r):
+                return .binary(op, rwExpr(l, env: env, inNested: inNested), rwExpr(r, env: env, inNested: inNested))
+            case .ternary(let c, let t, let f):
+                return .ternary(rwExpr(c, env: env, inNested: inNested), rwExpr(t, env: env, inNested: inNested), rwExpr(f, env: env, inNested: inNested))
+            case .call(let c, let args):
+                return .call(rwExpr(c, env: env, inNested: inNested), args.map { rwExpr($0, env: env, inNested: inNested) })
+            case .newExpr(let c, let args):
+                return .newExpr(rwExpr(c, env: env, inNested: inNested), args.map { rwExpr($0, env: env, inNested: inNested) })
+            case .member(let o, let p):
+                return .member(rwExpr(o, env: env, inNested: inNested), p)
+            case .index(let o, let i):
+                return .index(rwExpr(o, env: env, inNested: inNested), rwExpr(i, env: env, inNested: inNested))
+            case .array(let es):
+                return .array(es.map { rwExpr($0, env: env, inNested: inNested) })
+            case .object(let ps):
+                return .object(ps.map { ($0.0, rwExpr($0.1, env: env, inNested: inNested)) })
+            case .objectRich(let items):
+                return .objectRich(items.map { item in
+                    switch item {
+                    case .staticProp(let k, let v): return .staticProp(k, rwExpr(v, env: env, inNested: inNested))
+                    case .computedProp(let k, let v): return .computedProp(rwExpr(k, env: env, inNested: inNested), rwExpr(v, env: env, inNested: inNested))
+                    case .spread(let x): return .spread(rwExpr(x, env: env, inNested: inNested))
+                    case .getter(let k, let fn): return .getter(rwExpr(k, env: env, inNested: inNested), rwExpr(fn, env: env, inNested: true))
+                    case .setter(let k, let fn): return .setter(rwExpr(k, env: env, inNested: inNested), rwExpr(fn, env: env, inNested: true))
+                    }
+                })
+            case .spread(let x):
+                return .spread(rwExpr(x, env: env, inNested: inNested))
+            case .sequence(let es):
+                return .sequence(es.map { rwExpr($0, env: env, inNested: inNested) })
+            case .awaitExpr(let x):
+                return .awaitExpr(rwExpr(x, env: env, inNested: inNested))
+            case .yieldExpr(let x, let del):
+                return .yieldExpr(x.map { rwExpr($0, env: env, inNested: inNested) }, delegate: del)
+            case .dynamicImport(let s, let o, let ph):
+                return .dynamicImport(specifier: rwExpr(s, env: env, inNested: inNested), options: o.map { rwExpr($0, env: env, inNested: inNested) }, phase: ph)
+            case .privateMember(let o, let n):
+                return .privateMember(rwExpr(o, env: env, inNested: inNested), n)
+            case .privateIn(let n, let o):
+                return .privateIn(n, rwExpr(o, env: env, inNested: inNested))
+            case .superCall(let args):
+                return .superCall(args.map { rwExpr($0, env: env, inNested: inNested) })
+            case .superIndex(let i):
+                return .superIndex(rwExpr(i, env: env, inNested: inNested))
+            case .functionExpr(let name, let params, let fl, let rp, let body, let isA, let isNC, let isM, let hasExp, let nonS, let genK):
+                var nextEnv = env
+                if let name { nextEnv.removeValue(forKey: name) }
+                for p in params { nextEnv.removeValue(forKey: p) }
+                if let rp { nextEnv.removeValue(forKey: rp) }
+                var sh: Set<String> = []
+                collectInnerBlockNames(body, into: &sh)
+                for s in sh { nextEnv.removeValue(forKey: s) }
+                return .functionExpr(
+                    name: name, params: params, formalLength: fl, restParam: rp,
+                    body: body.map { rwNestedStmt($0, env: nextEnv) },
+                    isArrow: isA, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonS, generatorKind: genK
+                )
+            case .classExpr(let name, let sc, let ctor, let methods, let fields, let sbs):
+                var nextEnv = env
+                if let name { nextEnv.removeValue(forKey: name) }
+                let rwSc = sc.map { rwExpr($0, env: env, inNested: inNested) }
+                let rwCtor = ctor.map { rwMethod($0, env: nextEnv, keyEnv: env, inNested: inNested) }
+                let rwMethods = methods.map { rwMethod($0, env: nextEnv, keyEnv: env, inNested: inNested) }
+                let rwFields = fields.map { f in
+                    ClassField(
+                        name: f.name,
+                        keyExpr: f.keyExpr.map { rwExpr($0, env: env, inNested: inNested) },
+                        isPrivate: f.isPrivate, isStatic: f.isStatic,
+                        initExpr: f.initExpr.map { rwExpr($0, env: nextEnv, inNested: true) }
+                    )
+                }
+                let rwSbs = sbs.map { b -> [Stmt] in
+                    var sbEnv = nextEnv
+                    var sh: Set<String> = []; collectInnerBlockNames(b, into: &sh)
+                    for s in sh { sbEnv.removeValue(forKey: s) }
+                    return b.map { rwNestedStmt($0, env: sbEnv) }
+                }
+                return .classExpr(name: name, superClass: rwSc, constructor: rwCtor, methods: rwMethods, fields: rwFields, staticBlocks: rwSbs)
+            default:
+                return e
+            }
+        }
+
+        func rwMethod(_ m: ClassMethod, env: [String: LexBinding], keyEnv: [String: LexBinding], inNested: Bool) -> ClassMethod {
+            var mEnv = env
+            for p in m.params { mEnv.removeValue(forKey: p) }
+            if let rp = m.restParam { mEnv.removeValue(forKey: rp) }
+            var sh: Set<String> = []; collectInnerBlockNames(m.body, into: &sh)
+            for s in sh { mEnv.removeValue(forKey: s) }
+            return ClassMethod(
+                name: m.name,
+                keyExpr: m.keyExpr.map { rwExpr($0, env: keyEnv, inNested: inNested) },
+                isPrivate: m.isPrivate, kind: m.kind,
+                params: m.params, formalLength: m.formalLength, restParam: m.restParam,
+                body: m.body.map { rwNestedStmt($0, env: mEnv) },
+                isStatic: m.isStatic, hasNonSimpleParams: m.hasNonSimpleParams, generatorKind: m.generatorKind
+            )
+        }
+
+        func rwNestedStmt(_ s: Stmt, env: [String: LexBinding]) -> Stmt {
+            if env.isEmpty { return s }
+            switch s {
+            case .expr(let e): return .expr(rwExpr(e, env: env, inNested: true))
+            case .varDecl(let k, let n, let ie): return .varDecl(kind: k, name: n, initExpr: ie.map { rwExpr($0, env: env, inNested: true) })
+            case .seq(let list): return .seq(list.map { rwNestedStmt($0, env: env) })
+            case .block(let list):
+                var bEnv = env
+                var sh: Set<String> = []; collectInnerBlockNames(list, into: &sh)
+                for n in sh { bEnv.removeValue(forKey: n) }
+                return .block(list.map { rwNestedStmt($0, env: bEnv) })
+            case .labeled(let l, let b): return .labeled(label: l, body: rwNestedStmt(b, env: env))
+            case .ifStmt(let c, let t, let e):
+                return .ifStmt(cond: rwExpr(c, env: env, inNested: true), thenBranch: rwNestedStmt(t, env: env), elseBranch: e.map { rwNestedStmt($0, env: env) })
+            case .whileStmt(let c, let b):
+                return .whileStmt(cond: rwExpr(c, env: env, inNested: true), body: rwNestedStmt(b, env: env))
+            case .doWhileStmt(let b, let c):
+                return .doWhileStmt(body: rwNestedStmt(b, env: env), cond: rwExpr(c, env: env, inNested: true))
+            case .switchStmt(let d, let cs):
+                var swEnv = env
+                var sh: Set<String> = []
+                for c in cs { collectInnerBlockNames(c.body, into: &sh) }
+                for n in sh { swEnv.removeValue(forKey: n) }
+                return .switchStmt(discriminant: rwExpr(d, env: env, inNested: true), cases: cs.map { SwitchCase(test: $0.test.map { rwExpr($0, env: swEnv, inNested: true) }, body: $0.body.map { rwNestedStmt($0, env: swEnv) }) })
+            case .forStmt(let i, let c, let u, let b):
+                var fEnv = env
+                if let i { var sh: Set<String> = []; collectInnerBlockNames([i], into: &sh); for n in sh { fEnv.removeValue(forKey: n) } }
+                return .forStmt(initStmt: i.map { rwNestedStmt($0, env: fEnv) }, cond: c.map { rwExpr($0, env: fEnv, inNested: true) }, update: u.map { rwExpr($0, env: fEnv, inNested: true) }, body: rwNestedStmt(b, env: fEnv))
+            case .forInStmt(let isD, let dk, let t, let it, let b):
+                var fEnv = env
+                if isD, case .identifier(let n) = t { fEnv.removeValue(forKey: n) }
+                return .forInStmt(isDecl: isD, declKind: dk, target: isD ? t : rwExpr(t, env: fEnv, inNested: true), iterable: rwExpr(it, env: env, inNested: true), body: rwNestedStmt(b, env: fEnv))
+            case .forOfStmt(let isD, let dk, let t, let it, let b):
+                var fEnv = env
+                if isD, case .identifier(let n) = t { fEnv.removeValue(forKey: n) }
+                return .forOfStmt(isDecl: isD, declKind: dk, target: isD ? t : rwExpr(t, env: fEnv, inNested: true), iterable: rwExpr(it, env: env, inNested: true), body: rwNestedStmt(b, env: fEnv))
+            case .forAwaitOfStmt(let isD, let dk, let t, let it, let b):
+                var fEnv = env
+                if isD, case .identifier(let n) = t { fEnv.removeValue(forKey: n) }
+                return .forAwaitOfStmt(isDecl: isD, declKind: dk, target: isD ? t : rwExpr(t, env: fEnv, inNested: true), iterable: rwExpr(it, env: env, inNested: true), body: rwNestedStmt(b, env: fEnv))
+            case .returnStmt(let e): return .returnStmt(e.map { rwExpr($0, env: env, inNested: true) })
+            case .throwStmt(let e): return .throwStmt(rwExpr(e, env: env, inNested: true))
+            case .tryCatch(let tb, let cv, let cb, let fb, let keep):
+                var tEnv = env; var sh1: Set<String> = []; collectInnerBlockNames(tb, into: &sh1); for n in sh1 { tEnv.removeValue(forKey: n) }
+                var cEnv = env; if let cv { cEnv.removeValue(forKey: cv) }; if let cb { var sh2: Set<String> = []; collectInnerBlockNames(cb, into: &sh2); for n in sh2 { cEnv.removeValue(forKey: n) } }
+                var fEnv = env; if let fb { var sh3: Set<String> = []; collectInnerBlockNames(fb, into: &sh3); for n in sh3 { fEnv.removeValue(forKey: n) } }
+                return .tryCatch(tryBody: tb.map { rwNestedStmt($0, env: tEnv) }, catchVar: cv, catchBody: cb?.map { rwNestedStmt($0, env: cEnv) }, finallyBody: fb?.map { rwNestedStmt($0, env: fEnv) }, keepOuterScope: keep)
+            case .withStmt(let o, let b): return .withStmt(object: rwExpr(o, env: env, inNested: true), body: rwNestedStmt(b, env: env))
+            case .funcDecl(let n, let ps, let fl, let rp, let body, let isNC, let nonS, let genK):
+                var fEnv = env
+                for p in ps { fEnv.removeValue(forKey: p) }
+                if let rp { fEnv.removeValue(forKey: rp) }
+                var sh: Set<String> = []; collectInnerBlockNames(body, into: &sh)
+                for s in sh { fEnv.removeValue(forKey: s) }
+                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwNestedStmt($0, env: fEnv) }, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK)
+            case .classDecl(let n, let sc, let ctor, let methods, let fields, let sbs):
+                var cEnv = env; cEnv.removeValue(forKey: n)
+                return .classDecl(name: n, superClass: sc.map { rwExpr($0, env: env, inNested: true) }, constructor: ctor.map { rwMethod($0, env: cEnv, keyEnv: env, inNested: true) }, methods: methods.map { rwMethod($0, env: cEnv, keyEnv: env, inNested: true) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, env: env, inNested: true) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, env: cEnv, inNested: true) }) }, staticBlocks: sbs.map { b in var sbEnv = cEnv; var sh: Set<String> = []; collectInnerBlockNames(b, into: &sh); for s in sh { sbEnv.removeValue(forKey: s) }; return b.map { rwNestedStmt($0, env: sbEnv) } })
+            default: return s
+            }
+        }
+
+        func rwScope(_ stmts: [Stmt], outerEnv: [String: LexBinding]) -> [Stmt] {
+            let decls = collectScopeLexDecls(stmts)
+            var env = outerEnv
+            var preamble: [Stmt] = []
+            var addedUninit: [String] = []
+            for d in decls {
+                let mangled: String
+                if usedNames.insert(d.name).inserted {
+                    mangled = d.name
+                } else {
+                    nextId += 1
+                    mangled = "$ch_lx\(nextId)_\(d.name)"
+                }
+                env[d.name] = LexBinding(mangled: mangled, origName: d.name, isConst: d.isConst)
+                uninit.insert(mangled)
+                addedUninit.append(mangled)
+                preamble.append(.varDecl(kind: .varKind, name: mangled, initExpr: .identifier("__ch_tdz_sentinel")))
+            }
+            let bodyOut = stmts.map { rwStmt($0, env: env) }
+            for m in addedUninit { uninit.remove(m) }
+            return preamble + bodyOut
+        }
+
+        func rwStmt(_ s: Stmt, env: [String: LexBinding]) -> Stmt {
+            switch s {
+            case .expr(let e):
+                return .expr(rwExpr(e, env: env, inNested: false))
+            case .varDecl(let k, let n, let ie):
+                if k.isLexical, let b = env[n] {
+                    let rwInit = ie.map { rwExpr($0, env: env, inNested: false) } ?? .undefined
+                    uninit.remove(b.mangled)
+                    return .varDecl(kind: .varKind, name: b.mangled, initExpr: rwInit)
+                }
+                return .varDecl(kind: k, name: n, initExpr: ie.map { rwExpr($0, env: env, inNested: false) })
+            case .seq(let list):
+                return .seq(list.map { rwStmt($0, env: env) })
+            case .block(let list):
+                return .block(rwScope(list, outerEnv: env))
+            case .labeled(let lbl, let b):
+                return .labeled(label: lbl, body: rwStmt(b, env: env))
+            case .ifStmt(let c, let t, let e):
+                return .ifStmt(cond: rwExpr(c, env: env, inNested: false), thenBranch: rwStmt(t, env: env), elseBranch: e.map { rwStmt($0, env: env) })
+            case .whileStmt(let c, let b):
+                return .whileStmt(cond: rwExpr(c, env: env, inNested: false), body: rwStmt(b, env: env))
+            case .doWhileStmt(let b, let c):
+                return .doWhileStmt(body: rwStmt(b, env: env), cond: rwExpr(c, env: env, inNested: false))
+            case .switchStmt(let d, let cs):
+                let rwD = rwExpr(d, env: env, inNested: false)
+                let allCaseStmts = cs.flatMap { $0.body }
+                let decls = collectScopeLexDecls(allCaseStmts)
+                var swEnv = env
+                var preamble: [Stmt] = []
+                var addedUninit: [String] = []
+                for decl in decls {
+                    let mangled = usedNames.insert(decl.name).inserted ? decl.name : { nextId += 1; return "$ch_lx\(nextId)_\(decl.name)" }()
+                    swEnv[decl.name] = LexBinding(mangled: mangled, origName: decl.name, isConst: decl.isConst)
+                    uninit.insert(mangled)
+                    addedUninit.append(mangled)
+                    preamble.append(.varDecl(kind: .varKind, name: mangled, initExpr: .identifier("__ch_tdz_sentinel")))
+                }
+                let rwCases = cs.map { SwitchCase(test: $0.test.map { rwExpr($0, env: swEnv, inNested: false) }, body: $0.body.map { rwStmt($0, env: swEnv) }) }
+                for m in addedUninit { uninit.remove(m) }
+                if preamble.isEmpty {
+                    return .switchStmt(discriminant: rwD, cases: rwCases)
+                }
+                return .seq(preamble + [.switchStmt(discriminant: rwD, cases: rwCases)])
+            case .forStmt(let initS, let cond, let upd, let body):
+                let decls = initS.map { collectScopeLexDecls([$0]) } ?? []
+                if decls.isEmpty {
+                    return .forStmt(
+                        initStmt: initS.map { rwStmt($0, env: env) },
+                        cond: cond.map { rwExpr($0, env: env, inNested: false) },
+                        update: upd.map { rwExpr($0, env: env, inNested: false) },
+                        body: rwStmt(body, env: env)
+                    )
+                }
+                var fEnv = env
+                var preamble: [Stmt] = []
+                var addedUninit: [String] = []
+                for d in decls {
+                    let mangled = usedNames.insert(d.name).inserted ? d.name : { nextId += 1; return "$ch_lx\(nextId)_\(d.name)" }()
+                    fEnv[d.name] = LexBinding(mangled: mangled, origName: d.name, isConst: d.isConst)
+                    uninit.insert(mangled)
+                    addedUninit.append(mangled)
+                    preamble.append(.varDecl(kind: .varKind, name: mangled, initExpr: .identifier("__ch_tdz_sentinel")))
+                }
+                let rwInit = initS.map { rwStmt($0, env: fEnv) }
+                let rwCond = cond.map { rwExpr($0, env: fEnv, inNested: false) }
+                let rwUpd = upd.map { rwExpr($0, env: fEnv, inNested: false) }
+                let rwBody = rwStmt(body, env: fEnv)
+                for m in addedUninit { uninit.remove(m) }
+                return .seq(preamble + [.forStmt(initStmt: rwInit, cond: rwCond, update: rwUpd, body: rwBody)])
+            case .forInStmt(let isD, let dk, let t, let it, let b):
+                let rwIt = rwExpr(it, env: env, inNested: false)
+                if isD && dk.isLexical, case .identifier(let n) = t, !n.hasPrefix("__ch_") && !n.hasPrefix("$ch_") {
+                    var fEnv = env
+                    let mangled = usedNames.insert(n).inserted ? n : { nextId += 1; return "$ch_lx\(nextId)_\(n)" }()
+                    fEnv[n] = LexBinding(mangled: mangled, origName: n, isConst: dk.isConstLike)
+                    return .forInStmt(isDecl: true, declKind: .varKind, target: .identifier(mangled), iterable: rwIt, body: rwStmt(b, env: fEnv))
+                }
+                return .forInStmt(isDecl: isD, declKind: dk, target: isD ? t : rwExpr(t, env: env, inNested: false), iterable: rwIt, body: rwStmt(b, env: env))
+            case .forOfStmt(let isD, let dk, let t, let it, let b):
+                let rwIt = rwExpr(it, env: env, inNested: false)
+                if isD && dk.isLexical, case .identifier(let n) = t, !n.hasPrefix("__ch_") && !n.hasPrefix("$ch_") {
+                    var fEnv = env
+                    let mangled = usedNames.insert(n).inserted ? n : { nextId += 1; return "$ch_lx\(nextId)_\(n)" }()
+                    fEnv[n] = LexBinding(mangled: mangled, origName: n, isConst: dk.isConstLike)
+                    return .forOfStmt(isDecl: true, declKind: .varKind, target: .identifier(mangled), iterable: rwIt, body: rwStmt(b, env: fEnv))
+                }
+                return .forOfStmt(isDecl: isD, declKind: dk, target: isD ? t : rwExpr(t, env: env, inNested: false), iterable: rwIt, body: rwStmt(b, env: env))
+            case .forAwaitOfStmt(let isD, let dk, let t, let it, let b):
+                let rwIt = rwExpr(it, env: env, inNested: false)
+                if isD && dk.isLexical, case .identifier(let n) = t, !n.hasPrefix("__ch_") && !n.hasPrefix("$ch_") {
+                    var fEnv = env
+                    let mangled = usedNames.insert(n).inserted ? n : { nextId += 1; return "$ch_lx\(nextId)_\(n)" }()
+                    fEnv[n] = LexBinding(mangled: mangled, origName: n, isConst: dk.isConstLike)
+                    return .forAwaitOfStmt(isDecl: true, declKind: .varKind, target: .identifier(mangled), iterable: rwIt, body: rwStmt(b, env: fEnv))
+                }
+                return .forAwaitOfStmt(isDecl: isD, declKind: dk, target: isD ? t : rwExpr(t, env: env, inNested: false), iterable: rwIt, body: rwStmt(b, env: env))
+            case .returnStmt(let e):
+                return .returnStmt(e.map { rwExpr($0, env: env, inNested: false) })
+            case .throwStmt(let e):
+                return .throwStmt(rwExpr(e, env: env, inNested: false))
+            case .tryCatch(let tb, let cv, let cb, let fb, let keep):
+                let rwTry = keep ? tb.map { rwStmt($0, env: env) } : rwScope(tb, outerEnv: env)
+                var cEnv = env
+                if let cv { cEnv.removeValue(forKey: cv) }
+                let rwCatch = cb.map { rwScope($0, outerEnv: cEnv) }
+                let rwFinally = fb.map { rwScope($0, outerEnv: env) }
+                return .tryCatch(tryBody: rwTry, catchVar: cv, catchBody: rwCatch, finallyBody: rwFinally, keepOuterScope: keep)
+            case .withStmt(let o, let b):
+                return .withStmt(object: rwExpr(o, env: env, inNested: false), body: rwStmt(b, env: env))
+            case .funcDecl(let n, let ps, let fl, let rp, let body, let isNC, let nonS, let genK):
+                var fEnv = env
+                for p in ps { fEnv.removeValue(forKey: p) }
+                if let rp { fEnv.removeValue(forKey: rp) }
+                var sh: Set<String> = []; collectInnerBlockNames(body, into: &sh)
+                for s in sh { fEnv.removeValue(forKey: s) }
+                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwNestedStmt($0, env: fEnv) }, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK)
+            case .classDecl(let n, let sc, let ctor, let methods, let fields, let sbs):
+                let rwSc = sc.map { rwExpr($0, env: env, inNested: false) }
+                var innerEnv = env
+                innerEnv.removeValue(forKey: n)
+                let rwCtor = ctor.map { rwMethod($0, env: innerEnv, keyEnv: env, inNested: false) }
+                let rwMethods = methods.map { rwMethod($0, env: innerEnv, keyEnv: env, inNested: false) }
+                let rwFields = fields.map { f in
+                    ClassField(name: f.name, keyExpr: f.keyExpr.map { rwExpr($0, env: env, inNested: false) }, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr.map { rwExpr($0, env: innerEnv, inNested: true) })
+                }
+                let rwSbs = sbs.map { b -> [Stmt] in
+                    var sbEnv = innerEnv
+                    var sh: Set<String> = []; collectInnerBlockNames(b, into: &sh)
+                    for s in sh { sbEnv.removeValue(forKey: s) }
+                    return b.map { rwNestedStmt($0, env: sbEnv) }
+                }
+                let targetName: String
+                if let b = env[n] {
+                    uninit.remove(b.mangled)
+                    targetName = b.mangled
+                } else {
+                    targetName = n
+                }
+                return .classDecl(name: targetName, superClass: rwSc, constructor: rwCtor, methods: rwMethods, fields: rwFields, staticBlocks: rwSbs)
+            default:
+                return s
+            }
+        }
+
+        return rwScope(body, outerEnv: [:])
     }
 
     // MARK: - Helpers
@@ -38,7 +479,7 @@ enum AsyncLowering {
 
     // MARK: - Await Detection (does not enter nested functions/classes)
 
-    private static func containsAwait(stmts: [Stmt]) -> Bool {
+    static func containsAwait(stmts: [Stmt]) -> Bool {
         for s in stmts {
             if containsAwait(stmt: s) { return true }
         }
@@ -85,7 +526,14 @@ enum AsyncLowering {
             return containsAwait(stmts: tb)
                 || (cb.map { containsAwait(stmts: $0) } ?? false)
                 || (fb.map { containsAwait(stmts: $0) } ?? false)
-        case .breakStmt, .continueStmt, .debuggerStmt, .funcDecl, .classDecl:
+        case .withStmt(let obj, let b):
+            return containsAwait(expr: obj) || containsAwait(stmt: b)
+        case .classDecl(_, let sc, _, let methods, let fields, _):
+            if let sc, containsAwait(expr: sc) { return true }
+            if methods.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false }) { return true }
+            if fields.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false }) { return true }
+            return false
+        case .breakStmt, .continueStmt, .debuggerStmt, .funcDecl:
             return false
         }
     }
@@ -96,9 +544,14 @@ enum AsyncLowering {
             return true
         case .yieldExpr(let e, _):
             return e.map { containsAwait(expr: $0) } ?? false
-        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .identifier, .superMember:
+        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .importMeta, .identifier, .superMember:
             return false
-        case .functionExpr, .classExpr:
+        case .functionExpr:
+            return false
+        case .classExpr(_, let sc, _, let methods, let fields, _):
+            if let sc, containsAwait(expr: sc) { return true }
+            if methods.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false }) { return true }
+            if fields.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false }) { return true }
             return false
         case .array(let elems), .sequence(let elems), .superCall(let elems):
             return elems.contains { containsAwait(expr: $0) }
@@ -123,6 +576,8 @@ enum AsyncLowering {
             return containsAwait(expr: c) || containsAwait(expr: t) || containsAwait(expr: f)
         case .call(let c, let args), .newExpr(let c, let args):
             return containsAwait(expr: c) || args.contains { containsAwait(expr: $0) }
+        case .dynamicImport(let spec, let opt, _):
+            return containsAwait(expr: spec) || (opt.map { containsAwait(expr: $0) } ?? false)
         case .optionalChain(let base, let ops):
             if containsAwait(expr: base) { return true }
             for op in ops {
@@ -183,6 +638,8 @@ enum AsyncLowering {
                 finallyBody: fb.map { rewriteReturnsNoAwait(stmts: $0) },
                 keepOuterScope: keep
             )
+        case .withStmt(let obj, let b):
+            return .withStmt(object: obj, body: rewriteReturnsNoAwait(stmt: b))
         default:
             return stmt
         }
@@ -227,8 +684,22 @@ enum AsyncLowering {
             return id
         }
 
+        private var activeWithObjs: [String] = []
+
         private mutating func emit(_ stmt: Stmt) {
-            states[currentState].append(stmt)
+            if activeWithObjs.isEmpty {
+                states[currentState].append(stmt)
+                return
+            }
+            if case .breakStmt(nil) = stmt {
+                states[currentState].append(stmt)
+                return
+            }
+            var wrapped = stmt
+            for w in activeWithObjs.reversed() {
+                wrapped = .withStmt(object: .identifier(w), body: wrapped)
+            }
+            states[currentState].append(wrapped)
         }
 
         private mutating func jumpTo(_ target: Int) {
@@ -501,6 +972,14 @@ enum AsyncLowering {
                     for s in finallyBody { lowerStmt(s) }
                 }
 
+            case .withStmt(let obj, let body):
+                let objVal = lowerExpr(obj)
+                let wTmp = freshTemp()
+                emit(.expr(.assign(.identifier(wTmp), .assign, .call(.identifier("__ch_to_object"), [objVal]))))
+                activeWithObjs.append(wTmp)
+                lowerStmt(body)
+                activeWithObjs.removeLast()
+
             case .debuggerStmt:
                 break
 
@@ -514,12 +993,78 @@ enum AsyncLowering {
 
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):
                 addHoistedVar(name)
-                emit(.expr(.assign(
-                    .identifier(name),
-                    .assign,
-                    .classExpr(name: name, superClass: sc.map { rewriteThis($0) }, constructor: ctor, methods: methods, fields: fields, staticBlocks: sb)
-                )))
+                let loweredCls = lowerClassExpr(name: name, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sb)
+                emit(.expr(.assign(.identifier(name), .assign, loweredCls)))
             }
+        }
+
+        private mutating func lowerClassExpr(
+            name: String?,
+            superClass: Expr?,
+            constructor: ClassMethod?,
+            methods: [ClassMethod],
+            fields: [ClassField],
+            staticBlocks: [[Stmt]]
+        ) -> Expr {
+            let laterKeysHaveAwait = methods.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false })
+                || fields.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false })
+            let loweredSc: Expr?
+            if let sc = superClass {
+                let scVal = lowerExpr(sc)
+                if laterKeysHaveAwait {
+                    let t = freshTemp()
+                    emit(.expr(.assign(.identifier(t), .assign, scVal)))
+                    loweredSc = .identifier(t)
+                } else {
+                    loweredSc = scVal
+                }
+            } else {
+                loweredSc = nil
+            }
+            var loweredMethods: [ClassMethod] = []
+            loweredMethods.reserveCapacity(methods.count)
+            for (idx, m) in methods.enumerated() {
+                if let ke = m.keyExpr {
+                    let kVal = lowerExpr(ke)
+                    let remHasAwait = methods[(idx + 1)...].contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false })
+                        || fields.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false })
+                    let savedKey: Expr
+                    if remHasAwait {
+                        let t = freshTemp()
+                        emit(.expr(.assign(.identifier(t), .assign, kVal)))
+                        savedKey = .identifier(t)
+                    } else {
+                        savedKey = kVal
+                    }
+                    loweredMethods.append(ClassMethod(
+                        name: m.name, keyExpr: savedKey, isPrivate: m.isPrivate, kind: m.kind,
+                        params: m.params, formalLength: m.formalLength, restParam: m.restParam,
+                        body: m.body, isStatic: m.isStatic, hasNonSimpleParams: m.hasNonSimpleParams, generatorKind: m.generatorKind
+                    ))
+                } else {
+                    loweredMethods.append(m)
+                }
+            }
+            var loweredFields: [ClassField] = []
+            loweredFields.reserveCapacity(fields.count)
+            for (idx, f) in fields.enumerated() {
+                if let ke = f.keyExpr {
+                    let kVal = lowerExpr(ke)
+                    let remHasAwait = fields[(idx + 1)...].contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false })
+                    let savedKey: Expr
+                    if remHasAwait {
+                        let t = freshTemp()
+                        emit(.expr(.assign(.identifier(t), .assign, kVal)))
+                        savedKey = .identifier(t)
+                    } else {
+                        savedKey = kVal
+                    }
+                    loweredFields.append(ClassField(name: f.name, keyExpr: savedKey, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr))
+                } else {
+                    loweredFields.append(f)
+                }
+            }
+            return .classExpr(name: name, superClass: loweredSc, constructor: constructor, methods: loweredMethods, fields: loweredFields, staticBlocks: staticBlocks)
         }
 
         private mutating func emitPopCatchHandlers(_ count: Int) {
@@ -944,6 +1489,22 @@ enum AsyncLowering {
                 }
                 return .call(cSaved, loweredArgs)
 
+            case .dynamicImport(let spec, let opt, let phase):
+                let sVal = lowerExpr(spec)
+                if let opt {
+                    let sSaved: Expr
+                    if containsAwait(expr: opt) {
+                        let t = freshTemp()
+                        emit(.expr(.assign(.identifier(t), .assign, sVal)))
+                        sSaved = .identifier(t)
+                    } else {
+                        sSaved = sVal
+                    }
+                    let oVal = lowerExpr(opt)
+                    return .dynamicImport(specifier: sSaved, options: oVal, phase: phase)
+                }
+                return .dynamicImport(specifier: sVal, options: nil, phase: phase)
+
             case .newExpr(let callee, let args):
                 let cVal = lowerExpr(callee)
                 let loweredArgs = args.map { lowerExpr($0) }
@@ -979,6 +1540,9 @@ enum AsyncLowering {
 
             case .sequence(let exprs):
                 return .sequence(exprs.map { lowerExpr($0) })
+
+            case .classExpr(let name, let sc, let ctor, let methods, let fields, let sb):
+                return lowerClassExpr(name: name, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sb)
 
             default:
                 return rewriteThis(expr)
@@ -1083,6 +1647,8 @@ enum AsyncLowering {
                 })
             case .sequence(let es): return .sequence(es.map { rewriteThis($0) })
             case .call(let c, let args): return .call(rewriteThis(c), args.map { rewriteThis($0) })
+            case .dynamicImport(let spec, let opt, let phase):
+                return .dynamicImport(specifier: rewriteThis(spec), options: opt.map { rewriteThis($0) }, phase: phase)
             case .newExpr(let c, let args): return .newExpr(rewriteThis(c), args.map { rewriteThis($0) })
             case .superCall(let args): return .superCall(args.map { rewriteThis($0) })
             case .superIndex(let e): return .superIndex(rewriteThis(e))

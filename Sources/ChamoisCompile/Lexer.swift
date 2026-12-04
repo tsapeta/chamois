@@ -294,18 +294,26 @@ public struct Lexer {
     }
 
     public mutating func tokenize() throws -> [Token] {
-        var tokens: [Token] = []
         // Hashbang comment `#!...` only permitted at start of file (offset 0)
         if idx == 0 && peek(0) == 35 && peek(1) == 33 {
             advance(); advance()
             while !isEOF && !isLineTerminatorAt(idx) { advance() }
         }
+        return try tokenizeBody(stopAtRBrace: false, openLine: 1, openCol: 1)
+    }
+
+    private mutating func tokenizeBody(stopAtRBrace: Bool, openLine: Int, openCol: Int) throws -> [Token] {
+        var tokens: [Token] = []
+        var braceDepth = 0
 
         while true {
             try skipWhitespaceAndComments()
             let startLine = line
             let startCol = col
             guard let ch = peek() else {
+                if stopAtRBrace {
+                    throw CompileError.lexError("Unterminated template expression", openLine, openCol)
+                }
                 tokens.append(Token(kind: .eof, line: startLine, col: startCol))
                 return tokens
             }
@@ -369,8 +377,15 @@ public struct Lexer {
             switch ch {
             case 40: tokens.append(Token(kind: .lParen, line: startLine, col: startCol))
             case 41: tokens.append(Token(kind: .rParen, line: startLine, col: startCol))
-            case 123: tokens.append(Token(kind: .lBrace, line: startLine, col: startCol))
-            case 125: tokens.append(Token(kind: .rBrace, line: startLine, col: startCol))
+            case 123:
+                braceDepth += 1
+                tokens.append(Token(kind: .lBrace, line: startLine, col: startCol))
+            case 125:
+                if stopAtRBrace && braceDepth == 0 {
+                    return tokens
+                }
+                if braceDepth > 0 { braceDepth -= 1 }
+                tokens.append(Token(kind: .rBrace, line: startLine, col: startCol))
             case 91: tokens.append(Token(kind: .lBracket, line: startLine, col: startCol))
             case 93: tokens.append(Token(kind: .rBracket, line: startLine, col: startCol))
             case 44: tokens.append(Token(kind: .comma, line: startLine, col: startCol))
@@ -820,7 +835,15 @@ public struct Lexer {
     private static func canFollowWithDivision(_ tokens: [Token]) -> Bool {
         guard let last = tokens.last else { return false }
         switch last.kind {
-        case .identifier, .privateIdent, .number, .bigInt, .string, .regex,
+        case .identifier(let name):
+            // `await /re/` and `yield /re/` start a regex literal when not a property name (after `.`)
+            if !last.escaped && (name == "await" || name == "yield") {
+                if tokens.count < 2 || tokens[tokens.count - 2].kind != .dot {
+                    return false
+                }
+            }
+            return true
+        case .privateIdent, .number, .bigInt, .string, .regex,
              .kwTrue, .kwFalse, .kwNull, .kwUndefined, .kwThis,
              .rBracket, .plusPlus, .minusMinus:
             return true
@@ -1034,82 +1057,13 @@ public struct Lexer {
             }
             if c == 36 && peek(1) == 123 { // ${
                 flushChunk()
+                let exprLine = line
+                let exprCol = col
                 advance(); advance()
-                tokens.append(Token(kind: .plus, line: line, col: col))
-                tokens.append(Token(kind: .lParen, line: line, col: col))
-                // Collect expression bytes up to matching '}' (respecting nested strings, templates, and comments)
-                var depth = 1
-                var exprBytes: [UInt8] = []
-                while let ec = peek() {
-                    if ec == 34 || ec == 39 { // string literal inside ${}
-                        let q = advance()
-                        exprBytes.append(q)
-                        while let sc = peek() {
-                            exprBytes.append(advance())
-                            if sc == 92, let _ = peek() {
-                                exprBytes.append(advance())
-                            } else if sc == q {
-                                break
-                            }
-                        }
-                        continue
-                    }
-                    if ec == 96 { // nested template literal inside ${}
-                        exprBytes.append(advance())
-                        var tDepth = 0
-                        while let tc = peek() {
-                            if tc == 92 && peek(1) != nil {
-                                exprBytes.append(advance())
-                                exprBytes.append(advance())
-                            } else if tc == 36 && peek(1) == 123 {
-                                tDepth += 1
-                                exprBytes.append(advance())
-                                exprBytes.append(advance())
-                            } else if tc == 125 && tDepth > 0 {
-                                tDepth -= 1
-                                exprBytes.append(advance())
-                            } else if tc == 96 && tDepth == 0 {
-                                exprBytes.append(advance())
-                                break
-                            } else {
-                                exprBytes.append(advance())
-                            }
-                        }
-                        continue
-                    }
-                    if ec == 47 && peek(1) == 47 { // // comment
-                        while !isEOF && !isLineTerminatorAt(idx) {
-                            exprBytes.append(advance())
-                        }
-                        continue
-                    }
-                    if ec == 47 && peek(1) == 42 { // /* comment */
-                        exprBytes.append(advance()); exprBytes.append(advance())
-                        while !isEOF {
-                            if peek() == 42 && peek(1) == 47 {
-                                exprBytes.append(advance()); exprBytes.append(advance())
-                                break
-                            }
-                            exprBytes.append(advance())
-                        }
-                        continue
-                    }
-                    if ec == 123 { depth += 1 }
-                    else if ec == 125 {
-                        depth -= 1
-                        if depth == 0 {
-                            advance()
-                            break
-                        }
-                    }
-                    exprBytes.append(advance())
-                }
-                if depth != 0 {
-                    throw CompileError.lexError("Unterminated template expression", startLine, startCol)
-                }
-                var subLexer = Lexer(String(decoding: exprBytes, as: UTF8.self))
-                let subTokens = try subLexer.tokenize()
-                for t in subTokens where t.kind != .eof {
+                tokens.append(Token(kind: .plus, line: exprLine, col: exprCol))
+                tokens.append(Token(kind: .lParen, line: exprLine, col: exprCol))
+                let subTokens = try tokenizeBody(stopAtRBrace: true, openLine: exprLine, openCol: exprCol)
+                for t in subTokens {
                     tokens.append(t)
                 }
                 tokens.append(Token(kind: .rParen, line: line, col: col))

@@ -66,6 +66,27 @@ struct JSWeakSetBacking {
     var entries: [JSWeakSetEntry]
 }
 
+struct JSWeakRefBacking {
+    var ownerPtr: HeapPtr32
+    var targetPtr: HeapPtr32
+    var targetTag: UInt64
+    var isCleared: Bool
+}
+
+struct JSFinalizationCell {
+    var targetPtr: HeapPtr32
+    var targetTag: UInt64
+    var heldValue: JSValue
+    var unregisterPtr: HeapPtr32?
+    var unregisterTag: UInt64
+}
+
+struct JSFinalizationRegistryBacking {
+    var ownerPtr: HeapPtr32
+    var cleanupCallback: JSValue
+    var cells: [JSFinalizationCell]
+}
+
 // MARK: - Ephemeron Tracing & Weak Compaction for Collections
 
 extension JSVM {
@@ -73,7 +94,7 @@ extension JSVM {
         resolveAlive: (UInt32) -> UInt32?,
         visitValue: (inout JSValue) -> Void
     ) -> Bool {
-        if mapBackings.isEmpty && setBackings.isEmpty && weakMapBackings.isEmpty && arrayExpandos.isEmpty {
+        if mapBackings.isEmpty && setBackings.isEmpty && weakMapBackings.isEmpty && arrayExpandos.isEmpty && finalizationRegistryBackings.isEmpty {
             return false
         }
         var visitedAny = false
@@ -114,6 +135,17 @@ extension JSVM {
                     }
                 }
                 weakMapBackings[id] = backing
+            }
+        }
+        if !finalizationRegistryBackings.isEmpty {
+            for id in finalizationRegistryBackings.keys {
+                guard var backing = finalizationRegistryBackings[id], resolveAlive(backing.ownerPtr.raw) != nil else { continue }
+                visitValue(&backing.cleanupCallback)
+                for i in 0..<backing.cells.count {
+                    visitValue(&backing.cells[i].heldValue)
+                }
+                finalizationRegistryBackings[id] = backing
+                visitedAny = true
             }
         }
         return visitedAny
@@ -191,6 +223,54 @@ extension JSVM {
                 }
             }
             weakSetBackings = next
+        }
+        if !weakRefBackings.isEmpty {
+            var next: [UInt32: JSWeakRefBacking] = [:]
+            next.reserveCapacity(weakRefBackings.count)
+            for (id, var b) in weakRefBackings {
+                if let newOwner = resolveAlive(b.ownerPtr.raw) {
+                    b.ownerPtr = HeapPtr32(unchecked: newOwner)
+                    if !b.isCleared {
+                        if let newTarget = resolveAlive(b.targetPtr.raw) {
+                            b.targetPtr = HeapPtr32(unchecked: newTarget)
+                        } else {
+                            b.targetPtr = .null
+                            b.isCleared = true
+                        }
+                    }
+                    next[id] = b
+                }
+            }
+            weakRefBackings = next
+        }
+        if !finalizationRegistryBackings.isEmpty {
+            var next: [UInt32: JSFinalizationRegistryBacking] = [:]
+            next.reserveCapacity(finalizationRegistryBackings.count)
+            for (id, var b) in finalizationRegistryBackings {
+                if let newOwner = resolveAlive(b.ownerPtr.raw) {
+                    b.ownerPtr = HeapPtr32(unchecked: newOwner)
+                    var liveCells: [JSFinalizationCell] = []
+                    liveCells.reserveCapacity(b.cells.count)
+                    for var c in b.cells {
+                        if let newTarget = resolveAlive(c.targetPtr.raw) {
+                            c.targetPtr = HeapPtr32(unchecked: newTarget)
+                            if let uPtr = c.unregisterPtr {
+                                if let newUnreg = resolveAlive(uPtr.raw) {
+                                    c.unregisterPtr = HeapPtr32(unchecked: newUnreg)
+                                } else {
+                                    c.unregisterPtr = nil
+                                }
+                            }
+                            liveCells.append(c)
+                        } else {
+                            pendingFinalizerJobs.append((callback: b.cleanupCallback, heldValue: c.heldValue))
+                        }
+                    }
+                    b.cells = liveCells
+                    next[id] = b
+                }
+            }
+            finalizationRegistryBackings = next
         }
     }
 
@@ -3726,7 +3806,7 @@ extension JSVM {
         return trap
     }
 
-    private func atomToJSPropertyKey(_ atomId: UInt32) throws -> JSValue {
+    func atomToJSPropertyKey(_ atomId: UInt32) throws -> JSValue {
         if let sym = lookupSymbolByAtomId(atomId) { return sym }
         return try allocString(atomName(atomId))
     }

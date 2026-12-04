@@ -1,0 +1,760 @@
+import ChamoisCore
+import Foundation
+
+public struct ESModuleImportBinding: Sendable {
+    public let localName: String
+    /// `nil` for namespace import (`* as ns`), `"default"` for default import, else named export.
+    public let importedName: String?
+}
+
+public struct ESModuleImport: Sendable {
+    public let specifier: String
+    public let phase: String // "eval" or "defer"
+    public let attributes: [String: String]
+    public let bindings: [ESModuleImportBinding]
+}
+
+public struct ESModuleReexport: Sendable {
+    public let specifier: String
+    /// `nil` for `export * from "..."`.
+    public let exportedName: String?
+    /// `nil` for `export * from "..."` or `export * as ns from "..."`.
+    public let importedName: String?
+    public let attributes: [String: String]
+}
+
+public struct ESModuleLocalExport: Sendable {
+    public let exportedName: String
+    public let localName: String
+}
+
+public struct ESModuleRequest: Sendable {
+    public let specifier: String
+    public let phase: String // "eval" or "defer"
+    public let attributes: [String: String]
+}
+
+public struct CompiledESModule: Sendable {
+    public let bytecode: BytecodeModule
+    public let imports: [ESModuleImport]
+    public let localExports: [ESModuleLocalExport]
+    public let reexports: [ESModuleReexport]
+    public let requestedModules: [ESModuleRequest]
+    public let hasTopLevelAwait: Bool
+}
+
+public struct ParsedESModule: Sendable {
+    public let stmts: [Stmt]
+    public let imports: [ESModuleImport]
+    public let localExports: [ESModuleLocalExport]
+    public let reexports: [ESModuleReexport]
+    public let requestedModules: [ESModuleRequest]
+}
+
+extension Parser {
+    private static func hasLoneSurrogate(_ s: String) -> Bool {
+        // Lexer encodes lone/escaped surrogates as `\u{E004}xxxx` (4 lowercase hex digits).
+        let chars = Array(s.unicodeScalars)
+        var units: [UInt16] = []
+        units.reserveCapacity(chars.count)
+        var i = 0
+        while i < chars.count {
+            if chars[i].value == 0xE004 && i + 4 < chars.count {
+                let hex = String(String.UnicodeScalarView(chars[(i + 1)...(i + 4)]))
+                if let val = UInt16(hex, radix: 16) {
+                    units.append(val)
+                    i += 5
+                    continue
+                }
+            }
+            for u in String(chars[i]).utf16 { units.append(u) }
+            i += 1
+        }
+        var j = 0
+        while j < units.count {
+            let u = units[j]
+            if u >= 0xD800 && u <= 0xDBFF {
+                if j + 1 < units.count && units[j + 1] >= 0xDC00 && units[j + 1] <= 0xDFFF {
+                    j += 2
+                    continue
+                }
+                return true
+            }
+            if u >= 0xDC00 && u <= 0xDFFF {
+                return true
+            }
+            j += 1
+        }
+        return false
+    }
+
+    private mutating func parseModuleExportName() throws -> String {
+        if case .string(let s) = current.kind {
+            let tok = current
+            if Self.hasLoneSurrogate(s) {
+                throw CompileError.parseError("Module export name must not contain lone surrogates", tok.line, tok.col)
+            }
+            advance()
+            return s
+        }
+        return try parsePropertyName()
+    }
+
+    private mutating func parseImportAttributes() throws -> [String: String] {
+        var attrs: [String: String] = [:]
+        guard current.kind == .kwWith else { return attrs }
+        advance() // with
+        try expect(.lBrace, "'{'")
+        var seen: Set<String> = []
+        while current.kind != .rBrace && current.kind != .eof {
+            let keyTok = current
+            let key: String
+            if case .string(let s) = current.kind {
+                advance(); key = s
+            } else {
+                key = try parsePropertyName()
+            }
+            if !seen.insert(key).inserted {
+                throw CompileError.parseError("Duplicate import attribute '\(key)'", keyTok.line, keyTok.col)
+            }
+            try expect(.colon, "':'")
+            guard case .string(let val) = current.kind else {
+                throw CompileError.parseError("Import attribute value must be a string literal", current.line, current.col)
+            }
+            advance()
+            attrs[key] = val
+            if !match(.comma) { break }
+        }
+        try expect(.rBrace, "'}'")
+        return attrs
+    }
+
+    private mutating func parseImportBindingIdent() throws -> String {
+        let tok = current
+        let name = try expectIdent("imported binding")
+        try validateStrictIdentifier(name, isBinding: true, line: tok.line, col: tok.col)
+        return name
+    }
+
+    private mutating func parseImportDecl() throws -> ESModuleImport {
+        advance() // 'import'
+        // Side-effect import: `import "spec" [with {...}];`
+        if case .string(let spec) = current.kind {
+            advance()
+            let attrs = try parseImportAttributes()
+            try expectSemicolonOrASI()
+            return ESModuleImport(specifier: spec, phase: "eval", attributes: attrs, bindings: [])
+        }
+        var phase = "eval"
+        var bindings: [ESModuleImportBinding] = []
+        if case .identifier("defer") = current.kind, !current.escaped, peek(1).kind == .star {
+            phase = "defer"
+            advance() // defer
+            advance() // *
+            if case .identifier("as") = current.kind, !current.escaped { advance() }
+            else { throw CompileError.parseError("Expected 'as' after 'import defer *'", current.line, current.col) }
+            let local = try parseImportBindingIdent()
+            bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
+        } else if case .identifier("source") = current.kind, !current.escaped,
+                  peek(1).kind != .comma,
+                  !(peek(1).kind == .identifier("from") && !peek(1).escaped) {
+            phase = "source"
+            advance() // source
+            let local = try parseImportBindingIdent()
+            bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
+        } else if match(.star) {
+            if case .identifier("as") = current.kind, !current.escaped { advance() }
+            else { throw CompileError.parseError("Expected 'as' after 'import *'", current.line, current.col) }
+            let local = try parseImportBindingIdent()
+            bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
+        } else if current.kind == .lBrace {
+            bindings.append(contentsOf: try parseNamedImports())
+        } else {
+            let defLocal = try parseImportBindingIdent()
+            bindings.append(ESModuleImportBinding(localName: defLocal, importedName: "default"))
+            if match(.comma) {
+                if match(.star) {
+                    if case .identifier("as") = current.kind, !current.escaped { advance() }
+                    else { throw CompileError.parseError("Expected 'as' after '*'", current.line, current.col) }
+                    let local = try parseImportBindingIdent()
+                    bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
+                } else if current.kind == .lBrace {
+                    bindings.append(contentsOf: try parseNamedImports())
+                } else {
+                    throw CompileError.parseError("Expected '*' or '{' after default import comma", current.line, current.col)
+                }
+            }
+        }
+        if case .identifier("from") = current.kind, !current.escaped { advance() }
+        else { throw CompileError.parseError("Expected 'from' in import declaration", current.line, current.col) }
+        guard case .string(let spec) = current.kind else {
+            throw CompileError.parseError("Expected module specifier string", current.line, current.col)
+        }
+        advance()
+        let attrs = try parseImportAttributes()
+        try expectSemicolonOrASI()
+        return ESModuleImport(specifier: spec, phase: phase, attributes: attrs, bindings: bindings)
+    }
+
+    private mutating func parseNamedImports() throws -> [ESModuleImportBinding] {
+        try expect(.lBrace, "'{'")
+        var out: [ESModuleImportBinding] = []
+        while current.kind != .rBrace && current.kind != .eof {
+            let importedTok = current
+            let imported: String
+            let isStringName: Bool
+            if case .string(let s) = current.kind {
+                if Self.hasLoneSurrogate(s) {
+                    throw CompileError.parseError("Module import name must not contain lone surrogates", importedTok.line, importedTok.col)
+                }
+                advance(); imported = s; isStringName = true
+            } else {
+                imported = try parsePropertyName(); isStringName = false
+            }
+            let local: String
+            if case .identifier("as") = current.kind, !current.escaped {
+                advance()
+                local = try parseImportBindingIdent()
+            } else {
+                if isStringName {
+                    throw CompileError.parseError("String module import name must use 'as'", importedTok.line, importedTok.col)
+                }
+                if isIllegalIdent(imported, escaped: importedTok.escaped) {
+                    throw CompileError.parseError("Unexpected reserved word '\(imported)'", importedTok.line, importedTok.col)
+                }
+                try validateStrictIdentifier(imported, isBinding: true, line: importedTok.line, col: importedTok.col)
+                local = imported
+            }
+            out.append(ESModuleImportBinding(localName: local, importedName: imported))
+            if !match(.comma) { break }
+        }
+        try expect(.rBrace, "'}'")
+        return out
+    }
+
+    private static func collectDeclBoundNames(_ stmt: Stmt, into out: inout [String]) {
+        switch stmt {
+        case .varDecl(_, let name, _):
+            if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
+        case .funcDecl(let name, _, _, _, _, _, _, _):
+            if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
+        case .classDecl(let name, _, _, _, _, _):
+            if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
+        case .seq(let list):
+            for s in list { collectDeclBoundNames(s, into: &out) }
+        case .tryCatch(let tb, _, _, _, let keep) where keep:
+            for s in tb { collectDeclBoundNames(s, into: &out) }
+        default:
+            break
+        }
+    }
+
+    public mutating func parseModule() throws -> ParsedESModule {
+        isModule = true
+        inStrictMode = true
+        asyncDepth = 1
+        defer { asyncDepth = 0 }
+
+        var stmts: [Stmt] = []
+        var imports: [ESModuleImport] = []
+        var localExports: [ESModuleLocalExport] = []
+        var reexports: [ESModuleReexport] = []
+        var requestedModules: [ESModuleRequest] = []
+        var importedNames: Set<String> = []
+        var seenExportNames: Set<String> = []
+
+        func registerExportName(_ name: String, line: Int, col: Int) throws {
+            if !seenExportNames.insert(name).inserted {
+                throw CompileError.parseError("Duplicate export of '\(name)'", line, col)
+            }
+        }
+
+        while current.kind != .eof {
+            // `import` declaration (distinguished from `import(...)` and `import.meta` / `import.defer(...)`)
+            if case .identifier("import") = current.kind, !current.escaped,
+               peek(1).kind != .lParen && peek(1).kind != .dot {
+                let impTok = current
+                let imp = try parseImportDecl()
+                for b in imp.bindings {
+                    if !importedNames.insert(b.localName).inserted {
+                        throw CompileError.parseError("Identifier '\(b.localName)' has already been declared", impTok.line, impTok.col)
+                    }
+                }
+                imports.append(imp)
+                requestedModules.append(ESModuleRequest(specifier: imp.specifier, phase: imp.phase, attributes: imp.attributes))
+                continue
+            }
+
+            // `export` declaration
+            if case .identifier("export") = current.kind, !current.escaped {
+                let expTok = advance() // 'export'
+                if match(.star) {
+                    var alias: String? = nil
+                    if case .identifier("as") = current.kind, !current.escaped {
+                        advance()
+                        let aTok = current
+                        let a = try parseModuleExportName()
+                        try registerExportName(a, line: aTok.line, col: aTok.col)
+                        alias = a
+                    }
+                    if case .identifier("from") = current.kind, !current.escaped { advance() }
+                    else { throw CompileError.parseError("Expected 'from' in export *", current.line, current.col) }
+                    guard case .string(let spec) = current.kind else {
+                        throw CompileError.parseError("Expected module specifier string", current.line, current.col)
+                    }
+                    advance()
+                    let attrs = try parseImportAttributes()
+                    try expectSemicolonOrASI()
+                    reexports.append(ESModuleReexport(specifier: spec, exportedName: alias, importedName: nil, attributes: attrs))
+                    requestedModules.append(ESModuleRequest(specifier: spec, phase: "eval", attributes: attrs))
+                    continue
+                }
+                if current.kind == .lBrace {
+                    advance() // '{'
+                    var items: [(local: String, exported: String, isStr: Bool, line: Int, col: Int)] = []
+                    while current.kind != .rBrace && current.kind != .eof {
+                        let tok = current
+                        let local: String
+                        let isStr: Bool
+                        if case .string(let s) = current.kind {
+                            if Self.hasLoneSurrogate(s) {
+                                throw CompileError.parseError("Module export name must not contain lone surrogates", tok.line, tok.col)
+                            }
+                            advance(); local = s; isStr = true
+                        } else {
+                            local = try parsePropertyName(); isStr = false
+                        }
+                        let exported: String
+                        if case .identifier("as") = current.kind, !current.escaped {
+                            advance()
+                            exported = try parseModuleExportName()
+                        } else {
+                            exported = local
+                        }
+                        items.append((local, exported, isStr, tok.line, tok.col))
+                        if !match(.comma) { break }
+                    }
+                    try expect(.rBrace, "'}'")
+                    if case .identifier("from") = current.kind, !current.escaped {
+                        advance()
+                        guard case .string(let spec) = current.kind else {
+                            throw CompileError.parseError("Expected module specifier string", current.line, current.col)
+                        }
+                        advance()
+                        let attrs = try parseImportAttributes()
+                        try expectSemicolonOrASI()
+                        for it in items {
+                            try registerExportName(it.exported, line: it.line, col: it.col)
+                            reexports.append(ESModuleReexport(specifier: spec, exportedName: it.exported, importedName: it.local, attributes: attrs))
+                        }
+                        requestedModules.append(ESModuleRequest(specifier: spec, phase: "eval", attributes: attrs))
+                    } else {
+                        try expectSemicolonOrASI()
+                        for it in items {
+                            if it.isStr {
+                                throw CompileError.parseError("String export name requires 'from'", it.line, it.col)
+                            }
+                            try registerExportName(it.exported, line: it.line, col: it.col)
+                            localExports.append(ESModuleLocalExport(exportedName: it.exported, localName: it.local))
+                        }
+                    }
+                    continue
+                }
+                if match(.kwDefault) {
+                    try registerExportName("default", line: expTok.line, col: expTok.col)
+                    let isAsyncFn = (current.kind == .identifier("async") && !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line)
+                    if current.kind == .kwFunction || isAsyncFn {
+                        let isAsync = isAsyncFn
+                        if isAsync { advance() }
+                        // Peek if named or anonymous
+                        let nameIdx = peek(1).kind == .star ? 2 : 1
+                        let hasName: Bool = {
+                            if case .identifier = peek(nameIdx).kind { return true }
+                            return peek(nameIdx).kind == .kwUndefined
+                        }()
+                        if hasName {
+                            let fnStmt = try parseFuncDecl(isAsync: isAsync)
+                            stmts.append(fnStmt)
+                            if case .funcDecl(let fname, _, _, _, _, _, _, _) = fnStmt {
+                                localExports.append(ESModuleLocalExport(exportedName: "default", localName: fname))
+                            }
+                        } else {
+                            let fnExpr = Self.inferName(try parseFuncExpr(isAsync: isAsync), name: "default")
+                            let defTmp = freshTemp("__ch_def")
+                            stmts.append(.varDecl(kind: .constKind, name: defTmp, initExpr: fnExpr))
+                            localExports.append(ESModuleLocalExport(exportedName: "default", localName: defTmp))
+                        }
+                    } else if current.kind == .kwClass {
+                        let hasName: Bool = {
+                            if case .identifier = peek(1).kind { return true }
+                            return peek(1).kind == .kwUndefined
+                        }()
+                        if hasName {
+                            let clsStmt = try parseClassDecl()
+                            stmts.append(clsStmt)
+                            if case .classDecl(let cname, _, _, _, _, _) = clsStmt {
+                                localExports.append(ESModuleLocalExport(exportedName: "default", localName: cname))
+                            }
+                        } else {
+                            let clsExpr = Self.inferName(try parseClassExpr(), name: "default")
+                            let defTmp = freshTemp("__ch_def")
+                            stmts.append(.varDecl(kind: .constKind, name: defTmp, initExpr: clsExpr))
+                            localExports.append(ESModuleLocalExport(exportedName: "default", localName: defTmp))
+                        }
+                    } else {
+                        let expr = Self.inferName(try parseAssignment(), name: "default")
+                        try ensureNoUncoveredInits()
+                        try expectSemicolonOrASI()
+                        let defTmp = freshTemp("__ch_def")
+                        stmts.append(.varDecl(kind: .constKind, name: defTmp, initExpr: expr))
+                        localExports.append(ESModuleLocalExport(exportedName: "default", localName: defTmp))
+                    }
+                    continue
+                }
+                // `export var / let / const / using / await using / function / async function / class`
+                let declStmt: Stmt
+                switch current.kind {
+                case .kwVar, .kwLet, .kwConst:
+                    declStmt = try parseVarDecl(consumeSemi: true)
+                case .identifier("using") where isUsingDeclAhead():
+                    declStmt = try parseUsingDecl(isAwait: false, consumeSemi: true)
+                case .identifier("await") where isAwaitUsingDeclAhead():
+                    declStmt = try parseUsingDecl(isAwait: true, consumeSemi: true)
+                case .kwFunction:
+                    declStmt = try parseFuncDecl(isAsync: false)
+                case .identifier("async") where !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line:
+                    advance()
+                    declStmt = try parseFuncDecl(isAsync: true)
+                case .kwClass:
+                    declStmt = try parseClassDecl()
+                default:
+                    throw CompileError.parseError("Unexpected token after 'export': \(current.kind)", current.line, current.col)
+                }
+                stmts.append(declStmt)
+                var bound: [String] = []
+                Self.collectDeclBoundNames(declStmt, into: &bound)
+                for n in bound {
+                    try registerExportName(n, line: expTok.line, col: expTok.col)
+                    localExports.append(ESModuleLocalExport(exportedName: n, localName: n))
+                }
+                continue
+            }
+
+            stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: true))
+        }
+
+        try validateScopeDeclarations(stmts, isFunctionOrScript: false, extraLexNames: importedNames, checkExtraAgainstVar: true, line: 1, col: 1)
+        try ensureNoUncoveredInits()
+
+        // Validate every local export references either a declared binding or an imported binding
+        var allDeclared = importedNames
+        func collectAllTopDecls(_ s: Stmt) {
+            switch s {
+            case .varDecl(_, let n, _): allDeclared.insert(n)
+            case .funcDecl(let n, _, _, _, _, _, _, _): allDeclared.insert(n)
+            case .classDecl(let n, _, _, _, _, _): allDeclared.insert(n)
+            case .seq(let list): for sub in list { collectAllTopDecls(sub) }
+            case .block(let list):
+                // Only var declarations hoist out of blocks
+                for sub in list { collectHoistedVarNames(sub) }
+            case .ifStmt(_, let t, let e):
+                collectHoistedVarNames(t); if let e { collectHoistedVarNames(e) }
+            case .whileStmt(_, let b), .doWhileStmt(let b, _), .labeled(_, let b), .withStmt(_, let b):
+                collectHoistedVarNames(b)
+            case .forStmt(let i, _, _, let b):
+                if let i { collectHoistedVarNames(i) }; collectHoistedVarNames(b)
+            case .forInStmt(let isD, let k, let t, _, let b),
+                 .forOfStmt(let isD, let k, let t, _, let b),
+                 .forAwaitOfStmt(let isD, let k, let t, _, let b):
+                if isD && k == .varKind, case .identifier(let n) = t { allDeclared.insert(n) }
+                collectHoistedVarNames(b)
+            case .switchStmt(_, let cs):
+                for c in cs { for sub in c.body { collectHoistedVarNames(sub) } }
+            case .tryCatch(let tb, _, let cb, let fb, _):
+                for sub in tb { collectHoistedVarNames(sub) }
+                if let cb { for sub in cb { collectHoistedVarNames(sub) } }
+                if let fb { for sub in fb { collectHoistedVarNames(sub) } }
+            default: break
+            }
+        }
+        func collectHoistedVarNames(_ s: Stmt) {
+            switch s {
+            case .varDecl(let k, let n, _) where k == .varKind: allDeclared.insert(n)
+            case .seq(let list), .block(let list): for sub in list { collectHoistedVarNames(sub) }
+            case .ifStmt(_, let t, let e): collectHoistedVarNames(t); if let e { collectHoistedVarNames(e) }
+            case .whileStmt(_, let b), .doWhileStmt(let b, _), .labeled(_, let b), .withStmt(_, let b): collectHoistedVarNames(b)
+            case .forStmt(let i, _, _, let b): if let i { collectHoistedVarNames(i) }; collectHoistedVarNames(b)
+            case .forInStmt(let isD, let k, let t, _, let b),
+                 .forOfStmt(let isD, let k, let t, _, let b),
+                 .forAwaitOfStmt(let isD, let k, let t, _, let b):
+                if isD && k == .varKind, case .identifier(let n) = t { allDeclared.insert(n) }
+                collectHoistedVarNames(b)
+            case .switchStmt(_, let cs): for c in cs { for sub in c.body { collectHoistedVarNames(sub) } }
+            case .tryCatch(let tb, _, let cb, let fb, _):
+                for sub in tb { collectHoistedVarNames(sub) }
+                if let cb { for sub in cb { collectHoistedVarNames(sub) } }
+                if let fb { for sub in fb { collectHoistedVarNames(sub) } }
+            default: break
+            }
+        }
+        for s in stmts { collectAllTopDecls(s) }
+        for ex in localExports {
+            if !allDeclared.contains(ex.localName) {
+                throw CompileError.parseError("Export '\(ex.localName)' is not defined", 1, 1)
+            }
+        }
+
+        let loweredStmts = lowerUsingBlock(stmts)
+        return ParsedESModule(stmts: loweredStmts, imports: imports, localExports: localExports, reexports: reexports, requestedModules: requestedModules)
+    }
+}
+
+extension JSCompiler {
+    /// Compile an ES Module source string into a `CompiledESModule`.
+    /// Running the module's bytecode returns a JS executor function `(importsArr, registerExportFn, evalDepsFn) => resultOrPromise`.
+    public static func compileModule(_ source: String, moduleName: String = "<module>", forceAsync: Bool = false) throws -> CompiledESModule {
+        var lexer = Lexer(source)
+        let tokens = try lexer.tokenize()
+        var parser = Parser(tokens, isModule: true)
+        let parsed = try parser.parseModule()
+
+        // Map imported local identifier names -> (importIdx, importedName?)
+        var importMap: [String: (idx: Int, imported: String?)] = [:]
+        for (idx, imp) in parsed.imports.enumerated() {
+            for b in imp.bindings {
+                importMap[b.localName] = (idx, b.importedName)
+            }
+        }
+
+        // Rewrite references to imported bindings into live property reads on `__ch_mod_imports[idx]`
+        func makeImportRead(_ info: (idx: Int, imported: String?)) -> Expr {
+            let nsExpr = Expr.index(.identifier("__ch_mod_imports"), .number(Double(info.idx)))
+            if let prop = info.imported {
+                return .index(nsExpr, .string(prop))
+            }
+            return nsExpr
+        }
+
+        func rwExpr(_ e: Expr, shadowed: Set<String>) -> Expr {
+            if importMap.isEmpty { return e }
+            switch e {
+            case .identifier(let n):
+                if !shadowed.contains(n), let info = importMap[n] {
+                    return makeImportRead(info)
+                }
+                return e
+            case .assign(let l, let op, let r):
+                if case .identifier(let n) = l, !shadowed.contains(n), importMap[n] != nil {
+                    // Imported bindings are immutable: evaluate RHS then throw TypeError
+                    let rhsRw = rwExpr(r, shadowed: shadowed)
+                    return .sequence([rhsRw, .call(.identifier("__ch_const_err"), [.string(n)])])
+                }
+                return .assign(rwExpr(l, shadowed: shadowed), op, rwExpr(r, shadowed: shadowed))
+            case .update(let pre, let inc, let t):
+                if case .identifier(let n) = t, !shadowed.contains(n), importMap[n] != nil {
+                    return .call(.identifier("__ch_const_err"), [.string(n)])
+                }
+                return .update(isPrefix: pre, isIncrement: inc, target: rwExpr(t, shadowed: shadowed))
+            case .call(let c, let args):
+                let rwArgs = args.map { rwExpr($0, shadowed: shadowed) }
+                if case .identifier(let n) = c, !shadowed.contains(n), let info = importMap[n], info.imported != nil {
+                    // Direct call to imported binding must pass `this = undefined`, NOT the namespace object
+                    return .call(.sequence([.number(0), makeImportRead(info)]), rwArgs)
+                }
+                return .call(rwExpr(c, shadowed: shadowed), rwArgs)
+            case .dynamicImport(let s, let o, let p):
+                return .dynamicImport(specifier: rwExpr(s, shadowed: shadowed), options: o.map { rwExpr($0, shadowed: shadowed) }, phase: p)
+            case .newExpr(let c, let args):
+                return .newExpr(rwExpr(c, shadowed: shadowed), args.map { rwExpr($0, shadowed: shadowed) })
+            case .array(let xs): return .array(xs.map { rwExpr($0, shadowed: shadowed) })
+            case .sequence(let xs): return .sequence(xs.map { rwExpr($0, shadowed: shadowed) })
+            case .object(let ps): return .object(ps.map { ($0.0, rwExpr($0.1, shadowed: shadowed)) })
+            case .objectRich(let items):
+                return .objectRich(items.map { it in
+                    switch it {
+                    case .staticProp(let k, let v): return .staticProp(k, rwExpr(v, shadowed: shadowed))
+                    case .computedProp(let k, let v): return .computedProp(rwExpr(k, shadowed: shadowed), rwExpr(v, shadowed: shadowed))
+                    case .spread(let s): return .spread(rwExpr(s, shadowed: shadowed))
+                    case .getter(let k, let f): return .getter(rwExpr(k, shadowed: shadowed), rwExpr(f, shadowed: shadowed))
+                    case .setter(let k, let f): return .setter(rwExpr(k, shadowed: shadowed), rwExpr(f, shadowed: shadowed))
+                    }
+                })
+            case .spread(let x): return .spread(rwExpr(x, shadowed: shadowed))
+            case .unary(let op, let x): return .unary(op, rwExpr(x, shadowed: shadowed))
+            case .awaitExpr(let x): return .awaitExpr(rwExpr(x, shadowed: shadowed))
+            case .yieldExpr(let x, let d): return .yieldExpr(x.map { rwExpr($0, shadowed: shadowed) }, delegate: d)
+            case .binary(let op, let l, let r): return .binary(op, rwExpr(l, shadowed: shadowed), rwExpr(r, shadowed: shadowed))
+            case .ternary(let c, let t, let f): return .ternary(rwExpr(c, shadowed: shadowed), rwExpr(t, shadowed: shadowed), rwExpr(f, shadowed: shadowed))
+            case .member(let o, let p): return .member(rwExpr(o, shadowed: shadowed), p)
+            case .privateMember(let o, let p): return .privateMember(rwExpr(o, shadowed: shadowed), p)
+            case .privateIn(let p, let o): return .privateIn(p, rwExpr(o, shadowed: shadowed))
+            case .index(let o, let k): return .index(rwExpr(o, shadowed: shadowed), rwExpr(k, shadowed: shadowed))
+            case .superCall(let args): return .superCall(args.map { rwExpr($0, shadowed: shadowed) })
+            case .superIndex(let k): return .superIndex(rwExpr(k, shadowed: shadowed))
+            case .optionalChain(let base, let ops):
+                return .optionalChain(base: rwExpr(base, shadowed: shadowed), ops: ops.map { op in
+                    switch op {
+                    case .member, .privateMember: return op
+                    case .index(let k, let opt): return .index(rwExpr(k, shadowed: shadowed), isOptional: opt)
+                    case .call(let args, let opt): return .call(args.map { rwExpr($0, shadowed: shadowed) }, isOptional: opt)
+                    }
+                })
+            case .functionExpr(let name, let params, let fl, let rp, let body, let isArrow, let isNC, let isM, let hasExp, let nonSimple, let genK):
+                var nextSh = shadowed
+                if let name, !isArrow && hasExp { nextSh.insert(name) }
+                for p in params { nextSh.insert(p) }
+                if let rp { nextSh.insert(rp) }
+                collectBlockDecls(body, into: &nextSh)
+                return .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: nextSh) }, isArrow: isArrow, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonSimple, generatorKind: genK)
+            case .classExpr(let name, let sc, let ctor, let methods, let fields, let sbs):
+                var nextSh = shadowed
+                if let name { nextSh.insert(name) }
+                let rwSc = sc.map { rwExpr($0, shadowed: shadowed) }
+                let rwCtor = ctor.map { rwMethod($0, shadowed: nextSh) }
+                let rwMethods = methods.map { rwMethod($0, shadowed: nextSh) }
+                let rwFields = fields.map { f in
+                    ClassField(name: f.name, keyExpr: f.keyExpr.map { rwExpr($0, shadowed: nextSh) }, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr.map { rwExpr($0, shadowed: nextSh) })
+                }
+                let rwSbs = sbs.map { b -> [Stmt] in
+                    var sbSh = nextSh; collectBlockDecls(b, into: &sbSh)
+                    return b.map { rwStmt($0, shadowed: sbSh) }
+                }
+                return .classExpr(name: name, superClass: rwSc, constructor: rwCtor, methods: rwMethods, fields: rwFields, staticBlocks: rwSbs)
+            default:
+                return e
+            }
+        }
+
+        func rwMethod(_ m: ClassMethod, shadowed: Set<String>) -> ClassMethod {
+            var mSh = shadowed
+            for p in m.params { mSh.insert(p) }
+            if let rp = m.restParam { mSh.insert(rp) }
+            collectBlockDecls(m.body, into: &mSh)
+            return ClassMethod(
+                name: m.name,
+                keyExpr: m.keyExpr.map { rwExpr($0, shadowed: shadowed) },
+                isPrivate: m.isPrivate,
+                kind: m.kind,
+                params: m.params,
+                formalLength: m.formalLength,
+                restParam: m.restParam,
+                body: m.body.map { rwStmt($0, shadowed: mSh) },
+                isStatic: m.isStatic,
+                hasNonSimpleParams: m.hasNonSimpleParams,
+                generatorKind: m.generatorKind
+            )
+        }
+
+        func collectBlockDecls(_ stmts: [Stmt], into sh: inout Set<String>) {
+            for s in stmts {
+                switch s {
+                case .varDecl(_, let n, _): sh.insert(n)
+                case .funcDecl(let n, _, _, _, _, _, _, _): sh.insert(n)
+                case .classDecl(let n, _, _, _, _, _): sh.insert(n)
+                case .seq(let list): collectBlockDecls(list, into: &sh)
+                default: break
+                }
+            }
+        }
+
+        func rwStmt(_ s: Stmt, shadowed: Set<String>) -> Stmt {
+            if importMap.isEmpty { return s }
+            switch s {
+            case .expr(let e): return .expr(rwExpr(e, shadowed: shadowed))
+            case .varDecl(let k, let n, let ie): return .varDecl(kind: k, name: n, initExpr: ie.map { rwExpr($0, shadowed: shadowed) })
+            case .seq(let list): return .seq(list.map { rwStmt($0, shadowed: shadowed) })
+            case .block(let list):
+                var bSh = shadowed; collectBlockDecls(list, into: &bSh)
+                return .block(list.map { rwStmt($0, shadowed: bSh) })
+            case .labeled(let lbl, let b): return .labeled(label: lbl, body: rwStmt(b, shadowed: shadowed))
+            case .ifStmt(let c, let t, let e): return .ifStmt(cond: rwExpr(c, shadowed: shadowed), thenBranch: rwStmt(t, shadowed: shadowed), elseBranch: e.map { rwStmt($0, shadowed: shadowed) })
+            case .whileStmt(let c, let b): return .whileStmt(cond: rwExpr(c, shadowed: shadowed), body: rwStmt(b, shadowed: shadowed))
+            case .doWhileStmt(let b, let c): return .doWhileStmt(body: rwStmt(b, shadowed: shadowed), cond: rwExpr(c, shadowed: shadowed))
+            case .switchStmt(let d, let cs):
+                var swSh = shadowed
+                for c in cs { collectBlockDecls(c.body, into: &swSh) }
+                return .switchStmt(discriminant: rwExpr(d, shadowed: shadowed), cases: cs.map { SwitchCase(test: $0.test.map { rwExpr($0, shadowed: swSh) }, body: $0.body.map { rwStmt($0, shadowed: swSh) }) })
+            case .forStmt(let i, let c, let u, let b):
+                var fSh = shadowed
+                if let i { collectBlockDecls([i], into: &fSh) }
+                return .forStmt(initStmt: i.map { rwStmt($0, shadowed: fSh) }, cond: c.map { rwExpr($0, shadowed: fSh) }, update: u.map { rwExpr($0, shadowed: fSh) }, body: rwStmt(b, shadowed: fSh))
+            case .forInStmt(let isD, let dk, let t, let it, let b):
+                var fSh = shadowed
+                if isD, case .identifier(let n) = t { fSh.insert(n) }
+                return .forInStmt(isDecl: isD, declKind: dk, target: isD ? t : rwExpr(t, shadowed: fSh), iterable: rwExpr(it, shadowed: shadowed), body: rwStmt(b, shadowed: fSh))
+            case .forOfStmt(let isD, let dk, let t, let it, let b):
+                var fSh = shadowed
+                if isD, case .identifier(let n) = t { fSh.insert(n) }
+                return .forOfStmt(isDecl: isD, declKind: dk, target: isD ? t : rwExpr(t, shadowed: fSh), iterable: rwExpr(it, shadowed: shadowed), body: rwStmt(b, shadowed: fSh))
+            case .forAwaitOfStmt(let isD, let dk, let t, let it, let b):
+                var fSh = shadowed
+                if isD, case .identifier(let n) = t { fSh.insert(n) }
+                return .forAwaitOfStmt(isDecl: isD, declKind: dk, target: isD ? t : rwExpr(t, shadowed: fSh), iterable: rwExpr(it, shadowed: shadowed), body: rwStmt(b, shadowed: fSh))
+            case .returnStmt(let e): return .returnStmt(e.map { rwExpr($0, shadowed: shadowed) })
+            case .throwStmt(let e): return .throwStmt(rwExpr(e, shadowed: shadowed))
+            case .tryCatch(let tb, let cv, let cb, let fb, let keep):
+                var tSh = shadowed; collectBlockDecls(tb, into: &tSh)
+                var cSh = shadowed; if let cv { cSh.insert(cv) }; if let cb { collectBlockDecls(cb, into: &cSh) }
+                var fSh = shadowed; if let fb { collectBlockDecls(fb, into: &fSh) }
+                return .tryCatch(tryBody: tb.map { rwStmt($0, shadowed: tSh) }, catchVar: cv, catchBody: cb?.map { rwStmt($0, shadowed: cSh) }, finallyBody: fb?.map { rwStmt($0, shadowed: fSh) }, keepOuterScope: keep)
+            case .withStmt(let o, let b): return .withStmt(object: rwExpr(o, shadowed: shadowed), body: rwStmt(b, shadowed: shadowed))
+            case .funcDecl(let n, let ps, let fl, let rp, let body, let isNC, let nonSimple, let genK):
+                var fSh = shadowed
+                for p in ps { fSh.insert(p) }
+                if let rp { fSh.insert(rp) }
+                collectBlockDecls(body, into: &fSh)
+                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: fSh) }, isNonConstructor: isNC, hasNonSimpleParams: nonSimple, generatorKind: genK)
+            case .classDecl(let n, let sc, let ctor, let methods, let fields, let sbs):
+                var cSh = shadowed; cSh.insert(n)
+                return .classDecl(name: n, superClass: sc.map { rwExpr($0, shadowed: shadowed) }, constructor: ctor.map { rwMethod($0, shadowed: cSh) }, methods: methods.map { rwMethod($0, shadowed: cSh) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, shadowed: cSh) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, shadowed: cSh) }) }, staticBlocks: sbs.map { b in var sbSh = cSh; collectBlockDecls(b, into: &sbSh); return b.map { rwStmt($0, shadowed: sbSh) } })
+            default:
+                return s
+            }
+        }
+
+        // Register export getters at the top of the module function (so live bindings + TDZ work!)
+        var exportPreamble: [Stmt] = []
+        for ex in parsed.localExports {
+            let retExpr: Expr
+            if let info = importMap[ex.localName] {
+                retExpr = makeImportRead(info)
+            } else {
+                retExpr = .identifier(ex.localName)
+            }
+            let getterFn = Expr.functionExpr(
+                name: nil,
+                params: [],
+                body: [.returnStmt(retExpr)],
+                isArrow: true,
+                isNonConstructor: true
+            )
+            exportPreamble.append(.expr(.call(.identifier("__ch_mod_export"), [.string(ex.exportedName), getterFn])))
+        }
+
+        let rewrittenBody = parsed.stmts.map { rwStmt($0, shadowed: []) }
+        let hasTLA = forceAsync || AsyncLowering.containsAwait(stmts: rewrittenBody)
+        let evalDepsStmt: Stmt = hasTLA
+            ? .expr(.awaitExpr(.call(.identifier("__ch_mod_eval_deps"), [])))
+            : .expr(.call(.identifier("__ch_mod_eval_deps"), []))
+        let fullBody = [.expr(.string("use strict"))] + exportPreamble + [evalDepsStmt] + rewrittenBody
+        let execBody: [Stmt] = hasTLA ? AsyncLowering.lower(body: fullBody, isArrow: false) : fullBody
+
+        let wrapperFn = Expr.functionExpr(
+            name: moduleName,
+            params: ["__ch_mod_imports", "__ch_mod_export", "__ch_mod_eval_deps"],
+            body: execBody,
+            isArrow: false,
+            isNonConstructor: true
+        )
+        let compiler = JSCompiler()
+        let bc = try compiler.compileProgram([.expr(wrapperFn)], moduleName: moduleName)
+        return CompiledESModule(
+            bytecode: bc,
+            imports: parsed.imports,
+            localExports: parsed.localExports,
+            reexports: parsed.reexports,
+            requestedModules: parsed.requestedModules,
+            hasTopLevelAwait: hasTLA
+        )
+    }
+}

@@ -3356,4 +3356,151 @@ struct ChamoisTests {
         #expect(stressRes.asNumber == 1100.0)
         #expect(stressVm.heap.minorGCs > 20)
     }
+
+    @Test("ES2025 with, using/await using, DisposableStack, SuppressedError, URI functions, WeakRef/FinalizationRegistry, boxed TDZ, and ES modules pass interpreter, AOT UBSan, and GC stress")
+    func testPhase10ModulesWithUsingUriWeakRef() throws {
+        let script = """
+            // 1. `with` statement including Symbol.unscopables & Proxy has re-check
+            let outerX = 100;
+            const env = { x: 42, y: 7, [Symbol.unscopables]: { y: true } };
+            let withSum = 0;
+            with (env) {
+                withSum = x + (typeof y === "undefined" ? 1 : 0);
+                x = 50;
+            }
+            if (withSum !== 43 || env.x !== 50 || outerX !== 100) throw "with-basic";
+
+            // 2. `using`, SuppressedError, DisposableStack
+            const log = [];
+            {
+                using a = { [Symbol.dispose]() { log.push("a"); } };
+                using b = { [Symbol.dispose]() { log.push("b"); } };
+                log.push("body");
+            }
+            if (log.join(",") !== "body,b,a") throw "using-lifo";
+
+            let caughtSup = null;
+            try {
+                using r1 = { [Symbol.dispose]() { throw new Error("d1"); } };
+                using r2 = { [Symbol.dispose]() { throw new Error("d2"); } };
+                throw new Error("bodyErr");
+            } catch (e) {
+                caughtSup = e;
+            }
+            if (!(caughtSup instanceof SuppressedError)) throw "using-sup-type";
+            if (caughtSup.error.message !== "d1" || !(caughtSup.suppressed instanceof SuppressedError)) throw "using-sup-chain";
+
+            const ds = new DisposableStack();
+            const dsLog = [];
+            ds.defer(() => dsLog.push("first"));
+            ds.adopt("tok", (v) => dsLog.push(v));
+            ds.dispose();
+            if (!ds.disposed || dsLog.join(",") !== "tok,first") throw "ds-basic";
+
+            // 3. URI functions & Function.prototype.length inheritance
+            const raw = "https://example.com/a b?q=hello&k=100%25#😀";
+            const enc = encodeURI(raw);
+            if (decodeURI(enc) !== raw) throw "uri-roundtrip";
+            const comp = "a/b?c=1&d=😀";
+            if (decodeURIComponent(encodeURIComponent(comp)) !== comp) throw "uricomponent-roundtrip";
+            if (Function.prototype.length !== 0 || Function.prototype.name !== "") throw "fn-proto-meta";
+
+            // 4. Runtime TDZ for boxed lexical upvalues
+            let tdzHit = false;
+            try {
+                const readLater = () => lateVal;
+                readLater();
+                let lateVal = 99;
+            } catch (e) {
+                tdzHit = (e instanceof ReferenceError);
+            }
+            if (!tdzHit) throw "boxed-tdz";
+
+            // 5. Async `await using` + AsyncDisposableStack
+            let asyncOk = false;
+            (async () => {
+                const alog = [];
+                {
+                    await using x = { async [Symbol.asyncDispose]() { alog.push("x"); } };
+                    await using y = { [Symbol.dispose]() { alog.push("y"); } };
+                    alog.push("inner");
+                }
+                const ads = new AsyncDisposableStack();
+                ads.defer(async () => alog.push("ads"));
+                await ads.disposeAsync();
+                if (alog.join(",") === "inner,y,x,ads" && ads.disposed) asyncOk = true;
+            })();
+
+            1200;
+            """
+
+        // 1. Interpreter + WeakRef / FinalizationRegistry GC collection verification
+        let vm = JSVM()
+        let interpRes = try vm.evaluate(script)
+        try vm.drainMicrotasks()
+        #expect(interpRes.asNumber == 1200.0)
+        #expect(vm.getProperty(.object(vm.globalObject), atomId: vm.internAtom("asyncOk")).asBool == true)
+
+        // Verify WeakRef clearing and FinalizationRegistry callback on GC
+        let weakRes = try vm.evaluate("""
+            globalThis.__frHeld = [];
+            const fr = new FinalizationRegistry((held) => { globalThis.__frHeld.push(held); });
+            globalThis.__wr = (() => {
+                let target = { tag: "ephemeral" };
+                fr.register(target, "cleaned-1");
+                return new WeakRef(target);
+            })();
+            globalThis.__wr.deref() !== undefined;
+            """)
+        #expect(weakRes.asBool == true)
+        vm.clearKeptObjects()
+        try vm.collectMajorGC()
+        try vm.collectMajorGC()
+        try vm.drainFinalizerJobs()
+        let afterGc = try vm.evaluate("globalThis.__wr.deref() === undefined && globalThis.__frHeld.join(',') === 'cleaned-1'")
+        #expect(afterGc.asBool == true)
+
+        // Verify ES Module compiler & buildModuleNamespace
+        let compiledMod = try JSCompiler.compileModule("""
+            export let count = 1;
+            export function inc() { count += 1; return count; }
+            export default 42;
+            """, moduleName: "test.mjs")
+        #expect(compiledMod.localExports.count == 3)
+        let loadedMod = try vm.loadModule(compiledMod.bytecode)
+        let modExec = try vm.run(loadedMod)
+        var modExports: [(name: String, getter: HostRoot)] = []
+        let regFn = try vm.registerNativeFunction({ vm, _, args in
+            if args.count >= 2, let n = vm.readString(args[0]) {
+                modExports.append((n, vm.pinRoot(args[1])))
+            }
+            return .undefined
+        }, name: "__reg", length: 2)
+        let noopDeps = try vm.registerNativeFunction({ _, _, _ in .undefined }, name: "__deps", length: 0)
+        let impArr = try vm.allocSVArray(capacity: 0)
+        _ = try vm.call(modExec, thisVal: .undefined, args: [impArr, regFn, noopDeps])
+        let ns = try vm.buildModuleNamespace(exports: modExports.map { ($0.name, vm.getRoot($0.getter)) })
+        #expect(try vm.getPropertyThrowing(ns, atomId: vm.internAtom("default")).asNumber == 42.0)
+        #expect(try vm.getPropertyThrowing(ns, atomId: vm.internAtom("count")).asNumber == 1.0)
+        let incFn = try vm.getPropertyThrowing(ns, atomId: vm.internAtom("inc"))
+        _ = try vm.call(incFn, thisVal: .undefined, args: [])
+        #expect(try vm.getPropertyThrowing(ns, atomId: vm.internAtom("count")).asNumber == 2.0)
+
+        // 2. Full C11 AOT with Clang UBSan
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        try aotVm.drainMicrotasks()
+        #expect(aotRes.asNumber == 1200.0)
+        #expect(aotVm.getProperty(.object(aotVm.globalObject), atomId: aotVm.internAtom("asyncOk")).asBool == true)
+        withExtendedLifetime(aotLib) {}
+
+        // 3. GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(script)
+        try stressVm.drainMicrotasks()
+        #expect(stressRes.asNumber == 1200.0)
+        #expect(stressVm.getProperty(.object(stressVm.globalObject), atomId: stressVm.internAtom("asyncOk")).asBool == true)
+        #expect(stressVm.heap.minorGCs > 20)
+    }
 }

@@ -297,6 +297,9 @@ extension JSVM {
 
         // 1. Function & Function.prototype
         let fnProtoVal = JSValue.object(functionProto)
+        try defineOwnProperty(fnProtoVal, atomId: internAtom("length"), value: .number(0), attrs: .builtinMeta)
+        let emptyFnName = try allocString("")
+        try defineOwnProperty(fnProtoVal, atomId: internAtom("name"), value: emptyFnName, attrs: .builtinMeta)
         try defineBuiltin(fnProtoVal, name: "call", value: try registerNativeFunction({ vm, thisVal, args in
             guard vm.isCallable(thisVal) else {
                 throw VMError.jsException("TypeError: Function.prototype.call called on non-callable")
@@ -3140,6 +3143,9 @@ extension JSVM {
 
         // 16. Extended ES6-ES2025 built-in methods (Object, Reflect, Array, String, Number, Date)
         try installExtraBuiltins()
+
+        // 17. ES2025 Explicit Resource Management, with-env, dynamic import, URI, WeakRef & FinalizationRegistry
+        try installES2025AndRuntimeBuiltins()
     }
 
     // MARK: - Comparison & Introspection Helpers
