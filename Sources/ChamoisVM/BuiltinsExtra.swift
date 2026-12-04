@@ -209,8 +209,9 @@ extension JSVM {
         }
         let slen = getArrayLikeLength(tempRoot(at: symsIdx))
         for i in 0..<slen {
-            if let ks = readString(getIndexedElement(tempRoot(at: symsIdx), index: i)),
-               let attrs = getOwnPropertyAttrs(tempRoot(at: propsIdx), key: ks),
+            let sym = getIndexedElement(tempRoot(at: symsIdx), index: i)
+            let ks = try toPropertyKey(sym)
+            if let attrs = getOwnPropertyAttrs(tempRoot(at: propsIdx), key: ks),
                attrs.contains(.enumerable) {
                 allKeys.append(ks)
             }
@@ -360,11 +361,11 @@ extension JSVM {
             let symsIdx = vm.pushTempRoot(syms)
             let slen = vm.getArrayLikeLength(syms)
             for i in 0..<slen {
-                if let k = vm.readString(vm.getIndexedElement(vm.tempRoot(at: symsIdx), index: i)) {
-                    let desc = try vm.makePropertyDescriptorObject(for: vm.tempRoot(at: mark), key: k)
-                    if !desc.isUndefined {
-                        try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom(k), value: desc, attrs: .defaultData)
-                    }
+                let sym = vm.getIndexedElement(vm.tempRoot(at: symsIdx), index: i)
+                let k = try vm.toPropertyKey(sym)
+                let desc = try vm.makePropertyDescriptorObject(for: vm.tempRoot(at: mark), key: k)
+                if !desc.isUndefined {
+                    try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom(k), value: desc, attrs: .defaultData)
                 }
             }
             return vm.tempRoot(at: outIdx)

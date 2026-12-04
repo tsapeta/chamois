@@ -168,6 +168,8 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_OP_SET_PROTO] = &&L_set_proto,
         [CH_OP_SUPER_INIT] = &&L_super_init,
         [CH_OP_LOAD_ARGUMENTS] = &&L_load_arguments,
+        [CH_OP_BIT_NOT] = &&L_bit_not,
+        [CH_OP_DEC_REG] = &&L_dec_reg,
     };
 
     uint32_t w;
@@ -251,8 +253,15 @@ L_sub: {
         regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) - ch_u64_to_f64(rb));
         DISPATCH();
     }
-    double l, r;
     ch_sync_before_slow(vm, fp, ip);
+    if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+        uint64_t out = CH_ETAG_UNDEFINED;
+        HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_SUB, lb, rb, &out));
+        cage = vm->cageBase;
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    double l, r;
     HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
     HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     regs[A_OF(w)] = ch_f64_to_u64(l - r);
@@ -266,8 +275,15 @@ L_mul: {
         regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) * ch_u64_to_f64(rb));
         DISPATCH();
     }
-    double l, r;
     ch_sync_before_slow(vm, fp, ip);
+    if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+        uint64_t out = CH_ETAG_UNDEFINED;
+        HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_MUL, lb, rb, &out));
+        cage = vm->cageBase;
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    double l, r;
     HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
     HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     regs[A_OF(w)] = ch_f64_to_u64(l * r);
@@ -281,8 +297,15 @@ L_div: {
         regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) / ch_u64_to_f64(rb));
         DISPATCH();
     }
-    double l, r;
     ch_sync_before_slow(vm, fp, ip);
+    if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+        uint64_t out = CH_ETAG_UNDEFINED;
+        HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_DIV, lb, rb, &out));
+        cage = vm->cageBase;
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    double l, r;
     HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
     HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     regs[A_OF(w)] = ch_f64_to_u64(l / r);
@@ -296,8 +319,15 @@ L_mod: {
         regs[A_OF(w)] = ch_f64_to_u64(fmod(ch_u64_to_f64(lb), ch_u64_to_f64(rb)));
         DISPATCH();
     }
-    double l, r;
     ch_sync_before_slow(vm, fp, ip);
+    if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+        uint64_t out = CH_ETAG_UNDEFINED;
+        HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_MOD, lb, rb, &out));
+        cage = vm->cageBase;
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    double l, r;
     HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
     HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     regs[A_OF(w)] = ch_f64_to_u64(fmod(l, r));
@@ -310,8 +340,15 @@ L_neg: {
         regs[A_OF(w)] = ch_f64_to_u64(-ch_u64_to_f64(lb));
         DISPATCH();
     }
-    double l;
     ch_sync_before_slow(vm, fp, ip);
+    if (__builtin_expect(ch_is_cell(lb), 0)) {
+        uint64_t out = CH_ETAG_UNDEFINED;
+        HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_NEG, lb, CH_ETAG_UNDEFINED, &out));
+        cage = vm->cageBase;
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    double l;
     HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
     regs[A_OF(w)] = ch_f64_to_u64(-l);
     DISPATCH();
@@ -330,6 +367,13 @@ L_bit_and: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
+        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+            uint64_t out = CH_ETAG_UNDEFINED;
+            HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_BIT_AND, lb, rb, &out));
+            cage = vm->cageBase;
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
         HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
@@ -346,6 +390,13 @@ L_bit_or: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
+        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+            uint64_t out = CH_ETAG_UNDEFINED;
+            HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_BIT_OR, lb, rb, &out));
+            cage = vm->cageBase;
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
         HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
@@ -362,6 +413,13 @@ L_bit_xor: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
+        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+            uint64_t out = CH_ETAG_UNDEFINED;
+            HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_BIT_XOR, lb, rb, &out));
+            cage = vm->cageBase;
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
         HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
@@ -378,6 +436,13 @@ L_shl: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
+        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+            uint64_t out = CH_ETAG_UNDEFINED;
+            HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_SHL, lb, rb, &out));
+            cage = vm->cageBase;
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
         HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
@@ -396,6 +461,13 @@ L_shr: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
+        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+            uint64_t out = CH_ETAG_UNDEFINED;
+            HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_SHR, lb, rb, &out));
+            cage = vm->cageBase;
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
         HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
@@ -413,6 +485,13 @@ L_ushr: {
         r = ch_u64_to_f64(rb);
     } else {
         ch_sync_before_slow(vm, fp, ip);
+        if (__builtin_expect(ch_is_cell(lb) || ch_is_cell(rb), 0)) {
+            uint64_t out = CH_ETAG_UNDEFINED;
+            HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_USHR, lb, rb, &out));
+            cage = vm->cageBase;
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
         HANDLE_STATUS(vm->ops.toNumber(vm, lb, &l));
         HANDLE_STATUS(vm->ops.toNumber(vm, regs[C_OF(w)], &r));
     }
@@ -512,11 +591,19 @@ L_strict_eq: {
         regs[A_OF(w)] = (ch_u64_to_f64(lb) == ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
         DISPATCH();
     }
-    if (!ch_is_string(lb) && !ch_is_string(rb)) {
-        regs[A_OF(w)] = (lb == rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    if (lb == rb) {
+        regs[A_OF(w)] = CH_ETAG_TRUE;
         DISPATCH();
     }
-    regs[A_OF(w)] = ch_str_eq_fast(vm->cageBase, lb, rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    if (ch_is_string(lb) && ch_is_string(rb)) {
+        regs[A_OF(w)] = ch_str_eq_fast(vm->cageBase, lb, rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    if (__builtin_expect(ch_is_cell(lb) && ch_is_cell(rb), 0)) {
+        regs[A_OF(w)] = ch_bigint_eq_fast(vm->cageBase, lb, rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        DISPATCH();
+    }
+    regs[A_OF(w)] = CH_ETAG_FALSE;
     DISPATCH();
 }
 
@@ -527,11 +614,19 @@ L_strict_neq: {
         regs[A_OF(w)] = (ch_u64_to_f64(lb) != ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
         DISPATCH();
     }
-    if (!ch_is_string(lb) && !ch_is_string(rb)) {
-        regs[A_OF(w)] = (lb != rb) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    if (lb == rb) {
+        regs[A_OF(w)] = CH_ETAG_FALSE;
         DISPATCH();
     }
-    regs[A_OF(w)] = ch_str_eq_fast(vm->cageBase, lb, rb) ? CH_ETAG_FALSE : CH_ETAG_TRUE;
+    if (ch_is_string(lb) && ch_is_string(rb)) {
+        regs[A_OF(w)] = ch_str_eq_fast(vm->cageBase, lb, rb) ? CH_ETAG_FALSE : CH_ETAG_TRUE;
+        DISPATCH();
+    }
+    if (__builtin_expect(ch_is_cell(lb) && ch_is_cell(rb), 0)) {
+        regs[A_OF(w)] = ch_bigint_eq_fast(vm->cageBase, lb, rb) ? CH_ETAG_FALSE : CH_ETAG_TRUE;
+        DISPATCH();
+    }
+    regs[A_OF(w)] = CH_ETAG_TRUE;
     DISPATCH();
 }
 
@@ -704,10 +799,8 @@ L_get_length: {
                 regs[A_OF(w)] = ch_f64_to_u64_nonan((double)hdr.extra);
                 DISPATCH();
             }
-            if (!ch_is_symbol_header(cage, off, hdr)) {
-                regs[A_OF(w)] = ch_f64_to_u64_nonan((double)ch_string_utf16_len(cage, off));
-                DISPATCH();
-            }
+            regs[A_OF(w)] = ch_f64_to_u64_nonan((double)ch_string_utf16_len(cage, off));
+            DISPATCH();
         }
     }
     ch_sync_before_slow(vm, fp, ip);
@@ -1061,6 +1154,13 @@ L_inc_reg: {
         regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) + 1.0);
         DISPATCH();
     }
+    if (__builtin_expect(ch_is_cell(v), 0)) {
+        uint64_t out = CH_ETAG_UNDEFINED;
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_INC_REG, v, CH_ETAG_UNDEFINED, &out));
+        regs[a] = out;
+        DISPATCH();
+    }
     double n;
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.toNumber(vm, v, &n));
@@ -1104,6 +1204,46 @@ L_load_arguments: {
     uint64_t out = CH_ETAG_UNDEFINED;
     HANDLE_STATUS(vm->ops.newArguments(vm, fp, (uint32_t)restStart, &out));
     regs[dst] = out;
+    DISPATCH();
+}
+
+L_bit_not: {
+    uint64_t lb = regs[B_OF(w)];
+    if (__builtin_expect(ch_is_number(lb), 1)) {
+        regs[A_OF(w)] = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ch_u64_to_f64(lb))));
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    if (ch_is_cell(lb)) {
+        uint64_t out = CH_ETAG_UNDEFINED;
+        HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_BIT_NOT, lb, CH_ETAG_UNDEFINED, &out));
+        regs[A_OF(w)] = out;
+        DISPATCH();
+    }
+    double ln;
+    HANDLE_STATUS(vm->ops.toNumber(vm, lb, &ln));
+    regs[A_OF(w)] = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ln)));
+    DISPATCH();
+}
+
+L_dec_reg: {
+    uint8_t a = A_OF(w);
+    uint64_t v = regs[a];
+    if (__builtin_expect(ch_is_number(v), 1)) {
+        regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) - 1.0);
+        DISPATCH();
+    }
+    if (__builtin_expect(ch_is_cell(v), 0)) {
+        uint64_t out = CH_ETAG_UNDEFINED;
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.binaryOp(vm, CH_OP_DEC_REG, v, CH_ETAG_UNDEFINED, &out));
+        regs[a] = out;
+        DISPATCH();
+    }
+    double n;
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.toNumber(vm, v, &n));
+    regs[a] = ch_f64_to_u64(n - 1.0);
     DISPATCH();
 }
 

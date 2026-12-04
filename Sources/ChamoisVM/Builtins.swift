@@ -17,16 +17,26 @@ extension JSVM {
         if val.isUndefined || val.isNull { return false }
         if let b = val.asBool { return b }
         if let n = val.asNumber { return n != 0.0 && !n.isNaN }
+        if val.isCell, let ptr = val.asPtr, !ptr.isNull {
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_BIGINT { return hdr.extra != 0 }
+            return true
+        }
         if let buf = readStringBytes(val) { return buf.count > 0 }
         return true
     }
 
     /// Convert any JS value to a JS string using ECMAScript ToString (7.1.17).
     func toJSString(_ val: JSValue) throws -> String {
-        if val.isString {
+        if val.isCell {
             if isSymbolValue(val) {
                 throw VMError.jsException("TypeError: Cannot convert a Symbol value to a string")
             }
+            if isBigIntValue(val) {
+                return bigIntToString(val, radix: 10)
+            }
+        }
+        if val.isString {
             return readString(val) ?? ""
         }
         if val.isUndefined { return "undefined" }
@@ -607,205 +617,10 @@ extension JSVM {
         try setGlobal("ArrayBuffer", try registerNativeFunction({ vm, _, args in
             let len = try safeTypedLength(args.first)
             return try vm.allocArrayBuffer(byteLength: len)
-        }, isConstructor: true))
+        }, name: "ArrayBuffer", length: 1, isConstructor: true))
 
-        func constructTypedArray(_ vm: JSVM, kind: UInt16, elemSize: Int, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
-            guard let first = args.first, !first.isUndefined else {
-                return try vm.allocTypedArray(kind: kind, length: 0).typedArray
-            }
-            if first.isObject, let ptr = first.asPtr, !ptr.isNull {
-                let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
-                if UInt32(hdr.kind) == CH_CELL_ARRAY_BUFFER {
-                    let mark = vm.pushTempRoot(first)
-                    defer { vm.popTempRoots(to: mark) }
-                    let ab0 = vm.heap.rawPtr(ptr).load(as: ChArrayBufferCell.self)
-                    let totalBytes = Int(ab0.header.extra)
-                    let byteOffset = args.count > 1 && !args[1].isUndefined ? try safeTypedLength(args[1]) : 0
-                    guard byteOffset % elemSize == 0 && byteOffset <= totalBytes else {
-                        throw VMError.jsException("RangeError: Invalid typed array byteOffset")
-                    }
-                    let count: Int
-                    if args.count > 2 && !args[2].isUndefined {
-                        count = try safeTypedLength(args[2])
-                        guard byteOffset + count * elemSize <= totalBytes else {
-                            throw VMError.jsException("RangeError: Invalid typed array length")
-                        }
-                    } else {
-                        guard (totalBytes - byteOffset) % elemSize == 0 else {
-                            throw VMError.jsException("RangeError: Byte length is not a multiple of element size")
-                        }
-                        count = (totalBytes - byteOffset) / elemSize
-                    }
-                    vm.syncFromC()
-                    let taPtr = try vm.heap.alloc(bytes: MemoryLayout<ChTypedArrayCell>.stride, roots: vm)
-                    vm.syncToC()
-                    let movedAb = vm.tempRoot(at: mark).asPtr!
-                    let isOld = !vm.heap.isInNursery(taPtr.raw)
-                    let ta = vm.heap.rawPtr(taPtr).assumingMemoryBound(to: ChTypedArrayCell.self)
-                    ta.pointee.header = ChCellHeader(
-                        kind: UInt8(CH_CELL_TYPED_ARRAY),
-                        flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
-                        aux: kind,
-                        extra: UInt32(count)
-                    )
-                    ta.pointee.buffer = movedAb.raw
-                    ta.pointee.byteOffset = UInt32(byteOffset)
-                    vm.heap.writeBarrier(container: taPtr.raw, stored: .object(movedAb))
-                    return .object(taPtr)
-                }
-                if UInt32(hdr.kind) == CH_CELL_ARRAY || UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY || UInt32(hdr.kind) == CH_CELL_OBJECT {
-                    let mark = vm.pushTempRoot(first)
-                    defer { vm.popTempRoots(to: mark) }
-                    let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
-                    guard len >= 0 && len <= (1 << 26) else {
-                        throw VMError.jsException("RangeError: Invalid typed array length")
-                    }
-                    let (taVal, abVal) = try vm.allocTypedArray(kind: kind, length: len)
-                    let taIdx = vm.pushTempRoot(taVal)
-                    let abIdx = vm.pushTempRoot(abVal)
-                    for i in 0..<len {
-                        let elem = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
-                        let num = try vm.toNumberThrowing(elem)
-                        guard let abPtr = vm.tempRoot(at: abIdx).asPtr,
-                              let data = vm.heap.rawPtr(abPtr).load(as: ChArrayBufferCell.self).data else { continue }
-                        switch UInt32(kind) {
-                        case CH_TA_UINT8:
-                            let b: UInt8
-                            if !num.isFinite || num == 0 {
-                                b = 0
-                            } else {
-                                let m = trunc(num).truncatingRemainder(dividingBy: 256.0)
-                                b = UInt8(m < 0 ? m + 256.0 : m)
-                            }
-                            data[i] = b
-                        case CH_TA_INT32:
-                            let v: Int32
-                            if !num.isFinite || num == 0 {
-                                v = 0
-                            } else {
-                                let m = trunc(num).truncatingRemainder(dividingBy: 4_294_967_296.0)
-                                let u = UInt32(m < 0 ? m + 4_294_967_296.0 : m)
-                                v = Int32(bitPattern: u)
-                            }
-                            UnsafeMutableRawPointer(data.advanced(by: i * 4)).storeBytes(of: v, as: Int32.self)
-                        case CH_TA_FLOAT64:
-                            UnsafeMutableRawPointer(data.advanced(by: i * 8)).storeBytes(of: num, as: Double.self)
-                        default:
-                            break
-                        }
-                    }
-                    return vm.tempRoot(at: taIdx)
-                }
-            }
-            let len = try safeTypedLength(first)
-            return try vm.allocTypedArray(kind: kind, length: len).typedArray
-        }
-
-        let uint8Ctor = try registerNativeFunction({ vm, _, args in
-            try constructTypedArray(vm, kind: UInt16(CH_TA_UINT8), elemSize: 1, args: args)
-        }, name: "Uint8Array", length: 3, isConstructor: true, prototype: uint8ArrayProto)
-        try defineBuiltin(uint8Ctor, name: "BYTES_PER_ELEMENT", value: .number(1), attrs: [])
-        try defineBuiltin(.object(uint8ArrayProto), name: "constructor", value: uint8Ctor, attrs: .builtinMethod)
-        try defineBuiltin(.object(uint8ArrayProto), name: "BYTES_PER_ELEMENT", value: .number(1), attrs: [])
-        try defineBuiltin(.object(globalObject), name: "Uint8Array", value: uint8Ctor, attrs: .builtinMethod)
-
-        let int32Ctor = try registerNativeFunction({ vm, _, args in
-            try constructTypedArray(vm, kind: UInt16(CH_TA_INT32), elemSize: 4, args: args)
-        }, name: "Int32Array", length: 3, isConstructor: true, prototype: int32ArrayProto)
-        try defineBuiltin(int32Ctor, name: "BYTES_PER_ELEMENT", value: .number(4), attrs: [])
-        try defineBuiltin(.object(int32ArrayProto), name: "constructor", value: int32Ctor, attrs: .builtinMethod)
-        try defineBuiltin(.object(int32ArrayProto), name: "BYTES_PER_ELEMENT", value: .number(4), attrs: [])
-        try defineBuiltin(.object(globalObject), name: "Int32Array", value: int32Ctor, attrs: .builtinMethod)
-
-        let float64Ctor = try registerNativeFunction({ vm, _, args in
-            try constructTypedArray(vm, kind: UInt16(CH_TA_FLOAT64), elemSize: 8, args: args)
-        }, name: "Float64Array", length: 3, isConstructor: true, prototype: float64ArrayProto)
-        try defineBuiltin(float64Ctor, name: "BYTES_PER_ELEMENT", value: .number(8), attrs: [])
-        try defineBuiltin(.object(float64ArrayProto), name: "constructor", value: float64Ctor, attrs: .builtinMethod)
-        try defineBuiltin(.object(float64ArrayProto), name: "BYTES_PER_ELEMENT", value: .number(8), attrs: [])
-        try defineBuiltin(.object(globalObject), name: "Float64Array", value: float64Ctor, attrs: .builtinMethod)
-
-        // %TypedArray%.prototype getters (buffer, byteLength, byteOffset, length) and fill
-        let taByteLengthGetter: NativeFunction = { vm, thisVal, _ in
-            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
-                throw VMError.jsException("TypeError: Method get TypedArray.prototype.byteLength called on incompatible receiver")
-            }
-            let raw = vm.heap.rawPtr(ptr)
-            let hdr = raw.load(as: ChCellHeader.self)
-            guard UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY else {
-                throw VMError.jsException("TypeError: Method get TypedArray.prototype.byteLength called on incompatible receiver")
-            }
-            let elemSize: UInt32 = hdr.aux == UInt16(CH_TA_FLOAT64) ? 8 : (hdr.aux == UInt16(CH_TA_INT32) ? 4 : 1)
-            return .number(Double(hdr.extra * elemSize))
-        }
-        try defineAccessor(on: typedArrayProto, name: "byteLength", getter: taByteLengthGetter, setter: nil, getterValue: try registerNativeFunction(taByteLengthGetter, name: "get byteLength", length: 0), attrs: [.configurable])
-
-        let taByteOffsetGetter: NativeFunction = { vm, thisVal, _ in
-            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
-                throw VMError.jsException("TypeError: Method get TypedArray.prototype.byteOffset called on incompatible receiver")
-            }
-            let raw = vm.heap.rawPtr(ptr)
-            let hdr = raw.load(as: ChCellHeader.self)
-            guard UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY else {
-                throw VMError.jsException("TypeError: Method get TypedArray.prototype.byteOffset called on incompatible receiver")
-            }
-            let ta = raw.load(as: ChTypedArrayCell.self)
-            return .number(Double(ta.byteOffset))
-        }
-        try defineAccessor(on: typedArrayProto, name: "byteOffset", getter: taByteOffsetGetter, setter: nil, getterValue: try registerNativeFunction(taByteOffsetGetter, name: "get byteOffset", length: 0), attrs: [.configurable])
-
-        let taLengthGetter: NativeFunction = { vm, thisVal, _ in
-            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
-                throw VMError.jsException("TypeError: Method get TypedArray.prototype.length called on incompatible receiver")
-            }
-            let raw = vm.heap.rawPtr(ptr)
-            let hdr = raw.load(as: ChCellHeader.self)
-            guard UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY else {
-                throw VMError.jsException("TypeError: Method get TypedArray.prototype.length called on incompatible receiver")
-            }
-            return .number(Double(hdr.extra))
-        }
-        try defineAccessor(on: typedArrayProto, name: "length", getter: taLengthGetter, setter: nil, getterValue: try registerNativeFunction(taLengthGetter, name: "get length", length: 0), attrs: [.configurable])
-
-        let taBufferGetter: NativeFunction = { vm, thisVal, _ in
-            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
-                throw VMError.jsException("TypeError: Method get TypedArray.prototype.buffer called on incompatible receiver")
-            }
-            let raw = vm.heap.rawPtr(ptr)
-            let hdr = raw.load(as: ChCellHeader.self)
-            guard UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY else {
-                throw VMError.jsException("TypeError: Method get TypedArray.prototype.buffer called on incompatible receiver")
-            }
-            let ta = raw.load(as: ChTypedArrayCell.self)
-            return ta.buffer != 0 ? .object(HeapPtr32(unchecked: ta.buffer)) : .undefined
-        }
-        try defineAccessor(on: typedArrayProto, name: "buffer", getter: taBufferGetter, setter: nil, getterValue: try registerNativeFunction(taBufferGetter, name: "get buffer", length: 0), attrs: [.configurable])
-
-        let taProtoVal = JSValue.object(typedArrayProto)
-        try setProperty(taProtoVal, atomId: internAtom("fill"), value: try registerNativeFunction { vm, thisVal, args in
-            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else { return thisVal }
-            let raw = vm.heap.rawPtr(ptr)
-            let hdr = raw.load(as: ChCellHeader.self)
-            guard UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY else { return thisVal }
-            let ta = raw.load(as: ChTypedArrayCell.self)
-            guard ta.buffer != 0 else { return thisVal }
-            let ab = vm.heap.rawPtr(HeapPtr32(unchecked: ta.buffer)).load(as: ChArrayBufferCell.self)
-            guard (ab.header.flags & UInt8(CH_FLAG_DETACHED)) == 0, let data = ab.data else { return thisVal }
-            let valNum = args.isEmpty ? 0.0 : vm.toNumber(args[0])
-            let len = Int(ta.header.extra)
-            let base = data.advanced(by: Int(ta.byteOffset))
-            if hdr.aux == UInt16(CH_TA_UINT8) {
-                memset(base, Int32(ch_f64_to_i32(valNum) & 0xff), len)
-            } else if hdr.aux == UInt16(CH_TA_INT32) {
-                let p = UnsafeMutableRawPointer(base).assumingMemoryBound(to: Int32.self)
-                let v = ch_f64_to_i32(valNum)
-                for i in 0..<len { p[i] = v }
-            } else if hdr.aux == UInt16(CH_TA_FLOAT64) {
-                let p = UnsafeMutableRawPointer(base).assumingMemoryBound(to: Double.self)
-                for i in 0..<len { p[i] = valNum }
-            }
-            return thisVal
-        })
+        // 5b. All 11 TypedArray constructors, %TypedArray%.prototype, DataView, Map, Set, WeakMap, WeakSet, Proxy
+        try installCollectionsAndTypedArrays()
 
         // 6. Array & Array.prototype
         let arrCtor = try registerNativeFunction({ vm, _, args in
@@ -1695,6 +1510,14 @@ extension JSVM {
                 try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom(JSVM.symPrim), value: vm.tempRoot(at: mark), attrs: [])
                 return vm.tempRoot(at: objIdx)
             }
+            if vm.isBigIntValue(arg) {
+                let mark = vm.pushTempRoot(arg)
+                defer { vm.popTempRoots(to: mark) }
+                let p = try vm.allocObjectCell(inlineCap: 4, proto: vm.bigintProto)
+                let objIdx = vm.pushTempRoot(.object(p))
+                try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom(JSVM.symPrim), value: vm.tempRoot(at: mark), attrs: [])
+                return vm.tempRoot(at: objIdx)
+            }
             if arg.isNumber {
                 let p = try vm.allocObjectCell(inlineCap: 4, proto: vm.numberProto)
                 let mark = vm.pushTempRoot(.object(p))
@@ -2009,8 +1832,8 @@ extension JSVM {
                 let slen = vm.getArrayLikeLength(symsArr)
                 for i in 0..<slen {
                     let sym = vm.getIndexedElement(vm.tempRoot(at: symsIdx), index: i)
-                    if let ks = vm.readString(sym),
-                       let attrs = vm.getOwnPropertyAttrs(vm.tempRoot(at: sr), key: ks),
+                    let ks = try vm.toPropertyKey(sym)
+                    if let attrs = vm.getOwnPropertyAttrs(vm.tempRoot(at: sr), key: ks),
                        attrs.contains(.enumerable) {
                         let atom = vm.internAtom(ks)
                         let v = try vm.getPropertyThrowing(vm.tempRoot(at: sr), atomId: atom)
@@ -2331,70 +2154,10 @@ extension JSVM {
             }
         })
 
-        // 13. Symbol & Symbol.prototype
-        func unwrapSymbol(_ vm: JSVM, _ val: JSValue, _ methodName: String) throws -> JSValue {
-            if vm.isSymbolValue(val) { return val }
-            if val.isObject {
-                let pv = vm.getProperty(val, atomId: vm.internAtom(JSVM.symPrim))
-                if vm.isSymbolValue(pv) { return pv }
-            }
-            throw VMError.jsException("TypeError: Symbol.prototype.\(methodName) requires that 'this' be a Symbol")
-        }
-
-        var nextSymId = 1
-        let symbolCtor = try registerNativeFunction({ vm, _, args in
-            let id = nextSymId
-            nextSymId += 1
-            if args.isEmpty || args[0].isUndefined {
-                return try vm.allocString("\(JSVM.symPrefix)sym_\(id)")
-            }
-            let desc = try vm.toJSString(args[0])
-            return try vm.allocString("\(JSVM.symPrefix)sym_\(id)_\(desc)")
-        }, name: "Symbol", length: 0, isConstructor: false, prototype: symbolProto)
-
-        let symProtoVal = JSValue.object(symbolProto)
-        try defineBuiltin(symProtoVal, name: "constructor", value: symbolCtor, attrs: .builtinMethod)
-        try defineBuiltin(symProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
-            let sym = try unwrapSymbol(vm, thisVal, "toString")
-            let desc = vm.symbolDescription(sym) ?? ""
-            return try vm.allocString("Symbol(\(desc))")
-        }, name: "toString", length: 0), attrs: .builtinMethod)
-        try defineBuiltin(symProtoVal, name: "valueOf", value: try registerNativeFunction({ vm, thisVal, _ in
-            return try unwrapSymbol(vm, thisVal, "valueOf")
-        }, name: "valueOf", length: 0), attrs: .builtinMethod)
-        let symToPrimFn = try registerNativeFunction({ vm, thisVal, _ in
-            return try unwrapSymbol(vm, thisVal, "[Symbol.toPrimitive]")
-        }, name: "[Symbol.toPrimitive]", length: 1)
-        try defineBuiltin(symProtoVal, name: JSVM.symToPrimitive, value: symToPrimFn, attrs: [.configurable])
-        try defineBuiltin(symProtoVal, name: JSVM.symToStringTag, value: try allocString("Symbol", oldGen: true), attrs: .builtinMeta)
-        let symDescGetterFn: NativeFunction = { vm, thisVal, _ in
-            let sym = try unwrapSymbol(vm, thisVal, "description")
-            guard let desc = vm.symbolDescription(sym) else { return .undefined }
-            return try vm.allocString(desc)
-        }
-        let symDescGetterVal = try registerNativeFunction(symDescGetterFn, name: "get description", length: 0)
-        try defineAccessor(on: symbolProto, name: "description", getter: symDescGetterFn, setter: nil, getterValue: symDescGetterVal, attrs: [.configurable])
-
-        try defineBuiltin(symbolCtor, name: "for", value: try registerNativeFunction({ vm, _, args in
-            let key = args.isEmpty ? "undefined" : try vm.toJSString(args[0])
-            return try vm.allocString("\(JSVM.symPrefix)for_\(key)")
-        }, name: "for", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(symbolCtor, name: "keyFor", value: try registerNativeFunction({ vm, _, args in
-            guard let first = args.first, vm.isSymbolValue(first), let s = vm.readString(first) else {
-                throw VMError.jsException("TypeError: Symbol.keyFor requires a symbol argument")
-            }
-            let body = s.dropFirst(JSVM.symPrefix.count)
-            guard body.hasPrefix("for_") else { return .undefined }
-            return try vm.allocString(String(body.dropFirst(4)))
-        }, name: "keyFor", length: 1), attrs: .builtinMethod)
-
-        try defineBuiltin(symbolCtor, name: "toStringTag", value: try allocString(JSVM.symToStringTag, oldGen: true), attrs: .builtinConst)
-        try defineBuiltin(symbolCtor, name: "iterator", value: try allocString(JSVM.symIterator, oldGen: true), attrs: .builtinConst)
-        try defineBuiltin(symbolCtor, name: "toPrimitive", value: try allocString(JSVM.symToPrimitive, oldGen: true), attrs: .builtinConst)
-        for wk in ["asyncIterator", "hasInstance", "isConcatSpreadable", "match", "matchAll", "replace", "search", "species", "split", "unscopables"] {
-            try defineBuiltin(symbolCtor, name: wk, value: try allocString("\(JSVM.symPrefix)\(wk)", oldGen: true), attrs: .builtinConst)
-        }
-        try defineBuiltin(.object(globalObject), name: "Symbol", value: symbolCtor, attrs: .builtinMethod)
+        // 13. Symbol, BigInt, Promise & Microtasks (JSIPrimitives.swift)
+        try installSymbolBuiltin()
+        try installBigIntBuiltin()
+        try installPromiseBuiltin()
 
         // 14. RegExp (NSRegularExpression-backed)
         let regexpProto = try allocObjectCell(inlineCap: 8, proto: objectProto, oldGen: true)
@@ -2534,6 +2297,7 @@ extension JSVM {
 
     func strictEqual(_ a: JSValue, _ b: JSValue) -> Bool {
         if a.isString && b.isString { return stringsEqual(a, b) }
+        if a.isCell && b.isCell && isBigIntValue(a) && isBigIntValue(b) { return bigIntEquals(a, b) }
         if let na = a.asNumber, let nb = b.asNumber { return na == nb }
         return a == b
     }
@@ -2560,7 +2324,12 @@ extension JSVM {
     }
 
     func getPrototypeOfValue(_ val: JSValue) -> JSValue {
-        if val.isString { return .object(isSymbolValue(val) ? symbolProto : stringProto) }
+        if val.isCell {
+            if isSymbolValue(val) { return .object(symbolProto) }
+            if isBigIntValue(val) { return .object(bigintProto) }
+            return .null
+        }
+        if val.isString { return .object(stringProto) }
         if val.isNumber { return .object(numberProto) }
         if val.isBool { return .object(booleanProto) }
         if val.isClosure { return .object(functionProto) }
@@ -2579,8 +2348,15 @@ extension JSVM {
         case CH_CELL_HOST_OBJECT:
             let p = raw.load(as: ChHostObjectCell.self).proto
             return p != 0 ? .object(HeapPtr32(unchecked: p)) : .null
+        case CH_CELL_JSI_HOST_OBJ:
+            let p = raw.load(as: ChJsiHostObjectCell.self).proto
+            return p != 0 ? .object(HeapPtr32(unchecked: p)) : .null
         case CH_CELL_TYPED_ARRAY:
             return .object(typedArraySubProto(for: hdr.aux))
+        case CH_CELL_DATA_VIEW:
+            return .object(dataViewProto)
+        case CH_CELL_PROXY:
+            return (try? proxyGetPrototypeOf(proxy: val)) ?? .null
         default:
             return .null
         }
@@ -2612,7 +2388,7 @@ extension JSVM {
             defer { popTempRoots(to: mark) }
             for (atomId, _) in entries {
                 let name = atomName(atomId)
-                if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) { continue }
+                if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) || name.hasPrefix(JSVM.internalPrefix) { continue }
                 let s = try allocString(name)
                 try arrayPush(arrayVal: tempRoot(at: mark), element: s)
             }
@@ -2641,7 +2417,7 @@ extension JSVM {
             defer { popTempRoots(to: mark) }
             for (atomId, _) in entries {
                 let name = atomName(atomId)
-                if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) { continue }
+                if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) || name.hasPrefix(JSVM.internalPrefix) { continue }
                 let s = try allocString(name)
                 try arrayPush(arrayVal: tempRoot(at: mark), element: s)
             }
@@ -2661,52 +2437,103 @@ extension JSVM {
             }
             return tempRoot(at: mark)
         case CH_CELL_NATIVE_FN:
-            let nf = raw.load(as: ChNativeFnCell.self)
+            let objIdx = pushTempRoot(obj)
             let arr = try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let mark = pushTempRoot(arr)
-            defer { popTempRoots(to: mark) }
+            let arrIdx = pushTempRoot(arr)
+            defer { popTempRoots(to: objIdx) }
+            let nf = heap.rawPtr(tempRoot(at: objIdx).asPtr!).load(as: ChNativeFnCell.self)
             if nf.hostId != 0 {
                 let pHdr = heap.rawPtr(HeapPtr32(unchecked: nf.hostId)).load(as: ChCellHeader.self)
                 let entries = shapes.orderedEntries(of: pHdr.extra, enumerableOnly: onlyEnumerable)
                 for (atomId, _) in entries {
                     let name = atomName(atomId)
-                    if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) { continue }
+                    if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) || name.hasPrefix(JSVM.internalPrefix) { continue }
                     let s = try allocString(name)
-                    try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                    try arrayPush(arrayVal: tempRoot(at: arrIdx), element: s)
                 }
             } else if !onlyEnumerable {
                 for n in ["length", "name"] {
                     let s = try allocString(n)
-                    try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                    try arrayPush(arrayVal: tempRoot(at: arrIdx), element: s)
                 }
             }
-            if !onlyEnumerable && nf.proto != 0 {
+            let nfNow = heap.rawPtr(tempRoot(at: objIdx).asPtr!).load(as: ChNativeFnCell.self)
+            if !onlyEnumerable && nfNow.proto != 0 {
                 let s = try allocString("prototype")
-                try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                try arrayPush(arrayVal: tempRoot(at: arrIdx), element: s)
             }
-            return tempRoot(at: mark)
+            return tempRoot(at: arrIdx)
+        case CH_CELL_JSI_HOST_OBJ:
+            let allKeys = try jsiHostObjectKeysArray(obj)
+            let akIdx = pushTempRoot(allKeys)
+            let out = try allocArray(capacity: getArrayLikeLength(allKeys), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let outIdx = pushTempRoot(out)
+            defer { popTempRoots(to: akIdx) }
+            let len = getArrayLikeLength(tempRoot(at: akIdx))
+            for i in 0..<len {
+                let k = getIndexedElement(tempRoot(at: akIdx), index: i)
+                if k.isString {
+                    try arrayPush(arrayVal: tempRoot(at: outIdx), element: k)
+                }
+            }
+            return tempRoot(at: outIdx)
+        case CH_CELL_PROXY:
+            let allKeys = try proxyOwnKeys(proxy: obj)
+            let akIdx = pushTempRoot(allKeys)
+            let out = try allocArray(capacity: getArrayLikeLength(allKeys), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let outIdx = pushTempRoot(out)
+            defer { popTempRoots(to: akIdx) }
+            let len = getArrayLikeLength(tempRoot(at: akIdx))
+            for i in 0..<len {
+                let k = getIndexedElement(tempRoot(at: akIdx), index: i)
+                if k.isString {
+                    try arrayPush(arrayVal: tempRoot(at: outIdx), element: k)
+                }
+            }
+            return tempRoot(at: outIdx)
         default:
             return try allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
         }
     }
 
     func ownPropertySymbolsArray(_ obj: JSValue) throws -> JSValue {
+        let objIdx = pushTempRoot(obj)
         let arr = try allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-        let mark = pushTempRoot(arr)
-        defer { popTempRoots(to: mark) }
-        guard obj.isObject, let ptr = obj.asPtr, !ptr.isNull else { return tempRoot(at: mark) }
+        let arrIdx = pushTempRoot(arr)
+        defer { popTempRoots(to: objIdx) }
+        let curObj = tempRoot(at: objIdx)
+        guard curObj.isObject, let ptr = curObj.asPtr, !ptr.isNull else { return tempRoot(at: arrIdx) }
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
         if UInt32(hdr.kind) == CH_CELL_OBJECT {
             let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: false)
             for (atomId, _) in entries {
                 let name = atomName(atomId)
-                if name.hasPrefix(JSVM.symPrefix) {
-                    let s = try allocString(name)
-                    try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                if name.hasPrefix(JSVM.symPrefix), let symVal = lookupSymbolByAtomId(atomId) {
+                    try arrayPush(arrayVal: tempRoot(at: arrIdx), element: symVal)
+                }
+            }
+        } else if UInt32(hdr.kind) == CH_CELL_JSI_HOST_OBJ {
+            let allKeys = try jsiHostObjectKeysArray(tempRoot(at: objIdx))
+            let akIdx = pushTempRoot(allKeys)
+            let len = getArrayLikeLength(allKeys)
+            for i in 0..<len {
+                let k = getIndexedElement(tempRoot(at: akIdx), index: i)
+                if isSymbolValue(k) {
+                    try arrayPush(arrayVal: tempRoot(at: arrIdx), element: k)
+                }
+            }
+        } else if UInt32(hdr.kind) == CH_CELL_PROXY {
+            let allKeys = try proxyOwnKeys(proxy: tempRoot(at: objIdx))
+            let akIdx = pushTempRoot(allKeys)
+            let len = getArrayLikeLength(allKeys)
+            for i in 0..<len {
+                let k = getIndexedElement(tempRoot(at: akIdx), index: i)
+                if isSymbolValue(k) {
+                    try arrayPush(arrayVal: tempRoot(at: arrIdx), element: k)
                 }
             }
         }
-        return tempRoot(at: mark)
+        return tempRoot(at: arrIdx)
     }
 }
 

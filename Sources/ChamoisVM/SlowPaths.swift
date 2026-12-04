@@ -87,12 +87,18 @@ extension JSVM {
                 }
                 let lp = vm.tempRoot(at: lIdx)
                 let rp = vm.tempRoot(at: rIdx)
-                if (lp.isString && !vm.isSymbolValue(lp)) || (rp.isString && !vm.isSymbolValue(rp)) {
+                if lp.isString || rp.isString {
                     let ls = try vm.toJSString(lp)
                     let rs = try vm.toJSString(vm.tempRoot(at: rIdx))
                     let s = try vm.allocString(ls + rs)
                     vm.syncToC()
                     outVal!.pointee = s.raw
+                    return CH_DISPATCH_OK
+                }
+                if vm.isBigIntValue(lp) || vm.isBigIntValue(rp) {
+                    let bi = try vm.bigIntBinaryOp(op: UInt32(CH_OP_ADD.rawValue), lhs: lp, rhs: rp)
+                    vm.syncToC()
+                    outVal!.pointee = bi.raw
                     return CH_DISPATCH_OK
                 }
                 let ln = try vm.toNumberThrowing(lp)
@@ -138,6 +144,9 @@ extension JSVM {
             let b = JSValue(raw: rhsRaw)
             if a.isString && b.isString {
                 return vm.stringsEqual(a, b) ? 1 : 0
+            }
+            if a.isCell && b.isCell && vm.isBigIntValue(a) && vm.isBigIntValue(b) {
+                return vm.bigIntEquals(a, b) ? 1 : 0
             }
             if let na = a.asNumber, let nb = b.asNumber {
                 return na == nb ? 1 : 0
@@ -240,8 +249,14 @@ extension JSVM {
                 if obj.isNull || obj.isUndefined {
                     throw VMError.jsException("TypeError: Cannot read properties of \(obj.isNull ? "null" : "undefined")")
                 }
+                if let symAtom = vm.symbolAtomId(key) {
+                    let val = try vm.getPropertyThrowing(obj, atomId: symAtom)
+                    vm.syncToC()
+                    outVal!.pointee = val.raw
+                    return CH_DISPATCH_OK
+                }
                 if let keyStr = vm.readString(key) {
-                    if obj.isString && !vm.isSymbolValue(obj), let idx = Int(keyStr), idx >= 0, String(idx) == keyStr, let s = vm.readString(obj) {
+                    if obj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr, let s = vm.readString(obj) {
                         let units = Array(s.utf16)
                         if idx < units.count {
                             let ch = try vm.allocString(String(decoding: [units[idx]], as: UTF16.self))
@@ -257,7 +272,19 @@ extension JSVM {
                     outVal!.pointee = val.raw
                     return CH_DISPATCH_OK
                 }
-                if obj.isString && !vm.isSymbolValue(obj), let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n, let s = vm.readString(obj) {
+                if obj.isObject, let ptr = obj.asPtr, !ptr.isNull,
+                   let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n {
+                    let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                    if UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY &&
+                       (hdr.aux == UInt16(CH_TA_BIGINT64) || hdr.aux == UInt16(CH_TA_BIGUINT64)) {
+                        let i = Int(n)
+                        let val = i < Int(hdr.extra) ? try vm.readBigIntTypedArrayElement(obj, index: i) : .undefined
+                        vm.syncToC()
+                        outVal!.pointee = val.raw
+                        return CH_DISPATCH_OK
+                    }
+                }
+                if obj.isString, let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n, let s = vm.readString(obj) {
                     let units = Array(s.utf16)
                     let i = Int(n)
                     if i < units.count {
@@ -271,9 +298,10 @@ extension JSVM {
                 let objIdx = vm.pushTempRoot(obj)
                 let keyIdx = vm.pushTempRoot(key)
                 defer { vm.popTempRoots(to: mark) }
-                let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
+                let atom = try vm.toPropertyAtom(vm.tempRoot(at: keyIdx))
                 let curObj = vm.tempRoot(at: objIdx)
-                if curObj.isString && !vm.isSymbolValue(curObj), let idx = Int(keyStr), idx >= 0, String(idx) == keyStr, let s = vm.readString(curObj) {
+                let keyStr = vm.atomName(atom)
+                if curObj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr, let s = vm.readString(curObj) {
                     let units = Array(s.utf16)
                     if idx < units.count {
                         let ch = try vm.allocString(String(decoding: [units[idx]], as: UTF16.self))
@@ -282,7 +310,6 @@ extension JSVM {
                         return CH_DISPATCH_OK
                     }
                 }
-                let atom = vm.internAtom(keyStr)
                 let val = try vm.getPropertyThrowing(curObj, atomId: atom)
                 vm.syncToC()
                 outVal!.pointee = val.raw
@@ -303,6 +330,21 @@ extension JSVM {
             do {
                 if obj.isNull || obj.isUndefined {
                     throw VMError.jsException("TypeError: Cannot set properties of \(obj.isNull ? "null" : "undefined")")
+                }
+                if let symAtom = vm.symbolAtomId(key) {
+                    try vm.setProperty(obj, atomId: symAtom, value: val, strict: strict)
+                    vm.syncToC()
+                    return CH_DISPATCH_OK
+                }
+                if obj.isObject, let ptr = obj.asPtr, !ptr.isNull,
+                   let kd = key.asNumber, kd.isFinite, kd >= 0, trunc(kd) == kd {
+                    let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                    if UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY &&
+                       (hdr.aux == UInt16(CH_TA_BIGINT64) || hdr.aux == UInt16(CH_TA_BIGUINT64)) {
+                        try vm.writeBigIntTypedArrayElement(obj, index: Int(kd), value: val)
+                        vm.syncToC()
+                        return CH_DISPATCH_OK
+                    }
                 }
                 if let keyStr = vm.readString(key) {
                     let atom = vm.internAtom(keyStr)
@@ -585,26 +627,8 @@ extension JSVM {
         }
 
         ops.typeOf = { state, valRaw, outVal in
-            let vm = recoverVM(state)
-            let v = JSValue(raw: valRaw)
-            let name: String
-            if v.isUndefined { name = "undefined" }
-            else if v.isBool { name = "boolean" }
-            else if v.isNumber { name = "number" }
-            else if v.isString { name = vm.isSymbolValue(v) ? "symbol" : "string" }
-            else if v.isClosure { name = "function" }
-            else if v.isObject, let p = v.asPtr, !p.isNull,
-                    UInt32(vm.heap.rawPtr(p).load(as: ChCellHeader.self).kind) == CH_CELL_NATIVE_FN {
-                name = "function"
-            } else {
-                name = "object"
-            }
-            do {
-                outVal!.pointee = try vm.allocString(name).raw
-                return CH_DISPATCH_OK
-            } catch {
-                return CH_DISPATCH_OOM
-            }
+            outVal!.pointee = ch_typeof_fast(state, state!.pointee.cageBase, valRaw)
+            return CH_DISPATCH_OK
         }
 
         ops.callNativeId = { state, fnId, thisRaw, argsPtr, argc, outRet in
@@ -721,6 +745,20 @@ extension JSVM {
 
         ops.dispatchInterpreted = { state, entryFp, outRet in
             chamois_dispatch_run(state, entryFp, outRet)
+        }
+
+        ops.binaryOp = { state, op, lhsRaw, rhsRaw, outVal in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            do {
+                let res = try vm.bigIntBinaryOp(op: op, lhs: JSValue(raw: lhsRaw), rhs: JSValue(raw: rhsRaw))
+                vm.syncToC()
+                outVal!.pointee = res.raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
         }
 
         return ops

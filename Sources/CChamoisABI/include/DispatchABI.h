@@ -82,6 +82,12 @@ extern "C" {
 #define CH_CELL_HOST_OBJECT    12u
 #define CH_CELL_NATIVE_FN      13u
 #define CH_CELL_ACCESSOR       14u
+#define CH_CELL_BIGINT         15u
+#define CH_CELL_SYMBOL         16u
+#define CH_CELL_JSI_HOST_OBJ   17u
+#define CH_CELL_NATIVE_STATE   18u
+#define CH_CELL_PROXY          19u
+#define CH_CELL_DATA_VIEW      20u
 
 /* CellHeader flags (uint8_t) */
 #define CH_FLAG_MARKED         0x01u
@@ -93,7 +99,9 @@ extern "C" {
 #define CH_FLAG_FROZEN         0x20u
 #define CH_FLAG_DETACHED       0x40u
 #define CH_FLAG_ARGUMENTS      0x40u /* on CH_CELL_OBJECT only */
-#define CH_FLAG_ASCII          0x80u
+#define CH_FLAG_ASCII          0x80u /* on CH_CELL_STRING_* only */
+#define CH_FLAG_NATIVE_STATE   0x80u /* on CH_CELL_OBJECT only */
+#define CH_FLAG_JSI_HOST_FN    0x80u /* on CH_CELL_NATIVE_FN only */
 
 /* ElementsKind for ArrayCell.header.aux */
 #define CH_ELEM_PACKED_DOUBLE  0u
@@ -103,6 +111,36 @@ extern "C" {
 #define CH_TA_UINT8            0u
 #define CH_TA_INT32            1u
 #define CH_TA_FLOAT64          2u
+#define CH_TA_INT8             3u
+#define CH_TA_UINT8_CLAMPED    4u
+#define CH_TA_INT16            5u
+#define CH_TA_UINT16           6u
+#define CH_TA_UINT32           7u
+#define CH_TA_FLOAT32          8u
+#define CH_TA_BIGINT64         9u
+#define CH_TA_BIGUINT64        10u
+
+static inline uint32_t ch_typed_array_elem_size(uint16_t taKind) {
+    switch (taKind) {
+        case CH_TA_UINT8:
+        case CH_TA_INT8:
+        case CH_TA_UINT8_CLAMPED:
+            return 1u;
+        case CH_TA_INT16:
+        case CH_TA_UINT16:
+            return 2u;
+        case CH_TA_INT32:
+        case CH_TA_UINT32:
+        case CH_TA_FLOAT32:
+            return 4u;
+        case CH_TA_FLOAT64:
+        case CH_TA_BIGINT64:
+        case CH_TA_BIGUINT64:
+            return 8u;
+        default:
+            return 1u;
+    }
+}
 
 /* -------------------------------------------------------------------------
  * Cell Layouts (all 8-byte aligned inside contiguous cage)
@@ -218,6 +256,53 @@ typedef struct {
     uint32_t fastSetterId;   /* 0xffffffff = use slow setterFnId */
 } ChAccessorCell;
 
+/* BigInt cell under CH_PTAG_CELL.
+ * header.aux: bit 0 = negative (1 if < 0, 0 if >= 0).
+ * header.extra: limbCount (0 for 0n; 1 for any non-zero 64-bit value).
+ * Followed immediately by limbCount * uint64_t little-endian magnitude limbs. */
+typedef struct {
+    ChCellHeader header;
+} ChBigIntCell;
+
+/* Symbol cell under CH_PTAG_CELL.
+ * header.aux: bit 0 = 1 if registered in global Symbol.for registry.
+ * header.extra: unique symbol id. */
+typedef struct {
+    ChCellHeader header;
+    uint32_t atomId;   /* pre-interned ShapeTable atomId for O(1) property & JSI PropNameID lookup */
+    uint32_t descOff;  /* HeapPtr32 to description string cell, or 0 for undefined */
+} ChSymbolCell;
+
+/* Dynamic JSI HostObject cell under CH_PTAG_OBJECT.
+ * header.extra = jsiHostObjId in VM's JSI HostObject table. */
+typedef struct {
+    ChCellHeader header;
+    uint32_t proto;    /* HeapPtr32 to prototype ObjectCell */
+    uint32_t pad;
+} ChJsiHostObjectCell;
+
+/* NativeState attachment cell stored in an invisible internal slot on CH_CELL_OBJECT.
+ * header.extra = nativeStateId in VM's NativeState table (finalized on GC sweep). */
+typedef struct {
+    ChCellHeader header;
+    uint32_t pad0;
+    uint32_t pad1;
+} ChNativeStateCell;
+
+/* ES6 Proxy cell under CH_PTAG_OBJECT (target = object/closure, handler = object or 0 if revoked). */
+typedef struct {
+    ChCellHeader header;
+    uint32_t target;
+    uint32_t handler;
+} ChProxyCell;
+
+/* DataView cell under CH_PTAG_OBJECT (header.extra = byteLength). */
+typedef struct {
+    ChCellHeader header;
+    uint32_t buffer;
+    uint32_t byteOffset;
+} ChDataViewCell;
+
 #define CH_NO_ACCESSOR_FN      0xffffffffu
 
 /* -------------------------------------------------------------------------
@@ -300,7 +385,9 @@ enum ChOpcode {
     CH_OP_SET_PROTO = 57,     /* set [[Prototype]] of obj(a) to proto(b) */
     CH_OP_SUPER_INIT = 58,    /* a = adopt(superInstance=b, targetProto=c) */
     CH_OP_LOAD_ARGUMENTS = 59, /* a = arguments object (bx=0xffff) or rest array (bx=startIdx) */
-    CH_OP_COUNT = 60
+    CH_OP_BIT_NOT = 60,        /* a = ~b */
+    CH_OP_DEC_REG = 61,        /* a = a - 1 (Number or BigInt) */
+    CH_OP_COUNT = 62
 };
 
 /* -------------------------------------------------------------------------
@@ -427,7 +514,11 @@ typedef struct {
     int32_t (*superInit)(ChVmState *vm, uint64_t instance, uint64_t targetCtor, uint64_t *outVal);
     int32_t (*newArguments)(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal);
     int32_t (*dispatchInterpreted)(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);
+    int32_t (*binaryOp)(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
 } ChSlowOps;
+
+typedef void (*ChJsiRootSlotVisitFn)(void *ctx, uint64_t *valSlot);
+typedef void (*ChJsiVisitHandlesFn)(void *pool, void *ctx, ChJsiRootSlotVisitFn visit);
 
 struct ChVmState {
     uint8_t *cageBase;
@@ -468,6 +559,7 @@ struct ChVmState {
     uint64_t typeofObject;
     uint64_t typeofFunction;
     uint64_t typeofSymbol;
+    uint64_t typeofBigInt;
     /* Direct-mapped 256-entry string-key ByVal property caches */
     ChByValEntry *byValGet;
     ChByValEntry *byValSet;
@@ -476,6 +568,9 @@ struct ChVmState {
     uint32_t cTempRootCount;
     uint32_t padJson;
     void *jsonCache;
+    /* Optional JSI handle pool (set by CChamoisJSI; NULL when JSI is not attached) */
+    void *jsiHandlePool;
+    ChJsiVisitHandlesFn visitJsiHandles;
     ChSlowOps ops;
 };
 
@@ -727,6 +822,14 @@ static inline int ch_inline_truthy_cage(const uint8_t *cage, uint64_t v) {
         ChCellHeader hdr;
         memcpy(&hdr, cage + ch_as_ptr(v), sizeof(hdr));
         return hdr.extra != 0;
+    }
+    if (ch_is_cell(v)) {
+        uint32_t off = ch_as_ptr(v);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_BIGINT) return hdr.extra != 0;
+        }
     }
     return 1;
 }
@@ -1021,21 +1124,44 @@ static inline int ch_pic_set_global_fast(ChVmState *vm, uint32_t epoch, uint64_t
     return 0;
 }
 
-static inline int ch_is_symbol_header(const uint8_t *cage, uint32_t off, ChCellHeader hdr) {
-    if (__builtin_expect(!(hdr.flags & CH_FLAG_ASCII) && hdr.extra >= 5u, 0)) {
-        const uint8_t *p = NULL;
-        if (hdr.kind == CH_CELL_STRING_INLINE) {
-            p = cage + off + sizeof(ChStringInlineCell);
-        } else if (hdr.kind == CH_CELL_STRING_EXT) {
-            ChStringExternalCell ext;
-            memcpy(&ext, cage + off, sizeof(ext));
-            p = ext.ptr;
-        }
-        if (p && p[0] == 0xEEu && p[1] == 0x80u && p[2] == 0x80u && p[3] == '@' && p[4] == '@') {
-            return 1;
-        }
+static inline int ch_is_symbol_val(const uint8_t *cage, uint64_t val) {
+    if (!ch_is_cell(val)) return 0;
+    uint32_t off = ch_as_ptr(val);
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    return hdr.kind == CH_CELL_SYMBOL;
+}
+
+static inline int ch_is_bigint_val(const uint8_t *cage, uint64_t val) {
+    if (!ch_is_cell(val)) return 0;
+    uint32_t off = ch_as_ptr(val);
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    return hdr.kind == CH_CELL_BIGINT;
+}
+
+/* Inline fast-path BigInt strict value equality (=== / !==) without Swift FFI */
+static inline int ch_bigint_eq_fast(const uint8_t *cage, uint64_t a, uint64_t b) {
+    if (a == b) return 1;
+    if (!ch_is_cell(a) || !ch_is_cell(b)) return 0;
+    uint32_t oa = ch_as_ptr(a), ob = ch_as_ptr(b);
+    if (oa == 0 || ob == 0) return oa == ob;
+    ChCellHeader ha, hb;
+    memcpy(&ha, cage + oa, sizeof(ha));
+    memcpy(&hb, cage + ob, sizeof(hb));
+    if (ha.kind != CH_CELL_BIGINT || hb.kind != CH_CELL_BIGINT) return 0;
+    if (ha.aux != hb.aux || ha.extra != hb.extra) return 0;
+    uint32_t n = ha.extra;
+    if (n == 0) return 1;
+    if (__builtin_expect(n == 1u, 1)) {
+        uint64_t la, lb;
+        memcpy(&la, cage + oa + sizeof(ChBigIntCell), 8u);
+        memcpy(&lb, cage + ob + sizeof(ChBigIntCell), 8u);
+        return la == lb ? 1 : 0;
     }
-    return 0;
+    return memcmp(cage + oa + sizeof(ChBigIntCell), cage + ob + sizeof(ChBigIntCell), (size_t)n * 8u) == 0 ? 1 : 0;
 }
 
 /* Zero-allocation typeof using pre-interned old-gen strings on ChVmState */
@@ -1044,24 +1170,33 @@ static inline uint64_t ch_typeof_fast(const ChVmState *vm, const uint8_t *cage, 
     if (val == CH_ETAG_UNDEFINED) return vm->typeofUndefined;
     if (val == CH_ETAG_FALSE || val == CH_ETAG_TRUE) return vm->typeofBoolean;
     if (val == CH_ETAG_NULL) return vm->typeofObject;
-    if (ch_is_string(val)) {
+    if (ch_is_string(val)) return vm->typeofString;
+    if (ch_is_closure(val)) return vm->typeofFunction;
+    if (ch_is_cell(val)) {
         uint32_t off = ch_as_ptr(val);
         if (off != 0) {
             ChCellHeader hdr;
             memcpy(&hdr, cage + off, sizeof(hdr));
-            if (__builtin_expect(ch_is_symbol_header(cage, off, hdr), 0)) {
-                return vm->typeofSymbol;
-            }
+            if (hdr.kind == CH_CELL_SYMBOL) return vm->typeofSymbol;
+            if (hdr.kind == CH_CELL_BIGINT) return vm->typeofBigInt;
         }
-        return vm->typeofString;
+        return vm->typeofUndefined;
     }
-    if (ch_is_closure(val)) return vm->typeofFunction;
     if (ch_is_object(val)) {
         uint32_t off = ch_as_ptr(val);
         if (off != 0) {
             ChCellHeader hdr;
             memcpy(&hdr, cage + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_NATIVE_FN) return vm->typeofFunction;
+            if (hdr.kind == CH_CELL_PROXY) {
+                ChProxyCell px;
+                memcpy(&px, cage + off, sizeof(px));
+                if (px.target != 0) {
+                    ChCellHeader th;
+                    memcpy(&th, cage + px.target, sizeof(th));
+                    if (th.kind == CH_CELL_CLOSURE || th.kind == CH_CELL_NATIVE_FN) return vm->typeofFunction;
+                }
+            }
         }
         return vm->typeofObject;
     }
@@ -1189,14 +1324,38 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
             ChArrayBufferCell ab;
             memcpy(&ab, cage + ta.buffer, sizeof(ab));
             if ((ab.header.flags & CH_FLAG_DETACHED) || ab.data == NULL) return 0;
-            if (__builtin_expect(hdr.aux == CH_TA_UINT8, 1)) {
+            if (__builtin_expect(hdr.aux == CH_TA_UINT8 || hdr.aux == CH_TA_UINT8_CLAMPED, 1)) {
                 uint8_t b = ab.data[ta.byteOffset + idx];
                 *outVal = ch_f64_to_u64_nonan((double)b);
+                return 1;
+            } else if (hdr.aux == CH_TA_INT8) {
+                int8_t v = (int8_t)ab.data[ta.byteOffset + idx];
+                *outVal = ch_f64_to_u64_nonan((double)v);
+                return 1;
+            } else if (hdr.aux == CH_TA_INT16) {
+                int16_t v;
+                memcpy(&v, ab.data + ta.byteOffset + (size_t)idx * 2u, 2);
+                *outVal = ch_f64_to_u64_nonan((double)v);
+                return 1;
+            } else if (hdr.aux == CH_TA_UINT16) {
+                uint16_t v;
+                memcpy(&v, ab.data + ta.byteOffset + (size_t)idx * 2u, 2);
+                *outVal = ch_f64_to_u64_nonan((double)v);
                 return 1;
             } else if (hdr.aux == CH_TA_INT32) {
                 int32_t v;
                 memcpy(&v, ab.data + ta.byteOffset + (size_t)idx * 4u, 4);
                 *outVal = ch_f64_to_u64_nonan((double)v);
+                return 1;
+            } else if (hdr.aux == CH_TA_UINT32) {
+                uint32_t v;
+                memcpy(&v, ab.data + ta.byteOffset + (size_t)idx * 4u, 4);
+                *outVal = ch_f64_to_u64_nonan((double)v);
+                return 1;
+            } else if (hdr.aux == CH_TA_FLOAT32) {
+                float f;
+                memcpy(&f, ab.data + ta.byteOffset + (size_t)idx * 4u, 4);
+                *outVal = ch_f64_to_u64((double)f);
                 return 1;
             } else if (hdr.aux == CH_TA_FLOAT64) {
                 double d;
@@ -1282,9 +1441,41 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
             if (hdr.aux == CH_TA_UINT8) {
                 ab.data[ta.byteOffset + idx] = (uint8_t)ch_f64_to_i32(d);
                 return 1;
+            } else if (hdr.aux == CH_TA_INT8) {
+                ab.data[ta.byteOffset + idx] = (uint8_t)(int8_t)ch_f64_to_i32(d);
+                return 1;
+            } else if (hdr.aux == CH_TA_UINT8_CLAMPED) {
+                uint8_t c;
+                if (isnan(d) || d <= 0.0) c = 0u;
+                else if (d >= 255.0) c = 255u;
+                else {
+                    double fl = floor(d);
+                    double diff = d - fl;
+                    if (diff < 0.5) c = (uint8_t)fl;
+                    else if (diff > 0.5) c = (uint8_t)(fl + 1.0);
+                    else c = ((((uint32_t)fl) & 1u) != 0u) ? (uint8_t)(fl + 1.0) : (uint8_t)fl;
+                }
+                ab.data[ta.byteOffset + idx] = c;
+                return 1;
+            } else if (hdr.aux == CH_TA_INT16) {
+                int16_t v = (int16_t)ch_f64_to_i32(d);
+                memcpy(ab.data + ta.byteOffset + (size_t)idx * 2u, &v, 2);
+                return 1;
+            } else if (hdr.aux == CH_TA_UINT16) {
+                uint16_t v = (uint16_t)ch_f64_to_u32(d);
+                memcpy(ab.data + ta.byteOffset + (size_t)idx * 2u, &v, 2);
+                return 1;
             } else if (hdr.aux == CH_TA_INT32) {
                 int32_t v = ch_f64_to_i32(d);
                 memcpy(ab.data + ta.byteOffset + (size_t)idx * 4u, &v, 4);
+                return 1;
+            } else if (hdr.aux == CH_TA_UINT32) {
+                uint32_t v = ch_f64_to_u32(d);
+                memcpy(ab.data + ta.byteOffset + (size_t)idx * 4u, &v, 4);
+                return 1;
+            } else if (hdr.aux == CH_TA_FLOAT32) {
+                float f = (float)d;
+                memcpy(ab.data + ta.byteOffset + (size_t)idx * 4u, &f, 4);
                 return 1;
             } else if (hdr.aux == CH_TA_FLOAT64) {
                 memcpy(ab.data + ta.byteOffset + (size_t)idx * 8u, &d, 8);
@@ -1465,7 +1656,6 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
     memcpy(&lhdr, cage + loff, sizeof(lhdr));
     memcpy(&rhdr, cage + roff, sizeof(rhdr));
     if (__builtin_expect(lhdr.kind != CH_CELL_STRING_INLINE || rhdr.kind != CH_CELL_STRING_INLINE, 0)) return 0;
-    if (__builtin_expect(ch_is_symbol_header(cage, loff, lhdr) || ch_is_symbol_header(cage, roff, rhdr), 0)) return 0;
     uint32_t llen = lhdr.extra, rlen = rhdr.extra;
     uint32_t totalLen = llen + rlen;
     if (__builtin_expect(totalLen > 256u, 0)) return 0;

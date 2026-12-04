@@ -232,10 +232,20 @@ public extension JSVM {
         case CH_CELL_CLOSURE:
             return Int(hdr.extra) < registeredFunctionCount
         case CH_CELL_NATIVE_FN:
+            if (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
+                let idx = Int(hdr.extra)
+                return idx > 0 && idx < jsiHostFunctions.count && jsiHostFunctions[idx] != nil
+            }
             return Int(hdr.extra) < registeredNativeFunctionCount
         case CH_CELL_HOST_OBJECT:
             let ho = raw.load(as: ChHostObjectCell.self)
             return isValidHostObjectId(ho.hostId)
+        case CH_CELL_JSI_HOST_OBJ:
+            let idx = Int(hdr.extra)
+            return idx > 0 && idx < jsiHostObjects.count && jsiHostObjects[idx] != nil
+        case CH_CELL_NATIVE_STATE:
+            let idx = Int(hdr.extra)
+            return idx == 0 || (idx < nativeStates.count && nativeStates[idx] != nil)
         default:
             return true
         }
@@ -299,10 +309,13 @@ public extension JSVM {
         if val.isNull { return .null }
         if let b = val.asBool { return .bool(b) }
         if let n = val.asNumber { return .number(n) }
-        if val.isString {
+        if val.isCell {
             if isSymbolValue(val) {
                 throw VMError.foreignValue("Symbols cannot be transferred across runtimes")
             }
+            throw VMError.foreignValue("Cell values (e.g. BigInt) cannot be exported as JSTransferValue")
+        }
+        if val.isString {
             return .string(readString(val) ?? "")
         }
         if val.isClosure {
@@ -366,7 +379,7 @@ public extension JSVM {
             let inlineSlots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
             for (atomId, slot) in ordered {
                 let key = atomName(atomId)
-                if key.hasPrefix(JSVM.symPrefix) || key.hasPrefix(JSVM.privPrefix) { continue }
+                if key.hasPrefix(JSVM.symPrefix) || key.hasPrefix(JSVM.privPrefix) || key.hasPrefix(JSVM.internalPrefix) { continue }
                 let slotVal: JSValue
                 if slot < hdr.aux {
                     slotVal = heap.unpackSmallValue(SmallValue(raw: inlineSlots[Int(slot)]))
@@ -581,10 +594,16 @@ public extension JSVM {
             }
             return val
         }
-        if val.isString {
+        if val.isCell {
             if source.isSymbolValue(val) {
                 throw VMError.foreignValue("Symbols cannot be cloned across runtimes")
             }
+            if source.isBigIntValue(val), let parts = source.readBigIntParts(val) {
+                return try allocBigIntParts(parts)
+            }
+            throw VMError.foreignValue("Cell value cannot be cloned across runtimes")
+        }
+        if val.isString {
             guard let bytes = source.readStringBytes(val) else {
                 return try allocString("")
             }
@@ -666,7 +685,7 @@ public extension JSVM {
             let srcInline = srcRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
             for (srcAtom, slot) in ordered {
                 let key = source.atomName(srcAtom)
-                if key.hasPrefix(JSVM.symPrefix) || key.hasPrefix(JSVM.privPrefix) { continue }
+                if key.hasPrefix(JSVM.symPrefix) || key.hasPrefix(JSVM.privPrefix) || key.hasPrefix(JSVM.internalPrefix) { continue }
                 let srcVal: JSValue
                 if slot < srcHdr.aux {
                     srcVal = source.heap.unpackSmallValue(SmallValue(raw: srcInline[Int(slot)]))
@@ -707,11 +726,7 @@ public extension JSVM {
                 throw VMError.foreignValue("TypedArray with detached ArrayBuffer cannot be cloned")
             }
             let count = Int(ta.header.extra)
-            let elemSize: Int = switch UInt32(ta.header.aux) {
-            case CH_TA_FLOAT64: 8
-            case CH_TA_INT32: 4
-            default: 1
-            }
+            let elemSize = Int(ch_typed_array_elem_size(ta.header.aux))
             let (dstTa, dstAb) = try allocTypedArray(kind: ta.header.aux, length: count)
             if count > 0, let srcData = ab.data, let dstAbPtr = dstAb.asPtr {
                 let dstAbCell = heap.rawPtr(dstAbPtr).load(as: ChArrayBufferCell.self)

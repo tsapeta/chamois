@@ -1104,7 +1104,7 @@ public struct Parser {
             }
             advance()
             let rhs = try parseUnary()
-            return .call(.member(.identifier("Math"), "pow"), [lhs, rhs])
+            return .call(.identifier("__ch_pow"), [lhs, rhs])
         }
         return lhs
     }
@@ -1210,6 +1210,9 @@ public struct Parser {
             advance()
             if n.isFinite && abs(n) < 1e15 && n.rounded() == n { return String(Int64(n)) }
             return String(n)
+        case .bigInt(let s):
+            advance()
+            return s
         case .kwLet: advance(); return "let"
         case .kwConst: advance(); return "const"
         case .kwVar: advance(); return "var"
@@ -1255,6 +1258,9 @@ public struct Parser {
         case .number(let n):
             advance()
             return .number(n)
+        case .bigInt(let s):
+            advance()
+            return .bigInt(s)
         case .string(let s):
             advance()
             return .string(s)

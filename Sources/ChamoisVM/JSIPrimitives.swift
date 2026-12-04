@@ -1,0 +1,2388 @@
+import CChamoisABI
+import ChamoisCore
+import Foundation
+
+// MARK: - JSI Callback Types & Internal Table Entries
+
+public typealias JsiHostObjectGetFn = @convention(c) (
+    UnsafeMutableRawPointer,
+    UnsafeMutableRawPointer,
+    UInt32,
+    UnsafeMutablePointer<UInt64>
+) -> Int32
+
+public typealias JsiHostObjectSetFn = @convention(c) (
+    UnsafeMutableRawPointer,
+    UnsafeMutableRawPointer,
+    UInt32,
+    UInt64
+) -> Int32
+
+public typealias JsiHostObjectKeysFn = @convention(c) (
+    UnsafeMutableRawPointer,
+    UnsafeMutableRawPointer,
+    UnsafeMutablePointer<UInt64>
+) -> Int32
+
+public typealias JsiHostObjectReleaseFn = @convention(c) (UnsafeMutableRawPointer) -> Void
+
+public typealias JsiNativeStateReleaseFn = @convention(c) (UnsafeMutableRawPointer) -> Void
+
+public typealias JsiHostFunctionCallFn = @convention(c) (
+    UnsafeMutableRawPointer,
+    UnsafeMutableRawPointer,
+    UInt64,
+    UnsafePointer<UInt64>?,
+    UInt32,
+    UnsafeMutablePointer<UInt64>
+) -> Int32
+
+public typealias JsiHostFunctionReleaseFn = @convention(c) (UnsafeMutableRawPointer) -> Void
+
+struct JsiHostObjectEntry {
+    var context: UnsafeMutableRawPointer
+    var get: JsiHostObjectGetFn
+    var set: JsiHostObjectSetFn
+    var keys: JsiHostObjectKeysFn
+    var release: JsiHostObjectReleaseFn
+}
+
+struct NativeStateEntry {
+    var context: UnsafeMutableRawPointer
+    var release: JsiNativeStateReleaseFn
+}
+
+struct JsiHostFunctionEntry {
+    var name: String
+    var paramCount: Int
+    var context: UnsafeMutableRawPointer
+    var call: JsiHostFunctionCallFn
+    var release: JsiHostFunctionReleaseFn
+}
+
+/// Stable generational handle for a JSI `WeakObject` slot in `JSVM`.
+public struct WeakObjectHandle: Hashable, Sendable, BitwiseCopyable {
+    public let slot: UInt32
+    public let generation: UInt32
+
+    @inline(__always)
+    public init(slot: UInt32, generation: UInt32) {
+        self.slot = slot
+        self.generation = generation
+    }
+}
+
+struct WeakObjectSlot {
+    var target: HeapPtr32
+    var tag: UInt64
+    var generation: UInt32
+    var occupied: Bool
+}
+
+struct MicrotaskJob {
+    var callback: JSValue
+    var arg0: JSValue
+}
+
+// MARK: - Dedicated Symbol Cell (CH_CELL_SYMBOL)
+
+extension JSVM {
+    static let internalPrefix = "\u{E002}"
+    static let nativeStateAtomName = "\u{E002}@@nativeState"
+    static let collectionIdAtomName = "\u{E002}@@collectionId"
+    static let promiseStateAtomName = "\u{E002}@@promiseState"
+    static let promiseResultAtomName = "\u{E002}@@promiseResult"
+    static let promiseReactionsAtomName = "\u{E002}@@promiseReactions"
+
+    /// Allocate a dedicated `ChSymbolCell` under `CH_PTAG_CELL` with a pre-interned `atomId`.
+    public func allocSymbol(
+        description: String?,
+        isRegistered: Bool = false,
+        wellKnownAtom: String? = nil,
+        oldGen: Bool = false
+    ) throws -> JSValue {
+        try withBoundary {
+            try allocSymbolLocked(
+                description: description,
+                isRegistered: isRegistered,
+                wellKnownAtom: wellKnownAtom,
+                oldGen: oldGen
+            )
+        }
+    }
+
+    func allocSymbolLocked(
+        description: String?,
+        isRegistered: Bool = false,
+        wellKnownAtom: String? = nil,
+        oldGen: Bool = false
+    ) throws -> JSValue {
+        let symId = nextSymbolId
+        nextSymbolId &+= 1
+        if nextSymbolId == 0 { nextSymbolId = 1 }
+
+        let atomKey: String
+        if let wk = wellKnownAtom {
+            atomKey = wk
+        } else if isRegistered, let d = description {
+            atomKey = "\(JSVM.symPrefix)for_\(d)"
+        } else {
+            atomKey = "\(JSVM.symPrefix)sym_\(symId)"
+        }
+        let atomId = internAtom(atomKey)
+
+        let mark = tempRoots.count
+        var descIdx = -1
+        if let desc = description {
+            let sVal = try allocString(desc, oldGen: oldGen)
+            descIdx = pushTempRoot(sVal)
+        }
+        defer { popTempRoots(to: mark) }
+
+        syncFromC()
+        let ptr = oldGen
+            ? try heap.allocOld(bytes: MemoryLayout<ChSymbolCell>.stride, roots: self)
+            : try heap.alloc(bytes: MemoryLayout<ChSymbolCell>.stride, roots: self)
+        syncToC()
+
+        let descPtr: HeapPtr32 = descIdx >= 0 ? (tempRoot(at: descIdx).asPtr ?? .null) : .null
+        let isOld = !heap.isInNursery(ptr.raw)
+        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChSymbolCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_SYMBOL),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: isRegistered ? 1 : 0,
+            extra: symId
+        )
+        cell.pointee.atomId = atomId
+        cell.pointee.descOff = descPtr.raw
+        if !descPtr.isNull {
+            heap.writeBarrier(container: ptr.raw, stored: .string(descPtr))
+        }
+        let symVal = JSValue.cell(ptr)
+        if isOld {
+            oldSymbolByAtomId[atomId] = symVal
+        } else {
+            localSymbolByAtomId[atomId] = symVal
+        }
+        return symVal
+    }
+
+    public func symbolFor(_ key: String) throws -> JSValue {
+        try withBoundary {
+            if let existing = globalSymbolRegistry[key] {
+                return existing
+            }
+            let sym = try allocSymbolLocked(description: key, isRegistered: true, oldGen: true)
+            globalSymbolRegistry[key] = sym
+            return sym
+        }
+    }
+
+    public func symbolKeyFor(_ symVal: JSValue) -> String? {
+        withBoundary {
+            guard symVal.isCell, let ptr = symVal.asPtr, !ptr.isNull else { return nil }
+            let raw = heap.rawPtr(ptr)
+            let hdr = raw.load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_SYMBOL, (hdr.aux & 1) != 0 else { return nil }
+            let cell = raw.load(as: ChSymbolCell.self)
+            guard cell.descOff != 0 else { return "" }
+            return readString(.string(HeapPtr32(unchecked: cell.descOff)))
+        }
+    }
+
+    @inline(__always)
+    func lookupSymbolByAtomId(_ atomId: UInt32) -> JSValue? {
+        if let v = oldSymbolByAtomId[atomId] { return v }
+        return localSymbolByAtomId[atomId]
+    }
+
+    func installSymbolBuiltin() throws {
+        func unwrapSymbol(_ vm: JSVM, _ val: JSValue, _ methodName: String) throws -> JSValue {
+            if vm.isSymbolValue(val) { return val }
+            if val.isObject {
+                let pv = vm.getProperty(val, atomId: vm.internAtom(JSVM.symPrim))
+                if vm.isSymbolValue(pv) { return pv }
+            }
+            throw VMError.jsException("TypeError: Symbol.prototype.\(methodName) requires that 'this' be a Symbol")
+        }
+
+        let symbolCtor = try registerNativeFunction({ vm, _, args in
+            if args.isEmpty || args[0].isUndefined {
+                return try vm.allocSymbol(description: nil)
+            }
+            let desc = try vm.toJSString(args[0])
+            return try vm.allocSymbol(description: desc)
+        }, name: "Symbol", length: 0, isConstructor: false, prototype: symbolProto)
+
+        let symProtoVal = JSValue.object(symbolProto)
+        try defineBuiltin(symProtoVal, name: "constructor", value: symbolCtor, attrs: .builtinMethod)
+        try defineBuiltin(symProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
+            let sym = try unwrapSymbol(vm, thisVal, "toString")
+            let desc = vm.symbolDescription(sym) ?? ""
+            return try vm.allocString("Symbol(\(desc))")
+        }, name: "toString", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(symProtoVal, name: "valueOf", value: try registerNativeFunction({ vm, thisVal, _ in
+            return try unwrapSymbol(vm, thisVal, "valueOf")
+        }, name: "valueOf", length: 0), attrs: .builtinMethod)
+        let symToPrimFn = try registerNativeFunction({ vm, thisVal, _ in
+            return try unwrapSymbol(vm, thisVal, "[Symbol.toPrimitive]")
+        }, name: "[Symbol.toPrimitive]", length: 1)
+        try defineBuiltin(symProtoVal, name: JSVM.symToPrimitive, value: symToPrimFn, attrs: [.configurable])
+        try defineBuiltin(symProtoVal, name: JSVM.symToStringTag, value: try allocString("Symbol", oldGen: true), attrs: .builtinMeta)
+        let symDescGetterFn: NativeFunction = { vm, thisVal, _ in
+            let sym = try unwrapSymbol(vm, thisVal, "description")
+            guard let desc = vm.symbolDescription(sym) else { return .undefined }
+            return try vm.allocString(desc)
+        }
+        let symDescGetterVal = try registerNativeFunction(symDescGetterFn, name: "get description", length: 0)
+        try defineAccessor(on: symbolProto, name: "description", getter: symDescGetterFn, setter: nil, getterValue: symDescGetterVal, attrs: [.configurable])
+
+        try defineBuiltin(symbolCtor, name: "for", value: try registerNativeFunction({ vm, _, args in
+            let key = args.isEmpty ? "undefined" : try vm.toJSString(args[0])
+            return try vm.symbolFor(key)
+        }, name: "for", length: 1), attrs: .builtinMethod)
+        try defineBuiltin(symbolCtor, name: "keyFor", value: try registerNativeFunction({ vm, _, args in
+            guard let first = args.first, vm.isSymbolValue(first) else {
+                throw VMError.jsException("TypeError: Symbol.keyFor requires a symbol argument")
+            }
+            guard let key = vm.symbolKeyFor(first) else { return .undefined }
+            return try vm.allocString(key)
+        }, name: "keyFor", length: 1), attrs: .builtinMethod)
+
+        let wellKnownPairs: [(String, String)] = [
+            ("toStringTag", JSVM.symToStringTag),
+            ("iterator", JSVM.symIterator),
+            ("toPrimitive", JSVM.symToPrimitive),
+            ("asyncIterator", "\(JSVM.symPrefix)asyncIterator"),
+            ("hasInstance", "\(JSVM.symPrefix)hasInstance"),
+            ("isConcatSpreadable", "\(JSVM.symPrefix)isConcatSpreadable"),
+            ("match", "\(JSVM.symPrefix)match"),
+            ("matchAll", "\(JSVM.symPrefix)matchAll"),
+            ("replace", "\(JSVM.symPrefix)replace"),
+            ("search", "\(JSVM.symPrefix)search"),
+            ("species", "\(JSVM.symPrefix)species"),
+            ("split", "\(JSVM.symPrefix)split"),
+            ("unscopables", "\(JSVM.symPrefix)unscopables"),
+        ]
+        for (propName, atomKey) in wellKnownPairs {
+            let sym = try allocSymbolLocked(
+                description: "Symbol.\(propName)",
+                isRegistered: false,
+                wellKnownAtom: atomKey,
+                oldGen: true
+            )
+            wellKnownSymbols[propName] = sym
+            try defineBuiltin(symbolCtor, name: propName, value: sym, attrs: .builtinConst)
+        }
+        try defineBuiltin(.object(globalObject), name: "Symbol", value: symbolCtor, attrs: .builtinMethod)
+    }
+
+    // MARK: - Arbitrary-Precision BigInt (CH_CELL_BIGINT)
+
+    struct BigIntParts {
+        var isNegative: Bool
+        var limbs: [UInt64] // normalized: no trailing zero limbs; 0n is (false, [])
+
+        static let zero = BigIntParts(isNegative: false, limbs: [])
+
+        mutating func normalize() {
+            while let last = limbs.last, last == 0 {
+                limbs.removeLast()
+            }
+            if limbs.isEmpty {
+                isNegative = false
+            }
+        }
+
+        var isZero: Bool { limbs.isEmpty }
+    }
+
+    public func allocBigInt(int64 value: Int64) throws -> JSValue {
+        try withBoundary {
+            if value == 0 {
+                return try allocBigIntParts(.zero)
+            }
+            if value < 0 {
+                let mag: UInt64 = value == Int64.min ? (UInt64(1) << 63) : UInt64(-value)
+                return try allocBigIntParts(BigIntParts(isNegative: true, limbs: [mag]))
+            }
+            return try allocBigIntParts(BigIntParts(isNegative: false, limbs: [UInt64(value)]))
+        }
+    }
+
+    public func allocBigInt(uint64 value: UInt64) throws -> JSValue {
+        try withBoundary {
+            if value == 0 {
+                return try allocBigIntParts(.zero)
+            }
+            return try allocBigIntParts(BigIntParts(isNegative: false, limbs: [value]))
+        }
+    }
+
+    func allocBigIntParts(_ rawParts: BigIntParts) throws -> JSValue {
+        var parts = rawParts
+        parts.normalize()
+        let limbCount = parts.limbs.count
+        let bytes = MemoryLayout<ChBigIntCell>.stride + limbCount * 8
+        syncFromC()
+        let ptr = try heap.alloc(bytes: bytes, roots: self)
+        syncToC()
+
+        let isOld = !heap.isInNursery(ptr.raw)
+        let raw = heap.rawPtr(ptr)
+        let cell = raw.assumingMemoryBound(to: ChBigIntCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_BIGINT),
+            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: parts.isNegative ? 1 : 0,
+            extra: UInt32(limbCount)
+        )
+        if limbCount > 0 {
+            let dst = raw.advanced(by: MemoryLayout<ChBigIntCell>.stride).assumingMemoryBound(to: UInt64.self)
+            for i in 0..<limbCount {
+                dst[i] = parts.limbs[i]
+            }
+        }
+        return .cell(ptr)
+    }
+
+    func readBigIntParts(_ val: JSValue) -> BigIntParts? {
+        guard val.isCell, let ptr = val.asPtr, !ptr.isNull else { return nil }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_BIGINT else { return nil }
+        let count = Int(hdr.extra)
+        var limbs: [UInt64] = []
+        limbs.reserveCapacity(count)
+        if count > 0 {
+            let src = raw.advanced(by: MemoryLayout<ChBigIntCell>.stride).assumingMemoryBound(to: UInt64.self)
+            for i in 0..<count { limbs.append(src[i]) }
+        }
+        return BigIntParts(isNegative: (hdr.aux & 1) != 0 && count > 0, limbs: limbs)
+    }
+
+    public func bigIntIsInt64(_ val: JSValue) -> Bool {
+        withBoundary { bigIntToInt64(val) != nil }
+    }
+
+    public func bigIntIsUInt64(_ val: JSValue) -> Bool {
+        withBoundary { bigIntToUInt64(val) != nil }
+    }
+
+    public func bigIntToInt64(_ val: JSValue) -> Int64? {
+        withBoundary {
+            guard let p = readBigIntParts(val) else { return nil }
+            if p.limbs.isEmpty { return 0 }
+            if p.limbs.count > 1 { return nil }
+            let mag = p.limbs[0]
+            if p.isNegative {
+                let minMag: UInt64 = 1 << 63
+                if mag > minMag { return nil }
+                if mag == minMag { return Int64.min }
+                return -Int64(mag)
+            } else {
+                if mag > UInt64(Int64.max) { return nil }
+                return Int64(mag)
+            }
+        }
+    }
+
+    public func bigIntToUInt64(_ val: JSValue) -> UInt64? {
+        withBoundary {
+            guard let p = readBigIntParts(val) else { return nil }
+            if p.isNegative { return nil }
+            if p.limbs.isEmpty { return 0 }
+            if p.limbs.count > 1 { return nil }
+            return p.limbs[0]
+        }
+    }
+
+    public func bigIntToUInt64Truncating(_ val: JSValue) -> UInt64 {
+        withBoundary {
+            guard let p = readBigIntParts(val), !p.limbs.isEmpty else { return 0 }
+            let low = p.limbs[0]
+            return p.isNegative ? (0 &- low) : low
+        }
+    }
+
+    public func bigIntToInt64Truncating(_ val: JSValue) -> Int64 {
+        Int64(bitPattern: bigIntToUInt64Truncating(val))
+    }
+
+    public func bigIntEquals(_ a: JSValue, _ b: JSValue) -> Bool {
+        withBoundary {
+            if a == b { return isBigIntValue(a) }
+            guard let pa = readBigIntParts(a), let pb = readBigIntParts(b) else { return false }
+            return pa.isNegative == pb.isNegative && pa.limbs == pb.limbs
+        }
+    }
+
+    static func compareMag(_ a: [UInt64], _ b: [UInt64]) -> Int {
+        if a.count != b.count { return a.count < b.count ? -1 : 1 }
+        for i in stride(from: a.count - 1, through: 0, by: -1) {
+            if a[i] != b[i] { return a[i] < b[i] ? -1 : 1 }
+        }
+        return 0
+    }
+
+    static func addMag(_ a: [UInt64], _ b: [UInt64]) -> [UInt64] {
+        let n = max(a.count, b.count)
+        var out: [UInt64] = []
+        out.reserveCapacity(n + 1)
+        var carry: UInt64 = 0
+        for i in 0..<n {
+            let av = i < a.count ? a[i] : 0
+            let bv = i < b.count ? b[i] : 0
+            let (s1, c1) = av.addingReportingOverflow(bv)
+            let (s2, c2) = s1.addingReportingOverflow(carry)
+            out.append(s2)
+            carry = (c1 ? 1 : 0) + (c2 ? 1 : 0)
+        }
+        if carry != 0 { out.append(carry) }
+        return out
+    }
+
+    /// Precondition: `compareMag(a, b) >= 0`.
+    static func subMag(_ a: [UInt64], _ b: [UInt64]) -> [UInt64] {
+        var out: [UInt64] = []
+        out.reserveCapacity(a.count)
+        var borrow: UInt64 = 0
+        for i in 0..<a.count {
+            let av = a[i]
+            let bv = i < b.count ? b[i] : 0
+            let (d1, b1) = av.subtractingReportingOverflow(bv)
+            let (d2, b2) = d1.subtractingReportingOverflow(borrow)
+            out.append(d2)
+            borrow = (b1 ? 1 : 0) + (b2 ? 1 : 0)
+        }
+        while let last = out.last, last == 0 { out.removeLast() }
+        return out
+    }
+
+    static func mulMag(_ a: [UInt64], _ b: [UInt64]) -> [UInt64] {
+        if a.isEmpty || b.isEmpty { return [] }
+        var out = Array<UInt64>(repeating: 0, count: a.count + b.count)
+        for i in 0..<a.count {
+            var carry: UInt64 = 0
+            let ai = a[i]
+            for j in 0..<b.count {
+                let prod = ai.multipliedFullWidth(by: b[j])
+                let (s1, c1) = out[i + j].addingReportingOverflow(prod.low)
+                let (s2, c2) = s1.addingReportingOverflow(carry)
+                out[i + j] = s2
+                carry = prod.high &+ (c1 ? 1 : 0) &+ (c2 ? 1 : 0)
+            }
+            out[i + b.count] &+= carry
+        }
+        while let last = out.last, last == 0 { out.removeLast() }
+        return out
+    }
+
+    static func divModMag(_ a: [UInt64], _ b: [UInt64]) -> (q: [UInt64], r: [UInt64]) {
+        let cmp = compareMag(a, b)
+        if cmp < 0 { return ([], a) }
+        if cmp == 0 { return ([1], []) }
+        if b.count == 1 {
+            let divisor = b[0]
+            var q = Array<UInt64>(repeating: 0, count: a.count)
+            var rem: UInt64 = 0
+            for i in stride(from: a.count - 1, through: 0, by: -1) {
+                let (quo, r) = divisor.dividingFullWidth((high: rem, low: a[i]))
+                q[i] = quo
+                rem = r
+            }
+            while let last = q.last, last == 0 { q.removeLast() }
+            return (q, rem == 0 ? [] : [rem])
+        }
+        // Binary long division on magnitudes (exact for any limb count)
+        let totalBits = a.count * 64
+        var q = Array<UInt64>(repeating: 0, count: a.count)
+        var r: [UInt64] = []
+        for bitIdx in stride(from: totalBits - 1, through: 0, by: -1) {
+            // r = (r << 1) | bit(a, bitIdx)
+            let wordIdx = bitIdx >> 6
+            let bitOff = bitIdx & 63
+            let inBit: UInt64 = (a[wordIdx] >> bitOff) & 1
+            var carry = inBit
+            for k in 0..<r.count {
+                let nextCarry = r[k] >> 63
+                r[k] = (r[k] << 1) | carry
+                carry = nextCarry
+            }
+            if carry != 0 { r.append(carry) }
+            if compareMag(r, b) >= 0 {
+                r = subMag(r, b)
+                q[wordIdx] |= (UInt64(1) << bitOff)
+            }
+        }
+        while let last = q.last, last == 0 { q.removeLast() }
+        while let last = r.last, last == 0 { r.removeLast() }
+        return (q, r)
+    }
+
+    static func addParts(_ a: BigIntParts, _ b: BigIntParts) -> BigIntParts {
+        if a.isNegative == b.isNegative {
+            var res = BigIntParts(isNegative: a.isNegative, limbs: addMag(a.limbs, b.limbs))
+            res.normalize()
+            return res
+        }
+        let cmp = compareMag(a.limbs, b.limbs)
+        if cmp == 0 { return .zero }
+        if cmp > 0 {
+            return BigIntParts(isNegative: a.isNegative, limbs: subMag(a.limbs, b.limbs))
+        }
+        return BigIntParts(isNegative: b.isNegative, limbs: subMag(b.limbs, a.limbs))
+    }
+
+    static func subParts(_ a: BigIntParts, _ b: BigIntParts) -> BigIntParts {
+        var negB = b
+        if !negB.isZero { negB.isNegative.toggle() }
+        return addParts(a, negB)
+    }
+
+    static func toTwosComplement(_ p: BigIntParts, wordCount: Int) -> [UInt64] {
+        var words = Array<UInt64>(repeating: 0, count: wordCount)
+        for i in 0..<min(wordCount, p.limbs.count) {
+            words[i] = p.limbs[i]
+        }
+        if p.isNegative {
+            var carry: UInt64 = 1
+            for i in 0..<wordCount {
+                let inv = ~words[i]
+                let (s, c) = inv.addingReportingOverflow(carry)
+                words[i] = s
+                carry = c ? 1 : 0
+            }
+        }
+        return words
+    }
+
+    static func fromTwosComplement(_ words: [UInt64], isNegative: Bool) -> BigIntParts {
+        if !isNegative {
+            var p = BigIntParts(isNegative: false, limbs: words)
+            p.normalize()
+            return p
+        }
+        var mag = words
+        var carry: UInt64 = 1
+        for i in 0..<mag.count {
+            let inv = ~mag[i]
+            let (s, c) = inv.addingReportingOverflow(carry)
+            mag[i] = s
+            carry = c ? 1 : 0
+        }
+        if carry != 0 { mag.append(carry) }
+        var p = BigIntParts(isNegative: true, limbs: mag)
+        p.normalize()
+        return p
+    }
+
+    static func shiftLeftParts(_ a: BigIntParts, by bits: Int) -> BigIntParts {
+        if a.isZero || bits == 0 { return a }
+        let wordShift = bits >> 6
+        let bitShift = bits & 63
+        var out = Array<UInt64>(repeating: 0, count: a.limbs.count + wordShift + 1)
+        if bitShift == 0 {
+            for i in 0..<a.limbs.count { out[i + wordShift] = a.limbs[i] }
+        } else {
+            var carry: UInt64 = 0
+            for i in 0..<a.limbs.count {
+                out[i + wordShift] = (a.limbs[i] << bitShift) | carry
+                carry = a.limbs[i] >> (64 - bitShift)
+            }
+            out[a.limbs.count + wordShift] = carry
+        }
+        var p = BigIntParts(isNegative: a.isNegative, limbs: out)
+        p.normalize()
+        return p
+    }
+
+    static func shiftRightParts(_ a: BigIntParts, by bits: Int) -> BigIntParts {
+        if a.isZero || bits == 0 { return a }
+        let wordShift = bits >> 6
+        let bitShift = bits & 63
+        if wordShift >= a.limbs.count {
+            return a.isNegative ? BigIntParts(isNegative: true, limbs: [1]) : .zero
+        }
+        var shiftedLowRemainder = false
+        if a.isNegative {
+            for i in 0..<wordShift where a.limbs[i] != 0 { shiftedLowRemainder = true; break }
+            if !shiftedLowRemainder && bitShift > 0 {
+                let mask = (UInt64(1) << bitShift) - 1
+                if (a.limbs[wordShift] & mask) != 0 { shiftedLowRemainder = true }
+            }
+        }
+        let newCount = a.limbs.count - wordShift
+        var out = Array<UInt64>(repeating: 0, count: newCount)
+        if bitShift == 0 {
+            for i in 0..<newCount { out[i] = a.limbs[i + wordShift] }
+        } else {
+            for i in 0..<newCount {
+                let lo = a.limbs[i + wordShift] >> bitShift
+                let hi = (i + wordShift + 1 < a.limbs.count) ? (a.limbs[i + wordShift + 1] << (64 - bitShift)) : 0
+                out[i] = lo | hi
+            }
+        }
+        var p = BigIntParts(isNegative: a.isNegative, limbs: out)
+        p.normalize()
+        if a.isNegative && shiftedLowRemainder {
+            p = addParts(p, BigIntParts(isNegative: true, limbs: [1]))
+        }
+        return p
+    }
+
+    func bigIntBinaryOp(op: UInt32, lhs: JSValue, rhs: JSValue) throws -> JSValue {
+        let mark = tempRoots.count
+        let lIdx = pushTempRoot(lhs)
+        let rIdx = pushTempRoot(rhs)
+        defer { popTempRoots(to: mark) }
+
+        // Unary BigInt ops
+        if op == UInt32(CH_OP_NEG.rawValue) {
+            let v = tempRoot(at: lIdx)
+            guard var p = readBigIntParts(v) else {
+                let n = try toNumberThrowing(v)
+                return .number(-n)
+            }
+            if !p.isZero { p.isNegative.toggle() }
+            return try allocBigIntParts(p)
+        }
+        if op == UInt32(CH_OP_BIT_NOT.rawValue) {
+            let v = tempRoot(at: lIdx)
+            guard let p = readBigIntParts(v) else {
+                let n = try toNumberThrowing(v)
+                return .number(Double(~ch_f64_to_i32(n)))
+            }
+            // ~x == -(x + 1)
+            var plusOne = Self.addParts(p, BigIntParts(isNegative: false, limbs: [1]))
+            if !plusOne.isZero { plusOne.isNegative.toggle() }
+            return try allocBigIntParts(plusOne)
+        }
+        if op == UInt32(CH_OP_INC_REG.rawValue) {
+            let v = tempRoot(at: lIdx)
+            guard let p = readBigIntParts(v) else {
+                let n = try toNumberThrowing(v)
+                return .number(n + 1.0)
+            }
+            return try allocBigIntParts(Self.addParts(p, BigIntParts(isNegative: false, limbs: [1])))
+        }
+        if op == UInt32(CH_OP_DEC_REG.rawValue) {
+            let v = tempRoot(at: lIdx)
+            guard let p = readBigIntParts(v) else {
+                let n = try toNumberThrowing(v)
+                return .number(n - 1.0)
+            }
+            return try allocBigIntParts(Self.subParts(p, BigIntParts(isNegative: false, limbs: [1])))
+        }
+
+        // Binary ops: convert object operands to primitive first
+        var lv = tempRoot(at: lIdx)
+        if lv.isObject || lv.isClosure {
+            lv = try toPrimitiveThrowing(lv, hint: .number)
+            tempRoots[lIdx] = lv
+        }
+        var rv = tempRoot(at: rIdx)
+        if rv.isObject || rv.isClosure {
+            rv = try toPrimitiveThrowing(rv, hint: .number)
+            tempRoots[rIdx] = rv
+        }
+        lv = tempRoot(at: lIdx)
+        rv = tempRoot(at: rIdx)
+
+        let lIsBI = isBigIntValue(lv)
+        let rIsBI = isBigIntValue(rv)
+        if !lIsBI && !rIsBI {
+            // Neither is BigInt (e.g. Symbol): fall back to numeric conversion (throws TypeError for Symbol)
+            let ln = try toNumberThrowing(lv)
+            let rn = try toNumberThrowing(rv)
+            switch op {
+            case UInt32(CH_OP_SUB.rawValue): return .number(ln - rn)
+            case UInt32(CH_OP_MUL.rawValue): return .number(ln * rn)
+            case UInt32(CH_OP_DIV.rawValue): return .number(ln / rn)
+            case UInt32(CH_OP_MOD.rawValue): return .number(fmod(ln, rn))
+            case UInt32(CH_OP_BIT_AND.rawValue): return .number(Double(ch_f64_to_i32(ln) & ch_f64_to_i32(rn)))
+            case UInt32(CH_OP_BIT_OR.rawValue): return .number(Double(ch_f64_to_i32(ln) | ch_f64_to_i32(rn)))
+            case UInt32(CH_OP_BIT_XOR.rawValue): return .number(Double(ch_f64_to_i32(ln) ^ ch_f64_to_i32(rn)))
+            case UInt32(CH_OP_SHL.rawValue): return .number(Double(Int32(bitPattern: ch_f64_to_u32(ln) &<< (ch_f64_to_u32(rn) & 31))))
+            case UInt32(CH_OP_SHR.rawValue): return .number(Double(ch_f64_to_i32(ln) >> (ch_f64_to_u32(rn) & 31)))
+            case UInt32(CH_OP_USHR.rawValue): return .number(Double(ch_f64_to_u32(ln) >> (ch_f64_to_u32(rn) & 31)))
+            default: return .nan
+            }
+        }
+        guard lIsBI && rIsBI, let a = readBigIntParts(lv), let b = readBigIntParts(rv) else {
+            throw VMError.jsException("TypeError: Cannot mix BigInt and other types, use explicit conversions")
+        }
+
+        switch op {
+        case UInt32(CH_OP_ADD.rawValue):
+            return try allocBigIntParts(Self.addParts(a, b))
+        case UInt32(CH_OP_SUB.rawValue):
+            return try allocBigIntParts(Self.subParts(a, b))
+        case UInt32(CH_OP_MUL.rawValue):
+            let prod = Self.mulMag(a.limbs, b.limbs)
+            return try allocBigIntParts(BigIntParts(isNegative: (a.isNegative != b.isNegative) && !prod.isEmpty, limbs: prod))
+        case UInt32(CH_OP_DIV.rawValue):
+            if b.isZero { throw VMError.jsException("RangeError: Division by zero") }
+            let (q, _) = Self.divModMag(a.limbs, b.limbs)
+            return try allocBigIntParts(BigIntParts(isNegative: (a.isNegative != b.isNegative) && !q.isEmpty, limbs: q))
+        case UInt32(CH_OP_MOD.rawValue):
+            if b.isZero { throw VMError.jsException("RangeError: Division by zero") }
+            let (_, r) = Self.divModMag(a.limbs, b.limbs)
+            return try allocBigIntParts(BigIntParts(isNegative: a.isNegative && !r.isEmpty, limbs: r))
+        case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue):
+            let words = max(a.limbs.count, b.limbs.count) + 1
+            let wa = Self.toTwosComplement(a, wordCount: words)
+            let wb = Self.toTwosComplement(b, wordCount: words)
+            var out = Array<UInt64>(repeating: 0, count: words)
+            let negRes: Bool
+            if op == UInt32(CH_OP_BIT_AND.rawValue) {
+                for i in 0..<words { out[i] = wa[i] & wb[i] }
+                negRes = a.isNegative && b.isNegative
+            } else if op == UInt32(CH_OP_BIT_OR.rawValue) {
+                for i in 0..<words { out[i] = wa[i] | wb[i] }
+                negRes = a.isNegative || b.isNegative
+            } else {
+                for i in 0..<words { out[i] = wa[i] ^ wb[i] }
+                negRes = a.isNegative != b.isNegative
+            }
+            return try allocBigIntParts(Self.fromTwosComplement(out, isNegative: negRes))
+        case UInt32(CH_OP_SHL.rawValue):
+            guard let shift64 = bigIntToInt64(rv), abs(shift64) <= 1_000_000 else {
+                throw VMError.jsException("RangeError: Maximum BigInt size exceeded")
+            }
+            if shift64 >= 0 {
+                return try allocBigIntParts(Self.shiftLeftParts(a, by: Int(shift64)))
+            } else {
+                return try allocBigIntParts(Self.shiftRightParts(a, by: Int(-shift64)))
+            }
+        case UInt32(CH_OP_SHR.rawValue):
+            guard let shift64 = bigIntToInt64(rv), abs(shift64) <= 1_000_000 else {
+                throw VMError.jsException("RangeError: Maximum BigInt size exceeded")
+            }
+            if shift64 >= 0 {
+                return try allocBigIntParts(Self.shiftRightParts(a, by: Int(shift64)))
+            } else {
+                return try allocBigIntParts(Self.shiftLeftParts(a, by: Int(-shift64)))
+            }
+        case UInt32(CH_OP_USHR.rawValue):
+            throw VMError.jsException("TypeError: BigInts have no unsigned right shift, use >> instead")
+        default:
+            throw VMError.jsException("TypeError: Unsupported BigInt operation")
+        }
+    }
+
+    func bigIntPow(_ baseVal: JSValue, _ expVal: JSValue) throws -> JSValue {
+        guard let base = readBigIntParts(baseVal), let exp = readBigIntParts(expVal) else {
+            throw VMError.jsException("TypeError: Cannot mix BigInt and other types, use explicit conversions")
+        }
+        if exp.isNegative {
+            throw VMError.jsException("RangeError: Exponent must be positive")
+        }
+        if exp.isZero { return try allocBigInt(int64: 1) }
+        if base.isZero { return try allocBigInt(int64: 0) }
+        if base.limbs == [1] {
+            let odd = (exp.limbs[0] & 1) != 0
+            return try allocBigInt(int64: (base.isNegative && odd) ? -1 : 1)
+        }
+        guard let e = bigIntToUInt64(expVal), e <= 1_000_000 else {
+            throw VMError.jsException("RangeError: Maximum BigInt size exceeded")
+        }
+        var result = BigIntParts(isNegative: false, limbs: [1])
+        var cur = base
+        var n = e
+        while n > 0 {
+            if (n & 1) != 0 {
+                let prod = Self.mulMag(result.limbs, cur.limbs)
+                result = BigIntParts(isNegative: (result.isNegative != cur.isNegative) && !prod.isEmpty, limbs: prod)
+            }
+            n >>= 1
+            if n > 0 {
+                let sq = Self.mulMag(cur.limbs, cur.limbs)
+                cur = BigIntParts(isNegative: false, limbs: sq)
+                if cur.limbs.count > 16_384 {
+                    throw VMError.jsException("RangeError: Maximum BigInt size exceeded")
+                }
+            }
+        }
+        return try allocBigIntParts(result)
+    }
+
+    func bigIntToDouble(_ p: BigIntParts) -> Double {
+        if p.isZero { return 0.0 }
+        var acc = 0.0
+        let scale = 18446744073709551616.0 // 2^64
+        for i in stride(from: p.limbs.count - 1, through: 0, by: -1) {
+            acc = acc * scale + Double(p.limbs[i])
+        }
+        return p.isNegative ? -acc : acc
+    }
+
+    func bigIntCompareToNumber(_ p: BigIntParts, _ d: Double) -> Int? {
+        if d.isNaN { return nil }
+        if d.isInfinite { return d > 0 ? -1 : 1 }
+        if d == 0.0 {
+            if p.isZero { return 0 }
+            return p.isNegative ? -1 : 1
+        }
+        let dNeg = d < 0
+        if p.isZero { return dNeg ? 1 : -1 }
+        if p.isNegative != dNeg { return p.isNegative ? -1 : 1 }
+        let absD = fabs(d)
+        let floorD = floor(absD)
+        let hasFrac = absD != floorD
+        // Decompose exact integer magnitude of floorD (IEEE 754 binary float)
+        let bits = floorD.bitPattern
+        let exp = Int((bits >> 52) & 0x7FF) - 1023
+        let mant = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
+        var dParts: BigIntParts
+        if floorD == 0.0 {
+            dParts = .zero
+        } else if exp >= 52 {
+            dParts = Self.shiftLeftParts(BigIntParts(isNegative: false, limbs: [mant]), by: exp - 52)
+        } else {
+            let shifted = mant >> (52 - exp)
+            dParts = BigIntParts(isNegative: false, limbs: shifted == 0 ? [] : [shifted])
+        }
+        var magCmp = Self.compareMag(p.limbs, dParts.limbs)
+        if magCmp == 0 && hasFrac {
+            // |p| == floor(|d|) < |d|
+            magCmp = -1
+        }
+        return p.isNegative ? -magCmp : magCmp
+    }
+
+    func bigIntEqualsNumber(_ biVal: JSValue, _ d: Double) -> Bool {
+        guard d.isFinite && trunc(d) == d, let p = readBigIntParts(biVal) else { return false }
+        return bigIntCompareToNumber(p, d) == 0
+    }
+
+    func compareBigInt(_ a: JSValue, _ b: JSValue) -> Int {
+        guard let pa = readBigIntParts(a), let pb = readBigIntParts(b) else { return 0 }
+        if pa.isNegative != pb.isNegative { return pa.isNegative ? -1 : 1 }
+        let mag = Self.compareMag(pa.limbs, pb.limbs)
+        return pa.isNegative ? -mag : mag
+    }
+
+    func compareBigIntLessThan(_ lhs: JSValue, _ rhs: JSValue) throws -> Bool? {
+        let mark = tempRoots.count
+        let lIdx = pushTempRoot(lhs)
+        let rIdx = pushTempRoot(rhs)
+        defer { popTempRoots(to: mark) }
+
+        var a = tempRoot(at: lIdx)
+        var b = tempRoot(at: rIdx)
+        if a.isString {
+            guard let parsed = try? parseBigIntFromString(readString(a) ?? "") else { return nil }
+            tempRoots[lIdx] = parsed
+            a = parsed
+        }
+        if b.isString {
+            guard let parsed = try? parseBigIntFromString(readString(b) ?? "") else { return nil }
+            tempRoots[rIdx] = parsed
+            b = parsed
+        }
+        if isBigIntValue(a) && isBigIntValue(b) {
+            return compareBigInt(a, b) < 0
+        }
+        if isBigIntValue(a), let pa = readBigIntParts(a) {
+            let nb = try toNumberThrowing(b)
+            guard let cmp = bigIntCompareToNumber(pa, nb) else { return nil }
+            return cmp < 0
+        }
+        if isBigIntValue(b), let pb = readBigIntParts(b) {
+            let na = try toNumberThrowing(a)
+            guard let cmp = bigIntCompareToNumber(pb, na) else { return nil }
+            return cmp > 0
+        }
+        return nil
+    }
+
+    public func bigIntToString(_ val: JSValue, radix: Int = 10) -> String {
+        withBoundary {
+            guard let p = readBigIntParts(val) else { return "0" }
+            if p.isZero { return "0" }
+            let digits: [UInt8] = Array("0123456789abcdefghijklmnopqrstuvwxyz".utf8)
+            let r = UInt64(max(2, min(36, radix)))
+            if p.limbs.count == 1 {
+                let s = String(p.limbs[0], radix: Int(r))
+                return p.isNegative ? "-" + s : s
+            }
+            var cur = p.limbs
+            var chars: [UInt8] = []
+            while !cur.isEmpty {
+                var rem: UInt64 = 0
+                for i in stride(from: cur.count - 1, through: 0, by: -1) {
+                    let (q, r2) = r.dividingFullWidth((high: rem, low: cur[i]))
+                    cur[i] = q
+                    rem = r2
+                }
+                while let last = cur.last, last == 0 { cur.removeLast() }
+                chars.append(digits[Int(rem)])
+            }
+            if p.isNegative { chars.append(UInt8(ascii: "-")) }
+            chars.reverse()
+            return String(decoding: chars, as: UTF8.self)
+        }
+    }
+
+    public func parseBigIntFromString(_ raw: String) throws -> JSValue {
+        try withBoundary {
+            let trimmed = Self.trimJSWhitespace(raw)
+            if trimmed.isEmpty { return try allocBigIntParts(.zero) }
+            let bytes = Array(trimmed.utf8)
+            var idx = 0
+            var isNeg = false
+            var hasSign = false
+            if bytes[0] == UInt8(ascii: "-") { isNeg = true; hasSign = true; idx = 1 }
+            else if bytes[0] == UInt8(ascii: "+") { hasSign = true; idx = 1 }
+
+            var radix: UInt64 = 10
+            if !hasSign && idx + 1 < bytes.count && bytes[idx] == UInt8(ascii: "0") {
+                let c1 = bytes[idx + 1]
+                if c1 == UInt8(ascii: "x") || c1 == UInt8(ascii: "X") { radix = 16; idx += 2 }
+                else if c1 == UInt8(ascii: "b") || c1 == UInt8(ascii: "B") { radix = 2; idx += 2 }
+                else if c1 == UInt8(ascii: "o") || c1 == UInt8(ascii: "O") { radix = 8; idx += 2 }
+            }
+            guard idx < bytes.count else {
+                throw VMError.jsException("SyntaxError: Cannot convert \(raw) to a BigInt")
+            }
+            var limbs: [UInt64] = []
+            for i in idx..<bytes.count {
+                let b = bytes[i]
+                let d: UInt64
+                if b >= 0x30 && b <= 0x39 { d = UInt64(b - 0x30) }
+                else if b >= 0x41 && b <= 0x46 { d = UInt64(b - 0x41 + 10) }
+                else if b >= 0x61 && b <= 0x66 { d = UInt64(b - 0x61 + 10) }
+                else {
+                    throw VMError.jsException("SyntaxError: Cannot convert \(raw) to a BigInt")
+                }
+                guard d < radix else {
+                    throw VMError.jsException("SyntaxError: Cannot convert \(raw) to a BigInt")
+                }
+                var carry = d
+                for k in 0..<limbs.count {
+                    let prod = limbs[k].multipliedFullWidth(by: radix)
+                    let (lo, c1) = prod.low.addingReportingOverflow(carry)
+                    limbs[k] = lo
+                    carry = prod.high &+ (c1 ? 1 : 0)
+                }
+                if carry != 0 { limbs.append(carry) }
+            }
+            return try allocBigIntParts(BigIntParts(isNegative: isNeg && !limbs.isEmpty, limbs: limbs))
+        }
+    }
+
+    public func toBigIntThrowing(_ val: JSValue) throws -> JSValue {
+        if isBigIntValue(val) { return val }
+        if val.isUndefined || val.isNull || val.isNumber || isSymbolValue(val) {
+            throw VMError.jsException("TypeError: Cannot convert \(toDisplayString(val)) to a BigInt")
+        }
+        if let b = val.asBool { return try allocBigInt(int64: b ? 1 : 0) }
+        if val.isString { return try parseBigIntFromString(readString(val) ?? "") }
+        let prim = try toPrimitiveThrowing(val, hint: .number)
+        return try toBigIntThrowing(prim)
+    }
+
+    func installBigIntBuiltin() throws {
+        let bigIntCtor = try registerNativeFunction({ vm, _, args in
+            let arg = args.isEmpty ? .undefined : args[0]
+            if vm.isBigIntValue(arg) { return arg }
+            if let n = arg.asNumber {
+                guard n.isFinite && trunc(n) == n else {
+                    throw VMError.jsException("RangeError: The number \(vm.toDisplayString(arg)) cannot be converted to a BigInt because it is not an integer")
+                }
+                if n == 0.0 { return try vm.allocBigInt(int64: 0) }
+                let neg = n < 0
+                let absN = fabs(n)
+                let bits = absN.bitPattern
+                let exp = Int((bits >> 52) & 0x7FF) - 1023
+                let mant = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
+                let parts: BigIntParts
+                if exp >= 52 {
+                    parts = Self.shiftLeftParts(BigIntParts(isNegative: neg, limbs: [mant]), by: exp - 52)
+                } else {
+                    parts = BigIntParts(isNegative: neg, limbs: [mant >> (52 - exp)])
+                }
+                return try vm.allocBigIntParts(parts)
+            }
+            if let b = arg.asBool { return try vm.allocBigInt(int64: b ? 1 : 0) }
+            if arg.isString { return try vm.parseBigIntFromString(vm.readString(arg) ?? "") }
+            if arg.isObject || arg.isClosure {
+                let prim = try vm.toPrimitiveThrowing(arg, hint: .number)
+                if let n = prim.asNumber {
+                    guard n.isFinite && trunc(n) == n else {
+                        throw VMError.jsException("RangeError: Cannot convert non-integer number to BigInt")
+                    }
+                    if n == 0.0 { return try vm.allocBigInt(int64: 0) }
+                    let neg = n < 0
+                    let bits = fabs(n).bitPattern
+                    let exp = Int((bits >> 52) & 0x7FF) - 1023
+                    let mant = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
+                    let parts = exp >= 52
+                        ? Self.shiftLeftParts(BigIntParts(isNegative: neg, limbs: [mant]), by: exp - 52)
+                        : BigIntParts(isNegative: neg, limbs: [mant >> (52 - exp)])
+                    return try vm.allocBigIntParts(parts)
+                }
+                return try vm.toBigIntThrowing(prim)
+            }
+            throw VMError.jsException("TypeError: Cannot convert \(vm.toDisplayString(arg)) to a BigInt")
+        }, name: "BigInt", length: 1, isConstructor: false, prototype: bigintProto)
+
+        try defineBuiltin(bigIntCtor, name: "asUintN", value: try registerNativeFunction({ vm, _, args in
+            let bitsD = args.count > 0 ? try vm.toNumberThrowing(args[0]) : 0.0
+            let bits = Int(trunc(bitsD.isNaN ? 0 : max(0, min(bitsD, 1_000_000))))
+            let bi = try vm.toBigIntThrowing(args.count > 1 ? args[1] : .undefined)
+            guard let p = vm.readBigIntParts(bi) else { return try vm.allocBigInt(int64: 0) }
+            if bits == 0 { return try vm.allocBigInt(int64: 0) }
+            let words = (bits + 63) >> 6
+            var tc = Self.toTwosComplement(p, wordCount: words)
+            let remBits = bits & 63
+            if remBits != 0 {
+                tc[words - 1] &= (UInt64(1) << remBits) - 1
+            }
+            return try vm.allocBigIntParts(BigIntParts(isNegative: false, limbs: tc))
+        }, name: "asUintN", length: 2), attrs: .builtinMethod)
+
+        try defineBuiltin(bigIntCtor, name: "asIntN", value: try registerNativeFunction({ vm, _, args in
+            let bitsD = args.count > 0 ? try vm.toNumberThrowing(args[0]) : 0.0
+            let bits = Int(trunc(bitsD.isNaN ? 0 : max(0, min(bitsD, 1_000_000))))
+            let bi = try vm.toBigIntThrowing(args.count > 1 ? args[1] : .undefined)
+            guard let p = vm.readBigIntParts(bi) else { return try vm.allocBigInt(int64: 0) }
+            if bits == 0 { return try vm.allocBigInt(int64: 0) }
+            let words = (bits + 63) >> 6
+            var tc = Self.toTwosComplement(p, wordCount: words)
+            let remBits = bits & 63
+            let signBit: Bool
+            if remBits != 0 {
+                signBit = (tc[words - 1] & (UInt64(1) << (remBits - 1))) != 0
+                let mask = (UInt64(1) << remBits) - 1
+                if signBit {
+                    tc[words - 1] |= ~mask
+                } else {
+                    tc[words - 1] &= mask
+                }
+            } else {
+                signBit = (tc[words - 1] >> 63) != 0
+            }
+            return try vm.allocBigIntParts(Self.fromTwosComplement(tc, isNegative: signBit))
+        }, name: "asIntN", length: 2), attrs: .builtinMethod)
+
+        let biProtoVal = JSValue.object(bigintProto)
+        try defineBuiltin(biProtoVal, name: "constructor", value: bigIntCtor, attrs: .builtinMethod)
+        try defineBuiltin(biProtoVal, name: JSVM.symToStringTag, value: try allocString("BigInt", oldGen: true), attrs: .builtinMeta)
+        try defineBuiltin(biProtoVal, name: "valueOf", value: try registerNativeFunction({ vm, thisVal, _ in
+            if vm.isBigIntValue(thisVal) { return thisVal }
+            if thisVal.isObject && vm.hasOwnProperty(thisVal, key: JSVM.symPrim) {
+                let pv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim))
+                if vm.isBigIntValue(pv) { return pv }
+            }
+            throw VMError.jsException("TypeError: BigInt.prototype.valueOf requires a BigInt")
+        }, name: "valueOf", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(biProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, args in
+            let bi: JSValue
+            if vm.isBigIntValue(thisVal) {
+                bi = thisVal
+            } else if thisVal.isObject && vm.hasOwnProperty(thisVal, key: JSVM.symPrim) {
+                let pv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim))
+                guard vm.isBigIntValue(pv) else {
+                    throw VMError.jsException("TypeError: BigInt.prototype.toString requires a BigInt")
+                }
+                bi = pv
+            } else {
+                throw VMError.jsException("TypeError: BigInt.prototype.toString requires a BigInt")
+            }
+            let mark = vm.pushTempRoot(bi)
+            defer { vm.popTempRoots(to: mark) }
+            let radix: Int
+            if args.isEmpty || args[0].isUndefined {
+                radix = 10
+            } else {
+                let rd = try vm.toNumberThrowing(args[0])
+                radix = rd.isNaN ? 0 : Int(trunc(max(0, min(rd, 100))))
+            }
+            guard radix >= 2 && radix <= 36 else {
+                throw VMError.jsException("RangeError: toString() radix must be between 2 and 36")
+            }
+            return try vm.allocString(vm.bigIntToString(vm.tempRoot(at: mark), radix: radix))
+        }, name: "toString", length: 0), attrs: .builtinMethod)
+
+        try defineBuiltin(.object(globalObject), name: "BigInt", value: bigIntCtor, attrs: .builtinMethod)
+
+        // Compiler runtime helpers for BigInt literals and `**`
+        try setGlobal("__ch_bigint", try registerNativeFunction { vm, _, args in
+            guard let first = args.first, let s = vm.readString(first) else {
+                return try vm.allocBigInt(int64: 0)
+            }
+            return try vm.parseBigIntFromString(s)
+        })
+        try setGlobal("__ch_pow", try registerNativeFunction { vm, _, args in
+            let a = args.count > 0 ? args[0] : .undefined
+            let b = args.count > 1 ? args[1] : .undefined
+            let mark = vm.pushTempRoot(a)
+            let bIdx = vm.pushTempRoot(b)
+            defer { vm.popTempRoots(to: mark) }
+            var lv = vm.tempRoot(at: mark)
+            if lv.isObject || lv.isClosure {
+                lv = try vm.toPrimitiveThrowing(lv, hint: .number)
+                vm.tempRoots[mark] = lv
+            }
+            var rv = vm.tempRoot(at: bIdx)
+            if rv.isObject || rv.isClosure {
+                rv = try vm.toPrimitiveThrowing(rv, hint: .number)
+                vm.tempRoots[bIdx] = rv
+            }
+            lv = vm.tempRoot(at: mark)
+            rv = vm.tempRoot(at: bIdx)
+            if vm.isBigIntValue(lv) || vm.isBigIntValue(rv) {
+                return try vm.bigIntPow(lv, rv)
+            }
+            let x = try vm.toNumberThrowing(lv)
+            let y = try vm.toNumberThrowing(rv)
+            if y == 0.0 { return .number(1.0) }
+            if y.isNaN { return .nan }
+            if fabs(x) == 1.0 && y.isInfinite { return .nan }
+            return .number(pow(x, y))
+        })
+    }
+
+    // MARK: - Microtask Queue & ES6 Promise
+
+    public func queueMicrotask(_ callback: JSValue, arg0: JSValue = .empty) {
+        withBoundary {
+            microtaskQueue.append(MicrotaskJob(callback: callback, arg0: arg0))
+        }
+    }
+
+    public var hasPendingMicrotasks: Bool {
+        withBoundary { microtaskHead < microtaskQueue.count }
+    }
+
+    /// Drain queued microtasks in FIFO order.
+    /// `maxTasks < 0` drains until empty; `maxTasks >= 0` runs at most `maxTasks` jobs.
+    /// Returns `true` if the queue is empty after draining.
+    @discardableResult
+    public func drainMicrotasks(maxTasks: Int = -1) throws -> Bool {
+        try withBoundary {
+            var executed = 0
+            while microtaskHead < microtaskQueue.count {
+                if maxTasks >= 0 && executed >= maxTasks {
+                    return false
+                }
+                let job = microtaskQueue[microtaskHead]
+                microtaskQueue[microtaskHead] = MicrotaskJob(callback: .empty, arg0: .empty)
+                microtaskHead += 1
+                if microtaskHead == microtaskQueue.count {
+                    microtaskQueue.removeAll(keepingCapacity: true)
+                    microtaskHead = 0
+                } else if microtaskHead >= 256 {
+                    microtaskQueue.removeFirst(microtaskHead)
+                    microtaskHead = 0
+                }
+                executed += 1
+                let mark = tempRoots.count
+                let cbIdx = pushTempRoot(job.callback)
+                let argIdx = job.arg0.isEmpty ? -1 : pushTempRoot(job.arg0)
+                defer { popTempRoots(to: mark) }
+                if argIdx >= 0 {
+                    _ = try call(tempRoot(at: cbIdx), thisVal: .undefined, args: [tempRoot(at: argIdx)])
+                } else {
+                    _ = try call(tempRoot(at: cbIdx), thisVal: .undefined, args: [])
+                }
+            }
+            return true
+        }
+    }
+
+    func installPromiseBuiltin() throws {
+        // globalThis.queueMicrotask
+        try defineBuiltin(.object(globalObject), name: "queueMicrotask", value: try registerNativeFunction({ vm, _, args in
+            guard let cb = args.first, cb.isClosure || vm.isNativeFunction(cb) else {
+                throw VMError.jsException("TypeError: queueMicrotask callback must be a function")
+            }
+            vm.queueMicrotask(cb)
+            return .undefined
+        }, name: "queueMicrotask", length: 1), attrs: .builtinMethod)
+
+        let stateAtom = internAtom(JSVM.promiseStateAtomName)
+        let resultAtom = internAtom(JSVM.promiseResultAtomName)
+        let reactionsAtom = internAtom(JSVM.promiseReactionsAtomName)
+
+        // Promise states: 0 = pending, 1 = fulfilled, 2 = rejected
+        func allocPromiseObject(_ vm: JSVM, proto: HeapPtr32? = nil) throws -> JSValue {
+            let p = try vm.allocObjectCell(inlineCap: 6, proto: proto ?? vm.promiseProto)
+            let mark = vm.pushTempRoot(.object(p))
+            defer { vm.popTempRoots(to: mark) }
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: stateAtom, value: .number(0), attrs: [.writable])
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: resultAtom, value: .undefined, attrs: [.writable])
+            let rx = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: reactionsAtom, value: rx, attrs: [.writable])
+            return vm.tempRoot(at: mark)
+        }
+
+        func scheduleReaction(
+            _ vm: JSVM,
+            state: Int,
+            result: JSValue,
+            onFulfilled: JSValue,
+            onRejected: JSValue,
+            childResolve: JSValue,
+            childReject: JSValue
+        ) throws {
+            let mark = vm.tempRoots.count
+            let resIdx = vm.pushTempRoot(result)
+            let onFIdx = vm.pushTempRoot(onFulfilled)
+            let onRIdx = vm.pushTempRoot(onRejected)
+            let cResIdx = vm.pushTempRoot(childResolve)
+            let cRejIdx = vm.pushTempRoot(childReject)
+            defer { vm.popTempRoots(to: mark) }
+
+            let jobBox = try vm.allocObjectCell(inlineCap: 6, proto: .null)
+            let boxIdx = vm.pushTempRoot(.object(jobBox))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("s"), value: .number(Double(state)))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("v"), value: vm.tempRoot(at: resIdx))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("f"), value: vm.tempRoot(at: onFIdx))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("r"), value: vm.tempRoot(at: onRIdx))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("res"), value: vm.tempRoot(at: cResIdx))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("rej"), value: vm.tempRoot(at: cRejIdx))
+
+            let runner = vm.getGlobal("__ch_promise_run_reaction")
+            vm.queueMicrotask(runner, arg0: vm.tempRoot(at: boxIdx))
+        }
+
+        func settlePromise(_ vm: JSVM, promise: JSValue, newState: Int, value: JSValue) throws {
+            let mark = vm.pushTempRoot(promise)
+            let valIdx = vm.pushTempRoot(value)
+            defer { vm.popTempRoots(to: mark) }
+
+            let curState = vm.getProperty(vm.tempRoot(at: mark), atomId: stateAtom).asNumber ?? 0
+            if curState != 0 { return }
+
+            // Handle thenable resolution when fulfilling with an object/function
+            if newState == 1 {
+                let curVal = vm.tempRoot(at: valIdx)
+                if curVal == vm.tempRoot(at: mark) {
+                    let err = try vm.makeError(name: "TypeError", message: "Chaining cycle detected for promise")
+                    try settlePromise(vm, promise: vm.tempRoot(at: mark), newState: 2, value: err)
+                    return
+                }
+                if curVal.isObject || curVal.isClosure {
+                    let (okThen, thenVal) = vm.getPropertyPreservingException(curVal, atomId: vm.internAtom("then"))
+                    if !okThen {
+                        try settlePromise(vm, promise: vm.tempRoot(at: mark), newState: 2, value: thenVal)
+                        return
+                    }
+                    if thenVal.isClosure || vm.isNativeFunction(thenVal) {
+                        let thenIdx = vm.pushTempRoot(thenVal)
+                        let (resFn, rejFn) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: mark))
+                        let r1 = vm.pushTempRoot(resFn)
+                        let r2 = vm.pushTempRoot(rejFn)
+                        let (okCall, callErr) = vm.callPreservingException(
+                            vm.tempRoot(at: thenIdx),
+                            thisVal: vm.tempRoot(at: valIdx),
+                            args: [vm.tempRoot(at: r1), vm.tempRoot(at: r2)]
+                        )
+                        if !okCall {
+                            try settlePromise(vm, promise: vm.tempRoot(at: mark), newState: 2, value: callErr)
+                        }
+                        return
+                    }
+                }
+            }
+
+            let curP = vm.tempRoot(at: mark)
+            try vm.defineOwnProperty(curP, atomId: stateAtom, value: .number(Double(newState)), attrs: [.writable])
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: resultAtom, value: vm.tempRoot(at: valIdx), attrs: [.writable])
+
+            let reactions = vm.getProperty(vm.tempRoot(at: mark), atomId: reactionsAtom)
+            let rxIdx = vm.pushTempRoot(reactions)
+            let emptyRx = try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: reactionsAtom, value: emptyRx, attrs: [.writable])
+
+            let len = vm.getArrayLikeLength(vm.tempRoot(at: rxIdx))
+            for i in 0..<len {
+                let rec = vm.getIndexedElement(vm.tempRoot(at: rxIdx), index: i)
+                let recIdx = vm.pushTempRoot(rec)
+                let onF = vm.getProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("f"))
+                let onR = vm.getProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("r"))
+                let cRes = vm.getProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("res"))
+                let cRej = vm.getProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("rej"))
+                try scheduleReaction(vm, state: newState, result: vm.tempRoot(at: valIdx), onFulfilled: onF, onRejected: onR, childResolve: cRes, childReject: cRej)
+                vm.popTempRoots(to: recIdx)
+            }
+        }
+
+        func makeResolveRejectPair(_ vm: JSVM, promise: JSValue) throws -> (JSValue, JSValue) {
+            let mark = vm.pushTempRoot(promise)
+            defer { vm.popTempRoots(to: mark) }
+            let boxPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+            let boxIdx = vm.pushTempRoot(.object(boxPtr))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("p"), value: vm.tempRoot(at: mark))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("done"), value: .bool(false))
+
+            let resRoot = vm.pinRoot(vm.tempRoot(at: boxIdx))
+            let resolveFn = try vm.registerNativeFunction({ vm2, _, args in
+                let b = vm2.getRoot(resRoot)
+                if vm2.isTruthy(vm2.getProperty(b, atomId: vm2.internAtom("done"))) { return .undefined }
+                try vm2.setProperty(b, atomId: vm2.internAtom("done"), value: .bool(true))
+                let p = vm2.getProperty(b, atomId: vm2.internAtom("p"))
+                let v = args.isEmpty ? .undefined : args[0]
+                try settlePromise(vm2, promise: p, newState: 1, value: v)
+                return .undefined
+            }, name: "", length: 1)
+            let rIdx = vm.pushTempRoot(resolveFn)
+            let rejectFn = try vm.registerNativeFunction({ vm2, _, args in
+                let b = vm2.getRoot(resRoot)
+                if vm2.isTruthy(vm2.getProperty(b, atomId: vm2.internAtom("done"))) { return .undefined }
+                try vm2.setProperty(b, atomId: vm2.internAtom("done"), value: .bool(true))
+                let p = vm2.getProperty(b, atomId: vm2.internAtom("p"))
+                let v = args.isEmpty ? .undefined : args[0]
+                try settlePromise(vm2, promise: p, newState: 2, value: v)
+                return .undefined
+            }, name: "", length: 1)
+            return (vm.tempRoot(at: rIdx), rejectFn)
+        }
+
+        // Reaction microtask runner (stored globally to avoid per-reaction closure allocations)
+        try setGlobal("__ch_promise_run_reaction", try registerNativeFunction { vm, _, args in
+            guard let box = args.first else { return .undefined }
+            let mark = vm.pushTempRoot(box)
+            defer { vm.popTempRoots(to: mark) }
+            let b = vm.tempRoot(at: mark)
+            let st = Int(vm.getProperty(b, atomId: vm.internAtom("s")).asNumber ?? 0)
+            let val = vm.getProperty(b, atomId: vm.internAtom("v"))
+            let handler = vm.getProperty(b, atomId: vm.internAtom(st == 1 ? "f" : "r"))
+            let childRes = vm.getProperty(b, atomId: vm.internAtom("res"))
+            let childRej = vm.getProperty(b, atomId: vm.internAtom("rej"))
+            let valIdx = vm.pushTempRoot(val)
+            let hIdx = vm.pushTempRoot(handler)
+            let cResIdx = vm.pushTempRoot(childRes)
+            let cRejIdx = vm.pushTempRoot(childRej)
+
+            let h = vm.tempRoot(at: hIdx)
+            if h.isClosure || vm.isNativeFunction(h) {
+                let (ok, out) = vm.callPreservingException(h, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
+                if ok {
+                    _ = try vm.call(vm.tempRoot(at: cResIdx), thisVal: .undefined, args: [out])
+                } else {
+                    _ = try vm.call(vm.tempRoot(at: cRejIdx), thisVal: .undefined, args: [out])
+                }
+            } else if st == 1 {
+                _ = try vm.call(vm.tempRoot(at: cResIdx), thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
+            } else {
+                _ = try vm.call(vm.tempRoot(at: cRejIdx), thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
+            }
+            return .undefined
+        })
+
+        let promiseCtor = try registerNativeFunction({ vm, _, args in
+            guard let executor = args.first, executor.isClosure || vm.isNativeFunction(executor) else {
+                throw VMError.jsException("TypeError: Promise resolver is not a function")
+            }
+            let mark = vm.pushTempRoot(executor)
+            defer { vm.popTempRoots(to: mark) }
+            let promise = try allocPromiseObject(vm)
+            let pIdx = vm.pushTempRoot(promise)
+            let (resFn, rejFn) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: pIdx))
+            let r1 = vm.pushTempRoot(resFn)
+            let r2 = vm.pushTempRoot(rejFn)
+            let (ok, errVal) = vm.callPreservingException(vm.tempRoot(at: mark), thisVal: .undefined, args: [vm.tempRoot(at: r1), vm.tempRoot(at: r2)])
+            if !ok {
+                _ = try vm.call(vm.tempRoot(at: r2), thisVal: .undefined, args: [errVal])
+            }
+            return vm.tempRoot(at: pIdx)
+        }, name: "Promise", length: 1, isConstructor: true, prototype: promiseProto)
+
+        let pProtoVal = JSValue.object(promiseProto)
+        try defineBuiltin(pProtoVal, name: "constructor", value: promiseCtor, attrs: .builtinMethod)
+        try defineBuiltin(pProtoVal, name: JSVM.symToStringTag, value: try allocString("Promise", oldGen: true), attrs: .builtinMeta)
+
+        try defineBuiltin(pProtoVal, name: "then", value: try registerNativeFunction({ vm, thisVal, args in
+            let onFulfilled = args.count > 0 ? args[0] : .undefined
+            let onRejected = args.count > 1 ? args[1] : .undefined
+            let mark = vm.pushTempRoot(thisVal)
+            let onFIdx = vm.pushTempRoot(onFulfilled)
+            let onRIdx = vm.pushTempRoot(onRejected)
+            defer { vm.popTempRoots(to: mark) }
+
+            let child = try allocPromiseObject(vm)
+            let childIdx = vm.pushTempRoot(child)
+            let (cRes, cRej) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: childIdx))
+            let cResIdx = vm.pushTempRoot(cRes)
+            let cRejIdx = vm.pushTempRoot(cRej)
+
+            let st = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: stateAtom).asNumber ?? 0)
+            if st == 0 {
+                let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+                let recIdx = vm.pushTempRoot(.object(recPtr))
+                try vm.setProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("f"), value: vm.tempRoot(at: onFIdx))
+                try vm.setProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("r"), value: vm.tempRoot(at: onRIdx))
+                try vm.setProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("res"), value: vm.tempRoot(at: cResIdx))
+                try vm.setProperty(vm.tempRoot(at: recIdx), atomId: vm.internAtom("rej"), value: vm.tempRoot(at: cRejIdx))
+                let rx = vm.getProperty(vm.tempRoot(at: mark), atomId: reactionsAtom)
+                try vm.arrayPush(arrayVal: rx, element: vm.tempRoot(at: recIdx))
+            } else {
+                let resVal = vm.getProperty(vm.tempRoot(at: mark), atomId: resultAtom)
+                try scheduleReaction(
+                    vm,
+                    state: st,
+                    result: resVal,
+                    onFulfilled: vm.tempRoot(at: onFIdx),
+                    onRejected: vm.tempRoot(at: onRIdx),
+                    childResolve: vm.tempRoot(at: cResIdx),
+                    childReject: vm.tempRoot(at: cRejIdx)
+                )
+            }
+            return vm.tempRoot(at: childIdx)
+        }, name: "then", length: 2), attrs: .builtinMethod)
+
+        try defineBuiltin(pProtoVal, name: "catch", value: try registerNativeFunction({ vm, thisVal, args in
+            let onRejected = args.isEmpty ? .undefined : args[0]
+            let thenFn = try vm.getPropertyThrowing(thisVal, atomId: vm.internAtom("then"))
+            return try vm.call(thenFn, thisVal: thisVal, args: [.undefined, onRejected])
+        }, name: "catch", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(pProtoVal, name: "finally", value: try registerNativeFunction({ vm, thisVal, args in
+            let onFinally = args.isEmpty ? .undefined : args[0]
+            let mark = vm.pushTempRoot(thisVal)
+            let fIdx = vm.pushTempRoot(onFinally)
+            defer { vm.popTempRoots(to: mark) }
+            guard onFinally.isClosure || vm.isNativeFunction(onFinally) else {
+                let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("then"))
+                return try vm.call(thenFn, thisVal: vm.tempRoot(at: mark), args: [onFinally, onFinally])
+            }
+            let fRoot = vm.pinRoot(vm.tempRoot(at: fIdx))
+            let onFul = try vm.registerNativeFunction { vm2, _, a in
+                let v = a.isEmpty ? .undefined : a[0]
+                let vMark = vm2.pushTempRoot(v)
+                defer { vm2.popTempRoots(to: vMark) }
+                _ = try vm2.call(vm2.getRoot(fRoot), thisVal: .undefined, args: [])
+                return vm2.tempRoot(at: vMark)
+            }
+            let onFulIdx = vm.pushTempRoot(onFul)
+            let onRej = try vm.registerNativeFunction { vm2, _, a in
+                let reason = a.isEmpty ? .undefined : a[0]
+                let rMark = vm2.pushTempRoot(reason)
+                defer { vm2.popTempRoots(to: rMark) }
+                _ = try vm2.call(vm2.getRoot(fRoot), thisVal: .undefined, args: [])
+                try vm2.throwRawJSValue(vm2.tempRoot(at: rMark))
+            }
+            let onRejIdx = vm.pushTempRoot(onRej)
+            let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("then"))
+            return try vm.call(thenFn, thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: onFulIdx), vm.tempRoot(at: onRejIdx)])
+        }, name: "finally", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(promiseCtor, name: "resolve", value: try registerNativeFunction({ vm, _, args in
+            let val = args.isEmpty ? .undefined : args[0]
+            if vm.instanceOf(val, vm.getGlobal("Promise")) {
+                return val
+            }
+            let mark = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: mark) }
+            let p = try allocPromiseObject(vm)
+            let pIdx = vm.pushTempRoot(p)
+            try settlePromise(vm, promise: vm.tempRoot(at: pIdx), newState: 1, value: vm.tempRoot(at: mark))
+            return vm.tempRoot(at: pIdx)
+        }, name: "resolve", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(promiseCtor, name: "reject", value: try registerNativeFunction({ vm, _, args in
+            let val = args.isEmpty ? .undefined : args[0]
+            let mark = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: mark) }
+            let p = try allocPromiseObject(vm)
+            let pIdx = vm.pushTempRoot(p)
+            try settlePromise(vm, promise: vm.tempRoot(at: pIdx), newState: 2, value: vm.tempRoot(at: mark))
+            return vm.tempRoot(at: pIdx)
+        }, name: "reject", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(promiseCtor, name: "withResolvers", value: try registerNativeFunction({ vm, _, _ in
+            let p = try allocPromiseObject(vm)
+            let mark = vm.pushTempRoot(p)
+            defer { vm.popTempRoots(to: mark) }
+            let (resFn, rejFn) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: mark))
+            let r1 = vm.pushTempRoot(resFn)
+            let r2 = vm.pushTempRoot(rejFn)
+            let outPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+            let outIdx = vm.pushTempRoot(.object(outPtr))
+            try vm.setProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom("promise"), value: vm.tempRoot(at: mark))
+            try vm.setProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom("resolve"), value: vm.tempRoot(at: r1))
+            try vm.setProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom("reject"), value: vm.tempRoot(at: r2))
+            return vm.tempRoot(at: outIdx)
+        }, name: "withResolvers", length: 0), attrs: .builtinMethod)
+
+        try defineBuiltin(promiseCtor, name: "all", value: try registerNativeFunction({ vm, _, args in
+            let items = args.isEmpty ? try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV)) : try vm.collectIterableToArray(args[0])
+            let mark = vm.pushTempRoot(items)
+            defer { vm.popTempRoots(to: mark) }
+            let outP = try allocPromiseObject(vm)
+            let outPIdx = vm.pushTempRoot(outP)
+            let len = vm.getArrayLikeLength(vm.tempRoot(at: mark))
+            if len == 0 {
+                let emptyArr = try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                try settlePromise(vm, promise: vm.tempRoot(at: outPIdx), newState: 1, value: emptyArr)
+                return vm.tempRoot(at: outPIdx)
+            }
+            let results = try vm.allocArray(capacity: len, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let resArrIdx = vm.pushTempRoot(results)
+            for _ in 0..<len {
+                try vm.arrayPush(arrayVal: vm.tempRoot(at: resArrIdx), element: .undefined)
+            }
+            let (resFn, rejFn) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: outPIdx))
+            let resFnIdx = vm.pushTempRoot(resFn)
+            let rejFnIdx = vm.pushTempRoot(rejFn)
+            let stateBox = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+            let boxIdx = vm.pushTempRoot(.object(stateBox))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("rem"), value: .number(Double(len)))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("arr"), value: vm.tempRoot(at: resArrIdx))
+            try vm.setProperty(vm.tempRoot(at: boxIdx), atomId: vm.internAtom("res"), value: vm.tempRoot(at: resFnIdx))
+            let boxRoot = vm.pinRoot(vm.tempRoot(at: boxIdx))
+
+            let pResolve = vm.getProperty(vm.getGlobal("Promise"), atomId: vm.internAtom("resolve"))
+            let pResIdx = vm.pushTempRoot(pResolve)
+            for i in 0..<len {
+                let item = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
+                let wrapped = try vm.call(vm.tempRoot(at: pResIdx), thisVal: vm.getGlobal("Promise"), args: [item])
+                let wIdx = vm.pushTempRoot(wrapped)
+                let idxCapture = i
+                let onItemFul = try vm.registerNativeFunction { vm2, _, a in
+                    let v = a.isEmpty ? .undefined : a[0]
+                    let b = vm2.getRoot(boxRoot)
+                    let arr = vm2.getProperty(b, atomId: vm2.internAtom("arr"))
+                    vm2.syncToC()
+                    _ = vm2.statePtr.pointee.ops.setElem(vm2.statePtr, arr.raw, JSValue.number(Double(idxCapture)).raw, v.raw)
+                    vm2.syncFromC()
+                    let bNow = vm2.getRoot(boxRoot)
+                    let rem = (vm2.getProperty(bNow, atomId: vm2.internAtom("rem")).asNumber ?? 1) - 1
+                    try vm2.setProperty(bNow, atomId: vm2.internAtom("rem"), value: .number(rem))
+                    if rem == 0 {
+                        let fn = vm2.getProperty(vm2.getRoot(boxRoot), atomId: vm2.internAtom("res"))
+                        let finalArr = vm2.getProperty(vm2.getRoot(boxRoot), atomId: vm2.internAtom("arr"))
+                        _ = try vm2.call(fn, thisVal: .undefined, args: [finalArr])
+                    }
+                    return .undefined
+                }
+                let fIdx = vm.pushTempRoot(onItemFul)
+                let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: vm.internAtom("then"))
+                _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: rejFnIdx)])
+                vm.popTempRoots(to: wIdx)
+            }
+            return vm.tempRoot(at: outPIdx)
+        }, name: "all", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(promiseCtor, name: "race", value: try registerNativeFunction({ vm, _, args in
+            let items = args.isEmpty ? try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV)) : try vm.collectIterableToArray(args[0])
+            let mark = vm.pushTempRoot(items)
+            defer { vm.popTempRoots(to: mark) }
+            let outP = try allocPromiseObject(vm)
+            let outPIdx = vm.pushTempRoot(outP)
+            let (resFn, rejFn) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: outPIdx))
+            let r1 = vm.pushTempRoot(resFn)
+            let r2 = vm.pushTempRoot(rejFn)
+            let pResolve = vm.getProperty(vm.getGlobal("Promise"), atomId: vm.internAtom("resolve"))
+            let pResIdx = vm.pushTempRoot(pResolve)
+            let len = vm.getArrayLikeLength(vm.tempRoot(at: mark))
+            for i in 0..<len {
+                let item = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
+                let wrapped = try vm.call(vm.tempRoot(at: pResIdx), thisVal: vm.getGlobal("Promise"), args: [item])
+                let wIdx = vm.pushTempRoot(wrapped)
+                let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: wIdx), atomId: vm.internAtom("then"))
+                _ = try vm.call(thenFn, thisVal: vm.tempRoot(at: wIdx), args: [vm.tempRoot(at: r1), vm.tempRoot(at: r2)])
+                vm.popTempRoots(to: wIdx)
+            }
+            return vm.tempRoot(at: outPIdx)
+        }, name: "race", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(.object(globalObject), name: "Promise", value: promiseCtor, attrs: .builtinMethod)
+    }
+
+    // MARK: - JSI HostObject (CH_CELL_JSI_HOST_OBJ)
+
+    public func allocJsiHostObject(
+        context: UnsafeMutableRawPointer,
+        get: @escaping JsiHostObjectGetFn,
+        set: @escaping JsiHostObjectSetFn,
+        keys: @escaping JsiHostObjectKeysFn,
+        release: @escaping JsiHostObjectReleaseFn,
+        proto: HeapPtr32? = nil
+    ) throws -> JSValue {
+        try withBoundary {
+            let entry = JsiHostObjectEntry(context: context, get: get, set: set, keys: keys, release: release)
+            let id: UInt32
+            if let recycled = freeJsiHostObjectIds.popLast() {
+                id = recycled
+                jsiHostObjects[Int(id)] = entry
+            } else {
+                id = UInt32(jsiHostObjects.count)
+                jsiHostObjects.append(entry)
+            }
+            let actualProto = proto ?? objectProto
+            let mark = pushTempRoot(actualProto.isNull ? .undefined : .object(actualProto))
+            defer { popTempRoots(to: mark) }
+
+            syncFromC()
+            let ptr = try heap.alloc(bytes: MemoryLayout<ChJsiHostObjectCell>.stride, roots: self)
+            syncToC()
+
+            let resolvedProto = tempRoot(at: mark).asPtr ?? .null
+            let isOld = !heap.isInNursery(ptr.raw)
+            let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChJsiHostObjectCell.self)
+            cell.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_JSI_HOST_OBJ),
+                flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: 0,
+                extra: id
+            )
+            cell.pointee.proto = resolvedProto.raw
+            cell.pointee.pad = 0
+            if !resolvedProto.isNull {
+                heap.writeBarrier(container: ptr.raw, stored: .object(resolvedProto))
+            }
+            heap.registerFinalizer(ptr)
+            return .object(ptr)
+        }
+    }
+
+    @inline(__always)
+    public func isJsiHostObject(_ val: JSValue) -> Bool {
+        withBoundary {
+            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
+            return UInt32(heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_JSI_HOST_OBJ
+        }
+    }
+
+    public func getJsiHostObjectContext(_ val: JSValue) -> UnsafeMutableRawPointer? {
+        withBoundary {
+            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_JSI_HOST_OBJ else { return nil }
+            let idx = Int(hdr.extra)
+            guard idx > 0 && idx < jsiHostObjects.count else { return nil }
+            return jsiHostObjects[idx]?.context
+        }
+    }
+
+    func jsiHostObjectGet(_ objVal: JSValue, atomId: UInt32) throws -> JSValue {
+        guard let ptr = objVal.asPtr, !ptr.isNull else { return .undefined }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        let idx = Int(hdr.extra)
+        guard idx > 0 && idx < jsiHostObjects.count, let entry = jsiHostObjects[idx] else {
+            return .undefined
+        }
+        let mark = pushTempRoot(objVal)
+        defer { popTempRoots(to: mark) }
+        var outRaw: UInt64 = CH_ETAG_UNDEFINED
+        syncToC()
+        let status = entry.get(statePtr, entry.context, atomId, &outRaw)
+        syncFromC()
+        if status != CH_DISPATCH_OK {
+            if status == CH_DISPATCH_OOM { throw VMError.outOfMemory }
+            hasPendingJSException = true
+            throw VMError.jsException(safeExceptionSummary(JSValue(raw: statePtr.pointee.exception)))
+        }
+        let val = JSValue(raw: outRaw)
+        if !val.isUndefined {
+            return val
+        }
+        // Check prototype chain if HostObject returned undefined for inherited methods like toString/valueOf
+        let curPtr = tempRoot(at: mark).asPtr!
+        let protoOff = heap.rawPtr(curPtr).load(as: ChJsiHostObjectCell.self).proto
+        if protoOff != 0 {
+            let propName = atomName(atomId)
+            // Only fall back to prototype for standard Object.prototype / custom prototype properties when defined on proto
+            let protoVal = try lookupPropertyWithReceiver(on: .object(HeapPtr32(unchecked: protoOff)), receiver: tempRoot(at: mark), atomId: atomId)
+            _ = propName
+            if !protoVal.isUndefined {
+                return protoVal
+            }
+        }
+        return .undefined
+    }
+
+    func jsiHostObjectSet(_ objVal: JSValue, atomId: UInt32, value: JSValue) throws {
+        guard let ptr = objVal.asPtr, !ptr.isNull else { return }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        let idx = Int(hdr.extra)
+        guard idx > 0 && idx < jsiHostObjects.count, let entry = jsiHostObjects[idx] else { return }
+        let mark = pushTempRoot(objVal)
+        let valIdx = pushTempRoot(value)
+        defer { popTempRoots(to: mark) }
+        syncToC()
+        let status = entry.set(statePtr, entry.context, atomId, tempRoot(at: valIdx).raw)
+        syncFromC()
+        if status != CH_DISPATCH_OK {
+            if status == CH_DISPATCH_OOM { throw VMError.outOfMemory }
+            hasPendingJSException = true
+            throw VMError.jsException(safeExceptionSummary(JSValue(raw: statePtr.pointee.exception)))
+        }
+    }
+
+    func jsiHostObjectKeysArray(_ objVal: JSValue) throws -> JSValue {
+        guard let ptr = objVal.asPtr, !ptr.isNull else {
+            return try allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+        }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        let idx = Int(hdr.extra)
+        guard idx > 0 && idx < jsiHostObjects.count, let entry = jsiHostObjects[idx] else {
+            return try allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+        }
+        let mark = pushTempRoot(objVal)
+        defer { popTempRoots(to: mark) }
+        var outRaw: UInt64 = CH_ETAG_UNDEFINED
+        syncToC()
+        let status = entry.keys(statePtr, entry.context, &outRaw)
+        syncFromC()
+        if status != CH_DISPATCH_OK {
+            if status == CH_DISPATCH_OOM { throw VMError.outOfMemory }
+            hasPendingJSException = true
+            throw VMError.jsException(safeExceptionSummary(JSValue(raw: statePtr.pointee.exception)))
+        }
+        let arr = JSValue(raw: outRaw)
+        return isArrayValue(arr) ? arr : try allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+    }
+
+    func jsiHostObjectHas(_ objVal: JSValue, key: String) -> Bool {
+        guard let keysArr = try? jsiHostObjectKeysArray(objVal) else { return false }
+        let len = getArrayLikeLength(keysArr)
+        for i in 0..<len {
+            let k = getIndexedElement(keysArr, index: i)
+            if let s = readString(k), s == key { return true }
+            if let symAtom = symbolAtomId(k), atomName(symAtom) == key { return true }
+        }
+        return false
+    }
+
+    // MARK: - NativeState (CH_FLAG_NATIVE_STATE + CH_CELL_NATIVE_STATE)
+
+    private func resolveNativeStateContainer(_ objVal: JSValue, createIfNeeded: Bool) throws -> HeapPtr32? {
+        if objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull {
+            let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
+            if cl.pad != 0 { return HeapPtr32(unchecked: cl.pad) }
+            return createIfNeeded ? try ensureClosureProps(objVal) : nil
+        }
+        guard objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull else { return nil }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        switch UInt32(hdr.kind) {
+        case CH_CELL_OBJECT:
+            return ptr
+        case CH_CELL_NATIVE_FN:
+            let nf = heap.rawPtr(ptr).load(as: ChNativeFnCell.self)
+            if nf.hostId != 0 { return HeapPtr32(unchecked: nf.hostId) }
+            return createIfNeeded ? try ensureNativeFnProps(objVal) : nil
+        case CH_CELL_HOST_OBJECT:
+            let ho = heap.rawPtr(ptr).load(as: ChHostObjectCell.self)
+            if ho.expando != 0 { return HeapPtr32(unchecked: ho.expando) }
+            if !createIfNeeded { return nil }
+            let mark = pushTempRoot(objVal)
+            defer { popTempRoots(to: mark) }
+            let expPtr = try allocObjectCell(inlineCap: 4, proto: .null)
+            let movedPtr = tempRoot(at: mark).asPtr!
+            heap.rawPtr(movedPtr).assumingMemoryBound(to: ChHostObjectCell.self).pointee.expando = expPtr.raw
+            heap.writeBarrier(container: movedPtr.raw, stored: .object(expPtr))
+            return expPtr
+        default:
+            return nil
+        }
+    }
+
+    public func hasNativeState(_ objVal: JSValue) -> Bool {
+        withBoundary {
+            guard let container = try? resolveNativeStateContainer(objVal, createIfNeeded: false) else {
+                return false
+            }
+            let hdr = heap.rawPtr(container).load(as: ChCellHeader.self)
+            return (hdr.flags & UInt8(CH_FLAG_NATIVE_STATE)) != 0
+        }
+    }
+
+    public func getNativeStateContext(_ objVal: JSValue) -> UnsafeMutableRawPointer? {
+        withBoundary {
+            guard let container = try? resolveNativeStateContainer(objVal, createIfNeeded: false) else {
+                return nil
+            }
+            let raw = heap.rawPtr(container)
+            let hdr = raw.load(as: ChCellHeader.self)
+            guard (hdr.flags & UInt8(CH_FLAG_NATIVE_STATE)) != 0 else { return nil }
+            let atom = internAtom(JSVM.nativeStateAtomName)
+            guard let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) else { return nil }
+            let slotVal: JSValue
+            if slot < hdr.aux {
+                let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slotVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
+            } else {
+                let oc = raw.load(as: ChObjectCell.self)
+                guard oc.overflow != 0 else { return nil }
+                let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+                let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slotVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+            }
+            guard slotVal.isObject, let nsPtr = slotVal.asPtr, !nsPtr.isNull else { return nil }
+            let nsHdr = heap.rawPtr(nsPtr).load(as: ChCellHeader.self)
+            guard UInt32(nsHdr.kind) == CH_CELL_NATIVE_STATE else { return nil }
+            let idx = Int(nsHdr.extra)
+            guard idx > 0 && idx < nativeStates.count else { return nil }
+            return nativeStates[idx]?.context
+        }
+    }
+
+    public func setNativeState(
+        _ objVal: JSValue,
+        context: UnsafeMutableRawPointer?,
+        release: JsiNativeStateReleaseFn?
+    ) throws {
+        try withBoundary {
+            if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
+                let k = UInt32(heap.rawPtr(ptr).load(as: ChCellHeader.self).kind)
+                if k == CH_CELL_JSI_HOST_OBJ || k == CH_CELL_PROXY {
+                    throw VMError.runtimeError("Cannot set native state on HostObject or Proxy")
+                }
+            }
+            let mark = pushTempRoot(objVal)
+            defer { popTempRoots(to: mark) }
+            guard let container = try resolveNativeStateContainer(tempRoot(at: mark), createIfNeeded: true) else {
+                throw VMError.runtimeError("Cannot set native state on non-object")
+            }
+            let containerIdx = pushTempRoot(.object(container))
+            let atom = internAtom(JSVM.nativeStateAtomName)
+
+            // Release any existing NativeState immediately and zero its cell id so GC finalizer is a no-op
+            do {
+                let cPtr = tempRoot(at: containerIdx).asPtr!
+                let raw = heap.rawPtr(cPtr)
+                let hdr = raw.load(as: ChCellHeader.self)
+                if (hdr.flags & UInt8(CH_FLAG_NATIVE_STATE)) != 0,
+                   let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) {
+                    let oldVal: JSValue
+                    if slot < hdr.aux {
+                        let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                        oldVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
+                    } else {
+                        let oc = raw.load(as: ChObjectCell.self)
+                        if oc.overflow != 0 {
+                            let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+                            let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                            oldVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+                        } else {
+                            oldVal = .undefined
+                        }
+                    }
+                    if oldVal.isObject, let oldPtr = oldVal.asPtr, !oldPtr.isNull {
+                        let oldCell = heap.rawPtr(oldPtr).assumingMemoryBound(to: ChNativeStateCell.self)
+                        if UInt32(oldCell.pointee.header.kind) == CH_CELL_NATIVE_STATE {
+                            let oldId = oldCell.pointee.header.extra
+                            oldCell.pointee.header.extra = 0
+                            let idx = Int(oldId)
+                            if idx > 0 && idx < nativeStates.count, let entry = nativeStates[idx] {
+                                nativeStates[idx] = nil
+                                freeNativeStateIds.append(oldId)
+                                entry.release(entry.context)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let context, let release {
+                let entry = NativeStateEntry(context: context, release: release)
+                let id: UInt32
+                if let recycled = freeNativeStateIds.popLast() {
+                    id = recycled
+                    nativeStates[Int(id)] = entry
+                } else {
+                    id = UInt32(nativeStates.count)
+                    nativeStates.append(entry)
+                }
+                syncFromC()
+                let nsPtr = try heap.alloc(bytes: MemoryLayout<ChNativeStateCell>.stride, roots: self)
+                syncToC()
+                let isOld = !heap.isInNursery(nsPtr.raw)
+                let cell = heap.rawPtr(nsPtr).assumingMemoryBound(to: ChNativeStateCell.self)
+                cell.pointee.header = ChCellHeader(
+                    kind: UInt8(CH_CELL_NATIVE_STATE),
+                    flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                    aux: 0,
+                    extra: id
+                )
+                cell.pointee.pad0 = 0
+                cell.pointee.pad1 = 0
+                heap.registerFinalizer(nsPtr)
+
+                let nsIdx = pushTempRoot(.object(nsPtr))
+                try defineOwnProperty(tempRoot(at: containerIdx), atomId: atom, value: tempRoot(at: nsIdx), attrs: [])
+            } else {
+                // JSI spec: even when reset with nullptr, hasNativeState remains true while getNativeState returns nullptr
+                try defineOwnProperty(tempRoot(at: containerIdx), atomId: atom, value: .null, attrs: [])
+            }
+            let finalContainer = tempRoot(at: containerIdx).asPtr!
+            heap.rawPtr(finalContainer).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_NATIVE_STATE)
+        }
+    }
+
+    // MARK: - GC-Collectible JSI HostFunction (CH_FLAG_JSI_HOST_FN)
+
+    public func allocJsiHostFunction(
+        name: String,
+        paramCount: Int,
+        context: UnsafeMutableRawPointer,
+        call: @escaping JsiHostFunctionCallFn,
+        release: @escaping JsiHostFunctionReleaseFn
+    ) throws -> JSValue {
+        try withBoundary {
+            let entry = JsiHostFunctionEntry(
+                name: name,
+                paramCount: paramCount,
+                context: context,
+                call: call,
+                release: release
+            )
+            let id: UInt32
+            if let recycled = freeJsiHostFunctionIds.popLast() {
+                id = recycled
+                jsiHostFunctions[Int(id)] = entry
+            } else {
+                id = UInt32(jsiHostFunctions.count)
+                jsiHostFunctions.append(entry)
+            }
+            syncFromC()
+            let ptr = try heap.alloc(bytes: MemoryLayout<ChNativeFnCell>.stride, roots: self)
+            syncToC()
+            let isOld = !heap.isInNursery(ptr.raw)
+            let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChNativeFnCell.self)
+            cell.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_NATIVE_FN),
+                flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | UInt8(CH_FLAG_JSI_HOST_FN),
+                aux: 0,
+                extra: id
+            )
+            cell.pointee.hostId = 0
+            cell.pointee.proto = 0
+            heap.registerFinalizer(ptr)
+            return .object(ptr)
+        }
+    }
+
+    @inline(__always)
+    public func isJsiHostFunction(_ val: JSValue) -> Bool {
+        withBoundary {
+            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            return UInt32(hdr.kind) == CH_CELL_NATIVE_FN && (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0
+        }
+    }
+
+    public func getJsiHostFunctionContext(_ val: JSValue) -> UnsafeMutableRawPointer? {
+        withBoundary {
+            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_NATIVE_FN && (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 else {
+                return nil
+            }
+            let idx = Int(hdr.extra)
+            guard idx > 0 && idx < jsiHostFunctions.count else { return nil }
+            return jsiHostFunctions[idx]?.context
+        }
+    }
+
+    func invokeJsiHostFunction(id: UInt32, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+        let idx = Int(id)
+        guard idx > 0 && idx < jsiHostFunctions.count, let entry = jsiHostFunctions[idx] else {
+            throw VMError.jsException("TypeError: Invoked finalized HostFunction")
+        }
+        // Root `thisVal` and all arguments across the C++ callback (which may allocate / trigger GC)
+        let mark = tempRoots.count
+        let thisIdx = pushTempRoot(thisVal)
+        var argRoots: [Int] = []
+        argRoots.reserveCapacity(args.count)
+        for a in args { argRoots.append(pushTempRoot(a)) }
+        defer { popTempRoots(to: mark) }
+
+        var rawArgs: [UInt64] = []
+        rawArgs.reserveCapacity(args.count)
+        for r in argRoots { rawArgs.append(tempRoot(at: r).raw) }
+
+        var outRaw: UInt64 = CH_ETAG_UNDEFINED
+        syncToC()
+        let status: Int32 = rawArgs.withUnsafeBufferPointer { buf in
+            entry.call(statePtr, entry.context, tempRoot(at: thisIdx).raw, buf.baseAddress, UInt32(buf.count), &outRaw)
+        }
+        syncFromC()
+        if status != CH_DISPATCH_OK {
+            if status == CH_DISPATCH_OOM { throw VMError.outOfMemory }
+            hasPendingJSException = true
+            throw VMError.jsException(safeExceptionSummary(JSValue(raw: statePtr.pointee.exception)))
+        }
+        return JSValue(raw: outRaw)
+    }
+
+    // MARK: - WeakObject (Flat Generational Table, Zero Strong Rooting)
+
+    public func allocWeakObject(_ objVal: JSValue) -> WeakObjectHandle {
+        withBoundary {
+            let targetPtr: HeapPtr32
+            let tag: UInt64
+            if objVal.isObject, let p = objVal.asPtr, !p.isNull {
+                targetPtr = p
+                tag = CH_PTAG_OBJECT
+            } else if objVal.isClosure, let p = objVal.asPtr, !p.isNull {
+                targetPtr = p
+                tag = CH_PTAG_CLOSURE
+            } else {
+                targetPtr = .null
+                tag = CH_PTAG_OBJECT
+            }
+            activeWeakObjectCount += 1
+            if let recycled = freeWeakObjectSlots.popLast() {
+                let idx = Int(recycled)
+                let gen = weakObjectSlots[idx].generation
+                weakObjectSlots[idx].target = targetPtr
+                weakObjectSlots[idx].tag = tag
+                weakObjectSlots[idx].occupied = true
+                return WeakObjectHandle(slot: recycled, generation: gen)
+            }
+            let slotIdx = UInt32(weakObjectSlots.count)
+            weakObjectSlots.append(WeakObjectSlot(target: targetPtr, tag: tag, generation: 1, occupied: true))
+            return WeakObjectHandle(slot: slotIdx, generation: 1)
+        }
+    }
+
+    public func lockWeakObject(_ handle: WeakObjectHandle) -> JSValue {
+        withBoundary {
+            let idx = Int(handle.slot)
+            guard idx < weakObjectSlots.count else { return .undefined }
+            let entry = weakObjectSlots[idx]
+            guard entry.occupied && entry.generation == handle.generation && !entry.target.isNull else {
+                return .undefined
+            }
+            return JSValue(raw: entry.tag | UInt64(entry.target.raw))
+        }
+    }
+
+    public func releaseWeakObject(_ handle: WeakObjectHandle) {
+        withBoundary {
+            let idx = Int(handle.slot)
+            guard idx < weakObjectSlots.count else { return }
+            if weakObjectSlots[idx].occupied && weakObjectSlots[idx].generation == handle.generation {
+                weakObjectSlots[idx].occupied = false
+                weakObjectSlots[idx].target = .null
+                var nextGen = weakObjectSlots[idx].generation &+ 1
+                if nextGen == 0 { nextGen = 1 }
+                weakObjectSlots[idx].generation = nextGen
+                activeWeakObjectCount -= 1
+                freeWeakObjectSlots.append(handle.slot)
+            }
+        }
+    }
+
+    // MARK: - External MutableBuffer ArrayBuffer & Memory Pressure
+
+    public func allocExternalArrayBuffer(
+        data: UnsafeMutablePointer<UInt8>?,
+        byteLength: Int,
+        owner: UnsafeMutableRawPointer,
+        dealloc: @escaping @convention(c) (UnsafeMutableRawPointer) -> Void
+    ) throws -> JSValue {
+        try withBoundary {
+            let box = ExternalBufferBox(
+                externalPointer: data,
+                byteLength: byteLength,
+                owner: owner,
+                dealloc: dealloc
+            )
+            let extId = try heap.registerExternalBuffer(box)
+            syncFromC()
+            let ptr = try heap.alloc(bytes: MemoryLayout<ChArrayBufferCell>.stride, roots: self)
+            syncToC()
+            let isOld = !heap.isInNursery(ptr.raw)
+            let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChArrayBufferCell.self)
+            cell.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_ARRAY_BUFFER),
+                flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: 0,
+                extra: UInt32(byteLength)
+            )
+            cell.pointee.externalId = extId
+            cell.pointee.pad = 0
+            cell.pointee.data = data
+            heap.registerFinalizer(ptr)
+            return .object(ptr)
+        }
+    }
+
+    public func tryGetExternalBufferOwner(_ abVal: JSValue) -> UnsafeMutableRawPointer? {
+        withBoundary {
+            guard abVal.isObject, let ptr = abVal.asPtr, !ptr.isNull else { return nil }
+            let cell = heap.rawPtr(ptr).load(as: ChArrayBufferCell.self)
+            guard UInt32(cell.header.kind) == CH_CELL_ARRAY_BUFFER,
+                  (cell.header.flags & UInt8(CH_FLAG_DETACHED)) == 0,
+                  cell.externalId != 0,
+                  let box = heap.externalBufferBox(id: cell.externalId) else {
+                return nil
+            }
+            return box.externalOwner
+        }
+    }
+
+    public func setExternalMemoryPressure(_ bytes: Int) {
+        withBoundary {
+            externalMemoryPressureBytes = max(0, bytes)
+        }
+    }
+
+    // MARK: - Raw Exception Preservation Helpers (for JSI JSError & Promise)
+
+    /// Format an exception summary without invoking any JS getters or allocating on the JS heap.
+    func safeExceptionSummary(_ exc: JSValue) -> String {
+        if exc.isUndefined { return "undefined" }
+        if exc.isNull { return "null" }
+        if let b = exc.asBool { return b ? "true" : "false" }
+        if let n = exc.asNumber {
+            if n.isNaN { return "NaN" }
+            if n.isInfinite { return n > 0 ? "Infinity" : "-Infinity" }
+            if n == 0 { return "0" }
+            if n.rounded() == n && abs(n) < 1e15 { return String(Int64(n)) }
+            return String(n)
+        }
+        if let s = readString(exc) { return s }
+        if isSymbolValue(exc) { return "Symbol(\(symbolDescription(exc) ?? ""))" }
+        if isBigIntValue(exc) { return bigIntToString(exc, radix: 10) }
+        if exc.isClosure { return "[Function]" }
+        if exc.isObject, let ptr = exc.asPtr, !ptr.isNull {
+            let raw = heap.rawPtr(ptr)
+            let hdr = raw.load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_OBJECT {
+                func readOwnString(_ key: String) -> String? {
+                    let atom = internAtom(key)
+                    guard let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) else { return nil }
+                    let v: JSValue
+                    if slot < hdr.aux {
+                        let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                        v = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
+                    } else {
+                        let oc = raw.load(as: ChObjectCell.self)
+                        guard oc.overflow != 0 else { return nil }
+                        let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+                        let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                        v = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+                    }
+                    return readString(v)
+                }
+                let name = readOwnString("name") ?? {
+                    let oc = raw.load(as: ChObjectCell.self)
+                    if oc.proto != 0 {
+                        let pRaw = heap.rawPtr(HeapPtr32(unchecked: oc.proto))
+                        let pHdr = pRaw.load(as: ChCellHeader.self)
+                        if UInt32(pHdr.kind) == CH_CELL_OBJECT,
+                           let slot = shapes.lookupSlot(shapeId: pHdr.extra, atomId: internAtom("name")),
+                           slot < pHdr.aux {
+                            let slots = pRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                            return readString(heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)])))
+                        }
+                    }
+                    return nil
+                }()
+                let msg = readOwnString("message")
+                if let name, !name.isEmpty {
+                    if let msg, !msg.isEmpty { return "\(name): \(msg)" }
+                    return name
+                }
+                if let msg { return msg }
+            }
+            return "[object Object]"
+        }
+        return ""
+    }
+
+    public func throwRawJSValue(_ val: JSValue) throws -> Never {
+        statePtr.pointee.exception = val.raw
+        hasPendingJSException = true
+        throw VMError.jsException(safeExceptionSummary(val))
+    }
+
+    public func callPreservingException(_ callee: JSValue, thisVal: JSValue, args: [JSValue]) -> (ok: Bool, result: JSValue) {
+        withBoundary {
+            hasPendingJSException = false
+            do {
+                let res = try call(callee, thisVal: thisVal, args: args)
+                return (true, res)
+            } catch VMError.jsException(let msg) {
+                if hasPendingJSException {
+                    hasPendingJSException = false
+                    return (false, JSValue(raw: statePtr.pointee.exception))
+                }
+                let err = (try? makeErrorFromExceptionMessage(msg)) ?? .undefined
+                statePtr.pointee.exception = err.raw
+                return (false, err)
+            } catch {
+                let err = (try? makeError(name: "Error", message: String(describing: error))) ?? .undefined
+                statePtr.pointee.exception = err.raw
+                return (false, err)
+            }
+        }
+    }
+
+    public func constructPreservingException(_ callee: JSValue, args: [JSValue]) -> (ok: Bool, result: JSValue) {
+        withBoundary {
+            hasPendingJSException = false
+            do {
+                let res = try args.withUnsafeBufferPointer { buf in
+                    try constructValue(callee, args: buf)
+                }
+                return (true, res)
+            } catch VMError.jsException(let msg) {
+                if hasPendingJSException {
+                    hasPendingJSException = false
+                    return (false, JSValue(raw: statePtr.pointee.exception))
+                }
+                let err = (try? makeErrorFromExceptionMessage(msg)) ?? .undefined
+                statePtr.pointee.exception = err.raw
+                return (false, err)
+            } catch {
+                let err = (try? makeError(name: "Error", message: String(describing: error))) ?? .undefined
+                statePtr.pointee.exception = err.raw
+                return (false, err)
+            }
+        }
+    }
+
+    public func getPropertyPreservingException(_ objVal: JSValue, atomId: UInt32) -> (ok: Bool, result: JSValue) {
+        withBoundary {
+            hasPendingJSException = false
+            do {
+                let res = try getPropertyThrowing(objVal, atomId: atomId)
+                return (true, res)
+            } catch VMError.jsException(let msg) {
+                if hasPendingJSException {
+                    hasPendingJSException = false
+                    return (false, JSValue(raw: statePtr.pointee.exception))
+                }
+                let err = (try? makeErrorFromExceptionMessage(msg)) ?? .undefined
+                statePtr.pointee.exception = err.raw
+                return (false, err)
+            } catch {
+                let err = (try? makeError(name: "Error", message: String(describing: error))) ?? .undefined
+                statePtr.pointee.exception = err.raw
+                return (false, err)
+            }
+        }
+    }
+
+    public func setPropertyPreservingException(_ objVal: JSValue, atomId: UInt32, value: JSValue, strict: Bool = false) -> (ok: Bool, error: JSValue) {
+        withBoundary {
+            hasPendingJSException = false
+            do {
+                try setProperty(objVal, atomId: atomId, value: value, strict: strict)
+                return (true, .undefined)
+            } catch VMError.jsException(let msg) {
+                if hasPendingJSException {
+                    hasPendingJSException = false
+                    return (false, JSValue(raw: statePtr.pointee.exception))
+                }
+                let err = (try? makeErrorFromExceptionMessage(msg)) ?? .undefined
+                statePtr.pointee.exception = err.raw
+                return (false, err)
+            } catch {
+                let err = (try? makeError(name: "Error", message: String(describing: error))) ?? .undefined
+                statePtr.pointee.exception = err.raw
+                return (false, err)
+            }
+        }
+    }
+
+    // MARK: - Lossless UTF-16 <-> WTF-8 String Conversion (Preserving Unpaired Surrogates)
+
+    /// Encode UTF-16 code units into WTF-8 bytes (standard UTF-8 for valid scalars + 3-byte CESU-8 for lone surrogates).
+    public static func encodeUTF16ToWTF8(_ units: UnsafeBufferPointer<UInt16>) -> [UInt8] {
+        var out: [UInt8] = []
+        out.reserveCapacity(units.count)
+        var i = 0
+        let n = units.count
+        while i < n {
+            let u = UInt32(units[i])
+            if u < 0x80 {
+                out.append(UInt8(u))
+                i += 1
+            } else if u < 0x800 {
+                out.append(UInt8(0xC0 | (u >> 6)))
+                out.append(UInt8(0x80 | (u & 0x3F)))
+                i += 1
+            } else if u >= 0xD800 && u <= 0xDBFF && i + 1 < n {
+                let low = UInt32(units[i + 1])
+                if low >= 0xDC00 && low <= 0xDFFF {
+                    let cp = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
+                    out.append(UInt8(0xF0 | (cp >> 18)))
+                    out.append(UInt8(0x80 | ((cp >> 12) & 0x3F)))
+                    out.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+                    out.append(UInt8(0x80 | (cp & 0x3F)))
+                    i += 2
+                    continue
+                }
+                // Lone high surrogate: 3-byte WTF-8
+                out.append(UInt8(0xE0 | (u >> 12)))
+                out.append(UInt8(0x80 | ((u >> 6) & 0x3F)))
+                out.append(UInt8(0x80 | (u & 0x3F)))
+                i += 1
+            } else {
+                out.append(UInt8(0xE0 | (u >> 12)))
+                out.append(UInt8(0x80 | ((u >> 6) & 0x3F)))
+                out.append(UInt8(0x80 | (u & 0x3F)))
+                i += 1
+            }
+        }
+        return out
+    }
+
+    /// Decode WTF-8 bytes back into exact UTF-16 code units (preserving lone surrogates).
+    public static func decodeWTF8ToUTF16(_ bytes: UnsafeBufferPointer<UInt8>) -> [UInt16] {
+        var out: [UInt16] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        let n = bytes.count
+        while i < n {
+            let b0 = bytes[i]
+            if b0 < 0x80 {
+                out.append(UInt16(b0))
+                i += 1
+            } else if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+                let cp = (UInt32(b0 & 0x1F) << 6) | UInt32(bytes[i + 1] & 0x3F)
+                out.append(UInt16(cp))
+                i += 2
+            } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+                let cp = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[i + 1] & 0x3F) << 6) | UInt32(bytes[i + 2] & 0x3F)
+                out.append(UInt16(cp))
+                i += 3
+            } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+                let cp = (UInt32(b0 & 0x07) << 18) | (UInt32(bytes[i + 1] & 0x3F) << 12) | (UInt32(bytes[i + 2] & 0x3F) << 6) | UInt32(bytes[i + 3] & 0x3F)
+                if cp >= 0x10000 && cp <= 0x10FFFF {
+                    let v = cp - 0x10000
+                    out.append(UInt16(0xD800 + (v >> 10)))
+                    out.append(UInt16(0xDC00 + (v & 0x3FF)))
+                } else {
+                    out.append(0xFFFD)
+                }
+                i += 4
+            } else {
+                out.append(0xFFFD)
+                i += 1
+            }
+        }
+        return out
+    }
+
+    public func allocStringFromUTF16(_ ptr: UnsafePointer<UInt16>?, count: Int, oldGen: Bool = false) throws -> JSValue {
+        try withBoundary {
+            guard count > 0, let ptr else {
+                return try allocStringInline(bytes: UnsafeBufferPointer(start: nil, count: 0), oldGen: oldGen)
+            }
+            let wtf8 = Self.encodeUTF16ToWTF8(UnsafeBufferPointer(start: ptr, count: count))
+            return try wtf8.withUnsafeBufferPointer { buf in
+                try allocStringInline(bytes: buf, oldGen: oldGen)
+            }
+        }
+    }
+
+    public func readStringUTF16(_ val: JSValue) -> [UInt16] {
+        withBoundary {
+            guard let bytes = readStringBytes(val) else { return [] }
+            return Self.decodeWTF8ToUTF16(bytes)
+        }
+    }
+}

@@ -1,3 +1,4 @@
+import CChamoisABI
 import Chamois
 import Foundation
 import os
@@ -1668,5 +1669,309 @@ struct ChamoisTests {
                 }
             }
         }
+    }
+
+    @Test("JSI Phase 1 core primitives (Symbol cell, BigInt, TypedArrays, DataView, Map/Set/WeakMap/WeakSet, Proxy, Promise/microtasks, HostObject, NativeState, HostFunction, WeakObject, UTF-16 WTF-8) pass interpreter, AOT UBSan, and GC stress")
+    func testJSIPrimitivesPhase1() throws {
+        // 1. JS language primitives across Interpreter, C11 AOT (UBSan), and gcStress
+        let script = """
+            // Dedicated CH_CELL_SYMBOL
+            const s1 = Symbol("alpha");
+            const s2 = Symbol("alpha");
+            if (typeof s1 !== "symbol" || s1 === s2 || s1.description !== "alpha") throw "sym-basic";
+            const g1 = Symbol.for("shared");
+            const g2 = Symbol.for("shared");
+            if (g1 !== g2 || Symbol.keyFor(g1) !== "shared" || Symbol.keyFor(s1) !== undefined) throw "sym-global";
+            const symHolder = { [s1]: 123, visible: 456 };
+            const ownSyms = Object.getOwnPropertySymbols(symHolder);
+            if (ownSyms.length !== 1 || ownSyms[0] !== s1 || typeof ownSyms[0] !== "symbol") throw "sym-own";
+            if (Object.keys(symHolder).join(",") !== "visible") throw "sym-keys";
+
+            // Arbitrary-precision BigInt (CH_CELL_BIGINT)
+            const bigA = 9007199254740993n;
+            const bigB = 0x1_0000_0000_0000_0000n;
+            if (typeof bigA !== "bigint" || Boolean(0n) !== false || Boolean(1n) !== true) throw "bi-typeof";
+            if (bigA + 2n !== 9007199254740995n) throw "bi-add";
+            if (bigB * 2n !== 0x20000000000000000n) throw "bi-mul";
+            if ((bigB / 16n).toString(16) !== "1000000000000000") throw "bi-div-hex";
+            if ((100n % 7n) !== 2n || (-100n % 7n) !== -2n) throw "bi-mod";
+            if ((2n ** 65n) !== 36893488147419103232n) throw "bi-pow";
+            if (~1n !== -2n || ~(-1n) !== 0n) throw "bi-not";
+            let biCnt = 10n;
+            biCnt++;
+            if (biCnt !== 11n) throw "bi-inc";
+            if ((0b1100n & 0b1010n) !== 0b1000n || (0b1100n | 0b1010n) !== 0b1110n || (0b1100n ^ 0b1010n) !== 0b0110n) throw "bi-bits";
+            if ((1n << 70n) >> 68n !== 4n) throw "bi-shift";
+            if (!(10n == 10 && 10n !== 10 && 10n < 10.5 && 10.5 > 10n && 10n == "10")) throw "bi-cmp";
+            if (BigInt.asUintN(8, -1n) !== 255n || BigInt.asIntN(8, 255n) !== -1n) throw "bi-asN";
+            let threwMix = false;
+            try { const bad = 1n + 1; } catch (e) { threwMix = true; }
+            if (!threwMix) throw "bi-mix";
+            let threwUshr = false;
+            try { const bad2 = 1n >>> 1n; } catch (e) { threwUshr = true; }
+            if (!threwUshr) throw "bi-ushr";
+            let threwJson = false;
+            try { JSON.stringify({ x: 1n }); } catch (e) { threwJson = true; }
+            if (!threwJson) throw "bi-json";
+
+            // All 11 TypedArrays + Symbol.toStringTag + DataView + ArrayBuffer.isView
+            const i8 = new Int8Array([-128, 127]);
+            const u8c = new Uint8ClampedArray([-5, 128.5, 300]);
+            const i16 = new Int16Array([-32000, 32000]);
+            const u16 = new Uint16Array([65535]);
+            const u32 = new Uint32Array([4000000000]);
+            const f32 = new Float32Array([1.5]);
+            const bi64 = new BigInt64Array([-9007199254740993n, 42n]);
+            const bu64 = new BigUint64Array([18446744073709551615n]);
+            if (i8[0] !== -128 || u8c[0] !== 0 || u8c[1] !== 128 || u8c[2] !== 255) throw "ta-8";
+            if (i16[0] !== -32000 || u16[0] !== 65535 || u32[0] !== 4000000000 || f32[0] !== 1.5) throw "ta-16-32";
+            if (bi64[0] !== -9007199254740993n || bu64[0] !== 18446744073709551615n) throw "ta-bi64";
+            if (i8[Symbol.toStringTag] !== "Int8Array" || u8c[Symbol.toStringTag] !== "Uint8ClampedArray") throw "ta-tag1";
+            if (bi64[Symbol.toStringTag] !== "BigInt64Array" || f32[Symbol.toStringTag] !== "Float32Array") throw "ta-tag2";
+            if (!ArrayBuffer.isView(i8) || !ArrayBuffer.isView(bi64) || ArrayBuffer.isView({})) throw "ab-isView";
+            const sub = i8.subarray(1);
+            if (sub.length !== 1 || sub[0] !== 127 || sub.byteOffset !== 1) throw "ta-subarray";
+            const dvBuf = new ArrayBuffer(16);
+            const dv = new DataView(dvBuf);
+            dv.setInt16(0, -1234, true);
+            dv.setFloat64(4, 3.25, false);
+            if (!ArrayBuffer.isView(dv) || dv.getInt16(0, true) !== -1234 || dv.getFloat64(4, false) !== 3.25) throw "dataview";
+
+            // Map, Set, WeakMap, WeakSet
+            const m = new Map([["a", 1], ["b", 2]]);
+            m.set(NaN, 99);
+            if (m.size !== 3 || m.get("a") !== 1 || m.get(NaN) !== 99 || !m.has("b")) throw "map";
+            m.delete("a");
+            if (m.size !== 2 || m.has("a")) throw "map-del";
+            const st = new Set([1, 2, 2, 3]);
+            if (st.size !== 3 || !st.has(2)) throw "set";
+            const wm = new WeakMap();
+            const wk = { id: 1 };
+            wm.set(wk, "secret");
+            if (!wm.has(wk) || wm.get(wk) !== "secret") throw "weakmap";
+            const ws = new WeakSet([wk]);
+            if (!ws.has(wk)) throw "weakset";
+
+            // Proxy & Proxy.revocable
+            const target = { x: 10 };
+            const proxy = new Proxy(target, {
+                get(t, prop) { return prop === "x" ? t.x * 2 : t[prop]; },
+                set(t, prop, v) { t[prop] = v + 1; return true; },
+                has(t, prop) { return prop === "magic" || (prop in t); }
+            });
+            proxy.y = 5;
+            if (proxy.x !== 20 || target.y !== 6 || !("magic" in proxy)) throw "proxy-basic";
+            const fnProxy = new Proxy(function(a, b) { return a + b; }, {
+                apply(t, thisArg, args) { return t(args[0], args[1]) * 10; }
+            });
+            if (fnProxy(2, 3) !== 50) throw "proxy-apply";
+            const rev = Proxy.revocable({ k: 1 }, {});
+            if (rev.proxy.k !== 1) throw "proxy-rev-before";
+            rev.revoke();
+            let revThrew = false;
+            try { const _ = rev.proxy.k; } catch (e) { revThrew = true; }
+            if (!revThrew) throw "proxy-rev-after";
+
+            777;
+            """
+
+        let interpVal = try JSVM().evaluate(script)
+        #expect(interpVal.asNumber == 777.0)
+
+        let (aotVal, aotLib) = try JSVM().evaluateAOT(script, moduleName: "jsi_phase1_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVal.asNumber == 777.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVal.asNumber == 777.0)
+        #expect(stressVm.heap.minorGCs > 10)
+
+        // 2. Promise + microtask FIFO ordering + incremental drainMicrotasks
+        let promiseVm = JSVM()
+        _ = try promiseVm.evaluate("""
+            const log = [];
+            queueMicrotask(() => log.push("q1"));
+            Promise.resolve(10).then(x => { log.push("p1:" + x); return x * 2; }).then(y => log.push("p2:" + y));
+            Promise.all([Promise.resolve(1), Promise.resolve(2)]).then(xs => log.push("all:" + xs.join("+")));
+            """)
+        #expect(promiseVm.hasPendingMicrotasks)
+        let drainedOne = try promiseVm.drainMicrotasks(maxTasks: 1)
+        #expect(!drainedOne)
+        let drainedAll = try promiseVm.drainMicrotasks()
+        #expect(drainedAll)
+        #expect(!promiseVm.hasPendingMicrotasks)
+        let logStr = try promiseVm.evaluate("log.join(',')")
+        #expect(promiseVm.readString(logStr) == "q1,p1:10,p2:20,all:1+2")
+
+        // 3. JSIHostObject, NativeState, GC-collectible JSIHostFunction, WeakObject, & External ArrayBuffer finalization
+        final class CounterBox {
+            var count: Int = 0
+            var released: Bool = false
+        }
+        let vm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+
+        // 3a. JSIHostObject get/set/keys/proto + GC release
+        let hostBox = CounterBox()
+        let hostCtx = Unmanaged.passRetained(hostBox).toOpaque()
+        let hostObj = try vm.allocJsiHostObject(
+            context: hostCtx,
+            get: { state, ctx, atomId, outVal in
+                let vm2 = Unmanaged<JSVM>.fromOpaque(state.assumingMemoryBound(to: ChVmState.self).pointee.swiftVm!).takeUnretainedValue()
+                let box = Unmanaged<CounterBox>.fromOpaque(ctx).takeUnretainedValue()
+                if vm2.atomName(atomId) == "value" {
+                    outVal.pointee = JSValue.number(Double(box.count)).raw
+                } else {
+                    outVal.pointee = CH_ETAG_UNDEFINED
+                }
+                return CH_DISPATCH_OK
+            },
+            set: { state, ctx, atomId, valRaw in
+                let vm2 = Unmanaged<JSVM>.fromOpaque(state.assumingMemoryBound(to: ChVmState.self).pointee.swiftVm!).takeUnretainedValue()
+                let box = Unmanaged<CounterBox>.fromOpaque(ctx).takeUnretainedValue()
+                if vm2.atomName(atomId) == "value" {
+                    box.count = Int(JSValue(raw: valRaw).asNumber ?? 0)
+                }
+                return CH_DISPATCH_OK
+            },
+            keys: { state, _, outArr in
+                let vm2 = Unmanaged<JSVM>.fromOpaque(state.assumingMemoryBound(to: ChVmState.self).pointee.swiftVm!).takeUnretainedValue()
+                if let arr = try? vm2.allocArray(capacity: 1, elementsKind: UInt16(CH_ELEM_PACKED_SV)),
+                   let s = try? vm2.allocString("value") {
+                    try? vm2.arrayPush(arrayVal: arr, element: s)
+                    outArr.pointee = arr.raw
+                }
+                return CH_DISPATCH_OK
+            },
+            release: { ctx in
+                let box = Unmanaged<CounterBox>.fromOpaque(ctx).takeRetainedValue()
+                box.released = true
+            }
+        )
+        try vm.setGlobal("ho", hostObj)
+        let hoRes = try vm.evaluate("""
+            (() => {
+                ho.value = 42;
+                const child = Object.create(ho);
+                return ho.value === 42 && child.value === 42 && Object.keys(ho).join(",") === "value";
+            })();
+            """)
+        #expect(hoRes == .true)
+        #expect(vm.isJsiHostObject(vm.getGlobal("ho")))
+        try vm.setGlobal("ho", .undefined)
+        try vm.collectMajorGC()
+        #expect(hostBox.released)
+
+        // 3b. NativeState attach, invisibility to JS, overwrite release, nil reset, & GC release
+        let nsBox1 = CounterBox()
+        let nsBox2 = CounterBox()
+        let holder = try vm.evaluate("({ a: 1 })")
+        let holderRoot = vm.pinRoot(holder)
+        #expect(!vm.hasNativeState(vm.getRoot(holderRoot)))
+        try vm.setNativeState(vm.getRoot(holderRoot), context: Unmanaged.passRetained(nsBox1).toOpaque()) { ctx in
+            Unmanaged<CounterBox>.fromOpaque(ctx).takeRetainedValue().released = true
+        }
+        #expect(vm.hasNativeState(vm.getRoot(holderRoot)))
+        #expect(vm.getNativeStateContext(vm.getRoot(holderRoot)) != nil)
+        try vm.setGlobal("nsHolder", vm.getRoot(holderRoot))
+        let nsInvisible = try vm.evaluate("""
+            Object.keys(nsHolder).join(",") === "a" &&
+            Object.getOwnPropertyNames(nsHolder).join(",") === "a" &&
+            Object.getOwnPropertySymbols(nsHolder).length === 0 &&
+            JSON.stringify(nsHolder) === '{"a":1}';
+            """)
+        #expect(nsInvisible == .true)
+        // Overwrite releases nsBox1 immediately
+        try vm.setNativeState(vm.getRoot(holderRoot), context: Unmanaged.passRetained(nsBox2).toOpaque()) { ctx in
+            Unmanaged<CounterBox>.fromOpaque(ctx).takeRetainedValue().released = true
+        }
+        #expect(nsBox1.released)
+        #expect(!nsBox2.released)
+        // Unroot holder and run major GC -> releases nsBox2
+        vm.unpinRoot(holderRoot)
+        try vm.setGlobal("nsHolder", .undefined)
+        try vm.collectMajorGC()
+        #expect(nsBox2.released)
+        // Resetting with nil keeps hasNativeState == true while getNativeStateContext == nil
+        let holder2 = try vm.evaluate("({})")
+        let h2Root = vm.pinRoot(holder2)
+        try vm.setNativeState(vm.getRoot(h2Root), context: nil, release: nil)
+        #expect(vm.hasNativeState(vm.getRoot(h2Root)))
+        #expect(vm.getNativeStateContext(vm.getRoot(h2Root)) == nil)
+        vm.unpinRoot(h2Root)
+
+        // 3c. GC-collectible JSIHostFunction
+        let fnBox = CounterBox()
+        let hostFn = try vm.allocJsiHostFunction(
+            name: "addTen",
+            paramCount: 1,
+            context: Unmanaged.passRetained(fnBox).toOpaque(),
+            call: { _, ctx, _, args, argc, outRet in
+                let box = Unmanaged<CounterBox>.fromOpaque(ctx).takeUnretainedValue()
+                box.count += 1
+                let x = (argc > 0 && args != nil) ? (JSValue(raw: args![0]).asNumber ?? 0) : 0
+                outRet.pointee = JSValue.number(x + 10.0).raw
+                return CH_DISPATCH_OK
+            },
+            release: { ctx in
+                Unmanaged<CounterBox>.fromOpaque(ctx).takeRetainedValue().released = true
+            }
+        )
+        try vm.setGlobal("addTen", hostFn)
+        let fnCheck = try vm.evaluate("addTen.name === 'addTen' && addTen.length === 1 && addTen(5) === 15;")
+        #expect(fnCheck == .true)
+        #expect(fnBox.count == 1)
+        try vm.setGlobal("addTen", .undefined)
+        try vm.collectMajorGC()
+        #expect(fnBox.released)
+
+        // 3d. WeakObject survives minor + major GC while rooted, collects after unrooting
+        let weakTarget = try vm.evaluate("({ tag: 'alive' })")
+        let weakTargetRoot = vm.pinRoot(weakTarget)
+        let weakHandle = vm.allocWeakObject(vm.getRoot(weakTargetRoot))
+        try vm.collectMinorGC()
+        try vm.collectMajorGC()
+        let lockedAlive = vm.lockWeakObject(weakHandle)
+        #expect(vm.readString(vm.getProperty(lockedAlive, atomId: vm.internAtom("tag"))) == "alive")
+        vm.unpinRoot(weakTargetRoot)
+        try vm.collectMajorGC()
+        #expect(vm.lockWeakObject(weakHandle).isUndefined)
+        vm.releaseWeakObject(weakHandle)
+
+        // 3e. External MutableBuffer ArrayBuffer + owner retrieval + GC release
+        let extBox = CounterBox()
+        let rawMem = UnsafeMutablePointer<UInt8>.allocate(capacity: 4)
+        rawMem[0] = 10; rawMem[1] = 20; rawMem[2] = 30; rawMem[3] = 40
+        let extOwner = Unmanaged.passRetained(extBox).toOpaque()
+        let extAb = try vm.allocExternalArrayBuffer(data: rawMem, byteLength: 4, owner: extOwner) { owner in
+            Unmanaged<CounterBox>.fromOpaque(owner).takeRetainedValue().released = true
+        }
+        #expect(vm.tryGetExternalBufferOwner(extAb) == extOwner)
+        try vm.setGlobal("extAb", extAb)
+        let extSum = try vm.evaluate("(() => { const u = new Uint8Array(extAb); return u[0] + u[1] + u[2] + u[3]; })();")
+        #expect(extSum.asNumber == 100.0)
+        try vm.setGlobal("extAb", .undefined)
+        try vm.collectMajorGC()
+        #expect(extBox.released)
+        rawMem.deallocate()
+
+        // 3f. Error.stack contains sourceURL
+        let mod = try JSCompiler.compile("function boom() { return new Error('kaboom').stack; } boom();")
+        let loaded = try vm.loadModule(mod, sourceURL: "app://bundle/main.js")
+        let stackVal = try vm.run(loaded)
+        let stackStr = vm.readString(stackVal) ?? ""
+        #expect(stackStr.contains("boom"))
+        #expect(stackStr.contains("app://bundle/main.js"))
+
+        // 3g. Lossless UTF-16 <-> WTF-8 lone surrogates
+        let utf16Input: [UInt16] = [0x0041, 0xD83D, 0xDE00, 0xD800, 0x0042, 0xDC00] // "A😀<high>B<low>"
+        let sVal = try utf16Input.withUnsafeBufferPointer { buf in
+            try vm.allocStringFromUTF16(buf.baseAddress, count: buf.count)
+        }
+        let roundtrip = vm.readStringUTF16(sVal)
+        #expect(roundtrip == utf16Input)
+        try vm.setGlobal("surStr", sVal)
+        #expect(try vm.evaluate("surStr.length").asNumber == 6.0)
     }
 }

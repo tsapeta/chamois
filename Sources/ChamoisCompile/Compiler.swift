@@ -1708,7 +1708,7 @@ public final class JSCompiler {
 
     private static func isSideEffectFree(_ expr: Expr) -> Bool {
         switch expr {
-        case .number, .string, .bool, .null, .undefined, .this, .identifier:
+        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .identifier:
             return true
         case .unary(let op, let inner):
             return op != .deleteOp && isSideEffectFree(inner)
@@ -1763,6 +1763,9 @@ public final class JSCompiler {
             }
             let idx = fb.addConst(n)
             fb.emit(Insn.abx(CH_OP_LOAD_CONST, a: dst, bx: idx))
+
+        case .bigInt(let lit):
+            try emitExpr(.call(.identifier("__ch_bigint"), [.string(lit)]), into: dst, fb: fb)
 
         case .string(let s):
             let idx = internString(s)
@@ -2021,9 +2024,7 @@ public final class JSCompiler {
             case .not:
                 fb.emit(Insn.abc(CH_OP_NOT, a: dst, b: r))
             case .bitNot:
-                let negOne = try fb.allocReg()
-                fb.emit(Insn.asbx(CH_OP_LOAD_INT, a: negOne, sbx: -1))
-                fb.emit(Insn.abc(CH_OP_BIT_XOR, a: dst, b: r, c: negOne))
+                fb.emit(Insn.abc(CH_OP_BIT_NOT, a: dst, b: r))
             case .typeOf:
                 fb.emit(Insn.abc(CH_OP_TYPEOF, a: dst, b: r))
             case .voidOp:
@@ -2130,7 +2131,7 @@ public final class JSCompiler {
             if op == .assign {
                 try emitExpr(rhs, into: valReg, fb: fb)
             } else if op == .expAssign {
-                try emitExpr(.call(.member(.identifier("Math"), "pow"), [target, rhs]), into: valReg, fb: fb)
+                try emitExpr(.call(.identifier("__ch_pow"), [target, rhs]), into: valReg, fb: fb)
             } else {
                 let curReg = try fb.allocReg()
                 let rhsReg = try fb.allocReg()
@@ -2160,11 +2161,10 @@ public final class JSCompiler {
                 return
             }
             let oldReg = try fb.allocReg()
-            let oneReg = try fb.allocReg()
             let newReg = try fb.allocReg()
             try emitExpr(target, into: oldReg, fb: fb)
-            fb.emit(Insn.asbx(CH_OP_LOAD_INT, a: oneReg, sbx: 1))
-            fb.emit(Insn.abc(isIncrement ? CH_OP_ADD : CH_OP_SUB, a: newReg, b: oldReg, c: oneReg))
+            fb.emit(Insn.abc(CH_OP_MOVE, a: newReg, b: oldReg))
+            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
             try emitStore(target: target, valueReg: newReg, fb: fb)
             fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: isPrefix ? newReg : oldReg))
             fb.nextReg = savedReg

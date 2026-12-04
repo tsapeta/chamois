@@ -612,8 +612,11 @@ extension JSVM {
             }
         }
 
-        if cur.isUndefined || cur.isEmpty || isCallableValue(cur) {
+        if cur.isUndefined || cur.isEmpty || isSymbolValue(cur) || isCallableValue(cur) {
             return nil
+        }
+        if isBigIntValue(cur) {
+            throw VMError.jsException("TypeError: Do not know how to serialize a BigInt")
         }
         if cur.isNull { return "null" }
         if cur == .true { return "true" }
@@ -667,7 +670,9 @@ extension JSVM {
             if let allowedKeys {
                 keys = allowedKeys
             } else {
-                keys = shapes.orderedEntries(of: hdr.extra, enumerableOnly: true).map { atomName($0.atomId) }
+                keys = shapes.orderedEntries(of: hdr.extra, enumerableOnly: true)
+                    .map { atomName($0.atomId) }
+                    .filter { !$0.hasPrefix(JSVM.symPrefix) && !$0.hasPrefix(JSVM.privPrefix) && !$0.hasPrefix(JSVM.internalPrefix) }
             }
             var parts: [String] = []
             for k in keys {

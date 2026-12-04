@@ -2,6 +2,7 @@ import Foundation
 
 public enum TokenKind: Equatable, Sendable {
     case number(Double)
+    case bigInt(String)
     case string(String)
     case regex(String, String)
     case identifier(String)
@@ -188,10 +189,10 @@ public struct Lexer {
                 return tokens
             }
 
-            // Numbers
+            // Numbers & BigInt literals
             if isDigit(ch) || (ch == 46 /* '.' */ && peek(1).map(isDigit) == true) {
-                let num = try readNumber()
-                tokens.append(Token(kind: .number(num), line: startLine, col: startCol))
+                let kind = try readNumberOrBigInt()
+                tokens.append(Token(kind: kind, line: startLine, col: startCol))
                 continue
             }
 
@@ -425,7 +426,7 @@ public struct Lexer {
         }
     }
 
-    private mutating func readNumber() throws -> Double {
+    private mutating func readNumberOrBigInt() throws -> TokenKind {
         let start = idx
         let startLine = line
         let startCol = col
@@ -451,8 +452,14 @@ public struct Lexer {
                 guard count > 0 && !prevSep else {
                     throw CompileError.lexError("Invalid hex literal", startLine, startCol)
                 }
+                if peek() == 110 /* 'n' */ {
+                    let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
+                    advance()
+                    try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
+                    return .bigInt(lit)
+                }
                 try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                return acc
+                return .number(acc)
             } else if next == 98 || next == 66 { // 0b / 0B
                 advance(); advance()
                 var acc: Double = 0
@@ -474,8 +481,14 @@ public struct Lexer {
                 guard count > 0 && !prevSep else {
                     throw CompileError.lexError("Invalid binary literal", startLine, startCol)
                 }
+                if peek() == 110 /* 'n' */ {
+                    let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
+                    advance()
+                    try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
+                    return .bigInt(lit)
+                }
                 try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                return acc
+                return .number(acc)
             } else if next == 111 || next == 79 { // 0o / 0O
                 advance(); advance()
                 var acc: Double = 0
@@ -497,8 +510,14 @@ public struct Lexer {
                 guard count > 0 && !prevSep else {
                     throw CompileError.lexError("Invalid octal literal", startLine, startCol)
                 }
+                if peek() == 110 /* 'n' */ {
+                    let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
+                    advance()
+                    try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
+                    return .bigInt(lit)
+                }
                 try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                return acc
+                return .number(acc)
             } else if next == 95 { // 0_1 is always invalid
                 throw CompileError.lexError("Invalid numeric separator after leading zero", startLine, startCol)
             } else if isDigit(next) {
@@ -520,7 +539,7 @@ public struct Lexer {
                 }
                 if isOctal {
                     try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
-                    return octVal
+                    return .number(octVal)
                 }
                 // Fall through to parse decimal/float from `start`
                 idx = start; line = startLine; col = startCol
@@ -530,6 +549,7 @@ public struct Lexer {
         // Decimal integer part
         var intDigits = 0
         var prevSep = false
+        let startsWithZero = peek() == 48
         while let c = peek() {
             if c == 95 {
                 if intDigits == 0 || prevSep { throw CompileError.lexError("Invalid numeric separator", startLine, startCol) }
@@ -544,6 +564,16 @@ public struct Lexer {
             }
         }
         if prevSep { throw CompileError.lexError("Trailing numeric separator", startLine, startCol) }
+
+        if intDigits > 0 && peek() == 110 /* 'n' */ {
+            if startsWithZero && intDigits > 1 {
+                throw CompileError.lexError("Invalid BigInt literal with leading zero", startLine, startCol)
+            }
+            let lit = String(decoding: bytes[start..<idx], as: UTF8.self).replacingOccurrences(of: "_", with: "")
+            advance()
+            try checkNoTrailingIdentAfterNumber(line: startLine, col: startCol)
+            return .bigInt(lit)
+        }
 
         if peek() == 46 { // '.'
             advance()
@@ -596,7 +626,7 @@ public struct Lexer {
         guard let val = Double(s) else {
             throw CompileError.lexError("Invalid number '\(s)'", startLine, startCol)
         }
-        return val
+        return .number(val)
     }
 
     private func hexVal(_ b: UInt8) -> Int? {
@@ -665,7 +695,7 @@ public struct Lexer {
     private static func canFollowWithDivision(_ tokens: [Token]) -> Bool {
         guard let last = tokens.last else { return false }
         switch last.kind {
-        case .identifier, .privateIdent, .number, .string, .regex,
+        case .identifier, .privateIdent, .number, .bigInt, .string, .regex,
              .kwTrue, .kwFalse, .kwNull, .kwUndefined, .kwThis,
              .rBracket, .plusPlus, .minusMinus:
             return true

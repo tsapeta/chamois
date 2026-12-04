@@ -47,6 +47,7 @@ public enum OptionalOp: Sendable {
 
 public indirect enum Expr: Sendable {
     case number(Double)
+    case bigInt(String)
     case string(String)
     case bool(Bool)
     case null

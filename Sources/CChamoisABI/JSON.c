@@ -1926,6 +1926,14 @@ static inline int js_val_is_omitted(const uint8_t *cage, uint64_t v) {
     if (v == CH_ETAG_UNDEFINED || v == CH_ETAG_EMPTY) return 1;
     uint64_t ptag = v & CH_PTAG_MASK;
     if (ptag == CH_PTAG_CLOSURE) return 1;
+    if (ptag == CH_PTAG_CELL) {
+        uint32_t off = (uint32_t)v;
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_SYMBOL) return 1;
+        }
+    }
     if (ptag == CH_PTAG_OBJECT) {
         uint32_t off = (uint32_t)v;
         ChCellHeader hdr;
@@ -2039,6 +2047,8 @@ static int js_write_sv(JsonStringifier *s, uint32_t sv, const uint8_t *keyBytes,
         }
         case CH_STAG_OBJECT:
             return js_write_value(s, CH_PTAG_OBJECT | (uint64_t)(sv & ~7u), keyBytes, keyLen);
+        case CH_STAG_CELL:
+            return js_write_value(s, CH_PTAG_CELL | (uint64_t)(sv & ~7u), keyBytes, keyLen);
         default:
             return js_puts(s, "null", 4u);
     }
@@ -2257,6 +2267,17 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
             if (__builtin_expect(sv == CH_SV_UNDEFINED || sv == CH_SV_EMPTY || tag == CH_STAG_CLOSURE, 0)) {
                 continue;
             }
+            if (__builtin_expect(tag == CH_STAG_CELL, 0)) {
+                uint32_t coff = sv & ~7u;
+                ChCellHeader chdr;
+                memcpy(&chdr, cage + coff, sizeof(chdr));
+                if (chdr.kind == CH_CELL_SYMBOL) continue;
+                if (chdr.kind == CH_CELL_BIGINT) {
+                    js_set_err(s, CH_JSON_ERR_CIRCULAR, "Do not know how to serialize a BigInt");
+                    s->depth--; js_pop_stack(s);
+                    return 0;
+                }
+            }
             uint64_t resolvedObj = 0;
             uint8_t hasResolvedObj = 0;
             ChJsonShapeDesc *childDesc = NULL;
@@ -2357,9 +2378,20 @@ static int js_write_object_desc(JsonStringifier *s, uint64_t objVal, ChJsonShape
         uint32_t sv = js_read_obj_slot(cage, objOff, &obj, pd->slot);
         uint32_t tag = sv & CH_STAG_MASK;
 
-        /* Skip undefined, empty, closures, and native functions */
+        /* Skip undefined, empty, closures, symbols, and native functions */
         if (sv == CH_SV_UNDEFINED || sv == CH_SV_EMPTY || tag == CH_STAG_CLOSURE) {
             continue;
+        }
+        if (tag == CH_STAG_CELL) {
+            uint32_t coff = sv & ~7u;
+            ChCellHeader chdr;
+            memcpy(&chdr, cage + coff, sizeof(chdr));
+            if (chdr.kind == CH_CELL_SYMBOL) continue;
+            if (chdr.kind == CH_CELL_BIGINT) {
+                js_set_err(s, CH_JSON_ERR_CIRCULAR, "Do not know how to serialize a BigInt");
+                s->depth--; js_pop_stack(s);
+                return 0;
+            }
         }
         uint64_t resolvedObj = 0;
         uint8_t hasResolvedObj = 0;
@@ -2460,12 +2492,34 @@ static int js_write_typed_array(JsonStringifier *s, uint64_t taVal) {
         int kn = snprintf(kbuf, sizeof(kbuf), "\"%u\":", i);
         if (!js_puts(s, kbuf, (size_t)kn)) { s->depth--; return 0; }
         if (s->spaceLen > 0 && !js_putc(s, ' ')) { s->depth--; return 0; }
-        if (ta.header.aux == CH_TA_UINT8) {
+        if (ta.header.aux == CH_TA_UINT8 || ta.header.aux == CH_TA_UINT8_CLAMPED) {
             if (!js_write_u64(s, (uint64_t)base[i])) { s->depth--; return 0; }
+        } else if (ta.header.aux == CH_TA_INT8) {
+            if (!js_write_i64(s, (int64_t)(int8_t)base[i])) { s->depth--; return 0; }
+        } else if (ta.header.aux == CH_TA_INT16) {
+            int16_t v;
+            memcpy(&v, base + (size_t)i * 2u, sizeof(v));
+            if (!js_write_i64(s, (int64_t)v)) { s->depth--; return 0; }
+        } else if (ta.header.aux == CH_TA_UINT16) {
+            uint16_t v;
+            memcpy(&v, base + (size_t)i * 2u, sizeof(v));
+            if (!js_write_u64(s, (uint64_t)v)) { s->depth--; return 0; }
         } else if (ta.header.aux == CH_TA_INT32) {
             int32_t v;
             memcpy(&v, base + (size_t)i * 4u, sizeof(v));
             if (!js_write_i64(s, (int64_t)v)) { s->depth--; return 0; }
+        } else if (ta.header.aux == CH_TA_UINT32) {
+            uint32_t v;
+            memcpy(&v, base + (size_t)i * 4u, sizeof(v));
+            if (!js_write_u64(s, (uint64_t)v)) { s->depth--; return 0; }
+        } else if (ta.header.aux == CH_TA_FLOAT32) {
+            float v;
+            memcpy(&v, base + (size_t)i * 4u, sizeof(v));
+            if (!js_write_double(s, (double)v)) { s->depth--; return 0; }
+        } else if (ta.header.aux == CH_TA_BIGINT64 || ta.header.aux == CH_TA_BIGUINT64) {
+            s->depth--;
+            js_set_err(s, CH_JSON_ERR_CIRCULAR, "Do not know how to serialize a BigInt");
+            return 0;
         } else {
             double v;
             memcpy(&v, base + (size_t)i * 8u, sizeof(v));
@@ -2491,6 +2545,17 @@ static int js_write_value(JsonStringifier *s, uint64_t v, const uint8_t *keyByte
         uint8_t sflags = 0;
         const uint8_t *bytes = ch_json_str_bytes(s->vm->cageBase, v, &slen, &sflags);
         return js_write_quoted_bytes(s, bytes, slen, (sflags & CH_FLAG_ASCII) ? 1u : 0u);
+    }
+    if (ptag == CH_PTAG_CELL) {
+        uint32_t off = (uint32_t)v;
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, s->vm->cageBase + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_BIGINT) {
+                js_set_err(s, CH_JSON_ERR_CIRCULAR, "Do not know how to serialize a BigInt");
+                return 0;
+            }
+        }
     }
     if (ptag == CH_PTAG_OBJECT) {
         uint32_t off = (uint32_t)v;

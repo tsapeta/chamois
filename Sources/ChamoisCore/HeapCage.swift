@@ -14,6 +14,10 @@ public protocol GCRootVisitor: AnyObject {
 public final class ExternalBufferBox {
     public var pointer: UnsafeMutablePointer<UInt8>?
     public var byteLength: Int
+    /// Optional opaque owner (e.g. heap-allocated `std::shared_ptr<jsi::MutableBuffer>*`).
+    public var externalOwner: UnsafeMutableRawPointer?
+    /// Custom deallocator invoked for `externalOwner` instead of `free(pointer)`.
+    public var externalDealloc: (@convention(c) (UnsafeMutableRawPointer) -> Void)?
 
     public init(byteLength: Int) {
         self.byteLength = byteLength
@@ -37,7 +41,28 @@ public final class ExternalBufferBox {
         }
     }
 
+    /// Wrap an externally owned mutable byte buffer (such as a JSI `MutableBuffer`) with zero copy.
+    public init(
+        externalPointer: UnsafeMutablePointer<UInt8>?,
+        byteLength: Int,
+        owner: UnsafeMutableRawPointer,
+        dealloc: @escaping @convention(c) (UnsafeMutableRawPointer) -> Void
+    ) {
+        self.pointer = externalPointer
+        self.byteLength = byteLength
+        self.externalOwner = owner
+        self.externalDealloc = dealloc
+    }
+
     public func detach() {
+        if let owner = externalOwner, let dealloc = externalDealloc {
+            externalOwner = nil
+            externalDealloc = nil
+            pointer = nil
+            byteLength = 0
+            dealloc(owner)
+            return
+        }
         if let p = pointer {
             free(p)
             pointer = nil
@@ -146,9 +171,17 @@ public final class HeapCage {
     /// Callback invoked when GC sweeps a dead `HostObjectCell(hostId:)`.
     public var onReleaseHostObject: ((UInt32) -> Void)?
 
+    /// Callbacks invoked when GC sweeps JSI HostObjects, NativeStates, or GC-collectible JSI HostFunctions.
+    public var onReleaseJsiHostObject: ((UInt32) -> Void)?
+    public var onReleaseNativeState: ((UInt32) -> Void)?
+    public var onReleaseJsiHostFunction: ((UInt32) -> Void)?
+
     /// Callback invoked right before nursery/from-space is reclaimed so weak identity maps
-    /// can update forwarded offsets or prune dead entries.
+    /// and WeakObject tables can update forwarded offsets or prune dead entries.
     public var onUpdateWeakRefs: ((_ resolveAlive: (UInt32) -> UInt32?) -> Void)?
+
+    /// Optional ephemeron fixpoint hook invoked after Cheney BFS scan for WeakMap value tracing.
+    public var onVisitEphemerons: ((_ resolveAlive: (UInt32) -> UInt32?, _ visitValue: (inout JSValue) -> Void) -> Bool)?
 
     /// Optional stress flag: triggers minor GC on every allocation to test rooting invariants.
     public var gcStress: Bool = false
@@ -232,12 +265,14 @@ public final class HeapCage {
         case CH_PTAG_CLOSURE:
             matchesTag = (kind == CH_CELL_CLOSURE)
         case CH_PTAG_CELL:
-            matchesTag = (kind == CH_CELL_UPVAL_CELL)
+            matchesTag = (kind == CH_CELL_UPVAL_CELL || kind == CH_CELL_BIGINT || kind == CH_CELL_SYMBOL)
         case CH_PTAG_OBJECT:
             matchesTag = (kind == CH_CELL_OBJECT || kind == CH_CELL_ARRAY ||
                           kind == CH_CELL_ARRAY_BUFFER || kind == CH_CELL_TYPED_ARRAY ||
                           kind == CH_CELL_HOST_OBJECT || kind == CH_CELL_NATIVE_FN ||
-                          kind == CH_CELL_ACCESSOR)
+                          kind == CH_CELL_ACCESSOR || kind == CH_CELL_JSI_HOST_OBJ ||
+                          kind == CH_CELL_NATIVE_STATE || kind == CH_CELL_PROXY ||
+                          kind == CH_CELL_DATA_VIEW)
         default:
             matchesTag = false
         }
@@ -447,6 +482,18 @@ public final class HeapCage {
             return align8(MemoryLayout<ChNativeFnCell>.stride)
         case CH_CELL_ACCESSOR:
             return align8(MemoryLayout<ChAccessorCell>.stride)
+        case CH_CELL_BIGINT:
+            return align8(MemoryLayout<ChBigIntCell>.stride + Int(hdr.extra) * 8)
+        case CH_CELL_SYMBOL:
+            return align8(MemoryLayout<ChSymbolCell>.stride)
+        case CH_CELL_JSI_HOST_OBJ:
+            return align8(MemoryLayout<ChJsiHostObjectCell>.stride)
+        case CH_CELL_NATIVE_STATE:
+            return align8(MemoryLayout<ChNativeStateCell>.stride)
+        case CH_CELL_PROXY:
+            return align8(MemoryLayout<ChProxyCell>.stride)
+        case CH_CELL_DATA_VIEW:
+            return align8(MemoryLayout<ChDataViewCell>.stride)
         default:
             return 8
         }
@@ -508,6 +555,19 @@ public final class HeapCage {
             let nf = raw.assumingMemoryBound(to: ChNativeFnCell.self)
             visitPtr(&nf.pointee.hostId)
             visitPtr(&nf.pointee.proto)
+        case CH_CELL_SYMBOL:
+            let sym = raw.assumingMemoryBound(to: ChSymbolCell.self)
+            visitPtr(&sym.pointee.descOff)
+        case CH_CELL_JSI_HOST_OBJ:
+            let jho = raw.assumingMemoryBound(to: ChJsiHostObjectCell.self)
+            visitPtr(&jho.pointee.proto)
+        case CH_CELL_PROXY:
+            let px = raw.assumingMemoryBound(to: ChProxyCell.self)
+            visitPtr(&px.pointee.target)
+            visitPtr(&px.pointee.handler)
+        case CH_CELL_DATA_VIEW:
+            let dv = raw.assumingMemoryBound(to: ChDataViewCell.self)
+            visitPtr(&dv.pointee.buffer)
         default:
             break
         }
@@ -623,6 +683,26 @@ public final class HeapCage {
             let size = UInt32(Self.cellByteSize(at: cellRaw))
             scanCellChildren(at: scanPtr, evacuateIfNursery, visitSv)
             scanPtr &+= size
+        }
+
+        // 3b. Ephemeron fixpoint pass (WeakMap values whose keys survived)
+        if let traceEphemerons = onVisitEphemerons {
+            let resolveMinor: (UInt32) -> UInt32? = { [self] off in
+                if !isInNursery(off) { return off }
+                let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
+                return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
+            }
+            while true {
+                let prevOld = oldPtr
+                let tracedAny = traceEphemerons(resolveMinor, visitValue)
+                while scanPtr < oldPtr {
+                    let cellRaw = base.advanced(by: Int(scanPtr))
+                    let size = UInt32(Self.cellByteSize(at: cellRaw))
+                    scanCellChildren(at: scanPtr, evacuateIfNursery, visitSv)
+                    scanPtr &+= size
+                }
+                if !tracedAny || oldPtr == prevOld { break }
+            }
         }
 
         // 4. Sweep nursery finalizers (promote surviving ones, finalize dead ones)
@@ -749,6 +829,26 @@ public final class HeapCage {
             scanPtr &+= size
         }
 
+        // Ephemeron fixpoint pass (WeakMap values whose keys survived)
+        if let traceEphemerons = onVisitEphemerons {
+            let resolveMajor: (UInt32) -> UInt32? = { [self] off in
+                if off >= oldToStart && off < oldToEnd { return off }
+                let hdr = base.advanced(by: Int(off)).load(as: ChCellHeader.self)
+                return (hdr.flags & UInt8(CH_FLAG_FORWARDED)) != 0 ? hdr.extra : nil
+            }
+            while true {
+                let prevTo = toPtr
+                let tracedAny = traceEphemerons(resolveMajor, visitValue)
+                while scanPtr < toPtr {
+                    let cellRaw = base.advanced(by: Int(scanPtr))
+                    let size = UInt32(Self.cellByteSize(at: cellRaw))
+                    scanCellChildren(at: scanPtr, evacuate, visitSv)
+                    scanPtr &+= size
+                }
+                if !tracedAny || toPtr == prevTo { break }
+            }
+        }
+
         // Sweep all finalizers (both nursery and old-gen)
         var survivingOldFinalizers: [UInt32] = []
         for off in nurseryFinalizers {
@@ -801,6 +901,14 @@ public final class HeapCage {
             let ab = raw.load(as: ChArrayBufferCell.self)
             if (header.flags & UInt8(CH_FLAG_DETACHED)) == 0 && ab.externalId != 0 {
                 detachExternalBuffer(id: ab.externalId)
+            }
+        case CH_CELL_JSI_HOST_OBJ:
+            onReleaseJsiHostObject?(header.extra)
+        case CH_CELL_NATIVE_STATE:
+            onReleaseNativeState?(header.extra)
+        case CH_CELL_NATIVE_FN:
+            if (header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
+                onReleaseJsiHostFunction?(header.extra)
             }
         default:
             break

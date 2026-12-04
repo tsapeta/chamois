@@ -270,6 +270,13 @@ public enum AOTEmitter {
                 }
                 out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
                 out += "        r\(a) = ch_f64_to_u64(\(exprFast));\n"
+                out += "    } else if (__builtin_expect(ch_is_cell(r\(b)) || ch_is_cell(r\(c)), 0)) {\n"
+                emitSpill()
+                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                emitReload()
+                emitCheckStatus("_st")
+                out += "        r\(a) = _out;\n"
                 out += "    } else {\n"
                 emitSpill()
                 out += "        double _l = 0.0, _r = 0.0;\n"
@@ -283,6 +290,13 @@ public enum AOTEmitter {
             case UInt32(CH_OP_NEG.rawValue):
                 out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
                 out += "        r\(a) = ch_f64_to_u64(-ch_u64_to_f64(r\(b)));\n"
+                out += "    } else if (__builtin_expect(ch_is_cell(r\(b)), 0)) {\n"
+                emitSpill()
+                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
+                emitReload()
+                emitCheckStatus("_st")
+                out += "        r\(a) = _out;\n"
                 out += "    } else {\n"
                 emitSpill()
                 out += "        double _l = 0.0;\n"
@@ -297,7 +311,14 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
                  UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue), UInt32(CH_OP_USHR.rawValue):
-                out += "    {\n"
+                out += "    if (__builtin_expect(ch_is_cell(r\(b)) || ch_is_cell(r\(c)), 0)) {\n"
+                emitSpill()
+                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                emitReload()
+                emitCheckStatus("_st")
+                out += "        r\(a) = _out;\n"
+                out += "    } else {\n"
                 out += "        double _l = 0.0, _r = 0.0;\n"
                 out += "        if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
                 out += "            _l = ch_u64_to_f64(r\(b)); _r = ch_u64_to_f64(r\(c));\n"
@@ -365,10 +386,14 @@ public enum AOTEmitter {
                 let fVal = inv ? "CH_ETAG_TRUE" : "CH_ETAG_FALSE"
                 out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
                 out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(fastOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
-                out += "    } else if (!ch_is_string(r\(b)) && !ch_is_string(r\(c))) {\n"
-                out += "        r\(a) = (r\(b) \(fastOp) r\(c)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
-                out += "    } else {\n"
+                out += "    } else if (r\(b) == r\(c)) {\n"
+                out += "        r\(a) = \(tVal);\n"
+                out += "    } else if (ch_is_string(r\(b)) && ch_is_string(r\(c))) {\n"
                 out += "        r\(a) = ch_str_eq_fast(cage, r\(b), r\(c)) ? \(tVal) : \(fVal);\n"
+                out += "    } else if (__builtin_expect(ch_is_cell(r\(b)) && ch_is_cell(r\(c)), 0)) {\n"
+                out += "        r\(a) = ch_bigint_eq_fast(cage, r\(b), r\(c)) ? \(tVal) : \(fVal);\n"
+                out += "    } else {\n"
+                out += "        r\(a) = \(fVal);\n"
                 out += "    }\n"
 
             case UInt32(CH_OP_JMP.rawValue):
@@ -669,6 +694,13 @@ public enum AOTEmitter {
             case UInt32(CH_OP_INC_REG.rawValue):
                 out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
                 out += "        r\(a) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(a)) + 1.0);\n"
+                out += "    } else if (ch_is_cell(r\(a))) {\n"
+                emitSpill()
+                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_INC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
+                emitReload()
+                emitCheckStatus("_st")
+                out += "        r\(a) = _out;\n"
                 out += "    } else {\n"
                 emitSpill()
                 out += "        double _n = 0.0; int32_t _st = vm->ops.toNumber(vm, r\(a), &_n);\n"
@@ -716,6 +748,42 @@ public enum AOTEmitter {
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
+                out += "    }\n"
+
+            case UInt32(CH_OP_BIT_NOT.rawValue):
+                out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
+                out += "        r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ch_u64_to_f64(r\(b)))));\n"
+                out += "    } else if (ch_is_cell(r\(b))) {\n"
+                emitSpill()
+                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_BIT_NOT, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
+                emitReload()
+                emitCheckStatus("_st")
+                out += "        r\(a) = _out;\n"
+                out += "    } else {\n"
+                emitSpill()
+                out += "        double _ln = 0.0; int32_t _st = vm->ops.toNumber(vm, r\(b), &_ln);\n"
+                emitReload()
+                emitCheckStatus("_st")
+                out += "        r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(_ln)));\n"
+                out += "    }\n"
+
+            case UInt32(CH_OP_DEC_REG.rawValue):
+                out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
+                out += "        r\(a) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(a)) - 1.0);\n"
+                out += "    } else if (ch_is_cell(r\(a))) {\n"
+                emitSpill()
+                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_DEC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
+                emitReload()
+                emitCheckStatus("_st")
+                out += "        r\(a) = _out;\n"
+                out += "    } else {\n"
+                emitSpill()
+                out += "        double _n = 0.0; int32_t _st = vm->ops.toNumber(vm, r\(a), &_n);\n"
+                emitReload()
+                emitCheckStatus("_st")
+                out += "        r\(a) = ch_f64_to_u64(_n - 1.0);\n"
                 out += "    }\n"
 
             default:

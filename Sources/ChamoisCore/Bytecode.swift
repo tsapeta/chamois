@@ -98,6 +98,7 @@ public struct BytecodeModule: Sendable {
                 }
             case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
                  UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_INC_REG.rawValue),
+                 UInt32(CH_OP_DEC_REG.rawValue),
                  UInt32(CH_OP_RET.rawValue), UInt32(CH_OP_THROW.rawValue),
                  UInt32(CH_OP_LOAD_ARGUMENTS.rawValue):
                 try checkReg(a)
@@ -107,7 +108,8 @@ public struct BytecodeModule: Sendable {
                     throw BytecodeVerifyError.stringOutOfBounds(fn.name, pc, bx)
                 }
             case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue),
-                 UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue),
+                 UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
+                 UInt32(CH_OP_GET_LENGTH.rawValue),
                  UInt32(CH_OP_ARRAY_PUSH.rawValue), UInt32(CH_OP_NEW_CELL.rawValue),
                  UInt32(CH_OP_LOAD_CELL.rawValue), UInt32(CH_OP_STORE_CELL.rawValue),
                  UInt32(CH_OP_TYPEOF.rawValue), UInt32(CH_OP_SET_PROTO.rawValue):
