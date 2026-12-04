@@ -359,7 +359,18 @@ extension JSVM {
                     let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
                     if UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY &&
                        (hdr.aux == UInt16(CH_TA_BIGINT64) || hdr.aux == UInt16(CH_TA_BIGUINT64)) {
-                        try vm.writeBigIntTypedArrayElement(obj, index: Int(kd), value: val)
+                        let mark = vm.pushTempRoot(obj)
+                        let vIdx = vm.pushTempRoot(val)
+                        defer { vm.popTempRoots(to: mark) }
+                        let bi = try vm.toBigIntThrowing(vm.tempRoot(at: vIdx))
+                        if vm.isTypedArrayImmutable(vm.tempRoot(at: mark)) {
+                            if strict {
+                                throw VMError.jsException("TypeError: Cannot assign to an element of a TypedArray backed by an immutable ArrayBuffer")
+                            }
+                            vm.syncToC()
+                            return CH_DISPATCH_OK
+                        }
+                        try vm.writeBigIntTypedArrayElement(vm.tempRoot(at: mark), index: Int(kd), value: bi)
                         vm.syncToC()
                         return CH_DISPATCH_OK
                     }

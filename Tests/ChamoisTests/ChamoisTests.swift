@@ -3038,4 +3038,92 @@ struct ChamoisTests {
         #expect(stressRes.asNumber == 800.0)
         #expect(stressVm.heap.minorGCs > 20)
     }
+
+    @Test("Phase 7: Number(BigInt), class static/builtin inheritance, DataView Float16, Uint8Array Base64/Hex, Immutable ArrayBuffer, and SharedArrayBuffer pass interpreter, major GC, AOT UBSan, and gcStress")
+    func testTypedArrayDataViewBase64HexSharedImmutablePhase7() throws {
+        let script = """
+            // 1. Number(BigInt) and new Number(BigInt)
+            if (Number(42n) !== 42 || Number(-9007199254740991n) !== -9007199254740991) throw "num-bigint";
+            if ((new Number(7n)).valueOf() !== 7) throw "new-num-bigint";
+
+            // 2. Class static inheritance & built-in subclassing (CH_CELL_CLOSURE & TypedArray proto)
+            class MyUint8 extends Uint8Array {}
+            if (MyUint8.BYTES_PER_ELEMENT !== 1 || Object.getPrototypeOf(MyUint8) !== Uint8Array) throw "ta-sub-static";
+            const mu = new MyUint8([10, 20, 30]);
+            if (!(mu instanceof MyUint8) || !(mu instanceof Uint8Array) || mu[1] !== 20) throw "ta-sub-inst";
+            if (Reflect.has(mu, "-0") || Reflect.has(mu, "-1") || Reflect.has(mu, "5")) throw "ta-has-oob";
+            if (Reflect.defineProperty(mu, "-1", { value: 1 }) !== false) throw "ta-def-oob";
+
+            // 3. DataView getFloat16 / setFloat16 & missing-arg NaN
+            const dvBuf = new ArrayBuffer(16);
+            const dv = new DataView(dvBuf);
+            dv.setFloat16(0, 1.5, true);
+            dv.setFloat16(2, -0.0, false);
+            if (dv.getFloat16(0, true) !== 1.5 || !Object.is(dv.getFloat16(2, false), -0.0)) throw "dv-f16";
+            dv.setFloat32(4);
+            dv.setFloat64(8);
+            if (!Number.isNaN(dv.getFloat32(4)) || !Number.isNaN(dv.getFloat64(8))) throw "dv-nan";
+
+            // 4. ES2025 Uint8Array Base64 & Hex
+            const b64 = Uint8Array.fromBase64("SGVsbG8=");
+            if (b64.length !== 5 || b64.toBase64() !== "SGVsbG8=") throw "u8-b64";
+            if (b64.toBase64({ omitPadding: true }) !== "SGVsbG8") throw "u8-b64-nopad";
+            const u8t = new Uint8Array(3);
+            const r1 = u8t.setFromBase64("SGVsbG8=");
+            if (r1.read !== 4 || r1.written !== 3 || u8t.toHex() !== "48656c") throw "u8-setb64-hex";
+            const fh = Uint8Array.fromHex("deadBEEF");
+            if (fh.length !== 4 || fh[0] !== 0xde || fh[3] !== 0xef || fh.toHex() !== "deadbeef") throw "u8-hex";
+            const emptyU8 = new Uint8Array(0);
+            if (emptyU8.toBase64() !== "" || emptyU8.toHex() !== "") throw "u8-empty";
+
+            // 5. Immutable ArrayBuffer (immutable, transferToImmutable, sliceToImmutable)
+            const ab = new ArrayBuffer(4);
+            new Uint8Array(ab).set([1, 2, 3, 4]);
+            const sliceImm = ab.sliceToImmutable(1, 3);
+            if (!sliceImm.immutable || sliceImm.byteLength !== 2 || new Uint8Array(sliceImm)[0] !== 2) throw "ab-slice-imm";
+            const imm = ab.transferToImmutable();
+            if (!ab.detached || !imm.immutable || imm.resizable || imm.byteLength !== 4) throw "ab-xfer-imm";
+            let threwImmDV = false;
+            try { new DataView(imm).setUint8(0, 9); } catch (e) { threwImmDV = (e instanceof TypeError); }
+            if (!threwImmDV) throw "dv-imm-write";
+            let threwImmTA = false;
+            try { new Uint8Array(imm).fill(9); } catch (e) { threwImmTA = (e instanceof TypeError); }
+            if (!threwImmTA) throw "ta-imm-fill";
+
+            // 6. SharedArrayBuffer (growable, grow, slice, ArrayBuffer rejection)
+            const sab = new SharedArrayBuffer(4, { maxByteLength: 8 });
+            if (!sab.growable || sab.byteLength !== 4 || sab.maxByteLength !== 8) throw "sab-props";
+            const sabView = new Uint8Array(sab);
+            sabView[0] = 77;
+            sab.grow(8);
+            if (sab.byteLength !== 8 || sabView.length !== 8 || sabView[0] !== 77) throw "sab-grow";
+            let threwABOnSAB = false;
+            try { Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(sab); } catch (e) { threwABOnSAB = (e instanceof TypeError); }
+            if (!threwABOnSAB) throw "ab-reject-sab";
+
+            900;
+            """
+
+        // 1. Interpreter + Major GC rooting check for sharedArrayBufferProto
+        let interpVm = JSVM()
+        let interpRes = try interpVm.evaluate(script)
+        #expect(interpRes.asNumber == 900.0)
+        try interpVm.collectMajorGC()
+        try interpVm.collectMajorGC()
+        let postGc = try interpVm.evaluate("new SharedArrayBuffer(4).byteLength + Uint8Array.fromHex('0a')[0]")
+        #expect(postGc.asNumber == 14.0)
+
+        // 2. Full C11 AOT with Clang UBSan
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        #expect(aotRes.asNumber == 900.0)
+        withExtendedLifetime(aotLib) {}
+
+        // 3. GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(script)
+        #expect(stressRes.asNumber == 900.0)
+        #expect(stressVm.heap.minorGCs > 20)
+    }
 }

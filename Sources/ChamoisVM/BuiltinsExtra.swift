@@ -101,6 +101,57 @@ extension JSVM {
             throw VMError.jsException("TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
         }
 
+        // ECMA-262 10.4.5.3 TypedArray.[[DefineOwnProperty]] exotic trap for canonical numeric indices
+        if let tPtr0 = tempRoot(at: mark).asPtr, !tPtr0.isNull,
+           tempRoot(at: mark).isObject,
+           UInt32(heap.rawPtr(tPtr0).load(as: ChCellHeader.self).kind) == CH_CELL_TYPED_ARRAY {
+            let numCheck = parseCanonicalNumericIndex(keyStr)
+            if numCheck.isNumeric {
+                // Read descriptor fields in spec order (ToPropertyDescriptor) before checking bounds
+                let reqEnum = hasEnum ? isTruthy(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("enumerable"))) : nil
+                let reqConfig = hasConfig ? isTruthy(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("configurable"))) : nil
+                let valIdxOpt = hasValue ? pushTempRoot(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("value"))) : nil
+                let reqWritable = hasWritable ? isTruthy(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("writable"))) : nil
+                if hasGet {
+                    let g = try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("get"))
+                    if !g.isUndefined && !isCallable(g) { throw VMError.jsException("TypeError: Getter must be a function") }
+                }
+                if hasSet {
+                    let s = try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("set"))
+                    if !s.isUndefined && !isCallable(s) { throw VMError.jsException("TypeError: Setter must be a function") }
+                }
+                func rejectTA() throws -> Bool {
+                    if throwOnReject {
+                        throw VMError.jsException("TypeError: Cannot define property \(keyStr) on TypedArray")
+                    }
+                    return false
+                }
+                guard let idx = numCheck.validIndex else { return try rejectTA() }
+                let curTA = tempRoot(at: mark)
+                let curPtr = curTA.asPtr!
+                let liveLen = Int(ch_typed_array_live_len(statePtr.pointee.cageBase, curPtr.raw))
+                guard idx < liveLen else { return try rejectTA() }
+                if reqConfig == false || reqEnum == false || hasGet || hasSet || reqWritable == false {
+                    return try rejectTA()
+                }
+                if isTypedArrayImmutable(curTA) {
+                    return try rejectTA()
+                }
+                if let valIdxOpt {
+                    let hdrNow = heap.rawPtr(curPtr).load(as: ChCellHeader.self)
+                    if hdrNow.aux == UInt16(CH_TA_BIGINT64) || hdrNow.aux == UInt16(CH_TA_BIGUINT64) {
+                        let bi = try toBigIntThrowing(tempRoot(at: valIdxOpt))
+                        try writeBigIntTypedArrayElement(tempRoot(at: mark), index: idx, value: bi)
+                    } else {
+                        let num = try toNumberThrowing(tempRoot(at: valIdxOpt))
+                        syncToC()
+                        _ = ch_set_elem_fast(statePtr, tempRoot(at: mark).raw, JSValue.number(Double(idx)).raw, JSValue.number(num).raw)
+                    }
+                }
+                return true
+            }
+        }
+
         if hasGet || hasSet {
             let getter = hasGet ? try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("get")) : .undefined
             let getIdx = pushTempRoot(getter)

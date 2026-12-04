@@ -225,6 +225,10 @@ typedef struct {
     uint32_t pad;
 } ChUpvalCell;
 
+/* ChArrayBufferCell.header.aux flags */
+#define CH_AB_AUX_SHARED       1u
+#define CH_AB_AUX_IMMUTABLE    2u
+
 /* header.extra = byteLen; flags may include CH_FLAG_DETACHED */
 typedef struct {
     ChCellHeader header;
@@ -1507,6 +1511,7 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
             ChArrayBufferCell ab;
             memcpy(&ab, cage + ta.buffer, sizeof(ab));
             if ((ab.header.flags & CH_FLAG_DETACHED) || ab.data == NULL) return 1;
+            if (__builtin_expect((ab.header.aux & CH_AB_AUX_IMMUTABLE) != 0, 0)) return 0;
             double d = ch_u64_to_f64(val);
             if (hdr.aux == CH_TA_UINT8) {
                 ab.data[ta.byteOffset + idx] = (uint8_t)ch_f64_to_i32(d);

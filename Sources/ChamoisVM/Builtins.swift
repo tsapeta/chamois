@@ -1870,11 +1870,23 @@ extension JSVM {
         }, name: "replace", length: 2), attrs: .builtinMethod)
 
         // 8. Number & Number.prototype
+        func toNumberForNumberCtor(_ vm: JSVM, _ val: JSValue) throws -> Double {
+            let mark = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: mark) }
+            var cur = vm.tempRoot(at: mark)
+            if cur.isObject || cur.isClosure {
+                cur = try vm.toPrimitiveThrowing(cur, hint: .number)
+            }
+            if vm.isBigIntValue(cur), let parts = vm.readBigIntParts(cur) {
+                return vm.bigIntToDouble(parts)
+            }
+            return try vm.toNumberThrowing(cur)
+        }
         let numCtor = try registerNativeFunction({ vm, _, args in
             if args.isEmpty { return .number(0.0) }
-            return .number(try vm.toNumberThrowing(args[0]))
+            return .number(try toNumberForNumberCtor(vm, args[0]))
         }, name: "Number", length: 1, isConstructor: true, constructor: { vm, _, args in
-            let n = args.isEmpty ? 0.0 : try vm.toNumberThrowing(args[0])
+            let n = args.isEmpty ? 0.0 : try toNumberForNumberCtor(vm, args[0])
             let objPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.numberProto)
             let mark = vm.pushTempRoot(.object(objPtr))
             defer { vm.popTempRoots(to: mark) }
@@ -3086,6 +3098,14 @@ extension JSVM {
         getOwnPropertyAttrs(obj, key: key) != nil
     }
 
+    @inline(__always)
+    func wrapProtoPtr(_ p: UInt32) -> JSValue {
+        guard p != 0 else { return .null }
+        let ptr = HeapPtr32(unchecked: p)
+        let kind = UInt32(heap.rawPtr(ptr).load(as: ChCellHeader.self).kind)
+        return kind == CH_CELL_CLOSURE ? .closure(ptr) : .object(ptr)
+    }
+
     func getPrototypeOfThrowing(_ val: JSValue) throws -> JSValue {
         if val.isCell {
             if isSymbolValue(val) { return .object(symbolProto) }
@@ -3095,33 +3115,45 @@ extension JSVM {
         if val.isString { return .object(stringProto) }
         if val.isNumber { return .object(numberProto) }
         if val.isBool { return .object(booleanProto) }
-        if val.isClosure { return .object(functionProto) }
+        if val.isClosure, let ptr = val.asPtr, !ptr.isNull {
+            let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
+            if cl.pad != 0 {
+                let p = heap.rawPtr(HeapPtr32(unchecked: cl.pad)).load(as: ChObjectCell.self).proto
+                return wrapProtoPtr(p)
+            }
+            return .object(functionProto)
+        }
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return .null }
         let raw = heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)
         switch UInt32(hdr.kind) {
         case CH_CELL_OBJECT:
-            let p = raw.load(as: ChObjectCell.self).proto
-            return p != 0 ? .object(HeapPtr32(unchecked: p)) : .null
+            return wrapProtoPtr(raw.load(as: ChObjectCell.self).proto)
         case CH_CELL_ARRAY:
-            let p = raw.load(as: ChArrayCell.self).proto
-            return p != 0 ? .object(HeapPtr32(unchecked: p)) : .null
+            return wrapProtoPtr(raw.load(as: ChArrayCell.self).proto)
         case CH_CELL_NATIVE_FN:
             if (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0, let custom = nativeFnCustomProto[hdr.extra] {
                 return custom
             }
             return .object(functionProto)
         case CH_CELL_HOST_OBJECT:
-            let p = raw.load(as: ChHostObjectCell.self).proto
-            return p != 0 ? .object(HeapPtr32(unchecked: p)) : .null
+            return wrapProtoPtr(raw.load(as: ChHostObjectCell.self).proto)
         case CH_CELL_JSI_HOST_OBJ:
-            let p = raw.load(as: ChJsiHostObjectCell.self).proto
-            return p != 0 ? .object(HeapPtr32(unchecked: p)) : .null
+            return wrapProtoPtr(raw.load(as: ChJsiHostObjectCell.self).proto)
         case CH_CELL_ARRAY_BUFFER:
-            return .object(arrayBufferProto)
+            if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr {
+                return wrapProtoPtr(heap.rawPtr(expPtr).load(as: ChObjectCell.self).proto)
+            }
+            return .object((hdr.aux & UInt16(CH_AB_AUX_SHARED)) != 0 ? sharedArrayBufferProto : arrayBufferProto)
         case CH_CELL_TYPED_ARRAY:
+            if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr {
+                return wrapProtoPtr(heap.rawPtr(expPtr).load(as: ChObjectCell.self).proto)
+            }
             return .object(typedArraySubProto(for: hdr.aux))
         case CH_CELL_DATA_VIEW:
+            if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr {
+                return wrapProtoPtr(heap.rawPtr(expPtr).load(as: ChObjectCell.self).proto)
+            }
             return .object(dataViewProto)
         case CH_CELL_PROXY:
             return try proxyGetPrototypeOf(proxy: val)
