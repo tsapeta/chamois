@@ -616,6 +616,40 @@ static inline uint64_t ch_unpack_sv(const uint8_t *cage, uint32_t sv) {
     }
 }
 
+/* Non-allocating SmallValue pack (zero vm->nurseryPtr mutation); returns 0 on non-SMI double. */
+static inline int ch_try_pack_sv_noalloc(uint64_t v, uint32_t *outSv) {
+    if (v < CH_FIRST_TAG_BITS) {
+        if (v == 0) {
+            *outSv = CH_STAG_SMI;
+            return 1;
+        }
+        double d = ch_u64_to_f64(v);
+        if (__builtin_expect(d >= -268435456.0 && d <= 268435455.0, 1)) {
+            int32_t i = (int32_t)d;
+            if (__builtin_expect((double)i == d && v != UINT64_C(0x8000000000000000), 1)) {
+                *outSv = ((uint32_t)i << 3) | CH_STAG_SMI;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    uint64_t ptag = v & CH_PTAG_MASK;
+    if (ptag == CH_PTAG_OBJECT)  { *outSv = ((uint32_t)v) | CH_STAG_OBJECT;  return 1; }
+    if (ptag == CH_PTAG_STRING)  { *outSv = ((uint32_t)v) | CH_STAG_STRING;  return 1; }
+    if (ptag == CH_PTAG_CLOSURE) { *outSv = ((uint32_t)v) | CH_STAG_CLOSURE; return 1; }
+    if (ptag == CH_PTAG_CELL)    { *outSv = ((uint32_t)v) | CH_STAG_CELL;    return 1; }
+    if ((v & CH_ETAG_MASK) == CH_ETAG_HOST_CAP) {
+        *outSv = (((uint32_t)v) << 3) | CH_STAG_HOST_CAP;
+        return 1;
+    }
+    if (v == CH_ETAG_UNDEFINED) { *outSv = CH_SV_UNDEFINED; return 1; }
+    if (v == CH_ETAG_NULL)      { *outSv = CH_SV_NULL;      return 1; }
+    if (v == CH_ETAG_FALSE)     { *outSv = CH_SV_FALSE;     return 1; }
+    if (v == CH_ETAG_TRUE)      { *outSv = CH_SV_TRUE;      return 1; }
+    *outSv = CH_SV_EMPTY;
+    return 1;
+}
+
 /* Fast pack without GC safepoint; returns 1 on success, 0 if boxed double needs slow path. */
 static inline int ch_try_pack_sv_fast(ChVmState *vm, uint64_t v, uint32_t *outSv) {
     if (v < CH_FIRST_TAG_BITS) {
@@ -676,7 +710,7 @@ static inline void ch_check_write_barrier(ChVmState *vm, uint32_t objOff, uint32
     }
 }
 
-static inline int ch_inline_truthy(ChVmState *vm, uint64_t v) {
+static inline int ch_inline_truthy_cage(const uint8_t *cage, uint64_t v) {
     if (v < CH_FIRST_TAG_BITS) {
         double d = ch_u64_to_f64(v);
         return d != 0.0 && !isnan(d);
@@ -689,10 +723,14 @@ static inline int ch_inline_truthy(ChVmState *vm, uint64_t v) {
     }
     if (ch_is_string(v)) {
         ChCellHeader hdr;
-        memcpy(&hdr, vm->cageBase + ch_as_ptr(v), sizeof(hdr));
+        memcpy(&hdr, cage + ch_as_ptr(v), sizeof(hdr));
         return hdr.extra != 0;
     }
     return 1;
+}
+
+static inline int ch_inline_truthy(ChVmState *vm, uint64_t v) {
+    return ch_inline_truthy_cage(vm->cageBase, v);
 }
 
 static inline int32_t ch_f64_to_i32(double d) {

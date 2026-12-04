@@ -439,7 +439,11 @@ enum FastLeaf {
                 out += "    { uint32_t _ac = 0;\n"
                 out += "      if (__builtin_expect(ch_pic_set_prop_fast(vm, vm->picEpoch, r\(a), r\(b), &ics[\(ins.extIC)], &_ac) != 1, 0)) \(bail) }\n"
             case UInt32(CH_OP_GET_UPVAL.rawValue):
-                out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = ch_unpack_sv(cage, _sv); }\n"
+                if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
+                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_unpack_sv(cage, _sv); }\n"
+                } else {
+                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = ch_unpack_sv(cage, _sv); }\n"
+                }
             case UInt32(CH_OP_LOAD_CELL.rawValue):
                 out += "    { uint32_t _sv; memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4); r\(a) = ch_unpack_sv(cage, _sv); }\n"
             case UInt32(CH_OP_GET_LENGTH.rawValue):

@@ -968,4 +968,119 @@ struct ChamoisTests {
         #expect(stressVal.asNumber == 200.0)
         #expect(stressVm.heap.minorGCs > 10)
     }
+
+    @Test("AllocLoopOpt (hoisted nursery/globals/shapes/upval cells, bailout rollback, re-entry) passes UBSan, small nursery, and GC stress")
+    func testAllocLoopOptBailoutAndReentry() throws {
+        let script = """
+            let last = null;
+            const parts = ["ab", "cd", "efg", "hi"];
+            const mixed = [1, 2, 3, "x"];
+
+            function benchObj0(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const o = {};
+                    if (o !== last) { s += 1; last = o; }
+                }
+                return s;
+            }
+
+            function benchObj4(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const o = { a: i, b: i + 1, c: i + 2, d: i + 3 };
+                    if (o !== last) { s += o.a + o.d - 3; last = o; }
+                }
+                return s;
+            }
+
+            function benchArr4(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const a = [i, i + 1, i + 2, i + 3];
+                    if (a !== last) { s += a[0] + a[3] - 3; last = a; }
+                }
+                return s;
+            }
+
+            function benchClosure(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const c = () => (i & 1);
+                    if (c !== last) { s += c(); last = c; }
+                }
+                return s;
+            }
+
+            function benchConcat(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const t = parts[i & 3] + parts[(i + 1) & 3];
+                    s += t.length - 3;
+                }
+                return s;
+            }
+
+            // Edge cases: live-out shadow register + mid-loop bailout on non-SMI element
+            function benchEdgeCases(n) {
+                let lastIdx = 0;
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    const o = { v: i & 7 };
+                    lastIdx = o.v;
+                    acc += o.v;
+                }
+                let mixedOut = "";
+                for (let i = 0; i < 8; i++) {
+                    const o = { k: i };
+                    mixedOut += mixed[i & 3];
+                    if (o !== last) last = o;
+                }
+                if (mixedOut !== "123x123x") throw "mixed:" + mixedOut;
+                return lastIdx * 100000 + acc;
+            }
+
+            // Warm PICs on first call, then run enough iterations to trigger dozens of nursery-full bailouts & re-entries
+            const w = benchObj0(4) + benchObj4(4) + benchArr4(4) + benchClosure(4) + benchConcat(4);
+            const r1 = benchObj0(4000);
+            const r2 = benchObj4(4000);
+            const r3 = benchArr4(4000);
+            const r4 = benchClosure(4000);
+            const r5 = benchConcat(4000);
+            const r6 = benchEdgeCases(2000);
+            w + r1 + r2 + r3 + r4 + r5 + r6;
+            """
+
+        // 1. Interpreter baseline
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script)
+
+        // 2. C11 AOT + UBSan with small 32 KB nursery -> forces 50+ nursery-full bailouts, minor GCs, and fast-loop re-entries!
+        let smallNurseryVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        let (aotVal, aotLib) = try smallNurseryVm.evaluateAOT(script, moduleName: "alloc_loop_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVal.asNumber == interpVal.asNumber)
+        #expect(smallNurseryVm.heap.minorGCs >= 15)
+
+        // 3. C11 AOT + UBSan with gcStress = true (exercises bailout-to-general-loop path on every allocation)
+        let stressVm = JSVM(nurseryBytes: 65_536, oldSemiSpaceBytes: 4_194_304)
+        stressVm.heap.gcStress = true
+        let smallStressScript = """
+            let last = null;
+            const parts = ["ab", "cd", "efg", "hi"];
+            let s = 0;
+            for (let i = 0; i < 64; i++) {
+                const o = { a: i, b: i + 1, c: i + 2, d: i + 3 };
+                const a = [i, i + 1, i + 2, i + 3];
+                const t = parts[i & 3] + parts[(i + 1) & 3];
+                if (o !== last) { s += o.a + a[3] + t.length; last = o; }
+            }
+            s;
+            """
+        let interpStress = try JSVM().evaluate(smallStressScript)
+        let (aotStress, aotStressLib) = try stressVm.evaluateAOT(smallStressScript, moduleName: "alloc_loop_stress", ubsan: true)
+        _ = aotStressLib
+        #expect(aotStress.asNumber == interpStress.asNumber)
+        #expect(stressVm.heap.minorGCs > 50)
+    }
 }

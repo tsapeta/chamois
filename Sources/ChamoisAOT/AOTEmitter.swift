@@ -168,6 +168,16 @@ public enum AOTEmitter {
         )
         // Detect fused object & array literal construction sequences (1 nursery bump, final shape/length directly)
         let fusedLiterals = detectFusedLiterals(insts: decodedInsts, labelPcs: &labelPcs)
+        // Detect allocating / global-accessing hot loops for zero-clobber LICM + unboxed int64 fast loop versioning
+        let allocLoops = AllocLoopOpt.detectLoops(
+            insts: decodedInsts,
+            consts: fn.consts,
+            fusedLiterals: fusedLiterals,
+            existingLoopPcs: Set(specializedLoops.keys),
+            inlineLeaves: inlineLeaves,
+            nregs: nregs,
+            labelPcs: &labelPcs
+        )
 
         // Emit each instruction
         var pc = 0
@@ -177,6 +187,8 @@ public enum AOTEmitter {
             }
             if let loop = specializedLoops[pc] {
                 LoopOpt.emitSpecializedLoop(loop, curFnId: fnId, prefix: prefix, into: &out)
+            } else if let aloop = allocLoops[pc] {
+                AllocLoopOpt.emitFastLoop(aloop, curFnId: fnId, nregs: nregs, prefix: prefix, into: &out)
             }
             if let fused = fusedLiterals[pc] {
                 emitFusedLiteral(fused, curFnId: fnId, into: &out)
@@ -833,13 +845,13 @@ public enum AOTEmitter {
 
     // MARK: - Fused Object & Array Literal Allocation
 
-    private struct FusedField {
+    struct FusedField {
         let compute: [DecodedInst]
         let valReg: Int
         let icIdx: UInt32 // unused for arrays
     }
 
-    private enum FusedLiteral {
+    enum FusedLiteral {
         case object(startPc: Int, endPc: Int, objReg: Int, inlineCap: Int, fields: [FusedField])
         case doubleArray(startPc: Int, endPc: Int, arrReg: Int, cap: Int, elems: [FusedField])
         case svArray(startPc: Int, endPc: Int, arrReg: Int, cap: Int, elems: [FusedField])
