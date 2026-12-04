@@ -1230,6 +1230,7 @@ extension JSVM {
                     numRegs: 5,
                     numParams: 1,
                     formalLength: 1,
+                    isNonConstructor: true,
                     numUpvalues: 2,
                     numICs: 0,
                     code: [
@@ -1248,6 +1249,7 @@ extension JSVM {
                     numRegs: 5,
                     numParams: 1,
                     formalLength: 1,
+                    isNonConstructor: true,
                     numUpvalues: 2,
                     numICs: 0,
                     code: [
@@ -1266,6 +1268,7 @@ extension JSVM {
                     numRegs: 2,
                     numParams: 1,
                     formalLength: 1,
+                    isNonConstructor: true,
                     numUpvalues: 1,
                     numICs: 0,
                     code: [
@@ -1281,6 +1284,7 @@ extension JSVM {
                     numRegs: 2,
                     numParams: 1,
                     formalLength: 1,
+                    isNonConstructor: true,
                     numUpvalues: 1,
                     numICs: 0,
                     code: [
@@ -1296,6 +1300,7 @@ extension JSVM {
                     numRegs: 5,
                     numParams: 1,
                     formalLength: 1,
+                    isNonConstructor: true,
                     numUpvalues: 3,
                     numICs: 0,
                     code: [
@@ -1314,6 +1319,7 @@ extension JSVM {
                     numRegs: 6,
                     numParams: 2,
                     formalLength: 2,
+                    isNonConstructor: true,
                     numUpvalues: 2,
                     numICs: 0,
                     code: [
@@ -1332,6 +1338,7 @@ extension JSVM {
                     numRegs: 6,
                     numParams: 1,
                     formalLength: 1,
+                    isNonConstructor: true,
                     numUpvalues: 4,
                     numICs: 0,
                     code: [

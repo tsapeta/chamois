@@ -115,6 +115,7 @@ public final class JSVM: GCRootVisitor {
     private var funcMetaPtr: UnsafeMutablePointer<ChFuncMeta>
     private var funcCount: Int = 0
     private var fnToModule: [LoadedModule] = []
+    private var fnClosureFlags: [UInt8] = []
     public private(set) var loadedModules: [LoadedModule] = []
 
     // Global atom table (property names & global identifiers).
@@ -1072,6 +1073,10 @@ public final class JSVM: GCRootVisitor {
             let idx = funcCount
             funcCount += 1
             fnToModule.append(loaded)
+            var cFlags: UInt8 = 0
+            if fn.isClassConstructor { cFlags |= UInt8(CH_FLAG_CLASS_CTOR) }
+            if fn.isNonConstructor { cFlags |= UInt8(CH_FLAG_NON_CTOR) }
+            fnClosureFlags.append(cFlags)
             funcMetaPtr[idx] = ChFuncMeta(
                 code: UnsafePointer(codeBufs[i].baseAddress),
                 ics: icBufs[i].baseAddress,
@@ -1085,7 +1090,10 @@ public final class JSVM: GCRootVisitor {
                 numRegs: fn.numRegs,
                 numParams: fn.numParams,
                 numUpvalues: fn.numUpvalues,
-                numIcs: fn.numICs
+                numIcs: fn.numICs,
+                closureFlags: cFlags,
+                pad0: 0,
+                pad1: 0
             )
         }
         statePtr.pointee.numFuncs = UInt32(funcCount)
@@ -1142,7 +1150,7 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
-    private func callLocked(_ callee: JSValue, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+    private func callLocked(_ callee: JSValue, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>, allowClassCtor: Bool = false) throws -> JSValue {
         #if DEBUG
         let maxSwiftCallDepth = 48
         #else
@@ -1173,6 +1181,9 @@ public final class JSVM: GCRootVisitor {
         }
         syncFromC()
         let hdr = heap.rawPtr(clPtr).load(as: ChCellHeader.self)
+        if !allowClassCtor && (hdr.flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 {
+            throw VMError.jsException("TypeError: Class constructor cannot be invoked without 'new'")
+        }
         let fnId = hdr.extra
         let fm = funcMetaPtr[Int(fnId)]
 
@@ -1293,9 +1304,10 @@ public final class JSVM: GCRootVisitor {
         let isOld = !heap.isInNursery(ptr.raw)
         let raw = heap.rawPtr(ptr)
         let cl = raw.assumingMemoryBound(to: ChClosureCell.self)
+        let extraFlags: UInt8 = Int(fnId) < fnClosureFlags.count ? fnClosureFlags[Int(fnId)] : 0
         cl.pointee.header = ChCellHeader(
             kind: UInt8(CH_CELL_CLOSURE),
-            flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | extraFlags,
             aux: numUpvals,
             extra: fnId
         )
@@ -2623,12 +2635,15 @@ public final class JSVM: GCRootVisitor {
             return try lookupProtoProperty(receiver: objVal, proto: booleanProto, atomId: atomId, receiverShape: nil, ic: nil)
         }
         if objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull {
+            let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
             let propName = atomName(atomId)
-            if propName == "prototype" {
+            if propName == "prototype" && (cl.header.flags & UInt8(CH_FLAG_NON_CTOR)) == 0 {
+                if cl.env == 0 && cl.pad != 0 && hasOwnProperty(.object(HeapPtr32(unchecked: cl.pad)), key: "prototype") {
+                    return try getPropertyThrowing(.object(HeapPtr32(unchecked: cl.pad)), atomId: atomId)
+                }
                 let protoPtr = try ensureClosurePrototype(objVal)
                 return .object(protoPtr)
             }
-            let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
             if cl.pad != 0 {
                 let pPtr = HeapPtr32(unchecked: cl.pad)
                 let pHdr = heap.rawPtr(pPtr).load(as: ChCellHeader.self)
@@ -3091,13 +3106,25 @@ public final class JSVM: GCRootVisitor {
             throw VMError.jsException("TypeError: Cannot set properties of \(objVal.isNull ? "null" : "undefined") (setting '\(atomName(atomId))')")
         }
         if objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull {
-            if atomName(atomId) == "prototype" {
-                guard let protoPtr = value.asPtr, !protoPtr.isNull else { return }
+            let clHdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            if atomName(atomId) == "prototype" && (clHdr.flags & UInt8(CH_FLAG_NON_CTOR)) == 0 {
+                if (clHdr.flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 {
+                    if strict {
+                        throw VMError.jsException("TypeError: Cannot assign to read only property 'prototype'")
+                    }
+                    return
+                }
+                if value.isObject, let protoPtr = value.asPtr, !protoPtr.isNull {
+                    let cl = heap.rawPtr(ptr).assumingMemoryBound(to: ChClosureCell.self)
+                    cl.pointee.env = protoPtr.raw
+                    heap.writeBarrier(container: ptr.raw, stored: .object(protoPtr))
+                    invalidatePICs()
+                    return
+                }
+                // Non-object `.prototype` (e.g. null / primitive): clear `env` and store on closure props object
                 let cl = heap.rawPtr(ptr).assumingMemoryBound(to: ChClosureCell.self)
-                cl.pointee.env = protoPtr.raw
-                heap.writeBarrier(container: ptr.raw, stored: .object(protoPtr))
+                cl.pointee.env = 0
                 invalidatePICs()
-                return
             }
             let mark = tempRoots.count
             let valIdx = pushTempRoot(value)
@@ -3708,6 +3735,86 @@ public final class JSVM: GCRootVisitor {
         try defineOwnProperty(objVal, atomId: internAtom(name), value: value, attrs: attrs)
     }
 
+    /// ES6 OrdinarySetWithOwnDescriptor / `[[Set]](P, V, Receiver)` supporting `super.x = v` and `Reflect.set`.
+    func setPropertyWithReceiver(target: JSValue, atomId: UInt32, value: JSValue, receiver: JSValue) throws -> Bool {
+        let mark = pushTempRoot(target)
+        let valIdx = pushTempRoot(value)
+        let recvIdx = pushTempRoot(receiver)
+        let curIdx = pushTempRoot(target)
+        defer { popTempRoots(to: mark) }
+
+        let keyStr = atomName(atomId)
+        var steps = 0
+        while steps < 256 {
+            steps += 1
+            let cur = tempRoot(at: curIdx)
+            if cur.isNull || cur.isUndefined { break }
+            if isProxyValue(cur) {
+                return try proxySet(proxy: cur, atomId: atomId, value: tempRoot(at: valIdx), receiver: tempRoot(at: recvIdx))
+            }
+            if let own = try getOwnPropertyDescriptorInfo(cur, key: keyStr) {
+                switch own {
+                case .accessor(_, let setter, _):
+                    if setter.isUndefined || setter.isNull {
+                        return false
+                    }
+                    let arg = tempRoot(at: valIdx)
+                    _ = try withUnsafePointer(to: arg) { ptr in
+                        try callLocked(setter, thisVal: tempRoot(at: recvIdx), args: UnsafeBufferPointer(start: ptr, count: 1))
+                    }
+                    return true
+                case .data(_, let attrs):
+                    if !attrs.contains(.writable) {
+                        return false
+                    }
+                    // Found writable data property on target/proto chain -> create/update own data prop on receiver
+                    break
+                }
+                break
+            }
+            let nextProto = try getPrototypeOfThrowing(tempRoot(at: curIdx))
+            if nextProto.isNull || nextProto.isUndefined { break }
+            tempRoots[curIdx] = nextProto
+        }
+
+        let recv = tempRoot(at: recvIdx)
+        guard recv.isObject || recv.isClosure else { return false }
+        if isProxyValue(recv) {
+            let descObj = try allocObjectCell(inlineCap: 4)
+            let dIdx = pushTempRoot(.object(descObj))
+            defer { popTempRoots(to: dIdx) }
+            let existing = try getOwnPropertyDescriptorInfo(tempRoot(at: recvIdx), key: keyStr)
+            if let existing {
+                switch existing {
+                case .accessor:
+                    return false
+                case .data(_, let attrs):
+                    if !attrs.contains(.writable) { return false }
+                    try setProperty(tempRoot(at: dIdx), atomId: internAtom("value"), value: tempRoot(at: valIdx))
+                }
+            } else {
+                try setProperty(tempRoot(at: dIdx), atomId: internAtom("value"), value: tempRoot(at: valIdx))
+                try setProperty(tempRoot(at: dIdx), atomId: internAtom("writable"), value: .bool(true))
+                try setProperty(tempRoot(at: dIdx), atomId: internAtom("enumerable"), value: .bool(true))
+                try setProperty(tempRoot(at: dIdx), atomId: internAtom("configurable"), value: .bool(true))
+            }
+            return try definePropertyWithDescriptor(target: tempRoot(at: recvIdx), key: keyStr, desc: tempRoot(at: dIdx), throwOnReject: false)
+        }
+        if let rOwn = try getOwnPropertyDescriptorInfo(recv, key: keyStr) {
+            switch rOwn {
+            case .accessor:
+                return false
+            case .data(_, let attrs):
+                if !attrs.contains(.writable) { return false }
+                try defineOwnProperty(tempRoot(at: recvIdx), atomId: atomId, value: tempRoot(at: valIdx), attrs: attrs)
+                return true
+            }
+        }
+        guard try isObjectExtensibleThrowing(tempRoot(at: recvIdx)) else { return false }
+        try defineOwnProperty(tempRoot(at: recvIdx), atomId: atomId, value: tempRoot(at: valIdx), attrs: [.writable, .enumerable, .configurable])
+        return true
+    }
+
     enum OwnPropertyInfo {
         case data(value: JSValue, attrs: PropAttrs)
         case accessor(get: JSValue, set: JSValue, attrs: PropAttrs)
@@ -3730,11 +3837,12 @@ public final class JSVM: GCRootVisitor {
             return nil
         }
         if obj.isClosure, let ptr = obj.asPtr, !ptr.isNull {
-            if key == "prototype" {
-                let protoPtr = try ensureClosurePrototype(obj)
-                return .data(value: .object(protoPtr), attrs: [.writable])
-            }
             let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
+            if key == "prototype" && (cl.header.flags & UInt8(CH_FLAG_NON_CTOR)) == 0 {
+                let protoPtr = try ensureClosurePrototype(obj)
+                let attrs: PropAttrs = (cl.header.flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 ? [] : [.writable]
+                return .data(value: .object(protoPtr), attrs: attrs)
+            }
             if cl.pad != 0 {
                 return try getOwnPropertyDescriptorInfo(.object(HeapPtr32(unchecked: cl.pad)), key: key)
             }
@@ -3894,8 +4002,10 @@ public final class JSVM: GCRootVisitor {
             return nil
         }
         if obj.isClosure, let ptr = obj.asPtr, !ptr.isNull {
-            if key == "prototype" { return [.writable] }
             let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
+            if key == "prototype" && (cl.header.flags & UInt8(CH_FLAG_NON_CTOR)) == 0 {
+                return (cl.header.flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 ? [] : [.writable]
+            }
             if cl.pad != 0 {
                 return getOwnPropertyAttrs(.object(HeapPtr32(unchecked: cl.pad)), key: key)
             }
@@ -4441,6 +4551,12 @@ public final class JSVM: GCRootVisitor {
     }
 
     func invokeNativeFunction(_ callee: JSValue, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+        if callee.isClosure, let ptr = callee.asPtr, !ptr.isNull {
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            if (hdr.flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 {
+                throw VMError.jsException("TypeError: Class constructor cannot be invoked without 'new'")
+            }
+        }
         guard callee.isObject, let ptr = callee.asPtr, !ptr.isNull else {
             throw VMError.jsException("TypeError: \(toDisplayString(callee)) is not a function")
         }
@@ -4473,7 +4589,10 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func isConstructorValue(_ val: JSValue) -> Bool {
-        if val.isClosure { return true }
+        if val.isClosure, let ptr = val.asPtr, !ptr.isNull {
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            return (hdr.flags & UInt8(CH_FLAG_NON_CTOR)) == 0
+        }
         if val.isObject, let ptr = val.asPtr, !ptr.isNull {
             let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
             if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
@@ -4504,8 +4623,8 @@ public final class JSVM: GCRootVisitor {
     private func deletePropertyLocked(_ objVal: JSValue, atomId: UInt32) throws -> Bool {
         if objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull {
             let propName = atomName(atomId)
-            if propName == "prototype" { return false }
             let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
+            if propName == "prototype" && (cl.header.flags & UInt8(CH_FLAG_NON_CTOR)) == 0 { return false }
             if cl.pad != 0 {
                 return try deletePropertyLocked(.object(HeapPtr32(unchecked: cl.pad)), atomId: atomId)
             }
@@ -5147,6 +5266,10 @@ public final class JSVM: GCRootVisitor {
             }
         }
         if callee.isClosure, let ptr = callee.asPtr, !ptr.isNull {
+            let cHdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            if (cHdr.flags & UInt8(CH_FLAG_NON_CTOR)) != 0 {
+                throw VMError.jsException("TypeError: Value is not a constructor")
+            }
             let rootMark = tempRoots.count
             let calleeIdx = pushTempRoot(callee)
             let ntIdx = newTarget.map { pushTempRoot($0) }
@@ -5169,7 +5292,9 @@ public final class JSVM: GCRootVisitor {
             let instIdx = pushTempRoot(.object(instancePtr))
 
             let argVals = argRoots.map { tempRoot(at: $0) }
-            let ret = try call(tempRoot(at: calleeIdx), thisVal: tempRoot(at: instIdx), args: argVals)
+            let ret = try argVals.withUnsafeBufferPointer { buf in
+                try callLocked(tempRoot(at: calleeIdx), thisVal: tempRoot(at: instIdx), args: buf, allowClassCtor: true)
+            }
             if ret.isObject || ret.isClosure {
                 return ret
             }

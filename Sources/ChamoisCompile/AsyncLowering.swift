@@ -547,12 +547,12 @@ enum AsyncLowering {
             case .debuggerStmt:
                 break
 
-            case .funcDecl(let name, let params, let fl, let rp, let body):
+            case .funcDecl(let name, let params, let fl, let rp, let body, let isNonCtor):
                 addHoistedVar(name)
                 emit(.expr(.assign(
                     .identifier(name),
                     .assign,
-                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false)
+                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNonCtor)
                 )))
 
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):

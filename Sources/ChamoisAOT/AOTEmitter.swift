@@ -71,7 +71,7 @@ public enum AOTEmitter {
 
         // Emit each compiled function
         for id in 0..<nf where compiled[id] {
-            emitFunction(module.functions[id], fnId: id, prefix: prefix, leafSpec: leafSpecs[id], inlineLeaves: activeInlineLeaves, into: &out)
+            emitFunction(module.functions[id], fnId: id, module: module, prefix: prefix, leafSpec: leafSpecs[id], inlineLeaves: activeInlineLeaves, into: &out)
         }
 
         // Emit dispatch table and exported ChAotModule descriptor
@@ -98,7 +98,7 @@ public enum AOTEmitter {
         return out
     }
 
-    private static func emitFunction(_ fn: FunctionBytecode, fnId: Int, prefix: String, leafSpec: NumericLeafSpec?, inlineLeaves: [InlineLeafSpec], into out: inout String) {
+    private static func emitFunction(_ fn: FunctionBytecode, fnId: Int, module: BytecodeModule, prefix: String, leafSpec: NumericLeafSpec?, inlineLeaves: [InlineLeafSpec], into out: inout String) {
         let nregs = Int(fn.numRegs)
         out += "/* JS function '\(fn.name)' (id=\(fnId), regs=\(nregs), params=\(fn.numParams)) */\n"
         out += "static int32_t \(prefix)_fn_\(fnId)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet) {\n"
@@ -167,7 +167,7 @@ public enum AOTEmitter {
             labelPcs: &labelPcs
         )
         // Detect fused object & array literal construction sequences (1 nursery bump, final shape/length directly)
-        let fusedLiterals = detectFusedLiterals(insts: decodedInsts, labelPcs: &labelPcs)
+        let fusedLiterals = detectFusedLiterals(insts: decodedInsts, module: module, labelPcs: &labelPcs)
         // Detect allocating / global-accessing hot loops for zero-clobber LICM + unboxed int64 fast loop versioning
         let allocLoops = AllocLoopOpt.detectLoops(
             insts: decodedInsts,
@@ -900,6 +900,9 @@ public enum AOTEmitter {
         out += "        if (__builtin_expect(ch_is_closure(_callee), 1)) {\n"
         out += "            uint32_t _clOff = ch_as_ptr(_callee);\n"
         out += "            ChCellHeader _hdr; memcpy(&_hdr, cage + _clOff, sizeof(_hdr));\n"
+        out += "            if (__builtin_expect((_hdr.flags & CH_FLAG_CLASS_CTOR) != 0, 0)) {\n"
+        out += "                _st = vm->ops.callNative(vm, _callee, _thisVal, &fregs[\(calleeReg + 1)], \(argc)u, &_ret);\n"
+        out += "            } else {\n"
         out += "            uint32_t _calleeFnId = _hdr.extra;\n"
         out += "            ChFuncMeta *_cfm = &vm->funcs[_calleeFnId];\n"
         out += "            ChCallFrame *_nxt = fp + 1;\n"
@@ -927,6 +930,7 @@ public enum AOTEmitter {
         out += "                _st = vm->ops.dispatchInterpreted(vm, _nxt, &_ret);\n"
         out += "            }\n"
         out += "            vm->fp = fp;\n"
+        out += "            }\n"
         out += "        } else {\n"
         out += "            _st = vm->ops.callNative(vm, _callee, _thisVal, &fregs[\(calleeReg + 1)], \(argc)u, &_ret);\n"
         out += "        }\n"
@@ -951,7 +955,7 @@ public enum AOTEmitter {
         case object(startPc: Int, endPc: Int, objReg: Int, inlineCap: Int, fields: [FusedField])
         case doubleArray(startPc: Int, endPc: Int, arrReg: Int, cap: Int, elems: [FusedField])
         case svArray(startPc: Int, endPc: Int, arrReg: Int, cap: Int, elems: [FusedField])
-        case closure(startPc: Int, endPc: Int, dstReg: Int, localFnId: Int, upvals: [(slot: Int, srcReg: Int)])
+        case closure(startPc: Int, endPc: Int, dstReg: Int, localFnId: Int, flags: UInt8, upvals: [(slot: Int, srcReg: Int)])
     }
 
     private static func isPureTempValOp(_ op: UInt32) -> Bool {
@@ -968,7 +972,7 @@ public enum AOTEmitter {
         }
     }
 
-    private static func detectFusedLiterals(insts: [DecodedInst], labelPcs: inout Set<Int>) -> [Int: FusedLiteral] {
+    private static func detectFusedLiterals(insts: [DecodedInst], module: BytecodeModule, labelPcs: inout Set<Int>) -> [Int: FusedLiteral] {
         var result: [Int: FusedLiteral] = [:]
         var i = 0
         while i < insts.count {
@@ -1050,8 +1054,12 @@ public enum AOTEmitter {
                     }
                 }
                 if !upvals.isEmpty {
+                    let targetFn = (localFnId >= 0 && localFnId < module.functions.count) ? module.functions[localFnId] : nil
+                    var clFlags: UInt8 = 0
+                    if targetFn?.isClassConstructor == true { clFlags |= UInt8(CH_FLAG_CLASS_CTOR) }
+                    if targetFn?.isNonConstructor == true { clFlags |= UInt8(CH_FLAG_NON_CTOR) }
                     labelPcs.insert(endPc)
-                    result[ins.pc] = .closure(startPc: ins.pc, endPc: endPc, dstReg: dstReg, localFnId: localFnId, upvals: upvals)
+                    result[ins.pc] = .closure(startPc: ins.pc, endPc: endPc, dstReg: dstReg, localFnId: localFnId, flags: clFlags, upvals: upvals)
                     i = j
                     continue
                 }
@@ -1249,7 +1257,7 @@ public enum AOTEmitter {
             out += "        goto L_pc_\(endPc);\n"
             out += "    } while (0);\n"
 
-        case .closure(let startPc, let endPc, let dstReg, let localFnId, let upvals):
+        case .closure(let startPc, let endPc, let dstReg, let localFnId, let clFlags, let upvals):
             let nuv = upvals.count
             out += "    /* Fused closure allocation (\(nuv) upvalues) @pc \(startPc) -> \(endPc) */\n"
             out += "    do {\n"
@@ -1268,7 +1276,7 @@ public enum AOTEmitter {
             out += "        uint32_t _next = _off + _sz;\n"
             out += "        if (__builtin_expect(_next > vm->nurseryEnd, 0)) { vm->nurseryPtr = _savedN; break; }\n"
             out += "        vm->nurseryPtr = _next;\n"
-            out += "        ChClosureCell _cl = { { CH_CELL_CLOSURE, 0, \(nuv)u, _gfn }, 0, 0 };\n"
+            out += "        ChClosureCell _cl = { { CH_CELL_CLOSURE, \(clFlags)u, \(nuv)u, _gfn }, 0, 0 };\n"
             out += "        memcpy(cage + _off, &_cl, sizeof(_cl));\n"
             out += "        memcpy(cage + _off + sizeof(ChClosureCell), _usvs, \(nuv * 4)u);\n"
             out += "        r\(dstReg) = CH_PTAG_CLOSURE | (uint64_t)_off;\n"

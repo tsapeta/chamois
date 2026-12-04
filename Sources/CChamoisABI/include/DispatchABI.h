@@ -105,6 +105,8 @@ extern "C" {
 #define CH_FLAG_ARRAY_HAS_PROPS 0x80u /* on CH_CELL_ARRAY only (has lazy expando/accessors) */
 #define CH_FLAG_AB_RESIZABLE   0x80u /* on CH_CELL_ARRAY_BUFFER only */
 #define CH_FLAG_VIEW_AUTO_LEN  0x80u /* on CH_CELL_TYPED_ARRAY / CH_CELL_DATA_VIEW only */
+#define CH_FLAG_CLASS_CTOR     0x40u /* on CH_CELL_CLOSURE only */
+#define CH_FLAG_NON_CTOR       0x80u /* on CH_CELL_CLOSURE only */
 
 /* ElementsKind for ArrayCell.header.aux */
 #define CH_ELEM_PACKED_DOUBLE  0u
@@ -490,6 +492,9 @@ typedef struct {
     uint16_t numParams;
     uint16_t numUpvalues;
     uint16_t numIcs;
+    uint8_t closureFlags;
+    uint8_t pad0;
+    uint16_t pad1;
 } ChFuncMeta;
 
 typedef struct {
@@ -1687,7 +1692,7 @@ static inline int ch_new_closure_fast(ChVmState *vm, uint32_t fnId, uint64_t *ou
     if (__builtin_expect(next > vm->nurseryEnd, 0)) return 0;
     vm->nurseryPtr = next;
     uint8_t *dst = vm->cageBase + off;
-    ChClosureCell cl = { { CH_CELL_CLOSURE, 0, nuv, fnId }, 0, 0 };
+    ChClosureCell cl = { { CH_CELL_CLOSURE, vm->funcs[fnId].closureFlags, nuv, fnId }, 0, 0 };
     memcpy(dst, &cl, sizeof(cl));
     uint32_t undefSv = CH_SV_UNDEFINED;
     for (uint32_t i = 0; i < nuv; i++) {

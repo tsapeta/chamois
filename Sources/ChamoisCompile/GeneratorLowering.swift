@@ -64,7 +64,11 @@ enum GeneratorLowering {
             return containsSuspend(stmts: tb)
                 || (cb.map { containsSuspend(stmts: $0) } ?? false)
                 || (fb.map { containsSuspend(stmts: $0) } ?? false)
-        case .breakStmt, .continueStmt, .debuggerStmt, .funcDecl, .classDecl:
+        case .classDecl(_, let sc, _, let methods, let fields, _):
+            if let sc, containsSuspend(expr: sc) { return true }
+            if methods.contains(where: { $0.keyExpr.map { containsSuspend(expr: $0) } ?? false }) { return true }
+            return fields.contains(where: { $0.keyExpr.map { containsSuspend(expr: $0) } ?? false })
+        case .breakStmt, .continueStmt, .debuggerStmt, .funcDecl:
             return false
         }
     }
@@ -75,8 +79,12 @@ enum GeneratorLowering {
             return true
         case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .identifier, .superMember:
             return false
-        case .functionExpr, .classExpr:
+        case .functionExpr:
             return false
+        case .classExpr(_, let sc, _, let methods, let fields, _):
+            if let sc, containsSuspend(expr: sc) { return true }
+            if methods.contains(where: { $0.keyExpr.map { containsSuspend(expr: $0) } ?? false }) { return true }
+            return fields.contains(where: { $0.keyExpr.map { containsSuspend(expr: $0) } ?? false })
         case .array(let elems), .sequence(let elems), .superCall(let elems):
             return elems.contains { containsSuspend(expr: $0) }
         case .object(let pairs):
@@ -364,12 +372,12 @@ enum GeneratorLowering {
             // Hoist function declarations inside generator body (ES6 hoisting inside generator block)
             var hoistedFns: [Stmt] = []
             for s in body {
-                if case .funcDecl(let name, let params, let fl, let rp, let fbody) = s {
+                if case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor) = s {
                     addHoistedVar(name)
                     hoistedFns.append(.expr(.assign(
                         .identifier(name),
                         .assign,
-                        .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false)
+                        .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor)
                     )))
                 }
             }
@@ -781,22 +789,67 @@ enum GeneratorLowering {
             case .debuggerStmt:
                 break
 
-            case .funcDecl(let name, let params, let fl, let rp, let fbody):
+            case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor):
                 let targetName = declareLocal(kind: .varKind, name: name)
                 emit(.expr(.assign(
                     .identifier(targetName),
                     .assign,
-                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false)
+                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor)
                 )))
 
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):
                 let targetName = declareLocal(kind: .letKind, name: name)
-                emit(.expr(.assign(
-                    .identifier(targetName),
-                    .assign,
-                    .classExpr(name: name, superClass: sc.map { lowerExpr($0) }, constructor: ctor, methods: methods, fields: fields, staticBlocks: sb)
-                )))
+                let loweredCls = lowerClassExpr(name: name, superClass: sc, ctor: ctor, methods: methods, fields: fields, sb: sb)
+                emit(.expr(.assign(.identifier(targetName), .assign, loweredCls)))
             }
+        }
+
+        private mutating func lowerClassExpr(
+            name: String?,
+            superClass: Expr?,
+            ctor: ClassMethod?,
+            methods: [ClassMethod],
+            fields: [ClassField],
+            sb: [[Stmt]]
+        ) -> Expr {
+            var loweredSc: Expr? = nil
+            if let sc = superClass {
+                let v = lowerExpr(sc)
+                let t = freshTemp()
+                emit(.expr(.assign(.identifier(t), .assign, v)))
+                loweredSc = .identifier(t)
+            }
+            let loweredMethods: [ClassMethod] = methods.map { m in
+                guard let ke = m.keyExpr else { return m }
+                let lv = lowerExpr(ke)
+                let kt = freshTemp()
+                emit(.expr(.assign(.identifier(kt), .assign, lv)))
+                return ClassMethod(
+                    name: m.name,
+                    keyExpr: .identifier(kt),
+                    isPrivate: m.isPrivate,
+                    kind: m.kind,
+                    params: m.params,
+                    formalLength: m.formalLength,
+                    restParam: m.restParam,
+                    body: m.body,
+                    isStatic: m.isStatic
+                )
+            }
+            let loweredFields: [ClassField] = fields.map { f in
+                guard let ke = f.keyExpr else { return f }
+                let lv = lowerExpr(ke)
+                let kt = freshTemp()
+                emit(.expr(.assign(.identifier(kt), .assign, lv)))
+                return ClassField(
+                    name: f.name,
+                    keyExpr: .identifier(kt),
+                    isPrivate: f.isPrivate,
+                    isStatic: f.isStatic,
+                    initExpr: f.initExpr
+                )
+            }
+            return .classExpr(name: name, superClass: loweredSc, constructor: ctor, methods: loweredMethods, fields: loweredFields, staticBlocks: sb)
         }
 
         private mutating func closeIterators(from minIdx: Int) {
@@ -1347,6 +1400,9 @@ enum GeneratorLowering {
                     }
                 }
                 return out.first ?? .undefined
+
+            case .classExpr(let name, let sc, let ctor, let methods, let fields, let sb):
+                return lowerClassExpr(name: name, superClass: sc, ctor: ctor, methods: methods, fields: fields, sb: sb)
 
             default:
                 return rewriteExpr(expr)

@@ -86,7 +86,7 @@ enum TestOutcome: Sendable {
 func runSingleTest(
     path: String,
     relPath: String,
-    harnessCache: [String: String],
+    compiledHarness: [String: BytecodeModule],
     useAOT: Bool,
     fuelLimit: Int64
 ) -> TestOutcome {
@@ -101,27 +101,13 @@ func runSingleTest(
         return .skip("async")
     }
 
-    var combined = ""
-    if !meta.flags.contains("raw") {
-        if let sta = harnessCache["sta.js"] { combined += sta + "\n" }
-        if let assertJs = harnessCache["assert.js"] { combined += assertJs + "\n" }
-        for inc in meta.includes {
-            if inc == "sta.js" || inc == "assert.js" { continue }
-            if let h = harnessCache[inc] {
-                combined += h + "\n"
-            } else {
-                return .fail("Missing harness file: \(inc)")
-            }
-        }
-    }
-    combined += src
-
+    let testSource = meta.flags.contains("onlyStrict") ? "\"use strict\";\n" + src : src
     let expectParseError = (meta.negativePhase == "parse" || meta.negativePhase == "early")
     let expectRuntimeError = (meta.negativePhase == "runtime")
 
     let bc: BytecodeModule
     do {
-        bc = try JSCompiler.compile(combined, moduleName: relPath)
+        bc = try JSCompiler.compile(testSource, moduleName: relPath)
     } catch {
         if expectParseError {
             return .pass
@@ -137,6 +123,25 @@ func runSingleTest(
     vm.setFuelBudget(fuelLimit)
 
     do {
+        if !meta.flags.contains("raw") {
+            if let staMod = compiledHarness["sta.js"] {
+                let l = try vm.loadModule(staMod)
+                _ = try vm.run(l)
+            }
+            if let assertMod = compiledHarness["assert.js"] {
+                let l = try vm.loadModule(assertMod)
+                _ = try vm.run(l)
+            }
+            for inc in meta.includes {
+                if inc == "sta.js" || inc == "assert.js" { continue }
+                if let hMod = compiledHarness[inc] {
+                    let l = try vm.loadModule(hMod)
+                    _ = try vm.run(l)
+                } else {
+                    return .fail("Missing harness file: \(inc)")
+                }
+            }
+        }
         let loaded = try vm.loadModule(bc)
         if useAOT {
             let sym = "t262_" + String(abs(relPath.hashValue))
@@ -233,18 +238,19 @@ guard fm.fileExists(atPath: harnessDir) else {
     exit(1)
 }
 
-var harnessCache: [String: String] = [:]
+var compiledHarness: [String: BytecodeModule] = [:]
 if let hFiles = try? fm.contentsOfDirectory(atPath: harnessDir) {
     for f in hFiles where f.hasSuffix(".js") {
         let p = (harnessDir as NSString).appendingPathComponent(f)
-        if let txt = try? String(contentsOfFile: p, encoding: .utf8) {
-            harnessCache[f] = txt
+        if let txt = try? String(contentsOfFile: p, encoding: .utf8),
+           let mod = try? JSCompiler.compile(txt, moduleName: "harness/\(f)") {
+            compiledHarness[f] = mod
         }
     }
 }
 
 let testBase = (test262Root as NSString).appendingPathComponent("test")
-let finalHarness = harnessCache
+let finalHarness = compiledHarness
 let finalUseAOT = useAOT
 let finalFuel = fuelLimit
 
@@ -288,7 +294,7 @@ for suite in suites {
         outBuf.ptr[i] = runSingleTest(
             path: snapshotFiles[i].full,
             relPath: snapshotFiles[i].rel,
-            harnessCache: finalHarness,
+            compiledHarness: finalHarness,
             useAOT: finalUseAOT,
             fuelLimit: finalFuel
         )

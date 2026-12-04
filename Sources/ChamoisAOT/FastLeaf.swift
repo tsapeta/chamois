@@ -27,6 +27,7 @@ struct InlineLeafSpec {
 
 enum FastLeaf {
     static func analyze(fn: FunctionBytecode, fnId: Int, atoms: [String]) -> NumericLeafSpec? {
+        guard !fn.isClassConstructor else { return nil }
         guard fn.numParams >= 1 && fn.numParams <= 4 && fn.numUpvalues == 0 && fn.numRegs <= 24 else {
             return nil
         }
@@ -189,6 +190,7 @@ enum FastLeaf {
     // MARK: - Speculative Inlined Fast-Leaf Functions (`always_inline`, zero-frame, zero-spill)
 
     static func analyzeInlineLeaf(fn: FunctionBytecode, fnId: Int) -> InlineLeafSpec? {
+        guard !fn.isClassConstructor else { return nil }
         guard fn.numParams <= 4 && fn.numRegs <= 16 else { return nil }
         let insts = decodeInstructions(fn.code)
         guard !insts.isEmpty && insts.count <= 48 else { return nil }

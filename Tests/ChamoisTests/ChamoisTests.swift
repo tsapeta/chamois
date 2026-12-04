@@ -2453,4 +2453,237 @@ struct ChamoisTests {
         #expect(try runAndDrain(stressVm, aot: false) == 500.0)
         #expect(stressVm.heap.minorGCs > 10)
     }
+
+    @Test("Early SyntaxErrors, strict mode, TDZ, class/non-ctor flags, object super, and single-eval compound ops pass interpreter, AOT UBSan, and GC stress")
+    func testEarlySyntaxErrorsStrictModeTDZAndSuperConformance() throws {
+        // 1. Parser / compiler early SyntaxErrors
+        let invalidSources: [String] = [
+            "function f(a = 1) { 'use strict'; }",
+            "function f(a, a, b = 1) {}",
+            "function f(a, a) { 'use strict'; }",
+            "function f([a, a]) {}",
+            "const f = (a = 1) => { 'use strict'; };",
+            "if (true) let x = 1;",
+            "if (true) const x = 1;",
+            "if (true) class C {}",
+            "if (true) function* g() {}",
+            "if (true) async function f() {}",
+            "'use strict'; if (true) function f() {}",
+            "while (false) function f() {}",
+            "for (;;) l: function f() {}",
+            "do l: function f() {} while (false);",
+            "switch (1) { case 1: let x = 1; case 2: let x = 2; }",
+            "switch (1) { case 1: let x = 1; case 2: var x = 2; }",
+            "for (let x = 0; x < 1; x++) { var x = 2; }",
+            "for (let x of []) { var x; }",
+            "try {} catch ({ a }) { var a; }",
+            "{ let a = 1; var a = 2; }",
+            "function f(a) { let a = 1; }",
+            "\\u0061sync function f() {}",
+            "class C { \\u0061sync m() {} }",
+            "async function f() { let\n await 0; }",
+            "async function f(a = await 1) {}",
+            "function* g(a = yield 1) {}",
+            "let [...a,] = [];",
+            "let {...a,} = {};",
+            "([...a,] = []);",
+            "({...a,} = {});",
+            "([a]) = [1];",
+            "({a}) = {a: 1};",
+            "let o = { a = 1 };",
+            "({ a = { b = 2 } } = {});",
+            "break;",
+            "continue;",
+            "l: { continue l; }",
+            "l: l: while (false) {}",
+            "'use strict'; delete x;",
+            "'use strict'; var eval = 1;",
+            "'use strict'; function f(arguments) {}",
+            "class C { constructor() { super(); } }",
+            "class C extends Object { m() { super(); } }",
+            "function f() { return super.x; }",
+            "class C { a = arguments; }",
+            "class C { static { arguments; } }",
+            "class C { static { return; } }",
+            "class C extends (class { m() { this.#x; } }) { #x; }",
+            "for (async of []) {}",
+            "for (1 in {}) {}",
+            "let x = 1 let y = 2",
+        ]
+        for bad in invalidSources {
+            #expect(throws: CompileError.self, "Expected early SyntaxError for: \(bad)") {
+                _ = try JSCompiler.compile(bad)
+            }
+        }
+
+        // 2. Runtime semantics: interpreter + AOT UBSan + gcStress
+        let script = """
+            // Class constructor requires new; non-constructors reject new and omit .prototype
+            class Base {
+                constructor(v) { this.v = v; }
+                method() { return this.v; }
+                get val() { return this.v * 2; }
+                *gen() { yield this.v; }
+                async afn() { return this.v; }
+            }
+            let threw = 0;
+            try { Base(1); } catch (e) { if (e instanceof TypeError) threw++; }
+            const b = new Base(10);
+            const arrow = (x) => x + 1;
+            const obj = { m() { return 1; }, get g() { return 2; } };
+            const nonCtors = [arrow, b.method, obj.m, Base.prototype.gen, Base.prototype.afn];
+            for (const fn of nonCtors) {
+                if ("prototype" in fn && fn !== Base.prototype.gen) throw "nonctor-has-proto";
+                try { new fn(); } catch (e) { if (e instanceof TypeError) threw++; }
+            }
+            if (threw !== 6) throw "ctor-flags:" + threw;
+            const protoDesc = Object.getOwnPropertyDescriptor(Base, "prototype");
+            if (protoDesc.writable !== false) throw "class-proto-writable";
+
+            // Class extends validation + extends null + derived arrow super()
+            let extErrs = 0;
+            try { class E1 extends 42 {} } catch (e) { if (e instanceof TypeError) extErrs++; }
+            try { class E2 extends (() => {}) {} } catch (e) { if (e instanceof TypeError) extErrs++; }
+            if (extErrs !== 2) throw "extends-errs:" + extErrs;
+            class NullSub extends null {
+                constructor() { return Object.create(new.target.prototype); }
+            }
+            if (Object.getPrototypeOf(NullSub.prototype) !== null) throw "extends-null-proto";
+            if (!(new NullSub() instanceof NullSub)) throw "extends-null-inst";
+
+            class DerivedArrow extends Base {
+                constructor(v) {
+                    const init = () => super(v + 5);
+                    init();
+                    this.extra = this.v * 3;
+                }
+            }
+            const da = new DerivedArrow(7);
+            if (da.v !== 12 || da.extra !== 36) throw "derived-arrow-super:" + da.v + ":" + da.extra;
+
+            // Object literal super.prop, super.x = v (invoking proto setter without recursion), delete super.x, Reflect.set receiver
+            const superProto = {
+                _x: 0,
+                baseVal: 41,
+                get x() { return this._x; },
+                set x(v) { this._x = v * 10; },
+                getBase() { return this.baseVal + 1; }
+            };
+            const superObj = {
+                _x: 0,
+                set x(v) { super.x = v; },
+                get x() { return super.x; },
+                readSuper() { return super.getBase(); },
+                delSuper() { delete super.baseVal; }
+            };
+            Object.setPrototypeOf(superObj, superProto);
+            superObj.x = 3;
+            if (superObj._x !== 30 || superProto._x !== 0 || superObj.x !== 30) throw "obj-super-set";
+            if (superObj.readSuper() !== 42) throw "obj-super-get";
+            let delSuperErr = false;
+            try { superObj.delSuper(); } catch (e) { delSuperErr = e instanceof ReferenceError; }
+            if (!delSuperErr) throw "del-super-err";
+            const recvTarget = { _x: 0 };
+            if (!Reflect.set(superProto, "x", 9, recvTarget) || recvTarget._x !== 90 || superProto._x !== 0) {
+                throw "reflect-set-receiver";
+            }
+
+            // Single evaluation of obj and ToPropertyKey(idx) in compound/update + LHS-before-RHS in simple assign
+            let objEval = 0, keyEval = 0;
+            const box = { k: 10 };
+            const getBox = () => { objEval++; return box; };
+            const keyObj = { toString() { keyEval++; return "k"; } };
+            getBox()[keyObj] += 5;
+            if (box.k !== 15 || objEval !== 1 || keyEval !== 1) throw "compound-once:" + box.k + ":" + objEval + ":" + keyEval;
+            getBox()[keyObj]++;
+            if (box.k !== 16 || objEval !== 2 || keyEval !== 2) throw "update-once:" + box.k + ":" + objEval + ":" + keyEval;
+            getBox()[keyObj] &&= 20;
+            if (box.k !== 20 || objEval !== 3 || keyEval !== 3) throw "logical-once:" + box.k + ":" + objEval + ":" + keyEval;
+            let orderLog = "";
+            const targetA = { p: 0 };
+            const getLhs = () => { orderLog += "L"; return targetA; };
+            const getRhs = () => { orderLog += "R"; return 77; };
+            getLhs().p = getRhs();
+            if (orderLog !== "LR" || targetA.p !== 77) throw "assign-order:" + orderLog;
+
+            // Object destructuring RequireObjectCoercible + computed rest exclusion
+            let reqErrs = 0;
+            try { ({} = null); } catch (e) { if (e instanceof TypeError) reqErrs++; }
+            try { let {} = undefined; } catch (e) { if (e instanceof TypeError) reqErrs++; }
+            if (reqErrs !== 2) throw "require-obj:" + reqErrs;
+            let restOut;
+            const dynKey = "b";
+            ({ [dynKey]: _, ...restOut } = { a: 1, b: 2, c: 3 });
+            if (restOut.a !== 1 || "b" in restOut || restOut.c !== 3) throw "computed-rest";
+
+            // Parameter TDZ, block/top-level/for TDZ, and forward-captured let
+            function tdzParam(a = b, b = 1) { return a + b; }
+            let tdzHits = 0;
+            if (tdzParam(5, 6) !== 11) throw "tdz-param-ok";
+            try { tdzParam(); } catch (e) { if (e instanceof ReferenceError) tdzHits++; }
+            function tdzSelf(a = a) { return a; }
+            try { tdzSelf(); } catch (e) { if (e instanceof ReferenceError) tdzHits++; }
+            try {
+                let outer = "out";
+                {
+                    void outer;
+                    let outer = "in";
+                }
+            } catch (e) { if (e instanceof ReferenceError) tdzHits++; }
+            try {
+                for (let x of [x]) {}
+            } catch (e) { if (e instanceof ReferenceError) tdzHits++; }
+            try {
+                class SelfExt extends SelfExt {}
+            } catch (e) { if (e instanceof ReferenceError) tdzHits++; }
+            if (tdzHits !== 5) throw "tdz-hits:" + tdzHits;
+
+            // Forward-captured lexical binding in hoisted function & arrow
+            function forwardCapture() {
+                function readLater() { return secret; }
+                const readArrow = () => secret + 1;
+                let secret = 99;
+                return readLater() + readArrow();
+            }
+            if (forwardCapture() !== 199) throw "forward-capture";
+
+            // Sloppy-mode single-statement `let` ASI
+            var let = 5;
+            for (; false; ) let
+            let = 6;
+            if (let !== 6) throw "sloppy-let-asi";
+
+            // Class computed property yield in generator
+            function* genCls() {
+                class G {
+                    [yield "key"]() { return 88; }
+                }
+                return new G().dyn();
+            }
+            const gi = genCls();
+            if (gi.next().value !== "key") throw "gen-cls-1";
+            if (gi.next("dyn").value !== 88) throw "gen-cls-2";
+
+            // Nested IIFEs
+            const deepRes = (function(){return (function(){return (function(){return (function(){
+                return 777;
+            })()})()})()})();
+            if (deepRes !== 777) throw "deep-iife";
+
+            600;
+            """
+
+        let interpRes = try JSVM().evaluate(script)
+        #expect(interpRes.asNumber == 600.0)
+
+        let (aotRes, aotLib) = try JSVM().evaluateAOT(script, ubsan: true)
+        withExtendedLifetime(aotLib) {}
+        #expect(aotRes.asNumber == 600.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(script)
+        #expect(stressRes.asNumber == 600.0)
+        #expect(stressVm.heap.minorGCs > 10)
+    }
 }

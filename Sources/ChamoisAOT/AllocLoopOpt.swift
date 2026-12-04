@@ -113,7 +113,7 @@ enum AllocLoopOpt {
                     case .object(_, let ep, _, _, _): endPc = ep
                     case .doubleArray(_, let ep, _, _, _): endPc = ep
                     case .svArray(_, let ep, _, _, _): endPc = ep
-                    case .closure(_, let ep, _, _, _): endPc = ep
+                    case .closure(_, let ep, _, _, _, _): endPc = ep
                     }
                     // Skip all instructions covered by the fused literal
                     while k < jmpIdx && insts[k].pc < endPc { k += 1 }
@@ -248,7 +248,7 @@ enum AllocLoopOpt {
                             }
                             allRead.insert(e.valReg)
                         }
-                    case .closure(_, _, let dstReg, _, let upvals):
+                    case .closure(_, _, let dstReg, _, _, let upvals):
                         allWritten.insert(dstReg)
                         for u in upvals { allRead.insert(u.srcReg) }
                     }
@@ -507,7 +507,7 @@ enum AllocLoopOpt {
                      .svArray(_, _, let arrReg, _, let elems):
                     disqualified.insert(arrReg)
                     for e in elems { for ci in e.compute { disqualified.insert(ci.a) } }
-                case .closure(_, _, let dstReg, _, _):
+                case .closure(_, _, let dstReg, _, _, _):
                     disqualified.insert(dstReg)
                 }
             } else {
@@ -605,7 +605,7 @@ enum AllocLoopOpt {
                     out += "        if (__builtin_expect(ics[\(f.icIdx)].entries[0].kindEpoch != _addKe || ics[\(f.icIdx)].entries[0].shapeId != _fsh_\(spc) || ics[\(f.icIdx)].entries[0].slot != \(fi)u, 0)) break;\n"
                     out += "        _fsh_\(spc) = ics[\(f.icIdx)].entries[0].aux;\n"
                 }
-            } else if case .closure(let spc, _, _, let localFnId, let upvals) = loop.fusedLiterals[ins.pc] {
+            } else if case .closure(let spc, _, _, let localFnId, _, let upvals) = loop.fusedLiterals[ins.pc] {
                 out += "        const uint32_t _clGfn_\(spc) = (fp->fnId - \(curFnId)u) + \(localFnId)u;\n"
                 out += "        if (__builtin_expect(vm->funcs[_clGfn_\(spc)].numUpvalues != \(upvals.count)u, 0)) break;\n"
             }
@@ -1549,7 +1549,7 @@ enum AllocLoopOpt {
             out += "            }\n"
             return arrReg
 
-        case .closure(let spc, _, let dstReg, _, let upvals):
+        case .closure(let spc, _, let dstReg, _, let clFlags, let upvals):
             out += "            {\n"
             out += "                uint32_t _usvs[\(max(upvals.count, 1))];\n"
             for (ui, u) in upvals.enumerated() {
@@ -1566,7 +1566,7 @@ enum AllocLoopOpt {
             out += "                uint32_t _off = _nPtr, _next = _off + _sz;\n"
             out += "                if (__builtin_expect(_next > _nEnd, 0)) \(bail);\n"
             out += "                _nPtr = _next;\n"
-            out += "                ChClosureCell _cl = { { CH_CELL_CLOSURE, 0, \(upvals.count)u, _clGfn_\(spc) }, 0, 0 };\n"
+            out += "                ChClosureCell _cl = { { CH_CELL_CLOSURE, \(clFlags)u, \(upvals.count)u, _clGfn_\(spc) }, 0, 0 };\n"
             out += "                memcpy(_cage + _off, &_cl, sizeof(_cl));\n"
             if !upvals.isEmpty {
                 out += "                memcpy(_cage + _off + sizeof(ChClosureCell), _usvs, \(upvals.count * 4)u);\n"

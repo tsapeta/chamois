@@ -2295,6 +2295,54 @@ extension JSVM {
             let val = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: atom)
             return JSValue(raw: ch_typeof_fast(vm.statePtr, vm.statePtr.pointee.cageBase, val.raw))
         })
+        try setGlobal("__ch_tdz_err", try registerNativeFunction { vm, _, args in
+            let name = args.first.flatMap { vm.readString($0) } ?? ""
+            throw VMError.jsException("ReferenceError: Cannot access '\(name)' before initialization")
+        })
+        try setGlobal("__ch_require_obj", try registerNativeFunction { _, _, args in
+            let v = args.first ?? .undefined
+            if v.isNull || v.isUndefined {
+                throw VMError.jsException("TypeError: Cannot destructure property of 'null' or 'undefined'")
+            }
+            return v
+        })
+        try setGlobal("__ch_to_prop_key", try registerNativeFunction { vm, _, args in
+            let v = args.first ?? .undefined
+            if vm.isSymbolValue(v) { return v }
+            if v.isString { return v }
+            if let n = v.asNumber, n.isFinite && n >= 0 && n <= 4294967294.0 && trunc(n) == n {
+                return v
+            }
+            let prim = try vm.toPrimitiveThrowing(v, hint: .string)
+            if vm.isSymbolValue(prim) { return prim }
+            let s = try vm.toJSString(prim)
+            return try vm.allocString(s)
+        })
+        try setGlobal("__ch_class_extends", try registerNativeFunction { vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let ctor = args[0]
+            let proto = args[1]
+            let superClass = args[2]
+            let mark = vm.pushTempRoot(ctor)
+            let pIdx = vm.pushTempRoot(proto)
+            let sIdx = vm.pushTempRoot(superClass)
+            defer { vm.popTempRoots(to: mark) }
+            if superClass.isNull {
+                _ = try vm.setPrototypeOfThrowing(vm.tempRoot(at: pIdx), .null)
+                return .undefined
+            }
+            guard vm.isConstructorValue(superClass) else {
+                throw VMError.jsException("TypeError: Class extends value is not a constructor or null")
+            }
+            let superProto = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: vm.internAtom("prototype"))
+            guard superProto.isNull || superProto.isObject || superProto.isClosure else {
+                throw VMError.jsException("TypeError: Class extends value does not have valid prototype property")
+            }
+            let spIdx = vm.pushTempRoot(superProto)
+            _ = try vm.setPrototypeOfThrowing(vm.tempRoot(at: pIdx), vm.tempRoot(at: spIdx))
+            _ = try vm.setPrototypeOfThrowing(vm.tempRoot(at: mark), vm.tempRoot(at: sIdx))
+            return .undefined
+        })
         try setGlobal("__ch_decl_var", try registerNativeFunction { vm, _, args in
             guard let first = args.first, let name = vm.readString(first) else { return .undefined }
             if !vm.hasOwnProperty(.object(vm.globalObject), key: name) {
@@ -2814,18 +2862,31 @@ extension JSVM {
             let keyIdx = vm.pushTempRoot(args[2])
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
-            let superProto = vm.getPrototypeOfValue(vm.tempRoot(at: mark))
-            if superProto.isNull || superProto.isUndefined { return .undefined }
+            let superProto = try vm.getPrototypeOfThrowing(vm.tempRoot(at: mark))
+            if superProto.isNull || superProto.isUndefined {
+                throw VMError.jsException("TypeError: Cannot read properties of null (reading '\(keyStr)')")
+            }
             return try vm.lookupPropertyWithReceiver(on: superProto, receiver: vm.tempRoot(at: recvIdx), atomId: vm.internAtom(keyStr))
         })
         try setGlobal("__ch_super_set", try registerNativeFunction { vm, _, args in
             guard args.count >= 4 else { return .undefined }
-            let mark = vm.pushTempRoot(args[1])
+            let mark = vm.pushTempRoot(args[0])
+            let recvIdx = vm.pushTempRoot(args[1])
             let keyIdx = vm.pushTempRoot(args[2])
             let valIdx = vm.pushTempRoot(args[3])
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
-            try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx))
+            let superProto = try vm.getPrototypeOfThrowing(vm.tempRoot(at: mark))
+            let atomId = vm.internAtom(keyStr)
+            let ok = try vm.setPropertyWithReceiver(
+                target: superProto,
+                atomId: atomId,
+                value: vm.tempRoot(at: valIdx),
+                receiver: vm.tempRoot(at: recvIdx)
+            )
+            if !ok {
+                throw VMError.jsException("TypeError: Cannot assign to super property '\(keyStr)'")
+            }
             return vm.tempRoot(at: valIdx)
         })
         try setGlobal("__ch_construct", try registerNativeFunction { vm, _, args in
@@ -3101,8 +3162,10 @@ extension JSVM {
                         try arrayPush(arrayVal: tempRoot(at: mark), element: s)
                     }
                 }
-                let s = try allocString("prototype")
-                try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                if (cl.header.flags & UInt8(CH_FLAG_NON_CTOR)) == 0 {
+                    let s = try allocString("prototype")
+                    try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                }
             }
             return tempRoot(at: mark)
         }

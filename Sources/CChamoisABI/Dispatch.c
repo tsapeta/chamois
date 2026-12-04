@@ -1026,6 +1026,9 @@ L_do_call: {
         uint32_t clOff = ch_as_ptr(callee);
         ChCellHeader hdr;
         memcpy(&hdr, vm->cageBase + clOff, sizeof(hdr));
+        if (__builtin_expect((hdr.flags & CH_FLAG_CLASS_CTOR) != 0, 0)) {
+            goto L_call_slow;
+        }
         uint32_t calleeFnId = hdr.extra;
         ChFuncMeta *cfm = &vm->funcs[calleeFnId];
 
@@ -1106,6 +1109,7 @@ L_do_call: {
     }
 
     /* Native Swift host function / HostCap call */
+L_call_slow:
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
     HANDLE_STATUS(vm->ops.callNative(vm, callee, thisVal, &regs[calleeReg + 1], argc, &out));

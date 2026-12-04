@@ -751,25 +751,13 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let keyStr = args.count > 1 ? try vm.toPropertyKey(args[1]) : "undefined"
             let atom = vm.internAtom(keyStr)
-            let curTarget = vm.tempRoot(at: mark)
-            if vm.isProxyValue(curTarget) {
-                return .bool(try vm.proxySet(proxy: curTarget, atomId: atom, value: vm.tempRoot(at: valIdx), receiver: vm.tempRoot(at: recvIdx)))
-            }
-            if let existing = vm.getOwnPropertyAttrs(curTarget, key: keyStr) {
-                if !existing.contains(.writable) {
-                    if let p = curTarget.asPtr, vm.lookupOwnAccessor(p, atomId: atom) == nil {
-                        return .bool(false)
-                    }
-                }
-            } else if !(try vm.isObjectExtensibleThrowing(curTarget)) {
-                return .bool(false)
-            }
-            do {
-                try vm.setProperty(curTarget, atomId: atom, value: vm.tempRoot(at: valIdx), strict: true)
-                return .bool(true)
-            } catch VMError.jsException(let msg) where msg.hasPrefix("TypeError: Cannot assign") || msg.hasPrefix("TypeError: Cannot set property") || msg.hasPrefix("TypeError: Cannot add property") {
-                return .bool(false)
-            }
+            let ok = try vm.setPropertyWithReceiver(
+                target: vm.tempRoot(at: mark),
+                atomId: atom,
+                value: vm.tempRoot(at: valIdx),
+                receiver: vm.tempRoot(at: recvIdx)
+            )
+            return .bool(ok)
         }, name: "set", length: 3), attrs: .builtinMethod)
 
         try defineBuiltin(reflectObj, name: "setPrototypeOf", value: try registerNativeFunction({ vm, _, args in

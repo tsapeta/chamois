@@ -76,6 +76,7 @@ public final class JSCompiler {
             let isConst: Bool
             let declKind: VarDeclKind
             let depth: Int
+            var isUninitialized: Bool = false
         }
         struct UpvalueRef {
             let name: String
@@ -103,6 +104,7 @@ public final class JSCompiler {
         let isStrict: Bool
         let isArrow: Bool
         var topLevelConsts: Set<String> = []
+        var topLevelTdzNames: Set<String> = []
         var code: [UInt32] = []
         var consts: [Double] = []
         var constMap: [UInt64: UInt16] = [:]
@@ -197,6 +199,16 @@ public final class JSCompiler {
             return nil
         }
 
+        func lookupLocalIndexAtCurrentDepth(_ name: String) -> Int? {
+            for i in stride(from: locals.count - 1, through: 0, by: -1) {
+                if locals[i].depth < scopeDepth { return nil }
+                if locals[i].depth == scopeDepth && locals[i].name == name {
+                    return i
+                }
+            }
+            return nil
+        }
+
         func resolveUpvalue(_ name: String) -> (index: UInt8, isBoxed: Bool)? {
             if let existing = upvalues.firstIndex(where: { $0.name == name }) {
                 return (UInt8(existing), upvalues[existing].isBoxed)
@@ -280,7 +292,7 @@ public final class JSCompiler {
                 args.forEach { scanExpr($0, inNested: inNested) }
             case .superCall(let args):
                 args.forEach { scanExpr($0, inNested: inNested) }
-            case .functionExpr(_, _, _, _, let body, _):
+            case .functionExpr(_, _, _, _, let body, _, _, _):
                 body.forEach { scanStmt($0, inNested: true) }
             case .classExpr(_, let superClass, let ctor, let methods, let fields, let staticBlocks):
                 if let superClass { scanExpr(superClass, inNested: inNested) }
@@ -304,6 +316,9 @@ public final class JSCompiler {
             case .expr(let e): scanExpr(e, inNested: inNested)
             case .varDecl(let kind, let name, let initE):
                 if kind == .varKind && initE != nil { mutatedIdents.insert(name) }
+                if (kind == .letKind || kind == .constKind) && !name.hasPrefix("__ch_") && nestedIdents.contains(name) {
+                    mutatedIdents.insert(name)
+                }
                 if let initE { scanExpr(initE, inNested: inNested) }
             case .block(let bs), .seq(let bs): bs.forEach { scanStmt($0, inNested: inNested) }
             case .labeled(_, let body): scanStmt(body, inNested: inNested)
@@ -340,7 +355,7 @@ public final class JSCompiler {
                 tb.forEach { scanStmt($0, inNested: inNested) }
                 cb?.forEach { scanStmt($0, inNested: inNested) }
                 fb?.forEach { scanStmt($0, inNested: inNested) }
-            case .funcDecl(let fname, _, _, _, let body):
+            case .funcDecl(let fname, _, _, _, let body, _):
                 mutatedIdents.insert(fname)
                 body.forEach { scanStmt($0, inNested: true) }
             case .classDecl(let cname, let superClass, let ctor, let methods, let fields, let staticBlocks):
@@ -361,6 +376,18 @@ public final class JSCompiler {
             }
         }
 
+        // Pre-scan hoisted function declarations first so lexical bindings declared later
+        // and captured by hoisted functions are boxed into UpvalCells.
+        func prescanHoistedFuncs(_ list: [Stmt]) {
+            for s in list {
+                if case .funcDecl(_, _, _, _, let body, _) = s {
+                    body.forEach { scanStmt($0, inNested: true) }
+                } else if case .block(let sub) = s {
+                    prescanHoistedFuncs(sub)
+                }
+            }
+        }
+        prescanHoistedFuncs(stmts)
         stmts.forEach { scanStmt($0, inNested: false) }
         return nestedIdents.intersection(mutatedIdents)
     }
@@ -404,7 +431,7 @@ public final class JSCompiler {
             case .call(let c, let args), .newExpr(let c, let args):
                 return scanExpr(c) || args.contains(where: scanExpr)
             case .superCall(let args): return args.contains(where: scanExpr)
-            case .functionExpr(_, _, _, _, let body, let isArrow):
+            case .functionExpr(_, _, _, _, let body, let isArrow, _, _):
                 return isArrow ? body.contains(where: scanStmt) : false
             case .classExpr(_, let superClass, _, let methods, let fields, _):
                 if let superClass, scanExpr(superClass) { return true }
@@ -545,7 +572,7 @@ public final class JSCompiler {
                 return es.contains { scanExpr($0, inArrow: inArrow) }
             case .call(let c, let args), .newExpr(let c, let args):
                 return scanExpr(c, inArrow: inArrow) || args.contains { scanExpr($0, inArrow: inArrow) }
-            case .functionExpr(_, _, _, _, let body, let isArrowFn):
+            case .functionExpr(_, _, _, _, let body, let isArrowFn, _, _):
                 return isArrowFn ? body.contains { scanStmt($0, inArrow: true) } : false
             case .classExpr(_, let superClass, _, let methods, let fields, _):
                 if let superClass, scanExpr(superClass, inArrow: inArrow) { return true }
@@ -606,6 +633,8 @@ public final class JSCompiler {
         parent: FuncBuilder?,
         isTopLevel: Bool,
         isArrow: Bool = false,
+        isClassConstructor: Bool = false,
+        isNonConstructor: Bool = false,
         forceStrict: Bool = false,
         derivedClassName: String? = nil,
         superClassExpr: Expr? = nil,
@@ -642,7 +671,8 @@ public final class JSCompiler {
         // Reserve slot immediately so recursive functions get their own fnId
         functions.append(FunctionBytecode(
             name: name, numRegs: 0, numParams: UInt16(params.count), formalLength: actualFormalLen,
-            isStrict: isStrict, numUpvalues: 0, numICs: 0, code: [], consts: []
+            isStrict: isStrict, isClassConstructor: isClassConstructor, isNonConstructor: isNonConstructor,
+            numUpvalues: 0, numICs: 0, code: [], consts: []
         ))
 
         let captured = Self.findCapturedNames(in: body)
@@ -678,7 +708,7 @@ public final class JSCompiler {
             let boxed = captured.contains("arguments")
             fb.locals.append(.init(name: "arguments", reg: ar, isBoxed: boxed, isConst: false, declKind: .varKind, depth: 0))
         }
-        if derivedClassName != nil {
+        if derivedClassName != nil && !isArrow {
             let tr = try fb.allocReg()
             fb.emit(Insn.abc(CH_OP_LOAD_THIS, a: tr, b: 1))
             fb.derivedThisReg = tr
@@ -729,9 +759,18 @@ public final class JSCompiler {
             }
         }
 
+        // Pre-register lexical (`let`/`const`/`class`) declarations for TDZ before hoisting functions
+        if isTopLevel {
+            for (lexName, _) in collectImmediateLexDecls(in: body) {
+                fb.topLevelTdzNames.insert(lexName)
+            }
+        } else {
+            try preRegisterLexDecls(in: body, fb: fb)
+        }
+
         // Hoist function declarations at this level
         for stmt in body {
-            if case .funcDecl(let fnName, _, _, _, _) = stmt {
+            if case .funcDecl(let fnName, _, _, _, _, _) = stmt {
                 if isStrict && (fnName == "eval" || fnName == "arguments") {
                     throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
                 }
@@ -819,6 +858,8 @@ public final class JSCompiler {
             numParams: UInt16(params.count),
             formalLength: actualFormalLen,
             isStrict: fb.isStrict,
+            isClassConstructor: isClassConstructor,
+            isNonConstructor: isNonConstructor,
             numUpvalues: UInt16(fb.upvalues.count),
             numICs: fb.numICs,
             code: fb.code,
@@ -827,6 +868,82 @@ public final class JSCompiler {
 
         upvalueTables[fnId] = fb.upvalues
         return fnId
+    }
+
+    private func collectImmediateLexDecls(in stmts: [Stmt]) -> [(name: String, kind: VarDeclKind)] {
+        var out: [(name: String, kind: VarDeclKind)] = []
+        var seen: Set<String> = []
+        func visit(_ s: Stmt) {
+            switch s {
+            case .varDecl(let k, let name, _):
+                if (k == .letKind || k == .constKind) && !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") {
+                    if seen.insert(name).inserted { out.append((name, k)) }
+                }
+            case .classDecl(let name, _, _, _, _, _):
+                if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") {
+                    if seen.insert(name).inserted { out.append((name, .letKind)) }
+                }
+            case .seq(let list):
+                for sub in list { visit(sub) }
+            case .tryCatch(let tb, _, _, _, let keepOuter) where keepOuter:
+                for sub in tb { visit(sub) }
+            default:
+                break
+            }
+        }
+        for s in stmts { visit(s) }
+        return out
+    }
+
+    private func preRegisterLexDecls(in stmts: [Stmt], fb: FuncBuilder) throws {
+        let decls = collectImmediateLexDecls(in: stmts)
+        for (name, kind) in decls {
+            if fb.lookupLocalIndexAtCurrentDepth(name) != nil { continue }
+            let r = try fb.allocReg()
+            let boxed = fb.capturedNames.contains(name)
+            if boxed {
+                let undefR = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: undefR, b: 0))
+                fb.emit(Insn.abc(CH_OP_NEW_CELL, a: r, b: undefR))
+                fb.nextReg -= 1
+            } else {
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: r, b: 0))
+            }
+            fb.locals.append(.init(
+                name: name,
+                reg: r,
+                isBoxed: boxed,
+                isConst: kind == .constKind,
+                declKind: kind,
+                depth: fb.scopeDepth,
+                isUninitialized: true
+            ))
+        }
+    }
+
+    private func hoistBlockFuncDecls(in stmts: [Stmt], fb: FuncBuilder) throws {
+        for s in stmts {
+            if case .funcDecl(let fnName, _, _, _, _, _) = s {
+                if fb.lookupLocalIndexAtCurrentDepth(fnName) == nil {
+                    let r = try fb.allocReg()
+                    let boxed = fb.capturedNames.contains(fnName)
+                    if boxed {
+                        let undefR = try fb.allocReg()
+                        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: undefR, b: 0))
+                        fb.emit(Insn.abc(CH_OP_NEW_CELL, a: r, b: undefR))
+                        fb.nextReg -= 1
+                    } else {
+                        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: r, b: 0))
+                    }
+                    fb.locals.append(.init(name: fnName, reg: r, isBoxed: boxed, isConst: false, declKind: .letKind, depth: fb.scopeDepth))
+                }
+            }
+        }
+        for s in stmts {
+            if case .funcDecl = s {
+                try emitStmt(s, fb: fb)
+            }
+        }
     }
 
     private static func validateLexicalScope(_ stmts: [Stmt], paramNames: Set<String> = []) throws {
@@ -917,14 +1034,14 @@ public final class JSCompiler {
                 return
             }
             if case .update(_, true, .identifier(let name)) = e,
-               let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst,
+               let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized,
                !(fb.isStrict && (name == "eval" || name == "arguments")) {
                 fb.emit(Insn.abc(CH_OP_INC_REG, a: local.reg))
                 fb.nextReg = savedReg
                 return
             }
             if case .assign(.identifier(let name), let op, let rhs) = e,
-               let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst,
+               let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized,
                !(fb.isStrict && (name == "eval" || name == "arguments")),
                op != .andAssign && op != .orAssign && op != .nullishAssign {
                 if op == .assign {
@@ -1004,7 +1121,21 @@ public final class JSCompiler {
                     fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: tmp))
                     fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 3, b: kind == .constKind ? 3 : 2))
                     fb.emit(Insn.abc(CH_OP_CALL, a: tmp, b: base, c: 3))
+                    fb.topLevelTdzNames.remove(name)
                 }
+                fb.nextReg = savedReg
+            } else if let idx = fb.lookupLocalIndexAtCurrentDepth(name), fb.locals[idx].isUninitialized {
+                let local = fb.locals[idx]
+                let valReg = local.isBoxed ? try fb.allocReg() : local.reg
+                if let initExpr {
+                    try emitExpr(initExpr, into: valReg, fb: fb)
+                } else {
+                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: valReg, b: 0))
+                }
+                if local.isBoxed {
+                    fb.emit(Insn.abc(CH_OP_STORE_CELL, a: local.reg, b: valReg))
+                }
+                fb.locals[idx].isUninitialized = false
                 fb.nextReg = savedReg
             } else {
                 let r = try fb.allocReg()
@@ -1031,7 +1162,10 @@ public final class JSCompiler {
             try Self.validateLexicalScope(stmts)
             fb.scopeDepth += 1
             let localCount = fb.locals.count
+            try preRegisterLexDecls(in: stmts, fb: fb)
+            try hoistBlockFuncDecls(in: stmts, fb: fb)
             for s in stmts {
+                if case .funcDecl = s { continue }
                 try emitStmt(s, fb: fb, completionReg: completionReg)
             }
             fb.locals.removeLast(fb.locals.count - localCount)
@@ -1125,6 +1259,12 @@ public final class JSCompiler {
             }
             let discReg = try fb.allocReg()
             try emitExpr(discriminant, into: discReg, fb: fb)
+            fb.scopeDepth += 1
+            let switchLocalCount = fb.locals.count
+            let allCaseStmts = cases.flatMap(\.body)
+            try preRegisterLexDecls(in: allCaseStmts, fb: fb)
+            try hoistBlockFuncDecls(in: allCaseStmts, fb: fb)
+            let postLexReg = fb.nextReg
             fb.loopStack.append(.init(isSwitch: true, isBlock: false, label: lbl))
             var caseBodyJumps: [(caseIdx: Int, jmpPc: Int)] = []
             var defaultIdx: Int? = nil
@@ -1141,12 +1281,13 @@ public final class JSCompiler {
                 }
             }
             let jmpDefaultOrEnd = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
-            fb.nextReg = discReg + 1 // release testReg & cmpReg while keeping discReg reserved
+            fb.nextReg = postLexReg // release testReg & cmpReg while keeping discReg + switch lexicals reserved
 
             var caseTargets: [Int] = Array(repeating: 0, count: cases.count)
             for (idx, c) in cases.enumerated() {
                 caseTargets[idx] = fb.code.count
                 for stmt in c.body {
+                    if case .funcDecl = stmt { continue }
                     try emitStmt(stmt, fb: fb, completionReg: completionReg)
                 }
             }
@@ -1161,6 +1302,8 @@ public final class JSCompiler {
             }
             let patch = fb.loopStack.removeLast()
             for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
+            fb.locals.removeLast(fb.locals.count - switchLocalCount)
+            fb.scopeDepth -= 1
             fb.nextReg = savedReg
 
         case .forStmt(let initStmt, let cond, let update, let body):
@@ -1170,7 +1313,10 @@ public final class JSCompiler {
             }
             fb.scopeDepth += 1
             let localCount = fb.locals.count
-            if let initStmt { try emitStmt(initStmt, fb: fb) }
+            if let initStmt {
+                try preRegisterLexDecls(in: [initStmt], fb: fb)
+                try emitStmt(initStmt, fb: fb)
+            }
             let loopStart = fb.code.count
             fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
             var jmpExit: Int? = nil
@@ -1335,11 +1481,20 @@ public final class JSCompiler {
             }
             if !keepOuterScope { fb.nextReg = savedReg }
 
-        case .funcDecl(let name, let params, let formalLength, let restParam, let body):
+        case .funcDecl(let name, let params, let formalLength, let restParam, let body, let isNonConstructor):
             if fb.isStrict && (name == "eval" || name == "arguments") {
                 throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
             }
-            let fnId = try compileFunction(name: name, params: params, formalLength: formalLength, restParam: restParam, body: body, parent: fb, isTopLevel: false)
+            let fnId = try compileFunction(
+                name: name,
+                params: params,
+                formalLength: formalLength,
+                restParam: restParam,
+                body: body,
+                parent: fb,
+                isTopLevel: false,
+                isNonConstructor: isNonConstructor
+            )
             let clReg = try fb.allocReg()
             try emitNewClosure(fnId: fnId, into: clReg, fb: fb)
             if fb.isTopLevel && fb.scopeDepth == 0 {
@@ -1373,6 +1528,16 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: ctorReg))
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 3, b: 2))
                 fb.emit(Insn.abc(CH_OP_CALL, a: tmp, b: base, c: 3))
+                fb.topLevelTdzNames.remove(name)
+                fb.nextReg = savedReg
+            } else if let idx = fb.lookupLocalIndexAtCurrentDepth(name), fb.locals[idx].isUninitialized {
+                let local = fb.locals[idx]
+                if local.isBoxed {
+                    fb.emit(Insn.abc(CH_OP_STORE_CELL, a: local.reg, b: ctorReg))
+                } else if local.reg != ctorReg {
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: ctorReg))
+                }
+                fb.locals[idx].isUninitialized = false
                 fb.nextReg = savedReg
             } else {
                 let boxed = fb.capturedNames.contains(name)
@@ -1416,14 +1581,31 @@ public final class JSCompiler {
                 privMap[pName] = "\u{E001}#\(classId)_\(pName)"
             }
         }
-        privateScopes.append(privMap)
+        var pushedPrivScope = false
         defer {
-            privateScopes.removeLast()
+            if pushedPrivScope {
+                privateScopes.removeLast()
+            }
             if fb.locals.count > savedLocalCount {
                 fb.locals.removeLast(fb.locals.count - savedLocalCount)
             }
             fb.nextReg = saved
         }
+
+        // Evaluate superClass ONCE BEFORE binding class name or pushing class private scope
+        // (so `class C extends C {}` hits TDZ and heritage cannot see C's private elements)
+        var superLocalName: String? = nil
+        var superCtorReg: UInt8? = nil
+        if let superClass {
+            let sReg = try fb.allocReg()
+            try emitExpr(superClass, into: sReg, fb: fb)
+            let sName = "__ch_sup_\(classId)"
+            fb.locals.append(.init(name: sName, reg: sReg, isBoxed: false, isConst: true, declKind: .constKind, depth: fb.scopeDepth))
+            superLocalName = sName
+            superCtorReg = sReg
+        }
+        privateScopes.append(privMap)
+        pushedPrivScope = true
 
         // Create a boxed internal cell holding the class constructor so derived `super()`, `super.prop`,
         // and self-references inside methods / static blocks work even for anonymous class expressions.
@@ -1435,19 +1617,7 @@ public final class JSCompiler {
         fb.nextReg -= 1
         fb.locals.append(.init(name: clsBinding, reg: clsCellReg, isBoxed: true, isConst: false, declKind: .letKind, depth: fb.scopeDepth))
         if let name, !name.isEmpty {
-            fb.locals.append(.init(name: name, reg: clsCellReg, isBoxed: true, isConst: false, declKind: .letKind, depth: fb.scopeDepth))
-        }
-
-        // Evaluate superClass ONCE into a local register so side effects do not repeat on each `new`
-        var superLocalName: String? = nil
-        var superCtorReg: UInt8? = nil
-        if let superClass {
-            let sReg = try fb.allocReg()
-            try emitExpr(superClass, into: sReg, fb: fb)
-            let sName = "__ch_sup_\(classId)"
-            fb.locals.append(.init(name: sName, reg: sReg, isBoxed: false, isConst: true, declKind: .constKind, depth: fb.scopeDepth))
-            superLocalName = sName
-            superCtorReg = sReg
+            fb.locals.append(.init(name: name, reg: clsCellReg, isBoxed: true, isConst: true, declKind: .constKind, depth: fb.scopeDepth))
         }
 
         // Pre-evaluate computed keys for instance/static fields so key side effects run once at class definition time
@@ -1470,7 +1640,16 @@ public final class JSCompiler {
         for m in methods where m.isPrivate && !m.isStatic {
             guard let pName = m.name, let mKey = privMap[pName] else { continue }
             let fnName = m.kind == .getter ? "get \(pName)" : (m.kind == .setter ? "set \(pName)" : pName)
-            let fnExpr = Expr.functionExpr(name: fnName, params: m.params, formalLength: m.formalLength, restParam: m.restParam, body: m.body)
+            let fnExpr = Expr.functionExpr(
+                name: fnName,
+                params: m.params,
+                formalLength: m.formalLength,
+                restParam: m.restParam,
+                body: m.body,
+                isArrow: false,
+                isNonConstructor: true,
+                isMethod: true
+            )
             switch m.kind {
             case .method:
                 instInitStmts.append(.expr(.call(.identifier("__ch_def_priv"), [.this, .string(mKey), fnExpr, .bool(false)])))
@@ -1513,6 +1692,7 @@ public final class JSCompiler {
             body: ctorBody,
             parent: fb,
             isTopLevel: false,
+            isClassConstructor: true,
             forceStrict: true,
             derivedClassName: superClass != nil ? clsBinding : nil,
             superClassExpr: superLocalName.map { .identifier($0) },
@@ -1530,14 +1710,14 @@ public final class JSCompiler {
         fb.emit(Insn.abc(CH_OP_GET_PROP, a: protoReg, b: ctorReg))
         fb.emit(Insn.propExt(atomId: protoAtom, icIdx: icGP))
         if let superCtorReg {
-            let superProtoReg = try fb.allocReg()
-            let icSP = fb.allocIC()
-            fb.emit(Insn.abc(CH_OP_GET_PROP, a: superProtoReg, b: superCtorReg))
-            fb.emit(Insn.propExt(atomId: protoAtom, icIdx: icSP))
-            fb.emit(Insn.abc(CH_OP_SET_PROTO, a: protoReg, b: superProtoReg))
-            // Also inherit static properties: Object.setPrototypeOf(Derived, Base)
-            fb.emit(Insn.abc(CH_OP_SET_PROTO, a: ctorReg, b: superCtorReg))
-            fb.nextReg -= 1
+            let tmpExt = try fb.allocReg()
+            let extBase = try fb.allocContiguous(4)
+            try emitExpr(.identifier("__ch_class_extends"), into: extBase, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: extBase &+ 1, b: ctorReg))
+            fb.emit(Insn.abc(CH_OP_MOVE, a: extBase &+ 2, b: protoReg))
+            fb.emit(Insn.abc(CH_OP_MOVE, a: extBase &+ 3, b: superCtorReg))
+            fb.emit(Insn.abc(CH_OP_CALL, a: tmpExt, b: extBase, c: 3))
+            fb.nextReg = protoReg &+ 1
         }
 
         // Install public methods/accessors (non-enumerable) and static private methods/accessors
@@ -1563,6 +1743,7 @@ public final class JSCompiler {
                 body: m.body,
                 parent: fb,
                 isTopLevel: false,
+                isNonConstructor: true,
                 forceStrict: true,
                 homeObjectExpr: homeObj
             )
@@ -1692,6 +1873,12 @@ public final class JSCompiler {
         let lbl = fb.pendingLabel; fb.pendingLabel = nil
         fb.scopeDepth += 1
         let localCount = fb.locals.count
+
+        // Pre-register lexical loop binding for TDZ during iterable evaluation (`for (let x of [x]) {}`)
+        if isDecl && (declKind == .letKind || declKind == .constKind),
+           case .identifier(let name) = target, !name.hasPrefix("__ch_") {
+            try preRegisterLexDecls(in: [.varDecl(kind: declKind, name: name, initExpr: nil)], fb: fb)
+        }
 
         if !isForIn {
             // ES6 for-of iterator protocol: GetIterator -> cached next() -> IteratorClose on break/return/throw
@@ -1913,12 +2100,48 @@ public final class JSCompiler {
 
     private func emitExprRead(_ expr: Expr, fb: FuncBuilder, allowDirectLocal: Bool) throws -> UInt8 {
         if allowDirectLocal, case .identifier(let name) = expr,
-           let local = fb.lookupLocal(name), !local.isBoxed {
+           let local = fb.lookupLocal(name), !local.isBoxed, !local.isUninitialized {
             return local.reg
         }
         let r = try fb.allocReg()
         try emitExpr(expr, into: r, fb: fb)
         return r
+    }
+
+    private func emitToPropKey(from rawReg: UInt8, expr: Expr, into keyReg: UInt8, fb: FuncBuilder) throws {
+        switch expr {
+        case .number, .string:
+            if keyReg != rawReg { fb.emit(Insn.abc(CH_OP_MOVE, a: keyReg, b: rawReg)) }
+        default:
+            let saved = fb.nextReg
+            let base = try fb.allocContiguous(2)
+            try emitExpr(.identifier("__ch_to_prop_key"), into: base, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: rawReg))
+            fb.emit(Insn.abc(CH_OP_CALL, a: keyReg, b: base, c: 1))
+            fb.nextReg = saved
+        }
+    }
+
+    private func emitObjMethodOrExpr(_ expr: Expr, into dst: UInt8, homeObjExpr: Expr?, fb: FuncBuilder) throws {
+        if let homeObjExpr,
+           case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonCtor, true) = expr {
+            let fnId = try compileFunction(
+                name: name ?? "<anonymous>",
+                params: params,
+                formalLength: formalLength,
+                restParam: restParam,
+                body: body,
+                parent: fb,
+                isTopLevel: false,
+                isArrow: isArrow,
+                isNonConstructor: isNonCtor,
+                homeObjectExpr: homeObjExpr,
+                selfBindingName: nil
+            )
+            try emitNewClosure(fnId: fnId, into: dst, fb: fb)
+            return
+        }
+        try emitExpr(expr, into: dst, fb: fb)
     }
 
     private func emitExpr(_ expr: Expr, into dst: UInt8, fb: FuncBuilder) throws {
@@ -1969,7 +2192,9 @@ public final class JSCompiler {
             }
 
         case .this:
-            if let tr = fb.derivedThisReg {
+            if let localThis = fb.lookupLocal("__ch_this"), localThis.isBoxed {
+                fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: dst, b: localThis.reg))
+            } else if let tr = fb.derivedThisReg {
                 if tr != dst { fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: tr)) }
             } else if fb.isArrow, let uv = fb.resolveUpvalue("__ch_this") {
                 if uv.isBoxed {
@@ -1993,8 +2218,7 @@ public final class JSCompiler {
 
         case .superCall(let args):
             guard let superExpr = fb.superClassExpr,
-                  let className = fb.derivedClassName,
-                  let thisReg = fb.derivedThisReg else {
+                  let className = fb.derivedClassName else {
                 throw CompileError.codegenError("'super()' used outside derived class constructor")
             }
             let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
@@ -2012,22 +2236,36 @@ public final class JSCompiler {
             }
             let targetCtorReg = try fb.allocReg()
             try emitExpr(.identifier(className), into: targetCtorReg, fb: fb)
-            fb.emit(Insn.abc(CH_OP_SUPER_INIT, a: thisReg, b: superInstReg, c: targetCtorReg))
-            if let localThis = fb.lookupLocal("__ch_this") {
-                if localThis.isBoxed {
-                    fb.emit(Insn.abc(CH_OP_STORE_CELL, a: localThis.reg, b: thisReg))
-                } else {
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: localThis.reg, b: thisReg))
+            let outThisReg: UInt8
+            if let thisReg = fb.derivedThisReg {
+                fb.emit(Insn.abc(CH_OP_SUPER_INIT, a: thisReg, b: superInstReg, c: targetCtorReg))
+                if let localThis = fb.lookupLocal("__ch_this") {
+                    if localThis.isBoxed {
+                        fb.emit(Insn.abc(CH_OP_STORE_CELL, a: localThis.reg, b: thisReg))
+                    } else {
+                        fb.emit(Insn.abc(CH_OP_MOVE, a: localThis.reg, b: thisReg))
+                    }
                 }
+                outThisReg = thisReg
+            } else if fb.isArrow, let uv = fb.resolveUpvalue("__ch_this"), uv.isBoxed {
+                let initReg = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_SUPER_INIT, a: initReg, b: superInstReg, c: targetCtorReg))
+                let cellReg = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: cellReg, b: uv.index))
+                fb.emit(Insn.abc(CH_OP_STORE_CELL, a: cellReg, b: initReg))
+                outThisReg = initReg
+            } else {
+                throw CompileError.codegenError("'super()' used outside derived class constructor")
             }
-            fb.nextReg = savedReg
             if !fb.derivedFieldInitStmts.isEmpty {
+                let postInitReg = fb.nextReg
                 for initStmt in fb.derivedFieldInitStmts {
                     try emitStmt(initStmt, fb: fb)
                 }
+                fb.nextReg = postInitReg
             }
-            if dst != thisReg {
-                fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: thisReg))
+            if dst != outThisReg {
+                fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: outThisReg))
             }
             fb.nextReg = savedReg
 
@@ -2045,7 +2283,9 @@ public final class JSCompiler {
 
         case .identifier(let name):
             if let local = fb.lookupLocal(name) {
-                if local.isBoxed {
+                if local.isUninitialized {
+                    try emitExpr(.call(.identifier("__ch_tdz_err"), [.string(name)]), into: dst, fb: fb)
+                } else if local.isBoxed {
                     fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: dst, b: local.reg))
                 } else if local.reg != dst {
                     fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
@@ -2059,6 +2299,8 @@ public final class JSCompiler {
                 } else {
                     fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: dst, b: uv.index))
                 }
+            } else if fb.isTopLevel && fb.topLevelTdzNames.contains(name) {
+                try emitExpr(.call(.identifier("__ch_tdz_err"), [.string(name)]), into: dst, fb: fb)
             } else {
                 let atom = internAtom(name)
                 let ic = fb.allocIC()
@@ -2094,9 +2336,28 @@ public final class JSCompiler {
         case .object(let entries):
             let cap = UInt8(min(max(entries.count, 4), 64))
             fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
+            let hasMethod = entries.contains {
+                if case .functionExpr(_, _, _, _, _, _, _, true) = $0.1 { return true }
+                return false
+            }
+            var homeObjExpr: Expr? = nil
+            let savedLocals = fb.locals.count
+            if hasMethod {
+                let homeName = "__ch_home_\(nextClassId)"
+                nextClassId += 1
+                let homeReg = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_MOVE, a: homeReg, b: dst))
+                fb.locals.append(.init(name: homeName, reg: homeReg, isBoxed: false, isConst: true, declKind: .constKind, depth: fb.scopeDepth))
+                homeObjExpr = .identifier(homeName)
+            }
+            defer {
+                if fb.locals.count > savedLocals {
+                    fb.locals.removeLast(fb.locals.count - savedLocals)
+                }
+            }
             let valReg = try fb.allocReg()
             for (k, v) in entries {
-                try emitExpr(v, into: valReg, fb: fb)
+                try emitObjMethodOrExpr(v, into: valReg, homeObjExpr: homeObjExpr, fb: fb)
                 let atom = internAtom(k)
                 let ic = fb.allocIC()
                 fb.emit(Insn.abc(CH_OP_SET_PROP, a: dst, b: valReg))
@@ -2107,11 +2368,37 @@ public final class JSCompiler {
         case .objectRich(let items):
             let cap = UInt8(min(max(items.count, 4), 64))
             fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
+            let hasMethod = items.contains { item in
+                switch item {
+                case .staticProp(_, let v), .computedProp(_, let v):
+                    if case .functionExpr(_, _, _, _, _, _, _, true) = v { return true }
+                    return false
+                case .getter, .setter:
+                    return true
+                case .spread:
+                    return false
+                }
+            }
+            var homeObjExpr: Expr? = nil
+            let savedLocals = fb.locals.count
+            if hasMethod {
+                let homeName = "__ch_home_\(nextClassId)"
+                nextClassId += 1
+                let homeReg = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_MOVE, a: homeReg, b: dst))
+                fb.locals.append(.init(name: homeName, reg: homeReg, isBoxed: false, isConst: true, declKind: .constKind, depth: fb.scopeDepth))
+                homeObjExpr = .identifier(homeName)
+            }
+            defer {
+                if fb.locals.count > savedLocals {
+                    fb.locals.removeLast(fb.locals.count - savedLocals)
+                }
+            }
             let valReg = try fb.allocReg()
             for item in items {
                 switch item {
                 case .staticProp(let k, let v):
-                    try emitExpr(v, into: valReg, fb: fb)
+                    try emitObjMethodOrExpr(v, into: valReg, homeObjExpr: homeObjExpr, fb: fb)
                     let atom = internAtom(k)
                     let ic = fb.allocIC()
                     fb.emit(Insn.abc(CH_OP_SET_PROP, a: dst, b: valReg))
@@ -2119,7 +2406,7 @@ public final class JSCompiler {
                 case .computedProp(let ke, let v):
                     let keyReg = try fb.allocReg()
                     try emitExpr(ke, into: keyReg, fb: fb)
-                    try emitExpr(v, into: valReg, fb: fb)
+                    try emitObjMethodOrExpr(v, into: valReg, homeObjExpr: homeObjExpr, fb: fb)
                     fb.emit(Insn.abc(CH_OP_SET_ELEM, a: dst, b: keyReg, c: valReg))
                     fb.nextReg = valReg &+ 1
                 case .spread(let srcExpr):
@@ -2134,7 +2421,7 @@ public final class JSCompiler {
                     try emitExpr(.identifier("__ch_def_accessor"), into: base, fb: fb)
                     fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: dst))
                     try emitExpr(ke, into: base &+ 2, fb: fb)
-                    try emitExpr(fnExpr, into: base &+ 3, fb: fb)
+                    try emitObjMethodOrExpr(fnExpr, into: base &+ 3, homeObjExpr: homeObjExpr, fb: fb)
                     fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 4, b: 0))
                     fb.emit(Insn.abc(CH_OP_CALL, a: valReg, b: base, c: 4))
                     fb.nextReg = valReg &+ 1
@@ -2144,7 +2431,7 @@ public final class JSCompiler {
                     fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: dst))
                     try emitExpr(ke, into: base &+ 2, fb: fb)
                     fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: base &+ 3, b: 0))
-                    try emitExpr(fnExpr, into: base &+ 4, fb: fb)
+                    try emitObjMethodOrExpr(fnExpr, into: base &+ 4, homeObjExpr: homeObjExpr, fb: fb)
                     fb.emit(Insn.abc(CH_OP_CALL, a: valReg, b: base, c: 4))
                     fb.nextReg = valReg &+ 1
                 }
@@ -2167,6 +2454,19 @@ public final class JSCompiler {
                     try emitExpr(.call(.identifier("__ch_delete"), [obj, .string(prop), .bool(fb.isStrict)]), into: dst, fb: fb)
                 case .index(let obj, let idx):
                     try emitExpr(.call(.identifier("__ch_delete"), [obj, idx, .bool(fb.isStrict)]), into: dst, fb: fb)
+                case .superMember:
+                    let errReg = try fb.allocReg()
+                    try emitExpr(.newExpr(.identifier("ReferenceError"), [.string("Unsupported reference to 'super'")]), into: errReg, fb: fb)
+                    fb.emit(Insn.abc(CH_OP_THROW, a: errReg))
+                    fb.nextReg = savedReg
+                case .superIndex(let idx):
+                    let kReg = try fb.allocReg()
+                    try emitExpr(idx, into: kReg, fb: fb)
+                    try emitToPropKey(from: kReg, expr: idx, into: kReg, fb: fb)
+                    let errReg = try fb.allocReg()
+                    try emitExpr(.newExpr(.identifier("ReferenceError"), [.string("Unsupported reference to 'super'")]), into: errReg, fb: fb)
+                    fb.emit(Insn.abc(CH_OP_THROW, a: errReg))
+                    fb.nextReg = savedReg
                 case .identifier(let name):
                     if fb.isStrict {
                         throw CompileError.codegenError("SyntaxError: Delete of an unqualified identifier in strict mode.")
@@ -2186,6 +2486,10 @@ public final class JSCompiler {
             }
             if op == .typeOf, case .identifier(let name) = inner,
                fb.lookupLocal(name) == nil && fb.resolveUpvalue(name) == nil {
+                if fb.isTopLevel && fb.topLevelTdzNames.contains(name) {
+                    try emitExpr(.call(.identifier("__ch_tdz_err"), [.string(name)]), into: dst, fb: fb)
+                    return
+                }
                 try emitExpr(.call(.identifier("__ch_typeof_global"), [.string(name)]), into: dst, fb: fb)
                 return
             }
@@ -2283,68 +2587,10 @@ public final class JSCompiler {
             fb.patchJump(at: jEnd, target: fb.code.count)
 
         case .assign(let target, let op, let rhs):
-            let valReg = dst
-            if op == .andAssign || op == .orAssign || op == .nullishAssign {
-                try emitExpr(target, into: valReg, fb: fb)
-                let jSkip: Int
-                if op == .andAssign {
-                    jSkip = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: valReg, sbx: 0))
-                } else if op == .orAssign {
-                    jSkip = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: valReg, sbx: 0))
-                } else {
-                    let nullReg = try fb.allocReg()
-                    let cmpReg = try fb.allocReg()
-                    fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: nullReg, b: 1))
-                    fb.emit(Insn.abc(CH_OP_EQ, a: cmpReg, b: valReg, c: nullReg))
-                    jSkip = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: cmpReg, sbx: 0))
-                    fb.nextReg = savedReg
-                }
-                try emitExpr(rhs, into: valReg, fb: fb)
-                try emitStore(target: target, valueReg: valReg, fb: fb)
-                fb.patchJump(at: jSkip, target: fb.code.count)
-                fb.nextReg = savedReg
-                return
-            }
-            if op == .assign {
-                try emitExpr(rhs, into: valReg, fb: fb)
-            } else if op == .expAssign {
-                try emitExpr(.call(.identifier("__ch_pow"), [target, rhs]), into: valReg, fb: fb)
-            } else {
-                let curReg = try fb.allocReg()
-                let rhsReg = try fb.allocReg()
-                try emitExpr(target, into: curReg, fb: fb)
-                try emitExpr(rhs, into: rhsReg, fb: fb)
-                let binOp = Self.compoundOpcode(op)
-                fb.emit(Insn.abc(binOp, a: valReg, b: curReg, c: rhsReg))
-                fb.nextReg = savedReg
-            }
-            try emitStore(target: target, valueReg: valReg, fb: fb)
-            fb.nextReg = savedReg
+            try emitAssignExpr(target: target, op: op, rhs: rhs, into: dst, fb: fb, savedReg: savedReg)
 
         case .update(let isPrefix, let isIncrement, let target):
-            if case .identifier(let name) = target, fb.isStrict && (name == "eval" || name == "arguments") {
-                throw CompileError.codegenError("SyntaxError: Assignment to eval or arguments is not allowed in strict mode")
-            }
-            // Fast path for `i++` / `++i` on unboxed non-const local register
-            if case .identifier(let name) = target,
-               let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, isIncrement {
-                if !isPrefix && dst != local.reg {
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
-                }
-                fb.emit(Insn.abc(CH_OP_INC_REG, a: local.reg))
-                if isPrefix && dst != local.reg {
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
-                }
-                return
-            }
-            let oldReg = try fb.allocReg()
-            let newReg = try fb.allocReg()
-            try emitExpr(target, into: oldReg, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: newReg, b: oldReg))
-            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
-            try emitStore(target: target, valueReg: newReg, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: isPrefix ? newReg : oldReg))
-            fb.nextReg = savedReg
+            try emitUpdateExpr(isPrefix: isPrefix, isIncrement: isIncrement, target: target, into: dst, fb: fb, savedReg: savedReg)
 
         case .member(let obj, let prop):
             let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: true)
@@ -2564,7 +2810,7 @@ public final class JSCompiler {
                 fb.nextReg = savedReg
             }
 
-        case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow):
+        case .functionExpr(let name, let params, let formalLength, let restParam, let body, let isArrow, let isNonConstructor, let isMethod):
             let fnId = try compileFunction(
                 name: name ?? "<anonymous>",
                 params: params,
@@ -2574,13 +2820,306 @@ public final class JSCompiler {
                 parent: fb,
                 isTopLevel: false,
                 isArrow: isArrow,
-                selfBindingName: name
+                isNonConstructor: isNonConstructor,
+                derivedClassName: isArrow ? fb.derivedClassName : nil,
+                superClassExpr: isArrow ? fb.superClassExpr : nil,
+                homeObjectExpr: (isArrow || isMethod) ? fb.homeObjectExpr : nil,
+                derivedFieldInitStmts: isArrow ? fb.derivedFieldInitStmts : [],
+                currentClassCtorName: isArrow ? fb.currentClassCtorName : nil,
+                selfBindingName: isMethod ? nil : name
             )
             try emitNewClosure(fnId: fnId, into: dst, fb: fb)
 
         case .classExpr(let name, let superClass, let ctor, let methods, let fields, let staticBlocks):
             try emitClassValue(name: name, superClass: superClass, ctor: ctor, methods: methods, fields: fields, staticBlocks: staticBlocks, into: dst, fb: fb)
         }
+    }
+
+    @inline(never)
+    private func emitAssignExpr(target: Expr, op: AssignOp, rhs: Expr, into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
+        let valReg = dst
+        if op == .assign {
+            switch target {
+            case .member(let obj, let prop):
+                let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: Self.isSideEffectFree(rhs))
+                try emitExpr(rhs, into: valReg, fb: fb)
+                let atom = internAtom(prop)
+                let ic = fb.allocIC()
+                fb.emit(Insn.abc(CH_OP_SET_PROP, a: objReg, b: valReg))
+                fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+            case .index(let obj, let idx):
+                let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: Self.isSideEffectFree(idx) && Self.isSideEffectFree(rhs))
+                let idxReg = try emitExprRead(idx, fb: fb, allowDirectLocal: Self.isSideEffectFree(rhs))
+                try emitExpr(rhs, into: valReg, fb: fb)
+                fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: idxReg, c: valReg))
+            case .privateMember(let obj, let pName):
+                let mKey = try resolvePrivateKey(pName)
+                let objReg = try fb.allocReg()
+                try emitExpr(obj, into: objReg, fb: fb)
+                try emitExpr(rhs, into: valReg, fb: fb)
+                let tmpRet = try fb.allocReg()
+                let base = try fb.allocContiguous(4)
+                try emitExpr(.identifier("__ch_priv_set"), into: base, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: objReg))
+                try emitExpr(.string(mKey), into: base &+ 2, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: valReg))
+                fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 3))
+            case .superIndex(let idx):
+                guard let homeObj = fb.homeObjectExpr else {
+                    throw CompileError.codegenError("'super' property store used outside class/method")
+                }
+                let idxReg = try fb.allocReg()
+                try emitExpr(idx, into: idxReg, fb: fb)
+                try emitExpr(rhs, into: valReg, fb: fb)
+                let tmpRet = try fb.allocReg()
+                let base = try fb.allocContiguous(5)
+                try emitExpr(.identifier("__ch_super_set"), into: base, fb: fb)
+                try emitExpr(homeObj, into: base &+ 1, fb: fb)
+                try emitExpr(.this, into: base &+ 2, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: idxReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 4, b: valReg))
+                fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 4))
+            default:
+                try emitExpr(rhs, into: valReg, fb: fb)
+                try emitStore(target: target, valueReg: valReg, fb: fb)
+            }
+            fb.nextReg = savedReg
+            return
+        }
+
+        // Compound or logical assignment: evaluate target subexpressions and ToPropertyKey(idx) strictly ONCE.
+        enum ResolvedTarget {
+            case member(objReg: UInt8, prop: String)
+            case index(objReg: UInt8, keyReg: UInt8)
+            case priv(objReg: UInt8, mKey: String)
+            case superIdx(homeObj: Expr, keyReg: UInt8)
+            case other
+        }
+        let resolved: ResolvedTarget
+        let curReg = (op == .andAssign || op == .orAssign || op == .nullishAssign) ? valReg : try fb.allocReg()
+        switch target {
+        case .member(let obj, let prop):
+            let objReg = try fb.allocReg()
+            try emitExpr(obj, into: objReg, fb: fb)
+            if prop == "length" {
+                fb.emit(Insn.abc(CH_OP_GET_LENGTH, a: curReg, b: objReg))
+            } else {
+                let atom = internAtom(prop)
+                let ic = fb.allocIC()
+                fb.emit(Insn.abc(CH_OP_GET_PROP, a: curReg, b: objReg))
+                fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+            }
+            resolved = .member(objReg: objReg, prop: prop)
+        case .index(let obj, let idx):
+            let objReg = try fb.allocReg()
+            try emitExpr(obj, into: objReg, fb: fb)
+            let keyReg = try fb.allocReg()
+            try emitExpr(idx, into: keyReg, fb: fb)
+            try emitToPropKey(from: keyReg, expr: idx, into: keyReg, fb: fb)
+            fb.emit(Insn.abc(CH_OP_GET_ELEM, a: curReg, b: objReg, c: keyReg))
+            resolved = .index(objReg: objReg, keyReg: keyReg)
+        case .privateMember(let obj, let pName):
+            let mKey = try resolvePrivateKey(pName)
+            let objReg = try fb.allocReg()
+            try emitExpr(obj, into: objReg, fb: fb)
+            let base = try fb.allocContiguous(3)
+            try emitExpr(.identifier("__ch_priv_get"), into: base, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: objReg))
+            try emitExpr(.string(mKey), into: base &+ 2, fb: fb)
+            fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: base, c: 2))
+            fb.nextReg = objReg &+ 1
+            resolved = .priv(objReg: objReg, mKey: mKey)
+        case .superIndex(let idx):
+            guard let homeObj = fb.homeObjectExpr else {
+                throw CompileError.codegenError("'super' property access used outside class/method")
+            }
+            let keyReg = try fb.allocReg()
+            try emitExpr(idx, into: keyReg, fb: fb)
+            try emitToPropKey(from: keyReg, expr: idx, into: keyReg, fb: fb)
+            let base = try fb.allocContiguous(4)
+            try emitExpr(.identifier("__ch_super_get"), into: base, fb: fb)
+            try emitExpr(homeObj, into: base &+ 1, fb: fb)
+            try emitExpr(.this, into: base &+ 2, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: keyReg))
+            fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: base, c: 3))
+            fb.nextReg = keyReg &+ 1
+            resolved = .superIdx(homeObj: homeObj, keyReg: keyReg)
+        default:
+            try emitExpr(target, into: curReg, fb: fb)
+            resolved = .other
+        }
+
+        func emitResolvedStore(_ srcReg: UInt8) throws {
+            let sSaved = fb.nextReg
+            switch resolved {
+            case .member(let objReg, let prop):
+                let atom = internAtom(prop)
+                let ic = fb.allocIC()
+                fb.emit(Insn.abc(CH_OP_SET_PROP, a: objReg, b: srcReg))
+                fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+            case .index(let objReg, let keyReg):
+                fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: keyReg, c: srcReg))
+            case .priv(let objReg, let mKey):
+                let tmpRet = try fb.allocReg()
+                let base = try fb.allocContiguous(4)
+                try emitExpr(.identifier("__ch_priv_set"), into: base, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: objReg))
+                try emitExpr(.string(mKey), into: base &+ 2, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: srcReg))
+                fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 3))
+            case .superIdx(let homeObj, let keyReg):
+                let tmpRet = try fb.allocReg()
+                let base = try fb.allocContiguous(5)
+                try emitExpr(.identifier("__ch_super_set"), into: base, fb: fb)
+                try emitExpr(homeObj, into: base &+ 1, fb: fb)
+                try emitExpr(.this, into: base &+ 2, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 3, b: keyReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 4, b: srcReg))
+                fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: base, c: 4))
+            case .other:
+                try emitStore(target: target, valueReg: srcReg, fb: fb)
+            }
+            fb.nextReg = sSaved
+        }
+
+        if op == .andAssign || op == .orAssign || op == .nullishAssign {
+            let jSkip: Int
+            if op == .andAssign {
+                jSkip = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: valReg, sbx: 0))
+            } else if op == .orAssign {
+                jSkip = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: valReg, sbx: 0))
+            } else {
+                let preNull = fb.nextReg
+                let nullReg = try fb.allocReg()
+                let cmpReg = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: nullReg, b: 1))
+                fb.emit(Insn.abc(CH_OP_EQ, a: cmpReg, b: valReg, c: nullReg))
+                jSkip = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: cmpReg, sbx: 0))
+                fb.nextReg = preNull
+            }
+            try emitExpr(rhs, into: valReg, fb: fb)
+            try emitResolvedStore(valReg)
+            fb.patchJump(at: jSkip, target: fb.code.count)
+            fb.nextReg = savedReg
+            return
+        }
+
+        if op == .expAssign {
+            let rhsReg = try fb.allocReg()
+            try emitExpr(rhs, into: rhsReg, fb: fb)
+            let base = try fb.allocContiguous(3)
+            try emitExpr(.identifier("__ch_pow"), into: base, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: curReg))
+            fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: rhsReg))
+            fb.emit(Insn.abc(CH_OP_CALL, a: valReg, b: base, c: 2))
+        } else {
+            let rhsReg = try fb.allocReg()
+            try emitExpr(rhs, into: rhsReg, fb: fb)
+            let binOp = Self.compoundOpcode(op)
+            fb.emit(Insn.abc(binOp, a: valReg, b: curReg, c: rhsReg))
+        }
+        try emitResolvedStore(valReg)
+        fb.nextReg = savedReg
+    }
+
+    @inline(never)
+    private func emitUpdateExpr(isPrefix: Bool, isIncrement: Bool, target: Expr, into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
+        if case .identifier(let name) = target, fb.isStrict && (name == "eval" || name == "arguments") {
+            throw CompileError.codegenError("SyntaxError: Assignment to eval or arguments is not allowed in strict mode")
+        }
+        // Fast path for `i++` / `++i` on unboxed non-const local register
+        if case .identifier(let name) = target,
+           let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized, isIncrement {
+            if !isPrefix && dst != local.reg {
+                fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
+            }
+            fb.emit(Insn.abc(CH_OP_INC_REG, a: local.reg))
+            if isPrefix && dst != local.reg {
+                fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
+            }
+            return
+        }
+        let oldReg = try fb.allocReg()
+        let newReg = try fb.allocReg()
+        switch target {
+        case .member(let obj, let prop):
+            let objReg = try fb.allocReg()
+            try emitExpr(obj, into: objReg, fb: fb)
+            if prop == "length" {
+                fb.emit(Insn.abc(CH_OP_GET_LENGTH, a: oldReg, b: objReg))
+            } else {
+                let atom = internAtom(prop)
+                let ic = fb.allocIC()
+                fb.emit(Insn.abc(CH_OP_GET_PROP, a: oldReg, b: objReg))
+                fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+            }
+            fb.emit(Insn.abc(CH_OP_MOVE, a: newReg, b: oldReg))
+            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            let atom = internAtom(prop)
+            let ic = fb.allocIC()
+            fb.emit(Insn.abc(CH_OP_SET_PROP, a: objReg, b: newReg))
+            fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+        case .index(let obj, let idx):
+            let objReg = try fb.allocReg()
+            try emitExpr(obj, into: objReg, fb: fb)
+            let keyReg = try fb.allocReg()
+            try emitExpr(idx, into: keyReg, fb: fb)
+            try emitToPropKey(from: keyReg, expr: idx, into: keyReg, fb: fb)
+            fb.emit(Insn.abc(CH_OP_GET_ELEM, a: oldReg, b: objReg, c: keyReg))
+            fb.emit(Insn.abc(CH_OP_MOVE, a: newReg, b: oldReg))
+            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: keyReg, c: newReg))
+        case .privateMember(let obj, let pName):
+            let mKey = try resolvePrivateKey(pName)
+            let objReg = try fb.allocReg()
+            try emitExpr(obj, into: objReg, fb: fb)
+            let gBase = try fb.allocContiguous(3)
+            try emitExpr(.identifier("__ch_priv_get"), into: gBase, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: gBase &+ 1, b: objReg))
+            try emitExpr(.string(mKey), into: gBase &+ 2, fb: fb)
+            fb.emit(Insn.abc(CH_OP_CALL, a: oldReg, b: gBase, c: 2))
+            fb.nextReg = objReg &+ 1
+            fb.emit(Insn.abc(CH_OP_MOVE, a: newReg, b: oldReg))
+            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            let tmpRet = try fb.allocReg()
+            let sBase = try fb.allocContiguous(4)
+            try emitExpr(.identifier("__ch_priv_set"), into: sBase, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: sBase &+ 1, b: objReg))
+            try emitExpr(.string(mKey), into: sBase &+ 2, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: sBase &+ 3, b: newReg))
+            fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: sBase, c: 3))
+        case .superIndex(let idx):
+            guard let homeObj = fb.homeObjectExpr else {
+                throw CompileError.codegenError("'super' property access used outside class/method")
+            }
+            let keyReg = try fb.allocReg()
+            try emitExpr(idx, into: keyReg, fb: fb)
+            try emitToPropKey(from: keyReg, expr: idx, into: keyReg, fb: fb)
+            let gBase = try fb.allocContiguous(4)
+            try emitExpr(.identifier("__ch_super_get"), into: gBase, fb: fb)
+            try emitExpr(homeObj, into: gBase &+ 1, fb: fb)
+            try emitExpr(.this, into: gBase &+ 2, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: gBase &+ 3, b: keyReg))
+            fb.emit(Insn.abc(CH_OP_CALL, a: oldReg, b: gBase, c: 3))
+            fb.nextReg = keyReg &+ 1
+            fb.emit(Insn.abc(CH_OP_MOVE, a: newReg, b: oldReg))
+            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            let tmpRet = try fb.allocReg()
+            let sBase = try fb.allocContiguous(5)
+            try emitExpr(.identifier("__ch_super_set"), into: sBase, fb: fb)
+            try emitExpr(homeObj, into: sBase &+ 1, fb: fb)
+            try emitExpr(.this, into: sBase &+ 2, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: sBase &+ 3, b: keyReg))
+            fb.emit(Insn.abc(CH_OP_MOVE, a: sBase &+ 4, b: newReg))
+            fb.emit(Insn.abc(CH_OP_CALL, a: tmpRet, b: sBase, c: 4))
+        default:
+            try emitExpr(target, into: oldReg, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: newReg, b: oldReg))
+            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: newReg))
+            try emitStore(target: target, valueReg: newReg, fb: fb)
+        }
+        fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: isPrefix ? newReg : oldReg))
+        fb.nextReg = savedReg
     }
 
     private func emitStore(target: Expr, valueReg: UInt8, fb: FuncBuilder, allowConstInit: Bool = false) throws {
@@ -2591,6 +3130,12 @@ public final class JSCompiler {
                 throw CompileError.codegenError("SyntaxError: Assignment to eval or arguments is not allowed in strict mode")
             }
             if let local = fb.lookupLocal(name) {
+                if local.isUninitialized {
+                    let tmp = try fb.allocReg()
+                    try emitExpr(.call(.identifier("__ch_tdz_err"), [.string(name)]), into: tmp, fb: fb)
+                    fb.nextReg = savedReg
+                    return
+                }
                 if local.isConst && !allowConstInit {
                     let errReg = try fb.allocReg()
                     try emitExpr(.newExpr(.identifier("TypeError"), [.string("Assignment to constant variable.")]), into: errReg, fb: fb)
@@ -2607,6 +3152,11 @@ public final class JSCompiler {
                 let cellReg = try fb.allocReg()
                 fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: cellReg, b: uv.index))
                 fb.emit(Insn.abc(CH_OP_STORE_CELL, a: cellReg, b: valueReg))
+            } else if fb.isTopLevel && fb.topLevelTdzNames.contains(name) {
+                let tmp = try fb.allocReg()
+                try emitExpr(.call(.identifier("__ch_tdz_err"), [.string(name)]), into: tmp, fb: fb)
+                fb.nextReg = savedReg
+                return
             } else {
                 if !allowConstInit && fb.isTopLevelConst(name) {
                     let errReg = try fb.allocReg()
@@ -2799,7 +3349,11 @@ public final class JSCompiler {
             fb.patchJump(at: jSkipCloseNorm, target: fb.code.count)
         case .object(let entries):
             let srcReg = try fb.allocReg()
-            fb.emit(Insn.abc(CH_OP_MOVE, a: srcReg, b: valueReg))
+            let reqBase = try fb.allocContiguous(2)
+            try emitExpr(.identifier("__ch_require_obj"), into: reqBase, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: reqBase &+ 1, b: valueReg))
+            fb.emit(Insn.abc(CH_OP_CALL, a: srcReg, b: reqBase, c: 1))
+            fb.nextReg = srcReg &+ 1
             let itemReg = try fb.allocReg()
             for (k, t) in entries {
                 let atom = internAtom(k)
@@ -2822,13 +3376,30 @@ public final class JSCompiler {
             }
         case .objectRich(let items):
             let srcReg = try fb.allocReg()
-            fb.emit(Insn.abc(CH_OP_MOVE, a: srcReg, b: valueReg))
+            let reqBase = try fb.allocContiguous(2)
+            try emitExpr(.identifier("__ch_require_obj"), into: reqBase, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: reqBase &+ 1, b: valueReg))
+            fb.emit(Insn.abc(CH_OP_CALL, a: srcReg, b: reqBase, c: 1))
+            fb.nextReg = srcReg &+ 1
+            let hasRest = items.contains { if case .spread = $0 { return true }; return false }
+            let excludedArrReg: UInt8?
+            if hasRest {
+                let er = try fb.allocReg()
+                fb.emit(Insn.abc(CH_OP_NEW_ARRAY, a: er, b: 4, c: UInt8(CH_ELEM_PACKED_SV)))
+                excludedArrReg = er
+            } else {
+                excludedArrReg = nil
+            }
             let itemReg = try fb.allocReg()
-            var excluded: [Expr] = []
             for item in items {
                 switch item {
                 case .staticProp(let k, let t):
-                    excluded.append(.string(k))
+                    if let er = excludedArrReg {
+                        let kTmp = try fb.allocReg()
+                        try emitExpr(.string(k), into: kTmp, fb: fb)
+                        fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: er, b: kTmp))
+                        fb.nextReg = itemReg &+ 1
+                    }
                     let atom = internAtom(k)
                     let ic = fb.allocIC()
                     fb.emit(Insn.abc(CH_OP_GET_PROP, a: itemReg, b: srcReg))
@@ -2849,6 +3420,10 @@ public final class JSCompiler {
                 case .computedProp(let ke, let t):
                     let keyReg = try fb.allocReg()
                     try emitExpr(ke, into: keyReg, fb: fb)
+                    try emitToPropKey(from: keyReg, expr: ke, into: keyReg, fb: fb)
+                    if let er = excludedArrReg {
+                        fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: er, b: keyReg))
+                    }
                     fb.emit(Insn.abc(CH_OP_GET_ELEM, a: itemReg, b: srcReg, c: keyReg))
                     if case .assign(let subT, .assign, let defExpr) = t {
                         let undefReg = try fb.allocReg()
@@ -2868,7 +3443,7 @@ public final class JSCompiler {
                     let base = try fb.allocContiguous(3)
                     try emitExpr(.identifier("__ch_obj_rest"), into: base, fb: fb)
                     fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: srcReg))
-                    try emitExpr(.array(excluded), into: base &+ 2, fb: fb)
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 2, b: excludedArrReg!))
                     fb.emit(Insn.abc(CH_OP_CALL, a: itemReg, b: base, c: 2))
                     fb.nextReg = itemReg &+ 1
                     try emitStore(target: restTarget, valueReg: itemReg, fb: fb)

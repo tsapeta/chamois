@@ -32,6 +32,126 @@ public enum TokenKind: Equatable, Sendable {
     case bitAnd, bitOr, bitXor, shl, shr, ushr
 
     case eof
+
+    @inline(__always)
+    private var tag: UInt8 {
+        switch self {
+        case .number: return 1
+        case .bigInt: return 2
+        case .string: return 3
+        case .regex: return 4
+        case .identifier: return 5
+        case .privateIdent: return 6
+        case .kwLet: return 10
+        case .kwConst: return 11
+        case .kwVar: return 12
+        case .kwFunction: return 13
+        case .kwReturn: return 14
+        case .kwIf: return 15
+        case .kwElse: return 16
+        case .kwWhile: return 17
+        case .kwDo: return 18
+        case .kwFor: return 19
+        case .kwSwitch: return 20
+        case .kwCase: return 21
+        case .kwDefault: return 22
+        case .kwBreak: return 23
+        case .kwContinue: return 24
+        case .kwTrue: return 25
+        case .kwFalse: return 26
+        case .kwNull: return 27
+        case .kwUndefined: return 28
+        case .kwNew: return 29
+        case .kwThis: return 30
+        case .kwTypeof: return 31
+        case .kwVoid: return 32
+        case .kwDelete: return 33
+        case .kwIn: return 34
+        case .kwThrow: return 35
+        case .kwTry: return 36
+        case .kwCatch: return 37
+        case .kwFinally: return 38
+        case .kwClass: return 39
+        case .kwExtends: return 40
+        case .kwSuper: return 41
+        case .kwInstanceof: return 42
+        case .kwDebugger: return 43
+        case .kwWith: return 44
+        case .lParen: return 50
+        case .rParen: return 51
+        case .lBrace: return 52
+        case .rBrace: return 53
+        case .lBracket: return 54
+        case .rBracket: return 55
+        case .comma: return 56
+        case .dot: return 57
+        case .ellipsis: return 58
+        case .semicolon: return 59
+        case .colon: return 60
+        case .question: return 61
+        case .questionDot: return 62
+        case .arrow: return 63
+        case .plus: return 70
+        case .minus: return 71
+        case .star: return 72
+        case .starStar: return 73
+        case .slash: return 74
+        case .percent: return 75
+        case .plusPlus: return 76
+        case .minusMinus: return 77
+        case .assign: return 78
+        case .plusAssign: return 79
+        case .minusAssign: return 80
+        case .starAssign: return 81
+        case .starStarAssign: return 82
+        case .slashAssign: return 83
+        case .percentAssign: return 84
+        case .bitAndAssign: return 85
+        case .bitOrAssign: return 86
+        case .bitXorAssign: return 87
+        case .shlAssign: return 88
+        case .shrAssign: return 89
+        case .ushrAssign: return 90
+        case .andAndAssign: return 91
+        case .orOrAssign: return 92
+        case .nullishAssign: return 93
+        case .eq: return 94
+        case .neq: return 95
+        case .strictEq: return 96
+        case .strictNeq: return 97
+        case .lt: return 98
+        case .le: return 99
+        case .gt: return 100
+        case .ge: return 101
+        case .andAnd: return 102
+        case .orOr: return 103
+        case .nullish: return 104
+        case .bang: return 105
+        case .bitNot: return 106
+        case .bitAnd: return 107
+        case .bitOr: return 108
+        case .bitXor: return 109
+        case .shl: return 110
+        case .shr: return 111
+        case .ushr: return 112
+        case .eof: return 120
+        }
+    }
+
+    public static func == (lhs: TokenKind, rhs: TokenKind) -> Bool {
+        let lt = lhs.tag
+        if lt != rhs.tag { return false }
+        if lt >= 10 { return true }
+        switch (lhs, rhs) {
+        case (.number(let a), .number(let b)): return a == b
+        case (.bigInt(let a), .bigInt(let b)): return a == b
+        case (.string(let a), .string(let b)): return a == b
+        case (.regex(let a1, let a2), .regex(let b1, let b2)): return a1 == b1 && a2 == b2
+        case (.identifier(let a), .identifier(let b)): return a == b
+        case (.privateIdent(let a), .privateIdent(let b)): return a == b
+        default: return false
+        }
+    }
 }
 
 public struct Token: Equatable, Sendable {
@@ -198,8 +318,8 @@ public struct Lexer {
 
             // Strings
             if ch == 34 /* '"' */ || ch == 39 /* '\'' */ {
-                let str = try readString(quote: ch)
-                tokens.append(Token(kind: .string(str), line: startLine, col: startCol))
+                let (str, hadEscape) = try readString(quote: ch)
+                tokens.append(Token(kind: .string(str), line: startLine, col: startCol, escaped: hadEscape))
                 continue
             }
 
@@ -871,20 +991,22 @@ public struct Lexer {
         }
     }
 
-    private mutating func readString(quote: UInt8) throws -> String {
+    private mutating func readString(quote: UInt8) throws -> (String, Bool) {
         let startLine = line
         let startCol = col
         advance() // opening quote
         var out: [UInt8] = []
+        var hadEscape = false
         while let c = peek() {
             if c == quote {
                 advance()
-                return String(decoding: out, as: UTF8.self)
+                return (String(decoding: out, as: UTF8.self), hadEscape)
             }
             if c == 10 || c == 13 {
                 throw CompileError.lexError("Unterminated string literal", startLine, startCol)
             }
             if c == 92 { // '\'
+                hadEscape = true
                 advance()
                 try readEscapeSequence(into: &out, startLine: startLine, startCol: startCol, isTemplate: false)
             } else {

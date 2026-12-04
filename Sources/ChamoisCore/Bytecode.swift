@@ -8,6 +8,8 @@ public struct FunctionBytecode: Sendable {
     public let numParams: UInt16
     public let formalLength: UInt16
     public let isStrict: Bool
+    public let isClassConstructor: Bool
+    public let isNonConstructor: Bool
     public let numUpvalues: UInt16
     public let numICs: UInt16
     public let code: [UInt32]
@@ -19,6 +21,8 @@ public struct FunctionBytecode: Sendable {
         numParams: UInt16,
         formalLength: UInt16? = nil,
         isStrict: Bool = false,
+        isClassConstructor: Bool = false,
+        isNonConstructor: Bool = false,
         numUpvalues: UInt16,
         numICs: UInt16,
         code: [UInt32],
@@ -29,6 +33,8 @@ public struct FunctionBytecode: Sendable {
         self.numParams = numParams
         self.formalLength = formalLength ?? numParams
         self.isStrict = isStrict
+        self.isClassConstructor = isClassConstructor
+        self.isNonConstructor = isNonConstructor
         self.numUpvalues = numUpvalues
         self.numICs = numICs
         self.code = code
