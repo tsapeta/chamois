@@ -1092,18 +1092,16 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       std::memcpy(&oc, cage + off, sizeof(oc));
       if (oc.header.kind == CH_CELL_OBJECT) {
         uint32_t shapeId = oc.header.extra;
-        const PropGetCacheEntry& ce =
-            propGetCache_[propCacheHash(shapeId, atom)];
-        if (ce.valid && ce.shapeId == shapeId && ce.atomId == atom) {
+        if (const PropGetCacheEntry* ce = lookupPropGet(shapeId, atom)) {
           uint32_t sv = CH_SV_EMPTY;
-          if (ce.slot < oc.header.aux) {
+          if (ce->slot < oc.header.aux) {
             std::memcpy(
                 &sv,
                 cage + off + sizeof(ChObjectCell) +
-                    static_cast<size_t>(ce.slot) * 4u,
+                    static_cast<size_t>(ce->slot) * 4u,
                 4);
           } else if (oc.overflow != 0) {
-            uint32_t ovIdx = static_cast<uint32_t>(ce.slot - oc.header.aux);
+            uint32_t ovIdx = static_cast<uint32_t>(ce->slot - oc.header.aux);
             ChSmallValueArrayCell sa;
             std::memcpy(&sa, cage + oc.overflow, sizeof(sa));
             if (ovIdx < sa.len) {
@@ -1159,13 +1157,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
             }
             if (sv != CH_SV_EMPTY &&
                 !isAccessorRaw(cage, ch_unpack_sv(cage, sv))) {
-              PropGetCacheEntry& ce =
-                  propGetCache_[propCacheHash(oc.header.extra, atom)];
-              ce.shapeId = oc.header.extra;
-              ce.atomId = atom;
-              ce.slot = static_cast<uint16_t>(slot);
-              ce.writable = writable;
-              ce.valid = 1;
+              insertPropGet(
+                  oc.header.extra, atom, static_cast<uint16_t>(slot), writable);
             }
           }
         }
@@ -1201,9 +1194,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       ChCellHeader hdr;
       std::memcpy(&hdr, vmState_->cageBase + off, sizeof(hdr));
       if (hdr.kind == CH_CELL_OBJECT) {
-        const PropGetCacheEntry& ce =
-            propGetCache_[propCacheHash(hdr.extra, atom)];
-        if (ce.valid && ce.shapeId == hdr.extra && ce.atomId == atom) {
+        if (lookupPropGet(hdr.extra, atom) != nullptr) {
           return true;
         }
       }
@@ -1243,13 +1234,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
             }
             if (sv != CH_SV_EMPTY &&
                 !isAccessorRaw(cage, ch_unpack_sv(cage, sv))) {
-              PropGetCacheEntry& ce =
-                  propGetCache_[propCacheHash(oc.header.extra, atom)];
-              ce.shapeId = oc.header.extra;
-              ce.atomId = atom;
-              ce.slot = static_cast<uint16_t>(slot);
-              ce.writable = writable;
-              ce.valid = 1;
+              insertPropGet(
+                  oc.header.extra, atom, static_cast<uint16_t>(slot), writable);
             }
           }
         }
@@ -1307,26 +1293,25 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
         if ((beforeFlags & CH_FLAG_FROZEN) == 0) {
           // 1. Existing writable inline data slot hit
-          const PropGetCacheEntry& ce =
-              propGetCache_[propCacheHash(beforeShape, atom)];
-          if (ce.valid && ce.shapeId == beforeShape && ce.atomId == atom &&
-              ce.writable != 0 && ce.slot < oc.header.aux) {
-            uint32_t oldSv = CH_SV_EMPTY;
-            std::memcpy(
-                &oldSv,
-                cage + off + sizeof(ChObjectCell) +
-                    static_cast<size_t>(ce.slot) * 4u,
-                4);
-            if (!isAccessorSv(cage, oldSv)) {
-              uint32_t newSv = 0;
-              if (ch_try_pack_sv_fast(vmState_, valRaw, &newSv)) {
-                std::memcpy(
-                    cage + off + sizeof(ChObjectCell) +
-                        static_cast<size_t>(ce.slot) * 4u,
-                    &newSv,
-                    4);
-                ch_check_write_barrier(vmState_, off, newSv);
-                return;
+          if (const PropGetCacheEntry* ce = lookupPropGet(beforeShape, atom)) {
+            if (ce->writable != 0 && ce->slot < oc.header.aux) {
+              uint32_t oldSv = CH_SV_EMPTY;
+              std::memcpy(
+                  &oldSv,
+                  cage + off + sizeof(ChObjectCell) +
+                      static_cast<size_t>(ce->slot) * 4u,
+                  4);
+              if (!isAccessorSv(cage, oldSv)) {
+                uint32_t newSv = 0;
+                if (ch_try_pack_sv_fast(vmState_, valRaw, &newSv)) {
+                  std::memcpy(
+                      cage + off + sizeof(ChObjectCell) +
+                          static_cast<size_t>(ce->slot) * 4u,
+                      &newSv,
+                      4);
+                  ch_check_write_barrier(vmState_, off, newSv);
+                  return;
+                }
               }
             }
           }
@@ -1334,25 +1319,23 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
           // 2. Shape-transition inline add hit (plain extensible object with null or unmodified Object.prototype)
           if ((beforeFlags & CH_FLAG_NON_EXTENSIBLE) == 0 &&
               (beforeProto == 0 || beforeProto == vmState_->objectProto)) {
-            const PropTransCacheEntry& te =
-                propTransCache_[propCacheHash(beforeShape, atom)];
-            if (te.valid && te.fromShape == beforeShape &&
-                te.atomId == atom && te.epoch == beforeEpoch &&
-                te.objProtoShape == beforeObjProtoShape &&
-                te.slot < oc.header.aux) {
-              uint32_t newSv = 0;
-              if (ch_try_pack_sv_fast(vmState_, valRaw, &newSv)) {
-                std::memcpy(
-                    cage + off + sizeof(ChObjectCell) +
-                        static_cast<size_t>(te.slot) * 4u,
-                    &newSv,
-                    4);
-                std::memcpy(
-                    cage + off + offsetof(ChCellHeader, extra),
-                    &te.toShape,
-                    4);
-                ch_check_write_barrier(vmState_, off, newSv);
-                return;
+            if (const PropTransCacheEntry* te = lookupPropTrans(
+                    beforeShape, atom, beforeEpoch, beforeObjProtoShape)) {
+              if (te->slot < oc.header.aux) {
+                uint32_t newSv = 0;
+                if (ch_try_pack_sv_fast(vmState_, valRaw, &newSv)) {
+                  std::memcpy(
+                      cage + off + sizeof(ChObjectCell) +
+                          static_cast<size_t>(te->slot) * 4u,
+                      &newSv,
+                      4);
+                  std::memcpy(
+                      cage + off + offsetof(ChCellHeader, extra),
+                      &te->toShape,
+                      4);
+                  ch_check_write_barrier(vmState_, off, newSv);
+                  return;
+                }
               }
             }
           }
@@ -1384,13 +1367,11 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
                     4);
               }
               if (sv != CH_SV_EMPTY && !isAccessorSv(cage, sv)) {
-                PropGetCacheEntry& ce =
-                    propGetCache_[propCacheHash(afterOc.header.extra, atom)];
-                ce.shapeId = afterOc.header.extra;
-                ce.atomId = atom;
-                ce.slot = static_cast<uint16_t>(slot);
-                ce.writable = writable;
-                ce.valid = 1;
+                insertPropGet(
+                    afterOc.header.extra,
+                    atom,
+                    static_cast<uint16_t>(slot),
+                    writable);
               }
             } else if (
                 (beforeFlags & (CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) ==
@@ -1404,15 +1385,13 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
                   ? readCellShape(cage, vmState_->objectProto)
                   : 0u;
               if (curObjProtoShape == beforeObjProtoShape) {
-                PropTransCacheEntry& te =
-                    propTransCache_[propCacheHash(beforeShape, atom)];
-                te.fromShape = beforeShape;
-                te.atomId = atom;
-                te.toShape = afterOc.header.extra;
-                te.epoch = beforeEpoch;
-                te.objProtoShape = beforeObjProtoShape;
-                te.slot = static_cast<uint16_t>(slot);
-                te.valid = 1;
+                insertPropTrans(
+                    beforeShape,
+                    atom,
+                    afterOc.header.extra,
+                    beforeEpoch,
+                    beforeObjProtoShape,
+                    static_cast<uint16_t>(slot));
               }
             }
           }
@@ -2428,7 +2407,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     std::vector<uint32_t> atoms;
   };
 
-  static constexpr size_t kPropCacheSize = 512;
+  static constexpr size_t kPropCacheSets = 512;
 
   struct PropGetCacheEntry {
     uint32_t shapeId = UINT32_MAX;
@@ -2436,6 +2415,11 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     uint16_t slot = 0;
     uint8_t writable = 0;
     uint8_t valid = 0;
+  };
+
+  struct PropGetCacheSet {
+    PropGetCacheEntry ways[2];
+    uint8_t nextVictim = 0;
   };
 
   struct PropTransCacheEntry {
@@ -2448,9 +2432,109 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     uint8_t valid = 0;
   };
 
+  struct PropTransCacheSet {
+    PropTransCacheEntry ways[2];
+    uint8_t nextVictim = 0;
+  };
+
   static inline size_t propCacheHash(uint32_t shapeId, uint32_t atomId) noexcept {
-    return static_cast<size_t>((shapeId * 2654435761u) ^ (atomId * 40503u)) &
-        (kPropCacheSize - 1u);
+    uint32_t h = (shapeId * 2654435761u) ^ (atomId * 2246822519u);
+    h ^= (h >> 16);
+    return static_cast<size_t>(h) & (kPropCacheSets - 1u);
+  }
+
+  inline const PropGetCacheEntry* lookupPropGet(
+      uint32_t shapeId,
+      uint32_t atomId) const noexcept {
+    const PropGetCacheSet& set = propGetCache_[propCacheHash(shapeId, atomId)];
+    if (set.ways[0].valid && set.ways[0].shapeId == shapeId &&
+        set.ways[0].atomId == atomId) {
+      return &set.ways[0];
+    }
+    if (set.ways[1].valid && set.ways[1].shapeId == shapeId &&
+        set.ways[1].atomId == atomId) {
+      return &set.ways[1];
+    }
+    return nullptr;
+  }
+
+  inline void insertPropGet(
+      uint32_t shapeId,
+      uint32_t atomId,
+      uint16_t slot,
+      uint8_t writable) noexcept {
+    PropGetCacheSet& set = propGetCache_[propCacheHash(shapeId, atomId)];
+    for (int i = 0; i < 2; i++) {
+      if (!set.ways[i].valid ||
+          (set.ways[i].shapeId == shapeId && set.ways[i].atomId == atomId)) {
+        set.ways[i].shapeId = shapeId;
+        set.ways[i].atomId = atomId;
+        set.ways[i].slot = slot;
+        set.ways[i].writable = writable;
+        set.ways[i].valid = 1;
+        return;
+      }
+    }
+    uint8_t v = set.nextVictim & 1u;
+    set.nextVictim = v ^ 1u;
+    set.ways[v].shapeId = shapeId;
+    set.ways[v].atomId = atomId;
+    set.ways[v].slot = slot;
+    set.ways[v].writable = writable;
+    set.ways[v].valid = 1;
+  }
+
+  inline const PropTransCacheEntry* lookupPropTrans(
+      uint32_t fromShape,
+      uint32_t atomId,
+      uint32_t epoch,
+      uint32_t objProtoShape) const noexcept {
+    const PropTransCacheSet& set =
+        propTransCache_[propCacheHash(fromShape, atomId)];
+    if (set.ways[0].valid && set.ways[0].fromShape == fromShape &&
+        set.ways[0].atomId == atomId && set.ways[0].epoch == epoch &&
+        set.ways[0].objProtoShape == objProtoShape) {
+      return &set.ways[0];
+    }
+    if (set.ways[1].valid && set.ways[1].fromShape == fromShape &&
+        set.ways[1].atomId == atomId && set.ways[1].epoch == epoch &&
+        set.ways[1].objProtoShape == objProtoShape) {
+      return &set.ways[1];
+    }
+    return nullptr;
+  }
+
+  inline void insertPropTrans(
+      uint32_t fromShape,
+      uint32_t atomId,
+      uint32_t toShape,
+      uint32_t epoch,
+      uint32_t objProtoShape,
+      uint16_t slot) noexcept {
+    PropTransCacheSet& set = propTransCache_[propCacheHash(fromShape, atomId)];
+    for (int i = 0; i < 2; i++) {
+      if (!set.ways[i].valid ||
+          (set.ways[i].fromShape == fromShape &&
+           set.ways[i].atomId == atomId)) {
+        set.ways[i].fromShape = fromShape;
+        set.ways[i].atomId = atomId;
+        set.ways[i].toShape = toShape;
+        set.ways[i].epoch = epoch;
+        set.ways[i].objProtoShape = objProtoShape;
+        set.ways[i].slot = slot;
+        set.ways[i].valid = 1;
+        return;
+      }
+    }
+    uint8_t v = set.nextVictim & 1u;
+    set.nextVictim = v ^ 1u;
+    set.ways[v].fromShape = fromShape;
+    set.ways[v].atomId = atomId;
+    set.ways[v].toShape = toShape;
+    set.ways[v].epoch = epoch;
+    set.ways[v].objProtoShape = objProtoShape;
+    set.ways[v].slot = slot;
+    set.ways[v].valid = 1;
   }
 
   static inline uint32_t readCellShape(
@@ -2783,8 +2867,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   std::unique_ptr<ChamoisInstrumentation> instrumentation_;
   std::vector<AtomCacheEntry> atomCache_;
   std::vector<ShapeKeysCacheEntry> shapeKeysCache_;
-  std::array<PropGetCacheEntry, kPropCacheSize> propGetCache_{};
-  std::array<PropTransCacheEntry, kPropCacheSize> propTransCache_{};
+  std::array<PropGetCacheSet, kPropCacheSets> propGetCache_{};
+  std::array<PropTransCacheSet, kPropCacheSets> propTransCache_{};
   std::array<Utf8AtomCacheEntry, kUtf8AtomCacheSize> utf8AtomCache_{};
   std::mutex runtimeDataMutex_;
   std::unordered_map<

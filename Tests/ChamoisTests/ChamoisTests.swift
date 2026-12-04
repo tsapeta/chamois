@@ -2921,6 +2921,19 @@ struct ChamoisTests {
         #expect(interpVm.getGlobal("__p5Err").isNull)
         #expect(interpVm.getGlobal("__p5Done").asNumber == 700.0)
 
+        // 1b. Major-GC rooting check for %MapIteratorPrototype% and %SetIteratorPrototype% + Array.from(Set)
+        try interpVm.collectMajorGC()
+        try interpVm.collectMajorGC()
+        let postGcIter = try interpVm.evaluate("""
+            const s = new Set([10, 20, 30]);
+            const m = new Map([["a", 1], ["b", 2]]);
+            const fromSet = Array.from(s);
+            const spreadSet = [...s];
+            const mapEntries = [...m.entries()].map(e => e[0] + e[1]);
+            fromSet.join(",") + "|" + spreadSet.join(",") + "|" + mapEntries.join(",");
+        """)
+        #expect(interpVm.readString(postGcIter) == "10,20,30|10,20,30|a1,b2")
+
         // 2. Full C11 AOT with UBSan
         let aotVm = JSVM()
         let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)

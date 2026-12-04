@@ -2303,6 +2303,7 @@ extension JSVM {
         let valueAtom = internAtom("value")
 
         let mapIterProtoPtr = try allocObjectCell(inlineCap: 4, proto: iteratorProto, oldGen: true)
+        self.mapIterProto = mapIterProtoPtr
         let mapIterProtoVal = JSValue.object(mapIterProtoPtr)
         try defineBuiltin(mapIterProtoVal, name: JSVM.symToStringTag, value: try allocString("Map Iterator", oldGen: true), attrs: .builtinMeta)
         try defineBuiltin(mapIterProtoVal, name: "next", value: try registerNativeFunction({ vm, thisVal, _ in
@@ -2354,9 +2355,10 @@ extension JSVM {
         }, name: "next", length: 0), attrs: .builtinMethod)
 
         let setIterProtoPtr = try allocObjectCell(inlineCap: 4, proto: iteratorProto, oldGen: true)
+        self.setIterProto = setIterProtoPtr
         let setIterProtoVal = JSValue.object(setIterProtoPtr)
         try defineBuiltin(setIterProtoVal, name: JSVM.symToStringTag, value: try allocString("Set Iterator", oldGen: true), attrs: .builtinMeta)
-        try defineBuiltin(setIterProtoVal, name: "next", value: try registerNativeFunction({ vm, thisVal, _ in
+        let setIterNextFn = try registerNativeFunction({ vm, thisVal, _ in
             guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull,
                   UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT,
                   vm.shapes.lookupSlot(shapeId: vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).extra, atomId: iterKindAtom) != nil else {
@@ -2399,7 +2401,10 @@ extension JSVM {
             try vm.setProperty(vm.tempRoot(at: rIdx), atomId: valueAtom, value: .undefined)
             try vm.setProperty(vm.tempRoot(at: rIdx), atomId: doneAtom, value: .bool(true))
             return vm.tempRoot(at: rIdx)
-        }, name: "next", length: 0), attrs: .builtinMethod)
+        }, name: "next", length: 0)
+        try defineBuiltin(setIterProtoVal, name: "next", value: setIterNextFn, attrs: .builtinMethod)
+        self.defaultSetIterNextFn = setIterNextFn
+        self.defaultSetIterProtoShape = heap.rawPtr(self.setIterProto).load(as: ChCellHeader.self).extra
 
         func makeCollectionIterator(_ vm: JSVM, target: JSValue, proto: HeapPtr32, kind: Int) throws -> JSValue {
             let mark = vm.pushTempRoot(target)
@@ -2710,21 +2715,21 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.keys called on incompatible receiver")
             }
-            return try makeCollectionIterator(vm, target: thisVal, proto: mapIterProtoPtr, kind: 0)
+            return try makeCollectionIterator(vm, target: thisVal, proto: vm.mapIterProto, kind: 0)
         }, name: "keys", length: 0), attrs: .builtinMethod)
 
         try defineBuiltin(mapProtoVal, name: "values", value: try registerNativeFunction({ vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.values called on incompatible receiver")
             }
-            return try makeCollectionIterator(vm, target: thisVal, proto: mapIterProtoPtr, kind: 1)
+            return try makeCollectionIterator(vm, target: thisVal, proto: vm.mapIterProto, kind: 1)
         }, name: "values", length: 0), attrs: .builtinMethod)
 
         let mapEntriesFn = try registerNativeFunction({ vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.entries called on incompatible receiver")
             }
-            return try makeCollectionIterator(vm, target: thisVal, proto: mapIterProtoPtr, kind: 2)
+            return try makeCollectionIterator(vm, target: thisVal, proto: vm.mapIterProto, kind: 2)
         }, name: "entries", length: 0)
         try defineBuiltin(mapProtoVal, name: "entries", value: mapEntriesFn, attrs: .builtinMethod)
         try defineBuiltin(mapProtoVal, name: JSVM.symIterator, value: mapEntriesFn, attrs: .builtinMethod)
@@ -3094,8 +3099,9 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.values called on incompatible receiver")
             }
-            return try makeCollectionIterator(vm, target: thisVal, proto: setIterProtoPtr, kind: 1)
+            return try makeCollectionIterator(vm, target: thisVal, proto: vm.setIterProto, kind: 1)
         }, name: "values", length: 0)
+        self.defaultSetValuesFn = setValuesFn
         try defineBuiltin(setProtoVal, name: "values", value: setValuesFn, attrs: .builtinMethod)
         try defineBuiltin(setProtoVal, name: "keys", value: setValuesFn, attrs: .builtinMethod)
         try defineBuiltin(setProtoVal, name: JSVM.symIterator, value: setValuesFn, attrs: .builtinMethod)
@@ -3103,7 +3109,7 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.entries called on incompatible receiver")
             }
-            return try makeCollectionIterator(vm, target: thisVal, proto: setIterProtoPtr, kind: 2)
+            return try makeCollectionIterator(vm, target: thisVal, proto: vm.setIterProto, kind: 2)
         }, name: "entries", length: 0), attrs: .builtinMethod)
 
         // ES2025 Set Methods: union, intersection, difference, symmetricDifference,

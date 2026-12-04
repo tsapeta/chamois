@@ -832,6 +832,43 @@ extension JSVM {
                 guard vm.isCallable(iterMethod) else {
                     throw VMError.jsException("TypeError: Symbol.iterator is not a function")
                 }
+                // Fast path: unmodified Set with default Array constructor and no mapFn
+                if !hasMap && (!ctorIsCtor || isDefaultArr) && iterMethod == vm.defaultSetValuesFn,
+                   !vm.setIterProto.isNull,
+                   vm.heap.rawPtr(vm.setIterProto).load(as: ChCellHeader.self).extra == vm.defaultSetIterProtoShape,
+                   vm.getProperty(.object(vm.setIterProto), atomId: vm.internAtom("next")) == vm.defaultSetIterNextFn,
+                   let setId = vm.collectionIdOf(vm.tempRoot(at: itemsIdx)),
+                   let initBacking = vm.setBackings[setId] {
+                    let liveCount = initBacking.liveCount
+                    let aVal = try vm.allocArray(capacity: max(liveCount, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                    let aIdx = vm.pushTempRoot(aVal)
+                    if liveCount > 0 {
+                        vm.syncFromC()
+                        var idx = 0
+                        var outIdx: UInt32 = 0
+                        while let b = vm.setBackings[setId], idx < b.entries.count {
+                            let e = b.entries[idx]
+                            idx += 1
+                            if !e.alive { continue }
+                            let sv = try vm.heap.packSmallValue(e.value, roots: vm)
+                            let curArrPtr = vm.tempRoot(at: aIdx).asPtr!
+                            let arrCell = vm.heap.rawPtr(curArrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                            let stOff = arrCell.pointee.storage
+                            let stRaw = vm.heap.rawPtr(HeapPtr32(unchecked: stOff))
+                            let sa = stRaw.assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                            if outIdx < sa.pointee.header.extra {
+                                let slots = stRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                                slots[Int(outIdx)] = sv.raw
+                                outIdx &+= 1
+                                sa.pointee.len = outIdx
+                                arrCell.pointee.header.extra = outIdx
+                                vm.heap.writeBarrier(container: stOff, stored: sv)
+                            }
+                        }
+                        vm.syncToC()
+                    }
+                    return vm.tempRoot(at: aIdx)
+                }
                 let imIdx = vm.pushTempRoot(iterMethod)
                 let aVal: JSValue
                 let isPlain: Bool

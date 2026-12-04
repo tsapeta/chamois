@@ -156,9 +156,14 @@ public final class JSVM: GCRootVisitor {
     public var errorProto: HeapPtr32 = .null
     public var dateProto: HeapPtr32 = .null
     public var iteratorProto: HeapPtr32 = .null
+    public var mapIterProto: HeapPtr32 = .null
+    public var setIterProto: HeapPtr32 = .null
     public var generatorProto: HeapPtr32 = .null
     public var asyncIteratorProto: HeapPtr32 = .null
     public var asyncGeneratorProto: HeapPtr32 = .null
+    var defaultSetValuesFn: JSValue = .undefined
+    var defaultSetIterNextFn: JSValue = .undefined
+    var defaultSetIterProtoShape: UInt32 = 0
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
     var hasPendingJSException: Bool = false
@@ -938,9 +943,13 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&errorProto)
         visitPtr(&dateProto)
         visitPtr(&iteratorProto)
+        visitPtr(&mapIterProto)
+        visitPtr(&setIterProto)
         visitPtr(&generatorProto)
         visitPtr(&asyncIteratorProto)
         visitPtr(&asyncGeneratorProto)
+        visitValue(&defaultSetValuesFn)
+        visitValue(&defaultSetIterNextFn)
         for key in errorCtors.keys {
             if var v = errorCtors[key] {
                 visitValue(&v)
@@ -3470,8 +3479,47 @@ public final class JSVM: GCRootVisitor {
             return
         }
 
-        // Check prototype chain for proxy or accessor setter if not already an own property
-        if shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) == nil {
+        let oldShape = hdr.extra
+        if let existingSlot = shapes.lookupSlot(shapeId: oldShape, atomId: atomId) {
+            // Read own slot directly to check for own accessor without a redundant shape lookup
+            var ownVal: JSValue = .empty
+            if existingSlot < hdr.aux {
+                let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                ownVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(existingSlot)]))
+            } else {
+                let obj = raw.load(as: ChObjectCell.self)
+                if obj.overflow != 0 {
+                    let ovRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
+                    let ov = ovRaw.load(as: ChSmallValueArrayCell.self)
+                    let ovIdx = Int(existingSlot - hdr.aux)
+                    if ovIdx < Int(ov.len) {
+                        let ovSlots = ovRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                        ownVal = heap.unpackSmallValue(SmallValue(raw: ovSlots[ovIdx]))
+                    }
+                }
+            }
+            if let acc = asAccessorCell(ownVal) {
+                if acc.setterFnId != CH_NO_ACCESSOR_FN {
+                    var argVal = tempRoot(at: valIdx)
+                    _ = try withUnsafePointer(to: &argVal) { p in
+                        try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
+                    }
+                } else if strict {
+                    syncToC()
+                    throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
+                }
+                syncToC()
+                return
+            }
+            if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 || !shapes.attrs(of: oldShape, atomId: atomId).contains(.writable) {
+                syncToC()
+                if strict {
+                    throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
+                }
+                return
+            }
+        } else {
+            // Single-pass prototype check for Proxy or inherited accessor setter
             let obj = raw.load(as: ChObjectCell.self)
             var pCur = obj.proto
             var pSteps = 0
@@ -3489,60 +3537,54 @@ public final class JSVM: GCRootVisitor {
                     return
                 }
                 if pKind == CH_CELL_OBJECT {
-                    if shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId) != nil { break }
+                    if let pSlot = shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId) {
+                        var pVal: JSValue = .empty
+                        if pSlot < pHdr.aux {
+                            let pSlots = pRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                            pVal = heap.unpackSmallValue(SmallValue(raw: pSlots[Int(pSlot)]))
+                        } else {
+                            let pObj = pRaw.load(as: ChObjectCell.self)
+                            if pObj.overflow != 0 {
+                                let ovRaw = heap.rawPtr(HeapPtr32(unchecked: pObj.overflow))
+                                let ov = ovRaw.load(as: ChSmallValueArrayCell.self)
+                                let ovIdx = Int(pSlot - pHdr.aux)
+                                if ovIdx < Int(ov.len) {
+                                    let ovSlots = ovRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                                    pVal = heap.unpackSmallValue(SmallValue(raw: ovSlots[ovIdx]))
+                                }
+                            }
+                        }
+                        if let acc = asAccessorCell(pVal) {
+                            if acc.setterFnId != CH_NO_ACCESSOR_FN {
+                                if let ic, (pHdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 && pSteps == 0 {
+                                    recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_PROTO_ACCESSOR, slot: acc.setterFnId, aux: obj.proto)
+                                }
+                                var argVal = tempRoot(at: valIdx)
+                                _ = try withUnsafePointer(to: &argVal) { p in
+                                    try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
+                                }
+                            } else if strict {
+                                syncToC()
+                                throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
+                            }
+                            syncToC()
+                            return
+                        }
+                        break
+                    }
                     pCur = pRaw.load(as: ChObjectCell.self).proto
                 } else {
                     break
                 }
                 pSteps += 1
             }
-            if let found = findProtoAccessor(proto: HeapPtr32(unchecked: obj.proto), atomId: atomId) {
-                if found.acc.setterFnId != CH_NO_ACCESSOR_FN {
-                    if let ic, found.isOldProto && found.depth == 1 {
-                        recordPIC(ic: ic, shapeId: hdr.extra, kind: CH_PIC_PROTO_ACCESSOR, slot: found.acc.setterFnId, aux: obj.proto)
-                    }
-                    var argVal = tempRoot(at: valIdx)
-                    _ = try withUnsafePointer(to: &argVal) { p in
-                        try invokeNativeId(found.acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
-                    }
-                } else if strict {
-                    syncToC()
-                    throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
-                }
-                syncToC()
-                return
-            }
-        }
-
-        let oldShape = hdr.extra
-        if let existingSlot = shapes.lookupSlot(shapeId: oldShape, atomId: atomId) {
-            if let acc = lookupOwnAccessor(ptr, atomId: atomId) {
-                if acc.setterFnId != CH_NO_ACCESSOR_FN {
-                    var argVal = tempRoot(at: valIdx)
-                    _ = try withUnsafePointer(to: &argVal) { p in
-                        try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
-                    }
-                } else if strict {
-                    syncToC()
-                    throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
-                }
-                syncToC()
-                return
-            }
-            _ = existingSlot
-            if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 || !shapes.attrs(of: oldShape, atomId: atomId).contains(.writable) {
+            if (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0 {
                 syncToC()
                 if strict {
-                    throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
+                    throw VMError.jsException("TypeError: Cannot add property \(atomName(atomId)), object is not extensible")
                 }
                 return
             }
-        } else if (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0 {
-            syncToC()
-            if strict {
-                throw VMError.jsException("TypeError: Cannot add property \(atomName(atomId)), object is not extensible")
-            }
-            return
         }
         let (targetShape, slot) = shapes.transitionAdd(from: oldShape, atomId: atomId)
         let isNewProp = targetShape != oldShape
