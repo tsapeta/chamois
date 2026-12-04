@@ -479,6 +479,55 @@ extension JSVM {
         return parseVal()
     }
 
+    private enum JsonSnapshot {
+        case primitive(valIdx: Int, rawSource: String?)
+        case array(valIdx: Int, elems: [JsonSnapshot])
+        case object(valIdx: Int, props: [String: JsonSnapshot])
+
+        var valIdx: Int {
+            switch self {
+            case .primitive(let i, _), .array(let i, _), .object(let i, _): return i
+            }
+        }
+    }
+
+    private func buildJsonSnapshot(_ val: JSValue, source: JsonSourceNode?) -> JsonSnapshot {
+        let vIdx = pushTempRoot(val)
+        if !val.isObject && !val.isClosure {
+            let raw: String? = if case .primitive(let s) = source { s } else { nil }
+            return .primitive(valIdx: vIdx, rawSource: raw)
+        }
+        if isArrayValue(val) {
+            let len = getArrayLikeLength(val)
+            let arrSrcs: [JsonSourceNode]? = if case .array(let xs) = source { xs } else { nil }
+            var elems: [JsonSnapshot] = []
+            elems.reserveCapacity(len)
+            for i in 0..<len {
+                let ev = getIndexedElement(tempRoot(at: vIdx), index: i)
+                let src = (arrSrcs != nil && i < arrSrcs!.count) ? arrSrcs![i] : nil
+                elems.append(buildJsonSnapshot(ev, source: src))
+            }
+            return .array(valIdx: vIdx, elems: elems)
+        }
+        var objSrcMap: [String: JsonSourceNode] = [:]
+        if case .object(let pairs) = source {
+            for (k, v) in pairs { objSrcMap[k] = v }
+        }
+        var props: [String: JsonSnapshot] = [:]
+        if let ptr = val.asPtr, !ptr.isNull {
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_OBJECT {
+                let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: true)
+                for (atomId, _) in entries {
+                    let key = atomName(atomId)
+                    let pv = getProperty(tempRoot(at: vIdx), atomId: atomId)
+                    props[key] = buildJsonSnapshot(pv, source: objSrcMap[key])
+                }
+            }
+        }
+        return .object(valIdx: vIdx, props: props)
+    }
+
     private func applyJsonReviver(_ root: JSValue, reviver: JSValue, rawText: String) throws -> JSValue {
         let rootIdx = pushTempRoot(root)
         let revIdx = pushTempRoot(reviver)
@@ -487,7 +536,8 @@ extension JSVM {
         let holderIdx = pushTempRoot(.object(holderPtr))
         try defineOwnProperty(tempRoot(at: holderIdx), atomId: internAtom(""), value: tempRoot(at: rootIdx), attrs: .defaultData)
         let srcNode = Self.parseJsonSourceTree(rawText)
-        return try internalizeJsonProperty(holderIdx: holderIdx, name: "", reviverIdx: revIdx, sourceNode: srcNode)
+        let snapshot = buildJsonSnapshot(tempRoot(at: rootIdx), source: srcNode)
+        return try internalizeJsonProperty(holderIdx: holderIdx, name: "", reviverIdx: revIdx, snapshot: snapshot)
     }
 
     private func createDataPropertyQuiet(_ target: JSValue, key: String, value: JSValue) throws {
@@ -503,16 +553,21 @@ extension JSVM {
         _ = try definePropertyWithDescriptor(target: tempRoot(at: mark), key: key, desc: tempRoot(at: descIdx), throwOnReject: false)
     }
 
-    private func internalizeJsonProperty(holderIdx: Int, name: String, reviverIdx: Int, sourceNode: JsonSourceNode?) throws -> JSValue {
+    private func internalizeJsonProperty(holderIdx: Int, name: String, reviverIdx: Int, snapshot: JsonSnapshot?) throws -> JSValue {
         let holder = tempRoot(at: holderIdx)
         let val = try getPropertyThrowing(holder, atomId: internAtom(name))
 
         let valMark = pushTempRoot(val)
         defer { popTempRoots(to: valMark) }
 
+        let matchedSnap: JsonSnapshot? = {
+            guard let snap = snapshot else { return nil }
+            return sameValue(val, tempRoot(at: snap.valIdx)) ? snap : nil
+        }()
+
         let contextPtr = try allocObjectCell(inlineCap: 2, proto: objectProto)
         let contextIdx = pushTempRoot(.object(contextPtr))
-        if !val.isObject && !val.isClosure, case .primitive(let rawSrc) = sourceNode {
+        if !val.isObject && !val.isClosure, case .primitive(_, let rawSrc?) = matchedSnap {
             let srcStr = try allocString(rawSrc)
             try defineOwnProperty(tempRoot(at: contextIdx), atomId: internAtom("source"), value: srcStr, attrs: .defaultData)
         }
@@ -523,11 +578,11 @@ extension JSVM {
             if isArr {
                 let lenVal = try getPropertyThrowing(tempRoot(at: valMark), atomId: internAtom("length"))
                 let len = Int(min(try toLengthThrowing(lenVal), Double(Int.max)))
-                let arrSrcs: [JsonSourceNode]? = if case .array(let xs) = sourceNode { xs } else { nil }
+                let arrSnaps: [JsonSnapshot]? = if case .array(_, let xs) = matchedSnap { xs } else { nil }
                 for i in 0..<len {
-                    let elemSrc = (arrSrcs != nil && i < arrSrcs!.count) ? arrSrcs![i] : nil
+                    let elemSnap = (arrSnaps != nil && i < arrSnaps!.count) ? arrSnaps![i] : nil
                     let elemKey = String(i)
-                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: elemKey, reviverIdx: reviverIdx, sourceNode: elemSrc)
+                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: elemKey, reviverIdx: reviverIdx, snapshot: elemSnap)
                     let curArr = tempRoot(at: valMark)
                     if newElem.isUndefined {
                         _ = try deletePropertyThrowing(curArr, atomId: internAtom(elemKey))
@@ -536,17 +591,14 @@ extension JSVM {
                     }
                 }
             } else {
-                var objSrcMap: [String: JsonSourceNode] = [:]
-                if case .object(let pairs) = sourceNode {
-                    for (k, v) in pairs { objSrcMap[k] = v }
-                }
+                let objSnapMap: [String: JsonSnapshot]? = if case .object(_, let m) = matchedSnap { m } else { nil }
                 let keysArr = try ownPropertyNamesArray(tempRoot(at: valMark), onlyEnumerable: true)
                 let keysIdx = pushTempRoot(keysArr)
                 let kLen = getArrayLikeLength(keysArr)
                 for i in 0..<kLen {
                     let kVal = getIndexedElement(tempRoot(at: keysIdx), index: i)
                     guard let propName = readString(kVal) else { continue }
-                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: propName, reviverIdx: reviverIdx, sourceNode: objSrcMap[propName])
+                    let newElem = try internalizeJsonProperty(holderIdx: valMark, name: propName, reviverIdx: reviverIdx, snapshot: objSnapMap?[propName])
                     let curObj = tempRoot(at: valMark)
                     if newElem.isUndefined {
                         _ = try deletePropertyThrowing(curObj, atomId: internAtom(propName))
@@ -607,7 +659,7 @@ extension JSVM {
 
         let holderPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
         let holderIdx = pushTempRoot(.object(holderPtr))
-        try setProperty(tempRoot(at: holderIdx), atomId: internAtom(""), value: tempRoot(at: valIdx))
+        try defineOwnProperty(tempRoot(at: holderIdx), atomId: internAtom(""), value: tempRoot(at: valIdx), attrs: .defaultData)
 
         var activeRootIndices: [Int] = []
         guard let out = try serializeWithReplacer(
@@ -669,6 +721,9 @@ extension JSVM {
                 cur = try allocString(try toJSString(cur))
                 tempRoots[vMark] = cur
             } else if pv.isBool {
+                cur = pv
+                tempRoots[vMark] = cur
+            } else if isBigIntValue(pv) {
                 cur = pv
                 tempRoots[vMark] = cur
             }

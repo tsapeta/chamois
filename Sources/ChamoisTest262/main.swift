@@ -17,6 +17,8 @@ func parseFrontmatter(_ src: String) -> Test262Metadata {
         return meta
     }
     let yaml = src[startRange.upperBound..<endRange.lowerBound]
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
     var inSection: String? = nil
     for rawLine in yaml.split(separator: "\n", omittingEmptySubsequences: false) {
         let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
@@ -88,7 +90,8 @@ final class AsyncTestState: @unchecked Sendable {
     var error: String? = nil
 }
 
-func installTest262HostHelpers(on vm: JSVM, asyncState: AsyncTestState, isAsync: Bool) throws {
+@discardableResult
+func installTest262RealmGlobals(on vm: JSVM) throws -> JSValue {
     // Runner-only dynamic `eval(src)` (keeps core ChamoisVM zero-JIT)
     let evalFn = try vm.registerNativeFunction({ vm, _, args in
         guard !args.isEmpty else { return .undefined }
@@ -131,41 +134,44 @@ func installTest262HostHelpers(on vm: JSVM, asyncState: AsyncTestState, isAsync:
     try vm.defineBuiltin(.object(vm.globalObject), name: "__ch_direct_eval", value: directEvalFn, attrs: .builtinMethod)
 
     // Runner-only dynamic `Function(...params, body)` (keeps core ChamoisVM zero-JIT)
-    let dynamicFnImpl: NativeFunction = { vm, _, args in
-        var argRoots: [HostRoot] = []
-        argRoots.reserveCapacity(args.count)
-        for i in 0..<args.count {
-            argRoots.append(vm.pinRoot(args[i]))
-        }
-        defer {
-            for r in argRoots { vm.unpinRoot(r) }
-        }
-
-        var paramParts: [String] = []
-        var bodyStr = ""
-        if args.count >= 1 {
-            for i in 0..<(args.count - 1) {
-                paramParts.append(try vm.toJSString(vm.getRoot(argRoots[i])))
+    func makeDynamicFnImpl(prefix: String) -> NativeFunction {
+        { vm, _, args in
+            var argRoots: [HostRoot] = []
+            argRoots.reserveCapacity(args.count)
+            for i in 0..<args.count {
+                argRoots.append(vm.pinRoot(args[i]))
             }
-            bodyStr = try vm.toJSString(vm.getRoot(argRoots[args.count - 1]))
+            defer {
+                for r in argRoots { vm.unpinRoot(r) }
+            }
+
+            var paramParts: [String] = []
+            var bodyStr = ""
+            if args.count >= 1 {
+                for i in 0..<(args.count - 1) {
+                    paramParts.append(try vm.toJSString(vm.getRoot(argRoots[i])))
+                }
+                bodyStr = try vm.toJSString(vm.getRoot(argRoots[args.count - 1]))
+            }
+            let paramsJoined = paramParts.joined(separator: ",")
+            let paramCheck = "(\(prefix) _(\(paramsJoined)\n) {})"
+            do {
+                _ = try JSCompiler.compile(paramCheck, moduleName: "<Function-params>")
+            } catch {
+                throw VMError.jsException("SyntaxError: \(error)")
+            }
+            let fullSrc = "(\(prefix) anonymous(\(paramsJoined)\n) {\n\(bodyStr)\n})"
+            let mod: BytecodeModule
+            do {
+                mod = try JSCompiler.compile(fullSrc, moduleName: "<Function>")
+            } catch {
+                throw VMError.jsException("SyntaxError: \(error)")
+            }
+            let loaded = try vm.loadModule(mod)
+            return try vm.run(loaded)
         }
-        let paramsJoined = paramParts.joined(separator: ",")
-        let paramCheck = "function _(\(paramsJoined)\n) {}"
-        do {
-            _ = try JSCompiler.compile(paramCheck, moduleName: "<Function-params>")
-        } catch {
-            throw VMError.jsException("SyntaxError: \(error)")
-        }
-        let fullSrc = "(function anonymous(\(paramsJoined)\n) {\n\(bodyStr)\n})"
-        let mod: BytecodeModule
-        do {
-            mod = try JSCompiler.compile(fullSrc, moduleName: "<Function>")
-        } catch {
-            throw VMError.jsException("SyntaxError: \(error)")
-        }
-        let loaded = try vm.loadModule(mod)
-        return try vm.run(loaded)
     }
+    let dynamicFnImpl = makeDynamicFnImpl(prefix: "function")
     let fnCtor = try vm.registerNativeFunction(
         dynamicFnImpl,
         name: "Function",
@@ -174,8 +180,48 @@ func installTest262HostHelpers(on vm: JSVM, asyncState: AsyncTestState, isAsync:
         constructor: dynamicFnImpl,
         prototype: vm.functionProto
     )
+    vm.registerCtorProtoKind(fnCtor, kind: .function)
     try vm.defineBuiltin(.object(vm.functionProto), name: "constructor", value: fnCtor, attrs: .builtinMethod)
     try vm.defineBuiltin(.object(vm.globalObject), name: "Function", value: fnCtor, attrs: .builtinMethod)
+
+    let dynamicGenFnImpl = makeDynamicFnImpl(prefix: "function*")
+    let genFnCtor = try vm.registerNativeFunction(
+        dynamicGenFnImpl,
+        name: "GeneratorFunction",
+        length: 1,
+        isConstructor: true,
+        constructor: dynamicGenFnImpl,
+        prototype: vm.generatorFunctionProto
+    )
+    vm.registerCtorProtoKind(genFnCtor, kind: .generatorFunction)
+    vm.setNativeFunctionProto(genFnCtor, proto: fnCtor)
+    try vm.defineBuiltin(.object(vm.generatorFunctionProto), name: "constructor", value: genFnCtor, attrs: .builtinMeta)
+
+    let dynamicAsyncFnImpl = makeDynamicFnImpl(prefix: "async function")
+    let asyncFnCtor = try vm.registerNativeFunction(
+        dynamicAsyncFnImpl,
+        name: "AsyncFunction",
+        length: 1,
+        isConstructor: true,
+        constructor: dynamicAsyncFnImpl,
+        prototype: vm.asyncFunctionProto
+    )
+    vm.registerCtorProtoKind(asyncFnCtor, kind: .asyncFunction)
+    vm.setNativeFunctionProto(asyncFnCtor, proto: fnCtor)
+    try vm.defineBuiltin(.object(vm.asyncFunctionProto), name: "constructor", value: asyncFnCtor, attrs: .builtinMeta)
+
+    let dynamicAsyncGenFnImpl = makeDynamicFnImpl(prefix: "async function*")
+    let asyncGenFnCtor = try vm.registerNativeFunction(
+        dynamicAsyncGenFnImpl,
+        name: "AsyncGeneratorFunction",
+        length: 1,
+        isConstructor: true,
+        constructor: dynamicAsyncGenFnImpl,
+        prototype: vm.asyncGeneratorFunctionProto
+    )
+    vm.registerCtorProtoKind(asyncGenFnCtor, kind: .asyncGeneratorFunction)
+    vm.setNativeFunctionProto(asyncGenFnCtor, proto: fnCtor)
+    try vm.defineBuiltin(.object(vm.asyncGeneratorFunctionProto), name: "constructor", value: asyncGenFnCtor, attrs: .builtinMeta)
 
     // Test262 `$262` host harness object
     let obj262 = try vm.allocObjectCell(inlineCap: 8, oldGen: true)
@@ -212,16 +258,24 @@ func installTest262HostHelpers(on vm: JSVM, asyncState: AsyncTestState, isAsync:
     }, name: "evalScript", length: 1)
     try vm.defineBuiltin(vm.getRoot(r262), name: "evalScript", value: evalScriptFn, attrs: .builtinMethod)
 
-    let createRealmFn = try vm.registerNativeFunction({ _, _, _ in
-        throw VMError.jsException("Error: $262.createRealm is not supported")
+    let createRealmFn = try vm.registerNativeFunction({ vm, _, _ in
+        let (newRealmId, _) = try vm.createRealm()
+        return try vm.withRealm(newRealmId) {
+            try installTest262RealmGlobals(on: vm)
+        }
     }, name: "createRealm", length: 0)
     try vm.defineBuiltin(vm.getRoot(r262), name: "createRealm", value: createRealmFn, attrs: .builtinMethod)
 
     try vm.defineBuiltin(.object(vm.globalObject), name: "$262", value: vm.getRoot(r262), attrs: .builtinMethod)
 
-    // `print` + `$DONE` for async tests (`flags: [async]`)
     let printFn = try vm.registerNativeFunction({ _, _, _ in .undefined }, name: "print", length: 1)
     try vm.defineBuiltin(.object(vm.globalObject), name: "print", value: printFn, attrs: .builtinMethod)
+
+    return vm.getRoot(r262)
+}
+
+func installTest262HostHelpers(on vm: JSVM, asyncState: AsyncTestState, isAsync: Bool) throws {
+    _ = try installTest262RealmGlobals(on: vm)
 
     if isAsync {
         let doneFn = try vm.registerNativeFunction({ vm, _, args in

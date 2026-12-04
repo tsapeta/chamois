@@ -481,7 +481,8 @@ public enum AOTEmitter {
                 out += "                uint64_t _v = r\(b), _ign = CH_ETAG_UNDEFINED;\n"
                 out += "                _st = vm->ops.callNativeId(vm, _accFn, r\(a), &_v, 1, &_ign);\n"
                 out += "            } else {\n"
-                out += "                _st = vm->ops.setProp(vm, r\(a), \(atomId)u, r\(b), &ics[\(icIdx)]);\n"
+                let rawAtom: UInt32 = atomId | (c != 0 ? 0x8000_0000 : 0)
+                out += "                _st = vm->ops.setProp(vm, r\(a), \(rawAtom)u, r\(b), &ics[\(icIdx)]);\n"
                 out += "            }\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
@@ -517,7 +518,7 @@ public enum AOTEmitter {
                 out += "                ChCellHeader _hdr; memcpy(&_hdr, cage + _off, sizeof(_hdr));\n"
                 out += "                if (_hdr.kind == CH_CELL_ARRAY) {\n"
                 out += "                    r\(a) = ch_f64_to_u64_nonan((double)_hdr.extra); _hit = 1;\n"
-                out += "                } else if (_hdr.kind == CH_CELL_TYPED_ARRAY) {\n"
+                out += "                } else if (_hdr.kind == CH_CELL_TYPED_ARRAY && (_hdr.flags & CH_FLAG_TA_HAS_PROPS) == 0) {\n"
                 out += "                    r\(a) = ch_f64_to_u64_nonan((double)ch_typed_array_live_len(cage, _off)); _hit = 1;\n"
                 out += "                }\n"
                 out += "            }\n"
@@ -731,18 +732,37 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_LOAD_THIS.rawValue):
-                if b == 2 {
+                if b == 3 {
+                    out += "    r\(a) = fp->newTarget;\n"
+                } else if b == 2 {
                     out += "    r\(a) = CH_PTAG_CLOSURE | (uint64_t)fp->closure;\n"
                 } else if b != 0 {
                     out += "    r\(a) = fp->thisVal;\n"
                 } else {
-                    out += "    r\(a) = (fp->thisVal == CH_ETAG_UNDEFINED || fp->thisVal == CH_ETAG_NULL) ? (CH_PTAG_OBJECT | (uint64_t)vm->globalObj) : fp->thisVal;\n"
+                    out += "    if (fp->thisVal == CH_ETAG_UNDEFINED || fp->thisVal == CH_ETAG_NULL) {\n"
+                    out += "        r\(a) = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
+                    out += "    } else if (__builtin_expect(ch_is_object(fp->thisVal) || ch_is_closure(fp->thisVal), 1)) {\n"
+                    out += "        r\(a) = fp->thisVal;\n"
+                    out += "    } else {\n"
+                    emitSpill()
+                    out += "        uint64_t _boxed = CH_ETAG_UNDEFINED;\n"
+                    out += "        int32_t _st = vm->ops.boxThis(vm, fp->thisVal, &_boxed);\n"
+                    emitReload()
+                    emitCheckStatus("_st")
+                    out += "        fp->thisVal = _boxed;\n"
+                    out += "        r\(a) = _boxed;\n"
+                    out += "    }\n"
                 }
 
             case UInt32(CH_OP_INSTANCEOF.rawValue):
                 out += "    {\n"
                 emitSpill()
-                out += "        r\(a) = vm->ops.instanceOf(vm, r\(b), r\(c)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                out += "        int32_t _io = vm->ops.instanceOf(vm, r\(b), r\(c));\n"
+                emitReload()
+                out += "        if (__builtin_expect(_io < 0, 0)) {\n"
+                emitCheckStatus("CH_DISPATCH_THROW", indent: "            ")
+                out += "        }\n"
+                out += "        r\(a) = _io ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 out += "    }\n"
 
             case UInt32(CH_OP_SET_PROTO.rawValue):
@@ -919,11 +939,11 @@ public enum AOTEmitter {
         out += "        if (__builtin_expect(ch_is_closure(_callee), 1)) {\n"
         out += "            uint32_t _clOff = ch_as_ptr(_callee);\n"
         out += "            ChCellHeader _hdr; memcpy(&_hdr, cage + _clOff, sizeof(_hdr));\n"
-        out += "            if (__builtin_expect((_hdr.flags & CH_FLAG_CLASS_CTOR) != 0, 0)) {\n"
-        out += "                _st = vm->ops.callNative(vm, _callee, _thisVal, &fregs[\(calleeReg + 1)], \(argc)u, &_ret);\n"
-        out += "            } else {\n"
         out += "            uint32_t _calleeFnId = _hdr.extra;\n"
         out += "            ChFuncMeta *_cfm = &vm->funcs[_calleeFnId];\n"
+        out += "            if (__builtin_expect((_hdr.flags & CH_FLAG_CLASS_CTOR) != 0 || _cfm->pad1 != (uint16_t)vm->padFast, 0)) {\n"
+        out += "                _st = vm->ops.callNative(vm, _callee, _thisVal, &fregs[\(calleeReg + 1)], \(argc)u, &_ret);\n"
+        out += "            } else {\n"
         out += "            ChCallFrame *_nxt = fp + 1;\n"
         out += "            uint64_t *_newRegs = fregs + \(nregs);\n"
         out += "            if (__builtin_expect(_nxt >= vm->frameEnd || _newRegs + _cfm->numRegs > vm->regEnd || vm->aotDepth >= CH_AOT_MAX_DEPTH, 0)) {\n"
@@ -938,6 +958,7 @@ public enum AOTEmitter {
         out += "            _nxt->fnId = _calleeFnId;\n"
         out += "            _nxt->closure = _clOff;\n"
         out += "            _nxt->thisVal = _thisVal;\n"
+        out += "            _nxt->newTarget = CH_ETAG_UNDEFINED;\n"
         out += "            _nxt->argc = \(argc)u;\n"
         out += "            _nxt->tryDepth = 0;\n"
         out += "            vm->fp = _nxt;\n"
@@ -1096,7 +1117,7 @@ public enum AOTEmitter {
         case UInt32(CH_OP_LOAD_INT.rawValue):
             out += "\(indent)r\(a) = ch_f64_to_u64((double)\(ins.sbx));\n"
         case UInt32(CH_OP_LOAD_IMM.rawValue):
-            let tag = b == 1 ? "CH_ETAG_NULL" : (b == 2 ? "CH_ETAG_FALSE" : (b == 3 ? "CH_ETAG_TRUE" : "CH_ETAG_UNDEFINED"))
+            let tag = b == 1 ? "CH_ETAG_NULL" : (b == 2 ? "CH_ETAG_FALSE" : (b == 3 ? "CH_ETAG_TRUE" : (b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
             out += "\(indent)r\(a) = \(tag);\n"
         case UInt32(CH_OP_LOAD_STR.rawValue):
             out += "\(indent)if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings, 0)) break;\n"
@@ -1138,6 +1159,7 @@ public enum AOTEmitter {
             case 1: return "CH_SV_NULL"
             case 2: return "CH_SV_FALSE"
             case 3: return "CH_SV_TRUE"
+            case 4: return "CH_SV_EMPTY"
             default: return "CH_SV_UNDEFINED"
             }
         }

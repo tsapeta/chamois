@@ -820,6 +820,7 @@ enum AllocLoopOpt {
                 case 1: "CH_ETAG_NULL"
                 case 2: "CH_ETAG_FALSE"
                 case 3: "CH_ETAG_TRUE"
+                case 4: "CH_ETAG_EMPTY"
                 default: "CH_ETAG_UNDEFINED"
                 }
                 out += "            r\(ins.a) = \(tag);\n"

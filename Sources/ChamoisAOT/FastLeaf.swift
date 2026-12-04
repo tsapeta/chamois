@@ -300,7 +300,7 @@ enum FastLeaf {
                           setIns.b == valIns.a,
                           valIns.a != objReg else { break }
                     if valIns.op == UInt32(CH_OP_LOAD_IMM.rawValue) {
-                        let svStr = valIns.b == 1 ? "CH_SV_NULL" : (valIns.b == 2 ? "CH_SV_FALSE" : (valIns.b == 3 ? "CH_SV_TRUE" : "CH_SV_UNDEFINED"))
+                        let svStr = valIns.b == 1 ? "CH_SV_NULL" : (valIns.b == 2 ? "CH_SV_FALSE" : (valIns.b == 3 ? "CH_SV_TRUE" : (valIns.b == 4 ? "CH_SV_EMPTY" : "CH_SV_UNDEFINED")))
                         props.append((setIns.extIC, svStr, nil))
                         scan += 2
                     } else if valIns.op == UInt32(CH_OP_LOAD_INT.rawValue) {
@@ -373,12 +373,20 @@ enum FastLeaf {
             case UInt32(CH_OP_MOVE.rawValue):
                 if a != b { out += "    r\(a) = r\(b);\n" }
             case UInt32(CH_OP_LOAD_THIS.rawValue):
-                if b == 2 {
+                if b == 3 {
+                    out += "    r\(a) = CH_ETAG_UNDEFINED;\n"
+                } else if b == 2 {
                     out += "    r\(a) = CH_PTAG_CLOSURE | (uint64_t)clOff;\n"
                 } else if b != 0 {
                     out += "    r\(a) = thisVal;\n"
                 } else {
-                    out += "    r\(a) = (thisVal == CH_ETAG_UNDEFINED || thisVal == CH_ETAG_NULL) ? (CH_PTAG_OBJECT | (uint64_t)vm->globalObj) : thisVal;\n"
+                    out += "    if (thisVal == CH_ETAG_UNDEFINED || thisVal == CH_ETAG_NULL) {\n"
+                    out += "        r\(a) = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
+                    out += "    } else if (__builtin_expect(ch_is_object(thisVal) || ch_is_closure(thisVal), 1)) {\n"
+                    out += "        r\(a) = thisVal;\n"
+                    out += "    } else {\n"
+                    out += "        \(bail)\n"
+                    out += "    }\n"
                 }
             case UInt32(CH_OP_ADD.rawValue):
                 out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"

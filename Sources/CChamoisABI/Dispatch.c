@@ -796,7 +796,7 @@ L_set_prop: {
             }
         }
         ch_sync_before_slow(vm, fp, ip);
-        HANDLE_STATUS(vm->ops.setProp(vm, obj, atomId, val, ic));
+        HANDLE_STATUS(vm->ops.setProp(vm, obj, atomId | ((uint32_t)C_OF(w) << 31), val, ic));
     }
     cage = vm->cageBase;
     DISPATCH();
@@ -841,7 +841,7 @@ L_get_length: {
                 regs[A_OF(w)] = ch_f64_to_u64_nonan((double)hdr.extra);
                 DISPATCH();
             }
-            if (hdr.kind == CH_CELL_TYPED_ARRAY) {
+            if (hdr.kind == CH_CELL_TYPED_ARRAY && (hdr.flags & CH_FLAG_TA_HAS_PROPS) == 0) {
                 regs[A_OF(w)] = ch_f64_to_u64_nonan((double)ch_typed_array_live_len(cage, off));
                 DISPATCH();
             }
@@ -1047,6 +1047,9 @@ L_do_call: {
         }
         uint32_t calleeFnId = hdr.extra;
         ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+        if (__builtin_expect(cfm->pad1 != (uint16_t)vm->padFast, 0)) {
+            goto L_call_slow;
+        }
 
         ChCallFrame *nxt = fp + 1;
         /* Contiguous disjoint register window on the single VM register stack */
@@ -1071,6 +1074,7 @@ L_do_call: {
         nxt->fnId = calleeFnId;
         nxt->closure = clOff;
         nxt->thisVal = thisVal;
+        nxt->newTarget = CH_ETAG_UNDEFINED;
         nxt->argc = argc;
         nxt->dstReg = dst;
         nxt->tryDepth = 0;
@@ -1268,12 +1272,23 @@ L_inc_reg: {
 L_load_this: {
     uint32_t kind = B_OF(w);
     uint64_t tv;
-    if (__builtin_expect(kind == 2, 0)) {
+    if (__builtin_expect(kind == 3, 0)) {
+        tv = fp->newTarget;
+    } else if (__builtin_expect(kind == 2, 0)) {
         tv = CH_PTAG_CLOSURE | (uint64_t)fp->closure;
     } else {
         tv = fp->thisVal;
-        if (__builtin_expect(kind == 0 && (tv == CH_ETAG_UNDEFINED || tv == CH_ETAG_NULL), 0)) {
-            tv = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+        if (kind == 0) {
+            if (__builtin_expect(tv == CH_ETAG_UNDEFINED || tv == CH_ETAG_NULL, 0)) {
+                tv = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+            } else if (__builtin_expect(!ch_is_object(tv) && !ch_is_closure(tv), 0)) {
+                ch_sync_before_slow(vm, fp, ip);
+                uint64_t boxed = CH_ETAG_UNDEFINED;
+                HANDLE_STATUS(vm->ops.boxThis(vm, tv, &boxed));
+                cage = vm->cageBase;
+                fp->thisVal = boxed;
+                tv = boxed;
+            }
         }
     }
     regs[A_OF(w)] = tv;
@@ -1282,7 +1297,12 @@ L_load_this: {
 
 L_instanceof: {
     ch_sync_before_slow(vm, fp, ip);
-    regs[A_OF(w)] = vm->ops.instanceOf(vm, regs[B_OF(w)], regs[C_OF(w)]) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    int32_t ioRes = vm->ops.instanceOf(vm, regs[B_OF(w)], regs[C_OF(w)]);
+    if (__builtin_expect(ioRes < 0, 0)) {
+        HANDLE_STATUS(CH_DISPATCH_THROW);
+    }
+    regs[A_OF(w)] = ioRes ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    cage = vm->cageBase;
     DISPATCH();
 }
 

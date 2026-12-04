@@ -348,7 +348,7 @@ extension JSVM {
     }
 
     private func installAllTypedArraysAndDataView() throws {
-        func toIndex(_ vm: JSVM, _ arg: JSValue?, errorPrefix: String = "RangeError: Invalid index") throws -> Int {
+        func toIndex64(_ vm: JSVM, _ arg: JSValue?, errorPrefix: String = "RangeError: Invalid index") throws -> Int64 {
             guard let arg, !arg.isUndefined else { return 0 }
             let n = try vm.toNumberThrowing(arg)
             if n.isNaN || n == 0.0 { return 0 }
@@ -357,10 +357,15 @@ extension JSVM {
             if t < 0.0 || t > 9_007_199_254_740_991.0 {
                 throw VMError.jsException(errorPrefix)
             }
-            if t > Double(1 << 27) {
+            return Int64(t)
+        }
+
+        func toIndex(_ vm: JSVM, _ arg: JSValue?, errorPrefix: String = "RangeError: Invalid index") throws -> Int {
+            let idx = try toIndex64(vm, arg, errorPrefix: errorPrefix)
+            if idx > Int64(1 << 27) {
                 throw VMError.jsException("RangeError: Allocation size exceeds maximum supported buffer size")
             }
-            return Int(t)
+            return Int(idx)
         }
 
         func clampRelative(_ d: Double, len: Int) -> Int {
@@ -400,22 +405,33 @@ extension JSVM {
             let mark = vm.tempRoots.count
             let optIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let byteLen = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid array buffer length")
-            var maxByteLen: Int? = nil
+            let byteLen64 = try toIndex64(vm, args.first, errorPrefix: "RangeError: Invalid array buffer length")
+            var maxByteLen64: Int64? = nil
             if optIdx >= 0 {
                 let opt = vm.tempRoot(at: optIdx)
                 if opt.isObject || opt.isClosure {
                     let maxVal = try vm.getPropertyThrowing(opt, atomId: vm.internAtom("maxByteLength"))
                     if !maxVal.isUndefined {
-                        let m = try toIndex(vm, maxVal, errorPrefix: "RangeError: Invalid maxByteLength")
-                        if byteLen > m {
+                        let m = try toIndex64(vm, maxVal, errorPrefix: "RangeError: Invalid maxByteLength")
+                        if byteLen64 > m {
                             throw VMError.jsException("RangeError: ArrayBuffer byteLength exceeds maxByteLength")
                         }
-                        maxByteLen = m
+                        maxByteLen64 = m
                     }
                 }
             }
-            return try vm.allocArrayBuffer(byteLength: byteLen, maxByteLength: maxByteLen)
+            let customProto = try vm.resolveNewTargetPrototype(defaultProtoKind: .arrayBuffer)
+            let protoIdx = customProto.map { vm.pushTempRoot(.object($0)) } ?? -1
+            guard byteLen64 <= Int64(1 << 27), (maxByteLen64 ?? 0) <= Int64(1 << 27) else {
+                throw VMError.jsException("RangeError: Allocation size exceeds maximum supported buffer size")
+            }
+            let ab = try vm.allocArrayBuffer(byteLength: Int(byteLen64), maxByteLength: maxByteLen64.map { Int($0) })
+            if protoIdx >= 0 {
+                let abIdx = vm.pushTempRoot(ab)
+                _ = try vm.setPrototypeOfThrowing(vm.tempRoot(at: abIdx), vm.tempRoot(at: protoIdx))
+                return vm.tempRoot(at: abIdx)
+            }
+            return ab
         }, prototype: arrayBufferProto)
 
         try defineBuiltin(abCtor, name: "isView", value: try registerNativeFunction({ vm, _, args in
@@ -527,6 +543,9 @@ extension JSVM {
             if (newCell.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
                 throw VMError.jsException("TypeError: ArrayBuffer species returned a detached ArrayBuffer")
             }
+            if (newCell.header.aux & UInt16(CH_AB_AUX_IMMUTABLE)) != 0 {
+                throw VMError.jsException("TypeError: ArrayBuffer species returned an immutable ArrayBuffer")
+            }
             if newPtr == vm.tempRoot(at: mark).asPtr {
                 throw VMError.jsException("TypeError: ArrayBuffer species returned same ArrayBuffer")
             }
@@ -621,6 +640,9 @@ extension JSVM {
             if (srcCell.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
                 throw VMError.jsException("TypeError: Cannot slice a detached ArrayBuffer")
             }
+            if Int(srcCell.header.extra) < final {
+                throw VMError.jsException("RangeError: ArrayBuffer shrunk below slice end bound")
+            }
             let newBufVal = try vm.allocArrayBuffer(byteLength: newLen, isImmutable: true)
             let newBufIdx = vm.pushTempRoot(newBufVal)
             let srcCell2 = vm.heap.rawPtr(vm.tempRoot(at: mark).asPtr!).load(as: ChArrayBufferCell.self)
@@ -639,22 +661,33 @@ extension JSVM {
             let mark = vm.tempRoots.count
             let optIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let byteLen = try toIndex(vm, args.first, errorPrefix: "RangeError: Invalid SharedArrayBuffer length")
-            var maxByteLen: Int? = nil
+            let byteLen64 = try toIndex64(vm, args.first, errorPrefix: "RangeError: Invalid SharedArrayBuffer length")
+            var maxByteLen64: Int64? = nil
             if optIdx >= 0 {
                 let opt = vm.tempRoot(at: optIdx)
                 if opt.isObject || opt.isClosure {
                     let maxVal = try vm.getPropertyThrowing(opt, atomId: vm.internAtom("maxByteLength"))
                     if !maxVal.isUndefined {
-                        let m = try toIndex(vm, maxVal, errorPrefix: "RangeError: Invalid maxByteLength")
-                        if byteLen > m {
+                        let m = try toIndex64(vm, maxVal, errorPrefix: "RangeError: Invalid maxByteLength")
+                        if byteLen64 > m {
                             throw VMError.jsException("RangeError: SharedArrayBuffer byteLength exceeds maxByteLength")
                         }
-                        maxByteLen = m
+                        maxByteLen64 = m
                     }
                 }
             }
-            return try vm.allocArrayBuffer(byteLength: byteLen, maxByteLength: maxByteLen, isShared: true)
+            let customProto = try vm.resolveNewTargetPrototype(defaultProtoKind: .sharedArrayBuffer)
+            let protoIdx = customProto.map { vm.pushTempRoot(.object($0)) } ?? -1
+            guard byteLen64 <= Int64(1 << 27), (maxByteLen64 ?? 0) <= Int64(1 << 27) else {
+                throw VMError.jsException("RangeError: Allocation size exceeds maximum supported buffer size")
+            }
+            let sab = try vm.allocArrayBuffer(byteLength: Int(byteLen64), maxByteLength: maxByteLen64.map { Int($0) }, isShared: true)
+            if protoIdx >= 0 {
+                let sabIdx = vm.pushTempRoot(sab)
+                _ = try vm.setPrototypeOfThrowing(vm.tempRoot(at: sabIdx), vm.tempRoot(at: protoIdx))
+                return vm.tempRoot(at: sabIdx)
+            }
+            return sab
         }, prototype: sharedArrayBufferProto)
 
         try defineAccessorValue(
@@ -969,14 +1002,14 @@ extension JSVM {
             guard srcIdx >= 0, !vm.tempRoot(at: srcIdx).isNull, !vm.tempRoot(at: srcIdx).isUndefined else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
             }
-            let collected = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let colIdx = vm.pushTempRoot(collected)
             let iterSym = vm.internAtom("\(JSVM.symPrefix)iterator")
             let iterMethod = try vm.getPropertyThrowing(vm.tempRoot(at: srcIdx), atomId: iterSym)
             if !iterMethod.isUndefined && !iterMethod.isNull {
                 guard iterMethod.isClosure || vm.isNativeFunction(iterMethod) else {
                     throw VMError.jsException("TypeError: Source is not iterable")
                 }
+                let collected = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                let colIdx = vm.pushTempRoot(collected)
                 let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: srcIdx), args: [])
                 let iterIdx = vm.pushTempRoot(iter)
                 let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: vm.internAtom("next"))
@@ -991,31 +1024,44 @@ extension JSVM {
                     vm.popTempRoots(to: sIdx)
                 }
                 vm.popTempRoots(to: iterIdx)
+                let count = vm.getArrayLikeLength(vm.tempRoot(at: colIdx))
+                var lenVal = JSValue.number(Double(count))
+                let newTA = try withUnsafePointer(to: &lenVal) { p in
+                    try vm.constructValue(vm.tempRoot(at: mark), args: UnsafeBufferPointer(start: p, count: 1))
+                }
+                let newIdx = vm.pushTempRoot(newTA)
+                let (_, _, newLen) = try validateTypedArray(vm, vm.tempRoot(at: newIdx), method: "TypedArray.from", forWrite: true)
+                if newLen < count {
+                    throw VMError.jsException("TypeError: Derived TypedArray constructor created too small a TypedArray")
+                }
+                for i in 0..<count {
+                    var val = vm.getIndexedElement(vm.tempRoot(at: colIdx), index: i)
+                    if hasMap {
+                        val = try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), args: [val, .number(Double(i))])
+                    }
+                    try vm.setProperty(vm.tempRoot(at: newIdx), atomId: vm.internAtom(String(i)), value: val, strict: true)
+                }
+                return vm.tempRoot(at: newIdx)
             } else {
-                let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: srcIdx))
-                for i in 0..<len {
-                    let v = try vm.getIndexedElementThrowing(vm.tempRoot(at: srcIdx), index: Int64(i))
-                    try vm.arrayPush(arrayVal: vm.tempRoot(at: colIdx), element: v)
+                let count = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: srcIdx))
+                var lenVal = JSValue.number(Double(count))
+                let newTA = try withUnsafePointer(to: &lenVal) { p in
+                    try vm.constructValue(vm.tempRoot(at: mark), args: UnsafeBufferPointer(start: p, count: 1))
                 }
-            }
-            let count = vm.getArrayLikeLength(vm.tempRoot(at: colIdx))
-            var lenVal = JSValue.number(Double(count))
-            let newTA = try withUnsafePointer(to: &lenVal) { p in
-                try vm.constructValue(vm.tempRoot(at: mark), args: UnsafeBufferPointer(start: p, count: 1))
-            }
-            let newIdx = vm.pushTempRoot(newTA)
-            let (_, _, newLen) = try validateTypedArray(vm, vm.tempRoot(at: newIdx), method: "TypedArray.from", forWrite: true)
-            if newLen < count {
-                throw VMError.jsException("TypeError: Derived TypedArray constructor created too small a TypedArray")
-            }
-            for i in 0..<count {
-                var val = vm.getIndexedElement(vm.tempRoot(at: colIdx), index: i)
-                if hasMap {
-                    val = try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), args: [val, .number(Double(i))])
+                let newIdx = vm.pushTempRoot(newTA)
+                let (_, _, newLen) = try validateTypedArray(vm, vm.tempRoot(at: newIdx), method: "TypedArray.from", forWrite: true)
+                if newLen < count {
+                    throw VMError.jsException("TypeError: Derived TypedArray constructor created too small a TypedArray")
                 }
-                try vm.setProperty(vm.tempRoot(at: newIdx), atomId: vm.internAtom(String(i)), value: val, strict: true)
+                for i in 0..<count {
+                    var val = try vm.getIndexedElementThrowing(vm.tempRoot(at: srcIdx), index: Int64(i))
+                    if hasMap {
+                        val = try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), args: [val, .number(Double(i))])
+                    }
+                    try vm.setProperty(vm.tempRoot(at: newIdx), atomId: vm.internAtom(String(i)), value: val, strict: true)
+                }
+                return vm.tempRoot(at: newIdx)
             }
-            return vm.tempRoot(at: newIdx)
         }, name: "from", length: 1), attrs: .builtinMethod)
 
         func constructTypedArray(_ vm: JSVM, kind: UInt16, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
@@ -1140,10 +1186,11 @@ extension JSVM {
                     }
                     return vm.tempRoot(at: taIdx)
                 }
-                let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
-                guard len >= 0 && len <= (1 << 26) else {
+                let len64 = try vm.getArrayLikeLength64Throwing(vm.tempRoot(at: mark))
+                guard len64 >= 0 && len64 <= (1 << 26) else {
                     throw VMError.jsException("RangeError: Invalid typed array length")
                 }
+                let len = Int(len64)
                 let (taVal, _) = try vm.allocTypedArray(kind: kind, length: len)
                 let taIdx = vm.pushTempRoot(taVal)
                 for i in 0..<len {
@@ -1409,6 +1456,9 @@ extension JSVM {
                   UInt32(vm.heap.rawPtr(ptr0).load(as: ChCellHeader.self).kind) == CH_CELL_TYPED_ARRAY else {
                 throw VMError.jsException("TypeError: TypedArray.prototype.set called on incompatible receiver")
             }
+            if vm.isTypedArrayImmutable(vm.tempRoot(at: mark)) {
+                throw VMError.jsException("TypeError: Cannot modify a TypedArray backed by an immutable ArrayBuffer")
+            }
             let targetOffsetD = (offIdx >= 0 && !vm.tempRoot(at: offIdx).isUndefined) ? try vm.toNumberThrowing(vm.tempRoot(at: offIdx)) : 0.0
             let targetOffsetT = targetOffsetD.isNaN ? 0.0 : trunc(targetOffsetD)
             if targetOffsetT < 0.0 {
@@ -1491,7 +1541,17 @@ extension JSVM {
                     let srcAb = vm.heap.rawPtr(HeapPtr32(unchecked: srcTa.buffer)).load(as: ChArrayBufferCell.self)
                     let dstAb = vm.heap.rawPtr(HeapPtr32(unchecked: dstTa.buffer)).load(as: ChArrayBufferCell.self)
                     if copyCount > 0, let sp = srcAb.data, let dp = dstAb.data {
-                        memmove(dp.advanced(by: Int(dstTa.byteOffset)), sp.advanced(by: Int(srcTa.byteOffset) + begin * elemSize), copyCount * elemSize)
+                        let dstOff = Int(dstTa.byteOffset)
+                        let srcOff = Int(srcTa.byteOffset) + begin * elemSize
+                        let byteCount = copyCount * elemSize
+                        if dstTa.buffer == srcTa.buffer && dstOff > srcOff && dstOff < srcOff + byteCount {
+                            // ECMA-262 23.2.3.26 step 17: forward byte-by-byte copy when species shares buffer
+                            for b in 0..<byteCount {
+                                dp[dstOff + b] = sp[srcOff + b]
+                            }
+                        } else {
+                            memmove(dp.advanced(by: dstOff), sp.advanced(by: srcOff), byteCount)
+                        }
                     }
                 } else {
                     for i in 0..<copyCount {
@@ -1801,7 +1861,7 @@ extension JSVM {
             let search = sIdx >= 0 ? vm.tempRoot(at: sIdx) : .undefined
             for i in from..<len {
                 let el = try readTAElem(vm, vm.tempRoot(at: mark), kind: kind, index: i)
-                if !el.isUndefined && vm.sameValueZero(el, sIdx >= 0 ? vm.tempRoot(at: sIdx) : search) {
+                if vm.sameValueZero(el, sIdx >= 0 ? vm.tempRoot(at: sIdx) : search) {
                     return .bool(true)
                 }
             }
@@ -1978,35 +2038,64 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let (_, kind, len) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.with")
             let d = iIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: iIdx)) : 0.0
-            let rel: Int
-            if d.isNaN { rel = 0 }
-            else if !d.isFinite { rel = d < 0 ? -len - 1 : len }
-            else { rel = Int(max(Double(-len - 1), min(Double(len), trunc(d)))) }
-            let actualIdx = rel >= 0 ? rel : len + rel
+            let relInt64: Int64
+            let relOutOfRange: Bool
+            if d.isNaN {
+                relInt64 = 0
+                relOutOfRange = false
+            } else if !d.isFinite {
+                relInt64 = d < 0 ? -1 : Int64.max
+                relOutOfRange = true
+            } else {
+                let t = trunc(d)
+                if t < -9_007_199_254_740_991.0 || t > 9_007_199_254_740_991.0 {
+                    relInt64 = t < 0 ? -1 : Int64.max
+                    relOutOfRange = true
+                } else {
+                    relInt64 = Int64(t)
+                    relOutOfRange = false
+                }
+            }
+            let actualIdx64: Int64 = relOutOfRange ? -1 : (relInt64 >= 0 ? relInt64 : Int64(len) + relInt64)
             let isBigInt = isBigIntTAKind(kind)
             let convertedVal: JSValue = isBigInt
                 ? try vm.toBigIntThrowing(vIdx >= 0 ? vm.tempRoot(at: vIdx) : .undefined)
                 : .number(vIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: vIdx)) : Double.nan)
             let convIdx = vm.pushTempRoot(convertedVal)
-            guard actualIdx >= 0 && actualIdx < len else {
+            // ES 23.2.3.34 step 9: IsValidIntegerIndex(O, actualIndex) checked against CURRENT live length AFTER coercions!
+            let curLiveLen = Int64(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, vm.tempRoot(at: mark).asPtr!.raw))
+            guard actualIdx64 >= 0 && actualIdx64 < curLiveLen else {
                 throw VMError.jsException("RangeError: Invalid TypedArray index")
             }
-            let (_, _, curLen) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.with")
-            guard actualIdx < curLen else {
-                throw VMError.jsException("RangeError: Invalid TypedArray index")
-            }
-            let (newTA, newAb) = try vm.allocTypedArray(kind: kind, length: len)
+            let actualIdx = Int(actualIdx64)
+            let (newTA, _) = try vm.allocTypedArray(kind: kind, length: len)
             let newIdx = vm.pushTempRoot(newTA)
-            let newAbIdx = vm.pushTempRoot(newAb)
-            let elemSize = Int(ch_typed_array_elem_size(kind))
-            let srcTa = vm.heap.rawPtr(vm.tempRoot(at: mark).asPtr!).load(as: ChTypedArrayCell.self)
-            let srcAb = vm.heap.rawPtr(HeapPtr32(unchecked: srcTa.buffer)).load(as: ChArrayBufferCell.self)
-            let dstAb = vm.heap.rawPtr(vm.tempRoot(at: newAbIdx).asPtr!).load(as: ChArrayBufferCell.self)
-            let copyCount = min(len, curLen)
-            if copyCount > 0, let sp = srcAb.data, let dp = dstAb.data {
-                memcpy(dp, sp.advanced(by: Int(srcTa.byteOffset)), copyCount * elemSize)
+            let liveNow = Int(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, vm.tempRoot(at: mark).asPtr!.raw))
+            if liveNow >= len {
+                let elemSize = Int(ch_typed_array_elem_size(kind))
+                let srcTa = vm.heap.rawPtr(vm.tempRoot(at: mark).asPtr!).load(as: ChTypedArrayCell.self)
+                let dstTa = vm.heap.rawPtr(vm.tempRoot(at: newIdx).asPtr!).load(as: ChTypedArrayCell.self)
+                let srcAb = vm.heap.rawPtr(HeapPtr32(unchecked: srcTa.buffer)).load(as: ChArrayBufferCell.self)
+                let dstAb = vm.heap.rawPtr(HeapPtr32(unchecked: dstTa.buffer)).load(as: ChArrayBufferCell.self)
+                if len > 0, let sp = srcAb.data, let dp = dstAb.data {
+                    memcpy(dp, sp.advanced(by: Int(srcTa.byteOffset)), len * elemSize)
+                }
+                if actualIdx < len {
+                    try writeTAElem(vm, newIdx, kind: kind, index: actualIdx, value: vm.tempRoot(at: convIdx))
+                }
+            } else {
+                // Buffer shrunk or detached during coercions: read live Get(O, k) for each k != actualIdx
+                // (out-of-bounds reads yield `undefined` -> NaN for numeric TAs, TypeError for BigInt TAs).
+                for k in 0..<len {
+                    let fromVal: JSValue
+                    if k == actualIdx {
+                        fromVal = vm.tempRoot(at: convIdx)
+                    } else {
+                        fromVal = try readTAElem(vm, vm.tempRoot(at: mark), kind: kind, index: k)
+                    }
+                    try writeTAElem(vm, newIdx, kind: kind, index: k, value: fromVal)
+                }
             }
-            try writeTAElem(vm, newIdx, kind: kind, index: actualIdx, value: vm.tempRoot(at: convIdx))
             return vm.tempRoot(at: newIdx)
         }, name: "with", length: 2), attrs: .builtinMethod)
 
@@ -2121,6 +2210,9 @@ extension JSVM {
             }
             let hasExplicitLen = (lenIdx >= 0 && !vm.tempRoot(at: lenIdx).isUndefined)
             let explicitLen = hasExplicitLen ? try toIndex(vm, vm.tempRoot(at: lenIdx), errorPrefix: "RangeError: Invalid DataView byteLength") : 0
+            // ES 25.3.2.1 step 11: OrdinaryCreateFromConstructor BEFORE re-validating detached/OOB bounds
+            let customProto = try vm.resolveNewTargetPrototype(defaultProtoKind: .dataView)
+            let customProtoIdx = customProto.map { vm.pushTempRoot(.object($0)) } ?? -1
             let ab1 = vm.heap.rawPtr(vm.tempRoot(at: mark).asPtr!).load(as: ChArrayBufferCell.self)
             if (ab1.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
                 throw VMError.jsException("TypeError: Cannot construct DataView on a detached ArrayBuffer")
@@ -2158,7 +2250,13 @@ extension JSVM {
             dv.pointee.buffer = movedAb.raw
             dv.pointee.byteOffset = UInt32(byteOffset)
             vm.heap.writeBarrier(container: dvPtr.raw, stored: .object(movedAb))
-            return .object(dvPtr)
+            let dvVal = JSValue.object(dvPtr)
+            if customProtoIdx >= 0 {
+                let dvIdx = vm.pushTempRoot(dvVal)
+                _ = try vm.setPrototypeOfThrowing(vm.tempRoot(at: dvIdx), vm.tempRoot(at: customProtoIdx))
+                return vm.tempRoot(at: dvIdx)
+            }
+            return dvVal
         }, prototype: dataViewProto)
 
         let dvProtoVal = JSValue.object(dataViewProto)
@@ -2178,13 +2276,43 @@ extension JSVM {
         try defineAccessor(on: dataViewProto, name: "buffer", getter: dvBufferGetter, setter: nil, getterValue: try registerNativeFunction(dvBufferGetter, name: "get buffer", length: 0), attrs: [.configurable])
 
         let dvByteLengthGetter: NativeFunction = { vm, thisVal, _ in
-            let (_, _, len) = try dvLiveBounds(vm, thisVal, method: "get DataView.prototype.byteLength")
+            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
+                throw VMError.jsException("TypeError: Method get DataView.prototype.byteLength called on incompatible receiver")
+            }
+            let dv = vm.heap.rawPtr(ptr).load(as: ChDataViewCell.self)
+            guard UInt32(dv.header.kind) == CH_CELL_DATA_VIEW, dv.buffer != 0 else {
+                throw VMError.jsException("TypeError: Method get DataView.prototype.byteLength called on incompatible receiver")
+            }
+            let ab = vm.heap.rawPtr(HeapPtr32(unchecked: dv.buffer)).load(as: ChArrayBufferCell.self)
+            if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 { return .number(0) }
+            let abLen = Int(ab.header.extra)
+            let off = Int(dv.byteOffset)
+            if off > abLen { return .number(0) }
+            if (dv.header.flags & UInt8(CH_FLAG_VIEW_AUTO_LEN)) != 0 {
+                return .number(Double(abLen - off))
+            }
+            let len = Int(dv.header.extra)
+            if off + len > abLen { return .number(0) }
             return .number(Double(len))
         }
         try defineAccessor(on: dataViewProto, name: "byteLength", getter: dvByteLengthGetter, setter: nil, getterValue: try registerNativeFunction(dvByteLengthGetter, name: "get byteLength", length: 0), attrs: [.configurable])
 
         let dvByteOffsetGetter: NativeFunction = { vm, thisVal, _ in
-            let (_, off, _) = try dvLiveBounds(vm, thisVal, method: "get DataView.prototype.byteOffset")
+            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull else {
+                throw VMError.jsException("TypeError: Method get DataView.prototype.byteOffset called on incompatible receiver")
+            }
+            let dv = vm.heap.rawPtr(ptr).load(as: ChDataViewCell.self)
+            guard UInt32(dv.header.kind) == CH_CELL_DATA_VIEW, dv.buffer != 0 else {
+                throw VMError.jsException("TypeError: Method get DataView.prototype.byteOffset called on incompatible receiver")
+            }
+            let ab = vm.heap.rawPtr(HeapPtr32(unchecked: dv.buffer)).load(as: ChArrayBufferCell.self)
+            if (ab.header.flags & UInt8(CH_FLAG_DETACHED)) != 0 { return .number(0) }
+            let abLen = Int(ab.header.extra)
+            let off = Int(dv.byteOffset)
+            if off > abLen { return .number(0) }
+            if (dv.header.flags & UInt8(CH_FLAG_VIEW_AUTO_LEN)) == 0 && off + Int(dv.header.extra) > abLen {
+                return .number(0)
+            }
             return .number(Double(off))
         }
         try defineAccessor(on: dataViewProto, name: "byteOffset", getter: dvByteOffsetGetter, setter: nil, getterValue: try registerNativeFunction(dvByteOffsetGetter, name: "get byteOffset", length: 0), attrs: [.configurable])
@@ -2701,15 +2829,17 @@ extension JSVM {
                     throw VMError.jsException("TypeError: Iterator next is not a function")
                 }
                 let nextIdx = vm.pushTempRoot(nextFn)
+                let wmDoneAtom = vm.internAtom("done")
+                let wmValueAtom = vm.internAtom("value")
                 while true {
                     let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
                     guard step.isObject || step.isClosure else {
                         throw VMError.jsException("TypeError: Iterator result is not an object")
                     }
                     let sIdx = vm.pushTempRoot(step)
-                    let isDone = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: doneAtom))
+                    let isDone = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: wmDoneAtom))
                     if isDone { vm.popTempRoots(to: sIdx); break }
-                    let entry = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: valueAtom)
+                    let entry = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: wmValueAtom)
                     vm.popTempRoots(to: sIdx)
                     let eIdx = vm.pushTempRoot(entry)
                     do {
@@ -3577,24 +3707,50 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
             vm.weakMapBackings[id] = JSWeakMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!, entries: [])
             if iterIdx >= 0 {
-                let arr = try vm.collectIterableToArray(vm.tempRoot(at: iterIdx))
-                let arrIdx = vm.pushTempRoot(arr)
-                let len = vm.getArrayLikeLength(arr)
                 let setFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("set"))
                 guard vm.isCallable(setFn) else {
                     throw VMError.jsException("TypeError: WeakMap.prototype.set is not a function")
                 }
                 let setIdx = vm.pushTempRoot(setFn)
-                for i in 0..<len {
-                    let entry = vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i)
-                    guard entry.isObject || entry.isClosure else {
-                        throw VMError.jsException("TypeError: Iterator value is not an entry object")
+                let iterMethod = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: vm.internAtom(JSVM.symIterator))
+                guard vm.isCallable(iterMethod) else {
+                    throw VMError.jsException("TypeError: Argument is not iterable")
+                }
+                let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: iterIdx), args: [])
+                guard iter.isObject || iter.isClosure else {
+                    throw VMError.jsException("TypeError: Iterator result is not an object")
+                }
+                let itIdx = vm.pushTempRoot(iter)
+                let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: vm.internAtom("next"))
+                guard vm.isCallable(nextFn) else {
+                    throw VMError.jsException("TypeError: Iterator next is not a function")
+                }
+                let nextIdx = vm.pushTempRoot(nextFn)
+                let wmDoneAtom = vm.internAtom("done")
+                let wmValueAtom = vm.internAtom("value")
+                while true {
+                    let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
+                    guard step.isObject || step.isClosure else {
+                        throw VMError.jsException("TypeError: Iterator result is not an object")
                     }
+                    let sIdx = vm.pushTempRoot(step)
+                    let isDone = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: wmDoneAtom))
+                    if isDone { vm.popTempRoots(to: sIdx); break }
+                    let entry = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: wmValueAtom)
+                    vm.popTempRoots(to: sIdx)
                     let eIdx = vm.pushTempRoot(entry)
-                    let k = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("0"))
-                    let kIdx = vm.pushTempRoot(k)
-                    let v = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("1"))
-                    _ = try vm.call(vm.tempRoot(at: setIdx), thisVal: vm.tempRoot(at: objIdx), args: [vm.tempRoot(at: kIdx), v])
+                    do {
+                        guard entry.isObject || entry.isClosure else {
+                            throw VMError.jsException("TypeError: Iterator value is not an entry object")
+                        }
+                        let k = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("0"))
+                        let kIdx = vm.pushTempRoot(k)
+                        let v = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("1"))
+                        _ = try vm.call(vm.tempRoot(at: setIdx), thisVal: vm.tempRoot(at: objIdx), args: [vm.tempRoot(at: kIdx), v])
+                    } catch {
+                        vm.iteratorCloseAbrupt(vm.tempRoot(at: itIdx))
+                        throw error
+                    }
                     vm.popTempRoots(to: eIdx)
                 }
             }
@@ -3721,17 +3877,45 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
             vm.weakSetBackings[id] = JSWeakSetBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!, entries: [])
             if iterIdx >= 0 {
-                let arr = try vm.collectIterableToArray(vm.tempRoot(at: iterIdx))
-                let arrIdx = vm.pushTempRoot(arr)
-                let len = vm.getArrayLikeLength(arr)
                 let addFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("add"))
                 guard vm.isCallable(addFn) else {
                     throw VMError.jsException("TypeError: WeakSet.prototype.add is not a function")
                 }
                 let addIdx = vm.pushTempRoot(addFn)
-                for i in 0..<len {
-                    let el = vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i)
-                    _ = try vm.call(vm.tempRoot(at: addIdx), thisVal: vm.tempRoot(at: objIdx), args: [el])
+                let iterMethod = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: vm.internAtom(JSVM.symIterator))
+                guard vm.isCallable(iterMethod) else {
+                    throw VMError.jsException("TypeError: Argument is not iterable")
+                }
+                let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: iterIdx), args: [])
+                guard iter.isObject || iter.isClosure else {
+                    throw VMError.jsException("TypeError: Iterator result is not an object")
+                }
+                let itIdx = vm.pushTempRoot(iter)
+                let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: vm.internAtom("next"))
+                guard vm.isCallable(nextFn) else {
+                    throw VMError.jsException("TypeError: Iterator next is not a function")
+                }
+                let nextIdx = vm.pushTempRoot(nextFn)
+                let wsDoneAtom = vm.internAtom("done")
+                let wsValueAtom = vm.internAtom("value")
+                while true {
+                    let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
+                    guard step.isObject || step.isClosure else {
+                        throw VMError.jsException("TypeError: Iterator result is not an object")
+                    }
+                    let sIdx = vm.pushTempRoot(step)
+                    let isDone = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: wsDoneAtom))
+                    if isDone { vm.popTempRoots(to: sIdx); break }
+                    let el = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: wsValueAtom)
+                    vm.popTempRoots(to: sIdx)
+                    let eIdx = vm.pushTempRoot(el)
+                    do {
+                        _ = try vm.call(vm.tempRoot(at: addIdx), thisVal: vm.tempRoot(at: objIdx), args: [vm.tempRoot(at: eIdx)])
+                    } catch {
+                        vm.iteratorCloseAbrupt(vm.tempRoot(at: itIdx))
+                        throw error
+                    }
+                    vm.popTempRoots(to: eIdx)
                 }
             }
             return vm.tempRoot(at: objIdx)
@@ -3897,27 +4081,12 @@ extension JSVM {
         let recvIdx = pushTempRoot(receiver)
         defer { popTempRoots(to: mark) }
         guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "set") else {
-            let curT = tempRoot(at: mark)
-            if isProxyValue(curT) {
-                return try proxySet(proxy: curT, atomId: atomId, value: tempRoot(at: valIdx), receiver: tempRoot(at: recvIdx))
-            }
-            let keyStr = atomName(atomId)
-            if let td = try getOwnPropertyDescriptorInfo(curT, key: keyStr) {
-                switch td {
-                case .data(_, let attrs):
-                    if !attrs.contains(.writable) { return false }
-                case .accessor(_, let setter, _):
-                    if setter.isUndefined { return false }
-                }
-            } else if !(try isObjectExtensibleThrowing(curT)) {
-                return false
-            }
-            do {
-                try setProperty(tempRoot(at: mark), atomId: atomId, value: tempRoot(at: valIdx), strict: true)
-                return true
-            } catch VMError.jsException(let msg) where msg.hasPrefix("TypeError: Cannot assign") || msg.hasPrefix("TypeError: Cannot set property") || msg.hasPrefix("TypeError: Cannot add property") {
-                return false
-            }
+            return try setPropertyWithReceiver(
+                target: tempRoot(at: mark),
+                atomId: atomId,
+                value: tempRoot(at: valIdx),
+                receiver: tempRoot(at: recvIdx)
+            )
         }
         let trapIdx = pushTempRoot(trap)
         let keyVal = try atomToJSPropertyKey(atomId)

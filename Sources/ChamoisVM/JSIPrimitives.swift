@@ -270,13 +270,18 @@ extension JSVM {
             ("asyncDispose", "\(JSVM.symPrefix)asyncDispose"),
         ]
         for (propName, atomKey) in wellKnownPairs {
-            let sym = try allocSymbolLocked(
-                description: "Symbol.\(propName)",
-                isRegistered: false,
-                wellKnownAtom: atomKey,
-                oldGen: true
-            )
-            wellKnownSymbols[propName] = sym
+            let sym: JSValue
+            if let existing = wellKnownSymbols[propName] {
+                sym = existing
+            } else {
+                sym = try allocSymbolLocked(
+                    description: "Symbol.\(propName)",
+                    isRegistered: false,
+                    wellKnownAtom: atomKey,
+                    oldGen: true
+                )
+                wellKnownSymbols[propName] = sym
+            }
             try defineBuiltin(symbolCtor, name: propName, value: sym, attrs: .builtinConst)
         }
         try defineBuiltin(.object(globalObject), name: "Symbol", value: symbolCtor, attrs: .builtinMethod)
@@ -1031,14 +1036,33 @@ extension JSVM {
                 return try vm.toBigIntThrowing(prim)
             }
             throw VMError.jsException("TypeError: Cannot convert \(vm.toDisplayString(arg)) to a BigInt")
-        }, name: "BigInt", length: 1, isConstructor: false, prototype: bigintProto)
+        }, name: "BigInt", length: 1, isConstructor: true, constructor: { _, _, _ in
+            throw VMError.jsException("TypeError: BigInt is not a constructor")
+        }, prototype: bigintProto)
+
+        func toBigIntBitsIndex(_ vm: JSVM, _ arg: JSValue) throws -> UInt64 {
+            if arg.isUndefined { return 0 }
+            let n = try vm.toNumberThrowing(arg)
+            let intN = n.isNaN ? 0.0 : trunc(n)
+            if !intN.isFinite || intN < 0.0 || intN > 9_007_199_254_740_991.0 {
+                throw VMError.jsException("RangeError: Invalid bits value")
+            }
+            return UInt64(intN)
+        }
 
         try defineBuiltin(bigIntCtor, name: "asUintN", value: try registerNativeFunction({ vm, _, args in
-            let bitsD = args.count > 0 ? try vm.toNumberThrowing(args[0]) : 0.0
-            let bits = Int(trunc(bitsD.isNaN ? 0 : max(0, min(bitsD, 1_000_000))))
-            let bi = try vm.toBigIntThrowing(args.count > 1 ? args[1] : .undefined)
+            let mark = vm.tempRoots.count
+            let biArgIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
+            defer { vm.popTempRoots(to: mark) }
+            let bitsU64 = try toBigIntBitsIndex(vm, args.count > 0 ? args[0] : .undefined)
+            let bi = try vm.toBigIntThrowing(biArgIdx >= 0 ? vm.tempRoot(at: biArgIdx) : .undefined)
             guard let p = vm.readBigIntParts(bi) else { return try vm.allocBigInt(int64: 0) }
-            if bits == 0 { return try vm.allocBigInt(int64: 0) }
+            if bitsU64 == 0 { return try vm.allocBigInt(int64: 0) }
+            if !p.isNegative && bitsU64 >= UInt64(p.limbs.count) * 64 { return bi }
+            if bitsU64 > 1_000_000 {
+                throw VMError.jsException("RangeError: BigInt size exceeds implementation limit")
+            }
+            let bits = Int(bitsU64)
             let words = (bits + 63) >> 6
             var tc = Self.toTwosComplement(p, wordCount: words)
             let remBits = bits & 63
@@ -1049,11 +1073,18 @@ extension JSVM {
         }, name: "asUintN", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(bigIntCtor, name: "asIntN", value: try registerNativeFunction({ vm, _, args in
-            let bitsD = args.count > 0 ? try vm.toNumberThrowing(args[0]) : 0.0
-            let bits = Int(trunc(bitsD.isNaN ? 0 : max(0, min(bitsD, 1_000_000))))
-            let bi = try vm.toBigIntThrowing(args.count > 1 ? args[1] : .undefined)
+            let mark = vm.tempRoots.count
+            let biArgIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
+            defer { vm.popTempRoots(to: mark) }
+            let bitsU64 = try toBigIntBitsIndex(vm, args.count > 0 ? args[0] : .undefined)
+            let bi = try vm.toBigIntThrowing(biArgIdx >= 0 ? vm.tempRoot(at: biArgIdx) : .undefined)
             guard let p = vm.readBigIntParts(bi) else { return try vm.allocBigInt(int64: 0) }
-            if bits == 0 { return try vm.allocBigInt(int64: 0) }
+            if bitsU64 == 0 { return try vm.allocBigInt(int64: 0) }
+            if bitsU64 > UInt64(p.limbs.count) * 64 { return bi }
+            if bitsU64 > 1_000_000 {
+                throw VMError.jsException("RangeError: BigInt size exceeds implementation limit")
+            }
+            let bits = Int(bitsU64)
             let words = (bits + 63) >> 6
             var tc = Self.toTwosComplement(p, wordCount: words)
             let remBits = bits & 63
@@ -1356,6 +1387,36 @@ extension JSVM {
                     ],
                     consts: []
                 ),
+                // 7: valueThunk() -> return uv[0]
+                FunctionBytecode(
+                    name: "",
+                    numRegs: 1,
+                    numParams: 0,
+                    formalLength: 0,
+                    isNonConstructor: true,
+                    numUpvalues: 1,
+                    numICs: 0,
+                    code: [
+                        Insn.abc(CH_OP_GET_UPVAL, a: 0, b: 0),
+                        Insn.abc(CH_OP_RET, a: 0),
+                    ],
+                    consts: []
+                ),
+                // 8: thrower() -> throw uv[0]
+                FunctionBytecode(
+                    name: "",
+                    numRegs: 1,
+                    numParams: 0,
+                    formalLength: 0,
+                    isNonConstructor: true,
+                    numUpvalues: 1,
+                    numICs: 0,
+                    code: [
+                        Insn.abc(CH_OP_GET_UPVAL, a: 0, b: 0),
+                        Insn.abc(CH_OP_THROW, a: 0),
+                    ],
+                    consts: []
+                ),
             ],
             strings: [],
             atoms: [],
@@ -1364,11 +1425,11 @@ extension JSVM {
         let loadedPromiseMod = try loadModule(promiseHelperMod, sourceURL: "<chamois:promise>")
         let resolveFnId = loadedPromiseMod.baseFnId + 0
         let rejectFnId = loadedPromiseMod.baseFnId + 1
-        let finallyFulFnId = loadedPromiseMod.baseFnId + 2
-        let finallyRejFnId = loadedPromiseMod.baseFnId + 3
         let allItemFnId = loadedPromiseMod.baseFnId + 4
         let capExecFnId = loadedPromiseMod.baseFnId + 5
         let item4FnId = loadedPromiseMod.baseFnId + 6
+        let valueThunkFnId = loadedPromiseMod.baseFnId + 7
+        let throwerFnId = loadedPromiseMod.baseFnId + 8
 
         func allocClosureWithUpvalues(_ vm: JSVM, fnId: UInt32, upvalues: [JSValue]) throws -> JSValue {
             let mark = vm.tempRoots.count
@@ -1471,9 +1532,12 @@ extension JSVM {
             return .object(p)
         }
 
-        // Fixed VM-scoped pinned root IDs (3 slots total for the VM's lifetime)
+        // Fixed VM-scoped pinned root IDs (4 slots total for the VM's lifetime)
         var settleBoxRoot: HostRoot!
         var reactionRunnerRoot: HostRoot!
+        var thenableRunnerRoot: HostRoot!
+        let atomCapRes = internAtom("\(JSVM.internalPrefix)capRes")
+        let atomCapRej = internAtom("\(JSVM.internalPrefix)capRej")
 
         func scheduleReaction(
             _ vm: JSVM,
@@ -1562,18 +1626,14 @@ extension JSVM {
                         return
                     }
                     if vm.isCallable(thenVal) {
+                        // ES 27.2.1.3.2 step 12: Enqueue NewPromiseResolveThenableJob microtask
                         let thenIdx = vm.pushTempRoot(thenVal)
-                        let (resFn, rejFn) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: mark))
-                        let r1 = vm.pushTempRoot(resFn)
-                        let r2 = vm.pushTempRoot(rejFn)
-                        let (okCall, callErr) = vm.callPreservingException(
-                            vm.tempRoot(at: thenIdx),
-                            thisVal: vm.tempRoot(at: valIdx),
-                            args: [vm.tempRoot(at: r1), vm.tempRoot(at: r2)]
-                        )
-                        if !okCall {
-                            try settlePromise(vm, promise: vm.tempRoot(at: mark), newState: 2, value: callErr)
-                        }
+                        let jobPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+                        let jobIdx = vm.pushTempRoot(.object(jobPtr))
+                        try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomP, value: vm.tempRoot(at: mark), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomV, value: vm.tempRoot(at: valIdx), attrs: .defaultData)
+                        try vm.defineOwnProperty(vm.tempRoot(at: jobIdx), atomId: atomF, value: vm.tempRoot(at: thenIdx), attrs: .defaultData)
+                        vm.queueMicrotask(vm.getRoot(thenableRunnerRoot), arg0: vm.tempRoot(at: jobIdx))
                         return
                     }
                 }
@@ -1667,19 +1727,63 @@ extension JSVM {
             let childIdx = vm.pushTempRoot(child)
 
             let h = vm.tempRoot(at: hIdx)
-            if vm.isCallable(h) {
-                let (ok, out) = vm.callPreservingException(h, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
-                try settlePromise(vm, promise: vm.tempRoot(at: childIdx), newState: ok ? 1 : 2, value: out)
+            let curChild = vm.tempRoot(at: childIdx)
+            if isNativePromise(vm, curChild) {
+                if vm.isCallable(h) {
+                    let (ok, out) = vm.callPreservingException(h, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
+                    try settlePromise(vm, promise: vm.tempRoot(at: childIdx), newState: ok ? 1 : 2, value: out)
+                } else {
+                    try settlePromise(vm, promise: vm.tempRoot(at: childIdx), newState: st == 1 ? 1 : 2, value: vm.tempRoot(at: valIdx))
+                }
             } else {
-                try settlePromise(vm, promise: vm.tempRoot(at: childIdx), newState: st == 1 ? 1 : 2, value: vm.tempRoot(at: valIdx))
+                // Custom PromiseCapability record { __ch_capRes, __ch_capRej }
+                if vm.isCallable(h) {
+                    let (ok, out) = vm.callPreservingException(h, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
+                    let outIdx = vm.pushTempRoot(out)
+                    let cb = vm.getProperty(vm.tempRoot(at: childIdx), atomId: ok ? atomCapRes : atomCapRej)
+                    if vm.isCallable(cb) {
+                        _ = try vm.call(cb, thisVal: .undefined, args: [vm.tempRoot(at: outIdx)])
+                    }
+                } else {
+                    let cb = vm.getProperty(vm.tempRoot(at: childIdx), atomId: st == 1 ? atomCapRes : atomCapRej)
+                    if vm.isCallable(cb) {
+                        _ = try vm.call(cb, thisVal: .undefined, args: [vm.tempRoot(at: valIdx)])
+                    }
+                }
             }
             return .undefined
         }, name: "", length: 1)
         reactionRunnerRoot = pinRoot(reactionRunnerNative)
 
+        // Single VM-scoped NewPromiseResolveThenableJob microtask runner
+        let thenableRunnerNative = try registerNativeFunction({ vm, _, args in
+            guard let box = args.first else { return .undefined }
+            let mark = vm.pushTempRoot(box)
+            defer { vm.popTempRoots(to: mark) }
+            let b = vm.tempRoot(at: mark)
+            let p = vm.getProperty(b, atomId: atomP)
+            let thenable = vm.getProperty(b, atomId: atomV)
+            let thenFn = vm.getProperty(b, atomId: atomF)
+            let pIdx = vm.pushTempRoot(p)
+            let tIdx = vm.pushTempRoot(thenable)
+            let fIdx = vm.pushTempRoot(thenFn)
+            let (resFn, rejFn) = try makeResolveRejectPair(vm, promise: vm.tempRoot(at: pIdx))
+            let r1 = vm.pushTempRoot(resFn)
+            let r2 = vm.pushTempRoot(rejFn)
+            let (okCall, callErr) = vm.callPreservingException(
+                vm.tempRoot(at: fIdx),
+                thisVal: vm.tempRoot(at: tIdx),
+                args: [vm.tempRoot(at: r1), vm.tempRoot(at: r2)]
+            )
+            if !okCall {
+                let errIdx = vm.pushTempRoot(callErr)
+                _ = try vm.call(vm.tempRoot(at: r2), thisVal: .undefined, args: [vm.tempRoot(at: errIdx)])
+            }
+            return .undefined
+        }, name: "", length: 1)
+        thenableRunnerRoot = pinRoot(thenableRunnerNative)
+
         // Single VM-scoped NewPromiseCapability executor callback
-        let atomCapRes = internAtom("\(JSVM.internalPrefix)capRes")
-        let atomCapRej = internAtom("\(JSVM.internalPrefix)capRej")
         let atomCalled = internAtom("\(JSVM.internalPrefix)called")
         let atomMode = internAtom("\(JSVM.internalPrefix)mode") // 0=all, 1=allSettled, 2=any(unused), 3=anyRej, 4=allKeyed, 5=allSettledKeyed
         let atomKeys = internAtom("\(JSVM.internalPrefix)keys")
@@ -1888,8 +1992,63 @@ extension JSVM {
         }
 
         let pProtoVal = JSValue.object(promiseProto)
+        let promiseCtorRoot = pinOldIntrinsicRoot(promiseCtor)
         try defineBuiltin(pProtoVal, name: "constructor", value: promiseCtor, attrs: .builtinMethod)
         try defineBuiltin(pProtoVal, name: JSVM.symToStringTag, value: try allocString("Promise", oldGen: true), attrs: .builtinMeta)
+
+        func promiseSpeciesConstructor(_ vm: JSVM, _ promiseVal: JSValue) throws -> JSValue {
+            let mark = vm.pushTempRoot(promiseVal)
+            defer { vm.popTempRoots(to: mark) }
+            let defaultCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
+            let ctorProp = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("constructor"))
+            if ctorProp.isUndefined { return defaultCtor }
+            guard ctorProp.isObject || ctorProp.isClosure else {
+                throw VMError.jsException("TypeError: Promise constructor property is not an object")
+            }
+            let cIdx = vm.pushTempRoot(ctorProp)
+            let species = try vm.getPropertyThrowing(vm.tempRoot(at: cIdx), atomId: vm.internAtom("\(JSVM.symPrefix)species"))
+            if species.isUndefined || species.isNull { return defaultCtor }
+            guard vm.isConstructorValue(species) else {
+                throw VMError.jsException("TypeError: Promise species is not a constructor")
+            }
+            return species
+        }
+
+        func promiseResolveHelper(_ vm: JSVM, ctor: JSValue, value: JSValue) throws -> JSValue {
+            let mark = vm.pushTempRoot(ctor)
+            let vIdx = vm.pushTempRoot(value)
+            defer { vm.popTempRoots(to: mark) }
+            if isNativePromise(vm, vm.tempRoot(at: vIdx)) {
+                let xCtor = try vm.getPropertyThrowing(vm.tempRoot(at: vIdx), atomId: vm.internAtom("constructor"))
+                if vm.sameValue(xCtor, vm.tempRoot(at: mark)) {
+                    return vm.tempRoot(at: vIdx)
+                }
+            }
+            let cap = try newPromiseCapability(vm, ctor: vm.tempRoot(at: mark))
+            _ = try vm.call(vm.tempRoot(at: cap.resIdx), thisVal: .undefined, args: [vm.tempRoot(at: vIdx)])
+            return vm.tempRoot(at: cap.pIdx)
+        }
+
+        let finallyExecNative = try registerNativeFunction({ vm, _, args in
+            guard args.count >= 4 else { return .undefined }
+            let ctorVal = args[0]
+            let onFinally = args[1]
+            let isReject = vm.isTruthy(args[2])
+            let settledVal = args[3]
+            let mark = vm.pushTempRoot(ctorVal)
+            let fIdx = vm.pushTempRoot(onFinally)
+            let vIdx = vm.pushTempRoot(settledVal)
+            defer { vm.popTempRoots(to: mark) }
+            let result = try vm.call(vm.tempRoot(at: fIdx), thisVal: .undefined, args: [])
+            let resIdx = vm.pushTempRoot(result)
+            let p = try promiseResolveHelper(vm, ctor: vm.tempRoot(at: mark), value: vm.tempRoot(at: resIdx))
+            let pIdx = vm.pushTempRoot(p)
+            let thunk = try allocClosureWithUpvalues(vm, fnId: isReject ? throwerFnId : valueThunkFnId, upvalues: [vm.tempRoot(at: vIdx)])
+            let thIdx = vm.pushTempRoot(thunk)
+            let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: thenAtom)
+            return try vm.call(thenFn, thisVal: vm.tempRoot(at: pIdx), args: [vm.tempRoot(at: thIdx)])
+        }, name: "", length: 4)
+        let finallyExecRoot = pinOldIntrinsicRoot(finallyExecNative)
 
         try defineBuiltin(pProtoVal, name: "then", value: try registerNativeFunction({ vm, thisVal, args in
             guard isNativePromise(vm, thisVal) else {
@@ -1902,8 +2061,23 @@ extension JSVM {
             let onRIdx = vm.pushTempRoot(onRejected)
             defer { vm.popTempRoots(to: mark) }
 
-            let child = try allocPromiseObject(vm)
-            let childIdx = vm.pushTempRoot(child)
+            let speciesCtor = try promiseSpeciesConstructor(vm, vm.tempRoot(at: mark))
+            let defaultCtor = vm.getOldIntrinsicRoot(promiseCtorRoot)
+            let childIdx: Int
+            let returnPromiseIdx: Int
+            if vm.sameValue(speciesCtor, defaultCtor) {
+                let child = try allocPromiseObject(vm)
+                childIdx = vm.pushTempRoot(child)
+                returnPromiseIdx = childIdx
+            } else {
+                let cap = try newPromiseCapability(vm, ctor: speciesCtor)
+                let capBoxPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+                let capBoxIdx = vm.pushTempRoot(.object(capBoxPtr))
+                try vm.defineOwnProperty(vm.tempRoot(at: capBoxIdx), atomId: atomCapRes, value: vm.tempRoot(at: cap.resIdx), attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: capBoxIdx), atomId: atomCapRej, value: vm.tempRoot(at: cap.rejIdx), attrs: .defaultData)
+                childIdx = capBoxIdx
+                returnPromiseIdx = cap.pIdx
+            }
 
             let stVal = readInlineSlot(vm, vm.tempRoot(at: mark), expectedShape: promiseShapeId, slot: 0)
                 ?? vm.getProperty(vm.tempRoot(at: mark), atomId: stateAtom)
@@ -1950,7 +2124,7 @@ extension JSVM {
                     child: vm.tempRoot(at: childIdx)
                 )
             }
-            return vm.tempRoot(at: childIdx)
+            return vm.tempRoot(at: returnPromiseIdx)
         }, name: "then", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(pProtoVal, name: "catch", value: try registerNativeFunction({ vm, thisVal, args in
@@ -1970,13 +2144,16 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let fIdx = vm.pushTempRoot(onFinally)
             defer { vm.popTempRoots(to: mark) }
-            guard vm.isCallable(onFinally) else {
+            let speciesCtor = try promiseSpeciesConstructor(vm, vm.tempRoot(at: mark))
+            let cIdx = vm.pushTempRoot(speciesCtor)
+            guard vm.isCallable(vm.tempRoot(at: fIdx)) else {
                 let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: thenAtom)
                 return try vm.call(thenFn, thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: fIdx), vm.tempRoot(at: fIdx)])
             }
-            let onFul = try allocClosureWithUpvalues(vm, fnId: finallyFulFnId, upvalues: [vm.tempRoot(at: fIdx)])
+            let execFn = vm.getOldIntrinsicRoot(finallyExecRoot)
+            let onFul = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: cIdx), vm.tempRoot(at: fIdx), .bool(false), execFn])
             let onFulIdx = vm.pushTempRoot(onFul)
-            let onRej = try allocClosureWithUpvalues(vm, fnId: finallyRejFnId, upvalues: [vm.tempRoot(at: fIdx)])
+            let onRej = try allocClosureWithUpvalues(vm, fnId: item4FnId, upvalues: [vm.tempRoot(at: cIdx), vm.tempRoot(at: fIdx), .bool(true), execFn])
             let onRejIdx = vm.pushTempRoot(onRej)
             let thenFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: thenAtom)
             return try vm.call(thenFn, thisVal: vm.tempRoot(at: mark), args: [vm.tempRoot(at: onFulIdx), vm.tempRoot(at: onRejIdx)])
@@ -1987,18 +2164,7 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Promise.resolve called on non-object")
             }
             let val = args.isEmpty ? .undefined : args[0]
-            let mark = vm.pushTempRoot(thisVal)
-            let vIdx = vm.pushTempRoot(val)
-            defer { vm.popTempRoots(to: mark) }
-            if isNativePromise(vm, vm.tempRoot(at: vIdx)) {
-                let xCtor = try vm.getPropertyThrowing(vm.tempRoot(at: vIdx), atomId: vm.internAtom("constructor"))
-                if vm.sameValue(xCtor, vm.tempRoot(at: mark)) {
-                    return vm.tempRoot(at: vIdx)
-                }
-            }
-            let cap = try newPromiseCapability(vm, ctor: vm.tempRoot(at: mark))
-            _ = try vm.call(vm.tempRoot(at: cap.resIdx), thisVal: .undefined, args: [vm.tempRoot(at: vIdx)])
-            return vm.tempRoot(at: cap.pIdx)
+            return try promiseResolveHelper(vm, ctor: thisVal, value: val)
         }, name: "resolve", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(promiseCtor, name: "reject", value: try registerNativeFunction({ vm, thisVal, args in
@@ -2340,17 +2506,17 @@ extension JSVM {
             var argRoots: [Int] = []
             for a in args { argRoots.append(vm.pushTempRoot(a)) }
             defer { vm.popTempRoots(to: mark) }
-            let cap = try newPromiseCapability(vm, ctor: vm.tempRoot(at: mark))
             let cb = argRoots.isEmpty ? .undefined : vm.tempRoot(at: argRoots[0])
             let callArgs: [JSValue] = argRoots.count > 1 ? argRoots[1...].map { vm.tempRoot(at: $0) } : []
             let (ok, out) = vm.callPreservingException(cb, thisVal: .undefined, args: callArgs)
             let outIdx = vm.pushTempRoot(out)
             if ok {
-                _ = try vm.call(vm.tempRoot(at: cap.resIdx), thisVal: .undefined, args: [vm.tempRoot(at: outIdx)])
+                return try promiseResolveHelper(vm, ctor: vm.tempRoot(at: mark), value: vm.tempRoot(at: outIdx))
             } else {
+                let cap = try newPromiseCapability(vm, ctor: vm.tempRoot(at: mark))
                 _ = try vm.call(vm.tempRoot(at: cap.rejIdx), thisVal: .undefined, args: [vm.tempRoot(at: outIdx)])
+                return vm.tempRoot(at: cap.pIdx)
             }
-            return vm.tempRoot(at: cap.pIdx)
         }, name: "try", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(.object(globalObject), name: "Promise", value: promiseCtor, attrs: .builtinMethod)

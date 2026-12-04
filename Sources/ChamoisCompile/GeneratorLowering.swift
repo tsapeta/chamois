@@ -81,7 +81,7 @@ enum GeneratorLowering {
         switch expr {
         case .yieldExpr, .awaitExpr:
             return true
-        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .importMeta, .identifier, .superMember:
+        case .number, .bigInt, .string, .bool, .null, .undefined, .hole, .this, .newTarget, .importMeta, .identifier, .superMember:
             return false
         case .functionExpr:
             return false
@@ -96,7 +96,7 @@ enum GeneratorLowering {
         case .objectRich(let items):
             for it in items {
                 switch it {
-                case .staticProp(_, let v): if containsSuspend(expr: v) { return true }
+                case .staticProp(_, let v), .setProto(let v): if containsSuspend(expr: v) { return true }
                 case .computedProp(let k, let v): if containsSuspend(expr: k) || containsSuspend(expr: v) { return true }
                 case .spread(let e): if containsSuspend(expr: e) { return true }
                 case .getter(let k, _), .setter(let k, _): if containsSuspend(expr: k) { return true }
@@ -163,7 +163,7 @@ enum GeneratorLowering {
     private static func usesIdentifier(_ name: String, in expr: Expr) -> Bool {
         switch expr {
         case .identifier(let id): return id == name
-        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .importMeta, .superMember, .functionExpr, .classExpr: return false
+        case .number, .bigInt, .string, .bool, .null, .undefined, .hole, .this, .newTarget, .importMeta, .superMember, .functionExpr, .classExpr: return false
         case .yieldExpr(let e, _): return e.map { usesIdentifier(name, in: $0) } ?? false
         case .awaitExpr(let e), .spread(let e), .unary(_, let e), .update(_, _, let e), .member(let e, _), .privateMember(let e, _), .privateIn(_, let e), .superIndex(let e):
             return usesIdentifier(name, in: e)
@@ -177,7 +177,7 @@ enum GeneratorLowering {
         case .objectRich(let items):
             for it in items {
                 switch it {
-                case .staticProp(_, let v): if usesIdentifier(name, in: v) { return true }
+                case .staticProp(_, let v), .setProto(let v): if usesIdentifier(name, in: v) { return true }
                 case .computedProp(let k, let v): if usesIdentifier(name, in: k) || usesIdentifier(name, in: v) { return true }
                 case .spread(let e): if usesIdentifier(name, in: e) { return true }
                 case .getter(let k, _), .setter(let k, _): if usesIdentifier(name, in: k) { return true }
@@ -1732,6 +1732,11 @@ enum GeneratorLowering {
                         let t = freshTemp()
                         emit(.expr(.assign(.identifier(t), .assign, lv)))
                         out.append(.staticProp(k, .identifier(t)))
+                    case .setProto(let v):
+                        let lv = lowerExpr(v)
+                        let t = freshTemp()
+                        emit(.expr(.assign(.identifier(t), .assign, lv)))
+                        out.append(.setProto(.identifier(t)))
                     case .computedProp(let k, let v):
                         let lk = lowerExpr(k)
                         let kt = freshTemp()
@@ -1861,6 +1866,7 @@ enum GeneratorLowering {
                 return .objectRich(items.map { item in
                     switch item {
                     case .staticProp(let k, let v): return .staticProp(k, rewriteExpr(v))
+                    case .setProto(let v): return .setProto(rewriteExpr(v))
                     case .computedProp(let k, let v): return .computedProp(rewriteExpr(k), rewriteExpr(v))
                     case .spread(let e): return .spread(rewriteExpr(e))
                     case .getter(let k, let fn): return .getter(rewriteExpr(k), fn)

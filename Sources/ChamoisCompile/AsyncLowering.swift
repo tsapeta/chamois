@@ -156,6 +156,7 @@ enum AsyncLowering {
                 return .objectRich(items.map { item in
                     switch item {
                     case .staticProp(let k, let v): return .staticProp(k, rwExpr(v, env: env, inNested: inNested))
+                    case .setProto(let v): return .setProto(rwExpr(v, env: env, inNested: inNested))
                     case .computedProp(let k, let v): return .computedProp(rwExpr(k, env: env, inNested: inNested), rwExpr(v, env: env, inNested: inNested))
                     case .spread(let x): return .spread(rwExpr(x, env: env, inNested: inNested))
                     case .getter(let k, let fn): return .getter(rwExpr(k, env: env, inNested: inNested), rwExpr(fn, env: env, inNested: true))
@@ -544,7 +545,7 @@ enum AsyncLowering {
             return true
         case .yieldExpr(let e, _):
             return e.map { containsAwait(expr: $0) } ?? false
-        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .importMeta, .identifier, .superMember:
+        case .number, .bigInt, .string, .bool, .null, .undefined, .hole, .this, .newTarget, .importMeta, .identifier, .superMember:
             return false
         case .functionExpr:
             return false
@@ -560,7 +561,7 @@ enum AsyncLowering {
         case .objectRich(let items):
             for it in items {
                 switch it {
-                case .staticProp(_, let v): if containsAwait(expr: v) { return true }
+                case .staticProp(_, let v), .setProto(let v): if containsAwait(expr: v) { return true }
                 case .computedProp(let k, let v): if containsAwait(expr: k) || containsAwait(expr: v) { return true }
                 case .spread(let e): if containsAwait(expr: e) { return true }
                 case .getter(let k, _), .setter(let k, _): if containsAwait(expr: k) { return true }
@@ -1520,6 +1521,7 @@ enum AsyncLowering {
                 return .objectRich(items.map { item in
                     switch item {
                     case .staticProp(let k, let v): return .staticProp(k, lowerExpr(v))
+                    case .setProto(let v): return .setProto(lowerExpr(v))
                     case .computedProp(let k, let v): return .computedProp(lowerExpr(k), lowerExpr(v))
                     case .spread(let e): return .spread(lowerExpr(e))
                     case .getter(let k, let fn): return .getter(lowerExpr(k), fn)
@@ -1619,6 +1621,7 @@ enum AsyncLowering {
                 return .objectRich(items.map { item in
                     switch item {
                     case .staticProp(let k, let v): return .staticProp(k, rewriteThis(v))
+                    case .setProto(let v): return .setProto(rewriteThis(v))
                     case .computedProp(let k, let v): return .computedProp(rewriteThis(k), rewriteThis(v))
                     case .spread(let e): return .spread(rewriteThis(e))
                     case .getter(let k, let fn): return .getter(rewriteThis(k), fn)

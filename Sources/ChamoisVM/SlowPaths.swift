@@ -239,16 +239,27 @@ extension JSVM {
         ops.setProp = { state, objRaw, localAtomId, valRaw, ic in
             let vm = recoverVM(state)
             vm.syncFromC()
-            let atomId = vm.resolveCurrentModuleAtom(localAtomId)
+            let isDefine = (localAtomId & 0x8000_0000) != 0
+            let atomId = vm.resolveCurrentModuleAtom(localAtomId & 0x7fff_ffff)
             vm.hasPendingJSException = false
             do {
-                try vm.setProperty(
-                    JSValue(raw: objRaw),
-                    atomId: atomId,
-                    value: JSValue(raw: valRaw),
-                    ic: ic,
-                    strict: vm.isCurrentFrameStrict()
-                )
+                if isDefine {
+                    try vm.defineOwnProperty(
+                        JSValue(raw: objRaw),
+                        atomId: atomId,
+                        value: JSValue(raw: valRaw),
+                        attrs: .defaultData,
+                        ic: ic
+                    )
+                } else {
+                    try vm.setProperty(
+                        JSValue(raw: objRaw),
+                        atomId: atomId,
+                        value: JSValue(raw: valRaw),
+                        ic: ic,
+                        strict: vm.isCurrentFrameStrict()
+                    )
+                }
                 vm.syncToC()
                 return CH_DISPATCH_OK
             } catch {
@@ -401,12 +412,15 @@ extension JSVM {
                 // Handle Array growth / PackedDouble -> PackedSV transition on indexed write
                 if obj.isObject, let ptr = obj.asPtr, !ptr.isNull, let kd = key.asNumber, kd.isFinite, kd >= 0, kd < 65_536, trunc(kd) == kd {
                     let idx = Int(kd)
-                    let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                    let arrCell = vm.heap.rawPtr(ptr).load(as: ChArrayCell.self)
+                    let hdr = arrCell.header
                     let curLen = Int(hdr.extra)
                     if UInt32(hdr.kind) == CH_CELL_ARRAY &&
                        (idx <= curLen || idx - curLen <= 4096) &&
-                       (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 &&
-                       vm.heap.rawPtr(ptr).load(as: ChArrayCell.self).storage != 0 {
+                       (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_NON_EXTENSIBLE)) == 0 &&
+                       arrCell.storage != 0 &&
+                       arrCell.proto == vm.arrayProto.raw &&
+                       !vm.hasOwnProperty(.object(vm.arrayProto), key: String(idx)) {
                         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
                             if strict {
                                 throw VMError.jsException("TypeError: Cannot assign to read only property '\(idx)' of object")
@@ -680,7 +694,16 @@ extension JSVM {
 
         ops.instanceOf = { state, lhsRaw, rhsRaw in
             let vm = recoverVM(state)
-            return vm.instanceOf(JSValue(raw: lhsRaw), JSValue(raw: rhsRaw)) ? 1 : 0
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            do {
+                let res = try vm.instanceOfThrowing(JSValue(raw: lhsRaw), JSValue(raw: rhsRaw))
+                vm.syncToC()
+                return res ? 1 : 0
+            } catch {
+                _ = handleSlowError(error, vm: vm, state: state)
+                return -1
+            }
         }
 
         ops.setProto = { state, objRaw, protoRaw in
@@ -779,6 +802,20 @@ extension JSVM {
                 let res = try vm.bigIntBinaryOp(op: op, lhs: JSValue(raw: lhsRaw), rhs: JSValue(raw: rhsRaw))
                 vm.syncToC()
                 outVal!.pointee = res.raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
+        }
+
+        ops.boxThis = { state, valRaw, outVal in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            do {
+                let boxed = try vm.toObjectThrowing(JSValue(raw: valRaw))
+                vm.syncToC()
+                outVal!.pointee = boxed.raw
                 return CH_DISPATCH_OK
             } catch {
                 return handleSlowError(error, vm: vm, state: state)

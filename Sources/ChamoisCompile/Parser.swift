@@ -1,6 +1,16 @@
 import Foundation
+import os
 
 public struct Parser {
+    private static let templateSiteCounter = OSAllocatedUnfairLock<UInt64>(initialState: 1)
+
+    private static func nextTemplateSiteId() -> UInt64 {
+        templateSiteCounter.withLock { id in
+            let cur = id
+            id &+= 1
+            return cur
+        }
+    }
     let tokens: [Token]
     var pos: Int = 0
     var allowIn: Bool = true
@@ -284,6 +294,7 @@ public struct Parser {
                 return .objectRich(items.map { item in
                     switch item {
                     case .staticProp(let k, let v): return .staticProp(k, rw(v))
+                    case .setProto(let v): return .setProto(rw(v))
                     case .computedProp(let ke, let v): return .computedProp(rw(ke), rw(v))
                     case .spread(let s): return .spread(rw(s))
                     case .getter(let ke, let f): return .getter(rw(ke), f)
@@ -326,7 +337,7 @@ public struct Parser {
             case .newExpr(let c, let args): return .newExpr(rw(c), args.map(rw))
             case .superCall(let args): return .superCall(args.map(rw))
             case .superIndex(let i): return .superIndex(rw(i))
-            case .functionExpr, .classExpr, .number, .bigInt, .string, .bool, .null, .undefined, .this, .newTarget, .importMeta, .superMember:
+            case .functionExpr, .classExpr, .number, .bigInt, .string, .bool, .null, .undefined, .hole, .this, .newTarget, .importMeta, .superMember:
                 return e
             }
         }
@@ -374,7 +385,7 @@ public struct Parser {
         case .objectRich(let items):
             return items.contains { item in
                 switch item {
-                case .staticProp(_, let v): return exprContainsDirectArguments(v)
+                case .staticProp(_, let v), .setProto(let v): return exprContainsDirectArguments(v)
                 case .computedProp(let k, let v): return exprContainsDirectArguments(k) || exprContainsDirectArguments(v)
                 case .spread(let s): return exprContainsDirectArguments(s)
                 case .getter(let k, _), .setter(let k, _): return exprContainsDirectArguments(k)
@@ -503,7 +514,7 @@ public struct Parser {
                 break
             case .array(let elems):
                 for (idx, el) in elems.enumerated() {
-                    if case .undefined = el { continue } // elision
+                    if case .hole = el { continue } // elision
                     if case .spread(let inner) = el {
                         if idx != elems.count - 1 {
                             throw CompileError.parseError("Rest element must be last element", line, col)
@@ -529,7 +540,7 @@ public struct Parser {
             case .objectRich(let items):
                 for (idx, item) in items.enumerated() {
                     switch item {
-                    case .staticProp(_, let v), .computedProp(_, let v):
+                    case .staticProp(_, let v), .setProto(let v), .computedProp(_, let v):
                         if case .assign(let subT, .assign, _) = v {
                             try checkTarget(subT, allowDefault: false)
                         } else {
@@ -1587,7 +1598,7 @@ public struct Parser {
             body: body,
             isNonConstructor: isAsync || isGen,
             hasNonSimpleParams: !paramRes.isSimple,
-            generatorKind: isGen ? (isAsync ? 2 : 1) : 0
+            generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0)
         )
     }
 
@@ -1841,7 +1852,7 @@ public struct Parser {
                         body: body,
                         isStatic: isStatic,
                         hasNonSimpleParams: !paramRes.isSimple,
-                        generatorKind: isMethodGen ? (isMethodAsync ? 2 : 1) : 0
+                        generatorKind: isMethodGen ? (isMethodAsync ? 2 : 1) : (isMethodAsync ? 3 : 0)
                     )
                     methods.append(m)
                 }
@@ -2626,7 +2637,8 @@ public struct Parser {
             isArrow: true,
             isNonConstructor: true,
             isMethod: false,
-            hasNonSimpleParams: !paramRes.isSimple
+            hasNonSimpleParams: !paramRes.isSimple,
+            generatorKind: isAsync ? 3 : 0
         )
     }
 
@@ -2967,6 +2979,16 @@ public struct Parser {
                 } else {
                     expr = .call(expr, args)
                 }
+            } else if case .templateNoSub = current.kind {
+                if optOps != nil {
+                    throw CompileError.parseError("Tagged template cannot be used in an optional chain", current.line, current.col)
+                }
+                expr = try parseTaggedTemplate(tag: expr)
+            } else if case .templateHead = current.kind {
+                if optOps != nil {
+                    throw CompileError.parseError("Tagged template cannot be used in an optional chain", current.line, current.col)
+                }
+                expr = try parseTaggedTemplate(tag: expr)
             } else {
                 break
             }
@@ -2977,13 +2999,111 @@ public struct Parser {
         return expr
     }
 
+    private mutating func parseTemplateParts(isTagged: Bool) throws -> (cooked: [String?], raw: [String], exprs: [Expr]) {
+        switch current.kind {
+        case .templateNoSub(let c, let r):
+            let tok = advance()
+            if !isTagged && c == nil {
+                throw CompileError.parseError("Invalid escape sequence in template literal", tok.line, tok.col)
+            }
+            return ([c], [r], [])
+        case .templateHead(let c0, let r0):
+            let tok0 = advance()
+            if !isTagged && c0 == nil {
+                throw CompileError.parseError("Invalid escape sequence in template literal", tok0.line, tok0.col)
+            }
+            var cooked: [String?] = [c0]
+            var raw: [String] = [r0]
+            var exprs: [Expr] = []
+            while true {
+                let prevAllowIn = allowIn
+                allowIn = true
+                let savedCovers = coverInitPositions
+                let savedSpreads = invalidDestructSpreadPositions
+                let savedParens = parenPatternPositions
+                coverInitPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
+                let subExpr: Expr
+                do {
+                    subExpr = try parseExpression()
+                    try ensureNoUncoveredInits()
+                } catch {
+                    allowIn = prevAllowIn
+                    coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                    throw error
+                }
+                allowIn = prevAllowIn
+                coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                exprs.append(subExpr)
+                switch current.kind {
+                case .templateMiddle(let cm, let rm):
+                    let tm = advance()
+                    if !isTagged && cm == nil {
+                        throw CompileError.parseError("Invalid escape sequence in template literal", tm.line, tm.col)
+                    }
+                    cooked.append(cm)
+                    raw.append(rm)
+                case .templateTail(let ct, let rt):
+                    let tt = advance()
+                    if !isTagged && ct == nil {
+                        throw CompileError.parseError("Invalid escape sequence in template literal", tt.line, tt.col)
+                    }
+                    cooked.append(ct)
+                    raw.append(rt)
+                    return (cooked, raw, exprs)
+                default:
+                    throw CompileError.parseError("Expected '}' in template literal", current.line, current.col)
+                }
+            }
+        default:
+            throw CompileError.parseError("Expected template literal", current.line, current.col)
+        }
+    }
+
+    private mutating func parseTaggedTemplate(tag: Expr) throws -> Expr {
+        let parts = try parseTemplateParts(isTagged: true)
+        let siteId = Self.nextTemplateSiteId()
+        let cookedExprs: [Expr] = parts.cooked.map { c in
+            if let s = c { return .string(s) }
+            return .undefined
+        }
+        let rawExprs: [Expr] = parts.raw.map { .string($0) }
+        let siteExpr: Expr = .call(.identifier("__ch_template_site"), [
+            .number(Double(siteId)),
+            .array(cookedExprs),
+            .array(rawExprs)
+        ])
+        return .call(tag, [siteExpr] + parts.exprs)
+    }
+
+    private mutating func parseUntaggedTemplate() throws -> Expr {
+        let parts = try parseTemplateParts(isTagged: false)
+        let head = parts.cooked[0] ?? ""
+        if parts.exprs.isEmpty {
+            return .string(head)
+        }
+        var acc: Expr? = head.isEmpty ? nil : .string(head)
+        for i in 0..<parts.exprs.count {
+            let subStr: Expr = .call(.identifier("__ch_to_str"), [parts.exprs[i]])
+            if let cur = acc {
+                acc = .binary(.add, cur, subStr)
+            } else {
+                acc = subStr
+            }
+            let chunk = parts.cooked[i + 1] ?? ""
+            if !chunk.isEmpty {
+                acc = .binary(.add, acc!, .string(chunk))
+            }
+        }
+        return acc ?? .string("")
+    }
+
     mutating func parsePropertyName() throws -> String {
         switch current.kind {
         case .identifier(let s): advance(); return s
         case .string(let s): advance(); return s
         case .number(let n):
             advance()
-            if n.isFinite && abs(n) < 1e15 && n.rounded() == n { return String(Int64(n)) }
+            if n.isFinite && abs(n) <= 9_007_199_254_740_991.0 && n.rounded() == n { return String(Int64(n)) }
             return String(n)
         case .bigInt(let s):
             advance()
@@ -3039,6 +3159,8 @@ public struct Parser {
         case .string(let s):
             advance()
             return .string(s)
+        case .templateNoSub, .templateHead:
+            return try parseUntaggedTemplate()
         case .regex(let pat, let flags):
             advance()
             return .newExpr(.identifier("RegExp"), [.string(pat), .string(flags)])
@@ -3053,7 +3175,7 @@ public struct Parser {
             return .null
         case .kwUndefined:
             advance()
-            return .undefined
+            return .identifier("undefined")
         case .kwThis:
             advance()
             return .this
@@ -3171,7 +3293,7 @@ public struct Parser {
             repeat {
                 if current.kind == .rBracket { break } // trailing comma
                 if current.kind == .comma {
-                    elems.append(.undefined) // elision [,]
+                    elems.append(.hole) // elision [,]
                     continue
                 }
                 if match(.ellipsis) {
@@ -3267,7 +3389,7 @@ public struct Parser {
             isNonConstructor: true,
             isMethod: true,
             hasNonSimpleParams: !paramRes.isSimple,
-            generatorKind: isGen ? (isAsync ? 2 : 1) : 0
+            generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0)
         )
     }
 
@@ -3383,7 +3505,12 @@ public struct Parser {
                     valExpr = try parseObjectMethodExpr(name: key, isAsync: isObjMethodAsync, isGen: isObjMethodGen, tok: keyTok)
                 } else if match(.colon) {
                     let rhs = try parseAssignment()
-                    valExpr = key == "__proto__" ? rhs : Self.inferName(rhs, name: key)
+                    if key == "__proto__" {
+                        promoteToRich()
+                        richItems.append(.setProto(rhs))
+                        continue
+                    }
+                    valExpr = Self.inferName(rhs, name: key)
                 } else if match(.assign) {
                     // CoverInitializedName `{ a = defaultVal }` for destructuring assignment
                     try expectShorthandIdent(tok: keyTok, keyName: key, declKind: nil)
@@ -3522,7 +3649,7 @@ public struct Parser {
             isMethod: false,
             hasExplicitName: name != nil,
             hasNonSimpleParams: !paramRes.isSimple,
-            generatorKind: isGen ? (isAsync ? 2 : 1) : 0
+            generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0)
         )
     }
 }

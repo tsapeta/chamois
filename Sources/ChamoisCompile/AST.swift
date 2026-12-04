@@ -44,6 +44,7 @@ public struct SwitchCase: Sendable {
 
 public enum ObjectPropItem: Sendable {
     case staticProp(String, Expr)
+    case setProto(Expr) // `{ __proto__: expr }`
     case computedProp(Expr, Expr)
     case spread(Expr)
     case getter(Expr, Expr) // keyExpr, fnExpr
@@ -64,6 +65,7 @@ public enum Expr: Sendable {
     case bool(Bool)
     case null
     case undefined
+    case hole
     case this
     case newTarget
     case importMeta

@@ -105,6 +105,7 @@ extern "C" {
 #define CH_FLAG_ARRAY_HAS_PROPS 0x80u /* on CH_CELL_ARRAY only (has lazy expando/accessors) */
 #define CH_FLAG_AB_RESIZABLE   0x80u /* on CH_CELL_ARRAY_BUFFER only */
 #define CH_FLAG_VIEW_AUTO_LEN  0x80u /* on CH_CELL_TYPED_ARRAY / CH_CELL_DATA_VIEW only */
+#define CH_FLAG_TA_HAS_PROPS   0x40u /* on CH_CELL_TYPED_ARRAY only (has lazy expando) */
 #define CH_FLAG_CLASS_CTOR     0x40u /* on CH_CELL_CLOSURE only */
 #define CH_FLAG_NON_CTOR       0x80u /* on CH_CELL_CLOSURE only */
 
@@ -482,6 +483,11 @@ typedef int32_t (*ChAotFn)(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet);
 typedef uint64_t (*ChFastGetterFn)(void *swiftObj);
 typedef void (*ChFastSetterFn)(void *swiftObj, uint64_t rawVal);
 
+#define CH_FUNC_FLAG_STRICT       0x01u
+#define CH_FUNC_FLAG_DERIVED_CTOR 0x02u
+#define CH_FUNC_FLAG_TOP_LEVEL    0x04u
+#define CH_FUNC_FLAG_NON_CTOR     0x08u
+
 typedef struct {
     const uint32_t *code;
     ChPic4 *ics;
@@ -497,8 +503,8 @@ typedef struct {
     uint16_t numUpvalues;
     uint16_t numIcs;
     uint8_t closureFlags;
-    uint8_t pad0;
-    uint16_t pad1;
+    uint8_t pad0; /* CH_FUNC_FLAG_* */
+    uint16_t pad1; /* realmId */
 } ChFuncMeta;
 
 typedef struct {
@@ -516,6 +522,7 @@ struct ChCallFrame {
     uint32_t fnId;
     uint32_t closure;   /* HeapPtr32 */
     uint64_t thisVal;
+    uint64_t newTarget;
     uint16_t argc;
     uint8_t dstReg;
     uint8_t tryDepth;
@@ -556,6 +563,7 @@ typedef struct {
     int32_t (*newArguments)(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal);
     int32_t (*dispatchInterpreted)(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);
     int32_t (*binaryOp)(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
+    int32_t (*boxThis)(ChVmState *vm, uint64_t val, uint64_t *outVal);
 } ChSlowOps;
 
 typedef void (*ChJsiRootSlotVisitFn)(void *ctx, uint64_t *valSlot);
@@ -570,6 +578,7 @@ struct ChVmState {
     uint32_t globalObj;
     uint32_t objectProto;
     uint32_t arrayProto;
+    uint32_t functionProto;
     uint32_t gcStress;
     int64_t fuelBudgetLeft;
     uint64_t fuelSpent;
@@ -620,6 +629,9 @@ struct ChVmState {
     int32_t (*jsiHostCallFast)(struct ChVmState *vm, void *ctx, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
     int32_t (*jsiHostObjGetFast)(struct ChVmState *vm, void *ctx, uint32_t atomId, uint64_t *outVal);
     int32_t (*jsiHostObjSetFast)(struct ChVmState *vm, void *ctx, uint32_t atomId, uint64_t val);
+    uint32_t *allFunctionProtos;
+    uint32_t allFunctionProtoCount;
+    uint32_t padFnProtos;
     ChSlowOps ops;
 };
 
@@ -1247,6 +1259,12 @@ static inline uint64_t ch_typeof_fast(const ChVmState *vm, const uint8_t *cage, 
     if (ch_is_object(val)) {
         uint32_t off = ch_as_ptr(val);
         if (off != 0) {
+            if (__builtin_expect(off == vm->functionProto, 0)) return vm->typeofFunction;
+            if (__builtin_expect(vm->allFunctionProtoCount > 0, 0)) {
+                for (uint32_t i = 0; i < vm->allFunctionProtoCount; i++) {
+                    if (vm->allFunctionProtos[i] == off) return vm->typeofFunction;
+                }
+            }
             ChCellHeader hdr;
             memcpy(&hdr, cage + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_NATIVE_FN) return vm->typeofFunction;
@@ -1495,6 +1513,9 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
                 uint32_t slen;
                 memcpy(&slen, cage + stOff + offsetof(ChSmallValueArrayCell, len), 4);
                 if (idx >= slen) return 0;
+                uint32_t curSv;
+                memcpy(&curSv, cage + stOff + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
+                if (curSv == CH_SV_EMPTY) return 0;
                 uint32_t sv;
                 if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                 memcpy(cage + stOff + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, &sv, 4);

@@ -9,6 +9,8 @@ public struct FunctionBytecode: Sendable {
     public let formalLength: UInt16
     public let isStrict: Bool
     public let isClassConstructor: Bool
+    public let isDerivedConstructor: Bool
+    public let isTopLevel: Bool
     public let isNonConstructor: Bool
     public let hasNonSimpleParams: Bool
     /// `0` = normal, `1` = sync generator (`function*`), `2` = async generator (`async function*`).
@@ -25,6 +27,8 @@ public struct FunctionBytecode: Sendable {
         formalLength: UInt16? = nil,
         isStrict: Bool = false,
         isClassConstructor: Bool = false,
+        isDerivedConstructor: Bool = false,
+        isTopLevel: Bool = false,
         isNonConstructor: Bool = false,
         hasNonSimpleParams: Bool = false,
         generatorKind: UInt8 = 0,
@@ -39,6 +43,8 @@ public struct FunctionBytecode: Sendable {
         self.formalLength = formalLength ?? numParams
         self.isStrict = isStrict
         self.isClassConstructor = isClassConstructor
+        self.isDerivedConstructor = isDerivedConstructor
+        self.isTopLevel = isTopLevel
         self.isNonConstructor = isNonConstructor
         self.hasNonSimpleParams = hasNonSimpleParams
         self.generatorKind = generatorKind
@@ -240,6 +246,8 @@ public struct BytecodeModule: Sendable {
                 | (fn.isNonConstructor ? 4 : 0)
                 | (fn.hasNonSimpleParams ? 8 : 0)
                 | (UInt32(fn.generatorKind) << 4)
+                | (fn.isDerivedConstructor ? 64 : 0)
+                | (fn.isTopLevel ? 128 : 0)
             appendU32(fnFlags)
             appendU32(UInt32(fn.code.count))
             for w in fn.code { appendU32(w) }

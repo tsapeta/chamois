@@ -573,6 +573,7 @@ extension JSCompiler {
                 return .objectRich(items.map { it in
                     switch it {
                     case .staticProp(let k, let v): return .staticProp(k, rwExpr(v, shadowed: shadowed))
+                    case .setProto(let v): return .setProto(rwExpr(v, shadowed: shadowed))
                     case .computedProp(let k, let v): return .computedProp(rwExpr(k, shadowed: shadowed), rwExpr(v, shadowed: shadowed))
                     case .spread(let s): return .spread(rwExpr(s, shadowed: shadowed))
                     case .getter(let k, let f): return .getter(rwExpr(k, shadowed: shadowed), rwExpr(f, shadowed: shadowed))

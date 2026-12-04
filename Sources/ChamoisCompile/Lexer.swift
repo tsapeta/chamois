@@ -8,6 +8,10 @@ public enum TokenKind: Equatable, Sendable {
     case regex(String, String)
     case identifier(String)
     case privateIdent(String)
+    case templateNoSub(cooked: String?, raw: String)
+    case templateHead(cooked: String?, raw: String)
+    case templateMiddle(cooked: String?, raw: String)
+    case templateTail(cooked: String?, raw: String)
 
     // Keywords
     case kwLet, kwConst, kwVar, kwFunction, kwReturn
@@ -136,13 +140,17 @@ public enum TokenKind: Equatable, Sendable {
         case .shr: return 111
         case .ushr: return 112
         case .eof: return 120
+        case .templateNoSub: return 121
+        case .templateHead: return 122
+        case .templateMiddle: return 123
+        case .templateTail: return 124
         }
     }
 
     public static func == (lhs: TokenKind, rhs: TokenKind) -> Bool {
         let lt = lhs.tag
         if lt != rhs.tag { return false }
-        if lt >= 10 { return true }
+        if lt >= 10 && lt <= 120 { return true }
         switch (lhs, rhs) {
         case (.number(let a), .number(let b)): return a == b
         case (.bigInt(let a), .bigInt(let b)): return a == b
@@ -150,6 +158,10 @@ public enum TokenKind: Equatable, Sendable {
         case (.regex(let a1, let a2), .regex(let b1, let b2)): return a1 == b1 && a2 == b2
         case (.identifier(let a), .identifier(let b)): return a == b
         case (.privateIdent(let a), .privateIdent(let b)): return a == b
+        case (.templateNoSub(let c1, let r1), .templateNoSub(let c2, let r2)): return c1 == c2 && r1 == r2
+        case (.templateHead(let c1, let r1), .templateHead(let c2, let r2)): return c1 == c2 && r1 == r2
+        case (.templateMiddle(let c1, let r1), .templateMiddle(let c2, let r2)): return c1 == c2 && r1 == r2
+        case (.templateTail(let c1, let r1), .templateTail(let c2, let r2)): return c1 == c2 && r1 == r2
         default: return false
         }
     }
@@ -844,6 +856,7 @@ public struct Lexer {
             }
             return true
         case .privateIdent, .number, .bigInt, .string, .regex,
+             .templateNoSub, .templateTail,
              .kwTrue, .kwFalse, .kwNull, .kwUndefined, .kwThis,
              .rBracket, .plusPlus, .minusMinus:
             return true
@@ -966,6 +979,11 @@ public struct Lexer {
                 }
             }
             appendCodePoint(UInt32(oct), to: &out)
+        case 56, 57: // \8, \9
+            if isTemplate {
+                throw CompileError.lexError("Invalid decimal escape sequence in template string", startLine, startCol)
+            }
+            out.append(esc)
         case 120: // \xHH
             let cp = try readHexDigits(2, line: startLine, col: startCol)
             appendCodePoint(cp, to: &out)
@@ -1035,47 +1053,98 @@ public struct Lexer {
 
     private mutating func readTemplateLiteral(into tokens: inout [Token], startLine: Int, startCol: Int) throws {
         advance() // opening `
-        tokens.append(Token(kind: .lParen, line: startLine, col: startCol))
-        var chunk: [UInt8] = []
-        var first = true
-
-        func flushChunk() {
-            if !first {
-                tokens.append(Token(kind: .plus, line: line, col: col))
-            }
-            first = false
-            tokens.append(Token(kind: .string(String(decoding: chunk, as: UTF8.self)), line: line, col: col))
-            chunk.removeAll(keepingCapacity: true)
-        }
+        var cookedBytes: [UInt8] = []
+        var rawBytes: [UInt8] = []
+        var cookedValid = true
+        var isFirstChunk = true
+        var chunkLine = startLine
+        var chunkCol = startCol
 
         while let c = peek() {
             if c == 96 { // `
                 advance()
-                flushChunk()
-                tokens.append(Token(kind: .rParen, line: line, col: col))
+                let cooked: String? = cookedValid ? String(decoding: cookedBytes, as: UTF8.self) : nil
+                let raw = String(decoding: rawBytes, as: UTF8.self)
+                let kind: TokenKind = isFirstChunk
+                    ? .templateNoSub(cooked: cooked, raw: raw)
+                    : .templateTail(cooked: cooked, raw: raw)
+                tokens.append(Token(kind: kind, line: chunkLine, col: chunkCol))
                 return
             }
             if c == 36 && peek(1) == 123 { // ${
-                flushChunk()
+                let cooked: String? = cookedValid ? String(decoding: cookedBytes, as: UTF8.self) : nil
+                let raw = String(decoding: rawBytes, as: UTF8.self)
+                let kind: TokenKind = isFirstChunk
+                    ? .templateHead(cooked: cooked, raw: raw)
+                    : .templateMiddle(cooked: cooked, raw: raw)
+                tokens.append(Token(kind: kind, line: chunkLine, col: chunkCol))
+                isFirstChunk = false
+                cookedBytes.removeAll(keepingCapacity: true)
+                rawBytes.removeAll(keepingCapacity: true)
+                cookedValid = true
+
                 let exprLine = line
                 let exprCol = col
-                advance(); advance()
-                tokens.append(Token(kind: .plus, line: exprLine, col: exprCol))
-                tokens.append(Token(kind: .lParen, line: exprLine, col: exprCol))
+                advance(); advance() // ${
                 let subTokens = try tokenizeBody(stopAtRBrace: true, openLine: exprLine, openCol: exprCol)
                 for t in subTokens {
                     tokens.append(t)
                 }
-                tokens.append(Token(kind: .rParen, line: line, col: col))
-            } else if c == 92 {
-                advance()
-                try readEscapeSequence(into: &chunk, startLine: startLine, startCol: startCol, isTemplate: true)
+                chunkLine = line
+                chunkCol = col
+            } else if c == 92 { // '\'
+                rawBytes.append(advance())
+                guard let next = peek() else {
+                    throw CompileError.lexError("Unterminated template literal", startLine, startCol)
+                }
+                if next == 13 { // \CR or \CRLF line continuation
+                    advance()
+                    if peek() == 10 { advance() }
+                    rawBytes.append(10)
+                } else if next == 10 { // \LF line continuation
+                    advance()
+                    rawBytes.append(10)
+                } else if isLineSepAt(idx) {
+                    rawBytes.append(bytes[idx])
+                    rawBytes.append(bytes[idx + 1])
+                    rawBytes.append(bytes[idx + 2])
+                    idx += 3; line += 1; col = 1
+                } else if cookedValid {
+                    let escStartIdx = idx
+                    let escStartLine = line
+                    let escStartCol = col
+                    do {
+                        try readEscapeSequence(into: &cookedBytes, startLine: startLine, startCol: startCol, isTemplate: true)
+                        var r = escStartIdx
+                        while r < idx {
+                            let rb = bytes[r]
+                            if rb == 13 {
+                                if r + 1 < idx && bytes[r + 1] == 10 { r += 1 }
+                                rawBytes.append(10)
+                            } else {
+                                rawBytes.append(rb)
+                            }
+                            r += 1
+                        }
+                    } catch {
+                        cookedValid = false
+                        idx = escStartIdx
+                        line = escStartLine
+                        col = escStartCol
+                        rawBytes.append(advance())
+                    }
+                } else {
+                    rawBytes.append(advance())
+                }
             } else if c == 13 { // CR or CRLF normalized to LF in templates
                 advance()
                 if peek() == 10 { advance() }
-                chunk.append(10)
+                if cookedValid { cookedBytes.append(10) }
+                rawBytes.append(10)
             } else {
-                chunk.append(advance())
+                let b = advance()
+                if cookedValid { cookedBytes.append(b) }
+                rawBytes.append(b)
             }
         }
         throw CompileError.lexError("Unterminated template literal", startLine, startCol)

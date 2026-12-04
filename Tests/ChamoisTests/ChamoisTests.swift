@@ -2811,9 +2811,10 @@ struct ChamoisTests {
             if (!revokedErr) throw "json-rev-revoked";
 
             // 6. Function.prototype.caller/arguments + Symbol.dispose/asyncDispose + isConstructor(Symbol)
+            if ((function(){}).caller !== null) throw "fn-caller-sloppy";
             let callerThrow = 0;
-            try { void (function(){}).caller; } catch (e) { if (e instanceof TypeError) callerThrow++; }
-            try { void (function(){}).arguments; } catch (e) { if (e instanceof TypeError) callerThrow++; }
+            try { void (function(){ "use strict"; }).caller; } catch (e) { if (e instanceof TypeError) callerThrow++; }
+            try { void (function(){ "use strict"; }).arguments; } catch (e) { if (e instanceof TypeError) callerThrow++; }
             if (callerThrow !== 2) throw "fn-caller:" + callerThrow;
             if (typeof Symbol.dispose !== "symbol" || typeof Symbol.asyncDispose !== "symbol") throw "sym-dispose";
             let symNewErr = false;
@@ -3501,6 +3502,143 @@ struct ChamoisTests {
         try stressVm.drainMicrotasks()
         #expect(stressRes.asNumber == 1200.0)
         #expect(stressVm.getProperty(.object(stressVm.globalObject), atomId: stressVm.internAtom("asyncOk")).asBool == true)
+        #expect(stressVm.heap.minorGCs > 20)
+    }
+
+    @Test("Phase 11 built-ins & multi-realm conformance (new.target, derived ctors, tagged templates, Number formatting, JSON reviver/BigInt, DataView/TypedArray, Promise species, AsyncFunction, realms) passes interpreter, AOT UBSan, and GC stress")
+    func testPhase11BuiltinsAndMultiRealm() throws {
+        let script = """
+            // 1. new.target, derived class constructor return validation, and sloppy this boxing
+            class Base {
+                constructor(x) {
+                    this.nt = new.target;
+                    this.x = x;
+                }
+            }
+            class Sub extends Base {
+                constructor(x) {
+                    const readNT = () => new.target;
+                    super(x * 2);
+                    this.arrowNT = readNT();
+                }
+            }
+            const sub = new Sub(21);
+            if (sub.nt !== Sub || sub.arrowNT !== Sub || sub.x !== 42) throw "newtarget";
+            function sloppyBox() { this.flag = 7; return this; }
+            const boxed = sloppyBox.call(123);
+            if (typeof boxed !== "object" || boxed.valueOf() !== 123 || boxed.flag !== 7) throw "boxthis";
+            if (Function.prototype(1, 2) !== undefined || typeof Function.prototype !== "function") throw "fnproto";
+            if (!Function.prototype[Symbol.hasInstance].call(Sub, sub)) throw "hasinst";
+
+            // 2. Tagged templates (cached frozen site + invalid escape cooked === undefined) & untagged ToString
+            function siteId(s) { return s; }
+            function getSite() { return siteId`a\\u0062\\u12${1 + 2}c`; }
+            const s1 = getSite();
+            const s2 = getSite();
+            if (s1 !== s2 || !Object.isFrozen(s1) || !Object.isFrozen(s1.raw)) throw "sitefreeze";
+            if (s1[0] !== undefined || s1.raw[0] !== "a\\\\u0062\\\\u12" || s1[1] !== "c") throw "sitecooked";
+            if (String.raw`hi\\n${42}\\u0065` !== "hi\\\\n42\\\\u0065") throw "strraw";
+            let symTemplateThrew = false;
+            try { `${Symbol("x")}`; } catch (e) { symTemplateThrew = e instanceof TypeError; }
+            if (!symTemplateThrew) throw "symtpl";
+            const customToPrim = { toString() { return "S"; }, valueOf() { return "V"; } };
+            if (`${customToPrim}` !== "S") throw "tplhint";
+
+            // 3. Array holes, ArraySetLength, exotic Array.prototype, AsyncFunction tag
+            const sparse = [1, , 3];
+            if ((1 in sparse) !== false || sparse.length !== 3) throw "hole";
+            sparse.length = 1;
+            if (sparse.length !== 1 || (2 in sparse)) throw "setlen";
+            const af = async function() { return 1; };
+            if (Object.prototype.toString.call(af) !== "[object AsyncFunction]") throw "asyncfn";
+            if (Object.prototype.toString.call(new Proxy(af, {})) !== "[object AsyncFunction]") throw "asyncproxy";
+
+            // 4. Exact Number.prototype.toExponential / toPrecision & Unicode String.normalize / Final_Sigma
+            if ((25).toExponential(0) !== "3e+1") throw "toexp-round";
+            if ((1000).toExponential() !== "1e+3") throw "toexp-short";
+            if ((0).toPrecision(2) !== "0.0" || (7).toPrecision(2) !== "7.0") throw "toprec";
+            if ("\\u0391\\u03A3".toLowerCase() !== "\\u03B1\\u03C2") throw "finalsigma";
+            if ("\\u1E9B\\u0323".normalize("NFD") !== "\\u017F\\u0323\\u0307") throw "norm-nfd";
+            if ("o\\u0308".localeCompare("\\u00F6") !== 0) throw "localecomp";
+
+            // 5. JSON.stringify BigInt wrapper TypeError & reviver forward modification clears context.source
+            let biJsonThrew = false;
+            try { JSON.stringify(Object(1n)); } catch (e) { biJsonThrew = e instanceof TypeError; }
+            if (!biJsonThrew) throw "bijson";
+            let modifiedSrc = "UNSET";
+            JSON.parse('{"a": 1, "b": 2}', function(k, v, ctx) {
+                if (k === "a") this.b = 99;
+                if (k === "b") modifiedSrc = ctx.source;
+                return v;
+            });
+            if (modifiedSrc !== undefined) throw "revsrc";
+
+            // 6. BigInt.asIntN / asUintN ToIndex & WeakMap / Math.sumPrecise iterator closing
+            let biRangeThrew = false;
+            try { BigInt.asUintN(-1, 0n); } catch (e) { biRangeThrew = e instanceof RangeError; }
+            if (!biRangeThrew || BigInt.asIntN(Number.MAX_SAFE_INTEGER, -5n) !== -5n) throw "bigint-n";
+            let closed = 0;
+            const badIter = {
+                [Symbol.iterator]() {
+                    return {
+                        next() { return { value: "bad", done: false }; },
+                        return() { closed += 1; return { done: true }; }
+                    };
+                }
+            };
+            try { Math.sumPrecise(badIter); } catch (_) {}
+            try { new WeakMap(badIter); } catch (_) {}
+            if (closed !== 2) throw "iterclose:" + closed;
+
+            // 7. Promise.prototype.finally + species + DataView resizable OOB
+            globalThis.__p11 = 0;
+            Promise.resolve(10).finally(() => 999).then(v => { globalThis.__p11 = v; });
+            const rab = new ArrayBuffer(8, { maxByteLength: 16 });
+            const dv = new DataView(rab, 4, 4);
+            rab.resize(2);
+            if (dv.byteLength !== 0 || dv.byteOffset !== 0) throw "dvoob";
+
+            1100;
+            """
+
+        // 1. Interpreter + multi-realm verification
+        let vm = JSVM()
+        let interpRes = try vm.evaluate(script)
+        try vm.drainMicrotasks()
+        #expect(interpRes.asNumber == 1100.0)
+        #expect(vm.getProperty(.object(vm.globalObject), atomId: vm.internAtom("__p11")).asNumber == 10.0)
+
+        // Multi-realm intrinsic isolation & cross-realm construction
+        let (otherRealmId, otherGlobal) = try vm.createRealm()
+        let otherArr = try vm.withRealm(otherRealmId) {
+            try vm.evaluate("[1, 2, 3]")
+        }
+        let mainArrProto = JSValue.object(vm.arrayProto)
+        let otherArrProto = try vm.withRealm(otherRealmId) { JSValue.object(vm.arrayProto) }
+        #expect(mainArrProto != otherArrProto)
+        #expect(otherGlobal != JSValue.object(vm.globalObject))
+        let getProtoOf = try vm.getPropertyThrowing(
+            vm.getProperty(.object(vm.globalObject), atomId: vm.internAtom("Object")),
+            atomId: vm.internAtom("getPrototypeOf")
+        )
+        let actualOtherProto = try vm.call(getProtoOf, thisVal: .undefined, args: [otherArr])
+        #expect(actualOtherProto == otherArrProto)
+
+        // 2. Full C11 AOT with Clang UBSan
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        try aotVm.drainMicrotasks()
+        #expect(aotRes.asNumber == 1100.0)
+        #expect(aotVm.getProperty(.object(aotVm.globalObject), atomId: aotVm.internAtom("__p11")).asNumber == 10.0)
+        withExtendedLifetime(aotLib) {}
+
+        // 3. GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(script)
+        try stressVm.drainMicrotasks()
+        #expect(stressRes.asNumber == 1100.0)
+        #expect(stressVm.getProperty(.object(stressVm.globalObject), atomId: stressVm.internAtom("__p11")).asNumber == 10.0)
         #expect(stressVm.heap.minorGCs > 20)
     }
 }
