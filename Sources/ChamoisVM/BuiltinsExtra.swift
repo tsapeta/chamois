@@ -80,13 +80,22 @@ extension JSVM {
         let descIdx = pushTempRoot(desc)
         defer { popTempRoots(to: mark) }
 
+        if isProxyValue(tempRoot(at: mark)) {
+            return try proxyDefineProperty(
+                proxy: tempRoot(at: mark),
+                key: keyStr,
+                desc: tempRoot(at: descIdx),
+                throwOnReject: throwOnReject
+            )
+        }
+
         let d0 = tempRoot(at: descIdx)
-        let hasGet = hasPropertyIn(d0, key: "get")
-        let hasSet = hasPropertyIn(d0, key: "set")
-        let hasValue = hasPropertyIn(d0, key: "value")
-        let hasWritable = hasPropertyIn(d0, key: "writable")
-        let hasEnum = hasPropertyIn(d0, key: "enumerable")
-        let hasConfig = hasPropertyIn(d0, key: "configurable")
+        let hasGet = try hasPropertyInThrowing(d0, key: "get")
+        let hasSet = try hasPropertyInThrowing(d0, key: "set")
+        let hasValue = try hasPropertyInThrowing(d0, key: "value")
+        let hasWritable = try hasPropertyInThrowing(d0, key: "writable")
+        let hasEnum = try hasPropertyInThrowing(d0, key: "enumerable")
+        let hasConfig = try hasPropertyInThrowing(d0, key: "configurable")
 
         if (hasGet || hasSet) && (hasValue || hasWritable) {
             throw VMError.jsException("TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
@@ -99,10 +108,10 @@ extension JSVM {
             let setIdx = pushTempRoot(setter)
             let gNow = tempRoot(at: getIdx)
             let sNow = tempRoot(at: setIdx)
-            if hasGet && !gNow.isUndefined && !gNow.isClosure && !isNativeFunction(gNow) {
+            if hasGet && !gNow.isUndefined && !isCallable(gNow) {
                 throw VMError.jsException("TypeError: Getter must be a function")
             }
-            if hasSet && !sNow.isUndefined && !sNow.isClosure && !isNativeFunction(sNow) {
+            if hasSet && !sNow.isUndefined && !isCallable(sNow) {
                 throw VMError.jsException("TypeError: Setter must be a function")
             }
             let dNow = tempRoot(at: descIdx)
@@ -449,7 +458,11 @@ extension JSVM {
             let mark = vm.pushTempRoot(obj)
             defer { vm.popTempRoots(to: mark) }
             let key = args.count > 1 ? try vm.toPropertyKey(args[1]) : "undefined"
-            return .bool(vm.hasOwnProperty(vm.tempRoot(at: mark), key: key))
+            let cur = vm.tempRoot(at: mark)
+            if vm.isProxyValue(cur) {
+                return .bool(try vm.getOwnPropertyDescriptorInfo(cur, key: key) != nil)
+            }
+            return .bool(vm.hasOwnProperty(cur, key: key))
         }, name: "hasOwn", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(objCtor, name: "groupBy", value: try registerNativeFunction({ vm, _, args in
@@ -490,13 +503,20 @@ extension JSVM {
 
         try defineBuiltin(objCtor, name: "preventExtensions", value: try registerNativeFunction({ vm, _, args in
             let arg = args.first ?? .undefined
-            if arg.isObject || arg.isClosure { vm.preventObjectExtensions(arg) }
+            if arg.isObject || arg.isClosure {
+                let mark = vm.pushTempRoot(arg)
+                defer { vm.popTempRoots(to: mark) }
+                if !(try vm.preventObjectExtensionsThrowing(arg)) {
+                    throw VMError.jsException("TypeError: Cannot prevent extensions")
+                }
+                return vm.tempRoot(at: mark)
+            }
             return arg
         }, name: "preventExtensions", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(objCtor, name: "isExtensible", value: try registerNativeFunction({ vm, _, args in
             let arg = args.first ?? .undefined
-            return .bool(vm.isObjectExtensible(arg))
+            return .bool(try vm.isObjectExtensibleThrowing(arg))
         }, name: "isExtensible", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(objCtor, name: "seal", value: try registerNativeFunction({ vm, _, args in
@@ -512,7 +532,7 @@ extension JSVM {
 
         try defineBuiltin(objCtor, name: "isSealed", value: try registerNativeFunction({ vm, _, args in
             let arg = args.first ?? .undefined
-            return .bool(vm.isObjectSealed(arg))
+            return .bool(try vm.isObjectSealedThrowing(arg))
         }, name: "isSealed", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(objCtor, name: "freeze", value: try registerNativeFunction({ vm, _, args in
@@ -528,7 +548,7 @@ extension JSVM {
 
         try defineBuiltin(objCtor, name: "isFrozen", value: try registerNativeFunction({ vm, _, args in
             let arg = args.first ?? .undefined
-            return .bool(vm.isObjectFrozen(arg))
+            return .bool(try vm.isObjectFrozenThrowing(arg))
         }, name: "isFrozen", length: 1), attrs: .builtinMethod)
     }
 
@@ -543,7 +563,7 @@ extension JSVM {
             let target = args.count > 0 ? args[0] : .undefined
             let thisArg = args.count > 1 ? args[1] : .undefined
             let argList = args.count > 2 ? args[2] : .undefined
-            guard target.isClosure || vm.isNativeFunction(target) else {
+            guard vm.isCallable(target) else {
                 throw VMError.jsException("TypeError: Reflect.apply target is not a function")
             }
             guard argList.isObject || argList.isClosure else {
@@ -554,12 +574,13 @@ extension JSVM {
             let listIdx = vm.pushTempRoot(argList)
             defer { vm.popTempRoots(to: mark) }
             let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: listIdx))
-            var callArgs: [JSValue] = []
-            callArgs.reserveCapacity(min(len, 4096))
+            var argRoots: [Int] = []
+            argRoots.reserveCapacity(min(len, 4096))
             for i in 0..<len {
                 let v = try vm.getPropertyThrowing(vm.tempRoot(at: listIdx), atomId: vm.internAtom(String(i)))
-                callArgs.append(v)
+                argRoots.append(vm.pushTempRoot(v))
             }
+            let callArgs = argRoots.map { vm.tempRoot(at: $0) }
             return try vm.call(vm.tempRoot(at: mark), thisVal: vm.tempRoot(at: thisIdx), args: callArgs)
         }, name: "apply", length: 3), attrs: .builtinMethod)
 
@@ -584,11 +605,12 @@ extension JSVM {
                 argRoots.append(vm.pushTempRoot(v))
             }
             let argVals: [JSValue] = argRoots.map { vm.tempRoot(at: $0) }
+            let isProxyTarget = vm.isProxyValue(vm.tempRoot(at: mark))
             let inst = try argVals.withUnsafeBufferPointer { buf in
-                try vm.constructValue(vm.tempRoot(at: mark), args: buf)
+                try vm.constructValue(vm.tempRoot(at: mark), args: buf, newTarget: vm.tempRoot(at: ntIdx))
             }
             let nt = vm.tempRoot(at: ntIdx)
-            if nt != vm.tempRoot(at: mark) && inst.isObject {
+            if !isProxyTarget && nt != vm.tempRoot(at: mark) && inst.isObject {
                 let instIdx = vm.pushTempRoot(inst)
                 let ntProto = try vm.getPropertyThrowing(nt, atomId: vm.internAtom("prototype"))
                 if ntProto.isObject {
@@ -627,7 +649,7 @@ extension JSVM {
             let mark = vm.pushTempRoot(target)
             defer { vm.popTempRoots(to: mark) }
             let keyStr = args.count > 1 ? try vm.toPropertyKey(args[1]) : "undefined"
-            return .bool(vm.deleteProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr)))
+            return .bool(try vm.deletePropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr)))
         }, name: "deleteProperty", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(reflectObj, name: "get", value: try registerNativeFunction({ vm, _, args in
@@ -635,7 +657,7 @@ extension JSVM {
             guard target.isObject || target.isClosure else {
                 throw VMError.jsException("TypeError: Reflect.get called on non-object")
             }
-            let receiver = args.count > 2 ? args[2] : target
+            let receiver = args.count > 3 ? args[2] : (args.count > 2 ? args[2] : target)
             let mark = vm.pushTempRoot(target)
             let recvIdx = vm.pushTempRoot(receiver)
             defer { vm.popTempRoots(to: mark) }
@@ -664,7 +686,7 @@ extension JSVM {
             guard target.isObject || target.isClosure else {
                 throw VMError.jsException("TypeError: Reflect.getPrototypeOf called on non-object")
             }
-            return vm.getPrototypeOfValue(target)
+            return try vm.getPrototypeOfThrowing(target)
         }, name: "getPrototypeOf", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(reflectObj, name: "has", value: try registerNativeFunction({ vm, _, args in
@@ -675,7 +697,7 @@ extension JSVM {
             let mark = vm.pushTempRoot(target)
             defer { vm.popTempRoots(to: mark) }
             let keyStr = args.count > 1 ? try vm.toPropertyKey(args[1]) : "undefined"
-            return .bool(vm.hasPropertyIn(vm.tempRoot(at: mark), key: keyStr))
+            return .bool(try vm.hasPropertyInThrowing(vm.tempRoot(at: mark), key: keyStr))
         }, name: "has", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(reflectObj, name: "isExtensible", value: try registerNativeFunction({ vm, _, args in
@@ -683,7 +705,7 @@ extension JSVM {
             guard target.isObject || target.isClosure else {
                 throw VMError.jsException("TypeError: Reflect.isExtensible called on non-object")
             }
-            return .bool(vm.isObjectExtensible(target))
+            return .bool(try vm.isObjectExtensibleThrowing(target))
         }, name: "isExtensible", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(reflectObj, name: "ownKeys", value: try registerNativeFunction({ vm, _, args in
@@ -693,7 +715,10 @@ extension JSVM {
             }
             let mark = vm.pushTempRoot(target)
             defer { vm.popTempRoots(to: mark) }
-            let names = try vm.ownPropertyNamesArray(target, onlyEnumerable: false)
+            if vm.isProxyValue(vm.tempRoot(at: mark)) {
+                return try vm.proxyOwnKeys(proxy: vm.tempRoot(at: mark))
+            }
+            let names = try vm.ownPropertyNamesArray(vm.tempRoot(at: mark), onlyEnumerable: false)
             let namesIdx = vm.pushTempRoot(names)
             let syms = try vm.ownPropertySymbolsArray(vm.tempRoot(at: mark))
             let symsIdx = vm.pushTempRoot(syms)
@@ -710,8 +735,7 @@ extension JSVM {
             guard target.isObject || target.isClosure else {
                 throw VMError.jsException("TypeError: Reflect.preventExtensions called on non-object")
             }
-            vm.preventObjectExtensions(target)
-            return .bool(true)
+            return .bool(try vm.preventObjectExtensionsThrowing(target))
         }, name: "preventExtensions", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(reflectObj, name: "set", value: try registerNativeFunction({ vm, _, args in
@@ -720,22 +744,28 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Reflect.set called on non-object")
             }
             let val = args.count > 2 ? args[2] : .undefined
+            let receiver = args.count > 3 ? args[3] : target
             let mark = vm.pushTempRoot(target)
             let valIdx = vm.pushTempRoot(val)
+            let recvIdx = vm.pushTempRoot(receiver)
             defer { vm.popTempRoots(to: mark) }
             let keyStr = args.count > 1 ? try vm.toPropertyKey(args[1]) : "undefined"
+            let atom = vm.internAtom(keyStr)
             let curTarget = vm.tempRoot(at: mark)
+            if vm.isProxyValue(curTarget) {
+                return .bool(try vm.proxySet(proxy: curTarget, atomId: atom, value: vm.tempRoot(at: valIdx), receiver: vm.tempRoot(at: recvIdx)))
+            }
             if let existing = vm.getOwnPropertyAttrs(curTarget, key: keyStr) {
                 if !existing.contains(.writable) {
-                    if let p = curTarget.asPtr, vm.lookupOwnAccessor(p, atomId: vm.internAtom(keyStr)) == nil {
+                    if let p = curTarget.asPtr, vm.lookupOwnAccessor(p, atomId: atom) == nil {
                         return .bool(false)
                     }
                 }
-            } else if !vm.isObjectExtensible(curTarget) {
+            } else if !(try vm.isObjectExtensibleThrowing(curTarget)) {
                 return .bool(false)
             }
             do {
-                try vm.setProperty(curTarget, atomId: vm.internAtom(keyStr), value: vm.tempRoot(at: valIdx), strict: true)
+                try vm.setProperty(curTarget, atomId: atom, value: vm.tempRoot(at: valIdx), strict: true)
                 return .bool(true)
             } catch VMError.jsException(let msg) where msg.hasPrefix("TypeError: Cannot assign") || msg.hasPrefix("TypeError: Cannot set property") || msg.hasPrefix("TypeError: Cannot add property") {
                 return .bool(false)
@@ -751,7 +781,7 @@ extension JSVM {
             guard proto.isNull || proto.isObject || proto.isClosure else {
                 throw VMError.jsException("TypeError: Object prototype may only be an Object or null")
             }
-            return .bool(vm.setProtoChecked(target, proto))
+            return .bool(try vm.setPrototypeOfThrowing(target, proto))
         }, name: "setPrototypeOf", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(.object(globalObject), name: "Reflect", value: reflectObj, attrs: .builtinMethod)
@@ -1875,12 +1905,19 @@ extension JSVM {
 
     private func installDateBuiltin() throws {
         let dateProtoVal = JSValue.object(dateProto)
-        let symPrimAtom = internAtom(JSVM.symPrim)
-        let (dateShapeId, datePrimSlot) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: symPrimAtom, attrs: [])
+        let dateValAtom = internAtom(JSVM.dateValueAtomName)
+        let (dateShapeId, datePrimSlot) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: dateValAtom, attrs: [.writable])
+
+        @inline(__always)
+        func timeClip(_ t: Double) -> Double {
+            if !t.isFinite || fabs(t) > 8.64e15 { return .nan }
+            let tr = trunc(t)
+            return tr == 0.0 ? 0.0 : tr
+        }
 
         @inline(__always)
         func makeDateObj(_ vm: JSVM, ms: Double) throws -> JSValue {
-            let clamped = (ms.isFinite && fabs(ms) <= 8.64e15) ? trunc(ms) : Double.nan
+            let clamped = timeClip(ms)
             let p = try vm.allocObjectCell(inlineCap: 4, proto: vm.dateProto)
             let mark = vm.pushTempRoot(.object(p))
             defer { vm.popTempRoots(to: mark) }
@@ -1907,14 +1944,14 @@ extension JSVM {
                         if let n = vm.heap.unpackSmallValue(SmallValue(raw: slots[Int(datePrimSlot)])).asNumber {
                             return n
                         }
-                    } else if let slot = vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: symPrimAtom) {
+                    } else if let slot = vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: dateValAtom) {
                         if slot < hdr.aux {
                             let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
                             if let n = vm.heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)])).asNumber {
                                 return n
                             }
                         } else {
-                            let pv = vm.getProperty(thisVal, atomId: symPrimAtom)
+                            let pv = vm.getProperty(thisVal, atomId: dateValAtom)
                             if let n = pv.asNumber { return n }
                         }
                     }
@@ -1923,7 +1960,38 @@ extension JSVM {
             throw VMError.jsException("TypeError: this is not a Date object.")
         }
 
-        // Pure-integer Howard Hinnant Gregorian civil date -> days since 1970-01-01 (zero Foundation/ICU overhead)
+        @inline(__always)
+        func setDateMs(_ vm: JSVM, thisRootIdx: Int, ms: Double) throws -> Double {
+            let clipped = timeClip(ms)
+            vm.syncFromC()
+            let sv = try vm.heap.packSmallValue(.number(clipped), roots: vm)
+            let curVal = vm.tempRoot(at: thisRootIdx)
+            guard let ptr = curVal.asPtr, !ptr.isNull else {
+                vm.syncToC()
+                return clipped
+            }
+            let raw = vm.heap.rawPtr(ptr)
+            let hdr = raw.load(as: ChCellHeader.self)
+            if hdr.extra == dateShapeId {
+                let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slots[Int(datePrimSlot)] = sv.raw
+                vm.heap.writeBarrier(container: ptr.raw, stored: sv)
+                vm.syncToC()
+                return clipped
+            }
+            if let slot = vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: dateValAtom), slot < hdr.aux {
+                let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slots[Int(slot)] = sv.raw
+                vm.heap.writeBarrier(container: ptr.raw, stored: sv)
+                vm.syncToC()
+                return clipped
+            }
+            vm.syncToC()
+            try vm.defineOwnProperty(curVal, atomId: dateValAtom, value: .number(clipped), attrs: [.writable])
+            return clipped
+        }
+
+        // Pure-integer Howard Hinnant Gregorian civil date <-> days since 1970-01-01
         @inline(__always)
         func daysFromCivil(year y0: Int64, month m0: Int64, day d: Int64) -> Int64 {
             let y = y0 - (m0 <= 2 ? 1 : 0)
@@ -1934,52 +2002,274 @@ extension JSVM {
             return era * 146097 + doe - 719468
         }
 
-        func formatISO(_ ms: Double) -> String {
-            let date = Date(timeIntervalSince1970: ms / 1000.0)
-            var cal = Calendar(identifier: .gregorian)
-            cal.timeZone = TimeZone(secondsFromGMT: 0)!
-            let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second, .nanosecond], from: date)
-            let y = comps.year ?? 1970
-            let mo = comps.month ?? 1
-            let d = comps.day ?? 1
-            let h = comps.hour ?? 0
-            let mi = comps.minute ?? 0
-            let s = comps.second ?? 0
-            let millis = Int(floor(ms.truncatingRemainder(dividingBy: 1000.0) + 1000.0)) % 1000
-            let yStr = y < 0 ? String(format: "-%06d", -y) : (y > 9999 ? String(format: "+%06d", y) : String(format: "%04d", y))
-            return String(format: "%@-%02d-%02dT%02d:%02d:%02d.%03dZ", yStr, mo, d, h, mi, s, millis)
+        @inline(__always)
+        func civilFromDays(_ z: Int64) -> (year: Int64, month0: Int64, day: Int64) {
+            let z1 = z + 719468
+            let era = (z1 >= 0 ? z1 : z1 - 146096) / 146097
+            let doe = z1 - era * 146097
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+            let y = yoe + era * 400
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+            let mp = (5 * doy + 2) / 153
+            let d = doy - (153 * mp + 2) / 5 + 1
+            let m1 = mp + (mp < 10 ? 3 : -9)
+            let year = y + (m1 <= 2 ? 1 : 0)
+            return (year, m1 - 1, d)
         }
 
-        func makeUTCMs(year: Double, month: Double, day: Double, hour: Double, min: Double, sec: Double, ms: Double) -> Double {
+        @inline(__always)
+        func weekdayFromDays(_ z: Int64) -> Int64 {
+            ((z + 4) % 7 + 7) % 7 // 0=Sun..6=Sat (1970-01-01 is Thu=4)
+        }
+
+        @inline(__always)
+        func splitDayAndTime(_ t: Double) -> (dayNum: Int64, timeWithinDay: Int64) {
+            guard t.isFinite && fabs(t) <= 8.7e15 else { return (0, 0) }
+            let ti = Int64(trunc(t))
+            let dayNum = ti >= 0 ? ti / 86_400_000 : (ti - 86_399_999) / 86_400_000
+            let tod = ti - dayNum * 86_400_000
+            return (dayNum, tod)
+        }
+
+        @inline(__always)
+        func isLeapYear(_ y: Int64) -> Bool {
+            (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0))
+        }
+
+        func localOffsetMs(utcMs: Double) -> Double {
+            guard utcMs.isFinite && fabs(utcMs) <= 8.7e15 else { return 0.0 }
+            var queryMs = utcMs
+            // For timestamps far outside POSIX range, map to an equivalent year (2000..2027)
+            if fabs(utcMs) > 6.3e13 {
+                let (dayNum, tod) = splitDayAndTime(utcMs)
+                let (y, m0, d) = civilFromDays(dayNum)
+                let leap = isLeapYear(y)
+                let jan1Wd = weekdayFromDays(daysFromCivil(year: y, month: 1, day: 1))
+                // Equivalent years in 2000..2027 matching (leap, jan1Wd)
+                let nonLeapEquiv: [Int64] = [2017, 2018, 2019, 2014, 2015, 2021, 2022]
+                let leapEquiv: [Int64] = [2012, 2024, 2008, 2020, 2004, 2016, 2000]
+                let eqY = leap ? leapEquiv[Int(jan1Wd)] : nonLeapEquiv[Int(jan1Wd)]
+                let eqDay = daysFromCivil(year: eqY, month: m0 + 1, day: d)
+                queryMs = Double(eqDay) * 86_400_000.0 + Double(tod)
+            }
+            return Double(TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: queryMs / 1000.0))) * 1000.0
+        }
+
+        @inline(__always)
+        func localTime(_ utcMs: Double) -> Double {
+            guard utcMs.isFinite else { return .nan }
+            return utcMs + localOffsetMs(utcMs: utcMs)
+        }
+
+        @inline(__always)
+        func utcFromLocal(_ localMs: Double) -> Double {
+            guard localMs.isFinite && fabs(localMs) <= 8.7e15 else { return .nan }
+            let off1 = localOffsetMs(utcMs: localMs)
+            let guess = localMs - off1
+            let off2 = localOffsetMs(utcMs: guess)
+            return localMs - off2
+        }
+
+        @inline(__always)
+        func makeTime(_ h: Double, _ m: Double, _ s: Double, _ ms: Double) -> Double {
+            guard h.isFinite && m.isFinite && s.isFinite && ms.isFinite else { return .nan }
+            return trunc(h) * 3_600_000.0 + trunc(m) * 60_000.0 + trunc(s) * 1_000.0 + trunc(ms)
+        }
+
+        @inline(__always)
+        func makeDay(_ year: Double, _ month: Double, _ date: Double) -> Double {
+            guard year.isFinite && month.isFinite && date.isFinite else { return .nan }
+            let y = trunc(year)
+            let m = trunc(month)
+            let dt = trunc(date)
+            let ym = y + floor(m / 12.0)
+            guard ym.isFinite && fabs(ym) <= 1e7 else { return .nan }
+            let mRem = m - floor(m / 12.0) * 12.0
+            let mn = ((Int64(mRem) % 12) + 12) % 12
+            let days = Double(daysFromCivil(year: Int64(ym), month: mn + 1, day: 1)) + dt - 1.0
+            return days
+        }
+
+        @inline(__always)
+        func makeDate(_ day: Double, _ time: Double) -> Double {
+            guard day.isFinite && time.isFinite else { return .nan }
+            return day * 86_400_000.0 + time
+        }
+
+        func makeCalendarMs(year: Double, month: Double, day: Double, hour: Double, min: Double, sec: Double, ms: Double, twoDigitYear: Bool) -> Double {
             guard year.isFinite && month.isFinite && day.isFinite && hour.isFinite && min.isFinite && sec.isFinite && ms.isFinite else {
                 return .nan
             }
-            if fabs(year) > 1e7 || fabs(month) > 1e8 || fabs(day) > 1e8 || fabs(hour) > 1e9 || fabs(min) > 1e10 || fabs(sec) > 1e11 || fabs(ms) > 1e16 {
-                return .nan
-            }
-            var y = Int64(trunc(year))
-            if y >= 0 && y <= 99 { y += 1900 }
-            let mTotal = Int64(trunc(month))
-            let yAdj = y + (mTotal >= 0 ? mTotal / 12 : (mTotal - 11) / 12)
-            let mNorm = ((mTotal % 12) + 12) % 12 + 1 // 1...12
-            let days = daysFromCivil(year: yAdj, month: mNorm, day: 1) + (Int64(trunc(day)) - 1)
-            let totalMs = Double(days) * 86_400_000.0
-                + trunc(hour) * 3_600_000.0
-                + trunc(min) * 60_000.0
-                + trunc(sec) * 1_000.0
-                + trunc(ms)
-            return totalMs
+            var y = trunc(year)
+            if twoDigitYear && y >= 0.0 && y <= 99.0 { y += 1900.0 }
+            let d = makeDay(y, month, day)
+            let t = makeTime(hour, min, sec, ms)
+            return makeDate(d, t)
         }
 
-        // Fast zero-allocation ISO-8601 date string parser (handles YYYY, YYYY-MM, YYYY-MM-DD,
-        // and YYYY-MM-DDTHH:mm[:ss[.sss...]][Z|±HH:mm] without Foundation/ICU overhead)
+        let dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        let monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+        func pad4Year(_ y: Int64) -> String {
+            if y < 0 {
+                let ay = -y
+                return ay < 10000 ? String(format: "-%04lld", ay) : "-\(ay)"
+            }
+            return y < 10000 ? String(format: "%04lld", y) : "\(y)"
+        }
+
+        func formatISO(_ ms: Double) -> String {
+            let (dayNum, tod) = splitDayAndTime(ms)
+            let (y, m0, d) = civilFromDays(dayNum)
+            let h = tod / 3_600_000
+            let mi = (tod / 60_000) % 60
+            let s = (tod / 1_000) % 60
+            let millis = tod % 1_000
+            let yStr: String
+            if y < 0 {
+                yStr = String(format: "-%06lld", -y)
+            } else if y > 9999 {
+                yStr = String(format: "+%06lld", y)
+            } else {
+                yStr = String(format: "%04lld", y)
+            }
+            return String(format: "%@-%02lld-%02lldT%02lld:%02lld:%02lld.%03lldZ", yStr, m0 + 1, d, h, mi, s, millis)
+        }
+
+        func formatDateString(_ localMs: Double) -> String {
+            let (dayNum, _) = splitDayAndTime(localMs)
+            let (y, m0, d) = civilFromDays(dayNum)
+            let wd = Int(weekdayFromDays(dayNum))
+            return String(format: "%@ %@ %02lld %@", dayNames[wd], monthNames[Int(m0)], d, pad4Year(y))
+        }
+
+        func formatTimeString(_ localMs: Double, offsetMs: Double) -> String {
+            let (_, tod) = splitDayAndTime(localMs)
+            let h = tod / 3_600_000
+            let mi = (tod / 60_000) % 60
+            let s = (tod / 1_000) % 60
+            let totalMin = Int64(trunc(offsetMs / 60_000.0))
+            let sign = totalMin < 0 ? "-" : "+"
+            let absMin = abs(totalMin)
+            let offH = absMin / 60
+            let offM = absMin % 60
+            return String(format: "%02lld:%02lld:%02lld GMT%@%02lld%02lld", h, mi, s, sign, offH, offM)
+        }
+
+        func formatToString(_ utcMs: Double) -> String {
+            guard utcMs.isFinite else { return "Invalid Date" }
+            let off = localOffsetMs(utcMs: utcMs)
+            let loc = utcMs + off
+            return "\(formatDateString(loc)) \(formatTimeString(loc, offsetMs: off))"
+        }
+
+        func formatUTCString(_ utcMs: Double) -> String {
+            guard utcMs.isFinite else { return "Invalid Date" }
+            let (dayNum, tod) = splitDayAndTime(utcMs)
+            let (y, m0, d) = civilFromDays(dayNum)
+            let wd = Int(weekdayFromDays(dayNum))
+            let h = tod / 3_600_000
+            let mi = (tod / 60_000) % 60
+            let s = (tod / 1_000) % 60
+            return String(format: "%@, %02lld %@ %@ %02lld:%02lld:%02lld GMT", dayNames[wd], d, monthNames[Int(m0)], pad4Year(y), h, mi, s)
+        }
+
+        func parseMonthAbbr(_ s: Substring) -> Int64? {
+            switch s.lowercased() {
+            case "jan": return 1
+            case "feb": return 2
+            case "mar": return 3
+            case "apr": return 4
+            case "may": return 5
+            case "jun": return 6
+            case "jul": return 7
+            case "aug": return 8
+            case "sep": return 9
+            case "oct": return 10
+            case "nov": return 11
+            case "dec": return 12
+            default: return nil
+            }
+        }
+
+        func parseLegacyDateString(_ trimmed: String) -> Double {
+            // Strip parenthesized timezone name suffix, e.g. "(Central European Standard Time)"
+            var s = trimmed
+            if let parenIdx = s.firstIndex(of: "(") {
+                s = String(s[..<parenIdx]).trimmingCharacters(in: .whitespaces)
+            }
+            let parts = s.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "," })
+            guard parts.count >= 3 else { return .nan }
+            var i = 0
+            let weekdays: Set<String> = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+            if weekdays.contains(parts[0].lowercased()) { i = 1 }
+            guard i + 2 < parts.count else { return .nan }
+
+            let year: Int64
+            let month: Int64
+            let day: Int64
+            if let m = parseMonthAbbr(parts[i]), let d = Int64(parts[i + 1]), let y = Int64(parts[i + 2]) {
+                // "Jan 01 1970 ..." (Date.prototype.toString / toDateString)
+                month = m; day = d; year = y; i += 3
+            } else if let d = Int64(parts[i]), let m = parseMonthAbbr(parts[i + 1]), let y = Int64(parts[i + 2]) {
+                // "01 Jan 1970 ..." (RFC 2822 / Date.prototype.toUTCString)
+                day = d; month = m; year = y; i += 3
+            } else {
+                return .nan
+            }
+            guard (1...31).contains(day) else { return .nan }
+
+            var hh: Int64 = 0
+            var mm: Int64 = 0
+            var ss: Int64 = 0
+            var hasTz = false
+            var tzOffsetMs: Int64 = 0
+
+            if i < parts.count {
+                let tParts = parts[i].split(separator: ":")
+                if tParts.count >= 2, let hVal = Int64(tParts[0]), let mVal = Int64(tParts[1]),
+                   (0...24).contains(hVal), (0...59).contains(mVal) {
+                    hh = hVal; mm = mVal
+                    if tParts.count >= 3, let sVal = Int64(tParts[2]), (0...59).contains(sVal) {
+                        ss = sVal
+                    }
+                    i += 1
+                }
+            }
+            if i < parts.count {
+                let tz = String(parts[i]).uppercased()
+                if tz == "GMT" || tz == "UTC" || tz == "Z" {
+                    hasTz = true; tzOffsetMs = 0
+                } else if tz.hasPrefix("GMT+") || tz.hasPrefix("GMT-") || tz.hasPrefix("UTC+") || tz.hasPrefix("UTC-") {
+                    let sign: Int64 = tz.contains("-") ? -1 : 1
+                    let digits = tz.dropFirst(4).filter { $0.isNumber }
+                    if digits.count == 4, let tzh = Int64(digits.prefix(2)), let tzm = Int64(digits.suffix(2)) {
+                        hasTz = true; tzOffsetMs = sign * (tzh * 60 + tzm) * 60_000
+                    } else if digits.count == 2, let tzh = Int64(digits) {
+                        hasTz = true; tzOffsetMs = sign * tzh * 3_600_000
+                    }
+                } else if (tz.hasPrefix("+") || tz.hasPrefix("-")) && tz.count == 5,
+                          let tzh = Int64(tz.dropFirst(1).prefix(2)), let tzm = Int64(tz.suffix(2)) {
+                    let sign: Int64 = tz.hasPrefix("-") ? -1 : 1
+                    hasTz = true; tzOffsetMs = sign * (tzh * 60 + tzm) * 60_000
+                }
+            }
+
+            let days = daysFromCivil(year: year, month: month, day: day)
+            let baseMs = Double(days) * 86_400_000.0 + Double((hh * 3600 + mm * 60 + ss) * 1000)
+            if hasTz {
+                return timeClip(baseMs - Double(tzOffsetMs))
+            }
+            return timeClip(utcFromLocal(baseMs))
+        }
+
+        // Fast zero-allocation ISO-8601 date string parser with legacy RFC 2822 / toString fallback
         func parseJSDateString(_ raw: String) -> Double {
             let utf8 = raw.utf8
             guard !utf8.isEmpty else { return .nan }
-            return raw.withCString { cstr in
+            let isoRes: Double = raw.withCString { cstr in
                 var p = UnsafeRawPointer(cstr).assumingMemoryBound(to: UInt8.self)
                 var len = raw.utf8.count
-                // Trim leading/trailing ASCII whitespace
                 while len > 0 && (p[0] == 0x20 || p[0] == 0x09 || p[0] == 0x0A || p[0] == 0x0D) {
                     p += 1; len -= 1
                 }
@@ -2000,10 +2290,9 @@ extension JSVM {
                     return v
                 }
 
-                // Parse year: YYYY or ±YYYYYY
                 var idx = 0
                 let year: Int64
-                if p[0] == 0x2B || p[0] == 0x2D { // + or -
+                if p[0] == 0x2B || p[0] == 0x2D {
                     let neg = (p[0] == 0x2D)
                     guard let y6 = readDigits(1, 6) else { return .nan }
                     if neg && y6 == 0 { return .nan }
@@ -2028,12 +2317,10 @@ extension JSVM {
                     }
                 }
 
-                // Date-only forms (YYYY, YYYY-MM, YYYY-MM-DD) are UTC midnight per ES spec
                 if idx == len {
-                    return Double(daysFromCivil(year: year, month: month, day: day)) * 86_400_000.0
+                    return timeClip(Double(daysFromCivil(year: year, month: month, day: day)) * 86_400_000.0)
                 }
 
-                // Time part: T or t followed by HH:mm[:ss[.sss...]][Z|±HH:mm]
                 guard p[idx] == 0x54 || p[idx] == 0x74 else { return .nan }
                 idx += 1
                 guard let hh = readDigits(idx, 2), idx + 2 < len, p[idx + 2] == 0x3A,
@@ -2065,12 +2352,11 @@ extension JSVM {
                 }
                 if hh == 24 && (mm != 0 || ss != 0 || ms != 0) { return .nan }
 
-                // Timezone suffix
                 if idx < len {
                     var tzOffsetMs: Int64 = 0
-                    if p[idx] == 0x5A || p[idx] == 0x7A { // Z / z
+                    if p[idx] == 0x5A || p[idx] == 0x7A {
                         idx += 1
-                    } else if p[idx] == 0x2B || p[idx] == 0x2D { // +HH:mm or -HH:mm (or ±HHmm)
+                    } else if p[idx] == 0x2B || p[idx] == 0x2D {
                         let sign: Int64 = (p[idx] == 0x2D) ? -1 : 1
                         idx += 1
                         guard let tzh = readDigits(idx, 2), (0...23).contains(tzh) else { return .nan }
@@ -2084,38 +2370,33 @@ extension JSVM {
                     }
                     guard idx == len else { return .nan }
                     let days = daysFromCivil(year: year, month: month, day: day)
-                    let utcMs = days * 86_400_000 + (hh * 3600 + mm * 60 + ss) * 1000 + ms - tzOffsetMs
-                    return Double(utcMs)
+                    let utcMs = Double(days) * 86_400_000.0 + Double((hh * 3600 + mm * 60 + ss) * 1000 + ms - tzOffsetMs)
+                    return timeClip(utcMs)
                 }
 
-                // Zone-less ISO date-time -> local timezone per ES spec
-                var comps = DateComponents()
-                comps.calendar = Calendar(identifier: .gregorian)
-                comps.timeZone = TimeZone.current
-                comps.year = Int(year); comps.month = Int(month); comps.day = Int(day)
-                comps.hour = Int(hh); comps.minute = Int(mm); comps.second = Int(ss)
-                if let dt = comps.calendar?.date(from: comps) {
-                    return floor(dt.timeIntervalSince1970 * 1000.0) + Double(ms)
-                }
-                return .nan
+                let days = daysFromCivil(year: year, month: month, day: day)
+                let localMs = Double(days) * 86_400_000.0 + Double((hh * 3600 + mm * 60 + ss) * 1000 + ms)
+                return timeClip(utcFromLocal(localMs))
             }
+            if isoRes.isFinite { return isoRes }
+            return parseLegacyDateString(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
         let dateCtor = try registerNativeFunction({ vm, _, _ in
             let nowMs = floor(Date().timeIntervalSince1970 * 1000.0)
-            return try vm.allocString(formatISO(nowMs))
+            return try vm.allocString(formatToString(nowMs))
         }, name: "Date", length: 7, isConstructor: true, constructor: { vm, _, args in
             if args.isEmpty {
                 return try makeDateObj(vm, ms: floor(Date().timeIntervalSince1970 * 1000.0))
             }
             if args.count == 1 {
                 let v = args[0]
-                if v.isObject && vm.hasOwnProperty(v, key: JSVM.symPrim) {
-                    let pv = vm.getProperty(v, atomId: vm.internAtom(JSVM.symPrim))
-                    if let n = pv.asNumber { return try makeDateObj(vm, ms: n) }
+                if vm.isDateObject(v) {
+                    let n = try unwrapDateMs(vm, v)
+                    return try makeDateObj(vm, ms: n)
                 }
                 let prim = try vm.toPrimitiveThrowing(v, hint: .default)
-                if prim.isString, let s = vm.readString(prim) {
+                if prim.isString && !vm.isSymbolValue(prim), let s = vm.readString(prim) {
                     return try makeDateObj(vm, ms: parseJSDateString(s))
                 }
                 let n = try vm.toNumberThrowing(prim)
@@ -2132,7 +2413,8 @@ extension JSVM {
             let mi = roots.count > 4 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[4])) : 0.0
             let s = roots.count > 5 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[5])) : 0.0
             let ms = roots.count > 6 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[6])) : 0.0
-            return try makeDateObj(vm, ms: makeUTCMs(year: y, month: m, day: d, hour: h, min: mi, sec: s, ms: ms))
+            let localMs = makeCalendarMs(year: y, month: m, day: d, hour: h, min: mi, sec: s, ms: ms, twoDigitYear: true)
+            return try makeDateObj(vm, ms: utcFromLocal(localMs))
         }, prototype: dateProto)
 
         try defineBuiltin(dateCtor, name: "now", value: try registerNativeFunction({ _, _, _ in
@@ -2151,7 +2433,7 @@ extension JSVM {
             let mi = roots.count > 4 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[4])) : 0.0
             let s = roots.count > 5 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[5])) : 0.0
             let ms = roots.count > 6 ? try vm.toNumberThrowing(vm.tempRoot(at: roots[6])) : 0.0
-            return .number(makeUTCMs(year: y, month: m, day: d, hour: h, min: mi, sec: s, ms: ms))
+            return .number(timeClip(makeCalendarMs(year: y, month: m, day: d, hour: h, min: mi, sec: s, ms: ms, twoDigitYear: true)))
         }, name: "UTC", length: 7), attrs: .builtinMethod)
         try defineBuiltin(dateCtor, name: "parse", value: try registerNativeFunction({ vm, _, args in
             guard let a0 = args.first else { return .nan }
@@ -2160,35 +2442,231 @@ extension JSVM {
         }, name: "parse", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(dateProtoVal, name: "constructor", value: dateCtor, attrs: .builtinMethod)
+
+        // Getters (UTC & Local)
         try defineBuiltin(dateProtoVal, name: "getTime", value: try registerNativeFunction({ vm, thisVal, _ in
             .number(try unwrapDateMs(vm, thisVal))
         }, name: "getTime", length: 0), attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: "valueOf", value: try registerNativeFunction({ vm, thisVal, _ in
             .number(try unwrapDateMs(vm, thisVal))
         }, name: "valueOf", length: 0), attrs: .builtinMethod)
+
+        func addDateGetter(_ name: String, isUTC: Bool, extract: @escaping (Int64, Int64) -> Int64) throws {
+            try defineBuiltin(dateProtoVal, name: name, value: try registerNativeFunction({ vm, thisVal, _ in
+                let ms = try unwrapDateMs(vm, thisVal)
+                guard ms.isFinite else { return .nan }
+                let t = isUTC ? ms : localTime(ms)
+                let (dayNum, tod) = splitDayAndTime(t)
+                return .number(Double(extract(dayNum, tod)))
+            }, name: name, length: 0), attrs: .builtinMethod)
+        }
+
+        try addDateGetter("getFullYear", isUTC: false) { dayNum, _ in civilFromDays(dayNum).year }
+        try addDateGetter("getUTCFullYear", isUTC: true) { dayNum, _ in civilFromDays(dayNum).year }
+        try addDateGetter("getYear", isUTC: false) { dayNum, _ in civilFromDays(dayNum).year - 1900 }
+        try addDateGetter("getMonth", isUTC: false) { dayNum, _ in civilFromDays(dayNum).month0 }
+        try addDateGetter("getUTCMonth", isUTC: true) { dayNum, _ in civilFromDays(dayNum).month0 }
+        try addDateGetter("getDate", isUTC: false) { dayNum, _ in civilFromDays(dayNum).day }
+        try addDateGetter("getUTCDate", isUTC: true) { dayNum, _ in civilFromDays(dayNum).day }
+        try addDateGetter("getDay", isUTC: false) { dayNum, _ in weekdayFromDays(dayNum) }
+        try addDateGetter("getUTCDay", isUTC: true) { dayNum, _ in weekdayFromDays(dayNum) }
+        try addDateGetter("getHours", isUTC: false) { _, tod in tod / 3_600_000 }
+        try addDateGetter("getUTCHours", isUTC: true) { _, tod in tod / 3_600_000 }
+        try addDateGetter("getMinutes", isUTC: false) { _, tod in (tod / 60_000) % 60 }
+        try addDateGetter("getUTCMinutes", isUTC: true) { _, tod in (tod / 60_000) % 60 }
+        try addDateGetter("getSeconds", isUTC: false) { _, tod in (tod / 1_000) % 60 }
+        try addDateGetter("getUTCSeconds", isUTC: true) { _, tod in (tod / 1_000) % 60 }
+        try addDateGetter("getMilliseconds", isUTC: false) { _, tod in tod % 1_000 }
+        try addDateGetter("getUTCMilliseconds", isUTC: true) { _, tod in tod % 1_000 }
+
+        try defineBuiltin(dateProtoVal, name: "getTimezoneOffset", value: try registerNativeFunction({ vm, thisVal, _ in
+            let ms = try unwrapDateMs(vm, thisVal)
+            guard ms.isFinite else { return .nan }
+            let offMin = -localOffsetMs(utcMs: ms) / 60_000.0
+            return .number(offMin == 0.0 ? 0.0 : offMin)
+        }, name: "getTimezoneOffset", length: 0), attrs: .builtinMethod)
+
+        // Setters (UTC & Local)
+        try defineBuiltin(dateProtoVal, name: "setTime", value: try registerNativeFunction({ vm, thisVal, args in
+            _ = try unwrapDateMs(vm, thisVal)
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let t = args.isEmpty ? Double.nan : try vm.toNumberThrowing(args[0])
+            return .number(try setDateMs(vm, thisRootIdx: mark, ms: t))
+        }, name: "setTime", length: 1), attrs: .builtinMethod)
+
+        func installTimeSetter(_ name: String, length: Int, isUTC: Bool, firstField: Int) throws {
+            // firstField: 0=hour, 1=min, 2=sec, 3=ms
+            try defineBuiltin(dateProtoVal, name: name, value: try registerNativeFunction({ vm, thisVal, args in
+                let rawMs = try unwrapDateMs(vm, thisVal)
+                let mark = vm.pushTempRoot(thisVal)
+                var argRoots: [Int] = []
+                let maxTake = 4 - firstField
+                for k in 0..<min(args.count, maxTake) { argRoots.append(vm.pushTempRoot(args[k])) }
+                defer { vm.popTempRoots(to: mark) }
+
+                var nums: [Double] = []
+                nums.reserveCapacity(maxTake)
+                if argRoots.isEmpty {
+                    nums.append(.nan)
+                } else {
+                    for r in argRoots {
+                        nums.append(try vm.toNumberThrowing(vm.tempRoot(at: r)))
+                    }
+                }
+                guard rawMs.isFinite else {
+                    return .nan
+                }
+                let t = isUTC ? rawMs : localTime(rawMs)
+                let (dayNum, tod) = splitDayAndTime(t)
+                var f: [Double] = [
+                    Double(tod / 3_600_000),
+                    Double((tod / 60_000) % 60),
+                    Double((tod / 1_000) % 60),
+                    Double(tod % 1_000),
+                ]
+                for (offset, val) in nums.enumerated() {
+                    f[firstField + offset] = val
+                }
+                let newT = makeDate(Double(dayNum), makeTime(f[0], f[1], f[2], f[3]))
+                let outMs = isUTC ? newT : utcFromLocal(newT)
+                return .number(try setDateMs(vm, thisRootIdx: mark, ms: outMs))
+            }, name: name, length: length), attrs: .builtinMethod)
+        }
+
+        try installTimeSetter("setMilliseconds", length: 1, isUTC: false, firstField: 3)
+        try installTimeSetter("setUTCMilliseconds", length: 1, isUTC: true, firstField: 3)
+        try installTimeSetter("setSeconds", length: 2, isUTC: false, firstField: 2)
+        try installTimeSetter("setUTCSeconds", length: 2, isUTC: true, firstField: 2)
+        try installTimeSetter("setMinutes", length: 3, isUTC: false, firstField: 1)
+        try installTimeSetter("setUTCMinutes", length: 3, isUTC: true, firstField: 1)
+        try installTimeSetter("setHours", length: 4, isUTC: false, firstField: 0)
+        try installTimeSetter("setUTCHours", length: 4, isUTC: true, firstField: 0)
+
+        func installDateSetter(_ name: String, length: Int, isUTC: Bool, firstField: Int, allowNaNBase: Bool) throws {
+            // firstField: 0=year, 1=month, 2=date
+            try defineBuiltin(dateProtoVal, name: name, value: try registerNativeFunction({ vm, thisVal, args in
+                let rawMs = try unwrapDateMs(vm, thisVal)
+                let mark = vm.pushTempRoot(thisVal)
+                var argRoots: [Int] = []
+                let maxTake = 3 - firstField
+                for k in 0..<min(args.count, maxTake) { argRoots.append(vm.pushTempRoot(args[k])) }
+                defer { vm.popTempRoots(to: mark) }
+
+                var nums: [Double] = []
+                nums.reserveCapacity(maxTake)
+                if argRoots.isEmpty {
+                    nums.append(.nan)
+                } else {
+                    for r in argRoots {
+                        nums.append(try vm.toNumberThrowing(vm.tempRoot(at: r)))
+                    }
+                }
+                let t: Double
+                if !rawMs.isFinite {
+                    if !allowNaNBase {
+                        return .nan
+                    }
+                    t = 0.0
+                } else {
+                    t = isUTC ? rawMs : localTime(rawMs)
+                }
+                let (dayNum, tod) = splitDayAndTime(t)
+                let (cy, cm0, cd) = civilFromDays(dayNum)
+                var f: [Double] = [Double(cy), Double(cm0), Double(cd)]
+                for (offset, val) in nums.enumerated() {
+                    f[firstField + offset] = val
+                }
+                let newT = makeDate(makeDay(f[0], f[1], f[2]), Double(tod))
+                let outMs = isUTC ? newT : utcFromLocal(newT)
+                return .number(try setDateMs(vm, thisRootIdx: mark, ms: outMs))
+            }, name: name, length: length), attrs: .builtinMethod)
+        }
+
+        try installDateSetter("setDate", length: 1, isUTC: false, firstField: 2, allowNaNBase: false)
+        try installDateSetter("setUTCDate", length: 1, isUTC: true, firstField: 2, allowNaNBase: false)
+        try installDateSetter("setMonth", length: 2, isUTC: false, firstField: 1, allowNaNBase: false)
+        try installDateSetter("setUTCMonth", length: 2, isUTC: true, firstField: 1, allowNaNBase: false)
+        try installDateSetter("setFullYear", length: 3, isUTC: false, firstField: 0, allowNaNBase: true)
+        try installDateSetter("setUTCFullYear", length: 3, isUTC: true, firstField: 0, allowNaNBase: true)
+
+        try defineBuiltin(dateProtoVal, name: "setYear", value: try registerNativeFunction({ vm, thisVal, args in
+            let rawMs = try unwrapDateMs(vm, thisVal)
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let yNum = args.isEmpty ? Double.nan : try vm.toNumberThrowing(args[0])
+            if yNum.isNaN {
+                return .number(try setDateMs(vm, thisRootIdx: mark, ms: .nan))
+            }
+            let t = rawMs.isFinite ? localTime(rawMs) : 0.0
+            let (dayNum, tod) = splitDayAndTime(t)
+            let (_, cm0, cd) = civilFromDays(dayNum)
+            var y = trunc(yNum)
+            if y >= 0.0 && y <= 99.0 { y += 1900.0 }
+            let newT = makeDate(makeDay(y, Double(cm0), Double(cd)), Double(tod))
+            return .number(try setDateMs(vm, thisRootIdx: mark, ms: utcFromLocal(newT)))
+        }, name: "setYear", length: 1), attrs: .builtinMethod)
+
+        // Formatters
         try defineBuiltin(dateProtoVal, name: "toISOString", value: try registerNativeFunction({ vm, thisVal, _ in
             let ms = try unwrapDateMs(vm, thisVal)
             guard ms.isFinite else { throw VMError.jsException("RangeError: Invalid time value") }
             return try vm.allocString(formatISO(ms))
         }, name: "toISOString", length: 0), attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: "toJSON", value: try registerNativeFunction({ vm, thisVal, _ in
+            if thisVal.isNull || thisVal.isUndefined {
+                throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
+            }
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
-            let tv = try vm.toPrimitiveThrowing(thisVal, hint: .number)
+            let tv = try vm.toPrimitiveThrowing(vm.tempRoot(at: mark), hint: .number)
             if let n = tv.asNumber, !n.isFinite { return .null }
             let toISO = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("toISOString"))
             return try vm.call(toISO, thisVal: vm.tempRoot(at: mark), args: [])
         }, name: "toJSON", length: 1), attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
             let ms = try unwrapDateMs(vm, thisVal)
-            guard ms.isFinite else { return try vm.allocString("Invalid Date") }
-            return try vm.allocString(formatISO(ms))
+            return try vm.allocString(formatToString(ms))
         }, name: "toString", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(dateProtoVal, name: "toDateString", value: try registerNativeFunction({ vm, thisVal, _ in
+            let ms = try unwrapDateMs(vm, thisVal)
+            guard ms.isFinite else { return try vm.allocString("Invalid Date") }
+            return try vm.allocString(formatDateString(localTime(ms)))
+        }, name: "toDateString", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(dateProtoVal, name: "toTimeString", value: try registerNativeFunction({ vm, thisVal, _ in
+            let ms = try unwrapDateMs(vm, thisVal)
+            guard ms.isFinite else { return try vm.allocString("Invalid Date") }
+            let off = localOffsetMs(utcMs: ms)
+            return try vm.allocString(formatTimeString(ms + off, offsetMs: off))
+        }, name: "toTimeString", length: 0), attrs: .builtinMethod)
+        let toUTCStringFn = try registerNativeFunction({ vm, thisVal, _ in
+            let ms = try unwrapDateMs(vm, thisVal)
+            return try vm.allocString(formatUTCString(ms))
+        }, name: "toUTCString", length: 0)
+        try defineBuiltin(dateProtoVal, name: "toUTCString", value: toUTCStringFn, attrs: .builtinMethod)
+        try defineBuiltin(dateProtoVal, name: "toGMTString", value: toUTCStringFn, attrs: .builtinMethod)
+        try defineBuiltin(dateProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, _ in
+            let ms = try unwrapDateMs(vm, thisVal)
+            return try vm.allocString(formatToString(ms))
+        }, name: "toLocaleString", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(dateProtoVal, name: "toLocaleDateString", value: try registerNativeFunction({ vm, thisVal, _ in
+            let ms = try unwrapDateMs(vm, thisVal)
+            guard ms.isFinite else { return try vm.allocString("Invalid Date") }
+            return try vm.allocString(formatDateString(localTime(ms)))
+        }, name: "toLocaleDateString", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(dateProtoVal, name: "toLocaleTimeString", value: try registerNativeFunction({ vm, thisVal, _ in
+            let ms = try unwrapDateMs(vm, thisVal)
+            guard ms.isFinite else { return try vm.allocString("Invalid Date") }
+            let off = localOffsetMs(utcMs: ms)
+            return try vm.allocString(formatTimeString(ms + off, offsetMs: off))
+        }, name: "toLocaleTimeString", length: 0), attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: JSVM.symToPrimitive, value: try registerNativeFunction({ vm, thisVal, args in
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: Date.prototype[Symbol.toPrimitive] requires an object")
             }
-            let hint = args.isEmpty ? "" : try vm.toJSString(args[0])
+            guard let first = args.first, first.isString && !vm.isSymbolValue(first), let hint = vm.readString(first) else {
+                throw VMError.jsException("TypeError: Invalid hint")
+            }
             let order: [String]
             if hint == "string" || hint == "default" {
                 order = ["toString", "valueOf"]
@@ -2201,7 +2679,7 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             for m in order {
                 let fn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(m))
-                if fn.isClosure || vm.isNativeFunction(fn) {
+                if vm.isCallable(fn) {
                     let res = try vm.call(fn, thisVal: vm.tempRoot(at: mark), args: [])
                     if !res.isObject && !res.isClosure { return res }
                 }

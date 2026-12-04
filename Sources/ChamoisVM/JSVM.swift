@@ -2939,7 +2939,30 @@ public final class JSVM: GCRootVisitor {
     }
 
     func lookupPropertyWithReceiver(on startObj: JSValue, receiver: JSValue, atomId: UInt32) throws -> JSValue {
+        if startObj.isClosure {
+            return try getPropertyThrowing(startObj, atomId: atomId)
+        }
         guard startObj.isObject, let ptr = startObj.asPtr, !ptr.isNull else {
+            return .undefined
+        }
+        let kind = UInt32(heap.rawPtr(ptr).load(as: ChCellHeader.self).kind)
+        if kind != CH_CELL_OBJECT && kind != CH_CELL_PROXY && kind != CH_CELL_NATIVE_FN && kind != CH_CELL_JSI_HOST_OBJ {
+            let mark = pushTempRoot(startObj)
+            let rIdx = pushTempRoot(receiver)
+            defer { popTempRoots(to: mark) }
+            if let desc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: atomName(atomId)) {
+                switch desc {
+                case .data(let val, _):
+                    return val
+                case .accessor(let getter, _, _):
+                    if getter.isUndefined { return .undefined }
+                    return try call(getter, thisVal: tempRoot(at: rIdx), args: [])
+                }
+            }
+            let protoVal = try getPrototypeOfThrowing(tempRoot(at: mark))
+            if protoVal.isObject, let pp = protoVal.asPtr, !pp.isNull {
+                return try lookupProtoProperty(receiver: tempRoot(at: rIdx), proto: pp, atomId: atomId, receiverShape: nil, ic: nil)
+            }
             return .undefined
         }
         return try lookupProtoProperty(receiver: receiver, proto: ptr, atomId: atomId, receiverShape: nil, ic: nil)
@@ -3160,8 +3183,11 @@ public final class JSVM: GCRootVisitor {
             return
         }
         if UInt32(hdr.kind) == CH_CELL_PROXY {
-            try proxySet(proxy: tempRoot(at: objIdx), atomId: atomId, value: tempRoot(at: valIdx), receiver: tempRoot(at: objIdx), strict: strict)
+            let ok = try proxySet(proxy: tempRoot(at: objIdx), atomId: atomId, value: tempRoot(at: valIdx), receiver: tempRoot(at: objIdx))
             syncToC()
+            if !ok && strict {
+                throw VMError.jsException("TypeError: 'set' on proxy returned falsish for property '\(atomName(atomId))'")
+            }
             return
         }
         if UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY {
@@ -3306,9 +3332,32 @@ public final class JSVM: GCRootVisitor {
             return
         }
 
-        // Check prototype accessor setter if not already an own property
+        // Check prototype chain for proxy or accessor setter if not already an own property
         if shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) == nil {
             let obj = raw.load(as: ChObjectCell.self)
+            var pCur = obj.proto
+            var pSteps = 0
+            while pCur != 0 && pSteps < 64 {
+                let pPtr = HeapPtr32(unchecked: pCur)
+                let pRaw = heap.rawPtr(pPtr)
+                let pHdr = pRaw.load(as: ChCellHeader.self)
+                let pKind = UInt32(pHdr.kind)
+                if pKind == CH_CELL_PROXY {
+                    let ok = try proxySet(proxy: .object(pPtr), atomId: atomId, value: tempRoot(at: valIdx), receiver: tempRoot(at: objIdx))
+                    syncToC()
+                    if !ok && strict {
+                        throw VMError.jsException("TypeError: 'set' on proxy returned falsish for property '\(atomName(atomId))'")
+                    }
+                    return
+                }
+                if pKind == CH_CELL_OBJECT {
+                    if shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId) != nil { break }
+                    pCur = pRaw.load(as: ChObjectCell.self).proto
+                } else {
+                    break
+                }
+                pSteps += 1
+            }
             if let found = findProtoAccessor(proto: HeapPtr32(unchecked: obj.proto), atomId: atomId) {
                 if found.acc.setterFnId != CH_NO_ACCESSOR_FN {
                     if let ic, found.isOldProto && found.depth == 1 {
@@ -4410,6 +4459,19 @@ public final class JSVM: GCRootVisitor {
         return try fn(self, thisVal, args)
     }
 
+    public func isCallable(_ val: JSValue) -> Bool {
+        if val.isClosure { return true }
+        if val.isObject, let ptr = val.asPtr, !ptr.isNull {
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            let kind = UInt32(hdr.kind)
+            if kind == CH_CELL_NATIVE_FN { return true }
+            if kind == CH_CELL_PROXY {
+                return (hdr.aux & UInt16(CH_PROXY_CALLABLE)) != 0
+            }
+        }
+        return false
+    }
+
     public func isConstructorValue(_ val: JSValue) -> Bool {
         if val.isClosure { return true }
         if val.isObject, let ptr = val.asPtr, !ptr.isNull {
@@ -4419,13 +4481,7 @@ public final class JSVM: GCRootVisitor {
                 return nativeConstructors[hdr.extra] != nil
             }
             if UInt32(hdr.kind) == CH_CELL_PROXY {
-                let pc = heap.rawPtr(ptr).load(as: ChProxyCell.self)
-                guard pc.handler != 0 && pc.target != 0 else { return false }
-                let tHdr = heap.rawPtr(HeapPtr32(unchecked: pc.target)).load(as: ChCellHeader.self)
-                let tVal: JSValue = UInt32(tHdr.kind) == CH_CELL_CLOSURE
-                    ? .closure(HeapPtr32(unchecked: pc.target))
-                    : .object(HeapPtr32(unchecked: pc.target))
-                return isConstructorValue(tVal)
+                return (hdr.aux & UInt16(CH_PROXY_CONSTRUCTABLE)) != 0
             }
         }
         return false
@@ -4434,21 +4490,28 @@ public final class JSVM: GCRootVisitor {
     public func deleteProperty(_ objVal: JSValue, atomId: UInt32) -> Bool {
         withBoundary {
             if validateForeignValues && !isValidValue(objVal) { return false }
-            return deletePropertyLocked(objVal, atomId: atomId)
+            return (try? deletePropertyLocked(objVal, atomId: atomId)) ?? false
         }
     }
 
-    private func deletePropertyLocked(_ objVal: JSValue, atomId: UInt32) -> Bool {
+    func deletePropertyThrowing(_ objVal: JSValue, atomId: UInt32) throws -> Bool {
+        try withBoundary {
+            if validateForeignValues && !isValidValue(objVal) { return false }
+            return try deletePropertyLocked(objVal, atomId: atomId)
+        }
+    }
+
+    private func deletePropertyLocked(_ objVal: JSValue, atomId: UInt32) throws -> Bool {
         if objVal.isClosure, let ptr = objVal.asPtr, !ptr.isNull {
             let propName = atomName(atomId)
             if propName == "prototype" { return false }
             let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
             if cl.pad != 0 {
-                return deleteProperty(.object(HeapPtr32(unchecked: cl.pad)), atomId: atomId)
+                return try deletePropertyLocked(.object(HeapPtr32(unchecked: cl.pad)), atomId: atomId)
             }
             if propName == "name" || propName == "length" {
                 if let pPtr = try? ensureClosureProps(objVal) {
-                    return deleteProperty(.object(pPtr), atomId: atomId)
+                    return try deletePropertyLocked(.object(pPtr), atomId: atomId)
                 }
             }
             return true
@@ -4474,18 +4537,18 @@ public final class JSVM: GCRootVisitor {
             let nf = raw.load(as: ChNativeFnCell.self)
             if propName == "prototype" && nf.proto != 0 { return false }
             if nf.hostId != 0 {
-                return deleteProperty(.object(HeapPtr32(unchecked: nf.hostId)), atomId: atomId)
+                return try deletePropertyLocked(.object(HeapPtr32(unchecked: nf.hostId)), atomId: atomId)
             }
             if propName == "name" || propName == "length" {
                 if let pPtr = try? ensureNativeFnProps(objVal) {
-                    return deleteProperty(.object(pPtr), atomId: atomId)
+                    return try deletePropertyLocked(.object(pPtr), atomId: atomId)
                 }
             }
             return true
         case CH_CELL_HOST_OBJECT:
             let ho = raw.load(as: ChHostObjectCell.self)
             if ho.expando != 0 {
-                return deleteProperty(.object(HeapPtr32(unchecked: ho.expando)), atomId: atomId)
+                return try deletePropertyLocked(.object(HeapPtr32(unchecked: ho.expando)), atomId: atomId)
             }
             return true
         case CH_CELL_TYPED_ARRAY:
@@ -4499,23 +4562,27 @@ public final class JSVM: GCRootVisitor {
                 return true
             }
             if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw] {
-                return deleteProperty(expVal, atomId: atomId)
+                return try deletePropertyLocked(expVal, atomId: atomId)
             }
             return true
         case CH_CELL_ARRAY_BUFFER, CH_CELL_DATA_VIEW:
             if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw] {
-                return deleteProperty(expVal, atomId: atomId)
+                return try deletePropertyLocked(expVal, atomId: atomId)
             }
             return true
         case CH_CELL_PROXY:
-            return (try? proxyDeleteProperty(proxy: objVal, atomId: atomId)) ?? false
+            return try proxyDeleteProperty(proxy: objVal, atomId: atomId)
         default:
             return true
         }
     }
 
     public func hasPropertyIn(_ objVal: JSValue, key: String) -> Bool {
-        withBoundary {
+        (try? hasPropertyInThrowing(objVal, key: key)) ?? false
+    }
+
+    func hasPropertyInThrowing(_ objVal: JSValue, key: String) throws -> Bool {
+        try withBoundary {
             if validateForeignValues && !isValidValue(objVal) { return false }
             var cur = objVal
             var steps = 0
@@ -4523,14 +4590,14 @@ public final class JSVM: GCRootVisitor {
                 if cur.isObject, let ptr = cur.asPtr, !ptr.isNull {
                     let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
                     if UInt32(hdr.kind) == CH_CELL_PROXY {
-                        return (try? proxyHas(proxy: cur, key: key)) ?? false
+                        return try proxyHas(proxy: cur, key: key)
                     }
                     if UInt32(hdr.kind) == CH_CELL_JSI_HOST_OBJ {
                         return jsiHostObjectHas(cur, key: key)
                     }
                 }
                 if hasOwnProperty(cur, key: key) { return true }
-                let next = getPrototypeOfValue(cur)
+                let next = try getPrototypeOfThrowing(cur)
                 if next.isNull || next.isUndefined { return false }
                 cur = next
                 steps += 1
@@ -4709,21 +4776,38 @@ public final class JSVM: GCRootVisitor {
         _ = setProtoChecked(objVal, protoVal)
     }
 
-    func isObjectExtensible(_ val: JSValue) -> Bool {
+    func isObjectExtensibleThrowing(_ val: JSValue) throws -> Bool {
         if val.isClosure, let ptr = val.asPtr, !ptr.isNull {
             let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
             return (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN)) == 0
         }
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        if UInt32(hdr.kind) == CH_CELL_PROXY {
+            return try proxyIsExtensible(proxy: val)
+        }
         return (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN)) == 0
     }
 
-    func preventObjectExtensions(_ val: JSValue) {
-        guard (val.isObject || val.isClosure), let ptr = val.asPtr, !ptr.isNull else { return }
+    func isObjectExtensible(_ val: JSValue) -> Bool {
+        (try? isObjectExtensibleThrowing(val)) ?? false
+    }
+
+    @discardableResult
+    func preventObjectExtensionsThrowing(_ val: JSValue) throws -> Bool {
+        guard (val.isObject || val.isClosure), let ptr = val.asPtr, !ptr.isNull else { return true }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        if val.isObject && UInt32(hdr.kind) == CH_CELL_PROXY {
+            return try proxyPreventExtensions(proxy: val)
+        }
         let hdrPtr = heap.rawPtr(ptr).assumingMemoryBound(to: ChCellHeader.self)
         hdrPtr.pointee.flags |= UInt8(CH_FLAG_NON_EXTENSIBLE)
         invalidatePICs()
+        return true
+    }
+
+    func preventObjectExtensions(_ val: JSValue) {
+        _ = try? preventObjectExtensionsThrowing(val)
     }
 
     func sealObject(_ val: JSValue) throws {
@@ -4732,6 +4816,23 @@ public final class JSVM: GCRootVisitor {
         defer { popTempRoots(to: mark) }
         let cur = tempRoot(at: mark)
         let hdr = heap.rawPtr(cur.asPtr!).load(as: ChCellHeader.self)
+        if val.isObject && UInt32(hdr.kind) == CH_CELL_PROXY {
+            guard try preventObjectExtensionsThrowing(cur) else {
+                throw VMError.jsException("TypeError: Cannot prevent extensions on proxy")
+            }
+            let keys = try proxyOwnKeys(proxy: tempRoot(at: mark))
+            let kIdx = pushTempRoot(keys)
+            let len = getArrayLikeLength(keys)
+            let descPtr = try allocObjectCell(inlineCap: 2, proto: objectProto)
+            let dIdx = pushTempRoot(.object(descPtr))
+            try setProperty(tempRoot(at: dIdx), atomId: internAtom("configurable"), value: .bool(false))
+            for i in 0..<len {
+                let kVal = getIndexedElement(tempRoot(at: kIdx), index: i)
+                let ks = try toPropertyKey(kVal)
+                _ = try proxyDefineProperty(proxy: tempRoot(at: mark), key: ks, desc: tempRoot(at: dIdx), throwOnReject: true)
+            }
+            return
+        }
         if UInt32(hdr.kind) == CH_CELL_OBJECT {
             let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: false)
             for (atomId, _) in entries {
@@ -4741,7 +4842,7 @@ public final class JSVM: GCRootVisitor {
                 try defineOwnProperty(tempRoot(at: mark), atomId: atomId, value: nil, attrs: newAttrs)
             }
         }
-        preventObjectExtensions(tempRoot(at: mark))
+        _ = try preventObjectExtensionsThrowing(tempRoot(at: mark))
     }
 
     func freezeObject(_ val: JSValue) throws {
@@ -4750,6 +4851,28 @@ public final class JSVM: GCRootVisitor {
         defer { popTempRoots(to: mark) }
         let cur = tempRoot(at: mark)
         let hdr = heap.rawPtr(cur.asPtr!).load(as: ChCellHeader.self)
+        if val.isObject && UInt32(hdr.kind) == CH_CELL_PROXY {
+            guard try preventObjectExtensionsThrowing(cur) else {
+                throw VMError.jsException("TypeError: Cannot prevent extensions on proxy")
+            }
+            let keys = try proxyOwnKeys(proxy: tempRoot(at: mark))
+            let kIdx = pushTempRoot(keys)
+            let len = getArrayLikeLength(keys)
+            for i in 0..<len {
+                let kVal = getIndexedElement(tempRoot(at: kIdx), index: i)
+                let ks = try toPropertyKey(kVal)
+                guard let info = try proxyGetOwnPropertyDescriptor(proxy: tempRoot(at: mark), key: ks) else { continue }
+                let descPtr = try allocObjectCell(inlineCap: 2, proto: objectProto)
+                let dIdx = pushTempRoot(.object(descPtr))
+                try setProperty(tempRoot(at: dIdx), atomId: internAtom("configurable"), value: .bool(false))
+                if case .data = info {
+                    try setProperty(tempRoot(at: dIdx), atomId: internAtom("writable"), value: .bool(false))
+                }
+                _ = try proxyDefineProperty(proxy: tempRoot(at: mark), key: ks, desc: tempRoot(at: dIdx), throwOnReject: true)
+                popTempRoots(to: dIdx)
+            }
+            return
+        }
         if UInt32(hdr.kind) == CH_CELL_OBJECT {
             let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: false)
             for (atomId, _) in entries {
@@ -4769,11 +4892,30 @@ public final class JSVM: GCRootVisitor {
         invalidatePICs()
     }
 
-    func isObjectSealed(_ val: JSValue) -> Bool {
+    func isObjectSealedThrowing(_ val: JSValue) throws -> Bool {
         guard val.isObject || val.isClosure else { return true }
-        if isObjectExtensible(val) { return false }
-        guard let ptr = val.asPtr, !ptr.isNull else { return true }
+        let mark = pushTempRoot(val)
+        defer { popTempRoots(to: mark) }
+        if try isObjectExtensibleThrowing(tempRoot(at: mark)) { return false }
+        let cur = tempRoot(at: mark)
+        guard let ptr = cur.asPtr, !ptr.isNull else { return true }
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        if cur.isObject && UInt32(hdr.kind) == CH_CELL_PROXY {
+            let keys = try proxyOwnKeys(proxy: cur)
+            let kIdx = pushTempRoot(keys)
+            let len = getArrayLikeLength(keys)
+            for i in 0..<len {
+                let kVal = getIndexedElement(tempRoot(at: kIdx), index: i)
+                let ks = try toPropertyKey(kVal)
+                if let info = try proxyGetOwnPropertyDescriptor(proxy: tempRoot(at: mark), key: ks) {
+                    switch info {
+                    case .data(_, let a), .accessor(_, _, let a):
+                        if a.contains(.configurable) { return false }
+                    }
+                }
+            }
+            return true
+        }
         if UInt32(hdr.kind) == CH_CELL_OBJECT {
             for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) {
                 if shapes.attrs(of: hdr.extra, atomId: atomId).contains(.configurable) { return false }
@@ -4782,11 +4924,32 @@ public final class JSVM: GCRootVisitor {
         return true
     }
 
-    func isObjectFrozen(_ val: JSValue) -> Bool {
+    func isObjectFrozenThrowing(_ val: JSValue) throws -> Bool {
         guard val.isObject || val.isClosure else { return true }
-        if isObjectExtensible(val) { return false }
-        guard let ptr = val.asPtr, !ptr.isNull else { return true }
+        let mark = pushTempRoot(val)
+        defer { popTempRoots(to: mark) }
+        if try isObjectExtensibleThrowing(tempRoot(at: mark)) { return false }
+        let cur = tempRoot(at: mark)
+        guard let ptr = cur.asPtr, !ptr.isNull else { return true }
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        if cur.isObject && UInt32(hdr.kind) == CH_CELL_PROXY {
+            let keys = try proxyOwnKeys(proxy: cur)
+            let kIdx = pushTempRoot(keys)
+            let len = getArrayLikeLength(keys)
+            for i in 0..<len {
+                let kVal = getIndexedElement(tempRoot(at: kIdx), index: i)
+                let ks = try toPropertyKey(kVal)
+                if let info = try proxyGetOwnPropertyDescriptor(proxy: tempRoot(at: mark), key: ks) {
+                    switch info {
+                    case .data(_, let a):
+                        if a.contains(.configurable) || a.contains(.writable) { return false }
+                    case .accessor(_, _, let a):
+                        if a.contains(.configurable) { return false }
+                    }
+                }
+            }
+            return true
+        }
         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 { return true }
         if UInt32(hdr.kind) == CH_CELL_OBJECT {
             for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) {
@@ -4806,18 +4969,23 @@ public final class JSVM: GCRootVisitor {
     /// Returns `false` if setting the prototype would violate immutability or create a cycle.
     @discardableResult
     public func setProtoChecked(_ objVal: JSValue, _ protoVal: JSValue) -> Bool {
-        withBoundary {
+        (try? setPrototypeOfThrowing(objVal, protoVal)) ?? false
+    }
+
+    @discardableResult
+    func setPrototypeOfThrowing(_ objVal: JSValue, _ protoVal: JSValue) throws -> Bool {
+        try withBoundary {
             if validateForeignValues && (!isValidValue(objVal) || !isValidValue(protoVal)) { return false }
-            return setProtoCheckedLocked(objVal, protoVal)
+            return try setProtoCheckedLocked(objVal, protoVal)
         }
     }
 
-    private func setProtoCheckedLocked(_ objVal: JSValue, _ protoVal: JSValue) -> Bool {
+    private func setProtoCheckedLocked(_ objVal: JSValue, _ protoVal: JSValue) throws -> Bool {
         guard objVal.isObject, let op = objVal.asPtr, !op.isNull else { return true }
         let protoOff: UInt32
         if protoVal.isNull {
             protoOff = 0
-        } else if protoVal.isObject, let pp = protoVal.asPtr, !pp.isNull {
+        } else if (protoVal.isObject || protoVal.isClosure), let pp = protoVal.asPtr, !pp.isNull {
             protoOff = pp.raw
         } else {
             return false
@@ -4845,7 +5013,7 @@ public final class JSVM: GCRootVisitor {
                 currentProto = functionProto.raw
             }
         case CH_CELL_PROXY:
-            return (try? proxySetPrototypeOf(proxy: objVal, proto: protoVal)) ?? false
+            return try proxySetPrototypeOf(proxy: objVal, proto: protoVal)
         default:
             return true
         }
@@ -4947,12 +5115,12 @@ public final class JSVM: GCRootVisitor {
         return instance
     }
 
-    func constructValue(_ callee: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+    func constructValue(_ callee: JSValue, args: UnsafeBufferPointer<JSValue>, newTarget: JSValue? = nil) throws -> JSValue {
         if callee.isObject, let ptr = callee.asPtr, !ptr.isNull {
             let raw = heap.rawPtr(ptr)
             let hdr = raw.load(as: ChCellHeader.self)
             if UInt32(hdr.kind) == CH_CELL_PROXY {
-                return try proxyConstruct(proxy: callee, args: args)
+                return try proxyConstruct(proxy: callee, args: args, newTarget: newTarget ?? callee)
             }
             if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
                 if (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
@@ -4981,11 +5149,22 @@ public final class JSVM: GCRootVisitor {
         if callee.isClosure, let ptr = callee.asPtr, !ptr.isNull {
             let rootMark = tempRoots.count
             let calleeIdx = pushTempRoot(callee)
+            let ntIdx = newTarget.map { pushTempRoot($0) }
             var argRoots: [Int] = []
             for a in args { argRoots.append(pushTempRoot(a)) }
             defer { popTempRoots(to: rootMark) }
 
-            let protoPtr = try ensureClosurePrototype(tempRoot(at: calleeIdx))
+            let protoPtr: HeapPtr32
+            if let ntIdx, tempRoot(at: ntIdx) != tempRoot(at: calleeIdx) {
+                let ntProto = try getPropertyThrowing(tempRoot(at: ntIdx), atomId: internAtom("prototype"))
+                if ntProto.isObject, let np = ntProto.asPtr, !np.isNull {
+                    protoPtr = np
+                } else {
+                    protoPtr = objectProto
+                }
+            } else {
+                protoPtr = try ensureClosurePrototype(tempRoot(at: calleeIdx))
+            }
             let instancePtr = try allocObjectCell(inlineCap: 8, proto: protoPtr)
             let instIdx = pushTempRoot(.object(instancePtr))
 

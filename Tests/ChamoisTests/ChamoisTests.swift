@@ -2309,4 +2309,148 @@ struct ChamoisTests {
         #expect(try stressVm.evaluate(script).asNumber == 400.0)
         #expect(stressVm.heap.minorGCs > 10)
     }
+
+    @Test("Date, ES2025 Set methods, Map upsert/groupBy, Promise combinators, and Proxy invariants pass interpreter, AOT UBSan, and GC stress")
+    func testDateSetMapPromiseAndProxyConformance() throws {
+        let script = """
+            // 1. Date getters, setters, formatters, UTC, parse, and Object.prototype.toString
+            const d = new Date(Date.UTC(2025, 2, 15, 14, 30, 45, 123));
+            if (Object.prototype.toString.call(d) !== "[object Date]") throw "date-tag";
+            if (d.getUTCFullYear() !== 2025 || d.getUTCMonth() !== 2 || d.getUTCDate() !== 15) throw "date-ymd";
+            if (d.getUTCHours() !== 14 || d.getUTCMinutes() !== 30 || d.getUTCSeconds() !== 45 || d.getUTCMilliseconds() !== 123) throw "date-hms";
+            if (d.toUTCString() !== "Sat, 15 Mar 2025 14:30:45 GMT") throw "date-utc:" + d.toUTCString();
+            if (Date.prototype.toGMTString !== Date.prototype.toUTCString) throw "date-gmt-same";
+            if (Date.parse(d.toUTCString()) !== Date.UTC(2025, 2, 15, 14, 30, 45)) throw "date-parse-utc";
+            d.setUTCFullYear(2026, 0, 1);
+            d.setUTCHours(0, 0, 0, 0);
+            if (d.toISOString() !== "2026-01-01T00:00:00.000Z") throw "date-set:" + d.toISOString();
+            const inv = new Date(NaN);
+            let sideEffect = 0;
+            inv.setUTCDate({ valueOf() { sideEffect++; inv.setTime(0); return 5; } });
+            if (sideEffect !== 1 || inv.getTime() !== 0) throw "date-inv-setter:" + inv.getTime();
+            let badHint = false;
+            try { d[Symbol.toPrimitive]({}); } catch (e) { badHint = e instanceof TypeError; }
+            if (!badHint) throw "date-bad-hint";
+
+            // 2. ES2025 Set methods + live Set/Map iterators + Map.groupBy / getOrInsert
+            const sa = new Set([1, 2, 3]);
+            const sb = new Set([2, 3, 4]);
+            if ([...sa.union(sb)].join(",") !== "1,2,3,4") throw "set-union";
+            if ([...sa.intersection(sb)].join(",") !== "2,3") throw "set-inter";
+            if ([...sa.difference(sb)].join(",") !== "1") throw "set-diff";
+            if ([...sa.symmetricDifference(sb)].join(",") !== "1,4") throw "set-symdiff";
+            if (!new Set([1, 2]).isSubsetOf(sa) || sa.isSubsetOf(sb)) throw "set-subset";
+            if (!sa.isSupersetOf(new Set([1, 3])) || sb.isSupersetOf(sa)) throw "set-superset";
+            if (!new Set([9, 10]).isDisjointFrom(sa) || sa.isDisjointFrom(sb)) throw "set-disjoint";
+            const liveSet = new Set([1, 2]);
+            const seenLive = [];
+            for (const v of liveSet) {
+                seenLive.push(v);
+                if (v === 1) liveSet.add(3);
+            }
+            if (seenLive.join(",") !== "1,2,3") throw "set-live-iter:" + seenLive.join(",");
+            const grouped = Map.groupBy([1, 2, 3, 4], x => x % 2 === 0 ? "even" : "odd");
+            if (grouped.get("even").join(",") !== "2,4" || grouped.get("odd").join(",") !== "1,3") throw "map-groupby";
+            if (grouped.getOrInsert("other", 99) !== 99 || grouped.get("other") !== 99) throw "map-getorinsert";
+            if (grouped.getOrInsertComputed("comp", k => k + "!") !== "comp!") throw "map-getorinsertcomp";
+
+            // 3. Promise.allSettled, Promise.any, AggregateError, Promise.try, streaming IteratorClose
+            let closedIter = 0;
+            function CustomP(exec) { exec(() => {}, () => {}); }
+            CustomP.resolve = function() { throw new Error("stop"); };
+            Promise.all.call(CustomP, {
+                [Symbol.iterator]() {
+                    return {
+                        next() { return { value: 1, done: false }; },
+                        return() { closedIter++; return { value: undefined, done: true }; }
+                    };
+                }
+            });
+            if (closedIter !== 1) throw "p-all-iter-close:" + closedIter;
+            let pAllSettledOut = "";
+            Promise.allSettled([Promise.resolve(10), Promise.reject("boom")]).then(rs => {
+                pAllSettledOut = rs.map(r => r.status + ":" + (r.value ?? r.reason)).join(",");
+            });
+            let pAnyOk = 0;
+            Promise.any([Promise.reject("e1"), Promise.resolve(42)]).then(v => { pAnyOk = v; });
+            let pAnyErr = "";
+            Promise.any([Promise.reject("a"), Promise.reject("b")]).catch(e => {
+                pAnyErr = (e instanceof AggregateError) + ":" + e.errors.join(",");
+            });
+            let pTryRes = 0;
+            Promise.try((a, b) => a + b, 17, 25).then(v => { pTryRes = v; });
+            let pTryErr = "";
+            Promise.try(() => { throw new RangeError("bad"); }).catch(e => { pTryErr = e.name; });
+
+            // 4. Proxy traps, callable/constructable typeof, revocable, and ES6 invariants
+            const fnTarget = function(x) { this.x = x; return x * 2; };
+            const rev = Proxy.revocable(fnTarget, {
+                apply(t, th, a) { return a[0] + 100; },
+                construct(t, a, nt) { return { made: a[0], sameNt: nt === rev.proxy }; }
+            });
+            if (typeof rev.proxy !== "function") throw "proxy-typeof-fn";
+            if (rev.proxy(5) !== 105 || Function.prototype.call.call(rev.proxy, null, 7) !== 107) throw "proxy-apply";
+            const constructed = new rev.proxy(9);
+            if (constructed.made !== 9 || !constructed.sameNt) throw "proxy-construct";
+            rev.revoke();
+            if (typeof rev.proxy !== "function") throw "proxy-revoked-typeof";
+            let revThrew = false;
+            try { rev.proxy(1); } catch (e) { revThrew = e instanceof TypeError; }
+            if (!revThrew) throw "proxy-revoked-call";
+
+            const sealedTarget = Object.defineProperty({}, "fixed", { value: 7, writable: false, configurable: false });
+            Object.preventExtensions(sealedTarget);
+            const badProxy = new Proxy(sealedTarget, {
+                get() { return 999; },
+                has() { return false; },
+                deleteProperty() { return true; },
+                isExtensible() { return true; },
+                ownKeys() { return []; }
+            });
+            let invHits = 0;
+            try { void badProxy.fixed; } catch (e) { if (e instanceof TypeError) invHits++; }
+            try { void ("fixed" in badProxy); } catch (e) { if (e instanceof TypeError) invHits++; }
+            try { delete badProxy.fixed; } catch (e) { if (e instanceof TypeError) invHits++; }
+            try { Object.isExtensible(badProxy); } catch (e) { if (e instanceof TypeError) invHits++; }
+            try { Reflect.ownKeys(badProxy); } catch (e) { if (e instanceof TypeError) invHits++; }
+            if (invHits !== 5) throw "proxy-invariants:" + invHits;
+
+            ({ checkAsync() {
+                if (pAllSettledOut !== "fulfilled:10,rejected:boom") throw "p-allsettled:" + pAllSettledOut;
+                if (pAnyOk !== 42) throw "p-any-ok:" + pAnyOk;
+                if (pAnyErr !== "true:a,b") throw "p-any-err:" + pAnyErr;
+                if (pTryRes !== 42 || pTryErr !== "RangeError") throw "p-try:" + pTryRes + ":" + pTryErr;
+                return 500;
+            }});
+            """
+
+        func runAndDrain(_ vm: JSVM, aot: Bool) throws -> Double {
+            if aot {
+                let (obj, lib) = try vm.evaluateAOT(script, ubsan: true)
+                let r = vm.pinRoot(obj)
+                defer { vm.unpinRoot(r) }
+                try vm.drainMicrotasks()
+                let fn = vm.getProperty(vm.getRoot(r), atomId: vm.internAtom("checkAsync"))
+                let res = try vm.call(fn, thisVal: vm.getRoot(r), args: [])
+                withExtendedLifetime(lib) {}
+                return res.asNumber ?? -1
+            } else {
+                let obj = try vm.evaluate(script)
+                let r = vm.pinRoot(obj)
+                defer { vm.unpinRoot(r) }
+                try vm.drainMicrotasks()
+                let fn = vm.getProperty(vm.getRoot(r), atomId: vm.internAtom("checkAsync"))
+                let res = try vm.call(fn, thisVal: vm.getRoot(r), args: [])
+                return res.asNumber ?? -1
+            }
+        }
+
+        #expect(try runAndDrain(JSVM(), aot: false) == 500.0)
+        #expect(try runAndDrain(JSVM(), aot: true) == 500.0)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        #expect(try runAndDrain(stressVm, aot: false) == 500.0)
+        #expect(stressVm.heap.minorGCs > 10)
+    }
 }

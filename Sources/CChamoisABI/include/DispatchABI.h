@@ -110,6 +110,10 @@ extern "C" {
 #define CH_ELEM_PACKED_DOUBLE  0u
 #define CH_ELEM_PACKED_SV      1u
 
+/* Proxy capability bits in ChProxyCell.header.aux */
+#define CH_PROXY_CALLABLE      1u
+#define CH_PROXY_CONSTRUCTABLE 2u
+
 /* TypedArrayKind for TypedArrayCell.header.aux */
 #define CH_TA_UINT8            0u
 #define CH_TA_INT32            1u
@@ -1237,13 +1241,7 @@ static inline uint64_t ch_typeof_fast(const ChVmState *vm, const uint8_t *cage, 
             memcpy(&hdr, cage + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_NATIVE_FN) return vm->typeofFunction;
             if (hdr.kind == CH_CELL_PROXY) {
-                ChProxyCell px;
-                memcpy(&px, cage + off, sizeof(px));
-                if (px.target != 0) {
-                    ChCellHeader th;
-                    memcpy(&th, cage + px.target, sizeof(th));
-                    if (th.kind == CH_CELL_CLOSURE || th.kind == CH_CELL_NATIVE_FN) return vm->typeofFunction;
-                }
+                return (hdr.aux & CH_PROXY_CALLABLE) ? vm->typeofFunction : vm->typeofObject;
             }
         }
         return vm->typeofObject;

@@ -2263,11 +2263,159 @@ extension JSVM {
         return UInt32(n)
     }
 
+    // MARK: - Iterator Close Helpers (ES6 7.4.6)
+
+    func iteratorCloseNormal(_ iterVal: JSValue) throws {
+        let mark = pushTempRoot(iterVal)
+        defer { popTempRoots(to: mark) }
+        let retMethod = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom("return"))
+        if retMethod.isUndefined || retMethod.isNull { return }
+        guard isCallable(retMethod) else {
+            throw VMError.jsException("TypeError: Iterator return is not a function")
+        }
+        let res = try call(retMethod, thisVal: tempRoot(at: mark), args: [])
+        guard res.isObject || res.isClosure else {
+            throw VMError.jsException("TypeError: Iterator result is not an object")
+        }
+    }
+
+    func iteratorCloseAbrupt(_ iterVal: JSValue) {
+        let mark = pushTempRoot(iterVal)
+        let savedExcIdx = pushTempRoot(JSValue(raw: statePtr.pointee.exception))
+        let savedPend = hasPendingJSException
+        defer { popTempRoots(to: mark) }
+        let (okGet, retMethod) = getPropertyPreservingException(tempRoot(at: mark), atomId: internAtom("return"))
+        if okGet && !retMethod.isUndefined && !retMethod.isNull && isCallable(retMethod) {
+            _ = callPreservingException(retMethod, thisVal: tempRoot(at: mark), args: [])
+        }
+        statePtr.pointee.exception = tempRoot(at: savedExcIdx).raw
+        hasPendingJSException = savedPend
+    }
+
     private func installMapAndSetBuiltins() throws {
         let cidAtom = internAtom(JSVM.collectionIdAtomName)
 
+        // Shared live Map/Set iterator state slots (GC-safe: no HostRoot leaks)
+        let iterTargetAtom = internAtom("\(JSVM.internalPrefix)collIterTgt")
+        let iterIndexAtom = internAtom("\(JSVM.internalPrefix)collIterIdx")
+        let iterKindAtom = internAtom("\(JSVM.internalPrefix)collIterKind") // 0=keys, 1=values, 2=entries
+        let doneAtom = internAtom("done")
+        let valueAtom = internAtom("value")
+
+        let mapIterProtoPtr = try allocObjectCell(inlineCap: 4, proto: iteratorProto, oldGen: true)
+        let mapIterProtoVal = JSValue.object(mapIterProtoPtr)
+        try defineBuiltin(mapIterProtoVal, name: JSVM.symToStringTag, value: try allocString("Map Iterator", oldGen: true), attrs: .builtinMeta)
+        try defineBuiltin(mapIterProtoVal, name: "next", value: try registerNativeFunction({ vm, thisVal, _ in
+            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull,
+                  UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT,
+                  vm.shapes.lookupSlot(shapeId: vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).extra, atomId: iterKindAtom) != nil else {
+                throw VMError.jsException("TypeError: Method %MapIteratorPrototype%.next called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let tgt = vm.getProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom)
+            var idx = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom).asNumber ?? 0)
+            let kind = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterKindAtom).asNumber ?? 0)
+            if !tgt.isUndefined, let id = vm.collectionIdOf(tgt), let b = vm.mapBackings[id] {
+                while idx < b.entries.count {
+                    let e = b.entries[idx]
+                    idx += 1
+                    if !e.alive { continue }
+                    try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom, value: .number(Double(idx)), attrs: [.writable])
+                    let outVal: JSValue
+                    if kind == 0 {
+                        outVal = e.key
+                    } else if kind == 1 {
+                        outVal = e.value
+                    } else {
+                        let kIdx = vm.pushTempRoot(e.key)
+                        let vIdx = vm.pushTempRoot(e.value)
+                        let pair = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                        let pIdx = vm.pushTempRoot(pair)
+                        try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: kIdx))
+                        try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: vIdx))
+                        outVal = vm.tempRoot(at: pIdx)
+                        vm.popTempRoots(to: kIdx)
+                    }
+                    let vRoot = vm.pushTempRoot(outVal)
+                    let resPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+                    let rIdx = vm.pushTempRoot(.object(resPtr))
+                    try vm.setProperty(vm.tempRoot(at: rIdx), atomId: valueAtom, value: vm.tempRoot(at: vRoot))
+                    try vm.setProperty(vm.tempRoot(at: rIdx), atomId: doneAtom, value: .bool(false))
+                    return vm.tempRoot(at: rIdx)
+                }
+                try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom, value: .undefined, attrs: [.writable])
+            }
+            let resPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+            let rIdx = vm.pushTempRoot(.object(resPtr))
+            try vm.setProperty(vm.tempRoot(at: rIdx), atomId: valueAtom, value: .undefined)
+            try vm.setProperty(vm.tempRoot(at: rIdx), atomId: doneAtom, value: .bool(true))
+            return vm.tempRoot(at: rIdx)
+        }, name: "next", length: 0), attrs: .builtinMethod)
+
+        let setIterProtoPtr = try allocObjectCell(inlineCap: 4, proto: iteratorProto, oldGen: true)
+        let setIterProtoVal = JSValue.object(setIterProtoPtr)
+        try defineBuiltin(setIterProtoVal, name: JSVM.symToStringTag, value: try allocString("Set Iterator", oldGen: true), attrs: .builtinMeta)
+        try defineBuiltin(setIterProtoVal, name: "next", value: try registerNativeFunction({ vm, thisVal, _ in
+            guard thisVal.isObject, let ptr = thisVal.asPtr, !ptr.isNull,
+                  UInt32(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT,
+                  vm.shapes.lookupSlot(shapeId: vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).extra, atomId: iterKindAtom) != nil else {
+                throw VMError.jsException("TypeError: Method %SetIteratorPrototype%.next called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let tgt = vm.getProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom)
+            var idx = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom).asNumber ?? 0)
+            let kind = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterKindAtom).asNumber ?? 1)
+            if !tgt.isUndefined, let id = vm.collectionIdOf(tgt), let b = vm.setBackings[id] {
+                while idx < b.entries.count {
+                    let e = b.entries[idx]
+                    idx += 1
+                    if !e.alive { continue }
+                    try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom, value: .number(Double(idx)), attrs: [.writable])
+                    let outVal: JSValue
+                    if kind == 2 {
+                        let vIdx = vm.pushTempRoot(e.value)
+                        let pair = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                        let pIdx = vm.pushTempRoot(pair)
+                        try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: vIdx))
+                        try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: vIdx))
+                        outVal = vm.tempRoot(at: pIdx)
+                        vm.popTempRoots(to: vIdx)
+                    } else {
+                        outVal = e.value
+                    }
+                    let vRoot = vm.pushTempRoot(outVal)
+                    let resPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+                    let rIdx = vm.pushTempRoot(.object(resPtr))
+                    try vm.setProperty(vm.tempRoot(at: rIdx), atomId: valueAtom, value: vm.tempRoot(at: vRoot))
+                    try vm.setProperty(vm.tempRoot(at: rIdx), atomId: doneAtom, value: .bool(false))
+                    return vm.tempRoot(at: rIdx)
+                }
+                try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom, value: .undefined, attrs: [.writable])
+            }
+            let resPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+            let rIdx = vm.pushTempRoot(.object(resPtr))
+            try vm.setProperty(vm.tempRoot(at: rIdx), atomId: valueAtom, value: .undefined)
+            try vm.setProperty(vm.tempRoot(at: rIdx), atomId: doneAtom, value: .bool(true))
+            return vm.tempRoot(at: rIdx)
+        }, name: "next", length: 0), attrs: .builtinMethod)
+
+        func makeCollectionIterator(_ vm: JSVM, target: JSValue, proto: HeapPtr32, kind: Int) throws -> JSValue {
+            let mark = vm.pushTempRoot(target)
+            defer { vm.popTempRoots(to: mark) }
+            let itPtr = try vm.allocObjectCell(inlineCap: 4, proto: proto)
+            let itIdx = vm.pushTempRoot(.object(itPtr))
+            try vm.defineOwnProperty(vm.tempRoot(at: itIdx), atomId: iterTargetAtom, value: vm.tempRoot(at: mark), attrs: [.writable])
+            try vm.defineOwnProperty(vm.tempRoot(at: itIdx), atomId: iterIndexAtom, value: .number(0), attrs: [.writable])
+            try vm.defineOwnProperty(vm.tempRoot(at: itIdx), atomId: iterKindAtom, value: .number(Double(kind)), attrs: [.writable])
+            return vm.tempRoot(at: itIdx)
+        }
+
         // Map
-        let mapCtor = try registerNativeFunction({ vm, _, args in
+        let mapCtor = try registerNativeFunction({ _, _, _ in
+            throw VMError.jsException("TypeError: Constructor Map requires 'new'")
+        }, name: "Map", length: 0, isConstructor: true, constructor: { vm, _, args in
             let mark = vm.tempRoots.count
             let iterIdx = (args.count > 0 && !args[0].isUndefined && !args[0].isNull) ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
@@ -2278,26 +2426,136 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
             vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!, entries: [], liveCount: 0)
             if iterIdx >= 0 {
-                let arr = try vm.collectIterableToArray(vm.tempRoot(at: iterIdx))
-                let arrIdx = vm.pushTempRoot(arr)
-                let len = vm.getArrayLikeLength(arr)
-                let setFn = vm.getProperty(.object(vm.mapProto), atomId: vm.internAtom("set"))
+                let setFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("set"))
+                guard vm.isCallable(setFn) else {
+                    throw VMError.jsException("TypeError: Map.prototype.set is not a function")
+                }
                 let setIdx = vm.pushTempRoot(setFn)
-                for i in 0..<len {
-                    let entry = vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i)
-                    guard entry.isObject || entry.isClosure else {
-                        throw VMError.jsException("TypeError: Iterator value is not an entry object")
+                let iterMethod = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: vm.internAtom(JSVM.symIterator))
+                guard vm.isCallable(iterMethod) else {
+                    throw VMError.jsException("TypeError: Argument is not iterable")
+                }
+                let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: iterIdx), args: [])
+                guard iter.isObject || iter.isClosure else {
+                    throw VMError.jsException("TypeError: Iterator result is not an object")
+                }
+                let itIdx = vm.pushTempRoot(iter)
+                let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: vm.internAtom("next"))
+                guard vm.isCallable(nextFn) else {
+                    throw VMError.jsException("TypeError: Iterator next is not a function")
+                }
+                let nextIdx = vm.pushTempRoot(nextFn)
+                while true {
+                    let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
+                    guard step.isObject || step.isClosure else {
+                        throw VMError.jsException("TypeError: Iterator result is not an object")
                     }
+                    let sIdx = vm.pushTempRoot(step)
+                    let isDone = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: doneAtom))
+                    if isDone { vm.popTempRoots(to: sIdx); break }
+                    let entry = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: valueAtom)
+                    vm.popTempRoots(to: sIdx)
                     let eIdx = vm.pushTempRoot(entry)
-                    let k = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("0"))
-                    let kIdx = vm.pushTempRoot(k)
-                    let v = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("1"))
-                    _ = try vm.call(vm.tempRoot(at: setIdx), thisVal: vm.tempRoot(at: objIdx), args: [vm.tempRoot(at: kIdx), v])
+                    do {
+                        guard entry.isObject || entry.isClosure else {
+                            throw VMError.jsException("TypeError: Iterator value is not an entry object")
+                        }
+                        let k = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("0"))
+                        let kIdx = vm.pushTempRoot(k)
+                        let v = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("1"))
+                        _ = try vm.call(vm.tempRoot(at: setIdx), thisVal: vm.tempRoot(at: objIdx), args: [vm.tempRoot(at: kIdx), v])
+                    } catch {
+                        vm.iteratorCloseAbrupt(vm.tempRoot(at: itIdx))
+                        throw error
+                    }
                     vm.popTempRoots(to: eIdx)
                 }
             }
             return vm.tempRoot(at: objIdx)
-        }, name: "Map", length: 0, isConstructor: true, prototype: mapProto)
+        }, prototype: mapProto)
+
+        let mapSpeciesGetter: NativeFunction = { _, thisVal, _ in thisVal }
+        try defineAccessorValue(
+            on: mapCtor,
+            name: "\(JSVM.symPrefix)species",
+            getter: mapSpeciesGetter,
+            setter: nil,
+            getterValue: try registerNativeFunction(mapSpeciesGetter, name: "get [Symbol.species]", length: 0),
+            attrs: [.configurable]
+        )
+
+        try defineBuiltin(mapCtor, name: "groupBy", value: try registerNativeFunction({ vm, _, args in
+            let itemsArg = args.count > 0 ? args[0] : .undefined
+            let cbArg = args.count > 1 ? args[1] : .undefined
+            if itemsArg.isNull || itemsArg.isUndefined {
+                throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
+            }
+            guard vm.isCallable(cbArg) else {
+                throw VMError.jsException("TypeError: Map.groupBy callback is not a function")
+            }
+            let mark = vm.pushTempRoot(itemsArg)
+            let cbIdx = vm.pushTempRoot(cbArg)
+            defer { vm.popTempRoots(to: mark) }
+            let iterMethod = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(JSVM.symIterator))
+            guard vm.isCallable(iterMethod) else {
+                throw VMError.jsException("TypeError: Argument is not iterable")
+            }
+            let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: mark), args: [])
+            guard iter.isObject || iter.isClosure else {
+                throw VMError.jsException("TypeError: Iterator result is not an object")
+            }
+            let itIdx = vm.pushTempRoot(iter)
+            let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: vm.internAtom("next"))
+            guard vm.isCallable(nextFn) else {
+                throw VMError.jsException("TypeError: Iterator next is not a function")
+            }
+            let nextIdx = vm.pushTempRoot(nextFn)
+            let mapPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.mapProto)
+            let mapIdx = vm.pushTempRoot(.object(mapPtr))
+            let id = vm.nextCollectionId
+            vm.nextCollectionId &+= 1
+            try vm.defineOwnProperty(vm.tempRoot(at: mapIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
+            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: mapIdx).asPtr!, entries: [], liveCount: 0)
+            var k = 0
+            while true {
+                let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
+                guard step.isObject || step.isClosure else {
+                    throw VMError.jsException("TypeError: Iterator result is not an object")
+                }
+                let sIdx = vm.pushTempRoot(step)
+                let isDone = vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: doneAtom))
+                if isDone { vm.popTempRoots(to: sIdx); break }
+                let el = try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: valueAtom)
+                vm.popTempRoots(to: sIdx)
+                let elIdx = vm.pushTempRoot(el)
+                do {
+                    var key = try vm.call(vm.tempRoot(at: cbIdx), thisVal: .undefined, args: [vm.tempRoot(at: elIdx), .number(Double(k))])
+                    if let n = key.asNumber, n == 0.0 { key = .number(0.0) }
+                    let keyIdx = vm.pushTempRoot(key)
+                    if let b = vm.mapBackings[id] {
+                        if let existingIdx = b.entries.firstIndex(where: { $0.alive && vm.sameValueZero($0.key, vm.tempRoot(at: keyIdx)) }) {
+                            let bucket = b.entries[existingIdx].value
+                            try vm.arrayPush(arrayVal: bucket, element: vm.tempRoot(at: elIdx))
+                        } else {
+                            let bucket = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                            let bIdx = vm.pushTempRoot(bucket)
+                            try vm.arrayPush(arrayVal: vm.tempRoot(at: bIdx), element: vm.tempRoot(at: elIdx))
+                            if let bNow = vm.mapBackings[id] {
+                                bNow.entries.append(JSMapEntry(key: vm.tempRoot(at: keyIdx), value: vm.tempRoot(at: bIdx), alive: true))
+                                bNow.liveCount += 1
+                                vm.mapBackings[id] = bNow
+                            }
+                        }
+                    }
+                } catch {
+                    vm.iteratorCloseAbrupt(vm.tempRoot(at: itIdx))
+                    throw error
+                }
+                vm.popTempRoots(to: elIdx)
+                k += 1
+            }
+            return vm.tempRoot(at: mapIdx)
+        }, name: "groupBy", length: 2), attrs: .builtinMethod)
 
         let mapProtoVal = JSValue.object(mapProto)
         try defineBuiltin(mapProtoVal, name: "constructor", value: mapCtor, attrs: .builtinMethod)
@@ -2377,11 +2635,60 @@ extension JSVM {
             return .undefined
         }, name: "clear", length: 0), attrs: .builtinMethod)
 
+        try defineBuiltin(mapProtoVal, name: "getOrInsert", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+                throw VMError.jsException("TypeError: Method Map.prototype.getOrInsert called on incompatible receiver")
+            }
+            var key = args.count > 0 ? args[0] : .undefined
+            if let n = key.asNumber, n == 0.0 { key = .number(0.0) }
+            let defaultVal = args.count > 1 ? args[1] : .undefined
+            for e in b.entries where e.alive {
+                if vm.sameValueZero(e.key, key) { return e.value }
+            }
+            b.entries.append(JSMapEntry(key: key, value: defaultVal, alive: true))
+            b.liveCount += 1
+            return defaultVal
+        }, name: "getOrInsert", length: 2), attrs: .builtinMethod)
+
+        try defineBuiltin(mapProtoVal, name: "getOrInsertComputed", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
+                throw VMError.jsException("TypeError: Method Map.prototype.getOrInsertComputed called on incompatible receiver")
+            }
+            var key = args.count > 0 ? args[0] : .undefined
+            if let n = key.asNumber, n == 0.0 { key = .number(0.0) }
+            let cb = args.count > 1 ? args[1] : .undefined
+            guard vm.isCallable(cb) else {
+                throw VMError.jsException("TypeError: Map.prototype.getOrInsertComputed callback is not a function")
+            }
+            if let b = vm.mapBackings[id] {
+                for e in b.entries where e.alive {
+                    if vm.sameValueZero(e.key, key) { return e.value }
+                }
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            let kIdx = vm.pushTempRoot(key)
+            let cbIdx = vm.pushTempRoot(cb)
+            defer { vm.popTempRoots(to: mark) }
+            let computed = try vm.call(vm.tempRoot(at: cbIdx), thisVal: .undefined, args: [vm.tempRoot(at: kIdx)])
+            let curKey = vm.tempRoot(at: kIdx)
+            if let bNow = vm.mapBackings[id] {
+                for i in 0..<bNow.entries.count where bNow.entries[i].alive {
+                    if vm.sameValueZero(bNow.entries[i].key, curKey) {
+                        bNow.entries[i].value = computed
+                        return computed
+                    }
+                }
+                bNow.entries.append(JSMapEntry(key: curKey, value: computed, alive: true))
+                bNow.liveCount += 1
+            }
+            return computed
+        }, name: "getOrInsertComputed", length: 2), attrs: .builtinMethod)
+
         try defineBuiltin(mapProtoVal, name: "forEach", value: try registerNativeFunction({ vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.forEach called on incompatible receiver")
             }
-            guard let cb = args.first, cb.isClosure || vm.isNativeFunction(cb) else {
+            guard let cb = args.first, vm.isCallable(cb) else {
                 throw VMError.jsException("TypeError: Map.prototype.forEach callback is not a function")
             }
             let mark = vm.pushTempRoot(thisVal)
@@ -2399,65 +2706,25 @@ extension JSVM {
             return .undefined
         }, name: "forEach", length: 1), attrs: .builtinMethod)
 
-        func makeArrayIterator(_ vm: JSVM, _ arrVal: JSValue) throws -> JSValue {
-            let iterFn = try vm.getPropertyThrowing(arrVal, atomId: vm.internAtom(JSVM.symIterator))
-            return try vm.call(iterFn, thisVal: arrVal, args: [])
-        }
-
         try defineBuiltin(mapProtoVal, name: "keys", value: try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.keys called on incompatible receiver")
             }
-            let mark = vm.pushTempRoot(thisVal)
-            let arr = try vm.allocArray(capacity: b.liveCount, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let arrIdx = vm.pushTempRoot(arr)
-            defer { vm.popTempRoots(to: mark) }
-            var i = 0
-            while let cur = vm.mapBackings[id], i < cur.entries.count {
-                let e = cur.entries[i]; i += 1
-                if e.alive { try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: e.key) }
-            }
-            return try makeArrayIterator(vm, vm.tempRoot(at: arrIdx))
+            return try makeCollectionIterator(vm, target: thisVal, proto: mapIterProtoPtr, kind: 0)
         }, name: "keys", length: 0), attrs: .builtinMethod)
 
         try defineBuiltin(mapProtoVal, name: "values", value: try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.values called on incompatible receiver")
             }
-            let mark = vm.pushTempRoot(thisVal)
-            let arr = try vm.allocArray(capacity: b.liveCount, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let arrIdx = vm.pushTempRoot(arr)
-            defer { vm.popTempRoots(to: mark) }
-            var i = 0
-            while let cur = vm.mapBackings[id], i < cur.entries.count {
-                let e = cur.entries[i]; i += 1
-                if e.alive { try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: e.value) }
-            }
-            return try makeArrayIterator(vm, vm.tempRoot(at: arrIdx))
+            return try makeCollectionIterator(vm, target: thisVal, proto: mapIterProtoPtr, kind: 1)
         }, name: "values", length: 0), attrs: .builtinMethod)
 
         let mapEntriesFn = try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.entries called on incompatible receiver")
             }
-            let mark = vm.pushTempRoot(thisVal)
-            let arr = try vm.allocArray(capacity: b.liveCount, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let arrIdx = vm.pushTempRoot(arr)
-            defer { vm.popTempRoots(to: mark) }
-            var i = 0
-            while let cur = vm.mapBackings[id], i < cur.entries.count {
-                let e = cur.entries[i]; i += 1
-                if !e.alive { continue }
-                let kIdx = vm.pushTempRoot(e.key)
-                let vIdx = vm.pushTempRoot(e.value)
-                let pair = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                let pIdx = vm.pushTempRoot(pair)
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: kIdx))
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: vIdx))
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: vm.tempRoot(at: pIdx))
-                vm.popTempRoots(to: kIdx)
-            }
-            return try makeArrayIterator(vm, vm.tempRoot(at: arrIdx))
+            return try makeCollectionIterator(vm, target: thisVal, proto: mapIterProtoPtr, kind: 2)
         }, name: "entries", length: 0)
         try defineBuiltin(mapProtoVal, name: "entries", value: mapEntriesFn, attrs: .builtinMethod)
         try defineBuiltin(mapProtoVal, name: JSVM.symIterator, value: mapEntriesFn, attrs: .builtinMethod)
@@ -2473,6 +2740,22 @@ extension JSVM {
             }
             if v.isBool || v.isNull || v.isUndefined { return v.raw }
             return nil
+        }
+
+        @inline(__always)
+        func setHasFast(_ vm: JSVM, backing: JSSetBacking, rawVal: JSValue) -> Bool {
+            var val = rawVal
+            if let n = val.asNumber, n == 0.0 { val = .number(0.0) }
+            if let pk = canonicalPrimKey(val) {
+                return backing.primIndex[pk] != nil
+            }
+            if val.isString, let s = vm.readString(val) {
+                return backing.strIndex[s] != nil
+            }
+            for hi in backing.heapIndices where backing.entries[hi].alive {
+                if vm.sameValueZero(backing.entries[hi].value, val) { return true }
+            }
+            return false
         }
 
         @inline(__always)
@@ -2506,19 +2789,44 @@ extension JSVM {
             backing.liveCount += 1
         }
 
+        @inline(__always)
+        func setDeleteFast(_ vm: JSVM, backing: JSSetBacking, rawVal: JSValue) -> Bool {
+            var val = rawVal
+            if let n = val.asNumber, n == 0.0 { val = .number(0.0) }
+            if let pk = canonicalPrimKey(val) {
+                guard let idx = backing.primIndex.removeValue(forKey: pk) else { return false }
+                backing.entries[idx].alive = false
+                backing.entries[idx].value = .undefined
+                backing.liveCount -= 1
+                return true
+            }
+            if val.isString, let s = vm.readString(val) {
+                guard let idx = backing.strIndex.removeValue(forKey: s) else { return false }
+                backing.entries[idx].alive = false
+                backing.entries[idx].value = .undefined
+                backing.liveCount -= 1
+                return true
+            }
+            for hi in backing.heapIndices where backing.entries[hi].alive {
+                if vm.sameValueZero(backing.entries[hi].value, val) {
+                    backing.entries[hi].alive = false
+                    backing.entries[hi].value = .undefined
+                    backing.liveCount -= 1
+                    return true
+                }
+            }
+            return false
+        }
+
         // Pre-built 1-slot shape for Set/Map instances (slot 0 = cidAtom, non-writable/non-enumerable/non-configurable)
         let collectionShapeId = shapes.transitionAdd(from: shapes.rootShapeId, atomId: cidAtom, attrs: []).nextShape
         let addAtom = internAtom("add")
         let symIterAtom = internAtom(JSVM.symIterator)
 
-        // Set
-        var defaultSetAddFnId: UInt32 = UInt32.max
-        let setCtor = try registerNativeFunction({ vm, _, args in
-            let mark = vm.tempRoots.count
-            let iterIdx = (args.count > 0 && !args[0].isUndefined && !args[0].isNull) ? vm.pushTempRoot(args[0]) : -1
-            defer { vm.popTempRoots(to: mark) }
+        func allocFreshSet(_ vm: JSVM) throws -> (obj: JSValue, id: UInt32, backing: JSSetBacking) {
             let objPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.setProto)
             let objIdx = vm.pushTempRoot(.object(objPtr))
+            defer { vm.popTempRoots(to: objIdx) }
             let id = vm.nextCollectionId
             vm.nextCollectionId &+= 1
             vm.syncFromC()
@@ -2531,6 +2839,93 @@ extension JSVM {
             vm.syncToC()
             let backing = JSSetBacking(ownerPtr: curObjPtr)
             vm.setBackings[id] = backing
+            return (vm.tempRoot(at: objIdx), id, backing)
+        }
+
+        func cloneSetBacking(_ vm: JSVM, from srcId: UInt32) throws -> (obj: JSValue, id: UInt32, backing: JSSetBacking) {
+            let (outObj, outId, outBacking) = try allocFreshSet(vm)
+            if let src = vm.setBackings[srcId] {
+                outBacking.entries.reserveCapacity(src.liveCount)
+                for e in src.entries where e.alive {
+                    setAddFast(vm, backing: outBacking, rawVal: e.value)
+                }
+            }
+            return (outObj, outId, outBacking)
+        }
+
+        // ES2025 GetSetRecord(obj): validates obj, coerces size, checks has & keys callables.
+        // Pushes (setObj, hasFn, keysFn) onto vm.tempRoots and returns their root indices + size.
+        func getSetRecord(_ vm: JSVM, _ obj: JSValue) throws -> (objIdx: Int, size: Double, hasIdx: Int, keysIdx: Int) {
+            guard obj.isObject || obj.isClosure else {
+                throw VMError.jsException("TypeError: Set operation argument must be an object")
+            }
+            let objIdx = vm.pushTempRoot(obj)
+            let rawSize = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("size"))
+            let numSize = try vm.toNumberThrowing(rawSize)
+            if numSize.isNaN {
+                throw VMError.jsException("TypeError: Set-like size cannot be NaN")
+            }
+            let intSize: Double
+            if !numSize.isFinite {
+                intSize = numSize
+            } else {
+                let t = trunc(numSize)
+                intSize = (t == 0.0) ? 0.0 : t
+            }
+            if intSize < 0.0 {
+                throw VMError.jsException("RangeError: Set-like size must be non-negative")
+            }
+            let hasFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("has"))
+            guard vm.isCallable(hasFn) else {
+                throw VMError.jsException("TypeError: Set-like 'has' property is not a function")
+            }
+            let hasIdx = vm.pushTempRoot(hasFn)
+            let keysFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("keys"))
+            guard vm.isCallable(keysFn) else {
+                throw VMError.jsException("TypeError: Set-like 'keys' property is not a function")
+            }
+            let keysIdx = vm.pushTempRoot(keysFn)
+            return (objIdx, intSize, hasIdx, keysIdx)
+        }
+
+        // ES2025 GetKeysIterator(setRecord): returns (iterIdx, nextIdx) rooted on vm.tempRoots.
+        func getKeysIterator(_ vm: JSVM, objIdx: Int, keysIdx: Int) throws -> (iterIdx: Int, nextIdx: Int) {
+            let iter = try vm.call(vm.tempRoot(at: keysIdx), thisVal: vm.tempRoot(at: objIdx), args: [])
+            guard iter.isObject || iter.isClosure else {
+                throw VMError.jsException("TypeError: Set-like keys() did not return an object")
+            }
+            let iterIdx = vm.pushTempRoot(iter)
+            let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: vm.internAtom("next"))
+            guard vm.isCallable(nextFn) else {
+                throw VMError.jsException("TypeError: Iterator next is not a function")
+            }
+            let nextIdx = vm.pushTempRoot(nextFn)
+            return (iterIdx, nextIdx)
+        }
+
+        func stepKeysIterator(_ vm: JSVM, iterIdx: Int, nextIdx: Int) throws -> JSValue? {
+            let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: iterIdx), args: [])
+            guard step.isObject || step.isClosure else {
+                throw VMError.jsException("TypeError: Iterator result is not an object")
+            }
+            let sIdx = vm.pushTempRoot(step)
+            defer { vm.popTempRoots(to: sIdx) }
+            if vm.isTruthy(try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: doneAtom)) {
+                return nil
+            }
+            return try vm.getPropertyThrowing(vm.tempRoot(at: sIdx), atomId: valueAtom)
+        }
+
+        // Set
+        var defaultSetAddFnId: UInt32 = UInt32.max
+        let setCtor = try registerNativeFunction({ _, _, _ in
+            throw VMError.jsException("TypeError: Constructor Set requires 'new'")
+        }, name: "Set", length: 0, isConstructor: true, constructor: { vm, _, args in
+            let mark = vm.tempRoots.count
+            let iterIdx = (args.count > 0 && !args[0].isUndefined && !args[0].isNull) ? vm.pushTempRoot(args[0]) : -1
+            defer { vm.popTempRoots(to: mark) }
+            let (setObj, _, backing) = try allocFreshSet(vm)
+            let objIdx = vm.pushTempRoot(setObj)
             if iterIdx >= 0 {
                 let iterVal = vm.tempRoot(at: iterIdx)
                 // Fast path: plain JS array with unmodified Set.prototype.add & Array.prototype[Symbol.iterator]
@@ -2579,18 +2974,47 @@ extension JSVM {
                         }
                     }
                 }
-                let arr = try vm.collectIterableToArray(vm.tempRoot(at: iterIdx))
-                let arrIdx = vm.pushTempRoot(arr)
-                let len = vm.getArrayLikeLength(arr)
-                let addFn = vm.getProperty(.object(vm.setProto), atomId: addAtom)
+                let addFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: addAtom)
+                guard vm.isCallable(addFn) else {
+                    throw VMError.jsException("TypeError: Set.prototype.add is not a function")
+                }
                 let addIdx = vm.pushTempRoot(addFn)
-                for i in 0..<len {
-                    let el = vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i)
-                    _ = try vm.call(vm.tempRoot(at: addIdx), thisVal: vm.tempRoot(at: objIdx), args: [el])
+                let iterMethod = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: symIterAtom)
+                guard vm.isCallable(iterMethod) else {
+                    throw VMError.jsException("TypeError: Argument is not iterable")
+                }
+                let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: iterIdx), args: [])
+                guard iter.isObject || iter.isClosure else {
+                    throw VMError.jsException("TypeError: Iterator result is not an object")
+                }
+                let itIdx = vm.pushTempRoot(iter)
+                let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: itIdx), atomId: vm.internAtom("next"))
+                guard vm.isCallable(nextFn) else {
+                    throw VMError.jsException("TypeError: Iterator next is not a function")
+                }
+                let nextIdx = vm.pushTempRoot(nextFn)
+                while true {
+                    guard let el = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) else { break }
+                    do {
+                        _ = try vm.call(vm.tempRoot(at: addIdx), thisVal: vm.tempRoot(at: objIdx), args: [el])
+                    } catch {
+                        vm.iteratorCloseAbrupt(vm.tempRoot(at: itIdx))
+                        throw error
+                    }
                 }
             }
             return vm.tempRoot(at: objIdx)
-        }, name: "Set", length: 0, isConstructor: true, prototype: setProto)
+        }, prototype: setProto)
+
+        let setSpeciesGetter: NativeFunction = { _, thisVal, _ in thisVal }
+        try defineAccessorValue(
+            on: setCtor,
+            name: "\(JSVM.symPrefix)species",
+            getter: setSpeciesGetter,
+            setter: nil,
+            getterValue: try registerNativeFunction(setSpeciesGetter, name: "get [Symbol.species]", length: 0),
+            attrs: [.configurable]
+        )
 
         let setProtoVal = JSValue.object(setProto)
         try defineBuiltin(setProtoVal, name: "constructor", value: setCtor, attrs: .builtinMethod)
@@ -2609,16 +3033,7 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Method Set.prototype.has called on incompatible receiver")
             }
             let val = args.isEmpty ? .undefined : args[0]
-            if let pk = canonicalPrimKey(val) {
-                return .bool(b.primIndex[pk] != nil)
-            }
-            if val.isString, let s = vm.readString(val) {
-                return .bool(b.strIndex[s] != nil)
-            }
-            for hi in b.heapIndices where b.entries[hi].alive {
-                if vm.sameValueZero(b.entries[hi].value, val) { return .bool(true) }
-            }
-            return .bool(false)
+            return .bool(setHasFast(vm, backing: b, rawVal: val))
         }, name: "has", length: 1), attrs: .builtinMethod)
 
         let setAddBuiltin = try registerNativeFunction({ vm, thisVal, args in
@@ -2639,29 +3054,7 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Method Set.prototype.delete called on incompatible receiver")
             }
             let val = args.isEmpty ? .undefined : args[0]
-            if let pk = canonicalPrimKey(val) {
-                guard let idx = b.primIndex.removeValue(forKey: pk) else { return .bool(false) }
-                b.entries[idx].alive = false
-                b.entries[idx].value = .undefined
-                b.liveCount -= 1
-                return .bool(true)
-            }
-            if val.isString, let s = vm.readString(val) {
-                guard let idx = b.strIndex.removeValue(forKey: s) else { return .bool(false) }
-                b.entries[idx].alive = false
-                b.entries[idx].value = .undefined
-                b.liveCount -= 1
-                return .bool(true)
-            }
-            for hi in b.heapIndices where b.entries[hi].alive {
-                if vm.sameValueZero(b.entries[hi].value, val) {
-                    b.entries[hi].alive = false
-                    b.entries[hi].value = .undefined
-                    b.liveCount -= 1
-                    return .bool(true)
-                }
-            }
-            return .bool(false)
+            return .bool(setDeleteFast(vm, backing: b, rawVal: val))
         }, name: "delete", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(setProtoVal, name: "clear", value: try registerNativeFunction({ vm, thisVal, _ in
@@ -2680,7 +3073,7 @@ extension JSVM {
             guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.forEach called on incompatible receiver")
             }
-            guard let cb = args.first, cb.isClosure || vm.isNativeFunction(cb) else {
+            guard let cb = args.first, vm.isCallable(cb) else {
                 throw VMError.jsException("TypeError: Set.prototype.forEach callback is not a function")
             }
             let mark = vm.pushTempRoot(thisVal)
@@ -2698,45 +3091,204 @@ extension JSVM {
         }, name: "forEach", length: 1), attrs: .builtinMethod)
 
         let setValuesFn = try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.values called on incompatible receiver")
             }
-            let mark = vm.pushTempRoot(thisVal)
-            let arr = try vm.allocArray(capacity: b.liveCount, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let arrIdx = vm.pushTempRoot(arr)
-            defer { vm.popTempRoots(to: mark) }
-            var i = 0
-            while let cur = vm.setBackings[id], i < cur.entries.count {
-                let e = cur.entries[i]; i += 1
-                if e.alive { try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: e.value) }
-            }
-            return try makeArrayIterator(vm, vm.tempRoot(at: arrIdx))
+            return try makeCollectionIterator(vm, target: thisVal, proto: setIterProtoPtr, kind: 1)
         }, name: "values", length: 0)
         try defineBuiltin(setProtoVal, name: "values", value: setValuesFn, attrs: .builtinMethod)
         try defineBuiltin(setProtoVal, name: "keys", value: setValuesFn, attrs: .builtinMethod)
         try defineBuiltin(setProtoVal, name: JSVM.symIterator, value: setValuesFn, attrs: .builtinMethod)
         try defineBuiltin(setProtoVal, name: "entries", value: try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.entries called on incompatible receiver")
             }
-            let mark = vm.pushTempRoot(thisVal)
-            let arr = try vm.allocArray(capacity: b.liveCount, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let arrIdx = vm.pushTempRoot(arr)
-            defer { vm.popTempRoots(to: mark) }
-            var i = 0
-            while let cur = vm.setBackings[id], i < cur.entries.count {
-                let e = cur.entries[i]; i += 1
-                if !e.alive { continue }
-                let vIdx = vm.pushTempRoot(e.value)
-                let pair = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
-                let pIdx = vm.pushTempRoot(pair)
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: vIdx))
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: pIdx), element: vm.tempRoot(at: vIdx))
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: vm.tempRoot(at: pIdx))
-                vm.popTempRoots(to: vIdx)
-            }
-            return try makeArrayIterator(vm, vm.tempRoot(at: arrIdx))
+            return try makeCollectionIterator(vm, target: thisVal, proto: setIterProtoPtr, kind: 2)
         }, name: "entries", length: 0), attrs: .builtinMethod)
+
+        // ES2025 Set Methods: union, intersection, difference, symmetricDifference,
+        // isSubsetOf, isSupersetOf, isDisjointFrom
+        try defineBuiltin(setProtoVal, name: "union", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+                throw VMError.jsException("TypeError: Method Set.prototype.union called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let other = args.isEmpty ? .undefined : args[0]
+            let rec = try getSetRecord(vm, other)
+            let (itIdx, nextIdx) = try getKeysIterator(vm, objIdx: rec.objIdx, keysIdx: rec.keysIdx)
+            let (resObj, resId, _) = try cloneSetBacking(vm, from: id)
+            let resIdx = vm.pushTempRoot(resObj)
+            while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
+                if let resB = vm.setBackings[resId] {
+                    setAddFast(vm, backing: resB, rawVal: nextVal)
+                }
+            }
+            return vm.tempRoot(at: resIdx)
+        }, name: "union", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(setProtoVal, name: "intersection", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+                throw VMError.jsException("TypeError: Method Set.prototype.intersection called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let other = args.isEmpty ? .undefined : args[0]
+            let rec = try getSetRecord(vm, other)
+            let (resObj, resId, _) = try allocFreshSet(vm)
+            let resIdx = vm.pushTempRoot(resObj)
+            let thisCount = Double(vm.setBackings[id]?.liveCount ?? 0)
+            if thisCount <= rec.size {
+                var i = 0
+                while let curB = vm.setBackings[id], i < curB.entries.count {
+                    let e = curB.entries[i]; i += 1
+                    if !e.alive { continue }
+                    let eIdx = vm.pushTempRoot(e.value)
+                    let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [vm.tempRoot(at: eIdx)]))
+                    if inOther, let resB = vm.setBackings[resId] {
+                        setAddFast(vm, backing: resB, rawVal: vm.tempRoot(at: eIdx))
+                    }
+                    vm.popTempRoots(to: eIdx)
+                }
+            } else {
+                let (itIdx, nextIdx) = try getKeysIterator(vm, objIdx: rec.objIdx, keysIdx: rec.keysIdx)
+                while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
+                    if let curB = vm.setBackings[id], setHasFast(vm, backing: curB, rawVal: nextVal),
+                       let resB = vm.setBackings[resId] {
+                        setAddFast(vm, backing: resB, rawVal: nextVal)
+                    }
+                }
+            }
+            return vm.tempRoot(at: resIdx)
+        }, name: "intersection", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(setProtoVal, name: "difference", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+                throw VMError.jsException("TypeError: Method Set.prototype.difference called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let other = args.isEmpty ? .undefined : args[0]
+            let rec = try getSetRecord(vm, other)
+            let (resObj, resId, _) = try cloneSetBacking(vm, from: id)
+            let resIdx = vm.pushTempRoot(resObj)
+            let thisCount = Double(vm.setBackings[id]?.liveCount ?? 0)
+            if thisCount <= rec.size {
+                var i = 0
+                while let resB = vm.setBackings[resId], i < resB.entries.count {
+                    let e = resB.entries[i]; i += 1
+                    if !e.alive { continue }
+                    let eIdx = vm.pushTempRoot(e.value)
+                    let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [vm.tempRoot(at: eIdx)]))
+                    if inOther, let curResB = vm.setBackings[resId] {
+                        _ = setDeleteFast(vm, backing: curResB, rawVal: vm.tempRoot(at: eIdx))
+                    }
+                    vm.popTempRoots(to: eIdx)
+                }
+            } else {
+                let (itIdx, nextIdx) = try getKeysIterator(vm, objIdx: rec.objIdx, keysIdx: rec.keysIdx)
+                while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
+                    if let curResB = vm.setBackings[resId] {
+                        _ = setDeleteFast(vm, backing: curResB, rawVal: nextVal)
+                    }
+                }
+            }
+            return vm.tempRoot(at: resIdx)
+        }, name: "difference", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(setProtoVal, name: "symmetricDifference", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+                throw VMError.jsException("TypeError: Method Set.prototype.symmetricDifference called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let other = args.isEmpty ? .undefined : args[0]
+            let rec = try getSetRecord(vm, other)
+            let (itIdx, nextIdx) = try getKeysIterator(vm, objIdx: rec.objIdx, keysIdx: rec.keysIdx)
+            let (resObj, resId, _) = try cloneSetBacking(vm, from: id)
+            let resIdx = vm.pushTempRoot(resObj)
+            while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
+                if let curResB = vm.setBackings[resId], let origB = vm.setBackings[id] {
+                    let inResult = setHasFast(vm, backing: curResB, rawVal: nextVal)
+                    if setHasFast(vm, backing: origB, rawVal: nextVal) {
+                        if inResult { _ = setDeleteFast(vm, backing: curResB, rawVal: nextVal) }
+                    } else {
+                        if !inResult { setAddFast(vm, backing: curResB, rawVal: nextVal) }
+                    }
+                }
+            }
+            return vm.tempRoot(at: resIdx)
+        }, name: "symmetricDifference", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(setProtoVal, name: "isSubsetOf", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+                throw VMError.jsException("TypeError: Method Set.prototype.isSubsetOf called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let other = args.isEmpty ? .undefined : args[0]
+            let rec = try getSetRecord(vm, other)
+            let thisCount = Double(vm.setBackings[id]?.liveCount ?? 0)
+            if thisCount > rec.size { return .bool(false) }
+            var i = 0
+            while let curB = vm.setBackings[id], i < curB.entries.count {
+                let e = curB.entries[i]; i += 1
+                if !e.alive { continue }
+                let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [e.value]))
+                if !inOther { return .bool(false) }
+            }
+            return .bool(true)
+        }, name: "isSubsetOf", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(setProtoVal, name: "isSupersetOf", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+                throw VMError.jsException("TypeError: Method Set.prototype.isSupersetOf called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let other = args.isEmpty ? .undefined : args[0]
+            let rec = try getSetRecord(vm, other)
+            let thisCount = Double(vm.setBackings[id]?.liveCount ?? 0)
+            if thisCount < rec.size { return .bool(false) }
+            let (itIdx, nextIdx) = try getKeysIterator(vm, objIdx: rec.objIdx, keysIdx: rec.keysIdx)
+            while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
+                if let curB = vm.setBackings[id], !setHasFast(vm, backing: curB, rawVal: nextVal) {
+                    try vm.iteratorCloseNormal(vm.tempRoot(at: itIdx))
+                    return .bool(false)
+                }
+            }
+            return .bool(true)
+        }, name: "isSupersetOf", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(setProtoVal, name: "isDisjointFrom", value: try registerNativeFunction({ vm, thisVal, args in
+            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+                throw VMError.jsException("TypeError: Method Set.prototype.isDisjointFrom called on incompatible receiver")
+            }
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let other = args.isEmpty ? .undefined : args[0]
+            let rec = try getSetRecord(vm, other)
+            let thisCount = Double(vm.setBackings[id]?.liveCount ?? 0)
+            if thisCount <= rec.size {
+                var i = 0
+                while let curB = vm.setBackings[id], i < curB.entries.count {
+                    let e = curB.entries[i]; i += 1
+                    if !e.alive { continue }
+                    let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [e.value]))
+                    if inOther { return .bool(false) }
+                }
+            } else {
+                let (itIdx, nextIdx) = try getKeysIterator(vm, objIdx: rec.objIdx, keysIdx: rec.keysIdx)
+                while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
+                    if let curB = vm.setBackings[id], setHasFast(vm, backing: curB, rawVal: nextVal) {
+                        try vm.iteratorCloseNormal(vm.tempRoot(at: itIdx))
+                        return .bool(false)
+                    }
+                }
+            }
+            return .bool(true)
+        }, name: "isDisjointFrom", length: 1), attrs: .builtinMethod)
+
         try defineBuiltin(.object(globalObject), name: "Set", value: setCtor, attrs: .builtinMethod)
     }
 
@@ -2752,7 +3304,9 @@ extension JSVM {
         }
 
         // WeakMap
-        let wmCtor = try registerNativeFunction({ vm, _, args in
+        let wmCtor = try registerNativeFunction({ _, _, _ in
+            throw VMError.jsException("TypeError: Constructor WeakMap requires 'new'")
+        }, name: "WeakMap", length: 0, isConstructor: true, constructor: { vm, _, args in
             let mark = vm.tempRoots.count
             let iterIdx = (args.count > 0 && !args[0].isUndefined && !args[0].isNull) ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
@@ -2766,10 +3320,16 @@ extension JSVM {
                 let arr = try vm.collectIterableToArray(vm.tempRoot(at: iterIdx))
                 let arrIdx = vm.pushTempRoot(arr)
                 let len = vm.getArrayLikeLength(arr)
-                let setFn = vm.getProperty(.object(vm.weakMapProto), atomId: vm.internAtom("set"))
+                let setFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("set"))
+                guard vm.isCallable(setFn) else {
+                    throw VMError.jsException("TypeError: WeakMap.prototype.set is not a function")
+                }
                 let setIdx = vm.pushTempRoot(setFn)
                 for i in 0..<len {
                     let entry = vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i)
+                    guard entry.isObject || entry.isClosure else {
+                        throw VMError.jsException("TypeError: Iterator value is not an entry object")
+                    }
                     let eIdx = vm.pushTempRoot(entry)
                     let k = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("0"))
                     let kIdx = vm.pushTempRoot(k)
@@ -2779,7 +3339,7 @@ extension JSVM {
                 }
             }
             return vm.tempRoot(at: objIdx)
-        }, name: "WeakMap", length: 0, isConstructor: true, prototype: weakMapProto)
+        }, prototype: weakMapProto)
 
         let wmProtoVal = JSValue.object(weakMapProto)
         try defineBuiltin(wmProtoVal, name: "constructor", value: wmCtor, attrs: .builtinMethod)
@@ -2836,7 +3396,9 @@ extension JSVM {
         try defineBuiltin(.object(globalObject), name: "WeakMap", value: wmCtor, attrs: .builtinMethod)
 
         // WeakSet
-        let wsCtor = try registerNativeFunction({ vm, _, args in
+        let wsCtor = try registerNativeFunction({ _, _, _ in
+            throw VMError.jsException("TypeError: Constructor WeakSet requires 'new'")
+        }, name: "WeakSet", length: 0, isConstructor: true, constructor: { vm, _, args in
             let mark = vm.tempRoots.count
             let iterIdx = (args.count > 0 && !args[0].isUndefined && !args[0].isNull) ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
@@ -2850,7 +3412,10 @@ extension JSVM {
                 let arr = try vm.collectIterableToArray(vm.tempRoot(at: iterIdx))
                 let arrIdx = vm.pushTempRoot(arr)
                 let len = vm.getArrayLikeLength(arr)
-                let addFn = vm.getProperty(.object(vm.weakSetProto), atomId: vm.internAtom("add"))
+                let addFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("add"))
+                guard vm.isCallable(addFn) else {
+                    throw VMError.jsException("TypeError: WeakSet.prototype.add is not a function")
+                }
                 let addIdx = vm.pushTempRoot(addFn)
                 for i in 0..<len {
                     let el = vm.getIndexedElement(vm.tempRoot(at: arrIdx), index: i)
@@ -2858,7 +3423,7 @@ extension JSVM {
                 }
             }
             return vm.tempRoot(at: objIdx)
-        }, name: "WeakSet", length: 0, isConstructor: true, prototype: weakSetProto)
+        }, prototype: weakSetProto)
 
         let wsProtoVal = JSValue.object(weakSetProto)
         try defineBuiltin(wsProtoVal, name: "constructor", value: wsCtor, attrs: .builtinMethod)
@@ -2914,13 +3479,66 @@ extension JSVM {
         let tPtr = HeapPtr32(unchecked: pc.target)
         let tHdr = heap.rawPtr(tPtr).load(as: ChCellHeader.self)
         let targetVal: JSValue = UInt32(tHdr.kind) == CH_CELL_CLOSURE ? .closure(tPtr) : .object(tPtr)
-        let handlerVal = JSValue.object(HeapPtr32(unchecked: pc.handler))
+        let hPtr = HeapPtr32(unchecked: pc.handler)
+        let hHdr = heap.rawPtr(hPtr).load(as: ChCellHeader.self)
+        let handlerVal: JSValue = UInt32(hHdr.kind) == CH_CELL_CLOSURE ? .closure(hPtr) : .object(hPtr)
         return (targetVal, handlerVal)
+    }
+
+    private func getProxyTrap(_ handler: JSValue, name: String) throws -> JSValue? {
+        let trap = try getPropertyThrowing(handler, atomId: internAtom(name))
+        if trap.isUndefined || trap.isNull { return nil }
+        guard isCallable(trap) else {
+            throw VMError.jsException("TypeError: '\(name)' on proxy handler is not a function")
+        }
+        return trap
     }
 
     private func atomToJSPropertyKey(_ atomId: UInt32) throws -> JSValue {
         if let sym = lookupSymbolByAtomId(atomId) { return sym }
         return try allocString(atomName(atomId))
+    }
+
+    private func descriptorAttrs(_ info: OwnPropertyInfo) -> PropAttrs {
+        switch info {
+        case .data(_, let a), .accessor(_, _, let a): return a
+        }
+    }
+
+    /// Validate ES6 `ValidateAndApplyPropertyDescriptor` compatibility check (without mutating).
+    private func isCompatibleDescriptor(
+        extensible: Bool,
+        hasValue: Bool, newValue: JSValue,
+        hasWritable: Bool, newWritable: Bool,
+        hasGet: Bool, newGet: JSValue,
+        hasSet: Bool, newSet: JSValue,
+        hasEnum: Bool, newEnum: Bool,
+        hasConfig: Bool, newConfig: Bool,
+        current: OwnPropertyInfo?
+    ) -> Bool {
+        guard let cur = current else {
+            return extensible
+        }
+        let curAttrs = descriptorAttrs(cur)
+        let isDataDesc = hasValue || hasWritable
+        let isAccDesc = hasGet || hasSet
+        if !curAttrs.contains(.configurable) {
+            if hasConfig && newConfig { return false }
+            if hasEnum && newEnum != curAttrs.contains(.enumerable) { return false }
+            switch cur {
+            case .data(let curVal, _):
+                if isAccDesc { return false }
+                if !curAttrs.contains(.writable) {
+                    if hasWritable && newWritable { return false }
+                    if hasValue && !sameValue(newValue, curVal) { return false }
+                }
+            case .accessor(let curGet, let curSet, _):
+                if isDataDesc { return false }
+                if hasGet && !sameValue(newGet, curGet) { return false }
+                if hasSet && !sameValue(newSet, curSet) { return false }
+            }
+        }
+        return true
     }
 
     func proxyGet(proxy: JSValue, atomId: UInt32, receiver: JSValue) throws -> JSValue {
@@ -2929,33 +3547,84 @@ extension JSVM {
         let hIdx = pushTempRoot(handler)
         let recvIdx = pushTempRoot(receiver)
         defer { popTempRoots(to: mark) }
-        let trap = try getPropertyThrowing(tempRoot(at: hIdx), atomId: internAtom("get"))
-        if trap.isUndefined || trap.isNull {
-            return try getPropertyThrowing(tempRoot(at: mark), atomId: atomId)
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "get") else {
+            let curT = tempRoot(at: mark)
+            let curR = tempRoot(at: recvIdx)
+            if curT == curR {
+                return try getPropertyThrowing(curT, atomId: atomId)
+            }
+            return try lookupPropertyWithReceiver(on: curT, receiver: curR, atomId: atomId)
         }
         let trapIdx = pushTempRoot(trap)
         let keyVal = try atomToJSPropertyKey(atomId)
-        return try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal, tempRoot(at: recvIdx)])
+        let trapResult = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal, tempRoot(at: recvIdx)])
+        let resIdx = pushTempRoot(trapResult)
+        let keyStr = atomName(atomId)
+        if let targetDesc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: keyStr) {
+            let curRes = tempRoot(at: resIdx)
+            switch targetDesc {
+            case .data(let tVal, let attrs):
+                if !attrs.contains(.configurable) && !attrs.contains(.writable) && !sameValue(curRes, tVal) {
+                    throw VMError.jsException("TypeError: 'get' on proxy: property '\(keyStr)' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value")
+                }
+            case .accessor(let tGet, _, let attrs):
+                if !attrs.contains(.configurable) && tGet.isUndefined && !curRes.isUndefined {
+                    throw VMError.jsException("TypeError: 'get' on proxy: property '\(keyStr)' is a non-configurable accessor property without a getter on the proxy target and the proxy did not return undefined")
+                }
+            }
+        }
+        return tempRoot(at: resIdx)
     }
 
-    func proxySet(proxy: JSValue, atomId: UInt32, value: JSValue, receiver: JSValue, strict: Bool) throws {
+    @discardableResult
+    func proxySet(proxy: JSValue, atomId: UInt32, value: JSValue, receiver: JSValue) throws -> Bool {
         let (target, handler) = try unpackProxy(proxy, trapOp: "set")
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         let valIdx = pushTempRoot(value)
         let recvIdx = pushTempRoot(receiver)
         defer { popTempRoots(to: mark) }
-        let trap = try getPropertyThrowing(tempRoot(at: hIdx), atomId: internAtom("set"))
-        if trap.isUndefined || trap.isNull {
-            try setProperty(tempRoot(at: mark), atomId: atomId, value: tempRoot(at: valIdx), strict: strict)
-            return
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "set") else {
+            let curT = tempRoot(at: mark)
+            if isProxyValue(curT) {
+                return try proxySet(proxy: curT, atomId: atomId, value: tempRoot(at: valIdx), receiver: tempRoot(at: recvIdx))
+            }
+            let keyStr = atomName(atomId)
+            if let td = try getOwnPropertyDescriptorInfo(curT, key: keyStr) {
+                switch td {
+                case .data(_, let attrs):
+                    if !attrs.contains(.writable) { return false }
+                case .accessor(_, let setter, _):
+                    if setter.isUndefined { return false }
+                }
+            } else if !(try isObjectExtensibleThrowing(curT)) {
+                return false
+            }
+            do {
+                try setProperty(tempRoot(at: mark), atomId: atomId, value: tempRoot(at: valIdx), strict: true)
+                return true
+            } catch VMError.jsException(let msg) where msg.hasPrefix("TypeError: Cannot assign") || msg.hasPrefix("TypeError: Cannot set property") || msg.hasPrefix("TypeError: Cannot add property") {
+                return false
+            }
         }
         let trapIdx = pushTempRoot(trap)
         let keyVal = try atomToJSPropertyKey(atomId)
         let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal, tempRoot(at: valIdx), tempRoot(at: recvIdx)])
-        if !isTruthy(res) && strict {
-            throw VMError.jsException("TypeError: 'set' on proxy returned falsish for property '\(atomName(atomId))'")
+        if !isTruthy(res) { return false }
+        let keyStr = atomName(atomId)
+        if let targetDesc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: keyStr) {
+            switch targetDesc {
+            case .data(let tVal, let attrs):
+                if !attrs.contains(.configurable) && !attrs.contains(.writable) && !sameValue(tempRoot(at: valIdx), tVal) {
+                    throw VMError.jsException("TypeError: 'set' on proxy: trap returned truish for property '\(keyStr)' which exists in the proxy target as a non-configurable and non-writable data property with a different value")
+                }
+            case .accessor(_, let tSet, let attrs):
+                if !attrs.contains(.configurable) && tSet.isUndefined {
+                    throw VMError.jsException("TypeError: 'set' on proxy: trap returned truish for property '\(keyStr)' which exists in the proxy target as a non-configurable and non-writable accessor property without a setter")
+                }
+            }
         }
+        return true
     }
 
     func proxyHas(proxy: JSValue, key: String) throws -> Bool {
@@ -2963,14 +3632,24 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        let trap = try getPropertyThrowing(tempRoot(at: hIdx), atomId: internAtom("has"))
-        if trap.isUndefined || trap.isNull {
-            return hasPropertyIn(tempRoot(at: mark), key: key)
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "has") else {
+            return try hasPropertyInThrowing(tempRoot(at: mark), key: key)
         }
         let trapIdx = pushTempRoot(trap)
         let keyVal = try atomToJSPropertyKey(internAtom(key))
         let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal])
-        return isTruthy(res)
+        let boolRes = isTruthy(res)
+        if !boolRes {
+            if let targetDesc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: key) {
+                if !descriptorAttrs(targetDesc).contains(.configurable) {
+                    throw VMError.jsException("TypeError: 'has' on proxy: trap returned falsish for property '\(key)' which exists in the proxy target as non-configurable")
+                }
+                if !(try isObjectExtensibleThrowing(tempRoot(at: mark))) {
+                    throw VMError.jsException("TypeError: 'has' on proxy: trap returned falsish for property '\(key)' but the proxy target is not extensible")
+                }
+            }
+        }
+        return boolRes
     }
 
     func proxyDeleteProperty(proxy: JSValue, atomId: UInt32) throws -> Bool {
@@ -2978,14 +3657,23 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        let trap = try getPropertyThrowing(tempRoot(at: hIdx), atomId: internAtom("deleteProperty"))
-        if trap.isUndefined || trap.isNull {
-            return deleteProperty(tempRoot(at: mark), atomId: atomId)
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "deleteProperty") else {
+            return try deletePropertyThrowing(tempRoot(at: mark), atomId: atomId)
         }
         let trapIdx = pushTempRoot(trap)
         let keyVal = try atomToJSPropertyKey(atomId)
         let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal])
-        return isTruthy(res)
+        if !isTruthy(res) { return false }
+        let keyStr = atomName(atomId)
+        if let targetDesc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: keyStr) {
+            if !descriptorAttrs(targetDesc).contains(.configurable) {
+                throw VMError.jsException("TypeError: 'deleteProperty' on proxy: trap returned truish for property '\(keyStr)' which is non-configurable in the proxy target")
+            }
+            if !(try isObjectExtensibleThrowing(tempRoot(at: mark))) {
+                throw VMError.jsException("TypeError: 'deleteProperty' on proxy: trap returned truish for property '\(keyStr)' but the proxy target is non-extensible")
+            }
+        }
+        return true
     }
 
     func proxyGetPrototypeOf(proxy: JSValue) throws -> JSValue {
@@ -2993,12 +3681,22 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        let trap = try getPropertyThrowing(tempRoot(at: hIdx), atomId: internAtom("getPrototypeOf"))
-        if trap.isUndefined || trap.isNull {
-            return getPrototypeOfValue(tempRoot(at: mark))
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "getPrototypeOf") else {
+            return try getPrototypeOfThrowing(tempRoot(at: mark))
         }
         let trapIdx = pushTempRoot(trap)
-        return try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark)])
+        let handlerProto = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark)])
+        guard handlerProto.isNull || handlerProto.isObject || handlerProto.isClosure else {
+            throw VMError.jsException("TypeError: 'getPrototypeOf' on proxy: trap returned neither object nor null")
+        }
+        let pIdx = pushTempRoot(handlerProto)
+        if !(try isObjectExtensibleThrowing(tempRoot(at: mark))) {
+            let targetProto = try getPrototypeOfThrowing(tempRoot(at: mark))
+            if !sameValue(tempRoot(at: pIdx), targetProto) {
+                throw VMError.jsException("TypeError: 'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype")
+            }
+        }
+        return tempRoot(at: pIdx)
     }
 
     func proxySetPrototypeOf(proxy: JSValue, proto: JSValue) throws -> Bool {
@@ -3007,16 +3705,62 @@ extension JSVM {
         let hIdx = pushTempRoot(handler)
         let pIdx = pushTempRoot(proto)
         defer { popTempRoots(to: mark) }
-        let trap = try getPropertyThrowing(tempRoot(at: hIdx), atomId: internAtom("setPrototypeOf"))
-        if trap.isUndefined || trap.isNull {
-            return setProtoChecked(tempRoot(at: mark), tempRoot(at: pIdx))
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "setPrototypeOf") else {
+            return try setPrototypeOfThrowing(tempRoot(at: mark), tempRoot(at: pIdx))
         }
         let trapIdx = pushTempRoot(trap)
         let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), tempRoot(at: pIdx)])
-        return isTruthy(res)
+        if !isTruthy(res) { return false }
+        if !(try isObjectExtensibleThrowing(tempRoot(at: mark))) {
+            let targetProto = try getPrototypeOfThrowing(tempRoot(at: mark))
+            if !sameValue(tempRoot(at: pIdx), targetProto) {
+                throw VMError.jsException("TypeError: 'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target")
+            }
+        }
+        return true
+    }
+
+    func proxyIsExtensible(proxy: JSValue) throws -> Bool {
+        let (target, handler) = try unpackProxy(proxy, trapOp: "isExtensible")
+        let mark = pushTempRoot(target)
+        let hIdx = pushTempRoot(handler)
+        defer { popTempRoots(to: mark) }
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "isExtensible") else {
+            return try isObjectExtensibleThrowing(tempRoot(at: mark))
+        }
+        let trapIdx = pushTempRoot(trap)
+        let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark)])
+        let boolRes = isTruthy(res)
+        let targetRes = try isObjectExtensibleThrowing(tempRoot(at: mark))
+        if boolRes != targetRes {
+            throw VMError.jsException("TypeError: 'isExtensible' on proxy: trap result does not reflect extensibility of proxy target")
+        }
+        return boolRes
+    }
+
+    func proxyPreventExtensions(proxy: JSValue) throws -> Bool {
+        let (target, handler) = try unpackProxy(proxy, trapOp: "preventExtensions")
+        let mark = pushTempRoot(target)
+        let hIdx = pushTempRoot(handler)
+        defer { popTempRoots(to: mark) }
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "preventExtensions") else {
+            return try preventObjectExtensionsThrowing(tempRoot(at: mark))
+        }
+        let trapIdx = pushTempRoot(trap)
+        let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark)])
+        let boolRes = isTruthy(res)
+        if boolRes {
+            if try isObjectExtensibleThrowing(tempRoot(at: mark)) {
+                throw VMError.jsException("TypeError: 'preventExtensions' on proxy: trap returned truish but the proxy target is extensible")
+            }
+        }
+        return boolRes
     }
 
     func proxyApply(proxy: JSValue, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+        guard isCallable(proxy) else {
+            throw VMError.jsException("TypeError: proxy is not a function")
+        }
         let (target, handler) = try unpackProxy(proxy, trapOp: "apply")
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
@@ -3024,8 +3768,7 @@ extension JSVM {
         var argRoots: [Int] = []
         for a in args { argRoots.append(pushTempRoot(a)) }
         defer { popTempRoots(to: mark) }
-        let trap = try getPropertyThrowing(tempRoot(at: hIdx), atomId: internAtom("apply"))
-        if trap.isUndefined || trap.isNull {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "apply") else {
             let argVals = argRoots.map { tempRoot(at: $0) }
             return try call(tempRoot(at: mark), thisVal: tempRoot(at: thisIdx), args: argVals)
         }
@@ -3038,19 +3781,21 @@ extension JSVM {
         return try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), tempRoot(at: thisIdx), tempRoot(at: arrIdx)])
     }
 
-    func proxyConstruct(proxy: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+    func proxyConstruct(proxy: JSValue, args: UnsafeBufferPointer<JSValue>, newTarget: JSValue? = nil) throws -> JSValue {
+        guard isConstructorValue(proxy) else {
+            throw VMError.jsException("TypeError: proxy is not a constructor")
+        }
         let (target, handler) = try unpackProxy(proxy, trapOp: "construct")
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
-        let pIdx = pushTempRoot(proxy)
+        let ntIdx = pushTempRoot(newTarget ?? proxy)
         var argRoots: [Int] = []
         for a in args { argRoots.append(pushTempRoot(a)) }
         defer { popTempRoots(to: mark) }
-        let trap = try getPropertyThrowing(tempRoot(at: hIdx), atomId: internAtom("construct"))
-        if trap.isUndefined || trap.isNull {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "construct") else {
             let argVals = argRoots.map { tempRoot(at: $0) }
             return try argVals.withUnsafeBufferPointer { buf in
-                try constructValue(tempRoot(at: mark), args: buf)
+                try constructValue(tempRoot(at: mark), args: buf, newTarget: tempRoot(at: ntIdx))
             }
         }
         let trapIdx = pushTempRoot(trap)
@@ -3059,7 +3804,7 @@ extension JSVM {
         for r in argRoots {
             try arrayPush(arrayVal: tempRoot(at: arrIdx), element: tempRoot(at: r))
         }
-        let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), tempRoot(at: arrIdx), tempRoot(at: pIdx)])
+        let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), tempRoot(at: arrIdx), tempRoot(at: ntIdx)])
         guard res.isObject || res.isClosure else {
             throw VMError.jsException("TypeError: 'construct' on proxy: trap returned non-object")
         }
@@ -3071,12 +3816,97 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        let trap = try getPropertyThrowing(tempRoot(at: hIdx), atomId: internAtom("ownKeys"))
-        if trap.isUndefined || trap.isNull {
-            return try ownPropertyNamesArray(tempRoot(at: mark), onlyEnumerable: false)
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "ownKeys") else {
+            let curT = tempRoot(at: mark)
+            if isProxyValue(curT) {
+                return try proxyOwnKeys(proxy: curT)
+            }
+            let names = try ownPropertyNamesArray(curT, onlyEnumerable: false)
+            let namesIdx = pushTempRoot(names)
+            let syms = try ownPropertySymbolsArray(tempRoot(at: mark))
+            let symsIdx = pushTempRoot(syms)
+            let slen = getArrayLikeLength(syms)
+            for i in 0..<slen {
+                let s = getIndexedElement(tempRoot(at: symsIdx), index: i)
+                try arrayPush(arrayVal: tempRoot(at: namesIdx), element: s)
+            }
+            return tempRoot(at: namesIdx)
         }
         let trapIdx = pushTempRoot(trap)
-        return try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark)])
+        let trapResObj = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark)])
+        guard trapResObj.isObject || trapResObj.isClosure else {
+            throw VMError.jsException("TypeError: 'ownKeys' on proxy: trap result is not an object")
+        }
+        let trIdx = pushTempRoot(trapResObj)
+        let len = try getArrayLikeLengthThrowing(tempRoot(at: trIdx))
+        let outArr = try allocArray(capacity: len, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+        let outIdx = pushTempRoot(outArr)
+        var trapKeySet = Set<String>()
+        trapKeySet.reserveCapacity(len)
+        for i in 0..<len {
+            let el = try getPropertyThrowing(tempRoot(at: trIdx), atomId: internAtom(String(i)))
+            let isStr = el.isString && !isSymbolValue(el)
+            let isSym = isSymbolValue(el)
+            guard isStr || isSym else {
+                throw VMError.jsException("TypeError: 'ownKeys' on proxy: trap returned non-string/non-symbol key")
+            }
+            let keyStr = try toPropertyKey(el)
+            if !trapKeySet.insert(keyStr).inserted {
+                throw VMError.jsException("TypeError: 'ownKeys' on proxy: trap returned duplicate entries")
+            }
+            try arrayPush(arrayVal: tempRoot(at: outIdx), element: el)
+        }
+
+        let extensibleTarget = try isObjectExtensibleThrowing(tempRoot(at: mark))
+        // Collect target own keys (string + symbol)
+        let tNames = try ownPropertyNamesArray(tempRoot(at: mark), onlyEnumerable: false)
+        let tNamesIdx = pushTempRoot(tNames)
+        let tSyms = try ownPropertySymbolsArray(tempRoot(at: mark))
+        let tSymsIdx = pushTempRoot(tSyms)
+        var targetKeys: [String] = []
+        let tnLen = getArrayLikeLength(tempRoot(at: tNamesIdx))
+        for i in 0..<tnLen {
+            let k = getIndexedElement(tempRoot(at: tNamesIdx), index: i)
+            if let ks = readString(k) { targetKeys.append(ks) }
+        }
+        let tsLen = getArrayLikeLength(tempRoot(at: tSymsIdx))
+        for i in 0..<tsLen {
+            let k = getIndexedElement(tempRoot(at: tSymsIdx), index: i)
+            targetKeys.append(try toPropertyKey(k))
+        }
+
+        var targetNonConfig: [String] = []
+        var targetConfig: [String] = []
+        for tk in targetKeys {
+            if let desc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: tk) {
+                if descriptorAttrs(desc).contains(.configurable) {
+                    targetConfig.append(tk)
+                } else {
+                    targetNonConfig.append(tk)
+                }
+            }
+        }
+        if extensibleTarget && targetNonConfig.isEmpty {
+            return tempRoot(at: outIdx)
+        }
+        var unchecked = trapKeySet
+        for nk in targetNonConfig {
+            if unchecked.remove(nk) == nil {
+                throw VMError.jsException("TypeError: 'ownKeys' on proxy: trap result did not include non-configurable key '\(nk)'")
+            }
+        }
+        if extensibleTarget {
+            return tempRoot(at: outIdx)
+        }
+        for ck in targetConfig {
+            if unchecked.remove(ck) == nil {
+                throw VMError.jsException("TypeError: 'ownKeys' on proxy: trap result did not include key '\(ck)' of non-extensible target")
+            }
+        }
+        if !unchecked.isEmpty {
+            throw VMError.jsException("TypeError: 'ownKeys' on proxy: trap returned extra keys but proxy target is non-extensible")
+        }
+        return tempRoot(at: outIdx)
     }
 
     func proxyGetOwnPropertyDescriptor(proxy: JSValue, key: String) throws -> OwnPropertyInfo? {
@@ -3084,21 +3914,182 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
-        let trap = try getPropertyThrowing(tempRoot(at: hIdx), atomId: internAtom("getOwnPropertyDescriptor"))
-        if trap.isUndefined || trap.isNull {
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "getOwnPropertyDescriptor") else {
             return try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: key)
         }
         let trapIdx = pushTempRoot(trap)
         let keyVal = try atomToJSPropertyKey(internAtom(key))
         let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal])
-        if res.isUndefined { return nil }
+        guard res.isUndefined || res.isObject || res.isClosure else {
+            throw VMError.jsException("TypeError: 'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined")
+        }
         let rIdx = pushTempRoot(res)
-        let val = try getPropertyThrowing(tempRoot(at: rIdx), atomId: internAtom("value"))
+        let targetDesc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: key)
+        if tempRoot(at: rIdx).isUndefined {
+            if let td = targetDesc {
+                if !descriptorAttrs(td).contains(.configurable) {
+                    throw VMError.jsException("TypeError: 'getOwnPropertyDescriptor' on proxy: trap returned undefined for property '\(key)' which is non-configurable in the proxy target")
+                }
+                if !(try isObjectExtensibleThrowing(tempRoot(at: mark))) {
+                    throw VMError.jsException("TypeError: 'getOwnPropertyDescriptor' on proxy: trap returned undefined for property '\(key)' which exists in the non-extensible proxy target")
+                }
+            }
+            return nil
+        }
+
+        // Parse and validate ToPropertyDescriptor(trapResultObj)
+        let extensibleTarget = try isObjectExtensibleThrowing(tempRoot(at: mark))
+        let hasEnum = try hasPropertyInThrowing(tempRoot(at: rIdx), key: "enumerable")
+        let reqEnum = hasEnum ? isTruthy(try getPropertyThrowing(tempRoot(at: rIdx), atomId: internAtom("enumerable"))) : false
+        let hasConfig = try hasPropertyInThrowing(tempRoot(at: rIdx), key: "configurable")
+        let reqConfig = hasConfig ? isTruthy(try getPropertyThrowing(tempRoot(at: rIdx), atomId: internAtom("configurable"))) : false
+        let hasVal = try hasPropertyInThrowing(tempRoot(at: rIdx), key: "value")
+        let valVal = hasVal ? try getPropertyThrowing(tempRoot(at: rIdx), atomId: internAtom("value")) : .undefined
+        let valIdx = pushTempRoot(valVal)
+        let hasW = try hasPropertyInThrowing(tempRoot(at: rIdx), key: "writable")
+        let reqW = hasW ? isTruthy(try getPropertyThrowing(tempRoot(at: rIdx), atomId: internAtom("writable"))) : false
+        let hasG = try hasPropertyInThrowing(tempRoot(at: rIdx), key: "get")
+        let getVal = hasG ? try getPropertyThrowing(tempRoot(at: rIdx), atomId: internAtom("get")) : .undefined
+        let getIdx = pushTempRoot(getVal)
+        if hasG && !tempRoot(at: getIdx).isUndefined && !isCallable(tempRoot(at: getIdx)) {
+            throw VMError.jsException("TypeError: Getter must be a function")
+        }
+        let hasS = try hasPropertyInThrowing(tempRoot(at: rIdx), key: "set")
+        let setVal = hasS ? try getPropertyThrowing(tempRoot(at: rIdx), atomId: internAtom("set")) : .undefined
+        let setIdx = pushTempRoot(setVal)
+        if hasS && !tempRoot(at: setIdx).isUndefined && !isCallable(tempRoot(at: setIdx)) {
+            throw VMError.jsException("TypeError: Setter must be a function")
+        }
+        if (hasG || hasS) && (hasVal || hasW) {
+            throw VMError.jsException("TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+        }
+
+        let isAccessor = hasG || hasS
         var attrs: PropAttrs = []
-        if isTruthy(try getPropertyThrowing(tempRoot(at: rIdx), atomId: internAtom("writable"))) { attrs.insert(.writable) }
-        if isTruthy(try getPropertyThrowing(tempRoot(at: rIdx), atomId: internAtom("enumerable"))) { attrs.insert(.enumerable) }
-        if isTruthy(try getPropertyThrowing(tempRoot(at: rIdx), atomId: internAtom("configurable"))) { attrs.insert(.configurable) }
-        return .data(value: val, attrs: attrs)
+        if reqEnum { attrs.insert(.enumerable) }
+        if reqConfig { attrs.insert(.configurable) }
+        if !isAccessor && reqW { attrs.insert(.writable) }
+
+        // CompletePropertyDescriptor compatibility check
+        let compat = isCompatibleDescriptor(
+            extensible: extensibleTarget,
+            hasValue: !isAccessor, newValue: tempRoot(at: valIdx),
+            hasWritable: !isAccessor, newWritable: reqW,
+            hasGet: isAccessor, newGet: tempRoot(at: getIdx),
+            hasSet: isAccessor, newSet: tempRoot(at: setIdx),
+            hasEnum: true, newEnum: reqEnum,
+            hasConfig: true, newConfig: reqConfig,
+            current: targetDesc
+        )
+        if !compat {
+            throw VMError.jsException("TypeError: 'getOwnPropertyDescriptor' on proxy: trap reported incompatibility with target for property '\(key)'")
+        }
+        if !reqConfig {
+            guard let td = targetDesc else {
+                throw VMError.jsException("TypeError: 'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for property '\(key)' which is either non-existent or configurable in the proxy target")
+            }
+            if descriptorAttrs(td).contains(.configurable) {
+                throw VMError.jsException("TypeError: 'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for property '\(key)' which is configurable in the proxy target")
+            }
+            if !isAccessor && !reqW {
+                if case .data(_, let tdAttrs) = td, tdAttrs.contains(.writable) {
+                    throw VMError.jsException("TypeError: 'getOwnPropertyDescriptor' on proxy: trap reported non-writability for property '\(key)' which is writable in the proxy target")
+                }
+            }
+        }
+        if isAccessor {
+            return .accessor(get: tempRoot(at: getIdx), set: tempRoot(at: setIdx), attrs: attrs)
+        }
+        return .data(value: tempRoot(at: valIdx), attrs: attrs)
+    }
+
+    func proxyDefineProperty(proxy: JSValue, key: String, desc: JSValue, throwOnReject: Bool) throws -> Bool {
+        let (target, handler) = try unpackProxy(proxy, trapOp: "defineProperty")
+        let mark = pushTempRoot(target)
+        let hIdx = pushTempRoot(handler)
+        let dIdx = pushTempRoot(desc)
+        defer { popTempRoots(to: mark) }
+        guard let trap = try getProxyTrap(tempRoot(at: hIdx), name: "defineProperty") else {
+            return try definePropertyWithDescriptor(target: tempRoot(at: mark), key: key, desc: tempRoot(at: dIdx), throwOnReject: throwOnReject)
+        }
+        let trapIdx = pushTempRoot(trap)
+
+        // Parse ToPropertyDescriptor(desc) and build normalized FromPropertyDescriptor object
+        let hasEnum = try hasPropertyInThrowing(tempRoot(at: dIdx), key: "enumerable")
+        let reqEnum = hasEnum ? isTruthy(try getPropertyThrowing(tempRoot(at: dIdx), atomId: internAtom("enumerable"))) : false
+        let hasConfig = try hasPropertyInThrowing(tempRoot(at: dIdx), key: "configurable")
+        let reqConfig = hasConfig ? isTruthy(try getPropertyThrowing(tempRoot(at: dIdx), atomId: internAtom("configurable"))) : false
+        let hasVal = try hasPropertyInThrowing(tempRoot(at: dIdx), key: "value")
+        let valVal = hasVal ? try getPropertyThrowing(tempRoot(at: dIdx), atomId: internAtom("value")) : .undefined
+        let valIdx = pushTempRoot(valVal)
+        let hasW = try hasPropertyInThrowing(tempRoot(at: dIdx), key: "writable")
+        let reqW = hasW ? isTruthy(try getPropertyThrowing(tempRoot(at: dIdx), atomId: internAtom("writable"))) : false
+        let hasG = try hasPropertyInThrowing(tempRoot(at: dIdx), key: "get")
+        let getVal = hasG ? try getPropertyThrowing(tempRoot(at: dIdx), atomId: internAtom("get")) : .undefined
+        let getIdx = pushTempRoot(getVal)
+        if hasG && !tempRoot(at: getIdx).isUndefined && !isCallable(tempRoot(at: getIdx)) {
+            throw VMError.jsException("TypeError: Getter must be a function")
+        }
+        let hasS = try hasPropertyInThrowing(tempRoot(at: dIdx), key: "set")
+        let setVal = hasS ? try getPropertyThrowing(tempRoot(at: dIdx), atomId: internAtom("set")) : .undefined
+        let setIdx = pushTempRoot(setVal)
+        if hasS && !tempRoot(at: setIdx).isUndefined && !isCallable(tempRoot(at: setIdx)) {
+            throw VMError.jsException("TypeError: Setter must be a function")
+        }
+        if (hasG || hasS) && (hasVal || hasW) {
+            throw VMError.jsException("TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+        }
+
+        let normDescPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
+        let normIdx = pushTempRoot(.object(normDescPtr))
+        if hasVal { try setProperty(tempRoot(at: normIdx), atomId: internAtom("value"), value: tempRoot(at: valIdx)) }
+        if hasW { try setProperty(tempRoot(at: normIdx), atomId: internAtom("writable"), value: .bool(reqW)) }
+        if hasG { try setProperty(tempRoot(at: normIdx), atomId: internAtom("get"), value: tempRoot(at: getIdx)) }
+        if hasS { try setProperty(tempRoot(at: normIdx), atomId: internAtom("set"), value: tempRoot(at: setIdx)) }
+        if hasEnum { try setProperty(tempRoot(at: normIdx), atomId: internAtom("enumerable"), value: .bool(reqEnum)) }
+        if hasConfig { try setProperty(tempRoot(at: normIdx), atomId: internAtom("configurable"), value: .bool(reqConfig)) }
+
+        let keyVal = try atomToJSPropertyKey(internAtom(key))
+        let res = try call(tempRoot(at: trapIdx), thisVal: tempRoot(at: hIdx), args: [tempRoot(at: mark), keyVal, tempRoot(at: normIdx)])
+        if !isTruthy(res) {
+            if throwOnReject {
+                throw VMError.jsException("TypeError: 'defineProperty' on proxy: trap returned falsish for property '\(key)'")
+            }
+            return false
+        }
+
+        let targetDesc = try getOwnPropertyDescriptorInfo(tempRoot(at: mark), key: key)
+        let extensibleTarget = try isObjectExtensibleThrowing(tempRoot(at: mark))
+        let settingConfigFalse = hasConfig && !reqConfig
+        if targetDesc == nil {
+            if !extensibleTarget {
+                throw VMError.jsException("TypeError: 'defineProperty' on proxy: trap returned truish for adding property '\(key)' to the non-extensible proxy target")
+            }
+            if settingConfigFalse {
+                throw VMError.jsException("TypeError: 'defineProperty' on proxy: trap returned truish for defining non-configurable property '\(key)' which is non-existent in the proxy target")
+            }
+        } else if let td = targetDesc {
+            let compat = isCompatibleDescriptor(
+                extensible: extensibleTarget,
+                hasValue: hasVal, newValue: tempRoot(at: valIdx),
+                hasWritable: hasW, newWritable: reqW,
+                hasGet: hasG, newGet: tempRoot(at: getIdx),
+                hasSet: hasS, newSet: tempRoot(at: setIdx),
+                hasEnum: hasEnum, newEnum: reqEnum,
+                hasConfig: hasConfig, newConfig: reqConfig,
+                current: td
+            )
+            if !compat {
+                throw VMError.jsException("TypeError: 'defineProperty' on proxy: trap returned truish for defining property '\(key)' incompatible with proxy target")
+            }
+            if settingConfigFalse && descriptorAttrs(td).contains(.configurable) {
+                throw VMError.jsException("TypeError: 'defineProperty' on proxy: trap returned truish for defining non-configurable property '\(key)' which is configurable in the proxy target")
+            }
+            if case .data(_, let tdAttrs) = td, !tdAttrs.contains(.configurable) && tdAttrs.contains(.writable) && hasW && !reqW {
+                throw VMError.jsException("TypeError: 'defineProperty' on proxy: trap returned truish for defining non-writable property '\(key)' which is non-configurable and writable in the proxy target")
+            }
+        }
+        return true
     }
 
     func allocProxy(target: JSValue, handler: JSValue) throws -> JSValue {
@@ -3106,6 +4097,9 @@ extension JSVM {
               target.asPtr != nil, handler.asPtr != nil else {
             throw VMError.jsException("TypeError: Cannot create proxy with a non-object as target or handler")
         }
+        var aux: UInt16 = 0
+        if isCallable(target) { aux |= UInt16(CH_PROXY_CALLABLE) }
+        if isConstructorValue(target) { aux |= UInt16(CH_PROXY_CONSTRUCTABLE) }
         let mark = pushTempRoot(target)
         let hIdx = pushTempRoot(handler)
         defer { popTempRoots(to: mark) }
@@ -3119,7 +4113,7 @@ extension JSVM {
         cell.pointee.header = ChCellHeader(
             kind: UInt8(CH_CELL_PROXY),
             flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
-            aux: 0,
+            aux: aux,
             extra: 0
         )
         cell.pointee.target = movedT.raw
@@ -3143,13 +4137,17 @@ extension JSVM {
             let proxy = try vm.allocProxy(target: target, handler: handler)
             let mark = vm.pushTempRoot(proxy)
             defer { vm.popTempRoots(to: mark) }
-            let pRoot = vm.pinRoot(vm.tempRoot(at: mark))
+            var pRootOpt: HostRoot? = vm.pinRoot(vm.tempRoot(at: mark))
             let revokeFn = try vm.registerNativeFunction({ vm2, _, _ in
-                let p = vm2.getRoot(pRoot)
-                if let ptr = p.asPtr, !ptr.isNull {
-                    let cell = vm2.heap.rawPtr(ptr).assumingMemoryBound(to: ChProxyCell.self)
-                    cell.pointee.target = 0
-                    cell.pointee.handler = 0
+                if let pRoot = pRootOpt {
+                    let p = vm2.getRoot(pRoot)
+                    if let ptr = p.asPtr, !ptr.isNull {
+                        let cell = vm2.heap.rawPtr(ptr).assumingMemoryBound(to: ChProxyCell.self)
+                        cell.pointee.target = 0
+                        cell.pointee.handler = 0
+                    }
+                    vm2.unpinRoot(pRoot)
+                    pRootOpt = nil
                 }
                 return .undefined
             }, name: "", length: 0)
