@@ -92,7 +92,8 @@ public struct BytecodeModule: Sendable {
                 }
             case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
                  UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_INC_REG.rawValue),
-                 UInt32(CH_OP_RET.rawValue), UInt32(CH_OP_THROW.rawValue):
+                 UInt32(CH_OP_RET.rawValue), UInt32(CH_OP_THROW.rawValue),
+                 UInt32(CH_OP_LOAD_ARGUMENTS.rawValue):
                 try checkReg(a)
             case UInt32(CH_OP_LOAD_STR.rawValue):
                 try checkReg(a)

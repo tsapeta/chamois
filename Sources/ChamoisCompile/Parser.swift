@@ -414,10 +414,10 @@ public struct Parser {
     private mutating func parseArrowBody(params: [String]) throws -> Expr {
         if current.kind == .lBrace {
             let body = try parseBlock()
-            return .functionExpr(name: nil, params: params, body: body)
+            return .functionExpr(name: nil, params: params, body: body, isArrow: true)
         } else {
             let expr = try parseAssignment()
-            return .functionExpr(name: nil, params: params, body: [.returnStmt(expr)])
+            return .functionExpr(name: nil, params: params, body: [.returnStmt(expr)], isArrow: true)
         }
     }
 

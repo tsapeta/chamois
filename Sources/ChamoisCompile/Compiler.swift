@@ -218,7 +218,7 @@ public final class JSCompiler {
                 args.forEach { scanExpr($0, inNested: inNested) }
             case .superCall(let args):
                 args.forEach { scanExpr($0, inNested: inNested) }
-            case .functionExpr(_, _, let body):
+            case .functionExpr(_, _, let body, _):
                 body.forEach { scanStmt($0, inNested: true) }
             default:
                 break
@@ -281,12 +281,70 @@ public final class JSCompiler {
         return nestedIdents.intersection(mutatedIdents)
     }
 
+    private static func usesArguments(in stmts: [Stmt]) -> Bool {
+        func scanExpr(_ e: Expr) -> Bool {
+            switch e {
+            case .identifier(let s): return s == "arguments"
+            case .array(let xs): return xs.contains(where: scanExpr)
+            case .object(let ps): return ps.contains(where: { scanExpr($0.1) })
+            case .unary(_, let x): return scanExpr(x)
+            case .binary(_, let l, let r): return scanExpr(l) || scanExpr(r)
+            case .ternary(let c, let t, let f): return scanExpr(c) || scanExpr(t) || scanExpr(f)
+            case .assign(let l, _, let r): return scanExpr(l) || scanExpr(r)
+            case .update(_, _, let t): return scanExpr(t)
+            case .member(let o, _): return scanExpr(o)
+            case .index(let o, let k): return scanExpr(o) || scanExpr(k)
+            case .sequence(let es): return es.contains(where: scanExpr)
+            case .call(let c, let args), .newExpr(let c, let args):
+                return scanExpr(c) || args.contains(where: scanExpr)
+            case .superCall(let args): return args.contains(where: scanExpr)
+            case .functionExpr(_, _, let body, let isArrow):
+                return isArrow ? body.contains(where: scanStmt) : false
+            default:
+                return false
+            }
+        }
+        func scanStmt(_ s: Stmt) -> Bool {
+            switch s {
+            case .expr(let e): return scanExpr(e)
+            case .varDecl(_, let initE): return initE.map(scanExpr) ?? false
+            case .block(let bs), .seq(let bs): return bs.contains(where: scanStmt)
+            case .ifStmt(let c, let t, let e):
+                return scanExpr(c) || scanStmt(t) || (e.map(scanStmt) ?? false)
+            case .whileStmt(let c, let b): return scanExpr(c) || scanStmt(b)
+            case .doWhileStmt(let b, let c): return scanStmt(b) || scanExpr(c)
+            case .switchStmt(let d, let cases):
+                if scanExpr(d) { return true }
+                for c in cases {
+                    if let t = c.test, scanExpr(t) { return true }
+                    if c.body.contains(where: scanStmt) { return true }
+                }
+                return false
+            case .forStmt(let i, let c, let u, let b):
+                return (i.map(scanStmt) ?? false) || (c.map(scanExpr) ?? false) || (u.map(scanExpr) ?? false) || scanStmt(b)
+            case .forInStmt(_, let target, let iterable, let b),
+                 .forOfStmt(_, let target, let iterable, let b):
+                return scanExpr(target) || scanExpr(iterable) || scanStmt(b)
+            case .returnStmt(let e): return e.map(scanExpr) ?? false
+            case .throwStmt(let e): return scanExpr(e)
+            case .tryCatch(let tb, _, let cb, let fb):
+                return tb.contains(where: scanStmt) || (cb?.contains(where: scanStmt) ?? false) || (fb?.contains(where: scanStmt) ?? false)
+            case .classDecl(_, let superClass, _, _):
+                return superClass.map(scanExpr) ?? false
+            case .funcDecl, .breakStmt, .continueStmt:
+                return false
+            }
+        }
+        return stmts.contains(where: scanStmt)
+    }
+
     private func compileFunction(
         name: String,
         params: [String],
         body: [Stmt],
         parent: FuncBuilder?,
         isTopLevel: Bool,
+        isArrow: Bool = false,
         derivedClassName: String? = nil,
         superClassExpr: Expr? = nil
     ) throws -> Int {
@@ -307,6 +365,12 @@ public final class JSCompiler {
             let r = try fb.allocReg()
             let boxed = captured.contains(p)
             fb.locals.append(.init(name: p, reg: r, isBoxed: boxed, depth: 0))
+        }
+        if !isTopLevel && !isArrow && !params.contains("arguments") && Self.usesArguments(in: body) {
+            let ar = try fb.allocReg()
+            fb.emit(Insn.abx(CH_OP_LOAD_ARGUMENTS, a: ar, bx: 0xFFFF))
+            let boxed = captured.contains("arguments")
+            fb.locals.append(.init(name: "arguments", reg: ar, isBoxed: boxed, depth: 0))
         }
         if derivedClassName != nil {
             let tr = try fb.allocReg()
@@ -701,14 +765,16 @@ public final class JSCompiler {
             let ctorReg = try fb.allocReg()
             try emitNewClosure(fnId: ctorFnId, into: ctorReg, fb: fb)
 
-            // Build prototype object
+            // Build prototype object (allocate directly in old gen via closure's default prototype)
             let protoReg = try fb.allocReg()
-            fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: protoReg, b: UInt8(min(max(methods.count, 4), 32))))
+            let protoAtom = internAtom("prototype")
+            let icGP = fb.allocIC()
+            fb.emit(Insn.abc(CH_OP_GET_PROP, a: protoReg, b: ctorReg))
+            fb.emit(Insn.propExt(atomId: protoAtom, icIdx: icGP))
             if let superClass {
                 let superCtorReg = try fb.allocReg()
                 let superProtoReg = try fb.allocReg()
                 try emitExpr(superClass, into: superCtorReg, fb: fb)
-                let protoAtom = internAtom("prototype")
                 let icSP = fb.allocIC()
                 fb.emit(Insn.abc(CH_OP_GET_PROP, a: superProtoReg, b: superCtorReg))
                 fb.emit(Insn.propExt(atomId: protoAtom, icIdx: icSP))
@@ -725,11 +791,6 @@ public final class JSCompiler {
                 fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
                 fb.nextReg -= 1
             }
-
-            let protoAtom = internAtom("prototype")
-            let icP = fb.allocIC()
-            fb.emit(Insn.abc(CH_OP_SET_PROP, a: ctorReg, b: protoReg))
-            fb.emit(Insn.propExt(atomId: protoAtom, icIdx: icP))
 
             if fb.isTopLevel && fb.scopeDepth == 0 {
                 let atom = internAtom(name)
@@ -1255,13 +1316,14 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_CONSTRUCT, a: dst, b: base, c: UInt8(args.count)))
             fb.nextReg = savedReg
 
-        case .functionExpr(let name, let params, let body):
+        case .functionExpr(let name, let params, let body, let isArrow):
             let fnId = try compileFunction(
                 name: name ?? "<anonymous>",
                 params: params,
                 body: body,
                 parent: fb,
-                isTopLevel: false
+                isTopLevel: false,
+                isArrow: isArrow
             )
             try emitNewClosure(fnId: fnId, into: dst, fb: fb)
         }

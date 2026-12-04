@@ -42,7 +42,7 @@ public indirect enum Expr: Sendable {
     case call(Expr, [Expr])
     case newExpr(Expr, [Expr])
     case superCall([Expr])
-    case functionExpr(name: String?, params: [String], body: [Stmt])
+    case functionExpr(name: String?, params: [String], body: [Stmt], isArrow: Bool = false)
 }
 
 public struct ClassMethod: Sendable {

@@ -3,6 +3,13 @@ import ChamoisCore
 import Foundation
 
 extension JSVM {
+    static let symPrefix = "\u{E000}@@"
+    static let symToStringTag = "\u{E000}@@toStringTag"
+    static let symIterator = "\u{E000}@@iterator"
+    static let symToPrimitive = "\u{E000}@@toPrimitive"
+    static let symPrim = "\u{E000}@@prim"
+    static let symRawJSON = "\u{E000}@@rawJSON"
+
     /// Convert any JS value to a Swift Bool using JS ToBoolean semantics.
     @inline(__always)
     func isTruthy(_ val: JSValue) -> Bool {
@@ -76,10 +83,10 @@ extension JSVM {
 
     func installBuiltins() throws {
         // 0. Core global constants & functions
-        try setGlobal("Infinity", .number(.infinity))
-        try setGlobal("NaN", .nan)
-        try setGlobal("undefined", .undefined)
-        try setGlobal("globalThis", .object(globalObject))
+        try defineBuiltin(.object(globalObject), name: "Infinity", value: .number(.infinity), attrs: .builtinConst)
+        try defineBuiltin(.object(globalObject), name: "NaN", value: .nan, attrs: .builtinConst)
+        try defineBuiltin(.object(globalObject), name: "undefined", value: .undefined, attrs: .builtinConst)
+        try defineBuiltin(.object(globalObject), name: "globalThis", value: .object(globalObject), attrs: .builtinMethod)
 
         try setGlobal("isNaN", try registerNativeFunction { vm, _, args in
             .bool((args.isEmpty ? Double.nan : vm.toNumber(args[0])).isNaN)
@@ -148,8 +155,7 @@ extension JSVM {
         })
         let fnCtor = try registerNativeFunction({ _, _, _ in
             throw VMError.jsException("EvalError: Dynamic Function constructor is not supported in zero-JIT mode")
-        }, isConstructor: true, prototype: functionProto)
-        try setProperty(fnCtor, atomId: internAtom("name"), value: try allocString("Function", oldGen: true))
+        }, name: "Function", length: 1, isConstructor: true, prototype: functionProto)
         try setProperty(fnProtoVal, atomId: internAtom("constructor"), value: fnCtor)
         try setGlobal("Function", fnCtor)
 
@@ -178,8 +184,7 @@ extension JSVM {
             let ctor = try registerNativeFunction({ vm, _, args in
                 let msg = (args.isEmpty || args[0].isUndefined) ? "" : try vm.toJSString(args[0])
                 return try vm.makeError(name: name, message: msg)
-            }, isConstructor: true, prototype: protoPtr)
-            try setProperty(ctor, atomId: internAtom("name"), value: try allocString(name, oldGen: true))
+            }, name: name, length: 1, isConstructor: true, prototype: protoPtr)
             try setProperty(protoVal, atomId: internAtom("name"), value: try allocString(name, oldGen: true))
             try setProperty(protoVal, atomId: internAtom("message"), value: try allocString("", oldGen: true))
             try setProperty(protoVal, atomId: internAtom("constructor"), value: ctor)
@@ -194,83 +199,100 @@ extension JSVM {
             try installErrorType(subName, protoPtr: subProto)
         }
 
-        // 3. Math namespace (full ES2024 constants & functions)
+        // 3. Math namespace (full ES2024 constants & functions with spec descriptor attributes)
         let mathPtr = try allocObjectCell(inlineCap: 48, proto: objectProto, oldGen: true)
         let mathObj = JSValue.object(mathPtr)
-        try setProperty(mathObj, atomId: internAtom("E"), value: .number(M_E))
-        try setProperty(mathObj, atomId: internAtom("LN2"), value: .number(M_LN2))
-        try setProperty(mathObj, atomId: internAtom("LN10"), value: .number(M_LN10))
-        try setProperty(mathObj, atomId: internAtom("LOG2E"), value: .number(M_LOG2E))
-        try setProperty(mathObj, atomId: internAtom("LOG10E"), value: .number(M_LOG10E))
-        try setProperty(mathObj, atomId: internAtom("PI"), value: .number(.pi))
-        try setProperty(mathObj, atomId: internAtom("SQRT1_2"), value: .number(0.5.squareRoot()))
-        try setProperty(mathObj, atomId: internAtom("SQRT2"), value: .number(2.0.squareRoot()))
+        try defineBuiltin(mathObj, name: "E", value: .number(M_E), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "LN2", value: .number(M_LN2), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "LN10", value: .number(M_LN10), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "LOG2E", value: .number(M_LOG2E), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "LOG10E", value: .number(M_LOG10E), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "PI", value: .number(.pi), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "SQRT1_2", value: .number(0.5.squareRoot()), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "SQRT2", value: .number(2.0.squareRoot()), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: JSVM.symToStringTag, value: try allocString("Math", oldGen: true), attrs: .builtinMeta)
 
-        try setProperty(mathObj, atomId: internAtom("abs"), value: try registerNativeFunction { vm, _, args in
+        func addMathFn(_ name: String, length: Int, _ fn: @escaping NativeFunction) throws {
+            let f = try registerNativeFunction(fn, name: name, length: length)
+            try defineBuiltin(mathObj, name: name, value: f, attrs: .builtinMethod)
+        }
+
+        try addMathFn("abs", length: 1) { vm, _, args in
             .number(fabs(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("acos"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("acos", length: 1) { vm, _, args in
             .number(acos(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("acosh"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("acosh", length: 1) { vm, _, args in
             .number(acosh(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("asin"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("asin", length: 1) { vm, _, args in
             .number(asin(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("asinh"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("asinh", length: 1) { vm, _, args in
             .number(asinh(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("atan"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("atan", length: 1) { vm, _, args in
             .number(atan(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("atanh"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("atanh", length: 1) { vm, _, args in
             .number(atanh(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("atan2"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("atan2", length: 2) { vm, _, args in
             let y = args.count > 0 ? vm.toNumber(args[0]) : .nan
             let x = args.count > 1 ? vm.toNumber(args[1]) : .nan
             return .number(atan2(y, x))
-        })
-        try setProperty(mathObj, atomId: internAtom("cbrt"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("cbrt", length: 1) { vm, _, args in
             .number(cbrt(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("ceil"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("ceil", length: 1) { vm, _, args in
             .number(ceil(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("clz32"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("clz32", length: 1) { vm, _, args in
             let x = args.isEmpty ? 0.0 : vm.toNumber(args[0])
             let u = UInt32(bitPattern: ch_f64_to_i32(x))
             return .number(Double(u.leadingZeroBitCount))
-        })
-        try setProperty(mathObj, atomId: internAtom("cos"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("cos", length: 1) { vm, _, args in
             .number(cos(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("cosh"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("cosh", length: 1) { vm, _, args in
             .number(cosh(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("exp"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("exp", length: 1) { vm, _, args in
             .number(exp(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("expm1"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("expm1", length: 1) { vm, _, args in
             .number(expm1(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("floor"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("floor", length: 1) { vm, _, args in
             .number(floor(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("fround"), value: try registerNativeFunction { vm, _, args in
-            let x = args.isEmpty ? .nan : vm.toNumber(args[0])
+        }
+        try addMathFn("fround", length: 1) { vm, _, args in
+            let x = args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])
             return .number(Double(Float(x)))
-        })
-        try setProperty(mathObj, atomId: internAtom("hypot"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("f16round", length: 1) { vm, _, args in
+            let x = args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])
+            #if arch(arm64)
+            return .number(Double(Float16(x)))
+            #else
+            return .number(Double(Float(x)))
+            #endif
+        }
+        try addMathFn("hypot", length: 2) { vm, _, args in
             if args.isEmpty { return .number(0.0) }
+            let mark = vm.tempRoots.count
+            for a in args { _ = vm.pushTempRoot(a) }
+            defer { vm.popTempRoots(to: mark) }
             var vals: [Double] = []
             vals.reserveCapacity(args.count)
             var hasInf = false
             var hasNaN = false
             var maxAbs = 0.0
-            for a in args {
-                let n = vm.toNumber(a)
+            for i in 0..<args.count {
+                let n = try vm.toNumberThrowing(vm.tempRoot(at: mark + i))
                 if n.isInfinite { hasInf = true }
                 else if n.isNaN { hasNaN = true }
                 else {
@@ -293,29 +315,32 @@ extension JSVM {
                 sum = t
             }
             return .number(maxAbs * sqrt(sum))
-        })
-        try setProperty(mathObj, atomId: internAtom("imul"), value: try registerNativeFunction { vm, _, args in
-            let a = args.count > 0 ? ch_f64_to_i32(vm.toNumber(args[0])) : 0
-            let b = args.count > 1 ? ch_f64_to_i32(vm.toNumber(args[1])) : 0
+        }
+        try addMathFn("imul", length: 2) { vm, _, args in
+            let a = args.count > 0 ? ch_f64_to_i32(try vm.toNumberThrowing(args[0])) : 0
+            let b = args.count > 1 ? ch_f64_to_i32(try vm.toNumberThrowing(args[1])) : 0
             return .number(Double(a &* b))
-        })
-        try setProperty(mathObj, atomId: internAtom("log"), value: try registerNativeFunction { vm, _, args in
-            .number(log(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("log1p"), value: try registerNativeFunction { vm, _, args in
-            .number(log1p(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("log10"), value: try registerNativeFunction { vm, _, args in
-            .number(log10(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("log2"), value: try registerNativeFunction { vm, _, args in
-            .number(log2(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("max"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("log", length: 1) { vm, _, args in
+            .number(log(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
+        }
+        try addMathFn("log1p", length: 1) { vm, _, args in
+            .number(log1p(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
+        }
+        try addMathFn("log10", length: 1) { vm, _, args in
+            .number(log10(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
+        }
+        try addMathFn("log2", length: 1) { vm, _, args in
+            .number(log2(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
+        }
+        try addMathFn("max", length: 2) { vm, _, args in
+            let mark = vm.tempRoots.count
+            for a in args { _ = vm.pushTempRoot(a) }
+            defer { vm.popTempRoots(to: mark) }
             var m = -Double.infinity
             var sawNaN = false
-            for a in args {
-                let n = vm.toNumber(a)
+            for i in 0..<args.count {
+                let n = try vm.toNumberThrowing(vm.tempRoot(at: mark + i))
                 if n.isNaN { sawNaN = true; continue }
                 if !sawNaN {
                     if n > m || (n == 0.0 && m == 0.0 && n.sign == .plus && m.sign == .minus) {
@@ -324,12 +349,15 @@ extension JSVM {
                 }
             }
             return sawNaN ? .nan : .number(m)
-        })
-        try setProperty(mathObj, atomId: internAtom("min"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("min", length: 2) { vm, _, args in
+            let mark = vm.tempRoots.count
+            for a in args { _ = vm.pushTempRoot(a) }
+            defer { vm.popTempRoots(to: mark) }
             var m = Double.infinity
             var sawNaN = false
-            for a in args {
-                let n = vm.toNumber(a)
+            for i in 0..<args.count {
+                let n = try vm.toNumberThrowing(vm.tempRoot(at: mark + i))
                 if n.isNaN { sawNaN = true; continue }
                 if !sawNaN {
                     if n < m || (n == 0.0 && m == 0.0 && n.sign == .minus && m.sign == .plus) {
@@ -338,52 +366,129 @@ extension JSVM {
                 }
             }
             return sawNaN ? .nan : .number(m)
-        })
-        try setProperty(mathObj, atomId: internAtom("pow"), value: try registerNativeFunction { vm, _, args in
-            let base = args.count > 0 ? vm.toNumber(args[0]) : .nan
-            let exponent = args.count > 1 ? vm.toNumber(args[1]) : .nan
+        }
+        try addMathFn("pow", length: 2) { vm, _, args in
+            let base = args.count > 0 ? try vm.toNumberThrowing(args[0]) : .nan
+            let exponent = args.count > 1 ? try vm.toNumberThrowing(args[1]) : .nan
             if exponent.isNaN { return .nan }
             if exponent == 0.0 { return .number(1.0) }
             if base.isNaN { return .nan }
             if fabs(base) == 1.0 && exponent.isInfinite { return .nan }
             return .number(pow(base, exponent))
-        })
-        try setProperty(mathObj, atomId: internAtom("random"), value: try registerNativeFunction { _, _, _ in
+        }
+        try addMathFn("random", length: 0) { _, _, _ in
             .number(Double.random(in: 0.0..<1.0))
-        })
-        try setProperty(mathObj, atomId: internAtom("round"), value: try registerNativeFunction { vm, _, args in
-            let x = args.isEmpty ? .nan : vm.toNumber(args[0])
+        }
+        try addMathFn("round", length: 1) { vm, _, args in
+            let x = args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])
             if !x.isFinite || x == 0.0 { return .number(x) }
             if x < 0.0 && x >= -0.5 { return .number(-0.0) }
             if x > 0.0 && x < 0.5 { return .number(0.0) }
             let f = floor(x)
             if x - f >= 0.5 { return .number(f + 1.0) }
             return .number(f)
-        })
-        try setProperty(mathObj, atomId: internAtom("sign"), value: try registerNativeFunction { vm, _, args in
-            let x = args.isEmpty ? .nan : vm.toNumber(args[0])
+        }
+        try addMathFn("sign", length: 1) { vm, _, args in
+            let x = args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])
             if x.isNaN || x == 0.0 { return .number(x) }
             return .number(x > 0.0 ? 1.0 : -1.0)
-        })
-        try setProperty(mathObj, atomId: internAtom("sin"), value: try registerNativeFunction { vm, _, args in
-            .number(sin(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("sinh"), value: try registerNativeFunction { vm, _, args in
-            .number(sinh(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("sqrt"), value: try registerNativeFunction { vm, _, args in
-            .number(sqrt(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("tan"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("sin", length: 1) { vm, _, args in
+            .number(sin(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
+        }
+        try addMathFn("sinh", length: 1) { vm, _, args in
+            .number(sinh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
+        }
+        try addMathFn("sqrt", length: 1) { vm, _, args in
+            .number(sqrt(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
+        }
+        try addMathFn("sumPrecise", length: 1) { vm, _, args in
+            guard let items = args.first, items.isObject else {
+                throw VMError.jsException("TypeError: Math.sumPrecise requires an iterable object")
+            }
+            let mark = vm.pushTempRoot(items)
+            defer { vm.popTempRoots(to: mark) }
+            let len = vm.getArrayLikeLength(items)
+            var state: Int = 0 // 0 = -0.0, 1 = finite, 2 = +inf, 3 = -inf, 4 = NaN
+            var partials: [Double] = []
+            for i in 0..<len {
+                let elem = vm.getIndexedElement(vm.tempRoot(at: mark), index: i)
+                guard let n = elem.asNumber else {
+                    throw VMError.jsException("TypeError: Math.sumPrecise element is not a number")
+                }
+                if state == 4 { continue }
+                if n.isNaN { state = 4; continue }
+                if n == .infinity {
+                    state = (state == 3) ? 4 : 2
+                    continue
+                }
+                if n == -.infinity {
+                    state = (state == 2) ? 4 : 3
+                    continue
+                }
+                if state == 2 || state == 3 { continue }
+                if n == 0.0 {
+                    if n.sign == .plus && state == 0 { state = 1 }
+                    continue
+                }
+                state = 1
+                // Shewchuk grow-expansion (exact non-overlapping IEEE-754 partials)
+                var x = n
+                var writeIdx = 0
+                for j in 0..<partials.count {
+                    var y = partials[j]
+                    if fabs(x) < fabs(y) { swap(&x, &y) }
+                    let hi = x + y
+                    let lo = y - (hi - x)
+                    if lo != 0.0 {
+                        partials[writeIdx] = lo
+                        writeIdx += 1
+                    }
+                    x = hi
+                }
+                partials.removeSubrange(writeIdx..<partials.count)
+                if x != 0.0 {
+                    partials.append(x)
+                }
+            }
+            switch state {
+            case 0: return .number(-0.0)
+            case 2: return .number(.infinity)
+            case 3: return .number(-.infinity)
+            case 4: return .nan
+            default:
+                if partials.isEmpty { return .number(0.0) }
+                // Final Shewchuk exact rounding to nearest even
+                var n = partials.count
+                var hi = partials[n - 1]
+                while n > 1 {
+                    n -= 1
+                    let lo = partials[n - 1]
+                    let sum = hi + lo
+                    let err = lo - (sum - hi)
+                    hi = sum
+                    if err != 0.0 {
+                        if n > 1 && ((err > 0.0 && partials[n - 2] > 0.0) || (err < 0.0 && partials[n - 2] < 0.0)) {
+                            let corr = err * 2.0
+                            let nextHi = hi + corr
+                            if corr == nextHi - hi { hi = nextHi }
+                        }
+                        break
+                    }
+                }
+                return .number(hi)
+            }
+        }
+        try addMathFn("tan", length: 1) { vm, _, args in
             .number(tan(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("tanh"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("tanh", length: 1) { vm, _, args in
             .number(tanh(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setProperty(mathObj, atomId: internAtom("trunc"), value: try registerNativeFunction { vm, _, args in
+        }
+        try addMathFn("trunc", length: 1) { vm, _, args in
             .number(trunc(args.isEmpty ? .nan : vm.toNumber(args[0])))
-        })
-        try setGlobal("Math", mathObj)
+        }
+        try defineBuiltin(.object(globalObject), name: "Math", value: mathObj, attrs: .builtinMethod)
 
         // 4. console.log
         let consolePtr = try allocObjectCell(inlineCap: 4, proto: objectProto, oldGen: true)
@@ -790,30 +895,52 @@ extension JSVM {
             if args.isEmpty { return try vm.allocString("") }
             let s = try vm.toJSString(args[0])
             return try vm.allocString(s)
-        }, isConstructor: true, prototype: stringProto)
-        try setProperty(strCtor, atomId: internAtom("name"), value: try allocString("String", oldGen: true))
-        try setProperty(strCtor, atomId: internAtom("fromCharCode"), value: try registerNativeFunction { vm, _, args in
+        }, name: "String", length: 1, isConstructor: true, constructor: { vm, _, args in
+            let s = args.isEmpty ? "" : try vm.toJSString(args[0])
+            let strVal = try vm.allocString(s)
+            let mark = vm.pushTempRoot(strVal)
+            let objPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.stringProto)
+            let objIdx = vm.pushTempRoot(.object(objPtr))
+            defer { vm.popTempRoots(to: mark) }
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom(JSVM.symPrim), value: vm.tempRoot(at: mark), attrs: .builtinConst)
+            let utf16Len = s.utf16.count
+            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom("length"), value: .number(Double(utf16Len)), attrs: .builtinConst)
+            for (idx, unit) in s.utf16.enumerated() {
+                let ch = try vm.allocString(String(decoding: [unit], as: UTF16.self))
+                try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: vm.internAtom(String(idx)), value: ch, attrs: [.enumerable])
+            }
+            return vm.tempRoot(at: objIdx)
+        }, prototype: stringProto)
+        try defineBuiltin(strCtor, name: "fromCharCode", value: try registerNativeFunction({ vm, _, args in
             var units: [UInt16] = []
             units.reserveCapacity(args.count)
             for a in args {
-                let n = ch_f64_to_i32(vm.toNumber(a))
+                let n = ch_f64_to_i32(try vm.toNumberThrowing(a))
                 units.append(UInt16(truncatingIfNeeded: n))
             }
             let s = String(decoding: units, as: UTF16.self)
             return try vm.allocString(s)
-        })
-        try setGlobal("String", strCtor)
+        }, name: "fromCharCode", length: 1), attrs: .builtinMethod)
+        try defineBuiltin(.object(globalObject), name: "String", value: strCtor, attrs: .builtinMethod)
 
         let strProtoVal = JSValue.object(stringProto)
-        try setProperty(strProtoVal, atomId: internAtom("constructor"), value: strCtor)
-        try setProperty(strProtoVal, atomId: internAtom("toString"), value: try registerNativeFunction { vm, thisVal, _ in
+        try defineBuiltin(strProtoVal, name: "constructor", value: strCtor, attrs: .builtinMethod)
+        try defineBuiltin(strProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isString { return thisVal }
-            return try vm.allocString(vm.toDisplayString(thisVal))
-        })
-        try setProperty(strProtoVal, atomId: internAtom("valueOf"), value: try registerNativeFunction { vm, thisVal, _ in
+            if vm.hasOwnProperty(thisVal, key: JSVM.symPrim) {
+                let pv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim))
+                if pv.isString { return pv }
+            }
+            throw VMError.jsException("TypeError: String.prototype.toString requires a string")
+        }, name: "toString", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(strProtoVal, name: "valueOf", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isString { return thisVal }
-            return try vm.allocString(vm.toDisplayString(thisVal))
-        })
+            if vm.hasOwnProperty(thisVal, key: JSVM.symPrim) {
+                let pv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim))
+                if pv.isString { return pv }
+            }
+            throw VMError.jsException("TypeError: String.prototype.valueOf requires a string")
+        }, name: "valueOf", length: 0), attrs: .builtinMethod)
         try setProperty(strProtoVal, atomId: internAtom("charCodeAt"), value: try registerNativeFunction { vm, thisVal, args in
             let mark = vm.tempRoots.count
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -1041,90 +1168,122 @@ extension JSVM {
         // 8. Number & Number.prototype
         let numCtor = try registerNativeFunction({ vm, _, args in
             if args.isEmpty { return .number(0.0) }
-            return .number(vm.toNumber(args[0]))
-        }, isConstructor: true, prototype: numberProto)
-        try setProperty(numCtor, atomId: internAtom("name"), value: try allocString("Number", oldGen: true))
-        try setProperty(numCtor, atomId: internAtom("MAX_VALUE"), value: .number(Double.greatestFiniteMagnitude))
-        try setProperty(numCtor, atomId: internAtom("MIN_VALUE"), value: .number(Double.leastNonzeroMagnitude))
-        try setProperty(numCtor, atomId: internAtom("MAX_SAFE_INTEGER"), value: .number(9007199254740991.0))
-        try setProperty(numCtor, atomId: internAtom("MIN_SAFE_INTEGER"), value: .number(-9007199254740991.0))
-        try setProperty(numCtor, atomId: internAtom("EPSILON"), value: .number(Double.ulpOfOne))
-        try setProperty(numCtor, atomId: internAtom("POSITIVE_INFINITY"), value: .number(.infinity))
-        try setProperty(numCtor, atomId: internAtom("NEGATIVE_INFINITY"), value: .number(-.infinity))
-        try setProperty(numCtor, atomId: internAtom("NaN"), value: .nan)
-        try setProperty(numCtor, atomId: internAtom("isNaN"), value: try registerNativeFunction { _, _, args in
+            return .number(try vm.toNumberThrowing(args[0]))
+        }, name: "Number", length: 1, isConstructor: true, constructor: { vm, _, args in
+            let n = args.isEmpty ? 0.0 : try vm.toNumberThrowing(args[0])
+            let objPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.numberProto)
+            let mark = vm.pushTempRoot(.object(objPtr))
+            defer { vm.popTempRoots(to: mark) }
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(JSVM.symPrim), value: .number(n), attrs: .builtinConst)
+            return vm.tempRoot(at: mark)
+        }, prototype: numberProto)
+        try defineBuiltin(numCtor, name: "MAX_VALUE", value: .number(Double.greatestFiniteMagnitude), attrs: .builtinConst)
+        try defineBuiltin(numCtor, name: "MIN_VALUE", value: .number(Double.leastNonzeroMagnitude), attrs: .builtinConst)
+        try defineBuiltin(numCtor, name: "MAX_SAFE_INTEGER", value: .number(9007199254740991.0), attrs: .builtinConst)
+        try defineBuiltin(numCtor, name: "MIN_SAFE_INTEGER", value: .number(-9007199254740991.0), attrs: .builtinConst)
+        try defineBuiltin(numCtor, name: "EPSILON", value: .number(Double.ulpOfOne), attrs: .builtinConst)
+        try defineBuiltin(numCtor, name: "POSITIVE_INFINITY", value: .number(.infinity), attrs: .builtinConst)
+        try defineBuiltin(numCtor, name: "NEGATIVE_INFINITY", value: .number(-.infinity), attrs: .builtinConst)
+        try defineBuiltin(numCtor, name: "NaN", value: .nan, attrs: .builtinConst)
+        try defineBuiltin(numCtor, name: "isNaN", value: try registerNativeFunction({ _, _, args in
             guard let n = args.first?.asNumber else { return .bool(false) }
             return .bool(n.isNaN)
-        })
-        try setProperty(numCtor, atomId: internAtom("isFinite"), value: try registerNativeFunction { _, _, args in
+        }, name: "isNaN", length: 1), attrs: .builtinMethod)
+        try defineBuiltin(numCtor, name: "isFinite", value: try registerNativeFunction({ _, _, args in
             guard let n = args.first?.asNumber else { return .bool(false) }
             return .bool(n.isFinite)
-        })
-        try setProperty(numCtor, atomId: internAtom("isInteger"), value: try registerNativeFunction { _, _, args in
+        }, name: "isFinite", length: 1), attrs: .builtinMethod)
+        try defineBuiltin(numCtor, name: "isInteger", value: try registerNativeFunction({ _, _, args in
             guard let n = args.first?.asNumber else { return .bool(false) }
             return .bool(n.isFinite && trunc(n) == n)
-        })
-        try setProperty(numCtor, atomId: internAtom("isSafeInteger"), value: try registerNativeFunction { _, _, args in
+        }, name: "isInteger", length: 1), attrs: .builtinMethod)
+        try defineBuiltin(numCtor, name: "isSafeInteger", value: try registerNativeFunction({ _, _, args in
             guard let n = args.first?.asNumber else { return .bool(false) }
             return .bool(n.isFinite && trunc(n) == n && fabs(n) <= 9007199254740991.0)
-        })
-        try setProperty(numCtor, atomId: internAtom("parseInt"), value: getGlobal("parseInt"))
-        try setProperty(numCtor, atomId: internAtom("parseFloat"), value: getGlobal("parseFloat"))
-        try setGlobal("Number", numCtor)
+        }, name: "isSafeInteger", length: 1), attrs: .builtinMethod)
+        try defineBuiltin(numCtor, name: "parseInt", value: getGlobal("parseInt"), attrs: .builtinMethod)
+        try defineBuiltin(numCtor, name: "parseFloat", value: getGlobal("parseFloat"), attrs: .builtinMethod)
+        try defineBuiltin(.object(globalObject), name: "Number", value: numCtor, attrs: .builtinMethod)
 
         let numProtoVal = JSValue.object(numberProto)
-        try setProperty(numProtoVal, atomId: internAtom("constructor"), value: numCtor)
-        try setProperty(numProtoVal, atomId: internAtom("valueOf"), value: try registerNativeFunction { _, thisVal, _ in
-            guard thisVal.isNumber else {
-                throw VMError.jsException("TypeError: Number.prototype.valueOf requires a number")
+        try defineBuiltin(numProtoVal, name: "constructor", value: numCtor, attrs: .builtinMethod)
+        try defineBuiltin(numProtoVal, name: "valueOf", value: try registerNativeFunction({ vm, thisVal, _ in
+            if thisVal.isNumber { return thisVal }
+            if vm.hasOwnProperty(thisVal, key: JSVM.symPrim) {
+                let pv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim))
+                if pv.isNumber { return pv }
             }
-            return thisVal
-        })
-        try setProperty(numProtoVal, atomId: internAtom("toString"), value: try registerNativeFunction { vm, thisVal, args in
-            guard let n = thisVal.asNumber else {
+            throw VMError.jsException("TypeError: Number.prototype.valueOf requires a number")
+        }, name: "valueOf", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(numProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, args in
+            let numVal: JSValue
+            if thisVal.isNumber {
+                numVal = thisVal
+            } else if vm.hasOwnProperty(thisVal, key: JSVM.symPrim) {
+                let pv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim))
+                guard pv.isNumber else {
+                    throw VMError.jsException("TypeError: Number.prototype.toString requires a number")
+                }
+                numVal = pv
+            } else {
                 throw VMError.jsException("TypeError: Number.prototype.toString requires a number")
             }
+            let n = numVal.asNumber!
             let radix: Int
             if args.isEmpty || args[0].isUndefined {
                 radix = 10
             } else {
-                let rd = vm.toNumber(args[0])
+                let rd = try vm.toNumberThrowing(args[0])
                 radix = safeBoundedInt(rd, min: 0, max: 100)
             }
             if radix < 2 || radix > 36 {
                 throw VMError.jsException("RangeError: toString() radix must be between 2 and 36")
             }
             if radix == 10 || !n.isFinite {
-                return try vm.allocString(vm.toDisplayString(thisVal))
+                return try vm.allocString(vm.toDisplayString(numVal))
             }
             if n == 0.0 { return try vm.allocString("0") }
             if trunc(n) == n && fabs(n) < Double(Int64.max / 2) {
                 return try vm.allocString(String(Int64(n), radix: radix))
             }
-            return try vm.allocString(vm.toDisplayString(thisVal))
-        })
+            return try vm.allocString(vm.toDisplayString(numVal))
+        }, name: "toString", length: 1), attrs: .builtinMethod)
 
         // 9. Boolean & Boolean.prototype
         let boolCtor = try registerNativeFunction({ vm, _, args in
             .bool(!args.isEmpty && vm.isTruthy(args[0]))
-        }, isConstructor: true, prototype: booleanProto)
-        try setProperty(boolCtor, atomId: internAtom("name"), value: try allocString("Boolean", oldGen: true))
-        try setGlobal("Boolean", boolCtor)
+        }, name: "Boolean", length: 1, isConstructor: true, constructor: { vm, _, args in
+            let b = !args.isEmpty && vm.isTruthy(args[0])
+            let objPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.booleanProto)
+            let mark = vm.pushTempRoot(.object(objPtr))
+            defer { vm.popTempRoots(to: mark) }
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(JSVM.symPrim), value: .bool(b), attrs: .builtinConst)
+            return vm.tempRoot(at: mark)
+        }, prototype: booleanProto)
+        try defineBuiltin(.object(globalObject), name: "Boolean", value: boolCtor, attrs: .builtinMethod)
 
         let boolProtoVal = JSValue.object(booleanProto)
-        try setProperty(boolProtoVal, atomId: internAtom("constructor"), value: boolCtor)
-        try setProperty(boolProtoVal, atomId: internAtom("valueOf"), value: try registerNativeFunction { _, thisVal, _ in
-            guard thisVal.isBool else {
-                throw VMError.jsException("TypeError: Boolean.prototype.valueOf requires a boolean")
+        try defineBuiltin(boolProtoVal, name: "constructor", value: boolCtor, attrs: .builtinMethod)
+        try defineBuiltin(boolProtoVal, name: "valueOf", value: try registerNativeFunction({ vm, thisVal, _ in
+            if thisVal.isBool { return thisVal }
+            if vm.hasOwnProperty(thisVal, key: JSVM.symPrim) {
+                let pv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim))
+                if pv.isBool { return pv }
             }
-            return thisVal
-        })
-        try setProperty(boolProtoVal, atomId: internAtom("toString"), value: try registerNativeFunction { vm, thisVal, _ in
-            guard let b = thisVal.asBool else {
+            throw VMError.jsException("TypeError: Boolean.prototype.valueOf requires a boolean")
+        }, name: "valueOf", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(boolProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
+            let b: Bool
+            if let bv = thisVal.asBool {
+                b = bv
+            } else if vm.hasOwnProperty(thisVal, key: JSVM.symPrim),
+                      let bv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim)).asBool {
+                b = bv
+            } else {
                 throw VMError.jsException("TypeError: Boolean.prototype.toString requires a boolean")
             }
             return try vm.allocString(b ? "true" : "false")
-        })
+        }, name: "toString", length: 0), attrs: .builtinMethod)
 
         // 10. Object & Object.prototype
         let objCtor = try registerNativeFunction({ vm, _, args in
@@ -1133,35 +1292,48 @@ extension JSVM {
                 return .object(p)
             }
             return args[0]
-        }, isConstructor: true, prototype: objectProto)
-        try setProperty(objCtor, atomId: internAtom("name"), value: try allocString("Object", oldGen: true))
+        }, name: "Object", length: 1, isConstructor: true, prototype: objectProto)
 
         let objProtoVal = JSValue.object(objectProto)
         try setProperty(objProtoVal, atomId: internAtom("constructor"), value: objCtor)
         try setProperty(objProtoVal, atomId: internAtom("valueOf"), value: try registerNativeFunction { _, thisVal, _ in
             thisVal
         })
-        try setProperty(objProtoVal, atomId: internAtom("toString"), value: try registerNativeFunction { vm, thisVal, _ in
+        try setProperty(objProtoVal, atomId: internAtom("toString"), value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isUndefined { return try vm.allocString("[object Undefined]") }
             if thisVal.isNull { return try vm.allocString("[object Null]") }
             if thisVal.isBool { return try vm.allocString("[object Boolean]") }
             if thisVal.isNumber { return try vm.allocString("[object Number]") }
             if thisVal.isString { return try vm.allocString("[object String]") }
-            if thisVal.isClosure || vm.isNativeFunction(thisVal) { return try vm.allocString("[object Function]") }
-            if vm.isArrayValue(thisVal) { return try vm.allocString("[object Array]") }
-            if let errCtor = vm.errorCtors["Error"], vm.instanceOf(thisVal, errCtor) {
+            let mark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: mark) }
+            let tagVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(JSVM.symToStringTag))
+            if tagVal.isString, let tagStr = vm.readString(tagVal) {
+                return try vm.allocString("[object \(tagStr)]")
+            }
+            let cur = vm.tempRoot(at: mark)
+            if cur.isClosure || vm.isNativeFunction(cur) { return try vm.allocString("[object Function]") }
+            if vm.isArrayValue(cur) { return try vm.allocString("[object Array]") }
+            if cur.isObject, let ptr = cur.asPtr, !ptr.isNull {
+                let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_OBJECT && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) != 0 {
+                    return try vm.allocString("[object Arguments]")
+                }
+            }
+            if let errCtor = vm.errorCtors["Error"], vm.instanceOf(cur, errCtor) {
                 return try vm.allocString("[object Error]")
             }
             return try vm.allocString("[object Object]")
-        })
-        try setProperty(objProtoVal, atomId: internAtom("hasOwnProperty"), value: try registerNativeFunction { vm, thisVal, args in
+        }, name: "toString", length: 0))
+        try setProperty(objProtoVal, atomId: internAtom("hasOwnProperty"), value: try registerNativeFunction({ vm, thisVal, args in
             let key = args.isEmpty ? "undefined" : try vm.toJSString(args[0])
             return .bool(vm.hasOwnProperty(thisVal, key: key))
-        })
-        try setProperty(objProtoVal, atomId: internAtom("propertyIsEnumerable"), value: try registerNativeFunction { vm, thisVal, args in
+        }, name: "hasOwnProperty", length: 1))
+        try setProperty(objProtoVal, atomId: internAtom("propertyIsEnumerable"), value: try registerNativeFunction({ vm, thisVal, args in
             let key = args.isEmpty ? "undefined" : try vm.toJSString(args[0])
-            return .bool(vm.hasOwnProperty(thisVal, key: key))
-        })
+            guard let attrs = vm.getOwnPropertyAttrs(thisVal, key: key) else { return .bool(false) }
+            return .bool(attrs.contains(.enumerable))
+        }, name: "propertyIsEnumerable", length: 1))
         try setProperty(objProtoVal, atomId: internAtom("isPrototypeOf"), value: try registerNativeFunction { vm, thisVal, args in
             guard let target = args.first, target.isObject || target.isClosure else { return .bool(false) }
             guard thisVal.isObject || thisVal.isClosure else {
@@ -1233,12 +1405,18 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         })
-        try setProperty(objCtor, atomId: internAtom("getOwnPropertyNames"), value: try registerNativeFunction { vm, _, args in
+        try setProperty(objCtor, atomId: internAtom("getOwnPropertyNames"), value: try registerNativeFunction({ vm, _, args in
             guard let arg = args.first, !arg.isUndefined && !arg.isNull else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
             }
             return try vm.ownPropertyNamesArray(arg, onlyEnumerable: false)
-        })
+        }, name: "getOwnPropertyNames", length: 1))
+        try setProperty(objCtor, atomId: internAtom("getOwnPropertySymbols"), value: try registerNativeFunction({ vm, _, args in
+            guard let arg = args.first, !arg.isUndefined && !arg.isNull else {
+                throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
+            }
+            return try vm.ownPropertySymbolsArray(arg)
+        }, name: "getOwnPropertySymbols", length: 1))
         try setProperty(objCtor, atomId: internAtom("create"), value: try registerNativeFunction { vm, _, args in
             let protoArg = args.isEmpty ? .undefined : args[0]
             let protoPtr: HeapPtr32
@@ -1265,7 +1443,7 @@ extension JSVM {
             vm.setProto(args[0], args[1])
             return args[0]
         })
-        try setProperty(objCtor, atomId: internAtom("defineProperty"), value: try registerNativeFunction { vm, _, args in
+        try setProperty(objCtor, atomId: internAtom("defineProperty"), value: try registerNativeFunction({ vm, _, args in
             guard args.count >= 3 else {
                 throw VMError.jsException("TypeError: Object.defineProperty requires 3 arguments")
             }
@@ -1278,9 +1456,19 @@ extension JSVM {
             let keyStr = try vm.toJSString(args[1])
             defer { vm.popTempRoots(to: mark) }
             let desc = vm.tempRoot(at: descIdx)
-            let getter = vm.getProperty(desc, atomId: vm.internAtom("get"))
-            let setter = vm.getProperty(desc, atomId: vm.internAtom("set"))
-            if !getter.isUndefined || !setter.isUndefined {
+            guard desc.isObject || desc.isClosure else {
+                throw VMError.jsException("TypeError: Property description must be an object")
+            }
+            let curTarget = vm.tempRoot(at: mark)
+            let existingAttrs = vm.getOwnPropertyAttrs(curTarget, key: keyStr)
+            let hasGet = vm.hasPropertyIn(desc, key: "get")
+            let hasSet = vm.hasPropertyIn(desc, key: "set")
+            let getter = hasGet ? try vm.getPropertyThrowing(desc, atomId: vm.internAtom("get")) : .undefined
+            let setter = hasSet ? try vm.getPropertyThrowing(desc, atomId: vm.internAtom("set")) : .undefined
+            if hasGet || hasSet {
+                if let cur = existingAttrs, !cur.contains(.configurable) {
+                    throw VMError.jsException("TypeError: Cannot redefine property: \(keyStr)")
+                }
                 if let ptr = vm.tempRoot(at: mark).asPtr {
                     let gRoot = getter.isUndefined ? nil : vm.pinRoot(getter)
                     let sRoot = setter.isUndefined ? nil : vm.pinRoot(setter)
@@ -1293,32 +1481,74 @@ extension JSVM {
                 }
                 return vm.tempRoot(at: mark)
             }
-            if vm.hasOwnProperty(desc, key: "value") {
-                let val = vm.getProperty(desc, atomId: vm.internAtom("value"))
-                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: val)
-            } else if !vm.hasOwnProperty(vm.tempRoot(at: mark), key: keyStr) {
-                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: .undefined)
+            let hasValue = vm.hasPropertyIn(desc, key: "value")
+            let hasWritable = vm.hasPropertyIn(desc, key: "writable")
+            let hasEnum = vm.hasPropertyIn(desc, key: "enumerable")
+            let hasConfig = vm.hasPropertyIn(desc, key: "configurable")
+
+            let newVal: JSValue? = hasValue ? try vm.getPropertyThrowing(desc, atomId: vm.internAtom("value")) : nil
+            let newValIdx = newVal.map { vm.pushTempRoot($0) }
+            let dNow = vm.tempRoot(at: descIdx)
+            let reqWritable = hasWritable ? vm.isTruthy(try vm.getPropertyThrowing(dNow, atomId: vm.internAtom("writable"))) : nil
+            let reqEnum = hasEnum ? vm.isTruthy(try vm.getPropertyThrowing(dNow, atomId: vm.internAtom("enumerable"))) : nil
+            let reqConfig = hasConfig ? vm.isTruthy(try vm.getPropertyThrowing(dNow, atomId: vm.internAtom("configurable"))) : nil
+
+            let finalAttrs: PropAttrs
+            if let cur = existingAttrs {
+                // Validate redefinition against ES ValidateAndApplyPropertyDescriptor rules
+                if !cur.contains(.configurable) {
+                    if reqConfig == true {
+                        throw VMError.jsException("TypeError: Cannot redefine property: \(keyStr)")
+                    }
+                    if let reqEnum, reqEnum != cur.contains(.enumerable) {
+                        throw VMError.jsException("TypeError: Cannot redefine property: \(keyStr)")
+                    }
+                    if !cur.contains(.writable) {
+                        if reqWritable == true {
+                            throw VMError.jsException("TypeError: Cannot redefine property: \(keyStr)")
+                        }
+                        if let newValIdx {
+                            let curVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr))
+                            if !vm.sameValue(curVal, vm.tempRoot(at: newValIdx)) {
+                                throw VMError.jsException("TypeError: Cannot redefine property: \(keyStr)")
+                            }
+                        }
+                    }
+                }
+                var a = cur
+                if let reqWritable { if reqWritable { a.insert(.writable) } else { a.remove(.writable) } }
+                if let reqEnum { if reqEnum { a.insert(.enumerable) } else { a.remove(.enumerable) } }
+                if let reqConfig { if reqConfig { a.insert(.configurable) } else { a.remove(.configurable) } }
+                finalAttrs = a
+            } else {
+                var a: PropAttrs = []
+                if reqWritable == true { a.insert(.writable) }
+                if reqEnum == true { a.insert(.enumerable) }
+                if reqConfig == true { a.insert(.configurable) }
+                finalAttrs = a
             }
+            let writeVal: JSValue? = newValIdx != nil ? vm.tempRoot(at: newValIdx!) : (existingAttrs == nil ? .undefined : nil)
+            try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr), value: writeVal, attrs: finalAttrs)
             return vm.tempRoot(at: mark)
-        })
-        try setProperty(objCtor, atomId: internAtom("getOwnPropertyDescriptor"), value: try registerNativeFunction { vm, _, args in
+        }, name: "defineProperty", length: 3))
+        try setProperty(objCtor, atomId: internAtom("getOwnPropertyDescriptor"), value: try registerNativeFunction({ vm, _, args in
             guard let obj = args.first, !obj.isUndefined && !obj.isNull else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
             }
             let mark = vm.pushTempRoot(obj)
             let keyStr = args.count > 1 ? try vm.toJSString(args[1]) : "undefined"
             defer { vm.popTempRoots(to: mark) }
-            guard vm.hasOwnProperty(vm.tempRoot(at: mark), key: keyStr) else { return .undefined }
+            guard let attrs = vm.getOwnPropertyAttrs(vm.tempRoot(at: mark), key: keyStr) else { return .undefined }
             let val = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom(keyStr))
             let valIdx = vm.pushTempRoot(val)
             let descPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
             let descIdx = vm.pushTempRoot(.object(descPtr))
             try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: valIdx))
-            try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("writable"), value: .bool(true))
-            try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("enumerable"), value: .bool(true))
-            try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("configurable"), value: .bool(true))
+            try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("writable"), value: .bool(attrs.contains(.writable)))
+            try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("enumerable"), value: .bool(attrs.contains(.enumerable)))
+            try vm.setProperty(vm.tempRoot(at: descIdx), atomId: vm.internAtom("configurable"), value: .bool(attrs.contains(.configurable)))
             return vm.tempRoot(at: descIdx)
-        })
+        }, name: "getOwnPropertyDescriptor", length: 2))
         try setProperty(objCtor, atomId: internAtom("is"), value: try registerNativeFunction { vm, _, args in
             let a = args.count > 0 ? args[0] : .undefined
             let b = args.count > 1 ? args[1] : .undefined
@@ -1437,7 +1667,20 @@ extension JSVM {
             return vm.tempRoot(at: outIdx)
         })
 
-        // 13. JSON (native C11 JSON.parse & JSON.stringify)
+        // 13. Symbol (well-known symbols for toStringTag, iterator, toPrimitive)
+        var nextSymId = 1
+        let symbolCtor = try registerNativeFunction({ vm, _, args in
+            let desc = args.isEmpty || args[0].isUndefined ? "" : (try vm.toJSString(args[0]))
+            let id = nextSymId
+            nextSymId += 1
+            return try vm.allocString("\(JSVM.symPrefix)sym_\(id)_\(desc)")
+        }, name: "Symbol", length: 0)
+        try defineBuiltin(symbolCtor, name: "toStringTag", value: try allocString(JSVM.symToStringTag, oldGen: true), attrs: .builtinConst)
+        try defineBuiltin(symbolCtor, name: "iterator", value: try allocString(JSVM.symIterator, oldGen: true), attrs: .builtinConst)
+        try defineBuiltin(symbolCtor, name: "toPrimitive", value: try allocString(JSVM.symToPrimitive, oldGen: true), attrs: .builtinConst)
+        try defineBuiltin(.object(globalObject), name: "Symbol", value: symbolCtor, attrs: .builtinMethod)
+
+        // 14. JSON (native C11 JSON.parse & JSON.stringify)
         try installJSONBuiltin()
     }
 
@@ -1467,48 +1710,7 @@ extension JSVM {
     }
 
     func hasOwnProperty(_ obj: JSValue, key: String) -> Bool {
-        if obj.isString {
-            if key == "length" { return true }
-            if let idx = Int(key), idx >= 0, let ptr = obj.asPtr, !ptr.isNull {
-                let len = Int(ch_string_utf16_len(statePtr.pointee.cageBase, ptr.raw))
-                return idx < len
-            }
-            return false
-        }
-        if obj.isClosure, let ptr = obj.asPtr, !ptr.isNull {
-            if key == "prototype" || key == "name" || key == "length" { return true }
-            let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
-            if cl.pad != 0 {
-                return hasOwnProperty(.object(HeapPtr32(unchecked: cl.pad)), key: key)
-            }
-            return false
-        }
-        guard obj.isObject, let ptr = obj.asPtr, !ptr.isNull else { return false }
-        let raw = heap.rawPtr(ptr)
-        let hdr = raw.load(as: ChCellHeader.self)
-        switch UInt32(hdr.kind) {
-        case CH_CELL_OBJECT:
-            return shapes.lookupSlot(shapeId: hdr.extra, atomId: internAtom(key)) != nil
-        case CH_CELL_ARRAY:
-            if key == "length" { return true }
-            if let idx = Int(key), idx >= 0 && idx < Int(hdr.extra) { return true }
-            return false
-        case CH_CELL_NATIVE_FN:
-            if key == "prototype" { return raw.load(as: ChNativeFnCell.self).proto != 0 }
-            let nf = raw.load(as: ChNativeFnCell.self)
-            if nf.hostId != 0 {
-                return hasOwnProperty(.object(HeapPtr32(unchecked: nf.hostId)), key: key)
-            }
-            return false
-        case CH_CELL_HOST_OBJECT:
-            let ho = raw.load(as: ChHostObjectCell.self)
-            if ho.expando != 0 {
-                return hasOwnProperty(.object(HeapPtr32(unchecked: ho.expando)), key: key)
-            }
-            return false
-        default:
-            return false
-        }
+        getOwnPropertyAttrs(obj, key: key) != nil
     }
 
     func getPrototypeOfValue(_ val: JSValue) -> JSValue {
@@ -1557,20 +1759,26 @@ extension JSVM {
         if obj.isClosure, let ptr = obj.asPtr, !ptr.isNull {
             let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
             let entries: [(atomId: UInt32, slot: UInt16)] = cl.pad != 0
-                ? shapes.orderedEntries(of: heap.rawPtr(HeapPtr32(unchecked: cl.pad)).load(as: ChCellHeader.self).extra)
+                ? shapes.orderedEntries(of: heap.rawPtr(HeapPtr32(unchecked: cl.pad)).load(as: ChCellHeader.self).extra, enumerableOnly: onlyEnumerable)
                 : []
             let arr = try allocArray(capacity: entries.count + (onlyEnumerable ? 0 : 3), elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let mark = pushTempRoot(arr)
             defer { popTempRoots(to: mark) }
             for (atomId, _) in entries {
-                let s = try allocString(atomName(atomId))
+                let name = atomName(atomId)
+                if name.hasPrefix(JSVM.symPrefix) { continue }
+                let s = try allocString(name)
                 try arrayPush(arrayVal: tempRoot(at: mark), element: s)
             }
             if !onlyEnumerable {
-                for n in ["length", "name", "prototype"] {
-                    let s = try allocString(n)
-                    try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                if cl.pad == 0 {
+                    for n in ["length", "name"] {
+                        let s = try allocString(n)
+                        try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                    }
                 }
+                let s = try allocString("prototype")
+                try arrayPush(arrayVal: tempRoot(at: mark), element: s)
             }
             return tempRoot(at: mark)
         }
@@ -1581,12 +1789,14 @@ extension JSVM {
         let hdr = raw.load(as: ChCellHeader.self)
         switch UInt32(hdr.kind) {
         case CH_CELL_OBJECT:
-            let entries = shapes.orderedEntries(of: hdr.extra)
+            let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: onlyEnumerable)
             let arr = try allocArray(capacity: entries.count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let mark = pushTempRoot(arr)
             defer { popTempRoots(to: mark) }
             for (atomId, _) in entries {
-                let s = try allocString(atomName(atomId))
+                let name = atomName(atomId)
+                if name.hasPrefix(JSVM.symPrefix) { continue }
+                let s = try allocString(name)
                 try arrayPush(arrayVal: tempRoot(at: mark), element: s)
             }
             return tempRoot(at: mark)
@@ -1611,16 +1821,46 @@ extension JSVM {
             defer { popTempRoots(to: mark) }
             if nf.hostId != 0 {
                 let pHdr = heap.rawPtr(HeapPtr32(unchecked: nf.hostId)).load(as: ChCellHeader.self)
-                let entries = shapes.orderedEntries(of: pHdr.extra)
+                let entries = shapes.orderedEntries(of: pHdr.extra, enumerableOnly: onlyEnumerable)
                 for (atomId, _) in entries {
-                    let s = try allocString(atomName(atomId))
+                    let name = atomName(atomId)
+                    if name.hasPrefix(JSVM.symPrefix) { continue }
+                    let s = try allocString(name)
                     try arrayPush(arrayVal: tempRoot(at: mark), element: s)
                 }
+            } else if !onlyEnumerable {
+                for n in ["length", "name"] {
+                    let s = try allocString(n)
+                    try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                }
+            }
+            if !onlyEnumerable && nf.proto != 0 {
+                let s = try allocString("prototype")
+                try arrayPush(arrayVal: tempRoot(at: mark), element: s)
             }
             return tempRoot(at: mark)
         default:
             return try allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
         }
+    }
+
+    func ownPropertySymbolsArray(_ obj: JSValue) throws -> JSValue {
+        let arr = try allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+        let mark = pushTempRoot(arr)
+        defer { popTempRoots(to: mark) }
+        guard obj.isObject, let ptr = obj.asPtr, !ptr.isNull else { return tempRoot(at: mark) }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: false)
+            for (atomId, _) in entries {
+                let name = atomName(atomId)
+                if name.hasPrefix(JSVM.symPrefix) {
+                    let s = try allocString(name)
+                    try arrayPush(arrayVal: tempRoot(at: mark), element: s)
+                }
+            }
+        }
+        return tempRoot(at: mark)
     }
 }
 

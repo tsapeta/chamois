@@ -672,6 +672,16 @@ public enum AOTEmitter {
                 out += "        r\(a) = _out;\n"
                 out += "    }\n"
 
+            case UInt32(CH_OP_LOAD_ARGUMENTS.rawValue):
+                out += "    {\n"
+                emitSpill()
+                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                out += "        int32_t _st = vm->ops.newArguments(vm, fp, \(bx)u, &_out);\n"
+                emitReload()
+                emitCheckStatus("_st")
+                out += "        r\(a) = _out;\n"
+                out += "    }\n"
+
             default:
                 break
             }
@@ -794,6 +804,7 @@ public enum AOTEmitter {
         }
         out += "            for (uint32_t _i = \(argc)u; _i < _cfm->numRegs; _i++) _newRegs[_i] = CH_ETAG_UNDEFINED;\n"
         out += "            _nxt->regs = _newRegs;\n"
+        out += "            _nxt->argPtr = \(argc > 0 ? "&fregs[\(calleeReg + 1)]" : "NULL");\n"
         out += "            _nxt->fnId = _calleeFnId;\n"
         out += "            _nxt->closure = _clOff;\n"
         out += "            _nxt->thisVal = _thisVal;\n"

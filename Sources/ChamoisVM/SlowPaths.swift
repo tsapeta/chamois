@@ -527,6 +527,59 @@ extension JSVM {
             return CH_DISPATCH_OK
         }
 
+        ops.newArguments = { state, fp, restStart, outVal in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            defer { vm.syncToC() }
+            guard let fp else {
+                outVal!.pointee = CH_ETAG_UNDEFINED
+                return CH_DISPATCH_OK
+            }
+            let argc = Int(fp.pointee.argc)
+            let argPtr = fp.pointee.argPtr
+            let mark = vm.tempRoots.count
+            defer { vm.popTempRoots(to: mark) }
+            // Root all incoming arguments BEFORE any allocation (safe under gcStress)
+            if let argPtr, argc > 0 {
+                for i in 0..<argc {
+                    _ = vm.pushTempRoot(JSValue(raw: argPtr[i]))
+                }
+            }
+            do {
+                if restStart == 0xFFFF {
+                    let cap = UInt16(min(max(argc + 2, 4), 16))
+                    let objPtr = try vm.allocObjectCell(inlineCap: cap)
+                    let hdrPtr = vm.heap.rawPtr(objPtr).assumingMemoryBound(to: ChCellHeader.self)
+                    hdrPtr.pointee.flags |= UInt8(CH_FLAG_ARGUMENTS)
+                    let objIdx = vm.pushTempRoot(.object(objPtr))
+                    for i in 0..<argc {
+                        let atom = vm.internAtom(String(i))
+                        try vm.setProperty(vm.tempRoot(at: objIdx), atomId: atom, value: vm.tempRoot(at: mark + i))
+                    }
+                    let lenAtom = vm.internAtom("length")
+                    try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: lenAtom, value: .number(Double(argc)), attrs: .builtinMethod)
+                    let calleeVal = JSValue.closure(HeapPtr32(unchecked: fp.pointee.closure))
+                    let calleeAtom = vm.internAtom("callee")
+                    try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: calleeAtom, value: calleeVal, attrs: .builtinMethod)
+                    outVal!.pointee = vm.tempRoot(at: objIdx).raw
+                } else {
+                    let start = Int(restStart)
+                    let count = max(argc - start, 0)
+                    let arr = try vm.allocArray(capacity: count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                    let arrIdx = vm.pushTempRoot(arr)
+                    if start < argc {
+                        for i in start..<argc {
+                            try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: vm.tempRoot(at: mark + i))
+                        }
+                    }
+                    outVal!.pointee = vm.tempRoot(at: arrIdx).raw
+                }
+                return CH_DISPATCH_OK
+            } catch {
+                return CH_DISPATCH_OOM
+            }
+        }
+
         ops.dispatchInterpreted = { state, entryFp, outRet in
             chamois_dispatch_run(state, entryFp, outRet)
         }

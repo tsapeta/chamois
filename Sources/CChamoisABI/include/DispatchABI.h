@@ -91,6 +91,7 @@ extern "C" {
 #define CH_FLAG_HOST_ARENA     0x10u
 #define CH_FLAG_FROZEN         0x20u
 #define CH_FLAG_DETACHED       0x40u
+#define CH_FLAG_ARGUMENTS      0x40u /* on CH_CELL_OBJECT only */
 #define CH_FLAG_ASCII          0x80u
 
 /* ElementsKind for ArrayCell.header.aux */
@@ -297,7 +298,8 @@ enum ChOpcode {
     CH_OP_INSTANCEOF = 56,    /* a = (b instanceof c) */
     CH_OP_SET_PROTO = 57,     /* set [[Prototype]] of obj(a) to proto(b) */
     CH_OP_SUPER_INIT = 58,    /* a = adopt(superInstance=b, targetProto=c) */
-    CH_OP_COUNT = 59
+    CH_OP_LOAD_ARGUMENTS = 59, /* a = arguments object (bx=0xffff) or rest array (bx=startIdx) */
+    CH_OP_COUNT = 60
 };
 
 /* -------------------------------------------------------------------------
@@ -382,6 +384,7 @@ struct ChCallFrame {
     uint64_t *savedRegs;
     ChPic4 *savedIcs;
     uint64_t *regs;
+    const uint64_t *argPtr;
     uint32_t fnId;
     uint32_t closure;   /* HeapPtr32 */
     uint64_t thisVal;
@@ -421,6 +424,7 @@ typedef struct {
     int32_t (*instanceOf)(ChVmState *vm, uint64_t lhs, uint64_t rhs);
     int32_t (*setProto)(ChVmState *vm, uint64_t obj, uint64_t proto);
     int32_t (*superInit)(ChVmState *vm, uint64_t instance, uint64_t targetCtor, uint64_t *outVal);
+    int32_t (*newArguments)(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal);
     int32_t (*dispatchInterpreted)(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);
 } ChSlowOps;
 

@@ -167,6 +167,7 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_OP_INSTANCEOF] = &&L_instanceof,
         [CH_OP_SET_PROTO] = &&L_set_proto,
         [CH_OP_SUPER_INIT] = &&L_super_init,
+        [CH_OP_LOAD_ARGUMENTS] = &&L_load_arguments,
     };
 
     uint32_t w;
@@ -885,6 +886,7 @@ L_do_call: {
         nxt->savedRegs = regs;
         nxt->savedIcs = ics;
         nxt->regs = newRegs;
+        nxt->argPtr = &regs[calleeReg + 1];
         nxt->fnId = calleeFnId;
         nxt->closure = clOff;
         nxt->thisVal = thisVal;
@@ -1065,6 +1067,16 @@ L_super_init: {
     uint64_t out = CH_ETAG_UNDEFINED;
     HANDLE_STATUS(vm->ops.superInit(vm, regs[B_OF(w)], regs[C_OF(w)], &out));
     regs[A_OF(w)] = out;
+    DISPATCH();
+}
+
+L_load_arguments: {
+    uint8_t dst = A_OF(w);
+    uint16_t restStart = BX_OF(w);
+    ch_sync_before_slow(vm, fp, ip);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    HANDLE_STATUS(vm->ops.newArguments(vm, fp, (uint32_t)restStart, &out));
+    regs[dst] = out;
     DISPATCH();
 }
 
