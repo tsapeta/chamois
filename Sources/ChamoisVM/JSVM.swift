@@ -3226,8 +3226,7 @@ public final class JSVM: GCRootVisitor {
     /// property, or the %ThrowTypeError% accessor with no attributes when unmapped), then
     /// @@iterator. Every object with this shape holds the same `callee` accessor cell (unmapped)
     /// and the same @@iterator value, which keeps accessor PICs keyed by this shape correct. The
-    /// non-default attributes give each realm its own shapes, because `transitionAdd` does not
-    /// share non-default transitions.
+    /// unique transitions give each realm its own shapes, and no other object gets them.
     func argumentsShape(argc: Int, unmapped: Bool) -> UInt32 {
         let key = argumentsShapeKey(realm: activeRealmId, argc: argc, unmapped: unmapped)
         if let cached = argumentsShapes[key] { return cached }
@@ -3235,9 +3234,11 @@ public final class JSVM: GCRootVisitor {
         for i in 0..<argc {
             shape = shapes.transitionAdd(from: shape, atomId: internAtom(String(i)), attrs: .defaultData).nextShape
         }
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom("length"), attrs: .builtinMethod).nextShape
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom("callee"), attrs: unmapped ? [] : .builtinMethod).nextShape
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.symIterator), attrs: .builtinMethod).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom("length"), attrs: .builtinMethod, unique: true).nextShape
+        shape = shapes.transitionAdd(
+            from: shape, atomId: internAtom("callee"), attrs: unmapped ? [] : .builtinMethod, accessor: unmapped, unique: true
+        ).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.symIterator), attrs: .builtinMethod, unique: true).nextShape
         argumentsShapes[key] = shape
         if argc <= Int(CH_ARGS_FAST_MAX) {
             let perKind = Int(CH_ARGS_FAST_MAX) + 1
@@ -5640,13 +5641,19 @@ public final class JSVM: GCRootVisitor {
         let oldShape = hdr.extra
 
         let existed = shapes.lookupSlot(shapeId: oldShape, atomId: atomId) != nil
+        // Shared shapes must agree on which slots hold accessor cells (see ShapeTable.otherTransitions).
+        let newIsAccessor = valIdx.map { asAccessorCell(tempRoot(at: $0)) != nil }
         let targetShape: UInt32
         let slot: UInt16
         if existed {
             slot = shapes.lookupSlot(shapeId: oldShape, atomId: atomId)!
-            targetShape = shapes.transitionSetAttrs(from: oldShape, atomId: atomId, attrs: attrs)
+            let oldIsAccessor = lookupOwnAccessor(ptr, atomId: atomId) != nil
+            let isAccessor = newIsAccessor ?? oldIsAccessor
+            targetShape = shapes.transitionSetAttrs(
+                from: oldShape, atomId: atomId, attrs: attrs, accessor: isAccessor, kindChanged: isAccessor != oldIsAccessor
+            )
         } else {
-            let res = shapes.transitionAdd(from: oldShape, atomId: atomId, attrs: attrs)
+            let res = shapes.transitionAdd(from: oldShape, atomId: atomId, attrs: attrs, accessor: newIsAccessor ?? false)
             targetShape = res.nextShape
             slot = res.slot
         }

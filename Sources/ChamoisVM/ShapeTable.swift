@@ -32,6 +32,30 @@ public final class ShapeTable {
     public private(set) var shapes: [Shape] = []
     public let rootShapeId: UInt32 = 0
 
+    /// The kinds of transitions that `Shape.transitions` does not hold.
+    private enum TransitionKind: UInt8 {
+        case addWithAttrs, setAttrs, delete
+    }
+
+    private struct TransitionKey: Hashable {
+        let shape: UInt32
+        let atom: UInt32
+        let kind: UInt8
+        let attrs: UInt8
+        let accessor: Bool
+    }
+
+    /// Transitions that add a property with non-default attributes or an accessor, change a
+    /// property's attributes or kind, or delete a property. A shape never changes after it is made,
+    /// so the same edge from the same shape always gives the same result. Without this cache, every
+    /// `Object.defineProperty(o, k, { value })`, `Object.freeze` or `delete` made a new shape that
+    /// was never freed, and objects that should share a shape all missed the property caches.
+    ///
+    /// A shape does not record if a slot holds a data value or an accessor cell, but the own-slot
+    /// PICs read the slot as a data value. The key includes the kind, so a data property and an
+    /// accessor never get the same shape through these edges.
+    private var otherTransitions: [TransitionKey: UInt32] = [:]
+
     /// An atom to watch: the first shape that adds it (transitionAdd) sets `watchedAtomFlag.pointee`
     /// to 1. JSVM watches @@hasInstance this way (ChVmState.hasInstanceDefined).
     public var watchedAtom: UInt32 = UInt32.max
@@ -68,14 +92,33 @@ public final class ShapeTable {
     }
 
     /// Follow or create a transition edge adding `atomId` to `shapeId`.
-    public func transitionAdd(from shapeId: UInt32, atomId: UInt32, attrs: PropAttrs = .defaultData) -> (nextShape: UInt32, slot: UInt16) {
+    ///
+    /// - Parameters:
+    ///   - accessor: The new slot holds an accessor cell.
+    ///   - unique: Make a new shape that no other edge leads to. Internal objects whose shape
+    ///     identifies their kind (Date, Promise, collections, iterators, `arguments`) use this, so
+    ///     that a script can not make a plain object with the same shape.
+    public func transitionAdd(
+        from shapeId: UInt32,
+        atomId: UInt32,
+        attrs: PropAttrs = .defaultData,
+        accessor: Bool = false,
+        unique: Bool = false
+    ) -> (nextShape: UInt32, slot: UInt16) {
         let idx = Int(shapeId)
         if let existing = shapes[idx].slotMap[atomId] {
             return (shapeId, existing)
         }
-        if attrs == .defaultData, let next = shapes[idx].transitions[atomId] {
+        let plain = attrs == .defaultData && !accessor && !unique
+        if plain, let next = shapes[idx].transitions[atomId] {
             let slot = shapes[Int(next)].slot
             return (next, slot)
+        }
+        let key = TransitionKey(
+            shape: shapeId, atom: atomId, kind: TransitionKind.addWithAttrs.rawValue, attrs: attrs.rawValue, accessor: accessor
+        )
+        if !plain && !unique, let next = otherTransitions[key] {
+            return (next, shapes[Int(next)].slot)
         }
         let newSlot = shapes[idx].propCount
         let newId = UInt32(shapes.count)
@@ -95,8 +138,10 @@ public final class ShapeTable {
             slotMap: newMap,
             attrMap: newAttrs
         ))
-        if attrs == .defaultData {
+        if plain {
             shapes[idx].transitions[atomId] = newId
+        } else if !unique {
+            otherTransitions[key] = newId
         }
         if atomId == watchedAtom {
             watchedAtomFlag?.pointee = 1
@@ -105,10 +150,25 @@ public final class ShapeTable {
     }
 
     /// Update the attribute flags of an existing property without changing its slot index.
-    public func transitionSetAttrs(from shapeId: UInt32, atomId: UInt32, attrs: PropAttrs) -> UInt32 {
+    ///
+    /// - Parameters:
+    ///   - accessor: The slot holds an accessor cell after the change.
+    ///   - kindChanged: The slot changes between a data value and an accessor cell. The object then
+    ///     gets a new shape even if the attributes stay the same.
+    public func transitionSetAttrs(
+        from shapeId: UInt32,
+        atomId: UInt32,
+        attrs: PropAttrs,
+        accessor: Bool = false,
+        kindChanged: Bool = false
+    ) -> UInt32 {
         let idx = Int(shapeId)
         guard shapes[idx].slotMap[atomId] != nil else { return shapeId }
-        if self.attrs(of: shapeId, atomId: atomId) == attrs { return shapeId }
+        if !kindChanged && self.attrs(of: shapeId, atomId: atomId) == attrs { return shapeId }
+        let key = TransitionKey(
+            shape: shapeId, atom: atomId, kind: TransitionKind.setAttrs.rawValue, attrs: attrs.rawValue, accessor: accessor
+        )
+        if let next = otherTransitions[key] { return next }
         var newAttrs = shapes[idx].attrMap
         if attrs == .defaultData {
             newAttrs.removeValue(forKey: atomId)
@@ -126,6 +186,7 @@ public final class ShapeTable {
             slotMap: shapes[idx].slotMap,
             attrMap: newAttrs
         ))
+        otherTransitions[key] = newId
         return newId
     }
 
@@ -133,6 +194,8 @@ public final class ShapeTable {
     public func transitionDelete(from shapeId: UInt32, atomId: UInt32) -> UInt32 {
         let idx = Int(shapeId)
         guard shapes[idx].slotMap[atomId] != nil else { return shapeId }
+        let key = TransitionKey(shape: shapeId, atom: atomId, kind: TransitionKind.delete.rawValue, attrs: 0, accessor: false)
+        if let next = otherTransitions[key] { return next }
         var newMap = shapes[idx].slotMap
         newMap.removeValue(forKey: atomId)
         var newAttrs = shapes[idx].attrMap
@@ -148,6 +211,7 @@ public final class ShapeTable {
             slotMap: newMap,
             attrMap: newAttrs
         ))
+        otherTransitions[key] = newId
         return newId
     }
 

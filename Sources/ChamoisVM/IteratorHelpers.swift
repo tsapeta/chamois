@@ -28,15 +28,15 @@ extension JSVM {
 
     /// The shape of every array iterator: the internal slots ai_t, ai_i, and ai_k in inline slots
     /// 0, 1, and 2 (see `ChVmState.arrayIterShape`). The slots are internal, non-configurable data
-    /// properties, so all iterators share it. `ShapeTable` does not share transitions with
-    /// non-default attributes, so it is built once here.
+    /// properties, so all iterators share it. It is built once here, with unique transitions, so
+    /// that a script can not make a plain object with this shape.
     func arrayIteratorShape() -> UInt32 {
         let cached = statePtr.pointee.arrayIterShape
         if cached != 0 { return cached }
         var shape = shapes.rootShapeId
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterTargetAtomName), attrs: []).nextShape
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterIndexAtomName), attrs: []).nextShape
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterKindAtomName), attrs: []).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterTargetAtomName), attrs: [], unique: true).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterIndexAtomName), attrs: [], unique: true).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterKindAtomName), attrs: [], unique: true).nextShape
         statePtr.pointee.arrayIterShape = shape
         return shape
     }

@@ -1460,9 +1460,9 @@ extension JSVM {
         }
 
         // Pre-built shapes for fast zero-transition Promise / settle-box / reaction-job allocations
-        let pS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: stateAtom, attrs: [.writable]).nextShape
-        let pS2 = shapes.transitionAdd(from: pS1, atomId: resultAtom, attrs: [.writable]).nextShape
-        let promiseShapeId = shapes.transitionAdd(from: pS2, atomId: reactionsAtom, attrs: [.writable]).nextShape
+        let pS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: stateAtom, attrs: [.writable], unique: true).nextShape
+        let pS2 = shapes.transitionAdd(from: pS1, atomId: resultAtom, attrs: [.writable], unique: true).nextShape
+        let promiseShapeId = shapes.transitionAdd(from: pS2, atomId: reactionsAtom, attrs: [.writable], unique: true).nextShape
 
         let bS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomP, attrs: .defaultData).nextShape
         let boxShapeId = shapes.transitionAdd(from: bS1, atomId: atomDone, attrs: .defaultData).nextShape

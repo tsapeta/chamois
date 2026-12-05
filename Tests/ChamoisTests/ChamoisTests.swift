@@ -4143,6 +4143,86 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: ##"{"type":"View","b":1}|{"type":"T","n":2}|[2,7]|yx|3|{"a":4}|[5]|{"z":9}|{"w":6}|{"q":null}|2|{"r":1}|0|3|6|1-2|{"o":3}|{"k":4,"extra":4}|3"##, moduleName: "self_ref_assign")
     }
 
+    @Test("defineProperty, accessors, freeze and delete reuse shapes and keep data and accessor slots apart")
+    func nonDefaultTransitionsShareShapes() throws {
+        let script = ##"""
+            var out = [];
+            function read(o) { return o.x; }
+            function setX(o, v) { o.x = v; return o.x; }
+            // Data and accessor properties with the same attributes, read through one site.
+            var vals = [];
+            for (var i = 0; i < 6; i++) {
+              var o = { a: i };
+              if (i % 3 === 0) Object.defineProperty(o, "x", { value: i, enumerable: true, configurable: true });
+              else if (i % 3 === 1) Object.defineProperty(o, "x", { get: function () { return "g" + this.a; }, enumerable: true, configurable: true });
+              else Object.defineProperty(o, "x", { value: "w" + i, writable: false, enumerable: true, configurable: true });
+              vals.push(read(o));
+            }
+            out.push(vals.join(","));
+            // Data -> accessor -> data on one object; another object keeps the first shape.
+            var p = { a: 1 }; Object.defineProperty(p, "x", { value: 10, enumerable: true, configurable: true });
+            var q = { a: 2 }; Object.defineProperty(q, "x", { value: 20, enumerable: true, configurable: true });
+            var r1 = [read(p), read(q)];
+            Object.defineProperty(p, "x", { get: function () { return "acc" + this.a; } });
+            r1.push(read(p), read(q));
+            Object.defineProperty(p, "x", { value: 30 });
+            r1.push(read(p), read(q), JSON.stringify(Object.getOwnPropertyDescriptor(p, "x")));
+            out.push(r1.join(","));
+            // Getters that differ per object share one shape.
+            var gs = [];
+            for (var i = 0; i < 4; i++) {
+              (function (j) {
+                var o = {}; Object.defineProperty(o, "x", { get: function () { return j * 10; }, configurable: true });
+                var l = { v: j, get x() { return "l" + this.v; } };
+                gs.push(read(o) + "/" + read(l));
+              })(i);
+            }
+            out.push(gs.join(","));
+            // freeze, delete, and non-writable defines.
+            var fr = [];
+            for (var i = 0; i < 4; i++) { var f = Object.freeze({ x: i, y: -i }); fr.push(read(f) + ":" + Object.isFrozen(f) + ":" + setX(f, 9)); }
+            out.push(fr.join(","));
+            var dl = [];
+            for (var i = 0; i < 4; i++) { var d = { x: i, y: i * 2, z: 3 }; delete d.y; d.w = i; dl.push(read(d) + ":" + Object.keys(d).join("") + ":" + setX(d, i + 5)); }
+            out.push(dl.join(","));
+            var nw = [];
+            for (var i = 0; i < 3; i++) { var o = {}; Object.defineProperty(o, "x", { value: i, enumerable: true }); nw.push(setX(o, 7)); }
+            var o2 = {}; Object.defineProperty(o2, "x", { value: 1, writable: true }); nw.push(setX(o2, 7));
+            var o3 = { x: 1 }; nw.push(setX(o3, 8));
+            out.push(nw.join(","));
+            // arguments objects keep their own shapes.
+            function args() { return arguments.length + ":" + arguments[0]; }
+            function uargs() { "use strict"; try { return arguments.callee; } catch (e) { return e instanceof TypeError; } }
+            out.push(args(1, 2) + "," + args() + "," + uargs(1) + "," + uargs());
+            out.join("|")
+            """##
+        try expectInterpreterScriptMatches(
+            script,
+            expected: ##"0,g1,w2,3,g4,w5|10,20,acc1,20,30,20,{"value":30,"writable":false,"enumerable":true,"configurable":true}|0/l0,10/l1,20/l2,30/l3|0:true:0,1:true:1,2:true:2,3:true:3|0:xzw:5,1:xzw:6,2:xzw:7,3:xzw:8|0,1,2,7,8|2:1,0:undefined,true,true"##,
+            moduleName: "shared_shapes"
+        )
+
+        // The same steps on more objects make no new shapes.
+        let vm = JSVM()
+        _ = try vm.evaluate(##"""
+            var sym = Symbol.for("t");
+            function churn(n) {
+              for (var i = 0; i < n; i++) {
+                var o = { type: "View", props: {} };
+                Object.defineProperty(o, "$$typeof", { value: sym });
+                Object.defineProperty(o, "g", { get: function () { return 1; }, enumerable: true });
+                Object.freeze(o);
+                var d = { x: 1, y: 2 }; delete d.x;
+              }
+              return n;
+            }
+            churn(5)
+            """##)
+        let shapeCount = vm.shapes.shapes.count
+        _ = try vm.evaluate("churn(500)")
+        #expect(vm.shapes.shapes.count == shapeCount)
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
