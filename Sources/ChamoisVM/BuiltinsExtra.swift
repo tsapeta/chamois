@@ -2767,7 +2767,7 @@ extension JSVM {
     private func installDateBuiltin() throws {
         let dateProtoVal = JSValue.object(dateProto)
         let dateValAtom = internAtom(JSVM.dateValueAtomName)
-        let (dateShapeId, datePrimSlot) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: dateValAtom, attrs: [.writable], unique: true)
+        let (dateShapeId, datePrimSlot) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: dateValAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true)
 
         @inline(__always)
         func timeClip(_ t: Double) -> Double {

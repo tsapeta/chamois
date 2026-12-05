@@ -3145,7 +3145,7 @@ extension JSVM {
         }
 
         // Pre-built 1-slot shape for Set/Map instances (slot 0 = cidAtom, non-writable/non-enumerable/non-configurable)
-        let collectionShapeId = shapes.transitionAdd(from: shapes.rootShapeId, atomId: cidAtom, attrs: [], unique: true).nextShape
+        let collectionShapeId = shapes.transitionAdd(from: shapes.rootShapeId, atomId: cidAtom, inlineCap: ShapeTable.allInline, attrs: [], unique: true).nextShape
         self.collectionShape = collectionShapeId
         statePtr.pointee.collShape = collectionShapeId
         let addAtom = internAtom("add")

@@ -33,7 +33,9 @@ extension JSVM {
                 key = String(decoding: UnsafeBufferPointer(start: keyBytes!, count: Int(keyLen)), as: UTF8.self)
             }
             let atomId = vm.internAtom(key)
-            let (nextShape, slot) = vm.shapes.transitionAdd(from: parentShapeId, atomId: atomId)
+            let (nextShape, slot) = vm.shapes.transitionAdd(
+                from: parentShapeId, atomId: atomId, inlineCap: UInt16(CH_JSON_OBJ_INLINE_MAX)
+            )
             outNextShape?.pointee = nextShape
             outSlot?.pointee = slot
             return 0

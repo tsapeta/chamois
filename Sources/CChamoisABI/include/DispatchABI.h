@@ -744,6 +744,11 @@ typedef struct {
     uint32_t count;
 } ChAssignShapeEntry;
 
+/* JSON.parse gives an object min(property count, CH_JSON_OBJ_INLINE_MAX) inline slots (4 when it
+ * has none), so slot i of a parsed object is inline when i < CH_JSON_OBJ_INLINE_MAX. Its shape
+ * transitions use that capacity (see ShapeTable.transitionAdd). */
+#define CH_JSON_OBJ_INLINE_MAX  256u
+
 #define CH_ASSIGN_SHAPE_CACHE_SIZE 64u
 #define CH_ASSIGN_SHAPE_INDEX(shape) ((((shape) * 2654435761u) >> 26) & (CH_ASSIGN_SHAPE_CACHE_SIZE - 1u))
 

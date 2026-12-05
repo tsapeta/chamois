@@ -456,6 +456,9 @@ static int ch_interp_object_assign(ChVmState *vm, uint64_t target, uint64_t src)
         if (n - sInline > sOvLen) return 0;
     }
     const uint32_t tInline = tc.header.aux;
+    /* The target takes the source's shape, and all objects with one shape keep the same slots
+     * inline (see ShapeTable.transitionAdd). */
+    if (tInline != sInline && (n > tInline || n > sInline)) return 0;
     uint32_t ovOff = 0;
     uint32_t ovCap = 0;
     if (n > tInline) {

@@ -43,6 +43,7 @@ public final class ShapeTable {
         let kind: UInt8
         let attrs: UInt8
         let accessor: Bool
+        let overflow: Bool
     }
 
     /// Transitions that add a property with non-default attributes or an accessor, change a
@@ -54,7 +55,12 @@ public final class ShapeTable {
     /// A shape does not record if a slot holds a data value or an accessor cell, but the own-slot
     /// PICs read the slot as a data value. The key includes the kind, so a data property and an
     /// accessor never get the same shape through these edges.
+    ///
+    /// Adds of a slot that lands in the overflow array are here too (see `transitionAdd`).
     private var otherTransitions: [TransitionKey: UInt32] = [:]
+
+    /// `inlineCap` for objects that keep every slot of the shape inline.
+    public static let allInline: UInt16 = .max
 
     /// An atom to watch: the first shape that adds it (transitionAdd) sets `watchedAtomFlag.pointee`
     /// to 1. JSVM watches @@hasInstance this way (ChVmState.hasInstanceDefined).
@@ -93,7 +99,14 @@ public final class ShapeTable {
 
     /// Follow or create a transition edge adding `atomId` to `shapeId`.
     ///
+    /// Objects keep slots below their inline capacity (`ChCellHeader.aux`) in the cell and the rest
+    /// in the overflow array, and the own-slot PICs only compare shapes. So all objects with one
+    /// shape must keep the same slots inline. The edge depends on whether the new slot is inline:
+    /// after the first overflow slot, a shape fixes the inline capacity of its objects.
+    ///
     /// - Parameters:
+    ///   - inlineCap: The inline capacity of the object that gets the new shape, or `allInline`
+    ///     when every object with the new shape keeps all its slots inline.
     ///   - accessor: The new slot holds an accessor cell.
     ///   - unique: Make a new shape that no other edge leads to. Internal objects whose shape
     ///     identifies their kind (Date, Promise, collections, iterators, `arguments`) use this, so
@@ -101,6 +114,7 @@ public final class ShapeTable {
     public func transitionAdd(
         from shapeId: UInt32,
         atomId: UInt32,
+        inlineCap: UInt16,
         attrs: PropAttrs = .defaultData,
         accessor: Bool = false,
         unique: Bool = false
@@ -109,18 +123,20 @@ public final class ShapeTable {
         if let existing = shapes[idx].slotMap[atomId] {
             return (shapeId, existing)
         }
-        let plain = attrs == .defaultData && !accessor && !unique
+        let newSlot = shapes[idx].propCount
+        let overflow = newSlot >= inlineCap
+        let plain = attrs == .defaultData && !accessor && !unique && !overflow
         if plain, let next = shapes[idx].transitions[atomId] {
             let slot = shapes[Int(next)].slot
             return (next, slot)
         }
         let key = TransitionKey(
-            shape: shapeId, atom: atomId, kind: TransitionKind.addWithAttrs.rawValue, attrs: attrs.rawValue, accessor: accessor
+            shape: shapeId, atom: atomId, kind: TransitionKind.addWithAttrs.rawValue, attrs: attrs.rawValue,
+            accessor: accessor, overflow: overflow
         )
         if !plain && !unique, let next = otherTransitions[key] {
             return (next, shapes[Int(next)].slot)
         }
-        let newSlot = shapes[idx].propCount
         let newId = UInt32(shapes.count)
         var newMap = shapes[idx].slotMap
         newMap[atomId] = newSlot
@@ -166,7 +182,8 @@ public final class ShapeTable {
         guard shapes[idx].slotMap[atomId] != nil else { return shapeId }
         if !kindChanged && self.attrs(of: shapeId, atomId: atomId) == attrs { return shapeId }
         let key = TransitionKey(
-            shape: shapeId, atom: atomId, kind: TransitionKind.setAttrs.rawValue, attrs: attrs.rawValue, accessor: accessor
+            shape: shapeId, atom: atomId, kind: TransitionKind.setAttrs.rawValue, attrs: attrs.rawValue,
+            accessor: accessor, overflow: false
         )
         if let next = otherTransitions[key] { return next }
         var newAttrs = shapes[idx].attrMap
@@ -194,7 +211,7 @@ public final class ShapeTable {
     public func transitionDelete(from shapeId: UInt32, atomId: UInt32) -> UInt32 {
         let idx = Int(shapeId)
         guard shapes[idx].slotMap[atomId] != nil else { return shapeId }
-        let key = TransitionKey(shape: shapeId, atom: atomId, kind: TransitionKind.delete.rawValue, attrs: 0, accessor: false)
+        let key = TransitionKey(shape: shapeId, atom: atomId, kind: TransitionKind.delete.rawValue, attrs: 0, accessor: false, overflow: false)
         if let next = otherTransitions[key] { return next }
         var newMap = shapes[idx].slotMap
         newMap.removeValue(forKey: atomId)

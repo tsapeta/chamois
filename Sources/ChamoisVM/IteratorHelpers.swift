@@ -34,9 +34,9 @@ extension JSVM {
         let cached = statePtr.pointee.arrayIterShape
         if cached != 0 { return cached }
         var shape = shapes.rootShapeId
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterTargetAtomName), attrs: [], unique: true).nextShape
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterIndexAtomName), attrs: [], unique: true).nextShape
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterKindAtomName), attrs: [], unique: true).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterTargetAtomName), inlineCap: ShapeTable.allInline, attrs: [], unique: true).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterIndexAtomName), inlineCap: ShapeTable.allInline, attrs: [], unique: true).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterKindAtomName), inlineCap: ShapeTable.allInline, attrs: [], unique: true).nextShape
         statePtr.pointee.arrayIterShape = shape
         return shape
     }

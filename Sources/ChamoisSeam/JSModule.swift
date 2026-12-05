@@ -170,7 +170,7 @@ public final class JSModuleBuilder {
         let protoPtr = try vm.allocObjectCell(inlineCap: 12, proto: vm.objectProto, oldGen: true)
         // Mint a unique shapeId for this SharedObject class so PICs can cache prototype methods in O(1)!
         let markerAtom = vm.internAtom("__host_class_\(name)")
-        let (classShapeId, _) = vm.shapes.transitionAdd(from: vm.shapes.rootShapeId, atomId: markerAtom)
+        let (classShapeId, _) = vm.shapes.transitionAdd(from: vm.shapes.rootShapeId, atomId: markerAtom, inlineCap: ShapeTable.allInline, unique: true)
         let builder = JSSharedObjectBuilder<T>(vm: vm, protoPtr: protoPtr, instanceShapeId: classShapeId)
         try configure(builder)
         if let ctor = builder.constructorFn {

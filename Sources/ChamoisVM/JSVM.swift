@@ -821,8 +821,8 @@ public final class JSVM: GCRootVisitor {
                 }
                 self.recordPristineArraySpecies(arrayProtoShape: apHdr.extra)
             }
-            var resShape = self.shapes.transitionAdd(from: self.shapes.rootShapeId, atomId: self.internAtom("value")).nextShape
-            resShape = self.shapes.transitionAdd(from: resShape, atomId: self.internAtom("done")).nextShape
+            var resShape = self.shapes.transitionAdd(from: self.shapes.rootShapeId, atomId: self.internAtom("value"), inlineCap: ShapeTable.allInline).nextShape
+            resShape = self.shapes.transitionAdd(from: resShape, atomId: self.internAtom("done"), inlineCap: ShapeTable.allInline).nextShape
             self.statePtr.pointee.iterResultShape = resShape
             self.statePtr.pointee.arrayIterProto = self.arrayIterProto.raw
             self.statePtr.pointee.pristineArrayIterProtoShape = 0
@@ -3232,13 +3232,14 @@ public final class JSVM: GCRootVisitor {
         if let cached = argumentsShapes[key] { return cached }
         var shape = shapes.rootShapeId
         for i in 0..<argc {
-            shape = shapes.transitionAdd(from: shape, atomId: internAtom(String(i)), attrs: .defaultData).nextShape
+            shape = shapes.transitionAdd(from: shape, atomId: internAtom(String(i)), inlineCap: ShapeTable.allInline).nextShape
         }
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom("length"), attrs: .builtinMethod, unique: true).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom("length"), inlineCap: ShapeTable.allInline, attrs: .builtinMethod, unique: true).nextShape
         shape = shapes.transitionAdd(
-            from: shape, atomId: internAtom("callee"), attrs: unmapped ? [] : .builtinMethod, accessor: unmapped, unique: true
+            from: shape, atomId: internAtom("callee"), inlineCap: ShapeTable.allInline, attrs: unmapped ? [] : .builtinMethod, accessor: unmapped,
+            unique: true
         ).nextShape
-        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.symIterator), attrs: .builtinMethod, unique: true).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.symIterator), inlineCap: ShapeTable.allInline, attrs: .builtinMethod, unique: true).nextShape
         argumentsShapes[key] = shape
         if argc <= Int(CH_ARGS_FAST_MAX) {
             let perKind = Int(CH_ARGS_FAST_MAX) + 1
@@ -5345,7 +5346,7 @@ public final class JSVM: GCRootVisitor {
                 return
             }
         }
-        let (targetShape, slot) = shapes.transitionAdd(from: oldShape, atomId: atomId)
+        let (targetShape, slot) = shapes.transitionAdd(from: oldShape, atomId: atomId, inlineCap: hdr.aux)
         let isNewProp = targetShape != oldShape
         let isArgsObj = (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) != 0
         if isArgsObj, let cellVal = mappedArgCellValue(objPtr: ptr, key: atomName(atomId)) {
@@ -5653,7 +5654,9 @@ public final class JSVM: GCRootVisitor {
                 from: oldShape, atomId: atomId, attrs: attrs, accessor: isAccessor, kindChanged: isAccessor != oldIsAccessor
             )
         } else {
-            let res = shapes.transitionAdd(from: oldShape, atomId: atomId, attrs: attrs, accessor: newIsAccessor ?? false)
+            let res = shapes.transitionAdd(
+                from: oldShape, atomId: atomId, inlineCap: hdr.aux, attrs: attrs, accessor: newIsAccessor ?? false
+            )
             targetShape = res.nextShape
             slot = res.slot
         }
@@ -8342,7 +8345,7 @@ public final class JSVM: GCRootVisitor {
                 derivedShape = existing
             } else {
                 let marker = internAtom("__derived_host_\(derivedHostShapes.count)")
-                let (sid, _) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: marker)
+                let (sid, _) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: marker, inlineCap: ShapeTable.allInline, unique: true)
                 derivedHostShapes[key] = sid
                 derivedShape = sid
             }

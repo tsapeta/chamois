@@ -1460,22 +1460,22 @@ extension JSVM {
         }
 
         // Pre-built shapes for fast zero-transition Promise / settle-box / reaction-job allocations
-        let pS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: stateAtom, attrs: [.writable], unique: true).nextShape
-        let pS2 = shapes.transitionAdd(from: pS1, atomId: resultAtom, attrs: [.writable], unique: true).nextShape
-        let promiseShapeId = shapes.transitionAdd(from: pS2, atomId: reactionsAtom, attrs: [.writable], unique: true).nextShape
+        let pS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: stateAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+        let pS2 = shapes.transitionAdd(from: pS1, atomId: resultAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+        let promiseShapeId = shapes.transitionAdd(from: pS2, atomId: reactionsAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
 
-        let bS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomP, attrs: .defaultData).nextShape
-        let boxShapeId = shapes.transitionAdd(from: bS1, atomId: atomDone, attrs: .defaultData).nextShape
+        let bS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomP, inlineCap: ShapeTable.allInline).nextShape
+        let boxShapeId = shapes.transitionAdd(from: bS1, atomId: atomDone, inlineCap: ShapeTable.allInline).nextShape
 
-        let jS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomS, attrs: .defaultData).nextShape
-        let jS2 = shapes.transitionAdd(from: jS1, atomId: atomV, attrs: .defaultData).nextShape
-        let jS3 = shapes.transitionAdd(from: jS2, atomId: atomF, attrs: .defaultData).nextShape
-        let jS4 = shapes.transitionAdd(from: jS3, atomId: atomR, attrs: .defaultData).nextShape
-        let jobShapeId = shapes.transitionAdd(from: jS4, atomId: atomChild, attrs: .defaultData).nextShape
+        let jS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomS, inlineCap: ShapeTable.allInline).nextShape
+        let jS2 = shapes.transitionAdd(from: jS1, atomId: atomV, inlineCap: ShapeTable.allInline).nextShape
+        let jS3 = shapes.transitionAdd(from: jS2, atomId: atomF, inlineCap: ShapeTable.allInline).nextShape
+        let jS4 = shapes.transitionAdd(from: jS3, atomId: atomR, inlineCap: ShapeTable.allInline).nextShape
+        let jobShapeId = shapes.transitionAdd(from: jS4, atomId: atomChild, inlineCap: ShapeTable.allInline).nextShape
 
-        let recS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomF, attrs: .defaultData).nextShape
-        let recS2 = shapes.transitionAdd(from: recS1, atomId: atomR, attrs: .defaultData).nextShape
-        let recShapeId = shapes.transitionAdd(from: recS2, atomId: atomChild, attrs: .defaultData).nextShape
+        let recS1 = shapes.transitionAdd(from: shapes.rootShapeId, atomId: atomF, inlineCap: ShapeTable.allInline).nextShape
+        let recS2 = shapes.transitionAdd(from: recS1, atomId: atomR, inlineCap: ShapeTable.allInline).nextShape
+        let recShapeId = shapes.transitionAdd(from: recS2, atomId: atomChild, inlineCap: ShapeTable.allInline).nextShape
 
         let thenAtom = internAtom("then")
 

@@ -33,7 +33,6 @@
 #define CH_JSON_PRED_MASK       (CH_JSON_PRED_CAP - 1u)
 #define CH_JSON_PRED_KEY_MAX    48u
 #define CH_JSON_INLINE_KEY_MAX  40u
-#define CH_JSON_OBJ_INLINE_MAX  256u
 
 /* =========================================================================
  * C-side Shape Transition & Stringify Caches (owned by ChVmState.jsonCache)

@@ -4223,6 +4223,51 @@ struct ChamoisTests {
         #expect(vm.shapes.shapes.count == shapeCount)
     }
 
+    @Test("Objects with one shape keep the same slots inline, whatever their inline capacity")
+    func sharedShapesKeepOneInlineLayout() throws {
+        // A constructor gives its object 8 inline slots, `{}` gives 4, and JSON.parse gives one per
+        // key. The property caches compare only shapes, so a slot inline in one object with a shape
+        // must be inline in every object with that shape. Before, a cache filled by `new F()` read
+        // and wrote past the end of the smaller literal object.
+        let script = ##"""
+            var out = [];
+            function getE(x) { return x.e; }
+            function setE(x, v) { x.e = v; return x.e; }
+            function getG(x) { return x.g; }
+            function setG(x, v) { x.g = v; return x.g; }
+            function F() { this.a = 1; this.b = 2; this.c = 3; this.d = 4; this.e = 5; this.f = 6; this.g = 7; }
+            function lit() { var o = {}; o.a = 1; o.b = 2; o.c = 3; o.d = 4; o.e = "e"; o.f = "f"; o.g = "g"; return o; }
+            function json() { var o = JSON.parse('{"a":1,"b":2,"c":3}'); o.d = 4; o.e = "je"; o.f = "jf"; o.g = "jg"; return o; }
+            function big() { var o = { a: 1, b: 2, c: 3, d: 4, e: "be", f: "bf", g: "bg", h: 8 }; return o; }
+            var objs = [new F(), lit(), json(), big(), new F(), lit(), json(), big()];
+            // Reads and writes through shared sites, in mixed order.
+            var r = [];
+            for (var k = 0; k < 2; k++) for (var i = 0; i < objs.length; i++) r.push(getE(objs[i]) + "/" + getG(objs[i]));
+            out.push(r.join(","));
+            var w = [];
+            for (var i = 0; i < objs.length; i++) w.push(setE(objs[i], "E" + i) + setG(objs[i], "G" + i));
+            out.push(w.join(","));
+            out.push(objs.map(function (o) { return JSON.stringify(o); }).join(";"));
+            // Object.assign between objects with different inline capacities.
+            var a1 = Object.assign({}, new F()), a2 = Object.assign({}, lit()), a3 = Object.assign({}, big());
+            out.push([getE(a1), getG(a1), getE(a2), getG(a2), getE(a3), getG(a3), JSON.stringify(a3)].join(","));
+            // Delete and add again, then read through the same sites.
+            var d1 = new F(); delete d1.e; d1.e = "d1"; var d2 = lit(); delete d2.e; d2.e = "d2";
+            out.push([getE(d1), getG(d1), getE(d2), getG(d2), Object.keys(d1).join(""), Object.keys(d2).join("")].join(","));
+            // defineProperty on objects with different inline capacities.
+            var p1 = new F(), p2 = lit();
+            Object.defineProperty(p1, "h", { value: "p1h", enumerable: true }); Object.defineProperty(p2, "h", { value: "p2h", enumerable: true });
+            function getH(x) { return x.h; }
+            out.push([getH(p1), getH(p2), getH(p1), getH(p2)].join(","));
+            out.join("|")
+            """##
+        try expectInterpreterScriptMatches(
+            script,
+            expected: ##"5/7,e/g,je/jg,be/bg,5/7,e/g,je/jg,be/bg,5/7,e/g,je/jg,be/bg,5/7,e/g,je/jg,be/bg|E0G0,E1G1,E2G2,E3G3,E4G4,E5G5,E6G6,E7G7|{"a":1,"b":2,"c":3,"d":4,"e":"E0","f":6,"g":"G0"};{"a":1,"b":2,"c":3,"d":4,"e":"E1","f":"f","g":"G1"};{"a":1,"b":2,"c":3,"d":4,"e":"E2","f":"jf","g":"G2"};{"a":1,"b":2,"c":3,"d":4,"e":"E3","f":"bf","g":"G3","h":8};{"a":1,"b":2,"c":3,"d":4,"e":"E4","f":6,"g":"G4"};{"a":1,"b":2,"c":3,"d":4,"e":"E5","f":"f","g":"G5"};{"a":1,"b":2,"c":3,"d":4,"e":"E6","f":"jf","g":"G6"};{"a":1,"b":2,"c":3,"d":4,"e":"E7","f":"bf","g":"G7","h":8}|5,7,e,g,be,bg,{"a":1,"b":2,"c":3,"d":4,"e":"be","f":"bf","g":"bg","h":8}|d1,7,d2,g,abcdfge,abcdfge|p1h,p2h,p1h,p2h"##,
+            moduleName: "inline_layout"
+        )
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
