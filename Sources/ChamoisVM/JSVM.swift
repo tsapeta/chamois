@@ -3876,14 +3876,8 @@ public final class JSVM: GCRootVisitor {
     func isCurrentFrameStrict() -> Bool {
         guard let fp = statePtr.pointee.fp else { return false }
         let fnId = Int(fp.pointee.fnId)
-        if fnId < fnToModule.count {
-            let mod = fnToModule[fnId]
-            let localId = fnId - Int(mod.baseFnId)
-            if localId >= 0 && localId < mod.bytecode.functions.count {
-                return mod.bytecode.functions[localId].isStrict
-            }
-        }
-        return false
+        guard fnId < funcCount else { return false }
+        return (funcMetaPtr[fnId].pad0 & UInt8(CH_FUNC_FLAG_STRICT)) != 0
     }
 
     public func getPropertyThrowing(_ objVal: JSValue, atomId: UInt32, ic: UnsafeMutablePointer<ChPic4>? = nil) throws -> JSValue {

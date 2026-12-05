@@ -715,6 +715,7 @@ extension JSVM {
 
     func isAnyRealmArrayProto(_ ptr: HeapPtr32) -> Bool {
         if ptr == arrayProto { return true }
+        if realms.isEmpty { return false }
         for r in realms {
             if r.arrayProto == ptr { return true }
         }

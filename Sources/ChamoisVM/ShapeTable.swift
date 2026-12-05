@@ -62,12 +62,37 @@ public final class ShapeTable {
     /// `inlineCap` for objects that keep every slot of the shape inline.
     public static let allInline: UInt16 = .max
 
+    /// Direct-mapped caches in front of the per-shape dictionaries, which hash with SipHash. A
+    /// shape's slot map never changes and its transition edges are never removed, so an entry
+    /// never goes stale. Keys are `(shape << 32) | atom`; `UInt64.max` marks an empty entry.
+    private static let cacheBits: UInt64 = 13
+    private static let cacheSize = 1 << Int(cacheBits)
+    /// `lookupSlot` results: the slot, or `UInt32.max` when the shape has no such property.
+    private let slotKeys: UnsafeMutablePointer<UInt64>
+    private let slotVals: UnsafeMutablePointer<UInt32>
+    /// Default-attribute inline add edges: `nextShape | (slot << 32)`.
+    private let addKeys: UnsafeMutablePointer<UInt64>
+    private let addVals: UnsafeMutablePointer<UInt64>
+
+    @inline(__always)
+    private static func cacheIndex(_ key: UInt64) -> Int {
+        Int(truncatingIfNeeded: (key &* 0x9E37_79B9_7F4A_7C15) >> (64 - cacheBits))
+    }
+
     /// An atom to watch: the first shape that adds it (transitionAdd) sets `watchedAtomFlag.pointee`
     /// to 1. JSVM watches @@hasInstance this way (ChVmState.hasInstanceDefined).
     public var watchedAtom: UInt32 = UInt32.max
     public var watchedAtomFlag: UnsafeMutablePointer<UInt32>?
 
     public init() {
+        slotKeys = .allocate(capacity: Self.cacheSize)
+        slotKeys.initialize(repeating: .max, count: Self.cacheSize)
+        slotVals = .allocate(capacity: Self.cacheSize)
+        slotVals.initialize(repeating: 0, count: Self.cacheSize)
+        addKeys = .allocate(capacity: Self.cacheSize)
+        addKeys.initialize(repeating: .max, count: Self.cacheSize)
+        addVals = .allocate(capacity: Self.cacheSize)
+        addVals.initialize(repeating: 0, count: Self.cacheSize)
         shapes.append(Shape(
             id: 0,
             parent: 0,
@@ -85,16 +110,36 @@ public final class ShapeTable {
         shapes[Int(shapeId)].propCount
     }
 
+    deinit {
+        slotKeys.deallocate()
+        slotVals.deallocate()
+        addKeys.deallocate()
+        addVals.deallocate()
+    }
+
     @inline(__always)
     public func lookupSlot(shapeId: UInt32, atomId: UInt32) -> UInt16? {
-        shapes[Int(shapeId)].slotMap[atomId]
+        let key = (UInt64(shapeId) << 32) | UInt64(atomId)
+        let h = Self.cacheIndex(key)
+        if slotKeys[h] == key {
+            let v = slotVals[h]
+            return v == UInt32.max ? nil : UInt16(truncatingIfNeeded: v)
+        }
+        return lookupSlotMiss(shapeId: shapeId, atomId: atomId, key: key, h: h)
+    }
+
+    @inline(never)
+    private func lookupSlotMiss(shapeId: UInt32, atomId: UInt32, key: UInt64, h: Int) -> UInt16? {
+        let slot = shapes[Int(shapeId)].slotMap[atomId]
+        slotKeys[h] = key
+        slotVals[h] = slot.map { UInt32($0) } ?? UInt32.max
+        return slot
     }
 
     @inline(__always)
     public func attrs(of shapeId: UInt32, atomId: UInt32) -> PropAttrs {
-        let map = shapes[Int(shapeId)].attrMap
-        if map.isEmpty { return .defaultData }
-        return PropAttrs(rawValue: map[atomId] ?? PropAttrs.defaultData.rawValue)
+        if shapes[Int(shapeId)].attrMap.isEmpty { return .defaultData }
+        return PropAttrs(rawValue: shapes[Int(shapeId)].attrMap[atomId] ?? PropAttrs.defaultData.rawValue)
     }
 
     /// Follow or create a transition edge adding `atomId` to `shapeId`.
@@ -120,15 +165,25 @@ public final class ShapeTable {
         unique: Bool = false
     ) -> (nextShape: UInt32, slot: UInt16) {
         let idx = Int(shapeId)
-        if let existing = shapes[idx].slotMap[atomId] {
+        if let existing = lookupSlot(shapeId: shapeId, atomId: atomId) {
             return (shapeId, existing)
         }
         let newSlot = shapes[idx].propCount
         let overflow = newSlot >= inlineCap
         let plain = attrs == .defaultData && !accessor && !unique && !overflow
-        if plain, let next = shapes[idx].transitions[atomId] {
-            let slot = shapes[Int(next)].slot
-            return (next, slot)
+        let addKey = (UInt64(shapeId) << 32) | UInt64(atomId)
+        let addIdx = Self.cacheIndex(addKey)
+        if plain {
+            if addKeys[addIdx] == addKey {
+                let v = addVals[addIdx]
+                return (UInt32(truncatingIfNeeded: v), UInt16(truncatingIfNeeded: v >> 32))
+            }
+            if let next = shapes[idx].transitions[atomId] {
+                let slot = shapes[Int(next)].slot
+                addKeys[addIdx] = addKey
+                addVals[addIdx] = UInt64(next) | (UInt64(slot) << 32)
+                return (next, slot)
+            }
         }
         let key = TransitionKey(
             shape: shapeId, atom: atomId, kind: TransitionKind.addWithAttrs.rawValue, attrs: attrs.rawValue,
@@ -156,6 +211,8 @@ public final class ShapeTable {
         ))
         if plain {
             shapes[idx].transitions[atomId] = newId
+            addKeys[addIdx] = addKey
+            addVals[addIdx] = UInt64(newId) | (UInt64(newSlot) << 32)
         } else if !unique {
             otherTransitions[key] = newId
         }
