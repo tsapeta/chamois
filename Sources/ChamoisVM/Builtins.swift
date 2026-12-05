@@ -3863,6 +3863,18 @@ extension JSVM {
         })
         // The same steps as Reflect.construct for closure targets and array argument lists.
         setNativeFastKind(getGlobal("__ch_construct"), CH_NATIVE_FAST_REFLECT_CONSTRUCT)
+        // `super(args)` with no spread: __ch_construct_args(target, newTarget, ...args), the steps
+        // of __ch_construct with the arguments passed directly instead of in an array.
+        try setGlobal("__ch_construct_args", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else {
+                throw VMError.jsException("TypeError: Value is not a constructor")
+            }
+            let mark = vm.pushTempRoot(args[0])
+            let ntIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: mark) }
+            return try vm.constructValue(vm.tempRoot(at: mark), args: UnsafeBufferPointer(rebasing: args[2...]), newTarget: vm.tempRoot(at: ntIdx))
+        })
+        setNativeFastKind(getGlobal("__ch_construct_args"), CH_NATIVE_FAST_CONSTRUCT_ARGS)
 
         // 13. Symbol, BigInt, Promise & Microtasks (JSIPrimitives.swift)
         try installSymbolBuiltin()

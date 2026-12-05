@@ -3897,7 +3897,13 @@ public final class JSCompiler {
             throw CompileError.codegenError("'super()' used outside derived class constructor")
         }
         let superInstReg = try fb.allocReg()
-        try emitExpr(.call(.identifier("__ch_construct"), [superExpr, .array(args), .newTarget]), into: superInstReg, fb: fb)
+        let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
+        if hasSpread || args.count > 200 {
+            try emitExpr(.call(.identifier("__ch_construct"), [superExpr, .array(args), .newTarget]), into: superInstReg, fb: fb)
+        } else {
+            // The arguments go straight to the call, so no argument array is made.
+            try emitExpr(.call(.identifier("__ch_construct_args"), [superExpr, .newTarget] + args), into: superInstReg, fb: fb)
+        }
         let targetCtorReg = try fb.allocReg()
         try emitExpr(.newTarget, into: targetCtorReg, fb: fb)
         let outThisReg: UInt8

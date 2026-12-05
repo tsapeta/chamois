@@ -2027,7 +2027,7 @@ static __attribute__((noinline)) int ch_interp_set_elem_append(ChVmState *vm, ui
 
 static ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst);
 static ChCallFrame *ch_interp_bound_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t fnOff, const uint64_t *args, uint32_t argc, uint32_t dst);
-static ChCallFrame *ch_interp_reflect_construct_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, const uint64_t *args, uint32_t argc, uint32_t dst);
+static ChCallFrame *ch_interp_reflect_construct_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, const uint64_t *args, uint32_t argc, uint32_t dst, int direct);
 
 /* Returned only by ch_interp_call_native: it pushed a callee frame at fp + 1 (not yet active). */
 #define CH_INTERP_FRAME_PUSHED 100
@@ -2306,8 +2306,8 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
                     ch_interp_apply_frame(vm, fp, ip, ics, hdr.aux, thisVal, args, argc, dst) != NULL) {
                     return CH_INTERP_FRAME_PUSHED;
                 }
-                if (hdr.aux == CH_NATIVE_FAST_REFLECT_CONSTRUCT &&
-                    ch_interp_reflect_construct_frame(vm, fp, ip, ics, args, argc, dst) != NULL) {
+                if ((hdr.aux == CH_NATIVE_FAST_REFLECT_CONSTRUCT || hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS) &&
+                    ch_interp_reflect_construct_frame(vm, fp, ip, ics, args, argc, dst, hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS) != NULL) {
                     return CH_INTERP_FRAME_PUSHED;
                 }
                 if (argc == 1u && hdr.extra == vm->arrayPushNativeId &&
@@ -3140,13 +3140,15 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
  * Reflect.construct and JSVM.constructValue: the new object (8 inline slots) has
  * proto = newTarget.prototype, the list elements go right after the caller's registers (see
  * ch_interp_finish_arg_frame), and the new frame is a construct frame with `this` = the new object
- * and newTarget. `args` are caller registers, so a GC keeps them current. Returns the new frame
- * (not yet active), or NULL when the Swift path must run. */
-static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, const uint64_t *args, uint32_t argc, uint32_t dst) {
-    if (vm->hasFuelLimit != 0 || argc < 2 || !ch_is_object(args[1])) return NULL;
+ * and newTarget. With `direct` set, the call is __ch_construct_args(target, newTarget, ...args)
+ * (CH_NATIVE_FAST_CONSTRUCT_ARGS) and the arguments are args[2...] in place of a list. `args` are
+ * caller registers, so a GC keeps them current. Returns the new frame (not yet active), or NULL
+ * when the Swift path must run. */
+static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, const uint64_t *args, uint32_t argc, uint32_t dst, int direct) {
+    if (vm->hasFuelLimit != 0 || argc < 2 || (!direct && !ch_is_object(args[1]))) return NULL;
     uint8_t *cage = vm->cageBase;
     uint64_t target = args[0];
-    uint64_t newTarget = argc >= 3 ? args[2] : target;
+    uint64_t newTarget = direct ? args[1] : (argc >= 3 ? args[2] : target);
     if (!ch_is_closure(target) || !ch_is_closure(newTarget)) return NULL;
     ChClosureCell cl, nt;
     memcpy(&cl, cage + ch_as_ptr(target), sizeof(cl));
@@ -3181,7 +3183,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
         cage = vm->cageBase;
         objOff = ch_as_ptr(objVal);
         target = args[0];
-        newTarget = argc >= 3 ? args[2] : target;
+        newTarget = direct ? args[1] : (argc >= 3 ? args[2] : target);
         memcpy(&nt, cage + ch_as_ptr(newTarget), sizeof(nt));
         memcpy(cage + objOff + offsetof(ChObjectCell, proto), &nt.env, sizeof(nt.env));
         ChCellHeader protoHdr;
@@ -3194,7 +3196,13 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     const size_t room = (size_t)(vm->regEnd - base);
     const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
     uint32_t n;
-    if (!ch_interp_list_elems(vm, args[1], base, cap, &n)) return NULL;
+    if (direct) {
+        n = argc - 2u;
+        if (n > cap) return NULL;
+        for (uint32_t i = 0; i < n; i++) base[i] = args[2u + i];
+    } else if (!ch_interp_list_elems(vm, args[1], base, cap, &n)) {
+        return NULL;
+    }
     ChCallFrame *nxt = ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, n,
                                                   derived ? CH_ETAG_UNDEFINED : (CH_PTAG_OBJECT | (uint64_t)objOff), dst);
     if (nxt != NULL) nxt->newTarget = newTarget;
@@ -5116,16 +5124,22 @@ L_x_upval_load_cell: {
     {
         uint32_t sv;
         memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
-        const uint64_t cell = ch_unpack_sv(cage, sv);
-        regs[A_OF(w)] = cell;
-        const uint32_t w2 = ip[0];
-        uint32_t csv;
-        memcpy(&csv, cage + ch_as_ptr(cell) + offsetof(ChUpvalCell, slot), 4);
-        if (__builtin_expect(csv != CH_SV_EMPTY, 1)) {
-            regs[A_OF(w2)] = ch_unpack_sv(cage, csv);
-            ip++;
+        if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) {
+            /* The cell offset comes straight from the SmallValue, so the slot load does not wait
+             * for the tag switch of ch_unpack_sv. */
+            const uint32_t cellOff = sv & ~7u;
+            regs[A_OF(w)] = CH_PTAG_CELL | (uint64_t)cellOff;
+            const uint32_t w2 = ip[0];
+            uint32_t csv;
+            memcpy(&csv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
+            if (__builtin_expect(csv != CH_SV_EMPTY, 1)) {
+                regs[A_OF(w2)] = ch_unpack_sv_hot(cage, csv);
+                ip++;
+                DISPATCH();
+            }
             DISPATCH();
         }
+        regs[A_OF(w)] = ch_unpack_sv(cage, sv);
     }
     DISPATCH();
 }
@@ -5136,10 +5150,13 @@ L_x_upval_store_cell: {
     {
         uint32_t sv;
         memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
-        const uint64_t cell = ch_unpack_sv(cage, sv);
-        regs[A_OF(w)] = cell;
+        if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_CELL, 0)) {
+            regs[A_OF(w)] = ch_unpack_sv(cage, sv);
+            DISPATCH();
+        }
+        const uint32_t cellOff = sv & ~7u;
+        regs[A_OF(w)] = CH_PTAG_CELL | (uint64_t)cellOff;
         const uint32_t w2 = ip[0];
-        const uint32_t cellOff = ch_as_ptr(cell);
         uint32_t prevSv;
         memcpy(&prevSv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
         uint32_t nsv;

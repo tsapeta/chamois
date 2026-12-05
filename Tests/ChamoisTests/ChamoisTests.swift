@@ -4952,6 +4952,83 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: "uuu:0|uuu:1|uuu:5|uuuu|uu1u|uu12|uu12|uu12|uuu1AB|uuu1undefinedundefined|uuuuundefinedundefined|uuu123|uu01|uucu|uub1b2|uu78|uu5,uu6,uu7|uu1uu2|uuu|uu1|uu1|uu|uuS|uuu|uu1|uuuuuuuux|uu0011||1Bu|1uu|1Bu|uu1|12|uuuuAB|1uuuAC|uuuu,uuuu,uuuu,uuuu,uuuu,uuuu,uuuu,uuuu|2000", moduleName: "undef_prologue")
     }
 
+    @Test("super() with plain arguments passes them to the parent constructor directly")
+    func superCallArgumentsMatchNode() throws {
+        // `super(args)` with no spread compiles to __ch_construct_args(parent, new.target, ...args),
+        // which the interpreter turns into a construct frame without an argument array. These
+        // cases cover argument counts, evaluation order, new.target, overridden methods called from
+        // the parent, parents that return values, native and bound parents, errors, arrows, and
+        // spread.
+        let script = ##"""
+            var out = [];
+            var log = [];
+            // Plain parents with 0 to 4 arguments, fewer and more arguments than parameters, and defaults.
+            class P0 { constructor() { this.n = arguments.length; this.t = new.target.name; } }
+            class P2 { constructor(a, b = "d") { this.v = String(a) + "," + String(b) + "," + arguments.length; } }
+            class C0 extends P0 { constructor() { super(); } }
+            class C1 extends P0 { constructor(x) { super(x); } }
+            class C2 extends P2 { constructor(a, b, c) { super(a, b, c); this.c = c; } }
+            class C3 extends P2 { constructor(a) { super(a); } }
+            class C4 extends P2 { constructor() { super(1, 2, 3, 4); } }
+            out.push(new C0().n + new C0().t, new C1(5).n + new C1().t);
+            out.push(new C2(1, 2, 3).v + "|" + new C2(1, 2, 3).c, new C3(7).v, new C3().v, new C4().v);
+            // Argument order and side effects, with the parent reading the arguments it gets.
+            function tick(v) { log.push(v); return v; }
+            class C5 extends P2 { constructor() { super(tick("a"), tick("b")); log.push("after"); } }
+            new C5(); out.push(log.join(""));
+            // The parent calls an overridden method on `this`, so the object must already have the subclass prototype.
+            class Base { constructor(v) { this.kind = this.describe(v); } describe(v) { return "base" + v; } }
+            class Derived extends Base { constructor(v) { super(v * 2); this.extra = 1; } describe(v) { return "derived" + v; } }
+            var d = new Derived(4);
+            out.push(d.kind, d.extra, d instanceof Derived, d instanceof Base, Object.getPrototypeOf(d) === Derived.prototype);
+            // Three levels, with new.target seen in the root.
+            class A { constructor(x) { this.tag = new.target.name + x; } }
+            class B extends A { constructor(x) { super(x + "b"); } }
+            class Cc extends B { constructor(x) { super(x + "c"); } }
+            out.push(new Cc("!").tag, new B("?").tag);
+            // A parent that returns an object, and one that returns a primitive.
+            class RetObj { constructor(v) { return { boxed: v }; } }
+            class RO extends RetObj { constructor(v) { super(v); this.more = 2; } }
+            var ro = new RO(9); out.push(JSON.stringify(ro));
+            class RetPrim { constructor(v) { this.v = v; return 42; } }
+            class RP extends RetPrim { constructor(v) { super(v); } }
+            out.push(new RP(3).v);
+            // Native parents.
+            class MyArr extends Array { constructor(a, b) { super(a, b); } }
+            var ma = new MyArr(1, 2); out.push(ma.length, ma[1], ma instanceof MyArr, Array.isArray(ma));
+            class MyErr extends Error { constructor(m) { super(m); this.name = "MyErr"; } }
+            var me = new MyErr("boom"); out.push(me.message, me instanceof Error, me instanceof MyErr, String(me));
+            class MyMap extends Map { constructor() { super([[1, "one"]]); } }
+            out.push(new MyMap().get(1));
+            // Function parents (not classes), and a bound function parent.
+            function FP(v) { this.fp = v; }
+            class FC extends FP { constructor(v) { super(v + 1); } }
+            out.push(new FC(1).fp);
+            var BoundP = FP.bind(null, "bound"); BoundP.prototype = FP.prototype;
+            class BC extends BoundP { constructor() { super("ignored"); } }
+            out.push(new BC().fp);
+            // A parent that is not a constructor, and extends null.
+            try { var NotCtor = () => {}; NotCtor.prototype = {}; class NC extends NotCtor { constructor() { super(); } } new NC(); out.push("no error"); } catch (e) { out.push(e instanceof TypeError); }
+            try { class EN extends null { constructor() { super(); } } new EN(); out.push("no error"); } catch (e) { out.push(e instanceof TypeError); }
+            // super() inside an arrow function, and spread arguments.
+            class AR extends P2 { constructor(a) { const f = () => super(a, "arrow"); f(); } }
+            out.push(new AR(1).v);
+            class SP extends P2 { constructor(...xs) { super(...xs); } }
+            out.push(new SP(1, 2, 3).v, new SP().v);
+            // Default derived constructors.
+            class DD extends P2 {}
+            out.push(new DD("x", "y").v);
+            // Many iterations with allocation in between.
+            class Pt { constructor(x, y) { this.x = x; this.y = y; } }
+            class Pt3 extends Pt { constructor(x, y, z) { super(x, y); this.z = z; } }
+            var s = 0, keep = [];
+            for (var i = 0; i < 3000; i++) { var p = new Pt3(i, i * 2, "z" + i); s += p.x + p.y + p.z.length; if (i % 100 === 0) keep.push(p); }
+            out.push(s, keep.length, keep[5].z, keep[5].y);
+            out.join(";");
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"0C0;1C1;1,2,3|3;7,d,1;undefined,d,1;1,2,4;abafter;derived8;1;true;true;true;Cc!cb;B?b;{"boxed":9,"more":2};3;2;2;true;true;boom;true;true;MyErr: boom;one;2;bound;true;true;1,arrow,2;1,2,3;undefined,d,0;x,y,2;13509390;30;z500;1000"##, moduleName: "super_args")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

@@ -382,6 +382,11 @@ typedef struct {
 /* Symbol.for: ch_interp_call_builtin returns the registered symbol for a string key from
  * ChVmState.symForCache, which the Swift Symbol.for fills (JSVM.noteSymbolFor). */
 #define CH_NATIVE_FAST_SYMBOL_FOR        57u
+/* The compiler's __ch_construct_args(target, newTarget, ...args) helper (`super(args)` with no
+ * spread): Reflect.construct(target, args, newTarget) with the arguments passed directly, so no
+ * argument array is made. ch_interp_call_native pushes a construct frame for plain constructor
+ * closures (see ch_interp_reflect_construct_frame in Dispatch.c). */
+#define CH_NATIVE_FAST_CONSTRUCT_ARGS    58u
 
 /* A Symbol.for cache entry: a string key of at most 16 bytes in ch_byval_pack_key form, and its
  * registered symbol (a raw JSValue; 0 = an empty entry). The symbol is a heap pointer, so every GC
