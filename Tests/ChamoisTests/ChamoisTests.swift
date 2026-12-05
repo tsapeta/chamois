@@ -4468,6 +4468,157 @@ struct ChamoisTests {
         )
     }
 
+    @Test("Fused interpreter opcodes for strict compares, switch cases, upvalue cells, runs, and returns match Node")
+    func fusedStrictSwitchUpvalueAndRunOpcodes() throws {
+        // chamois_interp_fuse writes these at load: strict compare + jump for every value kind,
+        // integer switch cases, immediate compares in both operand orders, GET_UPVAL + LOAD_CELL or
+        // STORE_CELL (with TDZ checks), runs of LOAD_IMM and MOVE, LOAD_IMM or MOVE + RET, and
+        // forward jump threading for `&&` / `||` chains.
+        let script = ##"""
+            var out = [];
+            // switch on integers (LOAD_INT + STRICT_EQ + JMP_TRUE), with odd discriminants.
+            function sw(tag) {
+              switch (tag) {
+                case 0: return "zero";
+                case 1: return "one";
+                case 5: case 6: return "five-six";
+                case -3: return "minus";
+                case 100000: return "big";
+                default: return "other";
+              }
+            }
+            var tags = [0, 1, 5, 6, -3, 100000, 2, "1", 1.0, -0, NaN, null, undefined, true, 0.5, 1n, {}];
+            var r = [];
+            for (var k = 0; k < 3; k++) r.push(tags.map(sw).join(","));
+            out.push(r[0], r[0] === r[2]);
+            function fallthrough(t) { var s = ""; switch (t) { case 1: s += "a"; case 2: s += "b"; break; case 3: s += "c"; default: s += "d"; } return s; }
+            out.push([1, 2, 3, 4, "2"].map(fallthrough).join(","));
+            // Immediate compares + jumps, both operand orders and both jump kinds.
+            function imm(x) {
+              var s = "";
+              if (x !== null) s += "a";
+              if (x === undefined) s += "b";
+              if (x === null || x === false) s += "c";
+              if (x !== true && x !== undefined) s += "d";
+              if (null === x) s += "e";
+              while (x !== null && x !== undefined && typeof x === "object" && x.next !== undefined) { x = x.next; s += "n"; }
+              return s;
+            }
+            out.push([null, undefined, false, true, 0, "", {}, { next: { next: { next: null } } }, NaN].map(imm).join(","));
+            // Strict compares of every kind through fused compare + jump.
+            var vals = [0, -0, NaN, 1, 1.5, "a", "ab", "a" + "b", "", null, undefined, true, false, 1n, 2n, 1n + 0n, Symbol.for("s"), Symbol.for("s"), {}, [], "longer string over sixteen bytes", "longer string over " + "sixteen bytes"];
+            var m = [];
+            for (var i = 0; i < vals.length; i++) {
+              var row = "";
+              for (var j = 0; j < vals.length; j++) {
+                if (vals[i] === vals[j]) row += "1"; else row += "0";
+                if (vals[i] !== vals[j]) row += "x"; else row += "y";
+              }
+              m.push(row);
+            }
+            out.push(m.join("/"));
+            // && / || chains in conditions (jump threading).
+            function chain(a, b, c, d) {
+              var s = "";
+              if (a !== b && c !== d) s += "1";
+              if (a === b || c === d) s += "2";
+              if ((a && b) || (c && d)) s += "3";
+              if (a && b && c && d) s += "4";
+              if (!(a || b || c)) s += "5";
+              s += (a ? b ? "6" : "7" : c ? "8" : "9");
+              var t = a && b || c && d;
+              s += String(t);
+              return s;
+            }
+            var cs = [];
+            var opts = [0, 1, null, "x"];
+            for (var a = 0; a < 4; a++) for (var b = 0; b < 4; b++) for (var c = 0; c < 4; c++) cs.push(chain(opts[a], opts[b], opts[c], opts[(a + b + c) % 4]));
+            out.push(cs.join(","));
+            // Captured variables that some code assigns (upvalue cells): reads, writes, doubles, TDZ.
+            function counter() {
+              var n = 0, d = 0.5, s = "", o = null;
+              function inc() { n = n + 1; d = d + 0.25; s = s + n; o = { n: n }; return n; }
+              function get() { return n + ":" + d + ":" + s + ":" + o.n; }
+              return [inc, get];
+            }
+            var c2 = counter();
+            for (var i = 0; i < 20; i++) c2[0]();
+            out.push(c2[1]());
+            function tdz() {
+              var res = [];
+              function readX() { return x; }
+              function writeX() { x = 5; }
+              try { readX(); res.push("no"); } catch (e) { res.push(e.constructor.name); }
+              try { writeX(); res.push("no"); } catch (e) { res.push(e.constructor.name); }
+              let x = 1;
+              res.push(readX());
+              writeX();
+              res.push(readX(), x);
+              return res.join(",");
+            }
+            out.push(tdz(), tdz());
+            // Runs of LOAD_IMM and MOVE.
+            function runs(p, q, r2) {
+              var a, b, c, d, e;
+              let f, g;
+              var h = null, i2 = true, j = false;
+              var x = p, y = q, z = r2, w = x;
+              return [a, b, c, d, e, f, g, h, i2, j, x, y, z, w].map(String).join("") + three(z, y, x);
+            }
+            function three(a, b, c) { return a + "" + b + c; }
+            var rr = [];
+            for (var i = 0; i < 5; i++) rr.push(runs(i, "q" + i, i * 2));
+            out.push(rr.join(","));
+            // Loops with backward jumps under these fused forms.
+            var lsum = 0, node = { v: 1, next: { v: 2, next: { v: 3, next: null } } };
+            for (var it = 0; it < 200; it++) { var p = node; while (p !== null) { lsum += p.v; p = p.next; } }
+            out.push(lsum);
+            // Yoda null checks, long switches with chained cases, and returns of immediates and registers.
+            function yoda(x) {
+              var s = "";
+              if (null !== x) s += "a";
+              if (void 0 === x) s += "b";
+              if (null === x || false === x) s += "c";
+              if (true !== x && undefined !== x) s += "d";
+              return s;
+            }
+            out.push([null, undefined, false, true, 0, "", {}].map(yoda).join(","));
+            function tagName(t) {
+              switch (t) {
+                case 0: return "FunctionComponent";
+                case 1: return "ClassComponent";
+                case 3: return "HostRoot";
+                case 4: return "HostPortal";
+                case 5: return "HostComponent";
+                case 6: return "HostText";
+                case 7: return "Fragment";
+                case 8: return "Mode";
+                case 9: return "ContextConsumer";
+                case 10: return "ContextProvider";
+                case 11: return "ForwardRef";
+                case 12: return "Profiler";
+                case 13: return "SuspenseComponent";
+                case 14: return "MemoComponent";
+                case 15: return "SimpleMemoComponent";
+                case 16: return "LazyComponent";
+              }
+              return null;
+            }
+            var names = [];
+            for (var t = -1; t < 18; t++) names.push(String(tagName(t)));
+            names.push(String(tagName("5")), String(tagName(5.5)), String(tagName(null)));
+            out.push(names.join(","));
+            function rets(k) { if (k === 0) return; if (k === 1) return null; if (k === 2) return true; if (k === 3) return k; var z = k * 2; return z; }
+            out.push([0, 1, 2, 3, 4].map(function (k) { return String(rets(k)); }).join(","));
+            out.join("|")
+            """##
+        try expectInterpreterScriptMatches(
+            script,
+            expected: ##"zero,one,five-six,five-six,minus,big,other,other,one,zero,other,other,other,other,other,other,other|true|ab,b,cd,d,d|cde,ab,acd,a,ad,ad,ad,adnnn,ad|1y1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/1y1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x1y1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x1y1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x1y0x1y0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x1y0x1y0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y1y0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y1y0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y1y/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y1y|2590,2381,259null,238x,190,18null,19null,180,1590,138x,159null,1381,190,180,19null,18null,170,17null,17null,170,2361,23461,2361,23461,170,170,17null,17null,236x,2346x,236x,2346x,1590,138x,159null,1381,190,180,19null,18null,2590,2381,259null,238x,190,18null,19null,180,170,170,17null,17null,2361,23461,2361,23461,170,17null,17null,170,236x,2346x,236x,2346x|20:5.5:1234567891011121314151617181920:20|ReferenceError,ReferenceError,1,5,5|ReferenceError,ReferenceError,1,5,5|undefinedundefinedundefinedundefinedundefinedundefinedundefinednulltruefalse0q0000q00,undefinedundefinedundefinedundefinedundefinedundefinedundefinednulltruefalse1q1212q11,undefinedundefinedundefinedundefinedundefinedundefinedundefinednulltruefalse2q2424q22,undefinedundefinedundefinedundefinedundefinedundefinedundefinednulltruefalse3q3636q33,undefinedundefinedundefinedundefinedundefinedundefinedundefinednulltruefalse4q4848q44|1200|cd,ab,acd,a,ad,ad,ad|null,FunctionComponent,ClassComponent,null,HostRoot,HostPortal,HostComponent,HostText,Fragment,Mode,ContextConsumer,ContextProvider,ForwardRef,Profiler,SuspenseComponent,MemoComponent,SimpleMemoComponent,LazyComponent,null,null,null,null|undefined,null,true,3,8"##,
+            moduleName: "fused_strict_switch"
+        )
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

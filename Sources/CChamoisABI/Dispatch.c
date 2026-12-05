@@ -2808,6 +2808,22 @@ enum {
      *   MOVE c+1, it; MOVE c+2, nx               (ITER_MOVE2) */
     CH_XOP_ITER_MOVE3,
     CH_XOP_ITER_MOVE2,
+    /* LOAD_INT k; STRICT_EQ c, x, k; JMP_TRUE c (a `switch` case on an integer). */
+    CH_XOP_KI_STRICT_EQ_JT,
+    /* GET_UPVAL a, i + LOAD_CELL b, a (a read of a captured variable that some code assigns), and
+     * GET_UPVAL a, i + STORE_CELL a, v (a write to one). */
+    CH_XOP_UPVAL_LOAD_CELL,
+    CH_XOP_UPVAL_STORE_CELL,
+    /* A LOAD_IMM or MOVE directly followed by another one. The handler runs the whole run of them
+     * (see L_x_imm_run). */
+    CH_XOP_IMM_RUN,
+    CH_XOP_MOVE_RUN,
+    /* LOAD_IMM t, k; STRICT_EQ or STRICT_NEQ c, x, t (or c, t, x); JMP_FALSE or JMP_TRUE c
+     * (`x !== null`, `null === x`). */
+    CH_XOP_IMM_STRICT_JMP,
+    /* LOAD_IMM or MOVE + RET (`return null`, `return x`). */
+    CH_XOP_IMM_RET,
+    CH_XOP_MOVE_RET,
     CH_XOP_COUNT
 };
 _Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
@@ -3131,6 +3147,23 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     return nxt;
 }
 
+/* The value of LOAD_IMM's immediate k: 0 undefined, 1 null, 2 false, 3 true, 4 the hole marker, and
+ * undefined for any other k. */
+static inline __attribute__((always_inline)) uint64_t ch_interp_imm_value(uint32_t k) {
+    static const uint64_t vals[5] = { CH_ETAG_UNDEFINED, CH_ETAG_NULL, CH_ETAG_FALSE, CH_ETAG_TRUE, CH_ETAG_EMPTY };
+    return k < 5u ? vals[k] : CH_ETAG_UNDEFINED;
+}
+
+/* a === b with no calls: numbers by value, strings by contents, BigInts by value, and every other
+ * value by identity (the same cases as L_strict_eq). */
+static inline __attribute__((always_inline)) int ch_interp_strict_eq(const uint8_t *cage, uint64_t a, uint64_t b) {
+    if (__builtin_expect(ch_is_number(a) && ch_is_number(b), 1)) return ch_u64_to_f64(a) == ch_u64_to_f64(b);
+    if (a == b) return 1;
+    if (ch_is_string(a) && ch_is_string(b)) return ch_str_eq_fast(cage, a, b);
+    if (ch_is_cell(a) && ch_is_cell(b)) return ch_bigint_eq_fast(cage, a, b);
+    return 0;
+}
+
 int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
     ChCallFrame *prevEntry = vm->entryFp;
     vm->entryFp = entryFp;
@@ -3286,6 +3319,14 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_ITER_STEP_NOT] = &&L_x_iter_step,
         [CH_XOP_ITER_MOVE3] = &&L_x_iter_moves,
         [CH_XOP_ITER_MOVE2] = &&L_x_iter_moves,
+        [CH_XOP_KI_STRICT_EQ_JT] = &&L_x_ki_strict_eq_jt,
+        [CH_XOP_UPVAL_LOAD_CELL] = &&L_x_upval_load_cell,
+        [CH_XOP_UPVAL_STORE_CELL] = &&L_x_upval_store_cell,
+        [CH_XOP_IMM_RUN] = &&L_x_imm_run,
+        [CH_XOP_MOVE_RUN] = &&L_x_move_run,
+        [CH_XOP_IMM_STRICT_JMP] = &&L_x_imm_strict_jmp,
+        [CH_XOP_IMM_RET] = &&L_x_imm_ret,
+        [CH_XOP_MOVE_RET] = &&L_x_move_ret,
     };
 
     uint32_t w;
@@ -3331,17 +3372,9 @@ L_load_int:
     regs[A_OF(w)] = ch_f64_to_u64_nonan((double)SBX_OF(w));
     DISPATCH();
 
-L_load_imm: {
-    uint8_t a = A_OF(w);
-    uint8_t k = B_OF(w);
-    uint64_t v = CH_ETAG_UNDEFINED;
-    if (k == 1) v = CH_ETAG_NULL;
-    else if (k == 2) v = CH_ETAG_FALSE;
-    else if (k == 3) v = CH_ETAG_TRUE;
-    else if (k == 4) v = CH_ETAG_EMPTY;
-    regs[a] = v;
+L_load_imm:
+    regs[A_OF(w)] = ch_interp_imm_value(B_OF(w));
     DISPATCH();
-}
 
 L_load_str: {
     uint8_t a = A_OF(w);
@@ -4914,17 +4947,159 @@ CH_FUSED_CMP_JUMP(L_x_gt_jf, L_gt, >, 0)
 CH_FUSED_CMP_JUMP(L_x_ge_jf, L_ge, >=, 0)
 CH_FUSED_CMP_JUMP(L_x_eq_jf, L_eq, ==, 0)
 CH_FUSED_CMP_JUMP(L_x_neq_jf, L_neq, !=, 0)
-CH_FUSED_CMP_JUMP(L_x_strict_eq_jf, L_strict_eq, ==, 0)
-CH_FUSED_CMP_JUMP(L_x_strict_neq_jf, L_strict_neq, !=, 0)
+
 CH_FUSED_CMP_JUMP(L_x_lt_jt, L_lt, <, 1)
 CH_FUSED_CMP_JUMP(L_x_le_jt, L_le, <=, 1)
 CH_FUSED_CMP_JUMP(L_x_gt_jt, L_gt, >, 1)
 CH_FUSED_CMP_JUMP(L_x_ge_jt, L_ge, >=, 1)
 CH_FUSED_CMP_JUMP(L_x_eq_jt, L_eq, ==, 1)
 CH_FUSED_CMP_JUMP(L_x_neq_jt, L_neq, !=, 1)
-CH_FUSED_CMP_JUMP(L_x_strict_eq_jt, L_strict_eq, ==, 1)
-CH_FUSED_CMP_JUMP(L_x_strict_neq_jt, L_strict_neq, !=, 1)
 #undef CH_FUSED_CMP_JUMP
+
+/* STRICT_EQ / STRICT_NEQ + conditional jump. ch_interp_strict_eq answers every case with no call,
+ * so only a taken backward jump under a fuel limit goes to the canonical jump (for the fuel). */
+#define CH_FUSED_STRICT_JUMP(LABEL, NEGATE, JUMP_WHEN) \
+LABEL: { \
+    const int cond = ch_interp_strict_eq(cage, regs[B_OF(w)], regs[C_OF(w)]) != (NEGATE); \
+    regs[A_OF(w)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
+    if (cond == (JUMP_WHEN)) { \
+        const int16_t off = SBX_OF(ip[0]); \
+        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) { \
+            DISPATCH(); \
+        } \
+        ip += off; \
+    } \
+    ip++; \
+    DISPATCH(); \
+}
+
+CH_FUSED_STRICT_JUMP(L_x_strict_eq_jf, 0, 0)
+CH_FUSED_STRICT_JUMP(L_x_strict_neq_jf, 1, 0)
+CH_FUSED_STRICT_JUMP(L_x_strict_eq_jt, 0, 1)
+CH_FUSED_STRICT_JUMP(L_x_strict_neq_jt, 1, 1)
+#undef CH_FUSED_STRICT_JUMP
+
+/* LOAD_INT k; STRICT_EQ c, x, k; JMP_TRUE c. A value that is not a number is never strictly equal
+ * to k, so only the fuel charge of a taken backward jump goes to the canonical JMP_TRUE. When the
+ * case does not match and the next instruction is another such case (a `switch`), the handler goes
+ * on with it without a dispatch. */
+L_x_ki_strict_eq_jt:
+    for (;;) {
+        const double kd = (double)SBX_OF(w);
+        regs[A_OF(w)] = ch_f64_to_u64_nonan(kd);
+        const uint32_t w2 = ip[0];
+        const uint64_t lb = regs[B_OF(w2)];
+        const int cond = ch_is_number(lb) && ch_u64_to_f64(lb) == kd;
+        regs[A_OF(w2)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        if (cond) {
+            const int16_t off = SBX_OF(ip[1]);
+            if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
+                ip++;
+                DISPATCH();
+            }
+            ip += 2 + off;
+            DISPATCH();
+        }
+        ip += 2;
+        if (OP_OF(ip[0]) != CH_XOP_KI_STRICT_EQ_JT) break;
+        w = *ip++;
+    }
+    DISPATCH();
+
+/* LOAD_IMM or MOVE, then the canonical RET with no dispatch in between. */
+L_x_imm_ret:
+    regs[A_OF(w)] = ch_interp_imm_value(B_OF(w));
+    w = *ip++;
+    goto L_ret;
+
+L_x_move_ret:
+    regs[A_OF(w)] = regs[B_OF(w)];
+    w = *ip++;
+    goto L_ret;
+
+/* LOAD_IMM t, k; STRICT_EQ or STRICT_NEQ c, x, t (or c, t, x); JMP_FALSE or JMP_TRUE c. An immediate
+ * is strictly equal only to itself, so the compare is one 64-bit compare. chamois_interp_fuse
+ * guarantees that exactly one compare operand is t. */
+L_x_imm_strict_jmp: {
+    const uint64_t kv = ch_interp_imm_value(B_OF(w));
+    regs[A_OF(w)] = kv;
+    const uint32_t w2 = ip[0];
+    const uint32_t w3 = ip[1];
+    const uint32_t xr = B_OF(w2) == A_OF(w) ? C_OF(w2) : B_OF(w2);
+    const int cond = (regs[xr] == kv) != (OP_OF(w2) == CH_OP_STRICT_NEQ);
+    regs[A_OF(w2)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    if (cond == (OP_OF(w3) == CH_OP_JMP_TRUE)) {
+        const int16_t off = SBX_OF(w3);
+        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
+            ip++;
+            DISPATCH();
+        }
+        ip += off;
+    }
+    ip += 2;
+    DISPATCH();
+}
+
+/* GET_UPVAL a, i; LOAD_CELL b, a. An empty cell (a TDZ read) goes to the canonical LOAD_CELL. */
+L_x_upval_load_cell: {
+    {
+        uint32_t sv;
+        memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
+        const uint64_t cell = ch_unpack_sv(cage, sv);
+        regs[A_OF(w)] = cell;
+        const uint32_t w2 = ip[0];
+        uint32_t csv;
+        memcpy(&csv, cage + ch_as_ptr(cell) + offsetof(ChUpvalCell, slot), 4);
+        if (__builtin_expect(csv != CH_SV_EMPTY, 1)) {
+            regs[A_OF(w2)] = ch_unpack_sv(cage, csv);
+            ip++;
+            DISPATCH();
+        }
+    }
+    DISPATCH();
+}
+
+/* GET_UPVAL a, i; STORE_CELL a, v. A TDZ check on an empty cell, or a value that needs a heap
+ * double, goes to the canonical STORE_CELL. */
+L_x_upval_store_cell: {
+    {
+        uint32_t sv;
+        memcpy(&sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, 4);
+        const uint64_t cell = ch_unpack_sv(cage, sv);
+        regs[A_OF(w)] = cell;
+        const uint32_t w2 = ip[0];
+        const uint32_t cellOff = ch_as_ptr(cell);
+        uint32_t prevSv;
+        memcpy(&prevSv, cage + cellOff + offsetof(ChUpvalCell, slot), 4);
+        uint32_t nsv;
+        if (__builtin_expect((C_OF(w2) == 0 || prevSv != CH_SV_EMPTY) && ch_interp_pack_sv_noalloc(regs[B_OF(w2)], &nsv), 1)) {
+            memcpy(cage + cellOff + offsetof(ChUpvalCell, slot), &nsv, 4);
+            ch_check_write_barrier(vm, cellOff, nsv);
+            ip++;
+            DISPATCH();
+        }
+    }
+    DISPATCH();
+}
+
+/* A run of LOAD_IMMs (or of MOVEs): this handler runs the first one and every one that directly
+ * follows, then dispatches the next instruction. The run stops at the first other opcode, including
+ * a LOAD_IMM or MOVE that the fusion pass fused with what follows it. */
+L_x_imm_run:
+    regs[A_OF(w)] = ch_interp_imm_value(B_OF(w));
+    while (OP_OF(ip[0]) == CH_OP_LOAD_IMM || OP_OF(ip[0]) == CH_XOP_IMM_RUN) {
+        w = *ip++;
+        regs[A_OF(w)] = ch_interp_imm_value(B_OF(w));
+    }
+    DISPATCH();
+
+L_x_move_run:
+    regs[A_OF(w)] = regs[B_OF(w)];
+    while (OP_OF(ip[0]) == CH_OP_MOVE || OP_OF(ip[0]) == CH_XOP_MOVE_RUN) {
+        w = *ip++;
+        regs[A_OF(w)] = regs[B_OF(w)];
+    }
+    DISPATCH();
 
 /* INC_REG + JMP; SBX_OF(w) is the JMP's offset. A backward jump under a fuel limit dispatches the
  * canonical JMP, which charges the fuel. */
@@ -5444,7 +5619,45 @@ static uint32_t ch_fuse_iter_step(const uint32_t *code, uint32_t codeLen, uint32
     return kind;
 }
 
+/* Forward jump threading: a JMP_FALSE / JMP_TRUE whose forward target is another JMP_FALSE /
+ * JMP_TRUE on the same register goes straight to where that one leads, since nothing runs in
+ * between and the register still holds the value that made the first jump (`a && b` chains in a
+ * condition). Only forward targets, so the fuel charges of backward jumps stay the same. The fused
+ * handlers read jump offsets from the jump words, so they see the new offsets. */
+static void ch_fuse_thread_jumps(uint32_t *code, uint32_t codeLen) {
+    uint32_t pc = 0;
+    while (pc < codeLen) {
+        const uint32_t w = code[pc];
+        const uint32_t op = OP_OF(w);
+        if (op >= CH_OP_COUNT) {
+            pc++;
+            continue;
+        }
+        if ((op == CH_OP_JMP_FALSE || op == CH_OP_JMP_TRUE) && SBX_OF(w) >= 0) {
+            const int whenTrue = op == CH_OP_JMP_TRUE;
+            uint32_t t = pc + 1u + (uint32_t)SBX_OF(w);
+            for (int hops = 0; hops < 8 && t < codeLen; hops++) {
+                const uint32_t tw = code[t];
+                const uint32_t top = OP_OF(tw);
+                if ((top != CH_OP_JMP_FALSE && top != CH_OP_JMP_TRUE) || A_OF(tw) != A_OF(w)) break;
+                if ((top == CH_OP_JMP_TRUE) == whenTrue) {
+                    if (SBX_OF(tw) < 0) break;
+                    t = t + 1u + (uint32_t)SBX_OF(tw);
+                } else {
+                    t = t + 1u;
+                }
+            }
+            const uint32_t off = t - (pc + 1u);
+            if (t < codeLen && off <= (uint32_t)INT16_MAX && off != (uint32_t)SBX_OF(w)) {
+                code[pc] = (w & 0xffffu) | (off << 16);
+            }
+        }
+        pc += ch_interp_insn_words(op);
+    }
+}
+
 void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom) {
+    ch_fuse_thread_jumps(code, codeLen);
     uint32_t pc = 0;
     while (pc < codeLen) {
         const uint32_t w1 = code[pc];
@@ -5496,6 +5709,10 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
                             static const uint8_t kiCmp[] = { CH_XOP_KI_LT_JF, CH_XOP_KI_LE_JF, CH_XOP_KI_GT_JF, CH_XOP_KI_GE_JF, 0, 0, CH_XOP_KI_STRICT_EQ_JF, CH_XOP_KI_STRICT_NEQ_JF };
                             static const uint8_t kcCmp[] = { CH_XOP_KC_LT_JF, CH_XOP_KC_LE_JF, CH_XOP_KC_GT_JF, CH_XOP_KC_GE_JF, 0, 0, CH_XOP_KC_STRICT_EQ_JF, CH_XOP_KC_STRICT_NEQ_JF };
                             fused = isInt ? kiCmp[op2 - CH_OP_LT] : kcCmp[op2 - CH_OP_LT];
+                            fusedEnd = pc3 + 1;
+                        } else if (isInt && op2 == CH_OP_STRICT_EQ && B_OF(w2) != k && pc3 < codeLen &&
+                                   OP_OF(code[pc3]) == CH_OP_JMP_TRUE && A_OF(code[pc3]) == A_OF(w2)) {
+                            fused = CH_XOP_KI_STRICT_EQ_JT;
                             fusedEnd = pc3 + 1;
                         }
                         break;
@@ -5599,6 +5816,26 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
                 fused = CH_XOP_SUB_MOVE;
             } else if (op1 == CH_OP_MUL) {
                 fused = CH_XOP_MUL_MOVE;
+            }
+        }
+
+        if (fused == 0) {
+            if (op1 == CH_OP_GET_UPVAL && op2 == CH_OP_LOAD_CELL && B_OF(w2) == A_OF(w1)) {
+                fused = CH_XOP_UPVAL_LOAD_CELL;
+            } else if (op1 == CH_OP_GET_UPVAL && op2 == CH_OP_STORE_CELL && A_OF(w2) == A_OF(w1)) {
+                fused = CH_XOP_UPVAL_STORE_CELL;
+            } else if (op1 == CH_OP_LOAD_IMM && (op2 == CH_OP_STRICT_EQ || op2 == CH_OP_STRICT_NEQ) &&
+                       (C_OF(w2) == A_OF(w1)) != (B_OF(w2) == A_OF(w1)) && pc2 + len2 < codeLen &&
+                       (OP_OF(code[pc2 + len2]) == CH_OP_JMP_FALSE || OP_OF(code[pc2 + len2]) == CH_OP_JMP_TRUE) &&
+                       A_OF(code[pc2 + len2]) == A_OF(w2)) {
+                fused = CH_XOP_IMM_STRICT_JMP;
+                fusedEnd = pc2 + len2 + 1;
+            } else if ((op1 == CH_OP_LOAD_IMM || op1 == CH_OP_MOVE) && op2 == CH_OP_RET) {
+                fused = op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_RET : CH_XOP_MOVE_RET;
+            } else if ((op1 == CH_OP_LOAD_IMM && op2 == CH_OP_LOAD_IMM) || (op1 == CH_OP_MOVE && op2 == CH_OP_MOVE)) {
+                /* A run: the second one stays free to start its own fused instruction. */
+                fused = op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_RUN : CH_XOP_MOVE_RUN;
+                fusedEnd = pc2;
             }
         }
 
