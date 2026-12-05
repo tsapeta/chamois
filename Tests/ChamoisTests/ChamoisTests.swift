@@ -5406,6 +5406,63 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: ##"z11-26uv123KuvK;KK1919KK19;a0-d,b1-d,a2-d,b3-d,a4-d,b5-d,;7,8;1-2-3,KuK;60,10-1020-3030-601-a2-bp1|q2|;AB,2,q;bbcu2v1-2u-v,true;"##, moduleName: "move_fuse")
     }
 
+    @Test("Array literal push runs match Node, AOT, and GC stress")
+    func arrayLiteralPushRunsMatchNode() throws {
+        // chamois_interp_fuse writes CH_XOP_KI_ARRAY_PUSH (and the KC, MV, IMM, and STR items) over
+        // a load that ARRAY_PUSH appends, and L_array_push appends a run of items and ARRAY_PUSHes on
+        // one array in ch_interp_array_run. These cases cover packed SmallValue and packed double
+        // arrays, every element kind, heap doubles, -0 and NaN, holes, spreads, a conditional
+        // element (a jump to the ARRAY_PUSH of an item), literals longer than the initial capacity,
+        // and calls between elements that can move the array to old gen.
+        let script = ##"""
+            var out = '';
+            function put(s) { out += s + ';'; }
+            function show(a) { return a.length + ':' + JSON.stringify(a); }
+
+            // 1. Literals of every element kind, in a loop (packed SmallValue and packed double arrays).
+            function lits(i, s, o) {
+              var a = [i & 1, 1, 2, 3];
+              var b = [1.5, 2, -0, 3.25, 1e300];
+              var c = ['x', s, true, null, undefined, false, o, i];
+              var d = [i, i + 0.5, 1 << 29, -(1 << 28), 268435455, 268435456];
+              var e = [1, , 3];
+              var f = [i, ...[7, 8], 'z', 9];
+              var g = [[1, 2], [s, [3]], {k: i}];
+              var h = [i > 2 ? 'big' : 'small', i, i ? 1 : 2];
+              return show(a) + '|' + show(b) + '|' + show(c) + '|' + show(d) + '|' + (1 in e) + e.length + '|' + show(f) + '|' + show(g) + '|' + show(h);
+            }
+            for (var i = 0; i < 4; i++) put(lits(i, 's' + i, {n: i}));
+
+            // 2. -0 and NaN in a double array, then a SmallValue array with a heap double.
+            var dz = [-0, 0, NaN, 1.5];
+            put((1 / dz[0]) + ',' + (1 / dz[1]) + ',' + isNaN(dz[2]) + ',' + dz[3] + ',' + show([1, 2.5, 's', 3]));
+
+            // 3. Literals longer than the initial capacity (64).
+            var big = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,'a','b'];
+            var bigd = [0.5,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69.5];
+            put(big.length + ',' + big[63] + ',' + big[64] + ',' + big[71] + ',' + bigd.length + ',' + bigd[64] + ',' + bigd[69]);
+
+            // 4. A call between elements: the array can move to old gen before the next pushes.
+            function alloc(n) { var t = []; for (var j = 0; j < n; j++) t.push({j: j, s: 'v' + j}); return t.length; }
+            var keep = [];
+            for (var r = 0; r < 3; r++) {
+              var x = {r: r};
+              keep.push(['p', alloc(200), x, 'q' + r, {f: r}, [r], alloc(10), x]);
+            }
+            alloc(300);
+            put(keep.map(function (a) { return a.length + a[0] + a[1] + a[2].r + a[3] + a[4].f + a[5][0] + a[6] + (a[7] === a[2]); }).join('/'));
+
+            // 5. The ibex3 m-alloc-arr4 kernel, and pushes after a literal.
+            var lastA = null, s5 = 0;
+            for (var k = 0; k < 1000; k++) { var aa = [k & 1, 1, 2, 3]; if (aa !== lastA) s5 += aa[0] + aa[3] - 3; lastA = aa; }
+            var u = 5, w2 = [u, u, 'm', u];
+            w2.push(6);
+            put(s5 + ',' + show(w2));
+            out;
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"4:[0,1,2,3]|5:[1.5,2,0,3.25,1e+300]|8:["x","s0",true,null,null,false,{"n":0},0]|6:[0,0.5,536870912,-268435456,268435455,268435456]|false3|5:[0,7,8,"z",9]|3:[[1,2],["s0",[3]],{"k":0}]|3:["small",0,2];4:[1,1,2,3]|5:[1.5,2,0,3.25,1e+300]|8:["x","s1",true,null,null,false,{"n":1},1]|6:[1,1.5,536870912,-268435456,268435455,268435456]|false3|5:[1,7,8,"z",9]|3:[[1,2],["s1",[3]],{"k":1}]|3:["small",1,1];4:[0,1,2,3]|5:[1.5,2,0,3.25,1e+300]|8:["x","s2",true,null,null,false,{"n":2},2]|6:[2,2.5,536870912,-268435456,268435455,268435456]|false3|5:[2,7,8,"z",9]|3:[[1,2],["s2",[3]],{"k":2}]|3:["small",2,1];4:[1,1,2,3]|5:[1.5,2,0,3.25,1e+300]|8:["x","s3",true,null,null,false,{"n":3},3]|6:[3,3.5,536870912,-268435456,268435455,268435456]|false3|5:[3,7,8,"z",9]|3:[[1,2],["s3",[3]],{"k":3}]|3:["big",3,1];-Infinity,Infinity,true,1.5,4:[1,2.5,"s",3];72,63,64,b,70,64,69.5;8p2000q00010true/8p2001q11110true/8p2002q22210true;500,5:[5,5,"m",5,6];"##, moduleName: "array_items")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

@@ -2954,6 +2954,15 @@ enum {
     CH_XOP_MOVE2,
     CH_XOP_MOVE_CALL,
     CH_XOP_MOVE_CALL_METHOD,
+    /* Array items: LOAD_INT / LOAD_CONST / MOVE / LOAD_IMM / LOAD_STR into a register t +
+     * ARRAY_PUSH that appends t to the array in another register (array literal elements). The
+     * ARRAY_PUSH keeps its canonical opcode. See L_array_push. The five opcodes are contiguous, in
+     * this order. */
+    CH_XOP_KI_ARRAY_PUSH,
+    CH_XOP_KC_ARRAY_PUSH,
+    CH_XOP_MV_ARRAY_PUSH,
+    CH_XOP_IMM_ARRAY_PUSH,
+    CH_XOP_STR_ARRAY_PUSH,
     CH_XOP_COUNT
 };
 _Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
@@ -2965,6 +2974,13 @@ _Static_assert((CH_PTAG_CLOSURE & CH_CONSTRUCT_FRAME_BIT) != 0 && (CH_ETAG_UNDEF
 _Static_assert(CH_XOP_MV_SET_PROP == CH_XOP_KI_SET_PROP + 1 && CH_XOP_IMM_SET_PROP == CH_XOP_KI_SET_PROP + 2 &&
                CH_XOP_STR_SET_PROP == CH_XOP_KI_SET_PROP + 3,
                "L_x_ki_set_prop finds store items by offset from CH_XOP_KI_SET_PROP");
+_Static_assert(CH_XOP_KC_ARRAY_PUSH == CH_XOP_KI_ARRAY_PUSH + 1 && CH_XOP_MV_ARRAY_PUSH == CH_XOP_KI_ARRAY_PUSH + 2 &&
+               CH_XOP_IMM_ARRAY_PUSH == CH_XOP_KI_ARRAY_PUSH + 3 && CH_XOP_STR_ARRAY_PUSH == CH_XOP_KI_ARRAY_PUSH + 4 &&
+               CH_OP_ARRAY_PUSH < CH_XOP_KI_ARRAY_PUSH,
+               "L_array_push finds array items by offset from CH_XOP_KI_ARRAY_PUSH");
+_Static_assert(offsetof(ChDoubleArrayCell, len) == offsetof(ChSmallValueArrayCell, len) &&
+               sizeof(ChDoubleArrayCell) == sizeof(ChSmallValueArrayCell),
+               "L_array_push writes the storage length at one offset for both element kinds");
 _Static_assert(CH_OP_LE == CH_OP_LT + 1 && CH_OP_GT == CH_OP_LT + 2 && CH_OP_GE == CH_OP_LT + 3 &&
                CH_OP_EQ == CH_OP_LT + 4 && CH_OP_NEQ == CH_OP_LT + 5 &&
                CH_OP_STRICT_EQ == CH_OP_LT + 6 && CH_OP_STRICT_NEQ == CH_OP_LT + 7,
@@ -3296,6 +3312,125 @@ static inline __attribute__((always_inline)) int ch_interp_strict_eq(const uint8
     return 0;
 }
 
+/* The appends of L_array_push. `w` is the ARRAY_PUSH or array item word (see
+ * CH_XOP_KI_ARRAY_PUSH) at ip[-1]; for an item, `ip` points at its ARRAY_PUSH. The run appends the
+ * value to a packed array with free capacity, then the items and ARRAY_PUSHes that directly follow
+ * on the same array register, and writes the length once at the end. Nothing in the run
+ * allocates, so the array and its storage stay in place. A value that the run does not take ends
+ * it: a number that needs a heap double (or a non-number for a double array), a hole, a pointer
+ * into old-gen storage that is not remembered (it needs the write barrier), or a full storage.
+ * Returns the number of words consumed after `ip`, shifted left by one. Bit 0 is set when the run
+ * ended at an instruction that it does not continue with, which the caller dispatches. Bit 0 is
+ * clear when the instruction at ip[-1] (with `ip` advanced) must run canonically; the register
+ * writes of the instructions before it are done. It is out of line to keep register pressure in
+ * chamois_dispatch_run low. */
+static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uint64_t *regs, const uint32_t *ip,
+                                                             uint32_t w, const ChFuncMeta *fm) {
+    const uint32_t *const ip0 = ip;
+    uint32_t kind = OP_OF(w) - CH_XOP_KI_ARRAY_PUSH; /* 5 or more for ARRAY_PUSH */
+    const uint32_t arrReg = kind < 5u ? A_OF(ip[0]) : A_OF(w);
+    const uint64_t arrVal = regs[arrReg];
+    if (__builtin_expect(!ch_is_object(arrVal), 0)) return 0;
+    const uint32_t off = ch_as_ptr(arrVal);
+    if (__builtin_expect(off == 0, 0)) return 0;
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    if (__builtin_expect(ac.header.kind != CH_CELL_ARRAY || ac.storage == 0, 0)) return 0;
+    const uint32_t st = ac.storage;
+    ChCellHeader sh;
+    memcpy(&sh, cage + st, sizeof(sh));
+    const uint32_t cap = sh.extra;
+    const uint32_t len0 = ac.header.extra;
+    uint32_t len = len0;
+    uint32_t done = 0;
+    if (__builtin_expect(ac.header.aux == CH_ELEM_PACKED_SV, 1)) {
+        const int ptrNeedsBarrier = (sh.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN;
+        uint8_t *const elems = cage + st + sizeof(ChSmallValueArrayCell);
+        for (;;) {
+            if (__builtin_expect(len >= cap, 0)) break;
+            uint64_t v;
+            uint32_t sv;
+            if (kind == 0u) {
+                /* LOAD_INT: an int16, always in the SMI range. */
+                const int32_t k = SBX_OF(w);
+                v = ch_f64_to_u64_nonan((double)k);
+                sv = ((uint32_t)k << 3) | CH_STAG_SMI;
+            } else {
+                if (kind == 1u) {
+                    v = ch_f64_to_u64(fm->consts[BX_OF(w)]);
+                } else if (kind == 3u) {
+                    /* LOAD_IMM: undefined, null, false, true (the hole and unknown codes take
+                     * L_load_imm). */
+                    static const uint64_t immVals[4] = { CH_ETAG_UNDEFINED, CH_ETAG_NULL, CH_ETAG_FALSE, CH_ETAG_TRUE };
+                    const uint32_t k = B_OF(w);
+                    if (__builtin_expect(k > 3u, 0)) break;
+                    v = immVals[k];
+                } else if (kind == 4u) {
+                    const uint32_t idx = BX_OF(w);
+                    if (__builtin_expect(fm->strPool == NULL || idx >= fm->numStrings, 0)) break;
+                    v = fm->strPool[idx];
+                } else {
+                    /* MOVE and ARRAY_PUSH: the value is the B register. */
+                    v = regs[B_OF(w)];
+                }
+                if (__builtin_expect(!ch_interp_pack_sv_noalloc(v, &sv), 0)) break;
+                if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_ptr(sv), 0)) break;
+            }
+            memcpy(elems + (size_t)len * 4u, &sv, 4);
+            len++;
+            if (kind < 5u) {
+                regs[A_OF(w)] = v;
+                ip++;
+            }
+            const uint32_t nw = ip[0];
+            const uint32_t nk = OP_OF(nw) - CH_XOP_KI_ARRAY_PUSH;
+            if (nk < 5u ? A_OF(ip[1]) != arrReg : (OP_OF(nw) != CH_OP_ARRAY_PUSH || A_OF(nw) != arrReg)) {
+                done = 1;
+                break;
+            }
+            kind = nk;
+            w = nw;
+            ip++;
+        }
+    } else if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+        uint8_t *const elems = cage + st + sizeof(ChDoubleArrayCell);
+        for (;;) {
+            if (__builtin_expect(len >= cap, 0)) break;
+            uint64_t v;
+            if (kind == 0u) {
+                v = ch_f64_to_u64_nonan((double)SBX_OF(w));
+            } else if (kind == 1u) {
+                v = ch_f64_to_u64(fm->consts[BX_OF(w)]);
+            } else if (kind == 2u || kind >= 5u) {
+                v = regs[B_OF(w)];
+                if (__builtin_expect(!ch_is_number(v), 0)) break;
+            } else {
+                break;
+            }
+            memcpy(elems + (size_t)len * 8u, &v, 8);
+            len++;
+            if (kind < 5u) {
+                regs[A_OF(w)] = v;
+                ip++;
+            }
+            const uint32_t nw = ip[0];
+            const uint32_t nk = OP_OF(nw) - CH_XOP_KI_ARRAY_PUSH;
+            if (nk < 5u ? A_OF(ip[1]) != arrReg : (OP_OF(nw) != CH_OP_ARRAY_PUSH || A_OF(nw) != arrReg)) {
+                done = 1;
+                break;
+            }
+            kind = nk;
+            w = nw;
+            ip++;
+        }
+    }
+    if (len != len0) {
+        memcpy(cage + off + offsetof(ChCellHeader, extra), &len, 4);
+        memcpy(cage + st + offsetof(ChSmallValueArrayCell, len), &len, 4);
+    }
+    return ((uint32_t)(ip - ip0) << 1) | done;
+}
+
 int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
     ChCallFrame *prevEntry = vm->entryFp;
     vm->entryFp = entryFp;
@@ -3460,6 +3595,11 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_MOVE2] = &&L_x_move2,
         [CH_XOP_MOVE_CALL] = &&L_x_move_call,
         [CH_XOP_MOVE_CALL_METHOD] = &&L_x_move_call_method,
+        [CH_XOP_KI_ARRAY_PUSH] = &&L_x_ki_array_push,
+        [CH_XOP_KC_ARRAY_PUSH] = &&L_x_kc_array_push,
+        [CH_XOP_MV_ARRAY_PUSH] = &&L_x_mv_array_push,
+        [CH_XOP_IMM_ARRAY_PUSH] = &&L_x_imm_array_push,
+        [CH_XOP_STR_ARRAY_PUSH] = &&L_x_str_array_push,
         [CH_XOP_UNDEF_PROLOGUE] = &&L_x_undef_prologue,
     };
 
@@ -4389,7 +4529,32 @@ L_get_length: {
     DISPATCH();
 }
 
-L_array_push: {
+/* ARRAY_PUSH and the array items (see CH_XOP_KI_ARRAY_PUSH): ch_interp_array_run appends the run
+ * of values. When it stops before a value that it does not take, that instruction runs here
+ * canonically. */
+L_array_push:
+L_x_ki_array_push:
+L_x_kc_array_push:
+L_x_mv_array_push:
+L_x_imm_array_push:
+L_x_str_array_push: {
+    {
+        const uint32_t r = ch_interp_array_run(cage, regs, ip, w, fm);
+        ip += r >> 1;
+        if (__builtin_expect((r & 1u) != 0, 1)) {
+            DISPATCH();
+        }
+        w = ip[-1];
+    }
+    CH_SLOW_PATH_BARRIER();
+    switch (OP_OF(w) - CH_XOP_KI_ARRAY_PUSH) {
+        case 0u: goto L_load_int;
+        case 1u: goto L_load_const;
+        case 2u: goto L_move;
+        case 3u: goto L_load_imm;
+        case 4u: goto L_load_str;
+        default: break;
+    }
     if (__builtin_expect(ch_array_push_fast(vm, regs[A_OF(w)], regs[B_OF(w)]), 1)) {
         DISPATCH();
     }
@@ -6032,7 +6197,17 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
         }
 
         if (fused == 0) {
-            if (op1 == CH_OP_GET_UPVAL && op2 == CH_OP_LOAD_CELL && B_OF(w2) == A_OF(w1)) {
+            if ((op1 == CH_OP_LOAD_INT || op1 == CH_OP_LOAD_CONST || op1 == CH_OP_MOVE || op1 == CH_OP_LOAD_IMM ||
+                 op1 == CH_OP_LOAD_STR) &&
+                op2 == CH_OP_ARRAY_PUSH && B_OF(w2) == A_OF(w1) && A_OF(w2) != A_OF(w1)) {
+                /* Array items (see L_array_push): the ARRAY_PUSH appends the register that the
+                 * first instruction writes, to an array held in another register. */
+                fused = op1 == CH_OP_LOAD_INT ? CH_XOP_KI_ARRAY_PUSH
+                      : op1 == CH_OP_LOAD_CONST ? CH_XOP_KC_ARRAY_PUSH
+                      : op1 == CH_OP_MOVE ? CH_XOP_MV_ARRAY_PUSH
+                      : op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_ARRAY_PUSH
+                      : CH_XOP_STR_ARRAY_PUSH;
+            } else if (op1 == CH_OP_GET_UPVAL && op2 == CH_OP_LOAD_CELL && B_OF(w2) == A_OF(w1)) {
                 fused = CH_XOP_UPVAL_LOAD_CELL;
             } else if (op1 == CH_OP_GET_UPVAL && op2 == CH_OP_STORE_CELL && A_OF(w2) == A_OF(w1)) {
                 fused = CH_XOP_UPVAL_STORE_CELL;
@@ -6045,13 +6220,14 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
             } else if ((op1 == CH_OP_LOAD_IMM || op1 == CH_OP_MOVE) && op2 == CH_OP_RET) {
                 fused = op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_RET : CH_XOP_MOVE_RET;
             } else if (op1 == CH_OP_MOVE && op2 == CH_OP_MOVE) {
-                /* Leave the second MOVE to its own fusion when it starts a store item, a
-                 * MOVE + RET, or the MOVEs of an iterator step. The second MOVE is not fused, so a
-                 * jump to it runs it as usual. */
+                /* Leave the second MOVE to its own fusion when it starts a store item, an array
+                 * item, a MOVE + RET, or the MOVEs of an iterator step. The second MOVE is not
+                 * fused, so a jump to it runs it as usual. */
                 const uint32_t pc3 = pc2 + 1u;
                 const uint32_t op3 = pc3 < codeLen ? OP_OF(code[pc3]) : CH_OP_NOP;
                 uint32_t callPc = 0, stepOp = 0, end = 0;
-                if (op3 != CH_OP_RET && !(op3 == CH_OP_SET_PROP && B_OF(code[pc3]) == A_OF(w2) && A_OF(code[pc3]) != A_OF(w2)) &&
+                if (op3 != CH_OP_RET &&
+                    !((op3 == CH_OP_SET_PROP || op3 == CH_OP_ARRAY_PUSH) && B_OF(code[pc3]) == A_OF(w2) && A_OF(code[pc3]) != A_OF(w2)) &&
                     ch_fuse_iter_moves(code, codeLen, pc2, doneAtom, valueAtom, &callPc, &stepOp, &end) == 0) {
                     fused = CH_XOP_MOVE2;
                     fusedEnd = pc3;
