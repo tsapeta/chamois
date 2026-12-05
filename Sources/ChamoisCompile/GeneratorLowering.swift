@@ -160,7 +160,7 @@ enum GeneratorLowering {
         }
     }
 
-    private static func usesIdentifier(_ name: String, in expr: Expr) -> Bool {
+    static func usesIdentifier(_ name: String, in expr: Expr) -> Bool {
         switch expr {
         case .identifier(let id): return id == name
         case .number, .bigInt, .string, .bool, .null, .undefined, .hole, .this, .newTarget, .importMeta, .superMember, .functionExpr, .classExpr: return false

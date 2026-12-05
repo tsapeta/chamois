@@ -230,6 +230,7 @@ public final class JSCompiler {
         struct UpvalueRef {
             let name: String
             let fromParentLocalReg: UInt8?  // non-nil if captured directly from parent local
+                                            // (both nil: a cell in the parent's environment array)
             let fromParentUpvalIdx: UInt8?  // non-nil if forwarded from parent upvalue
             let isBoxed: Bool               // false for read-only captures (stored directly in ChClosureCell!)
             let withDepthAtDecl: Int
@@ -288,6 +289,27 @@ public final class JSCompiler {
         var scopeDepth: Int = 0
         var nextReg: UInt8 = 0
         var maxRegs: UInt8 = 0
+        /// Functions with more `var` and function declarations than registers keep some of them as
+        /// cells in an environment array: the register `envReg` holds the array, and `spillSlots`
+        /// maps each spilled name to its slot. Nested functions capture these cells like any other
+        /// boxed local, so only this function's own accesses go through the array.
+        var envReg: UInt8? = nil
+        var spillSlots: [String: Int] = [:]
+
+        /// The environment array slot of a spilled binding: its local's register is `envReg`,
+        /// which no other local uses.
+        func spillSlot(of local: Local) -> Int? {
+            guard let envReg, local.reg == envReg else { return nil }
+            return spillSlots[local.name]
+        }
+
+        /// Declares `name` as a spilled binding if `planSpill` chose it, and returns whether it did.
+        @inline(never)
+        func addSpilledLocal(_ name: String) -> Bool {
+            guard let envReg, spillSlots[name] != nil, lookupLocal(name) == nil else { return false }
+            addLocal(.init(name: name, reg: envReg, isBoxed: true, isConst: false, declKind: .varKind, depth: 0))
+            return true
+        }
         var loopStack: [LoopPatch] = []
         var tryStack: [TryContext] = []
         var pendingLabel: String? = nil
@@ -478,7 +500,7 @@ public final class JSCompiler {
             guard let parent else { return nil }
             if let pl = parent.lookupLocal(name) {
                 let idx = UInt8(upvalues.count)
-                upvalues.append(UpvalueRef(name: name, fromParentLocalReg: pl.reg, fromParentUpvalIdx: nil, isBoxed: pl.isBoxed, withDepthAtDecl: pl.withDepthAtDecl, evalVarDepthAtDecl: pl.evalVarDepthAtDecl, isConst: pl.isConst, isSelfFnName: pl.isSelfFnName))
+                upvalues.append(UpvalueRef(name: name, fromParentLocalReg: parent.spillSlot(of: pl) == nil ? pl.reg : nil, fromParentUpvalIdx: nil, isBoxed: pl.isBoxed, withDepthAtDecl: pl.withDepthAtDecl, evalVarDepthAtDecl: pl.evalVarDepthAtDecl, isConst: pl.isConst, isSelfFnName: pl.isSelfFnName))
                 return (idx, pl.isBoxed, pl.withDepthAtDecl, pl.evalVarDepthAtDecl, pl.isConst, pl.isSelfFnName)
             }
             if let pu = parent.resolveUpvalue(name) {
@@ -1547,11 +1569,14 @@ public final class JSCompiler {
             }
             try preRegisterLexDecls(in: body, fb: fb)
         } else {
+            if evalContext == nil && !fb.forceBoxAllLocals {
+                try planSpill(hoistedVars: hoistedVars, body: body, fb: fb)
+            }
             for vName in hoistedVars {
                 if isStrict && (vName == "eval" || vName == "arguments") {
                     throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
                 }
-                if fb.lookupLocal(vName) == nil {
+                if !fb.addSpilledLocal(vName), fb.lookupLocal(vName) == nil {
                     let r = try fb.allocReg()
                     let boxed = fb.shouldBox(vName)
                     if boxed {
@@ -1569,26 +1594,7 @@ public final class JSCompiler {
         }
 
         // Hoist function declarations at this level
-        for stmt in body {
-            if case .funcDecl(let fnName, _, _, _, _, _, _, _) = stmt {
-                if isStrict && (fnName == "eval" || fnName == "arguments") {
-                    throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
-                }
-                if !isTopLevel && fb.evalVarMode == .none {
-                    if fb.lookupLocal(fnName) == nil {
-                        let r = try fb.allocReg()
-                        let boxed = fb.shouldBox(fnName)
-                        fb.addLocal(.init(name: fnName, reg: r, isBoxed: boxed, isConst: false, declKind: .varKind, depth: 0))
-                        if boxed {
-                            let undefR = try fb.allocReg()
-                            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: undefR, b: 0))
-                            fb.emit(Insn.abc(CH_OP_NEW_CELL, a: r, b: undefR))
-                            fb.nextReg -= 1
-                        }
-                    }
-                }
-            }
-        }
+        try declareHoistedFunctions(in: body, isStrict: isStrict, isTopLevel: isTopLevel, fb: fb)
         // Emit hoisted function declarations before executable statements
         for stmt in body {
             if case .funcDecl = stmt {
@@ -1678,6 +1684,77 @@ public final class JSCompiler {
 
         upvalueTables[fnId] = fb.upvalues
         return fnId
+    }
+
+    /// Declares the bindings of a function body's own function declarations, before any statement
+    /// runs. It is out of line to keep the frame of `compileFunction`, which recurses through nested
+    /// functions, small.
+    @inline(never)
+    private func declareHoistedFunctions(in body: [Stmt], isStrict: Bool, isTopLevel: Bool, fb: FuncBuilder) throws {
+        for stmt in body {
+            if case .funcDecl(let fnName, _, _, _, _, _, _, _) = stmt {
+                if isStrict && (fnName == "eval" || fnName == "arguments") {
+                    throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
+                }
+                if !isTopLevel && fb.evalVarMode == .none {
+                    if !fb.addSpilledLocal(fnName), fb.lookupLocal(fnName) == nil {
+                        let r = try fb.allocReg()
+                        let boxed = fb.shouldBox(fnName)
+                        fb.addLocal(.init(name: fnName, reg: r, isBoxed: boxed, isConst: false, declKind: .varKind, depth: 0))
+                        if boxed {
+                            let undefR = try fb.allocReg()
+                            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: undefR, b: 0))
+                            fb.emit(Insn.abc(CH_OP_NEW_CELL, a: r, b: undefR))
+                            fb.nextReg -= 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A function body whose bindings need more than `spillThreshold` registers keeps enough of its
+    /// `var` and function declarations in an environment array to bring that down to `spillTarget`.
+    /// The rest of the 250 registers stay free for temporaries.
+    static let spillThreshold = 192
+    static let spillTarget = 128
+
+    /// Decides which `var` and function declarations of a function body live as cells in an
+    /// environment array instead of in registers, so that a function with hundreds of declarations
+    /// (a bundled CommonJS module such as React's renderer) fits the 8-bit register operands. It
+    /// prefers bindings that nested functions capture: those are cells already, so nested functions
+    /// read them exactly as before, and only this function's own accesses load the cell from the
+    /// array first.
+    private func planSpill(hoistedVars: [String], body: [Stmt], fb: FuncBuilder) throws {
+        var candidates: [String] = []
+        var seen: Set<String> = []
+        func consider(_ name: String) {
+            guard fb.lookupLocal(name) == nil, !name.hasPrefix("__ch_"), !name.hasPrefix("$ch_"),
+                  name != "arguments", name != "undefined", seen.insert(name).inserted else { return }
+            candidates.append(name)
+        }
+        hoistedVars.forEach(consider)
+        for stmt in body {
+            if case .funcDecl(let name, _, _, _, _, _, _, _) = stmt { consider(name) }
+        }
+        let needed = Int(fb.nextReg) + candidates.count + collectImmediateLexDecls(in: body).count
+        guard needed > Self.spillThreshold else { return }
+        let captured = candidates.filter { fb.capturedNames.contains($0) }
+        let others = candidates.filter { !fb.capturedNames.contains($0) }
+        let spilled = (captured + others).prefix(needed - Self.spillTarget)
+
+        let envReg = try fb.allocReg()
+        fb.envReg = envReg
+        fb.emit(Insn.abc(CH_OP_NEW_ARRAY, a: envReg, b: UInt8(min(spilled.count, 64)), c: UInt8(CH_ELEM_PACKED_SV)))
+        let undefReg = try fb.allocReg()
+        let cellReg = try fb.allocReg()
+        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: undefReg, b: 0))
+        for (slot, name) in spilled.enumerated() {
+            fb.emit(Insn.abc(CH_OP_NEW_CELL, a: cellReg, b: undefReg))
+            fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: envReg, b: cellReg))
+            fb.spillSlots[name] = slot
+        }
+        fb.nextReg = undefReg
     }
 
     private func collectImmediateLexDecls(in stmts: [Stmt]) -> [(name: String, kind: VarDeclKind)] {
@@ -1865,11 +1942,11 @@ public final class JSCompiler {
            let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized,
            !(fb.isStrict && (name == "eval" || name == "arguments")),
            op != .andAssign && op != .orAssign && op != .nullishAssign {
-            if op == .assign {
+            if op == .assign && Self.canEmitIntoLocal(name, rhs) {
                 try emitExpr(rhs, into: local.reg, fb: fb)
                 fb.nextReg = savedReg
                 return
-            } else if op != .expAssign && (Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(name, in: rhs)) {
+            } else if op != .assign && op != .expAssign && (Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(name, in: rhs)) {
                 // `x op= rhs` reads x before rhs, but rhs cannot change an unboxed local that it does
                 // not assign, so reading x after rhs gives the same value and needs no copy.
                 let rr = try emitExprRead(rhs, fb: fb, allowDirectLocal: true)
@@ -2210,7 +2287,7 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_CALL, a: tmp, b: base, c: 3))
             } else if let local = fb.lookupLocal(name) {
                 if local.isBoxed {
-                    fb.emit(Insn.abc(CH_OP_STORE_CELL, a: local.reg, b: clReg))
+                    try emitStoreBoxedLocal(local, from: clReg, fb: fb)
                 } else {
                     fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: clReg))
                 }
@@ -2833,7 +2910,7 @@ public final class JSCompiler {
             if local.isUninitialized {
                 try emitExpr(.call(.identifier("__ch_tdz_err"), [.string(name)]), into: dst, fb: fb)
             } else if local.isBoxed {
-                fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: dst, b: local.reg))
+                try emitLoadBoxedLocal(local, into: dst, fb: fb)
             } else if local.reg != dst {
                 fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
             }
@@ -2908,9 +2985,64 @@ public final class JSCompiler {
                     fb.emit(Insn.abc(CH_OP_GET_UPVAL, a: tmp, b: parentUv))
                     fb.emit(Insn.abc(CH_OP_SET_CL_UPVAL, a: dst, b: UInt8(idx), c: tmp))
                     fb.nextReg -= 1
+                } else if let slot = fb.spillSlots[uv.name] {
+                    let mark = fb.nextReg
+                    let cell = try emitLoadEnvCell(slot: slot, fb: fb)
+                    fb.emit(Insn.abc(CH_OP_SET_CL_UPVAL, a: dst, b: UInt8(idx), c: cell))
+                    fb.nextReg = mark
                 }
             }
         }
+    }
+
+    /// Loads the cell of a spilled binding from the function's environment array into a new
+    /// temporary register. The caller frees the temporaries.
+    private func emitLoadEnvCell(slot: Int, fb: FuncBuilder) throws -> UInt8 {
+        guard let envReg = fb.envReg, slot <= Int(Int16.max) else {
+            throw CompileError.codegenError("Register overflow in function '\(fb.name)'")
+        }
+        let idx = try fb.allocReg()
+        let cell = try fb.allocReg()
+        fb.emit(Insn.asbx(CH_OP_LOAD_INT, a: idx, sbx: Int16(slot)))
+        fb.emit(Insn.abc(CH_OP_GET_ELEM, a: cell, b: envReg, c: idx))
+        return cell
+    }
+
+    /// The register that holds the cell of the boxed local `local`: its own register, or for a
+    /// spilled binding a temporary loaded from the environment array. The caller frees temporaries.
+    private func localCellReg(_ local: FuncBuilder.Local, fb: FuncBuilder) throws -> UInt8 {
+        if let slot = fb.spillSlot(of: local) { return try emitLoadEnvCell(slot: slot, fb: fb) }
+        return local.reg
+    }
+
+    // The boxed local accessors below stay out of line: the emitters that call them recurse deeply,
+    // and in debug builds every statement they contain makes each recursion level's frame bigger.
+
+    /// Emits `LOAD_CELL dst` from the cell of the boxed local `local`.
+    @inline(never)
+    private func emitLoadBoxedLocal(_ local: FuncBuilder.Local, into dst: UInt8, fb: FuncBuilder) throws {
+        let mark = fb.nextReg
+        fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: dst, b: try localCellReg(local, fb: fb)))
+        fb.nextReg = mark
+    }
+
+    /// Copies `src` into the local `local`, boxed or not.
+    @inline(never)
+    private func emitStoreLocal(_ local: FuncBuilder.Local, from src: UInt8, fb: FuncBuilder) throws {
+        if local.isBoxed {
+            try emitStoreBoxedLocal(local, from: src, fb: fb)
+        } else if local.reg != src {
+            fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: src))
+        }
+    }
+
+    /// Emits `STORE_CELL` of `src` into the cell of the boxed local `local`. `checkTdz` makes the
+    /// store throw on an uninitialized lexical binding.
+    @inline(never)
+    private func emitStoreBoxedLocal(_ local: FuncBuilder.Local, from src: UInt8, checkTdz: Bool = false, fb: FuncBuilder) throws {
+        let mark = fb.nextReg
+        fb.emit(Insn.abc(CH_OP_STORE_CELL, a: try localCellReg(local, fb: fb), b: src, c: checkTdz ? 1 : 0))
+        fb.nextReg = mark
     }
 
     // MARK: - Expression Emission
@@ -2979,6 +3111,110 @@ public final class JSCompiler {
             }
         }
         return scan(expr)
+    }
+
+    /// Whether `rhs` can be emitted straight into the register of the unboxed local `name`. That
+    /// needs every read of `name` in `rhs` to come before the first write to the destination.
+    /// Operators, member reads and calls evaluate their operands into temporaries and write the
+    /// destination last. Object and array literals, `&&`, `||`, `??`, conditionals and sequences
+    /// write the destination before they evaluate every operand, so `x = { type: x.type }` would
+    /// read `type` from the new object.
+    private static func canEmitIntoLocal(_ name: String, _ rhs: Expr) -> Bool {
+        switch rhs {
+        case .number, .bigInt, .string, .bool, .null, .undefined, .this, .identifier, .member, .index,
+             .call, .functionExpr:
+            return true
+        case .binary(let op, _, _) where op != .logicalAnd && op != .logicalOr && op != .nullish:
+            return true
+        case .classExpr:
+            return false
+        default:
+            return !GeneratorLowering.usesIdentifier(name, in: rhs)
+        }
+    }
+
+    /// Emits an array literal. It is out of line to keep the frame of `emitExpr` small (see
+    /// `emitLoadBoxedLocal`).
+    @inline(never)
+    private func emitArrayLiteral(_ elems: [Expr], into dst: UInt8, fb: FuncBuilder) throws {
+        let hasSpread = elems.contains { if case .spread = $0 { return true }; return false }
+        let allNumeric = !hasSpread && !elems.isEmpty && elems.allSatisfy {
+            if case .number = $0 { return true }
+            return false
+        }
+        let elemKind: UInt8 = allNumeric ? UInt8(CH_ELEM_PACKED_DOUBLE) : UInt8(CH_ELEM_PACKED_SV)
+        let initCap = UInt8(min(max(elems.count, 4), 64))
+        fb.emit(Insn.abc(CH_OP_NEW_ARRAY, a: dst, b: initCap, c: elemKind))
+        let valReg = try fb.allocReg()
+        for e in elems {
+            if case .spread(let inner) = e {
+                let base = try fb.allocContiguous(3)
+                try emitExpr(.identifier("__ch_spread_into"), into: base, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: dst))
+                try emitExpr(inner, into: base &+ 2, fb: fb)
+                fb.emit(Insn.abc(CH_OP_CALL, a: valReg, b: base, c: 2))
+                fb.nextReg = valReg &+ 1
+            } else {
+                try emitExpr(e, into: valReg, fb: fb)
+                fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: dst, b: valReg))
+            }
+        }
+    }
+
+    /// Emits a long left-nested chain such as `s + a + b + ... + z` left to right through one
+    /// accumulator, and returns false for shorter chains. Recursing on the left operand would hold
+    /// one temporary per level; the fold runs the same operations in the same order with a constant
+    /// number of registers. It is a separate function so that `emitExpr`, which recurses deeply,
+    /// keeps its stack frame small.
+    @inline(never)
+    private func emitLongBinaryChain(op: BinaryOp, lhs: Expr, rhs: Expr, into dst: UInt8, fb: FuncBuilder) throws -> Bool {
+        var spine: [(BinaryOp, Expr)] = [(op, rhs)]
+        var leftmost = lhs
+        while case .binary(let innerOp, let innerLhs, let innerRhs) = leftmost, Self.binaryOpcode(innerOp) != CH_OP_NOP {
+            spine.append((innerOp, innerRhs))
+            leftmost = innerLhs
+        }
+        guard spine.count > 16 else { return false }
+        spine.reverse()
+        let acc = try fb.allocReg()
+        for (i, (stepOp, stepRhs)) in spine.enumerated() {
+            let mark = fb.nextReg
+            let lr = i == 0
+                ? try emitExprRead(leftmost, fb: fb, allowDirectLocal: Self.isSideEffectFree(stepRhs))
+                : acc
+            let rr = try emitExprRead(stepRhs, fb: fb, allowDirectLocal: true)
+            fb.emit(Insn.abc(Self.binaryOpcode(stepOp), a: i == spine.count - 1 ? dst : acc, b: lr, c: rr))
+            fb.nextReg = mark
+        }
+        return true
+    }
+
+    /// The opcode of a binary operator that evaluates both operands and applies one instruction,
+    /// or `CH_OP_NOP` for the operators with their own emission (`in`, `&&`, `||`, `??`, `**`).
+    private static func binaryOpcode(_ op: BinaryOp) -> ChOpcode {
+        switch op {
+        case .add: return CH_OP_ADD
+        case .sub: return CH_OP_SUB
+        case .mul: return CH_OP_MUL
+        case .div: return CH_OP_DIV
+        case .mod: return CH_OP_MOD
+        case .bitAnd: return CH_OP_BIT_AND
+        case .bitOr: return CH_OP_BIT_OR
+        case .bitXor: return CH_OP_BIT_XOR
+        case .shl: return CH_OP_SHL
+        case .shr: return CH_OP_SHR
+        case .ushr: return CH_OP_USHR
+        case .lt: return CH_OP_LT
+        case .le: return CH_OP_LE
+        case .gt: return CH_OP_GT
+        case .ge: return CH_OP_GE
+        case .eq: return CH_OP_EQ
+        case .neq: return CH_OP_NEQ
+        case .strictEq: return CH_OP_STRICT_EQ
+        case .strictNeq: return CH_OP_STRICT_NEQ
+        case .instanceOf: return CH_OP_INSTANCEOF
+        default: return CH_OP_NOP
+        }
     }
 
     private static func isSideEffectFree(_ expr: Expr) -> Bool {
@@ -3121,7 +3357,7 @@ public final class JSCompiler {
         case .undefined:
             if let local = fb.lookupLocal("undefined") {
                 if local.isBoxed {
-                    fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: dst, b: local.reg))
+                    try emitLoadBoxedLocal(local, into: dst, fb: fb)
                 } else if local.reg != dst {
                     fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
                 }
@@ -3207,28 +3443,7 @@ public final class JSCompiler {
             }
 
         case .array(let elems):
-            let hasSpread = elems.contains { if case .spread = $0 { return true }; return false }
-            let allNumeric = !hasSpread && !elems.isEmpty && elems.allSatisfy {
-                if case .number = $0 { return true }
-                return false
-            }
-            let elemKind: UInt8 = allNumeric ? UInt8(CH_ELEM_PACKED_DOUBLE) : UInt8(CH_ELEM_PACKED_SV)
-            let initCap = UInt8(min(max(elems.count, 4), 64))
-            fb.emit(Insn.abc(CH_OP_NEW_ARRAY, a: dst, b: initCap, c: elemKind))
-            let valReg = try fb.allocReg()
-            for e in elems {
-                if case .spread(let inner) = e {
-                    let base = try fb.allocContiguous(3)
-                    try emitExpr(.identifier("__ch_spread_into"), into: base, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_MOVE, a: base &+ 1, b: dst))
-                    try emitExpr(inner, into: base &+ 2, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_CALL, a: valReg, b: base, c: 2))
-                    fb.nextReg = valReg &+ 1
-                } else {
-                    try emitExpr(e, into: valReg, fb: fb)
-                    fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: dst, b: valReg))
-                }
-            }
+            try emitArrayLiteral(elems, into: dst, fb: fb)
             fb.nextReg = savedReg
 
         case .object(let entries):
@@ -3280,33 +3495,13 @@ public final class JSCompiler {
                 fb.nextReg = savedReg
                 return
             }
+            if try emitLongBinaryChain(op: op, lhs: lhs, rhs: rhs, into: dst, fb: fb) {
+                fb.nextReg = savedReg
+                return
+            }
             let lr = try emitExprRead(lhs, fb: fb, allowDirectLocal: Self.isSideEffectFree(rhs))
             let rr = try emitExprRead(rhs, fb: fb, allowDirectLocal: true)
-            let opcode: ChOpcode
-            switch op {
-            case .add: opcode = CH_OP_ADD
-            case .sub: opcode = CH_OP_SUB
-            case .mul: opcode = CH_OP_MUL
-            case .div: opcode = CH_OP_DIV
-            case .mod: opcode = CH_OP_MOD
-            case .bitAnd: opcode = CH_OP_BIT_AND
-            case .bitOr: opcode = CH_OP_BIT_OR
-            case .bitXor: opcode = CH_OP_BIT_XOR
-            case .shl: opcode = CH_OP_SHL
-            case .shr: opcode = CH_OP_SHR
-            case .ushr: opcode = CH_OP_USHR
-            case .lt: opcode = CH_OP_LT
-            case .le: opcode = CH_OP_LE
-            case .gt: opcode = CH_OP_GT
-            case .ge: opcode = CH_OP_GE
-            case .eq: opcode = CH_OP_EQ
-            case .neq: opcode = CH_OP_NEQ
-            case .strictEq: opcode = CH_OP_STRICT_EQ
-            case .strictNeq: opcode = CH_OP_STRICT_NEQ
-            case .instanceOf: opcode = CH_OP_INSTANCEOF
-            default: opcode = CH_OP_NOP
-            }
-            fb.emit(Insn.abc(opcode, a: dst, b: lr, c: rr))
+            fb.emit(Insn.abc(Self.binaryOpcode(op), a: dst, b: lr, c: rr))
             fb.nextReg = savedReg
 
         case .ternary(let cond, let t, let f):
@@ -3472,15 +3667,14 @@ public final class JSCompiler {
             }
             if let local = fb.lookupLocal(name) {
                 if let initExpr {
-                    if local.isBoxed {
+                    if local.isBoxed || !Self.canEmitIntoLocal(name, initExpr) {
                         let tmp = try fb.allocReg()
                         try emitExpr(initExpr, into: tmp, fb: fb)
-                        fb.emit(Insn.abc(CH_OP_STORE_CELL, a: local.reg, b: tmp))
-                        fb.nextReg = savedReg
+                        try emitStoreLocal(local, from: tmp, fb: fb)
                     } else {
                         try emitExpr(initExpr, into: local.reg, fb: fb)
-                        fb.nextReg = savedReg
                     }
+                    fb.nextReg = savedReg
                 }
             } else {
                 let r = try fb.allocReg()
@@ -4938,7 +5132,7 @@ public final class JSCompiler {
                         return
                     }
                     if local.isBoxed {
-                        fb.emit(Insn.abc(CH_OP_STORE_CELL, a: local.reg, b: valueReg, c: (!allowConstInit && local.declKind.isLexical) ? 1 : 0))
+                        try emitStoreBoxedLocal(local, from: valueReg, checkTdz: !allowConstInit && local.declKind.isLexical, fb: fb)
                     } else if local.reg != valueReg {
                         fb.emit(Insn.abc(CH_OP_MOVE, a: local.reg, b: valueReg))
                     }

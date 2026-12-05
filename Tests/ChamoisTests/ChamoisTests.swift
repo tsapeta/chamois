@@ -4060,6 +4060,89 @@ struct ChamoisTests {
         #expect(newCells("updateClosure") >= 1)
     }
 
+    @Test("Functions with hundreds of var and function declarations keep the extra cells in an environment array")
+    func largeFunctionsSpillBindingsToEnvironment() throws {
+        // A bundled CommonJS module (React's renderer has about 800 declarations) needs more than the
+        // 250 registers that 8-bit operands can name. The compiler keeps the extra `var` and function
+        // bindings as cells in one array, and nested functions capture those cells as before.
+        var lines = ["function mod(seed) {"]
+        for i in 0..<130 { lines.append("  var v\(i) = seed + \(i);") }
+        for i in 0..<130 { lines.append("  function f\(i)() { return v\(i) + f\((i + 1) % 130).length; }") }
+        lines.append("  var acc = 0;")
+        lines.append("  for (var k = 0; k < 10; k++) { acc += v7 + v120; v3 = v3 + 1; }")
+        lines.append("  var bump = function () { v10++; return v10; };")
+        lines.append("  bump(); bump();")
+        lines.append("  var s = 0; for (var j = 0; j < 300; j++) { s += [" + stride(from: 0, to: 130, by: 37).map { "f\($0)" }.joined(separator: ", ") + "].length; }")
+        lines.append("  var t = 0;" + stride(from: 0, to: 130, by: 13).map { " t += f\($0)();" }.joined())
+        lines.append("  for (var key in { a: 1, b: 2 }) { v20 = v20 + key; }")
+        lines.append("  return [acc, v3, v10, s, t, v20, typeof f129, typeof v129, f129.name].join(\",\");")
+        lines.append("}")
+        // Bindings that no closure captures spill too, and 20-term sums fold through one register.
+        let names = (0..<260).map { "a\($0)" }
+        lines.append("function plain() {")
+        lines.append("  var " + names.enumerated().map { "\($0.element) = \($0.offset)" }.joined(separator: ", ") + ";")
+        lines.append("  a5 = a5 + 1; a6++; a7 += 3;")
+        lines.append("  var sum = 0;")
+        for chunk in stride(from: 0, to: 260, by: 20) {
+            lines.append("  sum = sum + " + names[chunk..<chunk + 20].joined(separator: " + ") + ";")
+        }
+        lines.append("  for (var a8 in { x: 1 }) {}")
+        lines.append("  var d = delete a9;")
+        lines.append("  return [sum, a8, typeof a9, d].join(\",\");")
+        lines.append("}")
+        lines.append("[mod(1), mod(100), plain()].join(\"|\")")
+        let script = lines.joined(separator: "\n") + "\n"
+        try expectInterpreterScriptMatches(script, expected: "1290,14,13,1200,595,21ab,function,number,f129|3270,113,112,1200,1585,120ab,function,number,f129|33675,x,number,false", moduleName: "large_function_spill")
+
+        // Long left-nested operator chains keep JS evaluation order (operands, then valueOf calls).
+        let chain = ##"""
+            (function () {
+              var log = [];
+              function v(x) { log.push(x); return { valueOf: function () { log.push("v" + x); return x; } }; }
+              var a = 1;
+              var s = a + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11 + 12 + 13 + 14 + 15 + 16 + 17 + 18 + 19 + 20;
+              var t = "" + a + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11 + 12 + 13 + 14 + 15 + 16 + 17 + 18 + (a = 7) + a;
+              var u = v(1) + v(2) - v(3) * 1 + v(4) + v(5) + v(6) + v(7) + v(8) + v(9) + v(10) + v(11) + v(12) + v(13) + v(14) + v(15) + v(16) + v(17) + v(18);
+              var w = 1 < 2 == true === true != false;
+              return [s, t, u, w, log.join("")].join("|");
+            })()
+            """##
+        try expectInterpreterScriptMatches(chain, expected: "210|12345678910111213141516171877|165|true|12v1v23v34v45v56v67v78v89v910v1011v1112v1213v1314v1415v1516v1617v1718v18", moduleName: "binary_chain_fold")
+
+        // Functions below the threshold keep every binding in a register.
+        let small = try JSCompiler.compile("function small() { " + (0..<80).map { "var b\($0) = \($0); function g\($0)() { return b\($0); }" }.joined(separator: " ") + " return g7(); }")
+        let smallFn = try #require(small.functions.first(where: { $0.name == "small" }))
+        #expect(!smallFn.code.contains { $0 & 0xff == UInt32(CH_OP_NEW_ARRAY.rawValue) })
+    }
+
+    @Test("Assigning an expression that reads the target local reads the old value")
+    func selfReferencingAssignmentReadsOldValue() throws {
+        // An object or array literal, `&&`, `||`, `??`, a conditional or a sequence writes its
+        // destination before it evaluates every operand, so it cannot build straight into the local.
+        let script = ##"""
+            function f(inst) { inst = { type: inst.type, b: 1 }; return JSON.stringify(inst); }
+            function g(inst) { var x = inst; x = { type: x.type, n: x.n + 1 }; return JSON.stringify(x); }
+            function h(a) { a = [a.length, a[0]]; return JSON.stringify(a); }
+            function k(o) { o = { p: o.q, q: o.p }; return o.p + o.q; }
+            function l(x, y) { x = y || x.v; return x; }
+            function m(x, c) { x = c ? { a: x } : [x]; return JSON.stringify(x); }
+            function n(x) { x = (x.a, { z: x.a }); return JSON.stringify(x); }
+            function o(x) { var x = { w: x }; return JSON.stringify(x); }
+            function p(x) { x = x ?? { q: x }; return JSON.stringify(x); }
+            function q(x, y) { x = y && { r: x }; return JSON.stringify(x); }
+            function r(node) { var c = 0; while (node) { c += node.v; node = node.next; } return c; }
+            function s(a) { var t = 0; for (var i = 0; i < a.length; i++) t = t + a[i]; return t; }
+            function u(x) { x = `${x.a}-${x.b}`; return x; }
+            function v(x) { x = typeof x === "object" ? { o: x.k } : x; return JSON.stringify(x); }
+            function w(x) { x = { ...x, extra: x.k }; return JSON.stringify(x); }
+            function z(x) { x = new Array(x.n); return x.length; }
+            [f({type: "View"}), g({type: "T", n: 1}), h([7, 8]), k({p: "x", q: "y"}), l({v: 3}, 0), m(4, true), m(5, false),
+             n({a: 9}), o(6), p(null), p(2), q(1, true), q(1, 0), r({v: 1, next: {v: 2, next: null}}), s([1, 2, 3]),
+             u({a: 1, b: 2}), v({k: 3}), w({k: 4}), z({n: 3})].join("|")
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"{"type":"View","b":1}|{"type":"T","n":2}|[2,7]|yx|3|{"a":4}|[5]|{"z":9}|{"w":6}|{"q":null}|2|{"r":1}|0|3|6|1-2|{"o":3}|{"k":4,"extra":4}|3"##, moduleName: "self_ref_assign")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
