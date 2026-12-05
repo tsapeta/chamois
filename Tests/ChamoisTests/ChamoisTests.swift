@@ -5272,6 +5272,75 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: ##"3r1r2,123,r1g2r3;undefinedundefined,got,s3,false;datadatadata2,getter,data2;oneone,two;2450,1225;t00t0!0|t250t2!50|t1100t1!100|t0150t0!150|;30,50,-4,70;protoproto,pgpg;"##, moduleName: "young_accessors")
     }
 
+    @Test("Set sites whose entry 0 has another shape use the other PIC entries, and match Node, AOT, and GC stress")
+    func setFastPathsScanOtherPICEntriesMatchNode() throws {
+        // The interpreter set fast paths (L_set_prop and the store-item runs) also try PIC entries 1
+        // to 3 when entry 0 has another shape (ch_interp_set_scan). The first object of a constructor
+        // with more than 8 properties has other shapes than the later ones, so sites that see it first
+        // keep it in entry 0. These cases cover own stores and adds on later entries, adds that must
+        // check the prototype (a setter or a read-only property on another prototype), non-extensible
+        // and frozen objects, and sites with more shapes than entries.
+        let script = ##"""
+            var out = '';
+            function put(s) { out += s + ';'; }
+            // The first Node keeps the properties past its 8 inline slots in its overflow array, so it has other
+            // shapes than the Nodes made after it. Each site below sees it first, so it fills PIC entry 0.
+            function Node(t) {
+              this.t = t; this.a = null; this.b = null; this.c = null; this.d = null; this.e = null;
+              this.f = 0; this.g = 0; this.h = 0; this.i = 0; this.j = null; this.k = null; this.m = t;
+            }
+            var nodes = [];
+            for (var n = 0; n < 40; n++) nodes.push(new Node(n));
+            var log = '';
+            function F() {} function G() {}
+            Object.defineProperty(G.prototype, 'x', { set(v) { log += 'set' + v; }, get() { return 'gx'; }, configurable: true });
+            function R() {}
+            Object.defineProperty(R.prototype, 'x', { value: 'ro', writable: false, configurable: true });
+            var keep = [];
+            for (var n = 0; n < 300; n++) keep = new Array(1000).fill(n);
+
+            // 1. Own stores (SET_PROP and the fused store-item runs) at sites that see the first Node first.
+            function upd(o, v) { o.f = v; o.g = 7; o.h = null; o.a = 'str'; o.m = v * 2; o.b = o; return o; }
+            for (var r = 0; r < 3; r++) for (var n = 0; n < nodes.length; n++) upd(nodes[n], n + r);
+            var s1 = 0;
+            for (var n = 0; n < nodes.length; n++) { var o = nodes[n]; s1 += o.f + o.g + o.m + (o.h === null ? 1 : 0) + (o.a === 'str' ? 1 : 0) + (o.b === o ? 1 : 0); }
+            put(s1);
+            function bump(o) { o.i = o.i + 1; o.k = o.t; }
+            for (var r = 0; r < 5; r++) for (var n = nodes.length - 1; n >= 0; n--) bump(nodes[n]);
+            put(nodes[0].i + ',' + nodes[39].i + ',' + nodes[0].k + ',' + nodes[39].k);
+
+            // 2. Adds where entry 0 is another shape, and the add on entry 1 must check the prototype.
+            function setX(o, v) { o.x = v; return o; }
+            setX({ q: 1 }, 1);
+            var f1 = setX(new F(), 2), f2 = setX(new F(), 3);
+            var g1 = setX(new G(), 4);
+            var r1 = setX(new R(), 5);
+            var f3 = setX(new F(), 6);
+            put(f1.x + ',' + f2.x + ',' + f3.x + ',' + log + ',' + g1.x + ',' + Object.prototype.hasOwnProperty.call(g1, 'x') + ',' + r1.x + ',' + Object.prototype.hasOwnProperty.call(r1, 'x'));
+
+            // 3. Fused store-item adds: entry 0 is an object literal shape, then objects of other shapes.
+            function fill(o) { o.p = 1; o.q2 = null; o.r = 'r'; o.s = o; return o; }
+            fill({ z: 0 });
+            var a1 = fill({}), a2 = fill(new F()), a3 = fill(new G()), a4 = fill({ z: 1 });
+            put([a1, a2, a3, a4].map(function (o) { return o.p + o.q2 + o.r + (o.s === o) + Object.keys(o).join(''); }).join('|'));
+
+            // 4. A non-extensible object and a frozen one with a shape that an entry past 0 holds.
+            var ne = Object.preventExtensions(new F()), fz = Object.freeze({ q: 2 });
+            setX(ne, 7);
+            try { (function () { 'use strict'; setX(fz, 8); })(); } catch (e) { put('frozen-sloppy-site'); }
+            put(ne.x + ',' + fz.x);
+
+            // 5. More shapes than entries.
+            var shapes = [];
+            for (var n = 0; n < 7; n++) { var o = {}; o['k' + n] = n; shapes.push(o); }
+            var s5 = '';
+            for (var r = 0; r < 2; r++) for (var n = 0; n < shapes.length; n++) { setX(shapes[n], n * 10 + r); s5 += shapes[n].x + ','; }
+            put(s5);
+            out;
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"2980;5,5,0,39;2,3,6,set4,gx,false,ro,false;1rtruepq2rs|1rtruepq2rs|1rtruepq2rs|1rtruezpq2rs;undefined,undefined;0,10,20,30,40,50,60,1,11,21,31,41,51,61,;"##, moduleName: "set_scan")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

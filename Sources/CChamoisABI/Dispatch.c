@@ -2595,10 +2595,27 @@ static int ch_interp_list_elems(const ChVmState *vm, uint64_t list, uint64_t *ds
     return 1;
 }
 
-/* Interpreter-only PIC write for the two common entry-0 kinds: an own inline slot and an
- * add-inline-slot transition (object literals and constructors). It makes no calls and returns 0,
- * with nothing written, whenever the general path is needed: other PIC kinds or entries, frozen or
- * non-extensible objects, values that need a heap double, and stores that need a write barrier.
+/* Interpreter-only: the first of PIC entries 1 to 3 with `shape`, for the set fast paths below when
+ * entry 0 has another shape. The scan stops at an empty entry, as ch_pic_set_prop_poly does. The
+ * caller applies the same kind, epoch, and prototype checks as for entry 0, so a found entry of
+ * another kind or an old epoch goes to the general path. Sites that see more than one shape need
+ * this: for example, the first object that a constructor makes keeps some properties in its overflow
+ * array (see JSVM.noteConstructorOverflow), so it has other shapes than the objects made after it,
+ * and it can fill entry 0. Returns NULL when no entry has the shape. */
+static inline __attribute__((always_inline)) const ChPicEntry *ch_interp_set_scan(const ChPic4 *ic, uint32_t shape) {
+    for (int i = 1; i < 4; i++) {
+        const ChPicEntry *e = &ic->entries[i];
+        if (e->shapeId == shape) return e;
+        if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) return NULL;
+    }
+    return NULL;
+}
+
+/* Interpreter-only PIC write for the two common kinds: an own inline slot and an add-inline-slot
+ * transition (object literals and constructors), on entry 0 or, when entry 0 has another shape, on
+ * the entry that ch_interp_set_scan finds. It makes no calls and returns 0, with nothing written,
+ * whenever the general path is needed: other PIC kinds, frozen or non-extensible objects, values
+ * that need a heap double, and stores that need a write barrier.
  * Returns: 1 = stored, 0 = not handled (the caller falls back to ch_pic_set_prop_fast). */
 static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(uint8_t *cage, uint32_t epoch, uint64_t objVal, uint64_t val, const ChPic4 *ic) {
     if (__builtin_expect(!ch_is_object(objVal), 0)) return 0;
@@ -2608,7 +2625,10 @@ static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(uint8_t
     memcpy(&hdr, cage + off, sizeof(hdr));
     if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_FROZEN) != 0, 0)) return 0;
     const ChPicEntry *e0 = &ic->entries[0];
-    if (__builtin_expect(e0->shapeId != hdr.extra, 0)) return 0;
+    if (__builtin_expect(e0->shapeId != hdr.extra, 0)) {
+        e0 = ch_interp_set_scan(ic, hdr.extra);
+        if (e0 == NULL) return 0;
+    }
     const uint32_t ke = e0->kindEpoch;
     uint32_t slot = e0->slot;
     uint32_t newShape = hdr.extra;
@@ -5535,9 +5555,12 @@ L_x_str_set_prop: {
         uint32_t shape = shape0;
         for (;;) {
             const ChPicEntry *e0 = &ics[ip[1] >> 16].entries[0];
+            if (__builtin_expect(e0->shapeId != shape, 0)) {
+                e0 = ch_interp_set_scan(&ics[ip[1] >> 16], shape);
+                if (e0 == NULL) break;
+            }
             const uint32_t ke = e0->kindEpoch;
             uint32_t slot = e0->slot;
-            if (__builtin_expect(e0->shapeId != shape, 0)) break;
             uint32_t newShape = shape;
             if (ke != ownKE) {
                 newShape = e0->aux;
