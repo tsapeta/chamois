@@ -248,6 +248,20 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
         *outVal = ch_unpack_sv_hot(cage, sv);
         return 1;
     }
+    if ((kind == CH_PIC_ARRAY_PROTO_INLINE || kind == CH_PIC_CLOSURE_PROTO_INLINE) && ho.proto != 0) {
+        /* CH_PIC_HOLDER_ABSENT: neither the holder nor its prototype, which has the recorded shape
+         * and no prototype, has the property. */
+        const uint32_t aw = (epoch << 8) | CH_PIC_HOLDER_ABSENT;
+        for (int i = 0; i < 4; i++) {
+            const ChPicEntry *e = &ic->entries[i];
+            if (e->kindEpoch != aw || e->shapeId != ho.header.extra) continue;
+            ChObjectCell p2;
+            memcpy(&p2, cage + ho.proto, sizeof(p2));
+            if (p2.header.kind != CH_CELL_OBJECT || p2.header.extra != e->slot || p2.proto != 0) return 0;
+            *outVal = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -3322,8 +3336,6 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_KI_STRICT_EQ_JT] = &&L_x_ki_strict_eq_jt,
         [CH_XOP_UPVAL_LOAD_CELL] = &&L_x_upval_load_cell,
         [CH_XOP_UPVAL_STORE_CELL] = &&L_x_upval_store_cell,
-        [CH_XOP_IMM_RUN] = &&L_x_imm_run,
-        [CH_XOP_MOVE_RUN] = &&L_x_move_run,
         [CH_XOP_IMM_STRICT_JMP] = &&L_x_imm_strict_jmp,
         [CH_XOP_IMM_RET] = &&L_x_imm_ret,
         [CH_XOP_MOVE_RET] = &&L_x_move_ret,
@@ -5082,25 +5094,6 @@ L_x_upval_store_cell: {
     DISPATCH();
 }
 
-/* A run of LOAD_IMMs (or of MOVEs): this handler runs the first one and every one that directly
- * follows, then dispatches the next instruction. The run stops at the first other opcode, including
- * a LOAD_IMM or MOVE that the fusion pass fused with what follows it. */
-L_x_imm_run:
-    regs[A_OF(w)] = ch_interp_imm_value(B_OF(w));
-    while (OP_OF(ip[0]) == CH_OP_LOAD_IMM || OP_OF(ip[0]) == CH_XOP_IMM_RUN) {
-        w = *ip++;
-        regs[A_OF(w)] = ch_interp_imm_value(B_OF(w));
-    }
-    DISPATCH();
-
-L_x_move_run:
-    regs[A_OF(w)] = regs[B_OF(w)];
-    while (OP_OF(ip[0]) == CH_OP_MOVE || OP_OF(ip[0]) == CH_XOP_MOVE_RUN) {
-        w = *ip++;
-        regs[A_OF(w)] = regs[B_OF(w)];
-    }
-    DISPATCH();
-
 /* INC_REG + JMP; SBX_OF(w) is the JMP's offset. A backward jump under a fuel limit dispatches the
  * canonical JMP, which charges the fuel. */
 L_x_inc_jmp: {
@@ -5832,10 +5825,6 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
                 fusedEnd = pc2 + len2 + 1;
             } else if ((op1 == CH_OP_LOAD_IMM || op1 == CH_OP_MOVE) && op2 == CH_OP_RET) {
                 fused = op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_RET : CH_XOP_MOVE_RET;
-            } else if ((op1 == CH_OP_LOAD_IMM && op2 == CH_OP_LOAD_IMM) || (op1 == CH_OP_MOVE && op2 == CH_OP_MOVE)) {
-                /* A run: the second one stays free to start its own fused instruction. */
-                fused = op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_RUN : CH_XOP_MOVE_RUN;
-                fusedEnd = pc2;
             }
         }
 

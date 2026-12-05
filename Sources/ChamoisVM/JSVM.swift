@@ -4047,6 +4047,9 @@ public final class JSVM: GCRootVisitor {
                     let fm = funcMetaPtr[fnId]
                     if (fm.pad0 & UInt8(CH_FUNC_FLAG_PLAIN_FN_PROTO)) != 0 && UInt32(fm.pad1) == activeRealmId {
                         recordClosurePIC(ic: ic, holder: functionProto, atomId: atomId, kind: CH_PIC_CLOSURE_PROTO_INLINE)
+                        if recordHolderAbsentPIC(ic: ic, holder: functionProto, atomId: atomId) {
+                            return .undefined
+                        }
                     }
                 }
             }
@@ -4094,6 +4097,10 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             let obj = raw.load(as: ChObjectCell.self)
+            if let ic, obj.proto != 0, (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
+               recordProtoAbsentPIC(ic: ic, receiverShape: shapeId, proto: obj.proto, atomId: atomId) {
+                return .undefined
+            }
             return try lookupProtoProperty(
                 receiver: objVal,
                 proto: HeapPtr32(unchecked: obj.proto),
@@ -4231,6 +4238,9 @@ public final class JSVM: GCRootVisitor {
             let arr = raw.load(as: ChArrayCell.self)
             if let ic, (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0, UInt64(propName) == nil {
                 recordPrimitiveProtoPIC(ic: ic, holder: HeapPtr32(unchecked: arr.proto), atomId: atomId, kind: CH_PIC_ARRAY_PROTO_INLINE)
+                if recordHolderAbsentPIC(ic: ic, holder: HeapPtr32(unchecked: arr.proto), atomId: atomId) {
+                    return .undefined
+                }
             }
             return try lookupProtoProperty(receiver: objVal, proto: HeapPtr32(unchecked: arr.proto), atomId: atomId, receiverShape: nil, ic: nil)
 
@@ -6407,11 +6417,38 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
+    /// Records a CH_PIC_PROTO_ABSENT entry and returns true when the property is on neither a plain
+    /// object receiver (the caller's own lookup missed) nor its prototype `proto`, which must be a
+    /// plain object with no prototype. The read is then undefined, as lookupProtoProperty finds.
+    private func recordProtoAbsentPIC(ic: UnsafeMutablePointer<ChPic4>, receiverShape: UInt32, proto: UInt32, atomId: UInt32) -> Bool {
+        let p = heap.rawPtr(HeapPtr32(unchecked: proto)).load(as: ChObjectCell.self)
+        guard UInt32(p.header.kind) == CH_CELL_OBJECT, p.proto == 0,
+              shapes.lookupSlot(shapeId: p.header.extra, atomId: atomId) == nil else { return false }
+        recordPIC(ic: ic, shapeId: receiverShape, kind: CH_PIC_PROTO_ABSENT, slot: p.header.extra, aux: proto)
+        return true
+    }
+
+    /// Records a CH_PIC_HOLDER_ABSENT entry and returns true when neither `holder` (the holder of an
+    /// ARRAY_PROTO_INLINE or CLOSURE_PROTO_INLINE read) nor its prototype has `atomId`, and that
+    /// prototype has no prototype. The caller has checked that the receiver has no own property for
+    /// the atom, so the read is undefined, as lookupProtoProperty finds.
+    private func recordHolderAbsentPIC(ic: UnsafeMutablePointer<ChPic4>, holder: HeapPtr32, atomId: UInt32) -> Bool {
+        guard !holder.isNull else { return false }
+        let h = heap.rawPtr(holder).load(as: ChObjectCell.self)
+        guard UInt32(h.header.kind) == CH_CELL_OBJECT, (h.header.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0, h.proto != 0,
+              shapes.lookupSlot(shapeId: h.header.extra, atomId: atomId) == nil else { return false }
+        let p = heap.rawPtr(HeapPtr32(unchecked: h.proto)).load(as: ChObjectCell.self)
+        guard UInt32(p.header.kind) == CH_CELL_OBJECT, p.proto == 0,
+              shapes.lookupSlot(shapeId: p.header.extra, atomId: atomId) == nil else { return false }
+        recordPIC(ic: ic, shapeId: h.header.extra, kind: CH_PIC_HOLDER_ABSENT, slot: p.header.extra, aux: 0)
+        return true
+    }
+
     private func recordPIC(ic: UnsafeMutablePointer<ChPic4>, shapeId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32) {
         let epoch = statePtr.pointee.picEpoch
         let ke = (epoch << 8) | (kind & 0xff)
         let entry = ChPicEntry(shapeId: shapeId, aux: aux, slot: slot, kindEpoch: ke)
-        let isProtoKeyed = (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_ACCESSOR)
+        let isProtoKeyed = (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_ACCESSOR || kind == CH_PIC_PROTO_ABSENT)
         withUnsafeMutablePointer(to: &ic.pointee.entries) { tuplePtr in
             tuplePtr.withMemoryRebound(to: ChPicEntry.self, capacity: 4) { entries in
                 for i in 0..<4 {
@@ -6431,7 +6468,7 @@ public final class JSVM: GCRootVisitor {
                             }
                             continue
                         }
-                        let curProtoKeyed = (curKind == CH_PIC_PROTO_INLINE || curKind == CH_PIC_PROTO_ACCESSOR)
+                        let curProtoKeyed = (curKind == CH_PIC_PROTO_INLINE || curKind == CH_PIC_PROTO_ACCESSOR || curKind == CH_PIC_PROTO_ABSENT)
                         if !isProtoKeyed || !curProtoKeyed || entries[i].aux == aux {
                             entries[i] = entry
                             return

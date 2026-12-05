@@ -587,6 +587,20 @@ enum ChOpcode {
  * the holder. The guards are those of CH_PIC_PROTO_INLINE, with the own-property object as the
  * receiver; the atom is one that JSVM.closurePICAllowed accepts. */
 #define CH_PIC_FN_PROTO_INLINE      16u
+/* PROTO_ABSENT: a read of a property that neither the receiver (a plain object) nor its prototype
+ * has, where the prototype is a plain object with no prototype (`props.ref` when props has no
+ * `ref`, which ends at Object.prototype). The result is undefined. shapeId = the receiver's shape,
+ * aux = the prototype's offset, slot = the prototype's shape. Readers check the receiver's shape and
+ * prototype, and the prototype's kind, shape, and null prototype, so these guards alone fix the
+ * result: an object at that offset with that shape and no prototype does not have the property. */
+#define CH_PIC_PROTO_ABSENT         17u
+/* HOLDER_ABSENT: like PROTO_ABSENT for the holders of CH_PIC_ARRAY_PROTO_INLINE and
+ * CH_PIC_CLOSURE_PROTO_INLINE (an array's prototype, Function.prototype): neither the holder nor
+ * its prototype has the property, and that prototype has no prototype (`arr.type`,
+ * `fn.defaultProps`). The result is undefined. shapeId = the holder's shape, slot = the shape of the
+ * holder's prototype. Read only by the interpreter (ch_interp_get_prim_method), which applies the
+ * receiver checks of those two kinds; the atom is one they allow. */
+#define CH_PIC_HOLDER_ABSENT        18u
 
 typedef struct {
     uint32_t shapeId;
@@ -1456,6 +1470,18 @@ static __attribute__((noinline)) int ch_pic_get_prop_poly(const ChVmState *vm, c
                     if (protoGuard != 0 && objProto == protoGuard) {
                         *outAccFnId = slot;
                         return 2;
+                    }
+                } else if (kind == CH_PIC_PROTO_ABSENT) {
+                    uint32_t protoOff = ic->entries[i].aux;
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    if (protoOff != 0 && objProto == protoOff) {
+                        ChObjectCell po;
+                        memcpy(&po, cage + protoOff, sizeof(po));
+                        if (po.header.kind == CH_CELL_OBJECT && po.header.extra == slot && po.proto == 0) {
+                            *outVal = CH_ETAG_UNDEFINED;
+                            return 1;
+                        }
                     }
                 }
             }

@@ -4468,12 +4468,12 @@ struct ChamoisTests {
         )
     }
 
-    @Test("Fused interpreter opcodes for strict compares, switch cases, upvalue cells, runs, and returns match Node")
+    @Test("Fused interpreter opcodes for strict compares, switch cases, upvalue cells, and returns match Node")
     func fusedStrictSwitchUpvalueAndRunOpcodes() throws {
         // chamois_interp_fuse writes these at load: strict compare + jump for every value kind,
         // integer switch cases, immediate compares in both operand orders, GET_UPVAL + LOAD_CELL or
-        // STORE_CELL (with TDZ checks), runs of LOAD_IMM and MOVE, LOAD_IMM or MOVE + RET, and
-        // forward jump threading for `&&` / `||` chains.
+        // STORE_CELL (with TDZ checks), LOAD_IMM or MOVE + RET, and forward jump threading for
+        // `&&` / `||` chains. Runs of LOAD_IMM and MOVE stay canonical.
         let script = ##"""
             var out = [];
             // switch on integers (LOAD_INT + STRICT_EQ + JMP_TRUE), with odd discriminants.
@@ -4616,6 +4616,182 @@ struct ChamoisTests {
             script,
             expected: ##"zero,one,five-six,five-six,minus,big,other,other,one,zero,other,other,other,other,other,other,other|true|ab,b,cd,d,d|cde,ab,acd,a,ad,ad,ad,adnnn,ad|1y1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/1y1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x1y1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x1y1y0x0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x1y0x1y0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y0x0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x1y0x1y0x0x0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y1y0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y1y0x0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y0x0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y0x0x/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y1y/0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x0x1y1y|2590,2381,259null,238x,190,18null,19null,180,1590,138x,159null,1381,190,180,19null,18null,170,17null,17null,170,2361,23461,2361,23461,170,170,17null,17null,236x,2346x,236x,2346x,1590,138x,159null,1381,190,180,19null,18null,2590,2381,259null,238x,190,18null,19null,180,170,170,17null,17null,2361,23461,2361,23461,170,17null,17null,170,236x,2346x,236x,2346x|20:5.5:1234567891011121314151617181920:20|ReferenceError,ReferenceError,1,5,5|ReferenceError,ReferenceError,1,5,5|undefinedundefinedundefinedundefinedundefinedundefinedundefinednulltruefalse0q0000q00,undefinedundefinedundefinedundefinedundefinedundefinedundefinednulltruefalse1q1212q11,undefinedundefinedundefinedundefinedundefinedundefinedundefinednulltruefalse2q2424q22,undefinedundefinedundefinedundefinedundefinedundefinedundefinednulltruefalse3q3636q33,undefinedundefinedundefinedundefinedundefinedundefinedundefinednulltruefalse4q4848q44|1200|cd,ab,acd,a,ad,ad,ad|null,FunctionComponent,ClassComponent,null,HostRoot,HostPortal,HostComponent,HostText,Fragment,Mode,ContextConsumer,ContextProvider,ForwardRef,Profiler,SuspenseComponent,MemoComponent,SimpleMemoComponent,LazyComponent,null,null,null,null|undefined,null,true,3,8"##,
             moduleName: "fused_strict_switch"
+        )
+    }
+
+    @Test("Cached reads of absent properties on objects, arrays, and functions see later prototype changes")
+    func absentPropertyReadCaches() throws {
+        // CH_PIC_PROTO_ABSENT caches `o.ref` on a plain object when neither the object nor its
+        // prototype (which has no prototype) has `ref`. CH_PIC_HOLDER_ABSENT does the same for the
+        // prototype of an array and for Function.prototype. Each read checks the shapes again, so a
+        // property or getter added later on any object in the chain is seen.
+        let objects = ##"""
+            var out = [];
+            function readRef(p) { return p.ref; }
+            function readX(o) { return o.x; }
+            function readK(o) { return o.k; }
+            var ps = [{ a: 1 }, { a: 1, b: 2 }, { b: 3 }, { a: 1, ref: 7 }, { c: 1 }];
+            var r = [];
+            for (var i = 0; i < 40; i++) r.push(String(readRef(ps[i % ps.length])));
+            out.push(r.join(","));
+            // Add the property to Object.prototype: every cached absent read must now see it.
+            Object.prototype.ref = "proto-ref";
+            r = [];
+            for (var i = 0; i < 10; i++) r.push(String(readRef(ps[i % ps.length])));
+            out.push(r.join(","));
+            delete Object.prototype.ref;
+            r = [];
+            for (var i = 0; i < 10; i++) r.push(String(readRef(ps[i % ps.length])));
+            out.push(r.join(","));
+            // A getter added on Object.prototype after the absent entry.
+            for (var i = 0; i < 20; i++) readX({ q: i });
+            Object.defineProperty(Object.prototype, "x", { get: function () { return "getter-x"; }, configurable: true });
+            out.push(readX({ q: 1 }) + " " + readX({ x: 5 }));
+            delete Object.prototype.x;
+            out.push(String(readX({ q: 1 })));
+            // Receivers with other prototypes: depth 2, null prototype, setPrototypeOf.
+            function K() {} K.prototype.k = "from-K";
+            var plain = { z: 1 };
+            for (var i = 0; i < 20; i++) readK(plain);
+            var viaK = new K(); viaK.z = 1;
+            out.push(readK(plain) + " " + readK(viaK) + " " + readK(Object.create(null)));
+            var withProto = { z: 1 };
+            Object.setPrototypeOf(withProto, { k: "set-proto" });
+            out.push(readK(withProto) + " " + readK(plain));
+            var nullProtoParent = Object.create(null); nullProtoParent.k = "np";
+            var child = Object.create(nullProtoParent); child.z = 1;
+            out.push(readK(child) + " " + readK({ z: 1 }));
+            var emptyParent = Object.create(null);
+            var child2 = Object.create(emptyParent); child2.z = 1;
+            for (var i = 0; i < 10; i++) readK(child2);
+            emptyParent.k = "added-later";
+            out.push(readK(child2) + " " + readK({ z: 1 }));
+            // Methods called on absent properties throw TypeError.
+            function callIt(o) { try { return o.missing(); } catch (e) { return e.constructor.name; } }
+            var cr = [];
+            for (var i = 0; i < 5; i++) cr.push(callIt({ a: i }));
+            Object.prototype.missing = function () { return "now-there"; };
+            cr.push(callIt({ a: 1 }));
+            delete Object.prototype.missing;
+            cr.push(callIt({ a: 1 }));
+            out.push(cr.join(","));
+            // Many shapes at one site (megamorphic) and the same shapes with the property defined later.
+            var objs = [];
+            for (var i = 0; i < 12; i++) { var o = {}; o["p" + i] = i; objs.push(o); }
+            r = [];
+            for (var t = 0; t < 3; t++) for (var i = 0; i < objs.length; i++) r.push(String(readRef(objs[i])));
+            objs[3].ref = "own"; objs[7].ref = null;
+            for (var i = 0; i < objs.length; i++) r.push(String(readRef(objs[i])));
+            out.push(r.join(","));
+            // GC: many temporary objects between cached reads.
+            var acc = 0;
+            for (var i = 0; i < 3000; i++) { var tmp = { a: i, s: "x" + i }; if (readRef(tmp) === undefined) acc++; }
+            out.push(acc);
+            out.join("|")
+            """##
+        try expectInterpreterScriptMatches(
+            objects,
+            expected: "undefined,undefined,undefined,7,undefined,undefined,undefined,undefined,7,undefined,undefined,undefined,undefined,7,undefined,undefined,undefined,undefined,7,undefined,undefined,undefined,undefined,7,undefined,undefined,undefined,undefined,7,undefined,undefined,undefined,undefined,7,undefined,undefined,undefined,undefined,7,undefined|proto-ref,proto-ref,proto-ref,7,proto-ref,proto-ref,proto-ref,proto-ref,7,proto-ref|undefined,undefined,undefined,7,undefined,undefined,undefined,undefined,7,undefined|getter-x 5|undefined|undefined from-K undefined|set-proto undefined|np undefined|added-later undefined|TypeError,TypeError,TypeError,TypeError,TypeError,now-there,TypeError|undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,own,undefined,undefined,undefined,null,undefined,undefined,undefined,undefined|3000",
+            moduleName: "absent_props_objects"
+        )
+        let arraysAndFunctions = ##"""
+            var out = [];
+            function readType(a) { return a.type; }
+            function readDP(f) { return f.defaultProps; }
+            function readT(x) { return x.$$typeof; }
+            // Arrays: absent on Array.prototype and Object.prototype.
+            var arrs = [[1, 2], [], ["a"], [1.5, 2.5], [{}, null]];
+            var r = [];
+            for (var i = 0; i < 20; i++) r.push(String(readType(arrs[i % arrs.length])));
+            out.push(r.join(","));
+            Object.prototype.type = "obj-type";
+            r = [];
+            for (var i = 0; i < 5; i++) r.push(String(readType(arrs[i])));
+            out.push(r.join(","));
+            delete Object.prototype.type;
+            Array.prototype.type = "arr-type";
+            r = [];
+            for (var i = 0; i < 5; i++) r.push(String(readType(arrs[i])));
+            out.push(r.join(","));
+            delete Array.prototype.type;
+            out.push(String(readType([7])));
+            // An own expando on one array.
+            var ex = [1]; ex.type = "own";
+            out.push(readType(ex) + " " + String(readType([2])));
+            // A getter on Array.prototype and Object.prototype.
+            for (var i = 0; i < 10; i++) readType([i]);
+            Object.defineProperty(Array.prototype, "type", { get: function () { return "get-arr-" + this.length; }, configurable: true });
+            out.push(readType([1, 2, 3]));
+            delete Array.prototype.type;
+            Object.defineProperty(Object.prototype, "type", { get: function () { return "get-obj"; }, configurable: true });
+            out.push(readType([1]));
+            delete Object.prototype.type;
+            out.push(String(readType([1])));
+            // Subclass arrays and arrays with another prototype.
+            class MyArr extends Array {}
+            MyArr.prototype.type = "my-arr";
+            var ma = new MyArr(); ma.push(1);
+            out.push(readType(ma) + " " + String(readType([1])));
+            var ap = [1]; Object.setPrototypeOf(ap, { type: "set-proto" });
+            out.push(readType(ap) + " " + String(readType([1])));
+            var np = [1]; Object.setPrototypeOf(np, null);
+            out.push(String(readType(np)) + " " + String(readType([1])));
+            // Functions: absent on Function.prototype and Object.prototype.
+            function f1() {} function f2(a, b) { return a + b; } var f3 = function () {}; var f4 = () => 1;
+            var fns = [f1, f2, f3, f4];
+            r = [];
+            for (var i = 0; i < 16; i++) r.push(String(readDP(fns[i % fns.length])));
+            out.push(r.join(","));
+            Function.prototype.defaultProps = "fn-dp";
+            r = [];
+            for (var i = 0; i < 4; i++) r.push(String(readDP(fns[i])));
+            out.push(r.join(","));
+            delete Function.prototype.defaultProps;
+            Object.prototype.defaultProps = "obj-dp";
+            r = [];
+            for (var i = 0; i < 4; i++) r.push(String(readDP(fns[i])));
+            out.push(r.join(","));
+            delete Object.prototype.defaultProps;
+            f2.defaultProps = { a: 1 };
+            out.push(JSON.stringify(readDP(f2)) + " " + String(readDP(f1)));
+            function Cls() {} Object.setPrototypeOf(Cls, { defaultProps: "custom" });
+            out.push(readDP(Cls) + " " + String(readDP(f3)));
+            class C1 { static defaultProps = "static"; } class C2 {}
+            out.push(readDP(C1) + " " + String(readDP(C2)));
+            function* gen() {} async function af() {}
+            out.push(String(readDP(gen)) + " " + String(readDP(af)));
+            out.push(String(readDP(Math.max)) + " " + String(readDP(f4)));
+            // Mixed receivers at one site: objects, arrays, and functions.
+            var mixed = [{ $$typeof: 1 }, [1], f1, { a: 1 }, [], f4, "str", 5];
+            r = [];
+            for (var t = 0; t < 3; t++) for (var i = 0; i < mixed.length; i++) r.push(String(readT(mixed[i])));
+            out.push(r.join(","));
+            // Method calls on absent properties throw TypeError.
+            function callA(a) { try { return a.nope(); } catch (e) { return e.constructor.name; } }
+            function callF(f) { try { return f.nope(); } catch (e) { return e.constructor.name; } }
+            var cr = [];
+            for (var i = 0; i < 4; i++) { cr.push(callA([i])); cr.push(callF(f1)); }
+            Array.prototype.nope = function () { return "arr-nope"; };
+            Function.prototype.nope = function () { return "fn-nope"; };
+            cr.push(callA([1])); cr.push(callF(f1));
+            delete Array.prototype.nope; delete Function.prototype.nope;
+            cr.push(callA([1])); cr.push(callF(f1));
+            out.push(cr.join(","));
+            // GC: many temporary arrays and closures between cached reads.
+            var acc = 0;
+            for (var i = 0; i < 3000; i++) {
+              var tmp = [i, "s" + i];
+              var fn = function () { return i; };
+              if (readType(tmp) === undefined) acc++;
+              if (readDP(fn) === undefined) acc++;
+            }
+            out.push(acc);
+            out.join("|")
+            """##
+        try expectInterpreterScriptMatches(
+            arraysAndFunctions,
+            expected: "undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined|obj-type,obj-type,obj-type,obj-type,obj-type|arr-type,arr-type,arr-type,arr-type,arr-type|undefined|own undefined|get-arr-3|get-obj|undefined|my-arr undefined|set-proto undefined|undefined undefined|undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined|fn-dp,fn-dp,fn-dp,fn-dp|obj-dp,obj-dp,obj-dp,obj-dp|{\"a\":1} undefined|custom undefined|static undefined|undefined undefined|undefined undefined|1,undefined,undefined,undefined,undefined,undefined,undefined,undefined,1,undefined,undefined,undefined,undefined,undefined,undefined,undefined,1,undefined,undefined,undefined,undefined,undefined,undefined,undefined|TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,arr-nope,fn-nope,TypeError,TypeError|6000",
+            moduleName: "absent_props_arrays_fns"
         )
     }
 
