@@ -5183,6 +5183,95 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: ##"set3,getter,false;ro,false;4,true;10,wq,false;10,wq,false;10,wq,false;108,q11q11q11;z0,false,0;1,false;m3,false;s3,false;1,false;"##, moduleName: "add_proto")
     }
 
+    @Test("Accessor definitions on young objects keep caches correct, and match Node, AOT, and GC stress")
+    func accessorDefinesOnYoungObjectsMatchNode() throws {
+        // An accessor definition on a young plain object that changes its shape keeps picEpoch
+        // (JSVM.invalidatePICsAfterAccessorDefine): an object literal getter, or the React test
+        // renderer's `Object.defineProperty(element, "root", { get })`. These cases check the caches
+        // that could see such an object: reads and adds at sites keyed by its old shape, absent
+        // reads and adds through it as a prototype, data properties that become getters, getters
+        // redefined in place, class accessors, and many objects with their own getter closures.
+        let script = ##"""
+            var out = '';
+            function put(s) { out += s + ';'; }
+            function rd(o) { return o.v; }
+            function rdRoot(o) { return o.root; }
+            function wr(o, x) { o.w = x; return o; }
+
+            // 1. Same-shape objects: an accessor on one leaves cached reads of the others correct.
+            var s1 = { v: 1, root: 'r1' }, s2 = { v: 2, root: 'r2' }, s3 = { v: 3, root: 'r3' };
+            var acc = rd(s1) + rd(s2) + rdRoot(s1) + rdRoot(s2);
+            Object.defineProperty(s2, 'root', { get: function () { return 'g' + this.v; }, configurable: true });
+            put(acc + ',' + rd(s1) + rd(s2) + rd(s3) + ',' + rdRoot(s1) + rdRoot(s2) + rdRoot(s3));
+
+            // 2. A getter on a young prototype after a cached absent read and a cached add.
+            var yp = {};
+            function rdMiss(o) { return o.miss; }
+            function wrMiss(o, x) { o.miss = x; return o; }
+            var ya = Object.create(yp), yb = Object.create(yp);
+            var r2 = String(rdMiss(ya)) + String(rdMiss(yb));
+            wrMiss(Object.create(yp), 1); wrMiss(Object.create(yp), 2);
+            var ylog = '';
+            Object.defineProperty(yp, 'miss', { get: function () { return 'got'; }, set: function (x) { ylog += 's' + x; }, configurable: true });
+            var yc = wrMiss(Object.create(yp), 3);
+            put(r2 + ',' + rdMiss(ya) + ',' + ylog + ',' + Object.prototype.hasOwnProperty.call(yc, 'miss'));
+
+            // 3. A data property read through a cached site, then turned into a getter.
+            var d1 = { v: 'data' }, d2 = { v: 'data2' };
+            var r3 = rd(d1) + rd(d1) + rd(d2);
+            Object.defineProperty(d1, 'v', { get: function () { return 'getter'; }, configurable: true });
+            put(r3 + ',' + rd(d1) + ',' + rd(d2));
+
+            // 4. An accessor redefined in place (same shape) with a new getter.
+            var g1 = {};
+            Object.defineProperty(g1, 'v', { get: function () { return 'one'; }, configurable: true });
+            var r4 = rd(g1) + rd(g1);
+            Object.defineProperty(g1, 'v', { get: function () { return 'two'; }, configurable: true });
+            put(r4 + ',' + rd(g1));
+
+            // 5. Object literal getters in a loop, each with its own closure.
+            var lits = [];
+            for (var i = 0; i < 50; i++) { (function (k) { lits.push({ get v() { return k * 2; }, root: k }); })(i); }
+            var s5 = 0, s5r = 0;
+            for (var i = 0; i < lits.length; i++) { s5 += rd(lits[i]); s5r += rdRoot(lits[i]); }
+            put(s5 + ',' + s5r);
+
+            // 6. The React test renderer pattern: elements get a `root` getter while other reads stay cached.
+            function makeEl(type, props) {
+              var el = { type: type, props: props, key: null };
+              Object.defineProperty(el, 'root', { get: function () { return this.type + '!'; }, configurable: true });
+              return el;
+            }
+            function typeOf(el) { return el.type; }
+            function propsOf(el) { return el.props; }
+            var r6 = '';
+            for (var i = 0; i < 200; i++) {
+              var el = makeEl('t' + (i % 3), { n: i });
+              wr(el, i);
+              if (i % 50 === 0) r6 += typeOf(el) + propsOf(el).n + rdRoot(el) + el.w + '|';
+            }
+            put(r6);
+
+            // 7. Class getters and setters defined on new prototypes, and instances.
+            class C { constructor(v) { this._v = v; } get v() { return this._v * 10; } set v(x) { this._v = x; } }
+            var cs = [new C(1), new C(2)];
+            var r7 = rd(cs[0]) + rd(cs[1]);
+            cs[0].v = 5;
+            class D extends C { get v() { return -this._v; } }
+            var dd = new D(4);
+            put(r7 + ',' + rd(cs[0]) + ',' + rd(dd) + ',' + rd(new C(7)));
+
+            // 8. A getter added to a young object that is the prototype of objects read at a cached site.
+            var mp = { v: 'proto' };
+            var m1 = Object.create(mp), m2 = Object.create(mp);
+            var r8 = rd(m1) + rd(m2);
+            Object.defineProperty(mp, 'v', { get: function () { return 'pg'; }, configurable: true });
+            put(r8 + ',' + rd(m1) + rd(m2));
+            out;
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"3r1r2,123,r1g2r3;undefinedundefined,got,s3,false;datadatadata2,getter,data2;oneone,two;2450,1225;t00t0!0|t250t2!50|t1100t1!100|t0150t0!150|;30,50,-4,70;protoproto,pgpg;"##, moduleName: "young_accessors")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

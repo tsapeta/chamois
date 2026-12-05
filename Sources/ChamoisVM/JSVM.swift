@@ -939,6 +939,30 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.picEpoch &+= 1
     }
 
+    /// The shape of `value` when it is a plain object (CH_CELL_OBJECT), else nil.
+    private func plainObjectShape(_ value: JSValue) -> UInt32? {
+        guard value.isObject, let p = value.asPtr, !p.isNull else { return nil }
+        let h = heap.rawPtr(p).load(as: ChCellHeader.self)
+        return UInt32(h.kind) == CH_CELL_OBJECT ? h.extra : nil
+    }
+
+    /// Changes picEpoch after an accessor definition on `target`, unless `target` is a plain
+    /// young-generation object whose shape changed (`shapeBefore` is its shape before the
+    /// definition). Caches keyed by that object's shape miss once the shape changes. The caches
+    /// that use an object without checking its shape take only old-generation objects: prototype
+    /// holders, the objects between a receiver and its holder, and add-property chains
+    /// (CH_PIC_ADD_INLINE_PROTO). So such a definition (an object literal getter, or
+    /// Object.defineProperty on a new object) keeps the caches.
+    private func invalidatePICsAfterAccessorDefine(_ target: JSValue, shapeBefore: UInt32?) {
+        if let shapeBefore, target.isObject, let p = target.asPtr, !p.isNull {
+            let h = heap.rawPtr(p).load(as: ChCellHeader.self)
+            if UInt32(h.kind) == CH_CELL_OBJECT && (h.flags & UInt8(CH_FLAG_OLD_GEN)) == 0 && h.extra != shapeBefore {
+                return
+            }
+        }
+        invalidatePICs()
+    }
+
     func setJsiHostFnCtx(id: UInt32, ctx: UnsafeMutableRawPointer?) {
         let idx = Int(id)
         if idx >= jsiHostFnCtxCap {
@@ -2939,8 +2963,9 @@ public final class JSVM: GCRootVisitor {
         cell.pointee.fastGetterId = fastGId
         cell.pointee.fastSetterId = fastSId
 
+        let shapeBefore = plainObjectShape(tempRoot(at: targetIdx))
         try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: .object(accPtr), attrs: attrs)
-        invalidatePICs()
+        invalidatePICsAfterAccessorDefine(tempRoot(at: targetIdx), shapeBefore: shapeBefore)
     }
 
     private func lookupOwnAccessorValue(_ target: JSValue, atomId: UInt32) -> ChAccessorCell? {
@@ -3027,8 +3052,9 @@ public final class JSVM: GCRootVisitor {
         cell.pointee.fastGetterId = CH_NO_ACCESSOR_FN
         cell.pointee.fastSetterId = CH_NO_ACCESSOR_FN
 
+        let shapeBefore = plainObjectShape(tempRoot(at: targetIdx))
         try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: .object(accPtr), attrs: attrs)
-        invalidatePICs()
+        invalidatePICsAfterAccessorDefine(tempRoot(at: targetIdx), shapeBefore: shapeBefore)
     }
 
     func lookupOwnAccessor(_ objPtr: HeapPtr32, atomId: UInt32) -> ChAccessorCell? {
@@ -4457,13 +4483,17 @@ public final class JSVM: GCRootVisitor {
         return false
     }
 
+    /// `isOldProto`: the holder and every object before it on the chain are in the old generation,
+    /// so a cache entry may hold the holder (see invalidatePICsAfterAccessorDefine).
     private func findProtoAccessor(proto: HeapPtr32, atomId: UInt32) -> (acc: ChAccessorCell, isOldProto: Bool, depth: Int)? {
         var cur = proto
         var steps = 0
+        var allOld = true
         while !cur.isNull && steps < 512 {
             steps += 1
             let raw = heap.rawPtr(cur)
             let hdr = raw.load(as: ChCellHeader.self)
+            if (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) == 0 { allOld = false }
             if UInt32(hdr.kind) == CH_CELL_ARRAY {
                 if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[cur.raw], let expPtr = expVal.asPtr {
                     let eRaw = heap.rawPtr(expPtr)
@@ -4497,7 +4527,7 @@ public final class JSVM: GCRootVisitor {
                     val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
                 }
                 if let acc = asAccessorCell(val) {
-                    return (acc, (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0, steps)
+                    return (acc, allOld, steps)
                 }
                 return nil
             }
@@ -4550,10 +4580,16 @@ public final class JSVM: GCRootVisitor {
         }()
         var cur = proto
         var steps = 0
+        // Every object before `cur` on the chain is in the old generation (see
+        // invalidatePICsAfterAccessorDefine); the last object visited is `prevOld`.
+        var interOld = true
+        var prevOld = true
         while !cur.isNull && steps < 512 {
             steps += 1
             let raw = heap.rawPtr(cur)
             let hdr = raw.load(as: ChCellHeader.self)
+            if !prevOld { interOld = false }
+            prevOld = (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
             if UInt32(hdr.kind) == CH_CELL_JSI_HOST_OBJ {
                 return try jsiHostObjectGet(.object(cur), atomId: atomId)
             }
@@ -4740,7 +4776,7 @@ public final class JSVM: GCRootVisitor {
                     let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
                     let val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
                     let isOld = (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
-                    let canCacheProto = isOld && (!isPlainObjReceiver || steps == 1)
+                    let canCacheProto = isOld && interOld && (!isPlainObjReceiver || steps == 1)
                     if let acc = asAccessorCell(val) {
                         return try invokeGetter(
                             acc,
@@ -4762,7 +4798,7 @@ public final class JSVM: GCRootVisitor {
                         let val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
                         if let acc = asAccessorCell(val) {
                             let isOld = (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
-                            let canCacheProto = isOld && (!isPlainObjReceiver || steps == 1)
+                            let canCacheProto = isOld && interOld && (!isPlainObjReceiver || steps == 1)
                             return try invokeGetter(
                                 acc,
                                 receiver: receiver,
@@ -5775,8 +5811,10 @@ public final class JSVM: GCRootVisitor {
                 noteConstructorOverflow(tempRoot(at: objIdx), slot: slot)
             }
             // A new read-only property on an old-generation object can be on the prototype chain
-            // of a CH_PIC_ADD_INLINE_PROTO entry.
-            if !attrs.contains(.writable) && (existed || (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0) {
+            // of a CH_PIC_ADD_INLINE_PROTO entry. An accessor has no writable attribute: the
+            // accessor definitions (defineAccessorValue, defineJSAccessor) change picEpoch after
+            // this when a cache can depend on it (invalidatePICsAfterAccessorDefine).
+            if !attrs.contains(.writable) && newIsAccessor != true && (existed || (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0) {
                 invalidatePICs()
             } else if !existed, let ic, slot < hdr.aux, attrs == .defaultData {
                 recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_ADD_INLINE, slot: UInt32(slot), aux: targetShape)
