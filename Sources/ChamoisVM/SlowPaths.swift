@@ -410,7 +410,7 @@ extension JSVM {
                        (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_NON_EXTENSIBLE)) == 0 &&
                        arrCell.storage != 0 &&
                        arrCell.proto == vm.arrayProto.raw &&
-                       !vm.hasOwnProperty(.object(vm.arrayProto), key: String(idx)) {
+                       !vm.arrayProtoChainHasIndex(idx) {
                         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
                             if strict {
                                 throw VMError.jsException("TypeError: Cannot assign to read only property '\(idx)' of object")

@@ -5029,6 +5029,62 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: ##"0C0;1C1;1,2,3|3;7,d,1;undefined,d,1;1,2,4;abafter;derived8;1;true;true;true;Cc!cb;B?b;{"boxed":9,"more":2};3;2;2;true;true;boom;true;true;MyErr: boom;one;2;bound;true;true;1,arrow,2;1,2,3;undefined,d,0;x,y,2;13509390;30;z500;1000"##, moduleName: "super_args")
     }
 
+    @Test("Stores into array holes match Node, AOT, and GC stress")
+    func arrayHoleStoresMatchNode() throws {
+        // `Array(n)` followed by `a[i] = v` (React.createElement with two or more children) stores
+        // into holes. The interpreter does this in C (ch_interp_set_elem_append) when the array is
+        // extensible and Array.prototype and Object.prototype are pristine. These cases cover value
+        // kinds, partial fills, a setter or a read-only index on a prototype, non-extensible,
+        // sealed, and frozen arrays, named properties, subclasses, and many arrays across GCs.
+        let script = ##"""
+            var out = "";
+            function put() { for (var i = 0; i < arguments.length; i++) out += (out ? ";" : "") + String(arguments[i]); }
+            function show(a) { var r = ""; for (var i = 0; i < a.length; i++) r += (i ? "," : "") + (i in a ? String(a[i]) : "_"); return r; }
+            // Array(n) filled in order, out of order, and in part, with every value kind.
+            function children() { var n = arguments.length - 1; var c = Array(n); for (var i = 0; i < n; i++) c[i] = arguments[i + 1]; return c; }
+            var c3 = children("p", 1, "two", { k: 3 });
+            put(c3.length, show(c3), typeof c3[2], c3[2].k);
+            var mix = Array(6); mix[5] = 1.5; mix[0] = 2 ** 40; mix[2] = null; mix[3] = undefined; mix[1] = true;
+            put(show(mix), 4 in mix, 3 in mix, Object.keys(mix).join(""));
+            var part = Array(4); part[1] = "b"; part[3] = -0;
+            put(show(part), Object.is(part[3], -0), part.indexOf("b"), Object.keys(part).join(""));
+            // Storing over a filled hole, then into the hole after a read.
+            var re = Array(2); re[0] = 1; re[0] = 2; var before = re[1]; re[1] = 3; put(show(re), before);
+            // A setter for an index on Array.prototype runs for holes, not for own elements.
+            var log = "";
+            Object.defineProperty(Array.prototype, 1, { set: function (v) { log += "set" + v; }, get: function () { return "inherited"; }, configurable: true });
+            var sa = Array(3); sa[0] = "a"; sa[1] = "b"; sa[2] = "c";
+            put(show(sa), sa.hasOwnProperty(1), log);
+            delete Array.prototype[1];
+            var sb = Array(2); sb[1] = "own"; put(show(sb), sb.hasOwnProperty(1));
+            // A read-only index on Object.prototype blocks the store (silently in sloppy code, TypeError in strict code).
+            Object.defineProperty(Object.prototype, 0, { value: "ro", writable: false, configurable: true });
+            var ra = Array(2); ra[0] = "x"; ra[1] = "y"; put(show(ra), ra.hasOwnProperty(0));
+            try { (function () { "use strict"; var rb = Array(1); rb[0] = "z"; })(); put("no error"); } catch (e) { put(e instanceof TypeError); }
+            delete Object.prototype[0];
+            // Non-extensible, sealed, and frozen arrays keep their holes.
+            var ne = Object.preventExtensions(Array(2)); ne[0] = 1; put(show(ne), ne.hasOwnProperty(0));
+            var se = Object.seal(Array(2)); se[1] = 1; put(show(se));
+            var fr = Object.freeze(Array(2)); fr[0] = 1; put(show(fr));
+            try { (function () { "use strict"; var x = Object.preventExtensions(Array(1)); x[0] = 1; })(); put("no error"); } catch (e) { put(e instanceof TypeError); }
+            // An array with a named property, and a subclass instance.
+            var np = Array(2); np.extra = 1; np[0] = "n"; put(show(np));
+            class Sub extends Array {}
+            var su = new Sub(2); su[1] = "s"; put(show(su), su instanceof Sub);
+            // Many arrays with heap numbers and objects across GCs.
+            var keep = [], sum = 0;
+            for (var j = 0; j < 4000; j++) {
+              var a = Array(3);
+              a[2] = j + 0.5; a[0] = { j: j }; a[1] = "s" + j;
+              sum += a[0].j + a[2] + a[1].length;
+              if (j % 500 === 0) keep.push(a);
+            }
+            put(sum, keep.length, show(keep[3]).replace("[object Object]", "o"), keep[7][0].j);
+            out;
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"3;1,two,[object Object];object;3;1099511627776,true,null,undefined,_,1.5;false;true;01235;_,b,_,0;true;1;13;2,3;undefined;a,inherited,c;false;setb;_,own;true;ro,y;false;true;_,_;false;_,_;_,_;true;n,_;_,s;true;16016890;8;o,s1500,1500.5;3500"##, moduleName: "array_holes")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

@@ -2013,16 +2013,53 @@ static __attribute__((noinline)) int ch_interp_instanceof_fast(const ChVmState *
     return cur == 0 ? 0 : -1;
 }
 
-/* Interpreter-only `a[i] = v` with i == a.length (see ch_try_array_append_fast). Returns 1 when stored. */
+/* Interpreter-only `a[i] = v` on a plain array that ch_set_elem_fast does not take: i == a.length
+ * (see ch_try_array_append_fast), or a hole (CH_SV_EMPTY) below the length of a PACKED_SV array,
+ * as in `Array(n)` followed by `a[i] = v` (React.createElement with two or more children). A hole
+ * store adds an own element, so it needs the checks of an append: an extensible array whose
+ * prototype chain is the pristine Array.prototype and Object.prototype (no setter or read-only
+ * element there). Returns 1 when stored. */
 static __attribute__((noinline)) int ch_interp_set_elem_append(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t val) {
     if (!ch_is_object(obj) || !ch_is_number(key)) return 0;
     const uint32_t off = ch_as_ptr(obj);
     if (off == 0) return 0;
-    ChCellHeader hdr;
-    memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
-    if (hdr.kind != CH_CELL_ARRAY || ch_u64_to_f64(key) != (double)hdr.extra) return 0;
-    uint64_t newLen;
-    return ch_try_array_append_fast(vm, vm->cageBase, obj, val, &newLen);
+    uint8_t *cage = vm->cageBase;
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    if (ac.header.kind != CH_CELL_ARRAY) return 0;
+    const double kd = ch_u64_to_f64(key);
+    if (kd == (double)ac.header.extra) {
+        uint64_t newLen;
+        return ch_try_array_append_fast(vm, cage, obj, val, &newLen);
+    }
+    if (!(kd >= 0.0 && kd < (double)ac.header.extra)) return 0;
+    const uint32_t idx = (uint32_t)kd;
+    if ((double)idx != kd) return 0;
+    if (ac.header.aux != CH_ELEM_PACKED_SV || ac.storage == 0 || ac.proto != vm->arrayProto ||
+        (ac.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0 ||
+        vm->objectProto == 0) {
+        return 0;
+    }
+    ChObjectCell ap, op;
+    memcpy(&ap, cage + vm->arrayProto, sizeof(ap));
+    memcpy(&op, cage + vm->objectProto, sizeof(op));
+    if (ap.header.extra != vm->pristineArrayProtoShape || ap.proto != vm->objectProto ||
+        op.header.extra != vm->pristineObjectProtoShape || op.proto != 0) {
+        return 0;
+    }
+    uint32_t slen;
+    memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+    if (idx >= slen) return 0;
+    const size_t slotOff = (size_t)ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u;
+    uint32_t cur;
+    memcpy(&cur, cage + slotOff, 4);
+    if (cur != CH_SV_EMPTY) return 0;
+    /* ch_try_pack_sv_fast only bumps the nursery (a heap double), with no GC, so the offsets stay. */
+    uint32_t sv;
+    if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
+    memcpy(cage + slotOff, &sv, 4);
+    ch_check_write_barrier(vm, ac.storage, sv);
+    return 1;
 }
 
 static ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst);

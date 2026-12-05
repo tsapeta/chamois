@@ -1086,7 +1086,7 @@ extension JSVM {
                     && ac0.proto == vm.arrayProto.raw
                     && (ac0.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) == 0
                     && Int64(ac0.header.extra) + Int64(argRoots.count) <= 65_536
-                    && !vm.hasOwnProperty(.object(vm.arrayProto), key: String(ac0.header.extra))
+                    && !vm.arrayProtoChainHasIndex(Int(ac0.header.extra))
                 if fastOk {
                     for r in argRoots {
                         try vm.arrayPush(arrayVal: vm.tempRoot(at: mark), element: vm.tempRoot(at: r))
@@ -3927,6 +3927,23 @@ extension JSVM {
 
     func hasOwnProperty(_ obj: JSValue, key: String) -> Bool {
         getOwnPropertyAttrs(obj, key: key) != nil
+    }
+
+    /// Whether the prototype chain of a plain array may have a property named by the array index
+    /// `idx` (a setter or a read-only property there changes `a[idx] = v` for a hole or a new
+    /// element). The pristine shapes of Array.prototype and Object.prototype
+    /// (ChVmState.pristineArrayProtoShape, pristineObjectProtoShape) have no index keys, so that case
+    /// needs no string key. Another chain counts as having one.
+    func arrayProtoChainHasIndex(_ idx: Int) -> Bool {
+        if arrayProto.isNull || objectProto.isNull { return true }
+        let ap = heap.rawPtr(arrayProto).load(as: ChObjectCell.self)
+        let op = heap.rawPtr(objectProto).load(as: ChObjectCell.self)
+        guard ap.proto == objectProto.raw && op.proto == 0 else { return true }
+        if ap.header.extra == statePtr.pointee.pristineArrayProtoShape && op.header.extra == statePtr.pointee.pristineObjectProtoShape {
+            return false
+        }
+        let key = String(idx)
+        return hasOwnProperty(.object(arrayProto), key: key) || hasOwnProperty(.object(objectProto), key: key)
     }
 
     @inline(__always)
