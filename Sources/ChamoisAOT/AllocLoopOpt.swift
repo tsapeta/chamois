@@ -1988,7 +1988,9 @@ enum AllocLoopOpt {
         case .closure(let spc, _, let dstReg, _, let clFlags, let upvals):
             out += "            {\n"
             out += "                uint32_t _usvs[\(max(upvals.count, 1))];\n"
-            for (ui, u) in upvals.enumerated() {
+            // An upvalue read from dstReg is the new closure itself (SET_CL_UPVAL runs after
+            // NEW_CLOSURE has written dstReg); it is filled in once _off is known.
+            for (ui, u) in upvals.enumerated() where u.srcReg != dstReg {
                 if upvalCells.contains(u.srcReg) {
                     out += "                _usvs[\(ui)] = _cellSv_\(u.srcReg);\n"
                 } else if let ie = intShadow[u.srcReg] {
@@ -2002,6 +2004,9 @@ enum AllocLoopOpt {
             out += "                uint32_t _off = _nPtr, _next = _off + _sz;\n"
             out += "                if (__builtin_expect(_next > _nEnd, 0)) \(bail);\n"
             out += "                _nPtr = _next;\n"
+            for (ui, u) in upvals.enumerated() where u.srcReg == dstReg {
+                out += "                _usvs[\(ui)] = _off | CH_STAG_CLOSURE;\n"
+            }
             out += "                ChClosureCell _cl = { { CH_CELL_CLOSURE, \(clFlags)u, \(upvals.count)u, _clGfn_\(spc) }, 0, 0 };\n"
             out += "                memcpy(_cage + _off, &_cl, sizeof(_cl));\n"
             if !upvals.isEmpty {

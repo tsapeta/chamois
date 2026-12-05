@@ -2919,6 +2919,115 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(statements, expected: #"19990000005001240,32,1920000000482,19840000004962,1325,8,4,number,NaN,6,2147483648,-2147483649,4,5,6,5,number,4,21,6,10,3100,-36,5,-5,5,-6,false,number,7,string,7,undefined0undefined1undefined2U"#, moduleName: "closure_update_statements")
     }
 
+    @Test("Array forEach, map, filter, some, every, find, and findIndex (holes, arrays that change, exceptions, GC) match AOT, Node, and GC stress")
+    func arrayIterationMethodsMatchNode() throws {
+        // The interpreter runs these in C (ch_interp_array_iter) for arrays and plain closure
+        // callbacks, and in Swift otherwise.
+        let script = #"""
+            (function () {
+              const out = [];
+              const show = (v) => Array.isArray(v) ? "[" + v.map(show).join(" ") + "]" : (v && typeof v === "object") ? "{" + Object.keys(v).map((k) => k + ":" + show(v[k])).join(",") + "}" : String(v);
+              const ints = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+              const dbl = [0.5, 1.5, -2.25, 1e300, NaN];
+              const objs = [{ a: 1 }, { a: 2 }, { a: 3 }];
+              // Basic results for each method, with 1-, 2-, and 3-parameter callbacks and `arguments`.
+              out.push(show(ints.map((x) => x * 2)), show(ints.map((x, i) => x * i)), show(ints.map(function (x, i, a) { return a.length + arguments.length; })));
+              out.push(show(ints.map(() => 0.1)), show(dbl.map((x) => x / 2)), show(objs.map((o) => o.a)), show(["a", "bb"].map((s) => s + s)));
+              out.push(show(ints.filter((x) => x & 1)), show(objs.filter((o) => o.a > 1)), show(dbl.filter((x) => x > 0)), show([].filter(() => true)));
+              let fe = 0; ints.forEach((x) => { fe += x; }); out.push(fe, String(ints.forEach(() => 1)));
+              out.push(ints.some((x) => x > 9), ints.some((x) => x > 10), [].some(() => true), ints.every((x) => x > 0), ints.every((x) => x < 10), [].every(() => false));
+              out.push(show(objs.find((o) => o.a === 2)), String(objs.find((o) => o.a === 9)), ints.findIndex((x) => x === 7), ints.findIndex((x) => x === 70));
+              out.push(show([1, "s", null, undefined, 0, "", NaN, {}].filter((x) => x)), show([0, 1].map((x) => x ? "t" : 0n)));
+              // thisArg, strict and sloppy callbacks.
+              const ctx = { k: 5 };
+              out.push(show(ints.map(function (x) { return x + this.k; }, ctx)), show([1].map(function () { "use strict"; return typeof this; })), show([1].map(function () { return this === globalThis; })));
+              out.push(show([1].map(function () { "use strict"; return this; }, 7)), show([1].map(function () { return typeof this; }, 7)));
+              // Holes and sparse arrays.
+              const holes = [1, , 3, , 5];
+              let seen = ""; holes.forEach((x, i) => { seen += i; });
+              out.push(seen, show(holes.map((x) => x * 10)), holes.map((x) => x).length, 1 in holes.map((x) => x), show(holes.filter(() => true)));
+              out.push(holes.findIndex((x) => x === undefined), String(holes.find((x) => x === undefined)), holes.some((x) => x === undefined), holes.every((x) => x !== undefined));
+              // Callbacks that change the array they iterate.
+              let log = "";
+              const grow = [1, 2, 3]; grow.forEach((x) => { log += x; if (grow.length < 6) grow.push(x * 10); });
+              const shrink = [1, 2, 3, 4, 5]; shrink.forEach((x) => { log += x; shrink.length = 2; });
+              const del = [1, 2, 3, 4]; del.forEach((x, i) => { log += x; delete del[i + 1]; });
+              const kinds = [1, 2, 3, 4]; kinds.forEach((x, i) => { log += x; kinds[i + 1] = 0.5 + i; });
+              const toObj = [1, 2, 3]; toObj.forEach((x, i) => { log += typeof x; toObj[i + 1] = { v: i }; });
+              out.push(log, show(grow), show(shrink), del.length, show(kinds), toObj.length);
+              const acc = [1, 2, 3]; let accLog = "";
+              acc.forEach((x, i) => { accLog += x; if (i === 0) Object.defineProperty(acc, 2, { get() { accLog += "G"; return 99; } }); });
+              const exp = [1, 2, 3]; exp.forEach((x, i) => { accLog += x; exp.extra = i; });
+              const protoHole = [1, , 3]; let ph = "";
+              protoHole.forEach((x, i) => { ph += x; if (i === 0) Array.prototype[1] = "P"; });
+              delete Array.prototype[1];
+              out.push(accLog, ph, show(protoHole.map((x) => x)));
+              const mm = [1, 2, 3]; out.push(show(mm.map((x, i, a) => { a[2] = 30; return x; })), show(mm.filter((x, i, a) => { a.pop(); return true; })));
+              // Exceptions.
+              let partial = 0;
+              try { ints.forEach((x) => { partial += x; if (x === 4) throw new Error("stop" + x); }); } catch (e) { out.push(e.message, partial); }
+              let kept = 1;
+              try { kept = ints.map((x) => { if (x === 3) throw 7; return x; }); } catch (e) { out.push("caught " + e, kept); }
+              try { ints.find(() => { null.x; }); } catch (e) { out.push(e instanceof TypeError); }
+              // Nested and recursive iteration.
+              out.push(show([[1, 2], [3]].map((r) => r.map((x) => x * x))), show([1, 2, 3].map((x) => [x].concat(ints.filter((y) => y < x)))));
+              function rec(n) { return n === 0 ? 0 : [n].map((x) => x + rec(n - 1))[0]; }
+              out.push(rec(20));
+              // Callbacks that allocate (GC during the loop) and results that are objects or doubles.
+              const big = []; for (let i = 0; i < 3000; i++) big.push(i);
+              const mapped = big.map((x) => ({ x, s: "v" + x, d: x + 0.5, arr: [x, x] }));
+              let chk = 0; for (const m of mapped) chk += m.x + m.s.length + m.d + m.arr[1];
+              const filtered = mapped.filter((m) => m.x % 3 === 0);
+              const dbls = big.map((x) => x * 1.5 + 0.25);
+              out.push(chk, filtered.length, filtered[999].s, dbls[2999], show(mapped.find((m) => m.x === 1234)).length, mapped.findIndex((m) => m.s === "v2999"));
+              // Callbacks that are not plain closures, and other receivers.
+              out.push(show([1, 2].map(String)), show([1, 2].map(Math.sqrt)), show([1, 2].map(((x, y) => x + y).bind(null, 10))));
+              class K {}
+              try { [1].map(K); } catch (e) { out.push(e instanceof TypeError); }
+              try { [1].forEach(5); } catch (e) { out.push(e instanceof TypeError); }
+              out.push(show(Array.prototype.map.call({ length: 2, 0: "a", 1: "b" }, (x) => x + x)), show(Array.prototype.filter.call("abc", (c) => c !== "b")));
+              class MyArr extends Array {}
+              const my = MyArr.from([1, 2, 3]);
+              out.push(my.map((x) => x) instanceof MyArr, my.filter(() => true) instanceof MyArr);
+              const withProps = [1, 2, 3]; withProps.foo = 1;
+              out.push(show(withProps.map((x) => x + 1)), withProps.some((x) => x === 3));
+              const frozen = Object.freeze([4, 5]); out.push(show(frozen.map((x) => x)), frozen.every((x) => x > 3));
+              async function af(x) { return x; }
+              function* gf(x) { yield x; }
+              out.push(ints.map(af)[0] instanceof Promise, ints.map(gf)[1].next().value);
+              // arguments length and extra registers.
+              out.push(show([5, 6].map(function () { return arguments.length + ":" + arguments[2].length; })), show([7].map((...r) => r.length)));
+              return out.join("|");
+            })()
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"[2 4 6 8 10 12 14 16 18 20]|[0 2 6 12 20 30 42 56 72 90]|[13 13 13 13 13 13 13 13 13 13]|[0.1 0.1 0.1 0.1 0.1 0.1 0.1 0.1 0.1 0.1]|[0.25 0.75 -1.125 5e+299 NaN]|[1 2 3]|[aa bbbb]|[1 3 5 7 9]|[{a:2} {a:3}]|[0.5 1.5 1e+300]|[]|55|undefined|true|false|false|true|false|true|{a:2}|undefined|6|-1|[1 s {}]|[0 t]|[6 7 8 9 10 11 12 13 14 15]|[undefined]|[true]|[7]|[object]|024|[10  30  50]|5|false|[1 3 5]|1|undefined|false|true|123121310.51.52.5numberobjectobject|[1 2 3 10 20 30]|[1 2]|4|[1 0.5 1.5 2.5 3.5]|4|12G99123|1P3|[1  3]|[1 2 30]|[1 2]|stop4|10|caught 7|1|true|[[1 4] [9]]|[[1] [2 1] [3 1 2]]|210|13510890|1000|v2997|4498.75|41|2999|[1 2]|[1 1.4142135623730951]|[11 12]|true|true|[aa bb]|[a c]|true|true|[2 3 4]|true|[4 5]|true|true|2|[3:2 3:2]|[3]"#, moduleName: "array_iteration")
+    }
+
+    @Test("Closures that capture their own const binding and natives called with a Swift argument array match AOT, Node, and GC stress")
+    func selfCapturingClosuresAndRootedNativeArgsMatchNode() throws {
+        // AOT's fused closure allocation captures the new closure for `const f = () => f`, and
+        // natives that convert their receiver before reading `args` see moved arguments.
+        let script = #"""
+            (function () {
+              const out = [];
+              const show = (v) => Array.isArray(v) ? "[" + v.map(show).join(" ") + "]" : String(v);
+              out.push(show([1, [2, [3]]]));
+              const fact = (n) => n <= 1 ? 1 : n * fact(n - 1);
+              const self = () => typeof self;
+              out.push(fact(10), self());
+              let s = 0; const keep = [];
+              for (let i = 0; i < 2000; i++) { const f = (n) => n > 0 ? f(n - 1) + i : 0; s += f(2); if (i % 500 === 0) keep.push(f); }
+              out.push(s, keep.map((g) => g(1)).join(","));
+              // Natives called through Function.prototype.call with a receiver that they convert to an object.
+              const log = [];
+              Array.prototype.forEach.call("abcdefgh", (c, i) => { log.push(i + c); });
+              out.push(log.join(""), Array.prototype.map.call("xyz", (c) => c + c).join(""), Array.prototype.filter.call("abcabc", (c) => c !== "b").join(""));
+              return out.join("|");
+            })()
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"[1 [2 [3]]]|3628800|function|3998000|0,500,1000,1500|0a1b2c3d4e5f6g7h|xxyyzz|acac"#, moduleName: "self_capture_rooted_args")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

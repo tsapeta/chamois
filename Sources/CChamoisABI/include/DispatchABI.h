@@ -342,6 +342,15 @@ typedef struct {
 #define CH_BOUND_SLOT_TARGET 0u
 #define CH_BOUND_SLOT_THIS   1u
 #define CH_BOUND_SLOT_ARGS   2u
+/* Array.prototype iteration methods. ch_interp_call_native runs them in C for arrays and plain
+ * closure callbacks (see ch_interp_array_iter in Dispatch.c). */
+#define CH_NATIVE_FAST_ARRAY_FOR_EACH    37u
+#define CH_NATIVE_FAST_ARRAY_MAP         38u
+#define CH_NATIVE_FAST_ARRAY_FILTER      39u
+#define CH_NATIVE_FAST_ARRAY_SOME        40u
+#define CH_NATIVE_FAST_ARRAY_EVERY       41u
+#define CH_NATIVE_FAST_ARRAY_FIND        42u
+#define CH_NATIVE_FAST_ARRAY_FIND_INDEX  43u
 
 /* Prototype getter/setter accessor descriptor for live Swift properties */
 typedef struct {
@@ -735,7 +744,21 @@ typedef struct {
     int32_t (*dispatchInterpreted)(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);
     int32_t (*binaryOp)(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
     int32_t (*boxThis)(ChVmState *vm, uint64_t val, uint64_t *outVal);
+    /* Element `index` of `obj` for the array iteration builtins, as JSVM's Array.prototype methods
+     * read it: when checkHas is nonzero, HasProperty first (*present = 0 and no Get when it is
+     * absent), then Get into *outVal with *present = 1. */
+    int32_t (*iterElement)(ChVmState *vm, uint64_t obj, uint32_t index, uint32_t checkHas, int32_t *present, uint64_t *outVal);
 } ChSlowOps;
+
+/* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
+ * lives on the C stack and is linked into ChVmState.cRootChain while the call runs; JSVM.visitRoots
+ * updates vals[0 ..< count] in every linked block. Unlike cTempRoots, blocks nest. */
+typedef struct ChRootBlock {
+    struct ChRootBlock *prev;
+    uint64_t *vals;
+    uint32_t count;
+    uint32_t pad;
+} ChRootBlock;
 
 typedef void (*ChJsiRootSlotVisitFn)(void *ctx, uint64_t *valSlot);
 typedef void (*ChJsiVisitHandlesFn)(void *pool, void *ctx, ChJsiRootSlotVisitFn visit);
@@ -867,6 +890,8 @@ struct ChVmState {
     /* The own-property object shape of a bound function before any change (CH_NATIVE_FAST_BOUND);
      * 0 until the first Function.prototype.bind call. */
     uint32_t boundFnShape;
+    /* Innermost linked ChRootBlock, or NULL. */
+    ChRootBlock *cRootChain;
 };
 
 

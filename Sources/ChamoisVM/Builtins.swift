@@ -1575,6 +1575,13 @@ extension JSVM {
             return .bool(false)
         }, name: "includes", length: 1), attrs: .builtinMethod)
         setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("includes")), CH_NATIVE_FAST_ARRAY_INCLUDES)
+        let iterKinds: [(String, UInt32)] = [
+            ("forEach", CH_NATIVE_FAST_ARRAY_FOR_EACH), ("map", CH_NATIVE_FAST_ARRAY_MAP), ("filter", CH_NATIVE_FAST_ARRAY_FILTER),
+            ("some", CH_NATIVE_FAST_ARRAY_SOME), ("every", CH_NATIVE_FAST_ARRAY_EVERY),
+        ]
+        for (name, kind) in iterKinds {
+            setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom(name)), kind)
+        }
         try defineBuiltin(arrProtoVal, name: "concat", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)

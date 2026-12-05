@@ -1417,6 +1417,8 @@ extension JSVM {
             }
             return .number(-1)
         }, name: "findIndex", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("find")), CH_NATIVE_FAST_ARRAY_FIND)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("findIndex")), CH_NATIVE_FAST_ARRAY_FIND_INDEX)
 
         try defineBuiltin(arrProtoVal, name: "findLast", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)

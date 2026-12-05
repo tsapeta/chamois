@@ -1122,6 +1122,17 @@ public final class JSVM: GCRootVisitor {
                 cRoots[i] = v.raw
             }
         }
+        var block = statePtr.pointee.cRootChain
+        while let b = block {
+            if let vals = b.pointee.vals {
+                for i in 0..<Int(b.pointee.count) {
+                    var v = JSValue(raw: vals[i])
+                    visitValue(&v)
+                    vals[i] = v.raw
+                }
+            }
+            block = b.pointee.prev
+        }
         if let visitHandles = statePtr.pointee.visitJsiHandles, let pool = statePtr.pointee.jsiHandlePool {
             withoutActuallyEscaping(visitValue) { escapingVisit in
                 var cb = escapingVisit
@@ -1659,21 +1670,23 @@ public final class JSVM: GCRootVisitor {
                 }
                 let nf = heap.rawPtr(ptr).load(as: ChNativeFnCell.self)
                 let fn = nativeFunctions[Int(nf.header.extra)]
-                if !realms.isEmpty {
-                    let targetRealm = nativeFnRealm[nf.header.extra] ?? 0
-                    if targetRealm != activeRealmId {
-                        let prevRealm = activeRealmId
-                        switchActiveRealm(to: targetRealm)
-                        defer { switchActiveRealm(to: prevRealm) }
-                        do {
-                            return try fn(self, thisVal, args)
-                        } catch {
-                            materializeCrossRealmException(error)
-                            throw error
+                return try withRootedArgs(args) { rootedArgs in
+                    if !realms.isEmpty {
+                        let targetRealm = nativeFnRealm[nf.header.extra] ?? 0
+                        if targetRealm != activeRealmId {
+                            let prevRealm = activeRealmId
+                            switchActiveRealm(to: targetRealm)
+                            defer { switchActiveRealm(to: prevRealm) }
+                            do {
+                                return try fn(self, thisVal, rootedArgs)
+                            } catch {
+                                materializeCrossRealmException(error)
+                                throw error
+                            }
                         }
                     }
+                    return try fn(self, thisVal, rootedArgs)
                 }
-                return try fn(self, thisVal, args)
             }
             if UInt32(hdr.kind) == CH_CELL_PROXY {
                 return try proxyApply(proxy: callee, thisVal: thisVal, args: args)
@@ -1767,6 +1780,26 @@ public final class JSVM: GCRootVisitor {
             throw VMError.outOfFuel
         default:
             throw VMError.runtimeError("Dispatch failed with status \(status)")
+        }
+    }
+
+    /// Runs `body` with a copy of `args` that the GC traces (a ChRootBlock in
+    /// ChVmState.cRootChain). Natives read their arguments after they allocate (for example after
+    /// toObjectThrowing), which is safe for the interpreter's register arguments but not for a
+    /// Swift caller's array, which a moving GC does not update.
+    private func withRootedArgs<R>(_ args: UnsafeBufferPointer<JSValue>, _ body: (UnsafeBufferPointer<JSValue>) throws -> R) rethrows -> R {
+        let count = args.count
+        if count == 0 { return try body(args) }
+        return try withUnsafeTemporaryAllocation(of: UInt64.self, capacity: count) { buf in
+            for i in 0..<count { buf[i] = args[i].raw }
+            var block = ChRootBlock(prev: statePtr.pointee.cRootChain, vals: buf.baseAddress, count: UInt32(count), pad: 0)
+            return try withUnsafeMutablePointer(to: &block) { blockPtr in
+                statePtr.pointee.cRootChain = blockPtr
+                defer { statePtr.pointee.cRootChain = blockPtr.pointee.prev }
+                return try buf.baseAddress!.withMemoryRebound(to: JSValue.self, capacity: count) { jsPtr in
+                    try body(UnsafeBufferPointer(start: jsPtr, count: count))
+                }
+            }
         }
     }
 

@@ -1403,6 +1403,214 @@ static ChCallFrame *ch_interp_bound_frame(ChVmState *vm, ChCallFrame *fp, const 
 /* Returned only by ch_interp_call_native: it pushed a callee frame at fp + 1 (not yet active). */
 #define CH_INTERP_FRAME_PUSHED 100
 
+/* Calls the closure at clOff (function fnId) with `this` and args on a new frame above vm->fp, as
+ * JSVM.callLocked does. The caller has synced vm->fp and checked the call depth, the realm, that
+ * the closure is not a class constructor, and that the frame and its registers fit. Arguments
+ * beyond the callee's registers go below them (argPtr), where JSVM.visitRoots finds them. */
+static int32_t ch_interp_call_closure_nested(ChVmState *vm, uint32_t clOff, uint32_t fnId, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
+    const ChFuncMeta *fm = &vm->funcs[fnId];
+    const uint32_t numRegs = fm->numRegs;
+    ChCallFrame *prevFp = vm->fp;
+    ChCallFrame *frame = prevFp + 1;
+    uint64_t *base = prevFp->regs + vm->funcs[prevFp->fnId].numRegs;
+    const uint32_t extra = argc > numRegs ? argc : 0u;
+    uint64_t *regs = base + extra;
+    for (uint32_t i = 0; i < extra; i++) base[i] = args[i];
+    const uint32_t copy = argc < numRegs ? argc : numRegs;
+    for (uint32_t i = 0; i < copy; i++) regs[i] = args[i];
+    for (uint32_t i = copy; i < numRegs; i++) regs[i] = CH_ETAG_UNDEFINED;
+    frame->savedIp = NULL;
+    frame->savedRegs = NULL;
+    frame->savedIcs = NULL;
+    frame->regs = regs;
+    frame->argPtr = extra != 0 ? base : regs;
+    frame->fnId = fnId;
+    frame->closure = clOff;
+    frame->thisVal = thisVal;
+    frame->newTarget = CH_ETAG_UNDEFINED;
+    frame->argc = (uint16_t)argc;
+    frame->dstReg = 0;
+    frame->tryDepth = 0;
+    const ChAotFn aotFn = fm->aotFn;
+    vm->fp = frame;
+    vm->hostCallDepth++;
+    uint64_t ret = CH_ETAG_UNDEFINED;
+    int32_t st;
+    if (aotFn != NULL) {
+        vm->aotDepth++;
+        st = aotFn(vm, frame, &ret);
+        vm->aotDepth--;
+    } else {
+        st = chamois_dispatch_run(vm, frame, &ret);
+    }
+    vm->hostCallDepth--;
+    vm->fp = prevFp;
+    *outRet = ret;
+    return st;
+}
+
+/* Element k of the CH_CELL_ARRAY at `off` when it is an own data element in dense storage (the
+ * array has no own named properties or accessors): 1 with *v set, else 0, and the caller asks
+ * ops.iterElement (HasProperty, then Get). */
+static inline int ch_interp_iter_own_element(const uint8_t *cage, uint32_t off, uint32_t k, uint64_t *v) {
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    if ((ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || k >= ac.header.extra || ac.storage == 0) return 0;
+    if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+        uint32_t dlen;
+        memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
+        if (k >= dlen) return 0;
+        double d;
+        memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)k * 8u, 8);
+        *v = ch_f64_to_u64(d);
+        return 1;
+    }
+    uint32_t slen;
+    memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+    if (k >= slen) return 0;
+    uint32_t sv;
+    memcpy(&sv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)k * 4u, 4);
+    if (sv == CH_SV_EMPTY) return 0;
+    *v = ch_unpack_sv(cage, sv);
+    return 1;
+}
+
+/* Stores `v` at index k of the SmallValue storage of map's result array `arr` and sets its length
+ * to `len`. The array's storage holds at least k + 1 slots. */
+static inline int32_t ch_interp_iter_store(ChVmState *vm, uint64_t arr, uint32_t k, uint64_t v, uint32_t len) {
+    uint32_t sv;
+    if (!ch_try_pack_sv_fast(vm, v, &sv)) {
+        /* Only a number that needs a heap double fails here, so a GC in boxDouble moves nothing
+         * that `v` refers to. */
+        const int32_t st = vm->ops.boxDouble(vm, ch_u64_to_f64(v), &sv);
+        if (st != CH_DISPATCH_OK) return st;
+    }
+    uint8_t *cage = vm->cageBase;
+    const uint32_t off = ch_as_ptr(arr);
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    memcpy(cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)k * 4u, &sv, 4);
+    memcpy(cage + ac.storage + offsetof(ChSmallValueArrayCell, len), &len, 4);
+    ac.header.extra = len;
+    memcpy(cage + off, &ac.header, sizeof(ac.header));
+    ch_check_write_barrier(vm, ac.storage, sv);
+    return CH_DISPATCH_OK;
+}
+
+/* A new array with SmallValue storage for `cap` elements and length 0 (filter), or length `cap`
+ * with every element a hole (map). Allocates in the nursery when it can, else through Swift. */
+static int32_t ch_interp_iter_new_result(ChVmState *vm, uint32_t cap, int holes, uint64_t *out) {
+    if (!ch_new_array_fast(vm, cap, CH_ELEM_PACKED_SV, out)) {
+        const int32_t st = vm->ops.newArray(vm, cap, CH_ELEM_PACKED_SV, out);
+        if (st != CH_DISPATCH_OK) return st;
+    }
+    if (holes && cap > 0) {
+        uint8_t *cage = vm->cageBase;
+        const uint32_t off = ch_as_ptr(*out);
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        uint8_t *el = cage + ac.storage + sizeof(ChSmallValueArrayCell);
+        const uint32_t empty = CH_SV_EMPTY;
+        for (uint32_t i = 0; i < cap; i++) memcpy(el + (size_t)i * 4u, &empty, 4);
+        memcpy(cage + ac.storage + offsetof(ChSmallValueArrayCell, len), &cap, 4);
+        ac.header.extra = cap;
+        memcpy(cage + off, &ac.header, sizeof(ac.header));
+    }
+    return CH_DISPATCH_OK;
+}
+
+/* Array.prototype.forEach, map, filter, some, every, find, and findIndex (`kind`) on an array whose
+ * storage covers its length, with a plain closure callback of the active realm. map and filter
+ * also need the array's species to be %Array% (ch_interp_array_species_plain), which the spec
+ * reads once, before the loop. Returns CH_DISPATCH_FALLBACK, with nothing done, when Swift must
+ * run the builtin;
+ * otherwise the dispatch status, with *out set on CH_DISPATCH_OK.
+ *
+ * The callback runs on a nested dispatch per element. Each iteration reads the array again, since
+ * the callback can change it: an own data element in dense storage is read directly, and any
+ * other case (a hole, a shorter array, own accessors) goes through ops.iterElement, which does
+ * the spec's HasProperty and Get. The array, callback, thisArg, current element, and result stay
+ * in a ChRootBlock across the calls. */
+static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    if (argc < 1u || vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax || !ch_is_object(thisVal)) return CH_DISPATCH_FALLBACK;
+    uint8_t *cage = vm->cageBase;
+    const uint32_t off = ch_as_ptr(thisVal);
+    if (off == 0) return CH_DISPATCH_FALLBACK;
+    ChArrayCell ac;
+    memcpy(&ac, cage + off, sizeof(ac));
+    ChInterpDense src;
+    if (ac.header.kind != CH_CELL_ARRAY || !ch_interp_dense(cage, &ac, &src) || src.len > (1u << 20)) return CH_DISPATCH_FALLBACK;
+    const int makesArray = kind == CH_NATIVE_FAST_ARRAY_MAP || kind == CH_NATIVE_FAST_ARRAY_FILTER;
+    if (makesArray && !ch_interp_array_species_plain(vm, cage, &ac)) return CH_DISPATCH_FALLBACK;
+    const uint64_t cb = args[0];
+    if (!ch_is_closure(cb) || ch_as_ptr(cb) == 0) return CH_DISPATCH_FALLBACK;
+    ChCellHeader ch;
+    memcpy(&ch, cage + ch_as_ptr(cb), sizeof(ch));
+    if ((ch.flags & CH_FLAG_CLASS_CTOR) != 0 || ch.extra >= vm->numFuncs) return CH_DISPATCH_FALLBACK;
+    const uint32_t fnId = ch.extra;
+    const uint32_t numRegs = vm->funcs[fnId].numRegs;
+    if (vm->funcs[fnId].pad1 != (uint16_t)vm->padFast) return CH_DISPATCH_FALLBACK;
+    /* Every call uses the same frame (fp + 1) and registers, so one check covers them all. */
+    if (fp + 1 >= vm->frameEnd || fp->regs + vm->funcs[fp->fnId].numRegs + 3u + numRegs > vm->regEnd) return CH_DISPATCH_FALLBACK;
+
+    ch_sync_before_slow(vm, fp, ip);
+    enum { R_O, R_CB, R_THIS, R_RES, R_KV, R_COUNT };
+    uint64_t roots[R_COUNT] = { thisVal, cb, argc > 1u ? args[1] : CH_ETAG_UNDEFINED, CH_ETAG_UNDEFINED, CH_ETAG_UNDEFINED };
+    ChRootBlock block = { vm->cRootChain, roots, R_COUNT, 0 };
+    vm->cRootChain = &block;
+    const uint32_t len = src.len;
+    int32_t st = CH_DISPATCH_OK;
+    uint64_t result = CH_ETAG_UNDEFINED;
+    switch (kind) {
+    case CH_NATIVE_FAST_ARRAY_SOME: result = CH_ETAG_FALSE; break;
+    case CH_NATIVE_FAST_ARRAY_EVERY: result = CH_ETAG_TRUE; break;
+    case CH_NATIVE_FAST_ARRAY_FIND_INDEX: result = ch_f64_to_u64(-1.0); break;
+    default: break;
+    }
+    if (makesArray) {
+        /* map's result has the source's length; filter's grows by push from a small start. */
+        const int isMap = kind == CH_NATIVE_FAST_ARRAY_MAP;
+        st = ch_interp_iter_new_result(vm, isMap || len < 16u ? len : 16u, isMap, &roots[R_RES]);
+    }
+    const uint32_t checkHas = kind != CH_NATIVE_FAST_ARRAY_FIND && kind != CH_NATIVE_FAST_ARRAY_FIND_INDEX;
+    for (uint32_t k = 0; k < len && st == CH_DISPATCH_OK; k++) {
+        uint64_t kv = CH_ETAG_UNDEFINED;
+        if (!ch_interp_iter_own_element(vm->cageBase, ch_as_ptr(roots[R_O]), k, &kv)) {
+            int32_t present = 0;
+            st = vm->ops.iterElement(vm, roots[R_O], k, checkHas, &present, &kv);
+            if (st != CH_DISPATCH_OK) break;
+            if (!present) continue;
+        }
+        roots[R_KV] = kv;
+        const uint64_t cargs[3] = { kv, ch_f64_to_u64((double)k), roots[R_O] };
+        uint64_t ret = CH_ETAG_UNDEFINED;
+        st = ch_interp_call_closure_nested(vm, ch_as_ptr(roots[R_CB]), fnId, roots[R_THIS], cargs, 3u, &ret);
+        if (st != CH_DISPATCH_OK) break;
+        if (kind == CH_NATIVE_FAST_ARRAY_FOR_EACH) continue;
+        if (kind == CH_NATIVE_FAST_ARRAY_MAP) {
+            st = ch_interp_iter_store(vm, roots[R_RES], k, ret, len);
+            continue;
+        }
+        const int truthy = ch_inline_truthy(vm, ret);
+        if (kind == CH_NATIVE_FAST_ARRAY_FILTER) {
+            if (truthy && !ch_array_push_fast(vm, roots[R_RES], roots[R_KV])) {
+                st = vm->ops.arrayPush(vm, roots[R_RES], roots[R_KV]);
+            }
+        } else if (kind == CH_NATIVE_FAST_ARRAY_EVERY) {
+            if (!truthy) { result = CH_ETAG_FALSE; break; }
+        } else if (truthy) {
+            result = kind == CH_NATIVE_FAST_ARRAY_SOME ? CH_ETAG_TRUE
+                   : kind == CH_NATIVE_FAST_ARRAY_FIND ? roots[R_KV]
+                   : ch_f64_to_u64((double)k);
+            break;
+        }
+    }
+    vm->cRootChain = block.prev;
+    vm->fp = fp;
+    if (st == CH_DISPATCH_OK) *out = makesArray ? roots[R_RES] : result;
+    return st;
+}
+
 static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst, uint64_t *out) {
     if (ch_is_object(callee)) {
         const uint32_t off = ch_as_ptr(callee);
@@ -1412,6 +1620,9 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
             if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
                 if (hdr.aux == CH_NATIVE_FAST_BOUND) {
                     if (ch_interp_bound_frame(vm, fp, ip, ics, off, args, argc, dst) != NULL) return CH_INTERP_FRAME_PUSHED;
+                } else if (hdr.aux >= CH_NATIVE_FAST_ARRAY_FOR_EACH && hdr.aux <= CH_NATIVE_FAST_ARRAY_FIND_INDEX) {
+                    const int32_t st = ch_interp_array_iter(vm, fp, ip, hdr.aux, thisVal, args, argc, out);
+                    if (st != CH_DISPATCH_FALLBACK) return st;
                 } else if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, out)) {
                     return CH_DISPATCH_OK;
                 }

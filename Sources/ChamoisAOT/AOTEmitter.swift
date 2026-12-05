@@ -1390,7 +1390,9 @@ public enum AOTEmitter {
             out += "        uint32_t _savedN = vm->nurseryPtr;\n"
             out += "        uint32_t _usvs[\(nuv)];\n"
             out += "        int _uok = 1;\n"
-            for (idx, uv) in upvals.enumerated() {
+            // SET_CL_UPVAL runs after NEW_CLOSURE has written dstReg, so an upvalue read from dstReg
+            // (`const f = () => f`) is the new closure itself; it is filled in once _off is known.
+            for (idx, uv) in upvals.enumerated() where uv.srcReg != dstReg {
                 out += "        if (__builtin_expect(!ch_try_pack_sv_fast(vm, r\(uv.srcReg), &_usvs[\(idx)]), 0)) { _uok = 0; }\n"
             }
             out += "        if (__builtin_expect(!_uok, 0)) { vm->nurseryPtr = _savedN; break; }\n"
@@ -1399,6 +1401,9 @@ public enum AOTEmitter {
             out += "        uint32_t _next = _off + _sz;\n"
             out += "        if (__builtin_expect(_next > vm->nurseryEnd, 0)) { vm->nurseryPtr = _savedN; break; }\n"
             out += "        vm->nurseryPtr = _next;\n"
+            for (idx, uv) in upvals.enumerated() where uv.srcReg == dstReg {
+                out += "        _usvs[\(idx)] = _off | CH_STAG_CLOSURE;\n"
+            }
             out += "        ChClosureCell _cl = { { CH_CELL_CLOSURE, \(clFlags)u, \(nuv)u, _gfn }, 0, 0 };\n"
             out += "        memcpy(cage + _off, &_cl, sizeof(_cl));\n"
             out += "        memcpy(cage + _off + sizeof(ChClosureCell), _usvs, \(nuv * 4)u);\n"

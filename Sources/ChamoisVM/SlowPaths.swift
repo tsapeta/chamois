@@ -858,6 +858,28 @@ extension JSVM {
             }
         }
 
+        ops.iterElement = { state, objRaw, index, checkHas, present, outVal in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            let mark = vm.pushTempRoot(JSValue(raw: objRaw))
+            defer { vm.popTempRoots(to: mark) }
+            do {
+                if checkHas != 0, !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(index))) {
+                    vm.syncToC()
+                    present!.pointee = 0
+                    return CH_DISPATCH_OK
+                }
+                let val = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(index))
+                vm.syncToC()
+                present!.pointee = 1
+                outVal!.pointee = val.raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
+        }
+
         return ops
     }
 }
