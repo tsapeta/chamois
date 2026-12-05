@@ -991,6 +991,304 @@ static int ch_interp_to_string_fast(ChVmState *vm, uint64_t v, uint64_t *out) {
     return 1;
 }
 
+/* The bytes and length of a string (inline or external), and its header flags. */
+static int ch_interp_str_bytes(const uint8_t *cage, uint64_t v, const uint8_t **bytes, uint32_t *len, uint8_t *flags) {
+    if (!ch_is_string(v)) return 0;
+    const uint32_t off = ch_as_ptr(v);
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        *bytes = cage + off + sizeof(ChStringInlineCell);
+    } else if (hdr.kind == CH_CELL_STRING_EXT) {
+        memcpy(bytes, cage + off + offsetof(ChStringExternalCell, ptr), sizeof(*bytes));
+        if (*bytes == NULL && hdr.extra != 0) return 0;
+    } else {
+        return 0;
+    }
+    *len = hdr.extra;
+    *flags = hdr.flags;
+    return 1;
+}
+
+/* The bytes and length of an ASCII string (inline or external). */
+static int ch_interp_ascii_bytes(const uint8_t *cage, uint64_t v, const uint8_t **bytes, uint32_t *len) {
+    uint8_t flags;
+    return ch_interp_str_bytes(cage, v, bytes, len, &flags) && (flags & CH_FLAG_ASCII) != 0;
+}
+
+/* Interpreter-only String.prototype.toUpperCase (upper = 1) / toLowerCase on an ASCII string of at
+ * most 1,024 bytes: the receiver itself when no letter changes, else a new ASCII inline string.
+ * Returns 0 for every other case (non-ASCII strings, String objects, a full nursery, gcStress). */
+static int ch_interp_string_case(ChVmState *vm, uint64_t thisVal, int upper, uint64_t *out) {
+    if (vm->gcStress != 0) return 0;
+    uint8_t *cage = vm->cageBase;
+    const uint8_t *src;
+    uint32_t len;
+    if (!ch_interp_ascii_bytes(cage, thisVal, &src, &len) || len > 1024u) return 0;
+    const uint8_t lo = upper ? 'a' : 'A', hi = upper ? 'z' : 'Z';
+    uint32_t i = 0;
+    while (i < len && (src[i] < lo || src[i] > hi)) i++;
+    if (i == len) {
+        *out = thisVal;
+        return 1;
+    }
+    const uint32_t sz = (uint32_t)(((sizeof(ChStringInlineCell) + (size_t)len) + 7u) & ~(size_t)7u);
+    const uint32_t off = vm->nurseryPtr;
+    if (off + sz > vm->nurseryEnd || off + sz < off) return 0;
+    vm->nurseryPtr = off + sz;
+    ChStringInlineCell hdr = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, len }, 0, 0 };
+    memcpy(cage + off, &hdr, sizeof(hdr));
+    uint8_t *dst = cage + off + sizeof(ChStringInlineCell);
+    memcpy(dst, src, len);
+    for (; i < len; i++) {
+        if (dst[i] >= lo && dst[i] <= hi) dst[i] ^= 0x20u;
+    }
+    *out = CH_PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
+/* --- Map and Set (ChCollTable, filled and owned by Swift: CollectionIndex.swift) --- */
+
+/* JSVM.collectionMix. */
+static inline uint32_t ch_coll_mix(uint64_t x) {
+    uint64_t z = x * UINT64_C(0x9E3779B97F4A7C15);
+    z ^= z >> 32;
+    z *= UINT64_C(0xD6E8FEB86659FD93);
+    z ^= z >> 29;
+    return (uint32_t)z;
+}
+
+/* The table of a Map (isSet 0) or Set (isSet 1) receiver without other own properties: an object
+ * with vm->collShape, whose inline slot 0 holds its collection id as an SMI, and whose table is in
+ * vm->collCache. NULL otherwise; the Swift builtin then throws or fills the cache. */
+static ChCollTable *ch_interp_coll_table(const ChVmState *vm, uint64_t recv, uint32_t isSet) {
+    if (!ch_is_object(recv) || vm->collShape == 0 || vm->collCache == NULL) return NULL;
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t off = ch_as_ptr(recv);
+    if (off == 0) return NULL;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (hdr.kind != CH_CELL_OBJECT || hdr.extra != vm->collShape || hdr.aux == 0) return NULL;
+    uint32_t sv;
+    memcpy(&sv, cage + off + sizeof(ChObjectCell), 4);
+    if ((sv & CH_STAG_MASK) != CH_STAG_SMI) return NULL;
+    const int32_t id = ((int32_t)sv) >> 3;
+    if (id <= 0) return NULL;
+    const ChCollCacheEntry *e = &vm->collCache[(uint32_t)id & (CH_COLL_CACHE_SIZE - 1u)];
+    if (e->id != (uint32_t)id || e->table == NULL || e->table->isSet != isSet) return NULL;
+    return e->table;
+}
+
+/* JSVM.collectionKey: the SameValueZero key for raw (-0 becomes +0) and its hash. Numbers and
+ * immediates hash their bits (every NaN as the canonical NaN), strings their bytes (fnv1a32), and
+ * objects, functions, and symbols their address (*byAddress = 1). Returns 0 for BigInts and for
+ * strings that C cannot read. */
+static int ch_interp_coll_key(const uint8_t *cage, uint64_t raw, uint64_t *key, uint32_t *hash, int *byAddress) {
+    *key = raw;
+    *byAddress = 0;
+    if (ch_is_number(raw)) {
+        const double d = ch_u64_to_f64(raw);
+        if (d != d) {
+            *hash = ch_coll_mix(CH_CANONICAL_NAN_BITS);
+            return 1;
+        }
+        if (d == 0.0) *key = 0; /* +0 */
+        *hash = ch_coll_mix(*key);
+        return 1;
+    }
+    if (ch_is_string(raw)) {
+        const uint8_t *bytes;
+        uint32_t len;
+        uint8_t flags;
+        if (!ch_interp_str_bytes(cage, raw, &bytes, &len, &flags)) return 0;
+        uint32_t h = 2166136261u;
+        for (uint32_t i = 0; i < len; i++) {
+            h ^= bytes[i];
+            h *= 16777619u;
+        }
+        *hash = h;
+        return 1;
+    }
+    if (raw >= CH_FIRST_PTR_BITS) {
+        const uint32_t off = (uint32_t)raw;
+        if ((raw & CH_PTAG_MASK) == CH_PTAG_CELL && off != 0) {
+            ChCellHeader h;
+            memcpy(&h, cage + off, sizeof(h));
+            if (h.kind == CH_CELL_BIGINT) return 0;
+        }
+        *byAddress = off != 0;
+    }
+    *hash = ch_coll_mix(raw);
+    return 1;
+}
+
+/* JSVM.collectionKeysEqual for a lookup key from ch_interp_coll_key (never a BigInt). */
+static inline int ch_interp_coll_keys_equal(const uint8_t *cage, uint64_t a, uint64_t b) {
+    if (a == b) return 1;
+    if (ch_is_number(a) && ch_is_number(b)) {
+        const double x = ch_u64_to_f64(a), y = ch_u64_to_f64(b);
+        return x == y || (x != x && y != y);
+    }
+    if (ch_is_string(a) && ch_is_string(b)) {
+        const uint8_t *pa, *pb;
+        uint32_t la, lb;
+        uint8_t fa, fb;
+        if (!ch_interp_str_bytes(cage, a, &pa, &la, &fa) || !ch_interp_str_bytes(cage, b, &pb, &lb, &fb) || la != lb) return 0;
+        return la == 0 || memcmp(pa, pb, la) == 0;
+    }
+    return 0;
+}
+
+/* JSVM.collectionIndexFind: the position of the live entry for key, or -1. */
+static int64_t ch_interp_coll_find(const uint8_t *cage, const ChCollTable *t, uint64_t key, uint32_t hash) {
+    if (t->slotCount == 0) return -1;
+    const uint32_t mask = t->slotCount - 1u;
+    uint32_t i = hash & mask;
+    for (;;) {
+        const uint32_t s = t->slots[i];
+        if (s == CH_COLL_EMPTY_SLOT) return -1;
+        if (s != CH_COLL_DELETED_SLOT) {
+            const ChCollEntry *e = &t->entries[s - 1u];
+            if (e->hash == hash && ch_interp_coll_keys_equal(cage, e->key, key)) return (int64_t)(s - 1u);
+        }
+        i = (i + 1u) & mask;
+    }
+}
+
+/* JSVM.mapAppend / setAdd for a key that is not in the table and not hashed by address, when the
+ * entries and the index have room (Swift grows them). */
+static int ch_interp_coll_append(ChCollTable *t, uint64_t key, uint32_t hash, uint64_t val) {
+    if (t->count >= t->cap || t->slotCount == 0 || (t->used + 1u) * 2u > t->slotCount) return 0;
+    const uint32_t pos = t->count;
+    const ChCollEntry e = { key, val, hash, 1u, 0u, 0u };
+    t->entries[pos] = e;
+    t->count = pos + 1u;
+    t->liveCount++;
+    const uint32_t mask = t->slotCount - 1u;
+    uint32_t i = hash & mask;
+    for (;;) {
+        const uint32_t s = t->slots[i];
+        if (s == CH_COLL_EMPTY_SLOT) {
+            t->used++;
+            break;
+        }
+        if (s == CH_COLL_DELETED_SLOT) break;
+        i = (i + 1u) & mask;
+    }
+    t->slots[i] = pos + 1u;
+    return 1;
+}
+
+/* Map.prototype.get / has / set and Set.prototype.has / add (CH_NATIVE_FAST_MAP_* / SET_*) on a
+ * receiver from ch_interp_coll_table. They give the results of the Swift builtins and change the
+ * table as they do. An address key (an object, function, or symbol) needs current address hashes;
+ * a new address key, a full table, and BigInt keys take the Swift path. Nothing allocates. */
+static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    const uint32_t isSet = (kind == CH_NATIVE_FAST_SET_HAS || kind == CH_NATIVE_FAST_SET_ADD) ? 1u : 0u;
+    ChCollTable *t = ch_interp_coll_table(vm, thisVal, isSet);
+    if (t == NULL) return 0;
+    const uint8_t *cage = vm->cageBase;
+    uint64_t key;
+    uint32_t hash;
+    int byAddress;
+    if (!ch_interp_coll_key(cage, argc > 0 ? args[0] : CH_ETAG_UNDEFINED, &key, &hash, &byAddress)) return 0;
+    if (byAddress && t->addressKeys != 0 && t->validEpoch != vm->gcEpoch) return 0;
+    const int64_t pos = ch_interp_coll_find(cage, t, key, hash);
+    switch (kind) {
+    case CH_NATIVE_FAST_MAP_GET:
+        *out = pos >= 0 ? t->entries[pos].value : CH_ETAG_UNDEFINED;
+        return 1;
+    case CH_NATIVE_FAST_MAP_HAS:
+    case CH_NATIVE_FAST_SET_HAS:
+        *out = pos >= 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        return 1;
+    case CH_NATIVE_FAST_MAP_SET: {
+        const uint64_t val = argc > 1 ? args[1] : CH_ETAG_UNDEFINED;
+        if (pos >= 0) {
+            t->entries[pos].value = val;
+        } else if (byAddress || !ch_interp_coll_append(t, key, hash, val)) {
+            return 0;
+        }
+        *out = thisVal;
+        return 1;
+    }
+    case CH_NATIVE_FAST_SET_ADD:
+        if (pos < 0 && (byAddress || !ch_interp_coll_append(t, key, hash, CH_ETAG_UNDEFINED))) return 0;
+        *out = thisVal;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Interpreter-only String.prototype.split(sep) for an ASCII string receiver, a non-empty ASCII string
+ * separator, and no limit (or an undefined one). It finds the same pieces as the Swift builtin (each
+ * match starts the search again past the separator), and allocates the PACKED_SV result array and the
+ * pieces as new ASCII inline strings in one nursery bump: storage, the array cell, then the pieces.
+ * Returns 0, with nothing allocated, for every other case: an undefined, empty, or non-string
+ * separator, a limit, a non-ASCII string, more than 4,096 pieces, a full nursery, or gcStress. */
+static int ch_interp_string_split(ChVmState *vm, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    if (vm->gcStress != 0 || vm->arrayProto == 0 || argc < 1u) return 0;
+    if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) return 0;
+    uint8_t *cage = vm->cageBase;
+    const uint8_t *s, *sep;
+    uint32_t sLen, sepLen;
+    if (!ch_interp_ascii_bytes(cage, thisVal, &s, &sLen) || !ch_interp_ascii_bytes(cage, args[0], &sep, &sepLen)) return 0;
+    if (sepLen == 0 || sLen > (1u << 24)) return 0;
+    const uint8_t c0 = sep[0];
+    uint32_t n = 1, p = 0, q = 0;
+    uint64_t pieceBytes = 0;
+    while (q + sepLen <= sLen) {
+        if (s[q] == c0 && (sepLen == 1u || memcmp(s + q + 1u, sep + 1u, sepLen - 1u) == 0)) {
+            pieceBytes += ((uint64_t)sizeof(ChStringInlineCell) + (q - p) + 7u) & ~(uint64_t)7u;
+            if (++n > 4096u) return 0;
+            p = q + sepLen;
+            q = p;
+        } else {
+            q++;
+        }
+    }
+    pieceBytes += ((uint64_t)sizeof(ChStringInlineCell) + (sLen - p) + 7u) & ~(uint64_t)7u;
+    const uint32_t cap = n < 4u ? 4u : n;
+    const uint32_t stSz = (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)cap * 4u + 7u) & ~(size_t)7u);
+    const uint32_t arrSz = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~(size_t)7u);
+    const uint32_t stOff = vm->nurseryPtr;
+    const uint64_t end = (uint64_t)stOff + stSz + arrSz + pieceBytes;
+    if (end > vm->nurseryEnd) return 0;
+    vm->nurseryPtr = (uint32_t)end;
+    const uint32_t arrOff = stOff + stSz;
+    ChSmallValueArrayCell sa = { { CH_CELL_SV_ARRAY, 0u, 0, cap }, n, 0 };
+    memcpy(cage + stOff, &sa, sizeof(sa));
+    ChArrayCell ac = { { CH_CELL_ARRAY, 0u, (uint16_t)CH_ELEM_PACKED_SV, n }, stOff, vm->arrayProto };
+    memcpy(cage + arrOff, &ac, sizeof(ac));
+    uint32_t cell = arrOff + arrSz;
+    uint32_t i = 0;
+    p = 0;
+    q = 0;
+    for (;;) {
+        const int last = q + sepLen > sLen;
+        if (!last && !(s[q] == c0 && (sepLen == 1u || memcmp(s + q + 1u, sep + 1u, sepLen - 1u) == 0))) {
+            q++;
+            continue;
+        }
+        const uint32_t pieceEnd = last ? sLen : q;
+        const uint32_t len = pieceEnd - p;
+        ChStringInlineCell hdr = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, len }, 0, 0 };
+        memcpy(cage + cell, &hdr, sizeof(hdr));
+        if (len != 0) memcpy(cage + cell + sizeof(ChStringInlineCell), s + p, len);
+        const uint32_t sv = cell | CH_STAG_STRING;
+        memcpy(cage + stOff + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, &sv, 4);
+        i++;
+        cell += (uint32_t)((sizeof(ChStringInlineCell) + (size_t)len + 7u) & ~(size_t)7u);
+        if (last) break;
+        p = q + sepLen;
+        q = p;
+    }
+    *out = CH_PTAG_OBJECT | (uint64_t)arrOff;
+    return 1;
+}
+
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint8_t *cage = vm->cageBase;
     switch (kind) {
@@ -1145,6 +1443,17 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         return ch_interp_define_data_property(vm, args, argc, out);
     case CH_NATIVE_FAST_TO_STRING:
         return argc >= 1 && ch_interp_to_string_fast(vm, args[0], out);
+    case CH_NATIVE_FAST_STR_SPLIT:
+        return ch_interp_string_split(vm, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_MAP_GET:
+    case CH_NATIVE_FAST_MAP_HAS:
+    case CH_NATIVE_FAST_MAP_SET:
+    case CH_NATIVE_FAST_SET_HAS:
+    case CH_NATIVE_FAST_SET_ADD:
+        return ch_interp_coll_op(vm, kind, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_STR_TO_UPPER:
+    case CH_NATIVE_FAST_STR_TO_LOWER:
+        return ch_interp_string_case(vm, thisVal, kind == CH_NATIVE_FAST_STR_TO_UPPER, out);
     case CH_NATIVE_FAST_SUPER_GET: {
         /* An own data property of the home object's [[Prototype]]: the receiver only matters for
          * accessors, which the byValGet cache never holds. */
@@ -1778,12 +2087,13 @@ static int32_t ch_interp_iter_new_result(ChVmState *vm, uint32_t cap, int holes,
     return CH_DISPATCH_OK;
 }
 
-/* Array.prototype.forEach, map, filter, some, every, find, and findIndex (`kind`) on an array whose
- * storage covers its length, with a plain closure callback of the active realm. map and filter
- * also need the array's species to be %Array% (ch_interp_array_species_plain), which the spec
- * reads once, before the loop. Returns CH_DISPATCH_FALLBACK, with nothing done, when Swift must
- * run the builtin;
- * otherwise the dispatch status, with *out set on CH_DISPATCH_OK.
+/* Array.prototype.forEach, map, filter, some, every, find, findIndex, and reduce (`kind`) on an
+ * array whose storage covers its length, with a plain closure callback of the active realm. map and
+ * filter also need the array's species to be %Array% (ch_interp_array_species_plain), which the spec
+ * reads once, before the loop. reduce without an initial value needs an own element at index 0 (its
+ * first accumulator); an empty array or a hole there takes the Swift path, which throws or searches
+ * with HasProperty. Returns CH_DISPATCH_FALLBACK, with nothing done, when Swift must run the
+ * builtin; otherwise the dispatch status, with *out set on CH_DISPATCH_OK.
  *
  * The callback runs on a nested dispatch per element. Each iteration reads the array again, since
  * the callback can change it: an own data element in dense storage is read directly, and any
@@ -1810,11 +2120,22 @@ static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChC
     const uint32_t numRegs = vm->funcs[fnId].numRegs;
     if (vm->funcs[fnId].pad1 != (uint16_t)vm->padFast) return CH_DISPATCH_FALLBACK;
     /* Every call uses the same frame (fp + 1) and registers, so one check covers them all. */
-    if (fp + 1 >= vm->frameEnd || fp->regs + vm->funcs[fp->fnId].numRegs + 3u + numRegs > vm->regEnd) return CH_DISPATCH_FALLBACK;
+    if (fp + 1 >= vm->frameEnd || fp->regs + vm->funcs[fp->fnId].numRegs + 4u + numRegs > vm->regEnd) return CH_DISPATCH_FALLBACK;
+    const int isReduce = kind == CH_NATIVE_FAST_ARRAY_REDUCE;
+    uint64_t acc = CH_ETAG_UNDEFINED;
+    uint32_t k0 = 0;
+    if (isReduce) {
+        if (argc >= 2u) {
+            acc = args[1];
+        } else {
+            if (src.len == 0 || !ch_interp_iter_own_element(cage, off, 0, &acc)) return CH_DISPATCH_FALLBACK;
+            k0 = 1;
+        }
+    }
 
     ch_sync_before_slow(vm, fp, ip);
     enum { R_O, R_CB, R_THIS, R_RES, R_KV, R_COUNT };
-    uint64_t roots[R_COUNT] = { thisVal, cb, argc > 1u ? args[1] : CH_ETAG_UNDEFINED, CH_ETAG_UNDEFINED, CH_ETAG_UNDEFINED };
+    uint64_t roots[R_COUNT] = { thisVal, cb, !isReduce && argc > 1u ? args[1] : CH_ETAG_UNDEFINED, acc, CH_ETAG_UNDEFINED };
     ChRootBlock block = { vm->cRootChain, roots, R_COUNT, 0 };
     vm->cRootChain = &block;
     const uint32_t len = src.len;
@@ -1832,7 +2153,7 @@ static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChC
         st = ch_interp_iter_new_result(vm, isMap || len < 16u ? len : 16u, isMap, &roots[R_RES]);
     }
     const uint32_t checkHas = kind != CH_NATIVE_FAST_ARRAY_FIND && kind != CH_NATIVE_FAST_ARRAY_FIND_INDEX;
-    for (uint32_t k = 0; k < len && st == CH_DISPATCH_OK; k++) {
+    for (uint32_t k = k0; k < len && st == CH_DISPATCH_OK; k++) {
         uint64_t kv = CH_ETAG_UNDEFINED;
         if (!ch_interp_iter_own_element(vm->cageBase, ch_as_ptr(roots[R_O]), k, &kv)) {
             int32_t present = 0;
@@ -1841,6 +2162,13 @@ static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChC
             if (!present) continue;
         }
         roots[R_KV] = kv;
+        if (isReduce) {
+            const uint64_t rargs[4] = { roots[R_RES], kv, ch_f64_to_u64((double)k), roots[R_O] };
+            uint64_t next = CH_ETAG_UNDEFINED;
+            st = ch_interp_call_closure_nested(vm, ch_as_ptr(roots[R_CB]), fnId, CH_ETAG_UNDEFINED, rargs, 4u, &next);
+            if (st == CH_DISPATCH_OK) roots[R_RES] = next;
+            continue;
+        }
         const uint64_t cargs[3] = { kv, ch_f64_to_u64((double)k), roots[R_O] };
         uint64_t ret = CH_ETAG_UNDEFINED;
         st = ch_interp_call_closure_nested(vm, ch_as_ptr(roots[R_CB]), fnId, roots[R_THIS], cargs, 3u, &ret);
@@ -1866,7 +2194,7 @@ static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChC
     }
     vm->cRootChain = block.prev;
     vm->fp = fp;
-    if (st == CH_DISPATCH_OK) *out = makesArray ? roots[R_RES] : result;
+    if (st == CH_DISPATCH_OK) *out = makesArray || isReduce ? roots[R_RES] : result;
     return st;
 }
 
@@ -1879,7 +2207,8 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
             if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
                 if (hdr.aux == CH_NATIVE_FAST_BOUND) {
                     if (ch_interp_bound_frame(vm, fp, ip, ics, off, args, argc, dst) != NULL) return CH_INTERP_FRAME_PUSHED;
-                } else if (hdr.aux >= CH_NATIVE_FAST_ARRAY_FOR_EACH && hdr.aux <= CH_NATIVE_FAST_ARRAY_FIND_INDEX) {
+                } else if ((hdr.aux >= CH_NATIVE_FAST_ARRAY_FOR_EACH && hdr.aux <= CH_NATIVE_FAST_ARRAY_FIND_INDEX) ||
+                           hdr.aux == CH_NATIVE_FAST_ARRAY_REDUCE) {
                     const int32_t st = ch_interp_array_iter(vm, fp, ip, hdr.aux, thisVal, args, argc, out);
                     if (st != CH_DISPATCH_FALLBACK) return st;
                 } else if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, out)) {
@@ -3116,7 +3445,18 @@ L_mod: {
         uint64_t lb = regs[B_OF(w)];
         uint64_t rb = regs[C_OF(w)];
         if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-            regs[A_OF(w)] = ch_f64_to_u64(fmod(ch_u64_to_f64(lb), ch_u64_to_f64(rb)));
+            const double l = ch_u64_to_f64(lb), r = ch_u64_to_f64(rb);
+            /* A dividend in [+0, 2^31) and a divisor in [1, 2^31), both integral: the integer
+             * remainder is exact and gives fmod's result (a +0 or positive result, as the dividend
+             * has no sign bit). */
+            if ((lb >> 63) == 0 && l < 2147483648.0 && r >= 1.0 && r < 2147483648.0) {
+                const int32_t li = (int32_t)l, ri = (int32_t)r;
+                if ((double)li == l && (double)ri == r) {
+                    regs[A_OF(w)] = ch_f64_to_u64((double)(li % ri));
+                    DISPATCH();
+                }
+            }
+            regs[A_OF(w)] = ch_f64_to_u64(fmod(l, r));
             DISPATCH();
         }
     }

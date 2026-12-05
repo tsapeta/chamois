@@ -3598,6 +3598,292 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: #"1,2.5,s,null,undefined,[object Object],0,NaN,1099511627776,false:0.5,false:1.5,true:0,false:NaN,false:1e+300,|49350|66|1,2,3,10,20,30|123|1undefined31P3|120|5|-1|e2|6|6|15|ab|a|h.é.l.l.o.|a1b2|11|010x1y|6|1,2,3|2003000"#, moduleName: "iter_step")
     }
 
+    @Test("String and integer concatenation matches AOT, Node, and GC stress")
+    func stringIntegerConcatMatchesNode() throws {
+        // `s + n` and `n + s` for an inline string and an integral number build the string in C
+        // (ch_concat_str_int); fractions, large numbers, -0, non-ASCII strings, lone surrogates, and
+        // lengths past the 256-byte limit keep the generic path's results.
+        let script = ##"""
+            (function () {
+              const out = [];
+              // Warm loop: string + int, int + string, compound assignment, template literals.
+              let s = 0, acc = "";
+              const o = {};
+              for (let i = -3000; i < 3000; i++) {
+                const a = "k" + (i & 7), b = (i % 13) + "v", c = `t${i}`;
+                s += a.length + b.length + c.length;
+                o[a] = (o[a] | 0) + 1;
+                if ((i & 1023) === 0) acc += i + ",";
+              }
+              out.push(s, Object.keys(o).sort().join(""), o.k3, acc);
+              // Edge values: -0, large integers, 2^53 boundary, fractions, NaN, infinities, exponents.
+              const nums = [0, -0, 1, -1, 7, 10, 99, 100, -100, 2147483647, -2147483648, 4294967296, 9007199254740991, -9007199254740991,
+                9007199254740992, -9007199254740992, 1e21, 1e20, 123456789012345680000, 0.5, -1.5, 1 / 3, NaN, Infinity, -Infinity, 5e-7, 1e-6];
+              for (const n of nums) out.push("x" + n, n + "y", "" + n, n + "");
+              // Strings that are not plain ASCII, empty strings, lone surrogates.
+              const strs = ["", "é", "日本", "\ud83d", "\ude00", "a\ud83d", "😀"];
+              const units = (x) => { const u = []; for (let j = 0; j < x.length; j++) u.push(x.charCodeAt(j)); return u.join("."); };
+              for (const t of strs) { const r = t + 12, l = -34 + t, w = (t + 0) + "\ude00"; out.push(units(r), r.length, units(l), l.length, units(w), w.length); }
+              // Lengths near the 256-byte limit.
+              for (const len of [250, 251, 252, 253, 254, 255, 256, 257, 300]) {
+                const base = "z".repeat(len);
+                const r = base + 123456, l = -98765 + base;
+                out.push(r.length, l.length, r.slice(-8), l.slice(0, 8), r === "z".repeat(len) + "123456");
+              }
+              // Order of evaluation and mixed chains.
+              out.push(1 + 2 + "a", "a" + 1 + 2, 1 + "a" + 2, "a" + (1 + 2), true + "a", null + "b", undefined + "c");
+              // Results used as property keys and compared with literals.
+              const m = new Map();
+              for (let i = 0; i < 50; i++) { const k = "key" + (i % 5); m.set(k, (m.get(k) || 0) + i); }
+              out.push([...m.entries()].join(";"), ("p" + 1) === "p1", ("p" + 10) < ("p" + 9), JSON.stringify({ ["q" + 4]: 1 }));
+              // Many allocations so concat results move through GC.
+              const keep = [];
+              for (let i = 0; i < 20000; i++) { const t = "item-" + i; if (i % 997 === 0) keep.push(t); }
+              out.push(keep.join(","));
+              return out.join("|");
+            })()
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"58934|k0k1k2k3k4k5k6k7|750|-2048,-1024,0,1024,2048,|x0|0y|0|0|x0|0y|0|0|x1|1y|1|1|x-1|-1y|-1|-1|x7|7y|7|7|x10|10y|10|10|x99|99y|99|99|x100|100y|100|100|x-100|-100y|-100|-100|x2147483647|2147483647y|2147483647|2147483647|x-2147483648|-2147483648y|-2147483648|-2147483648|x4294967296|4294967296y|4294967296|4294967296|x9007199254740991|9007199254740991y|9007199254740991|9007199254740991|x-9007199254740991|-9007199254740991y|-9007199254740991|-9007199254740991|x9007199254740992|9007199254740992y|9007199254740992|9007199254740992|x-9007199254740992|-9007199254740992y|-9007199254740992|-9007199254740992|x1e+21|1e+21y|1e+21|1e+21|x100000000000000000000|100000000000000000000y|100000000000000000000|100000000000000000000|x123456789012345680000|123456789012345680000y|123456789012345680000|123456789012345680000|x0.5|0.5y|0.5|0.5|x-1.5|-1.5y|-1.5|-1.5|x0.3333333333333333|0.3333333333333333y|0.3333333333333333|0.3333333333333333|xNaN|NaNy|NaN|NaN|xInfinity|Infinityy|Infinity|Infinity|x-Infinity|-Infinityy|-Infinity|-Infinity|x5e-7|5e-7y|5e-7|5e-7|x0.000001|0.000001y|0.000001|0.000001|49.50|2|45.51.52|3|48.56832|2|233.49.50|3|45.51.52.233|4|233.48.56832|3|26085.26412.49.50|4|45.51.52.26085.26412|5|26085.26412.48.56832|4|55357.49.50|3|45.51.52.55357|4|55357.48.56832|3|56832.49.50|3|45.51.52.56832|4|56832.48.56832|3|97.55357.49.50|4|45.51.52.97.55357|5|97.55357.48.56832|4|55357.56832.49.50|4|45.51.52.55357.56832|5|55357.56832.48.56832|4|256|256|zz123456|-98765zz|true|257|257|zz123456|-98765zz|true|258|258|zz123456|-98765zz|true|259|259|zz123456|-98765zz|true|260|260|zz123456|-98765zz|true|261|261|zz123456|-98765zz|true|262|262|zz123456|-98765zz|true|263|263|zz123456|-98765zz|true|306|306|zz123456|-98765zz|true|3a|a12|1a2|a3|truea|nullb|undefinedc|key0,225;key1,235;key2,245;key3,255;key4,265|true|true|{"q4":1}|item-0,item-997,item-1994,item-2991,item-3988,item-4985,item-5982,item-6979,item-7976,item-8973,item-9970,item-10967,item-11964,item-12961,item-13958,item-14955,item-15952,item-16949,item-17946,item-18943,item-19940"##, moduleName: "str_int_concat")
+    }
+
+    @Test("String.prototype.split matches AOT, Node, and GC stress")
+    func stringSplitMatchesNode() throws {
+        // String.prototype.split on an ASCII string with a non-empty ASCII string separator and no limit
+        // runs in C (CH_NATIVE_FAST_STR_SPLIT); every other separator, a limit, non-ASCII strings, more
+        // than 4,096 pieces, and a user override keep the Swift builtin's results.
+        let script = ##"""
+            (function () {
+              const out = [];
+              const show = (a) => JSON.stringify(a);
+              // Warm loop with GC pressure.
+              const str = "hello world, this is a string";
+              let s = 0;
+              const keep = [];
+              for (let i = 0; i < 20000; i++) {
+                const parts = str.split(" ");
+                s += parts.length + parts[i % parts.length].length;
+                if (i % 4999 === 0) keep.push(parts);
+              }
+              out.push(s, show(keep));
+              // Separators: one char, several chars, repeated, at the ends, longer than the string, equal to it.
+              const cases = [["a,b,c", ","], [",a,,b,", ","], ["aaa", "aa"], ["aaaa", "aa"], ["abcabcab", "ab"], ["ab", "abc"], ["ab", "ab"],
+                ["", ","], ["", "x"], ["x", "x"], ["a::b::::c", "::"], ["no separators here", "#"], ["  lead and trail  ", " "],
+                ["a\nb\r\nc", "\n"], ["k=v&k2=v2&", "&"], ["1.2.3.4", "."], ["path/to/some/file.txt", "/"]];
+              for (const [t, sep] of cases) {
+                const r = t.split(sep);
+                out.push(show(r), r.length, Array.isArray(r), Object.getPrototypeOf(r) === Array.prototype);
+              }
+              // Cases that take the generic path: empty, undefined, missing, regexp, numbers, limits, objects.
+              out.push(show("a,b".split("")), show("a,b".split(undefined)), show("a,b".split()), show("a1b2c".split(/\d/)));
+              out.push(show("1a1b1".split(1)), show("a,b,c".split(",", 2)), show("a,b,c".split(",", undefined)), show("a,b,c".split(",", 0)));
+              out.push(show(new String("x y").split(" ")), show(String.prototype.split.call(12345, 3)), show("a b".split({ toString() { return " "; } })));
+              out.push(show("a b".split({ [Symbol.split](str, lim) { return ["custom", str, lim]; } })));
+              // Strings that are not ASCII.
+              out.push(show("é,日本,😀".split(",")), show("a😀b😀c".split("😀")), show("aéb".split("é")), show("a,b".split("é")));
+              // Many pieces (past the 4,096 limit too) and long pieces.
+              const many = "x,".repeat(5000);
+              const mr = many.split(",");
+              out.push(mr.length, mr[4999], mr[5000] === "");
+              const some = "y;".repeat(1000).split(";");
+              out.push(some.length, some.join("").length);
+              const long = ("z".repeat(300) + "|").repeat(4).split("|");
+              out.push(long.length, long.map((p) => p.length).join(","));
+              // The result is an ordinary array: push, sort, and keys.
+              const arr = "c b a".split(" ");
+              arr.push("d"); arr.sort();
+              const o = {}; for (const k of "p q r p".split(" ")) o[k] = (o[k] | 0) + 1;
+              out.push(show(arr), show(o), "a-b".split("-").map((x) => x + x).join("+"));
+              // A user override of split is called instead.
+              const saved = String.prototype.split;
+              String.prototype.split = function (sep) { return ["over", String(this), sep]; };
+              out.push(show("q r".split(" ")));
+              String.prototype.split = saved;
+              out.push(show("q r".split(" ")));
+              return out.join("|");
+            })()
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"200003|[["hello","world,","this","is","a","string"],["hello","world,","this","is","a","string"],["hello","world,","this","is","a","string"],["hello","world,","this","is","a","string"],["hello","world,","this","is","a","string"]]|["a","b","c"]|3|true|true|["","a","","b",""]|5|true|true|["","a"]|2|true|true|["","",""]|3|true|true|["","c","c",""]|4|true|true|["ab"]|1|true|true|["",""]|2|true|true|[""]|1|true|true|[""]|1|true|true|["",""]|2|true|true|["a","b","","c"]|4|true|true|["no separators here"]|1|true|true|["","","lead","and","trail","",""]|7|true|true|["a","b\r","c"]|3|true|true|["k=v","k2=v2",""]|3|true|true|["1","2","3","4"]|4|true|true|["path","to","some","file.txt"]|4|true|true|["a",",","b"]|["a,b"]|["a,b"]|["a","b","c"]|["","a","b",""]|["a","b"]|["a","b","c"]|[]|["x","y"]|["12","45"]|["a","b"]|["custom","a b",null]|["é","日本","😀"]|["a","b","c"]|["a","b"]|["a,b"]|5001|x|true|1001|1000|5|300,300,300,300,0|["a","b","c","d"]|{"p":2,"q":1,"r":1}|aa+bb|["over","q r"," "]|["q","r"]"##, moduleName: "str_split")
+    }
+
+    @Test("Map and Set operations match AOT, Node, and GC stress")
+    func mapSetTablesMatchNode() throws {
+        // Map.prototype.get/set/has and Set.prototype.has/add run in C on the backing's ChCollTable
+        // (CH_NATIVE_FAST_MAP_* / SET_*). Object, function, and symbol keys need current address
+        // hashes after GCs; BigInt keys, new object keys, full tables, subclasses with overrides, own
+        // properties, wrong receivers, and patched methods take the Swift path.
+        let script = ##"""
+            (function () {
+              const out = [];
+              const show = (m) => JSON.stringify([...m].map((e) => Array.isArray(e) ? e.map(String) : String(e)));
+              // Warm loops: string and number keys, get/set/has, growth past several capacities.
+              const m = new Map();
+              let s = 0;
+              for (let i = 0; i < 5000; i++) {
+                const k = "k" + (i % 700);
+                m.set(k, (m.get(k) || 0) + i);
+                if (m.has(i % 900)) s += 1;
+                m.set(i % 900, i);
+                s += m.get("k" + (i % 50)) & 7;
+              }
+              out.push(s, m.size, m.get("k3"), m.get(899), m.get("k700"), m.has("k699"), m.has(900));
+              // Key kinds: -0 and +0, NaN, doubles, booleans, null, undefined, strings that look like numbers.
+              const kinds = new Map();
+              const keys = [0, -0, NaN, 0 / 0, 1.5, -1.5, 1e300, true, false, null, undefined, "", "0", "NaN", "é", "日本", "\ud83d"];
+              for (let r = 0; r < 3; r++) for (let i = 0; i < keys.length; i++) kinds.set(keys[i], i + r * 100);
+              out.push(kinds.size, keys.map((k) => kinds.get(k)).join(","), kinds.has(-0), Object.is([...kinds.keys()][0], 0));
+              // Object, function, symbol, and BigInt keys, with many allocations so that the GC moves the keys.
+              const objKeys = [];
+              for (let i = 0; i < 300; i++) objKeys.push(i % 3 === 0 ? { i } : i % 3 === 1 ? function () { return i; } : Symbol("s" + i));
+              const om = new Map(), os = new Set();
+              for (let i = 0; i < objKeys.length; i++) { om.set(objKeys[i], i); os.add(objKeys[i]); }
+              let found = 0, junk = [];
+              for (let round = 0; round < 40; round++) {
+                for (let j = 0; j < 200; j++) junk.push({ a: j, b: [j, j + 1], c: "x" + j });
+                if (junk.length > 2000) junk = [];
+                for (let i = 0; i < objKeys.length; i += 7) {
+                  if (om.get(objKeys[i]) === i) found++;
+                  if (os.has(objKeys[i])) found++;
+                  om.set(objKeys[i], i);
+                }
+                const fresh = { round };
+                om.set(fresh, round); os.add(fresh);
+                if (om.get(fresh) === round && os.has(fresh)) found++;
+              }
+              out.push(found, om.size, os.size, om.has({}), os.has(function () {}));
+              const big = new Map([[1n, "one"], [2n ** 70n, "big"]]);
+              big.set(1n, "uno");
+              out.push(big.get(1n), big.get(2n ** 70n), big.has(3n), big.size, new Set([1n, 1n, 2n]).size);
+              // Deletes, clear, and iteration order with appends during iteration.
+              const d = new Map([["a", 1], ["b", 2], ["c", 3]]);
+              d.delete("b"); d.set("d", 4); d.set("b", 5);
+              const seen = [];
+              d.forEach((v, k) => { seen.push(k + v); if (k === "a") d.set("e", 6); if (k === "c") d.delete("d"); });
+              out.push(seen.join(""), show(d), d.size);
+              d.clear(); d.set("z", 1); d.set("y", 2);
+              out.push(show(d), d.get("z"), d.has("a"));
+              const st = new Set(["x", "y"]);
+              for (const v of st) { if (v === "x") st.add("w"); }
+              st.delete("y"); st.add("y"); st.add("x");
+              out.push(show(st), st.size, st.has("w"), st.has("v"));
+              // Sets: numbers and strings, chaining, size.
+              const ss = new Set();
+              for (let i = 0; i < 3000; i++) ss.add(i % 400).add("s" + (i % 300));
+              let hits = 0;
+              for (let i = 0; i < 1000; i++) if (ss.has(i) || ss.has("s" + i)) hits++;
+              out.push(ss.size, hits, m.set("q", 1) === m, ss.add(1) === ss);
+              // Subclasses, own properties, wrong receivers, and overrides.
+              class MyMap extends Map { get(k) { return "my:" + super.get(k); } }
+              const mm = new MyMap([["a", 1]]);
+              mm.set("b", 2);
+              out.push(mm.get("a"), mm.has("b"), Map.prototype.get.call(mm, "b"), mm instanceof Map);
+              class MySet extends Set {}
+              const ms = new MySet([1, 2]); ms.add(3);
+              out.push(ms.has(3), ms.size);
+              const withProp = new Map([["k", 1]]); withProp.extra = true; withProp.set("k2", 2);
+              out.push(withProp.get("k2"), withProp.has("k"));
+              for (const [fn, recv] of [[Map.prototype.get, new Set()], [Set.prototype.has, new Map()], [Map.prototype.set, {}], [Set.prototype.add, new WeakSet()], [Map.prototype.has, null]]) {
+                try { fn.call(recv, 1); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              }
+              const wm = new WeakMap(); const wk = {}; wm.set(wk, 1); out.push(wm.get(wk), wm.has({}));
+              const saved = Map.prototype.get;
+              Map.prototype.get = function (k) { return "patched:" + k; };
+              out.push(m.get("k1"));
+              Map.prototype.get = saved;
+              out.push(m.get("k1"));
+              // Map.groupBy and a Map built from entries with duplicate keys.
+              const g = Map.groupBy([1, 2, 3, 4, 5, 6], (x) => (x % 3 === 0 ? "three" : x % 2 ? "odd" : "even"));
+              out.push(show(g), new Map([["a", 1], ["a", 2]]).get("a"));
+              return out.join("|");
+            })()
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"19500|1600|19624|4499||true|false|15|201,201,203,203,204,205,206,207,208,209,210,211,212,213,214,215,216|true|true|3480|340|340|false|false|uno|big|false|2|2|a1c3b5e6|[["a","1"],["c","3"],["b","5"],["e","6"]]|4|[["z","1"],["y","2"]]|1|false|["x","w","y"]|3|true|false|700|400|true|true|my:1|true|2|true|true|3|2|true|TypeError|TypeError|TypeError|TypeError|TypeError|1|false|patched:k1|19608|[["odd","1,5"],["even","2,4"],["three","3,6"]]|2"##, moduleName: "map_set_tables")
+    }
+
+    @Test("Remainder and ASCII case conversion match AOT, Node, and GC stress")
+    func remainderAndCaseConversionMatchNode() throws {
+        // MOD of non-negative int32 values uses the integer remainder (never -0); toUpperCase and
+        // toLowerCase of ASCII strings run in C (CH_NATIVE_FAST_STR_TO_UPPER / TO_LOWER).
+        let script = ##"""
+            (function () {
+              const out = [];
+              // Remainder: warm loop, then edge values (signs, -0, fractions, zero and huge divisors, NaN, Infinity).
+              let s = 0;
+              for (let i = 0; i < 20000; i++) s += (i % 7) + (i % 1000) * 2 + (i % (i + 1));
+              out.push(s);
+              const vals = [0, -0, 1, -1, 5, -5, 7, 2147483647, 2147483648, -2147483648, 4294967296, 1.5, -1.5, 0.1, 1e21, NaN, Infinity, -Infinity];
+              const divs = [1, -1, 2, 3, -3, 7, 0, -0, 0.5, 2147483647, 2147483648, NaN, Infinity, -Infinity];
+              const fmt = (x) => (Object.is(x, -0) ? "-0" : String(x));
+              for (const a of vals) out.push(divs.map((b) => fmt(a % b)).join(","));
+              out.push(fmt("7" % 3), fmt(true % 2), fmt(null % 5), fmt(7n % 3n));
+              // toUpperCase / toLowerCase: ASCII, mixed, unchanged, empty, long, and non-ASCII strings.
+              const strs = ["hello world, this is a string", "ALREADY UPPER", "already lower", "", "MiXeD 123 !@#[]`{}", "x".repeat(1500) + "Y",
+                "straße", "İstanbul", "ǅ", "ΣΑΣ", "é"];
+              for (const t of strs) { const u = t.toUpperCase(), l = t.toLowerCase(); out.push(u.length > 40 ? u.slice(-3) + u.length : u, l.length > 40 ? l.slice(-3) + l.length : l, u === t, l === t); }
+              let n = 0;
+              for (let i = 0; i < 5000; i++) { const t = ("Key" + (i % 10)).toLowerCase(); if (t === "key3") n++; n += t.toUpperCase().length; }
+              out.push(n, String.prototype.toUpperCase.call(123), String.prototype.toLowerCase.call(true), new String("AbC").toLowerCase());
+              try { String.prototype.toUpperCase.call(null); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              return out.join("|");
+            })()
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"220029997|0,0,0,0,0,0,NaN,NaN,0,0,0,NaN,0,0|-0,-0,-0,-0,-0,-0,NaN,NaN,-0,-0,-0,NaN,-0,-0|0,0,1,1,1,1,NaN,NaN,0,1,1,NaN,1,1|-0,-0,-1,-1,-1,-1,NaN,NaN,-0,-1,-1,NaN,-1,-1|0,0,1,2,2,5,NaN,NaN,0,5,5,NaN,5,5|-0,-0,-1,-2,-2,-5,NaN,NaN,-0,-5,-5,NaN,-5,-5|0,0,1,1,1,0,NaN,NaN,0,7,7,NaN,7,7|0,0,1,1,1,1,NaN,NaN,0,0,2147483647,NaN,2147483647,2147483647|0,0,0,2,2,2,NaN,NaN,0,1,0,NaN,2147483648,2147483648|-0,-0,-0,-2,-2,-2,NaN,NaN,-0,-1,-0,NaN,-2147483648,-2147483648|0,0,0,1,1,4,NaN,NaN,0,2,0,NaN,4294967296,4294967296|0.5,0.5,1.5,1.5,1.5,1.5,NaN,NaN,0,1.5,1.5,NaN,1.5,1.5|-0.5,-0.5,-1.5,-1.5,-1.5,-1.5,NaN,NaN,-0,-1.5,-1.5,NaN,-1.5,-1.5|0.1,0.1,0.1,0.1,0.1,0.1,NaN,NaN,0.1,0.1,0.1,NaN,0.1,0.1|0,0,0,1,1,6,NaN,NaN,0,1244879972,1587544064,NaN,1e+21,1e+21|NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN|NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN|NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN|1|1|0|1|HELLO WORLD, THIS IS A STRING|hello world, this is a string|false|true|ALREADY UPPER|already upper|true|false|ALREADY LOWER|already lower|false|true|||true|true|MIXED 123 !@#[]`{}|mixed 123 !@#[]`{}|false|false|XXY1501|xxy1501|false|false|STRASSE|straße|false|true|İSTANBUL|i̇stanbul|false|false|Ǆ|ǆ|false|false|ΣΑΣ|σας|true|false|É|é|false|true|20500|123|true|abc|TypeError"##, moduleName: "mod_case")
+    }
+
+    @Test("Array.prototype.reduce matches AOT, Node, and GC stress")
+    func arrayReduceMatchesNode() throws {
+        // reduce with a plain closure callback runs in C (CH_NATIVE_FAST_ARRAY_REDUCE); empty arrays
+        // and holes without an initial value, non-closure callbacks, typed arrays, array-likes, and
+        // arrays that change during the loop keep the Swift builtin's results.
+        let script = ##"""
+            (function () {
+              const out = [];
+              const arr10 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+              let s = 0;
+              for (let i = 0; i < 3000; i++) s += arr10.reduce((a, b) => a + b, 0) + arr10.reduce((a, b) => (a > b ? a : b));
+              out.push(s);
+              // Accumulator kinds, indices, the array argument, arguments.length, and `this`.
+              out.push([1.5, 2.25, -0].reduce((a, b) => a + b), ["a", "b", "c"].reduce((a, b, i, arr) => a + b + i + arr.length, ">"));
+              out.push([1, 2, 3].reduce(function () { return arguments.length; }, 0), [1, 2].reduce(function (a) { "use strict"; return a + String(this); }, ""));
+              out.push(JSON.stringify([[1, 2], [3], []].reduce((a, b) => a.concat(b), [])), JSON.stringify(["x", "y", "x"].reduce((m, k) => { m[k] = (m[k] || 0) + 1; return m; }, {})));
+              // Empty arrays, holes, explicit undefined, and a single element.
+              for (const make of [() => [], () => [, , 3], () => [, 1, , 2], () => [5], () => [undefined]]) {
+                const a = make();
+                let r1, r2, r3;
+                try { r1 = String(a.reduce((x, y) => x + "+" + y)); } catch (e) { r1 = e.constructor.name; }
+                try { r2 = String(a.reduce((x, y) => x + "+" + y, undefined)); } catch (e) { r2 = e.constructor.name; }
+                try { r3 = String(a.reduce((x, y, i) => x + "|" + i, "s")); } catch (e) { r3 = e.constructor.name; }
+                out.push(r1, r2, r3);
+              }
+              // Holes read through the prototype, and a callback that changes the array.
+              Array.prototype[1] = "P";
+              out.push([0, , 2].reduce((a, b) => a + "," + b, "h"));
+              delete Array.prototype[1];
+              const grow = [1, 2, 3];
+              out.push(grow.reduce((a, b, i, arr) => { if (i === 0) { arr.push(99); arr[2] = 30; } return a + b; }, 0), grow.length);
+              const shrink = [1, 2, 3, 4, 5];
+              out.push(shrink.reduce((a, b, i, arr) => { arr.length = 3; return a + b; }, 0));
+              // Callbacks that throw, non-callables, and non-closure callbacks.
+              try { [1, 2, 3].reduce((a, b) => { if (b === 2) throw new RangeError("stop"); return a + b; }, 0); out.push("no throw"); } catch (e) { out.push(e.constructor.name + e.message); }
+              for (const cb of [null, 5, {}, undefined]) { try { [1].reduce(cb, 0); out.push("no throw"); } catch (e) { out.push(e.constructor.name); } }
+              out.push([3, 1, 2].reduce(Math.max), [1, 2, 3].reduce(((a, b) => a * b).bind(null), 1));
+              class Acc { constructor() { this.n = 0; } add(x) { this.n += x; return this; } }
+              out.push([1, 2, 3].reduce((a, b) => a.add(b), new Acc()).n);
+              // Typed arrays, array-likes, subclasses, and nested reduce.
+              out.push(new Int32Array([1, 2, 3]).reduce((a, b) => a + b), Array.prototype.reduce.call({ length: 3, 0: 1, 1: 2, 2: 3 }, (a, b) => a + b));
+              class MyArr extends Array {}
+              out.push(MyArr.from([1, 2, 3]).reduce((a, b) => a + b), [[1, 2], [3, 4]].reduce((a, row) => a + row.reduce((x, y) => x + y, 0), 0));
+              // Many allocations in the callback (GC moves the accumulator and the array).
+              const objs = [];
+              for (let i = 0; i < 200; i++) objs.push({ v: i, tag: "t" + i });
+              let total = 0;
+              for (let r = 0; r < 30; r++) total += objs.reduce((acc, o) => ({ sum: acc.sum + o.v, s: acc.s.length > 50 ? "" : acc.s + o.tag[1] }), { sum: 0, s: "" }).sum;
+              out.push(total);
+              return out.join("|");
+            })()
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"195000|3.75|>a03b13c23|4|undefinedundefined|[1,2,3]|{"x":2,"y":1}|TypeError|undefined|s|3|undefined+3|s|2|1+2|undefined+1+2|s|1|3|5|undefined+5|s|0|undefined|undefined+undefined|s|0|h,0,P,2|33|4|6|RangeErrorstop|TypeError|TypeError|TypeError|TypeError|NaN|6|6|6|6|6|10|597000"##, moduleName: "array_reduce")
+    }
+
     @Test("Hoisted leaf-call loops compile and match the interpreter when the callee register is reused")
     func hoistedLeafCallLoopRegisterReuse() throws {
         // In `for (let i = 0; i < N; i++) s += f()` the loop bound (LOAD_CONST in the header) and the

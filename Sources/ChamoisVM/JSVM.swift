@@ -302,9 +302,13 @@ public final class JSVM: GCRootVisitor {
     func mapBacking(_ id: UInt32) -> JSMapBacking? {
         let slot = Int(id & 7)
         let e = mapBackingCache[slot]
-        if e.0 == id, let b = e.1 { return b }
+        if e.0 == id, let b = e.1 {
+            publishCollTable(id: id, owner: b, table: b.table)
+            return b
+        }
         guard let b = mapBackings[id] else { return nil }
         mapBackingCache[slot] = (id, b)
+        publishCollTable(id: id, owner: b, table: b.table)
         return b
     }
 
@@ -313,10 +317,24 @@ public final class JSVM: GCRootVisitor {
     func setBacking(_ id: UInt32) -> JSSetBacking? {
         let slot = Int(id & 7)
         let e = setBackingCache[slot]
-        if e.0 == id, let b = e.1 { return b }
+        if e.0 == id, let b = e.1 {
+            publishCollTable(id: id, owner: b, table: b.table)
+            return b
+        }
         guard let b = setBackings[id] else { return nil }
         setBackingCache[slot] = (id, b)
+        publishCollTable(id: id, owner: b, table: b.table)
         return b
+    }
+
+    /// Puts the table of collection `id` in ChVmState.collCache. The entry keeps `owner` alive, so
+    /// the C side never sees a freed table. Collection ids are never reused.
+    @inline(__always)
+    func publishCollTable(id: UInt32, owner: AnyObject, table: UnsafeMutablePointer<ChCollTable>) {
+        let i = Int(id & (CH_COLL_CACHE_SIZE - 1))
+        if collCacheBuf[i].id == id { return }
+        collCacheOwners[i] = owner
+        collCacheBuf[i] = ChCollCacheEntry(id: id, pad: 0, table: table)
     }
     var weakMapBackings: [UInt32: JSWeakMapBacking] = [:] {
         didSet {
@@ -435,6 +453,9 @@ public final class JSVM: GCRootVisitor {
     private let byValGetBuf: UnsafeMutablePointer<ChByValEntry>
     private let byValSetBuf: UnsafeMutablePointer<ChByValEntry>
     private let byValDefineBuf: UnsafeMutablePointer<ChByValEntry>
+    /// ChVmState.collCache (CH_COLL_CACHE_SIZE entries) and the backings its entries keep alive.
+    private let collCacheBuf: UnsafeMutablePointer<ChCollCacheEntry>
+    private var collCacheOwners = ContiguousArray<AnyObject?>(repeating: nil, count: Int(CH_COLL_CACHE_SIZE))
 
     // Registered Swift class metadata -> JS prototype chain
     public struct RegisteredSwiftClass {
@@ -598,6 +619,8 @@ public final class JSVM: GCRootVisitor {
         self.byValSetBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
         self.byValDefineBuf = UnsafeMutablePointer<ChByValEntry>.allocate(capacity: Int(CH_BYVAL_CACHE_SIZE))
         self.byValDefineBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
+        self.collCacheBuf = UnsafeMutablePointer<ChCollCacheEntry>.allocate(capacity: Int(CH_COLL_CACHE_SIZE))
+        self.collCacheBuf.initialize(repeating: ChCollCacheEntry(), count: Int(CH_COLL_CACHE_SIZE))
 
         self.statePtr = UnsafeMutablePointer<ChVmState>.allocate(capacity: 1)
         self.statePtr.initialize(to: ChVmState())
@@ -639,6 +662,7 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.byValGet = byValGetBuf
         self.statePtr.pointee.byValSet = byValSetBuf
         self.statePtr.pointee.byValDefine = byValDefineBuf
+        self.statePtr.pointee.collCache = collCacheBuf
         self.statePtr.pointee.ops = Self.makeSlowOps()
 
         // Wire GC finalizer callbacks using `unowned(unsafe)` so JSVM allocates zero Swift weak side tables.
@@ -849,6 +873,8 @@ public final class JSVM: GCRootVisitor {
         byValGetBuf.deallocate()
         byValSetBuf.deallocate()
         byValDefineBuf.deallocate()
+        statePtr.pointee.collCache = nil
+        collCacheBuf.deallocate()
         accessorFnValsBuf?.deallocate()
         hostPtrBuf.deallocate()
         jsiHostFnCtxBuf.deallocate()

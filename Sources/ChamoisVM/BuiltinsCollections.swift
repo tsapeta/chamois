@@ -8,45 +8,50 @@ struct JSMapEntry {
     var key: JSValue
     var value: JSValue
     var alive: Bool
-    /// JSCollectionIndex hash of `key` (see CollectionIndex.swift).
+    /// Index hash of `key` (see CollectionIndex.swift).
     var hash: UInt32 = 0
     /// True when `hash` is the key's address (objects, functions, symbols).
     var byAddress: Bool = false
 }
 
+/// The entries and index of a Map live in `table` (see CollectionIndex.swift).
 final class JSMapBacking {
     var ownerPtr: HeapPtr32
-    var entries: [JSMapEntry]
-    var liveCount: Int
-    var index = JSCollectionIndex()
+    let table: UnsafeMutablePointer<ChCollTable>
 
-    init(ownerPtr: HeapPtr32, entries: [JSMapEntry] = [], liveCount: Int = 0) {
+    init(ownerPtr: HeapPtr32) {
         self.ownerPtr = ownerPtr
-        self.entries = entries
-        self.liveCount = liveCount
+        self.table = JSCollTables.make(isSet: false)
     }
+
+    deinit { JSCollTables.destroy(table) }
+
+    @inline(__always) var entries: JSCollEntries<JSMapEntry> { JSCollEntries(table: table) }
 }
 
 struct JSSetEntry {
     var value: JSValue
     var alive: Bool
-    /// JSCollectionIndex hash of `value` (see CollectionIndex.swift).
+    /// Index hash of `value` (see CollectionIndex.swift).
     var hash: UInt32 = 0
     /// True when `hash` is the value's address (objects, functions, symbols).
     var byAddress: Bool = false
 }
 
+/// The entries and index of a Set live in `table` (see CollectionIndex.swift); the element is the
+/// entry's key.
 final class JSSetBacking {
     var ownerPtr: HeapPtr32
-    var entries: [JSSetEntry]
-    var liveCount: Int
-    var index = JSCollectionIndex()
+    let table: UnsafeMutablePointer<ChCollTable>
 
-    init(ownerPtr: HeapPtr32, entries: [JSSetEntry] = [], liveCount: Int = 0) {
+    init(ownerPtr: HeapPtr32) {
         self.ownerPtr = ownerPtr
-        self.entries = entries
-        self.liveCount = liveCount
+        self.table = JSCollTables.make(isSet: true)
     }
+
+    deinit { JSCollTables.destroy(table) }
+
+    @inline(__always) var entries: JSCollEntries<JSSetEntry> { JSCollEntries(table: table) }
 }
 
 struct JSWeakMapEntry {
@@ -113,9 +118,16 @@ extension JSVM {
         if !mapBackings.isEmpty {
             for (_, backing) in mapBackings {
                 guard resolveAlive(backing.ownerPtr.raw) != nil else { continue }
-                for i in 0..<backing.entries.count where backing.entries[i].alive {
-                    visitValue(&backing.entries[i].key)
-                    visitValue(&backing.entries[i].value)
+                let t = backing.table
+                let n = Int(t.pointee.count)
+                guard n > 0, let ents = t.pointee.entries else { continue }
+                for i in 0..<n where ents[i].alive != 0 {
+                    var k = JSValue(raw: ents[i].key)
+                    visitValue(&k)
+                    ents[i].key = k.raw
+                    var v = JSValue(raw: ents[i].value)
+                    visitValue(&v)
+                    ents[i].value = v.raw
                     visitedAny = true
                 }
             }
@@ -123,8 +135,13 @@ extension JSVM {
         if !setBackings.isEmpty {
             for (_, backing) in setBackings {
                 guard resolveAlive(backing.ownerPtr.raw) != nil else { continue }
-                for i in 0..<backing.entries.count where backing.entries[i].alive {
-                    visitValue(&backing.entries[i].value)
+                let t = backing.table
+                let n = Int(t.pointee.count)
+                guard n > 0, let ents = t.pointee.entries else { continue }
+                for i in 0..<n where ents[i].alive != 0 {
+                    var k = JSValue(raw: ents[i].key)
+                    visitValue(&k)
+                    ents[i].key = k.raw
                     visitedAny = true
                 }
             }
@@ -2624,6 +2641,25 @@ extension JSVM {
 
     // MARK: - Map & Set
 
+    /// Stores collection id `id` in the new, property-less object at temp root `objIdx`: inline slot 0
+    /// under `collectionShape` (as for Sets), which lets the interpreter find the Map's ChCollTable.
+    func setCollectionId(objIdx: Int, id: UInt32, cidAtom: UInt32) throws {
+        let shape = collectionShape
+        if shape == 0 {
+            try defineOwnProperty(tempRoot(at: objIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
+            return
+        }
+        syncFromC()
+        let idSv = try heap.packSmallValue(.number(Double(id)), roots: self)
+        let objPtr = tempRoot(at: objIdx).asPtr!
+        let rawObj = heap.rawPtr(objPtr)
+        precondition(rawObj.load(as: ChCellHeader.self).aux >= 1, "collection object without an inline slot")
+        rawObj.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = shape
+        rawObj.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[0] = idSv.raw
+        heap.writeBarrier(container: objPtr.raw, stored: idSv)
+        syncToC()
+    }
+
     func collectionIdOf(_ val: JSValue) -> UInt32? {
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
         let raw = heap.rawPtr(ptr)
@@ -2820,8 +2856,8 @@ extension JSVM {
             let objIdx = vm.pushTempRoot(.object(objPtr))
             let id = vm.nextCollectionId
             vm.nextCollectionId &+= 1
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
-            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!, entries: [], liveCount: 0)
+            try vm.setCollectionId(objIdx: objIdx, id: id, cidAtom: cidAtom)
+            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!)
             if iterIdx >= 0 {
                 let setFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("set"))
                 guard vm.isCallable(setFn) else {
@@ -2913,8 +2949,8 @@ extension JSVM {
             let mapIdx = vm.pushTempRoot(.object(mapPtr))
             let id = vm.nextCollectionId
             vm.nextCollectionId &+= 1
-            try vm.defineOwnProperty(vm.tempRoot(at: mapIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
-            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: mapIdx).asPtr!, entries: [], liveCount: 0)
+            try vm.setCollectionId(objIdx: mapIdx, id: id, cidAtom: cidAtom)
+            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: mapIdx).asPtr!)
             var k = 0
             while true {
                 let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
@@ -2990,6 +3026,9 @@ extension JSVM {
             vm.mapSet(b, key: args.count > 0 ? args[0] : .undefined, value: args.count > 1 ? args[1] : .undefined)
             return thisVal
         }, name: "set", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("get")), CH_NATIVE_FAST_MAP_GET)
+        setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("has")), CH_NATIVE_FAST_MAP_HAS)
+        setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("set")), CH_NATIVE_FAST_MAP_SET)
 
         try defineBuiltin(mapProtoVal, name: "delete", value: try registerNativeFunction({ vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
@@ -3089,7 +3128,7 @@ extension JSVM {
         try defineBuiltin(mapProtoVal, name: JSVM.symIterator, value: mapEntriesFn, attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "Map", value: mapCtor, attrs: .builtinMethod)
 
-        // Set helpers over the backing's JSCollectionIndex (CollectionIndex.swift)
+        // Set helpers over the backing's ChCollTable index (CollectionIndex.swift)
         @inline(__always)
         func setHasFast(_ vm: JSVM, backing: JSSetBacking, rawVal: JSValue) -> Bool {
             vm.setHas(backing, rawVal)
@@ -3108,6 +3147,7 @@ extension JSVM {
         // Pre-built 1-slot shape for Set/Map instances (slot 0 = cidAtom, non-writable/non-enumerable/non-configurable)
         let collectionShapeId = shapes.transitionAdd(from: shapes.rootShapeId, atomId: cidAtom, attrs: []).nextShape
         self.collectionShape = collectionShapeId
+        statePtr.pointee.collShape = collectionShapeId
         let addAtom = internAtom("add")
         let symIterAtom = internAtom(JSVM.symIterator)
 
@@ -3333,6 +3373,8 @@ extension JSVM {
             defaultSetAddFnId = heap.rawPtr(ap).load(as: ChCellHeader.self).extra
         }
         try defineBuiltin(setProtoVal, name: "add", value: setAddBuiltin, attrs: .builtinMethod)
+        setNativeFastKind(getProperty(setProtoVal, atomId: internAtom("has")), CH_NATIVE_FAST_SET_HAS)
+        setNativeFastKind(setAddBuiltin, CH_NATIVE_FAST_SET_ADD)
 
         try defineBuiltin(setProtoVal, name: "delete", value: try registerNativeFunction({ vm, thisVal, args in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {

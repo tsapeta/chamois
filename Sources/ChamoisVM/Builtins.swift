@@ -1578,6 +1578,7 @@ extension JSVM {
         let iterKinds: [(String, UInt32)] = [
             ("forEach", CH_NATIVE_FAST_ARRAY_FOR_EACH), ("map", CH_NATIVE_FAST_ARRAY_MAP), ("filter", CH_NATIVE_FAST_ARRAY_FILTER),
             ("some", CH_NATIVE_FAST_ARRAY_SOME), ("every", CH_NATIVE_FAST_ARRAY_EVERY),
+            ("reduce", CH_NATIVE_FAST_ARRAY_REDUCE),
         ]
         for (name, kind) in iterKinds {
             setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom(name)), kind)
@@ -2042,6 +2043,7 @@ extension JSVM {
             try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: tail)
             return vm.tempRoot(at: arrIdx)
         }, name: "split", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("split")), CH_NATIVE_FAST_STR_SPLIT)
         try defineBuiltin(strProtoVal, name: "toLowerCase", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.toLowerCase called on null or undefined") }
             return try vm.allocString(JSVM.jsToLowerCase(try vm.toJSString(thisVal)))
@@ -2050,6 +2052,8 @@ extension JSVM {
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.toUpperCase called on null or undefined") }
             return try vm.allocString(try vm.toJSString(thisVal).uppercased())
         }, name: "toUpperCase", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("toUpperCase")), CH_NATIVE_FAST_STR_TO_UPPER)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("toLowerCase")), CH_NATIVE_FAST_STR_TO_LOWER)
         try defineBuiltin(strProtoVal, name: "trim", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.trim called on null or undefined") }
             return try vm.allocString(JSVM.trimJSWhitespace(try vm.toJSString(thisVal)))

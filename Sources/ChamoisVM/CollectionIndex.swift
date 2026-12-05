@@ -4,59 +4,139 @@ import Foundation
 
 // MARK: - SameValueZero hash index for Map and Set backings
 
-/// Open-addressing hash index from SameValueZero keys to entry positions of a Map or Set backing.
+/// The entries and open-addressing hash index of a Map or Set live in a C `ChCollTable`
+/// (DispatchABI.h), so the interpreter can run Map.prototype.get/set/has and Set.prototype.has/add
+/// without a Swift call. The index maps SameValueZero keys to entry positions.
 ///
-/// Entry positions never change: a deleted entry stays in `entries` as a dead entry, so live
+/// Entry positions never change: a deleted entry stays in the entries as a dead entry, so live
 /// iterators keep their positions. Numbers, strings, and BigInts hash by value. Objects, functions,
-/// and symbols hash by their cage offset, which the moving GC changes, so `refresh` rebuilds the
-/// table after a GC that may have moved one of those keys.
-struct JSCollectionIndex {
-    /// Entry position + 1 per slot; `emptySlot` or `deletedSlot` otherwise. The count is 0 or a
-    /// power of two, and at most half of the slots are in use.
-    var slots: [UInt32] = []
-    /// Slots that are not empty (deleted slots included).
-    var used = 0
-    /// Live entries whose hash is their address.
-    var addressKeys = 0
-    /// True when an address-hashed key was in the nursery when it was hashed, so a minor GC can move it.
-    var youngAddressKeys = false
-    /// HeapCage GC counts when the address hashes were computed.
-    var minorGCs = 0
-    var majorGCs = 0
+/// and symbols hash by their cage offset, which the moving GC changes, so `collectionIndexRefresh`
+/// rebuilds the table after a GC that may have moved one of those keys.
+enum JSCollTables {
+    static func make(isSet: Bool) -> UnsafeMutablePointer<ChCollTable> {
+        let t = UnsafeMutablePointer<ChCollTable>.allocate(capacity: 1)
+        t.initialize(to: ChCollTable())
+        t.pointee.isSet = isSet ? 1 : 0
+        return t
+    }
 
-    static let emptySlot: UInt32 = 0
-    static let deletedSlot: UInt32 = .max
+    static func destroy(_ t: UnsafeMutablePointer<ChCollTable>) {
+        free(t.pointee.entries)
+        free(t.pointee.slots)
+        t.deinitialize(count: 1)
+        t.deallocate()
+    }
+
+    /// Grows the entries storage to hold at least `n` entries.
+    static func reserve(_ t: UnsafeMutablePointer<ChCollTable>, _ n: Int) {
+        let cap = Int(t.pointee.cap)
+        if n <= cap { return }
+        precondition(n < Int(UInt32.max) / 2, "Map or Set too large")
+        let newCap = max(8, n, cap * 2)
+        guard let p = realloc(t.pointee.entries, newCap * MemoryLayout<ChCollEntry>.stride) else {
+            fatalError("Map or Set storage allocation failed")
+        }
+        t.pointee.entries = p.assumingMemoryBound(to: ChCollEntry.self)
+        t.pointee.cap = UInt32(newCap)
+    }
+
+    /// Replaces the index slots with `count` empty slots (`count` is 0 or a power of two).
+    static func resetSlots(_ t: UnsafeMutablePointer<ChCollTable>, count: Int) {
+        free(t.pointee.slots)
+        t.pointee.slots = nil
+        t.pointee.slotCount = 0
+        if count > 0 {
+            guard let p = calloc(count, MemoryLayout<UInt32>.stride) else {
+                fatalError("Map or Set index allocation failed")
+            }
+            t.pointee.slots = p.assumingMemoryBound(to: UInt32.self)
+            t.pointee.slotCount = UInt32(count)
+        }
+        t.pointee.used = 0
+    }
 }
 
-/// A Map or Set backing with a `JSCollectionIndex` over its entries.
+/// A Map or Set entry as Swift sees it; `ChCollEntry` is the stored form.
+protocol JSCollEntryConvertible {
+    init(cEntry: ChCollEntry)
+    var cEntry: ChCollEntry { get }
+}
+
+extension JSMapEntry: JSCollEntryConvertible {
+    @inline(__always) init(cEntry e: ChCollEntry) {
+        self.init(key: JSValue(raw: e.key), value: JSValue(raw: e.value), alive: e.alive != 0, hash: e.hash, byAddress: e.byAddress != 0)
+    }
+    @inline(__always) var cEntry: ChCollEntry {
+        ChCollEntry(key: key.raw, value: value.raw, hash: hash, alive: alive ? 1 : 0, byAddress: byAddress ? 1 : 0, pad: 0)
+    }
+}
+
+extension JSSetEntry: JSCollEntryConvertible {
+    @inline(__always) init(cEntry e: ChCollEntry) {
+        self.init(value: JSValue(raw: e.key), alive: e.alive != 0, hash: e.hash, byAddress: e.byAddress != 0)
+    }
+    @inline(__always) var cEntry: ChCollEntry {
+        ChCollEntry(key: value.raw, value: JSValue.undefined.raw, hash: hash, alive: alive ? 1 : 0, byAddress: byAddress ? 1 : 0, pad: 0)
+    }
+}
+
+/// A live view of the entries of a `ChCollTable`. It has reference semantics: every read sees the
+/// current entries, including changes that the interpreter makes.
+struct JSCollEntries<Element: JSCollEntryConvertible>: RandomAccessCollection {
+    let table: UnsafeMutablePointer<ChCollTable>
+
+    @inline(__always) var startIndex: Int { 0 }
+    @inline(__always) var endIndex: Int { Int(table.pointee.count) }
+
+    subscript(position: Int) -> Element {
+        @inline(__always) get {
+            precondition(position >= 0 && position < Int(table.pointee.count), "Map or Set entry index out of range")
+            return Element(cEntry: table.pointee.entries[position])
+        }
+        @inline(__always) nonmutating set {
+            precondition(position >= 0 && position < Int(table.pointee.count), "Map or Set entry index out of range")
+            table.pointee.entries[position] = newValue.cEntry
+        }
+    }
+
+    func append(_ e: Element) {
+        let n = Int(table.pointee.count)
+        JSCollTables.reserve(table, n + 1)
+        table.pointee.entries[n] = e.cEntry
+        table.pointee.count = UInt32(n + 1)
+    }
+
+    func reserveCapacity(_ n: Int) {
+        JSCollTables.reserve(table, n)
+    }
+
+    func removeAll(keepingCapacity: Bool) {
+        table.pointee.count = 0
+        if !keepingCapacity {
+            free(table.pointee.entries)
+            table.pointee.entries = nil
+            table.pointee.cap = 0
+        }
+    }
+}
+
+/// A Map or Set backing with a `ChCollTable`.
 protocol JSIndexedCollection: AnyObject {
-    var index: JSCollectionIndex { get set }
-    var liveCount: Int { get set }
-    var entryCount: Int { get }
-    func entryKey(at i: Int) -> JSValue
-    func entryIsAlive(at i: Int) -> Bool
-    func entryHash(at i: Int) -> UInt32
-    func entryHashedByAddress(at i: Int) -> Bool
-    func setEntryHash(at i: Int, _ hash: UInt32)
+    var table: UnsafeMutablePointer<ChCollTable> { get }
 }
 
-extension JSMapBacking: JSIndexedCollection {
-    var entryCount: Int { entries.count }
-    @inline(__always) func entryKey(at i: Int) -> JSValue { entries[i].key }
-    @inline(__always) func entryIsAlive(at i: Int) -> Bool { entries[i].alive }
-    @inline(__always) func entryHash(at i: Int) -> UInt32 { entries[i].hash }
-    @inline(__always) func entryHashedByAddress(at i: Int) -> Bool { entries[i].byAddress }
-    @inline(__always) func setEntryHash(at i: Int, _ hash: UInt32) { entries[i].hash = hash }
+extension JSIndexedCollection {
+    @inline(__always) var liveCount: Int {
+        get { Int(table.pointee.liveCount) }
+        set { table.pointee.liveCount = UInt32(newValue) }
+    }
+    @inline(__always) func entryKey(at i: Int) -> JSValue { JSValue(raw: table.pointee.entries[i].key) }
+    @inline(__always) func entryHash(at i: Int) -> UInt32 { table.pointee.entries[i].hash }
+    @inline(__always) func entryHashedByAddress(at i: Int) -> Bool { table.pointee.entries[i].byAddress != 0 }
 }
 
-extension JSSetBacking: JSIndexedCollection {
-    var entryCount: Int { entries.count }
-    @inline(__always) func entryKey(at i: Int) -> JSValue { entries[i].value }
-    @inline(__always) func entryIsAlive(at i: Int) -> Bool { entries[i].alive }
-    @inline(__always) func entryHash(at i: Int) -> UInt32 { entries[i].hash }
-    @inline(__always) func entryHashedByAddress(at i: Int) -> Bool { entries[i].byAddress }
-    @inline(__always) func setEntryHash(at i: Int, _ hash: UInt32) { entries[i].hash = hash }
-}
+extension JSMapBacking: JSIndexedCollection {}
+extension JSSetBacking: JSIndexedCollection {}
 
 /// A key prepared for an index operation: normalized (-0 becomes +0) and hashed.
 struct JSCollectionKey {
@@ -100,43 +180,59 @@ extension JSVM {
         return JSCollectionKey(value: raw, hash: Self.collectionMix(raw.raw), byAddress: false)
     }
 
-    /// Rebuilds `b.index` when a GC since the last rebuild may have moved an address-hashed key.
+    /// The ChVmState.gcEpoch value for the current GC counts (see JSVM.syncToC).
+    @inline(__always)
+    var collectionGCEpoch: UInt32 {
+        UInt32(truncatingIfNeeded: heap.minorGCs &+ heap.majorGCs) &+ 1
+    }
+
+    /// Rebuilds the index of `b` when a GC since the last rebuild may have moved an address-hashed key.
     /// Call it before any other index operation, and again after anything that can allocate.
     @inline(__always)
     func collectionIndexRefresh<B: JSIndexedCollection>(_ b: B) {
-        let ix = b.index
-        if ix.addressKeys > 0 && (ix.majorGCs != heap.majorGCs || (ix.youngAddressKeys && ix.minorGCs != heap.minorGCs)) {
-            collectionIndexRebuild(b)
+        let t = b.table
+        if t.pointee.addressKeys > 0 {
+            if t.pointee.majorGCs != UInt32(truncatingIfNeeded: heap.majorGCs) ||
+                (t.pointee.youngAddressKeys != 0 && t.pointee.minorGCs != UInt32(truncatingIfNeeded: heap.minorGCs)) {
+                collectionIndexRebuild(b)
+            } else {
+                t.pointee.validEpoch = collectionGCEpoch
+            }
         }
     }
 
     /// Rebuilds the table from the live entries, with fresh address hashes.
     func collectionIndexRebuild<B: JSIndexedCollection>(_ b: B) {
+        let t = b.table
         var cap = 8
-        while cap < (b.liveCount + 1) * 2 { cap <<= 1 }
-        var slots = [UInt32](repeating: JSCollectionIndex.emptySlot, count: cap)
+        while cap < (Int(t.pointee.liveCount) + 1) * 2 { cap <<= 1 }
+        JSCollTables.resetSlots(t, count: cap)
+        let slots = t.pointee.slots!
         let mask = cap - 1
-        var addressKeys = 0
+        var addressKeys: UInt32 = 0
         var young = false
-        for pos in 0..<b.entryCount where b.entryIsAlive(at: pos) {
-            var h = b.entryHash(at: pos)
-            if b.entryHashedByAddress(at: pos) {
-                let k = b.entryKey(at: pos)
-                h = Self.collectionMix(k.raw)
-                b.setEntryHash(at: pos, h)
-                addressKeys += 1
-                if let p = k.asPtr, heap.isInNursery(p.raw) { young = true }
+        let n = Int(t.pointee.count)
+        if n > 0, let ents = t.pointee.entries {
+            for pos in 0..<n where ents[pos].alive != 0 {
+                var h = ents[pos].hash
+                if ents[pos].byAddress != 0 {
+                    let k = JSValue(raw: ents[pos].key)
+                    h = Self.collectionMix(k.raw)
+                    ents[pos].hash = h
+                    addressKeys += 1
+                    if let p = k.asPtr, heap.isInNursery(p.raw) { young = true }
+                }
+                var i = Int(h) & mask
+                while slots[i] != CH_COLL_EMPTY_SLOT { i = (i + 1) & mask }
+                slots[i] = UInt32(pos + 1)
             }
-            var i = Int(h) & mask
-            while slots[i] != JSCollectionIndex.emptySlot { i = (i + 1) & mask }
-            slots[i] = UInt32(pos + 1)
         }
-        b.index.slots = slots
-        b.index.used = b.liveCount
-        b.index.addressKeys = addressKeys
-        b.index.youngAddressKeys = young
-        b.index.minorGCs = heap.minorGCs
-        b.index.majorGCs = heap.majorGCs
+        t.pointee.used = t.pointee.liveCount
+        t.pointee.addressKeys = addressKeys
+        t.pointee.youngAddressKeys = young ? 1 : 0
+        t.pointee.minorGCs = UInt32(truncatingIfNeeded: heap.minorGCs)
+        t.pointee.majorGCs = UInt32(truncatingIfNeeded: heap.majorGCs)
+        t.pointee.validEpoch = collectionGCEpoch
     }
 
     @inline(__always)
@@ -152,16 +248,19 @@ extension JSVM {
     /// The position of the live entry whose key is SameValueZero-equal to `key`, or nil.
     @inline(__always)
     func collectionIndexFind<B: JSIndexedCollection>(_ b: B, _ key: JSCollectionKey) -> Int? {
-        let count = b.index.slots.count
+        let t = b.table
+        let count = Int(t.pointee.slotCount)
         if count == 0 { return nil }
+        let slots = t.pointee.slots!
+        let ents = t.pointee.entries!
         let mask = count - 1
         var i = Int(key.hash) & mask
         while true {
-            let s = b.index.slots[i]
-            if s == JSCollectionIndex.emptySlot { return nil }
-            if s != JSCollectionIndex.deletedSlot {
+            let s = slots[i]
+            if s == CH_COLL_EMPTY_SLOT { return nil }
+            if s != CH_COLL_DELETED_SLOT {
                 let pos = Int(s - 1)
-                if b.entryHash(at: pos) == key.hash && collectionKeysEqual(b.entryKey(at: pos), key.value) {
+                if ents[pos].hash == key.hash && collectionKeysEqual(JSValue(raw: ents[pos].key), key.value) {
                     return pos
                 }
             }
@@ -171,47 +270,52 @@ extension JSVM {
 
     /// Adds the entry at `pos` (already appended and alive, and not in the index) under `key`.
     func collectionIndexInsert<B: JSIndexedCollection>(_ b: B, position pos: Int, key: JSCollectionKey) {
+        let t = b.table
         if key.byAddress {
-            if b.index.addressKeys == 0 {
-                b.index.minorGCs = heap.minorGCs
-                b.index.majorGCs = heap.majorGCs
-                b.index.youngAddressKeys = false
+            if t.pointee.addressKeys == 0 {
+                t.pointee.minorGCs = UInt32(truncatingIfNeeded: heap.minorGCs)
+                t.pointee.majorGCs = UInt32(truncatingIfNeeded: heap.majorGCs)
+                t.pointee.youngAddressKeys = 0
+                t.pointee.validEpoch = collectionGCEpoch
             }
-            b.index.addressKeys += 1
-            if let p = key.value.asPtr, heap.isInNursery(p.raw) { b.index.youngAddressKeys = true }
+            t.pointee.addressKeys += 1
+            if let p = key.value.asPtr, heap.isInNursery(p.raw) { t.pointee.youngAddressKeys = 1 }
         }
-        let count = b.index.slots.count
-        if (b.index.used + 1) * 2 > count {
+        let count = Int(t.pointee.slotCount)
+        if (Int(t.pointee.used) + 1) * 2 > count {
             collectionIndexRebuild(b)
             return
         }
+        let slots = t.pointee.slots!
         let mask = count - 1
         var i = Int(key.hash) & mask
         while true {
-            let s = b.index.slots[i]
-            if s == JSCollectionIndex.emptySlot {
-                b.index.used += 1
+            let s = slots[i]
+            if s == CH_COLL_EMPTY_SLOT {
+                t.pointee.used += 1
                 break
             }
-            if s == JSCollectionIndex.deletedSlot { break }
+            if s == CH_COLL_DELETED_SLOT { break }
             i = (i + 1) & mask
         }
-        b.index.slots[i] = UInt32(pos + 1)
+        slots[i] = UInt32(pos + 1)
     }
 
     /// Removes the live entry at `pos` from the index (the caller marks the entry dead).
     func collectionIndexRemove<B: JSIndexedCollection>(_ b: B, position pos: Int) {
-        let count = b.index.slots.count
+        let t = b.table
+        let count = Int(t.pointee.slotCount)
         if count == 0 { return }
+        let slots = t.pointee.slots!
         let mask = count - 1
         let target = UInt32(pos + 1)
         var i = Int(b.entryHash(at: pos)) & mask
         while true {
-            let s = b.index.slots[i]
-            if s == JSCollectionIndex.emptySlot { return }
+            let s = slots[i]
+            if s == CH_COLL_EMPTY_SLOT { return }
             if s == target {
-                b.index.slots[i] = JSCollectionIndex.deletedSlot
-                if b.entryHashedByAddress(at: pos) { b.index.addressKeys -= 1 }
+                slots[i] = CH_COLL_DELETED_SLOT
+                if b.entryHashedByAddress(at: pos) { t.pointee.addressKeys -= 1 }
                 return
             }
             i = (i + 1) & mask
@@ -219,7 +323,13 @@ extension JSVM {
     }
 
     func collectionIndexClear<B: JSIndexedCollection>(_ b: B) {
-        b.index = JSCollectionIndex()
+        let t = b.table
+        JSCollTables.resetSlots(t, count: 0)
+        t.pointee.addressKeys = 0
+        t.pointee.youngAddressKeys = 0
+        t.pointee.minorGCs = 0
+        t.pointee.majorGCs = 0
+        t.pointee.validEpoch = 0
     }
 }
 

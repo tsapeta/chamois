@@ -364,6 +364,22 @@ typedef struct {
  * ch_interp_call_builtin reads an own data property of the plain-object [[Prototype]] of a plain-object
  * home object through the byValGet cache, which the Swift helper fills (JSVM.recordByValGet). */
 #define CH_NATIVE_FAST_SUPER_GET         47u
+/* String.prototype.split. ch_interp_call_builtin splits an ASCII string on a non-empty ASCII string
+ * separator with no limit (ch_interp_string_split in Dispatch.c). */
+#define CH_NATIVE_FAST_STR_SPLIT         48u
+/* Map.prototype.get / set / has and Set.prototype.has / add on plain Map and Set objects, through
+ * the ChCollTable of the receiver (ch_interp_coll_op in Dispatch.c). */
+#define CH_NATIVE_FAST_MAP_GET           49u
+#define CH_NATIVE_FAST_MAP_SET           50u
+#define CH_NATIVE_FAST_MAP_HAS           51u
+#define CH_NATIVE_FAST_SET_HAS           52u
+#define CH_NATIVE_FAST_SET_ADD           53u
+/* String.prototype.toUpperCase / toLowerCase on an ASCII string (ch_interp_string_case). */
+#define CH_NATIVE_FAST_STR_TO_UPPER      54u
+#define CH_NATIVE_FAST_STR_TO_LOWER      55u
+/* Array.prototype.reduce: ch_interp_call_native runs it with the iteration methods above
+ * (ch_interp_array_iter in Dispatch.c). */
+#define CH_NATIVE_FAST_ARRAY_REDUCE      56u
 
 /* Prototype getter/setter accessor descriptor for live Swift properties */
 typedef struct {
@@ -626,6 +642,52 @@ typedef struct {
 #define CH_AOT_ABI_VERSION      1u
 #define CH_AOT_MAX_DEPTH        256u
 #define CH_MAX_TRY_DEPTH        32u
+
+/* One Map or Set entry. key is the SameValueZero-normalized key (the element, for a Set) and value
+ * the Map value, as raw JSValues. Entries live outside the cage: the GC visits them as roots, so
+ * stores need no write barrier. A deleted entry stays dead in place (alive = 0, key and value
+ * undefined), so live iterators keep their positions. */
+typedef struct {
+    uint64_t key;
+    uint64_t value;
+    uint32_t hash;
+    uint8_t alive;
+    uint8_t byAddress; /* hash is the key's address (objects, functions, symbols) */
+    uint16_t pad;
+} ChCollEntry;
+
+/* The entries and hash index of a Map or Set (JSMapBacking / JSSetBacking own it). slots holds
+ * entry position + 1 per slot, CH_COLL_EMPTY_SLOT, or CH_COLL_DELETED_SLOT; slotCount is 0 or a power
+ * of two with at most half of the slots in use. Address hashes go stale when the GC moves their keys:
+ * validEpoch is the ChVmState.gcEpoch at which Swift last knew them to be current
+ * (JSVM.collectionIndexRefresh), and a reader that looks up an address key needs addressKeys == 0 or
+ * validEpoch == gcEpoch. Lookups of other keys do not depend on address hashes. */
+typedef struct {
+    ChCollEntry *entries;
+    uint32_t *slots;
+    uint32_t count;      /* entries in use, alive or dead */
+    uint32_t cap;        /* entries capacity */
+    uint32_t slotCount;
+    uint32_t used;       /* slots that are not empty (deleted slots too) */
+    uint32_t liveCount;
+    uint32_t addressKeys;
+    uint32_t youngAddressKeys;
+    uint32_t minorGCs;   /* HeapCage GC counts when Swift computed the address hashes */
+    uint32_t majorGCs;
+    uint32_t validEpoch;
+    uint32_t isSet;
+    uint32_t pad;
+} ChCollTable;
+
+#define CH_COLL_EMPTY_SLOT   0u
+#define CH_COLL_DELETED_SLOT 0xffffffffu
+#define CH_COLL_CACHE_SIZE   64u
+
+typedef struct {
+    uint32_t id;
+    uint32_t pad;
+    ChCollTable *table;
+} ChCollCacheEntry;
 
 typedef struct ChVmState ChVmState;
 typedef struct ChCallFrame ChCallFrame;
@@ -941,6 +1003,13 @@ struct ChVmState {
      * JSVM.visitRoots); the interpreter pushes frames for plain closures from it. */
     uint64_t *accessorFnVals;
     uint32_t accessorFnCount;
+    /* Map and Set tables (ChCollTable) by collection id: a direct-mapped cache (id & 63,
+     * CH_COLL_CACHE_SIZE entries) that JSVM fills when Swift looks up a backing, and that keeps the
+     * backing (and so its table) alive while the entry holds it. collShape is the shape of Map, Set,
+     * WeakMap, WeakSet, WeakRef, and FinalizationRegistry objects without other own properties
+     * (JSVM.collectionShape): inline slot 0 holds the collection id. 0 until JSVM installs them. */
+    ChCollCacheEntry *collCache;
+    uint32_t collShape;
 };
 
 
@@ -2330,8 +2399,63 @@ static inline int ch_new_cell_fast(ChVmState *vm, uint64_t initVal, uint64_t *ou
     return 1;
 }
 
+/* `s + n` and `n + s` for an inline string s and an integral number n of magnitude below 2^53:
+ * the digits of n are its ToString (every such integer is exact, so its shortest round-trip form
+ * is the integer itself, and -0 is "0"). The digits are ASCII, so the result keeps the ASCII flag
+ * of s. Returns 0 for other values; the caller then takes the generic slow path. */
+static __attribute__((noinline, unused)) int ch_concat_str_int(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
+    const int numLeft = ch_is_number(lhs);
+    const uint64_t sv = numLeft ? rhs : lhs;
+    const double d = ch_u64_to_f64(numLeft ? lhs : rhs);
+    if (!(d > -9007199254740992.0 && d < 9007199254740992.0)) return 0;
+    const int64_t iv = (int64_t)d;
+    if ((double)iv != d) return 0;
+    uint8_t *cage = vm->cageBase;
+    const uint32_t soff = ch_as_ptr(sv);
+    if (soff == 0) return 0;
+    ChCellHeader sh;
+    memcpy(&sh, cage + soff, sizeof(sh));
+    if (sh.kind != CH_CELL_STRING_INLINE) return 0;
+    uint8_t num[20];
+    uint32_t pos = sizeof(num);
+    uint64_t u = iv < 0 ? (uint64_t)0 - (uint64_t)iv : (uint64_t)iv;
+    do {
+        num[--pos] = (uint8_t)('0' + (u % 10u));
+        u /= 10u;
+    } while (u != 0);
+    if (iv < 0) num[--pos] = '-';
+    const uint32_t nlen = (uint32_t)sizeof(num) - pos;
+    const uint32_t slen = sh.extra;
+    const uint32_t totalLen = slen + nlen;
+    if (__builtin_expect(totalLen > 256u, 0)) return 0;
+    const uint32_t sz = (uint32_t)(((sizeof(ChStringInlineCell) + (size_t)totalLen) + 7u) & ~7u);
+    const uint32_t off = vm->nurseryPtr;
+    const uint32_t next = off + sz;
+    if (__builtin_expect(next > vm->nurseryEnd || next < off, 0)) return 0;
+    vm->nurseryPtr = next;
+    ChStringInlineCell hdr = { { CH_CELL_STRING_INLINE, (uint8_t)(sh.flags & CH_FLAG_ASCII), 0, totalLen }, 0, 0 };
+    memcpy(cage + off, &hdr, sizeof(hdr));
+    uint8_t *body = cage + off + sizeof(ChStringInlineCell);
+    const uint8_t *ssrc = cage + soff + sizeof(ChStringInlineCell);
+    if (numLeft) {
+        memcpy(body, num + pos, nlen);
+        if (slen > 0) memcpy(body + nlen, ssrc, slen);
+    } else {
+        if (slen > 0) memcpy(body, ssrc, slen);
+        memcpy(body + slen, num + pos, nlen);
+    }
+    *outVal = CH_PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
 static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
-    if (__builtin_expect(vm->gcStress != 0 || !ch_is_string(lhs) || !ch_is_string(rhs), 0)) return 0;
+    if (__builtin_expect(vm->gcStress != 0, 0)) return 0;
+    if (__builtin_expect(!ch_is_string(lhs) || !ch_is_string(rhs), 0)) {
+        if ((ch_is_string(lhs) && ch_is_number(rhs)) || (ch_is_number(lhs) && ch_is_string(rhs))) {
+            return ch_concat_str_int(vm, lhs, rhs, outVal);
+        }
+        return 0;
+    }
     uint8_t *cage = vm->cageBase;
     uint32_t loff = ch_as_ptr(lhs), roff = ch_as_ptr(rhs);
     if (loff == 0 || roff == 0) return 0;
