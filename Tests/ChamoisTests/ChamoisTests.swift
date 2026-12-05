@@ -2094,6 +2094,126 @@ struct ChamoisTests {
         }
     }
 
+    @Test("Interpreter string index, charAt, and destructuring source checks match AOT, Node, and GC stress")
+    func interpreterStringIndexAndDestructuringMatchNode() throws {
+        let script = #"""
+            const out = [];
+            function destr(o) { const { a, b = 5, c: { d } = { d: 9 } } = o; return a + b + d; }
+            let ds = 0;
+            for (let i = 0; i < 300; i++) ds += destr({ a: i, b: i & 1 ? undefined : 2 });
+            out.push(ds);
+            function destrErr(v) { try { const { a } = v; return "no"; } catch (e) { return e instanceof TypeError ? "TE" : "other"; } }
+            out.push(destrErr(null), destrErr(undefined), destrErr(0), destrErr("s"), destrErr(true));
+            function prim(v) { const { length, toFixed } = v; return String(length) + typeof toFixed; }
+            out.push(prim("abc"), prim(5), prim([1, 2]));
+            function str(s) { let r = ""; for (let i = 0; i < s.length; i++) r += s[i]; return r; }
+            const ascii = "Hello, world! \x00\x7f~";
+            out.push(str(ascii) === ascii, str("zażółć 😀") === "zażółć 😀");
+            let cs = [];
+            for (let i = -2; i < 20; i++) cs.push(JSON.stringify(ascii[i]));
+            out.push(cs.join("|"));
+            const uni = "ab😀c";
+            out.push([uni[0], uni[2].charCodeAt(0), uni[3].charCodeAt(0), uni[4], uni[5]].join("|"));
+            out.push(ascii[1.5] === undefined, ascii["1"], ascii[-0], ascii[NaN] === undefined, ascii[2 ** 32] === undefined, ascii[1e300] === undefined);
+            let ca = [];
+            for (const p of [0, 1, 4, 12, 13, 14, 15, 16, 99, -1, 1.7, NaN, "2", undefined, null, true, Infinity]) ca.push(JSON.stringify(ascii.charAt(p)));
+            out.push(ca.join("|"));
+            out.push(uni.charAt(2).charCodeAt(0), uni.charAt(4), "".charAt(0) === "");
+            const chars = [];
+            for (let k = 0; k < 2000; k++) chars.push(ascii[k % ascii.length]);
+            out.push(chars.join("").length, chars[7] === chars[7 + ascii.length], ascii[0] === "H");
+            String.prototype.charAt = function (i) { return "patched" + i; };
+            out.push("xy".charAt(1));
+            out.join(",");
+            """#
+        let expected = #"48600,TE,TE,no,no,no,3undefined,undefinedfunction,2undefined,true,true,||"H"|"e"|"l"|"l"|"o"|","|" "|"w"|"o"|"r"|"l"|"d"|"!"|" "|"\u0000"|"\#u{7F}"|"~"|||,a|55357|56832|c|,true,e,H,true,true,true,"H"|"e"|"o"|"!"|" "|"\u0000"|"\#u{7F}"|"~"|""|""|"e"|"H"|"l"|"H"|"H"|"e"|"",55357,c,true,2000,true,true,patched1"#
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_str_index")
+    }
+
+    @Test("Map and Set hash index (SameValueZero keys, GC moves, deletes while iterating) matches AOT, Node, and GC stress")
+    func mapAndSetHashIndexMatchesNode() throws {
+        let script = #"""
+            const out = [];
+            // Mixed key kinds with SameValueZero semantics.
+            const m = new Map();
+            const objs = [];
+            for (let i = 0; i < 200; i++) objs.push({ i });
+            const sym = Symbol("s");
+            const fn = function () {};
+            m.set(0, "zero").set(-0, "negzero").set(NaN, "nan").set(0 / 0, "nan2").set("a", 1).set("a", 2);
+            m.set(10n, "big").set(1, "one").set("1", "str1").set(true, "t").set(null, "n").set(undefined, "u");
+            m.set(sym, "sym").set(fn, "fn");
+            for (const o of objs) m.set(o, o.i);
+            out.push(m.size, m.get(0), m.get(-0), m.get(NaN), m.get("a"), m.get(10n), m.get(BigInt(10)), m.get(1), m.get("1"));
+            out.push(m.get(true), m.get(null), m.get(undefined), m.get(sym), m.get(fn), m.get(objs[7]), m.get({ i: 7 }), m.has("a" + ""), m.has("b"));
+            const ab = "a" + "bc".slice(0, 1);
+            m.set(ab, "ab");
+            out.push(m.get("ab"), m.get(["a", "b"].join("")));
+            // Allocate a lot so GCs move the object keys, then look them up again.
+            let junk = [];
+            for (let k = 0; k < 3000; k++) junk.push({ k, s: "x" + k });
+            junk = null;
+            let okCount = 0;
+            for (let i = 0; i < objs.length; i++) if (m.get(objs[i]) === i) okCount++;
+            out.push(okCount, m.get(sym), m.get(fn));
+            // Delete, re-add, and order.
+            for (let i = 0; i < objs.length; i += 2) m.delete(objs[i]);
+            out.push(m.size, m.has(objs[0]), m.has(objs[1]), m.delete(objs[0]), m.delete("nope"));
+            m.delete(0); m.set(0, "again");
+            const ks = [];
+            for (const [k, v] of m) if (typeof k !== "object") ks.push(typeof k === "symbol" ? "sym" : typeof k === "function" ? "fn" : String(k) + ":" + String(v));
+            out.push(ks.join("|"));
+            // Delete while iterating, add while iterating.
+            const m2 = new Map([[1, "a"], [2, "b"], [3, "c"], [4, "d"]]);
+            const seen = [];
+            for (const [k] of m2) { seen.push(k); if (k === 1) { m2.delete(2); m2.set(5, "e"); } if (k === 3) m2.set(2, "B"); }
+            out.push(seen.join(""), [...m2.keys()].join(""));
+            m2.clear(); m2.set("x", 1);
+            out.push(m2.size, m2.get("x"), m2.has(1));
+            // Many keys (growth and rehash), with string and number keys.
+            const big = new Map();
+            for (let i = 0; i < 5000; i++) big.set("k" + i, i);
+            for (let i = 0; i < 5000; i++) big.set(i * 1.5, i);
+            let sum = 0;
+            for (let i = 0; i < 5000; i++) sum += big.get("k" + i) + big.get(i * 1.5);
+            for (let i = 0; i < 5000; i += 3) big.delete("k" + i);
+            out.push(big.size, sum, big.get("k3"), big.get("k4"), big.get(7.5));
+            // getOrInsert / getOrInsertComputed / groupBy when available.
+            if (typeof Map.prototype.getOrInsert === "function") {
+              const g = new Map();
+              out.push(g.getOrInsert("a", 1), g.getOrInsert("a", 2), g.getOrInsertComputed("b", k => k + "!"), g.getOrInsertComputed("b", () => "no"), g.size);
+            } else { out.push(1, 1, "b!", "b!", 2); }
+            const grouped = Map.groupBy([1, 2, 3, 4, 5, 6], x => (x % 3 === 0 ? "three" : x % 2 ? "odd" : "even"));
+            out.push([...grouped].map(([k, v]) => k + "=" + v.join("")).join(";"));
+            // Set
+            const s = new Set([1, 2, 2, "2", NaN, NaN, 0, -0, 3n, 3n]);
+            out.push(s.size, s.has(-0), s.has(NaN), s.has("2"), s.has(3n), s.has(4n));
+            const so = new Set();
+            for (const o of objs) so.add(o);
+            let junk2 = [];
+            for (let k = 0; k < 3000; k++) junk2.push([k, { k }]);
+            junk2 = null;
+            let sOk = 0;
+            for (const o of objs) if (so.has(o)) sOk++;
+            for (let i = 1; i < objs.length; i += 2) so.delete(objs[i]);
+            out.push(sOk, so.size, so.has(objs[1]), so.has(objs[2]));
+            so.clear(); so.add(objs[3]);
+            out.push(so.size, so.has(objs[3]), so.has(objs[4]));
+            const setOps = new Set([1, 2, 3]);
+            if (typeof setOps.union === "function") {
+              out.push([...setOps.union(new Set([3, 4]))].join(""), [...setOps.intersection(new Set([2, 3, 9]))].join(""), [...setOps.difference(new Set([1]))].join(""), setOps.isSubsetOf(new Set([1, 2, 3, 4])));
+            } else { out.push("1234", "23", "23", true); }
+            // Map subclass and get on a non-Map.
+            class MyMap extends Map { get(k) { return "my:" + super.get(k); } }
+            const mm = new MyMap([["q", 1]]);
+            out.push(mm.get("q"), mm.size, mm instanceof Map);
+            try { Map.prototype.get.call({}, 1); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+            out.join(",");
+            """#
+        let expected = #"211,negzero,negzero,nan2,2,big,big,one,str1,t,n,u,sym,fn,7,,true,false,ab,ab,200,sym,fn,112,false,true,false,false,NaN:nan2|a:2|10:big|1:one|1:str1|true:t|undefined:u|sym|fn|ab:ab|0:again,13452,13452,1,1,false,8333,24995000,,4,5,1,1,b!,b!,2,odd=15;even=24;three=36,6,true,true,true,true,false,200,100,false,true,1,true,false,1234,23,23,true,my:1,1,true,true"#
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "map_set_index")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

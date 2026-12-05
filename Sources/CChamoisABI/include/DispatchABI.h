@@ -321,6 +321,8 @@ typedef struct {
 #define CH_NATIVE_FAST_REFLECT_APPLY     21u /* Reflect.apply */
 #define CH_NATIVE_FAST_OBJECT_ASSIGN     22u /* Object.assign (and object literal spread) */
 #define CH_NATIVE_FAST_OBJECT_KEYS       23u /* Object.keys */
+#define CH_NATIVE_FAST_REQUIRE_OBJ       24u /* the compiler's __ch_require_obj helper (destructuring) */
+#define CH_NATIVE_FAST_STR_CHAR_AT       25u /* String.prototype.charAt */
 
 /* Prototype getter/setter accessor descriptor for live Swift properties */
 typedef struct {
@@ -799,7 +801,12 @@ struct ChVmState {
     uint32_t pristineArrayIterProtoNextSlot;
     ChAssignShapeEntry assignShapes[CH_ASSIGN_SHAPE_CACHE_SIZE];
     ChObjectKeysCacheEntry objectKeysCache[CH_ASSIGN_SHAPE_CACHE_SIZE];
+    /* The one-character strings "\x00" ..< "\x7f" in old gen, indexed by code unit, for `str[i]`
+     * and String.prototype.charAt on ASCII strings. Swift owns the buffer (JSVM.asciiCharStrings),
+     * roots its values in visitRoots, and fills it before any script runs; NULL until then. */
+    uint64_t *asciiCharStrings;
 };
+
 
 /* The cached for-in key array of objVal, if forInCache has a valid entry for it. Used by the
  * interpreter's C builtin and by the Swift __ch_for_in_keys. */
@@ -1649,6 +1656,38 @@ static inline int ch_byval_pack_key(const uint8_t *cage, uint64_t keyVal, uint64
     *outLen = len;
     uint32_t h = (uint32_t)((lo ^ (lo >> 32) ^ hi ^ (hi >> 32)) * 2654435761u) ^ (shapeId * 2246822519u) ^ len;
     *outIdx = (h ^ (h >> 16)) & CH_BYVAL_CACHE_MASK;
+    return 1;
+}
+
+/* The code unit at index `key` of the ASCII string `str`, as a cached one-character string (see
+ * ChVmState.asciiCharStrings). Returns 0, with nothing written, for any other case: non-ASCII or
+ * rope strings, a key that is not an integral Number in range, or no table yet. */
+static inline int ch_ascii_string_index(const ChVmState *vm, uint64_t str, uint64_t key, uint64_t *out) {
+    if ((str & CH_PTAG_MASK) != CH_PTAG_STRING || vm->asciiCharStrings == NULL || !ch_is_number(key)) return 0;
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t off = (uint32_t)str;
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if ((hdr.flags & CH_FLAG_ASCII) == 0) return 0;
+    const double d = ch_u64_to_f64(key);
+    if (!(d >= 0.0 && d < (double)hdr.extra)) return 0;
+    const uint32_t idx = (uint32_t)d;
+    if ((double)idx != d) return 0;
+    const uint8_t *bytes;
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        bytes = cage + off + sizeof(ChStringInlineCell);
+    } else if (hdr.kind == CH_CELL_STRING_EXT) {
+        memcpy(&bytes, cage + off + offsetof(ChStringExternalCell, ptr), sizeof(bytes));
+        if (bytes == NULL) return 0;
+    } else {
+        return 0;
+    }
+    const uint8_t c = bytes[idx];
+    if (c >= 128u) return 0;
+    const uint64_t v = vm->asciiCharStrings[c];
+    if (v == 0) return 0;
+    *out = v;
     return 1;
 }
 

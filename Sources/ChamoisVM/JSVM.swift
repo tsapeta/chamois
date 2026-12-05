@@ -263,6 +263,9 @@ public final class JSVM: GCRootVisitor {
     var freeJsiHostFunctionIds: [UInt32] = []
     private var jsiHostFnCtxCap: Int = 64
     private var jsiHostFnCtxBuf: UnsafeMutablePointer<UnsafeMutableRawPointer?>
+    /// ChVmState.asciiCharStrings: the one-character strings for code units 0 ..< 128 (old gen,
+    /// rooted in visitRoots), or 0 before they exist.
+    private let asciiCharStringsBuf: UnsafeMutablePointer<UInt64>
     var weakObjectSlots: ContiguousArray<WeakObjectSlot> = []
     var freeWeakObjectSlots: ContiguousArray<UInt32> = []
     var activeWeakObjectCount: Int = 0 {
@@ -272,6 +275,7 @@ public final class JSVM: GCRootVisitor {
     // ES6 Collections backing tables (Map, Set, WeakMap, WeakSet) — GC-tracked & ephemeron-safe
     var mapBackings: [UInt32: JSMapBacking] = [:] {
         didSet {
+            for i in mapBackingCache.indices { mapBackingCache[i] = (0, nil) }
             if !mapBackings.isEmpty {
                 heap.hasActiveEphemerons = true
                 heap.hasActiveWeakRefs = true
@@ -280,11 +284,38 @@ public final class JSVM: GCRootVisitor {
     }
     var setBackings: [UInt32: JSSetBacking] = [:] {
         didSet {
+            for i in setBackingCache.indices { setBackingCache[i] = (0, nil) }
             if !setBackings.isEmpty {
                 heap.hasActiveEphemerons = true
                 heap.hasActiveWeakRefs = true
             }
         }
+    }
+    /// Direct-mapped caches of mapBackings / setBackings lookups (collection id & 7), cleared on
+    /// every change of the dictionary. Collection ids start at 1, so id 0 marks an empty entry.
+    private var mapBackingCache = ContiguousArray<(UInt32, JSMapBacking?)>(repeating: (0, nil), count: 8)
+    private var setBackingCache = ContiguousArray<(UInt32, JSSetBacking?)>(repeating: (0, nil), count: 8)
+
+    /// mapBackings[id] through a small cache (Swift dictionary lookups dominate Map method calls).
+    @inline(__always)
+    func mapBacking(_ id: UInt32) -> JSMapBacking? {
+        let slot = Int(id & 7)
+        let e = mapBackingCache[slot]
+        if e.0 == id, let b = e.1 { return b }
+        guard let b = mapBackings[id] else { return nil }
+        mapBackingCache[slot] = (id, b)
+        return b
+    }
+
+    /// setBackings[id] through a small cache (see mapBacking).
+    @inline(__always)
+    func setBacking(_ id: UInt32) -> JSSetBacking? {
+        let slot = Int(id & 7)
+        let e = setBackingCache[slot]
+        if e.0 == id, let b = e.1 { return b }
+        guard let b = setBackings[id] else { return nil }
+        setBackingCache[slot] = (id, b)
+        return b
     }
     var weakMapBackings: [UInt32: JSWeakMapBacking] = [:] {
         didSet {
@@ -351,6 +382,13 @@ public final class JSVM: GCRootVisitor {
     var moduleImportMetas: [String: JSValue] = [:]
     var moduleNamespaceCache: [String: JSValue] = [:]
     var nextCollectionId: UInt32 = 1
+    /// Atom of the hidden collection-id property of Map and Set objects (JSVM.collectionIdAtomName), or .max until interned.
+    var collectionIdAtomCached: UInt32 = .max
+    /// Shape of a Map or Set object with only its collection id (slot 0), or 0 before the builtins exist.
+    var collectionShape: UInt32 = 0
+    /// The last other shape seen by collectionIdOf with its collection-id slot (shapes never change),
+    /// or shape .max. Map objects built by `new Map` and subclass instances have such shapes.
+    var collectionSlotCache: (shape: UInt32, slot: UInt16) = (.max, 0)
     var externalMemoryPressureBytes: Int = 0
     /// Lazy expando objects for `CH_CELL_ARRAY` cells with custom properties, accessors, or sparse huge indices.
     /// Keyed by `arrayPtr.raw`, GC-traced as ephemerons and pruned/re-keyed on GC compaction.
@@ -510,6 +548,8 @@ public final class JSVM: GCRootVisitor {
         self.hostPtrBuf.initialize(repeating: nil, count: hostPtrCap)
         self.jsiHostFnCtxBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: jsiHostFnCtxCap)
         self.jsiHostFnCtxBuf.initialize(repeating: nil, count: jsiHostFnCtxCap)
+        self.asciiCharStringsBuf = UnsafeMutablePointer<UInt64>.allocate(capacity: 128)
+        self.asciiCharStringsBuf.initialize(repeating: 0, count: 128)
         self.jsiHostObjCtxBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: jsiHostObjCtxCap)
         self.jsiHostObjCtxBuf.initialize(repeating: nil, count: jsiHostObjCtxCap)
         self.fastGetterBuf = UnsafeMutablePointer<ChFastGetterFn?>.allocate(capacity: fastGetterCap)
@@ -693,6 +733,13 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.typeofFunction = try allocString("function", oldGen: true).raw
             self.statePtr.pointee.typeofSymbol = try allocString("symbol", oldGen: true).raw
             self.statePtr.pointee.typeofBigInt = try allocString("bigint", oldGen: true).raw
+            for c in 0..<128 {
+                var b = UInt8(c)
+                self.asciiCharStringsBuf[c] = try withUnsafePointer(to: &b) { ptr in
+                    try allocStringInline(bytes: UnsafeBufferPointer(start: ptr, count: 1), oldGen: true).raw
+                }
+            }
+            self.statePtr.pointee.asciiCharStrings = self.asciiCharStringsBuf
             try installBuiltins()
             if !self.arrayProto.isNull && !self.objectProto.isNull {
                 self.statePtr.pointee.pristineArrayProtoShape = self.heap.rawPtr(self.arrayProto).load(as: ChCellHeader.self).extra
@@ -757,6 +804,7 @@ public final class JSVM: GCRootVisitor {
         hostPtrBuf.deallocate()
         jsiHostFnCtxBuf.deallocate()
         jsiHostObjCtxBuf.deallocate()
+        asciiCharStringsBuf.deallocate()
         fastGetterBuf.deallocate()
         fastSetterBuf.deallocate()
         funcMetaPtr.deallocate()
@@ -1264,6 +1312,9 @@ public final class JSVM: GCRootVisitor {
             s = JSValue(raw: statePtr.pointee.typeofFunction); visitValue(&s); statePtr.pointee.typeofFunction = s.raw
             s = JSValue(raw: statePtr.pointee.typeofSymbol); visitValue(&s); statePtr.pointee.typeofSymbol = s.raw
             s = JSValue(raw: statePtr.pointee.typeofBigInt); visitValue(&s); statePtr.pointee.typeofBigInt = s.raw
+            for c in 0..<128 where asciiCharStringsBuf[c] != 0 {
+                s = JSValue(raw: asciiCharStringsBuf[c]); visitValue(&s); asciiCharStringsBuf[c] = s.raw
+            }
         }
 
         // 4. Module string caches (always allocated in oldGen)
@@ -6137,6 +6188,26 @@ public final class JSVM: GCRootVisitor {
 
     /// Tags a builtin native function with a `CH_NATIVE_FAST_*` kind (`ChNativeFnCell` header.aux), so
     /// the interpreter runs its C version (`ch_interp_call_builtin`) for arguments that need no conversion.
+    /// The cached one-character string for an ASCII code unit (ChVmState.asciiCharStrings), or nil.
+    func asciiCharString(_ c: UInt8) -> JSValue? {
+        guard c < 128 else { return nil }
+        let raw = asciiCharStringsBuf[Int(c)]
+        return raw != 0 ? JSValue(raw: raw) : nil
+    }
+
+    /// `str[index]` for a string `str`: the code unit at `index` as a one-character string, or nil
+    /// when `index` is out of range. ASCII strings read one byte and allocate nothing.
+    func stringCodeUnitString(_ str: JSValue, index: Int) throws -> JSValue? {
+        guard index >= 0 else { return nil }
+        if isAsciiString(str), let bytes = readStringBytes(str) {
+            guard index < bytes.count else { return nil }
+            if let c = asciiCharString(bytes[index]) { return c }
+        }
+        let units = readStringUTF16(str)
+        guard index < units.count else { return nil }
+        return try allocStringFromUTF16Slice(units, start: index, end: index + 1)
+    }
+
     func setNativeFastKind(_ fn: JSValue, _ kind: UInt32) {
         guard fn.isObject, let p = fn.asPtr, !p.isNull else { return }
         let hdr = heap.rawPtr(p).assumingMemoryBound(to: ChCellHeader.self)

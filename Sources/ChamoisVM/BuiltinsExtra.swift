@@ -449,20 +449,20 @@ extension JSVM {
         }
 
         // Fast path for native ES6 Set with unmodified [Symbol.iterator] (used by Array.from(set))
-        if let sid = collectionIdOf(tempRoot(at: mark)), let sb = setBackings[sid] {
+        if let sid = collectionIdOf(tempRoot(at: mark)), let sb = setBacking(sid) {
             let iterFn = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom(JSVM.symIterator))
             let defaultIter = getProperty(.object(setProto), atomId: internAtom(JSVM.symIterator))
             if iterFn.isUndefined || iterFn == defaultIter {
                 let count = sb.liveCount
                 let out = try allocArray(capacity: count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
                 let outIdx = pushTempRoot(out)
-                if count > 0, let curSb = setBackings[sid] {
+                if count > 0, let curSb = setBacking(sid) {
                     // Bulk-pack live entries directly into the pre-allocated ChSmallValueArrayCell
                     syncFromC()
                     var writeIdx = 0
                     for i in 0..<curSb.entries.count {
                         // Reload backing in case GC relocated entries
-                        guard let liveSb = setBackings[sid], i < liveSb.entries.count else { break }
+                        guard let liveSb = setBacking(sid), i < liveSb.entries.count else { break }
                         let e = liveSb.entries[i]
                         if !e.alive { continue }
                         let sv = try heap.packSmallValue(e.value, roots: self)
@@ -1128,7 +1128,7 @@ extension JSVM {
                    vm.heap.rawPtr(vm.setIterProto).load(as: ChCellHeader.self).extra == vm.defaultSetIterProtoShape,
                    vm.getProperty(.object(vm.setIterProto), atomId: vm.internAtom("next")) == vm.defaultSetIterNextFn,
                    let setId = vm.collectionIdOf(vm.tempRoot(at: itemsIdx)),
-                   let initBacking = vm.setBackings[setId] {
+                   let initBacking = vm.setBacking(setId) {
                     let liveCount = initBacking.liveCount
                     let aVal = try vm.allocArray(capacity: max(liveCount, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
                     let aIdx = vm.pushTempRoot(aVal)
@@ -1136,7 +1136,7 @@ extension JSVM {
                         vm.syncFromC()
                         var idx = 0
                         var outIdx: UInt32 = 0
-                        while let b = vm.setBackings[setId], idx < b.entries.count {
+                        while let b = vm.setBacking(setId), idx < b.entries.count {
                             let e = b.entries[idx]
                             idx += 1
                             if !e.alive { continue }

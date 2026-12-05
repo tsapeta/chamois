@@ -1875,6 +1875,7 @@ extension JSVM {
                 let idx = idxD.isNaN ? 0 : safeBoundedInt(idxD, min: -1, max: bytes.count)
                 guard idx >= 0 && idx < bytes.count else { return try vm.allocString("") }
                 var b = bytes[idx]
+                if let c = vm.asciiCharString(b) { return c }
                 return try withUnsafePointer(to: &b) { ptr in
                     try vm.allocStringInline(bytes: UnsafeBufferPointer(start: ptr, count: 1))
                 }
@@ -1888,6 +1889,7 @@ extension JSVM {
                 try vm.allocStringFromUTF16(ptr, count: 1)
             }
         }, name: "charAt", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("charAt")), CH_NATIVE_FAST_STR_CHAR_AT)
         try defineBuiltin(strProtoVal, name: "slice", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.slice called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
@@ -3001,6 +3003,7 @@ extension JSVM {
             }
             return v
         })
+        setNativeFastKind(getGlobal("__ch_require_obj"), CH_NATIVE_FAST_REQUIRE_OBJ)
         try setGlobal("__ch_to_prop_key", try registerNativeFunction { vm, _, args in
             let v = args.first ?? .undefined
             if vm.isSymbolValue(v) { return v }

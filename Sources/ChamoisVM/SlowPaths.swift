@@ -284,14 +284,11 @@ extension JSVM {
                     return CH_DISPATCH_OK
                 }
                 if let keyStr = vm.readString(key) {
-                    if obj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr {
-                        let units = vm.readStringUTF16(obj)
-                        if idx < units.count {
-                            let ch = try vm.allocStringFromUTF16Slice(units, start: idx, end: idx + 1)
-                            vm.syncToC()
-                            outVal!.pointee = ch.raw
-                            return CH_DISPATCH_OK
-                        }
+                    if obj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr,
+                       let ch = try vm.stringCodeUnitString(obj, index: idx) {
+                        vm.syncToC()
+                        outVal!.pointee = ch.raw
+                        return CH_DISPATCH_OK
                     }
                     let atom = vm.internAtom(keyStr)
                     vm.recordByValGet(obj: obj, key: key, atomId: atom)
@@ -313,15 +310,11 @@ extension JSVM {
                         return CH_DISPATCH_OK
                     }
                 }
-                if obj.isString, let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n {
-                    let units = vm.readStringUTF16(obj)
-                    let i = Int(n)
-                    if i < units.count {
-                        let ch = try vm.allocStringFromUTF16Slice(units, start: i, end: i + 1)
-                        vm.syncToC()
-                        outVal!.pointee = ch.raw
-                        return CH_DISPATCH_OK
-                    }
+                if obj.isString, let n = key.asNumber, n.isFinite, n >= 0, n < 4294967296.0, trunc(n) == n,
+                   let ch = try vm.stringCodeUnitString(obj, index: Int(n)) {
+                    vm.syncToC()
+                    outVal!.pointee = ch.raw
+                    return CH_DISPATCH_OK
                 }
                 let mark = vm.tempRoots.count
                 let objIdx = vm.pushTempRoot(obj)
@@ -330,14 +323,11 @@ extension JSVM {
                 let atom = try vm.toPropertyAtom(vm.tempRoot(at: keyIdx))
                 let curObj = vm.tempRoot(at: objIdx)
                 let keyStr = vm.atomName(atom)
-                if curObj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr {
-                    let units = vm.readStringUTF16(curObj)
-                    if idx < units.count {
-                        let ch = try vm.allocStringFromUTF16Slice(units, start: idx, end: idx + 1)
-                        vm.syncToC()
-                        outVal!.pointee = ch.raw
-                        return CH_DISPATCH_OK
-                    }
+                if curObj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr,
+                   let ch = try vm.stringCodeUnitString(curObj, index: idx) {
+                    vm.syncToC()
+                    outVal!.pointee = ch.raw
+                    return CH_DISPATCH_OK
                 }
                 let val = try vm.getPropertyThrowing(curObj, atomId: atom)
                 vm.syncToC()

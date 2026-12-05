@@ -2873,6 +2873,26 @@ public final class JSCompiler {
         return r
     }
 
+    /// Destructuring's RequireObjectCoercible(value): calls the throwing __ch_require_obj helper only
+    /// when the value is null or undefined (`value == null`), then copies the value into `dst`.
+    private func emitRequireObjectCoercible(valueReg: UInt8, into dst: UInt8?, fb: FuncBuilder) throws {
+        let saved = fb.nextReg
+        let nullReg = try fb.allocReg()
+        let cmpReg = try fb.allocReg()
+        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: nullReg, b: 1))
+        fb.emit(Insn.abc(CH_OP_EQ, a: cmpReg, b: valueReg, c: nullReg))
+        let jOk = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: cmpReg, sbx: 0))
+        let reqBase = try fb.allocContiguous(2)
+        try emitExpr(.identifier("__ch_require_obj"), into: reqBase, fb: fb)
+        fb.emit(Insn.abc(CH_OP_MOVE, a: reqBase &+ 1, b: valueReg))
+        fb.emit(Insn.abc(CH_OP_CALL, a: cmpReg, b: reqBase, c: 1))
+        fb.patchJump(at: jOk, target: fb.code.count)
+        if let dst, dst != valueReg {
+            fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: valueReg))
+        }
+        fb.nextReg = saved
+    }
+
     private func emitToPropKey(from rawReg: UInt8, expr: Expr, into keyReg: UInt8, fb: FuncBuilder, requireObjReg: UInt8? = nil) throws {
         switch expr {
         case .number, .string:
@@ -2880,12 +2900,7 @@ public final class JSCompiler {
         default:
             let saved = fb.nextReg
             if let reqObj = requireObjReg {
-                let reqBase = try fb.allocContiguous(2)
-                try emitExpr(.identifier("__ch_require_obj"), into: reqBase, fb: fb)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: reqBase &+ 1, b: reqObj))
-                let reqTmp = try fb.allocReg()
-                fb.emit(Insn.abc(CH_OP_CALL, a: reqTmp, b: reqBase, c: 1))
-                fb.nextReg = saved
+                try emitRequireObjectCoercible(valueReg: reqObj, into: nil, fb: fb)
             }
             let base = try fb.allocContiguous(2)
             try emitExpr(.identifier("__ch_to_prop_key"), into: base, fb: fb)
@@ -3197,6 +3212,12 @@ public final class JSCompiler {
                     fb.nextReg = savedReg
                 }
             }
+
+        case .call(.identifier("__ch_require_obj"), let args) where args.count == 1 && fb.lookupLocal("__ch_require_obj") == nil:
+            // Pattern desugaring (Parser): the helper only throws, so test `value == null` inline.
+            try emitExpr(args[0], into: dst, fb: fb)
+            try emitRequireObjectCoercible(valueReg: dst, into: nil, fb: fb)
+            fb.nextReg = savedReg
 
         case .call(let callee, let args):
             try emitCallExpr(callee: callee, args: args, into: dst, fb: fb, savedReg: savedReg)
@@ -5009,10 +5030,7 @@ public final class JSCompiler {
             fb.patchJump(at: jSkipCloseNorm, target: fb.code.count)
         case .object(let entries):
             let srcReg = try fb.allocReg()
-            let reqBase = try fb.allocContiguous(2)
-            try emitExpr(.identifier("__ch_require_obj"), into: reqBase, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: reqBase &+ 1, b: valueReg))
-            fb.emit(Insn.abc(CH_OP_CALL, a: srcReg, b: reqBase, c: 1))
+            try emitRequireObjectCoercible(valueReg: valueReg, into: srcReg, fb: fb)
             fb.nextReg = srcReg &+ 1
             let itemReg = try fb.allocReg()
             for (k, t) in entries {
@@ -5036,10 +5054,7 @@ public final class JSCompiler {
             }
         case .objectRich(let items):
             let srcReg = try fb.allocReg()
-            let reqBase = try fb.allocContiguous(2)
-            try emitExpr(.identifier("__ch_require_obj"), into: reqBase, fb: fb)
-            fb.emit(Insn.abc(CH_OP_MOVE, a: reqBase &+ 1, b: valueReg))
-            fb.emit(Insn.abc(CH_OP_CALL, a: srcReg, b: reqBase, c: 1))
+            try emitRequireObjectCoercible(valueReg: valueReg, into: srcReg, fb: fb)
             fb.nextReg = srcReg &+ 1
             let hasRest = items.contains { if case .spread = $0 { return true }; return false }
             let excludedArrReg: UInt8?

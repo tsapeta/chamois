@@ -665,6 +665,11 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         if (!ch_interp_list_elems(vm, list, buf, 16u, &n)) return 0;
         return ch_interp_call_builtin(vm, th.aux, thisArg, buf, n, out);
     }
+    case CH_NATIVE_FAST_REQUIRE_OBJ:
+        /* Destructuring source check: null and undefined throw (on the Swift path). */
+        if (argc < 1u || args[0] == CH_ETAG_UNDEFINED || args[0] == CH_ETAG_NULL) return 0;
+        *out = args[0];
+        return 1;
     case CH_NATIVE_FAST_MATH_FLOOR:
     case CH_NATIVE_FAST_MATH_CEIL:
     case CH_NATIVE_FAST_MATH_TRUNC:
@@ -750,6 +755,9 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         *out = ch_f64_to_u64_nonan((double)bytes[idx]);
         return 1;
     }
+    case CH_NATIVE_FAST_STR_CHAR_AT:
+        /* In-range integral positions only: other positions need ToIntegerOrInfinity or give "". */
+        return argc >= 1 && ch_ascii_string_index(vm, thisVal, args[0], out);
     case CH_NATIVE_FAST_FOR_IN_KEYS:
         return argc >= 1 && ch_for_in_cache_lookup(vm, args[0], out);
     case CH_NATIVE_FAST_ARRAY_ITER_NEXT:
@@ -2688,7 +2696,7 @@ L_get_elem: {
             regs[A_OF(w)] = hitVal;
             DISPATCH();
         }
-        if (ch_interp_args_read(vm, obj, 0, key, &hitVal)) {
+        if (ch_interp_args_read(vm, obj, 0, key, &hitVal) || ch_ascii_string_index(vm, obj, key, &hitVal)) {
             regs[A_OF(w)] = hitVal;
             DISPATCH();
         }
