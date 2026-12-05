@@ -67,6 +67,10 @@ public final class JSCompiler {
     private var nextClassId: Int = 1
     private var privateScopes: [[String: Expr]] = []
     private var currentModuleName: String = "<main>"
+    /// The script's top-level lexical names (`let`, `const`, `class`), which __ch_script_init binds
+    /// before any code of the script runs. A `typeof` of such a name that no inner scope binds is a
+    /// plain global read (GET_GLOBAL, which throws in the TDZ as `typeof` must), not __ch_typeof_global.
+    private var scriptLexNames: Set<String> = []
 
     private func resolvePrivateKey(_ name: String) throws -> Expr {
         for scope in privateScopes.reversed() {
@@ -1446,6 +1450,9 @@ public final class JSCompiler {
                 if !vName.hasPrefix("__ch_") && !vName.hasPrefix("$ch_") {
                     topVarNames.append(vName)
                 }
+            }
+            if evalContext == nil {
+                scriptLexNames.formUnion(topLexNames)
             }
             if !topLexNames.isEmpty || !topVarNames.isEmpty || !topFuncNames.isEmpty {
                 let tmp = try fb.allocReg()
@@ -3913,6 +3920,9 @@ public final class JSCompiler {
                         try emitExpr(.call(.identifier("__ch_eval_typeof"), [.identifier("__ch_eval_env"), .string(name)]), into: dst, fb: fb)
                     } else if fb.isTopLevel && fb.topLevelTdzNames.contains(name) {
                         try emitExpr(.call(.identifier("__ch_tdz_err"), [.string(name)]), into: dst, fb: fb)
+                    } else if scriptLexNames.contains(name) {
+                        try emitStaticOrGlobalIdentifierLoad(name, into: valReg, fb: fb, savedReg: fb.nextReg)
+                        fb.emit(Insn.abc(CH_OP_TYPEOF, a: dst, b: valReg))
                     } else {
                         try emitExpr(.call(.identifier("__ch_typeof_global"), [.string(name)]), into: dst, fb: fb)
                     }
@@ -3925,6 +3935,10 @@ public final class JSCompiler {
                     try emitExpr(.call(.identifier("__ch_eval_typeof"), [.identifier("__ch_eval_env"), .string(name)]), into: dst, fb: fb)
                 } else if fb.isTopLevel && fb.topLevelTdzNames.contains(name) {
                     try emitExpr(.call(.identifier("__ch_tdz_err"), [.string(name)]), into: dst, fb: fb)
+                } else if scriptLexNames.contains(name) {
+                    let valReg = try fb.allocReg()
+                    try emitStaticOrGlobalIdentifierLoad(name, into: valReg, fb: fb, savedReg: fb.nextReg)
+                    fb.emit(Insn.abc(CH_OP_TYPEOF, a: dst, b: valReg))
                 } else {
                     try emitExpr(.call(.identifier("__ch_typeof_global"), [.string(name)]), into: dst, fb: fb)
                 }
@@ -4044,6 +4058,25 @@ public final class JSCompiler {
         fb.nextReg = savedReg
     }
 
+    /// `super.key(args)` or `super[key](args)` without spread: the method from __ch_super_get, called
+    /// by CALL_THIS with the current `this`, with no argument array and no Function.prototype.apply.
+    private func emitSuperMethodCall(key: Expr, args: [Expr], into dst: UInt8, fb: FuncBuilder) throws {
+        guard let homeObj = fb.homeObjectExpr else {
+            throw CompileError.codegenError("'super' method call used outside class/method")
+        }
+        let base = try fb.allocContiguous(2 + args.count)
+        let end = base &+ UInt8(2 + args.count)
+        try emitExpr(.call(.identifier("__ch_super_get"), [homeObj, .this, key]), into: base, fb: fb)
+        fb.nextReg = end
+        try emitExpr(.this, into: base &+ 1, fb: fb)
+        fb.nextReg = end
+        for (i, arg) in args.enumerated() {
+            try emitExpr(arg, into: base &+ UInt8(2 + i), fb: fb)
+            fb.nextReg = end
+        }
+        fb.emit(Insn.abc(CH_OP_CALL_THIS, a: dst, b: base, c: UInt8(args.count)))
+    }
+
     @inline(never)
     private func emitCallExpr(callee: Expr, args: [Expr], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
         let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
@@ -4068,6 +4101,12 @@ public final class JSCompiler {
             let icA = fb.allocIC()
             fb.emit(Insn.abc(CH_OP_CALL_METHOD, a: dst, b: callBase, c: 2))
             fb.emit(Insn.propExt(atomId: applyAtom, icIdx: icA))
+            fb.nextReg = savedReg
+        } else if case .superMember(let prop) = callee, !hasSpread && args.count <= 200 {
+            try emitSuperMethodCall(key: .string(prop), args: args, into: dst, fb: fb)
+            fb.nextReg = savedReg
+        } else if case .superIndex(let idx) = callee, !hasSpread && args.count <= 200 {
+            try emitSuperMethodCall(key: idx, args: args, into: dst, fb: fb)
             fb.nextReg = savedReg
         } else if case .superMember(let prop) = callee {
             guard let homeObj = fb.homeObjectExpr else {

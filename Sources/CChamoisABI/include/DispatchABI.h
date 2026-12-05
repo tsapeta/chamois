@@ -360,6 +360,10 @@ typedef struct {
 #define CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY 45u
 /* String called as a function, and the compiler's __ch_to_str helper (template literals). */
 #define CH_NATIVE_FAST_TO_STRING         46u
+/* The compiler's __ch_super_get(homeObject, receiver, key) helper (`super.key`, `super[key]`):
+ * ch_interp_call_builtin reads an own data property of the plain-object [[Prototype]] of a plain-object
+ * home object through the byValGet cache, which the Swift helper fills (JSVM.recordByValGet). */
+#define CH_NATIVE_FAST_SUPER_GET         47u
 
 /* Prototype getter/setter accessor descriptor for live Swift properties */
 typedef struct {
@@ -546,6 +550,13 @@ enum ChOpcode {
  * (ChClosureCell.env). NATIVE_PROTOTYPE: a native function with ChNativeFnCell.proto set. */
 #define CH_PIC_CLOSURE_PROTOTYPE    14u
 #define CH_PIC_NATIVE_PROTOTYPE     15u
+/* FN_PROTO: a read on a closure with own properties (ChClosureCell.pad) that resolves on the
+ * prototype of the own-property object (`method.apply` on a class method), recorded by
+ * JSVM.recordFnProtoPIC and read only by the interpreter. shapeId = the own-property object's
+ * shape, aux = its prototype (an old-generation plain object, the holder), slot = an inline slot on
+ * the holder. The guards are those of CH_PIC_PROTO_INLINE, with the own-property object as the
+ * receiver; the atom is one that JSVM.closurePICAllowed accepts. */
+#define CH_PIC_FN_PROTO_INLINE      16u
 
 typedef struct {
     uint32_t shapeId;
@@ -766,6 +777,10 @@ typedef struct {
      * read it: when checkHas is nonzero, HasProperty first (*present = 0 and no Get when it is
      * absent), then Get into *outVal with *present = 1. */
     int32_t (*iterElement)(ChVmState *vm, uint64_t obj, uint32_t index, uint32_t checkHas, int32_t *present, uint64_t *outVal);
+    /* Sets the exception for a derived class constructor frame that returned `retVal`, which is not
+     * an object: a ReferenceError when `this` was never bound (CH_ETAG_EMPTY), else a TypeError.
+     * Returns CH_DISPATCH_THROW. */
+    int32_t (*derivedCtorReturn)(ChVmState *vm, uint64_t retVal);
 } ChSlowOps;
 
 /* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
@@ -920,6 +935,12 @@ struct ChVmState {
      * separate cache from byValSet because a define does not look at the prototype chain. */
     ChByValEntry *byValDefine;
     ChDataDescShape dataDescShapes[CH_DATA_DESC_SHAPES];
+    /* The JS functions of getters and setters, indexed by the native id in ChAccessorCell
+     * (getterFnId / setterFnId): the raw JSValue, or 0 for an id without one. accessorFnCount
+     * entries. Swift owns the array and keeps it current across GCs (JSVM.setAccessorJSValue,
+     * JSVM.visitRoots); the interpreter pushes frames for plain closures from it. */
+    uint64_t *accessorFnVals;
+    uint32_t accessorFnCount;
 };
 
 

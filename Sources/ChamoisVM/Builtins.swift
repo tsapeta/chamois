@@ -3802,8 +3802,14 @@ extension JSVM {
             if superProto.isNull || superProto.isUndefined {
                 throw VMError.jsException("TypeError: Cannot read properties of null (reading '\(keyStr)')")
             }
-            return try vm.lookupPropertyWithReceiver(on: superProto, receiver: vm.tempRoot(at: recvIdx), atomId: vm.internAtom(keyStr))
+            let atomId = vm.internAtom(keyStr)
+            if vm.tempRoot(at: keyIdx).isString {
+                // Lets the C path (CH_NATIVE_FAST_SUPER_GET) read an own data property next time.
+                vm.recordByValGet(obj: superProto, key: vm.tempRoot(at: keyIdx), atomId: atomId)
+            }
+            return try vm.lookupPropertyWithReceiver(on: superProto, receiver: vm.tempRoot(at: recvIdx), atomId: atomId)
         })
+        setNativeFastKind(getGlobal("__ch_super_get"), CH_NATIVE_FAST_SUPER_GET)
         try setGlobal("__ch_super_set", try registerNativeFunction { vm, _, args in
             guard args.count >= 4 else { return .undefined }
             let mark = vm.pushTempRoot(args[0])
@@ -3848,6 +3854,8 @@ extension JSVM {
                 try vm.constructValue(vm.tempRoot(at: mark), args: buf, newTarget: nt)
             }
         })
+        // The same steps as Reflect.construct for closure targets and array argument lists.
+        setNativeFastKind(getGlobal("__ch_construct"), CH_NATIVE_FAST_REFLECT_CONSTRUCT)
 
         // 13. Symbol, BigInt, Promise & Microtasks (JSIPrimitives.swift)
         try installSymbolBuiltin()

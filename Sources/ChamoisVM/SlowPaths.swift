@@ -858,6 +858,16 @@ extension JSVM {
             }
         }
 
+        ops.derivedCtorReturn = { state, retRaw in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            let err: VMError = JSValue(raw: retRaw).isEmpty
+                ? .jsException("ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+                : .jsException("TypeError: Derived constructors may only return object or undefined")
+            return handleSlowError(err, vm: vm, state: state)
+        }
+
         ops.iterElement = { state, objRaw, index, checkHas, present, outVal in
             let vm = recoverVM(state)
             vm.syncFromC()

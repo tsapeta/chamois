@@ -3216,6 +3216,318 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: #"0|0|7|-7|42|1000000|123456789|-2147483648|2147483648|4294967296|9007199254740991|-9007199254740991|9007199254740992|1152921504606847000|1e+21|1.5|-0.25|1e-7|NaN|Infinity|-Infinity|str||true|false|null|undefined|obj|1,2,3|Symbol(d)||12|-3|<0>|<0>|<7>|<-7>|<42>|<1000000>|<123456789>|<-2147483648>|<2147483648>|<4294967296>|<9007199254740991>|<-9007199254740991>|<9007199254740992>|<1152921504606847000>|<1e+21>|<1.5>|<-0.25>|<1e-7>|<NaN>|<Infinity>|<-Infinity>|<str>|<>|<true>|<false>|<null>|<undefined>|<obj>|<1,2,3>|8564|-384001152-96-256000768-64-128000384-3200128000384322560007686438400115296|object|1|5|true|string"#, moduleName: "to_string")
     }
 
+    @Test("Derived class construction matches AOT, Node, and GC stress")
+    func derivedClassConstructionMatchesNode() throws {
+        // Derived class constructors run as interpreter construct frames with `this` undefined until
+        // super() binds it; returning a non-object, or no super() call, throws in the caller.
+        let script = #"""
+            (function () {
+              const out = [];
+              class Pt { constructor(x) { this.x = x; this.nt = new.target.name; } get dbl() { return this.x * 2; } }
+              class Sub extends Pt { constructor(x) { super(x); } }
+              class Sub2 extends Sub { constructor(x, y) { super(x + 1); this.y = y; } }
+              class Sub3 extends Sub2 {}
+              let s = 0, t = "";
+              for (let i = 0; i < 3000; i++) {
+                const a = new Sub(i & 3);
+                const b = new Sub2(i & 7, 2);
+                const c = new Sub3(1, i & 1);
+                s += a.x + b.x + b.y + c.x + c.y + a.dbl;
+                if (i < 2) t += a.nt + b.nt + c.nt + (a instanceof Sub) + (b instanceof Pt) + (c instanceof Sub2) + (Object.getPrototypeOf(c) === Sub3.prototype);
+              }
+              out.push(s, t);
+              // Class fields after super(), and in the base class.
+              class F0 { a = 1; constructor() { this.b = this.a + 1; } }
+              class F1 extends F0 { c = this.b + 1; constructor(v) { super(); this.d = v; } }
+              for (let i = 0; i < 3; i++) { const f = new F1(i); out.push([f.a, f.b, f.c, f.d].join(",")); }
+              // Explicit object return, undefined return, and primitive return.
+              class R1 extends Pt { constructor() { super(1); return { own: 1 }; } }
+              class R2 extends Pt { constructor() { super(2); return undefined; } }
+              class R3 extends Pt { constructor() { super(3); return 5; } }
+              class R4 extends Pt { constructor() { return { noSuper: true }; } }
+              class R5 extends Pt { constructor() { } }
+              class R6 extends Pt { constructor() { if (false) super(1); return; } }
+              for (let i = 0; i < 3; i++) {
+                const r1 = new R1(); out.push(r1.own, r1 instanceof R1, r1.x);
+                const r2 = new R2(); out.push(r2.x, r2 instanceof R2);
+                try { new R3(); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+                const r4 = new R4(); out.push(r4.noSuper);
+                try { new R5(); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+                try { new R6(); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              }
+              // super() inside an arrow function, and an exception thrown by the base constructor.
+              class A1 extends Pt { constructor(v) { const f = () => super(v * 10); f(); this.after = this.x + 1; } }
+              for (let i = 0; i < 3; i++) { const a = new A1(i); out.push(a.x, a.after); }
+              class Thrower { constructor(v) { if (v) throw new RangeError("v"); this.ok = 1; } }
+              class T1 extends Thrower { constructor(v) { super(v); this.after = 1; } }
+              let caught = 0;
+              for (let i = 0; i < 6; i++) { try { const t1 = new T1(i & 1); out.push(t1.ok + t1.after); } catch (e) { caught++; out.push(e instanceof RangeError); } }
+              out.push(caught);
+              // Builtin base classes.
+              class E1 extends Error { constructor(m) { super(m); this.code = 7; } }
+              class Arr extends Array { sum() { return this.reduce((a, b) => a + b, 0); } }
+              class M1 extends Map { constructor() { super([[1, 2]]); } }
+              for (let i = 0; i < 3; i++) {
+                const e = new E1("m" + i); out.push(e.message, e.code, e instanceof E1, e instanceof Error);
+                const ar = new Arr(); ar.push(1, 2, i); out.push(ar.sum(), ar.length, ar instanceof Arr, Array.isArray(ar));
+                const m = new M1(); out.push(m.get(1), m instanceof M1);
+              }
+              // new.target in the base, Reflect.construct with a derived target, and a derived newTarget.
+              class NT extends Pt { constructor() { super(1); this.ntSub = new.target === NT; } }
+              class NT2 extends NT {}
+              for (let i = 0; i < 3; i++) {
+                const n1 = new NT(); const n2 = new NT2();
+                out.push(n1.ntSub, n2.ntSub, n2.nt);
+                const r = Reflect.construct(Sub, [9], Sub2); out.push(r.x, r instanceof Sub2, r.nt);
+                const r2 = Reflect.construct(NT, [], NT2); out.push(r2 instanceof NT2, r2.ntSub);
+              }
+              // Function-style base and dynamic superclass.
+              function FB(v) { this.v = v; }
+              FB.prototype.get2 = function () { return this.v * 2; };
+              class FD extends FB { constructor(v) { super(v + 1); } }
+              const mk = (B) => class extends B { constructor() { super(5); this.k = 1; } };
+              for (let i = 0; i < 3; i++) {
+                const fd = new FD(i); out.push(fd.get2(), fd instanceof FB);
+                const X = mk(i & 1 ? Pt : FB); const x = new X(); out.push(x.k, x.x === undefined ? x.v : x.x);
+              }
+              // Calling a class constructor without new.
+              try { Sub(1); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              // Deep recursion through derived constructors.
+              class Deep extends Pt { constructor(n) { super(n); this.next = n > 0 ? new Deep(n - 1) : null; } }
+              let d = new Deep(30), depth = 0; while (d) { depth++; d = d.next; } out.push(depth);
+              // A getter that throws inside a derived constructor after super(), caught outside.
+              class G extends Pt { constructor() { super(1); this.y = this.boom; } get boom() { throw new TypeError("boom"); } }
+              try { new G(); } catch (e) { out.push(e.message); }
+              return out.join("|");
+            })()
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"40500|SubSub2Sub3truetruetruetrueSubSub2Sub3truetruetruetrue|1,2,3,0|1,2,3,1|1,2,3,2|1|false||2|true|TypeError|true|ReferenceError|ReferenceError|1|false||2|true|TypeError|true|ReferenceError|ReferenceError|1|false||2|true|TypeError|true|ReferenceError|ReferenceError|0|1|10|11|20|21|2|true|2|true|2|true|3|m0|7|true|true|3|3|true|true|2|true|m1|7|true|true|4|3|true|true|2|true|m2|7|true|true|5|3|true|true|2|true|true|false|NT2|9|true|Sub2|true|false|true|false|NT2|9|true|Sub2|true|false|true|false|NT2|9|true|Sub2|true|false|2|true|1|5|4|true|1|5|6|true|1|5|TypeError|31|boom"#, moduleName: "derived_ctor")
+    }
+
+    @Test("super property reads and method calls match AOT, Node, and GC stress")
+    func superPropertyAccessMatchesNode() throws {
+        // `super.x` reads own data properties of the home object's prototype in C, and `super.m()` calls
+        // the method with CALL_THIS; changes to the parent prototype must be seen at once.
+        let script = #"""
+            (function () {
+              const out = [];
+              class Pt { constructor(x) { this.x = x; } m(a) { return this.x + (a | 0); } get gx() { return this.x * 10; } set sx(v) { this.x = v; } static sm() { return "S" + this.name; } }
+              class Sub extends Pt {
+                constructor(x) { super(x); }
+                m(a) { return super.m(a) + 1; }
+                g() { return super.gx; }
+                s(v) { super.sx = v; return this.x; }
+                k(key) { return super[key]; }
+                static sm() { return super.sm() + "!"; }
+                gp() { return super.gpm ? super.gpm() : "none"; }
+                miss() { return super.nothing; }
+              }
+              const sub = new Sub(3);
+              let s = 0;
+              for (let i = 0; i < 2000; i++) { s += sub.m(i & 3) + sub.g() + (sub.k("x") === undefined ? 2 : 0) + (sub.k("m") === Pt.prototype.m ? 1 : 0); }
+              out.push(s, sub.s(4), sub.x, Sub.sm(), sub.gp(), sub.miss());
+              // Method replaced, deleted, redefined as a getter, and a grandparent method.
+              const orig = Pt.prototype.m;
+              for (let i = 0; i < 3; i++) out.push(sub.m(1));
+              Pt.prototype.m = function (a) { return 100 + a; };
+              for (let i = 0; i < 3; i++) out.push(sub.m(1));
+              delete Pt.prototype.m;
+              try { sub.m(1); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              Object.prototype.m = function () { return "objproto" + (this === sub); };
+              for (let i = 0; i < 3; i++) out.push(sub.m(1));
+              delete Object.prototype.m;
+              Object.defineProperty(Pt.prototype, "m", { get() { const self = this; return function () { return "getter" + (self === sub); }; }, configurable: true });
+              for (let i = 0; i < 3; i++) out.push(sub.m(1));
+              Object.defineProperty(Pt.prototype, "m", { value: orig, writable: true, configurable: true });
+              for (let i = 0; i < 3; i++) out.push(sub.m(2));
+              class GP { gpm() { return "gp" + this.x; } }
+              Object.setPrototypeOf(Pt.prototype, GP.prototype);
+              for (let i = 0; i < 3; i++) out.push(sub.gp());
+              // Another parent prototype.
+              class Other { m(a) { return "other" + a; } }
+              Object.setPrototypeOf(Sub.prototype, Other.prototype);
+              for (let i = 0; i < 3; i++) out.push(sub.m(i));
+              Object.setPrototypeOf(Sub.prototype, null);
+              try { sub.m(1); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              // Object literals with super, and a proxy as the parent.
+              const base = { hi() { return "hi" + this.n; }, val: 7 };
+              const lit = { __proto__: base, n: 2, hi() { return super.hi() + "/" + super.val; } };
+              for (let i = 0; i < 3; i++) out.push(lit.hi());
+              const prox = new Proxy({ hi() { return "proxied" + this.n; } }, { get(t, k, r) { return k === "val" ? "pv" : Reflect.get(t, k, r); } });
+              Object.setPrototypeOf(lit, prox);
+              for (let i = 0; i < 3; i++) out.push(lit.hi());
+              // Many shapes of the parent prototype, and long keys.
+              class LK { a_very_long_method_name_here() { return "long"; } }
+              class LK2 extends LK { f() { return super.a_very_long_method_name_here() + super["a_very_long_method_name_here"](); } }
+              const lk = new LK2();
+              for (let i = 0; i < 3; i++) out.push(lk.f());
+              for (let i = 0; i < 20; i++) LK.prototype["extra" + i] = i;
+              for (let i = 0; i < 3; i++) out.push(lk.f());
+              // Symbol keys and numeric keys.
+              const sym = Symbol("q");
+              class SY { [sym]() { return "sym"; } 5() { return "five"; } }
+              class SY2 extends SY { f() { return super[sym]() + super[5]() + super["5"](); } }
+              for (let i = 0; i < 3; i++) out.push(new SY2().f());
+              return out.join("|");
+            })()
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"77000|4|4|SSub!|none||6|6|6|102|102|102|TypeError|objprototrue1|objprototrue1|objprototrue1|gettertrue1|gettertrue1|gettertrue1|7|7|7|gp4|gp4|gp4|other01|other11|other21|TypeError|hi2/7|hi2/7|hi2/7|proxied2/pv|proxied2/pv|proxied2/pv|longlong|longlong|longlong|longlong|longlong|longlong|symfivefive|symfivefive|symfivefive"#, moduleName: "super_props")
+    }
+
+    @Test("Method lookups on functions with own properties match AOT, Node, and GC stress")
+    func functionPrototypeMethodLookupMatchesNode() throws {
+        // `fn.call` / `fn.apply` on functions with own properties use CH_PIC_FN_PROTO_INLINE entries,
+        // which must miss after the function or Function.prototype changes.
+        let script = #"""
+            (function () {
+              const out = [];
+              class K { m(a, b) { return (this ? this.v : 0) + a + b; } static s() { return 1; } }
+              const m = K.prototype.m;
+              const self = { v: 10 };
+              function plain(a) { return a * 2; }
+              plain.tag = "t"; // own properties
+              const fns = [m, K.s, plain, function () { return 5; }, (x) => x];
+              let s = 0;
+              for (let i = 0; i < 3000; i++) {
+                s += m.apply(self, [1, 2]) + m.call(self, 3, 4) + K.s.call(null) + plain.apply(null, [i & 7]) + fns[i % 5].call(null, 1, 1);
+              }
+              out.push(s, m.name, K.s.name, plain.tag, typeof m.bind(self));
+              // Function.prototype.call replaced, then restored.
+              const origCall = Function.prototype.call;
+              Function.prototype.call = function () { return "patched"; };
+              for (let i = 0; i < 3; i++) out.push(m.call(self, 1, 1), plain.call(null, 1));
+              Function.prototype.call = origCall;
+              for (let i = 0; i < 3; i++) out.push(m.call(self, 1, 1), plain.call(null, 1));
+              // An own `call` shadows Function.prototype.call, then is deleted.
+              plain.call = function () { return "own"; };
+              for (let i = 0; i < 3; i++) out.push(plain.call(null, 1));
+              delete plain.call;
+              for (let i = 0; i < 3; i++) out.push(plain.call(null, 1));
+              // Another prototype for one function.
+              const fakeProto = { call() { return "fake"; }, apply() { return "fakeapply"; } };
+              Object.setPrototypeOf(plain, fakeProto);
+              for (let i = 0; i < 3; i++) out.push(plain.call(null, 1), plain.apply(null, [1]));
+              Object.setPrototypeOf(plain, Function.prototype);
+              for (let i = 0; i < 3; i++) out.push(plain.call(null, 1));
+              // Function.prototype.call as an accessor, then deleted.
+              Object.defineProperty(Function.prototype, "call", { get() { return () => "getter"; }, configurable: true });
+              for (let i = 0; i < 3; i++) out.push(m.call(self, 1, 1));
+              delete Function.prototype.call;
+              for (let i = 0; i < 3; i++) { try { m.call(self, 1, 1); out.push("no throw"); } catch (e) { out.push(e.constructor.name); } }
+              Object.defineProperty(Function.prototype, "call", { value: origCall, writable: true, configurable: true });
+              for (let i = 0; i < 3; i++) out.push(m.call(self, 2, 2));
+              // Static methods and inherited static methods on classes.
+              class P { static hello() { return "hello" + this.name; } }
+              class C extends P {}
+              for (let i = 0; i < 3; i++) out.push(C.hello(), P.hello(), C.hello.call(P));
+              return out.join("|");
+            })()
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"120600|m|s|t|function|patched|patched|patched|patched|patched|patched|12|2|12|2|12|2|own|own|own|2|2|2|fake|fakeapply|fake|fakeapply|fake|fakeapply|2|2|2|getter|getter|getter|TypeError|TypeError|TypeError|14|14|14|helloC|helloP|helloP|helloC|helloP|helloP|helloC|helloP|helloP"#, moduleName: "fn_proto_pic")
+    }
+
+    @Test("typeof of script-level lexical names matches AOT, Node, and GC stress")
+    func typeofScriptLexicalMatchesNode() throws {
+        // `typeof x` for a top-level let / const / class of the same script compiles to GET_GLOBAL and
+        // TYPEOF: the TDZ still throws, and inner bindings still shadow the name.
+        let script = #"""
+            const out = [];
+            function early() { try { return typeof later; } catch (e) { return e.constructor.name; } }
+            function earlyFn() { try { return typeof LaterClass; } catch (e) { return e.constructor.name; } }
+            out.push(early(), earlyFn());
+            let later = 5;
+            class LaterClass {}
+            const str = "s";
+            let fnv = () => 1;
+            let undef;
+            out.push(early(), earlyFn());
+            function kernel() { let s = 0; for (let i = 0; i < 3000; i++) { if (typeof str === "string") s++; if (typeof fnv === "function") s++; if (typeof undef === "undefined") s++; } return s; }
+            out.push(kernel());
+            function shadow(str) { return typeof str; }
+            out.push(shadow(1), shadow());
+            function inner() { const later = "x"; return (() => typeof later)(); }
+            out.push(inner());
+            out.push(typeof notDeclaredAnywhere, typeof globalThis.str, typeof LaterClass);
+            later = undefined; out.push(early());
+            later = null; out.push(early());
+            later = {}; out.push(early());
+            out.join("|")
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"ReferenceError|ReferenceError|number|function|9000|number|undefined|string|undefined|undefined|function|undefined|object|object"#, moduleName: "typeof_lex")
+    }
+
+    @Test("JS getters and setters match AOT, Node, and GC stress")
+    func accessorFramesMatchNode() throws {
+        // The interpreter runs plain-closure getters and setters as frames (ChVmState.accessorFnVals);
+        // a setter's result is not used, and exceptions reach the caller's handlers.
+        let script = #"""
+            (function () {
+              const out = [];
+              class Pt {
+                constructor(x) { this.x = x; }
+                get gx() { return this.x * 2; }
+                set sx(v) { this.x = v + 1; }
+                get args() { return arguments.length; }
+                set argsSet(v) { this.n = arguments.length; }
+                get thrower() { throw new RangeError("get"); }
+                set thrower(v) { throw new TypeError("set" + v); }
+                get deep() { return this.gx + this.gx; }
+                set chain(v) { this.sx = v; this.y = this.gx; }
+                set retval(v) { return 99; }
+              }
+              const pt = new Pt(3);
+              let s = 0;
+              for (let i = 0; i < 3000; i++) {
+                pt.sx = i & 3;
+                s += pt.gx + pt.x + pt.deep;
+                const r = (pt.retval = i);
+                s += r === i ? 1 : 0;
+              }
+              out.push(s, pt.args, (pt.argsSet = 1, pt.n));
+              // Exceptions from getters and setters reach the caller's handlers.
+              let caught = "";
+              for (let i = 0; i < 3; i++) {
+                try { pt.thrower; } catch (e) { caught += e.constructor.name; }
+                try { pt.thrower = i; } catch (e) { caught += e.message; }
+              }
+              out.push(caught);
+              // Nested setters and getters, and a getter that calls itself many times.
+              pt.chain = 5; out.push(pt.x, pt.y);
+              class Rec { constructor(n) { this.n = n; } get depth() { return this.n <= 0 ? 0 : 1 + new Rec(this.n - 1).depth; } }
+              out.push(new Rec(30).depth);
+              // Object literal accessors, sloppy and strict getters, `this` for primitives via Object.defineProperty.
+              const lit = { _v: 1, get v() { return this._v; }, set v(x) { this._v = x * 10; } };
+              for (let i = 0; i < 3; i++) { lit.v = i; out.push(lit.v); }
+              Object.defineProperty(Number.prototype, "twice", { get() { return typeof this === "object" ? "boxed" : this * 2; }, configurable: true });
+              out.push((21).twice);
+              Object.defineProperty(String.prototype, "strictTwice", { get: function () { "use strict"; return typeof this; }, configurable: true });
+              out.push("s".strictTwice);
+              // A getter replaced by a data property, a setter removed, and accessors that are bound or native.
+              Object.defineProperty(Pt.prototype, "gx", { value: 42, configurable: true, writable: true });
+              for (let i = 0; i < 3; i++) out.push(pt.gx);
+              Object.defineProperty(Pt.prototype, "gx", { get: function () { return "re" + this.x; }.bind({ x: "bound" }), configurable: true });
+              for (let i = 0; i < 3; i++) out.push(pt.gx);
+              Object.defineProperty(Pt.prototype, "gx", { get: Object.prototype.valueOf, configurable: true });
+              out.push(pt.gx === pt);
+              Object.defineProperty(Pt.prototype, "sx", { get() { return "noset"; }, configurable: true });
+              pt.sx = 7; out.push(pt.sx, pt.x);
+              // Class getters on a derived class, inherited through two levels, and a static getter.
+              class D extends Pt { get dx() { return super.x === undefined ? this.x * 3 : -1; } static get sg() { return "static" + this.name; } }
+              class E extends D {}
+              const e = new E(4);
+              for (let i = 0; i < 3; i++) out.push(e.dx, E.sg, D.sg);
+              // Getters and setters with many parameters, a generator-like class method, and async getters are not allowed.
+              const many = { set m(v) { this.got = [v, arguments.length].join(); } };
+              many.m = 1; out.push(many.got);
+              // Getters that allocate a lot (GC while the getter frame is active).
+              const alloc = { get big() { const a = []; for (let i = 0; i < 200; i++) a.push({ i }); return a.length + a[199].i; } };
+              let t = 0; for (let i = 0; i < 200; i++) t += alloc.big; out.push(t);
+              return out.join("|");
+            })()
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"55500|0|1|RangeErrorset0RangeErrorset1RangeErrorset2|6|12|30|0|10|20|boxed|string|42|42|42|rebound|rebound|rebound|true|noset|8|12|staticE|staticD|12|staticE|staticD|12|staticE|staticD|1,1|79800"#, moduleName: "accessor_frames")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

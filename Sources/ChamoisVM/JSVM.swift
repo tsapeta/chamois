@@ -468,6 +468,9 @@ public final class JSVM: GCRootVisitor {
     /// JS getter/setter function values stored for `ChAccessorCell` native IDs (GC-traced).
     var accessorJSValues: [UInt32: JSValue] = [:]
     private var nurseryAccessorKeys: [UInt32] = []
+    /// The C view of accessorJSValues (ChVmState.accessorFnVals): raw values by id, 0 for none.
+    private var accessorFnValsBuf: UnsafeMutablePointer<UInt64>?
+    private var accessorFnValsCap = 0
 
     /// `invalidate` may be false only for an id that no script has seen yet.
     @inline(__always)
@@ -483,6 +486,21 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     func setAccessorJSValue(_ fnId: UInt32, _ value: JSValue) {
         accessorJSValues[fnId] = value
+        let idx = Int(fnId)
+        if idx >= accessorFnValsCap {
+            let newCap = max(64, max(accessorFnValsCap * 2, idx + 1))
+            let newBuf = UnsafeMutablePointer<UInt64>.allocate(capacity: newCap)
+            newBuf.initialize(repeating: 0, count: newCap)
+            if let old = accessorFnValsBuf {
+                newBuf.update(from: old, count: accessorFnValsCap)
+                old.deallocate()
+            }
+            accessorFnValsBuf = newBuf
+            accessorFnValsCap = newCap
+            statePtr.pointee.accessorFnVals = newBuf
+            statePtr.pointee.accessorFnCount = UInt32(newCap)
+        }
+        accessorFnValsBuf![idx] = value.raw
         if value.isHeapPtr, let ptr = value.asPtr, !ptr.isNull, heap.isInNursery(ptr.raw) {
             nurseryAccessorKeys.append(fnId)
         }
@@ -831,6 +849,7 @@ public final class JSVM: GCRootVisitor {
         byValGetBuf.deallocate()
         byValSetBuf.deallocate()
         byValDefineBuf.deallocate()
+        accessorFnValsBuf?.deallocate()
         hostPtrBuf.deallocate()
         jsiHostFnCtxBuf.deallocate()
         jsiHostObjCtxBuf.deallocate()
@@ -1118,6 +1137,7 @@ public final class JSVM: GCRootVisitor {
                 if var v = accessorJSValues[key] {
                     visitValue(&v)
                     accessorJSValues[key] = v
+                    accessorFnValsBuf?[Int(key)] = v.raw
                 }
             }
             nurseryAccessorKeys.removeAll(keepingCapacity: true)
@@ -1224,6 +1244,7 @@ public final class JSVM: GCRootVisitor {
                 if var v = accessorJSValues[key] {
                     visitValue(&v)
                     accessorJSValues[key] = v
+                    accessorFnValsBuf?[Int(key)] = v.raw
                 }
             }
             nurseryAccessorKeys.removeAll(keepingCapacity: true)
@@ -3952,7 +3973,11 @@ public final class JSVM: GCRootVisitor {
             }
             if cl.pad != 0 {
                 let pPtr = HeapPtr32(unchecked: cl.pad)
-                let customProto = heap.rawPtr(pPtr).load(as: ChObjectCell.self).proto
+                let pObj = heap.rawPtr(pPtr).load(as: ChObjectCell.self)
+                let customProto = pObj.proto
+                if let ic, JSVM.closurePICAllowed(propName) {
+                    recordFnProtoPIC(ic: ic, ownShape: pObj.header.extra, holder: HeapPtr32(unchecked: customProto), atomId: atomId)
+                }
                 return try lookupProtoProperty(receiver: objVal, proto: HeapPtr32(unchecked: customProto), atomId: atomId, receiverShape: nil, ic: nil)
             }
             if propName == "name" {
@@ -6433,6 +6458,19 @@ public final class JSVM: GCRootVisitor {
         recordPrimitiveProtoPIC(ic: ic, holder: holder, atomId: atomId, kind: kind)
     }
 
+    /// Records a CH_PIC_FN_PROTO_INLINE entry (see DispatchABI.h) for a closure whose own-property
+    /// object has shape `ownShape` and prototype `holder`, when `atomId` is a data property in an
+    /// inline slot of `holder`, an old-generation plain object (the CH_PIC_PROTO_INLINE rule).
+    private func recordFnProtoPIC(ic: UnsafeMutablePointer<ChPic4>, ownShape: UInt32, holder: HeapPtr32, atomId: UInt32) {
+        guard !holder.isNull else { return }
+        let hdr = heap.rawPtr(holder).load(as: ChCellHeader.self)
+        guard (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0,
+              shapes.lookupSlot(shapeId: ownShape, atomId: atomId) == nil,
+              let (_, slot) = protoDataSlot(holder: holder, atomId: atomId),
+              slot < UInt32(hdr.aux) else { return }
+        recordPIC(ic: ic, shapeId: ownShape, kind: CH_PIC_FN_PROTO_INLINE, slot: slot, aux: holder.raw)
+    }
+
     /// Records a CH_PIC_NATIVE_PROTO_INLINE entry for the native function `fnId` when `atomId` is a
     /// data property directly on functionProto (see DispatchABI.h).
     private func recordNativeProtoPIC(ic: UnsafeMutablePointer<ChPic4>, fnId: UInt32, atomId: UInt32) {
@@ -8253,6 +8291,12 @@ public final class JSVM: GCRootVisitor {
         let raw = heap.rawPtr(instPtr)
         let hdr = raw.load(as: ChCellHeader.self)
         let kind = UInt32(hdr.kind)
+        // The base constructor usually made the object with newTarget.prototype already; then there
+        // is nothing to change (and no PIC to invalidate).
+        if (kind == CH_CELL_OBJECT && raw.load(as: ChObjectCell.self).proto == targetProto) ||
+           (kind == CH_CELL_ARRAY && raw.load(as: ChArrayCell.self).proto == targetProto) {
+            return instance
+        }
         if kind == CH_CELL_HOST_OBJECT {
             let ho = raw.assumingMemoryBound(to: ChHostObjectCell.self)
             ho.pointee.proto = targetProto

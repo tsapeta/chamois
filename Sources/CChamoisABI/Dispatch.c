@@ -143,6 +143,30 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
             return 1;
         }
         if (cl.pad != 0) {
+            /* CH_PIC_FN_PROTO_INLINE: the own-property object's shape and prototype match. */
+            ChObjectCell po;
+            memcpy(&po, cage + cl.pad, sizeof(po));
+            if (po.proto != 0) {
+                const uint32_t fw = (epoch << 8) | CH_PIC_FN_PROTO_INLINE;
+                for (int i = 0; i < 4; i++) {
+                    const ChPicEntry *e = &ic->entries[i];
+                    if (e->kindEpoch != fw || e->shapeId != po.header.extra || e->aux != po.proto) continue;
+                    uint32_t sv;
+                    memcpy(&sv, cage + po.proto + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+                    if (sv == CH_SV_EMPTY) return 0;
+                    if ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
+                        *outVal = CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+                        return 1;
+                    }
+                    if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0) {
+                        ChCellHeader vh;
+                        memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+                        if (vh.kind == CH_CELL_ACCESSOR) return 0;
+                    }
+                    *outVal = ch_unpack_sv_hot(cage, sv);
+                    return 1;
+                }
+            }
             holder = cl.pad;
             kind = CH_PIC_FN_OWN_INLINE;
         } else {
@@ -1051,6 +1075,20 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         return ch_interp_define_data_property(vm, args, argc, out);
     case CH_NATIVE_FAST_TO_STRING:
         return argc >= 1 && ch_interp_to_string_fast(vm, args[0], out);
+    case CH_NATIVE_FAST_SUPER_GET: {
+        /* An own data property of the home object's [[Prototype]]: the receiver only matters for
+         * accessors, which the byValGet cache never holds. */
+        if (argc < 3 || !ch_is_object(args[0]) || !ch_is_string(args[2])) return 0;
+        const uint32_t home = ch_as_ptr(args[0]);
+        if (home == 0) return 0;
+        ChCellHeader hh;
+        memcpy(&hh, cage + home, sizeof(hh));
+        if (hh.kind != CH_CELL_OBJECT) return 0;
+        uint32_t proto;
+        memcpy(&proto, cage + home + offsetof(ChObjectCell, proto), 4);
+        if (proto == 0) return 0;
+        return ch_get_elem_fast(vm, cage, CH_PTAG_OBJECT | (uint64_t)proto, args[2], out);
+    }
     case CH_NATIVE_FAST_GET_PROTOTYPE_OF: {
         /* Plain objects, arrays, and closures (JSVM.getPrototypeOfThrowing). */
         if (argc < 1 || !(ch_is_object(args[0]) || ch_is_closure(args[0]))) return 0;
@@ -1796,6 +1834,13 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
     return vm->ops.callNative(vm, callee, thisVal, args, argc, out);
 }
 
+/* CALL_METHOD callee read for receivers that are not plain objects (functions, arrays, strings):
+ * ch_interp_get_prim_method out of line, before the generic PIC read, which these receivers miss.
+ * Plain objects return 0 at once. */
+static __attribute__((noinline)) int ch_interp_call_method_prim(const ChVmState *vm, uint64_t recv, const ChPic4 *ic, uint64_t *outCallee) {
+    return ch_interp_get_prim_method(vm, vm->cageBase, vm->picEpoch, recv, ic, outCallee);
+}
+
 /* CALL_METHOD lookup after a ch_pic_get_prop_fast miss (`hit` 0) or slow accessor hit (`hit` 2):
  * tries the array / string prototype entries first, then calls the Swift slow path. */
 static __attribute__((noinline)) int32_t ch_interp_call_method_lookup_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t recv, uint32_t atomId, ChPic4 *ic, int hit, uint32_t accFnId, uint64_t *outCallee) {
@@ -2408,6 +2453,30 @@ static inline ChCallFrame *ch_interp_finish_arg_frame(ChVmState *vm, ChCallFrame
     return nxt;
 }
 
+/* Frame push for a JS getter or setter (a ch_pic_get_prop_fast / ch_pic_set_prop_fast accessor hit
+ * with native id accFnId) whose function is a plain closure (ch_interp_plain_call_target), with
+ * `this` = recv. A getter (val NULL) has no arguments and returns into register dst. A setter has
+ * the one argument *val, and its result goes to the first register after the caller's registers,
+ * which nothing uses once the frame returns. Returns the new frame (not yet active), or NULL when
+ * the Swift path must run. No allocation. */
+static __attribute__((noinline)) ChCallFrame *ch_interp_accessor_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t accFnId, uint64_t recv, const uint64_t *val, uint32_t dst) {
+    if (vm->hasFuelLimit != 0 || accFnId >= vm->accessorFnCount) return NULL;
+    const uint64_t target = vm->accessorFnVals[accFnId];
+    const uint32_t calleeFnId = ch_interp_plain_call_target(vm, target);
+    if (calleeFnId == UINT32_MAX) return NULL;
+    const uint32_t numRegs = vm->funcs[fp->fnId].numRegs;
+    uint64_t *base = fp->regs + numRegs;
+    if (fp + 1 >= vm->frameEnd || base + 1 >= vm->regEnd) return NULL;
+    uint32_t n = 0;
+    if (val != NULL) {
+        if (numRegs > 255u) return NULL;
+        base[0] = *val;
+        n = 1;
+        dst = numRegs;
+    }
+    return ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, n, recv, dst);
+}
+
 /* Frame push for Function.prototype.apply / call or Reflect.apply (`callee`, a native function
  * with that fast kind) when the target is a plain closure (ch_interp_plain_call_target) and
  * ch_interp_list_elems accepts the argument list. The arguments go right after the caller's
@@ -2470,14 +2539,14 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_bound_frame(ChVmState *v
                                       ch_unpack_sv(cage, sv[CH_BOUND_SLOT_THIS]), dst);
 }
 
-/* Frame push for `new F(...)` (CONSTRUCT, word `w`) when F is a plain constructor function: the same
- * steps as JSVM.constructValue for a closure that is not a derived class constructor, whose
- * `prototype` object already exists (ChClosureCell.env != 0), in the active realm, and without AOT
- * code. It allocates the new object (8 inline slots, proto = F.prototype), copies the arguments,
- * and fills in the frame with `this` = the new object and newTarget = F. L_ret treats a non-entry
- * frame with newTarget set as a construct frame: it returns `this` unless the function returns an
- * object. Returns the new frame (not yet active), or NULL when the Swift path must run: other
- * callees, a fuel limit, no stack space, or an allocation failure.
+/* Frame push for `new F(...)` (CONSTRUCT, word `w`) when F is a constructor closure in the active
+ * realm without AOT code: the same steps as JSVM.constructValue. For a base constructor whose
+ * `prototype` object already exists (ChClosureCell.env != 0), it allocates the new object (8 inline
+ * slots, proto = F.prototype) as `this`. A derived class constructor gets `this` = undefined: its
+ * code keeps its own `this` register, which super() fills in. The frame has the copied arguments
+ * and newTarget = F. L_ret treats a non-entry frame with newTarget set as a construct frame (see
+ * L_ret_construct). Returns the new frame (not yet active), or NULL when the Swift path must run:
+ * other callees, a fuel limit, no stack space, or an allocation failure.
  * Out of line, so the code does not change register allocation in the dispatch loop. */
 static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmState *vm, ChCallFrame *fp, uint64_t *regs, const uint32_t *ip, ChPic4 *ics, uint32_t w) {
     const ChFuncMeta *fm = &vm->funcs[fp->fnId];
@@ -2490,10 +2559,12 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
     uint32_t clOff = ch_as_ptr(callee);
     ChClosureCell cl;
     memcpy(&cl, cage + clOff, sizeof(cl));
-    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.env == 0 || cl.header.extra >= vm->numFuncs) return NULL;
+    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.header.extra >= vm->numFuncs) return NULL;
     const uint32_t calleeFnId = cl.header.extra;
     const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
-    if (cfm->pad1 != (uint16_t)vm->padFast || (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0 || cfm->aotFn != NULL) return NULL;
+    if (cfm->pad1 != (uint16_t)vm->padFast || cfm->aotFn != NULL) return NULL;
+    const int derived = (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0;
+    if (!derived && cl.env == 0) return NULL;
     ChCallFrame *nxt = fp + 1;
     uint64_t *newRegs = regs + fm->numRegs;
     const uint32_t calleeRegs = cfm->numRegs;
@@ -2501,7 +2572,9 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
 
     const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + 8u * 4u + 7u) & ~7u);
     uint32_t objOff = vm->nurseryPtr;
-    if (__builtin_expect(vm->gcStress == 0 && objOff + objSize <= vm->nurseryEnd, 1)) {
+    if (derived) {
+        objOff = 0;
+    } else if (__builtin_expect(vm->gcStress == 0 && objOff + objSize <= vm->nurseryEnd, 1)) {
         /* Nursery bump allocation: no GC, so nothing moves before the frame roots the object. */
         vm->nurseryPtr = objOff + objSize;
         ChObjectCell oc = { { CH_CELL_OBJECT, 0, 8u, 0 }, 0, cl.env };
@@ -2542,7 +2615,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
     nxt->savedIcs = ics;
     nxt->regs = newRegs;
     nxt->argPtr = argSrc;
-    nxt->thisVal = CH_PTAG_OBJECT | (uint64_t)objOff;
+    nxt->thisVal = derived ? CH_ETAG_UNDEFINED : (CH_PTAG_OBJECT | (uint64_t)objOff);
     nxt->newTarget = callee;
     ch_frame_store_ids(nxt, calleeFnId, clOff);
     ch_frame_store_argc_dst(nxt, argc, (uint8_t)dst);
@@ -2571,13 +2644,17 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     if ((nt.header.flags & CH_FLAG_NON_CTOR) != 0 || nt.env == 0) return NULL;
     const uint32_t calleeFnId = cl.header.extra;
     const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
-    if (cfm->pad1 != (uint16_t)vm->padFast || (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0 || cfm->aotFn != NULL) return NULL;
+    if (cfm->pad1 != (uint16_t)vm->padFast || cfm->aotFn != NULL) return NULL;
+    const int derived = (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0;
     uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
     if (fp + 1 >= vm->frameEnd || base >= vm->regEnd) return NULL;
 
     const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + 8u * 4u + 7u) & ~7u);
     uint32_t objOff = vm->nurseryPtr;
-    if (__builtin_expect(vm->gcStress == 0 && objOff + objSize <= vm->nurseryEnd, 1)) {
+    if (derived) {
+        /* A derived class constructor: no object; super() in its code makes one. */
+        objOff = 0;
+    } else if (__builtin_expect(vm->gcStress == 0 && objOff + objSize <= vm->nurseryEnd, 1)) {
         /* Nursery bump allocation: no GC, so nothing moves before the frame roots the object. */
         vm->nurseryPtr = objOff + objSize;
         ChObjectCell oc = { { CH_CELL_OBJECT, 0, 8u, 0 }, 0, nt.env };
@@ -2612,7 +2689,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     uint32_t n;
     if (!ch_interp_list_elems(vm, args[1], base, cap, &n)) return NULL;
     ChCallFrame *nxt = ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, n,
-                                                  CH_PTAG_OBJECT | (uint64_t)objOff, dst);
+                                                  derived ? CH_ETAG_UNDEFINED : (CH_PTAG_OBJECT | (uint64_t)objOff), dst);
     if (nxt != NULL) nxt->newTarget = newTarget;
     return nxt;
 }
@@ -3481,6 +3558,16 @@ L_get_prop: {
         DISPATCH();
     }
     if (hit == 2) {
+        ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, accFnId, obj, NULL, A_OF(w));
+        if (nxt != NULL) {
+            fp = nxt;
+            vm->fp = fp;
+            fm = &vm->funcs[fp->fnId];
+            ip = fm->code;
+            regs = fp->regs;
+            ics = fm->ics;
+            DISPATCH();
+        }
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, obj, NULL, 0, &out));
     } else {
@@ -3550,6 +3637,16 @@ L_set_prop: {
     atomId = ext & 0xffffu;
     ic = &ics[ext >> 16];
     if (hit == 2) {
+        ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, accFnId, obj, &val, 0);
+        if (nxt != NULL) {
+            fp = nxt;
+            vm->fp = fp;
+            fm = &vm->funcs[fp->fnId];
+            ip = fm->code;
+            regs = fp->regs;
+            ics = fm->ics;
+            DISPATCH();
+        }
         ch_sync_before_slow(vm, fp, ip);
         uint64_t ignored = CH_ETAG_UNDEFINED;
         HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, obj, &val, 1, &ignored));
@@ -4003,7 +4100,8 @@ L_call_method: {
         uint64_t hitVal;
         const uint32_t epoch = vm->picEpoch;
         if (__builtin_expect(ch_interp_get_method_fast(cage, epoch, callThis, ic, &hitVal), 1) ||
-            ch_pic_get_prop_own4(cage, epoch, callThis, ic, &hitVal)) {
+            ch_pic_get_prop_own4(cage, epoch, callThis, ic, &hitVal) ||
+            ch_interp_call_method_prim(vm, callThis, ic, &hitVal)) {
             callCallee = hitVal;
             goto L_do_call;
         }
@@ -4076,10 +4174,25 @@ L_ret: {
     DISPATCH();
 }
 
-/* RET from a construct frame: the result is `this` unless the function returned an object. */
+/* RET from a construct frame: the result is `this` unless the function returned an object. A
+ * derived class constructor frame (`this` undefined, see ch_interp_construct_frame) returns its own
+ * `this` register or an explicit value; anything but an object throws in the caller, as in
+ * JSVM.constructValue. */
 L_ret_construct: {
     uint64_t retVal = regs[A_OF(w)];
     if (!ch_is_object(retVal) && !ch_is_closure(retVal)) {
+        if (__builtin_expect(!ch_is_object(fp->thisVal), 0)) {
+            ip = fp->savedIp;
+            regs = fp->savedRegs;
+            ics = fp->savedIcs;
+            fp--;
+            vm->fp = fp;
+            fm = &vm->funcs[fp->fnId];
+            ch_sync_before_slow(vm, fp, ip);
+            HANDLE_STATUS(vm->ops.derivedCtorReturn(vm, retVal));
+            cage = vm->cageBase;
+            DISPATCH();
+        }
         retVal = fp->thisVal;
     }
     uint8_t dst = fp->dstReg;
@@ -4222,6 +4335,27 @@ L_set_proto: {
 }
 
 L_super_init: {
+    {
+        /* The base constructor made the object with newTarget.prototype: nothing to change
+         * (JSVM.superInit returns it as is). */
+        const uint64_t inst = regs[B_OF(w)];
+        const uint64_t tc = regs[C_OF(w)];
+        if (ch_is_object(inst) && ch_is_closure(tc) && ch_as_ptr(inst) != 0) {
+            const uint32_t io = ch_as_ptr(inst);
+            ChCellHeader ih;
+            memcpy(&ih, cage + io, sizeof(ih));
+            uint32_t env;
+            memcpy(&env, cage + ch_as_ptr(tc) + offsetof(ChClosureCell, env), sizeof(env));
+            if (ih.kind == CH_CELL_OBJECT && env != 0) {
+                uint32_t proto;
+                memcpy(&proto, cage + io + offsetof(ChObjectCell, proto), sizeof(proto));
+                if (proto == env) {
+                    regs[A_OF(w)] = inst;
+                    DISPATCH();
+                }
+            }
+        }
+    }
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
     HANDLE_STATUS(vm->ops.superInit(vm, regs[B_OF(w)], regs[C_OF(w)], &out));
