@@ -1970,6 +1970,21 @@ public final class JSCompiler {
                 try preRegisterLexDecls(in: [initStmt], fb: fb)
                 try emitStmt(initStmt, fb: fb)
             }
+            // ES6 per-iteration bindings (CreatePerIterationEnvironment): a `let` of the head that a
+            // closure captures gets a fresh cell with the current value before the first test and
+            // after each iteration, so every iteration's closures see their own binding.
+            let perIterationCells = fb.locals[localCount...].filter {
+                $0.isBoxed && $0.declKind == .letKind && $0.depth == fb.scopeDepth
+            }.map(\.reg)
+            func emitPerIterationCopy() throws {
+                for reg in perIterationCells {
+                    let tmp = try fb.allocReg()
+                    fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: tmp, b: reg))
+                    fb.emit(Insn.abc(CH_OP_NEW_CELL, a: reg, b: tmp))
+                    fb.nextReg -= 1
+                }
+            }
+            try emitPerIterationCopy()
             let loopStart = fb.code.count
             fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
             var jmpExit: Int? = nil
@@ -1981,6 +1996,7 @@ public final class JSCompiler {
             }
             try emitStmt(body, fb: fb, completionReg: completionReg)
             let continueTarget = fb.code.count
+            try emitPerIterationCopy()
             if let update {
                 try emitStmt(.expr(update), fb: fb)
             }

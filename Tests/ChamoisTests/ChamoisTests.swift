@@ -2747,6 +2747,77 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: expected, moduleName: "bound_functions")
     }
 
+    @Test("for (let ...) loops make a fresh binding per iteration (body, test, update, continue, break, closures that write) and match AOT, Node, and GC stress")
+    func forLetPerIterationBindingsMatchNode() throws {
+        let script = #"""
+            (function () {
+              const out = [];
+              const run = (fs) => fs.map((f) => f()).join(",");
+              // Body closures see their own iteration's binding.
+              const a = []; for (let i = 0; i < 4; i++) a.push(() => i);
+              out.push("body " + run(a));
+              // Closures in the test and the update see the binding of the iteration that ran them.
+              const t = [], u = [];
+              for (let i = 0; t.push(() => i), i < 3; u.push(() => i), i++) {}
+              out.push("test " + run(t) + " update " + run(u));
+              // Closures in the initializer keep the first binding.
+              let fi;
+              for (let i = 0, f = () => i; i < 3; i++) fi = f;
+              out.push("init " + fi());
+              // Body mutations are carried to the next iteration.
+              const m = []; for (let i = 0; i < 10; i++) { m.push(() => i); i += 2; }
+              out.push("mutate " + run(m));
+              // continue still makes a fresh binding; break leaves the last one.
+              const c = []; for (let i = 0; i < 6; i++) { if (i % 2) continue; c.push(() => i); }
+              const b = []; let last; for (let i = 0; i < 6; i++) { b.push(() => i); if (i === 3) { last = () => i; break; } }
+              out.push("continue " + run(c) + " break " + run(b) + " " + last());
+              // Several bindings, destructuring, nested loops, closures that write.
+              const d = []; for (let [x, y] = [0, 10]; x < 3; x++, y--) d.push(() => x + ":" + y);
+              out.push("destructure " + run(d));
+              const n = []; for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) n.push(() => i * 10 + j);
+              out.push("nested " + run(n));
+              const w = []; for (let i = 0; i < 3; i++) { w.push(() => ++i); }
+              out.push("write " + run(w) + " " + run(w));
+              const setters = [], getters = [];
+              for (let i = 0; i < 3; i++) { setters.push((v) => { i = v; }); getters.push(() => i); }
+              setters[1](42);
+              out.push("setget " + run(getters));
+              // const and var heads, and loops without captures.
+              const k = []; for (const q = 5; k.length < 2;) k.push(() => q);
+              const v = []; for (var vi = 0; vi < 3; vi++) v.push(() => vi);
+              let s = 0; for (let i = 0; i < 1000; i++) s += i;
+              out.push("other " + run(k) + " " + run(v) + " " + s);
+              // Labels.
+              const l = []; outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j === 1) continue outer; l.push(() => i + "" + j); } }
+              out.push("label " + run(l));
+              // A hot loop that creates closures.
+              let total = 0; for (let i = 0; i < 2000; i++) { const f = () => i; total += f(); }
+              out.push("hot " + total);
+              return out.join(";");
+            })()
+            """#
+        let expected = #"body 0,1,2,3;test 0,1,2,3 update 1,2,3;init 0;mutate 2,5,8,11;continue 0,2,4 break 0,1,2,3 3;destructure 0:10,1:9,2:8;nested 0,1,10,11;write 1,2,3 2,3,4;setget 0,42,2;other 5,5 3,3,3 499500;label 00,10,20;hot 1999000"#
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "for_let_bindings")
+
+        // Top-level loops whose closures escape through globals use the AOT fast allocating loop,
+        // which must give every iteration its own cell.
+        let escaping = #"""
+            let keep0 = null, keep1 = null;
+            function closures(n) {
+              let s = 0;
+              for (let i = 0; i < n; i++) { const c = () => i & 3; if (c !== keep0) s += c(); keep1 = keep0; keep0 = c; }
+              return s;
+            }
+            function counted(n) {
+              let s = 0;
+              for (let i = 0; i < n; i++) { const c = () => i + 1; s += c(); keep0 = c; }
+              return s;
+            }
+            [closures(10), keep0(), keep1(), closures(300001), keep0(), keep1(), counted(200000), keep0()].join(",");
+            """#
+        try expectInterpreterScriptMatches(escaping, expected: "13,1,0,450000,0,3,20000100000,200000", moduleName: "for_let_escaping")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
@@ -6167,7 +6238,8 @@ struct ChamoisTests {
                 }
                 return s;
             }
-            if (closureLoop(100) !== 50 || lastClosure() !== 0) throw "closure-flush:" + lastClosure();
+            // Each iteration has its own i, so the last closure sees 99 (as in Node).
+            if (closureLoop(100) !== 50 || lastClosure() !== 1) throw "closure-flush:" + lastClosure();
 
             // 5. FusedPropLeaf 2x unroll: odd length, negative SMIs, and boxed-double bailout
             function dot(o) { return o.x * o.y + o.y * o.z + o.z * o.x; }
