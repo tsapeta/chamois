@@ -5341,6 +5341,71 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: ##"2980;5,5,0,39;2,3,6,set4,gx,false,ro,false;1rtruepq2rs|1rtruepq2rs|1rtruepq2rs|1rtruezpq2rs;undefined,undefined;0,10,20,30,40,50,60,1,11,21,31,41,51,61,;"##, moduleName: "set_scan")
     }
 
+    @Test("Fused argument MOVEs before calls match Node, AOT, and GC stress")
+    func fusedArgumentMovesMatchNode() throws {
+        // chamois_interp_fuse writes CH_XOP_MOVE2, CH_XOP_MOVE_CALL, and CH_XOP_MOVE_CALL_METHOD over
+        // the argument MOVEs before a call. These cases cover calls and method calls with 0 to 5
+        // arguments, a jump to the second MOVE of a fused pair (a conditional argument), calls as
+        // arguments, for-of loops (whose iterator steps keep their own fusion), MOVEs before store
+        // items and returns, primitive receivers, call and apply, and a callee that throws.
+        let script = ##"""
+            var out = '';
+            function put(s) { out += s + ';'; }
+            function f0() { return 'z'; }
+            function f1(a) { return '' + a; }
+            function f2(a, b) { return a + '-' + b; }
+            function f3(a, b, c) { return a + b + c; }
+            function f5(a, b, c, d, e) { return [a, b, c, d, e].join(''); }
+            var o = { m: function (a, b) { return this.k + a + b; }, k: 'K', n: function () { return this.k; } };
+
+            // 1. Argument MOVEs before CALL and CALL_METHOD, with 0 to 5 arguments.
+            var x = 1, y = 2, z = 3, u = 'u', v = 'v';
+            var s1 = '';
+            for (var i = 0; i < 50; i++) {
+              s1 = f0() + f1(x) + f2(x, y) + f3(x, y, z) + f5(u, v, x, y, z) + o.m(u, v) + o.n();
+            }
+            put(s1);
+            function callM(obj, a) { return obj.n() + obj.m(a, a) + obj.m(obj.n(), a); }
+            var s1b = '';
+            for (var i = 0; i < 20; i++) s1b = callM(o, i);
+            put(s1b);
+
+            // 2. A conditional argument: the true branch jumps to the second MOVE of a fused pair.
+            function pick(c, a, b, d) { return f2(c ? a : b, d); }
+            var s2 = '';
+            for (var i = 0; i < 6; i++) s2 += pick(i % 2 === 0, 'a' + i, 'b' + i, 'd') + ',';
+            put(s2);
+            function pick3(c, a, b, d, e) { return f3(a, c ? b : d, e); }
+            put(pick3(true, 1, 2, 3, 4) + ',' + pick3(false, 1, 2, 3, 4));
+
+            // 3. Arguments that are themselves calls, and calls whose result is the next argument.
+            put(f2(f1(x), f2(y, f1(z))) + ',' + o.m(f1(u), o.n()));
+
+            // 4. for-of loops (fused iterator steps) next to argument MOVEs.
+            var arr = [10, 20, 30];
+            var s4 = 0, s4b = '';
+            for (var e of arr) { s4 += e; s4b += f2(e, s4); }
+            for (var [k, w] of [[1, 'a'], [2, 'b']]) s4b += f2(k, w);
+            var m = new Map([['p', 1], ['q', 2]]);
+            for (var [mkey, mval] of m) s4b += f3(mkey, mval, '|');
+            put(s4 + ',' + s4b);
+
+            // 5. MOVEs followed by store items and by returns.
+            function mk(a, b) { var t = a, r = b; var obj = {}; obj.a = t; obj.b = r; return obj; }
+            function sw(a, b) { var t = a; a = b; b = t; return a; }
+            var mo = mk('A', 'B');
+            put(mo.a + mo.b + ',' + sw(1, 2) + ',' + sw('p', 'q'));
+
+            // 6. Method calls on primitives and through call/apply, and a throwing callee.
+            var str = 'abc';
+            var s6 = str.charAt(x) + str.slice(x, z) + [u, v].join(y) + f2.call(null, x, y) + f2.apply(null, [u, v]);
+            try { var nf = null; nf(x, y); } catch (err) { s6 += ',' + (err instanceof TypeError); }
+            put(s6);
+            out;
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"z11-26uv123KuvK;KK1919KK19;a0-d,b1-d,a2-d,b3-d,a4-d,b5-d,;7,8;1-2-3,KuK;60,10-1020-3030-601-a2-bp1|q2|;AB,2,q;bbcu2v1-2u-v,true;"##, moduleName: "move_fuse")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

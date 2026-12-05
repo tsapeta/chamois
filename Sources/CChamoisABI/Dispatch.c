@@ -2949,6 +2949,11 @@ enum {
     /* LOAD_IMM or MOVE + RET (`return null`, `return x`). */
     CH_XOP_IMM_RET,
     CH_XOP_MOVE_RET,
+    /* MOVE + MOVE, MOVE + CALL, and MOVE + CALL_METHOD: the argument MOVEs before a call. The
+     * second instruction keeps its canonical opcode (see chamois_interp_fuse). */
+    CH_XOP_MOVE2,
+    CH_XOP_MOVE_CALL,
+    CH_XOP_MOVE_CALL_METHOD,
     CH_XOP_COUNT
 };
 _Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
@@ -3452,6 +3457,9 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_IMM_STRICT_JMP] = &&L_x_imm_strict_jmp,
         [CH_XOP_IMM_RET] = &&L_x_imm_ret,
         [CH_XOP_MOVE_RET] = &&L_x_move_ret,
+        [CH_XOP_MOVE2] = &&L_x_move2,
+        [CH_XOP_MOVE_CALL] = &&L_x_move_call,
+        [CH_XOP_MOVE_CALL_METHOD] = &&L_x_move_call_method,
         [CH_XOP_UNDEF_PROLOGUE] = &&L_x_undef_prologue,
     };
 
@@ -5147,6 +5155,23 @@ L_x_move_ret:
     w = *ip++;
     goto L_ret;
 
+/* MOVE, then a second MOVE, or the canonical CALL or CALL_METHOD, with no dispatch in between. */
+L_x_move2:
+    regs[A_OF(w)] = regs[B_OF(w)];
+    w = *ip++;
+    regs[A_OF(w)] = regs[B_OF(w)];
+    DISPATCH();
+
+L_x_move_call:
+    regs[A_OF(w)] = regs[B_OF(w)];
+    w = *ip++;
+    goto L_call;
+
+L_x_move_call_method:
+    regs[A_OF(w)] = regs[B_OF(w)];
+    w = *ip++;
+    goto L_call_method;
+
 /* The first LOAD_IMM undefined of the run at pc 0 (CH_XOP_UNDEF_PROLOGUE). Every frame push fills
  * the registers after the arguments with undefined (L_do_call, ch_interp_finish_arg_frame,
  * ch_interp_construct_frame, ch_interp_call_closure_nested, JSVM.callLocked), and nothing has run
@@ -5766,6 +5791,32 @@ static uint32_t ch_fuse_iter_step(const uint32_t *code, uint32_t codeLen, uint32
     return kind;
 }
 
+/* The fused opcode (CH_XOP_ITER_MOVE2 or CH_XOP_ITER_MOVE3) for the argument MOVEs of an iterator step
+ * that start at pc, or 0. *callPc gets the step's CALL, *stepOp the CALL's fused opcode
+ * (ch_fuse_iter_step), and *end the first word after the step. Nothing is written to `code`. */
+static uint32_t ch_fuse_iter_moves(const uint32_t *code, uint32_t codeLen, uint32_t pc, uint32_t doneAtom, uint32_t valueAtom, uint32_t *callPc, uint32_t *stepOp, uint32_t *end) {
+    if (pc + 2u >= codeLen) return 0;
+    const uint32_t w1 = code[pc], w2 = code[pc + 1];
+    if (OP_OF(w1) != CH_OP_MOVE || OP_OF(w2) != CH_OP_MOVE || A_OF(w2) != A_OF(w1) + 1u) return 0;
+    const uint32_t a = A_OF(w1);
+    uint32_t cp = pc + 2u, c = a - 1u, k = CH_XOP_ITER_MOVE2;
+    if (pc + 3u < codeLen && OP_OF(code[pc + 2]) == CH_OP_MOVE && A_OF(code[pc + 2]) == a + 2u) {
+        cp = pc + 3u;
+        c = a;
+        k = CH_XOP_ITER_MOVE3;
+    }
+    if (cp < codeLen && a >= 1u && OP_OF(code[cp]) == CH_OP_CALL && B_OF(code[cp]) == c &&
+        (k == CH_XOP_ITER_MOVE3 || A_OF(w2) == c + 2u)) {
+        const uint32_t op = ch_fuse_iter_step(code, codeLen, cp, doneAtom, valueAtom, end);
+        if (op != 0) {
+            *callPc = cp;
+            *stepOp = op;
+            return k;
+        }
+    }
+    return 0;
+}
+
 /* Forward jump threading: a JMP_FALSE / JMP_TRUE whose forward target is another JMP_FALSE /
  * JMP_TRUE on the same register goes straight to where that one leads, since nothing runs in
  * between and the register still holds the value that made the first jump (`a && b` chains in a
@@ -5941,22 +5992,12 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
         } else if (op1 == CH_OP_MOVE && op2 == CH_OP_MOVE && A_OF(w2) == A_OF(w1) + 1u) {
             /* The argument MOVEs of a fused iterator step (see CH_XOP_ITER_MOVE3): the CALL gets its
              * own fused opcode here as well, since the MOVE handler jumps straight to it. */
-            const uint32_t a = A_OF(w1);
-            uint32_t callPc = pc + 2u, c = a - 1u, k = CH_XOP_ITER_MOVE2;
-            if (pc + 3u < codeLen && OP_OF(code[pc + 2]) == CH_OP_MOVE && A_OF(code[pc + 2]) == a + 2u) {
-                callPc = pc + 3u;
-                c = a;
-                k = CH_XOP_ITER_MOVE3;
-            }
-            if (callPc < codeLen && a >= 1u && OP_OF(code[callPc]) == CH_OP_CALL && B_OF(code[callPc]) == c &&
-                (k == CH_XOP_ITER_MOVE3 || A_OF(w2) == c + 2u)) {
-                uint32_t end = 0;
-                const uint32_t stepOp = ch_fuse_iter_step(code, codeLen, callPc, doneAtom, valueAtom, &end);
-                if (stepOp != 0) {
-                    code[callPc] = (code[callPc] & ~0xffu) | stepOp;
-                    fused = k;
-                    fusedEnd = end;
-                }
+            uint32_t callPc = 0, stepOp = 0, end = 0;
+            const uint32_t k = ch_fuse_iter_moves(code, codeLen, pc, doneAtom, valueAtom, &callPc, &stepOp, &end);
+            if (k != 0) {
+                code[callPc] = (code[callPc] & ~0xffu) | stepOp;
+                fused = k;
+                fusedEnd = end;
             }
         } else if (op1 == CH_OP_GET_PROP && op2 == CH_OP_GET_PROP) {
             fused = CH_XOP_GET_PROP2;
@@ -6003,6 +6044,26 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
                 fusedEnd = pc2 + len2 + 1;
             } else if ((op1 == CH_OP_LOAD_IMM || op1 == CH_OP_MOVE) && op2 == CH_OP_RET) {
                 fused = op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_RET : CH_XOP_MOVE_RET;
+            } else if (op1 == CH_OP_MOVE && op2 == CH_OP_MOVE) {
+                /* Leave the second MOVE to its own fusion when it starts a store item, a
+                 * MOVE + RET, or the MOVEs of an iterator step. The second MOVE is not fused, so a
+                 * jump to it runs it as usual. */
+                const uint32_t pc3 = pc2 + 1u;
+                const uint32_t op3 = pc3 < codeLen ? OP_OF(code[pc3]) : CH_OP_NOP;
+                uint32_t callPc = 0, stepOp = 0, end = 0;
+                if (op3 != CH_OP_RET && !(op3 == CH_OP_SET_PROP && B_OF(code[pc3]) == A_OF(w2) && A_OF(code[pc3]) != A_OF(w2)) &&
+                    ch_fuse_iter_moves(code, codeLen, pc2, doneAtom, valueAtom, &callPc, &stepOp, &end) == 0) {
+                    fused = CH_XOP_MOVE2;
+                    fusedEnd = pc3;
+                }
+            } else if (op1 == CH_OP_MOVE && op2 == CH_OP_CALL) {
+                /* A CALL that starts a fused iterator step keeps that fusion instead. */
+                uint32_t end = 0;
+                if (ch_fuse_iter_step(code, codeLen, pc2, doneAtom, valueAtom, &end) == 0) {
+                    fused = CH_XOP_MOVE_CALL;
+                }
+            } else if (op1 == CH_OP_MOVE && op2 == CH_OP_CALL_METHOD) {
+                fused = CH_XOP_MOVE_CALL_METHOD;
             }
         }
 
