@@ -799,6 +799,104 @@ static inline int ch_interp_same_value_zero(const uint8_t *cage, uint64_t v, uin
     return v == search;
 }
 
+/* Object.defineProperty(o, key, desc) (CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY) when it adds a new
+ * data property with default attributes, as the Swift path did before for the same shapes (see
+ * JSVM.noteDefineProperty): `o` is a plain extensible object (not a global object) whose shape has
+ * a byValDefine entry for the string key, and `desc` is an object with a dataDescShapes shape and
+ * the clean Object.prototype as its prototype, whose `enumerable`, `configurable`, and `writable`
+ * are all true. The value comes from desc's slot as is. Returns 1 with *out = o, else 0 (nothing
+ * changed). No allocation. */
+static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    if (argc < 3 || !ch_is_object(args[0]) || !ch_is_string(args[1]) || !ch_is_object(args[2]) ||
+        vm->byValDefine == NULL || vm->objectProto == 0) {
+        return 0;
+    }
+    uint8_t *cage = vm->cageBase;
+    const uint32_t dOff = ch_as_ptr(args[2]);
+    const uint32_t off = ch_as_ptr(args[0]);
+    if (dOff == 0 || off == 0 || off == vm->globalObj) return 0;
+    ChObjectCell dc;
+    memcpy(&dc, cage + dOff, sizeof(dc));
+    if (dc.header.kind != CH_CELL_OBJECT || dc.proto != vm->objectProto) return 0;
+    ChCellHeader oph;
+    memcpy(&oph, cage + vm->objectProto, sizeof(oph));
+    if (oph.extra != vm->pristineObjectProtoShape) return 0;
+    const ChDataDescShape *ds = NULL;
+    for (uint32_t i = 0; i < CH_DATA_DESC_SHAPES; i++) {
+        if (vm->dataDescShapes[i].shape == dc.header.extra && dc.header.extra != 0) {
+            ds = &vm->dataDescShapes[i];
+            break;
+        }
+    }
+    if (ds == NULL) return 0;
+    uint32_t fieldSv[4];
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (ds->slots[i] >= dc.header.aux) return 0;
+        memcpy(&fieldSv[i], cage + dOff + sizeof(ChObjectCell) + (size_t)ds->slots[i] * 4u, 4);
+    }
+    if (fieldSv[1] != CH_SV_TRUE || fieldSv[2] != CH_SV_TRUE || fieldSv[3] != CH_SV_TRUE) return 0;
+    const uint32_t valueSv = fieldSv[0];
+    if ((valueSv & CH_STAG_MASK) == CH_STAG_OBJECT && (valueSv & ~7u) != 0) {
+        /* An accessor `value` field would be a getter call on the Swift path. */
+        ChCellHeader vh;
+        memcpy(&vh, cage + (valueSv & ~7u), sizeof(vh));
+        if (vh.kind == CH_CELL_ACCESSOR) return 0;
+    }
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE)) != 0) return 0;
+    uint64_t lo, hi;
+    uint32_t len, cIdx;
+    if (!ch_byval_pack_key(cage, args[1], &lo, &hi, &len, &cIdx, hdr.extra)) return 0;
+    const ChByValEntry *e = &vm->byValDefine[cIdx];
+    if (e->shapeId != hdr.extra || e->keyLo != lo || e->keyHi != hi || e->keyLen != len ||
+        e->kindEpoch != ((vm->picEpoch << 8) | CH_PIC_ADD_INLINE) || e->slot >= hdr.aux) {
+        return 0;
+    }
+    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &valueSv, 4);
+    hdr.extra = e->aux;
+    memcpy(cage + off, &hdr, sizeof(hdr));
+    ch_check_write_barrier(vm, off, valueSv);
+    *out = args[0];
+    return 1;
+}
+
+/* ToString for CH_NATIVE_FAST_TO_STRING: a string as is, and an integral number of magnitude below
+ * 2^53 as its decimal digits in a new ASCII string (JSVM.ecmaDoubleToString gives the same digits:
+ * every such integer is exact, so its shortest round-trip form is the integer itself, and -0 is
+ * "0"). Returns 0 for other values and under gcStress. */
+static int ch_interp_to_string_fast(ChVmState *vm, uint64_t v, uint64_t *out) {
+    if (ch_is_string(v)) {
+        *out = v;
+        return 1;
+    }
+    if (!ch_is_number(v) || vm->gcStress != 0) return 0;
+    const double d = ch_u64_to_f64(v);
+    if (!(d > -9007199254740992.0 && d < 9007199254740992.0) || d != trunc(d)) return 0;
+    const int64_t iv = (int64_t)d;
+    uint64_t u = iv < 0 ? (uint64_t)(-iv) : (uint64_t)iv;
+    uint8_t digits[20];
+    uint32_t nd = 0;
+    do {
+        digits[nd++] = (uint8_t)('0' + (u % 10u));
+        u /= 10u;
+    } while (u != 0);
+    const uint32_t len = nd + (iv < 0 ? 1u : 0u);
+    const uint32_t sz = (uint32_t)(((sizeof(ChStringInlineCell) + (size_t)len) + 7u) & ~7u);
+    const uint32_t off = vm->nurseryPtr;
+    if (off + sz > vm->nurseryEnd || off + sz < off) return 0;
+    vm->nurseryPtr = off + sz;
+    uint8_t *cage = vm->cageBase;
+    ChStringInlineCell hdr = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, len }, 0, 0 };
+    memcpy(cage + off, &hdr, sizeof(hdr));
+    uint8_t *body = cage + off + sizeof(ChStringInlineCell);
+    uint32_t pos = 0;
+    if (iv < 0) body[pos++] = '-';
+    while (nd != 0) body[pos++] = digits[--nd];
+    *out = CH_PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint8_t *cage = vm->cageBase;
     switch (kind) {
@@ -949,15 +1047,32 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         *out = CH_ETAG_FALSE;
         return 1;
     }
+    case CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY:
+        return ch_interp_define_data_property(vm, args, argc, out);
+    case CH_NATIVE_FAST_TO_STRING:
+        return argc >= 1 && ch_interp_to_string_fast(vm, args[0], out);
     case CH_NATIVE_FAST_GET_PROTOTYPE_OF: {
-        /* Plain objects and arrays only (JSVM.getPrototypeOfThrowing). */
-        if (argc < 1 || !ch_is_object(args[0])) return 0;
+        /* Plain objects, arrays, and closures (JSVM.getPrototypeOfThrowing). */
+        if (argc < 1 || !(ch_is_object(args[0]) || ch_is_closure(args[0]))) return 0;
         const uint32_t off = ch_as_ptr(args[0]);
         if (off == 0) return 0;
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
         uint32_t proto;
-        if (hdr.kind == CH_CELL_OBJECT) {
+        if (ch_is_closure(args[0])) {
+            /* The own-property object's proto, else the default (JSVM.closureDefaultProto) for a
+             * plain function of the active realm. */
+            uint32_t pad;
+            memcpy(&pad, cage + off + offsetof(ChClosureCell, pad), sizeof(pad));
+            if (pad != 0) {
+                memcpy(&proto, cage + pad + offsetof(ChObjectCell, proto), 4);
+            } else {
+                if (hdr.extra >= vm->numFuncs) return 0;
+                const ChFuncMeta *m = &vm->funcs[hdr.extra];
+                if ((m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 || m->pad1 != (uint16_t)vm->padFast || vm->functionProto == 0) return 0;
+                proto = vm->functionProto;
+            }
+        } else if (hdr.kind == CH_CELL_OBJECT) {
             memcpy(&proto, cage + off + offsetof(ChObjectCell, proto), 4);
         } else if (hdr.kind == CH_CELL_ARRAY) {
             memcpy(&proto, cage + off + offsetof(ChArrayCell, proto), 4);
@@ -1351,18 +1466,53 @@ static inline __attribute__((always_inline)) int ch_interp_loose_eq(const uint8_
     return -1;
 }
 
+/* 1 when GetMethod(F, @@hasInstance) for the closure `cl` with an own-property object
+ * (ChClosureCell.pad) gives %Function.prototype%[@@hasInstance] or undefined, so that `instanceof`
+ * is OrdinaryHasInstance: no object besides Function.prototype has an own @@hasInstance
+ * (ChVmState.hasInstanceDefined), and F's prototype chain, up to the main realm's
+ * Function.prototype or null, holds only ordinary objects and closures (no proxies or host objects,
+ * which could run code for the lookup). Else 0. */
+static int ch_interp_default_has_instance(const ChVmState *vm, const uint8_t *cage, const ChClosureCell *cl) {
+    if (vm->hasInstanceDefined != 0) return 0;
+    uint32_t cur;
+    memcpy(&cur, cage + cl->pad + offsetof(ChObjectCell, proto), sizeof(cur));
+    for (uint32_t steps = 0; steps < 64u; steps++) {
+        if (cur == 0 || cur == vm->functionProto) return 1;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + cur, sizeof(hdr));
+        if (hdr.kind == CH_CELL_OBJECT) {
+            memcpy(&cur, cage + cur + offsetof(ChObjectCell, proto), sizeof(cur));
+        } else if (hdr.kind == CH_CELL_CLOSURE) {
+            ChClosureCell c2;
+            memcpy(&c2, cage + cur, sizeof(c2));
+            if (c2.pad != 0) {
+                memcpy(&cur, cage + c2.pad + offsetof(ChObjectCell, proto), sizeof(cur));
+                continue;
+            }
+            /* No own properties: its prototype is the default one (JSVM.closureDefaultProto). */
+            if (c2.header.extra >= vm->numFuncs) return 0;
+            const ChFuncMeta *m = &vm->funcs[c2.header.extra];
+            return (m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) != 0 && m->pad1 == (uint16_t)vm->padFast;
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
+
 /* Interpreter-only `lhs instanceof F` for a plain constructor function F: a closure that is a
- * constructor, has no own-property object (ChClosureCell.pad == 0, so its prototype is
- * Function.prototype and Symbol.hasInstance is the built-in, non-writable one), and has a
- * `prototype` object (ChClosureCell.env). Then the result is OrdinaryHasInstance: false for
- * primitives, otherwise a walk of lhs's prototype chain. The walk handles plain objects and arrays;
- * any other cell kind on the chain (proxies, functions, typed arrays, ...) returns -1, so the Swift
- * path runs. Returns 1, 0, or -1. Nothing is written. */
-static __attribute__((noinline)) int ch_interp_instanceof_fast(const uint8_t *cage, uint64_t lhs, uint64_t rhs) {
+ * constructor and has a `prototype` object (ChClosureCell.env), and either has no own-property
+ * object (ChClosureCell.pad == 0, so its prototype is Function.prototype and Symbol.hasInstance is
+ * the built-in, non-writable one) or passes ch_interp_default_has_instance. Then the result is
+ * OrdinaryHasInstance: false for primitives, otherwise a walk of lhs's prototype chain. The walk
+ * handles plain objects and arrays; any other cell kind on the chain (proxies, functions, typed
+ * arrays, ...) returns -1, so the Swift path runs. Returns 1, 0, or -1. Nothing is written. */
+static __attribute__((noinline)) int ch_interp_instanceof_fast(const ChVmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs) {
     if (!ch_is_closure(rhs)) return -1;
     ChClosureCell cl;
     memcpy(&cl, cage + ch_as_ptr(rhs), sizeof(cl));
-    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.pad != 0 || cl.env == 0) return -1;
+    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.env == 0) return -1;
+    if (cl.pad != 0 && !ch_interp_default_has_instance(vm, cage, &cl)) return -1;
     if (!ch_is_object(lhs)) {
         /* Primitives are never instances (functions as lhs take the Swift path). */
         return ch_is_closure(lhs) ? -1 : 0;
@@ -1399,6 +1549,7 @@ static __attribute__((noinline)) int ch_interp_set_elem_append(ChVmState *vm, ui
 
 static ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst);
 static ChCallFrame *ch_interp_bound_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t fnOff, const uint64_t *args, uint32_t argc, uint32_t dst);
+static ChCallFrame *ch_interp_reflect_construct_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, const uint64_t *args, uint32_t argc, uint32_t dst);
 
 /* Returned only by ch_interp_call_native: it pushed a callee frame at fp + 1 (not yet active). */
 #define CH_INTERP_FRAME_PUSHED 100
@@ -1628,6 +1779,10 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
                 }
                 if ((hdr.aux == CH_NATIVE_FAST_FN_APPLY || hdr.aux == CH_NATIVE_FAST_FN_CALL || hdr.aux == CH_NATIVE_FAST_REFLECT_APPLY) &&
                     ch_interp_apply_frame(vm, fp, ip, ics, hdr.aux, thisVal, args, argc, dst) != NULL) {
+                    return CH_INTERP_FRAME_PUSHED;
+                }
+                if (hdr.aux == CH_NATIVE_FAST_REFLECT_CONSTRUCT &&
+                    ch_interp_reflect_construct_frame(vm, fp, ip, ics, args, argc, dst) != NULL) {
                     return CH_INTERP_FRAME_PUSHED;
                 }
                 if (argc == 1u && hdr.extra == vm->arrayPushNativeId &&
@@ -2391,6 +2546,74 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
     nxt->newTarget = callee;
     ch_frame_store_ids(nxt, calleeFnId, clOff);
     ch_frame_store_argc_dst(nxt, argc, (uint8_t)dst);
+    return nxt;
+}
+
+/* Frame push for Reflect.construct(target, argumentsList, newTarget) (CH_NATIVE_FAST_REFLECT_CONSTRUCT)
+ * when target is a closure that ch_interp_construct_frame would accept (its own `prototype` object
+ * need not exist), newTarget is a constructor closure whose `prototype` object exists
+ * (ChClosureCell.env), and ch_interp_list_elems accepts argumentsList. The same steps as the Swift
+ * Reflect.construct and JSVM.constructValue: the new object (8 inline slots) has
+ * proto = newTarget.prototype, the list elements go right after the caller's registers (see
+ * ch_interp_finish_arg_frame), and the new frame is a construct frame with `this` = the new object
+ * and newTarget. `args` are caller registers, so a GC keeps them current. Returns the new frame
+ * (not yet active), or NULL when the Swift path must run. */
+static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, const uint64_t *args, uint32_t argc, uint32_t dst) {
+    if (vm->hasFuelLimit != 0 || argc < 2 || !ch_is_object(args[1])) return NULL;
+    uint8_t *cage = vm->cageBase;
+    uint64_t target = args[0];
+    uint64_t newTarget = argc >= 3 ? args[2] : target;
+    if (!ch_is_closure(target) || !ch_is_closure(newTarget)) return NULL;
+    ChClosureCell cl, nt;
+    memcpy(&cl, cage + ch_as_ptr(target), sizeof(cl));
+    memcpy(&nt, cage + ch_as_ptr(newTarget), sizeof(nt));
+    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.header.extra >= vm->numFuncs) return NULL;
+    if ((nt.header.flags & CH_FLAG_NON_CTOR) != 0 || nt.env == 0) return NULL;
+    const uint32_t calleeFnId = cl.header.extra;
+    const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+    if (cfm->pad1 != (uint16_t)vm->padFast || (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0 || cfm->aotFn != NULL) return NULL;
+    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+    if (fp + 1 >= vm->frameEnd || base >= vm->regEnd) return NULL;
+
+    const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + 8u * 4u + 7u) & ~7u);
+    uint32_t objOff = vm->nurseryPtr;
+    if (__builtin_expect(vm->gcStress == 0 && objOff + objSize <= vm->nurseryEnd, 1)) {
+        /* Nursery bump allocation: no GC, so nothing moves before the frame roots the object. */
+        vm->nurseryPtr = objOff + objSize;
+        ChObjectCell oc = { { CH_CELL_OBJECT, 0, 8u, 0 }, 0, nt.env };
+        memcpy(cage + objOff, &oc, sizeof(oc));
+        const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
+        uint8_t *slots = cage + objOff + sizeof(ChObjectCell);
+        memcpy(slots, &undef2, 8);
+        memcpy(slots + 8u, &undef2, 8);
+        memcpy(slots + 16u, &undef2, 8);
+        memcpy(slots + 24u, &undef2, 8);
+    } else {
+        /* Swift allocation (a full nursery, or gcStress). It can run a GC, which moves the
+         * closures, so read them again from the caller registers, then set the proto. */
+        ch_sync_before_slow(vm, fp, ip);
+        uint64_t objVal = CH_ETAG_UNDEFINED;
+        if (vm->ops.newObject(vm, 8u, &objVal) != CH_DISPATCH_OK) return NULL;
+        cage = vm->cageBase;
+        objOff = ch_as_ptr(objVal);
+        target = args[0];
+        newTarget = argc >= 3 ? args[2] : target;
+        memcpy(&nt, cage + ch_as_ptr(newTarget), sizeof(nt));
+        memcpy(cage + objOff + offsetof(ChObjectCell, proto), &nt.env, sizeof(nt.env));
+        ChCellHeader protoHdr;
+        memcpy(&protoHdr, cage + nt.env, sizeof(protoHdr));
+        ch_check_write_barrier(vm, objOff, nt.env | (protoHdr.kind == CH_CELL_CLOSURE ? CH_STAG_CLOSURE : CH_STAG_OBJECT));
+    }
+
+    /* The list is read after the allocation: the elements sit in an area that no GC root covers
+     * until the frame is active. */
+    const size_t room = (size_t)(vm->regEnd - base);
+    const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
+    uint32_t n;
+    if (!ch_interp_list_elems(vm, args[1], base, cap, &n)) return NULL;
+    ChCallFrame *nxt = ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, n,
+                                                  CH_PTAG_OBJECT | (uint64_t)objOff, dst);
+    if (nxt != NULL) nxt->newTarget = newTarget;
     return nxt;
 }
 
@@ -3975,7 +4198,7 @@ L_load_this: {
 
 L_instanceof: {
     {
-        const int r = ch_interp_instanceof_fast(cage, regs[B_OF(w)], regs[C_OF(w)]);
+        const int r = ch_interp_instanceof_fast(vm, cage, regs[B_OF(w)], regs[C_OF(w)]);
         if (__builtin_expect(r >= 0, 1)) {
             regs[A_OF(w)] = r ? CH_ETAG_TRUE : CH_ETAG_FALSE;
             DISPATCH();

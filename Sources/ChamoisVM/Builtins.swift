@@ -1758,6 +1758,7 @@ extension JSVM {
             return try vm.allocStringFromUTF16Slice(units, start: 0, end: units.count)
         }, name: "fromCharCode", length: 1), attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "String", value: strCtor, attrs: .builtinMethod)
+        setNativeFastKind(strCtor, CH_NATIVE_FAST_TO_STRING)
 
         let strProtoVal = JSValue.object(stringProto)
         try defineOwnProperty(strProtoVal, atomId: internAtom(JSVM.symPrim), value: try allocString("", oldGen: true), attrs: [])
@@ -2694,9 +2695,16 @@ extension JSVM {
             let descIdx = vm.pushTempRoot(descArg)
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(keyArg)
+            let keyIdx = vm.pushTempRoot(keyArg)
+            let t0 = vm.tempRoot(at: mark)
+            let oldShape: UInt32? = t0.isObject ? t0.asPtr.map { vm.heap.rawPtr($0).load(as: ChCellHeader.self).extra } : nil
             try vm.definePropertyWithDescriptor(target: vm.tempRoot(at: mark), key: keyStr, desc: vm.tempRoot(at: descIdx))
+            if let oldShape {
+                vm.noteDefineProperty(target: vm.tempRoot(at: mark), key: vm.tempRoot(at: keyIdx), oldShape: oldShape, desc: vm.tempRoot(at: descIdx))
+            }
             return vm.tempRoot(at: mark)
         }, name: "defineProperty", length: 3), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("defineProperty")), CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY)
         try defineBuiltin(objCtor, name: "getOwnPropertyDescriptor", value: try registerNativeFunction({ vm, _, args in
             guard let obj = args.first, !obj.isUndefined && !obj.isNull else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -2853,6 +2861,7 @@ extension JSVM {
             if v.isString && !vm.isSymbolValue(v) { return v }
             return try vm.toJSStringValue(v)
         })
+        setNativeFastKind(getGlobal("__ch_to_str"), CH_NATIVE_FAST_TO_STRING)
         try setGlobal("__ch_set_proto_init", try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else { return .undefined }
             let proto = args[1]

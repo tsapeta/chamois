@@ -434,6 +434,7 @@ public final class JSVM: GCRootVisitor {
     private var fastSetterCount: Int = 0
     private let byValGetBuf: UnsafeMutablePointer<ChByValEntry>
     private let byValSetBuf: UnsafeMutablePointer<ChByValEntry>
+    private let byValDefineBuf: UnsafeMutablePointer<ChByValEntry>
 
     // Registered Swift class metadata -> JS prototype chain
     public struct RegisteredSwiftClass {
@@ -577,6 +578,8 @@ public final class JSVM: GCRootVisitor {
         self.byValGetBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
         self.byValSetBuf = UnsafeMutablePointer<ChByValEntry>.allocate(capacity: Int(CH_BYVAL_CACHE_SIZE))
         self.byValSetBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
+        self.byValDefineBuf = UnsafeMutablePointer<ChByValEntry>.allocate(capacity: Int(CH_BYVAL_CACHE_SIZE))
+        self.byValDefineBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
 
         self.statePtr = UnsafeMutablePointer<ChVmState>.allocate(capacity: 1)
         self.statePtr.initialize(to: ChVmState())
@@ -617,6 +620,7 @@ public final class JSVM: GCRootVisitor {
             (configuration.threadSafety == .unchecked && !configuration.validateForeignValues) ? 1 : 0
         self.statePtr.pointee.byValGet = byValGetBuf
         self.statePtr.pointee.byValSet = byValSetBuf
+        self.statePtr.pointee.byValDefine = byValDefineBuf
         self.statePtr.pointee.ops = Self.makeSlowOps()
 
         // Wire GC finalizer callbacks using `unowned(unsafe)` so JSVM allocates zero Swift weak side tables.
@@ -759,6 +763,12 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.asciiCharStrings = self.asciiCharStringsBuf
             self.statePtr.pointee.ownKeyCache = self.ownKeyCacheBuf
             try installBuiltins()
+            // From here on, a new shape with @@hasInstance means user code defined one (see
+            // ChVmState.hasInstanceDefined); Function.prototype's own one is already in place.
+            self.statePtr.pointee.hasInstanceDefined = 0
+            self.shapes.watchedAtom = self.internAtom("\(JSVM.symPrefix)hasInstance")
+            self.shapes.watchedAtomFlag = (UnsafeMutableRawPointer(self.statePtr) + MemoryLayout<ChVmState>.offset(of: \ChVmState.hasInstanceDefined)!)
+                .assumingMemoryBound(to: UInt32.self)
             if !self.arrayProto.isNull && !self.objectProto.isNull {
                 self.statePtr.pointee.pristineArrayProtoShape = self.heap.rawPtr(self.arrayProto).load(as: ChCellHeader.self).extra
                 self.statePtr.pointee.pristineObjectProtoShape = self.heap.rawPtr(self.objectProto).load(as: ChCellHeader.self).extra
@@ -820,6 +830,7 @@ public final class JSVM: GCRootVisitor {
         loadedModules.removeAll()
         byValGetBuf.deallocate()
         byValSetBuf.deallocate()
+        byValDefineBuf.deallocate()
         hostPtrBuf.deallocate()
         jsiHostFnCtxBuf.deallocate()
         jsiHostObjCtxBuf.deallocate()
@@ -6226,6 +6237,59 @@ public final class JSVM: GCRootVisitor {
         byValSetBuf[Int(cIdx)] = ChByValEntry(
             keyLo: lo, keyHi: hi, shapeId: oldShape, aux: isNew ? newShape : 0, slot: UInt32(slot), kindEpoch: ke, keyLen: len, pad: 0
         )
+    }
+
+    /// Fills the Object.defineProperty fast path caches (ChVmState.byValDefine and dataDescShapes)
+    /// after the Swift path defined `key` on `target`, whose shape was `oldShape` before. It records
+    /// only what the C path can repeat with the same result: a new data property with default
+    /// attributes in an inline slot of a plain, extensible object (not a global object and not a
+    /// primitive wrapper, whose shapes have the symPrim property), and a descriptor whose own
+    /// properties are exactly the four data descriptor fields, with a clean Object.prototype.
+    func noteDefineProperty(target: JSValue, key: JSValue, oldShape: UInt32, desc: JSValue) {
+        guard target.isObject, key.isString, let ptr = target.asPtr, !ptr.isNull, !isAnyRealmGlobalObject(ptr) else { return }
+        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        guard UInt32(hdr.kind) == CH_CELL_OBJECT, hdr.extra != oldShape,
+              (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE)) == 0,
+              shapes.lookupSlot(shapeId: oldShape, atomId: internAtom(JSVM.symPrim)) == nil else { return }
+        let newShape = hdr.extra
+        guard let keyName = readString(key) else { return }
+        let atomId = internAtom(keyName)
+        // The default-attribute transition edge from oldShape for the key leads to newShape, so
+        // newShape is oldShape plus that one property.
+        guard shapes.shapes[Int(oldShape)].transitions[atomId] == newShape,
+              let slot = shapes.lookupSlot(shapeId: newShape, atomId: atomId), slot < hdr.aux,
+              shapes.attrs(of: newShape, atomId: atomId) == .defaultData else { return }
+        var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
+        guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, oldShape) != 0 else { return }
+        let ke = (statePtr.pointee.picEpoch << 8) | (CH_PIC_ADD_INLINE & 0xff)
+        byValDefineBuf[Int(cIdx)] = ChByValEntry(
+            keyLo: lo, keyHi: hi, shapeId: oldShape, aux: newShape, slot: UInt32(slot), kindEpoch: ke, keyLen: len, pad: 0
+        )
+
+        guard desc.isObject, let dp = desc.asPtr, !dp.isNull, descriptorFieldsFast(desc) != nil else { return }
+        let dc = heap.rawPtr(dp).load(as: ChObjectCell.self)
+        let dShape = dc.header.extra
+        guard UInt32(dc.header.kind) == CH_CELL_OBJECT, dShape != 0, shapes.propCount(of: dShape) == 4 else { return }
+        let atoms = descriptorFieldAtoms
+        var slots: [UInt8] = []
+        for a in [atoms.value, atoms.enumerable, atoms.configurable, atoms.writable] {
+            guard let s = shapes.lookupSlot(shapeId: dShape, atomId: a), s < 255, shapes.attrs(of: dShape, atomId: a) == .defaultData else { return }
+            slots.append(UInt8(s))
+        }
+        withUnsafeMutablePointer(to: &statePtr.pointee.dataDescShapes) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: ChDataDescShape.self, capacity: Int(CH_DATA_DESC_SHAPES)) { entries in
+                let n = Int(CH_DATA_DESC_SHAPES)
+                for i in 0..<n where entries[i].shape == dShape { return }
+                let entry = ChDataDescShape(shape: dShape, slots: (slots[0], slots[1], slots[2], slots[3]))
+                for i in 0..<n where entries[i].shape == 0 {
+                    entries[i] = entry
+                    return
+                }
+                // All in use: shift out the oldest.
+                for i in 0..<(n - 1) { entries[i] = entries[i + 1] }
+                entries[n - 1] = entry
+            }
+        }
     }
 
     func recordGlobalLexPIC(ic: UnsafeMutablePointer<ChPic4>, atomId: UInt32) {

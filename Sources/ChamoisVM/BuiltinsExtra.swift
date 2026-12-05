@@ -967,7 +967,9 @@ extension JSVM {
                 try vm.constructValue(vm.tempRoot(at: mark), args: buf, newTarget: vm.tempRoot(at: ntIdx))
             }
             let nt = vm.tempRoot(at: ntIdx)
-            if !isProxyTarget && nt != vm.tempRoot(at: mark) && inst.isObject {
+            // constructValue already gives a closure's new object newTarget.prototype, and an object
+            // that the closure returns keeps its own prototype.
+            if !isProxyTarget && !vm.tempRoot(at: mark).isClosure && nt != vm.tempRoot(at: mark) && inst.isObject {
                 let instIdx = vm.pushTempRoot(inst)
                 let ntProto = try vm.getPropertyThrowing(nt, atomId: vm.internAtom("prototype"))
                 if ntProto.isObject {
@@ -977,6 +979,7 @@ extension JSVM {
             }
             return inst
         }, name: "construct", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(reflectObj, atomId: internAtom("construct")), CH_NATIVE_FAST_REFLECT_CONSTRUCT)
 
         try defineBuiltin(reflectObj, name: "defineProperty", value: try registerNativeFunction({ vm, _, args in
             let target = args.count > 0 ? args[0] : .undefined

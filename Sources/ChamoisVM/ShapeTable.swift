@@ -32,6 +32,11 @@ public final class ShapeTable {
     public private(set) var shapes: [Shape] = []
     public let rootShapeId: UInt32 = 0
 
+    /// An atom to watch: the first shape that adds it (transitionAdd) sets `watchedAtomFlag.pointee`
+    /// to 1. JSVM watches @@hasInstance this way (ChVmState.hasInstanceDefined).
+    public var watchedAtom: UInt32 = UInt32.max
+    public var watchedAtomFlag: UnsafeMutablePointer<UInt32>?
+
     public init() {
         shapes.append(Shape(
             id: 0,
@@ -92,6 +97,9 @@ public final class ShapeTable {
         ))
         if attrs == .defaultData {
             shapes[idx].transitions[atomId] = newId
+        }
+        if atomId == watchedAtom {
+            watchedAtomFlag?.pointee = 1
         }
         return (newId, newSlot)
     }

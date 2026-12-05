@@ -351,6 +351,15 @@ typedef struct {
 #define CH_NATIVE_FAST_ARRAY_EVERY       41u
 #define CH_NATIVE_FAST_ARRAY_FIND        42u
 #define CH_NATIVE_FAST_ARRAY_FIND_INDEX  43u
+/* Reflect.construct. ch_interp_call_native pushes a construct frame for plain constructor closures
+ * (see ch_interp_reflect_construct_frame in Dispatch.c). */
+#define CH_NATIVE_FAST_REFLECT_CONSTRUCT 44u
+/* Object.defineProperty. ch_interp_call_builtin adds a new data property with default attributes
+ * (writable, enumerable, configurable all true) to a plain object in C, from the byValDefine and
+ * dataDescShapes caches that JSVM fills (JSVM.noteDefineProperty). */
+#define CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY 45u
+/* String called as a function, and the compiler's __ch_to_str helper (template literals). */
+#define CH_NATIVE_FAST_TO_STRING         46u
 
 /* Prototype getter/setter accessor descriptor for live Swift properties */
 typedef struct {
@@ -551,6 +560,15 @@ typedef struct {
 
 #define CH_BYVAL_CACHE_SIZE   1024u
 #define CH_BYVAL_CACHE_MASK   1023u
+
+/* A property descriptor object shape for the Object.defineProperty fast path: a plain-object shape
+ * whose own properties are exactly `value`, `enumerable`, `configurable`, and `writable` (in any
+ * order), all data properties. slots[] are their slots, in that order. shape 0 = an empty entry. */
+typedef struct {
+    uint32_t shape;
+    uint8_t slots[4];
+} ChDataDescShape;
+#define CH_DATA_DESC_SHAPES 4u
 
 /* Direct-mapped string-keyed property cache entry (value-copied bytes, zero GC pointers) */
 typedef struct {
@@ -892,6 +910,16 @@ struct ChVmState {
     uint32_t boundFnShape;
     /* Innermost linked ChRootBlock, or NULL. */
     ChRootBlock *cRootChain;
+    /* 1 once any object other than the main realm's Function.prototype got an own @@hasInstance
+     * property (ShapeTable.watchedAtom), else 0. While it is 0, a lookup of @@hasInstance on a chain
+     * of ordinary objects and closures finds %Function.prototype%[@@hasInstance] or nothing. */
+    uint32_t hasInstanceDefined;
+    /* Object.defineProperty fast path (CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY). byValDefine holds
+     * CH_PIC_ADD_INLINE entries (CH_BYVAL_CACHE_SIZE, owned by Swift): adding the key to a plain
+     * object of shapeId with default attributes gives shape aux and inline slot `slot`. It is a
+     * separate cache from byValSet because a define does not look at the prototype chain. */
+    ChByValEntry *byValDefine;
+    ChDataDescShape dataDescShapes[CH_DATA_DESC_SHAPES];
 };
 
 

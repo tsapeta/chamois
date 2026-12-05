@@ -3028,6 +3028,194 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: #"[1 [2 [3]]]|3628800|function|3998000|0,500,1000,1500|0a1b2c3d4e5f6g7h|xxyyzz|acac"#, moduleName: "self_capture_rooted_args")
     }
 
+    @Test("Babel-style classes with Reflect.construct, instanceof on functions with own properties, and Object.getPrototypeOf on functions match AOT, Node, and GC stress")
+    func reflectConstructAndFunctionInstanceofMatchNode() throws {
+        // Reflect.construct pushes an interpreter construct frame with newTarget, `instanceof` takes the C
+        // path for constructors with own properties until a script defines Symbol.hasInstance, and a
+        // constructor's own returned object keeps its prototype.
+        let script = #"""
+            (function () {
+              const out = [];
+              // Babel-style classes: instanceof on a closure with own properties, Reflect.construct with newTarget,
+              // and Object.getPrototypeOf on closures.
+              function _classCallCheck(inst, C) { if (!(inst instanceof C)) throw new TypeError("Cannot call a class as a function"); }
+              function _callSuper(t, o, e) { o = Object.getPrototypeOf(o); return Reflect.construct(o, e || [], Object.getPrototypeOf(t).constructor); }
+              function Base(x) { _classCallCheck(this, Base); this.x = x; this.nt = new.target === Derived ? "D" : new.target === Base ? "B" : "?"; }
+              function Derived(x) { var _this; _classCallCheck(this, Derived); _this = _callSuper(this, Derived, [x, 7]); _this.y = 1; return _this; }
+              Object.setPrototypeOf(Derived.prototype, Base.prototype); Object.setPrototypeOf(Derived, Base);
+              let s = 0, nts = "";
+              for (let i = 0; i < 3000; i++) {
+                const d = new Derived(i & 3);
+                s += d.x + d.y;
+                if (i < 3) nts += d.nt + (d instanceof Derived) + (d instanceof Base) + (Object.getPrototypeOf(d) === Derived.prototype);
+              }
+              out.push(s, nts);
+              out.push(Object.getPrototypeOf(Derived) === Base, Object.getPrototypeOf(Base) === Function.prototype);
+              out.push(Object.getPrototypeOf(async function () {}) === Function.prototype, Object.getPrototypeOf(class {}) === Function.prototype);
+              class K {} class L extends K {}
+              out.push(Object.getPrototypeOf(L) === K, new L() instanceof L, new K() instanceof L, ({}) instanceof L, 5 instanceof L);
+              // Reflect.construct: two-argument form, explicit object return, non-object newTarget.prototype,
+              // holes in the argument list, array-like argument lists, too few arguments.
+              function P(a, b) { this.sum = a + b; this.args = arguments.length; }
+              const p2 = Reflect.construct(P, [3, 4]);
+              out.push(p2.sum, p2.args, p2 instanceof P);
+              function R() { this.ignored = 1; return { own: true }; }
+              const r = Reflect.construct(R, [], P);
+              out.push(r.own, Object.getPrototypeOf(r) === Object.prototype, r instanceof P);
+              function N() {} N.prototype = 5;
+              const n = Reflect.construct(P, [1, 2], N);
+              out.push(n.sum, Object.getPrototypeOf(n) === Object.prototype);
+              const h = Reflect.construct(P, [1, , 3]);
+              out.push(h.sum, h.args);
+              const al = Reflect.construct(P, { length: 2, 0: "a", 1: "b" });
+              out.push(al.sum, al.args);
+              try { Reflect.construct(P); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              try { Reflect.construct(P, [], () => 1); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              try { Reflect.construct(() => 1, []); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              let thrown = 0;
+              function T(v) { if (v) throw new RangeError("t"); this.v = 1; }
+              for (let i = 0; i < 4; i++) { try { Reflect.construct(T, [i & 1], P); } catch (e) { thrown++; } }
+              out.push(thrown);
+              const many = []; for (let i = 0; i < 40; i++) many.push(i);
+              function Many() { let t = 0; for (let i = 0; i < arguments.length; i++) t += arguments[i]; this.t = t; }
+              out.push(Reflect.construct(Many, many, P).t);
+              // A Proxy on the constructor's prototype chain sees the Symbol.hasInstance lookup.
+              function Q() {}
+              Object.setPrototypeOf(Q, new Proxy({}, { get(t, k, rcv) { return k === Symbol.hasInstance ? () => true : Reflect.get(t, k, rcv); } }));
+              out.push(({}) instanceof Q, 1 instanceof Q);
+              // A user Symbol.hasInstance on a closure with own properties (turns the C path off from here on).
+              function U() {}
+              U.tag = 1;
+              out.push(({}) instanceof U, new U() instanceof U);
+              Object.defineProperty(U, Symbol.hasInstance, { value: (v) => v === 42 });
+              out.push(42 instanceof U, new U() instanceof U, new Derived(1) instanceof Derived);
+              return out.join("|");
+            })()
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"7500|DtruetruetrueDtruetruetrueDtruetruetrue|true|true|false|true|true|true|false|false|false|7|2|true|true|true|false|3|true|NaN|3|ab|2|TypeError|TypeError|TypeError|2|780|true|true|false|true|true|false|true"#, moduleName: "reflect_construct")
+    }
+
+    @Test("Object.defineProperty data properties match AOT, Node, and GC stress")
+    func defineDataPropertyMatchesNode() throws {
+        // The C path adds default-attribute data properties to plain objects; other targets, attributes,
+        // and descriptors keep the Swift path.
+        let script = #"""
+            (function () {
+              const out = [];
+              const desc = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return d ? [d.value, d.writable, d.enumerable, d.configurable].join(",") : "none"; };
+              // Babel's _defineProperty helper, warm.
+              function _defineProperty(obj, key, value) { Object.defineProperty(obj, key, { value: value, enumerable: true, configurable: true, writable: true }); return obj; }
+              let s = 0;
+              for (let i = 0; i < 2000; i++) {
+                const o = {};
+                _defineProperty(o, "x", i);
+                _defineProperty(o, "y", { n: i });
+                s += o.x + o.y.n + Object.keys(o).length;
+              }
+              out.push(s);
+              // Other field orders and values.
+              for (let i = 0; i < 3; i++) {
+                const o = { a: 1 };
+                Object.defineProperty(o, "b", { writable: true, value: i * 1.5, configurable: true, enumerable: true });
+                Object.defineProperty(o, "c", { value: "s" + i, enumerable: true, configurable: true, writable: true });
+                out.push(JSON.stringify(o), desc(o, "b"));
+              }
+              // Attributes that are not all true, and missing fields.
+              for (let i = 0; i < 3; i++) {
+                const o = {};
+                Object.defineProperty(o, "x", { value: i, enumerable: false, configurable: true, writable: true });
+                Object.defineProperty(o, "y", { value: i, enumerable: 1, configurable: true, writable: true });
+                Object.defineProperty(o, "z", { value: i });
+                out.push(desc(o, "x"), desc(o, "y"), desc(o, "z"), Object.keys(o).join(""));
+              }
+              // An existing property is redefined, not added.
+              for (let i = 0; i < 3; i++) {
+                const o = {};
+                Object.defineProperty(o, "x", { value: 1, enumerable: true, configurable: true, writable: true });
+                Object.defineProperty(o, "x", { value: 2, enumerable: true, configurable: true, writable: true });
+                const f = {}; Object.defineProperty(f, "x", { value: 1 });
+                try { Object.defineProperty(f, "x", { value: 3, enumerable: true, configurable: true, writable: true }); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+                out.push(desc(o, "x"), desc(f, "x"));
+              }
+              // A setter on the prototype chain is not called by a define.
+              let setterCalls = 0;
+              const proto = { set x(v) { setterCalls++; } };
+              for (let i = 0; i < 3; i++) {
+                const o = Object.create(proto);
+                Object.defineProperty(o, "x", { value: i, enumerable: true, configurable: true, writable: true });
+                out.push(desc(o, "x"));
+              }
+              out.push(setterCalls);
+              // Non-extensible, frozen, and sealed targets.
+              for (const make of [() => Object.preventExtensions({}), () => Object.freeze({}), () => Object.seal({ q: 1 })]) {
+                try { Object.defineProperty(make(), "x", { value: 1, enumerable: true, configurable: true, writable: true }); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              }
+              // Primitive wrappers, arrays, functions, and the global object.
+              const sw = new String("abc");
+              try { Object.defineProperty(sw, "1", { value: "z", enumerable: true, configurable: true, writable: true }); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              Object.defineProperty(sw, "5", { value: "z", enumerable: true, configurable: true, writable: true });
+              const sw2 = new String("abcdefgh");
+              try { Object.defineProperty(sw2, "5", { value: "z", enumerable: true, configurable: true, writable: true }); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              out.push(sw[5], sw2[5]);
+              const arr = [1, 2];
+              Object.defineProperty(arr, "5", { value: 9, enumerable: true, configurable: true, writable: true });
+              out.push(arr.length, arr[5]);
+              function fn() {}
+              Object.defineProperty(fn, "k", { value: 4, enumerable: true, configurable: true, writable: true });
+              out.push(fn.k);
+              Object.defineProperty(globalThis, "__dpGlobal", { value: 7, enumerable: true, configurable: true, writable: true });
+              out.push(typeof __dpGlobal === "number" ? __dpGlobal : "missing");
+              // Descriptors with an accessor field, a getter-valued field, or another prototype.
+              const getterDesc = { get value() { return 11; }, enumerable: true, configurable: true, writable: true };
+              const o1 = {}; Object.defineProperty(o1, "x", getterDesc); out.push(desc(o1, "x"));
+              const o2 = {}; Object.defineProperty(o2, "x", { get() { return 12; }, enumerable: true, configurable: true }); out.push(o2.x);
+              const protoDesc = Object.create({ enumerable: true }); protoDesc.value = 13; protoDesc.configurable = true; protoDesc.writable = true;
+              const o3 = {}; Object.defineProperty(o3, "x", protoDesc); out.push(desc(o3, "x"));
+              // Return value and symbol keys.
+              const o4 = {};
+              out.push(Object.defineProperty(o4, "r", { value: 1, enumerable: true, configurable: true, writable: true }) === o4);
+              const sym = Symbol("s");
+              Object.defineProperty(o4, sym, { value: 2, enumerable: true, configurable: true, writable: true });
+              out.push(o4[sym]);
+              // Long keys and objects with many properties (overflow slots).
+              const big = {};
+              for (let i = 0; i < 20; i++) Object.defineProperty(big, "property_name_" + i, { value: i, enumerable: true, configurable: true, writable: true });
+              out.push(Object.keys(big).length, big.property_name_19);
+              // Object.prototype gets a `get` field: descriptors now inherit it.
+              Object.prototype.get = function () { return 99; };
+              const o5 = {};
+              try { Object.defineProperty(o5, "x", { value: 1, enumerable: true, configurable: true, writable: true }); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+              delete Object.prototype.get;
+              const o6 = {}; Object.defineProperty(o6, "x", { value: 5, enumerable: true, configurable: true, writable: true }); out.push(desc(o6, "x"));
+              return out.join("|");
+            })()
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"4002000|{"a":1,"b":0,"c":"s0"}|0,true,true,true|{"a":1,"b":1.5,"c":"s1"}|1.5,true,true,true|{"a":1,"b":3,"c":"s2"}|3,true,true,true|0,true,false,true|0,true,true,true|0,false,false,false|y|1,true,false,true|1,true,true,true|1,false,false,false|y|2,true,false,true|2,true,true,true|2,false,false,false|y|TypeError|2,true,true,true|1,false,false,false|TypeError|2,true,true,true|1,false,false,false|TypeError|2,true,true,true|1,false,false,false|0,true,true,true|1,true,true,true|2,true,true,true|0|TypeError|TypeError|TypeError|TypeError|TypeError|z|f|6|9|4|7|11,true,true,true|12|13,true,true,true|true|2|20|19|TypeError|5,true,true,true"#, moduleName: "define_property")
+    }
+
+    @Test("String() and template literal ToString match AOT, Node, and GC stress")
+    func stringConversionMatchesNode() throws {
+        // The C path formats integers below 2^53 and passes strings through; other values keep the Swift path.
+        let script = #"""
+            (function () {
+              const out = [];
+              const vals = [0, -0, 7, -7, 42, 1e6, 123456789, -2147483648, 2147483648, 4294967296, 9007199254740991, -9007199254740991,
+                9007199254740992, 2 ** 60, 1e21, 1.5, -0.25, 1e-7, NaN, Infinity, -Infinity, "str", "", true, false, null, undefined,
+                { toString() { return "obj"; } }, [1, [2, 3]], Symbol("d")];
+              for (const v of vals) out.push(String(v));
+              out.push(String(), String.call(null, 12), String.apply(null, [-3]));
+              for (const v of vals) { if (typeof v !== "symbol") out.push(`<${v}>`); }
+              let s = 0, t = "";
+              for (let i = -500; i < 500; i++) { s += String(i).length + `${i}px`.length; if ((i & 127) === 0) t += String(i * 1000003) + `${i / 4}`; }
+              out.push(s, t);
+              const sObj = new String(5);
+              out.push(typeof sObj, sObj.length, String(sObj), String(5) === "5", typeof String(5));
+              return out.join("|");
+            })()
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"0|0|7|-7|42|1000000|123456789|-2147483648|2147483648|4294967296|9007199254740991|-9007199254740991|9007199254740992|1152921504606847000|1e+21|1.5|-0.25|1e-7|NaN|Infinity|-Infinity|str||true|false|null|undefined|obj|1,2,3|Symbol(d)||12|-3|<0>|<0>|<7>|<-7>|<42>|<1000000>|<123456789>|<-2147483648>|<2147483648>|<4294967296>|<9007199254740991>|<-9007199254740991>|<9007199254740992>|<1152921504606847000>|<1e+21>|<1.5>|<-0.25>|<1e-7>|<NaN>|<Infinity>|<-Infinity>|<str>|<>|<true>|<false>|<null>|<undefined>|<obj>|<1,2,3>|8564|-384001152-96-256000768-64-128000384-3200128000384322560007686438400115296|object|1|5|true|string"#, moduleName: "to_string")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
