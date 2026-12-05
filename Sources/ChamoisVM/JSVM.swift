@@ -267,6 +267,8 @@ public final class JSVM: GCRootVisitor {
     /// rooted in visitRoots), or 0 before they exist.
     private let asciiCharStringsBuf: UnsafeMutablePointer<UInt64>
     private let ownKeyCacheBuf: UnsafeMutablePointer<ChOwnKeyEntry>
+    /// ChVmState.absentCache (see DispatchABI.h), filled by recordProtoAbsentPIC.
+    private let absentCacheBuf: UnsafeMutablePointer<ChAbsentCacheEntry>
     var weakObjectSlots: ContiguousArray<WeakObjectSlot> = []
     var freeWeakObjectSlots: ContiguousArray<UInt32> = []
     var activeWeakObjectCount: Int = 0 {
@@ -609,6 +611,10 @@ public final class JSVM: GCRootVisitor {
         self.asciiCharStringsBuf.initialize(repeating: 0, count: 128)
         self.ownKeyCacheBuf = UnsafeMutablePointer<ChOwnKeyEntry>.allocate(capacity: Int(CH_OWNKEY_CACHE_SIZE))
         self.ownKeyCacheBuf.initialize(repeating: ChOwnKeyEntry(), count: Int(CH_OWNKEY_CACHE_SIZE))
+        self.absentCacheBuf = UnsafeMutablePointer<ChAbsentCacheEntry>.allocate(capacity: Int(CH_ABSENT_CACHE_SIZE))
+        self.absentCacheBuf.initialize(
+            repeating: ChAbsentCacheEntry(shapeId: 0, atomId: UInt32.max, protoOff: 0, protoShape: 0, epoch: 0, pad: 0),
+            count: Int(CH_ABSENT_CACHE_SIZE))
         self.jsiHostObjCtxBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: jsiHostObjCtxCap)
         self.jsiHostObjCtxBuf.initialize(repeating: nil, count: jsiHostObjCtxCap)
         self.fastGetterBuf = UnsafeMutablePointer<ChFastGetterFn?>.allocate(capacity: fastGetterCap)
@@ -806,6 +812,7 @@ public final class JSVM: GCRootVisitor {
             }
             self.statePtr.pointee.asciiCharStrings = self.asciiCharStringsBuf
             self.statePtr.pointee.ownKeyCache = self.ownKeyCacheBuf
+            self.statePtr.pointee.absentCache = self.absentCacheBuf
             try installBuiltins()
             // From here on, a new shape with @@hasInstance means user code defined one (see
             // ChVmState.hasInstanceDefined); Function.prototype's own one is already in place.
@@ -883,6 +890,7 @@ public final class JSVM: GCRootVisitor {
         jsiHostObjCtxBuf.deallocate()
         asciiCharStringsBuf.deallocate()
         ownKeyCacheBuf.deallocate()
+        absentCacheBuf.deallocate()
         fastGetterBuf.deallocate()
         fastSetterBuf.deallocate()
         funcMetaPtr.deallocate()
@@ -3945,6 +3953,9 @@ public final class JSVM: GCRootVisitor {
             }
             if let ic, UInt64(propName) == nil {
                 recordPrimitiveProtoPIC(ic: ic, holder: stringProto, atomId: atomId, kind: CH_PIC_STRING_PROTO_INLINE)
+                if recordHolderAbsentPIC(ic: ic, holder: stringProto, atomId: atomId) {
+                    return .undefined
+                }
             }
             return try lookupProtoProperty(receiver: objVal, proto: stringProto, atomId: atomId, receiverShape: nil, ic: nil)
         }
@@ -6425,11 +6436,15 @@ public final class JSVM: GCRootVisitor {
         guard UInt32(p.header.kind) == CH_CELL_OBJECT, p.proto == 0,
               shapes.lookupSlot(shapeId: p.header.extra, atomId: atomId) == nil else { return false }
         recordPIC(ic: ic, shapeId: receiverShape, kind: CH_PIC_PROTO_ABSENT, slot: p.header.extra, aux: proto)
+        let idx = Int((((receiverShape &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 23) & (CH_ABSENT_CACHE_SIZE - 1))
+        absentCacheBuf[idx] = ChAbsentCacheEntry(
+            shapeId: receiverShape, atomId: atomId, protoOff: proto, protoShape: p.header.extra,
+            epoch: statePtr.pointee.picEpoch, pad: 0)
         return true
     }
 
     /// Records a CH_PIC_HOLDER_ABSENT entry and returns true when neither `holder` (the holder of an
-    /// ARRAY_PROTO_INLINE or CLOSURE_PROTO_INLINE read) nor its prototype has `atomId`, and that
+    /// ARRAY_PROTO_INLINE, CLOSURE_PROTO_INLINE, or STRING_PROTO_INLINE read) nor its prototype has `atomId`, and that
     /// prototype has no prototype. The caller has checked that the receiver has no own property for
     /// the atom, so the read is undefined, as lookupProtoProperty finds.
     private func recordHolderAbsentPIC(ic: UnsafeMutablePointer<ChPic4>, holder: HeapPtr32, atomId: UInt32) -> Bool {

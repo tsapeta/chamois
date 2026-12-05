@@ -4619,7 +4619,7 @@ struct ChamoisTests {
         )
     }
 
-    @Test("Cached reads of absent properties on objects, arrays, and functions see later prototype changes")
+    @Test("Cached reads of absent properties on objects, arrays, functions, and strings see later prototype changes")
     func absentPropertyReadCaches() throws {
         // CH_PIC_PROTO_ABSENT caches `o.ref` on a plain object when neither the object nor its
         // prototype (which has no prototype) has `ref`. CH_PIC_HOLDER_ABSENT does the same for the
@@ -4792,6 +4792,103 @@ struct ChamoisTests {
             arraysAndFunctions,
             expected: "undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined|obj-type,obj-type,obj-type,obj-type,obj-type|arr-type,arr-type,arr-type,arr-type,arr-type|undefined|own undefined|get-arr-3|get-obj|undefined|my-arr undefined|set-proto undefined|undefined undefined|undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined|fn-dp,fn-dp,fn-dp,fn-dp|obj-dp,obj-dp,obj-dp,obj-dp|{\"a\":1} undefined|custom undefined|static undefined|undefined undefined|undefined undefined|1,undefined,undefined,undefined,undefined,undefined,undefined,undefined,1,undefined,undefined,undefined,undefined,undefined,undefined,undefined,1,undefined,undefined,undefined,undefined,undefined,undefined,undefined|TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,arr-nope,fn-nope,TypeError,TypeError|6000",
             moduleName: "absent_props_arrays_fns"
+        )
+        // Strings use CH_PIC_HOLDER_ABSENT with String.prototype as the holder. A site with more than
+        // 4 receiver shapes (`p.ref` below) uses ChVmState.absentCache when its PIC has no room.
+        let stringsAndManyShapes = ##"""
+            var out = [];
+            function readDP(t) { return t.defaultProps; }
+            function readRef(p) { return p.ref; }
+            function readFoo(s) { return s.foo; }
+            // Strings: absent on String.prototype and Object.prototype.
+            var types = ["View", "Text", "", "aé", "x".repeat(40)];
+            var r = [];
+            for (var i = 0; i < 15; i++) r.push(String(readDP(types[i % types.length])));
+            out.push(r.join(","));
+            String.prototype.defaultProps = "str-dp";
+            out.push(readDP("View") + " " + readDP(""));
+            delete String.prototype.defaultProps;
+            Object.prototype.defaultProps = "obj-dp";
+            out.push(readDP("View") + " " + readDP("Text"));
+            delete Object.prototype.defaultProps;
+            out.push(String(readDP("View")));
+            Object.defineProperty(String.prototype, "defaultProps", { get: function () { return "get-" + this; }, configurable: true });
+            out.push(readDP("View"));
+            delete String.prototype.defaultProps;
+            out.push(String(readDP("View")));
+            // Data properties on String.prototype read through the holder entry.
+            for (var i = 0; i < 5; i++) readFoo("s" + i);
+            String.prototype.foo = 42;
+            r = [];
+            for (var i = 0; i < 4; i++) r.push(readFoo("s" + i));
+            String.prototype.foo = "changed";
+            r.push(readFoo("z"));
+            delete String.prototype.foo;
+            r.push(String(readFoo("z")));
+            out.push(r.join(","));
+            // String own properties at a site that also sees absent reads.
+            function readLen(s) { return s.length; }
+            function read0(s) { return s[0]; }
+            out.push(readLen("abc") + " " + read0("abc") + " " + String(readDP("abc")) + " " + "abc".charAt(1));
+            // Mixed strings, functions, arrays, and objects at one site.
+            function C() {}
+            var mixed = ["View", C, [1], { a: 1 }, "Text", function () {}, [], { b: 2 }];
+            r = [];
+            for (var t = 0; t < 3; t++) for (var i = 0; i < mixed.length; i++) r.push(String(readDP(mixed[i])));
+            C.defaultProps = "c-dp";
+            for (var i = 0; i < mixed.length; i++) r.push(String(readDP(mixed[i])));
+            out.push(r.join(","));
+            // Many shapes at one site (more than the 4 PIC entries).
+            var objs = [];
+            for (var i = 0; i < 10; i++) { var o = {}; o["k" + i] = i; o.children = null; objs.push(o); }
+            r = [];
+            for (var t = 0; t < 4; t++) for (var i = 0; i < objs.length; i++) r.push(String(readRef(objs[i])));
+            out.push(r.join(","));
+            Object.prototype.ref = "proto-ref";
+            r = [];
+            for (var i = 0; i < objs.length; i++) r.push(String(readRef(objs[i])));
+            out.push(r.join(","));
+            delete Object.prototype.ref;
+            r = [];
+            for (var t = 0; t < 2; t++) for (var i = 0; i < objs.length; i++) r.push(String(readRef(objs[i])));
+            out.push(r.join(","));
+            // An own property on one of the shapes, a changed prototype, and a null prototype.
+            objs[2].ref = "own-2";
+            var sp = { k0: 0, children: null }; Object.setPrototypeOf(sp, { ref: "via-proto" });
+            var np = Object.create(null); np.k0 = 0; np.children = null;
+            var deep = Object.create({ mid: 1 }); deep.k0 = 0; deep.children = null;
+            r = [];
+            for (var t = 0; t < 2; t++) {
+              for (var i = 0; i < objs.length; i++) r.push(String(readRef(objs[i])));
+              r.push(readRef(sp), String(readRef(np)), String(readRef(deep)));
+            }
+            Object.getPrototypeOf(deep).ref = "deep-ref";
+            r.push(readRef(deep));
+            out.push(r.join(","));
+            // The same shapes with a getter added to Object.prototype later.
+            Object.defineProperty(Object.prototype, "ref", { get: function () { return "getter"; }, configurable: true });
+            r = [];
+            for (var i = 0; i < 4; i++) r.push(String(readRef(objs[i])));
+            delete Object.prototype.ref;
+            for (var i = 0; i < 4; i++) r.push(String(readRef(objs[i])));
+            out.push(r.join(","));
+            // Arguments objects at a megamorphic site.
+            function argsRef() { return readRef(arguments); }
+            out.push(String(argsRef(1, 2)));
+            // GC: temporary objects with many shapes between cached reads.
+            var acc = 0;
+            for (var i = 0; i < 3000; i++) {
+              var tmp = {}; tmp["p" + (i % 7)] = i; tmp.s = "x" + i;
+              if (readRef(tmp) === undefined) acc++;
+              if (readDP("t" + (i % 5)) === undefined) acc++;
+            }
+            out.push(acc);
+            out.join("|")
+            """##
+        try expectInterpreterScriptMatches(
+            stringsAndManyShapes,
+            expected: "undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined|str-dp str-dp|obj-dp obj-dp|undefined|get-View|undefined|42,42,42,42,changed,undefined|3 a undefined b|undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,c-dp,undefined,undefined,undefined,undefined,undefined,undefined|undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined|proto-ref,proto-ref,proto-ref,proto-ref,proto-ref,proto-ref,proto-ref,proto-ref,proto-ref,proto-ref|undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined|undefined,undefined,own-2,undefined,undefined,undefined,undefined,undefined,undefined,undefined,via-proto,undefined,undefined,undefined,undefined,own-2,undefined,undefined,undefined,undefined,undefined,undefined,undefined,via-proto,undefined,undefined,deep-ref|getter,getter,own-2,getter,undefined,undefined,own-2,undefined|undefined|6000",
+            moduleName: "absent_props_strings_mega"
         )
     }
 

@@ -248,7 +248,8 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
         *outVal = ch_unpack_sv_hot(cage, sv);
         return 1;
     }
-    if ((kind == CH_PIC_ARRAY_PROTO_INLINE || kind == CH_PIC_CLOSURE_PROTO_INLINE) && ho.proto != 0) {
+    if ((kind == CH_PIC_ARRAY_PROTO_INLINE || kind == CH_PIC_CLOSURE_PROTO_INLINE || kind == CH_PIC_STRING_PROTO_INLINE) &&
+        ho.proto != 0) {
         /* CH_PIC_HOLDER_ABSENT: neither the holder nor its prototype, which has the recorded shape
          * and no prototype, has the property. */
         const uint32_t aw = (epoch << 8) | CH_PIC_HOLDER_ABSENT;
@@ -263,6 +264,24 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
         }
     }
     return 0;
+}
+
+/* 1 when vm->absentCache says that the plain object `obj` and its prototype have no property
+ * `globalAtom` (see ChAbsentCacheEntry): the read gives undefined. */
+static inline int ch_interp_absent_cache_hit(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint32_t globalAtom) {
+    if (!ch_is_object(obj) || vm->absentCache == NULL) return 0;
+    const uint32_t off = ch_as_ptr(obj);
+    if (off == 0) return 0;
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT || (oc.header.flags & CH_FLAG_ARGUMENTS) != 0 || oc.proto == 0) return 0;
+    const ChAbsentCacheEntry *e = &vm->absentCache[CH_ABSENT_CACHE_INDEX(oc.header.extra, globalAtom)];
+    if (e->shapeId != oc.header.extra || e->atomId != globalAtom || e->protoOff != oc.proto || e->epoch != vm->picEpoch) {
+        return 0;
+    }
+    ChObjectCell po;
+    memcpy(&po, cage + oc.proto, sizeof(po));
+    return po.header.kind == CH_CELL_OBJECT && po.header.extra == e->protoShape && po.proto == 0;
 }
 
 static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip);
@@ -4099,8 +4118,12 @@ L_get_prop: {
                 }
             }
         }
-        if ((ch_is_closure(obj) || ch_is_object(obj)) && ch_interp_get_prim_method(vm, cage, vm->picEpoch, obj, ic, &out)) {
+        if (ch_interp_get_prim_method(vm, cage, vm->picEpoch, obj, ic, &out)) {
             regs[A_OF(w)] = out;
+            DISPATCH();
+        }
+        if (ch_interp_absent_cache_hit(vm, cage, obj, atomId < fm->atomMapCount ? fm->atomMap[atomId] : atomId)) {
+            regs[A_OF(w)] = CH_ETAG_UNDEFINED;
             DISPATCH();
         }
         ch_sync_before_slow(vm, fp, ip);

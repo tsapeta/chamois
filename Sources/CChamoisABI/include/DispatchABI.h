@@ -594,12 +594,13 @@ enum ChOpcode {
  * prototype, and the prototype's kind, shape, and null prototype, so these guards alone fix the
  * result: an object at that offset with that shape and no prototype does not have the property. */
 #define CH_PIC_PROTO_ABSENT         17u
-/* HOLDER_ABSENT: like PROTO_ABSENT for the holders of CH_PIC_ARRAY_PROTO_INLINE and
- * CH_PIC_CLOSURE_PROTO_INLINE (an array's prototype, Function.prototype): neither the holder nor
- * its prototype has the property, and that prototype has no prototype (`arr.type`,
- * `fn.defaultProps`). The result is undefined. shapeId = the holder's shape, slot = the shape of the
- * holder's prototype. Read only by the interpreter (ch_interp_get_prim_method), which applies the
- * receiver checks of those two kinds; the atom is one they allow. */
+/* HOLDER_ABSENT: like PROTO_ABSENT for the holders of CH_PIC_ARRAY_PROTO_INLINE,
+ * CH_PIC_CLOSURE_PROTO_INLINE, and CH_PIC_STRING_PROTO_INLINE (an array's prototype,
+ * Function.prototype, String.prototype): neither the holder nor its prototype has the property, and
+ * that prototype has no prototype (`arr.type`, `fn.defaultProps`, `"View".defaultProps`). The
+ * result is undefined. shapeId = the holder's shape, slot = the shape of the holder's prototype.
+ * Read only by the interpreter (ch_interp_get_prim_method), which applies the receiver checks of
+ * those kinds; the atom is one they allow. */
 #define CH_PIC_HOLDER_ABSENT        18u
 
 typedef struct {
@@ -662,6 +663,26 @@ typedef struct {
     uint32_t state;     /* CH_OWNKEY_EMPTY, CH_OWNKEY_ABSENT, or CH_OWNKEY_PRESENT */
     uint32_t pad;
 } ChOwnKeyEntry;
+
+/* Direct-mapped cache of property reads that give undefined, for GET_PROP sites whose PIC has no
+ * room left (more than 4 receiver shapes, as at `element.props.ref` in React). An entry has the
+ * meaning of a CH_PIC_PROTO_ABSENT PIC entry for one (receiver shape, global atom) pair: a plain
+ * object with shape `shapeId` and prototype `protoOff` has no property `atomId` when the object at
+ * `protoOff` is a plain object with shape `protoShape` and no prototype. Readers check all of
+ * these and `epoch` (the picEpoch when the entry was made). Swift owns the buffer
+ * (JSVM.absentCacheBuf) and fills it in recordProtoAbsentPIC. */
+#define CH_ABSENT_CACHE_SIZE  512u
+#define CH_ABSENT_CACHE_INDEX(shape, atom) \
+    (((((uint32_t)(shape) * 2654435761u) ^ ((uint32_t)(atom) * 2246822519u)) >> 23) & (CH_ABSENT_CACHE_SIZE - 1u))
+
+typedef struct {
+    uint32_t shapeId;
+    uint32_t atomId;    /* global atom id; UINT32_MAX in an empty entry */
+    uint32_t protoOff;
+    uint32_t protoShape;
+    uint32_t epoch;
+    uint32_t pad;
+} ChAbsentCacheEntry;
 
 /* -------------------------------------------------------------------------
  * Dispatch Statuses & AOT ABI
@@ -1024,6 +1045,8 @@ struct ChVmState {
     uint64_t *asciiCharStrings;
     /* CH_OWNKEY_CACHE_SIZE entries owned by Swift (JSVM.ownKeyCacheBuf); NULL until set. */
     ChOwnKeyEntry *ownKeyCache;
+    /* CH_ABSENT_CACHE_SIZE entries owned by Swift (JSVM.absentCacheBuf); NULL until set. */
+    ChAbsentCacheEntry *absentCache;
     /* Array species state at VM start, for the interpreter's array-creating builtins: the native
      * function id of the main realm's %Array%, the slot of `constructor` in pristineArrayProtoShape,
      * the shape of %Array%'s own-property object (ChNativeFnCell.hostId) and the slot of its @@species
