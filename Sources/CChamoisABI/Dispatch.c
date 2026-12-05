@@ -2032,6 +2032,33 @@ static ChCallFrame *ch_interp_reflect_construct_frame(ChVmState *vm, ChCallFrame
 /* Returned only by ch_interp_call_native: it pushed a callee frame at fp + 1 (not yet active). */
 #define CH_INTERP_FRAME_PUSHED 100
 
+/* Stores undefined in n registers, two per store pair. The empty asm statements keep Clang from
+ * turning the loop into a memset_pattern16 call, which costs more than the few stores a frame
+ * needs (see L_do_call). */
+static inline __attribute__((always_inline)) void ch_fill_undefined_regs(uint64_t *dst, uint32_t n) {
+    uint64_t undefBits = CH_ETAG_UNDEFINED;
+    __asm__("" : "+r"(undefBits));
+    while (n >= 2u) {
+        __asm__("" : "+r"(dst));
+        dst[0] = undefBits;
+        dst[1] = undefBits;
+        dst += 2;
+        n -= 2u;
+    }
+    if (n != 0u) *dst = undefBits;
+}
+
+/* Stores CH_SV_UNDEFINED in the `cap` (even) inline slots at `slots`, 8 bytes at a time, with no
+ * memset_pattern16 call (see ch_fill_undefined_regs). */
+static inline __attribute__((always_inline)) void ch_fill_undefined_slots(uint8_t *slots, uint32_t cap) {
+    uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
+    __asm__("" : "+r"(undef2));
+    for (uint32_t i = 0; i < cap; i += 2u) {
+        __asm__("" : "+r"(slots));
+        memcpy(slots + (size_t)i * 4u, &undef2, 8);
+    }
+}
+
 /* Calls the closure at clOff (function fnId) with `this` and args on a new frame above vm->fp, as
  * JSVM.callLocked does. The caller has synced vm->fp and checked the call depth, the realm, that
  * the closure is not a class constructor, and that the frame and its registers fit. Arguments
@@ -2047,7 +2074,7 @@ static int32_t ch_interp_call_closure_nested(ChVmState *vm, uint32_t clOff, uint
     for (uint32_t i = 0; i < extra; i++) base[i] = args[i];
     const uint32_t copy = argc < numRegs ? argc : numRegs;
     for (uint32_t i = 0; i < copy; i++) regs[i] = args[i];
-    for (uint32_t i = copy; i < numRegs; i++) regs[i] = CH_ETAG_UNDEFINED;
+    ch_fill_undefined_regs(regs + copy, numRegs - copy);
     frame->savedIp = NULL;
     frame->savedRegs = NULL;
     frame->savedIcs = NULL;
@@ -2847,10 +2874,10 @@ enum {
      * GET_UPVAL a, i + STORE_CELL a, v (a write to one). */
     CH_XOP_UPVAL_LOAD_CELL,
     CH_XOP_UPVAL_STORE_CELL,
-    /* A LOAD_IMM or MOVE directly followed by another one. The handler runs the whole run of them
-     * (see L_x_imm_run). */
-    CH_XOP_IMM_RUN,
-    CH_XOP_MOVE_RUN,
+    /* The run of LOAD_IMM undefined that starts a function (its hoisted `var`s), when the run has
+     * at least 2 instructions and no jump goes to pc 0. B = the run length, C = the lowest register
+     * in the run (see L_x_undef_prologue). */
+    CH_XOP_UNDEF_PROLOGUE,
     /* LOAD_IMM t, k; STRICT_EQ or STRICT_NEQ c, x, t (or c, t, x); JMP_FALSE or JMP_TRUE c
      * (`x !== null`, `null === x`). */
     CH_XOP_IMM_STRICT_JMP,
@@ -2928,7 +2955,7 @@ static inline ChCallFrame *ch_interp_finish_arg_frame(ChVmState *vm, ChCallFrame
     if (newRegs + calleeRegs > vm->regEnd) return NULL;
     const uint32_t copyCount = n < calleeRegs ? n : calleeRegs;
     for (uint32_t i = 0; i < copyCount; i++) newRegs[i] = base[i];
-    for (uint32_t i = copyCount; i < calleeRegs; i++) newRegs[i] = CH_ETAG_UNDEFINED;
+    ch_fill_undefined_regs(newRegs + copyCount, calleeRegs - copyCount);
     ChCallFrame *nxt = fp + 1;
     nxt->savedIp = ip;
     nxt->savedRegs = fp->regs;
@@ -3070,9 +3097,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
         vm->nurseryPtr = objOff + objSize;
         ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, cl.env };
         memcpy(cage + objOff, &oc, sizeof(oc));
-        const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
-        uint8_t *slots = cage + objOff + sizeof(ChObjectCell);
-        for (uint32_t i = 0; i < cap; i += 2u) memcpy(slots + (size_t)i * 4u, &undef2, 8);
+        ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), cap);
     } else {
         /* Swift allocation (a full nursery, or gcStress). It can run a GC, which moves F and
          * F.prototype, so read them again from the register (a GC root), then set the proto. */
@@ -3095,9 +3120,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
     for (uint32_t i = 0; i < copyCount; i++) {
         newRegs[i] = argSrc[i];
     }
-    for (uint32_t i = copyCount; i < calleeRegs; i++) {
-        newRegs[i] = CH_ETAG_UNDEFINED;
-    }
+    ch_fill_undefined_regs(newRegs + copyCount, calleeRegs - copyCount);
     nxt->savedIp = ip;
     nxt->savedRegs = regs;
     nxt->savedIcs = ics;
@@ -3148,9 +3171,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
         vm->nurseryPtr = objOff + objSize;
         ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)objCap, 0 }, 0, nt.env };
         memcpy(cage + objOff, &oc, sizeof(oc));
-        const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
-        uint8_t *slots = cage + objOff + sizeof(ChObjectCell);
-        for (uint32_t i = 0; i < objCap; i += 2u) memcpy(slots + (size_t)i * 4u, &undef2, 8);
+        ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), objCap);
     } else {
         /* Swift allocation (a full nursery, or gcStress). It can run a GC, which moves the
          * closures, so read them again from the caller registers, then set the proto. */
@@ -3358,6 +3379,7 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_IMM_STRICT_JMP] = &&L_x_imm_strict_jmp,
         [CH_XOP_IMM_RET] = &&L_x_imm_ret,
         [CH_XOP_MOVE_RET] = &&L_x_move_ret,
+        [CH_XOP_UNDEF_PROLOGUE] = &&L_x_undef_prologue,
     };
 
     uint32_t w;
@@ -5052,6 +5074,20 @@ L_x_move_ret:
     w = *ip++;
     goto L_ret;
 
+/* The first LOAD_IMM undefined of the run at pc 0 (CH_XOP_UNDEF_PROLOGUE). Every frame push fills
+ * the registers after the arguments with undefined (L_do_call, ch_interp_finish_arg_frame,
+ * ch_interp_construct_frame, ch_interp_call_closure_nested, JSVM.callLocked), and nothing has run
+ * in this frame yet. So when no argument went to a register of the run, all of them already hold
+ * undefined and the run is skipped. Otherwise this runs the first LOAD_IMM and the rest of the run
+ * runs as usual. */
+L_x_undef_prologue:
+    if (__builtin_expect(fp->argc <= C_OF(w), 1)) {
+        ip += B_OF(w) - 1u;
+        DISPATCH();
+    }
+    regs[A_OF(w)] = CH_ETAG_UNDEFINED;
+    DISPATCH();
+
 /* LOAD_IMM t, k; STRICT_EQ or STRICT_NEQ c, x, t (or c, t, x); JMP_FALSE or JMP_TRUE c. An immediate
  * is strictly equal only to itself, so the compare is one 64-bit compare. chamois_interp_fuse
  * guarantees that exactly one compare operand is t. */
@@ -5672,8 +5708,32 @@ static void ch_fuse_thread_jumps(uint32_t *code, uint32_t codeLen) {
     }
 }
 
+/* Writes CH_XOP_UNDEF_PROLOGUE over the first word of the run of LOAD_IMM undefined at pc 0, when
+ * the run has 2 to 255 instructions and no jump or catch target is pc 0. */
+static void ch_fuse_undef_prologue(uint32_t *code, uint32_t codeLen) {
+    uint32_t run = 0;
+    uint32_t minReg = 255u;
+    while (run < codeLen && run < 255u && OP_OF(code[run]) == CH_OP_LOAD_IMM && B_OF(code[run]) == 0u) {
+        if (A_OF(code[run]) < minReg) minReg = A_OF(code[run]);
+        run++;
+    }
+    if (run < 2u) return;
+    uint32_t pc = 0;
+    while (pc < codeLen) {
+        const uint32_t w = code[pc];
+        const uint32_t op = OP_OF(w);
+        if (op >= CH_OP_COUNT) return;
+        if (op == CH_OP_JMP || op == CH_OP_JMP_FALSE || op == CH_OP_JMP_TRUE || op == CH_OP_ENTER_TRY) {
+            if ((int64_t)pc + 1 + (int64_t)SBX_OF(w) == 0) return;
+        }
+        pc += ch_interp_insn_words(op);
+    }
+    code[0] = (uint32_t)CH_XOP_UNDEF_PROLOGUE | ((uint32_t)A_OF(code[0]) << 8) | (run << 16) | (minReg << 24);
+}
+
 void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom) {
     ch_fuse_thread_jumps(code, codeLen);
+    ch_fuse_undef_prologue(code, codeLen);
     uint32_t pc = 0;
     while (pc < codeLen) {
         const uint32_t w1 = code[pc];
@@ -5924,9 +5984,7 @@ int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, 
     for (uint32_t i = 0; i < argc; i++) {
         regs[i] = args[i];
     }
-    for (uint32_t i = argc; i < numRegs; i++) {
-        regs[i] = CH_ETAG_UNDEFINED;
-    }
+    ch_fill_undefined_regs(regs + argc, numRegs - argc);
     frame->savedIp = NULL;
     frame->savedRegs = NULL;
     frame->savedIcs = NULL;

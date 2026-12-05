@@ -4892,6 +4892,66 @@ struct ChamoisTests {
         )
     }
 
+    @Test("Hoisted var registers read undefined with any argument count when the interpreter skips their prologue")
+    func undefPrologueSkipMatchesNode() throws {
+        // chamois_interp_fuse writes CH_XOP_UNDEF_PROLOGUE over the run of LOAD_IMM undefined that
+        // starts a function. The run is skipped when no argument went to one of its registers, so
+        // these cases cover extra arguments, apply / call / bind / spread, builtin callbacks,
+        // constructors, accessors, recursion, generators, and closures.
+        let script = ##"""
+            var out = [];
+            function show(v) { return v === undefined ? "u" : String(v); }
+            // Hoisted vars read before assignment, with fewer, equal, and more arguments than parameters.
+            function f0() { var a, b, c; return show(a) + show(b) + show(c) + ":" + arguments.length; }
+            function f2(x, y) { var a, b; var r = show(a) + show(b) + show(x) + show(y); a = 1; b = 2; return r; }
+            out.push(f0(), f0(1), f0(1, 2, 3, 4, 5));
+            out.push(f2(), f2(1), f2(1, 2), f2(1, 2, 3), f2(1, 2, 3, 4, 5, 6, 7));
+            // Extra arguments land in the registers right after the parameters.
+            function g(p) { var q, s, t; var res = [show(q), show(s), show(t), show(p)].join(""); q = 9; return res + arguments[1] + arguments[2]; }
+            out.push(g(1, "A", "B"), g(1), g(), g(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20));
+            // apply, call, bind, spread, and a callback from a builtin.
+            var args300 = []; for (var i = 0; i < 300; i++) args300.push(i);
+            out.push(f2.apply(null, args300), f2.call(null, "c"), f2.bind(null, "b1")("b2", "b3"), f2(...[7, 8, 9]));
+            out.push([5, 6, 7].map(function (v, i, arr) { var x, y; var r = show(x) + show(y) + v; x = v; y = i; return r; }).join(","));
+            out.push([1, 2].reduce(function (acc, v) { var z, w; var r = acc + show(z) + show(w) + v; z = 1; w = 2; return r; }, ""));
+            // Constructors, getters, setters, methods, and recursion.
+            function P(a) { var t, u; this.s = show(t) + show(u) + show(a); t = 1; u = 2; }
+            out.push(new P().s, new P(1).s, new P(1, 2, 3).s);
+            var o = {
+              get gx() { var m, n; var r = show(m) + show(n); m = 1; n = 2; return r; },
+              set sx(v) { var m, n; this.log = show(m) + show(n) + v; m = 3; n = 4; },
+              meth: function (a) { var k, l; var r = show(k) + show(l) + show(a); k = 5; l = 6; return r; }
+            };
+            o.sx = "S";
+            out.push(o.gx, o.log, o.meth(), o.meth(1, 2, 3));
+            function rec(n) { var acc, tmp; if (n === 0) return "x"; var r = show(acc) + show(tmp) + rec(n - 1, n, n); acc = n; tmp = n; return r; }
+            out.push(rec(4));
+            // Loops at the start of a function (a jump back to an early instruction) and var in a loop.
+            function lp(n) { var i, s, k; s = ""; for (i = 0; i < n; i++) { var k2; s += show(k2) + show(k); k = i; k2 = i; } return s; }
+            out.push(lp(3), lp(0));
+            // Sloppy functions whose parameters alias `arguments`, and a var that repeats a parameter.
+            function al(a, b) { var a; var c; arguments[1] = "B"; return show(a) + show(b) + show(c); }
+            out.push(al(1, 2), al(1), al(1, 2, 3));
+            // Generators and async functions.
+            function* gen(a) { var x, y; yield show(x) + show(y) + show(a); x = 1; y = 2; yield show(x) + show(y); }
+            var it = gen(1, 2, 3); out.push(it.next().value, it.next().value);
+            // Arrow functions and closures that capture vars.
+            var mk = function (a) { var c1, c2; return function (b) { var d, e; var r = show(c1) + show(c2) + show(d) + show(e) + a + b; c1 = 1; d = 2; return r; }; };
+            var cl = mk("A"); out.push(cl("B"), cl("C", "D", "E"));
+            // Many calls with different argument counts at one site.
+            function many(a, b, c) { var v1, v2, v3, v4; var r = show(v1) + show(v2) + show(v3) + show(v4); v1 = a; v2 = b; v3 = c; v4 = 4; return r; }
+            var mr = [];
+            for (var j = 0; j < 8; j++) mr.push(many.apply(null, args300.slice(0, j)));
+            out.push(mr.join(","));
+            // GC between calls.
+            var acc = 0;
+            for (var j = 0; j < 2000; j++) { var tmpObj = { j: j, s: "s" + j }; if (many(tmpObj, j) === "uuuu") acc++; }
+            out.push(acc);
+            out.join("|")
+            """##
+        try expectInterpreterScriptMatches(script, expected: "uuu:0|uuu:1|uuu:5|uuuu|uu1u|uu12|uu12|uu12|uuu1AB|uuu1undefinedundefined|uuuuundefinedundefined|uuu123|uu01|uucu|uub1b2|uu78|uu5,uu6,uu7|uu1uu2|uuu|uu1|uu1|uu|uuS|uuu|uu1|uuuuuuuux|uu0011||1Bu|1uu|1Bu|uu1|12|uuuuAB|1uuuAC|uuuu,uuuu,uuuu,uuuu,uuuu,uuuu,uuuu,uuuu|2000", moduleName: "undef_prologue")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
