@@ -682,8 +682,8 @@ extension JSVM {
                     continue
                 }
                 if kind == CH_CELL_NATIVE_FN {
-                    if let targetRoot = boundFnTarget[hdr.extra] {
-                        cur = getRoot(targetRoot)
+                    if let target = boundTargetFunction(ptr) {
+                        cur = target
                         continue
                     }
                     return nativeFnRealm[hdr.extra] ?? 0

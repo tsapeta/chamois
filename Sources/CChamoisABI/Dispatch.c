@@ -1398,6 +1398,7 @@ static __attribute__((noinline)) int ch_interp_set_elem_append(ChVmState *vm, ui
 }
 
 static ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst);
+static ChCallFrame *ch_interp_bound_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t fnOff, const uint64_t *args, uint32_t argc, uint32_t dst);
 
 /* Returned only by ch_interp_call_native: it pushed a callee frame at fp + 1 (not yet active). */
 #define CH_INTERP_FRAME_PUSHED 100
@@ -1409,7 +1410,9 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
             ChCellHeader hdr;
             memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
-                if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, out)) {
+                if (hdr.aux == CH_NATIVE_FAST_BOUND) {
+                    if (ch_interp_bound_frame(vm, fp, ip, ics, off, args, argc, dst) != NULL) return CH_INTERP_FRAME_PUSHED;
+                } else if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, out)) {
                     return CH_DISPATCH_OK;
                 }
                 if ((hdr.aux == CH_NATIVE_FAST_FN_APPLY || hdr.aux == CH_NATIVE_FAST_FN_CALL || hdr.aux == CH_NATIVE_FAST_REFLECT_APPLY) &&
@@ -1996,48 +1999,31 @@ static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uin
     vm->curIp = ip;
 }
 
-/* Frame push for Function.prototype.apply / call or Reflect.apply (`callee`, a native function
- * with that fast kind) when the target is a plain closure that L_do_call could call directly (not
- * a class constructor, fast entry, no AOT code) and ch_interp_list_elems accepts the argument
- * list. The arguments go right after the caller's registers and the callee's registers follow
- * them, the layout that JSVM.callFunction uses for extra arguments (JSVM.visitRoots scans that
- * gap through argPtr). Returns the new frame (not yet active), or NULL when the Swift path must
- * run. No allocation. */
-static __attribute__((noinline)) ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst) {
-    if (vm->hasFuelLimit != 0) return NULL;
-    uint64_t target, thisArg, list;
-    const uint64_t *raw;
-    uint32_t rawN;
-    if (!ch_interp_apply_parts(kind, thisVal, args, argc, &target, &thisArg, &list, &raw, &rawN)) return NULL;
-    if (!ch_is_closure(target)) return NULL;
-    const uint8_t *cage = vm->cageBase;
-    const uint32_t clOff = ch_as_ptr(target);
+/* The function id of `target` when it is a plain closure that L_do_call could call directly (not a
+ * class constructor, fast entry, no AOT code), else UINT32_MAX. */
+static inline uint32_t ch_interp_plain_call_target(const ChVmState *vm, uint64_t target) {
+    if (!ch_is_closure(target)) return UINT32_MAX;
     ChCellHeader ch;
-    memcpy(&ch, cage + clOff, sizeof(ch));
-    if ((ch.flags & CH_FLAG_CLASS_CTOR) != 0 || ch.extra >= vm->numFuncs) return NULL;
-    const uint32_t calleeFnId = ch.extra;
-    const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
-    if (cfm->pad1 != (uint16_t)vm->padFast || cfm->aotFn != NULL) return NULL;
-    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
-    ChCallFrame *nxt = fp + 1;
-    uint64_t *base = fp->regs + fm->numRegs;
-    if (nxt >= vm->frameEnd || base >= vm->regEnd) return NULL;
-    const size_t room = (size_t)(vm->regEnd - base);
-    const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
-    uint32_t n;
-    if (raw != NULL) {
-        if (rawN > cap) return NULL;
-        n = rawN;
-        for (uint32_t i = 0; i < n; i++) base[i] = raw[i];
-    } else if (!ch_interp_list_elems(vm, list, base, cap, &n)) {
-        return NULL;
-    }
-    const uint32_t calleeRegs = cfm->numRegs;
+    memcpy(&ch, vm->cageBase + ch_as_ptr(target), sizeof(ch));
+    if ((ch.flags & CH_FLAG_CLASS_CTOR) != 0 || ch.extra >= vm->numFuncs) return UINT32_MAX;
+    const ChFuncMeta *cfm = &vm->funcs[ch.extra];
+    if (cfm->pad1 != (uint16_t)vm->padFast || cfm->aotFn != NULL) return UINT32_MAX;
+    return ch.extra;
+}
+
+/* Fills in the frame at fp + 1 for the closure at clOff (function calleeFnId, from
+ * ch_interp_plain_call_target) whose n arguments the caller already wrote at `base`, the end of
+ * fp's registers. The callee's registers follow the arguments, the layout that JSVM.callFunction
+ * uses for extra arguments (JSVM.visitRoots scans that gap through argPtr). Returns the new frame
+ * (not yet active), or NULL when the callee's registers do not fit. */
+static inline ChCallFrame *ch_interp_finish_arg_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t clOff, uint32_t calleeFnId, uint64_t *base, uint32_t n, uint64_t thisArg, uint32_t dst) {
+    const uint32_t calleeRegs = vm->funcs[calleeFnId].numRegs;
     uint64_t *newRegs = base + n;
     if (newRegs + calleeRegs > vm->regEnd) return NULL;
     const uint32_t copyCount = n < calleeRegs ? n : calleeRegs;
     for (uint32_t i = 0; i < copyCount; i++) newRegs[i] = base[i];
     for (uint32_t i = copyCount; i < calleeRegs; i++) newRegs[i] = CH_ETAG_UNDEFINED;
+    ChCallFrame *nxt = fp + 1;
     nxt->savedIp = ip;
     nxt->savedRegs = fp->regs;
     nxt->savedIcs = ics;
@@ -2048,6 +2034,68 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_apply_frame(ChVmState *v
     ch_frame_store_ids(nxt, calleeFnId, clOff);
     ch_frame_store_argc_dst(nxt, n, (uint8_t)dst);
     return nxt;
+}
+
+/* Frame push for Function.prototype.apply / call or Reflect.apply (`callee`, a native function
+ * with that fast kind) when the target is a plain closure (ch_interp_plain_call_target) and
+ * ch_interp_list_elems accepts the argument list. The arguments go right after the caller's
+ * registers (see ch_interp_finish_arg_frame). Returns the new frame (not yet active), or NULL when
+ * the Swift path must run. No allocation. */
+static __attribute__((noinline)) ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst) {
+    if (vm->hasFuelLimit != 0) return NULL;
+    uint64_t target, thisArg, list;
+    const uint64_t *raw;
+    uint32_t rawN;
+    if (!ch_interp_apply_parts(kind, thisVal, args, argc, &target, &thisArg, &list, &raw, &rawN)) return NULL;
+    const uint32_t calleeFnId = ch_interp_plain_call_target(vm, target);
+    if (calleeFnId == UINT32_MAX) return NULL;
+    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
+    uint64_t *base = fp->regs + fm->numRegs;
+    if (fp + 1 >= vm->frameEnd || base >= vm->regEnd) return NULL;
+    const size_t room = (size_t)(vm->regEnd - base);
+    const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
+    uint32_t n;
+    if (raw != NULL) {
+        if (rawN > cap) return NULL;
+        n = rawN;
+        for (uint32_t i = 0; i < n; i++) base[i] = raw[i];
+    } else if (!ch_interp_list_elems(vm, list, base, cap, &n)) {
+        return NULL;
+    }
+    return ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, n, thisArg, dst);
+}
+
+/* Frame push for a call of the bound function at fnOff (CH_NATIVE_FAST_BOUND) when its own-property
+ * object still has vm->boundFnShape and its target is a plain closure
+ * (ch_interp_plain_call_target): the bound arguments, then `args`, go right after the caller's
+ * registers (see ch_interp_finish_arg_frame), and `this` is the bound this. `args` are caller
+ * registers, below that area. Returns the new frame (not yet active), or NULL when the Swift path
+ * must run. No allocation. */
+static __attribute__((noinline)) ChCallFrame *ch_interp_bound_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t fnOff, const uint64_t *args, uint32_t argc, uint32_t dst) {
+    if (vm->hasFuelLimit != 0 || vm->boundFnShape == 0) return NULL;
+    const uint8_t *cage = vm->cageBase;
+    uint32_t propsOff;
+    memcpy(&propsOff, cage + fnOff + offsetof(ChNativeFnCell, hostId), sizeof(propsOff));
+    if (propsOff == 0) return NULL;
+    ChCellHeader ph;
+    memcpy(&ph, cage + propsOff, sizeof(ph));
+    if (ph.kind != CH_CELL_OBJECT || ph.extra != vm->boundFnShape || ph.aux <= CH_BOUND_SLOT_ARGS) return NULL;
+    uint32_t sv[3];
+    memcpy(sv, cage + propsOff + sizeof(ChObjectCell), sizeof(sv));
+    const uint64_t target = ch_unpack_sv(cage, sv[CH_BOUND_SLOT_TARGET]);
+    const uint32_t calleeFnId = ch_interp_plain_call_target(vm, target);
+    if (calleeFnId == UINT32_MAX) return NULL;
+    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
+    uint64_t *base = fp->regs + fm->numRegs;
+    if (fp + 1 >= vm->frameEnd || base >= vm->regEnd) return NULL;
+    const size_t room = (size_t)(vm->regEnd - base);
+    const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
+    uint32_t nb;
+    if (!ch_interp_list_elems(vm, ch_unpack_sv(cage, sv[CH_BOUND_SLOT_ARGS]), base, cap, &nb)) return NULL;
+    if (argc > cap - nb) return NULL;
+    for (uint32_t i = 0; i < argc; i++) base[nb + i] = args[i];
+    return ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, nb + argc,
+                                      ch_unpack_sv(cage, sv[CH_BOUND_SLOT_THIS]), dst);
 }
 
 /* Frame push for `new F(...)` (CONSTRUCT, word `w`) when F is a plain constructor function: the same
@@ -3481,7 +3529,8 @@ L_call_slow:;
     uint64_t out = CH_ETAG_UNDEFINED;
     const int32_t nativeSt = ch_interp_call_native(vm, fp, ip, ics, callee, thisVal, &regs[argStart], argc, dst, &out);
     if (__builtin_expect(nativeSt == CH_INTERP_FRAME_PUSHED, 0)) {
-        /* apply / call on a closure: run the frame that ch_interp_apply_frame pushed. */
+        /* apply / call or a bound function on a closure: run the frame that ch_interp_apply_frame
+         * or ch_interp_bound_frame pushed. */
         fp = fp + 1;
         vm->fp = fp;
         fm = &vm->funcs[fp->fnId];

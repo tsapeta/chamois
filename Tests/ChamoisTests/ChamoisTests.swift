@@ -2610,6 +2610,143 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: expected, moduleName: "define_property_desc")
     }
 
+    @Test("Bound functions (calls, new, instanceof, name and length, prototypes, many arguments) match AOT, Node, and GC stress")
+    func boundFunctionsMatchNode() throws {
+        let script = #"""
+            (function () {
+              "use strict";
+              const out = [];
+              const show = (v) => typeof v === "function" ? "fn" : (typeof v === "symbol" ? "sym" : String(v));
+              function add(a, b, c) { return [this === undefined ? "u" : show(this && this.tag), a, b, c].join("/"); }
+              const o = { tag: "o" };
+              // Calls, bound this, bound and call arguments.
+              const b0 = add.bind(o), b1 = add.bind(o, 1), b2 = add.bind(undefined, 1, 2), b3 = add.bind(o, 1, 2, 3);
+              out.push("calls " + [b0(), b0(7, 8, 9), b1(5), b1(5, 6, 7), b2(9), b3(4), b3()].join(" "));
+              // Heap-double this and arguments, strings, objects as bound arguments.
+              function kinds(a, b, c) { return [typeof this, show(this), show(a), show(b), show(c)].join(":"); }
+              out.push("kinds " + [kinds.bind(1.5, 2.25, "s")(o), kinds.bind("t", null, undefined)(true), kinds.bind(o, [1, 2], 1e300)(-0)].join(" "));
+              // name and length.
+              function named(a, b, c, d) {}
+              const anon = [function () {}][0];
+              const lens = [named.bind(), named.bind(null, 1), named.bind(null, 1, 2, 3, 4, 5), anon.bind(), (() => 1).bind()];
+              out.push("meta " + lens.map((f) => f.name + "#" + f.length).join(" "));
+              const longLen = function () {}; Object.defineProperty(longLen, "length", { value: Infinity });
+              const negLen = function () {}; Object.defineProperty(negLen, "length", { value: -Infinity });
+              const strLen = function () {}; Object.defineProperty(strLen, "length", { value: "3" });
+              const fracLen = function () {}; Object.defineProperty(fracLen, "length", { value: 4.7 });
+              const noLen = function () {}; delete noLen.length;
+              const symName = function () {}; Object.defineProperty(symName, "name", { value: Symbol("q") });
+              out.push("lens " + [longLen.bind(null, 1).length, negLen.bind().length, strLen.bind().length, fracLen.bind(null, 1).length, noLen.bind().length, "[" + symName.bind().name + "]"].join(" "));
+              const bb = named.bind(null, 1);
+              out.push("bbname " + bb.bind().name + " " + bb.bind(null, 2).length);
+              // Own properties, descriptors, prototype.
+              const d = (k) => { const x = Object.getOwnPropertyDescriptor(b1, k); return x ? [show(x.value), x.writable, x.enumerable, x.configurable].join(",") : "none"; };
+              out.push("own " + Object.getOwnPropertyNames(b1).join(",") + " | " + Reflect.ownKeys(b1).length + " | " + d("name") + " | " + d("length") + " | " + d("prototype"));
+              out.push("proto " + [Object.getPrototypeOf(b1) === Function.prototype, b1.prototype === undefined, "prototype" in b1, typeof b1, b1.hasOwnProperty("name"), Object.keys(b1).length].join(","));
+              out.push("str " + String(b1) + " " + Function.prototype.toString.call(b1));
+              // Construction, instanceof, new.target.
+              function P(x, y) { this.x = x; this.y = y; this.nt = new.target === P; }
+              P.prototype.sum = function () { return this.x + this.y; };
+              const BP = P.bind(null, 10);
+              const p1 = new BP(5);
+              out.push("ctor " + [p1.sum(), p1.nt, p1 instanceof P, p1 instanceof BP, Object.getPrototypeOf(p1) === P.prototype, BP.prototype === undefined].join(","));
+              class K { constructor(a, b) { this.v = a * b; this.nt = new.target.name; } }
+              const BK = K.bind(null, 3);
+              const k1 = new BK(4);
+              out.push("class " + [k1.v, k1.nt, k1 instanceof K, k1 instanceof BK].join(","));
+              let threw;
+              try { BK(1); threw = "no"; } catch (e) { threw = e.constructor.name; }
+              out.push("classcall " + threw);
+              try { new ((() => 1).bind())(); threw = "no"; } catch (e) { threw = e.constructor.name; }
+              out.push("arrownew " + threw);
+              try { new (o.m = function () {}.bind().bind())(); threw = "ok"; } catch (e) { threw = e.constructor.name; }
+              out.push("bbnew " + threw);
+              try { class Sub extends BK { constructor() { super(5); this.s = 1; } } threw = "no " + new Sub().v; } catch (e) { threw = e.constructor.name; }
+              const BK2 = K.bind(null, 3); BK2.prototype = K.prototype;
+              class Sub2 extends BK2 { constructor() { super(5); this.s = 1; } }
+              const s2 = new Sub2();
+              out.push("extends " + [threw, s2.v, s2.s, s2.nt, s2 instanceof K, s2 instanceof Sub2].join(","));
+              out.push("reflect " + [Reflect.construct(BP, [1]).sum(), Reflect.construct(BP, [2], Object).constructor === P, Reflect.apply(b1, null, [2, 3])].join(","));
+              // Bound of bound, call and apply on bound functions, bound natives.
+              const bbb = add.bind(o, 1).bind({ tag: "ignored" }, 2).bind(null, 3);
+              out.push("chain " + [bbb(), bbb.name, bbb.length, b1.call({ tag: "x" }, 8, 9), b1.apply(null, [8]), b0.call()].join(" "));
+              const mx = Math.max.bind(null, 4);
+              out.push("native " + [mx(1, 9), mx(), mx.name, mx.length, Array.prototype.join.bind([1, 2, 3])("-"), String.prototype.toUpperCase.bind("ab")()].join(" "));
+              // Prototype changes affect only that bound function.
+              const sp1 = add.bind(o), sp2 = add.bind(o);
+              const marker = Object.create(Function.prototype, { mark: { value: "m" } });
+              Object.setPrototypeOf(sp1, marker);
+              out.push("setproto " + [sp1.mark, sp2.mark, sp1(1), Object.getPrototypeOf(sp2) === Function.prototype, add.bind(o).mark].join(","));
+              const BPs = P.bind(null, 1); Object.setPrototypeOf(BPs, marker);
+              out.push("setprotoctor " + [new BPs(2).sum(), BPs.mark].join(","));
+              // Targets with a different prototype use the older representation.
+              const odd = function (a) { return a * 2; }; Object.setPrototypeOf(odd, marker);
+              const bOdd = odd.bind(null, 21);
+              out.push("oddproto " + [bOdd(), bOdd.mark, Object.getPrototypeOf(bOdd) === marker].join(","));
+              // Expandos, deletes, freezing.
+              const ex = add.bind(o, 1);
+              ex.extra = 5; delete ex.name;
+              const fz = Object.freeze(add.bind(o, 2));
+              out.push("mutate " + [ex(2), ex.extra, ex.name === "", Object.getOwnPropertyNames(ex).join("+"), fz(3), Object.isFrozen(fz), Object.isExtensible(fz)].join(","));
+              Object.defineProperty(ex, "length", { value: 42 });
+              out.push("redefine " + ex.length + " " + ex(7));
+              // As callbacks, methods, getters.
+              const scale = function (k, x) { return x * k + this.off; }.bind({ off: 1 }, 10);
+              const holder = { m: add.bind(o, "m") };
+              const gobj = {}; Object.defineProperty(gobj, "g", { get: function () { return this === undefined ? "u" : this.tag; }.bind({ tag: "bg" }) });
+              out.push("cb " + [[1, 2, 3].map(scale).join("|"), holder.m("x"), gobj.g, [3, 1, 2].sort(function (a, b) { return a - b; }.bind()).join("")].join(","));
+              // Exceptions pass through.
+              const thrower = function (m) { throw new RangeError(m + this.tag); }.bind(o);
+              try { thrower("bad-"); } catch (e) { out.push("throw " + e.constructor.name + ":" + e.message); }
+              // Recursion through a bound function.
+              let fact;
+              const factImpl = function (n) { return n <= 1 ? this.base : n * fact(n - 1); };
+              fact = factImpl.bind({ base: 1 });
+              out.push("rec " + fact(10) + " " + fact(20));
+              // Many bound arguments and many call arguments.
+              const many = function () { let s = 0; for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s + ":" + arguments.length; };
+              const bargs = []; for (let i = 0; i < 300; i++) bargs.push(i);
+              const bm = many.bind(null, ...bargs);
+              out.push("many " + bm(...bargs) + " " + bm() + " " + many.bind(null, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)(11, 12));
+              // Proxy targets: observable order of the target's traps.
+              const log = [];
+              const prox = new Proxy(function pf(a, b) { return a + b; }, {
+                getPrototypeOf(t) { log.push("gpo"); return Reflect.getPrototypeOf(t); },
+                getOwnPropertyDescriptor(t, k) { log.push("gopd:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+                get(t, k, r) { log.push("get:" + String(k)); return Reflect.get(t, k, r); },
+              });
+              const bpx = prox.bind(null, 1);
+              out.push("proxy " + log.join(",") + " " + bpx(2) + " " + bpx.name + " " + bpx.length);
+              // Many short-lived bound functions (garbage), with the results kept in a sum.
+              let sum = 0;
+              for (let i = 0; i < 600; i++) {
+                const f = function (a, b) { return this.v + a + b; }.bind({ v: i }, i & 7);
+                sum += f(1);
+                if ((i % 100) === 0) sum += add.bind(o, i, 0.5)(1.25).length;
+              }
+              out.push("loop " + sum);
+              // Targets with other prototypes and with own properties.
+              async function af(a) { return a + this.v; }
+              function* gf(a) { yield a + this.v; }
+              const baf = af.bind({ v: 1 }, 2), bgf = gf.bind({ v: 3 }, 4);
+              out.push("kinds2 " + [Object.getPrototypeOf(baf) === Object.getPrototypeOf(af), Object.getPrototypeOf(bgf) === Object.getPrototypeOf(gf), baf.name, bgf.name, bgf().next().value, typeof baf().then].join(","));
+              const own = function ownName(a, b) { return a - b; }; own.extra = 1;
+              const renamed = function r(a) { return a; }; Object.defineProperty(renamed, "name", { value: "zz" });
+              class St { static name() { return "s"; } }
+              out.push("own2 " + [own.bind(null, 9)(4), own.bind().name, renamed.bind().name, typeof St.bind().name, (function () {}).bind().name === "bound ", (() => 0).bind().length].join(","));
+              const named2 = function n2(a, b, c) {};
+              out.push("cache " + [named2.bind().name, named2.bind(null, 1).length, named2.bind().name === named2.bind().name].join(","));
+              // Hot loop on one bound function.
+              const hot = function (a) { return a + this.x; }.bind({ x: 1 });
+              let h = 0; for (let i = 0; i < 2000; i++) h += hot(i & 1);
+              out.push("hot " + h);
+              return out.join(";");
+            })()
+            """#
+        let expected = #"calls o/// o/7/8/9 o/1/5/ o/1/5/6 u/1/2/9 o/1/2/3 o/1/2/3;kinds number:1.5:2.25:s:[object Object] string:t:null:undefined:true object:[object Object]:1,2:1e+300:0;meta bound named#4 bound named#3 bound named#0 bound #0 bound #0;lens Infinity 0 0 3 0 [bound ];bbname bound bound named 2;own length,name | 2 | bound add,false,false,true | 2,false,false,true | none;proto true,true,false,function,true,0;str function () { [native code] } function () { [native code] };ctor 15,true,true,true,true,true;class 12,K,true,true;classcall TypeError;arrownew TypeError;bbnew ok;extends TypeError,15,1,Sub2,true,true;reflect 11,false,o/1/2/3;chain o/1/2/3 bound bound bound add 0 o/1/8/9 o/1/8/ o///;native 9 4 bound max 1 1-2-3 AB;setproto m,,o/1//,true,;setprotoctor 3,m;oddproto 42,m,true;mutate o/1/2/,5,true,length+extra,o/2/3/,true,false;redefine 42 o/1/7/;cb 11|21|31,o/m/x/,bg,123;throw RangeError:bad-o;rec 3628800 2432902008176640000;many 89700:600 44850:300 78:12;proxy get:bind,gpo,gopd:length,get:length,get:name 3 bound pf 1;loop 182482;kinds2 true,true,bound af,bound gf,7,function;own2 5,bound ownName,bound zz,string,true,0;cache bound n2,2,true;hot 3000"#
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "bound_functions")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

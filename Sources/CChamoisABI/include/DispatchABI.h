@@ -333,6 +333,15 @@ typedef struct {
 #define CH_NATIVE_FAST_ARRAY_CONCAT      33u /* Array.prototype.concat */
 #define CH_NATIVE_FAST_ARRAY_FROM        34u /* Array.from */
 #define CH_NATIVE_FAST_ARRAY_INCLUDES    35u /* Array.prototype.includes */
+/* A bound function made by Function.prototype.bind (JSVM.makeBoundFunction). Every one shares the
+ * native id JSVM.boundFnCallId or JSVM.boundFnCtorId, and ChNativeFnCell.hostId is its own-property
+ * object. While that object has shape vm->boundFnShape, its inline slots are: 0 the target
+ * function, 1 the bound `this`, 2 an array of the bound arguments or undefined, 3 `length`,
+ * 4 `name`. ch_interp_call_native handles this kind; ch_interp_call_builtin does not. */
+#define CH_NATIVE_FAST_BOUND             36u
+#define CH_BOUND_SLOT_TARGET 0u
+#define CH_BOUND_SLOT_THIS   1u
+#define CH_BOUND_SLOT_ARGS   2u
 
 /* Prototype getter/setter accessor descriptor for live Swift properties */
 typedef struct {
@@ -855,7 +864,9 @@ struct ChVmState {
     uint32_t pristineArrayCtorPropsShape;
     uint32_t pristineArrayCtorSpeciesSlot;
     uint32_t arraySpeciesGetterId;
-    uint32_t pad5;
+    /* The own-property object shape of a bound function before any change (CH_NATIVE_FAST_BOUND);
+     * 0 until the first Function.prototype.bind call. */
+    uint32_t boundFnShape;
 };
 
 
@@ -1075,6 +1086,19 @@ static inline int ch_try_pack_sv_noalloc(uint64_t v, uint32_t *outSv) {
     if (v == CH_ETAG_FALSE)     { *outSv = CH_SV_FALSE;     return 1; }
     if (v == CH_ETAG_TRUE)      { *outSv = CH_SV_TRUE;      return 1; }
     *outSv = CH_SV_EMPTY;
+    return 1;
+}
+
+/* Packs vals[0 ..< n] (n <= 8) into the SmallValue slots at `slots` without allocation. Returns 0,
+ * with nothing written, when a value needs a heap double. One call for Swift callers that fill
+ * several slots (JSVM.makeBoundFunction). */
+static inline int ch_try_store_svs_noalloc(uint8_t *slots, const uint64_t *vals, uint32_t n) {
+    uint32_t tmp[8];
+    if (n > 8u) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!ch_try_pack_sv_noalloc(vals[i], &tmp[i])) return 0;
+    }
+    memcpy(slots, tmp, (size_t)n * 4u);
     return 1;
 }
 

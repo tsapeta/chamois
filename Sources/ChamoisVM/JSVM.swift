@@ -456,17 +456,24 @@ public final class JSVM: GCRootVisitor {
     var realms: [JSRealmState] = []
     public var activeRealmId: UInt32 = 0
     var nativeFnRealm: [UInt32: UInt32] = [:]
-    var boundFnTarget: [UInt32: HostRoot] = [:]
+    /// The native ids that bound functions share (UInt32.max until the first bind), and the shape of
+    /// their own-property object before any change (see BoundFunction.swift).
+    var boundFnCallId: UInt32 = .max
+    var boundFnCtorId: UInt32 = .max
+    var boundFnShape: UInt32 = 0
+    /// "bound <name>" strings (old gen) for closure targets, direct-mapped by function id.
+    var boundNameCache: [(fnId: UInt32, name: JSValue)] = Array(repeating: (UInt32.max, JSValue.undefined), count: 64)
     var nativeCtorProtoKind: [UInt32: RealmProtoKind] = [:]
     /// JS getter/setter function values stored for `ChAccessorCell` native IDs (GC-traced).
     var accessorJSValues: [UInt32: JSValue] = [:]
     private var nurseryAccessorKeys: [UInt32] = []
 
+    /// `invalidate` may be false only for an id that no script has seen yet.
     @inline(__always)
-    func setNativeFnCustomProto(_ fnId: UInt32, _ value: JSValue) {
+    func setNativeFnCustomProto(_ fnId: UInt32, _ value: JSValue, invalidate: Bool = true) {
         nativeFnCustomProto[fnId] = value
         // CH_PIC_NATIVE_PROTO_INLINE entries assume that the function's prototype is functionProto.
-        invalidatePICs()
+        if invalidate { invalidatePICs() }
         if value.isHeapPtr, let ptr = value.asPtr, !ptr.isNull, heap.isInNursery(ptr.raw) {
             nurseryNativeFnProtoKeys.append(fnId)
         }
@@ -1271,6 +1278,9 @@ public final class JSVM: GCRootVisitor {
                 templateSites[key] = v
             }
         }
+        for i in boundNameCache.indices where boundNameCache[i].fnId != .max {
+            visitValue(&boundNameCache[i].name)
+        }
         visitValue(&throwTypeErrorFn)
         visitValue(&abstractModuleSourceCtor)
         visitValue(&defaultIteratorCtor)
@@ -1628,7 +1638,7 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
-    private func callLocked(_ callee: JSValue, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>, allowClassCtor: Bool = false, newTarget: JSValue = .undefined) throws -> JSValue {
+    func callLocked(_ callee: JSValue, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>, allowClassCtor: Bool = false, newTarget: JSValue = .undefined) throws -> JSValue {
         guard swiftCallDepth < Self.maxHostCallDepth else {
             throw VMError.jsException("RangeError: Maximum call stack size exceeded")
         }
@@ -1643,6 +1653,9 @@ public final class JSVM: GCRootVisitor {
             if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
                 if (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
                     return try invokeJsiHostFunction(id: hdr.extra, thisVal: thisVal, args: args)
+                }
+                if hdr.aux == UInt16(CH_NATIVE_FAST_BOUND) {
+                    return try callBoundFunction(ptr, args: args)
                 }
                 let nf = heap.rawPtr(ptr).load(as: ChNativeFnCell.self)
                 let fn = nativeFunctions[Int(nf.header.extra)]
@@ -2680,6 +2693,17 @@ public final class JSVM: GCRootVisitor {
         return .object(ptr)
     }
 
+    /// Registers a native id for bound functions (see BoundFunction.swift). Calls never reach `fn`:
+    /// callLocked, invokeNativeFunction, and constructValue handle CH_NATIVE_FAST_BOUND cells first.
+    func registerBoundFnId(isConstructor: Bool) -> UInt32 {
+        let fn: NativeFunction = { _, _, _ in
+            throw VMError.runtimeError("bound function called without its cell")
+        }
+        let id = registerNativeId(fn)
+        if isConstructor { nativeConstructors[id] = fn }
+        return id
+    }
+
     public func registerNativeId(_ fn: @escaping NativeFunction) -> UInt32 {
         let id = UInt32(nativeFunctions.count)
         nativeFunctions.append(fn)
@@ -3456,6 +3480,19 @@ public final class JSVM: GCRootVisitor {
         return protoPtr
     }
 
+    /// The `name` of a closure without its own-property object (ChClosureCell.pad == 0).
+    func closureIntrinsicName(fnId: Int) -> String {
+        if fnId < fnToModule.count {
+            let mod = fnToModule[fnId]
+            let localId = fnId - Int(mod.baseFnId)
+            if localId >= 0 && localId < mod.bytecode.functions.count {
+                let rawName = mod.bytecode.functions[localId].name
+                return rawName == "<anonymous>" ? "" : rawName
+            }
+        }
+        return ""
+    }
+
     func closureFormalLength(fnId: Int) -> Int {
         if fnId < fnToModule.count {
             let mod = fnToModule[fnId]
@@ -3875,16 +3912,7 @@ public final class JSVM: GCRootVisitor {
                 return try lookupProtoProperty(receiver: objVal, proto: HeapPtr32(unchecked: customProto), atomId: atomId, receiverShape: nil, ic: nil)
             }
             if propName == "name" {
-                let fnId = Int(cl.header.extra)
-                if fnId < fnToModule.count {
-                    let mod = fnToModule[fnId]
-                    let localId = fnId - Int(mod.baseFnId)
-                    if localId >= 0 && localId < mod.bytecode.functions.count {
-                        let rawName = mod.bytecode.functions[localId].name
-                        return try allocString(rawName == "<anonymous>" ? "" : rawName)
-                    }
-                }
-                return try allocString("")
+                return try allocString(closureIntrinsicName(fnId: Int(cl.header.extra)))
             }
             if propName == "length" {
                 let fnId = Int(cl.header.extra)
@@ -6916,6 +6944,9 @@ public final class JSVM: GCRootVisitor {
         if (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
             return try invokeJsiHostFunction(id: hdr.extra, thisVal: thisVal, args: args)
         }
+        if hdr.aux == UInt16(CH_NATIVE_FAST_BOUND) {
+            return try callBoundFunction(ptr, args: args)
+        }
         let fn = nativeFunctions[Int(hdr.extra)]
         if !realms.isEmpty {
             let targetRealm = nativeFnRealm[hdr.extra] ?? 0
@@ -7303,8 +7334,7 @@ public final class JSVM: GCRootVisitor {
         let lhsIdx = pushTempRoot(value)
         if ctor.isObject, let cp = ctor.asPtr, !cp.isNull {
             let hdr = heap.rawPtr(cp).load(as: ChCellHeader.self)
-            if UInt32(hdr.kind) == CH_CELL_NATIVE_FN, let targetRoot = boundFnTarget[hdr.extra] {
-                let target = getRoot(targetRoot)
+            if let target = boundTargetFunction(cp) {
                 let tIdx = pushTempRoot(target)
                 defer { popTempRoots(to: mark) }
                 return try instanceOfLockedThrowing(tempRoot(at: lhsIdx), tempRoot(at: tIdx))
@@ -8099,7 +8129,8 @@ public final class JSVM: GCRootVisitor {
             }
         case CH_CELL_NATIVE_FN:
             if (hdr0.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0 {
-                setNativeFnCustomProto(hdr0.extra, tempRoot(at: protoIdx))
+                let fnId = unshareBoundFunctionId(tempRoot(at: mark).asPtr!)
+                setNativeFnCustomProto(fnId, tempRoot(at: protoIdx))
             }
         default:
             break
@@ -8192,6 +8223,9 @@ public final class JSVM: GCRootVisitor {
                     if ret.isObject || ret.isClosure { return ret }
                     return tempRoot(at: instIdx)
                 }
+                if hdr.aux == UInt16(CH_NATIVE_FAST_BOUND) && nativeConstructors[hdr.extra] != nil {
+                    return try constructBoundFunction(callee, args: args, newTarget: newTarget)
+                }
                 if let ctor = nativeConstructors[hdr.extra] {
                     let calleeFnId = hdr.extra
                     let prevNTIdx = activeNewTargetRootIdx
@@ -8217,7 +8251,7 @@ public final class JSVM: GCRootVisitor {
                     let res = try ctor(self, .undefined, args)
                     let curNT = tempRoot(at: ntIdx)
                     let curCallee = tempRoot(at: calleeIdx)
-                    if !ctorResolvedNewTargetProto && curNT != curCallee && boundFnTarget[calleeFnId] == nil {
+                    if !ctorResolvedNewTargetProto && curNT != curCallee {
                         let resIdx = pushTempRoot(res)
                         let ntProto = try getPropertyThrowing(tempRoot(at: ntIdx), atomId: internAtom("prototype"))
                         if (ntProto.isObject || ntProto.isClosure) && (tempRoot(at: resIdx).isObject || tempRoot(at: resIdx).isClosure) {
