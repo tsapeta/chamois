@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <jsi/test/testlib.cpp>
@@ -122,6 +123,141 @@ TEST_P(JSITest, ChamoisDirectCallRootsArgumentsAcrossGC) {
     Object o = makeObj.call(rt, i).getObject(rt);
     EXPECT_EQ(o.getProperty(rt, "k").getNumber(), i);
     EXPECT_EQ(o.getProperty(rt, "list").getObject(rt).getArray(rt).size(rt), 2u);
+  }
+}
+
+// The handle pool takes releases from any thread on a lock-free list and reuses those slots on
+// the allocating thread. These tests release values on other threads while this thread keeps
+// allocating and collecting, and check that the values this thread keeps stay intact.
+TEST_P(JSITest, ChamoisHandlesReleasedOnOtherThreads) {
+  Function makeObj = function("function(k) { return { k: k, s: 'v' + k }; }");
+  for (int round = 0; round < 12; round++) {
+    std::vector<Value> batch;
+    std::vector<Value> keep;
+    for (int i = 0; i < 400; i++) {
+      batch.push_back(makeObj.call(rt, i));
+      if (i % 40 == 0) {
+        keep.emplace_back(rt, batch.back());
+      }
+    }
+    std::vector<Object> objects;
+    for (int i = 0; i < 200; i++) {
+      objects.emplace_back(rt);
+    }
+    std::thread releaser([b = std::move(batch), o = std::move(objects)]() mutable {
+      b.clear();
+      o.clear();
+    });
+    for (int i = 0; i < 3000; i++) {
+      String s = String::createFromAscii(rt, "temporary", 9);
+      Object o(rt);
+      o.setProperty(rt, "s", s);
+      if (i % 1000 == 999) {
+        rt.instrumentation().collectGarbage("test");
+      }
+    }
+    releaser.join();
+    rt.instrumentation().collectGarbage("test");
+    for (size_t j = 0; j < keep.size(); j++) {
+      Object o = keep[j].getObject(rt);
+      EXPECT_EQ(o.getProperty(rt, "k").getNumber(), static_cast<double>(j * 40));
+      EXPECT_EQ(
+          o.getProperty(rt, "s").getString(rt).utf8(rt),
+          "v" + std::to_string(j * 40));
+    }
+  }
+}
+
+TEST_P(JSITest, ChamoisWeakObjectsReleasedOnOtherThreads) {
+  std::vector<Object> strong;
+  std::vector<WeakObject> weak;
+  for (int i = 0; i < 300; i++) {
+    Object o(rt);
+    o.setProperty(rt, "i", i);
+    weak.emplace_back(rt, o);
+    strong.push_back(std::move(o));
+  }
+  // Release every other weak handle on another thread; the slots come back through allocation.
+  std::vector<WeakObject> dropped;
+  std::vector<WeakObject> kept;
+  for (size_t i = 0; i < weak.size(); i++) {
+    if (i % 2 == 0) {
+      dropped.push_back(std::move(weak[i]));
+    } else {
+      kept.push_back(std::move(weak[i]));
+    }
+  }
+  weak.clear();
+  std::thread releaser([d = std::move(dropped)]() mutable { d.clear(); });
+  releaser.join();
+  for (int i = 0; i < 5000; i++) {
+    Object o(rt);
+  }
+  rt.instrumentation().collectGarbage("test");
+  for (size_t j = 0; j < kept.size(); j++) {
+    Value v = kept[j].lock(rt);
+    EXPECT_TRUE(v.isObject());
+    if (v.isObject()) {
+      EXPECT_EQ(v.getObject(rt).getProperty(rt, "i").getNumber(), static_cast<double>(2 * j + 1));
+    }
+  }
+}
+
+// Handles may outlive their runtime; the pool stays until the last one goes, on any thread.
+TEST_P(JSITest, ChamoisHandlesOutliveRuntime) {
+  for (uint8_t mode = 0; mode <= 2; mode++) {
+    std::vector<Value> values;
+    std::vector<PropNameID> names;
+    std::vector<WeakObject> weak;
+    {
+      ChJsiRuntimeConfig cfg{};
+      cfg.threadSafetyMode = mode;
+      std::unique_ptr<Runtime> owned = chamois::jsi::makeChamoisJSIRuntime(cfg);
+      Runtime& r = *owned;
+      for (int i = 0; i < 50; i++) {
+        Object o(r);
+        o.setProperty(r, "i", i);
+        weak.emplace_back(r, o);
+        values.emplace_back(r, o);
+        values.emplace_back(r, String::createFromAscii(r, "outlives", 8));
+        names.push_back(PropNameID::forAscii(r, "name" + std::to_string(i)));
+        Object temp(r);
+      }
+    }
+    std::thread releaser([v = std::move(values)]() mutable { v.clear(); });
+    releaser.join();
+    names.clear();
+    weak.clear();
+  }
+}
+
+// Thread-safety modes 1 and 2 allocate handles under the pool lock.
+TEST_P(JSITest, ChamoisHandlesInCheckedThreadModes) {
+  for (uint8_t mode = 1; mode <= 2; mode++) {
+    ChJsiRuntimeConfig cfg{};
+    cfg.threadSafetyMode = mode;
+    std::unique_ptr<Runtime> owned = chamois::jsi::makeChamoisJSIRuntime(cfg);
+    Runtime& r = *owned;
+    std::vector<Value> keep;
+    for (int round = 0; round < 4; round++) {
+      std::vector<Value> batch;
+      for (int i = 0; i < 1500; i++) {
+        Object o(r);
+        o.setProperty(r, "i", i);
+        if (i % 100 == 0) {
+          keep.emplace_back(r, o);
+        }
+        batch.emplace_back(r, String::createFromAscii(r, "checked", 7));
+      }
+      std::thread releaser([b = std::move(batch)]() mutable { b.clear(); });
+      releaser.join();
+      r.instrumentation().collectGarbage("test");
+    }
+    for (size_t j = 0; j < keep.size(); j++) {
+      EXPECT_EQ(
+          keep[j].getObject(r).getProperty(r, "i").getNumber(),
+          static_cast<double>((j % 15) * 100));
+    }
   }
 }
 
