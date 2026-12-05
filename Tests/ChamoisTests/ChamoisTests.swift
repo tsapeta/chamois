@@ -2818,6 +2818,107 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(escaping, expected: "13,1,0,450000,0,3,20000100000,200000", moduleName: "for_let_escaping")
     }
 
+    @Test("typeof tests, closures with captured values, update statements, and compound assignments match AOT, Node, and GC stress")
+    func typeofClosureAndUpdateStatementsMatchNode() throws {
+        // `typeof v === "name"` (both operand orders, !==, and in conditions) runs as one interpreter
+        // superinstruction.
+        let typeofScript = #"""
+            (function () {
+              const out = [];
+              class K {}
+              const vals = [undefined, null, true, 0, -0, 1.5, NaN, "", "s", Symbol("q"), 10n, {}, [], () => 1, function () {}, K, Math.max,
+                new Proxy({}, {}), new Proxy(function () {}, {}), Object.create(null), new Date(0), /r/];
+              const names = ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"];
+              for (const v of vals) {
+                let row = "";
+                for (const n of names) {
+                  // Value form (EQ), both operand orders, NEQ, and jump forms.
+                  const a = typeof v === n, b = n === typeof v, c = typeof v !== n;
+                  row += (a ? "1" : "0") + (b ? "1" : "0") + (c ? "1" : "0");
+                }
+                let lits = "";
+                if (typeof v === "undefined") lits += "u";
+                if (typeof v === "object") lits += "o";
+                if (typeof v === "boolean") lits += "b";
+                if (typeof v === "number") lits += "n";
+                if (typeof v === "string") lits += "s";
+                if (typeof v === "symbol") lits += "y";
+                if (typeof v === "bigint") lits += "g";
+                if (typeof v === "function") lits += "f";
+                if (typeof v !== "function") lits += "!";
+                if (typeof v === "nope") lits += "?";
+                const isFn = typeof v === "function", notStr = typeof v !== "string";
+                lits += (isFn ? "F" : "") + (notStr ? "" : "S") + (typeof v === "object" || typeof v === "function" ? "R" : "") + (typeof v === "number" && v > 0 ? "P" : "");
+                out.push(row.replace(/0/g, "").length + lits);
+              }
+              // Undeclared globals and TDZ-free locals.
+              out.push(typeof notDeclaredAnywhere === "undefined" ? "undecl" : "decl");
+              // A hot loop over mixed values.
+              let counts = [0, 0, 0, 0];
+              for (let i = 0; i < 4000; i++) {
+                const v = vals[i % vals.length];
+                if (typeof v === "function") counts[0]++;
+                else if (typeof v === "object") counts[1]++;
+                else if (typeof v !== "number") counts[2]++;
+                else counts[3]++;
+              }
+              out.push(counts.join("/"));
+              return out.join(",");
+            })()
+            """#
+        try expectInterpreterScriptMatches(typeofScript, expected: #"9u!,9o!R,9b!,9n!,9n!,9n!P,9n!,9s!S,9s!S,9y!,9g!,9o!R,9o!R,9fFR,9fFR,9fFR,9fFR,9o!R,9fFR,9o!R,9o!R,9o!R,undecl,909/1271/1092/728"#, moduleName: "typeof_tests")
+
+        // Closures that capture values (the closure and its upvalue stores run as one superinstruction),
+        // property stores, update statements, compound assignments with calls or writes to the target on
+        // the right, unary reads of locals, and block lets without initializers.
+        let statements = #"""
+            (function () {
+              const out = [];
+              // Closures that capture several values, including doubles, strings, objects, and later-assigned cells.
+              let sum = 0;
+              const keep = [];
+              for (let i = 0; i < 2000; i++) {
+                const a = i, b = i * 0.5, c = "s" + (i & 7), d = { v: i }, e = i * 1e10;
+                const f = () => a + b + c.length + d.v + e;
+                if ((i & 63) === 0) keep.push(f);
+                sum += f();
+              }
+              out.push(sum, keep.length, keep[3](), keep[keep.length - 1]());
+              // Object literal stores after the closure handlers (fall-through regression).
+              const objs = [];
+              for (let i = 0; i < 50; i++) { const o = {}; o.x = 1; o.y = i; o.z = "k"; objs.push(o); }
+              out.push(objs.reduce((s, o) => s + o.x + o.y + o.z.length, 0));
+              // Decrement and increment statements on locals with number, string, and object values.
+              let n = 10, s = "5", q = "x", m = { valueOf() { return 7; } }, big = 2 ** 31 - 1, neg = -(2 ** 31);
+              n--; n--; s--; q--; m--; big++; neg--;
+              let w = 3; w++; ++w; --w;
+              out.push(n, s, typeof s, String(q), m, big, neg, w);
+              let p1 = "5"; const r1 = p1++; let p2 = "5"; const r2 = p2--;
+              out.push(r1, p1, r2, typeof r2, p2);
+              // Compound assignment whose right side calls a function or assigns the target.
+              let h = 1;
+              const add = (v) => v * 2;
+              for (let i = 0; i < 5; i++) h += add(i);
+              let g = 1; g += (g = 10, 5);
+              let g2 = 2; g2 *= ((g2) => g2 + 1)(4);
+              let g3 = 3; g3 += [g3] = [100];
+              let g4 = 4; g4 -= ({ g4 } = { g4: 40 }).g4;
+              out.push(h, g, g2, g3, g4);
+              // Unary reads of locals do not change the local.
+              let u = 5; const nu = -u, pu = +u, bu = ~u, lu = !u, tu = typeof u;
+              let us = "7"; const pus = +us;
+              out.push(u, nu, pu, bu, lu, tu, us, typeof us, pus);
+              // Block-scoped lets read before and after assignment.
+              let acc = "";
+              for (let i = 0; i < 3; i++) { let t; acc += String(t); t = i; acc += t; }
+              { let z; acc += z === undefined ? "U" : "D"; }
+              out.push(acc);
+              return out.join(",");
+            })()
+            """#
+        try expectInterpreterScriptMatches(statements, expected: #"19990000005001240,32,1920000000482,19840000004962,1325,8,4,number,NaN,6,2147483648,-2147483649,4,5,6,5,number,4,21,6,10,3100,-36,5,-5,5,-6,false,number,7,string,7,undefined0undefined1undefined2U"#, moduleName: "closure_update_statements")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

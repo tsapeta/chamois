@@ -1951,6 +1951,12 @@ enum {
     CH_XOP_MV_SET_PROP,
     CH_XOP_IMM_SET_PROP,
     CH_XOP_STR_SET_PROP,
+    /* Type tests (`typeof v === "function"`): TYPEOF t, v; LOAD_STR k, s; STRICT_EQ or STRICT_NEQ
+     * c, t, k (operands in either order), and for the _JMP form a JMP_FALSE or JMP_TRUE on c. */
+    CH_XOP_TYPEOF_IS,
+    CH_XOP_TYPEOF_IS_JMP,
+    /* NEW_CLOSURE a + the SET_CL_UPVAL a, ... instructions that directly follow it. */
+    CH_XOP_NEW_CLOSURE_UPVALS,
     CH_XOP_COUNT
 };
 _Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
@@ -2324,6 +2330,9 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_MV_SET_PROP] = &&L_x_mv_set_prop,
         [CH_XOP_IMM_SET_PROP] = &&L_x_imm_set_prop,
         [CH_XOP_STR_SET_PROP] = &&L_x_str_set_prop,
+        [CH_XOP_TYPEOF_IS] = &&L_x_typeof_is,
+        [CH_XOP_TYPEOF_IS_JMP] = &&L_x_typeof_is,
+        [CH_XOP_NEW_CLOSURE_UPVALS] = &&L_x_new_closure_upvals,
     };
 
     uint32_t w;
@@ -4078,6 +4087,61 @@ CH_FUSED_K_CMP_JF(L_x_kc_strict_neq_jf, CH_K_CONST, !=)
  * When an item cannot take this path, nothing of that item is done yet: `w` is its producer word and
  * `ip` points at its SET_PROP. The handler then jumps to the canonical producer handler, which
  * dispatches the canonical SET_PROP. */
+/* Closure creation (CH_XOP_NEW_CLOSURE_UPVALS): allocates the closure as NEW_CLOSURE does, then runs
+ * the SET_CL_UPVAL instructions on it that follow. The closure is new in the nursery and nothing here
+ * can collect, so the upvalue stores need no write barrier. A value that needs a heap box stops the
+ * run; its SET_CL_UPVAL and the rest take the canonical handler. */
+L_x_new_closure_upvals: {
+    const uint8_t a = A_OF(w);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(!ch_new_closure_fast(vm, BX_OF(w), &out), 0)) goto L_new_closure;
+    regs[a] = out;
+    uint8_t *const upvals = vm->cageBase + ch_as_ptr(out) + sizeof(ChClosureCell);
+    for (;;) {
+        const uint32_t wu = ip[0];
+        if (OP_OF(wu) != CH_OP_SET_CL_UPVAL || A_OF(wu) != a) break;
+        uint32_t sv;
+        if (__builtin_expect(!ch_try_pack_sv_fast(vm, regs[C_OF(wu)], &sv), 0)) break;
+        memcpy(upvals + (size_t)B_OF(wu) * 4u, &sv, 4);
+        ip++;
+    }
+    DISPATCH();
+}
+
+/* Type tests (CH_XOP_TYPEOF_IS and _JMP): the TYPEOF, LOAD_STR, and compare in one handler, plus the
+ * conditional jump for the _JMP form. All three registers get the values that the canonical
+ * instructions would write. A string from the pool that is not one of the typeof results simply
+ * compares unequal. */
+L_x_typeof_is: {
+    const uint64_t t = ch_typeof_fast(vm, vm->cageBase, regs[B_OF(w)]);
+    regs[A_OF(w)] = t;
+    const uint32_t w2 = ip[0];
+    const uint32_t idx = BX_OF(w2);
+    if (__builtin_expect(fm->strPool == NULL || idx >= fm->numStrings, 0)) DISPATCH();
+    const uint64_t k = fm->strPool[idx];
+    regs[A_OF(w2)] = k;
+    const uint32_t w3 = ip[1];
+    const int eq = t == k || (ch_is_string(k) && ch_str_eq_fast(vm->cageBase, t, k));
+    const int cond = (OP_OF(w3) == CH_OP_STRICT_EQ) ? eq : !eq;
+    regs[A_OF(w3)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    if (OP_OF(w) == CH_XOP_TYPEOF_IS) {
+        ip += 2;
+        DISPATCH();
+    }
+    const uint32_t w4 = ip[2];
+    if ((OP_OF(w4) == CH_OP_JMP_TRUE) == cond) {
+        const int16_t off = SBX_OF(w4);
+        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
+            /* Let the canonical jump charge the fuel. */
+            ip += 2;
+            DISPATCH();
+        }
+        ip += off;
+    }
+    ip += 3;
+    DISPATCH();
+}
+
 L_x_ki_set_prop:
 L_x_mv_set_prop:
 L_x_imm_set_prop:
@@ -4371,6 +4435,26 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen) {
             }
         } else if (op1 == CH_OP_GET_PROP && op2 == CH_OP_GET_PROP) {
             fused = CH_XOP_GET_PROP2;
+        } else if (op1 == CH_OP_NEW_CLOSURE && op2 == CH_OP_SET_CL_UPVAL && A_OF(w2) == A_OF(w1)) {
+            fused = CH_XOP_NEW_CLOSURE_UPVALS;
+        } else if (op1 == CH_OP_TYPEOF && op2 == CH_OP_LOAD_STR && A_OF(w2) != A_OF(w1)) {
+            const uint32_t pc3 = pc2 + len2;
+            if (pc3 < codeLen) {
+                const uint32_t w3 = code[pc3];
+                const uint32_t op3 = OP_OF(w3);
+                if ((op3 == CH_OP_STRICT_EQ || op3 == CH_OP_STRICT_NEQ) &&
+                    ((B_OF(w3) == A_OF(w1) && C_OF(w3) == A_OF(w2)) || (B_OF(w3) == A_OF(w2) && C_OF(w3) == A_OF(w1)))) {
+                    fused = CH_XOP_TYPEOF_IS;
+                    fusedEnd = pc3 + 1;
+                    if (pc3 + 1 < codeLen) {
+                        const uint32_t w4 = code[pc3 + 1];
+                        if ((OP_OF(w4) == CH_OP_JMP_FALSE || OP_OF(w4) == CH_OP_JMP_TRUE) && A_OF(w4) == A_OF(w3)) {
+                            fused = CH_XOP_TYPEOF_IS_JMP;
+                            fusedEnd = pc3 + 2;
+                        }
+                    }
+                }
+            }
         } else if (op2 == CH_OP_MOVE && B_OF(w2) == A_OF(w1)) {
             if (op1 == CH_OP_ADD) {
                 fused = CH_XOP_ADD_MOVE;
