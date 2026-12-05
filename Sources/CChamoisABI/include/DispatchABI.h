@@ -607,6 +607,22 @@ enum ChOpcode {
  * Read only by the interpreter (ch_interp_get_prim_method), which applies the receiver checks of
  * those kinds; the atom is one they allow. */
 #define CH_PIC_HOLDER_ABSENT        18u
+/* ADD_INLINE_PROTO: a [[Set]] that adds the property to a plain, extensible object in a free inline
+ * slot (`this.x = v` in a constructor), recorded by JSVM.setPropertyLocked. shapeId = the receiver's
+ * shape before the add, aux = the receiver's prototype (an offset, or 0 for none), slot = the target
+ * shape << 8 | the inline slot (CH_PIC_ADD_PROTO_SHAPE, CH_PIC_ADD_PROTO_SLOT). Readers check the
+ * receiver's shape and prototype. Shapes do not record the prototype, so the prototype check is what
+ * keeps a setter or a read-only property on another prototype from being skipped.
+ * Swift records it only when every object on the prototype chain is an old-generation plain object
+ * and none has an accessor or a read-only data property with the atom. Such a chain gets one only
+ * through steps that change picEpoch:
+ * an accessor or read-only data property defined on an old-generation object, a new prototype, a
+ * freeze, and a major GC (which moves old-generation objects).
+ * CH_PIC_ADD_INLINE is the same transition without the prototype check: define sites (object
+ * literals, class fields) record it, because a define does not look at the prototype chain. */
+#define CH_PIC_ADD_INLINE_PROTO     19u
+#define CH_PIC_ADD_PROTO_SLOT(s)    ((s) & 0xffu)
+#define CH_PIC_ADD_PROTO_SHAPE(s)   ((s) >> 8)
 
 typedef struct {
     uint32_t shapeId;
@@ -647,6 +663,8 @@ typedef struct {
     uint32_t slot;
     uint32_t kindEpoch; /* low 8 bits = kind, upper 24 bits = epoch */
     uint32_t keyLen;
+    /* byValSet ADD_INLINE: the receiver's prototype, with the guards of CH_PIC_ADD_INLINE_PROTO.
+     * byValDefine: the CH_PROP_* attributes. */
     uint32_t pad;
 } ChByValEntry;
 
@@ -1585,10 +1603,18 @@ static __attribute__((noinline)) int ch_pic_set_prop_poly(ChVmState *vm, uint32_
                         ch_check_write_barrier(vm, ovfOff, sv);
                         return 1;
                     }
-                } else if (kind == CH_PIC_ADD_INLINE && slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE)) {
+                } else if (kind == CH_PIC_ADD_INLINE || kind == CH_PIC_ADD_INLINE_PROTO) {
+                    uint32_t newShape = ic->entries[i].aux;
+                    if (kind == CH_PIC_ADD_INLINE_PROTO) {
+                        uint32_t objProto;
+                        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                        if (objProto != newShape) continue;
+                        newShape = CH_PIC_ADD_PROTO_SHAPE(slot);
+                        slot = CH_PIC_ADD_PROTO_SLOT(slot);
+                    }
+                    if (slot >= hdr.aux || (hdr.flags & CH_FLAG_NON_EXTENSIBLE)) continue;
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
-                    uint32_t newShape = ic->entries[i].aux;
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
                     hdr.extra = newShape;
                     memcpy(cage + off, &hdr, sizeof(hdr));
@@ -1681,11 +1707,21 @@ CH_HOT_INLINE int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
                     }
                     return 1;
                 }
-                if (__builtin_expect(e0->shapeId == hdr.extra && e0ke == ((epoch << 8) | CH_PIC_ADD_INLINE) && e0->slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE), 1)) {
+                /* Add transitions: ADD_INLINE_PROTO (set sites) also checks the prototype. */
+                uint32_t slot = e0->slot, newShape = e0->aux;
+                int addHit = e0ke == ((epoch << 8) | CH_PIC_ADD_INLINE);
+                if (e0ke == ((epoch << 8) | CH_PIC_ADD_INLINE_PROTO)) {
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    addHit = objProto == newShape;
+                    newShape = CH_PIC_ADD_PROTO_SHAPE(slot);
+                    slot = CH_PIC_ADD_PROTO_SLOT(slot);
+                }
+                if (__builtin_expect(e0->shapeId == hdr.extra && addHit && slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE), 1)) {
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
-                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
-                    hdr.extra = e0->aux;
+                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
+                    hdr.extra = newShape;
                     memcpy(cage + off, &hdr, sizeof(hdr));
                     if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
                         vm->ops.writeBarrier(vm, off, sv);
@@ -2365,6 +2401,9 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
                         ch_check_write_barrier(vm, off, sv);
                         return 1;
                     } else if (kind == CH_PIC_ADD_INLINE && e->slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE)) {
+                        uint32_t objProto;
+                        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                        if (objProto != e->pad) return 0;
                         uint32_t sv;
                         if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                         memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);

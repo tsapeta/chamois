@@ -1579,7 +1579,7 @@ enum FastLeaf {
         out += "        const ChByValEntry *_eo = &_bvs[(_oh ^ (_oh >> 16)) & CH_BYVAL_CACHE_MASK];\n"
         out += "        uint32_t _eoKe = _eo->kindEpoch;\n"
         out += "        if (__builtin_expect(_eo->shapeId != _outShape || _eo->keyLo != _lo || _eo->keyHi != _hi || _eo->keyLen != _slen || _eo->slot >= _outCap, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
-        out += "        if (__builtin_expect(_eoKe == _addKe, 1)) { _outShape = _eo->aux; }\n"
+        out += "        if (__builtin_expect(_eoKe == _addKe && _eo->pad == vm->objectProto, 1)) { _outShape = _eo->aux; }\n"
         out += "        else if (_eoKe != _ownKe) { vm->nurseryPtr = _savedNursery; return 0; }\n"
         out += "        _tmpPlan.outSlot[_i] = (uint16_t)_eo->slot;\n"
         out += "        uint32_t _packSv;\n"

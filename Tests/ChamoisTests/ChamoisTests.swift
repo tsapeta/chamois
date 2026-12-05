@@ -5085,6 +5085,104 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: ##"3;1,two,[object Object];object;3;1099511627776,true,null,undefined,_,1.5;false;true;01235;_,b,_,0;true;1;13;2,3;undefined;a,inherited,c;false;setb;_,own;true;ro,y;false;true;_,_;false;_,_;_,_;true;n,_;_,s;true;16016890;8;o,s1500,1500.5;3500"##, moduleName: "array_holes")
     }
 
+    @Test("Add-property caches check the prototype, and match Node, AOT, and GC stress")
+    func addPropertyCacheChecksPrototypeMatchesNode() throws {
+        // A store that adds a property is cached by the receiver's shape (CH_PIC_ADD_INLINE_PROTO and
+        // the byValSet ADD_INLINE entries). Shapes do not record the prototype, so the entries also
+        // check it: a setter or a read-only property on another prototype must not be skipped. These
+        // cases cover setters and read-only properties on other prototypes and ones defined later
+        // (also through the C Object.defineProperty path), frozen and changed prototypes, computed
+        // keys, and a base constructor that runs for many subclasses. The allocation loop moves the
+        // prototypes to the old generation, where the entries are recorded.
+        let script = ##"""
+            var out = '';
+            function put(s) { out += s + ';'; }
+            // The prototypes below move to the old generation in churn(), before the cases run.
+            var log = '';
+            class A { set x(v) { log += 'set' + v; } get x() { return 'getter'; } }
+            var hits = '';
+            class Base { constructor(v) { this.p = v; this.q = v + 1; } }
+            var classes = [];
+            for (var i = 0; i < 6; i++) classes.push(class extends Base {});
+            class Watch extends Base {}
+            Object.defineProperty(Watch.prototype, 'q', { set(v) { hits += 'q' + v; }, get() { return 'wq'; }, configurable: true });
+            function Pt(x) { this.x = x; this.z = 0; }
+            var p0 = new Pt(0);
+            var fp = { k: 1 };
+            var klog = '';
+            var kp = {}; Object.defineProperty(kp, 'm', { set(v) { klog += 'm' + v; }, configurable: true });
+            var sp = {};
+            var rp = {};
+            var keep = [];
+            for (var i = 0; i < 300; i++) keep = new Array(1000).fill(i);
+
+            // 1. A setter on another prototype, with the same receiver shape.
+            function initX(o, v) { o.x = v; return o; }
+            initX({}, 1); initX({}, 2);
+            var a = initX(new A(), 3);
+            put(log + ',' + a.x + ',' + Object.prototype.hasOwnProperty.call(a, 'x'));
+
+            // 2. A read-only property defined later on Object.prototype.
+            function setY(o, v) { o.y = v; return o; }
+            setY({}, 1); setY({}, 2);
+            Object.defineProperty(Object.prototype, 'y', { value: 'ro', writable: false, configurable: true });
+            var b = setY({}, 3);
+            put(b.y + ',' + Object.prototype.hasOwnProperty.call(b, 'y'));
+            delete Object.prototype.y;
+            var b2 = setY({}, 4);
+            put(b2.y + ',' + Object.prototype.hasOwnProperty.call(b2, 'y'));
+
+            // 3. Base constructor adds with many subclass prototypes, one with a setter.
+            var sum = 0;
+            for (var r = 0; r < 3; r++) {
+              for (var i = 0; i < classes.length; i++) { var o = new classes[i](i); sum += o.p + o.q; }
+              var w = new Watch(10);
+              put(w.p + ',' + w.q + ',' + Object.prototype.hasOwnProperty.call(w, 'q'));
+            }
+            put(sum + ',' + hits);
+
+            // 4. A setter added later to an old prototype.
+            var pts = [new Pt(1), new Pt(2)];
+            var zlog = '';
+            Object.defineProperty(Pt.prototype, 'z', { set(v) { zlog += 'z' + v; }, configurable: true });
+            var p3 = new Pt(3);
+            put(zlog + ',' + Object.prototype.hasOwnProperty.call(p3, 'z') + ',' + pts[1].z);
+
+            // 5. A frozen prototype that has the property.
+            function setK(o, v) { o.k = v; return o; }
+            setK(Object.create(fp), 5); setK(Object.create(fp), 6);
+            Object.freeze(fp);
+            var fk = setK(Object.create(fp), 7);
+            put(fk.k + ',' + Object.prototype.hasOwnProperty.call(fk, 'k'));
+
+            // 6. Computed-key stores with a setter on another prototype.
+            function setKey(o, k, v) { o[k] = v; return o; }
+            var key = 'm';
+            setKey({}, key, 1); setKey({}, key, 2);
+            var km = setKey(Object.create(kp), key, 3);
+            put(klog + ',' + Object.prototype.hasOwnProperty.call(km, 'm'));
+
+            // 7. A new prototype for an object on the chain.
+            function setS(o, v) { o.s = v; return o; }
+            setS(Object.create(sp), 1); setS(Object.create(sp), 2);
+            var slog = '';
+            Object.setPrototypeOf(sp, { set s(v) { slog += 's' + v; } });
+            var so3 = setS(Object.create(sp), 3);
+            put(slog + ',' + Object.prototype.hasOwnProperty.call(so3, 's'));
+
+            // 8. A read-only data property defined later through the C Object.defineProperty path.
+            function setN(o, v) { o.n = v; return o; }
+            setN(Object.create(rp), 1); setN(Object.create(rp), 2);
+            function defRo(o) { Object.defineProperty(o, 'n', { value: 1 }); return o; }
+            defRo({}); defRo({});
+            defRo(rp);
+            var rn = setN(Object.create(rp), 3);
+            put(rn.n + ',' + Object.prototype.hasOwnProperty.call(rn, 'n'));
+            out;
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"set3,getter,false;ro,false;4,true;10,wq,false;10,wq,false;10,wq,false;108,q11q11q11;z0,false,0;1,false;m3,false;s3,false;1,false;"##, moduleName: "add_proto")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

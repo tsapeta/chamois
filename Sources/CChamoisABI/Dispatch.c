@@ -985,6 +985,9 @@ static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, u
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
     if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE)) != 0) return 0;
+    /* A read-only property on an old-generation object can be on the prototype chain of an
+     * add-property cache entry (CH_PIC_ADD_INLINE_PROTO): Swift defines it and changes picEpoch. */
+    if ((attrs & CH_PROP_WRITABLE) == 0 && (hdr.flags & CH_FLAG_OLD_GEN) != 0) return 0;
     uint64_t lo, hi;
     uint32_t len, cIdx;
     if (!ch_byval_pack_key(cage, args[1], &lo, &hi, &len, &cIdx, hdr.extra)) return 0;
@@ -2607,14 +2610,20 @@ static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(uint8_t
     const ChPicEntry *e0 = &ic->entries[0];
     if (__builtin_expect(e0->shapeId != hdr.extra, 0)) return 0;
     const uint32_t ke = e0->kindEpoch;
-    const uint32_t slot = e0->slot;
-    int transition;
-    if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
-        transition = 0;
-    } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE) && slot < hdr.aux && (hdr.flags & CH_FLAG_NON_EXTENSIBLE) == 0) {
-        transition = 1;
-    } else {
-        return 0;
+    uint32_t slot = e0->slot;
+    uint32_t newShape = hdr.extra;
+    if (__builtin_expect(ke != ((epoch << 8) | CH_PIC_OWN_INLINE), 0)) {
+        newShape = e0->aux;
+        if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE_PROTO)) {
+            uint32_t objProto;
+            memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+            if (objProto != newShape) return 0;
+            newShape = CH_PIC_ADD_PROTO_SHAPE(slot);
+            slot = CH_PIC_ADD_PROTO_SLOT(slot);
+        } else if (ke != ((epoch << 8) | CH_PIC_ADD_INLINE)) {
+            return 0;
+        }
+        if (slot >= hdr.aux || (hdr.flags & CH_FLAG_NON_EXTENSIBLE) != 0) return 0;
     }
     uint32_t sv;
     if (__builtin_expect(!ch_interp_pack_sv_noalloc(val, &sv), 0)) return 0;
@@ -2622,8 +2631,7 @@ static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(uint8_t
         return 0;
     }
     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
-    if (transition) {
-        const uint32_t newShape = e0->aux;
+    if (newShape != hdr.extra) {
         memcpy(cage + off + offsetof(ChCellHeader, extra), &newShape, sizeof(newShape));
     }
     return 1;
@@ -5516,21 +5524,31 @@ L_x_str_set_prop: {
         if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_FROZEN) != 0, 0)) goto L_store_item_canonical;
         const uint32_t ownKE = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
         const uint32_t addKE = (vm->picEpoch << 8) | CH_PIC_ADD_INLINE;
+        const uint32_t addProtoKE = (vm->picEpoch << 8) | CH_PIC_ADD_INLINE_PROTO;
         /* Add transitions need slot < capacity; a non-extensible object takes none. */
         const uint32_t addCap = (hdr.flags & CH_FLAG_NON_EXTENSIBLE) != 0 ? 0u : (uint32_t)hdr.aux;
         const int ptrNeedsBarrier = (hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN;
         uint8_t *const slots = cage + off + sizeof(ChObjectCell);
+        uint32_t objProto;
+        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
         const uint32_t shape0 = hdr.extra;
         uint32_t shape = shape0;
         for (;;) {
             const ChPicEntry *e0 = &ics[ip[1] >> 16].entries[0];
             const uint32_t ke = e0->kindEpoch;
-            const uint32_t slot = e0->slot;
+            uint32_t slot = e0->slot;
             if (__builtin_expect(e0->shapeId != shape, 0)) break;
             uint32_t newShape = shape;
             if (ke != ownKE) {
-                if (__builtin_expect(ke != addKE || slot >= addCap, 0)) break;
                 newShape = e0->aux;
+                if (ke == addProtoKE) {
+                    if (__builtin_expect(newShape != objProto, 0)) break;
+                    newShape = CH_PIC_ADD_PROTO_SHAPE(slot);
+                    slot = CH_PIC_ADD_PROTO_SLOT(slot);
+                } else if (__builtin_expect(ke != addKE, 0)) {
+                    break;
+                }
+                if (__builtin_expect(slot >= addCap, 0)) break;
             }
             uint64_t v;
             uint32_t sv;
