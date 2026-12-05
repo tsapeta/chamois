@@ -1133,7 +1133,7 @@ extension JSVM {
         let arrProtoVal = JSValue.object(arrayProto)
         try defineOwnProperty(arrProtoVal, atomId: internAtom("length"), value: .number(0), attrs: [.writable])
         try defineBuiltin(arrProtoVal, name: "constructor", value: arrCtor, attrs: .builtinMethod)
-        try defineBuiltin(arrProtoVal, name: "push", value: try registerNativeFunction({ vm, thisVal, args in
+        let arrayPushFn = try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
             var argRoots: [Int] = []
@@ -1167,7 +1167,11 @@ extension JSVM {
             }
             try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("length"), value: .number(Double(len)), strict: true)
             return .number(Double(len))
-        }, name: "push", length: 1), attrs: .builtinMethod)
+        }, name: "push", length: 1)
+        try defineBuiltin(arrProtoVal, name: "push", value: arrayPushFn, attrs: .builtinMethod)
+        if statePtr.pointee.arrayPushNativeId == 0, let p = arrayPushFn.asPtr, !p.isNull {
+            statePtr.pointee.arrayPushNativeId = heap.rawPtr(p).load(as: ChCellHeader.self).extra
+        }
         try defineBuiltin(arrProtoVal, name: "pop", value: try registerNativeFunction({ vm, thisVal, _ in
             let obj = try vm.toObjectThrowing(thisVal)
             if obj.isObject, let ptr = obj.asPtr, !ptr.isNull {

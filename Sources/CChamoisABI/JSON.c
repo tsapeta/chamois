@@ -89,6 +89,27 @@ typedef struct {
 
 #define CH_JSON_VALSTR_CAP      64u
 #define CH_JSON_VALSTR_MASK     (CH_JSON_VALSTR_CAP - 1u)
+#define CH_JSON_TPL_MAX_KEYS    12u
+#define CH_JSON_TPL_DEPTHS      16u
+
+typedef struct {
+    uint64_t rawLo;
+    uint64_t rawHi;
+    uint64_t maskLo;
+    uint64_t maskHi;
+    uint8_t rawLen;
+    uint8_t pad[7];
+} ChJsonTplKey;
+
+typedef struct {
+    uint32_t finalShapeId;
+    uint16_t propCount;
+    uint16_t inlineCap;
+    uint32_t objCellBytes;
+    uint8_t valid;
+    uint8_t pad[3];
+    ChJsonTplKey keys[CH_JSON_TPL_MAX_KEYS];
+} ChJsonObjTemplate;
 
 typedef struct {
     uint64_t lo;
@@ -102,6 +123,7 @@ typedef struct {
     ChJsonTransEntry trans[CH_JSON_TRANS_CAP];
     ChJsonKeyPred nextPred[CH_JSON_PRED_CAP];
     ChJsonValStrEntry valStrs[CH_JSON_VALSTR_CAP];
+    ChJsonObjTemplate objTpl[CH_JSON_TPL_DEPTHS];
     uint32_t valStrEpoch;
     uint32_t padValStr;
     ChJsonShapeDesc *shapes;
@@ -1187,21 +1209,186 @@ static __attribute__((noinline)) void jp_materialize_local_roots(
     }
 }
 
+static int jp_parse_object(JsonParser *p, uint64_t *outVal);
+
+/*
+ * Fast object-template parser: matches a full sequence of 1..12 raw keys (<= 16 bytes each)
+ * in CPU registers with zero hash lookups, zero root-stack traffic, and one inline nursery bump.
+ * Falls back cleanly to general jp_parse_object on any mismatch, whitespace, float, escape, or GC.
+ * Returns 1 on hit, 0 on fallback miss (p->pos restored), -1 on hard syntax/OOM error.
+ */
+static __attribute__((noinline)) int jp_parse_object_template(
+    JsonParser *p,
+    const ChJsonObjTemplate * __restrict tpl,
+    uint32_t objContentPos,
+    uint64_t *outVal
+) {
+    const uint8_t *s = p->src;
+    uint32_t n = p->len;
+    uint32_t pos = objContentPos;
+    uint32_t startEpoch = p->cache->valStrEpoch;
+    uint32_t propCount = (uint32_t)tpl->propCount;
+    uint32_t svs[CH_JSON_TPL_MAX_KEYS];
+
+    for (uint32_t k = 0; k < propCount; k++) {
+        const ChJsonTplKey *tk = &tpl->keys[k];
+        if (__builtin_expect(pos + 16u > n, 0)) goto miss;
+        uint64_t w0, w1;
+        memcpy(&w0, s + pos, 8u);
+        memcpy(&w1, s + pos + 8u, 8u);
+        if (__builtin_expect((((w0 ^ tk->rawLo) & tk->maskLo) | ((w1 ^ tk->rawHi) & tk->maskHi)) != 0ULL, 0)) {
+            goto miss;
+        }
+        pos += (uint32_t)tk->rawLen;
+        if (__builtin_expect(pos >= n, 0)) goto miss;
+
+        uint8_t vc = s[pos];
+        if ((uint32_t)(vc - '0') <= 9u) {
+            uint32_t acc = 0;
+            if (vc == '0') {
+                pos++;
+            } else {
+                acc = (uint32_t)(vc - '0');
+                pos++;
+                uint32_t digs = 1u;
+                while (pos < n && (uint32_t)(s[pos] - '0') <= 9u && digs < 8u) {
+                    acc = acc * 10u + (uint32_t)(s[pos] - '0');
+                    digs++;
+                    pos++;
+                }
+            }
+            if (__builtin_expect(pos >= n || (s[pos] != ',' && s[pos] != '}'), 0)) goto miss;
+            svs[k] = (acc << 3) | CH_STAG_SMI;
+        } else if (vc == '"') {
+            p->pos = pos;
+            uint64_t val = CH_ETAG_UNDEFINED;
+            if (!jp_parse_string_val(p, &val)) {
+                return (p->status != CH_JSON_OK) ? -1 : 0;
+            }
+            if (__builtin_expect(p->cache->valStrEpoch != startEpoch, 0)) goto miss;
+            s = p->src;
+            pos = p->pos;
+            svs[k] = ((uint32_t)val) | CH_STAG_STRING;
+        } else if (vc == 't') {
+            if (__builtin_expect(pos + 4u > n, 0)) goto miss;
+            uint32_t w, wt;
+            memcpy(&w, s + pos, 4u);
+            memcpy(&wt, "true", 4u);
+            if (__builtin_expect(w != wt, 0)) goto miss;
+            pos += 4u;
+            svs[k] = CH_SV_TRUE;
+        } else if (vc == 'f') {
+            if (__builtin_expect(pos + 5u > n, 0)) goto miss;
+            uint32_t w, wf;
+            memcpy(&w, s + pos, 4u);
+            memcpy(&wf, "fals", 4u);
+            if (__builtin_expect(w != wf || s[pos + 4u] != 'e', 0)) goto miss;
+            pos += 5u;
+            svs[k] = CH_SV_FALSE;
+        } else if (vc == 'n') {
+            if (__builtin_expect(pos + 4u > n, 0)) goto miss;
+            uint32_t w, wn;
+            memcpy(&w, s + pos, 4u);
+            memcpy(&wn, "null", 4u);
+            if (__builtin_expect(w != wn, 0)) goto miss;
+            pos += 4u;
+            svs[k] = CH_SV_NULL;
+        } else if (vc == '[') {
+            p->pos = pos;
+            uint64_t val = CH_ETAG_UNDEFINED;
+            if (!jp_parse_array(p, &val)) {
+                return (p->status != CH_JSON_OK) ? -1 : 0;
+            }
+            if (__builtin_expect(p->cache->valStrEpoch != startEpoch, 0)) goto miss;
+            s = p->src;
+            pos = p->pos;
+            svs[k] = ((uint32_t)val) | CH_STAG_OBJECT;
+        } else if (vc == '{') {
+            p->pos = pos;
+            uint64_t val = CH_ETAG_UNDEFINED;
+            if (!jp_parse_object(p, &val)) {
+                return (p->status != CH_JSON_OK) ? -1 : 0;
+            }
+            if (__builtin_expect(p->cache->valStrEpoch != startEpoch, 0)) goto miss;
+            s = p->src;
+            pos = p->pos;
+            svs[k] = ((uint32_t)val) | CH_STAG_OBJECT;
+        } else {
+            goto miss;
+        }
+
+        if (k + 1u < propCount) {
+            if (__builtin_expect(pos >= n || s[pos] != ',', 0)) goto miss;
+            pos++;
+        } else {
+            if (__builtin_expect(pos >= n || s[pos] != '}', 0)) goto miss;
+            pos++;
+        }
+    }
+
+    ChVmState *vm = p->vm;
+    uint32_t objSz = tpl->objCellBytes;
+    uint32_t objOff = vm->nurseryPtr;
+    if (__builtin_expect(objOff + objSz > vm->nurseryEnd || objOff + objSz < objOff, 0)) goto miss;
+    vm->nurseryPtr = objOff + objSz;
+
+    ChObjectCell objCell;
+    objCell.header.kind = CH_CELL_OBJECT;
+    objCell.header.flags = 0u;
+    objCell.header.aux = tpl->inlineCap;
+    objCell.header.extra = tpl->finalShapeId;
+    objCell.overflow = 0u;
+    objCell.proto = vm->objectProto;
+    uint8_t *objRaw = vm->cageBase + objOff;
+    memcpy(objRaw, &objCell, sizeof(objCell));
+    uint32_t *slots = (uint32_t *)(objRaw + sizeof(ChObjectCell));
+    memcpy(slots, svs, (size_t)propCount * 4u);
+    for (uint32_t i = propCount; i < (uint32_t)tpl->inlineCap; i++) {
+        slots[i] = CH_SV_EMPTY;
+    }
+    p->pos = pos;
+    *outVal = CH_PTAG_OBJECT | (uint64_t)objOff;
+    return 1;
+
+miss:
+    p->pos = objContentPos;
+    return 0;
+}
+
 static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
     if (++p->depth > CH_JSON_MAX_DEPTH) {
         jp_set_err(p, CH_JSON_ERR_DEPTH, "Maximum JSON nesting depth exceeded");
         return 0;
     }
     p->pos++; /* skip '{' */
-    jp_skip_ws(p);
+    if (__builtin_expect(p->pos < p->len && p->src[p->pos] <= ' ', 0)) {
+        jp_skip_ws(p);
+    }
+
+    if (__builtin_expect(p->depth < CH_JSON_TPL_DEPTHS && !p->vm->gcStress, 1)) {
+        const ChJsonObjTemplate *tpl = &p->cache->objTpl[p->depth];
+        if (__builtin_expect(tpl->valid && p->pos + 16u <= p->len, 1)) {
+            int tr = jp_parse_object_template(p, tpl, p->pos, outVal);
+            if (__builtin_expect(tr == 1, 1)) {
+                p->depth--;
+                return 1;
+            }
+            if (__builtin_expect(tr < 0, 0)) {
+                p->depth--;
+                return 0;
+            }
+        }
+    }
 
     uint32_t base = p->rootCount;
     uint32_t shapeId = 0;
     uint32_t propCount = 0;
     uint8_t hasBoxedDouble = 0;
     uint8_t useLocalSvs = 1;
+    uint8_t trainOk = (p->depth < CH_JSON_TPL_DEPTHS) ? 1u : 0u;
     uint32_t startEpoch = p->cache->valStrEpoch;
     uint32_t localSvs[32];
+    ChJsonTplKey trainKeys[CH_JSON_TPL_MAX_KEYS];
 
     if (p->pos < p->len && p->src[p->pos] == '}') {
         p->pos++;
@@ -1230,11 +1417,7 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
                     pred->parentShapeId == shapeId &&
                     p->pos + (uint32_t)pred->rawLen <= p->len, 1)) {
                 uint32_t rlen = (uint32_t)pred->rawLen;
-                if (__builtin_expect(rlen <= 8u && p->pos + 8u <= p->len, 1)) {
-                    uint64_t w0;
-                    memcpy(&w0, p->src + p->pos, 8u);
-                    predHit = (((w0 ^ pred->rawLo) & pred->maskLo) == 0ULL);
-                } else if (__builtin_expect(rlen <= 16u && p->pos + 16u <= p->len, 1)) {
+                if (__builtin_expect(rlen <= 16u && p->pos + 16u <= p->len, 1)) {
                     uint64_t w0, w1;
                     memcpy(&w0, p->src + p->pos, 8u);
                     memcpy(&w1, p->src + p->pos + 8u, 8u);
@@ -1247,6 +1430,15 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
                 p->pos += (uint32_t)pred->rawLen;
                 shapeId = pred->nextShapeId;
                 slot = pred->slot;
+                if (trainOk && (uint32_t)slot == propCount && propCount < CH_JSON_TPL_MAX_KEYS && pred->rawLen <= 16u) {
+                    trainKeys[propCount].rawLo = pred->rawLo;
+                    trainKeys[propCount].rawHi = pred->rawHi;
+                    trainKeys[propCount].maskLo = pred->maskLo;
+                    trainKeys[propCount].maskHi = pred->maskHi;
+                    trainKeys[propCount].rawLen = (uint8_t)pred->rawLen;
+                } else {
+                    trainOk = 0;
+                }
             } else {
                 uint32_t keyQuotePos = p->pos;
                 p->pos++; /* skip '"' */
@@ -1305,7 +1497,20 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
                             }
                         }
                         pred->valid = 1;
+                        if (trainOk && (uint32_t)slot == propCount && propCount < CH_JSON_TPL_MAX_KEYS && rawTotal <= 16u) {
+                            trainKeys[propCount].rawLo = pred->rawLo;
+                            trainKeys[propCount].rawHi = pred->rawHi;
+                            trainKeys[propCount].maskLo = pred->maskLo;
+                            trainKeys[propCount].maskHi = pred->maskHi;
+                            trainKeys[propCount].rawLen = (uint8_t)rawTotal;
+                        } else {
+                            trainOk = 0;
+                        }
+                    } else {
+                        trainOk = 0;
                     }
+                } else {
+                    trainOk = 0;
                 }
                 shapeId = nextShape;
             }
@@ -1370,6 +1575,17 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
                 }
                 goto slow_val_parse;
             }
+            if (useLocalSvs && vc == '"') {
+                uint64_t val = CH_ETAG_UNDEFINED;
+                if (!jp_parse_string_val(p, &val)) {
+                    jp_pop_roots(p, base);
+                    p->depth--;
+                    return 0;
+                }
+                localSvs[slot] = ((uint32_t)val) | CH_STAG_STRING;
+                p->roots[base + slot] = val;
+                goto after_val_parse;
+            }
             if (useLocalSvs && vc == 't' && p->pos + 4u <= p->len) {
                 uint32_t w;
                 memcpy(&w, p->src + p->pos, 4u);
@@ -1408,17 +1624,6 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
                     goto after_val_parse;
                 }
                 goto slow_val_parse;
-            }
-            if (useLocalSvs && vc == '"') {
-                uint64_t val = CH_ETAG_UNDEFINED;
-                if (!jp_parse_string_val(p, &val)) {
-                    jp_pop_roots(p, base);
-                    p->depth--;
-                    return 0;
-                }
-                localSvs[slot] = ((uint32_t)val) | CH_STAG_STRING;
-                p->roots[base + slot] = val;
-                goto after_val_parse;
             }
 
         slow_val_parse: {
@@ -1470,6 +1675,15 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
 
     ChVmState *vm = p->vm;
     uint16_t inlineCap = propCount == 0u ? 4u : (propCount <= CH_JSON_OBJ_INLINE_MAX ? (uint16_t)propCount : (uint16_t)CH_JSON_OBJ_INLINE_MAX);
+    if (trainOk && !hasBoxedDouble && propCount >= 1u && propCount <= CH_JSON_TPL_MAX_KEYS && p->depth < CH_JSON_TPL_DEPTHS) {
+        ChJsonObjTemplate *tpl = &p->cache->objTpl[p->depth];
+        tpl->finalShapeId = shapeId;
+        tpl->propCount = (uint16_t)propCount;
+        tpl->inlineCap = inlineCap;
+        tpl->objCellBytes = ch_json_align8((uint32_t)sizeof(ChObjectCell) + (uint32_t)inlineCap * 4u);
+        memcpy(tpl->keys, trainKeys, (size_t)propCount * sizeof(ChJsonTplKey));
+        tpl->valid = 1u;
+    }
     uint8_t objOld = 0;
     uint32_t objOff = jp_alloc(p, (uint32_t)sizeof(ChObjectCell) + (uint32_t)inlineCap * 4u, &objOld);
     if (!objOff) { jp_pop_roots(p, base); p->depth--; return 0; }

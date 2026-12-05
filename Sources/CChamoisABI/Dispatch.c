@@ -1143,6 +1143,15 @@ L_do_call: {
         }
     }
 
+    /* Inline 1-arg Array.prototype.push fast path */
+    if (argc == 1u) {
+        uint64_t pushRet = CH_ETAG_UNDEFINED;
+        if (ch_try_array_push_1_fast(vm, cage, callee, thisVal, regs[argStart], &pushRet)) {
+            regs[dst] = pushRet;
+            DISPATCH();
+        }
+    }
+
     /* Native Swift host function / HostCap call */
 L_call_slow:
     ch_sync_before_slow(vm, fp, ip);

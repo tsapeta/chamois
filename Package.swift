@@ -59,6 +59,10 @@ var targets: [Target] = [
         name: "ChamoisTests",
         dependencies: ["Chamois"]
     ),
+    .testTarget(
+        name: "ChamoisBenchmarks",
+        dependencies: ["CChamoisABI", "Chamois"]
+    ),
 ]
 
 if enableJSI {

@@ -70,6 +70,7 @@ enum SpecializedLoop {
         limitReg: Int,
         limitConst: Double?,
         limitIsArrLength: Bool,
+        lengthGlobalIC: UInt32?, // non-nil if header reads `<global>.length` via GET_GLOBAL
         accReg: Int,
         elemReg: Int,
         arrReg: Int,
@@ -322,7 +323,6 @@ enum LoopOpt {
         guard let (counterReg, limitReg, limitConst, lengthOfReg, lengthGlobalIC) = parseCountedHeader(header, condReg: condReg, consts: consts) else {
             return nil
         }
-        guard lengthGlobalIC == nil else { return nil }
         // Expect last body inst to be `INC_REG counterReg` (optionally preceded by `MOVE tmp, counterReg`)
         guard let incInst = body.last,
               incInst.op == UInt32(CH_OP_INC_REG.rawValue),
@@ -397,8 +397,16 @@ enum LoopOpt {
         guard getElemSeen && addSeen && accReg >= 0 && arrReg >= 0 && arrReg != accReg && arrReg != counterReg else {
             return nil
         }
-        let limitIsArrLen = (lengthOfReg != nil && lengthOfReg == arrReg)
-        if lengthOfReg != nil && !limitIsArrLen { return nil }
+        let limitIsArrLen: Bool
+        if lengthGlobalIC != nil {
+            guard arrGlobalIC != nil else { return nil }
+            limitIsArrLen = true
+        } else if let lreg = lengthOfReg {
+            guard lreg == arrReg && arrGlobalIC == nil else { return nil }
+            limitIsArrLen = true
+        } else {
+            limitIsArrLen = false
+        }
 
         return .typedArraySum(
             loopTopPc: loopTopPc,
@@ -407,6 +415,7 @@ enum LoopOpt {
             limitReg: limitReg,
             limitConst: limitConst,
             limitIsArrLength: limitIsArrLen,
+            lengthGlobalIC: lengthGlobalIC,
             accReg: accReg,
             elemReg: elemReg,
             arrReg: arrReg,
@@ -1006,9 +1015,97 @@ enum LoopOpt {
                 }
             } && header.last?.op == UInt32(CH_OP_LT.rawValue)
 
+            // Detect loop-carried bitwise+add loops (e.g. `h = (h ^ (i & 255)) + ...`):
+            // keeping a live-in written non-counter accumulator in `int32_t` with `__builtin_add_overflow`
+            // eliminates ARM64 `sxtw` sign-extension on the loop-carried dependency chain (2 cycles vs 4 cycles),
+            // while leaving pure reduction loops like `s += i & 1` on the NEON-vectorizable `int64_t` path.
+            let canUseInt32Ops = (header.dropLast() + body).allSatisfy { ins in
+                switch ins.op {
+                case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue),
+                     UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_ADD.rawValue),
+                     UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
+                     UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
+                     UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue),
+                     UInt32(CH_OP_INC_REG.rawValue):
+                    return true
+                default:
+                    return false
+                }
+            } && header.last?.op == UInt32(CH_OP_LT.rawValue)
+
+            let liveInWritten = liveIn.filter { written.contains($0) }
+            let preferInt32Bitwise: Bool = {
+                guard canUseInt32Ops, let cmp = header.last else { return false }
+                let counterReg = cmp.b
+                let stateRegs = Set(liveInWritten.filter { $0 != counterReg })
+                guard !stateRegs.isEmpty else { return false }
+                var aliases: [Int: Int] = [:]
+                for ins in body {
+                    switch ins.op {
+                    case UInt32(CH_OP_MOVE.rawValue):
+                        aliases[ins.a] = aliases[ins.b] ?? ins.b
+                    case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+                         UInt32(CH_OP_BIT_XOR.rawValue), UInt32(CH_OP_SHL.rawValue),
+                         UInt32(CH_OP_SHR.rawValue):
+                        let rb = aliases[ins.b] ?? ins.b
+                        let rc = aliases[ins.c] ?? ins.c
+                        if stateRegs.contains(rb) || stateRegs.contains(rc) { return true }
+                        aliases.removeValue(forKey: ins.a)
+                    default:
+                        aliases.removeValue(forKey: ins.a)
+                    }
+                }
+                return false
+            }()
+
             out += "    /* Specialized unboxed numeric loop @pc \(topPc) */\n"
             out += "    if (__builtin_expect(\(condCheck), 1)) {\n"
-            if canUseInt64 {
+            if preferInt32Bitwise {
+                var int32Check = "1"
+                for r in liveIn {
+                    out += "        double _in32_\(r) = ch_u64_to_f64(r\(r));\n"
+                    int32Check += " && r\(r) != UINT64_C(0x8000000000000000) && _in32_\(r) >= -2147483648.0 && _in32_\(r) <= 2147483647.0 && (double)(int32_t)_in32_\(r) == _in32_\(r)"
+                }
+                for ins in header.dropLast() + body where ins.op == UInt32(CH_OP_LOAD_CONST.rawValue) {
+                    int32Check += " && consts[\(ins.bx)] >= -2147483648.0 && consts[\(ins.bx)] <= 2147483647.0 && (double)(int32_t)consts[\(ins.bx)] == consts[\(ins.bx)]"
+                }
+                out += "        if (__builtin_expect(\(int32Check), 1)) {\n"
+                for r in allRegs {
+                    if liveIn.contains(r) {
+                        out += "            int32_t _k\(r) = (int32_t)_in32_\(r);\n"
+                    } else {
+                        out += "            int32_t _k\(r) = 0;\n"
+                    }
+                }
+                for r in liveInWritten {
+                    out += "            int32_t _sv\(r) = _k\(r);\n"
+                }
+                out += "            int _ovf = 0;\n"
+                out += "            for (;;) {\n"
+                for r in liveInWritten {
+                    out += "                _sv\(r) = _k\(r);\n"
+                }
+                for ins in header.dropLast() {
+                    emitUnboxedInt32Inst(ins, fnConsts: fnConsts, into: &out, indent: "                ")
+                }
+                let cmp = header.last!
+                out += "                if (!(_k\(cmp.b) < _k\(cmp.c))) break;\n"
+                for ins in body {
+                    emitUnboxedInt32Inst(ins, fnConsts: fnConsts, into: &out, indent: "                ")
+                }
+                out += "            }\n"
+                out += "            if (__builtin_expect(!_ovf, 1)) {\n"
+                for r in written {
+                    out += "                r\(r) = ch_f64_to_u64((double)_k\(r));\n"
+                }
+                out += "                r\(condReg) = CH_ETAG_FALSE;\n"
+                out += "                goto L_pc_\(afterPc);\n"
+                out += "            }\n"
+                for r in liveInWritten {
+                    out += "            r\(r) = ch_f64_to_u64((double)_sv\(r));\n"
+                }
+                out += "        }\n"
+            } else if canUseInt64 {
                 // Fast int64 path when all live-in values are exact int32s and loop bound fits safely in 53-bit double precision
                 var intCheck = "1"
                 for r in liveIn {
@@ -1075,13 +1172,18 @@ enum LoopOpt {
             out += "        goto L_pc_\(afterPc);\n"
             out += "    }\n"
 
-        case .typedArraySum(let topPc, let afterPc, let counterReg, let limitReg, let limitConst, let limitIsArrLength, let accReg, _, let arrReg, let arrGlobalIC):
+        case .typedArraySum(let topPc, let afterPc, let counterReg, let limitReg, let limitConst, let limitIsArrLength, let lengthGlobalIC, let accReg, _, let arrReg, let arrGlobalIC):
             out += "    /* Specialized vectorizable TypedArray/PackedDouble sum loop @pc \(topPc) */\n"
             let needLimitRegCheck = (limitConst == nil && !limitIsArrLength)
             out += "    if (__builtin_expect(!vm->hasFuelLimit && ch_is_number(r\(counterReg)) && ch_is_number(r\(accReg))\(needLimitRegCheck ? " && ch_is_number(r\(limitReg))" : ""), 1)) {\n"
             if let gIC = arrGlobalIC {
                 out += "        uint64_t _arrV = CH_ETAG_UNDEFINED;\n"
-                out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_is_object(_arrV), 1)) {\n"
+                if let lgic = lengthGlobalIC {
+                    out += "        uint64_t _lenArrV = CH_ETAG_UNDEFINED;\n"
+                    out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(lgic)], &_lenArrV) && _lenArrV == _arrV && ch_is_object(_arrV), 1)) {\n"
+                } else {
+                    out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_is_object(_arrV), 1)) {\n"
+                }
             } else {
                 out += "        uint64_t _arrV = r\(arrReg);\n"
                 out += "        if (__builtin_expect(ch_is_object(_arrV), 1)) {\n"
@@ -1099,7 +1201,8 @@ enum LoopOpt {
             out += "            double _dn = \(limitExpr);\n"
             out += "            if (_di >= 0.0 && _dn >= _di && _dn <= 2147483647.0 && (double)(uint32_t)_di == _di && (double)(uint32_t)_dn == _dn) {\n"
             out += "                uint32_t _start = (uint32_t)_di, _end = (uint32_t)_dn;\n"
-            out += "                if (_hdr.kind == CH_CELL_TYPED_ARRAY && _hdr.aux == CH_TA_UINT8 && _end <= ch_typed_array_live_len(cage, _off)) {\n"
+            let taAutoCheck = limitIsArrLength ? " && (_hdr.flags & CH_FLAG_VIEW_AUTO_LEN) == 0" : ""
+            out += "                if (_hdr.kind == CH_CELL_TYPED_ARRAY && _hdr.aux == CH_TA_UINT8\(taAutoCheck) && _end <= ch_typed_array_live_len(cage, _off)) {\n"
             out += "                    ChTypedArrayCell _ta; memcpy(&_ta, cage + _off, sizeof(_ta));\n"
             out += "                    ChArrayBufferCell _ab; memcpy(&_ab, cage + _ta.buffer, sizeof(_ab));\n"
             out += "                    if (!(_ab.header.flags & CH_FLAG_DETACHED) && _ab.data != NULL) {\n"
@@ -1631,6 +1734,42 @@ enum LoopOpt {
             out += "            }\n"
             out += "        }\n"
             out += "    }\n"
+        }
+    }
+
+    private static func emitUnboxedInt32Inst(_ ins: DecodedInst, fnConsts: [Double] = [], into out: inout String, indent: String) {
+        switch ins.op {
+        case UInt32(CH_OP_LOAD_CONST.rawValue):
+            if ins.bx < fnConsts.count {
+                let d = fnConsts[ins.bx]
+                if d.isFinite && d >= -2147483648.0 && d <= 2147483647.0 && Double(Int32(d)) == d {
+                    out += "\(indent)_k\(ins.a) = (int32_t)\(Int64(Int32(d)))LL;\n"
+                    return
+                }
+            }
+            out += "\(indent)_k\(ins.a) = (int32_t)consts[\(ins.bx)];\n"
+        case UInt32(CH_OP_LOAD_INT.rawValue):
+            out += "\(indent)_k\(ins.a) = (int32_t)\(ins.sbx);\n"
+        case UInt32(CH_OP_MOVE.rawValue):
+            if ins.a != ins.b { out += "\(indent)_k\(ins.a) = _k\(ins.b);\n" }
+        case UInt32(CH_OP_ADD.rawValue):
+            out += "\(indent)if (__builtin_expect(__builtin_add_overflow(_k\(ins.b), _k\(ins.c), &_k\(ins.a)), 0)) { _ovf = 1; break; }\n"
+        case UInt32(CH_OP_SUB.rawValue):
+            out += "\(indent)if (__builtin_expect(__builtin_sub_overflow(_k\(ins.b), _k\(ins.c), &_k\(ins.a)), 0)) { _ovf = 1; break; }\n"
+        case UInt32(CH_OP_BIT_AND.rawValue):
+            out += "\(indent)_k\(ins.a) = _k\(ins.b) & _k\(ins.c);\n"
+        case UInt32(CH_OP_BIT_OR.rawValue):
+            out += "\(indent)_k\(ins.a) = _k\(ins.b) | _k\(ins.c);\n"
+        case UInt32(CH_OP_BIT_XOR.rawValue):
+            out += "\(indent)_k\(ins.a) = _k\(ins.b) ^ _k\(ins.c);\n"
+        case UInt32(CH_OP_SHL.rawValue):
+            out += "\(indent)_k\(ins.a) = (int32_t)((uint32_t)_k\(ins.b) << ((uint32_t)_k\(ins.c) & 31u));\n"
+        case UInt32(CH_OP_SHR.rawValue):
+            out += "\(indent)_k\(ins.a) = _k\(ins.b) >> ((uint32_t)_k\(ins.c) & 31u);\n"
+        case UInt32(CH_OP_INC_REG.rawValue):
+            out += "\(indent)if (__builtin_expect(__builtin_add_overflow(_k\(ins.a), 1, &_k\(ins.a)), 0)) { _ovf = 1; break; }\n"
+        default:
+            break
         }
     }
 

@@ -13,6 +13,9 @@ struct NumericLeafSpec {
     /// Global IC indices used for self-calls (all verified at entry to still hold `fp->closure`).
     let selfGlobalICs: [UInt32]
     let selfCallRegSources: [Int: UInt32] // pc of CALL -> global IC of callee
+    /// Non-nil when this 1-param leaf is statically proven to be a bounded-depth pure integer
+    /// decreasing recursion with zero 53-bit overflow for integer inputs `p0 in [-32768, maxInput]`.
+    let boundedInt64MaxInput: Int?
 }
 
 struct SunkObjProp {
@@ -114,17 +117,211 @@ enum FastLeaf {
 
         // Only worth emitting a specialized numeric leaf if it actually has self-calls
         guard !selfCallMap.isEmpty else { return nil }
+        let boundedMax = analyzeBoundedInt64Leaf(insts: insts, numParams: Int(fn.numParams))
         return NumericLeafSpec(
             fnId: fnId,
             numParams: Int(fn.numParams),
             numRegs: Int(fn.numRegs),
             insts: insts,
             selfGlobalICs: selfGlobalICs,
-            selfCallRegSources: selfCallMap
+            selfCallRegSources: selfCallMap,
+            boundedInt64MaxInput: boundedMax
         )
     }
 
+    /// Prove that a 1-parameter self-recursive numeric leaf uses only exact integer operations,
+    /// has a dominating base-case exit `p0 <= C` (or `p0 < C`) with `0 <= C <= 32767`, and
+    /// strictly decreases `p0` by `k >= 1` at every recursive call. Returns the maximum safe
+    /// integer input `C + maxDepth` for which all intermediates stay strictly within `[-2^52, 2^52]`.
+    private static func analyzeBoundedInt64Leaf(insts: [DecodedInst], numParams: Int) -> Int? {
+        guard numParams == 1 else { return nil }
+        var jumpTargets: Set<Int> = []
+        for ins in insts {
+            switch ins.op {
+            case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
+                 UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_ADD.rawValue),
+                 UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_NEG.rawValue),
+                 UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_LT.rawValue),
+                 UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue),
+                 UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
+                 UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue),
+                 UInt32(CH_OP_STRICT_NEQ.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue),
+                 UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_RET.rawValue),
+                 UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue),
+                 UInt32(CH_OP_JMP_TRUE.rawValue):
+                guard ins.sbx >= 0 else { return nil }
+                jumpTargets.insert(ins.pc + ins.len + ins.sbx)
+            default:
+                return nil
+            }
+        }
+
+        var pcToIdx: [Int: Int] = [:]
+        for (idx, ins) in insts.enumerated() { pcToIdx[ins.pc] = idx }
+
+        var isParam0: Set<Int> = [0]
+        var constInt: [Int: Int] = [:]
+        var paramMinus: [Int: Int] = [:]
+        var baseCond: [Int: (bound: Int, isLt: Bool)] = [:]
+        var undefRegs: Set<Int> = []
+        var sawJump = false
+        var baseDomPc: Int? = nil
+        var baseC: Int? = nil
+        var varAddSubs = 0
+        var constAddSubs = 0
+        var callCount = 0
+        var reachable = true
+
+        func clearReg(_ r: Int) {
+            isParam0.remove(r)
+            constInt.removeValue(forKey: r)
+            paramMinus.removeValue(forKey: r)
+            baseCond.removeValue(forKey: r)
+            undefRegs.remove(r)
+        }
+
+        for (idx, ins) in insts.enumerated() {
+            if jumpTargets.contains(ins.pc) {
+                reachable = true
+                isParam0 = [0]
+                constInt.removeAll()
+                paramMinus.removeAll()
+                baseCond.removeAll()
+            }
+            if !reachable { continue }
+            // Reject if parameter r0 is ever overwritten
+            switch ins.op {
+            case UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue),
+                 UInt32(CH_OP_JMP_TRUE.rawValue), UInt32(CH_OP_RET.rawValue),
+                 UInt32(CH_OP_NOP.rawValue):
+                break
+            default:
+                if ins.a == 0 { return nil }
+            }
+
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue):
+                break
+            case UInt32(CH_OP_LOAD_IMM.rawValue):
+                clearReg(ins.a)
+                undefRegs.insert(ins.a)
+            case UInt32(CH_OP_LOAD_INT.rawValue):
+                clearReg(ins.a)
+                constInt[ins.a] = ins.sbx
+            case UInt32(CH_OP_MOVE.rawValue):
+                guard !undefRegs.contains(ins.b) else { return nil }
+                let wasP0 = isParam0.contains(ins.b)
+                let wasC = constInt[ins.b]
+                let wasPM = paramMinus[ins.b]
+                let wasBC = baseCond[ins.b]
+                clearReg(ins.a)
+                if wasP0 { isParam0.insert(ins.a) }
+                if let c = wasC { constInt[ins.a] = c }
+                if let pm = wasPM { paramMinus[ins.a] = pm }
+                if let bc = wasBC { baseCond[ins.a] = bc }
+            case UInt32(CH_OP_ADD.rawValue):
+                guard !undefRegs.contains(ins.b) && !undefRegs.contains(ins.c) else { return nil }
+                let cb = constInt[ins.b]
+                let cc = constInt[ins.c]
+                if cb != nil || cc != nil { constAddSubs += 1 } else { varAddSubs += 1 }
+                var pm: Int? = nil
+                if isParam0.contains(ins.b), let k = cc, k < 0 && -k <= 32767 { pm = -k }
+                else if isParam0.contains(ins.c), let k = cb, k < 0 && -k <= 32767 { pm = -k }
+                clearReg(ins.a)
+                if let pm { paramMinus[ins.a] = pm }
+            case UInt32(CH_OP_SUB.rawValue):
+                guard !undefRegs.contains(ins.b) && !undefRegs.contains(ins.c) else { return nil }
+                let cb = constInt[ins.b]
+                let cc = constInt[ins.c]
+                if cb != nil || cc != nil { constAddSubs += 1 } else { varAddSubs += 1 }
+                var pm: Int? = nil
+                if isParam0.contains(ins.b), let k = cc, k >= 1 && k <= 32767 { pm = k }
+                clearReg(ins.a)
+                if let pm { paramMinus[ins.a] = pm }
+            case UInt32(CH_OP_NEG.rawValue):
+                guard !undefRegs.contains(ins.b) else { return nil }
+                clearReg(ins.a)
+            case UInt32(CH_OP_INC_REG.rawValue):
+                guard !undefRegs.contains(ins.a) else { return nil }
+                constAddSubs += 1
+                clearReg(ins.a)
+            case UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_LT.rawValue):
+                guard !undefRegs.contains(ins.b) && !undefRegs.contains(ins.c) else { return nil }
+                var bc: (bound: Int, isLt: Bool)? = nil
+                if isParam0.contains(ins.b), let k = constInt[ins.c], k >= 0 && k <= 32767 {
+                    bc = (bound: k, isLt: ins.op == UInt32(CH_OP_LT.rawValue))
+                }
+                clearReg(ins.a)
+                if let bc { baseCond[ins.a] = bc }
+            case UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue),
+                 UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue),
+                 UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
+                guard !undefRegs.contains(ins.b) && !undefRegs.contains(ins.c) else { return nil }
+                clearReg(ins.a)
+            case UInt32(CH_OP_JMP_FALSE.rawValue):
+                guard !undefRegs.contains(ins.a) else { return nil }
+                let targetPc = ins.pc + ins.len + ins.sbx
+                if !sawJump && callCount == 0 && baseDomPc == nil,
+                   let bc = baseCond[ins.a],
+                   let targetIdx = pcToIdx[targetPc],
+                   targetIdx > idx + 1 {
+                    var thenOk = true
+                    var endsWithRet = false
+                    for k in (idx + 1)..<targetIdx {
+                        let op = insts[k].op
+                        if op == UInt32(CH_OP_CALL.rawValue) ||
+                           op == UInt32(CH_OP_JMP.rawValue) ||
+                           op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+                           op == UInt32(CH_OP_JMP_TRUE.rawValue) {
+                            thenOk = false
+                            break
+                        }
+                        if k == targetIdx - 1 && op == UInt32(CH_OP_RET.rawValue) {
+                            endsWithRet = true
+                        }
+                    }
+                    let effC = bc.isLt ? (bc.bound - 1) : bc.bound
+                    if thenOk && endsWithRet && effC >= 0 {
+                        baseDomPc = targetPc
+                        baseC = effC
+                    }
+                }
+                sawJump = true
+            case UInt32(CH_OP_JMP.rawValue):
+                sawJump = true
+                reachable = false
+            case UInt32(CH_OP_JMP_TRUE.rawValue):
+                guard !undefRegs.contains(ins.a) else { return nil }
+                sawJump = true
+            case UInt32(CH_OP_GET_GLOBAL.rawValue):
+                clearReg(ins.a)
+            case UInt32(CH_OP_CALL.rawValue):
+                guard let dom = baseDomPc, ins.pc >= dom, ins.c == 1 else { return nil }
+                let argReg = ins.b + 1
+                guard !undefRegs.contains(argReg), let k = paramMinus[argReg], k >= 1 && k <= 32767 else {
+                    return nil
+                }
+                callCount += 1
+                clearReg(ins.a)
+            case UInt32(CH_OP_RET.rawValue):
+                guard !undefRegs.contains(ins.a) else { return nil }
+                reachable = false
+            default:
+                return nil
+            }
+        }
+
+        guard callCount > 0, let c = baseC, varAddSubs <= 4, constAddSubs <= 8 else { return nil }
+        let maxDepth = min(33 / max(varAddSubs, 1), 33)
+        return c + maxDepth
+    }
+
     static func emitHelper(_ spec: NumericLeafSpec, prefix: String, into out: inout String) {
+        if spec.boundedInt64MaxInput != nil {
+            emitBoundedInt64Helper(spec, prefix: prefix, into: &out)
+        }
         let usesConsts = spec.insts.contains { $0.op == UInt32(CH_OP_LOAD_CONST.rawValue) }
         let cParam = usesConsts ? "const double *consts, " : ""
         let cArg = usesConsts ? "consts, " : ""
@@ -206,6 +403,71 @@ enum FastLeaf {
         out += "}\n\n"
     }
 
+    private static func emitBoundedInt64Helper(_ spec: NumericLeafSpec, prefix: String, into out: inout String) {
+        out += "static int64_t \(prefix)_intleaf_\(spec.fnId)(int64_t p0) {\n"
+        out += "    int64_t i0 = p0;\n"
+        for r in 1..<spec.numRegs {
+            out += "    int64_t i\(r) = 0; (void)i\(r);\n"
+        }
+        var labelPcs: Set<Int> = []
+        for ins in spec.insts {
+            if ins.op == UInt32(CH_OP_JMP.rawValue) ||
+               ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+               ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) {
+                labelPcs.insert(ins.pc + ins.len + ins.sbx)
+            }
+        }
+        for ins in spec.insts {
+            if labelPcs.contains(ins.pc) {
+                out += "L_il_\(ins.pc):\n"
+            }
+            switch ins.op {
+            case UInt32(CH_OP_LOAD_INT.rawValue):
+                out += "    i\(ins.a) = (int64_t)\(ins.sbx);\n"
+            case UInt32(CH_OP_LOAD_IMM.rawValue):
+                out += "    i\(ins.a) = 0;\n"
+            case UInt32(CH_OP_MOVE.rawValue):
+                if ins.a != ins.b { out += "    i\(ins.a) = i\(ins.b);\n" }
+            case UInt32(CH_OP_ADD.rawValue):
+                out += "    i\(ins.a) = i\(ins.b) + i\(ins.c);\n"
+            case UInt32(CH_OP_SUB.rawValue):
+                out += "    i\(ins.a) = i\(ins.b) - i\(ins.c);\n"
+            case UInt32(CH_OP_NEG.rawValue):
+                out += "    i\(ins.a) = -i\(ins.b);\n"
+            case UInt32(CH_OP_LT.rawValue):
+                out += "    i\(ins.a) = (i\(ins.b) < i\(ins.c)) ? 1 : 0;\n"
+            case UInt32(CH_OP_LE.rawValue):
+                out += "    i\(ins.a) = (i\(ins.b) <= i\(ins.c)) ? 1 : 0;\n"
+            case UInt32(CH_OP_GT.rawValue):
+                out += "    i\(ins.a) = (i\(ins.b) > i\(ins.c)) ? 1 : 0;\n"
+            case UInt32(CH_OP_GE.rawValue):
+                out += "    i\(ins.a) = (i\(ins.b) >= i\(ins.c)) ? 1 : 0;\n"
+            case UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue):
+                out += "    i\(ins.a) = (i\(ins.b) == i\(ins.c)) ? 1 : 0;\n"
+            case UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
+                out += "    i\(ins.a) = (i\(ins.b) != i\(ins.c)) ? 1 : 0;\n"
+            case UInt32(CH_OP_JMP.rawValue):
+                out += "    goto L_il_\(ins.pc + ins.len + ins.sbx);\n"
+            case UInt32(CH_OP_JMP_FALSE.rawValue):
+                out += "    if (i\(ins.a) == 0) goto L_il_\(ins.pc + ins.len + ins.sbx);\n"
+            case UInt32(CH_OP_JMP_TRUE.rawValue):
+                out += "    if (i\(ins.a) != 0) goto L_il_\(ins.pc + ins.len + ins.sbx);\n"
+            case UInt32(CH_OP_INC_REG.rawValue):
+                out += "    i\(ins.a) += 1;\n"
+            case UInt32(CH_OP_GET_GLOBAL.rawValue):
+                break
+            case UInt32(CH_OP_CALL.rawValue):
+                out += "    i\(ins.a) = \(prefix)_intleaf_\(spec.fnId)(i\(ins.b + 1));\n"
+            case UInt32(CH_OP_RET.rawValue):
+                out += "    return i\(ins.a);\n"
+            default:
+                break
+            }
+        }
+        out += "    return 0;\n"
+        out += "}\n\n"
+    }
+
     static func emitEntryGuard(_ spec: NumericLeafSpec, prefix: String, into out: inout String) {
         let usesConsts = spec.insts.contains { $0.op == UInt32(CH_OP_LOAD_CONST.rawValue) }
         let cArg = usesConsts ? "consts, " : ""
@@ -216,6 +478,13 @@ enum FastLeaf {
         out += "        uint64_t _gv = CH_ETAG_UNDEFINED;\n"
         let firstIC = spec.selfGlobalICs[0]
         out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(firstIC)], &_gv) && _gv == _selfCl, 1)) {\n"
+        if let maxIn = spec.boundedInt64MaxInput {
+            out += "            double _p0 = ch_u64_to_f64(r0);\n"
+            out += "            if (__builtin_expect(r0 != UINT64_C(0x8000000000000000) && _p0 >= -32768.0 && _p0 <= (double)\(maxIn) && (double)(int32_t)_p0 == _p0, 1)) {\n"
+            out += "                *outRet = ch_f64_to_u64((double)\(prefix)_intleaf_\(spec.fnId)((int64_t)(int32_t)_p0));\n"
+            out += "                return CH_DISPATCH_OK;\n"
+            out += "            }\n"
+        }
         let argList = (0..<spec.numParams).map { "ch_u64_to_f64(r\($0))" }.joined(separator: ", ")
         out += "            double _res = \(prefix)_numleaf_\(spec.fnId)(\(cArg)\(argList), 250);\n"
         out += "            if (__builtin_expect(!isnan(_res), 1)) { *outRet = ch_f64_to_u64(_res); return CH_DISPATCH_OK; }\n"

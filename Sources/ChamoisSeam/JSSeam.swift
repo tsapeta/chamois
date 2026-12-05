@@ -1,6 +1,6 @@
 import CChamoisABI
 import ChamoisCore
-import ChamoisVM
+@_spi(ChamoisSeam) import ChamoisVM
 import Foundation
 
 public enum SeamError: Error, CustomStringConvertible {
@@ -444,6 +444,17 @@ public extension JSVM {
         defer { unpinRoot(root) }
         let curPtr = getRoot(root).asPtr!
         let slots = heap.rawPtr(curPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+        let prevRoot = activeRecordRoot
+        let prevOff = activeRecordContainerOff
+        let prevGCs = activeRecordStartGCs
+        activeRecordRoot = root
+        activeRecordContainerOff = curPtr.raw
+        activeRecordStartGCs = heap.minorGCs &+ heap.majorGCs
+        defer {
+            activeRecordRoot = prevRoot
+            activeRecordContainerOff = prevOff
+            activeRecordStartGCs = prevGCs
+        }
         try record.writeJSRecordSlots(to: slots, containerOff: curPtr.raw, in: self)
         return getRoot(root)
     }
@@ -474,6 +485,16 @@ public extension JSVM {
                 ac.pointee.header.extra = UInt32(count)
             }
 
+            let prevRoot = activeRecordRoot
+            let prevOff = activeRecordContainerOff
+            let prevGCs = activeRecordStartGCs
+            activeRecordRoot = rowRoot
+            defer {
+                activeRecordRoot = prevRoot
+                activeRecordContainerOff = prevOff
+                activeRecordStartGCs = prevGCs
+            }
+
             for i in 0..<count {
                 let objPtr: HeapPtr32
                 if !heap.gcStress && !heap.isPoisoned && heap.nurseryPtr &+ objBytes <= heap.nurseryEnd {
@@ -501,6 +522,8 @@ public extension JSVM {
                 setRoot(rowRoot, .object(objPtr))
                 let curPtr = getRoot(rowRoot).asPtr!
                 let slots = heap.rawPtr(curPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                activeRecordContainerOff = curPtr.raw
+                activeRecordStartGCs = heap.minorGCs &+ heap.majorGCs
                 try records[i].writeJSRecordSlots(to: slots, containerOff: curPtr.raw, in: self)
 
                 let finalRowPtr = getRoot(rowRoot).asPtr!
@@ -583,16 +606,24 @@ public extension JSVM {
         // Fast inline pack without syncFromC/syncToC roundtrip when nursery has room
         var svRaw: UInt32 = 0
         statePtr.pointee.nurseryPtr = heap.nurseryPtr
-        if ch_try_pack_sv_fast(statePtr, val.raw, &svRaw) != 0 {
+        if !heap.gcStress && ch_try_pack_sv_fast(statePtr, val.raw, &svRaw) != 0 {
             heap.nurseryPtr = statePtr.pointee.nurseryPtr
-            slots[index] = svRaw
-            heap.writeBarrier(container: containerOff, stored: SmallValue(raw: svRaw))
-            return
+        } else {
+            let sv = try heap.packSmallValue(val, roots: self)
+            syncToC()
+            svRaw = sv.raw
         }
-        let sv = try heap.packSmallValue(val, roots: self)
-        syncToC()
-        slots[index] = sv.raw
-        heap.writeBarrier(container: containerOff, stored: sv)
+        var targetSlots = slots
+        var targetOff = containerOff
+        if (heap.minorGCs &+ heap.majorGCs) != activeRecordStartGCs,
+           let root = activeRecordRoot,
+           activeRecordContainerOff == containerOff,
+           let movedPtr = getRoot(root).asPtr {
+            targetOff = movedPtr.raw
+            targetSlots = heap.rawPtr(movedPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+        }
+        targetSlots[index] = svRaw
+        heap.writeBarrier(container: targetOff, stored: SmallValue(raw: svRaw))
     }
 
     /// Helper for `JSRecord` implementers: fast zero-copy HostArena string into an inline slot (zero String copy/retain).

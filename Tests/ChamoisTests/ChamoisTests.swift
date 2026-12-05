@@ -4148,4 +4148,173 @@ struct ChamoisTests {
         #expect(aotStressVm.heap.minorGCs > 20)
         withExtendedLifetime(aotStressLib) {}
     }
+
+    @Test("Phase 15: bounded int64 recursion, global Uint8Array sum, int32 bitwise overflow bailout, Array.prototype.push fast path, JSON object template, and JSRecord GC relocation safety")
+    func testPhase15OptimizationsAndSeamGCSafety() throws {
+        let script = """
+            // 1. Bounded int64 self-recursive leaf (`fib`), including >maxInput fallback, -0.0, negative, float, and global mutation
+            function fib(n) {
+                if (n <= 1) return n;
+                return fib(n - 1) + fib(n - 2);
+            }
+            if (fib(20) !== 6765) throw "fib20";
+            if (fib(-5) !== -5) throw "fib-neg";
+            if (!Object.is(fib(-0.0), -0.0)) throw "fib-negzero";
+            if (fib(5.5) !== 1.5) throw "fib-float:" + fib(5.5);
+            // Deeper than bounded int64 maxInput (34) via a linear countdown recursion
+            function countDown(n) {
+                if (n <= 0) return 0;
+                return countDown(n - 1) + 1;
+            }
+            if (countDown(25) !== 25 || countDown(80) !== 80) throw "countdown";
+
+            // 2. Global lexical Uint8Array `.length` NEON sum + resizable auto-length fallback
+            const GFRAME = new Uint8Array(1024);
+            for (let i = 0; i < GFRAME.length; i++) GFRAME[i] = (i * 13 + 7) & 255;
+            function sumGlobalFrame() {
+                let s = 0;
+                for (let i = 0; i < GFRAME.length; i++) s += GFRAME[i];
+                return s;
+            }
+            let expectedFrame = 0;
+            for (let i = 0; i < 1024; i++) expectedFrame += (i * 13 + 7) & 255;
+            if (sumGlobalFrame() !== expectedFrame) throw "gframe";
+
+            const RAB = new ArrayBuffer(16, { maxByteLength: 64 });
+            const RVIEW = new Uint8Array(RAB);
+            RVIEW.fill(5);
+            function sumResizableGlobal() {
+                let s = 0;
+                for (let i = 0; i < RVIEW.length; i++) s += RVIEW[i];
+                return s;
+            }
+            if (sumResizableGlobal() !== 80) throw "rab-before";
+            RAB.resize(32);
+            RVIEW.fill(2);
+            if (sumResizableGlobal() !== 64) throw "rab-after";
+
+            // 3. Loop-carried int32 bitwise+add loop, mid-loop int32 overflow bailout, and -0.0 zero-iter preservation
+            function bitHash(start, n) {
+                let h = start;
+                for (let i = 0; i < n; i++) {
+                    h = (h ^ (i & 255)) + ((i & 7) + 1);
+                }
+                return h;
+            }
+            if (bitHash(216613626, 1000) !== 216615194) throw "bithash:" + bitHash(216613626, 1000);
+            if (!Object.is(bitHash(-0.0, 0), -0.0)) throw "bithash-negzero";
+            // Mid-loop int32 overflow -> seamless bailout to IEEE-754 double
+            function bitOverflow(n) {
+                let h = 2147483640;
+                for (let i = 0; i < n; i++) {
+                    h = (h ^ (i & 3)) + 5;
+                }
+                return h;
+            }
+            if (bitOverflow(10) !== -2147483599) throw "bitovf:" + bitOverflow(10);
+
+            // 4. Inline 1-arg Array.prototype.push fast path (PACKED_DOUBLE + PACKED_SV + nursery growth + frozen/proto guards)
+            const dArr = [];
+            for (let i = 0; i < 200; i++) {
+                if (dArr.push(i * 1.5) !== i + 1) throw "push-dbl-len";
+            }
+            if (dArr[199] !== 298.5) throw "push-dbl-val";
+            const oArr = [];
+            for (let i = 0; i < 200; i++) {
+                if (oArr.push({ k: i, s: "v" + i }) !== i + 1) throw "push-sv-len";
+            }
+            if (oArr[199].k !== 199 || oArr[199].s !== "v199") throw "push-sv-val";
+            const frozenArr = Object.freeze([1, 2]);
+            let threwFrozen = false;
+            try { frozenArr.push(3); } catch (e) { threwFrozen = (e instanceof TypeError); }
+            if (!threwFrozen) throw "push-frozen";
+            const fixedLenArr = [1];
+            Object.defineProperty(fixedLenArr, "length", { writable: false });
+            let threwFixedLen = false;
+            try { fixedLenArr.push(2); } catch (e) { threwFixedLen = (e instanceof TypeError); }
+            if (!threwFixedLen) throw "push-fixedlen";
+
+            // 5. JSON.c ChJsonObjTemplate hit, schema-switch miss/rewind, float/whitespace/escape/syntax error fallback
+            const feed = [];
+            for (let i = 0; i < 80; i++) {
+                feed.push({
+                    id: i,
+                    title: "item_" + i + "_sdk",
+                    published: (i & 1) === 0,
+                    priority: (i * 7) % 100,
+                    labels: ["ios", "android", "tier_" + (i & 3)],
+                    metrics: { views: i * 11, likes: i * 3 }
+                });
+            }
+            const feedJson = JSON.stringify(feed);
+            const feedParsed = JSON.parse(feedJson);
+            if (JSON.stringify(feedParsed) !== feedJson) throw "json-tpl-rt";
+            const mixed = JSON.parse('[{"a":1,"b":2},{"a":3,"c":4},{"a":5,"b":6.5},{"a":7, "b":8},{"a":9,"b":"x\\\\ny"}]');
+            if (mixed[1].c !== 4 || mixed[2].b !== 6.5 || mixed[3].b !== 8 || mixed[4].b !== "x\\ny") throw "json-tpl-mixed";
+            let threwJsonErr = false;
+            try { JSON.parse('[{"a":1,"b":2},{"a":1,"b":[1,}]'); } catch (e) { threwJsonErr = (e instanceof SyntaxError); }
+            if (!threwJsonErr) throw "json-tpl-err";
+
+            1500;
+            """
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        #expect(try interpVm.evaluate(script).asNumber == 1500.0)
+
+        // 2. Full C11 AOT with Clang UBSan + small nursery (exercises mid-object GC template rewind & push growth)
+        let aotVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        #expect(aotRes.asNumber == 1500.0)
+        #expect(aotVm.heap.minorGCs > 0)
+        withExtendedLifetime(aotLib) {}
+
+        // 3. GC stress (interpreter + AOT UBSan)
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        #expect(try stressVm.evaluate(script).asNumber == 1500.0)
+        #expect(stressVm.heap.minorGCs > 20)
+
+        let aotStressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        aotStressVm.heap.gcStress = true
+        let (aotStressRes, aotStressLib) = try aotStressVm.evaluateAOT(script, ubsan: true)
+        #expect(aotStressRes.asNumber == 1500.0)
+        #expect(aotStressVm.heap.minorGCs > 20)
+        withExtendedLifetime(aotStressLib) {}
+
+        // 4. Array.prototype setter invalidates ch_try_array_push_1_fast (isolated VM so prototype mutation stays local)
+        let protoScript = """
+            const a = [];
+            a.push(1);
+            let setterHit = 0;
+            Object.defineProperty(Array.prototype, "1", {
+                set(v) { setterHit = v; },
+                configurable: true
+            });
+            a.push(42);
+            delete Array.prototype[1];
+            setterHit;
+            """
+        let protoVm = JSVM()
+        let (protoAotRes, protoAotLib) = try protoVm.evaluateAOT(protoScript, ubsan: true)
+        #expect(protoAotRes.asNumber == 42.0)
+        withExtendedLifetime(protoAotLib) {}
+
+        // 5. JSRecord materializeRecord / materializeRecordArray GC relocation safety with boxed doubles + strings under gcStress
+        for useStress in [false, true] {
+            let recVm = JSVM(nurseryBytes: 16_384, oldSemiSpaceBytes: 2_097_152)
+            recVm.heap.gcStress = useStress
+            let ptShape = recVm.registerRecordShape(PointRecord.self)
+            let rows = (0..<300).map { i in
+                PointRecord(x: 1_700_000_000.5 + Double(i), y: Double(i) * 3.25, tag: "row_\(i)")
+            }
+            let jsArr = try recVm.materializeRecordArray(rows, shape: ptShape)
+            let readBack: [PointRecord] = try recVm.readRecordArray(jsArr, shape: ptShape)
+            #expect(readBack == rows)
+            let single = try recVm.materializeRecord(rows[123], shape: ptShape)
+            let singleBack: PointRecord = try recVm.readRecord(single, shape: ptShape)
+            #expect(singleBack == rows[123])
+            #expect(recVm.heap.minorGCs > 0)
+        }
+    }
 }

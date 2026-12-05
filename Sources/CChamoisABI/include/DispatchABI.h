@@ -620,7 +620,7 @@ struct ChVmState {
     /* C-side GC temporary root stack (traced by JSVM.visitRoots during native C helpers) */
     uint64_t *cTempRoots;
     uint32_t cTempRootCount;
-    uint32_t padJson;
+    uint32_t arrayPushNativeId;
     void *jsonCache;
     /* Optional JSI handle pool (set by CChamoisJSI; NULL when JSI is not attached) */
     void *jsiHandlePool;
@@ -636,6 +636,8 @@ struct ChVmState {
     uint32_t *allFunctionProtos;
     uint32_t allFunctionProtoCount;
     uint32_t gcEpoch;
+    uint32_t pristineArrayProtoShape;
+    uint32_t pristineObjectProtoShape;
     ChSlowOps ops;
 };
 
@@ -1890,6 +1892,132 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
     }
     *outVal = CH_PTAG_STRING | (uint64_t)off;
     return 1;
+}
+
+/* Inline fast path for 1-arg `Array.prototype.push(x)` on pristine dense arrays
+ * (handles both in-capacity append and nursery-bump doubling with rollback). */
+static inline int ch_try_array_push_1_fast(
+    ChVmState *vm,
+    uint8_t *cage,
+    uint64_t callee,
+    uint64_t thisVal,
+    uint64_t arg0,
+    uint64_t *outRet
+) {
+    if (__builtin_expect(vm->arrayPushNativeId == 0 || vm->gcStress != 0 || !ch_is_object(callee) || !ch_is_object(thisVal), 0)) {
+        return 0;
+    }
+    uint32_t fnOff = ch_as_ptr(callee);
+    if (__builtin_expect(fnOff == 0, 0)) return 0;
+    ChCellHeader fnHdr;
+    memcpy(&fnHdr, cage + fnOff, sizeof(fnHdr));
+    if (__builtin_expect(
+            fnHdr.kind != CH_CELL_NATIVE_FN ||
+            fnHdr.extra != vm->arrayPushNativeId ||
+            (fnHdr.flags & CH_FLAG_JSI_HOST_FN) != 0, 0)) {
+        return 0;
+    }
+    uint32_t arrOff = ch_as_ptr(thisVal);
+    if (__builtin_expect(arrOff == 0, 0)) return 0;
+    ChArrayCell ac;
+    memcpy(&ac, cage + arrOff, sizeof(ac));
+    if (__builtin_expect(
+            ac.header.kind != CH_CELL_ARRAY ||
+            ac.proto != vm->arrayProto ||
+            ac.storage == 0 ||
+            (ac.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0, 0)) {
+        return 0;
+    }
+    if (__builtin_expect(vm->arrayProto == 0 || vm->objectProto == 0, 0)) return 0;
+    ChObjectCell ap, op;
+    memcpy(&ap, cage + vm->arrayProto, sizeof(ap));
+    memcpy(&op, cage + vm->objectProto, sizeof(op));
+    if (__builtin_expect(
+            ap.header.extra != vm->pristineArrayProtoShape ||
+            ap.proto != vm->objectProto ||
+            op.header.extra != vm->pristineObjectProtoShape ||
+            op.proto != 0, 0)) {
+        return 0;
+    }
+
+    uint32_t len = ac.header.extra;
+    if (ac.header.aux == CH_ELEM_PACKED_SV) {
+        ChSmallValueArrayCell st;
+        memcpy(&st, cage + ac.storage, sizeof(st));
+        if (__builtin_expect(st.len != len, 0)) return 0;
+        uint32_t savedNursery = vm->nurseryPtr;
+        uint32_t sv = 0;
+        if (__builtin_expect(!ch_try_pack_sv_fast(vm, arg0, &sv), 0)) return 0;
+        if (__builtin_expect(len < st.header.extra, 1)) {
+            uint32_t newLen = len + 1u;
+            memcpy(cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)len * 4u, &sv, 4u);
+            memcpy(cage + ac.storage + offsetof(ChSmallValueArrayCell, len), &newLen, 4u);
+            memcpy(cage + arrOff + offsetof(ChArrayCell, header.extra), &newLen, 4u);
+            ch_check_write_barrier(vm, ac.storage, sv);
+            *outRet = ch_f64_to_u64((double)newLen);
+            return 1;
+        }
+        uint32_t cap = st.header.extra;
+        if (cap > 0 && cap <= 32768u) {
+            uint32_t newCap = cap * 2u;
+            uint32_t stBytes = (uint32_t)(((sizeof(ChSmallValueArrayCell) + (size_t)newCap * 4u) + 7u) & ~7u);
+            uint32_t newOff = vm->nurseryPtr;
+            if (newOff + stBytes <= vm->nurseryEnd && newOff + stBytes >= newOff) {
+                vm->nurseryPtr = newOff + stBytes;
+                uint32_t newLen = len + 1u;
+                ChSmallValueArrayCell nst = { { CH_CELL_SV_ARRAY, 0u, 0, newCap }, newLen, 0 };
+                memcpy(cage + newOff, &nst, sizeof(nst));
+                if (len > 0) {
+                    memcpy(cage + newOff + sizeof(ChSmallValueArrayCell), cage + ac.storage + sizeof(ChSmallValueArrayCell), (size_t)len * 4u);
+                }
+                memcpy(cage + newOff + sizeof(ChSmallValueArrayCell) + (size_t)len * 4u, &sv, 4u);
+                memcpy(cage + arrOff + offsetof(ChArrayCell, storage), &newOff, 4u);
+                memcpy(cage + arrOff + offsetof(ChArrayCell, header.extra), &newLen, 4u);
+                ch_check_write_barrier(vm, arrOff, newOff | CH_STAG_OBJECT);
+                *outRet = ch_f64_to_u64((double)newLen);
+                return 1;
+            }
+        }
+        vm->nurseryPtr = savedNursery;
+        return 0;
+    }
+
+    if (ac.header.aux == CH_ELEM_PACKED_DOUBLE && ch_is_number(arg0)) {
+        ChDoubleArrayCell st;
+        memcpy(&st, cage + ac.storage, sizeof(st));
+        if (__builtin_expect(st.len != len, 0)) return 0;
+        double dv = ch_u64_to_f64(arg0);
+        if (__builtin_expect(len < st.header.extra, 1)) {
+            uint32_t newLen = len + 1u;
+            memcpy(cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)len * 8u, &dv, 8u);
+            memcpy(cage + ac.storage + offsetof(ChDoubleArrayCell, len), &newLen, 4u);
+            memcpy(cage + arrOff + offsetof(ChArrayCell, header.extra), &newLen, 4u);
+            *outRet = ch_f64_to_u64((double)newLen);
+            return 1;
+        }
+        uint32_t cap = st.header.extra;
+        if (cap > 0 && cap <= 32768u) {
+            uint32_t newCap = cap * 2u;
+            uint32_t stBytes = (uint32_t)(((sizeof(ChDoubleArrayCell) + (size_t)newCap * 8u) + 7u) & ~7u);
+            uint32_t newOff = vm->nurseryPtr;
+            if (newOff + stBytes <= vm->nurseryEnd && newOff + stBytes >= newOff) {
+                vm->nurseryPtr = newOff + stBytes;
+                uint32_t newLen = len + 1u;
+                ChDoubleArrayCell nst = { { CH_CELL_DOUBLE_ARRAY, 0u, 0, newCap }, newLen, 0 };
+                memcpy(cage + newOff, &nst, sizeof(nst));
+                if (len > 0) {
+                    memcpy(cage + newOff + sizeof(ChDoubleArrayCell), cage + ac.storage + sizeof(ChDoubleArrayCell), (size_t)len * 8u);
+                }
+                memcpy(cage + newOff + sizeof(ChDoubleArrayCell) + (size_t)len * 8u, &dv, 8u);
+                memcpy(cage + arrOff + offsetof(ChArrayCell, storage), &newOff, 4u);
+                memcpy(cage + arrOff + offsetof(ChArrayCell, header.extra), &newLen, 4u);
+                ch_check_write_barrier(vm, arrOff, newOff | CH_STAG_OBJECT);
+                *outRet = ch_f64_to_u64((double)newLen);
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

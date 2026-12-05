@@ -304,6 +304,10 @@ public final class JSVM: GCRootVisitor {
     public var onRealmCreated: ((JSVM) throws -> Void)? = nil
     public var canBlock: Bool = true
     var atomicWaiters: [AtomicAsyncWaiter] = []
+    // Active JSRecord slot-write tracking so writeInlineSlot stays sound if a slot allocation triggers GC.
+    @_spi(ChamoisSeam) public var activeRecordRoot: HostRoot? = nil
+    @_spi(ChamoisSeam) public var activeRecordContainerOff: UInt32 = 0
+    @_spi(ChamoisSeam) public var activeRecordStartGCs: Int = 0
 
     func isAnyRealmGlobalObject(_ ptr: HeapPtr32) -> Bool {
         if ptr == globalObject { return true }
@@ -659,6 +663,10 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.typeofSymbol = try allocString("symbol", oldGen: true).raw
             self.statePtr.pointee.typeofBigInt = try allocString("bigint", oldGen: true).raw
             try installBuiltins()
+            if !self.arrayProto.isNull && !self.objectProto.isNull {
+                self.statePtr.pointee.pristineArrayProtoShape = self.heap.rawPtr(self.arrayProto).load(as: ChCellHeader.self).extra
+                self.statePtr.pointee.pristineObjectProtoShape = self.heap.rawPtr(self.objectProto).load(as: ChCellHeader.self).extra
+            }
         } catch {
             fatalError("Failed to initialize Chamois VM: \(error)")
         }
@@ -1781,6 +1789,13 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func allocBorrowedHostStringLocked(bytes: UnsafeBufferPointer<UInt8>) throws -> JSValue {
+        // Never allow an old-gen cell to reference the nursery-lifetime HostArena (which is
+        // reset on every minor GC), and never push into HostArena before a potentially GC-triggering alloc.
+        syncFromC()
+        let aligned = UInt32(align8(MemoryLayout<ChStringExternalCell>.stride))
+        if heap.gcStress || heap.isPoisoned || aligned > heap.nurseryEnd &- heap.nurseryPtr {
+            return try allocStringInlineLocked(bytes: bytes)
+        }
         var isAscii = true
         let len = bytes.count
         if len > 0, let base = bytes.baseAddress {
@@ -1798,15 +1813,15 @@ public final class JSVM: GCRootVisitor {
                 }
             }
         }
-        let arenaPtr = heap.hostArena.pushCopy(bytes)
-        syncFromC()
-        let ptr = try heap.alloc(bytes: MemoryLayout<ChStringExternalCell>.stride, roots: self)
+        let off = heap.nurseryPtr
+        heap.nurseryPtr &+= aligned
+        let ptr = HeapPtr32(unchecked: off)
         syncToC()
-        let isOld = !heap.isInNursery(ptr.raw)
+        let arenaPtr = heap.hostArena.pushCopy(bytes)
         let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChStringExternalCell.self)
         cell.pointee.header = ChCellHeader(
             kind: UInt8(CH_CELL_STRING_EXT),
-            flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | UInt8(CH_FLAG_HOST_ARENA) | (isAscii ? UInt8(CH_FLAG_ASCII) : 0),
+            flags: UInt8(CH_FLAG_HOST_ARENA) | (isAscii ? UInt8(CH_FLAG_ASCII) : 0),
             aux: 0,
             extra: UInt32(bytes.count)
         )

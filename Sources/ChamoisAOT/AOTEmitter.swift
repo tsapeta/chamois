@@ -988,6 +988,7 @@ public enum AOTEmitter {
 
         // Speculative zero-frame, zero-spill inline fast-leaf dispatch!
         let matchingLeaves = inlineLeaves.filter { $0.numParams == argc }
+        let emitArrayPushFast = (argc == 1 && methodAtom != nil)
         if !matchingLeaves.isEmpty {
             out += "        if (__builtin_expect(ch_is_closure(_callee), 1)) {\n"
             out += "            uint32_t _clOff = ch_as_ptr(_callee);\n"
@@ -1003,6 +1004,14 @@ public enum AOTEmitter {
                 out += "                if (__builtin_expect(\(prefix)_inl_\(spec.fnId)(\(argStr)), 1)) { r\(dst) = _inlRet; goto L_call_done_\(callPc); }\n"
                 out += "            }\n"
             }
+            out += "        }\n"
+        }
+        if emitArrayPushFast {
+            out += "        {\n"
+            out += "            uint64_t _pushRet = CH_ETAG_UNDEFINED;\n"
+            out += "            if (ch_try_array_push_1_fast(vm, cage, _callee, _thisVal, r\(argBase), &_pushRet)) {\n"
+            out += "                r\(dst) = _pushRet; goto L_call_done_\(callPc);\n"
+            out += "            }\n"
             out += "        }\n"
         }
 
@@ -1050,7 +1059,7 @@ public enum AOTEmitter {
         out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "        ")
         out += checkStatusCode("_st", indent: "        ")
         out += "        r\(dst) = _ret;\n"
-        if !matchingLeaves.isEmpty {
+        if !matchingLeaves.isEmpty || emitArrayPushFast {
             out += "    L_call_done_\(callPc): ;\n"
         }
         out += "    }\n"

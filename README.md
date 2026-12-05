@@ -38,12 +38,63 @@ A Swift-native JavaScript engine with ahead-of-time (AOT) bytecode and selective
 # Unit tests (interpreter, C11 AOT with Clang UBSan, and gcStress)
 swift test
 
-# Benchmarks (release mode)
+# Opt-in Swift Testing benchmark suite (release mode, Expo-style 50 ms calibrated samples)
+CHAMOIS_BENCHMARK=1 swift test -c release --filter ChamoisBenchmarks
+
+# Standalone CLI benchmark runners (release mode)
 swift run -c release chamois-bench
 swift run -c release chamois-bench --ibex3 --median
 swift run -c release chamois-bench --json
 swift run -c release chamois-bench --app-seam
 ```
+
+## Benchmarks
+
+All numbers below were measured on Apple Silicon (arm64 macOS) in `-c release` with interactive P-core QoS scheduling, reporting the median of 7 calibrated 50 ms samples (5 samples for `j7-u8-16m`) in nanoseconds (`ns`). Competitor baselines were measured on the same machine under identical interactive QoS using Bun `1.4.5` (JavaScriptCore FTL), Node.js `v26.13.1` (V8 14.6 TurboFan), Static Hermes (`shermes -O`), and Hermes.
+
+### Exact `expo/ibex3` Suite (16 Workloads)
+
+| Workload | Chamois C11 AOT | Bun (JSC FTL) | Node.js (V8) | Static Hermes (`-O`) | Hermes | Chamois Interp |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `j1-1shape` | **77,479 ns** | 116,517 ns | 92,992 ns | 811,112 ns | 1,492,307 ns | 2,401,715 ns |
+| `j1-2shape` | **94,441 ns** | 133,208 ns | 114,958 ns | 2,216,666 ns | 1,869,998 ns | 2,573,768 ns |
+| `j1-4shape` | **99,524 ns** | 161,000 ns | 168,667 ns | 2,200,003 ns | 1,877,777 ns | 2,952,775 ns |
+| `j3-json-1m` | **494,932 ns** | 687,333 ns | 1,410,250 ns | 2,444,447 ns | 2,355,553 ns | 492,222 ns |
+| `j4-schema` | **458,186 ns** | 695,361 ns | 1,363,431 ns | 3,203,703 ns | 4,142,860 ns | 5,539,198 ns |
+| `j7-u8-16m` | **401,230 ns** | 4,281,667 ns | 6,813,445 ns | 220,333,312 ns | 220,000,000 ns | 81,213,542 ns |
+| `m-loop` | **69,907 ns** | 218,028 ns | 268,194 ns | 622,222 ns | 4,333,330 ns | 4,413,212 ns |
+| `m-call0` | **39 ns** | 217,083 ns | 285,889 ns | 3,431,374 ns | 5,388,892 ns | 10,851,219 ns |
+| `m-call1` | **66,823 ns** | 219,208 ns | 283,417 ns | 4,285,714 ns | 6,266,667 ns | 14,094,917 ns |
+| `m-call3` | **70,007 ns** | 220,653 ns | 274,680 ns | 4,555,556 ns | 6,555,563 ns | 15,779,639 ns |
+| `m-call-method` | **42 ns** | 223,472 ns | 288,861 ns | 5,138,887 ns | 6,266,667 ns | 14,150,694 ns |
+| `m-alloc-obj0` | **611,978 ns** | 2,604,167 ns | 4,880,611 ns | 3,529,412 ns | 7,185,190 ns | 10,172,342 ns |
+| `m-alloc-obj4` | **1,315,902 ns** | 2,407,583 ns | 4,937,986 ns | 9,190,485 ns | 16,666,667 ns | 31,744,292 ns |
+| `m-alloc-arr4` | **1,531,884 ns** | 3,185,792 ns | 5,791,319 ns | 11,600,009 ns | 14,916,672 ns | 31,308,625 ns |
+| `m-alloc-closure` | **1,002,814 ns** | 3,649,958 ns | 6,851,528 ns | 8,523,813 ns | 13,933,329 ns | 28,174,750 ns |
+| `m-alloc-concat` | **658,020 ns** | 2,258,264 ns | 903,222 ns | 13,933,329 ns | 17,083,328 ns | 18,310,729 ns |
+
+### Realistic Application JS Suite (6 Workloads)
+
+| Workload | Description | Chamois C11 AOT | Bun (JSC FTL) | Node.js (V8) | Static Hermes (`-O`) | Chamois Interp |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `r1-fib30` | Recursive numeric compute (`fib(30)`) | **1,193,155 ns** | 2,921,551 ns | 4,364,898 ns | 15,666,688 ns | 33,342,291 ns |
+| `r2-u8-frame-sum` | 4 MiB global `Uint8Array` checksum | **36,887 ns** | 1,031,553 ns | 1,094,820 ns | 64,000,000 ns | 31,341,958 ns |
+| `r3-json-api-feed` | 2,048-row JSON parse + filter + stringify | **221,520 ns** | 225,439 ns | 550,298 ns | 765,624 ns | 236,605 ns |
+| `r4-particle-energy` | 8k polymorphic 3D particle energy pass | **110,740 ns** | 173,550 ns | 154,574 ns | 2,888,889 ns | 2,905,949 ns |
+| `r5-config-validator` | 5k nested DTO schema validations | **327,533 ns** | 548,282 ns | 1,058,336 ns | 2,499,994 ns | 3,753,766 ns |
+| `r6-bitwise-hash` | 1M FNV-like integer mixing loop | **468,652 ns** | 480,481 ns | 480,469 ns | 6,624,992 ns | 10,367,531 ns |
+
+### Swift <-> JS Zero-Copy Seam Suite (`Tests/ChamoisBenchmarks`)
+
+| Scenario | Median | Min |
+| :--- | ---: | ---: |
+| `host-fn: noop` (JS -> Swift raw native call) | 45 ns | 44 ns |
+| `host-fn: add two Ints` (JS -> Swift typed thunk) | 52 ns | 50 ns |
+| `host-fn: concat two strings` (JS -> Swift typed thunk) | 115 ns | 111 ns |
+| `JSClass: CH_PIC_FAST_ACCESSOR read` (2 Swift properties) | 9 ns | 9 ns |
+| `JSClass: CH_PIC_FAST_ACCESSOR write` (1 Swift property) | 4 ns | 4 ns |
+| `JSRecord: 1,000-row Swift -> JS zero-copy + AOT sum` | 116,042 ns | 112,631 ns |
+| `DetachedBufferScope: 1 MiB zero-copy Swift -> JS AOT sum` | 9,190 ns | 9,149 ns |
 
 ## Test262 Conformance Suite
 
