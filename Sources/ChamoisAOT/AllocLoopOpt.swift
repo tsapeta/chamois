@@ -490,47 +490,69 @@ enum AllocLoopOpt {
         let spec: InlineLeafSpec
         let insts: [DecodedInst]
         let retReg: Int
+        /// Upvalue indices that the leaf reads through LOAD_CELL (boxed captures, a ChUpvalCell) and
+        /// directly (captures by value, stored in the ChClosureCell).
+        let cellUpvals: Set<Int>
+        let valueUpvals: Set<Int>
+
+        /// Whether a closure made in the loop from the registers `upvalSrcs` matches the leaf: every
+        /// upvalue that the leaf reads by value comes from a register that is not an upvalue cell, and
+        /// every other upvalue is a tracked upvalue cell.
+        func accepts(upvalSrcs: [Int], upvalCells: Set<Int>) -> Bool {
+            valueUpvals.allSatisfy { $0 < upvalSrcs.count }
+                && upvalSrcs.enumerated().allSatisfy { valueUpvals.contains($0.offset) != upvalCells.contains($0.element) }
+        }
     }
 
-    /// Analyze a 0-arg read-only `InlineLeafSpec` that computes a pure int64 expression from boxed upval cells
-    /// (e.g. `() => i & 1`), enabling direct register-only inlining without touching `_cage`.
+    /// Analyze a 0-arg read-only `InlineLeafSpec` that computes a pure int64 expression from its upvalues
+    /// (e.g. `() => i & 1`), enabling direct register-only inlining. A boxed upvalue is read from its loop
+    /// cell register; an upvalue captured by value is read from the closure, as a SMI (else the loop bails).
     private static func analyzeInt64UpvalLeaf(_ spec: InlineLeafSpec) -> Int64UpvalLeaf? {
         guard !spec.allocates && spec.numParams == 0 else { return nil }
-        var cellUpvalReg: [Int: Int] = [:] // leaf reg -> upval index holding a ChUpvalCell
+        var rawUpvalReg: [Int: Int] = [:] // leaf reg -> upval index, as GET_UPVAL left it
         var intRegs: Set<Int> = []
+        var cellUpvals: Set<Int> = []
+        var valueUpvals: Set<Int> = []
         var live: [DecodedInst] = []
+        // A raw upvalue used as a number is a capture by value.
+        func readInt(_ r: Int) -> Bool {
+            if intRegs.contains(r) { return true }
+            if let u = rawUpvalReg[r] { valueUpvals.insert(u); return true }
+            return false
+        }
         for ins in spec.insts {
             switch ins.op {
             case UInt32(CH_OP_NOP.rawValue):
                 break
             case UInt32(CH_OP_GET_UPVAL.rawValue):
-                cellUpvalReg[ins.a] = ins.b
+                rawUpvalReg[ins.a] = ins.b
                 intRegs.remove(ins.a)
                 live.append(ins)
             case UInt32(CH_OP_LOAD_CELL.rawValue):
-                guard cellUpvalReg[ins.b] != nil else { return nil }
-                cellUpvalReg.removeValue(forKey: ins.a)
+                guard let u = rawUpvalReg[ins.b] else { return nil }
+                cellUpvals.insert(u)
+                rawUpvalReg.removeValue(forKey: ins.a)
                 intRegs.insert(ins.a)
                 live.append(ins)
             case UInt32(CH_OP_LOAD_INT.rawValue):
-                cellUpvalReg.removeValue(forKey: ins.a)
+                rawUpvalReg.removeValue(forKey: ins.a)
                 intRegs.insert(ins.a)
                 live.append(ins)
             case UInt32(CH_OP_MOVE.rawValue):
-                guard intRegs.contains(ins.b) else { return nil }
-                cellUpvalReg.removeValue(forKey: ins.a)
+                guard readInt(ins.b) else { return nil }
+                rawUpvalReg.removeValue(forKey: ins.a)
                 intRegs.insert(ins.a)
                 live.append(ins)
             case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
                  UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
                  UInt32(CH_OP_BIT_XOR.rawValue):
-                guard intRegs.contains(ins.b) && intRegs.contains(ins.c) else { return nil }
-                cellUpvalReg.removeValue(forKey: ins.a)
+                guard readInt(ins.b) && readInt(ins.c) else { return nil }
+                rawUpvalReg.removeValue(forKey: ins.a)
                 intRegs.insert(ins.a)
                 live.append(ins)
             case UInt32(CH_OP_RET.rawValue):
-                guard intRegs.contains(ins.a) else { return nil }
-                return Int64UpvalLeaf(spec: spec, insts: live, retReg: ins.a)
+                guard readInt(ins.a), cellUpvals.isDisjoint(with: valueUpvals) else { return nil }
+                return Int64UpvalLeaf(spec: spec, insts: live, retReg: ins.a, cellUpvals: cellUpvals, valueUpvals: valueUpvals)
             default:
                 return nil
             }
@@ -663,8 +685,8 @@ enum AllocLoopOpt {
                     }
                 case UInt32(CH_OP_CALL.rawValue):
                     knownCl.removeValue(forKey: ins.a)
-                    if ins.c == 0, let kc = knownCl[ins.b], upvalLeafById[kc.fnId] != nil,
-                       kc.upvals.allSatisfy({ upvalCells.contains($0) }) {
+                    if ins.c == 0, let kc = knownCl[ins.b], let ul = upvalLeafById[kc.fnId],
+                       ul.accepts(upvalSrcs: kc.upvals, upvalCells: upvalCells) {
                         regIsInt.insert(ins.a)
                         if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
                     } else {
@@ -885,8 +907,8 @@ enum AllocLoopOpt {
                 if ins.op == UInt32(CH_OP_MOVE.rawValue) {
                     if let kc = simCl[ins.b] { simCl[ins.a] = kc } else { simCl.removeValue(forKey: ins.a) }
                 } else if ins.op == UInt32(CH_OP_CALL.rawValue) {
-                    guard ins.c == 0, let kc = simCl[ins.b], upvalLeafById[kc.fnId] != nil,
-                          kc.upvals.allSatisfy({ upvalCellSet.contains($0) }) else { return false }
+                    guard ins.c == 0, let kc = simCl[ins.b], let ul = upvalLeafById[kc.fnId],
+                          ul.accepts(upvalSrcs: kc.upvals, upvalCells: upvalCellSet) else { return false }
                     simCl.removeValue(forKey: ins.a)
                 } else {
                     var r: Set<Int> = []
@@ -1575,7 +1597,7 @@ enum AllocLoopOpt {
 
             case UInt32(CH_OP_CALL.rawValue):
                 if ins.c == 0, let kc = knownClosure[ins.b], let uleaf = upvalLeafById[kc.fnId],
-                   kc.upvals.allSatisfy({ upvalCellSet.contains($0) }) {
+                   uleaf.accepts(upvalSrcs: kc.upvals, upvalCells: upvalCellSet) {
                     // Direct register-only int64 inlining of known freshly-allocated closure (zero cage loads, zero boxing!)
                     let pfx = "_ul_\(tid)_\(ins.pc)"
                     out += "            int64_t \(pfx)_ret = 0;\n"
@@ -1588,6 +1610,12 @@ enum AllocLoopOpt {
                         switch lins.op {
                         case UInt32(CH_OP_GET_UPVAL.rawValue):
                             upvalRegMap[lins.a] = kc.upvals[lins.b]
+                            if uleaf.valueUpvals.contains(lins.b) {
+                                // Captured by value: the SMI in the closure that the loop just made.
+                                out += "                { uint32_t _uv; memcpy(&_uv, _cage + ch_as_ptr(r\(ins.b)) + sizeof(ChClosureCell) + (size_t)\(lins.b)u * 4u, 4);\n"
+                                out += "                  if (__builtin_expect((_uv & CH_STAG_MASK) != CH_STAG_SMI, 0)) \(bail);\n"
+                                out += "                  \(pfx)_r\(lins.a) = (int64_t)((int32_t)_uv >> 3); }\n"
+                            }
                         case UInt32(CH_OP_LOAD_CELL.rawValue):
                             let cellReg = upvalRegMap[lins.b]!
                             out += "                \(pfx)_r\(lins.a) = _cellVal_\(cellReg);\n"

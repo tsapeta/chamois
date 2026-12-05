@@ -496,6 +496,9 @@ public final class JSCompiler {
     private static func findCapturedNames(in stmts: [Stmt]) -> Set<String> {
         var nestedIdents: Set<String> = []
         var mutatedIdents: Set<String> = []
+        // Loop head bindings whose writes in the loop head do not count as mutations (see the
+        // `.forStmt` and `.forInStmt` / `.forOfStmt` cases).
+        var perIterationWrites: Set<String> = []
 
         func scanExpr(_ e: Expr, inNested: Bool) {
             switch e {
@@ -525,10 +528,10 @@ public final class JSCompiler {
             case .ternary(let c, let t, let f):
                 scanExpr(c, inNested: inNested); scanExpr(t, inNested: inNested); scanExpr(f, inNested: inNested)
             case .assign(let l, _, let r):
-                if case .identifier(let n) = l { mutatedIdents.insert(n) }
+                if case .identifier(let n) = l, !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
                 scanExpr(l, inNested: inNested); scanExpr(r, inNested: inNested)
             case .update(_, _, let t):
-                if case .identifier(let n) = t { mutatedIdents.insert(n) }
+                if case .identifier(let n) = t, !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
                 scanExpr(t, inNested: inNested)
             case .member(let o, _), .privateMember(let o, _):
                 scanExpr(o, inNested: inNested)
@@ -602,14 +605,40 @@ public final class JSCompiler {
                     c.body.forEach { scanStmt($0, inNested: inNested) }
                 }
             case .forStmt(let i, let c, let u, let b):
+                // A `let` of the head that only the update expression writes keeps one value for
+                // all of an iteration's body: CreatePerIterationEnvironment copies the binding
+                // before the update, and the update writes the copy. Closures in the body can then
+                // capture the value, with no cell per iteration. A closure in the head itself
+                // can see the update's write, so its names keep the cell.
+                var headLets: Set<String> = []
+                if let i { collectLetNames(i, into: &headLets) }
+                if !headLets.isEmpty {
+                    headLets.subtract(namesInNestedFunctions {
+                        if let i { scanStmt(i, inNested: false) }
+                        if let c { scanExpr(c, inNested: false) }
+                        if let u { scanExpr(u, inNested: false) }
+                    })
+                }
                 if let i { scanStmt(i, inNested: inNested) }
                 if let c { scanExpr(c, inNested: inNested) }
-                if let u { scanExpr(u, inNested: inNested) }
+                if let u {
+                    let saved = perIterationWrites
+                    perIterationWrites.formUnion(headLets)
+                    scanExpr(u, inNested: inNested)
+                    perIterationWrites = saved
+                }
                 scanStmt(b, inNested: inNested)
-            case .forInStmt(_, _, let target, let iterable, let b),
-                 .forOfStmt(_, _, let target, let iterable, let b),
-                 .forAwaitOfStmt(_, _, let target, let iterable, let b):
-                if case .identifier(let n) = target { mutatedIdents.insert(n) }
+            case .forInStmt(let isDecl, let declKind, let target, let iterable, let b),
+                 .forOfStmt(let isDecl, let declKind, let target, let iterable, let b),
+                 .forAwaitOfStmt(let isDecl, let declKind, let target, let iterable, let b):
+                // `for (let/const x of ...)` writes a fresh binding at the start of each iteration,
+                // before the body runs, so that write alone does not stop a by-value capture. A
+                // closure in the iterable expression refers to the head's TDZ binding instead.
+                if case .identifier(let n) = target {
+                    let fresh = isDecl && declKind.isLexical
+                        && !namesInNestedFunctions { scanExpr(iterable, inNested: false) }.contains(n)
+                    if !fresh { mutatedIdents.insert(n) }
+                }
                 scanExpr(target, inNested: inNested)
                 scanExpr(iterable, inNested: inNested)
                 scanStmt(b, inNested: inNested)
@@ -641,6 +670,28 @@ public final class JSCompiler {
                 }
                 staticBlocks.forEach { b in b.forEach { scanStmt($0, inNested: true) } }
             case .breakStmt, .continueStmt, .debuggerStmt:
+                break
+            }
+        }
+
+        // The names that nested functions in `scan` refer to. It leaves the analysis state as it was.
+        func namesInNestedFunctions(_ scan: () -> Void) -> Set<String> {
+            let savedNested = nestedIdents, savedMutated = mutatedIdents
+            nestedIdents = []
+            scan()
+            let names = nestedIdents
+            nestedIdents = savedNested
+            mutatedIdents = savedMutated
+            return names
+        }
+
+        func collectLetNames(_ s: Stmt, into names: inout Set<String>) {
+            switch s {
+            case .varDecl(let kind, let name, _):
+                if kind == .letKind { names.insert(name) }
+            case .seq(let bs), .block(let bs):
+                for b in bs { collectLetNames(b, into: &names) }
+            default:
                 break
             }
         }

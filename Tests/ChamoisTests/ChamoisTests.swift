@@ -3908,6 +3908,158 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: ##"100000|50000|350000|250000|249750.5|3|11111"##, moduleName: "hoisted_leaf_reuse")
     }
 
+    @Test("Closures in for (let ...) and for-of loops capture the loop variable by value when only the loop head writes it")
+    func loopVariableClosuresCaptureByValue() throws {
+        // A `let` of a for head that only the update expression writes holds one value for all of an
+        // iteration's body, so body closures capture the value and the loop needs no cell per
+        // iteration. Writes in the body, in a nested closure, or closures in the head keep the cell.
+        let script = ##"""
+            (function () {
+              "use strict";
+              const out = [];
+              const run = (fns) => fns.map((f) => { try { return String(f()); } catch (e) { return e.constructor.name; } }).join(",");
+              let fns = [];
+              for (let i = 0; i < 3; i++) fns.push(() => i);
+              out.push(run(fns));
+              // The body writes the binding after the closure is made.
+              fns = [];
+              for (let i = 0; i < 6; i++) { fns.push(() => i); i++; }
+              out.push(run(fns));
+              // Closures in the update, the test, and the init.
+              fns = [];
+              for (let i = 0; i < 3; fns.push(() => i), i++) {}
+              out.push(run(fns));
+              fns = [];
+              for (let i = 0; i < 3; i++, fns.push(() => i)) {}
+              out.push(run(fns));
+              fns = [];
+              for (let i = 0; (fns.push(() => i), i < 3); i++) {}
+              out.push(run(fns));
+              fns = [];
+              for (let i = 0, f = () => i; i < 3; i++) fns.push(f);
+              out.push(run(fns));
+              fns = [];
+              for (let i = (fns.push(() => i), 0); i < 2; i++) {}
+              out.push(run(fns));
+              // continue, labeled continue, and break.
+              fns = [];
+              for (let i = 0; i < 6; i++) { if (i & 1) continue; fns.push(() => i); }
+              out.push(run(fns));
+              fns = [];
+              outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j > i) continue outer; fns.push(() => i * 10 + j); } }
+              out.push(run(fns));
+              fns = [];
+              for (let i = 0; ; i++) { fns.push(() => i); if (i == 2) break; }
+              out.push(run(fns));
+              // Two loops with the same name, and a name an earlier closure uses.
+              fns = [];
+              for (let k = 0; k < 2; k++) fns.push(() => k);
+              for (let k = 5; k < 7; k++) fns.push(() => k);
+              out.push(run(fns));
+              // A nested closure writes the binding.
+              fns = []; const setters = [];
+              for (let i = 0; i < 3; i++) { fns.push(() => i); setters.push((v) => { i = v; }); }
+              setters[1](42);
+              out.push(run(fns));
+              // Compound update, no update, destructuring head, and shadowing in the body.
+              fns = [];
+              for (let i = 0; i < 9; i += 4) fns.push(() => i);
+              out.push(run(fns));
+              fns = [];
+              for (let i = 0; i < 3;) { fns.push(() => i); i++; }
+              out.push(run(fns));
+              fns = [];
+              for (let [a, b] = [0, 10]; a < 3; a++, b--) fns.push(() => a + ":" + b);
+              out.push(run(fns));
+              fns = [];
+              for (let i = 0; i < 3; i++) { { let i = 5; fns.push(() => i); } fns.push(() => i); }
+              out.push(run(fns));
+              // Function declarations in the body and closures that call each other.
+              fns = [];
+              for (let i = 0; i < 3; i++) { function g() { return i * 2; } fns.push(g); }
+              out.push(run(fns));
+              fns = [];
+              for (let i = 0, n = 3; i < n; i++) { const a = () => i; const b = () => a() + n; fns.push(b); }
+              out.push(run(fns));
+              // for-of and for-in.
+              fns = [];
+              for (const x of [1, 2, 3]) fns.push(() => x);
+              out.push(run(fns));
+              fns = [];
+              for (let x of [1, 2, 3]) { fns.push(() => x); x = x * 10; }
+              out.push(run(fns));
+              fns = [];
+              for (let x of [1, 2, 3]) { fns.push(() => x); }
+              out.push(run(fns));
+              fns = [];
+              for (const k in { a: 1, b: 2 }) fns.push(() => k);
+              out.push(run(fns));
+              fns = [];
+              for (let k in { a: 1, b: 2 }) { fns.push(() => k); k += "!"; }
+              out.push(run(fns));
+              fns = [];
+              for (const [k, v] of Object.entries({ p: 1, q: 2 })) fns.push(() => k + v);
+              out.push(run(fns));
+              fns = [];
+              for (const x of [1, 2]) for (const y of [3, 4]) fns.push(() => x * y);
+              out.push(run(fns));
+              // A closure in the body reads the binding after a later iteration starts.
+              fns = [];
+              let read = null;
+              for (let i = 0; i < 3; i++) { if (read) out.push("prev " + read()); read = () => i; }
+              out.push(read());
+              return out.join("|");
+            })()
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"0,1,2|1,3,5|1,2,3|1,2,3|0,1,2,3|0,0,0|0|0,2,4|0,10,11,20,21,22|0,1,2|0,1,5,6|0,42,2|0,4,8|1,2,3|0:10,1:9,2:8|5,0,5,1,5,2|0,2,4|3,4,5|1,2,3|10,20,30|1,2,3|a,b|a!,b!|p1,q2|3,4,6,8|prev 0|prev 1|2"##, moduleName: "loop_closure_value")
+
+        // The C11 AOT allocating loop inlines a leaf like `() => i & 1` as int64 code; a capture by
+        // value is read from the new closure as a SMI, and other values (doubles, large ints) bail.
+        let aotScript = ##"""
+            (function () {
+              const out = [];
+              let last = null;
+              function a1() { let s = 0; for (let i = 0; i < 5000; i++) { const c = () => i & 1; if (c !== last) s += c(); last = c; } return s; }
+              function a2() { let s = 0; const k = 3; for (let i = 0; i < 5000; i++) { const c = () => i + k; s += c(); } return s; }
+              function a3() { let s = 0; for (let i = 0; i < 5000; i++) { const c = () => i; s += c(); } return s; }
+              function a4() { let s = 0; for (let i = 0; i < 50; i += 0.5) { const c = () => i; s += c(); } return s; }
+              function a5() { let s = 0; for (let i = 268435400; i < 268435500; i++) { const c = () => i - 268435400; s += c(); } return s; }
+              function a6() { let s = 0; let m = 0; for (let i = 0; i < 3000; i++) { m++; const c = () => i ^ m; s += c(); } return s + ":" + m; }
+              function a7() { let s = 0; for (let i = 0; i < 3000; i++) { const c = () => (i | 4) - 1; s += c(); last = c; } return s + ":" + last(); }
+              function a8() { let s = ""; for (let i = 0; i < 20; i++) { const c = () => i; s += c(); } return s; }
+              function a9() { let s = 0; for (let i = -2000; i < 2000; i++) { const c = () => i & 7; s += c(); } return s; }
+              function a10() { const fs = []; let s = 0; for (let i = 0; i < 100; i++) { const c = () => i * 2; fs.push(c); s += c(); } return s + ":" + fs[7]() + ":" + fs[99](); }
+              out.push(a1(), a2(), a3(), a4(), a5(), a6(), a7(), a8(), a9(), a10());
+              return out.join("|");
+            })()
+            """##
+        try expectInterpreterScriptMatches(aotScript, expected: ##"2500|12512500|12497500|2475|4950|33328:3000|4501500:2998|012345678910111213141516171819|14000|9900:14:198"##, moduleName: "loop_closure_value_aot")
+
+        let shapes = try JSCompiler.compile(##"""
+            function byValue() { const fns = []; for (let i = 0; i < 3; i++) fns.push(() => i); return fns; }
+            function forOfByValue(a) { const fns = []; for (const x of a) fns.push(() => x); return fns; }
+            function bodyWrite() { const fns = []; for (let i = 0; i < 3; i++) { fns.push(() => i); i++; } return fns; }
+            function updateClosure() { const fns = []; for (let i = 0; i < 3; fns.push(() => i), i++) {} return fns; }
+            """##)
+        func newCells(_ name: String) -> Int {
+            guard let fn = shapes.functions.first(where: { $0.name == name }) else { return -1 }
+            // These opcodes take an extension word (see BytecodeModule.verifyFunction).
+            let extOps = Set([CH_OP_GET_PROP, CH_OP_SET_PROP, CH_OP_CALL_METHOD, CH_OP_GET_GLOBAL, CH_OP_SET_GLOBAL].map { UInt32($0.rawValue) })
+            var count = 0
+            var pc = 0
+            while pc < fn.code.count {
+                let op = fn.code[pc] & 0xff
+                if op == UInt32(CH_OP_NEW_CELL.rawValue) { count += 1 }
+                pc += extOps.contains(op) ? 2 : 1
+            }
+            return count
+        }
+        #expect(newCells("byValue") == 0)
+        #expect(newCells("forOfByValue") == 0)
+        #expect(newCells("bodyWrite") >= 1)
+        #expect(newCells("updateClosure") >= 1)
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
