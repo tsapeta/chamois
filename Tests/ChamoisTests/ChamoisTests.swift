@@ -3598,6 +3598,30 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: #"1,2.5,s,null,undefined,[object Object],0,NaN,1099511627776,false:0.5,false:1.5,true:0,false:NaN,false:1e+300,|49350|66|1,2,3,10,20,30|123|1undefined31P3|120|5|-1|e2|6|6|15|ab|a|h.é.l.l.o.|a1b2|11|010x1y|6|1,2,3|2003000"#, moduleName: "iter_step")
     }
 
+    @Test("Hoisted leaf-call loops compile and match the interpreter when the callee register is reused")
+    func hoistedLeafCallLoopRegisterReuse() throws {
+        // In `for (let i = 0; i < N; i++) s += f()` the loop bound (LOAD_CONST in the header) and the
+        // callee (GET_GLOBAL) share a register. The hoisted InlineLeaf call loop (LoopOpt Pattern 4)
+        // keeps the header's number in its own C variable instead of dropping it.
+        let script = ##"""
+            const _hold = [];
+            function opaque(x) { _hold.push(x); return _hold[_hold.length - 1]; }
+            const f = opaque(function () { return 1; });
+            const g = opaque(function (a) { return a; });
+            const h = opaque(function (a, b, c) { return a + b + c; });
+            const o = opaque({ m(a) { return a + 1; } });
+            function m0() { let s = 0; for (let i = 0; i < 100000; i++) { s += f(); } return s; }
+            function m1() { let s = 0; for (let i = 0; i < 100000; i++) { s += g(i & 1); } return s; }
+            function m3() { let s = 0; for (let i = 0; i < 100000; i++) { s += h(i & 1, 1, 2); } return s; }
+            function mm() { let s = 0; for (let i = 0; i < 100000; i++) { s += o.m(i & 3); } return s; }
+            function mf() { let s = 0.5; for (let i = 0; i < 1000; i++) { s += g(i * 0.5); } return s; }
+            function mbig() { let s = 0; for (let i = 0; i < 3000000000; i += 1000000000) { s += f(); } return s; }
+            function mstr() { let s = ""; for (let i = 0; i < 5; i++) { s += f(); } return s; }
+            [m0(), m1(), m3(), mm(), mf(), mbig(), mstr()].join("|")
+            """##
+        try expectInterpreterScriptMatches(script, expected: ##"100000|50000|350000|250000|249750.5|3|11111"##, moduleName: "hoisted_leaf_reuse")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
