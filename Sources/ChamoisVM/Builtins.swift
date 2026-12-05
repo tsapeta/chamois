@@ -2704,7 +2704,10 @@ extension JSVM {
             let oldShape: UInt32? = t0.isObject ? t0.asPtr.map { vm.heap.rawPtr($0).load(as: ChCellHeader.self).extra } : nil
             try vm.definePropertyWithDescriptor(target: vm.tempRoot(at: mark), key: keyStr, desc: vm.tempRoot(at: descIdx))
             if let oldShape {
-                vm.noteDefineProperty(target: vm.tempRoot(at: mark), key: vm.tempRoot(at: keyIdx), oldShape: oldShape, desc: vm.tempRoot(at: descIdx))
+                vm.noteDefineProperty(
+                    target: vm.tempRoot(at: mark), key: vm.tempRoot(at: keyIdx), keyName: keyStr, oldShape: oldShape,
+                    desc: vm.tempRoot(at: descIdx)
+                )
             }
             return vm.tempRoot(at: mark)
         }, name: "defineProperty", length: 3), attrs: .builtinMethod)

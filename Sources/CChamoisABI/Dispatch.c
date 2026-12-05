@@ -897,12 +897,13 @@ static inline int ch_interp_same_value_zero(const uint8_t *cage, uint64_t v, uin
 }
 
 /* Object.defineProperty(o, key, desc) (CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY) when it adds a new
- * data property with default attributes, as the Swift path did before for the same shapes (see
- * JSVM.noteDefineProperty): `o` is a plain extensible object (not a global object) whose shape has
- * a byValDefine entry for the string key, and `desc` is an object with a dataDescShapes shape and
- * the clean Object.prototype as its prototype, whose `enumerable`, `configurable`, and `writable`
- * are all true. The value comes from desc's slot as is. Returns 1 with *out = o, else 0 (nothing
- * changed). No allocation. */
+ * data property, as the Swift path did before for the same shapes (see JSVM.noteDefineProperty):
+ * `o` is a plain extensible object (not a global object) whose shape has a byValDefine entry for
+ * the string key, and `desc` is an object with a dataDescShapes shape and the clean
+ * Object.prototype as its prototype. Its `enumerable`, `configurable`, and `writable` fields are
+ * true or false (a missing field is false), and they must give the attributes of the entry. The
+ * value comes from desc's slot as is (undefined when desc has no `value`). Returns 1 with *out = o,
+ * else 0 (nothing changed). No allocation. */
 static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, uint32_t argc, uint64_t *out) {
     if (argc < 3 || !ch_is_object(args[0]) || !ch_is_string(args[1]) || !ch_is_object(args[2]) ||
         vm->byValDefine == NULL || vm->objectProto == 0) {
@@ -926,12 +927,21 @@ static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, u
         }
     }
     if (ds == NULL) return 0;
-    uint32_t fieldSv[4];
+    /* slots[]: value, enumerable, configurable, writable. */
+    static const uint32_t attrBit[4] = { 0u, CH_PROP_ENUMERABLE, CH_PROP_CONFIGURABLE, CH_PROP_WRITABLE };
+    uint32_t fieldSv[4] = { CH_SV_UNDEFINED, CH_SV_FALSE, CH_SV_FALSE, CH_SV_FALSE };
+    uint32_t attrs = 0;
     for (uint32_t i = 0; i < 4u; i++) {
+        if (ds->slots[i] == CH_DATA_DESC_ABSENT) continue;
         if (ds->slots[i] >= dc.header.aux) return 0;
         memcpy(&fieldSv[i], cage + dOff + sizeof(ChObjectCell) + (size_t)ds->slots[i] * 4u, 4);
+        if (i == 0) continue;
+        if (fieldSv[i] == CH_SV_TRUE) {
+            attrs |= attrBit[i];
+        } else if (fieldSv[i] != CH_SV_FALSE) {
+            return 0;
+        }
     }
-    if (fieldSv[1] != CH_SV_TRUE || fieldSv[2] != CH_SV_TRUE || fieldSv[3] != CH_SV_TRUE) return 0;
     const uint32_t valueSv = fieldSv[0];
     if ((valueSv & CH_STAG_MASK) == CH_STAG_OBJECT && (valueSv & ~7u) != 0) {
         /* An accessor `value` field would be a getter call on the Swift path. */
@@ -947,7 +957,7 @@ static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, u
     if (!ch_byval_pack_key(cage, args[1], &lo, &hi, &len, &cIdx, hdr.extra)) return 0;
     const ChByValEntry *e = &vm->byValDefine[cIdx];
     if (e->shapeId != hdr.extra || e->keyLo != lo || e->keyHi != hi || e->keyLen != len ||
-        e->kindEpoch != ((vm->picEpoch << 8) | CH_PIC_ADD_INLINE) || e->slot >= hdr.aux) {
+        e->kindEpoch != ((vm->picEpoch << 8) | CH_PIC_ADD_INLINE) || e->slot >= hdr.aux || e->pad != attrs) {
         return 0;
     }
     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &valueSv, 4);
@@ -1444,6 +1454,16 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     }
     case CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY:
         return ch_interp_define_data_property(vm, args, argc, out);
+    case CH_NATIVE_FAST_SYMBOL_FOR: {
+        if (argc < 1u || !ch_is_string(args[0])) return 0;
+        uint64_t lo, hi;
+        uint32_t len, cIdx;
+        if (!ch_byval_pack_key(cage, args[0], &lo, &hi, &len, &cIdx, 0)) return 0;
+        const ChSymForEntry *e = &vm->symForCache[cIdx & (CH_SYMFOR_CACHE_SIZE - 1u)];
+        if (e->sym == 0 || e->keyLo != lo || e->keyHi != hi || e->keyLen != len) return 0;
+        *out = e->sym;
+        return 1;
+    }
     case CH_NATIVE_FAST_TO_STRING:
         return argc >= 1 && ch_interp_to_string_fast(vm, args[0], out);
     case CH_NATIVE_FAST_STR_SPLIT:
@@ -1807,12 +1827,13 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     }
     case CH_NATIVE_FAST_ARRAY_INDEX_OF: {
         /* `arr.indexOf(x)` on a dense array, for a search value that strictEqual compares by number
-         * value or by identity (not a string, BigInt, or symbol). A hole returns 0 (Swift checks the
-         * prototype chain for it). */
+         * value, by string contents, or by identity (not a BigInt or symbol). A hole returns 0
+         * (Swift checks the prototype chain for it). */
         if (argc != 1u || !ch_is_object(thisVal)) return 0;
         const uint64_t search = args[0];
         const int searchIsNum = ch_is_number(search);
-        if (!searchIsNum && !ch_is_object(search) && !ch_is_closure(search) &&
+        const int searchIsStr = ch_is_string(search);
+        if (!searchIsNum && !searchIsStr && !ch_is_object(search) && !ch_is_closure(search) &&
             search != CH_ETAG_UNDEFINED && search != CH_ETAG_NULL &&
             search != CH_ETAG_TRUE && search != CH_ETAG_FALSE) {
             return 0;
@@ -1849,7 +1870,11 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
                     memcpy(&sv, el + (size_t)i * 4u, 4);
                     if (sv == CH_SV_EMPTY) return 0;
                     const uint64_t v = ch_unpack_sv(cage, sv);
-                    if (searchIsNum ? (ch_is_number(v) && ch_u64_to_f64(v) == sd) : (v == search)) { found = i; break; }
+                    if (searchIsNum ? (ch_is_number(v) && ch_u64_to_f64(v) == sd)
+                                    : (v == search || (searchIsStr && ch_str_eq_fast(cage, v, search)))) {
+                        found = i;
+                        break;
+                    }
                 }
             }
         }

@@ -179,6 +179,29 @@ extension JSVM {
         }
     }
 
+    /// Puts `symbol`, the result of Symbol.for(key), in ChVmState.symForCache when `key` is a
+    /// string of at most 16 bytes (CH_NATIVE_FAST_SYMBOL_FOR).
+    func noteSymbolFor(key: JSValue, symbol: JSValue) {
+        guard key.isString else { return }
+        var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
+        guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, 0) != 0 else { return }
+        withUnsafeMutablePointer(to: &statePtr.pointee.symForCache) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: ChSymForEntry.self, capacity: Int(CH_SYMFOR_CACHE_SIZE)) { buf in
+                buf[Int(cIdx & (CH_SYMFOR_CACHE_SIZE - 1))] = ChSymForEntry(keyLo: lo, keyHi: hi, keyLen: len, pad: 0, sym: symbol.raw)
+            }
+        }
+    }
+
+    func clearSymbolForCache() {
+        withUnsafeMutablePointer(to: &statePtr.pointee.symForCache) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: ChSymForEntry.self, capacity: Int(CH_SYMFOR_CACHE_SIZE)) { buf in
+                for i in 0..<Int(CH_SYMFOR_CACHE_SIZE) where buf[i].sym != 0 {
+                    buf[i] = ChSymForEntry()
+                }
+            }
+        }
+    }
+
     public func symbolKeyFor(_ symVal: JSValue) -> String? {
         withBoundary {
             guard symVal.isCell, let ptr = symVal.asPtr, !ptr.isNull else { return nil }
@@ -242,8 +265,13 @@ extension JSVM {
 
         try defineBuiltin(symbolCtor, name: "for", value: try registerNativeFunction({ vm, _, args in
             let key = args.isEmpty ? "undefined" : try vm.toJSString(args[0])
-            return try vm.symbolFor(key)
+            let mark = vm.pushTempRoot(args.isEmpty ? .undefined : args[0])
+            defer { vm.popTempRoots(to: mark) }
+            let sym = try vm.symbolFor(key)
+            vm.noteSymbolFor(key: vm.tempRoot(at: mark), symbol: sym)
+            return sym
         }, name: "for", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(symbolCtor, atomId: internAtom("for")), CH_NATIVE_FAST_SYMBOL_FOR)
         try defineBuiltin(symbolCtor, name: "keyFor", value: try registerNativeFunction({ vm, _, args in
             guard let first = args.first, vm.isSymbolValue(first) else {
                 throw VMError.jsException("TypeError: Symbol.keyFor requires a symbol argument")

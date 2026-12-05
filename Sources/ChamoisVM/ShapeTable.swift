@@ -222,6 +222,21 @@ public final class ShapeTable {
         return (newId, newSlot)
     }
 
+    /// The shape that `transitionAdd` gives when it adds `atomId` as a data property with `attrs` to
+    /// an object of `shapeId` with `inlineCap` inline slots, or nil when that edge does not exist
+    /// yet. It never makes a shape.
+    public func existingAdd(from shapeId: UInt32, atomId: UInt32, inlineCap: UInt16, attrs: PropAttrs) -> UInt32? {
+        guard lookupSlot(shapeId: shapeId, atomId: atomId) == nil else { return nil }
+        let overflow = shapes[Int(shapeId)].propCount >= inlineCap
+        if attrs == .defaultData && !overflow {
+            return shapes[Int(shapeId)].transitions[atomId]
+        }
+        return otherTransitions[TransitionKey(
+            shape: shapeId, atom: atomId, kind: TransitionKind.addWithAttrs.rawValue, attrs: attrs.rawValue,
+            accessor: false, overflow: overflow
+        )]
+    }
+
     /// Update the attribute flags of an existing property without changing its slot index.
     ///
     /// - Parameters:

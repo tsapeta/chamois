@@ -354,9 +354,8 @@ typedef struct {
 /* Reflect.construct. ch_interp_call_native pushes a construct frame for plain constructor closures
  * (see ch_interp_reflect_construct_frame in Dispatch.c). */
 #define CH_NATIVE_FAST_REFLECT_CONSTRUCT 44u
-/* Object.defineProperty. ch_interp_call_builtin adds a new data property with default attributes
- * (writable, enumerable, configurable all true) to a plain object in C, from the byValDefine and
- * dataDescShapes caches that JSVM fills (JSVM.noteDefineProperty). */
+/* Object.defineProperty. ch_interp_call_builtin adds a new data property to a plain object in C,
+ * from the byValDefine and dataDescShapes caches that JSVM fills (JSVM.noteDefineProperty). */
 #define CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY 45u
 /* String called as a function, and the compiler's __ch_to_str helper (template literals). */
 #define CH_NATIVE_FAST_TO_STRING         46u
@@ -380,6 +379,21 @@ typedef struct {
 /* Array.prototype.reduce: ch_interp_call_native runs it with the iteration methods above
  * (ch_interp_array_iter in Dispatch.c). */
 #define CH_NATIVE_FAST_ARRAY_REDUCE      56u
+/* Symbol.for: ch_interp_call_builtin returns the registered symbol for a string key from
+ * ChVmState.symForCache, which the Swift Symbol.for fills (JSVM.noteSymbolFor). */
+#define CH_NATIVE_FAST_SYMBOL_FOR        57u
+
+/* A Symbol.for cache entry: a string key of at most 16 bytes in ch_byval_pack_key form, and its
+ * registered symbol (a raw JSValue; 0 = an empty entry). The symbol is a heap pointer, so every GC
+ * empties the cache (JSVM.visitRoots). */
+typedef struct {
+    uint64_t keyLo;
+    uint64_t keyHi;
+    uint32_t keyLen;
+    uint32_t pad;
+    uint64_t sym;
+} ChSymForEntry;
+#define CH_SYMFOR_CACHE_SIZE 16u
 
 /* Prototype getter/setter accessor descriptor for live Swift properties */
 typedef struct {
@@ -589,13 +603,20 @@ typedef struct {
 #define CH_BYVAL_CACHE_MASK   1023u
 
 /* A property descriptor object shape for the Object.defineProperty fast path: a plain-object shape
- * whose own properties are exactly `value`, `enumerable`, `configurable`, and `writable` (in any
- * order), all data properties. slots[] are their slots, in that order. shape 0 = an empty entry. */
+ * whose own properties are some of `value`, `enumerable`, `configurable`, and `writable` (in any
+ * order) and nothing else, all data properties. slots[] are their slots, in that order, or
+ * CH_DATA_DESC_ABSENT when the shape does not have the field. shape 0 = an empty entry. */
 typedef struct {
     uint32_t shape;
     uint8_t slots[4];
 } ChDataDescShape;
 #define CH_DATA_DESC_SHAPES 4u
+#define CH_DATA_DESC_ABSENT 0xFFu
+
+/* Property attribute bits, the same as PropAttrs in ShapeTable.swift. */
+#define CH_PROP_WRITABLE     1u
+#define CH_PROP_ENUMERABLE   2u
+#define CH_PROP_CONFIGURABLE 4u
 
 /* Direct-mapped string-keyed property cache entry (value-copied bytes, zero GC pointers) */
 typedef struct {
@@ -1009,8 +1030,9 @@ struct ChVmState {
     uint32_t hasInstanceDefined;
     /* Object.defineProperty fast path (CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY). byValDefine holds
      * CH_PIC_ADD_INLINE entries (CH_BYVAL_CACHE_SIZE, owned by Swift): adding the key to a plain
-     * object of shapeId with default attributes gives shape aux and inline slot `slot`. It is a
-     * separate cache from byValSet because a define does not look at the prototype chain. */
+     * object of shapeId as a data property with the attributes in `pad` (CH_PROP_*) gives shape aux
+     * and inline slot `slot`. It is a separate cache from byValSet because a define does not look at
+     * the prototype chain. */
     ChByValEntry *byValDefine;
     ChDataDescShape dataDescShapes[CH_DATA_DESC_SHAPES];
     /* The JS functions of getters and setters, indexed by the native id in ChAccessorCell
@@ -1026,6 +1048,9 @@ struct ChVmState {
      * (JSVM.collectionShape): inline slot 0 holds the collection id. 0 until JSVM installs them. */
     ChCollCacheEntry *collCache;
     uint32_t collShape;
+    /* Symbol.for results by key (CH_NATIVE_FAST_SYMBOL_FOR), at index ch_byval_pack_key's index &
+     * (CH_SYMFOR_CACHE_SIZE - 1). */
+    ChSymForEntry symForCache[CH_SYMFOR_CACHE_SIZE];
 };
 
 
@@ -1954,7 +1979,23 @@ static inline int ch_ownkey_pack(const uint8_t *cage, uint64_t keyVal, uint64_t 
     if ((kh.flags & CH_FLAG_ASCII) == 0 || kh.extra > 16u) return 0;
     const uint8_t *kp;
     if (kh.kind == CH_CELL_STRING_INLINE) {
+        /* An inline string cell is padded to 8 bytes, so whole-word reads stay in the cell (as in
+         * ch_byval_pack_key). */
         kp = cage + off + sizeof(ChStringInlineCell);
+        const uint32_t n = kh.extra;
+        uint64_t l = 0, h = 0;
+        if (n > 0) {
+            memcpy(&l, kp, 8u);
+            if (n < 8u) l &= (UINT64_C(1) << (n * 8u)) - 1u;
+        }
+        if (n > 8u) {
+            memcpy(&h, kp + 8u, 8u);
+            if (n < 16u) h &= (UINT64_C(1) << ((n - 8u) * 8u)) - 1u;
+        }
+        *lo = l;
+        *hi = h;
+        *len = n;
+        return 1;
     } else if (kh.kind == CH_CELL_STRING_EXT) {
         memcpy(&kp, cage + off + offsetof(ChStringExternalCell, ptr), sizeof(kp));
         if (kp == NULL && kh.extra > 0) return 0;

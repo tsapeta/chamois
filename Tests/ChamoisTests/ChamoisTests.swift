@@ -4325,6 +4325,149 @@ struct ChamoisTests {
         #expect(vm.heap.rawPtr(plain).load(as: ChCellHeader.self).aux == 4)
     }
 
+    @Test("Object.defineProperty adds data properties with any attributes through the C fast path")
+    func definePropertyFastPathAttributes() throws {
+        // The C path repeats what the Swift path did for the same object shape, key, and
+        // descriptor shape: descriptors with some of value, enumerable, configurable, and writable
+        // (missing fields are false). Other descriptors, non-boolean fields, frozen targets, and a
+        // changed Object.prototype take the Swift path.
+        let script = ##"""
+            var out = [];
+            var sym = Symbol.for("dp.test");
+            function desc(o, k) {
+              var d = Object.getOwnPropertyDescriptor(o, k);
+              if (!d) return "none";
+              return (d.writable ? "w" : "-") + (d.enumerable ? "e" : "-") + (d.configurable ? "c" : "-") + ":" + String(d.value === sym ? "sym" : d.value);
+            }
+            function def(o, k, d) { Object.defineProperty(o, k, d); return o; }
+            // One call site, many descriptor kinds; each runs several times so the C path records and then hits.
+            var descs = [
+              function (i) { return { value: sym }; },
+              function (i) { return { value: i, enumerable: true }; },
+              function (i) { return { value: i, writable: true, enumerable: true, configurable: true }; },
+              function (i) { return { enumerable: true }; },
+              function (i) { return { value: i, enumerable: 1 }; },
+              function (i) { return { enumerable: false, value: i, writable: true }; },
+              function (i) { return { value: i, configurable: true, writable: false }; },
+              function (i) { return { get: function () { return "g" + i; }, enumerable: true }; },
+              function (i) { return { value: i, extra: 1 }; },
+              function (i) { return { value: "s" + i, enumerable: "" }; }
+            ];
+            for (var r = 0; r < descs.length; r++) {
+              var line = [];
+              for (var i = 0; i < 4; i++) {
+                var o = def({ type: "View", props: i }, "$$typeof", descs[r](i));
+                line.push(desc(o, "$$typeof") + "/" + Object.keys(o).join(""));
+              }
+              out.push(line.join(","));
+            }
+            // Mixed descriptors through one site on objects with one shape.
+            var mixed = [];
+            for (var i = 0; i < 12; i++) {
+              var o = def({ a: 1 }, "k", descs[i % 3](i));
+              mixed.push(desc(o, "k"));
+            }
+            out.push(mixed.join(","));
+            // Writes, deletes, and strict-mode writes to the non-writable property.
+            var t = def({ type: 1 }, "$$typeof", { value: 5 });
+            t.$$typeof = 6;
+            var delOk = delete t.$$typeof;
+            var strictErr = (function () { "use strict"; try { t.$$typeof = 7; return "no"; } catch (e) { return e.constructor.name; } })();
+            out.push([t.$$typeof, delOk, strictErr, JSON.stringify(t)].join(","));
+            // Then a normal property add on the same shapes.
+            function addX(o) { o.x = 9; return o.x; }
+            out.push([addX(def({ type: 1 }, "$$typeof", { value: 5 })), addX(def({ type: 1 }, "$$typeof", { value: 5, writable: true }))].join(","));
+            // Frozen and non-extensible targets.
+            var errs = [];
+            var fz = Object.freeze({ type: 1 });
+            var ne = Object.preventExtensions({ type: 1 });
+            for (var i = 0; i < 3; i++) {
+              try { def(fz, "$$typeof", { value: 1 }); errs.push("ok"); } catch (e) { errs.push(e.constructor.name); }
+              try { def(ne, "$$typeof", { value: 1 }); errs.push("ok"); } catch (e) { errs.push(e.constructor.name); }
+            }
+            out.push(errs.join(","));
+            // A polluted Object.prototype changes what { value } means.
+            var before = desc(def({ type: 2 }, "$$typeof", { value: 1 }), "$$typeof");
+            Object.prototype.enumerable = true;
+            var during = desc(def({ type: 2 }, "$$typeof", { value: 1 }), "$$typeof");
+            delete Object.prototype.enumerable;
+            var after = desc(def({ type: 2 }, "$$typeof", { value: 1 }), "$$typeof");
+            out.push([before, during, after].join(","));
+            // Many objects, like React toJSON.
+            var sum = 0;
+            for (var i = 0; i < 300; i++) {
+              var inst = { type: "T" + (i % 3), props: { i: i }, children: null };
+              def(inst, "$$typeof", { value: Symbol.for("react.test.json") });
+              sum += inst.props.i + (inst.$$typeof === Symbol.for("react.test.json") ? 1 : 0) + Object.keys(inst).length;
+            }
+            out.push(sum);
+            out.join("|")
+            """##
+        try expectInterpreterScriptMatches(
+            script,
+            expected: ##"---:sym/typeprops,---:sym/typeprops,---:sym/typeprops,---:sym/typeprops|-e-:0/typeprops$$typeof,-e-:1/typeprops$$typeof,-e-:2/typeprops$$typeof,-e-:3/typeprops$$typeof|wec:0/typeprops$$typeof,wec:1/typeprops$$typeof,wec:2/typeprops$$typeof,wec:3/typeprops$$typeof|-e-:undefined/typeprops$$typeof,-e-:undefined/typeprops$$typeof,-e-:undefined/typeprops$$typeof,-e-:undefined/typeprops$$typeof|-e-:0/typeprops$$typeof,-e-:1/typeprops$$typeof,-e-:2/typeprops$$typeof,-e-:3/typeprops$$typeof|w--:0/typeprops,w--:1/typeprops,w--:2/typeprops,w--:3/typeprops|--c:0/typeprops,--c:1/typeprops,--c:2/typeprops,--c:3/typeprops|-e-:undefined/typeprops$$typeof,-e-:undefined/typeprops$$typeof,-e-:undefined/typeprops$$typeof,-e-:undefined/typeprops$$typeof|---:0/typeprops,---:1/typeprops,---:2/typeprops,---:3/typeprops|---:s0/typeprops,---:s1/typeprops,---:s2/typeprops,---:s3/typeprops|---:sym,-e-:1,wec:2,---:sym,-e-:4,wec:5,---:sym,-e-:7,wec:8,---:sym,-e-:10,wec:11|5,false,TypeError,{"type":1}|9,9|TypeError,TypeError,TypeError,TypeError,TypeError,TypeError|---:1,-e-:1,---:1|46050"##,
+            moduleName: "define_prop_attrs"
+        )
+    }
+
+    @Test("Symbol.for and Array.prototype.indexOf with strings match Node through the C fast paths")
+    func symbolForAndStringIndexOfFastPaths() throws {
+        // Symbol.for keeps keys of at most 16 bytes in a C cache that every GC clears. indexOf
+        // compares string search values by contents in C.
+        let script = ##"""
+            var out = [];
+            // Symbol.for through one call site: short, 16-byte, long, empty, non-ASCII, and built keys.
+            var keys = ["a", "react.test.json", "sixteen.bytes.ok", "seventeen.bytes.x", "", "été", "react.element"];
+            var first = keys.map(function (k) { return Symbol.for(k); });
+            var same = [];
+            for (var r = 0; r < 50; r++) {
+              for (var i = 0; i < keys.length; i++) {
+                var built = keys[i].split("").join("");
+                if (Symbol.for(keys[i]) !== first[i] || Symbol.for(built) !== first[i]) same.push(r + ":" + i);
+                var junk = { r: r, s: "x" + r + i, a: [r, i] };
+              }
+            }
+            out.push(same.length === 0 ? "same" : same.join(","));
+            out.push(first.map(function (s) { return Symbol.keyFor(s) + "/" + String(s.description); }).join(","));
+            // Non-string keys go through ToString.
+            out.push([Symbol.for(1) === Symbol.for("1"), Symbol.for() === Symbol.for("undefined"), Symbol.for(null) === Symbol.for("null"),
+              Symbol.for({ toString: function () { return "obj"; } }) === Symbol.for("obj")].join(","));
+            // Different keys with the same cache slot stay different.
+            var many = [];
+            for (var i = 0; i < 64; i++) many.push(Symbol.for("k" + i));
+            var ok = true;
+            for (var r = 0; r < 3; r++) for (var i = 0; i < 64; i++) if (Symbol.for("k" + i) !== many[i]) ok = false;
+            for (var i = 0; i < 64; i++) for (var j = i + 1; j < 64; j++) if (many[i] === many[j]) ok = false;
+            out.push(ok, Symbol("react.test.json") === Symbol.for("react.test.json"));
+            // A replaced Symbol.for is called as is.
+            var orig = Symbol.for;
+            Symbol.for = function (k) { return "mine:" + k; };
+            out.push(Symbol.for("a"));
+            Symbol.for = orig;
+            out.push(Symbol.for("a") === first[0]);
+            // indexOf with strings: inline and built strings, misses, mixed arrays, holes, and fromIndex.
+            var ex = ["children", "key", "ref"];
+            var props = ["style", "children", "onPress", "key", "numberOfLines", "ref", "child", "children2"];
+            var idx = [];
+            for (var r = 0; r < 3; r++) for (var i = 0; i < props.length; i++) idx.push(ex.indexOf(props[i]), ex.indexOf(props[i].split("").join("")));
+            out.push(idx.join(","));
+            var mixed = [1, "1", null, undefined, true, "true", { a: 1 }, "", "long string that is not inline maybe 1234567890"];
+            out.push([mixed.indexOf("1"), mixed.indexOf(1), mixed.indexOf(""), mixed.indexOf("true"), mixed.indexOf(true),
+              mixed.indexOf("long string that is not inline maybe " + "1234567890"), mixed.indexOf("nope"), mixed.indexOf("1", 2)].join(","));
+            var holey = ["a", , "b"];
+            Array.prototype[1] = "b";
+            out.push(holey.indexOf("b"));
+            delete Array.prototype[1];
+            out.push(holey.indexOf("b"), [1.5, 2.5].indexOf("1.5"), ["é", "e"].indexOf("e"), ["é", "e"].indexOf("é"));
+            out.join("|")
+            """##
+        try expectInterpreterScriptMatches(
+            script,
+            expected: ##"same|a/a,react.test.json/react.test.json,sixteen.bytes.ok/sixteen.bytes.ok,seventeen.bytes.x/seventeen.bytes.x,/,été/été,react.element/react.element|true,true,true,true|true|false|mine:a|true|-1,-1,0,0,-1,-1,1,1,-1,-1,2,2,-1,-1,-1,-1,-1,-1,0,0,-1,-1,1,1,-1,-1,2,2,-1,-1,-1,-1,-1,-1,0,0,-1,-1,1,1,-1,-1,2,2,-1,-1,-1,-1|1,0,7,5,4,8,-1,-1|1|2|-1|1|0"##,
+            moduleName: "symbol_for_index_of"
+        )
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

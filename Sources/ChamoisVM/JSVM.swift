@@ -413,6 +413,8 @@ public final class JSVM: GCRootVisitor {
         var protoClean: Bool
     }
     var descriptorFieldAtomsCache: DescriptorFieldAtoms?
+    /// The atom of `JSVM.symPrim`, the internal property of primitive wrapper objects.
+    lazy var symPrimAtom: UInt32 = internAtom(JSVM.symPrim)
     var externalMemoryPressureBytes: Int = 0
     /// Lazy expando objects for `CH_CELL_ARRAY` cells with custom properties, accessors, or sparse huge indices.
     /// Keyed by `arrayPtr.raw`, GC-traced as ephemerons and pruned/re-keyed on GC compaction.
@@ -1103,9 +1105,11 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func visitRoots(isMajor: Bool, _ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void) {
-        // The for-in and Object.keys caches hold raw offsets; a GC drops them instead of updating them.
+        // The for-in, Object.keys, and Symbol.for caches hold raw offsets; a GC drops them instead of
+        // updating them.
         clearForInCache()
         clearObjectKeysCache()
+        clearSymbolForCache()
         // 1. Active call frames & live register stack (can always hold nursery pointers)
         if let topFp = statePtr.pointee.fp {
             var cur = frameStack
@@ -6326,42 +6330,50 @@ public final class JSVM: GCRootVisitor {
     }
 
     /// Fills the Object.defineProperty fast path caches (ChVmState.byValDefine and dataDescShapes)
-    /// after the Swift path defined `key` on `target`, whose shape was `oldShape` before. It records
-    /// only what the C path can repeat with the same result: a new data property with default
-    /// attributes in an inline slot of a plain, extensible object (not a global object and not a
-    /// primitive wrapper, whose shapes have the symPrim property), and a descriptor whose own
-    /// properties are exactly the four data descriptor fields, with a clean Object.prototype.
-    func noteDefineProperty(target: JSValue, key: JSValue, oldShape: UInt32, desc: JSValue) {
+    /// after the Swift path defined `key` (named `keyName`) on `target`, whose shape was `oldShape`
+    /// before. It records only what the C path can repeat with the same result: a new data property
+    /// in an inline slot of a plain, extensible object (not a global object and not a primitive
+    /// wrapper, whose shapes have the symPrim property), and a descriptor whose own properties are
+    /// some of the four data descriptor fields and nothing else, with a clean Object.prototype.
+    func noteDefineProperty(target: JSValue, key: JSValue, keyName: String, oldShape: UInt32, desc: JSValue) {
         guard target.isObject, key.isString, let ptr = target.asPtr, !ptr.isNull, !isAnyRealmGlobalObject(ptr) else { return }
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT, hdr.extra != oldShape,
               (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE)) == 0,
-              shapes.lookupSlot(shapeId: oldShape, atomId: internAtom(JSVM.symPrim)) == nil else { return }
+              shapes.lookupSlot(shapeId: oldShape, atomId: symPrimAtom) == nil else { return }
         let newShape = hdr.extra
-        guard let keyName = readString(key) else { return }
         let atomId = internAtom(keyName)
-        // The default-attribute transition edge from oldShape for the key leads to newShape, so
-        // newShape is oldShape plus that one property.
-        guard shapes.shapes[Int(oldShape)].transitions[atomId] == newShape,
-              let slot = shapes.lookupSlot(shapeId: newShape, atomId: atomId), slot < hdr.aux,
-              shapes.attrs(of: newShape, atomId: atomId) == .defaultData else { return }
+        // The data-property edge from oldShape for the key with these attributes leads to newShape,
+        // so newShape is oldShape plus that one property.
+        let attrs = shapes.attrs(of: newShape, atomId: atomId)
+        guard shapes.existingAdd(from: oldShape, atomId: atomId, inlineCap: hdr.aux, attrs: attrs) == newShape,
+              let slot = shapes.lookupSlot(shapeId: newShape, atomId: atomId), slot < hdr.aux else { return }
         var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
         guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, oldShape) != 0 else { return }
         let ke = (statePtr.pointee.picEpoch << 8) | (CH_PIC_ADD_INLINE & 0xff)
         byValDefineBuf[Int(cIdx)] = ChByValEntry(
-            keyLo: lo, keyHi: hi, shapeId: oldShape, aux: newShape, slot: UInt32(slot), kindEpoch: ke, keyLen: len, pad: 0
+            keyLo: lo, keyHi: hi, shapeId: oldShape, aux: newShape, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
+            pad: UInt32(attrs.rawValue)
         )
 
         guard desc.isObject, let dp = desc.asPtr, !dp.isNull, descriptorFieldsFast(desc) != nil else { return }
         let dc = heap.rawPtr(dp).load(as: ChObjectCell.self)
         let dShape = dc.header.extra
-        guard UInt32(dc.header.kind) == CH_CELL_OBJECT, dShape != 0, shapes.propCount(of: dShape) == 4 else { return }
+        guard UInt32(dc.header.kind) == CH_CELL_OBJECT, dShape != 0 else { return }
         let atoms = descriptorFieldAtoms
         var slots: [UInt8] = []
+        var present = 0
         for a in [atoms.value, atoms.enumerable, atoms.configurable, atoms.writable] {
-            guard let s = shapes.lookupSlot(shapeId: dShape, atomId: a), s < 255, shapes.attrs(of: dShape, atomId: a) == .defaultData else { return }
+            guard let s = shapes.lookupSlot(shapeId: dShape, atomId: a) else {
+                slots.append(UInt8(CH_DATA_DESC_ABSENT))
+                continue
+            }
+            guard s < UInt16(CH_DATA_DESC_ABSENT), shapes.attrs(of: dShape, atomId: a) == .defaultData else { return }
             slots.append(UInt8(s))
+            present += 1
         }
+        // propCount also counts deleted slots, so this also rules out any other property.
+        guard present > 0, present == Int(shapes.propCount(of: dShape)) else { return }
         withUnsafeMutablePointer(to: &statePtr.pointee.dataDescShapes) { tuplePtr in
             tuplePtr.withMemoryRebound(to: ChDataDescShape.self, capacity: Int(CH_DATA_DESC_SHAPES)) { entries in
                 let n = Int(CH_DATA_DESC_SHAPES)
