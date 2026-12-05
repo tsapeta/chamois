@@ -1467,6 +1467,8 @@ public final class JSVM: GCRootVisitor {
         }
 
         let atomMap = module.atoms.map { internAtom($0) }
+        let doneLocalAtom = module.atoms.firstIndex(of: "done").map { UInt32($0) } ?? UInt32.max
+        let valueLocalAtom = module.atoms.firstIndex(of: "value").map { UInt32($0) } ?? UInt32.max
         var codeBufs: [UnsafeMutableBufferPointer<UInt32>] = []
         var constBufs: [UnsafeMutableBufferPointer<Double>] = []
         var icBufs: [UnsafeMutableBufferPointer<ChPic4>] = []
@@ -1498,7 +1500,7 @@ public final class JSVM: GCRootVisitor {
                 pc += 1
             }
             // Interpreter superinstructions: rewrites only this private copy (AOT compiles `fn.code`).
-            chamois_interp_fuse(codeBuf.baseAddress!, UInt32(fn.code.count))
+            chamois_interp_fuse(codeBuf.baseAddress!, UInt32(fn.code.count), doneLocalAtom, valueLocalAtom)
             codeBufs.append(codeBuf)
 
             let constCount = max(fn.consts.count, 1)

@@ -3528,6 +3528,76 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: #"55500|0|1|RangeErrorset0RangeErrorset1RangeErrorset2|6|12|30|0|10|20|boxed|string|42|42|42|rebound|rebound|rebound|true|noset|8|12|staticE|staticD|12|staticE|staticD|12|staticE|staticD|1,1|79800"#, moduleName: "accessor_frames")
     }
 
+    @Test("for-of and array destructuring steps match AOT, Node, and GC stress")
+    func iteratorStepSuperinstructionsMatchNode() throws {
+        // The interpreter fuses the iterator step that the compiler emits for for-of and array
+        // destructuring (CH_XOP_ITER_STEP*), with no result object for array iterators; every other
+        // iterator, a patched next(), holes, and arrays that change while iterated keep their behavior.
+        let script = #"""
+            (function () {
+              const out = [];
+              const arr = [1, 2.5, "s", null, undefined, { k: 1 }, -0, NaN, 2 ** 40];
+              const dbl = [0.5, 1.5, -0, NaN, 1e300];
+              let s = "";
+              for (let i = 0; i < 300; i++) { for (const x of arr) if (i === 0) s += String(x) + ","; for (const d of dbl) if (i === 0) s += Object.is(d, -0) + ":" + d + ","; }
+              out.push(s);
+              // Destructuring: declarations, assignments, defaults, holes, rest, nesting.
+              let t = 0;
+              for (let i = 0; i < 300; i++) {
+                const [a, b] = arr; const [, , c = "dflt", ...rest] = [1, 2];
+                let p, q; [p, q] = dbl;
+                const [[n1], [n2, n3 = 9]] = [[i], [2]];
+                t += a + (b > 2 ? 1 : 0) + (c === "dflt" ? 1 : 0) + rest.length + (Object.is(q, 1.5) ? 1 : 0) + n1 + n2 + n3;
+              }
+              out.push(t);
+              // Arrays that change while iterated: push, shrink, holes, and a patched iterator.
+              const grow = [1, 2, 3]; let g = 0;
+              for (const x of grow) { g += x; if (grow.length < 6) grow.push(x * 10); }
+              out.push(g, grow.join());
+              const shrink = [1, 2, 3, 4, 5]; let h = "";
+              for (const x of shrink) { h += x; shrink.length = 3; }
+              out.push(h);
+              const holes = [1, , 3]; let hs = "";
+              for (const x of holes) hs += String(x);
+              Array.prototype[1] = "P";
+              for (const x of holes) hs += String(x);
+              delete Array.prototype[1];
+              out.push(hs);
+              // break, continue, return, throw inside for-of (iterator close), labeled loops.
+              let bc = 0;
+              outer: for (const x of [1, 2, 3, 4]) { for (const y of [10, 20, 30]) { if (y === 20) continue; if (x === 3) continue outer; if (x === 4) break outer; bc += x * y; } }
+              out.push(bc);
+              function firstBig(a) { for (const x of a) if (x > 2) return x; return -1; }
+              out.push(firstBig([1, 2, 5, 7]), firstBig([]));
+              try { for (const x of [1, 2]) { if (x === 2) throw new Error("e" + x); } } catch (e) { out.push(e.message); }
+              // Iterator protocol changes: custom next on the array iterator prototype, Symbol.iterator override.
+              const ArrayIterProto = Object.getPrototypeOf([][Symbol.iterator]());
+              const origNext = ArrayIterProto.next;
+              let calls = 0;
+              ArrayIterProto.next = function () { calls++; return origNext.call(this); };
+              let sum = 0; for (const x of [1, 2, 3]) sum += x;
+              const [d1, d2] = [7, 8];
+              ArrayIterProto.next = origNext;
+              out.push(sum, calls, d1 + d2);
+              const custom = [1, 2, 3]; custom[Symbol.iterator] = function* () { yield "a"; yield "b"; };
+              let cs = ""; for (const x of custom) cs += x; const [e1] = custom; out.push(cs, e1);
+              // Strings, Maps, Sets, typed arrays, keys/entries iterators, and arguments.
+              let str = ""; for (const ch of "héllo") str += ch + "."; out.push(str);
+              let mp = ""; for (const [k, v] of new Map([["a", 1], ["b", 2]])) mp += k + v; out.push(mp);
+              let ta = 0; for (const x of new Int32Array([5, 6])) ta += x; out.push(ta);
+              let ks = ""; for (const k of ["x", "y"].keys()) ks += k; for (const [k, v] of ["x", "y"].entries()) ks += k + v; out.push(ks);
+              (function () { let as = 0; for (const a of arguments) as += a; out.push(as); })(1, 2, 3);
+              // Closures capture a fresh binding each iteration.
+              const fns = []; for (const x of [1, 2, 3]) fns.push(() => x); out.push(fns.map(f => f()).join());
+              // Large arrays of objects (GC during the loop).
+              const objs = []; for (let i = 0; i < 2000; i++) objs.push({ i });
+              let os = 0; for (const o of objs) { os += o.i; const tmp = [o, { o }]; os += tmp.length; } out.push(os);
+              return out.join("|");
+            })()
+            """#
+        try expectInterpreterScriptMatches(script, expected: #"1,2.5,s,null,undefined,[object Object],0,NaN,1099511627776,false:0.5,false:1.5,true:0,false:NaN,false:1e+300,|49350|66|1,2,3,10,20,30|123|1undefined31P3|120|5|-1|e2|6|6|15|ab|a|h.é.l.l.o.|a1b2|11|010x1y|6|1,2,3|2003000"#, moduleName: "iter_step")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

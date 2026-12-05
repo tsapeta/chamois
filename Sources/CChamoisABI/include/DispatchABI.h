@@ -1028,8 +1028,10 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
  * pairs it replaces the opcode byte of the first instruction with an interpreter-only fused opcode
  * (value >= CH_OP_COUNT). Operand fields and the second instruction stay unchanged, so jump targets
  * and code layout are preserved. Canonical bytecode (BytecodeModule) and AOT input never contain
- * fused opcodes. Opcodes it does not know are left unchanged. */
-void chamois_interp_fuse(uint32_t *code, uint32_t codeLen);
+ * fused opcodes. Opcodes it does not know are left unchanged. doneAtom and valueAtom are the
+ * module-local atom ids of `done` and `value` (UINT32_MAX when the module has none), for the
+ * iterator-step superinstructions. */
+void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom);
 
 /* Direct host -> JS call for embedders such as the JSI adapter. It runs the same steps as
  * JSVM.callLocked for a plain closure in the active realm, without the C -> Swift -> C round trip.

@@ -631,6 +631,76 @@ static int ch_interp_array_iter_next(ChVmState *vm, uint64_t iterVal, uint64_t *
     return 1;
 }
 
+/* The fused iterator step (L_x_iter_step): `helper(iter, next)` when helper is __ch_iter_step and
+ * next is %ArrayIteratorPrototype%.next, on an iterator that ch_interp_array_iter_next accepts. It
+ * makes the same iterator update without the { value, done } object, and returns 1 when the
+ * iterator is done, 0 with *outVal set for a value, or -1, with nothing changed, for every case that
+ * the canonical path must run. No allocation, so it also runs under gcStress. */
+static __attribute__((noinline)) int ch_interp_array_iter_step(ChVmState *vm, uint64_t helper, uint64_t iterVal, uint64_t next, uint64_t *outVal) {
+    if (vm->hasFuelLimit != 0 || vm->arrayIterShape == 0 || !ch_is_object(helper) || !ch_is_object(next) ||
+        !ch_is_object(iterVal)) {
+        return -1;
+    }
+    uint8_t *cage = vm->cageBase;
+    const uint32_t hOff = ch_as_ptr(helper), nOff = ch_as_ptr(next), itOff = ch_as_ptr(iterVal);
+    if (hOff == 0 || nOff == 0 || itOff == 0) return -1;
+    ChCellHeader hh, nh, ih;
+    memcpy(&hh, cage + hOff, sizeof(hh));
+    memcpy(&nh, cage + nOff, sizeof(nh));
+    if (hh.kind != CH_CELL_NATIVE_FN || (hh.flags & CH_FLAG_JSI_HOST_FN) != 0 || hh.aux != CH_NATIVE_FAST_ITER_STEP ||
+        nh.kind != CH_CELL_NATIVE_FN || (nh.flags & CH_FLAG_JSI_HOST_FN) != 0 || nh.aux != CH_NATIVE_FAST_ARRAY_ITER_NEXT) {
+        return -1;
+    }
+    memcpy(&ih, cage + itOff, sizeof(ih));
+    if (ih.kind != CH_CELL_OBJECT || ih.extra != vm->arrayIterShape || ih.aux < 3u) return -1;
+    uint32_t it[3];
+    memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
+    if ((it[1] & CH_STAG_MASK) != CH_STAG_SMI || (it[1] & 0x80000000u) != 0 ||
+        (it[2] & CH_STAG_MASK) != CH_STAG_SMI || (it[2] >> 3) > 1u) {
+        return -1;
+    }
+    if (it[0] == CH_SV_UNDEFINED) return 1;
+    if ((it[0] & CH_STAG_MASK) != CH_STAG_OBJECT) return -1;
+    const uint32_t tOff = it[0] & ~CH_STAG_MASK;
+    if (tOff == 0) return -1;
+    ChArrayCell ac;
+    memcpy(&ac, cage + tOff, sizeof(ac));
+    if (ac.header.kind != CH_CELL_ARRAY) return -1;
+    const uint32_t index = it[1] >> 3;
+    if (index >= ac.header.extra) {
+        const uint32_t undef = CH_SV_UNDEFINED;
+        memcpy(cage + itOff + sizeof(ChObjectCell), &undef, 4);
+        return 1;
+    }
+    if (index >= 268435455u) return -1;
+    uint64_t v;
+    if ((it[2] >> 3) == 0) {
+        v = ch_f64_to_u64_nonan((double)index);
+    } else {
+        if (ac.storage == 0) return -1;
+        if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+            uint32_t dlen;
+            memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
+            if (index >= dlen) return -1;
+            double d;
+            memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)index * 8u, 8);
+            v = ch_f64_to_u64(d);
+        } else {
+            uint32_t slen;
+            memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+            if (index >= slen) return -1;
+            uint32_t sv;
+            memcpy(&sv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)index * 4u, 4);
+            if (sv == CH_SV_EMPTY) return -1;
+            v = ch_unpack_sv(cage, sv);
+        }
+    }
+    const uint32_t nextIdx = ((index + 1u) << 3) | CH_STAG_SMI;
+    memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &nextIdx, 4);
+    *outVal = v;
+    return 0;
+}
+
 /* Interpreter-only __ch_get_iter(array) for a CH_CELL_ARRAY with no own named properties whose
  * prototype is the main realm's pristine Array.prototype with @@iterator still equal to
  * %Array.prototype.values%: builds the values iterator as JSVM.createArrayIterator does, in one
@@ -2368,6 +2438,19 @@ enum {
     CH_XOP_TYPEOF_IS_JMP,
     /* NEW_CLOSURE a + the SET_CL_UPVAL a, ... instructions that directly follow it. */
     CH_XOP_NEW_CLOSURE_UPVALS,
+    /* An iterator step as the compiler emits it (see L_x_iter_step), at its CALL:
+     *   CALL s, c, 2; GET_PROP d, s, "done"; then
+     *   JMP_TRUE d; GET_PROP e, s, "value"                       (ITER_STEP: for-of)
+     *   JMP_TRUE d; LOAD_IMM y, k; GET_PROP e, s, "value"        (ITER_STEP_IMM: assignment destructuring)
+     *   NOT x, d; JMP_FALSE x; LOAD_IMM y, k; GET_PROP e, s, "value"  (ITER_STEP_NOT: declarations) */
+    CH_XOP_ITER_STEP,
+    CH_XOP_ITER_STEP_IMM,
+    CH_XOP_ITER_STEP_NOT,
+    /* The MOVEs into the argument registers right before such a fused CALL, at the first MOVE:
+     *   MOVE c, h; MOVE c+1, it; MOVE c+2, nx    (ITER_MOVE3)
+     *   MOVE c+1, it; MOVE c+2, nx               (ITER_MOVE2) */
+    CH_XOP_ITER_MOVE3,
+    CH_XOP_ITER_MOVE2,
     CH_XOP_COUNT
 };
 _Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
@@ -2844,6 +2927,11 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_TYPEOF_IS] = &&L_x_typeof_is,
         [CH_XOP_TYPEOF_IS_JMP] = &&L_x_typeof_is,
         [CH_XOP_NEW_CLOSURE_UPVALS] = &&L_x_new_closure_upvals,
+        [CH_XOP_ITER_STEP] = &&L_x_iter_step,
+        [CH_XOP_ITER_STEP_IMM] = &&L_x_iter_step,
+        [CH_XOP_ITER_STEP_NOT] = &&L_x_iter_step,
+        [CH_XOP_ITER_MOVE3] = &&L_x_iter_moves,
+        [CH_XOP_ITER_MOVE2] = &&L_x_iter_moves,
     };
 
     uint32_t w;
@@ -4655,6 +4743,63 @@ CH_FUSED_K_CMP_JF(L_x_kc_strict_neq_jf, CH_K_CONST, !=)
  * When an item cannot take this path, nothing of that item is done yet: `w` is its producer word and
  * `ip` points at its SET_PROP. The handler then jumps to the canonical producer handler, which
  * dispatches the canonical SET_PROP. */
+/* Iterator step (CH_XOP_ITER_STEP*; chamois_interp_fuse checks the words, see the enum): when
+ * ch_interp_array_iter_step takes `regs[c](regs[c+1], regs[c+2])`, it runs the CALL and the
+ * instructions after it without the { value, done } object. s, which only the two GET_PROPs read,
+ * gets undefined. Otherwise the canonical CALL runs. */
+L_x_iter_moves: {
+    /* The MOVEs (CH_XOP_ITER_MOVE3 / MOVE2), then the fused CALL after them without a dispatch. */
+    regs[A_OF(w)] = regs[B_OF(w)];
+    if (OP_OF(w) == CH_XOP_ITER_MOVE3) {
+        const uint32_t w1 = *ip++;
+        regs[A_OF(w1)] = regs[B_OF(w1)];
+    }
+    const uint32_t wm = *ip++;
+    regs[A_OF(wm)] = regs[B_OF(wm)];
+    w = *ip++;
+    goto L_x_iter_step;
+}
+
+L_x_iter_step: {
+    {
+        const uint32_t c = B_OF(w);
+        uint64_t v;
+        const int r = ch_interp_array_iter_step(vm, regs[c], regs[c + 1u], regs[c + 2u], &v);
+        if (__builtin_expect(r >= 0, 1)) {
+            const uint32_t op = OP_OF(w);
+            const uint32_t wd = ip[0];
+            regs[A_OF(w)] = CH_ETAG_UNDEFINED;
+            regs[A_OF(wd)] = r != 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            if (op == CH_XOP_ITER_STEP_NOT) {
+                const uint32_t wn = ip[2], wj = ip[3];
+                regs[A_OF(wn)] = r != 0 ? CH_ETAG_FALSE : CH_ETAG_TRUE;
+                if (r != 0) {
+                    ip = ip + 4 + SBX_OF(wj);
+                    DISPATCH();
+                }
+                ip += 4;
+            } else {
+                const uint32_t wj = ip[2];
+                if (r != 0) {
+                    ip = ip + 3 + SBX_OF(wj);
+                    DISPATCH();
+                }
+                ip += 3;
+            }
+            if (op != CH_XOP_ITER_STEP) {
+                const uint32_t wi = ip[0];
+                const uint32_t k = B_OF(wi);
+                regs[A_OF(wi)] = k == 1 ? CH_ETAG_NULL : k == 2 ? CH_ETAG_FALSE : k == 3 ? CH_ETAG_TRUE : k == 4 ? CH_ETAG_EMPTY : CH_ETAG_UNDEFINED;
+                ip++;
+            }
+            regs[A_OF(ip[0])] = v;
+            ip += 2;
+            DISPATCH();
+        }
+    }
+    goto L_call;
+}
+
 /* Closure creation (CH_XOP_NEW_CLOSURE_UPVALS): allocates the closure as NEW_CLOSURE does, then runs
  * the SET_CL_UPVAL instructions on it that follow. The closure is new in the nursery and nothing here
  * can collect, so the upvalue stores need no write barrier. A value that needs a heap box stops the
@@ -4897,7 +5042,44 @@ static inline uint32_t ch_interp_insn_words(uint32_t op) {
     }
 }
 
-void chamois_interp_fuse(uint32_t *code, uint32_t codeLen) {
+/* The fused opcode (CH_XOP_ITER_STEP*) for the iterator step whose CALL is at pc, or 0. *end gets the
+ * first word after the step's last instruction. See the enum for the instruction forms. */
+static uint32_t ch_fuse_iter_step(const uint32_t *code, uint32_t codeLen, uint32_t pc, uint32_t doneAtom, uint32_t valueAtom, uint32_t *end) {
+    if (doneAtom == UINT32_MAX || valueAtom == UINT32_MAX || pc + 7u > codeLen) return 0;
+    const uint32_t w1 = code[pc], w2 = code[pc + 1];
+    if (OP_OF(w1) != CH_OP_CALL || C_OF(w1) != 2u || B_OF(w1) > 252u || OP_OF(w2) != CH_OP_GET_PROP) return 0;
+    /* w2 reads `done` of the call result s into d. */
+    const uint32_t sReg = A_OF(w1), d = A_OF(w2);
+    if (B_OF(w2) != sReg || d == sReg || (code[pc + 2] & 0xffffu) != doneAtom) return 0;
+    const uint32_t w3 = code[pc + 3];
+    uint32_t q; /* index of the LOAD_IMM or value GET_PROP after the jump */
+    uint32_t kind;
+    if (OP_OF(w3) == CH_OP_JMP_TRUE && A_OF(w3) == d) {
+        q = pc + 4u;
+        kind = CH_XOP_ITER_STEP;
+    } else if (OP_OF(w3) == CH_OP_NOT && B_OF(w3) == d && A_OF(w3) != sReg &&
+               OP_OF(code[pc + 4]) == CH_OP_JMP_FALSE && A_OF(code[pc + 4]) == A_OF(w3)) {
+        q = pc + 5u;
+        kind = CH_XOP_ITER_STEP_NOT;
+    } else {
+        return 0;
+    }
+    const uint32_t wq = code[q];
+    if (OP_OF(wq) == CH_OP_LOAD_IMM && A_OF(wq) != sReg && B_OF(wq) <= 4u) {
+        if (kind == CH_XOP_ITER_STEP) kind = CH_XOP_ITER_STEP_IMM;
+        q++;
+    } else if (kind == CH_XOP_ITER_STEP_NOT) {
+        return 0;
+    }
+    if (q + 2u > codeLen || OP_OF(code[q]) != CH_OP_GET_PROP || B_OF(code[q]) != sReg ||
+        (code[q + 1] & 0xffffu) != valueAtom) {
+        return 0;
+    }
+    *end = q + 2u;
+    return kind;
+}
+
+void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom) {
     uint32_t pc = 0;
     while (pc < codeLen) {
         const uint32_t w1 = code[pc];
@@ -4999,6 +5181,28 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen) {
                     }
                     default:
                         break;
+                }
+            }
+        } else if (op1 == CH_OP_CALL && op2 == CH_OP_GET_PROP) {
+            fused = ch_fuse_iter_step(code, codeLen, pc, doneAtom, valueAtom, &fusedEnd);
+        } else if (op1 == CH_OP_MOVE && op2 == CH_OP_MOVE && A_OF(w2) == A_OF(w1) + 1u) {
+            /* The argument MOVEs of a fused iterator step (see CH_XOP_ITER_MOVE3): the CALL gets its
+             * own fused opcode here as well, since the MOVE handler jumps straight to it. */
+            const uint32_t a = A_OF(w1);
+            uint32_t callPc = pc + 2u, c = a - 1u, k = CH_XOP_ITER_MOVE2;
+            if (pc + 3u < codeLen && OP_OF(code[pc + 2]) == CH_OP_MOVE && A_OF(code[pc + 2]) == a + 2u) {
+                callPc = pc + 3u;
+                c = a;
+                k = CH_XOP_ITER_MOVE3;
+            }
+            if (callPc < codeLen && a >= 1u && OP_OF(code[callPc]) == CH_OP_CALL && B_OF(code[callPc]) == c &&
+                (k == CH_XOP_ITER_MOVE3 || A_OF(w2) == c + 2u)) {
+                uint32_t end = 0;
+                const uint32_t stepOp = ch_fuse_iter_step(code, codeLen, callPc, doneAtom, valueAtom, &end);
+                if (stepOp != 0) {
+                    code[callPc] = (code[callPc] & ~0xffu) | stepOp;
+                    fused = k;
+                    fusedEnd = end;
                 }
             }
         } else if (op1 == CH_OP_GET_PROP && op2 == CH_OP_GET_PROP) {
