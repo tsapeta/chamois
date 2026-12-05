@@ -781,7 +781,18 @@ typedef struct {
     uint8_t closureFlags;
     uint8_t pad0; /* CH_FUNC_FLAG_* */
     uint16_t pad1; /* realmId */
+    /* Inline slots of the objects that `new` makes when this function is new.target; 0 means
+     * CH_CTOR_INLINE_DEFAULT. JSVM.noteConstructorOverflow raises it (a multiple of 4, at most
+     * CH_CTOR_INLINE_MAX) when the constructor adds a property past the inline slots of `this`. */
+    uint16_t ctorInlineCap;
 } ChFuncMeta;
+
+#define CH_CTOR_INLINE_DEFAULT 8u
+#define CH_CTOR_INLINE_MAX     64u
+
+static inline uint32_t ch_ctor_inline_cap(const ChFuncMeta *fm) {
+    return fm->ctorInlineCap > CH_CTOR_INLINE_DEFAULT ? (uint32_t)fm->ctorInlineCap : CH_CTOR_INLINE_DEFAULT;
+}
 
 typedef struct {
     uint32_t catchPc;

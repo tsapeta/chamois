@@ -4268,6 +4268,63 @@ struct ChamoisTests {
         )
     }
 
+    @Test("Constructors that add many properties give later objects enough inline slots")
+    func constructorsSizeInlineSlotsFromEarlierObjects() throws {
+        // `new F()` starts with 8 inline slots. When the constructor adds a property past them, later
+        // objects from F get enough inline slots for that property (a multiple of 4, at most 64).
+        let script = ##"""
+            var out = [];
+            function Fiber(tag, key) {
+              this.tag = tag; this.key = key; this.elementType = null; this.type = null; this.stateNode = null;
+              this.return = null; this.child = null; this.sibling = null; this.index = 0; this.ref = null;
+              this.pendingProps = tag * 2; this.memoizedProps = null; this.updateQueue = null; this.memoizedState = null;
+              this.dependencies = null; this.mode = 1; this.flags = 0; this.subtreeFlags = 0; this.deletions = null;
+              this.lanes = 0; this.childLanes = 0; this.alternate = "alt" + tag;
+            }
+            function readLast(f) { return f.alternate + ":" + f.pendingProps + ":" + f.childLanes; }
+            function bump(f) { f.lanes = f.lanes + 1; f.alternate = f.alternate + "!"; return f.lanes; }
+            var fibers = [];
+            for (var i = 0; i < 5; i++) fibers.push(new Fiber(i, "k" + i));
+            out.push(fibers.map(readLast).join(","));
+            out.push(fibers.map(bump).join(","), fibers.map(readLast).join(","));
+            out.push(Object.keys(fibers[0]).length + "," + Object.keys(fibers[4]).join("").length);
+            // Conditional fields: later objects add fewer or more fields than the first one.
+            function Cond(n) { for (var j = 0; j < n; j++) this["p" + j] = j; this.last = n; }
+            var conds = [new Cond(12), new Cond(3), new Cond(20), new Cond(12)];
+            function last(o) { return o.last; }
+            out.push(conds.map(last).join(","), conds.map(function (o) { return o.p11; }).join(","), JSON.stringify(conds[1]));
+            // Class fields (define semantics), a derived class, and Reflect.construct with another new.target.
+            class Base { a = 1; b = 2; c = 3; d = 4; e = 5; f = 6; g = 7; h = 8; i = 9; j = 10; }
+            class Derived extends Base { k = 11; l = 12; constructor() { super(); this.m = 13; } }
+            var bs = [new Base(), new Base(), new Derived(), new Derived()];
+            function getJ(o) { return o.j; }
+            out.push(bs.map(getJ).join(","), bs.map(function (o) { return o.l + ":" + o.m; }).join(","));
+            function Plain() { this.x = 1; this.y = 2; this.z = 3; this.w = 4; this.v = 5; this.u = 6; this.t = 7; this.s = 8; this.r = 9; this.q = 10; }
+            var rc = [Reflect.construct(Plain, []), Reflect.construct(Plain, []), Reflect.construct(Plain, [], Fiber)];
+            out.push(rc.map(function (o) { return o.q + ":" + (o instanceof Fiber); }).join(","));
+            // A constructor that returns another object.
+            function Other() { this.a1 = 1; this.a2 = 2; this.a3 = 3; this.a4 = 4; this.a5 = 5; this.a6 = 6; this.a7 = 7; this.a8 = 8; this.a9 = 9; return { r: 1 }; }
+            out.push(JSON.stringify(new Other()) + JSON.stringify(new Other()));
+            out.join("|")
+            """##
+        try expectInterpreterScriptMatches(
+            script,
+            expected: ##"alt0:0:0,alt1:2:0,alt2:4:0,alt3:6:0,alt4:8:0|1,1,1,1,1|alt0!:0:0,alt1!:2:0,alt2!:4:0,alt3!:6:0,alt4!:8:0|22,171|12,3,20,12|11,,11,11|{"p0":0,"p1":1,"p2":2,"last":3}|10,10,10,10|undefined:undefined,undefined:undefined,12:13,12:13|10:false,10:false,10:true|{"r":1}{"r":1}"##,
+            moduleName: "ctor_inline_cap"
+        )
+
+        // Fiber adds 22 properties: the first object overflows, later ones keep all 22 inline.
+        let vm = JSVM()
+        _ = try vm.evaluate(script)
+        for expr in ["new Fiber(9, 'k')", "Reflect.construct(Fiber, [9, 'k'])"] {
+            let obj = try vm.evaluate(expr)
+            let ptr = try #require(obj.asPtr)
+            #expect(vm.heap.rawPtr(ptr).load(as: ChCellHeader.self).aux >= 22)
+        }
+        let plain = try #require(try vm.evaluate("({})").asPtr)
+        #expect(vm.heap.rawPtr(plain).load(as: ChCellHeader.self).aux == 4)
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

@@ -1640,7 +1640,8 @@ public final class JSVM: GCRootVisitor {
                 numIcs: fn.numICs,
                 closureFlags: cFlags,
                 pad0: fFlags,
-                pad1: UInt16(activeRealmId)
+                pad1: UInt16(activeRealmId),
+                ctorInlineCap: 0
             )
         }
         statePtr.pointee.numFuncs = UInt32(funcCount)
@@ -3872,6 +3873,30 @@ public final class JSVM: GCRootVisitor {
         return readString(.string(HeapPtr32(unchecked: sym.descOff)))
     }
 
+    /// The inline capacity for an object that `new` makes with `newTarget` (ChFuncMeta.ctorInlineCap).
+    func constructorInlineCap(_ newTarget: JSValue) -> UInt16 {
+        guard newTarget.isClosure, let p = newTarget.asPtr, !p.isNull else { return UInt16(CH_CTOR_INLINE_DEFAULT) }
+        let fnId = Int(heap.rawPtr(p).load(as: ChCellHeader.self).extra)
+        guard fnId < funcCount else { return UInt16(CH_CTOR_INLINE_DEFAULT) }
+        return UInt16(ch_ctor_inline_cap(funcMetaPtr.advanced(by: fnId)))
+    }
+
+    /// Called when a property add puts `slot` of `obj` in the overflow array. When the current frame
+    /// is the constructor that made `obj`, later objects from that new.target get enough inline
+    /// slots for it, so their property adds and reads stay on the inline PIC paths.
+    @inline(never)
+    func noteConstructorOverflow(_ obj: JSValue, slot: UInt16) {
+        guard let fp = statePtr.pointee.fp, fp.pointee.thisVal == obj.raw else { return }
+        let nt = JSValue(raw: fp.pointee.newTarget)
+        guard nt.isClosure, let p = nt.asPtr, !p.isNull else { return }
+        let fnId = Int(heap.rawPtr(p).load(as: ChCellHeader.self).extra)
+        guard fnId < funcCount else { return }
+        let want = UInt16(min((Int(slot) + 4) & ~3, Int(CH_CTOR_INLINE_MAX)))
+        if want > funcMetaPtr[fnId].ctorInlineCap {
+            funcMetaPtr[fnId].ctorInlineCap = want
+        }
+    }
+
     @inline(__always)
     func isCurrentFrameStrict() -> Bool {
         guard let fp = statePtr.pointee.fp else { return false }
@@ -5419,6 +5444,7 @@ public final class JSVM: GCRootVisitor {
             }
             if isNewProp {
                 raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = targetShape
+                noteConstructorOverflow(tempRoot(at: objIdx), slot: slot)
             } else if let ic {
                 recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_OWN_OVERFLOW, slot: UInt32(ovfIdx), aux: 0)
             }
@@ -5716,6 +5742,9 @@ public final class JSVM: GCRootVisitor {
         hdr = raw.load(as: ChCellHeader.self)
         if targetShape != oldShape {
             raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = targetShape
+            if !existed && slot >= hdr.aux {
+                noteConstructorOverflow(tempRoot(at: objIdx), slot: slot)
+            }
             if existed && !attrs.contains(.writable) {
                 invalidatePICs()
             } else if !existed, let ic, slot < hdr.aux, attrs == .defaultData {
@@ -8495,7 +8524,7 @@ public final class JSVM: GCRootVisitor {
                     }
                 }
             }
-            let instancePtr = try allocObjectCell(inlineCap: 8, proto: protoPtr)
+            let instancePtr = try allocObjectCell(inlineCap: constructorInlineCap(tempRoot(at: ntIdx)), proto: protoPtr)
             let instIdx = pushTempRoot(.object(instancePtr))
 
             let argVals = argRoots.map { tempRoot(at: $0) }

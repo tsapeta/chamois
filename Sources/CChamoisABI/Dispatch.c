@@ -2985,27 +2985,26 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
     const uint32_t calleeRegs = cfm->numRegs;
     if (nxt >= vm->frameEnd || newRegs + calleeRegs > vm->regEnd) return NULL;
 
-    const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + 8u * 4u + 7u) & ~7u);
+    /* The callee is new.target here; its hint is even (8 or a multiple of 4). */
+    const uint32_t cap = ch_ctor_inline_cap(cfm);
+    const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
     uint32_t objOff = vm->nurseryPtr;
     if (derived) {
         objOff = 0;
     } else if (__builtin_expect(vm->gcStress == 0 && objOff + objSize <= vm->nurseryEnd, 1)) {
         /* Nursery bump allocation: no GC, so nothing moves before the frame roots the object. */
         vm->nurseryPtr = objOff + objSize;
-        ChObjectCell oc = { { CH_CELL_OBJECT, 0, 8u, 0 }, 0, cl.env };
+        ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, cl.env };
         memcpy(cage + objOff, &oc, sizeof(oc));
         const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
         uint8_t *slots = cage + objOff + sizeof(ChObjectCell);
-        memcpy(slots, &undef2, 8);
-        memcpy(slots + 8u, &undef2, 8);
-        memcpy(slots + 16u, &undef2, 8);
-        memcpy(slots + 24u, &undef2, 8);
+        for (uint32_t i = 0; i < cap; i += 2u) memcpy(slots + (size_t)i * 4u, &undef2, 8);
     } else {
         /* Swift allocation (a full nursery, or gcStress). It can run a GC, which moves F and
          * F.prototype, so read them again from the register (a GC root), then set the proto. */
         ch_sync_before_slow(vm, fp, ip);
         uint64_t objVal = CH_ETAG_UNDEFINED;
-        if (vm->ops.newObject(vm, 8u, &objVal) != CH_DISPATCH_OK) return NULL;
+        if (vm->ops.newObject(vm, cap, &objVal) != CH_DISPATCH_OK) return NULL;
         cage = vm->cageBase;
         objOff = ch_as_ptr(objVal);
         callee = regs[calleeReg];
@@ -3064,7 +3063,8 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
     if (fp + 1 >= vm->frameEnd || base >= vm->regEnd) return NULL;
 
-    const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + 8u * 4u + 7u) & ~7u);
+    const uint32_t objCap = nt.header.extra < vm->numFuncs ? ch_ctor_inline_cap(&vm->funcs[nt.header.extra]) : CH_CTOR_INLINE_DEFAULT;
+    const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)objCap * 4u + 7u) & ~7u);
     uint32_t objOff = vm->nurseryPtr;
     if (derived) {
         /* A derived class constructor: no object; super() in its code makes one. */
@@ -3072,20 +3072,17 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     } else if (__builtin_expect(vm->gcStress == 0 && objOff + objSize <= vm->nurseryEnd, 1)) {
         /* Nursery bump allocation: no GC, so nothing moves before the frame roots the object. */
         vm->nurseryPtr = objOff + objSize;
-        ChObjectCell oc = { { CH_CELL_OBJECT, 0, 8u, 0 }, 0, nt.env };
+        ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)objCap, 0 }, 0, nt.env };
         memcpy(cage + objOff, &oc, sizeof(oc));
         const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
         uint8_t *slots = cage + objOff + sizeof(ChObjectCell);
-        memcpy(slots, &undef2, 8);
-        memcpy(slots + 8u, &undef2, 8);
-        memcpy(slots + 16u, &undef2, 8);
-        memcpy(slots + 24u, &undef2, 8);
+        for (uint32_t i = 0; i < objCap; i += 2u) memcpy(slots + (size_t)i * 4u, &undef2, 8);
     } else {
         /* Swift allocation (a full nursery, or gcStress). It can run a GC, which moves the
          * closures, so read them again from the caller registers, then set the proto. */
         ch_sync_before_slow(vm, fp, ip);
         uint64_t objVal = CH_ETAG_UNDEFINED;
-        if (vm->ops.newObject(vm, 8u, &objVal) != CH_DISPATCH_OK) return NULL;
+        if (vm->ops.newObject(vm, objCap, &objVal) != CH_DISPATCH_OK) return NULL;
         cage = vm->cageBase;
         objOff = ch_as_ptr(objVal);
         target = args[0];
