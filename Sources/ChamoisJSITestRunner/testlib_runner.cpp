@@ -7,6 +7,124 @@
 
 #include <jsi/test/testlib.cpp>
 
+// Chamois-specific tests for the direct C++ -> JS call path (chamois_jsi_call_fast) and its
+// fallback to the Swift call path. They run on every runtime from runtimeGenerators(), so with
+// CHAMOIS_JSI_GC_STRESS=1 they also run with a minor GC on every allocation.
+
+TEST_P(JSITest, ChamoisDirectCallArgumentsAndThis) {
+  Function sum = function("function(a, b, c) { return a + b + (c === undefined ? 100 : c); }");
+  EXPECT_EQ(sum.call(rt, 1, 2, 3).getNumber(), 6);
+  EXPECT_EQ(sum.call(rt, 1, 2).getNumber(), 103);
+
+  Function argCount = function("function() { return arguments.length * 1000 + arguments[arguments.length - 1]; }");
+  EXPECT_EQ(argCount.call(rt, 7, 8, 9).getNumber(), 3009);
+  // More arguments than the callee has registers: this takes the Swift path.
+  std::vector<Value> many;
+  for (int i = 0; i < 40; i++) {
+    many.emplace_back(i);
+  }
+  EXPECT_EQ(
+      argCount.call(rt, static_cast<const Value*>(many.data()), many.size()).getNumber(),
+      40039);
+
+  Function sloppyThis = function("function() { return this === globalThis; }");
+  EXPECT_TRUE(sloppyThis.call(rt).getBool());
+  Function strictThis = function("function() { 'use strict'; return this === undefined; }");
+  EXPECT_TRUE(strictThis.call(rt).getBool());
+  Object receiver(rt);
+  receiver.setProperty(rt, "x", 41);
+  Function readThis = function("function(d) { return this.x + d; }");
+  EXPECT_EQ(readThis.callWithThis(rt, receiver, 1).getNumber(), 42);
+}
+
+TEST_P(JSITest, ChamoisDirectCallExceptions) {
+  Function throwsError = function("function(m) { throw new TypeError('bad ' + m); }");
+  bool caught = false;
+  try {
+    throwsError.call(rt, String::createFromAscii(rt, "arg"));
+  } catch (const JSError& e) {
+    caught = true;
+    EXPECT_TRUE(e.getMessage().find("bad arg") != std::string::npos);
+  }
+  EXPECT_TRUE(caught);
+
+  Function throwsNumber = function("function() { throw 42; }");
+  caught = false;
+  try {
+    throwsNumber.call(rt);
+  } catch (const JSError& e) {
+    caught = true;
+    EXPECT_TRUE(e.value().isNumber());
+    EXPECT_EQ(e.value().getNumber(), 42);
+  }
+  EXPECT_TRUE(caught);
+
+  // A class constructor called without `new` throws a TypeError (the Swift path reports it).
+  Function klass = function("class K { constructor() { this.v = 1; } }");
+  EXPECT_THROW(klass.call(rt), JSError);
+  EXPECT_EQ(klass.callAsConstructor(rt).getObject(rt).getProperty(rt, "v").getNumber(), 1);
+
+  // The runtime stays usable after the exceptions.
+  Function add = function("function(a, b) { return a + b; }");
+  EXPECT_EQ(add.call(rt, 20, 22).getNumber(), 42);
+}
+
+TEST_P(JSITest, ChamoisDirectCallNestedDepthLimit) {
+  // JS -> C++ host function -> JS recursion. The C fast path and the Swift path share one depth
+  // counter, so unbounded recursion ends with a JS exception instead of a native stack overflow.
+  rt.global().setProperty(
+      rt,
+      "reenter",
+      Function::createFromHostFunction(
+          rt,
+          PropNameID::forAscii(rt, "reenter"),
+          1,
+          [](Runtime& r, const Value&, const Value* args, size_t) -> Value {
+            Function f = r.global().getPropertyAsFunction(r, "recurse");
+            return f.call(r, args[0].getNumber() + 1);
+          }));
+  eval("var recurse = function(n) { return n >= globalThis.limit ? n : reenter(n); };");
+
+  rt.global().setProperty(rt, "limit", 20);
+  Function recurse = rt.global().getPropertyAsFunction(rt, "recurse");
+  EXPECT_EQ(recurse.call(rt, 0).getNumber(), 20);
+
+  rt.global().setProperty(rt, "limit", 1000000);
+  EXPECT_THROW(recurse.call(rt, 0), JSError);
+
+  // The depth counter is balanced again after the unwinding.
+  rt.global().setProperty(rt, "limit", 30);
+  EXPECT_EQ(recurse.call(rt, 0).getNumber(), 30);
+  for (int i = 0; i < 3; i++) {
+    rt.global().setProperty(rt, "limit", 1000000);
+    EXPECT_THROW(recurse.call(rt, 0), JSError);
+  }
+  rt.global().setProperty(rt, "limit", 40);
+  EXPECT_EQ(recurse.call(rt, 0).getNumber(), 40);
+}
+
+TEST_P(JSITest, ChamoisDirectCallRootsArgumentsAcrossGC) {
+  // The callee allocates before it reads its heap arguments; the arguments must survive any GC.
+  Function build = function(
+      "function(obj, str, n) {"
+      "  var keep = [];"
+      "  for (var i = 0; i < n; i++) keep.push({ i: i, s: 'v' + i });"
+      "  return obj.base + str.length + keep[n - 1].i + keep.length;"
+      "}");
+  for (int round = 0; round < 20; round++) {
+    Object obj(rt);
+    obj.setProperty(rt, "base", 1000);
+    String str = String::createFromAscii(rt, "hello");
+    EXPECT_EQ(build.call(rt, obj, str, 200).getNumber(), 1000 + 5 + 199 + 200);
+  }
+  Function makeObj = function("function(k) { var o = { k: k, list: [k, k + 1] }; return o; }");
+  for (int i = 0; i < 50; i++) {
+    Object o = makeObj.call(rt, i).getObject(rt);
+    EXPECT_EQ(o.getProperty(rt, "k").getNumber(), i);
+    EXPECT_EQ(o.getProperty(rt, "list").getObject(rt).getArray(rt).size(rt), 2u);
+  }
+}
+
 namespace facebook::jsi {
 
 std::vector<RuntimeFactory> runtimeGenerators() {

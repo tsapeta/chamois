@@ -488,8 +488,7 @@ extension JSVM {
         if isArrayValue(src) {
             // Check if custom [Symbol.iterator] was overridden
             let iterFn = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom(JSVM.symIterator))
-            let defaultIter = getProperty(.object(arrayProto), atomId: internAtom(JSVM.symIterator))
-            if iterFn.isUndefined || iterFn == defaultIter {
+            if usesIntrinsicArrayIteration(iterFn) {
                 let len = getArrayLikeLength(tempRoot(at: mark))
                 let out = try allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
                 let outIdx = pushTempRoot(out)
@@ -865,6 +864,7 @@ extension JSVM {
             let callArgs = argRoots.map { vm.tempRoot(at: $0) }
             return try vm.call(vm.tempRoot(at: mark), thisVal: vm.tempRoot(at: thisIdx), args: callArgs)
         }, name: "apply", length: 3), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(reflectObj, atomId: internAtom("apply")), CH_NATIVE_FAST_REFLECT_APPLY)
 
         try defineBuiltin(reflectObj, name: "construct", value: try registerNativeFunction({ vm, _, args in
             let target = args.count > 0 ? args[0] : .undefined
@@ -2127,6 +2127,8 @@ extension JSVM {
         try defineBuiltin(arrProtoVal, name: "values", value: valuesFn, attrs: .builtinMethod)
         try defineBuiltin(arrProtoVal, name: "entries", value: entriesFn, attrs: .builtinMethod)
         try defineBuiltin(arrProtoVal, name: JSVM.symIterator, value: valuesFn, attrs: .builtinMethod)
+        self.arrayValuesFn = valuesFn
+        statePtr.pointee.argsValuesFn = valuesFn.raw
     }
 
     // MARK: - Extended String Methods
@@ -2228,6 +2230,14 @@ extension JSVM {
             let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
+            if vm.isAsciiString(vm.tempRoot(at: mark)) {
+                // ASCII strings have no surrogates and index by byte (see charCodeAt).
+                let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
+                guard let bytes = vm.readStringBytes(vm.tempRoot(at: mark)) else { return .undefined }
+                let idx = extraBoundedInt(idxD, min: -1, max: bytes.count)
+                guard idx >= 0 && idx < bytes.count else { return .undefined }
+                return .number(Double(bytes[idx]))
+            }
             let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
             let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let idx = extraBoundedInt(idxD, min: -1, max: units.count)

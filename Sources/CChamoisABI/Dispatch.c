@@ -9,11 +9,1371 @@
  *   - Direct in-place execution of 32-bit instruction words (zero load-time rewriting)
  */
 
+/* Force-inline the shared CH_HOT_INLINE PIC / SmallValue helpers into the dispatch loop
+ * (see DispatchABI.h). Only this translation unit sets it, so AOT codegen is unaffected. */
+#define CH_INTERP_FORCE_INLINE 1
 #include "include/DispatchABI.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #endif
+#if defined(__ARM_FEATURE_JCVT)
+#include <arm_acle.h>
+#endif
+
+/* ---- Interpreter-only fast-path helpers (AOT code does not use them) ---- */
+
+/* Boxes the result of + - * / on two number operands. Number operands are already canonical
+ * (every producer boxes NaN as CH_CANONICAL_NAN_BITS; INC_REG / DEC_REG rely on the same fact).
+ * On AArch64 these operations return an input NaN unchanged and produce the default NaN
+ * 0x7ff8000000000000 (== CH_CANONICAL_NAN_BITS) for invalid operations, so the result is
+ * already canonical and the isnan() select is skipped. Other targets canonicalize explicitly
+ * (x86 produces a negative default NaN). */
+static inline __attribute__((always_inline)) uint64_t ch_box_arith_result(double d) {
+#if defined(__aarch64__)
+    _Static_assert(CH_CANONICAL_NAN_BITS == 0x7ff8000000000000ULL, "AArch64 default NaN must be the canonical NaN");
+    return ch_f64_to_u64_nonan(d);
+#else
+    return ch_f64_to_u64(d);
+#endif
+}
+
+/* ECMAScript ToInt32 for the interpreter's bitwise fast paths. With FEAT_JSCVT (Apple M1 and later
+ * macOS targets) it is the single FJCVTZS instruction, which implements ToInt32 exactly (modulo 2^32,
+ * NaN and infinities to 0). Other targets use the shared ch_f64_to_i32. */
+static inline __attribute__((always_inline)) int32_t ch_interp_to_i32(double d) {
+#if defined(__ARM_FEATURE_JCVT)
+    return __jcvt(d);
+#else
+    return ch_f64_to_i32(d);
+#endif
+}
+
+/* Converts a number key to an array index. Accepts exactly the keys that ch_get_elem_fast accepts:
+ * integral values in [0, 2147483647), including -0.0 (index 0). */
+static inline __attribute__((always_inline)) int ch_interp_array_index(double kd, uint32_t *outIdx) {
+#if defined(__aarch64__)
+    /* FCVTZU saturates (NaN -> 0, negative -> 0, too large -> UINT64_MAX), so the round-trip
+     * compare rejects every non-integral, negative, NaN, or infinite key without a range check
+     * on the double; the integer compare then applies the upper bound. */
+    uint64_t i = vcvtd_u64_f64(kd);
+    if ((double)i != kd || i >= 2147483647u) return 0;
+    *outIdx = (uint32_t)i;
+    return 1;
+#else
+    if (kd < 0.0 || kd >= 2147483647.0) return 0;
+    uint32_t i = (uint32_t)kd;
+    if ((double)i != kd) return 0;
+    *outIdx = i;
+    return 1;
+#endif
+}
+
+/* Interpreter-only SmallValue unpack that tests the common SMI and object tags before the
+ * general tag switch. Returns the same value as ch_unpack_sv for every input. */
+static inline __attribute__((always_inline)) uint64_t ch_unpack_sv_hot(const uint8_t *cage, uint32_t sv) {
+    uint32_t tag = sv & CH_STAG_MASK;
+    if (__builtin_expect(tag == CH_STAG_SMI, 1)) {
+        return ch_f64_to_u64_nonan((double)(((int32_t)sv) >> 3));
+    }
+    if (tag == CH_STAG_OBJECT) {
+        return CH_PTAG_OBJECT | (uint64_t)(sv & ~7u);
+    }
+    return ch_unpack_sv(cage, sv);
+}
+
+/* Interpreter-only CALL_METHOD callee read for PIC entry 0: an own inline slot, or an inline slot
+ * of the prototype (class and built-in prototype methods). It applies the checks of the
+ * OWN_INLINE and PROTO_INLINE branches of ch_pic_get_prop_poly for that entry, with one compare
+ * for kind and epoch together. The value is usually a closure, so that tag is unpacked first.
+ * Returns 1 = hit (*outVal set), 0 = not handled (the caller falls back to the full PIC read). */
+static inline __attribute__((always_inline)) int ch_interp_get_method_fast(const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal) {
+    if (__builtin_expect(!ch_is_object(objVal), 0)) return 0;
+    const uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(off == 0, 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    const ChPicEntry *e0 = &ic->entries[0];
+    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || e0->shapeId != hdr.extra, 0)) return 0;
+    const uint32_t ke = e0->kindEpoch;
+    uint32_t holder;
+    if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_PROTO_INLINE), 1)) {
+        uint32_t objProto;
+        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+        if (__builtin_expect(objProto == 0 || objProto != e0->aux, 0)) return 0;
+        holder = objProto;
+    } else if (ke == ((epoch << 8) | CH_PIC_OWN_INLINE)) {
+        holder = off;
+    } else {
+        return 0;
+    }
+    uint32_t sv;
+    memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+    if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_CLOSURE, 1)) {
+        *outVal = CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+    } else {
+        *outVal = ch_unpack_sv_hot(cage, sv);
+    }
+    return 1;
+}
+
+/* Interpreter-only method lookup for array and string receivers: reads the CH_PIC_ARRAY_PROTO_INLINE
+ * and CH_PIC_STRING_PROTO_INLINE entries that JSVM.recordPrimitiveProtoPIC records. Every hit re-checks
+ * the holder's offset and shape, and an accessor value is a miss.
+ * Returns: 1 = hit (*outVal set), 0 = miss (no outputs written). */
+static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t recv, const ChPic4 *ic, uint64_t *outVal) {
+    uint32_t holder, kind;
+    if (ch_is_closure(recv)) {
+        /* CH_PIC_FN_OWN_INLINE / CH_PIC_CLOSURE_PROTO_INLINE (see DispatchABI.h) */
+        const uint32_t off = ch_as_ptr(recv);
+        if (off == 0) return 0;
+        ChClosureCell cl;
+        memcpy(&cl, cage + off, sizeof(cl));
+        if (cl.pad != 0) {
+            holder = cl.pad;
+            kind = CH_PIC_FN_OWN_INLINE;
+        } else {
+            if (cl.header.extra >= vm->numFuncs) return 0;
+            const ChFuncMeta *cfm = &vm->funcs[cl.header.extra];
+            if ((cfm->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 || cfm->pad1 != (uint16_t)vm->padFast) return 0;
+            holder = vm->functionProto;
+            kind = CH_PIC_CLOSURE_PROTO_INLINE;
+        }
+    } else if (ch_is_object(recv)) {
+        const uint32_t off = ch_as_ptr(recv);
+        if (off == 0) return 0;
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        if (ac.header.kind == CH_CELL_NATIVE_FN) {
+            /* ChNativeFnCell.hostId is at the offset of ChArrayCell.storage. */
+            _Static_assert(offsetof(ChNativeFnCell, hostId) == offsetof(ChArrayCell, storage), "hostId offset");
+            if ((ac.header.flags & CH_FLAG_JSI_HOST_FN) != 0 || ac.storage == 0) return 0;
+            holder = ac.storage;
+            kind = CH_PIC_FN_OWN_INLINE;
+        } else {
+            if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
+            holder = ac.proto;
+            kind = CH_PIC_ARRAY_PROTO_INLINE;
+        }
+    } else if (ch_is_string(recv)) {
+        holder = vm->stringProto;
+        kind = CH_PIC_STRING_PROTO_INLINE;
+    } else {
+        return 0;
+    }
+    if (holder == 0) return 0;
+    ChObjectCell ho;
+    memcpy(&ho, cage + holder, sizeof(ho));
+    if (ho.header.kind != CH_CELL_OBJECT) return 0;
+    const uint32_t want = (epoch << 8) | kind;
+    for (int i = 0; i < 4; i++) {
+        const ChPicEntry *e = &ic->entries[i];
+        if (e->kindEpoch != want || e->shapeId != ho.header.extra) continue;
+        /* The OWN holder is the closure's own-property object, which differs per closure. */
+        if (kind != CH_PIC_FN_OWN_INLINE && e->aux != holder) continue;
+        const uint32_t slot = e->slot;
+        uint32_t sv;
+        if (slot < ho.header.aux) {
+            memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+        } else {
+            if (ho.overflow == 0) return 0;
+            const uint32_t oi = slot - ho.header.aux;
+            uint32_t olen;
+            memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+            if (oi >= olen) return 0;
+            memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+        }
+        if (sv == CH_SV_EMPTY) return 0;
+        if ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
+            *outVal = CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+            return 1;
+        }
+        if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0) {
+            ChCellHeader vh;
+            memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+            if (vh.kind == CH_CELL_ACCESSOR) return 0;
+        }
+        *outVal = ch_unpack_sv_hot(cage, sv);
+        return 1;
+    }
+    return 0;
+}
+
+static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip);
+
+/* C versions of the builtins tagged with CH_NATIVE_FAST_* (see JSVM.setNativeFastKind). Each case
+ * handles only arguments that need no conversion (no valueOf / toString calls, no allocation) and
+ * gives the same result as the Swift builtin. Returns 1 = handled (*out set), 0 = call Swift. */
+/* 1 when the default iteration of the CH_CELL_ARRAY `ac` starts with %Array.prototype.values%:
+ * the array has no own named properties and its prototype is the main realm's pristine
+ * Array.prototype, whose @@iterator is still %Array.prototype.values%. */
+static int ch_interp_array_has_intrinsic_iter(const ChVmState *vm, const uint8_t *cage, const ChArrayCell *ac) {
+    if (ac->header.kind != CH_CELL_ARRAY || (ac->header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 ||
+        ac->proto != vm->arrayProto || vm->arrayProto == 0 || vm->pristineArrayProtoIterSlot == UINT32_MAX) {
+        return 0;
+    }
+    ChObjectCell ap;
+    memcpy(&ap, cage + vm->arrayProto, sizeof(ap));
+    if (ap.header.extra != vm->pristineArrayProtoShape) return 0;
+    const uint32_t iterSlot = vm->pristineArrayProtoIterSlot;
+    uint32_t iterSv;
+    if (iterSlot < ap.header.aux) {
+        memcpy(&iterSv, cage + vm->arrayProto + sizeof(ChObjectCell) + (size_t)iterSlot * 4u, 4);
+    } else {
+        if (ap.overflow == 0) return 0;
+        ChSmallValueArrayCell ov;
+        memcpy(&ov, cage + ap.overflow, sizeof(ov));
+        if (iterSlot - ap.header.aux >= ov.header.extra) return 0;
+        memcpy(&iterSv, cage + ap.overflow + sizeof(ChSmallValueArrayCell) + (size_t)(iterSlot - ap.header.aux) * 4u, 4);
+    }
+    return ch_unpack_sv(cage, iterSv) == vm->argsValuesFn;
+}
+
+/* 1 when the active realm's %ArrayIteratorPrototype% is the main realm's pristine one and its
+ * `next` is still the builtin (CH_NATIVE_FAST_ARRAY_ITER_NEXT). */
+static int ch_interp_array_iter_next_is_intrinsic(const ChVmState *vm, const uint8_t *cage) {
+    const uint32_t slot = vm->pristineArrayIterProtoNextSlot;
+    if (vm->arrayIterProto == 0 || vm->pristineArrayIterProtoShape == 0 || slot == UINT32_MAX) return 0;
+    ChCellHeader aip;
+    memcpy(&aip, cage + vm->arrayIterProto, sizeof(aip));
+    if (aip.extra != vm->pristineArrayIterProtoShape || slot >= aip.aux) return 0;
+    uint32_t sv;
+    memcpy(&sv, cage + vm->arrayIterProto + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+    if ((sv & CH_STAG_MASK) != CH_STAG_OBJECT || (sv & ~CH_STAG_MASK) == 0) return 0;
+    ChCellHeader nh;
+    memcpy(&nh, cage + (sv & ~CH_STAG_MASK), sizeof(nh));
+    return nh.kind == CH_CELL_NATIVE_FN && (nh.flags & CH_FLAG_JSI_HOST_FN) == 0 && nh.aux == CH_NATIVE_FAST_ARRAY_ITER_NEXT;
+}
+
+/* Interpreter-only __ch_iter_close(iterator) for an array iterator whose prototype chain is the
+ * main realm's pristine %ArrayIteratorPrototype%, %IteratorPrototype%, and Object.prototype: none
+ * of them has `return`, so closing does nothing. */
+static int ch_interp_array_iter_close(const ChVmState *vm, uint64_t iterVal) {
+    if (!ch_is_object(iterVal) || vm->arrayIterShape == 0 || vm->pristineArrayIterProtoShape == 0 ||
+        vm->pristineIteratorProtoShape == 0 || vm->arrayIterProto == 0 || vm->objectProto == 0) {
+        return 0;
+    }
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t off = ch_as_ptr(iterVal);
+    if (off == 0) return 0;
+    ChObjectCell it, aip, ip, op;
+    memcpy(&it, cage + off, sizeof(it));
+    if (it.header.kind != CH_CELL_OBJECT || it.header.extra != vm->arrayIterShape || it.proto != vm->arrayIterProto) return 0;
+    memcpy(&aip, cage + it.proto, sizeof(aip));
+    if (aip.header.extra != vm->pristineArrayIterProtoShape || aip.proto == 0) return 0;
+    memcpy(&ip, cage + aip.proto, sizeof(ip));
+    if (ip.header.extra != vm->pristineIteratorProtoShape || ip.proto != vm->objectProto) return 0;
+    memcpy(&op, cage + vm->objectProto, sizeof(op));
+    return op.header.extra == vm->pristineObjectProtoShape && op.proto == 0;
+}
+
+/* Interpreter-only __ch_spread_into(target, src) when both are plain arrays and spreading `src`
+ * runs no user code (ch_interp_array_has_intrinsic_iter, ch_interp_array_iter_next_is_intrinsic,
+ * and no holes). Appends the elements to the PACKED_SV `target` all at once: it checks the nursery
+ * room for a new storage and the heap doubles first, so it either appends every element or
+ * changes nothing and returns 0. The prototype checks match ch_try_array_append_fast. */
+static int ch_interp_spread_array(ChVmState *vm, uint64_t target, uint64_t src) {
+    if (vm->gcStress != 0 || !ch_is_object(target) || !ch_is_object(src)) return 0;
+    uint8_t *cage = vm->cageBase;
+    const uint32_t tOff = ch_as_ptr(target);
+    const uint32_t sOff = ch_as_ptr(src);
+    if (tOff == 0 || sOff == 0) return 0;
+    ChArrayCell sc, tc;
+    memcpy(&sc, cage + sOff, sizeof(sc));
+    memcpy(&tc, cage + tOff, sizeof(tc));
+    if (!ch_interp_array_has_intrinsic_iter(vm, cage, &sc) || !ch_interp_array_iter_next_is_intrinsic(vm, cage)) return 0;
+    if (tc.header.kind != CH_CELL_ARRAY || tc.header.aux != CH_ELEM_PACKED_SV || tc.storage == 0 || tc.proto != vm->arrayProto ||
+        (tc.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0) {
+        return 0;
+    }
+    ChObjectCell ap, op;
+    memcpy(&ap, cage + vm->arrayProto, sizeof(ap));
+    memcpy(&op, cage + vm->objectProto, sizeof(op));
+    if (ap.proto != vm->objectProto || op.header.extra != vm->pristineObjectProtoShape || op.proto != 0) return 0;
+    const uint32_t n = sc.header.extra;
+    const uint32_t t0 = tc.header.extra;
+    if (n == 0) return 1;
+    if (sc.storage == 0 || n > 65536u || t0 > 65536u) return 0;
+    ChSmallValueArrayCell ts;
+    memcpy(&ts, cage + tc.storage, sizeof(ts));
+    if (ts.len != t0) return 0;
+    const int srcDouble = sc.header.aux == CH_ELEM_PACKED_DOUBLE;
+    uint32_t boxes = 0;
+    if (srcDouble) {
+        ChDoubleArrayCell ds;
+        memcpy(&ds, cage + sc.storage, sizeof(ds));
+        if (ds.len < n) return 0;
+        for (uint32_t i = 0; i < n; i++) {
+            double d;
+            memcpy(&d, cage + sc.storage + sizeof(ChDoubleArrayCell) + (size_t)i * 8u, 8);
+            uint32_t sv;
+            const uint64_t bits = ch_f64_to_u64(d);
+            if (!(bits < CH_FIRST_TAG_BITS && ch_try_pack_sv_noalloc(bits, &sv))) boxes++;
+        }
+    } else if (sc.header.aux == CH_ELEM_PACKED_SV) {
+        ChSmallValueArrayCell ss;
+        memcpy(&ss, cage + sc.storage, sizeof(ss));
+        if (ss.len < n) return 0;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t sv;
+            memcpy(&sv, cage + sc.storage + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, 4);
+            if (sv == CH_SV_EMPTY) return 0;
+        }
+    } else {
+        return 0;
+    }
+    const uint32_t total = t0 + n;
+    const int needNew = total > ts.header.extra;
+    const uint32_t newCap = total < 4u ? 4u : total;
+    const uint32_t stBytes = needNew ? (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)newCap * 4u + 7u) & ~(size_t)7u) : 0u;
+    const uint32_t need = stBytes + boxes * 16u;
+    const uint32_t base = vm->nurseryPtr;
+    if (base + need > vm->nurseryEnd || base + need < base) return 0;
+    vm->nurseryPtr = base + need;
+    uint32_t dst = tc.storage;
+    if (needNew) {
+        dst = base;
+        ChSmallValueArrayCell nst = { { CH_CELL_SV_ARRAY, 0u, 0, newCap }, total, 0 };
+        memcpy(cage + dst, &nst, sizeof(nst));
+        if (t0 > 0) {
+            memcpy(cage + dst + sizeof(ChSmallValueArrayCell), cage + tc.storage + sizeof(ChSmallValueArrayCell), (size_t)t0 * 4u);
+        }
+    }
+    uint32_t boxOff = base + stBytes;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t sv;
+        if (srcDouble) {
+            double d;
+            memcpy(&d, cage + sc.storage + sizeof(ChDoubleArrayCell) + (size_t)i * 8u, 8);
+            const uint64_t bits = ch_f64_to_u64(d);
+            if (!(bits < CH_FIRST_TAG_BITS && ch_try_pack_sv_noalloc(bits, &sv))) {
+                ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, 0, 0, 0 };
+                memcpy(cage + boxOff, &dh, sizeof(dh));
+                memcpy(cage + boxOff + 8u, &d, sizeof(d));
+                sv = boxOff | CH_STAG_BOXED_DOUBLE;
+                boxOff += 16u;
+            }
+        } else {
+            memcpy(&sv, cage + sc.storage + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, 4);
+        }
+        memcpy(cage + dst + sizeof(ChSmallValueArrayCell) + (size_t)(t0 + i) * 4u, &sv, 4);
+        if (!needNew) ch_check_write_barrier(vm, dst, sv);
+    }
+    if (needNew) {
+        memcpy(cage + tOff + offsetof(ChArrayCell, storage), &dst, 4u);
+        ch_check_write_barrier(vm, tOff, dst | CH_STAG_OBJECT);
+    } else {
+        memcpy(cage + dst + offsetof(ChSmallValueArrayCell, len), &total, 4u);
+    }
+    memcpy(cage + tOff + offsetof(ChArrayCell, header.extra), &total, 4u);
+    return 1;
+}
+
+/* Interpreter-only Object.assign(target, src) for an empty plain target object (no own properties
+ * and no overflow, prototype = the active realm's Object.prototype with the main realm's pristine
+ * shape, so no setter runs) and a plain source object whose shape is in vm->assignShapes. The
+ * result is the same as the Swift loop of Get / Set calls: the target gets the source's shape and
+ * slot values. Allocates only an overflow cell (nursery bump) when the target has too few inline
+ * slots. Returns 0 with nothing changed when Swift must run. */
+static int ch_interp_object_assign(ChVmState *vm, uint64_t target, uint64_t src) {
+    if (vm->gcStress != 0 || !ch_is_object(target) || !ch_is_object(src) || vm->objectProto == 0) return 0;
+    uint8_t *cage = vm->cageBase;
+    const uint32_t tOff = ch_as_ptr(target);
+    const uint32_t sOff = ch_as_ptr(src);
+    if (tOff == 0 || sOff == 0 || tOff == sOff) return 0;
+    ChObjectCell tc, sc;
+    memcpy(&sc, cage + sOff, sizeof(sc));
+    if (sc.header.kind != CH_CELL_OBJECT || (sc.header.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) != 0) return 0;
+    const ChAssignShapeEntry *e = &vm->assignShapes[CH_ASSIGN_SHAPE_INDEX(sc.header.extra)];
+    const uint32_t shape = e->shape;
+    const uint32_t n = e->count;
+    if (shape != sc.header.extra || n == 0) return 0;
+    memcpy(&tc, cage + tOff, sizeof(tc));
+    if (tc.header.kind != CH_CELL_OBJECT || tc.header.extra != 0 || tc.overflow != 0 || tc.proto != vm->objectProto ||
+        (tc.header.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0) {
+        return 0;
+    }
+    ChObjectCell op;
+    memcpy(&op, cage + vm->objectProto, sizeof(op));
+    if (op.header.extra != vm->pristineObjectProtoShape || op.proto != 0) return 0;
+    const uint32_t sInline = sc.header.aux;
+    if (n > sInline) {
+        if (sc.overflow == 0) return 0;
+        uint32_t sOvLen;
+        memcpy(&sOvLen, cage + sc.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+        if (n - sInline > sOvLen) return 0;
+    }
+    const uint32_t tInline = tc.header.aux;
+    uint32_t ovOff = 0;
+    uint32_t ovCap = 0;
+    if (n > tInline) {
+        const uint32_t ovN = n - tInline;
+        ovCap = ovN < 4u ? 4u : ovN;
+        const uint32_t ovBytes = (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)ovCap * 4u + 7u) & ~(size_t)7u);
+        const uint32_t base = vm->nurseryPtr;
+        if (base + ovBytes > vm->nurseryEnd || base + ovBytes < base) return 0;
+        vm->nurseryPtr = base + ovBytes;
+        ovOff = base;
+        ChSmallValueArrayCell ov = { { CH_CELL_SV_ARRAY, 0u, 0, ovCap }, ovN, 0 };
+        memcpy(cage + ovOff, &ov, sizeof(ov));
+        for (uint32_t i = ovN; i < ovCap; i++) {
+            const uint32_t undef = CH_SV_UNDEFINED;
+            memcpy(cage + ovOff + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, &undef, 4);
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t sv;
+        if (i < sInline) {
+            memcpy(&sv, cage + sOff + sizeof(ChObjectCell) + (size_t)i * 4u, 4);
+        } else {
+            memcpy(&sv, cage + sc.overflow + sizeof(ChSmallValueArrayCell) + (size_t)(i - sInline) * 4u, 4);
+        }
+        if (i < tInline) {
+            memcpy(cage + tOff + sizeof(ChObjectCell) + (size_t)i * 4u, &sv, 4);
+            ch_check_write_barrier(vm, tOff, sv);
+        } else {
+            memcpy(cage + ovOff + sizeof(ChSmallValueArrayCell) + (size_t)(i - tInline) * 4u, &sv, 4);
+        }
+    }
+    if (ovOff != 0) {
+        memcpy(cage + tOff + offsetof(ChObjectCell, overflow), &ovOff, 4);
+        ch_check_write_barrier(vm, tOff, ovOff | CH_STAG_OBJECT);
+    }
+    memcpy(cage + tOff + offsetof(ChCellHeader, extra), &shape, 4);
+    return 1;
+}
+
+/* Interpreter-only Object.keys(obj) for a plain object whose shape has an entry in
+ * vm->objectKeysCache: a new PACKED_SV array with a copy of the cached key strings, allocated with
+ * one nursery bump (storage, then the array cell, as ch_new_array_fast does). */
+static int ch_interp_object_keys(ChVmState *vm, uint64_t obj, uint64_t *out) {
+    if (vm->gcStress != 0 || !ch_is_object(obj) || vm->arrayProto == 0) return 0;
+    uint8_t *cage = vm->cageBase;
+    const uint32_t off = ch_as_ptr(obj);
+    if (off == 0 || off == vm->globalObj) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) != 0) return 0;
+    const ChObjectKeysCacheEntry *e = &vm->objectKeysCache[CH_ASSIGN_SHAPE_INDEX(hdr.extra)];
+    if (e->keys == 0 || e->shape != hdr.extra) return 0;
+    ChArrayCell kc;
+    memcpy(&kc, cage + e->keys, sizeof(kc));
+    if (kc.header.kind != CH_CELL_ARRAY || kc.header.aux != CH_ELEM_PACKED_SV || kc.storage == 0) return 0;
+    const uint32_t n = kc.header.extra;
+    uint32_t klen;
+    memcpy(&klen, cage + kc.storage + offsetof(ChSmallValueArrayCell, len), 4);
+    if (klen < n || n > 65536u) return 0;
+    const uint32_t cap = n < 4u ? 4u : n;
+    const uint32_t stSz = (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)cap * 4u + 7u) & ~(size_t)7u);
+    const uint32_t arrSz = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~(size_t)7u);
+    const uint32_t stOff = vm->nurseryPtr;
+    const uint32_t arrOff = stOff + stSz;
+    if (arrOff + arrSz > vm->nurseryEnd || arrOff + arrSz < stOff) return 0;
+    vm->nurseryPtr = arrOff + arrSz;
+    ChSmallValueArrayCell sa = { { CH_CELL_SV_ARRAY, 0u, 0, cap }, n, 0 };
+    memcpy(cage + stOff, &sa, sizeof(sa));
+    if (n != 0) {
+        memcpy(cage + stOff + sizeof(ChSmallValueArrayCell), cage + kc.storage + sizeof(ChSmallValueArrayCell), (size_t)n * 4u);
+    }
+    ChArrayCell ac = { { CH_CELL_ARRAY, 0u, (uint16_t)CH_ELEM_PACKED_SV, n }, stOff, vm->arrayProto };
+    memcpy(cage + arrOff, &ac, sizeof(ac));
+    *out = CH_PTAG_OBJECT | (uint64_t)arrOff;
+    return 1;
+}
+
+/* Interpreter-only %ArrayIteratorPrototype%.next on an iterator with the shared array-iterator
+ * shape (JSVM.createArrayIterator) over a CH_CELL_ARRAY, for the keys and values kinds. It gives the
+ * same result and iterator update as the Swift builtin, and allocates the { value, done } result
+ * (and a heap double for a non-SMI element) in one nursery bump. Returns 0, with nothing changed,
+ * for every other case: typed arrays and other array-likes, entries, holes (they read the
+ * prototype chain), an index past the SMI range, a full nursery, gcStress, or a fuel limit. */
+static int ch_interp_array_iter_next(ChVmState *vm, uint64_t iterVal, uint64_t *out) {
+    if (!ch_is_object(iterVal) || vm->gcStress != 0 || vm->hasFuelLimit != 0 ||
+        vm->arrayIterShape == 0 || vm->iterResultShape == 0) {
+        return 0;
+    }
+    uint8_t *cage = vm->cageBase;
+    const uint32_t itOff = ch_as_ptr(iterVal);
+    if (itOff == 0) return 0;
+    ChCellHeader ih;
+    memcpy(&ih, cage + itOff, sizeof(ih));
+    if (ih.kind != CH_CELL_OBJECT || ih.extra != vm->arrayIterShape || ih.aux < 3u) return 0;
+    uint32_t it[3];
+    memcpy(it, cage + itOff + sizeof(ChObjectCell), sizeof(it));
+    if ((it[1] & CH_STAG_MASK) != CH_STAG_SMI || (it[1] & 0x80000000u) != 0 ||
+        (it[2] & CH_STAG_MASK) != CH_STAG_SMI || (it[2] >> 3) > 1u) {
+        return 0;
+    }
+    const uint32_t index = it[1] >> 3;
+    const uint32_t kind = it[2] >> 3;
+    int exhausted = 0;
+    int clearTarget = 0;
+    uint32_t valueSv = CH_SV_UNDEFINED;
+    int boxDouble = 0;
+    double boxed = 0.0;
+    if (it[0] == CH_SV_UNDEFINED) {
+        exhausted = 1;
+    } else {
+        if ((it[0] & CH_STAG_MASK) != CH_STAG_OBJECT) return 0;
+        const uint32_t tOff = it[0] & ~CH_STAG_MASK;
+        if (tOff == 0) return 0;
+        ChArrayCell ac;
+        memcpy(&ac, cage + tOff, sizeof(ac));
+        if (ac.header.kind != CH_CELL_ARRAY) return 0;
+        if (index >= ac.header.extra) {
+            exhausted = 1;
+            clearTarget = 1;
+        } else if (index >= 268435455u) {
+            return 0;
+        } else if (kind == 0) {
+            valueSv = (index << 3) | CH_STAG_SMI;
+        } else {
+            if (ac.storage == 0) return 0;
+            if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+                uint32_t dlen;
+                memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
+                if (index >= dlen) return 0;
+                double d;
+                memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)index * 8u, 8);
+                uint32_t sv;
+                const uint64_t bits = ch_f64_to_u64(d);
+                if (bits < CH_FIRST_TAG_BITS && ch_try_pack_sv_noalloc(bits, &sv)) {
+                    valueSv = sv;
+                } else {
+                    boxDouble = 1;
+                    boxed = d;
+                }
+            } else {
+                uint32_t slen;
+                memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+                if (index >= slen) return 0;
+                memcpy(&valueSv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)index * 4u, 4);
+                if (valueSv == CH_SV_EMPTY) return 0;
+            }
+        }
+    }
+    const uint32_t resSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u);
+    const uint32_t need = resSize + (boxDouble ? 16u : 0u);
+    const uint32_t resOff = vm->nurseryPtr;
+    if (resOff + need > vm->nurseryEnd || resOff + need < resOff) return 0;
+    vm->nurseryPtr = resOff + need;
+    if (boxDouble) {
+        const uint32_t dOff = resOff + resSize;
+        ChCellHeader dh = { CH_CELL_BOXED_DOUBLE, 0, 0, 0 };
+        memcpy(cage + dOff, &dh, sizeof(dh));
+        memcpy(cage + dOff + 8u, &boxed, sizeof(boxed));
+        valueSv = dOff | CH_STAG_BOXED_DOUBLE;
+    }
+    ChObjectCell rc = { { CH_CELL_OBJECT, 0, 4u, vm->iterResultShape }, 0, vm->objectProto };
+    memcpy(cage + resOff, &rc, sizeof(rc));
+    const uint32_t resSlots[4] = { valueSv, exhausted ? CH_SV_TRUE : CH_SV_FALSE, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
+    memcpy(cage + resOff + sizeof(ChObjectCell), resSlots, sizeof(resSlots));
+    if (clearTarget) {
+        const uint32_t undef = CH_SV_UNDEFINED;
+        memcpy(cage + itOff + sizeof(ChObjectCell), &undef, 4);
+    } else if (!exhausted) {
+        const uint32_t nextIdx = ((index + 1u) << 3) | CH_STAG_SMI;
+        memcpy(cage + itOff + sizeof(ChObjectCell) + 4u, &nextIdx, 4);
+    }
+    *out = CH_PTAG_OBJECT | (uint64_t)resOff;
+    return 1;
+}
+
+/* Interpreter-only __ch_get_iter(array) for a CH_CELL_ARRAY with no own named properties whose
+ * prototype is the main realm's pristine Array.prototype with @@iterator still equal to
+ * %Array.prototype.values%: builds the values iterator as JSVM.createArrayIterator does, in one
+ * nursery bump. Returns 0, with nothing allocated, otherwise. */
+static int ch_interp_get_array_iter(ChVmState *vm, uint64_t target, uint64_t *out) {
+    if (!ch_is_object(target) || vm->gcStress != 0 || vm->hasFuelLimit != 0 || vm->arrayIterShape == 0 ||
+        vm->arrayIterProto == 0 || vm->arrayProto == 0 || vm->pristineArrayProtoIterSlot == UINT32_MAX) {
+        return 0;
+    }
+    uint8_t *cage = vm->cageBase;
+    const uint32_t tOff = ch_as_ptr(target);
+    if (tOff == 0) return 0;
+    ChArrayCell ac;
+    memcpy(&ac, cage + tOff, sizeof(ac));
+    if (!ch_interp_array_has_intrinsic_iter(vm, cage, &ac)) return 0;
+    const uint32_t itSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u);
+    const uint32_t itOff = vm->nurseryPtr;
+    if (itOff + itSize > vm->nurseryEnd || itOff + itSize < itOff) return 0;
+    vm->nurseryPtr = itOff + itSize;
+    ChObjectCell ic = { { CH_CELL_OBJECT, 0, 4u, vm->arrayIterShape }, 0, vm->arrayIterProto };
+    memcpy(cage + itOff, &ic, sizeof(ic));
+    const uint32_t slots[4] = { tOff | CH_STAG_OBJECT, CH_STAG_SMI, (1u << 3) | CH_STAG_SMI, CH_SV_UNDEFINED };
+    memcpy(cage + itOff + sizeof(ChObjectCell), slots, sizeof(slots));
+    *out = CH_PTAG_OBJECT | (uint64_t)itOff;
+    return 1;
+}
+
+static int ch_interp_list_elems(const ChVmState *vm, uint64_t list, uint64_t *dst, uint32_t cap, uint32_t *outN);
+
+/* The target, `this`, and argument source of Function.prototype.apply / call or Reflect.apply
+ * (native fast kind `kind`), called with `thisVal` and `args`. The arguments are either the list
+ * `*list` (apply forms) or the raw values `*raw` / `*rawN` (call). Returns 0 when the call must
+ * take the Swift path because it throws: Reflect.apply without an argument list object. */
+static inline int ch_interp_apply_parts(uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc,
+                                        uint64_t *target, uint64_t *thisArg, uint64_t *list, const uint64_t **raw, uint32_t *rawN) {
+    *raw = NULL;
+    *rawN = 0;
+    *list = CH_ETAG_UNDEFINED;
+    if (kind == CH_NATIVE_FAST_REFLECT_APPLY) {
+        if (argc < 3 || !ch_is_object(args[2])) return 0;
+        *target = args[0];
+        *thisArg = args[1];
+        *list = args[2];
+        return 1;
+    }
+    *target = thisVal;
+    *thisArg = argc >= 1 ? args[0] : CH_ETAG_UNDEFINED;
+    if (kind == CH_NATIVE_FAST_FN_CALL) {
+        if (argc > 1) {
+            *raw = args + 1;
+            *rawN = argc - 1u;
+        }
+    } else if (argc >= 2) {
+        *list = args[1];
+    }
+    return 1;
+}
+
+static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    const uint8_t *cage = vm->cageBase;
+    switch (kind) {
+    case CH_NATIVE_FAST_FN_APPLY:
+    case CH_NATIVE_FAST_FN_CALL:
+    case CH_NATIVE_FAST_REFLECT_APPLY: {
+        /* apply / call on a builtin that has its own C fast path (for example `Math.max(...xs)`,
+         * which the compiler emits as Math.max.apply(Math, xs)). Closure targets push a frame in
+         * ch_interp_apply_frame instead. */
+        uint64_t target, thisArg, list;
+        const uint64_t *raw;
+        uint32_t rawN;
+        if (!ch_interp_apply_parts(kind, thisVal, args, argc, &target, &thisArg, &list, &raw, &rawN)) return 0;
+        if (!ch_is_object(target)) return 0;
+        const uint32_t tOff = ch_as_ptr(target);
+        if (tOff == 0) return 0;
+        ChCellHeader th;
+        memcpy(&th, cage + tOff, sizeof(th));
+        if (th.kind != CH_CELL_NATIVE_FN || (th.flags & CH_FLAG_JSI_HOST_FN) != 0 || th.aux == CH_NATIVE_FAST_NONE ||
+            th.aux == CH_NATIVE_FAST_FN_APPLY || th.aux == CH_NATIVE_FAST_FN_CALL || th.aux == CH_NATIVE_FAST_REFLECT_APPLY) {
+            return 0;
+        }
+        if (raw != NULL) return ch_interp_call_builtin(vm, th.aux, thisArg, raw, rawN, out);
+        uint64_t buf[16];
+        uint32_t n = 0;
+        if (!ch_interp_list_elems(vm, list, buf, 16u, &n)) return 0;
+        return ch_interp_call_builtin(vm, th.aux, thisArg, buf, n, out);
+    }
+    case CH_NATIVE_FAST_MATH_FLOOR:
+    case CH_NATIVE_FAST_MATH_CEIL:
+    case CH_NATIVE_FAST_MATH_TRUNC:
+    case CH_NATIVE_FAST_MATH_ABS:
+    case CH_NATIVE_FAST_MATH_SQRT:
+    case CH_NATIVE_FAST_MATH_ROUND: {
+        double x = NAN;
+        if (argc > 0) {
+            if (!ch_is_number(args[0])) return 0;
+            x = ch_u64_to_f64(args[0]);
+        }
+        double r;
+        switch (kind) {
+        case CH_NATIVE_FAST_MATH_FLOOR: r = floor(x); break;
+        case CH_NATIVE_FAST_MATH_CEIL: r = ceil(x); break;
+        case CH_NATIVE_FAST_MATH_TRUNC: r = trunc(x); break;
+        case CH_NATIVE_FAST_MATH_ABS: r = fabs(x); break;
+        case CH_NATIVE_FAST_MATH_SQRT: r = sqrt(x); break;
+        default:
+            /* Same steps as the Swift Math.round. */
+            if (!isfinite(x) || x == 0.0) { r = x; }
+            else if (x < 0.0 && x >= -0.5) { r = -0.0; }
+            else if (x > 0.0 && x < 0.5) { r = 0.0; }
+            else {
+                const double f = floor(x);
+                r = (x - f >= 0.5) ? f + 1.0 : f;
+            }
+            break;
+        }
+        *out = ch_f64_to_u64(r);
+        return 1;
+    }
+    case CH_NATIVE_FAST_MATH_MIN:
+    case CH_NATIVE_FAST_MATH_MAX: {
+        for (uint32_t i = 0; i < argc; i++) {
+            if (!ch_is_number(args[i])) return 0;
+        }
+        const int isMax = (kind == CH_NATIVE_FAST_MATH_MAX);
+        double m = isMax ? -INFINITY : INFINITY;
+        int sawNaN = 0;
+        for (uint32_t i = 0; i < argc; i++) {
+            const double n = ch_u64_to_f64(args[i]);
+            if (isnan(n)) { sawNaN = 1; continue; }
+            if (!sawNaN) {
+                if (isMax ? (n > m || (n == 0.0 && m == 0.0 && !signbit(n) && signbit(m)))
+                          : (n < m || (n == 0.0 && m == 0.0 && signbit(n) && !signbit(m)))) {
+                    m = n;
+                }
+            }
+        }
+        *out = ch_f64_to_u64(sawNaN ? NAN : m);
+        return 1;
+    }
+    case CH_NATIVE_FAST_STR_CHAR_CODE_AT: {
+        if (!ch_is_string(thisVal)) return 0;
+        const uint32_t off = ch_as_ptr(thisVal);
+        if (off == 0) return 0;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        if ((hdr.flags & CH_FLAG_ASCII) == 0) return 0;
+        double d = 0.0;
+        if (argc > 0) {
+            if (!ch_is_number(args[0])) return 0;
+            d = ch_u64_to_f64(args[0]);
+        }
+        const uint32_t len = hdr.extra;
+        /* safeBoundedInt(d, min: -1, max: len) followed by the range check */
+        const double t = isnan(d) ? 0.0 : trunc(d);
+        if (!(t >= 0.0 && t < (double)len)) {
+            *out = ch_f64_to_u64(NAN);
+            return 1;
+        }
+        const uint32_t idx = (uint32_t)t;
+        const uint8_t *bytes;
+        if (hdr.kind == CH_CELL_STRING_INLINE) {
+            bytes = cage + off + sizeof(ChStringInlineCell);
+        } else if (hdr.kind == CH_CELL_STRING_EXT) {
+            memcpy(&bytes, cage + off + offsetof(ChStringExternalCell, ptr), sizeof(bytes));
+            if (bytes == NULL) return 0;
+        } else {
+            return 0;
+        }
+        *out = ch_f64_to_u64_nonan((double)bytes[idx]);
+        return 1;
+    }
+    case CH_NATIVE_FAST_FOR_IN_KEYS:
+        return argc >= 1 && ch_for_in_cache_lookup(vm, args[0], out);
+    case CH_NATIVE_FAST_ARRAY_ITER_NEXT:
+        return ch_interp_array_iter_next(vm, thisVal, out);
+    case CH_NATIVE_FAST_ITER_STEP: {
+        /* __ch_iter_step(iterator, next): runs `next` in C when it is %ArrayIteratorPrototype%.next */
+        if (argc < 2 || !ch_is_object(args[1])) return 0;
+        const uint32_t nOff = ch_as_ptr(args[1]);
+        if (nOff == 0) return 0;
+        ChCellHeader nh;
+        memcpy(&nh, cage + nOff, sizeof(nh));
+        if (nh.kind != CH_CELL_NATIVE_FN || (nh.flags & CH_FLAG_JSI_HOST_FN) != 0 || nh.aux != CH_NATIVE_FAST_ARRAY_ITER_NEXT) return 0;
+        return ch_interp_array_iter_next(vm, args[0], out);
+    }
+    case CH_NATIVE_FAST_GET_ITER:
+        return argc >= 1 && ch_interp_get_array_iter(vm, args[0], out);
+    case CH_NATIVE_FAST_ITER_CLOSE:
+        if (argc < 1 || !ch_interp_array_iter_close(vm, args[0])) return 0;
+        *out = CH_ETAG_UNDEFINED;
+        return 1;
+    case CH_NATIVE_FAST_SPREAD_INTO:
+        if (argc < 2 || !ch_interp_spread_array(vm, args[0], args[1])) return 0;
+        *out = args[0];
+        return 1;
+    case CH_NATIVE_FAST_OBJECT_KEYS:
+        return argc >= 1 && ch_interp_object_keys(vm, args[0], out);
+    case CH_NATIVE_FAST_OBJECT_ASSIGN:
+        if (argc != 2 || !ch_interp_object_assign(vm, args[0], args[1])) return 0;
+        *out = args[0];
+        return 1;
+    case CH_NATIVE_FAST_BIND_MAPPED_ARG: {
+        /* Same result as the Swift __ch_bind_mapped_arg (JSVM.bindMappedArgument) for a binding
+         * that Swift has cached in argsMapCache, when the slot is inline. No allocation. */
+        if (argc < 3 || !ch_is_object(args[0]) || !ch_is_number(args[1]) || (args[2] & CH_PTAG_MASK) != CH_PTAG_CELL) return 0;
+        const uint32_t off = ch_as_ptr(args[0]);
+        const double kd = ch_u64_to_f64(args[1]);
+        if (off == 0 || !(kd >= 0.0 && kd < 65536.0)) return 0;
+        const uint32_t idx = (uint32_t)kd;
+        if ((double)idx != kd) return 0;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_ARGUMENTS) == 0 ||
+            (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0 || hdr.extra == 0) {
+            return 0;
+        }
+        const ChArgsMapEntry *e = &vm->argsMapCache[CH_ARGS_MAP_CACHE_INDEX(hdr.extra, idx)];
+        if (e->fromShape != hdr.extra || e->idx != idx || e->slot >= hdr.aux || e->lenSlot >= hdr.aux) return 0;
+        uint8_t *slots = vm->cageBase + off + sizeof(ChObjectCell);
+        uint32_t lenSv;
+        memcpy(&lenSv, slots + (size_t)e->lenSlot * 4u, 4);
+        /* Swift skips the binding unless index < length, and binds nothing else */
+        if ((lenSv & CH_STAG_MASK) != CH_STAG_SMI || (lenSv & 0x80000000u) != 0 || idx >= (lenSv >> 3)) return 0;
+        const uint32_t sv = (uint32_t)args[2] | CH_STAG_CELL;
+        memcpy(slots + (size_t)e->slot * 4u, &sv, 4);
+        const uint32_t toShape = e->toShape;
+        memcpy(vm->cageBase + off + offsetof(ChCellHeader, extra), &toShape, 4);
+        ch_check_write_barrier(vm, off, sv);
+        *out = CH_ETAG_UNDEFINED;
+        return 1;
+    }
+    case CH_NATIVE_FAST_ARRAY_POP: {
+        /* Same fast case as the Swift Array.prototype.pop */
+        if (!ch_is_object(thisVal)) return 0;
+        const uint32_t off = ch_as_ptr(thisVal);
+        if (off == 0) return 0;
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        if (ac.header.kind != CH_CELL_ARRAY ||
+            (ac.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0 ||
+            ac.header.extra == 0 || ac.storage == 0) {
+            return 0;
+        }
+        /* The element read is the CH_CELL_ARRAY case of ch_get_elem_fast. */
+        const uint32_t idx = ac.header.extra - 1u;
+        if (idx >= 2147483647u) return 0;
+        uint64_t v;
+        if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+            uint32_t dlen;
+            memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
+            if (idx >= dlen) return 0;
+            double d;
+            memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)idx * 8u, 8);
+            v = ch_f64_to_u64(d);
+        } else {
+            uint32_t slen;
+            memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+            if (idx >= slen) return 0;
+            uint32_t sv;
+            memcpy(&sv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
+            if (sv == CH_SV_EMPTY) return 0;
+            v = ch_unpack_sv(cage, sv);
+        }
+        uint8_t *mcage = vm->cageBase;
+        memcpy(mcage + off + offsetof(ChArrayCell, header.extra), &idx, 4);
+        if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+            memcpy(mcage + ac.storage + offsetof(ChDoubleArrayCell, len), &idx, 4);
+        } else {
+            memcpy(mcage + ac.storage + offsetof(ChSmallValueArrayCell, len), &idx, 4);
+        }
+        *out = v;
+        return 1;
+    }
+    case CH_NATIVE_FAST_ARRAY_INDEX_OF: {
+        /* `arr.indexOf(x)` on a dense array, for a search value that strictEqual compares by number
+         * value or by identity (not a string, BigInt, or symbol). A hole returns 0 (Swift checks the
+         * prototype chain for it). */
+        if (argc != 1u || !ch_is_object(thisVal)) return 0;
+        const uint64_t search = args[0];
+        const int searchIsNum = ch_is_number(search);
+        if (!searchIsNum && !ch_is_object(search) && !ch_is_closure(search) &&
+            search != CH_ETAG_UNDEFINED && search != CH_ETAG_NULL &&
+            search != CH_ETAG_TRUE && search != CH_ETAG_FALSE) {
+            return 0;
+        }
+        const uint32_t off = ch_as_ptr(thisVal);
+        if (off == 0) return 0;
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
+        const uint32_t len = ac.header.extra;
+        int64_t found = -1;
+        if (len != 0) {
+            if (ac.storage == 0) return 0;
+            const double sd = searchIsNum ? ch_u64_to_f64(search) : 0.0;
+            if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+                uint32_t dlen;
+                memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
+                if (dlen < len) return 0;
+                if (searchIsNum) {
+                    const uint8_t *el = cage + ac.storage + sizeof(ChDoubleArrayCell);
+                    for (uint32_t i = 0; i < len; i++) {
+                        double d;
+                        memcpy(&d, el + (size_t)i * 8u, 8);
+                        if (d == sd) { found = i; break; }
+                    }
+                }
+            } else {
+                uint32_t slen;
+                memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+                if (slen < len) return 0;
+                const uint8_t *el = cage + ac.storage + sizeof(ChSmallValueArrayCell);
+                for (uint32_t i = 0; i < len; i++) {
+                    uint32_t sv;
+                    memcpy(&sv, el + (size_t)i * 4u, 4);
+                    if (sv == CH_SV_EMPTY) return 0;
+                    const uint64_t v = ch_unpack_sv(cage, sv);
+                    if (searchIsNum ? (ch_is_number(v) && ch_u64_to_f64(v) == sd) : (v == search)) { found = i; break; }
+                }
+            }
+        }
+        *out = ch_f64_to_u64_nonan((double)found);
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* Non-closure call: tries the 1-arg Array.prototype.push fast path and the C builtins, then calls
+ * the Swift native call path. */
+/* Interpreter-only `==` for the cases that need no conversion (numbers are handled by the caller):
+ * null and undefined against any value, and two values of the same type (strings, booleans,
+ * objects and functions by identity). Returns 1 or 0, or -1 when ToPrimitive / ToNumber is needed
+ * (the Swift abstractEq path). */
+static inline __attribute__((always_inline)) int ch_interp_loose_eq(const uint8_t *cage, uint64_t a, uint64_t b) {
+    const int aNullish = a == CH_ETAG_UNDEFINED || a == CH_ETAG_NULL;
+    const int bNullish = b == CH_ETAG_UNDEFINED || b == CH_ETAG_NULL;
+    if (aNullish || bNullish) {
+        if (aNullish && bNullish) return 1;
+        /* The other value is a number, string, boolean, object, function, symbol, or BigInt. */
+        const uint64_t other = aNullish ? b : a;
+        if (ch_is_number(other) || ch_is_string(other) || ch_is_object(other) || ch_is_closure(other) ||
+            ch_is_cell(other) || other == CH_ETAG_FALSE || other == CH_ETAG_TRUE) {
+            return 0;
+        }
+        return -1;
+    }
+    if (ch_is_string(a) && ch_is_string(b)) return ch_str_eq_fast(cage, a, b);
+    if ((ch_is_object(a) || ch_is_closure(a)) && (ch_is_object(b) || ch_is_closure(b))) return a == b;
+    if ((a == CH_ETAG_FALSE || a == CH_ETAG_TRUE) && (b == CH_ETAG_FALSE || b == CH_ETAG_TRUE)) return a == b;
+    return -1;
+}
+
+/* Interpreter-only `lhs instanceof F` for a plain constructor function F: a closure that is a
+ * constructor, has no own-property object (ChClosureCell.pad == 0, so its prototype is
+ * Function.prototype and Symbol.hasInstance is the built-in, non-writable one), and has a
+ * `prototype` object (ChClosureCell.env). Then the result is OrdinaryHasInstance: false for
+ * primitives, otherwise a walk of lhs's prototype chain. The walk handles plain objects and arrays;
+ * any other cell kind on the chain (proxies, functions, typed arrays, ...) returns -1, so the Swift
+ * path runs. Returns 1, 0, or -1. Nothing is written. */
+static __attribute__((noinline)) int ch_interp_instanceof_fast(const uint8_t *cage, uint64_t lhs, uint64_t rhs) {
+    if (!ch_is_closure(rhs)) return -1;
+    ChClosureCell cl;
+    memcpy(&cl, cage + ch_as_ptr(rhs), sizeof(cl));
+    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.pad != 0 || cl.env == 0) return -1;
+    if (!ch_is_object(lhs)) {
+        /* Primitives are never instances (functions as lhs take the Swift path). */
+        return ch_is_closure(lhs) ? -1 : 0;
+    }
+    uint32_t cur = ch_as_ptr(lhs);
+    for (uint32_t steps = 0; steps <= 128u && cur != 0; steps++) {
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + cur, sizeof(hdr));
+        uint32_t proto;
+        if (hdr.kind == CH_CELL_OBJECT) {
+            memcpy(&proto, cage + cur + offsetof(ChObjectCell, proto), sizeof(proto));
+        } else if (hdr.kind == CH_CELL_ARRAY) {
+            memcpy(&proto, cage + cur + offsetof(ChArrayCell, proto), sizeof(proto));
+        } else {
+            return -1;
+        }
+        if (proto == cl.env) return 1;
+        cur = proto;
+    }
+    return cur == 0 ? 0 : -1;
+}
+
+/* Interpreter-only `a[i] = v` with i == a.length (see ch_try_array_append_fast). Returns 1 when stored. */
+static __attribute__((noinline)) int ch_interp_set_elem_append(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t val) {
+    if (!ch_is_object(obj) || !ch_is_number(key)) return 0;
+    const uint32_t off = ch_as_ptr(obj);
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
+    if (hdr.kind != CH_CELL_ARRAY || ch_u64_to_f64(key) != (double)hdr.extra) return 0;
+    uint64_t newLen;
+    return ch_try_array_append_fast(vm, vm->cageBase, obj, val, &newLen);
+}
+
+static ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst);
+
+/* Returned only by ch_interp_call_native: it pushed a callee frame at fp + 1 (not yet active). */
+#define CH_INTERP_FRAME_PUSHED 100
+
+static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst, uint64_t *out) {
+    if (ch_is_object(callee)) {
+        const uint32_t off = ch_as_ptr(callee);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
+                if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, out)) {
+                    return CH_DISPATCH_OK;
+                }
+                if ((hdr.aux == CH_NATIVE_FAST_FN_APPLY || hdr.aux == CH_NATIVE_FAST_FN_CALL || hdr.aux == CH_NATIVE_FAST_REFLECT_APPLY) &&
+                    ch_interp_apply_frame(vm, fp, ip, ics, hdr.aux, thisVal, args, argc, dst) != NULL) {
+                    return CH_INTERP_FRAME_PUSHED;
+                }
+                if (argc == 1u && hdr.extra == vm->arrayPushNativeId &&
+                    ch_try_array_push_1_fast(vm, vm->cageBase, callee, thisVal, args[0], out)) {
+                    return CH_DISPATCH_OK;
+                }
+            }
+        }
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    return vm->ops.callNative(vm, callee, thisVal, args, argc, out);
+}
+
+/* CALL_METHOD lookup after a ch_pic_get_prop_fast miss (`hit` 0) or slow accessor hit (`hit` 2):
+ * tries the array / string prototype entries first, then calls the Swift slow path. */
+static __attribute__((noinline)) int32_t ch_interp_call_method_lookup_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t recv, uint32_t atomId, ChPic4 *ic, int hit, uint32_t accFnId, uint64_t *outCallee) {
+    if (hit == 0 && ch_interp_get_prim_method(vm, vm->cageBase, vm->picEpoch, recv, ic, outCallee)) {
+        return CH_DISPATCH_OK;
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    if (hit == 2) {
+        return vm->ops.callNativeId(vm, accFnId, recv, NULL, 0, outCallee);
+    }
+    return vm->ops.getProp(vm, recv, atomId, ic, outCallee);
+}
+
+/* Inline own-inline PIC read over all 4 entries, with no calls and no side effects.
+ * Scans entries in the same order as ch_pic_get_prop_poly and stops at the first entry that is
+ * empty or whose shape and epoch match: an OWN_INLINE match is a hit, any other matching kind
+ * returns 0 so the caller falls back to ch_pic_get_prop_fast (which then resolves that same entry).
+ * Returns: 1 = hit (*outVal set), 0 = not an own-inline hit (no outputs written). */
+static inline __attribute__((always_inline)) int ch_pic_get_prop_own4(const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal) {
+    if (__builtin_expect(!ch_is_object(objVal), 0)) return 0;
+    uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(off == 0, 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT, 0)) return 0;
+    /* Monomorphic hit on entry 0: one compare checks kind and epoch together, as in
+     * ch_pic_get_prop_fast. The loop below handles every other case, entry 0 included. */
+    const ChPicEntry *e0 = &ic->entries[0];
+    if (__builtin_expect(e0->shapeId == hdr.extra && e0->kindEpoch == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
+        uint32_t sv;
+        memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+        *outVal = ch_unpack_sv_hot(cage, sv);
+        return 1;
+    }
+    for (int i = 0; i < 4; i++) {
+        const ChPicEntry *e = &ic->entries[i];
+        uint32_t ke = e->kindEpoch;
+        uint32_t kind = ke & 0xffu;
+        if (__builtin_expect(e->shapeId == hdr.extra && (ke >> 8) == epoch, 1)) {
+            if (__builtin_expect(kind != CH_PIC_OWN_INLINE, 0)) return 0;
+            uint32_t sv;
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+            *outVal = ch_unpack_sv_hot(cage, sv);
+            return 1;
+        }
+        if (kind == CH_PIC_EMPTY) return 0;
+    }
+    return 0;
+}
+
+/* Interpreter-only SmallValue pack with no allocation: SMI-range integers (not -0), the pointer
+ * tags, and the immediates. Returns 0 for every other number (those need a heap double), so the
+ * caller takes the general path. For the values it accepts, it produces the same SmallValue as
+ * ch_try_pack_sv_fast. */
+static inline __attribute__((always_inline)) int ch_interp_pack_sv_noalloc(uint64_t v, uint32_t *outSv) {
+    if (v < CH_FIRST_TAG_BITS) {
+#if defined(__aarch64__)
+        /* FCVTZS saturates and maps NaN to 0, so the round trip rejects every non-integral, NaN,
+         * or out-of-range value; the unsigned compare applies the 29-bit SMI range, and the bit
+         * compare rejects -0 (which round-trips through 0). */
+        const double d = ch_u64_to_f64(v);
+        const int64_t i = vcvtd_s64_f64(d);
+        if ((double)i != d || (uint64_t)i + 268435456u >= 536870912u || v == UINT64_C(0x8000000000000000)) {
+            return 0;
+        }
+        *outSv = ((uint32_t)i << 3) | CH_STAG_SMI;
+        return 1;
+#else
+        return ch_try_pack_sv_noalloc(v, outSv);
+#endif
+    }
+    return ch_try_pack_sv_noalloc(v, outSv);
+}
+
+/* Interpreter-only CH_OP_LOAD_ARGUMENTS without rest parameters: builds the `arguments` object
+ * with the active realm's cached shape (see JSVM.argumentsShape) in one nursery bump. Slots 0 ..<
+ * argc hold the arguments, then `length`, `callee` (the closure, or the shared %ThrowTypeError%
+ * accessor when unmapped), and @@iterator. Mapped parameters are bound later by the compiler's
+ * __ch_bind_mapped_arg calls, as on the Swift path. Returns 0, with nothing allocated, when Swift
+ * must build it: no cached shape yet, too many arguments, an argument that needs a heap double, a
+ * full nursery, or gcStress. */
+static __attribute__((noinline)) int ch_interp_new_arguments(ChVmState *vm, const ChCallFrame *fp, uint64_t *outVal) {
+    const uint32_t argc = fp->argc;
+    if (argc > CH_ARGS_FAST_MAX || vm->gcStress != 0 || fp->fnId >= vm->numFuncs) return 0;
+    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
+    const uint32_t unmapped = (fm->pad0 & CH_FUNC_FLAG_UNMAPPED_ARGS) != 0 ? 1u : 0u;
+    const uint32_t shape = vm->argsShapes[unmapped * (CH_ARGS_FAST_MAX + 1u) + argc];
+    const uint64_t valuesFn = vm->argsValuesFn;
+    if (shape == 0 || !(ch_is_object(valuesFn) || ch_is_closure(valuesFn))) return 0;
+    uint32_t calleeSv;
+    if (unmapped) {
+        if (vm->argsCalleeAccessor == 0) return 0;
+        calleeSv = vm->argsCalleeAccessor | CH_STAG_OBJECT;
+    } else {
+        if (fp->closure == 0) return 0;
+        calleeSv = fp->closure | CH_STAG_CLOSURE;
+    }
+    uint32_t svs[CH_ARGS_FAST_MAX + 3u];
+    for (uint32_t i = 0; i < argc; i++) {
+        if (!ch_interp_pack_sv_noalloc(fp->argPtr[i], &svs[i])) return 0;
+    }
+    svs[argc] = (argc << 3) | CH_STAG_SMI;
+    svs[argc + 1u] = calleeSv;
+    svs[argc + 2u] = (uint32_t)valuesFn | (ch_is_closure(valuesFn) ? CH_STAG_CLOSURE : CH_STAG_OBJECT);
+    /* A mapped function also gets room for its parameter mappings (see JSVM.makeArgumentsObject) */
+    const uint32_t mapRoom = unmapped ? 0u : (fm->numParams < argc ? fm->numParams : argc);
+    const uint32_t cap = argc + 3u + mapRoom < 4u ? 4u : argc + 3u + mapRoom;
+    const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + cap * 4u + 7u) & ~7u);
+    const uint32_t objOff = vm->nurseryPtr;
+    if (objOff + objSize > vm->nurseryEnd) return 0;
+    vm->nurseryPtr = objOff + objSize;
+    uint8_t *cage = vm->cageBase;
+    ChObjectCell oc = { { CH_CELL_OBJECT, CH_FLAG_ARGUMENTS, (uint16_t)cap, shape }, 0, vm->objectProto };
+    memcpy(cage + objOff, &oc, sizeof(oc));
+    uint8_t *slots = cage + objOff + sizeof(ChObjectCell);
+    memcpy(slots, svs, (size_t)(argc + 3u) * 4u);
+    const uint32_t undef = CH_SV_UNDEFINED;
+    for (uint32_t i = argc + 3u; i < cap; i++) {
+        memcpy(slots + (size_t)i * 4u, &undef, 4);
+    }
+    *outVal = CH_PTAG_OBJECT | (uint64_t)objOff;
+    return 1;
+}
+
+/* Argument count of an `arguments` object that still has a cached shape of the active realm (no
+ * mapped parameters, and no property added, deleted, or redefined since CH_OP_LOAD_ARGUMENTS), or
+ * -1. Such an object holds argument i in inline slot i and `length` in inline slot n. Its cap is
+ * n + 3, except that the allocators round a cap of 3 up to 4. */
+static inline __attribute__((always_inline)) int32_t ch_interp_args_template_count(const ChVmState *vm, ChCellHeader hdr) {
+    if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_ARGUMENTS) == 0 || hdr.aux < 4u || hdr.extra == 0) return -1;
+    const uint32_t perKind = CH_ARGS_FAST_MAX + 1u;
+    const uint32_t n = (uint32_t)hdr.aux - 3u;
+    if (n < perKind && (hdr.extra == vm->argsShapes[n] || hdr.extra == vm->argsShapes[perKind + n])) return (int32_t)n;
+    if (hdr.aux == 4u && (hdr.extra == vm->argsShapes[0] || hdr.extra == vm->argsShapes[perKind])) return 0;
+    return -1;
+}
+
+/* Interpreter-only `arguments.length` (key == 0) and `arguments[i]` reads on an object that
+ * ch_interp_args_template_count accepts. The index slots and `length` are writable data
+ * properties with default or builtin attributes, so the shape check also rules out accessors. */
+static __attribute__((noinline)) int ch_interp_args_read(const ChVmState *vm, uint64_t obj, int isLength, uint64_t key, uint64_t *out) {
+    if (!ch_is_object(obj)) return 0;
+    const uint32_t off = ch_as_ptr(obj);
+    if (off == 0) return 0;
+    const uint8_t *cage = vm->cageBase;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    const int32_t n = ch_interp_args_template_count(vm, hdr);
+    if (n < 0) return 0;
+    uint32_t slot;
+    if (isLength) {
+        slot = (uint32_t)n;
+    } else {
+        if (!ch_is_number(key)) return 0;
+        const double kd = ch_u64_to_f64(key);
+        if (!(kd >= 0.0 && kd < (double)n)) return 0;
+        slot = (uint32_t)kd;
+        if ((double)slot != kd) return 0;
+    }
+    uint32_t sv;
+    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+    *out = ch_unpack_sv(cage, sv);
+    return 1;
+}
+
+/* CreateListFromArrayLike(list) for the cases that run no user code: undefined or null (no
+ * arguments, as Function.prototype.apply allows), a packed array with no holes and no named
+ * properties, or an arguments object that ch_interp_args_template_count accepts and whose
+ * `length` is unchanged. Writes at most `cap` values to `dst` and their count to `*outN`.
+ * Returns 0 (with `dst` possibly partly written) when the Swift path must run. No allocation. */
+static int ch_interp_list_elems(const ChVmState *vm, uint64_t list, uint64_t *dst, uint32_t cap, uint32_t *outN) {
+    if (list == CH_ETAG_UNDEFINED || list == CH_ETAG_NULL) {
+        *outN = 0;
+        return 1;
+    }
+    if (!ch_is_object(list)) return 0;
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t off = ch_as_ptr(list);
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (hdr.kind == CH_CELL_ARRAY) {
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        const uint32_t n = ac.header.extra;
+        if ((ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || n > cap) return 0;
+        if (n != 0) {
+            if (ac.storage == 0) return 0;
+            uint32_t stLen;
+            memcpy(&stLen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+            if (stLen < n) return 0;
+            if (ac.header.aux == CH_ELEM_PACKED_SV) {
+                for (uint32_t i = 0; i < n; i++) {
+                    uint32_t sv;
+                    memcpy(&sv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, 4);
+                    if (sv == CH_SV_EMPTY) return 0;
+                    dst[i] = ch_unpack_sv(cage, sv);
+                }
+            } else if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+                for (uint32_t i = 0; i < n; i++) {
+                    double d;
+                    memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)i * 8u, 8);
+                    dst[i] = ch_f64_to_u64(d);
+                }
+            } else {
+                return 0;
+            }
+        }
+        *outN = n;
+        return 1;
+    }
+    const int32_t tn = ch_interp_args_template_count(vm, hdr);
+    if (tn < 0 || (uint32_t)tn > cap) return 0;
+    const uint32_t n = (uint32_t)tn;
+    uint32_t lenSv;
+    memcpy(&lenSv, cage + off + sizeof(ChObjectCell) + (size_t)n * 4u, 4);
+    if (lenSv != ((n << 3) | CH_STAG_SMI)) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t sv;
+        memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)i * 4u, 4);
+        if (sv == CH_SV_EMPTY) return 0;
+        dst[i] = ch_unpack_sv(cage, sv);
+    }
+    *outN = n;
+    return 1;
+}
+
+/* Interpreter-only PIC write for the two common entry-0 kinds: an own inline slot and an
+ * add-inline-slot transition (object literals and constructors). It makes no calls and returns 0,
+ * with nothing written, whenever the general path is needed: other PIC kinds or entries, frozen or
+ * non-extensible objects, values that need a heap double, and stores that need a write barrier.
+ * Returns: 1 = stored, 0 = not handled (the caller falls back to ch_pic_set_prop_fast). */
+static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(uint8_t *cage, uint32_t epoch, uint64_t objVal, uint64_t val, const ChPic4 *ic) {
+    if (__builtin_expect(!ch_is_object(objVal), 0)) return 0;
+    const uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(off == 0, 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_FROZEN) != 0, 0)) return 0;
+    const ChPicEntry *e0 = &ic->entries[0];
+    if (__builtin_expect(e0->shapeId != hdr.extra, 0)) return 0;
+    const uint32_t ke = e0->kindEpoch;
+    const uint32_t slot = e0->slot;
+    int transition;
+    if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
+        transition = 0;
+    } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE) && slot < hdr.aux && (hdr.flags & CH_FLAG_NON_EXTENSIBLE) == 0) {
+        transition = 1;
+    } else {
+        return 0;
+    }
+    uint32_t sv;
+    if (__builtin_expect(!ch_interp_pack_sv_noalloc(val, &sv), 0)) return 0;
+    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
+        return 0;
+    }
+    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
+    if (transition) {
+        const uint32_t newShape = e0->aux;
+        memcpy(cage + off + offsetof(ChCellHeader, extra), &newShape, sizeof(newShape));
+    }
+    return 1;
+}
+
+/* Interpreter-only TypedArray element read for the common case: a fixed-length, attached buffer and
+ * an in-bounds index into a Uint8, Uint8Clamped, Int32, or Float64 array. The values match the
+ * CH_CELL_TYPED_ARRAY branch of ch_get_elem_fast. Every other case returns 0, so the caller falls back
+ * to ch_get_elem_fast (out-of-bounds reads, detached or resizable buffers, other element kinds).
+ * `hdr` is the TypedArray cell header, already loaded by the caller. */
+static inline __attribute__((always_inline)) int ch_interp_get_typed_elem(const uint8_t *cage, uint32_t off, ChCellHeader hdr, uint32_t idx, uint64_t *outVal) {
+    if (__builtin_expect(idx >= hdr.extra, 0)) return 0;
+    uint32_t bufOff, byteOffset;
+    memcpy(&bufOff, cage + off + offsetof(ChTypedArrayCell, buffer), 4);
+    memcpy(&byteOffset, cage + off + offsetof(ChTypedArrayCell, byteOffset), 4);
+    if (__builtin_expect(bufOff == 0, 0)) return 0;
+    ChCellHeader abHdr;
+    memcpy(&abHdr, cage + bufOff, sizeof(abHdr));
+    if (__builtin_expect((abHdr.flags & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) != 0, 0)) return 0;
+    const uint8_t *data;
+    memcpy(&data, cage + bufOff + offsetof(ChArrayBufferCell, data), sizeof(data));
+    if (__builtin_expect(data == NULL, 0)) return 0;
+    const uint8_t *base = data + byteOffset;
+    if (__builtin_expect(hdr.aux == CH_TA_UINT8 || hdr.aux == CH_TA_UINT8_CLAMPED, 1)) {
+        *outVal = ch_f64_to_u64_nonan((double)base[idx]);
+        return 1;
+    }
+    if (hdr.aux == CH_TA_FLOAT64) {
+        double d;
+        memcpy(&d, base + (size_t)idx * 8u, 8);
+        *outVal = ch_f64_to_u64(d);
+        return 1;
+    }
+    if (hdr.aux == CH_TA_INT32) {
+        int32_t v;
+        memcpy(&v, base + (size_t)idx * 4u, 4);
+        *outVal = ch_f64_to_u64_nonan((double)v);
+        return 1;
+    }
+    return 0;
+}
+
+/* Interpreter-only TypedArray `length` for a fixed-length, attached buffer (the value that
+ * ch_typed_array_live_len returns in that case). Other cases call ch_typed_array_live_len. */
+static inline __attribute__((always_inline)) uint32_t ch_interp_typed_array_len(const uint8_t *cage, uint32_t off, ChCellHeader hdr) {
+    uint32_t bufOff;
+    memcpy(&bufOff, cage + off + offsetof(ChTypedArrayCell, buffer), 4);
+    if (__builtin_expect(bufOff != 0, 1)) {
+        uint8_t abFlags;
+        memcpy(&abFlags, cage + bufOff + offsetof(ChCellHeader, flags), 1);
+        if (__builtin_expect((abFlags & (CH_FLAG_DETACHED | CH_FLAG_AB_RESIZABLE)) == 0, 1)) return hdr.extra;
+    }
+    return ch_typed_array_live_len(cage, off);
+}
+
+/* Interpreter-only `length` of an Array or TypedArray, the two cases that the GET_LENGTH handler
+ * reads inline. Returns 0 for every other value (the caller runs the canonical GET_LENGTH). */
+static inline __attribute__((always_inline)) int ch_interp_fast_length(const uint8_t *cage, uint64_t obj, uint64_t *outVal) {
+    if (__builtin_expect(!ch_is_object(obj), 0)) return 0;
+    const uint32_t off = ch_as_ptr(obj);
+    if (__builtin_expect(off == 0, 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (__builtin_expect(hdr.kind == CH_CELL_ARRAY, 1)) {
+        *outVal = ch_f64_to_u64_nonan((double)hdr.extra);
+        return 1;
+    }
+    if (hdr.kind == CH_CELL_TYPED_ARRAY && (hdr.flags & CH_FLAG_TA_HAS_PROPS) == 0) {
+        *outVal = ch_f64_to_u64_nonan((double)ch_interp_typed_array_len(cage, off, hdr));
+        return 1;
+    }
+    return 0;
+}
+
+/* Interpreter-only indexed read for plain Arrays with SmallValue storage. It applies the same
+ * checks, in the same order, as the CH_CELL_ARRAY SmallValue branch of ch_get_elem_fast.
+ * TypedArrays go to ch_interp_get_typed_elem.
+ * Returns 1 = hit (*outVal set), 0 = not handled here (the caller falls back to ch_get_elem_fast). */
+static inline __attribute__((always_inline)) int ch_get_elem_sv_array_fast(const uint8_t *cage, uint64_t objVal, uint64_t keyVal, uint64_t *outVal) {
+    if (__builtin_expect(!ch_is_object(objVal), 0)) return 0;
+    uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(off == 0, 0)) return 0;
+    if (__builtin_expect(!ch_is_number(keyVal), 0)) return 0;
+    uint32_t idx;
+    if (__builtin_expect(!ch_interp_array_index(ch_u64_to_f64(keyVal), &idx), 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (__builtin_expect(hdr.kind != CH_CELL_ARRAY, 0)) {
+        if (hdr.kind == CH_CELL_TYPED_ARRAY) return ch_interp_get_typed_elem(cage, off, hdr, idx, outVal);
+        return 0;
+    }
+    if (__builtin_expect((hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0, 0)) return 0;
+    if (__builtin_expect(idx >= hdr.extra, 0)) return 0;
+    if (__builtin_expect(hdr.aux == CH_ELEM_PACKED_DOUBLE, 0)) return 0;
+    uint32_t stOff;
+    memcpy(&stOff, cage + off + offsetof(ChArrayCell, storage), 4);
+    if (__builtin_expect(stOff == 0, 0)) return 0;
+    uint32_t slen;
+    memcpy(&slen, cage + stOff + offsetof(ChSmallValueArrayCell, len), 4);
+    if (__builtin_expect(idx >= slen, 0)) return 0;
+    uint32_t sv;
+    memcpy(&sv, cage + stOff + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
+    if (__builtin_expect(sv == CH_SV_EMPTY, 0)) return 0;
+    *outVal = ch_unpack_sv_hot(cage, sv);
+    return 1;
+}
 
 uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff) {
     ChCellHeader hdr;
@@ -80,9 +1440,275 @@ uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff) {
 #define BX_OF(w)   ((uint16_t)((w) >> 16))
 #define SBX_OF(w)  ((int16_t)((uint16_t)((w) >> 16)))
 
+/* Interpreter-only fused opcodes (superinstructions). chamois_interp_fuse writes them into the
+ * interpreter's private code copy at load time. Each one replaces only the opcode byte of the first
+ * instruction of an adjacent pair: the operand fields and the second instruction stay canonical, so
+ * jumps into the second instruction still work, and a fused handler can fall back to the canonical
+ * handler of its first instruction at any time. Canonical bytecode and AOT input never contain them.
+ * One exception: an INC_REG fused with the JMP after it also stores the JMP's offset in its B and C
+ * fields, which INC_REG does not use, so the handler finds the jump target without loading the JMP. */
+enum {
+    /* Compare (LT ... STRICT_NEQ, in canonical order) + JMP_FALSE on the compare's result register. */
+    CH_XOP_LT_JF = CH_OP_COUNT,
+    CH_XOP_LE_JF,
+    CH_XOP_GT_JF,
+    CH_XOP_GE_JF,
+    CH_XOP_EQ_JF,
+    CH_XOP_NEQ_JF,
+    CH_XOP_STRICT_EQ_JF,
+    CH_XOP_STRICT_NEQ_JF,
+    /* The same compares + JMP_TRUE. */
+    CH_XOP_LT_JT,
+    CH_XOP_LE_JT,
+    CH_XOP_GT_JT,
+    CH_XOP_GE_JT,
+    CH_XOP_EQ_JT,
+    CH_XOP_NEQ_JT,
+    CH_XOP_STRICT_EQ_JT,
+    CH_XOP_STRICT_NEQ_JT,
+    /* INC_REG + JMP (the `i++` update and back edge of a counted loop). The compiler does not emit
+     * DEC_REG directly before JMP (`i--` goes through MOVEs), so there is no DEC_REG + JMP opcode.
+     * SBX_OF of the INC_REG word is the JMP's offset (see above). */
+    CH_XOP_INC_JMP,
+    /* GET_PROP + GET_PROP. */
+    CH_XOP_GET_PROP2,
+    /* ADD / SUB / MUL + MOVE of the result to another register. */
+    CH_XOP_ADD_MOVE,
+    CH_XOP_SUB_MOVE,
+    CH_XOP_MUL_MOVE,
+    /* LOAD_INT k + binary op whose right operand is k (`n - 1`, `i & 255`, `x << 3`). */
+    CH_XOP_KI_ADD,
+    CH_XOP_KI_SUB,
+    CH_XOP_KI_MUL,
+    CH_XOP_KI_BIT_AND,
+    CH_XOP_KI_BIT_OR,
+    CH_XOP_KI_BIT_XOR,
+    CH_XOP_KI_SHL,
+    CH_XOP_KI_SHR,
+    CH_XOP_KI_USHR,
+    /* LOAD_CONST k + the same arithmetic and bitwise ops (no shifts). */
+    CH_XOP_KC_ADD,
+    CH_XOP_KC_SUB,
+    CH_XOP_KC_MUL,
+    CH_XOP_KC_BIT_AND,
+    CH_XOP_KC_BIT_OR,
+    CH_XOP_KC_BIT_XOR,
+    /* LOAD_INT k + compare against k + JMP_FALSE on the compare's result (three instructions). */
+    CH_XOP_KI_LT_JF,
+    CH_XOP_KI_LE_JF,
+    CH_XOP_KI_GT_JF,
+    CH_XOP_KI_GE_JF,
+    CH_XOP_KI_STRICT_EQ_JF,
+    CH_XOP_KI_STRICT_NEQ_JF,
+    /* LOAD_CONST k + compare against k + JMP_FALSE (loop bounds above the int16 range). */
+    CH_XOP_KC_LT_JF,
+    CH_XOP_KC_LE_JF,
+    CH_XOP_KC_GT_JF,
+    CH_XOP_KC_GE_JF,
+    CH_XOP_KC_STRICT_EQ_JF,
+    CH_XOP_KC_STRICT_NEQ_JF,
+    /* INC_REG + JMP back to a loop header, with the header's bound check done in the same handler
+     * (one dispatch per iteration instead of two or three). The header is a fused compare + JMP_FALSE
+     * that chamois_interp_fuse already wrote at the jump target:
+     *   KI:  LOAD_INT t, k; LT/LE c, i, t; JMP_FALSE c          (`i < 100`)
+     *   KC:  LOAD_CONST t, k; LT/LE c, i, t; JMP_FALSE c        (`i < 100000`)
+     *   R:   LT/LE c, i, n; JMP_FALSE c                         (`i < n`)
+     *   LEN: GET_LENGTH t, a; LT/LE c, i, t; JMP_FALSE c        (`i < a.length`) */
+    CH_XOP_INC_LOOP_KI_LT,
+    CH_XOP_INC_LOOP_KI_LE,
+    CH_XOP_INC_LOOP_KC_LT,
+    CH_XOP_INC_LOOP_KC_LE,
+    CH_XOP_INC_LOOP_R_LT,
+    CH_XOP_INC_LOOP_R_LE,
+    CH_XOP_INC_LOOP_LEN_LT,
+    CH_XOP_INC_LOOP_LEN_LE,
+    /* Store items: LOAD_INT k / MOVE / LOAD_IMM / LOAD_STR into a register t + SET_PROP that stores
+     * t into another register's object (`o.count = 0`, `o.x = y`, object literal properties). Each
+     * handler also runs the store items that directly follow it on the same object (see
+     * L_x_ki_set_prop). The four opcodes are contiguous, in this order. */
+    CH_XOP_KI_SET_PROP,
+    CH_XOP_MV_SET_PROP,
+    CH_XOP_IMM_SET_PROP,
+    CH_XOP_STR_SET_PROP,
+    CH_XOP_COUNT
+};
+_Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
+/* L_ret tells construct frames (newTarget = the closure) from call frames (newTarget = undefined)
+ * by this one bit of the NaN-box tag. */
+#define CH_CONSTRUCT_FRAME_BIT (UINT64_C(1) << 50)
+_Static_assert((CH_PTAG_CLOSURE & CH_CONSTRUCT_FRAME_BIT) != 0 && (CH_ETAG_UNDEFINED & CH_CONSTRUCT_FRAME_BIT) == 0,
+               "the construct-frame bit must be set for closures and clear for undefined");
+_Static_assert(CH_XOP_MV_SET_PROP == CH_XOP_KI_SET_PROP + 1 && CH_XOP_IMM_SET_PROP == CH_XOP_KI_SET_PROP + 2 &&
+               CH_XOP_STR_SET_PROP == CH_XOP_KI_SET_PROP + 3,
+               "L_x_ki_set_prop finds store items by offset from CH_XOP_KI_SET_PROP");
+_Static_assert(CH_OP_LE == CH_OP_LT + 1 && CH_OP_GT == CH_OP_LT + 2 && CH_OP_GE == CH_OP_LT + 3 &&
+               CH_OP_EQ == CH_OP_LT + 4 && CH_OP_NEQ == CH_OP_LT + 5 &&
+               CH_OP_STRICT_EQ == CH_OP_LT + 6 && CH_OP_STRICT_NEQ == CH_OP_LT + 7,
+               "chamois_interp_fuse maps compare opcodes to fused opcodes by offset from CH_OP_LT");
+
+/* Frame-field writes for the JS -> JS call path. Adjacent fields are written with one store each
+ * (fnId + closure, then argc + dstReg + tryDepth = 0); the static asserts pin the layout they need. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+_Static_assert(offsetof(ChCallFrame, closure) == offsetof(ChCallFrame, fnId) + 4, "fnId/closure must be adjacent");
+_Static_assert(offsetof(ChCallFrame, dstReg) == offsetof(ChCallFrame, argc) + 2, "argc/dstReg must be adjacent");
+_Static_assert(offsetof(ChCallFrame, tryDepth) == offsetof(ChCallFrame, argc) + 3, "dstReg/tryDepth must be adjacent");
+static inline __attribute__((always_inline)) void ch_frame_store_ids(ChCallFrame *f, uint32_t fnId, uint32_t closure) {
+    uint64_t packed = (uint64_t)fnId | ((uint64_t)closure << 32);
+    memcpy((uint8_t *)f + offsetof(ChCallFrame, fnId), &packed, sizeof(packed));
+}
+static inline __attribute__((always_inline)) void ch_frame_store_argc_dst(ChCallFrame *f, uint32_t argc, uint8_t dst) {
+    /* tryDepth (the top byte) is 0. */
+    uint32_t packed = (argc & 0xffffu) | ((uint32_t)dst << 16);
+    memcpy((uint8_t *)f + offsetof(ChCallFrame, argc), &packed, sizeof(packed));
+}
+#else
+static inline void ch_frame_store_ids(ChCallFrame *f, uint32_t fnId, uint32_t closure) {
+    f->fnId = fnId;
+    f->closure = closure;
+}
+static inline void ch_frame_store_argc_dst(ChCallFrame *f, uint32_t argc, uint8_t dst) {
+    f->argc = (uint16_t)argc;
+    f->dstReg = dst;
+    f->tryDepth = 0;
+}
+#endif
+
 static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip) {
     vm->fp = fp;
     vm->curIp = ip;
+}
+
+/* Frame push for Function.prototype.apply / call or Reflect.apply (`callee`, a native function
+ * with that fast kind) when the target is a plain closure that L_do_call could call directly (not
+ * a class constructor, fast entry, no AOT code) and ch_interp_list_elems accepts the argument
+ * list. The arguments go right after the caller's registers and the callee's registers follow
+ * them, the layout that JSVM.callFunction uses for extra arguments (JSVM.visitRoots scans that
+ * gap through argPtr). Returns the new frame (not yet active), or NULL when the Swift path must
+ * run. No allocation. */
+static __attribute__((noinline)) ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst) {
+    if (vm->hasFuelLimit != 0) return NULL;
+    uint64_t target, thisArg, list;
+    const uint64_t *raw;
+    uint32_t rawN;
+    if (!ch_interp_apply_parts(kind, thisVal, args, argc, &target, &thisArg, &list, &raw, &rawN)) return NULL;
+    if (!ch_is_closure(target)) return NULL;
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t clOff = ch_as_ptr(target);
+    ChCellHeader ch;
+    memcpy(&ch, cage + clOff, sizeof(ch));
+    if ((ch.flags & CH_FLAG_CLASS_CTOR) != 0 || ch.extra >= vm->numFuncs) return NULL;
+    const uint32_t calleeFnId = ch.extra;
+    const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+    if (cfm->pad1 != (uint16_t)vm->padFast || cfm->aotFn != NULL) return NULL;
+    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
+    ChCallFrame *nxt = fp + 1;
+    uint64_t *base = fp->regs + fm->numRegs;
+    if (nxt >= vm->frameEnd || base >= vm->regEnd) return NULL;
+    const size_t room = (size_t)(vm->regEnd - base);
+    const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
+    uint32_t n;
+    if (raw != NULL) {
+        if (rawN > cap) return NULL;
+        n = rawN;
+        for (uint32_t i = 0; i < n; i++) base[i] = raw[i];
+    } else if (!ch_interp_list_elems(vm, list, base, cap, &n)) {
+        return NULL;
+    }
+    const uint32_t calleeRegs = cfm->numRegs;
+    uint64_t *newRegs = base + n;
+    if (newRegs + calleeRegs > vm->regEnd) return NULL;
+    const uint32_t copyCount = n < calleeRegs ? n : calleeRegs;
+    for (uint32_t i = 0; i < copyCount; i++) newRegs[i] = base[i];
+    for (uint32_t i = copyCount; i < calleeRegs; i++) newRegs[i] = CH_ETAG_UNDEFINED;
+    nxt->savedIp = ip;
+    nxt->savedRegs = fp->regs;
+    nxt->savedIcs = ics;
+    nxt->regs = newRegs;
+    nxt->argPtr = base;
+    nxt->thisVal = thisArg;
+    nxt->newTarget = CH_ETAG_UNDEFINED;
+    ch_frame_store_ids(nxt, calleeFnId, clOff);
+    ch_frame_store_argc_dst(nxt, n, (uint8_t)dst);
+    return nxt;
+}
+
+/* Frame push for `new F(...)` (CONSTRUCT, word `w`) when F is a plain constructor function: the same
+ * steps as JSVM.constructValue for a closure that is not a derived class constructor, whose
+ * `prototype` object already exists (ChClosureCell.env != 0), in the active realm, and without AOT
+ * code. It allocates the new object (8 inline slots, proto = F.prototype), copies the arguments,
+ * and fills in the frame with `this` = the new object and newTarget = F. L_ret treats a non-entry
+ * frame with newTarget set as a construct frame: it returns `this` unless the function returns an
+ * object. Returns the new frame (not yet active), or NULL when the Swift path must run: other
+ * callees, a fuel limit, no stack space, or an allocation failure.
+ * Out of line, so the code does not change register allocation in the dispatch loop. */
+static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmState *vm, ChCallFrame *fp, uint64_t *regs, const uint32_t *ip, ChPic4 *ics, uint32_t w) {
+    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
+    const uint32_t dst = A_OF(w);
+    const uint32_t calleeReg = B_OF(w);
+    const uint32_t argc = C_OF(w);
+    uint8_t *cage = vm->cageBase;
+    uint64_t callee = regs[calleeReg];
+    if (!ch_is_closure(callee) || vm->hasFuelLimit != 0) return NULL;
+    uint32_t clOff = ch_as_ptr(callee);
+    ChClosureCell cl;
+    memcpy(&cl, cage + clOff, sizeof(cl));
+    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.env == 0 || cl.header.extra >= vm->numFuncs) return NULL;
+    const uint32_t calleeFnId = cl.header.extra;
+    const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+    if (cfm->pad1 != (uint16_t)vm->padFast || (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0 || cfm->aotFn != NULL) return NULL;
+    ChCallFrame *nxt = fp + 1;
+    uint64_t *newRegs = regs + fm->numRegs;
+    const uint32_t calleeRegs = cfm->numRegs;
+    if (nxt >= vm->frameEnd || newRegs + calleeRegs > vm->regEnd) return NULL;
+
+    const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + 8u * 4u + 7u) & ~7u);
+    uint32_t objOff = vm->nurseryPtr;
+    if (__builtin_expect(vm->gcStress == 0 && objOff + objSize <= vm->nurseryEnd, 1)) {
+        /* Nursery bump allocation: no GC, so nothing moves before the frame roots the object. */
+        vm->nurseryPtr = objOff + objSize;
+        ChObjectCell oc = { { CH_CELL_OBJECT, 0, 8u, 0 }, 0, cl.env };
+        memcpy(cage + objOff, &oc, sizeof(oc));
+        const uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
+        uint8_t *slots = cage + objOff + sizeof(ChObjectCell);
+        memcpy(slots, &undef2, 8);
+        memcpy(slots + 8u, &undef2, 8);
+        memcpy(slots + 16u, &undef2, 8);
+        memcpy(slots + 24u, &undef2, 8);
+    } else {
+        /* Swift allocation (a full nursery, or gcStress). It can run a GC, which moves F and
+         * F.prototype, so read them again from the register (a GC root), then set the proto. */
+        ch_sync_before_slow(vm, fp, ip);
+        uint64_t objVal = CH_ETAG_UNDEFINED;
+        if (vm->ops.newObject(vm, 8u, &objVal) != CH_DISPATCH_OK) return NULL;
+        cage = vm->cageBase;
+        objOff = ch_as_ptr(objVal);
+        callee = regs[calleeReg];
+        clOff = ch_as_ptr(callee);
+        memcpy(&cl, cage + clOff, sizeof(cl));
+        memcpy(cage + objOff + offsetof(ChObjectCell, proto), &cl.env, sizeof(cl.env));
+        ChCellHeader protoHdr;
+        memcpy(&protoHdr, cage + cl.env, sizeof(protoHdr));
+        ch_check_write_barrier(vm, objOff, cl.env | (protoHdr.kind == CH_CELL_CLOSURE ? CH_STAG_CLOSURE : CH_STAG_OBJECT));
+    }
+
+    const uint32_t copyCount = argc < calleeRegs ? argc : calleeRegs;
+    const uint64_t *argSrc = &regs[calleeReg + 1];
+    for (uint32_t i = 0; i < copyCount; i++) {
+        newRegs[i] = argSrc[i];
+    }
+    for (uint32_t i = copyCount; i < calleeRegs; i++) {
+        newRegs[i] = CH_ETAG_UNDEFINED;
+    }
+    nxt->savedIp = ip;
+    nxt->savedRegs = regs;
+    nxt->savedIcs = ics;
+    nxt->regs = newRegs;
+    nxt->argPtr = argSrc;
+    nxt->thisVal = CH_PTAG_OBJECT | (uint64_t)objOff;
+    nxt->newTarget = callee;
+    ch_frame_store_ids(nxt, calleeFnId, clOff);
+    ch_frame_store_argc_dst(nxt, argc, (uint8_t)dst);
+    return nxt;
 }
 
 int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
@@ -94,10 +1720,9 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
     const uint32_t *ip = fm->code;
     uint64_t *regs = fp->regs;
     ChPic4 *ics = fm->ics;
-    const double *consts = fm->consts;
     uint8_t *cage = vm->cageBase;
 
-    static const void *dispatchTable[CH_OP_COUNT] = {
+    static const void *dispatchTable[CH_XOP_COUNT] = {
         [CH_OP_NOP] = &&L_nop,
         [CH_OP_LOAD_CONST] = &&L_load_const,
         [CH_OP_LOAD_INT] = &&L_load_int,
@@ -171,12 +1796,89 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_OP_BIT_NOT] = &&L_bit_not,
         [CH_OP_DEC_REG] = &&L_dec_reg,
         [CH_OP_CALL_THIS] = &&L_call_this,
+
+        /* Interpreter-only fused opcodes (see chamois_interp_fuse). */
+        [CH_XOP_LT_JF] = &&L_x_lt_jf,
+        [CH_XOP_LE_JF] = &&L_x_le_jf,
+        [CH_XOP_GT_JF] = &&L_x_gt_jf,
+        [CH_XOP_GE_JF] = &&L_x_ge_jf,
+        [CH_XOP_EQ_JF] = &&L_x_eq_jf,
+        [CH_XOP_NEQ_JF] = &&L_x_neq_jf,
+        [CH_XOP_STRICT_EQ_JF] = &&L_x_strict_eq_jf,
+        [CH_XOP_STRICT_NEQ_JF] = &&L_x_strict_neq_jf,
+        [CH_XOP_LT_JT] = &&L_x_lt_jt,
+        [CH_XOP_LE_JT] = &&L_x_le_jt,
+        [CH_XOP_GT_JT] = &&L_x_gt_jt,
+        [CH_XOP_GE_JT] = &&L_x_ge_jt,
+        [CH_XOP_EQ_JT] = &&L_x_eq_jt,
+        [CH_XOP_NEQ_JT] = &&L_x_neq_jt,
+        [CH_XOP_STRICT_EQ_JT] = &&L_x_strict_eq_jt,
+        [CH_XOP_STRICT_NEQ_JT] = &&L_x_strict_neq_jt,
+        [CH_XOP_INC_JMP] = &&L_x_inc_jmp,
+        [CH_XOP_GET_PROP2] = &&L_x_get_prop2,
+        [CH_XOP_ADD_MOVE] = &&L_x_add_move,
+        [CH_XOP_SUB_MOVE] = &&L_x_sub_move,
+        [CH_XOP_MUL_MOVE] = &&L_x_mul_move,
+        [CH_XOP_KI_ADD] = &&L_x_ki_add,
+        [CH_XOP_KI_SUB] = &&L_x_ki_sub,
+        [CH_XOP_KI_MUL] = &&L_x_ki_mul,
+        [CH_XOP_KI_BIT_AND] = &&L_x_ki_bit_and,
+        [CH_XOP_KI_BIT_OR] = &&L_x_ki_bit_or,
+        [CH_XOP_KI_BIT_XOR] = &&L_x_ki_bit_xor,
+        [CH_XOP_KI_SHL] = &&L_x_ki_shl,
+        [CH_XOP_KI_SHR] = &&L_x_ki_shr,
+        [CH_XOP_KI_USHR] = &&L_x_ki_ushr,
+        [CH_XOP_KC_ADD] = &&L_x_kc_add,
+        [CH_XOP_KC_SUB] = &&L_x_kc_sub,
+        [CH_XOP_KC_MUL] = &&L_x_kc_mul,
+        [CH_XOP_KC_BIT_AND] = &&L_x_kc_bit_and,
+        [CH_XOP_KC_BIT_OR] = &&L_x_kc_bit_or,
+        [CH_XOP_KC_BIT_XOR] = &&L_x_kc_bit_xor,
+        [CH_XOP_KI_LT_JF] = &&L_x_ki_lt_jf,
+        [CH_XOP_KI_LE_JF] = &&L_x_ki_le_jf,
+        [CH_XOP_KI_GT_JF] = &&L_x_ki_gt_jf,
+        [CH_XOP_KI_GE_JF] = &&L_x_ki_ge_jf,
+        [CH_XOP_KI_STRICT_EQ_JF] = &&L_x_ki_strict_eq_jf,
+        [CH_XOP_KI_STRICT_NEQ_JF] = &&L_x_ki_strict_neq_jf,
+        [CH_XOP_KC_LT_JF] = &&L_x_kc_lt_jf,
+        [CH_XOP_KC_LE_JF] = &&L_x_kc_le_jf,
+        [CH_XOP_KC_GT_JF] = &&L_x_kc_gt_jf,
+        [CH_XOP_KC_GE_JF] = &&L_x_kc_ge_jf,
+        [CH_XOP_KC_STRICT_EQ_JF] = &&L_x_kc_strict_eq_jf,
+        [CH_XOP_KC_STRICT_NEQ_JF] = &&L_x_kc_strict_neq_jf,
+        [CH_XOP_KI_SET_PROP] = &&L_x_ki_set_prop,
+        [CH_XOP_INC_LOOP_KI_LT] = &&L_x_inc_loop_ki_lt,
+        [CH_XOP_INC_LOOP_KI_LE] = &&L_x_inc_loop_ki_le,
+        [CH_XOP_INC_LOOP_KC_LT] = &&L_x_inc_loop_kc_lt,
+        [CH_XOP_INC_LOOP_KC_LE] = &&L_x_inc_loop_kc_le,
+        [CH_XOP_INC_LOOP_R_LT] = &&L_x_inc_loop_r_lt,
+        [CH_XOP_INC_LOOP_R_LE] = &&L_x_inc_loop_r_le,
+        [CH_XOP_INC_LOOP_LEN_LT] = &&L_x_inc_loop_len_lt,
+        [CH_XOP_INC_LOOP_LEN_LE] = &&L_x_inc_loop_len_le,
+        [CH_XOP_MV_SET_PROP] = &&L_x_mv_set_prop,
+        [CH_XOP_IMM_SET_PROP] = &&L_x_imm_set_prop,
+        [CH_XOP_STR_SET_PROP] = &&L_x_str_set_prop,
     };
 
     uint32_t w;
     uint8_t callDst = 0, callReg = 0, callArgStart = 0, callArgc = 0;
     uint64_t callCallee = CH_ETAG_UNDEFINED, callThis = CH_ETAG_UNDEFINED;
-#define DISPATCH() do { w = *ip++; goto *dispatchTable[OP_OF(w)]; } while (0)
+/* Each DISPATCH site keeps its own indirect branch. The empty asm takes a unique immediate
+ * operand, so no two sites are identical and Clang's tail merging cannot fold the handlers'
+ * `ldr/br` tails into one shared jump (which would make every handler share a single
+ * branch-predictor entry). The asm template is empty, so it emits no instructions. */
+#define DISPATCH() do { \
+    w = *ip++; \
+    const void *_target = dispatchTable[OP_OF(w)]; \
+    __asm__("" : "+r"(_target) : "i"(__COUNTER__)); \
+    goto *_target; \
+} while (0)
+
+/* Placed where a handler's inline fast path ends and its slow path starts. The empty asm makes
+ * `w` and `ip` look like new values, so Clang recomputes operand fields in the slow path instead of
+ * keeping the fast path's copies alive across slow-path calls. Those long-lived copies otherwise
+ * take callee-saved registers and force extra register moves on the hot path. */
+#define CH_SLOW_PATH_BARRIER() __asm__("" : "+r"(w), "+r"(ip))
 
 #define HANDLE_STATUS(st) do { \
     int32_t _st = (st); \
@@ -193,7 +1895,8 @@ L_nop:
     DISPATCH();
 
 L_load_const:
-    regs[A_OF(w)] = ch_f64_to_u64(consts[BX_OF(w)]);
+    /* Read through fm so calls and returns do not keep a separate consts pointer. */
+    regs[A_OF(w)] = ch_f64_to_u64(fm->consts[BX_OF(w)]);
     DISPATCH();
 
 L_load_int:
@@ -231,12 +1934,17 @@ L_move:
     DISPATCH();
 
 L_add: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = ch_box_arith_result(ch_u64_to_f64(lb) + ch_u64_to_f64(rb));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) + ch_u64_to_f64(rb));
-        DISPATCH();
-    }
     uint64_t out = CH_ETAG_UNDEFINED;
     if (ch_concat_str_fast(vm, lb, rb, &out)) {
         regs[A_OF(w)] = out;
@@ -249,12 +1957,17 @@ L_add: {
 }
 
 L_sub: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = ch_box_arith_result(ch_u64_to_f64(lb) - ch_u64_to_f64(rb));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) - ch_u64_to_f64(rb));
-        DISPATCH();
-    }
     ch_sync_before_slow(vm, fp, ip);
     if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
@@ -271,12 +1984,17 @@ L_sub: {
 }
 
 L_mul: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = ch_box_arith_result(ch_u64_to_f64(lb) * ch_u64_to_f64(rb));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) * ch_u64_to_f64(rb));
-        DISPATCH();
-    }
     ch_sync_before_slow(vm, fp, ip);
     if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
@@ -293,12 +2011,17 @@ L_mul: {
 }
 
 L_div: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = ch_box_arith_result(ch_u64_to_f64(lb) / ch_u64_to_f64(rb));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = ch_f64_to_u64(ch_u64_to_f64(lb) / ch_u64_to_f64(rb));
-        DISPATCH();
-    }
     ch_sync_before_slow(vm, fp, ip);
     if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
@@ -315,12 +2038,17 @@ L_div: {
 }
 
 L_mod: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = ch_f64_to_u64(fmod(ch_u64_to_f64(lb), ch_u64_to_f64(rb)));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = ch_f64_to_u64(fmod(ch_u64_to_f64(lb), ch_u64_to_f64(rb)));
-        DISPATCH();
-    }
     ch_sync_before_slow(vm, fp, ip);
     if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
@@ -361,13 +2089,22 @@ L_not:
     DISPATCH();
 
 L_bit_and: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            const int32_t li = ch_interp_to_i32(ch_u64_to_f64(lb));
+            const int32_t ri = ch_interp_to_i32(ch_u64_to_f64(rb));
+            /* An int32 or uint32 result is never NaN, so it needs no canonicalization. */
+            regs[A_OF(w)] = ch_f64_to_u64_nonan((double)(li & ri));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
     double l, r;
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        l = ch_u64_to_f64(lb);
-        r = ch_u64_to_f64(rb);
-    } else {
+    {
         ch_sync_before_slow(vm, fp, ip);
         if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
@@ -384,13 +2121,22 @@ L_bit_and: {
 }
 
 L_bit_or: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            const int32_t li = ch_interp_to_i32(ch_u64_to_f64(lb));
+            const int32_t ri = ch_interp_to_i32(ch_u64_to_f64(rb));
+            /* An int32 or uint32 result is never NaN, so it needs no canonicalization. */
+            regs[A_OF(w)] = ch_f64_to_u64_nonan((double)(li | ri));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
     double l, r;
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        l = ch_u64_to_f64(lb);
-        r = ch_u64_to_f64(rb);
-    } else {
+    {
         ch_sync_before_slow(vm, fp, ip);
         if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
@@ -407,13 +2153,22 @@ L_bit_or: {
 }
 
 L_bit_xor: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            const int32_t li = ch_interp_to_i32(ch_u64_to_f64(lb));
+            const int32_t ri = ch_interp_to_i32(ch_u64_to_f64(rb));
+            /* An int32 or uint32 result is never NaN, so it needs no canonicalization. */
+            regs[A_OF(w)] = ch_f64_to_u64_nonan((double)(li ^ ri));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
     double l, r;
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        l = ch_u64_to_f64(lb);
-        r = ch_u64_to_f64(rb);
-    } else {
+    {
         ch_sync_before_slow(vm, fp, ip);
         if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
@@ -430,13 +2185,22 @@ L_bit_xor: {
 }
 
 L_shl: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            const int32_t li = ch_interp_to_i32(ch_u64_to_f64(lb));
+            const int32_t ri = ch_interp_to_i32(ch_u64_to_f64(rb));
+            /* An int32 or uint32 result is never NaN, so it needs no canonicalization. */
+            regs[A_OF(w)] = ch_f64_to_u64_nonan((double)((int32_t)((uint32_t)li << ((uint32_t)ri & 31u))));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
     double l, r;
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        l = ch_u64_to_f64(lb);
-        r = ch_u64_to_f64(rb);
-    } else {
+    {
         ch_sync_before_slow(vm, fp, ip);
         if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
@@ -455,13 +2219,22 @@ L_shl: {
 }
 
 L_shr: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            const int32_t li = ch_interp_to_i32(ch_u64_to_f64(lb));
+            const int32_t ri = ch_interp_to_i32(ch_u64_to_f64(rb));
+            /* An int32 or uint32 result is never NaN, so it needs no canonicalization. */
+            regs[A_OF(w)] = ch_f64_to_u64_nonan((double)(li >> ((uint32_t)ri & 31u)));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
     double l, r;
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        l = ch_u64_to_f64(lb);
-        r = ch_u64_to_f64(rb);
-    } else {
+    {
         ch_sync_before_slow(vm, fp, ip);
         if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
@@ -479,13 +2252,22 @@ L_shr: {
 }
 
 L_ushr: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            const int32_t li = ch_interp_to_i32(ch_u64_to_f64(lb));
+            const int32_t ri = ch_interp_to_i32(ch_u64_to_f64(rb));
+            /* An int32 or uint32 result is never NaN, so it needs no canonicalization. */
+            regs[A_OF(w)] = ch_f64_to_u64_nonan((double)((uint32_t)li >> ((uint32_t)ri & 31u)));
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
     double l, r;
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        l = ch_u64_to_f64(lb);
-        r = ch_u64_to_f64(rb);
-    } else {
+    {
         ch_sync_before_slow(vm, fp, ip);
         if (__builtin_expect(ch_may_be_bigint(lb) || ch_may_be_bigint(rb), 0)) {
             uint64_t out = CH_ETAG_UNDEFINED;
@@ -503,12 +2285,17 @@ L_ushr: {
 }
 
 L_lt: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = (ch_u64_to_f64(lb) < ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = (ch_u64_to_f64(lb) < ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-        DISPATCH();
-    }
     ch_sync_before_slow(vm, fp, ip);
     int32_t cr = vm->ops.compareLt(vm, lb, rb);
     if (__builtin_expect(cr < 0, 0)) { HANDLE_STATUS(CH_DISPATCH_THROW); }
@@ -517,12 +2304,17 @@ L_lt: {
 }
 
 L_le: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = (ch_u64_to_f64(lb) <= ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = (ch_u64_to_f64(lb) <= ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-        DISPATCH();
-    }
     ch_sync_before_slow(vm, fp, ip);
     int32_t cr = vm->ops.compareLe(vm, lb, rb);
     if (__builtin_expect(cr < 0, 0)) { HANDLE_STATUS(CH_DISPATCH_THROW); }
@@ -531,12 +2323,17 @@ L_le: {
 }
 
 L_gt: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = (ch_u64_to_f64(lb) > ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = (ch_u64_to_f64(lb) > ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-        DISPATCH();
-    }
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_FALSE;
     int32_t st = vm->ops.binaryOp(vm, CH_OP_GT, lb, rb, &out);
@@ -546,12 +2343,17 @@ L_gt: {
 }
 
 L_ge: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = (ch_u64_to_f64(lb) >= ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = (ch_u64_to_f64(lb) >= ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-        DISPATCH();
-    }
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_FALSE;
     int32_t st = vm->ops.binaryOp(vm, CH_OP_GE, lb, rb, &out);
@@ -561,11 +2363,23 @@ L_ge: {
 }
 
 L_eq: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = (ch_u64_to_f64(lb) == ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = (ch_u64_to_f64(lb) == ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-        DISPATCH();
+    {
+        const int eq = ch_interp_loose_eq(cage, lb, rb);
+        if (eq >= 0) {
+            regs[A_OF(w)] = eq ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            DISPATCH();
+        }
     }
     ch_sync_before_slow(vm, fp, ip);
     int32_t cr = vm->ops.abstractEq(vm, lb, rb);
@@ -575,11 +2389,23 @@ L_eq: {
 }
 
 L_neq: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = (ch_u64_to_f64(lb) != ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = (ch_u64_to_f64(lb) != ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-        DISPATCH();
+    {
+        const int eq = ch_interp_loose_eq(cage, lb, rb);
+        if (eq >= 0) {
+            regs[A_OF(w)] = eq ? CH_ETAG_FALSE : CH_ETAG_TRUE;
+            DISPATCH();
+        }
     }
     ch_sync_before_slow(vm, fp, ip);
     int32_t cr = vm->ops.abstractEq(vm, lb, rb);
@@ -589,12 +2415,17 @@ L_neq: {
 }
 
 L_strict_eq: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = (ch_u64_to_f64(lb) == ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = (ch_u64_to_f64(lb) == ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-        DISPATCH();
-    }
     if (lb == rb) {
         regs[A_OF(w)] = CH_ETAG_TRUE;
         DISPATCH();
@@ -612,12 +2443,17 @@ L_strict_eq: {
 }
 
 L_strict_neq: {
+    {
+        uint64_t lb = regs[B_OF(w)];
+        uint64_t rb = regs[C_OF(w)];
+        if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
+            regs[A_OF(w)] = (ch_u64_to_f64(lb) != ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t lb = regs[B_OF(w)];
     uint64_t rb = regs[C_OF(w)];
-    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) {
-        regs[A_OF(w)] = (ch_u64_to_f64(lb) != ch_u64_to_f64(rb)) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
-        DISPATCH();
-    }
     if (lb == rb) {
         regs[A_OF(w)] = CH_ETAG_FALSE;
         DISPATCH();
@@ -650,7 +2486,9 @@ L_jmp: {
 L_jmp_false: {
     int16_t off = SBX_OF(w);
     uint64_t v = regs[A_OF(w)];
-    if (v == CH_ETAG_FALSE || (v != CH_ETAG_TRUE && !ch_inline_truthy(vm, v))) {
+    /* TRUE and FALSE differ only in bit 0, so one compare classifies both booleans. */
+    uint64_t boolBits = v ^ CH_ETAG_FALSE;
+    if (__builtin_expect(boolBits <= 1u, 1) ? boolBits == 0 : !ch_inline_truthy(vm, v)) {
         if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
             vm->fuelSpent++;
             if (--vm->fuelBudgetLeft <= 0) {
@@ -666,7 +2504,8 @@ L_jmp_false: {
 L_jmp_true: {
     int16_t off = SBX_OF(w);
     uint64_t v = regs[A_OF(w)];
-    if (v == CH_ETAG_TRUE || (v != CH_ETAG_FALSE && ch_inline_truthy(vm, v))) {
+    uint64_t boolBits = v ^ CH_ETAG_FALSE;
+    if (__builtin_expect(boolBits <= 1u, 1) ? boolBits != 0 : ch_inline_truthy(vm, v)) {
         if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
             vm->fuelSpent++;
             if (--vm->fuelBudgetLeft <= 0) {
@@ -709,13 +2548,24 @@ L_new_array: {
 }
 
 L_get_prop: {
+    {
+        /* Own-inline hit on any PIC entry, with the result kept in a register. The fast path
+         * reads the ext word in place and steps over it only on exit, so no copy of `ip` or of
+         * the operand fields has to stay live for the slow path below. */
+        uint64_t hitVal;
+        if (__builtin_expect(ch_pic_get_prop_own4(cage, vm->picEpoch, regs[B_OF(w)], &ics[ip[0] >> 16], &hitVal), 1)) {
+            regs[A_OF(w)] = hitVal;
+            ip++;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint32_t ext = *ip++;
-    uint32_t atomId = ext & 0xffffu;
-    uint32_t icIdx = ext >> 16;
     uint64_t obj = regs[B_OF(w)];
+    ChPic4 *ic = &ics[ext >> 16];
+    uint32_t atomId = ext & 0xffffu;
     uint64_t out = CH_ETAG_UNDEFINED;
     uint32_t accFnId = 0;
-    ChPic4 *ic = &ics[icIdx];
     int hit = ch_pic_get_prop_fast(vm, cage, vm->picEpoch, obj, ic, &out, &accFnId);
     if (__builtin_expect(hit == 1, 1)) {
         regs[A_OF(w)] = out;
@@ -755,6 +2605,10 @@ L_get_prop: {
                 }
             }
         }
+        if ((ch_is_closure(obj) || ch_is_object(obj)) && ch_interp_get_prim_method(vm, cage, vm->picEpoch, obj, ic, &out)) {
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.getProp(vm, obj, atomId, ic, &out));
     }
@@ -764,6 +2618,11 @@ L_get_prop: {
 }
 
 L_set_prop: {
+    if (__builtin_expect(ch_interp_set_prop_fast(cage, vm->picEpoch, regs[A_OF(w)], regs[B_OF(w)], &ics[ip[0] >> 16]), 1)) {
+        ip++;
+        DISPATCH();
+    }
+    CH_SLOW_PATH_BARRIER();
     uint32_t ext = *ip++;
     uint32_t atomId = ext & 0xffffu;
     uint32_t icIdx = ext >> 16;
@@ -775,6 +2634,12 @@ L_set_prop: {
     if (__builtin_expect(hit == 1, 1)) {
         DISPATCH();
     }
+    CH_SLOW_PATH_BARRIER();
+    obj = regs[A_OF(w)];
+    val = regs[B_OF(w)];
+    ext = ip[-1];
+    atomId = ext & 0xffffu;
+    ic = &ics[ext >> 16];
     if (hit == 2) {
         ch_sync_before_slow(vm, fp, ip);
         uint64_t ignored = CH_ETAG_UNDEFINED;
@@ -806,13 +2671,29 @@ L_set_prop: {
 }
 
 L_get_elem: {
+    {
+        /* Fast-path results stay in registers; only the slow call below needs `out` in memory. */
+        uint64_t hitVal;
+        if (__builtin_expect(ch_get_elem_sv_array_fast(cage, regs[B_OF(w)], regs[C_OF(w)], &hitVal), 1)) {
+            regs[A_OF(w)] = hitVal;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint64_t obj = regs[B_OF(w)];
     uint64_t key = regs[C_OF(w)];
-    uint64_t out = CH_ETAG_UNDEFINED;
-    if (__builtin_expect(ch_get_elem_fast(vm, cage, obj, key, &out), 1)) {
-        regs[A_OF(w)] = out;
-        DISPATCH();
+    {
+        uint64_t hitVal;
+        if (__builtin_expect(ch_get_elem_fast(vm, cage, obj, key, &hitVal), 1)) {
+            regs[A_OF(w)] = hitVal;
+            DISPATCH();
+        }
+        if (ch_interp_args_read(vm, obj, 0, key, &hitVal)) {
+            regs[A_OF(w)] = hitVal;
+            DISPATCH();
+        }
     }
+    uint64_t out = CH_ETAG_UNDEFINED;
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.getElem(vm, obj, key, &out));
     cage = vm->cageBase;
@@ -825,6 +2706,9 @@ L_set_elem: {
     uint64_t key = regs[B_OF(w)];
     uint64_t val = regs[C_OF(w)];
     if (__builtin_expect(ch_set_elem_fast(vm, obj, key, val), 1)) {
+        DISPATCH();
+    }
+    if (ch_interp_set_elem_append(vm, obj, key, val)) {
         DISPATCH();
     }
     ch_sync_before_slow(vm, fp, ip);
@@ -845,7 +2729,12 @@ L_get_length: {
                 DISPATCH();
             }
             if (hdr.kind == CH_CELL_TYPED_ARRAY && (hdr.flags & CH_FLAG_TA_HAS_PROPS) == 0) {
-                regs[A_OF(w)] = ch_f64_to_u64_nonan((double)ch_typed_array_live_len(cage, off));
+                regs[A_OF(w)] = ch_f64_to_u64_nonan((double)ch_interp_typed_array_len(cage, off, hdr));
+                DISPATCH();
+            }
+            uint64_t argsLen;
+            if (ch_interp_args_read(vm, obj, 1, 0, &argsLen)) {
+                regs[A_OF(w)] = argsLen;
                 DISPATCH();
             }
         }
@@ -971,15 +2860,20 @@ L_store_cell: {
 }
 
 L_get_global: {
+    {
+        uint64_t hitVal;
+        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[ip[0] >> 16], &hitVal), 1)) {
+            regs[A_OF(w)] = hitVal;
+            ip++;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint32_t ext = *ip++;
     uint32_t atomId = ext & 0xffffu;
     uint32_t icIdx = ext >> 16;
-    uint64_t out = CH_ETAG_UNDEFINED;
     ChPic4 *ic = &ics[icIdx];
-    if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, ic, &out), 1)) {
-        regs[A_OF(w)] = out;
-        DISPATCH();
-    }
+    uint64_t out = CH_ETAG_UNDEFINED;
     uint64_t gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
     uint32_t accFnId = 0;
     if (ch_pic_get_prop_fast(vm, cage, vm->picEpoch, gObj, ic, &out, &accFnId) == 1) {
@@ -1072,26 +2966,48 @@ L_do_call: {
             vm->exception = CH_ETAG_UNDEFINED;
             goto L_unwind_throw;
         }
-        uint32_t copyCount = argc < cfm->numRegs ? argc : cfm->numRegs;
-        for (uint32_t i = 0; i < copyCount; i++) {
-            newRegs[i] = regs[argStart + i];
-        }
-        for (uint32_t i = copyCount; i < cfm->numRegs; i++) {
-            newRegs[i] = CH_ETAG_UNDEFINED;
+        const uint32_t calleeRegs = cfm->numRegs;
+        const uint32_t copyCount = argc < calleeRegs ? argc : calleeRegs;
+        const uint64_t *argSrc = &regs[argStart];
+        {
+            /* Calls pass few arguments and have few registers, so plain pointer loops are best.
+             * The empty asm statements hide the store address from Clang, which otherwise turns
+             * these loops into vectorized code with alias checks or into out-of-line
+             * memmove / memset_pattern16 calls on every JS call. */
+            uint64_t *dstp = newRegs;
+            const uint64_t *srcp = argSrc;
+            uint64_t *const copyEnd = newRegs + copyCount;
+            while (dstp < copyEnd) {
+                __asm__("" : "+r"(dstp));
+                *dstp++ = *srcp++;
+            }
+            /* Fill the remaining registers two at a time (one store pair per iteration). The empty
+             * asm makes `undefBits` opaque, so Clang materializes the constant once instead of
+             * rebuilding it in every iteration. */
+            uint64_t undefBits = CH_ETAG_UNDEFINED;
+            __asm__("" : "+r"(undefBits));
+            uint32_t fillCount = calleeRegs - copyCount;
+            while (fillCount >= 2u) {
+                __asm__("" : "+r"(dstp));
+                dstp[0] = undefBits;
+                dstp[1] = undefBits;
+                dstp += 2;
+                fillCount -= 2u;
+            }
+            if (fillCount != 0u) {
+                *dstp = undefBits;
+            }
         }
 
         nxt->savedIp = ip;
         nxt->savedRegs = regs;
         nxt->savedIcs = ics;
         nxt->regs = newRegs;
-        nxt->argPtr = &regs[argStart];
-        nxt->fnId = calleeFnId;
-        nxt->closure = clOff;
+        nxt->argPtr = argSrc;
         nxt->thisVal = thisVal;
         nxt->newTarget = CH_ETAG_UNDEFINED;
-        nxt->argc = argc;
-        nxt->dstReg = dst;
-        nxt->tryDepth = 0;
+        ch_frame_store_ids(nxt, calleeFnId, clOff);
+        ch_frame_store_argc_dst(nxt, argc, dst);
 
         /* Transparent mixed-mode dispatch: call native AOT function if compiled! */
         if (cfm->aotFn != NULL) {
@@ -1117,7 +3033,6 @@ L_do_call: {
         ip = cfm->code;
         regs = newRegs;
         ics = cfm->ics;
-        consts = cfm->consts;
         DISPATCH();
     }
 
@@ -1143,20 +3058,21 @@ L_do_call: {
         }
     }
 
-    /* Inline 1-arg Array.prototype.push fast path */
-    if (argc == 1u) {
-        uint64_t pushRet = CH_ETAG_UNDEFINED;
-        if (ch_try_array_push_1_fast(vm, cage, callee, thisVal, regs[argStart], &pushRet)) {
-            regs[dst] = pushRet;
-            DISPATCH();
-        }
-    }
-
-    /* Native Swift host function / HostCap call */
-L_call_slow:
-    ch_sync_before_slow(vm, fp, ip);
+    /* Native builtin (C fast paths, then Swift) or HostCap call */
+L_call_slow:;
     uint64_t out = CH_ETAG_UNDEFINED;
-    HANDLE_STATUS(vm->ops.callNative(vm, callee, thisVal, &regs[argStart], argc, &out));
+    const int32_t nativeSt = ch_interp_call_native(vm, fp, ip, ics, callee, thisVal, &regs[argStart], argc, dst, &out);
+    if (__builtin_expect(nativeSt == CH_INTERP_FRAME_PUSHED, 0)) {
+        /* apply / call on a closure: run the frame that ch_interp_apply_frame pushed. */
+        fp = fp + 1;
+        vm->fp = fp;
+        fm = &vm->funcs[fp->fnId];
+        ip = fm->code;
+        regs = fp->regs;
+        ics = fm->ics;
+        DISPATCH();
+    }
+    HANDLE_STATUS(nativeSt);
     cage = vm->cageBase;
     fm = &vm->funcs[fp->fnId];
     regs[dst] = out;
@@ -1172,23 +3088,48 @@ L_call_method: {
     callArgStart = (uint8_t)(callReg + 1u);
     callArgc = C_OF(w);
     callThis = regs[callReg];
-    callCallee = CH_ETAG_UNDEFINED;
-    uint32_t accFnId = 0;
     ChPic4 *ic = &ics[icIdx];
-    int hit = ch_pic_get_prop_fast(vm, vm->cageBase, vm->picEpoch, callThis, ic, &callCallee, &accFnId);
-    if (__builtin_expect(hit != 1, 0)) {
-        ch_sync_before_slow(vm, fp, ip);
-        if (hit == 2) {
-            HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, callThis, NULL, 0, &callCallee));
-        } else {
-            HANDLE_STATUS(vm->ops.getProp(vm, callThis, atomId, ic, &callCallee));
+    {
+        uint64_t hitVal;
+        const uint32_t epoch = vm->picEpoch;
+        if (__builtin_expect(ch_interp_get_method_fast(cage, epoch, callThis, ic, &hitVal), 1) ||
+            ch_pic_get_prop_own4(cage, epoch, callThis, ic, &hitVal)) {
+            callCallee = hitVal;
+            goto L_do_call;
         }
+    }
+    /* `calleeOut` takes the address-of uses, so `callCallee` itself can stay in a register. */
+    uint64_t calleeOut = CH_ETAG_UNDEFINED;
+    uint32_t accFnId = 0;
+    int hit = ch_pic_get_prop_fast(vm, vm->cageBase, vm->picEpoch, callThis, ic, &calleeOut, &accFnId);
+    if (__builtin_expect(hit != 1, 0)) {
+        /* One out-of-line call for every miss case keeps the register allocation of the hot
+         * CALL_METHOD / CALL paths unchanged. */
+        HANDLE_STATUS(ch_interp_call_method_lookup_slow(vm, fp, ip, callThis, atomId, ic, hit, accFnId, &calleeOut));
         callThis = regs[callReg]; /* reload in case GC moved receiver */
     }
+    callCallee = calleeOut;
     goto L_do_call;
 }
 
 L_construct: {
+    {
+        /* `new F(...)` for a plain constructor function: push its frame here (see
+         * ch_interp_construct_frame), then run it like a call. */
+        ChCallFrame *nxt = ch_interp_construct_frame(vm, fp, regs, ip, ics, w);
+        if (__builtin_expect(nxt != NULL, 1)) {
+            fp = nxt;
+            vm->fp = fp;
+            fm = &vm->funcs[fp->fnId];
+            ip = fm->code;
+            regs = fp->regs;
+            ics = fm->ics;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
+    /* Recomputed (not kept across the call above), so `fm` can stay in a caller-saved register. */
+    fm = &vm->funcs[fp->fnId];
     uint8_t dst = A_OF(w);
     uint8_t calleeReg = B_OF(w);
     uint8_t argc = C_OF(w);
@@ -1211,6 +3152,9 @@ L_ret: {
         vm->entryFp = prevEntry;
         return CH_DISPATCH_OK;
     }
+    /* A construct frame (see L_construct) has a closure as newTarget; every other non-entry frame
+     * has undefined. One bit tells them apart (see the static assert below). */
+    if (__builtin_expect((fp->newTarget & CH_CONSTRUCT_FRAME_BIT) != 0, 0)) goto L_ret_construct;
     uint8_t dst = fp->dstReg;
     ip = fp->savedIp;
     regs = fp->savedRegs;
@@ -1218,7 +3162,23 @@ L_ret: {
     fp--;
     vm->fp = fp;
     fm = &vm->funcs[fp->fnId];
-    consts = fm->consts;
+    regs[dst] = retVal;
+    DISPATCH();
+}
+
+/* RET from a construct frame: the result is `this` unless the function returned an object. */
+L_ret_construct: {
+    uint64_t retVal = regs[A_OF(w)];
+    if (!ch_is_object(retVal) && !ch_is_closure(retVal)) {
+        retVal = fp->thisVal;
+    }
+    uint8_t dst = fp->dstReg;
+    ip = fp->savedIp;
+    regs = fp->savedRegs;
+    ics = fp->savedIcs;
+    fp--;
+    vm->fp = fp;
+    fm = &vm->funcs[fp->fnId];
     regs[dst] = retVal;
     DISPATCH();
 }
@@ -1270,17 +3230,21 @@ L_unwind_throw: {
         fp--;
         vm->fp = fp;
         fm = &vm->funcs[fp->fnId];
-        consts = fm->consts;
     }
 }
 
 L_inc_reg: {
+    {
+        uint8_t a = A_OF(w);
+        uint64_t v = regs[a];
+        if (__builtin_expect(ch_is_number(v), 1)) {
+            regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) + 1.0);
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint8_t a = A_OF(w);
     uint64_t v = regs[a];
-    if (__builtin_expect(ch_is_number(v), 1)) {
-        regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) + 1.0);
-        DISPATCH();
-    }
     if (__builtin_expect(ch_may_be_bigint(v), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         ch_sync_before_slow(vm, fp, ip);
@@ -1323,6 +3287,14 @@ L_load_this: {
 }
 
 L_instanceof: {
+    {
+        const int r = ch_interp_instanceof_fast(cage, regs[B_OF(w)], regs[C_OF(w)]);
+        if (__builtin_expect(r >= 0, 1)) {
+            regs[A_OF(w)] = r ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     ch_sync_before_slow(vm, fp, ip);
     int32_t ioRes = vm->ops.instanceOf(vm, regs[B_OF(w)], regs[C_OF(w)]);
     if (__builtin_expect(ioRes < 0, 0)) {
@@ -1350,6 +3322,13 @@ L_super_init: {
 L_load_arguments: {
     uint8_t dst = A_OF(w);
     uint16_t restStart = BX_OF(w);
+    if (restStart == 0xFFFFu) {
+        uint64_t argsObj;
+        if (ch_interp_new_arguments(vm, fp, &argsObj)) {
+            regs[dst] = argsObj;
+            DISPATCH();
+        }
+    }
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
     HANDLE_STATUS(vm->ops.newArguments(vm, fp, (uint32_t)restStart, &out));
@@ -1378,12 +3357,17 @@ L_bit_not: {
 }
 
 L_dec_reg: {
+    {
+        uint8_t a = A_OF(w);
+        uint64_t v = regs[a];
+        if (__builtin_expect(ch_is_number(v), 1)) {
+            regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) - 1.0);
+            DISPATCH();
+        }
+    }
+    CH_SLOW_PATH_BARRIER();
     uint8_t a = A_OF(w);
     uint64_t v = regs[a];
-    if (__builtin_expect(ch_is_number(v), 1)) {
-        regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) - 1.0);
-        DISPATCH();
-    }
     if (__builtin_expect(ch_may_be_bigint(v), 0)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         ch_sync_before_slow(vm, fp, ip);
@@ -1399,6 +3383,640 @@ L_dec_reg: {
     DISPATCH();
 }
 
+/* ---- Interpreter-only fused opcodes (see chamois_interp_fuse) ----
+ * On entry `w` is the first instruction (with the fused opcode byte) and `ip` points at the second
+ * instruction. Each handler runs the number / own-property fast paths of both instructions. When a
+ * fast path does not apply, it continues at the canonical handler of the instruction it is on, so
+ * all slow paths, exceptions, and fuel accounting stay in the canonical handlers. */
+
+/* Compare + conditional jump. The compare result is still stored, as the canonical pair does.
+ * A taken backward jump under a fuel limit dispatches the canonical jump, which charges the fuel. */
+#define CH_FUSED_CMP_JUMP(LABEL, CANON, CMP, JUMP_WHEN) \
+LABEL: { \
+    uint64_t lb = regs[B_OF(w)]; \
+    uint64_t rb = regs[C_OF(w)]; \
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) { \
+        const int cond = (ch_u64_to_f64(lb) CMP ch_u64_to_f64(rb)); \
+        regs[A_OF(w)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
+        if (cond == (JUMP_WHEN)) { \
+            const int16_t off = SBX_OF(ip[0]); \
+            if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) { \
+                DISPATCH(); \
+            } \
+            ip += off; \
+        } \
+        ip++; \
+        DISPATCH(); \
+    } \
+    goto CANON; \
+}
+
+CH_FUSED_CMP_JUMP(L_x_lt_jf, L_lt, <, 0)
+CH_FUSED_CMP_JUMP(L_x_le_jf, L_le, <=, 0)
+CH_FUSED_CMP_JUMP(L_x_gt_jf, L_gt, >, 0)
+CH_FUSED_CMP_JUMP(L_x_ge_jf, L_ge, >=, 0)
+CH_FUSED_CMP_JUMP(L_x_eq_jf, L_eq, ==, 0)
+CH_FUSED_CMP_JUMP(L_x_neq_jf, L_neq, !=, 0)
+CH_FUSED_CMP_JUMP(L_x_strict_eq_jf, L_strict_eq, ==, 0)
+CH_FUSED_CMP_JUMP(L_x_strict_neq_jf, L_strict_neq, !=, 0)
+CH_FUSED_CMP_JUMP(L_x_lt_jt, L_lt, <, 1)
+CH_FUSED_CMP_JUMP(L_x_le_jt, L_le, <=, 1)
+CH_FUSED_CMP_JUMP(L_x_gt_jt, L_gt, >, 1)
+CH_FUSED_CMP_JUMP(L_x_ge_jt, L_ge, >=, 1)
+CH_FUSED_CMP_JUMP(L_x_eq_jt, L_eq, ==, 1)
+CH_FUSED_CMP_JUMP(L_x_neq_jt, L_neq, !=, 1)
+CH_FUSED_CMP_JUMP(L_x_strict_eq_jt, L_strict_eq, ==, 1)
+CH_FUSED_CMP_JUMP(L_x_strict_neq_jt, L_strict_neq, !=, 1)
+#undef CH_FUSED_CMP_JUMP
+
+/* INC_REG + JMP; SBX_OF(w) is the JMP's offset. A backward jump under a fuel limit dispatches the
+ * canonical JMP, which charges the fuel. */
+L_x_inc_jmp: {
+    {
+        uint8_t a = A_OF(w);
+        uint64_t v = regs[a];
+        if (__builtin_expect(ch_is_number(v), 1)) {
+            regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) + 1.0);
+            const int16_t off = SBX_OF(w);
+            if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
+                DISPATCH();
+            }
+            ip += 1 + off;
+            DISPATCH();
+        }
+    }
+    goto L_inc_reg;
+}
+
+/* GET_PROP + GET_PROP. When only the first read hits, it completes and the second GET_PROP
+ * dispatches normally. The second read sees the first one's result (`a.b.c` chains). */
+L_x_get_prop2: {
+    {
+        uint64_t hitVal;
+        const uint32_t epoch = vm->picEpoch;
+        if (__builtin_expect(ch_pic_get_prop_own4(cage, epoch, regs[B_OF(w)], &ics[ip[0] >> 16], &hitVal), 1)) {
+            regs[A_OF(w)] = hitVal;
+            const uint32_t w2 = ip[1];
+            if (__builtin_expect(ch_pic_get_prop_own4(cage, epoch, regs[B_OF(w2)], &ics[ip[2] >> 16], &hitVal), 1)) {
+                regs[A_OF(w2)] = hitVal;
+                ip += 3;
+                DISPATCH();
+            }
+            ip++;
+            DISPATCH();
+        }
+    }
+    goto L_get_prop;
+}
+
+/* ADD / SUB / MUL + MOVE whose source is the arithmetic result (`s += f()` compiles to this). */
+#define CH_FUSED_ARITH_MOVE(LABEL, CANON, OPER) \
+LABEL: { \
+    uint64_t lb = regs[B_OF(w)]; \
+    uint64_t rb = regs[C_OF(w)]; \
+    if (__builtin_expect(ch_is_number(lb) && ch_is_number(rb), 1)) { \
+        const uint64_t res = ch_box_arith_result(ch_u64_to_f64(lb) OPER ch_u64_to_f64(rb)); \
+        regs[A_OF(w)] = res; \
+        regs[A_OF(ip[0])] = res; \
+        ip++; \
+        DISPATCH(); \
+    } \
+    goto CANON; \
+}
+
+CH_FUSED_ARITH_MOVE(L_x_add_move, L_add, +)
+CH_FUSED_ARITH_MOVE(L_x_sub_move, L_sub, -)
+CH_FUSED_ARITH_MOVE(L_x_mul_move, L_mul, *)
+#undef CH_FUSED_ARITH_MOVE
+
+/* Constant load + consumer. `w` is the LOAD_INT / LOAD_CONST word and `ip` points at the consumer.
+ * The constant register is written first, exactly as the canonical LOAD does, so every later reader
+ * (and the canonical consumer on fallback) sees the same state. The consumer reads its left operand
+ * after that write, so `k op k` also works. When the consumer's fast path does not apply, the handler
+ * dispatches the canonical consumer instruction. */
+#define CH_K_INT() \
+    const double kd = (double)SBX_OF(w); \
+    const uint64_t kb = ch_f64_to_u64_nonan(kd)
+#define CH_K_CONST() \
+    const uint64_t kb = ch_f64_to_u64(fm->consts[BX_OF(w)]); \
+    const double kd = ch_u64_to_f64(kb)
+
+#define CH_FUSED_K_ARITH(LABEL, KLOAD, OPER) \
+LABEL: { \
+    { \
+        KLOAD(); \
+        regs[A_OF(w)] = kb; \
+        const uint32_t w2 = ip[0]; \
+        const uint64_t lb = regs[B_OF(w2)]; \
+        if (__builtin_expect(ch_is_number(lb), 1)) { \
+            regs[A_OF(w2)] = ch_box_arith_result(ch_u64_to_f64(lb) OPER kd); \
+            ip++; \
+            DISPATCH(); \
+        } \
+    } \
+    DISPATCH(); \
+}
+
+/* EXPR uses li (left operand) and ki (constant), both after ToInt32. */
+#define CH_FUSED_K_BITOP(LABEL, KLOAD, EXPR) \
+LABEL: { \
+    { \
+        KLOAD(); \
+        regs[A_OF(w)] = kb; \
+        const uint32_t w2 = ip[0]; \
+        const uint64_t lb = regs[B_OF(w2)]; \
+        if (__builtin_expect(ch_is_number(lb), 1)) { \
+            const int32_t li = ch_interp_to_i32(ch_u64_to_f64(lb)); \
+            const int32_t ki = ch_interp_to_i32(kd); \
+            regs[A_OF(w2)] = ch_f64_to_u64_nonan((double)(EXPR)); \
+            ip++; \
+            DISPATCH(); \
+        } \
+    } \
+    DISPATCH(); \
+}
+
+/* Three instructions: constant load, compare, JMP_FALSE. A taken backward jump under a fuel limit
+ * dispatches the canonical JMP_FALSE, which charges the fuel. */
+#define CH_FUSED_K_CMP_JF(LABEL, KLOAD, CMP) \
+LABEL: { \
+    { \
+        KLOAD(); \
+        regs[A_OF(w)] = kb; \
+        const uint32_t w2 = ip[0]; \
+        const uint64_t lb = regs[B_OF(w2)]; \
+        if (__builtin_expect(ch_is_number(lb), 1)) { \
+            const int cond = (ch_u64_to_f64(lb) CMP kd); \
+            regs[A_OF(w2)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
+            if (!cond) { \
+                const int16_t off = SBX_OF(ip[1]); \
+                if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) { \
+                    ip++; \
+                    DISPATCH(); \
+                } \
+                ip += off; \
+            } \
+            ip += 2; \
+            DISPATCH(); \
+        } \
+    } \
+    DISPATCH(); \
+}
+
+CH_FUSED_K_ARITH(L_x_ki_add, CH_K_INT, +)
+CH_FUSED_K_ARITH(L_x_ki_sub, CH_K_INT, -)
+CH_FUSED_K_ARITH(L_x_ki_mul, CH_K_INT, *)
+CH_FUSED_K_BITOP(L_x_ki_bit_and, CH_K_INT, li & ki)
+CH_FUSED_K_BITOP(L_x_ki_bit_or, CH_K_INT, li | ki)
+CH_FUSED_K_BITOP(L_x_ki_bit_xor, CH_K_INT, li ^ ki)
+CH_FUSED_K_BITOP(L_x_ki_shl, CH_K_INT, (int32_t)((uint32_t)li << ((uint32_t)ki & 31u)))
+CH_FUSED_K_BITOP(L_x_ki_shr, CH_K_INT, li >> ((uint32_t)ki & 31u))
+CH_FUSED_K_BITOP(L_x_ki_ushr, CH_K_INT, (uint32_t)li >> ((uint32_t)ki & 31u))
+CH_FUSED_K_ARITH(L_x_kc_add, CH_K_CONST, +)
+CH_FUSED_K_ARITH(L_x_kc_sub, CH_K_CONST, -)
+CH_FUSED_K_ARITH(L_x_kc_mul, CH_K_CONST, *)
+CH_FUSED_K_BITOP(L_x_kc_bit_and, CH_K_CONST, li & ki)
+CH_FUSED_K_BITOP(L_x_kc_bit_or, CH_K_CONST, li | ki)
+CH_FUSED_K_BITOP(L_x_kc_bit_xor, CH_K_CONST, li ^ ki)
+CH_FUSED_K_CMP_JF(L_x_ki_lt_jf, CH_K_INT, <)
+CH_FUSED_K_CMP_JF(L_x_ki_le_jf, CH_K_INT, <=)
+CH_FUSED_K_CMP_JF(L_x_ki_gt_jf, CH_K_INT, >)
+CH_FUSED_K_CMP_JF(L_x_ki_ge_jf, CH_K_INT, >=)
+CH_FUSED_K_CMP_JF(L_x_ki_strict_eq_jf, CH_K_INT, ==)
+CH_FUSED_K_CMP_JF(L_x_ki_strict_neq_jf, CH_K_INT, !=)
+CH_FUSED_K_CMP_JF(L_x_kc_lt_jf, CH_K_CONST, <)
+CH_FUSED_K_CMP_JF(L_x_kc_le_jf, CH_K_CONST, <=)
+CH_FUSED_K_CMP_JF(L_x_kc_gt_jf, CH_K_CONST, >)
+CH_FUSED_K_CMP_JF(L_x_kc_ge_jf, CH_K_CONST, >=)
+CH_FUSED_K_CMP_JF(L_x_kc_strict_eq_jf, CH_K_CONST, ==)
+CH_FUSED_K_CMP_JF(L_x_kc_strict_neq_jf, CH_K_CONST, !=)
+#undef CH_FUSED_K_ARITH
+#undef CH_FUSED_K_BITOP
+#undef CH_FUSED_K_CMP_JF
+#undef CH_K_INT
+#undef CH_K_CONST
+
+/* Store items (CH_XOP_KI/MV/IMM/STR_SET_PROP): a producer that writes register t (LOAD_INT, MOVE,
+ * LOAD_IMM, or LOAD_STR), then SET_PROP obj, t. chamois_interp_fuse guarantees that the SET_PROP
+ * follows, that its value register is t, and that its object register is not t.
+ *
+ * The handler runs its item, and then each store item that directly follows on the same object
+ * register, with no dispatch in between (object literals and runs of `o.x = ...` stores). Every
+ * item takes the same path as ch_interp_set_prop_fast: an own inline slot or an add-inline-slot
+ * transition in PIC entry 0, a value that packs with no allocation, and no write barrier. The
+ * object header is checked once: the items cannot change the object's kind, flags, or capacity,
+ * and they do not call out, allocate, or throw, so nothing can see the object between items. The
+ * shape stays in a register and is written back when the handler leaves.
+ *
+ * When an item cannot take this path, nothing of that item is done yet: `w` is its producer word and
+ * `ip` points at its SET_PROP. The handler then jumps to the canonical producer handler, which
+ * dispatches the canonical SET_PROP. */
+L_x_ki_set_prop:
+L_x_mv_set_prop:
+L_x_imm_set_prop:
+L_x_str_set_prop: {
+    {
+        const uint32_t objReg = A_OF(ip[0]);
+        const uint64_t objVal = regs[objReg];
+        if (__builtin_expect(!ch_is_object(objVal), 0)) goto L_store_item_canonical;
+        const uint32_t off = ch_as_ptr(objVal);
+        if (__builtin_expect(off == 0, 0)) goto L_store_item_canonical;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_FROZEN) != 0, 0)) goto L_store_item_canonical;
+        const uint32_t ownKE = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
+        const uint32_t addKE = (vm->picEpoch << 8) | CH_PIC_ADD_INLINE;
+        /* Add transitions need slot < capacity; a non-extensible object takes none. */
+        const uint32_t addCap = (hdr.flags & CH_FLAG_NON_EXTENSIBLE) != 0 ? 0u : (uint32_t)hdr.aux;
+        const int ptrNeedsBarrier = (hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN;
+        uint8_t *const slots = cage + off + sizeof(ChObjectCell);
+        const uint32_t shape0 = hdr.extra;
+        uint32_t shape = shape0;
+        for (;;) {
+            const ChPicEntry *e0 = &ics[ip[1] >> 16].entries[0];
+            const uint32_t ke = e0->kindEpoch;
+            const uint32_t slot = e0->slot;
+            if (__builtin_expect(e0->shapeId != shape, 0)) break;
+            uint32_t newShape = shape;
+            if (ke != ownKE) {
+                if (__builtin_expect(ke != addKE || slot >= addCap, 0)) break;
+                newShape = e0->aux;
+            }
+            uint64_t v;
+            uint32_t sv;
+            const uint32_t kind = OP_OF(w) - CH_XOP_KI_SET_PROP;
+            if (kind == 0u) {
+                /* LOAD_INT: an int16, always in the SMI range. */
+                const int32_t k = SBX_OF(w);
+                v = ch_f64_to_u64_nonan((double)k);
+                sv = ((uint32_t)k << 3) | CH_STAG_SMI;
+            } else if (kind == 1u) {
+                v = regs[B_OF(w)];
+                if (__builtin_expect(!ch_interp_pack_sv_noalloc(v, &sv), 0)) break;
+            } else if (kind == 2u) {
+                /* LOAD_IMM: undefined, null, false, true (the hole and unknown codes take L_load_imm). */
+                static const uint64_t immVals[4] = { CH_ETAG_UNDEFINED, CH_ETAG_NULL, CH_ETAG_FALSE, CH_ETAG_TRUE };
+                static const uint32_t immSvs[4] = { CH_SV_UNDEFINED, CH_SV_NULL, CH_SV_FALSE, CH_SV_TRUE };
+                const uint32_t k = B_OF(w);
+                if (__builtin_expect(k > 3u, 0)) break;
+                v = immVals[k];
+                sv = immSvs[k];
+            } else {
+                const uint32_t idx = BX_OF(w);
+                if (__builtin_expect(fm->strPool == NULL || idx >= fm->numStrings, 0)) break;
+                v = fm->strPool[idx];
+                if (__builtin_expect(!ch_interp_pack_sv_noalloc(v, &sv), 0)) break;
+            }
+            if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_ptr(sv), 0)) break;
+            regs[A_OF(w)] = v;
+            memcpy(slots + (size_t)slot * 4u, &sv, 4);
+            shape = newShape;
+            ip += 2;
+            /* The next instruction is a store item on the same object: run it here. */
+            const uint32_t nw = ip[0];
+            if (OP_OF(nw) - CH_XOP_KI_SET_PROP >= 4u || A_OF(ip[1]) != objReg) {
+                if (shape != shape0) {
+                    memcpy(cage + off + offsetof(ChCellHeader, extra), &shape, sizeof(shape));
+                }
+                DISPATCH();
+            }
+            w = nw;
+            ip++;
+        }
+        if (shape != shape0) {
+            memcpy(cage + off + offsetof(ChCellHeader, extra), &shape, sizeof(shape));
+        }
+    }
+L_store_item_canonical:
+    CH_SLOW_PATH_BARRIER();
+    switch (OP_OF(w) - CH_XOP_KI_SET_PROP) {
+        case 0u: goto L_load_int;
+        case 1u: goto L_move;
+        case 2u: goto L_load_imm;
+        default: goto L_load_str;
+    }
+}
+
+/* Loop back edge: INC_REG + JMP + the loop header at the jump target (see CH_XOP_INC_LOOP_*).
+ * `w` is the INC_REG word (SBX_OF(w) is the JMP's offset), `ip` points at the JMP, and `hp` at the
+ * header. The handler runs the instructions in their canonical order with the same register writes,
+ * and reads each operand register only after the earlier writes. So each fallback resumes at the
+ * first canonical instruction that is not done yet:
+ *   - the loop register is not a number: INC_REG (nothing done yet);
+ *   - a fuel limit is set: the JMP, which charges the fuel and then runs the header;
+ *   - the header's fast path does not apply: the header instruction that is not done yet. */
+#define CH_INC_LOOP_BEGIN(LABEL) \
+LABEL: { \
+    { \
+        const uint8_t ia = A_OF(w); \
+        const uint64_t iv = regs[ia]; \
+        if (__builtin_expect(!ch_is_number(iv), 0)) goto L_inc_reg; \
+        regs[ia] = ch_f64_to_u64_nonan(ch_u64_to_f64(iv) + 1.0); \
+        if (__builtin_expect(vm->hasFuelLimit != 0, 0)) DISPATCH(); \
+        const uint32_t *hp = ip + 1 + SBX_OF(w);
+
+/* The compare is hp[CW] and its JMP_FALSE is hp[CW + 1]. RHS_KNOWN is 1 when the compare's right
+ * operand is the header register that the handler just wrote with the double RHS (the fusion pass
+ * checks this), so the handler uses RHS without loading it back. */
+#define CH_INC_LOOP_END(CMP, CW, RHS_KNOWN, RHS) \
+        { \
+            const uint32_t wc = hp[CW]; \
+            const uint64_t lb = regs[B_OF(wc)]; \
+            const uint64_t rb = (RHS_KNOWN) ? 0 : regs[C_OF(wc)]; \
+            if (__builtin_expect(ch_is_number(lb) && ((RHS_KNOWN) || ch_is_number(rb)), 1)) { \
+                const double rd = (RHS_KNOWN) ? (RHS) : ch_u64_to_f64(rb); \
+                const int cond = (ch_u64_to_f64(lb) CMP rd); \
+                regs[A_OF(wc)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
+                ip = hp + (CW) + 2; \
+                if (__builtin_expect(!cond, 0)) ip += SBX_OF(hp[(CW) + 1]); \
+                DISPATCH(); \
+            } \
+            ip = hp + (CW); \
+            DISPATCH(); \
+        } \
+    } \
+}
+
+#define CH_INC_LOOP_KI(LABEL, CMP) \
+CH_INC_LOOP_BEGIN(LABEL) \
+        const uint32_t h0 = hp[0]; \
+        const double kd = (double)SBX_OF(h0); \
+        regs[A_OF(h0)] = ch_f64_to_u64_nonan(kd); \
+CH_INC_LOOP_END(CMP, 1, 1, kd)
+
+#define CH_INC_LOOP_KC(LABEL, CMP) \
+CH_INC_LOOP_BEGIN(LABEL) \
+        const uint32_t h0 = hp[0]; \
+        const uint64_t kb = ch_f64_to_u64(fm->consts[BX_OF(h0)]); \
+        regs[A_OF(h0)] = kb; \
+CH_INC_LOOP_END(CMP, 1, 1, ch_u64_to_f64(kb))
+
+#define CH_INC_LOOP_R(LABEL, CMP) \
+CH_INC_LOOP_BEGIN(LABEL) \
+CH_INC_LOOP_END(CMP, 0, 0, 0.0)
+
+#define CH_INC_LOOP_LEN(LABEL, CMP) \
+CH_INC_LOOP_BEGIN(LABEL) \
+        const uint32_t h0 = hp[0]; \
+        uint64_t lenBits; \
+        if (__builtin_expect(!ch_interp_fast_length(cage, regs[B_OF(h0)], &lenBits), 0)) { \
+            ip = hp; \
+            DISPATCH(); \
+        } \
+        regs[A_OF(h0)] = lenBits; \
+CH_INC_LOOP_END(CMP, 1, 1, ch_u64_to_f64(lenBits))
+
+CH_INC_LOOP_KI(L_x_inc_loop_ki_lt, <)
+CH_INC_LOOP_KI(L_x_inc_loop_ki_le, <=)
+CH_INC_LOOP_KC(L_x_inc_loop_kc_lt, <)
+CH_INC_LOOP_KC(L_x_inc_loop_kc_le, <=)
+CH_INC_LOOP_R(L_x_inc_loop_r_lt, <)
+CH_INC_LOOP_R(L_x_inc_loop_r_le, <=)
+CH_INC_LOOP_LEN(L_x_inc_loop_len_lt, <)
+CH_INC_LOOP_LEN(L_x_inc_loop_len_le, <=)
+#undef CH_INC_LOOP_KI
+#undef CH_INC_LOOP_KC
+#undef CH_INC_LOOP_R
+#undef CH_INC_LOOP_LEN
+#undef CH_INC_LOOP_BEGIN
+#undef CH_INC_LOOP_END
+
 #undef DISPATCH
 #undef HANDLE_STATUS
+}
+
+static inline uint32_t ch_interp_insn_words(uint32_t op) {
+    switch (op) {
+        case CH_OP_GET_PROP:
+        case CH_OP_SET_PROP:
+        case CH_OP_CALL_METHOD:
+        case CH_OP_GET_GLOBAL:
+        case CH_OP_SET_GLOBAL:
+            return 2u;
+        default:
+            return 1u;
+    }
+}
+
+void chamois_interp_fuse(uint32_t *code, uint32_t codeLen) {
+    uint32_t pc = 0;
+    while (pc < codeLen) {
+        const uint32_t w1 = code[pc];
+        const uint32_t op1 = OP_OF(w1);
+        if (op1 >= CH_OP_COUNT) {
+            /* Not canonical (unverified input): leave it alone. */
+            pc++;
+            continue;
+        }
+        const uint32_t pc2 = pc + ch_interp_insn_words(op1);
+        if (pc2 >= codeLen) {
+            break;
+        }
+        const uint32_t w2 = code[pc2];
+        const uint32_t op2 = OP_OF(w2);
+        if (op2 >= CH_OP_COUNT) {
+            pc = pc2;
+            continue;
+        }
+        const uint32_t len2 = ch_interp_insn_words(op2);
+        if (pc2 + len2 > codeLen) {
+            break;
+        }
+
+        uint32_t fused = 0;
+        uint32_t fusedEnd = pc2 + len2; /* first word after the fused instructions */
+        if (op1 == CH_OP_LOAD_INT || op1 == CH_OP_LOAD_CONST) {
+            const int isInt = op1 == CH_OP_LOAD_INT;
+            const uint32_t k = A_OF(w1);
+            if (C_OF(w2) == k) {
+                switch (op2) {
+                    case CH_OP_ADD: fused = isInt ? CH_XOP_KI_ADD : CH_XOP_KC_ADD; break;
+                    case CH_OP_SUB: fused = isInt ? CH_XOP_KI_SUB : CH_XOP_KC_SUB; break;
+                    case CH_OP_MUL: fused = isInt ? CH_XOP_KI_MUL : CH_XOP_KC_MUL; break;
+                    case CH_OP_BIT_AND: fused = isInt ? CH_XOP_KI_BIT_AND : CH_XOP_KC_BIT_AND; break;
+                    case CH_OP_BIT_OR: fused = isInt ? CH_XOP_KI_BIT_OR : CH_XOP_KC_BIT_OR; break;
+                    case CH_OP_BIT_XOR: fused = isInt ? CH_XOP_KI_BIT_XOR : CH_XOP_KC_BIT_XOR; break;
+                    case CH_OP_SHL: fused = isInt ? CH_XOP_KI_SHL : 0; break;
+                    case CH_OP_SHR: fused = isInt ? CH_XOP_KI_SHR : 0; break;
+                    case CH_OP_USHR: fused = isInt ? CH_XOP_KI_USHR : 0; break;
+                    case CH_OP_LT:
+                    case CH_OP_LE:
+                    case CH_OP_GT:
+                    case CH_OP_GE:
+                    case CH_OP_STRICT_EQ:
+                    case CH_OP_STRICT_NEQ: {
+                        const uint32_t pc3 = pc2 + len2;
+                        if (pc3 < codeLen && OP_OF(code[pc3]) == CH_OP_JMP_FALSE && A_OF(code[pc3]) == A_OF(w2)) {
+                            static const uint8_t kiCmp[] = { CH_XOP_KI_LT_JF, CH_XOP_KI_LE_JF, CH_XOP_KI_GT_JF, CH_XOP_KI_GE_JF, 0, 0, CH_XOP_KI_STRICT_EQ_JF, CH_XOP_KI_STRICT_NEQ_JF };
+                            static const uint8_t kcCmp[] = { CH_XOP_KC_LT_JF, CH_XOP_KC_LE_JF, CH_XOP_KC_GT_JF, CH_XOP_KC_GE_JF, 0, 0, CH_XOP_KC_STRICT_EQ_JF, CH_XOP_KC_STRICT_NEQ_JF };
+                            fused = isInt ? kiCmp[op2 - CH_OP_LT] : kcCmp[op2 - CH_OP_LT];
+                            fusedEnd = pc3 + 1;
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            } else if (isInt && op2 == CH_OP_SET_PROP && B_OF(w2) == k && A_OF(w2) != k) {
+                fused = CH_XOP_KI_SET_PROP;
+            }
+        } else if ((op1 == CH_OP_MOVE || op1 == CH_OP_LOAD_IMM || op1 == CH_OP_LOAD_STR) &&
+                   op2 == CH_OP_SET_PROP && B_OF(w2) == A_OF(w1) && A_OF(w2) != A_OF(w1)) {
+            /* Store items (see L_x_ki_set_prop): the SET_PROP stores the register that the first
+             * instruction writes, into an object held in another register. */
+            fused = op1 == CH_OP_MOVE ? CH_XOP_MV_SET_PROP : (op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_SET_PROP : CH_XOP_STR_SET_PROP);
+        } else if (op1 >= CH_OP_LT && op1 <= CH_OP_STRICT_NEQ && A_OF(w2) == A_OF(w1)) {
+            if (op2 == CH_OP_JMP_FALSE) {
+                fused = CH_XOP_LT_JF + (op1 - CH_OP_LT);
+            } else if (op2 == CH_OP_JMP_TRUE) {
+                fused = CH_XOP_LT_JT + (op1 - CH_OP_LT);
+            }
+        } else if (op1 == CH_OP_INC_REG && op2 == CH_OP_JMP) {
+            fused = CH_XOP_INC_JMP;
+            /* A backward jump to a loop header that this pass already fused (see CH_XOP_INC_LOOP_*).
+             * Its fused opcode guarantees the header's shape: the compare (whose right operand is the
+             * constant register for KI and KC) and its JMP_FALSE follow. For LEN, the compare's right
+             * operand must be the GET_LENGTH result. */
+            const int64_t t = (int64_t)pc2 + 1 + SBX_OF(w2);
+            if (t >= 0 && t < (int64_t)pc && (uint64_t)t + 3u <= codeLen) {
+                const uint32_t h0 = code[t];
+                switch (OP_OF(h0)) {
+                    case CH_XOP_KI_LT_JF: fused = CH_XOP_INC_LOOP_KI_LT; break;
+                    case CH_XOP_KI_LE_JF: fused = CH_XOP_INC_LOOP_KI_LE; break;
+                    case CH_XOP_KC_LT_JF: fused = CH_XOP_INC_LOOP_KC_LT; break;
+                    case CH_XOP_KC_LE_JF: fused = CH_XOP_INC_LOOP_KC_LE; break;
+                    case CH_XOP_LT_JF: fused = CH_XOP_INC_LOOP_R_LT; break;
+                    case CH_XOP_LE_JF: fused = CH_XOP_INC_LOOP_R_LE; break;
+                    case CH_OP_GET_LENGTH: {
+                        const uint32_t h1 = code[t + 1];
+                        if (C_OF(h1) == A_OF(h0)) {
+                            if (OP_OF(h1) == CH_XOP_LT_JF) {
+                                fused = CH_XOP_INC_LOOP_LEN_LT;
+                            } else if (OP_OF(h1) == CH_XOP_LE_JF) {
+                                fused = CH_XOP_INC_LOOP_LEN_LE;
+                            }
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        } else if (op1 == CH_OP_GET_PROP && op2 == CH_OP_GET_PROP) {
+            fused = CH_XOP_GET_PROP2;
+        } else if (op2 == CH_OP_MOVE && B_OF(w2) == A_OF(w1)) {
+            if (op1 == CH_OP_ADD) {
+                fused = CH_XOP_ADD_MOVE;
+            } else if (op1 == CH_OP_SUB) {
+                fused = CH_XOP_SUB_MOVE;
+            } else if (op1 == CH_OP_MUL) {
+                fused = CH_XOP_MUL_MOVE;
+            }
+        }
+
+        if (fused != 0) {
+            if (op1 == CH_OP_INC_REG) {
+                /* INC_REG + JMP: B and C (unused by INC_REG) carry the JMP's offset. */
+                code[pc] = ((uint32_t)(uint16_t)SBX_OF(w2) << 16) | (w1 & 0xff00u) | fused;
+            } else {
+                code[pc] = (w1 & ~0xffu) | fused;
+            }
+            pc = fusedEnd;
+        } else {
+            pc = pc2;
+        }
+    }
+}
+
+/*
+ * Direct host -> JS call (see DispatchABI.h). Mirrors JSVM.callLocked for the common case: a plain
+ * closure in the active realm, called with no more arguments than it has registers. Every other
+ * case returns CH_DISPATCH_FALLBACK before any state changes, so the Swift path handles it.
+ *
+ * The VM state is current here: every Swift boundary exit runs syncToC(), and the next Swift entry
+ * runs syncFromC(), so this function reads and bumps vm->nurseryPtr through the dispatch loop only.
+ * The arguments are copied into the new frame's registers before anything can allocate, so the
+ * frame (walked by JSVM.visitRoots from vm->fp) roots them across GC.
+ */
+int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
+    if (__builtin_expect(vm->hostCallFastEnabled == 0 || vm->hasFuelLimit != 0, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    if (__builtin_expect(!ch_is_closure(callee), 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    if (__builtin_expect(vm->hostCallDepth >= vm->hostCallDepthMax, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    uint32_t clOff = ch_as_ptr(callee);
+    if (__builtin_expect(clOff == 0, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    ChCellHeader hdr;
+    memcpy(&hdr, vm->cageBase + clOff, sizeof(hdr));
+    if (__builtin_expect((hdr.flags & CH_FLAG_CLASS_CTOR) != 0, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    uint32_t fnId = hdr.extra;
+    if (__builtin_expect(fnId >= vm->numFuncs, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const ChFuncMeta *fm = &vm->funcs[fnId];
+    if (__builtin_expect(fm->pad1 != (uint16_t)vm->padFast, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    uint32_t numRegs = fm->numRegs;
+    if (__builtin_expect(argc > numRegs, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+
+    ChCallFrame *prevFp = vm->fp;
+    ChCallFrame *frame;
+    uint64_t *regs;
+    if (prevFp != NULL) {
+        frame = prevFp + 1;
+        regs = prevFp->regs + vm->funcs[prevFp->fnId].numRegs;
+    } else {
+        frame = vm->frames;
+        regs = vm->regStack;
+    }
+    if (__builtin_expect(frame >= vm->frameEnd || regs + numRegs > vm->regEnd, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+
+    for (uint32_t i = 0; i < argc; i++) {
+        regs[i] = args[i];
+    }
+    for (uint32_t i = argc; i < numRegs; i++) {
+        regs[i] = CH_ETAG_UNDEFINED;
+    }
+    frame->savedIp = NULL;
+    frame->savedRegs = NULL;
+    frame->savedIcs = NULL;
+    frame->regs = regs;
+    frame->argPtr = regs;
+    frame->fnId = fnId;
+    frame->closure = clOff;
+    frame->thisVal = thisVal;
+    frame->newTarget = CH_ETAG_UNDEFINED;
+    frame->argc = (uint16_t)argc;
+    frame->dstReg = 0;
+    frame->tryDepth = 0;
+
+    vm->fp = frame;
+    vm->hostCallDepth++;
+    uint64_t ret = CH_ETAG_UNDEFINED;
+    int32_t st;
+    ChAotFn aotFn = fm->aotFn;
+    if (aotFn != NULL) {
+        vm->aotDepth++;
+        st = aotFn(vm, frame, &ret);
+        vm->aotDepth--;
+    } else {
+        st = chamois_dispatch_run(vm, frame, &ret);
+    }
+    vm->hostCallDepth--;
+    vm->fp = prevFp;
+    *outRet = ret;
+    return st;
 }

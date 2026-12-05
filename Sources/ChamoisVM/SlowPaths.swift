@@ -763,7 +763,15 @@ extension JSVM {
                 }
             }
             do {
-                if restStart == 0xFFFF {
+                if restStart == 0xFFFF,
+                   let argsObj = try vm.makeArgumentsObject(
+                       argc: argc,
+                       argRootBase: mark,
+                       fp: fp,
+                       unmapped: vm.closureIsUnmappedArguments(fnId: Int(fp.pointee.fnId))
+                   ) {
+                    outVal!.pointee = argsObj.raw
+                } else if restStart == 0xFFFF {
                     let cap = UInt16(min(max(argc + 2, 4), 16))
                     let objPtr = try vm.allocObjectCell(inlineCap: cap)
                     let hdrPtr = vm.heap.rawPtr(objPtr).assumingMemoryBound(to: ChCellHeader.self)

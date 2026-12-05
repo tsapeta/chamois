@@ -2092,8 +2092,19 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       argPtr = heapArgs.data();
     }
     uint64_t outRaw = CH_ETAG_UNDEFINED;
-    checkStatus(ops_.call(
-        swiftVm_, rawOf(fn), rawFromValue(jsThis), argPtr, count, &outRaw));
+    const uint64_t fnRaw = rawOf(fn);
+    const uint64_t thisRaw = rawFromValue(jsThis);
+    // Direct C entry into the interpreter (or AOT code) for plain closures. It returns
+    // CH_DISPATCH_FALLBACK, without side effects, for every case the Swift call path must handle.
+    int32_t status = CH_DISPATCH_FALLBACK;
+    if (count <= UINT16_MAX) {
+      status = chamois_jsi_call_fast(
+          vmState_, fnRaw, thisRaw, argPtr, static_cast<uint32_t>(count), &outRaw);
+    }
+    if (status == CH_DISPATCH_FALLBACK) {
+      status = ops_.call(swiftVm_, fnRaw, thisRaw, argPtr, count, &outRaw);
+    }
+    checkStatus(status);
     return valueFromRaw(outRaw);
   }
 

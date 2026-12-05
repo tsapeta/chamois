@@ -3324,8 +3324,7 @@ extension JSVM {
                         isDefaultAdd = (UInt32(aHdr.kind) == CH_CELL_NATIVE_FN && aHdr.extra == defaultSetAddFnId)
                     }
                     let arrIter = vm.getProperty(iterVal, atomId: symIterAtom)
-                    let defaultArrIter = vm.getProperty(.object(vm.arrayProto), atomId: symIterAtom)
-                    if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 && isDefaultAdd && arrIter == defaultArrIter {
+                    if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 && isDefaultAdd && vm.usesIntrinsicArrayIteration(arrIter) {
                         let ac = vm.heap.rawPtr(arrPtr).load(as: ChArrayCell.self)
                         let len = Int(hdr.extra)
                         if ac.storage != 0 {

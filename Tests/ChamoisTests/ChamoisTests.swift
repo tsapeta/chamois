@@ -655,6 +655,1284 @@ struct ChamoisTests {
         #expect(stressVal == interpVal)
     }
 
+    @Test("Interpreter fused opcodes (compare+jump, INC_REG+JMP, GET_PROP pairs, arith+MOVE, constant loads) match AOT with UBSan, GC stress, and fuel limits")
+    func interpreterFusedOpcodes() throws {
+        // AOT compiles the canonical bytecode, so it is an independent reference for the fused
+        // interpreter paths. The script covers each fused fast path and each fallback.
+        let script = """
+            const out = [];
+
+            // 1. Compare + JMP_FALSE (if) and compare + JMP_TRUE (||) for every compare opcode,
+            //    with number fast paths (NaN, -0, Infinity) and non-number fallbacks.
+            function cmpF(a, b) {
+                let r = 0;
+                if (a < b) r += 1;
+                if (a <= b) r += 2;
+                if (a > b) r += 4;
+                if (a >= b) r += 8;
+                if (a == b) r += 16;
+                if (a != b) r += 32;
+                if (a === b) r += 64;
+                if (a !== b) r += 128;
+                return r;
+            }
+            function cmpT(a, b) {
+                return [(a < b) || 0, (a <= b) || 0, (a > b) || 0, (a >= b) || 0,
+                        (a == b) || 0, (a != b) || 0, (a === b) || 0, (a !== b) || 0].join("");
+            }
+            const vals = [1, 2, 2.5, -0, 0, NaN, Infinity, "1", "2", "a", undefined, null, true,
+                          1n, 2n, { valueOf() { return 2; } }, [3]];
+            for (const a of vals) {
+                for (const b of vals) {
+                    out.push(cmpF(a, b), cmpT(a, b));
+                }
+            }
+            let caught = 0;
+            const bad = { valueOf() { throw new Error("boom"); } };
+            for (let i = 0; i < 3; i++) {
+                try { if (bad < i) out.push("x"); } catch (e) { caught++; }
+            }
+            out.push("caught" + caught);
+
+            // Backward compare + JMP_TRUE (do-while), with a number and a string bound.
+            function dw(n) { let i = 0; do { i++; } while (i < n); return i; }
+            out.push(dw(100), dw("5"), dw(0));
+
+            // 2. INC_REG + JMP with number, string, BigInt, and fractional counters, and `continue`.
+            function incLoop(start, n) { let k = 0; for (let i = start; i < n; i++) { k++; } return k; }
+            function contLoop(n) { let k = 0; for (let i = 0; i < n; i++) { if (i % 3 === 0) continue; k += i; } return k; }
+            function whileInc(a, b) { let k = 0; while (a !== b) { a++; k++; } return k; }
+            out.push(incLoop(0, 50), incLoop("3", 10), incLoop(0n, 5n), incLoop(1.5, 4), contLoop(20), whileInc(-3, 4));
+
+            // 3. GET_PROP + GET_PROP: monomorphic, polymorphic beyond 4 PIC entries, getters on either
+            //    read, prototype properties, missing properties, primitives, chains, shape changes.
+            function dot(o) { return o.x * o.y + o.y * o.z + o.z * o.x; }
+            const shapes = [{ x: 1, y: 2, z: 3 }, { a: 0, x: 4, y: 5, z: 6 }, { a: 0, b: 0, x: 7, y: 8, z: 9 },
+                            { a: 0, b: 0, c: 0, x: 1, y: 1, z: 1 }, { a: 0, b: 0, c: 0, d: 0, x: 2, y: 3, z: 4 }];
+            let poly = 0;
+            for (let r = 0; r < 20; r++) for (let i = 0; i < shapes.length; i++) poly += dot(shapes[i]);
+            out.push(poly);
+            const proto = { x: 5, y: 6 };
+            const child = Object.create(proto);
+            child.z = 2;
+            out.push(dot({ get x() { return 10; }, y: 3, z: 1 }), dot({ x: 2, get y() { return 7; }, z: 1 }),
+                     dot(child), dot({ z: 1 }), dot("str"), dot([1, 2]));
+            function chain(o) { return o.a.b.c; }
+            out.push(chain({ a: { b: { c: 42 } } }), chain({ a: { b: { get c() { return 7; } } } }));
+            let chainErr = "none";
+            try { chain({ a: null }); } catch (e) { chainErr = e instanceof TypeError ? "TE" : "other"; }
+            out.push(chainErr);
+            const mut = { x: 1, y: 2, z: 3 };
+            let ms = 0;
+            for (let i = 0; i < 10; i++) {
+                ms += dot(mut);
+                if (i === 5) { delete mut.y; mut.y = 9; }
+            }
+            out.push(ms);
+
+            // 4. ADD / SUB / MUL + MOVE with numbers, strings, BigInt, valueOf objects, and NaN.
+            function accS(f, n, s) { for (let i = 0; i < n; i++) { s += f(i); } return s; }
+            function subM(f) { let s = 100; s -= f(); s -= f(); return s; }
+            function mulM(f) { let s = 3; s *= f(); s *= f(); return s; }
+            out.push(accS(i => i, 10, 0), accS(i => "a" + i, 3, ""), String(accS(i => BigInt(i), 4, 0n)),
+                     accS(i => ({ valueOf() { return i * 2; } }), 4, 0));
+            out.push(subM(() => 7), subM(() => "3"), mulM(() => 2), mulM(() => 1.5));
+            function nanM(a, f) { let s = a; s -= f(); return s; }
+            out.push(Object.is(nanM(Infinity, () => Infinity), NaN), Object.is(mulM(() => NaN), NaN));
+
+            // 5. Constant load + consumer: LOAD_INT (int16) and LOAD_CONST (other numbers) feeding
+            //    arithmetic, bitwise ops, shifts, compare + JMP_FALSE, and SET_PROP, with number fast
+            //    paths and string, BigInt, object, undefined, and -0 fallbacks.
+            function kOps(x) {
+                return [x + 1, x - 2, x * 3, x & 255, x | 16, x ^ 7, x << 3, x >> 2, x >>> 1,
+                        x + 100000, x - 2.5, x * 1e10, x & 65535, x | 0x7fffffff, x ^ 4294967295].join("/");
+            }
+            const kVals = [0, -0, 1, -1, 2.75, -2.75, 255, 2147483647, -2147483648, 4294967296 + 5, 1e300,
+                           NaN, Infinity, -Infinity, "7", "x", undefined, null, true, 5n, { valueOf() { return 9; } }];
+            for (const x of kVals) {
+                try { out.push(kOps(x)); } catch (e) { out.push("E:" + (e instanceof TypeError)); }
+            }
+            function kCmp(x) {
+                let r = 0;
+                if (x < 10) r += 1;
+                if (x <= 10) r += 2;
+                if (x > 10) r += 4;
+                if (x >= 10) r += 8;
+                if (x === 10) r += 16;
+                if (x !== 10) r += 32;
+                if (x < 100000) r += 64;
+                if (x <= 100000) r += 128;
+                if (x > 100000) r += 256;
+                if (x >= 100000) r += 512;
+                if (x === 100000) r += 1024;
+                if (x !== 100000) r += 2048;
+                if (x === 0) r += 4096;
+                return r;
+            }
+            for (const x of [9, 10, 11, 99999, 100000, 100001, -0, 0, NaN, "10", "100000", 10n, undefined, null]) {
+                out.push(kCmp(x));
+            }
+            function kLoop(n) { let c = 0; for (let i = 0; i < 300000; i++) { if (i >= n) break; c += i & 3; } return c; }
+            function kWhile(n) { let c = 0; while (n > 0) { n = n - 1; c = c + 2; } return c; }
+            out.push(kLoop(1000), kLoop(400000), kWhile(50), kWhile("5"));
+            function kSet(o) { o.count = 0; o.flag = 1; o.big = 123; return o.count + o.flag + o.big; }
+            const frozen = Object.freeze({ count: 5, flag: 6, big: 7 });
+            const withSetter = { set count(v) { this._c = v + 1000; }, get count() { return this._c; }, flag: 0, big: 0 };
+            let kSetErr = "none";
+            try { kSet(undefined); } catch (e) { kSetErr = e instanceof TypeError ? "TE" : "other"; }
+            out.push(kSet({}), kSet({ count: 9 }), kSet(frozen), kSet(withSetter), kSetErr);
+            const many = [];
+            for (let i = 0; i < 6; i++) {
+                const o = {};
+                if (i & 1) o.pre = i;
+                many.push(kSet(o));
+            }
+            out.push(many.join(""));
+
+            out.join(",");
+            """
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script)
+        let interpStr = try #require(interpVm.readString(interpVal))
+        #expect(interpStr.hasPrefix("90,0true0truetrue0true0,163,truetrue000true0true,"))
+        #expect(interpStr.contains(",caught3,100,5,1,50,7,5,3,127,7,6100,43,23,52,NaN,NaN,NaN,42,7,TE,222,45,a0a1a2,6,12,86,94,12,6.75,true,true,"))
+
+        // 2. Full C11 AOT + UBSan (canonical bytecode, no fused opcodes)
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "interp_fused_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == interpStr)
+
+        // 3. Interpreter under GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVm.readString(stressVal) == interpStr)
+        #expect(stressVm.heap.minorGCs > 10)
+
+        // 4. Interpreter with a fuel limit: fused backward jumps hand off to the canonical jumps.
+        let fuelVm = JSVM()
+        fuelVm.setFuelBudget(50_000_000)
+        let fuelVal = try fuelVm.evaluate(script)
+        #expect(fuelVm.readString(fuelVal) == interpStr)
+
+        // 5. C11 AOT under GC stress
+        let aotStressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        aotStressVm.heap.gcStress = true
+        let (aotStressVal, aotStressLib) = try aotStressVm.evaluateAOT(script, moduleName: "interp_fused_stress")
+        _ = aotStressLib
+        #expect(aotStressVm.readString(aotStressVal) == interpStr)
+
+        // Infinite loops whose back edges are fused (INC_REG+JMP, compare+JMP_TRUE) still stop at the
+        // fuel budget.
+        for loop in ["for (let i = 0; i >= 0; i++) {}", "let i = 0; do { i++; } while (i > -1);"] {
+            let boundedVm = JSVM()
+            boundedVm.setFuelBudget(10_000)
+            #expect(throws: VMError.self) {
+                _ = try boundedVm.evaluate(loop)
+            }
+        }
+    }
+
+    @Test("Interpreter fused loop back edges (INC_REG + JMP + header bound check) match AOT with UBSan, GC stress, and fuel limits")
+    func interpreterFusedLoopBackEdges() throws {
+        // Each loop is in a function, so its counter lives in a register and the back edge is fused
+        // with the header: a constant bound (int16 or constant pool), a register bound, or
+        // `arr.length`, each with < and <=.
+        let script = """
+            const out = [];
+            function kiLt() { let s = 0; for (let i = 0; i < 10; i++) s += i; return s; }
+            function kiLe() { let s = 0; for (let i = 0; i <= 10; i++) s += i; return s; }
+            function kcLt() { let s = 0; for (let i = 0; i < 100000; i++) s += i & 3; return s; }
+            function kcLe() { let s = 0; for (let i = 0; i <= 70000; i++) s += i & 1; return s; }
+            out.push(kiLt(), kiLe(), kcLt(), kcLe());
+
+            // Register bounds: numbers, NaN, and values that need the canonical compare.
+            function rLt(n) { let k = 0; for (let i = 0; i < n; i++) k++; return k; }
+            function rLe(n) { let k = 0; for (let i = 0; i <= n; i++) k++; return k; }
+            let calls = 0;
+            const counted = { valueOf() { calls++; return 4; } };
+            for (const n of [0, 5, 5.5, -1, NaN, "7", "x", undefined, null, true, 3n, counted]) {
+                out.push(rLt(n) + "/" + rLe(n));
+            }
+            out.push("calls" + calls);
+
+            // Counters that are not numbers (strings, BigInt, NaN) or that the body changes; continue;
+            // while loops; nested loops.
+            function strVar(n) { let k = 0; for (let i = "0"; i < n; i++) k++; return k; }
+            function bigVar() { let k = 0; for (let i = 0n; i < 5n; i++) k++; return k; }
+            function floatVar() { let k = 0; for (let x = 0.5; x < 3; x++) k++; return k; }
+            function nanVar() { let k = 0; for (let i = NaN; i < 3; i++) k++; return k; }
+            function mutVar() { let k = 0; for (let i = 0; i < 10; i++) { k++; if (i === 3) i = "6"; } return k; }
+            function contLoop(n) { let k = 0; for (let i = 0; i < n; i++) { if (i & 1) continue; k += i; } return k; }
+            function whileLoop(n) { let i = 0, k = 0; while (i < n) { k += 2; i++; } return k; }
+            function nested() { let s = 0; for (let a = 0; a < 20; a++) for (let b = 0; b <= a; b++) s += b; return s; }
+            out.push(strVar(5), bigVar(), floatVar(), nanVar(), mutVar(), contLoop(10), whileLoop(7), nested());
+
+            // `i < arr.length`: Arrays and TypedArrays (inline), strings and objects (canonical
+            // GET_LENGTH), lengths that change in the loop, and a getter.
+            function lenLoop(arr) { let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i]; return s; }
+            function lenLe(arr) { let k = 0; for (let i = 0; i <= arr.length; i++) k++; return k; }
+            function lenGrow() { const a = [1, 2, 3]; let k = 0; for (let i = 0; i < a.length; i++) { if (a.length < 10) a.push(i); k++; } return k + ":" + a.length; }
+            function lenShrink() { const a = [1, 2, 3, 4, 5, 6]; let k = 0; for (let i = 0; i < a.length; i++) { a.pop(); k++; } return k; }
+            function lenGet() { let c = 0; const o = { get length() { c++; return 3; } }; let k = 0; for (let i = 0; i < o.length; i++) k++; return k + ":" + c; }
+            function lenResize() {
+                const rab = new ArrayBuffer(8, { maxByteLength: 16 });
+                const ta = new Uint8Array(rab);
+                let k = 0;
+                for (let i = 0; i < ta.length; i++) { k++; if (i === 2) rab.resize(4); }
+                return k;
+            }
+            function lenDetach() {
+                const ab = new ArrayBuffer(8);
+                const ta = new Uint8Array(ab);
+                let k = 0;
+                for (let i = 0; i < ta.length; i++) { k++; if (i === 1) ab.transfer(); }
+                return k;
+            }
+            out.push(lenLoop([1, 2, 3, 4]), lenLoop(new Uint8Array([5, 6, 7])), lenLoop(new Float64Array([0.5, 1.5])),
+                     lenLoop(new Int32Array([-1, -2])), lenLoop("abc"), lenLoop({ length: 3, 0: 1, 1: 2, 2: 3 }),
+                     lenLoop([]), lenLe([1, 2]), lenLe("xy"), lenGrow(), lenShrink(), lenGet(), lenResize(), lenDetach());
+            out.join(",");
+            """
+        let expected = "45,55,150000,35000,0/1,5/6,6/6,0/0,0/0,7/8,0/0,0/0,0/1,1/2,3/4,4/5,calls11,"
+            + "5,5,3,0,7,20,14,1330,10,18,2,-3,0abc,6,0,3,3,10:10,3,3:4,4,2"
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script)
+        let interpStr = try #require(interpVm.readString(interpVal))
+        #expect(interpStr == expected)
+
+        // 2. Full C11 AOT + UBSan (canonical bytecode, no fused opcodes)
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "interp_loop_fused_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == expected)
+
+        // 3. Interpreter under GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVm.readString(stressVal) == expected)
+        #expect(stressVm.heap.minorGCs > 10)
+
+        // 4. Interpreter with a fuel limit: the fused back edges hand off to the canonical JMP.
+        let fuelVm = JSVM()
+        fuelVm.setFuelBudget(50_000_000)
+        let fuelVal = try fuelVm.evaluate(script)
+        #expect(fuelVm.readString(fuelVal) == expected)
+
+        // 5. C11 AOT under GC stress
+        let aotStressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        aotStressVm.heap.gcStress = true
+        let (aotStressVal, aotStressLib) = try aotStressVm.evaluateAOT(script, moduleName: "interp_loop_fused_stress")
+        _ = aotStressLib
+        #expect(aotStressVm.readString(aotStressVal) == expected)
+
+        // Infinite loops with each kind of fused back edge stop at the fuel budget.
+        let infinite = [
+            "function f() { for (let i = 0; i < 10; i++) { i = 0; } } f();",
+            "function f() { for (let i = 0; i < 1e300; i++) {} } f();",
+            "function f(n) { for (let i = 0; i <= n; i++) {} } f(1e300);",
+            "function f() { const a = [1]; for (let i = 0; i < a.length; i++) { if (a.length < 4) a.push(i); i = 0; } } f();",
+        ]
+        for loop in infinite {
+            let boundedVm = JSVM()
+            boundedVm.setFuelBudget(10_000)
+            #expect(throws: VMError.self) {
+                _ = try boundedVm.evaluate(loop)
+            }
+        }
+    }
+
+    @Test("Interpreter C builtins (Math, charCodeAt, pop, indexOf) and array / string method caches match AOT, Node, and GC stress")
+    func interpreterBuiltinFastPaths() throws {
+        // Expected output comes from Node. Each `rep` call warms the inline caches and the C builtin
+        // paths, then the script changes prototypes and passes arguments that need conversion.
+        let script = #"""
+            const out = [];
+            // Runs f 30 times so the inline caches and fast paths in f are warm, and returns the last result.
+            function rep(f) { let r; for (let k = 0; k < 30; k++) r = f(k); return r; }
+            function fmt(x) { return Object.is(x, -0) ? "-0" : String(x); }
+
+            // Math builtins: numbers, -0, NaN, infinities, and arguments that need ToNumber.
+            function mathAll(x) { return [Math.floor(x), Math.ceil(x), Math.trunc(x), Math.abs(x), Math.sqrt(x), Math.round(x)].map(fmt).join("/"); }
+            for (const x of [0, -0, 1.5, -1.5, 2.5, -2.5, 0.49999999999999994, -0.5, -0.4, 0.5, 4, -4, NaN, Infinity, -Infinity, 1e300, -1e-300, 2147483648.5]) {
+                out.push(rep(() => mathAll(x)));
+            }
+            let conv = 0;
+            const vo = { valueOf() { conv++; return 2.7; } };
+            out.push(rep(() => mathAll("3.5")), rep(() => mathAll(vo)), rep(() => mathAll(true)), rep(() => mathAll(null)), rep(() => mathAll(undefined)), "conv" + conv);
+            function noArgs() { return [Math.floor(), Math.round(), Math.abs(), Math.sqrt()].map(fmt).join("/"); }
+            out.push(rep(noArgs));
+            function mm0() { return fmt(Math.max()) + "|" + fmt(Math.min()); }
+            function mm1(a) { return fmt(Math.max(a)) + "|" + fmt(Math.min(a)); }
+            function mm2(a, b) { return fmt(Math.max(a, b)) + "|" + fmt(Math.min(a, b)); }
+            function mm3(a, b, c) { return fmt(Math.max(a, b, c)) + "|" + fmt(Math.min(a, b, c)); }
+            out.push(rep(mm0), rep(() => mm1(3)), rep(() => mm2(0, -0)), rep(() => mm2(-0, 0)), rep(() => mm2(1, NaN)), rep(() => mm2(NaN, 1)));
+            out.push(rep(() => mm3(1, 5, 3)), rep(() => mm3(-1, "9", 2)), rep(() => mm2(vo, 1)), rep(() => mm3(NaN, vo, 1)), "conv" + conv);
+
+            // charCodeAt / charAt / codePointAt on ASCII and non-ASCII strings.
+            const ascii = "Hello, world!";
+            const uni = "héllo\u{1F600}x";
+            function cc(s, i) { return s.charCodeAt(i); }
+            function ccNoArg(s) { return s.charCodeAt(); }
+            for (const i of [0, 4, 12, 13, -1, -0.5, 0.9, 12.9, NaN, Infinity, -Infinity, "3", null, undefined, true, vo]) {
+                out.push(rep(() => cc(ascii, i)) + ":" + rep(() => cc(uni, i)));
+            }
+            out.push(rep(() => ccNoArg(ascii)), rep(() => ccNoArg(uni)), rep(() => ccNoArg("")), rep(() => cc(ascii + "abc", 14)));
+            function ca(s, i) { const c = s.charAt(i); return c.length + "|" + c.charCodeAt(0) + "|" + s.codePointAt(i); }
+            for (const i of [0, 1, 5, 6, 7, -1, 100, NaN, "2"]) {
+                out.push(rep(() => ca(ascii, i)) + ":" + rep(() => ca(uni, i)));
+            }
+            out.push(rep(() => cc(new String("AB"), 1)), rep(() => String.prototype.charCodeAt.call(12345, 2)), "conv" + conv);
+            try { String.prototype.charCodeAt.call(null, 0); out.push("no-throw"); } catch (e) { out.push(e instanceof TypeError); }
+
+            // Method lookups on array and string receivers, including prototype changes after warmup.
+            function pp(a, x) { a.push(x); return a.pop(); }
+            function io(a, x) { return a.indexOf(x); }
+            const arr = [1, 2, 3];
+            out.push(rep((k) => pp(arr, k)), arr.length);
+            const origPop = Array.prototype.pop;
+            Array.prototype.pop = function () { return "patched" + origPop.call(this); };
+            out.push(pp(arr, 9), arr.length);
+            Array.prototype.pop = origPop;
+            out.push(pp(arr, 8), arr.length);
+            const own = [1, 2];
+            out.push(rep(() => pp(own, 5)));
+            own.pop = function () { return "own"; };
+            out.push(pp(own, 6), own.length);
+            function callFoo(a) { return a.foo(); }
+            Array.prototype.foo = function () { return "foo" + this.length; };
+            out.push(rep(() => callFoo([1, 2])));
+            Object.defineProperty(Array.prototype, "foo", { get() { return () => "getter"; }, configurable: true });
+            out.push(callFoo([1]));
+            delete Array.prototype.foo;
+            try { callFoo([1]); out.push("no-throw"); } catch (e) { out.push(e instanceof TypeError); }
+            class MyArr extends Array {}
+            const ma = MyArr.from([4, 5, 6]);
+            out.push(rep(() => io(ma, 5)), rep(() => pp(ma, 7)), ma.length);
+            Array.prototype["7"] = function () { return "seven"; };
+            function callSeven(a) { return a["7"](); }
+            out.push(rep(() => callSeven([1])), callSeven([0, 1, 2, 3, 4, 5, 6, () => "own7"]));
+            delete Array.prototype["7"];
+            function up(s) { return s.toUpperCase(); }
+            out.push(rep(() => up("abc")));
+            const origUp = String.prototype.toUpperCase;
+            String.prototype.toUpperCase = function () { return "UP:" + origUp.call(this); };
+            out.push(up("abc"));
+            String.prototype.toUpperCase = origUp;
+            out.push(up("xyz"));
+            function trimIt(s) { return s.trim() + s.padStart(6, "*") + s.at(-2) + s.endsWith("  "); }
+            out.push(rep(() => trimIt("  t  ")));
+            const origTrim = String.prototype.trim;
+            delete String.prototype.trim;
+            try { trimIt("x"); out.push("no-throw"); } catch (e) { out.push(e instanceof TypeError); }
+            String.prototype.trim = origTrim;
+            out.push(trimIt(" y "));
+
+            // Array.prototype.pop
+            function popAll(a) { const r = []; while (a.length) r.push(String(a.pop())); r.push(String(a.pop())); return r.join(";"); }
+            out.push(popAll([1, "two", {}, null, undefined, 2.5, true]), popAll([1.5, 2.5, -0]), popAll([]));
+            out.push(rep(() => popAll([1, , 3])));
+            Array.prototype[1] = "proto1";
+            out.push(popAll([1, , 3]));
+            delete Array.prototype[1];
+            try { Object.freeze([1, 2]).pop(); out.push("no-throw"); } catch (e) { out.push(e instanceof TypeError); }
+            try { Object.seal([1, 2]).pop(); out.push("no-throw"); } catch (e) { out.push(e instanceof TypeError); }
+            const al = { length: 2, 0: "a", 1: "b" };
+            out.push(Array.prototype.pop.call(al), al.length);
+            const big = [];
+            for (let i = 0; i < 1000; i++) big.push({ v: i });
+            let sum = 0;
+            while (big.length > 0) sum += big.pop().v;
+            out.push(sum);
+
+            // Array.prototype.indexOf
+            const o1 = {}, f1 = () => 1;
+            const mixed = [1, "1", o1, null, undefined, true, f1, -0, NaN, 2.5, 3n];
+            for (const x of [1, "1", o1, {}, null, undefined, true, false, f1, 0, -0, NaN, 2.5, 3n, 7]) {
+                out.push(rep(() => io(mixed, x)));
+            }
+            const dbl = [1.5, 2.5, -0, 3];
+            for (const x of [2.5, 0, -0, NaN, "2.5", null]) {
+                out.push(rep(() => io(dbl, x)));
+            }
+            out.push(rep(() => io([], 1)), rep(() => [1, 2, 1].indexOf(1, 1)), rep(() => [1, 2, 1].indexOf(1, -1)), rep(() => [1, 2].indexOf()));
+            const holes = [1, , 3];
+            out.push(rep(() => io(holes, undefined)));
+            Array.prototype[1] = 42;
+            out.push(io(holes, 42), io(holes, undefined));
+            delete Array.prototype[1];
+            out.push(Array.prototype.indexOf.call({ length: 3, 0: "a", 2: o1 }, o1));
+            out.join(",");
+            """#
+        let expected = "0/0/0/0/0/0,-0/-0/-0/0/-0/-0,1/2/1/1.5/1.224744871391589/2,-2/-1/-1/1.5/NaN/-1,2/3/2/2.5/1.5811388300841898/3,-3/-2/-2/2.5/NaN/-2,0/1/0/0.49999999999999994/0.7071067811865475/0,-1/-0/-0/0.5/NaN/-0,-1/-0/-0/0.4/NaN/-0,0/1/0/0.5/0.7071067811865476/1,4/4/4/4/2/4,-4/-4/-4/4/NaN/-4,NaN/NaN/NaN/NaN/NaN/NaN,Infinity/Infinity/Infinity/Infinity/Infinity/Infinity,-Infinity/-Infinity/-Infinity/Infinity/NaN/-Infinity,1e+300/1e+300/1e+300/1e+300/1e+150/1e+300,-1/-0/-0/1e-300/NaN/-0,2147483648/2147483649/2147483648/2147483648.5/46340.95001723638/2147483649,3/4/3/3.5/1.8708286933869707/4,2/3/2/2.7/1.6431676725154984/3,1/1/1/1/1/1,0/0/0/0/0/0,NaN/NaN/NaN/NaN/NaN/NaN,conv180,NaN/NaN/NaN/NaN,-Infinity|Infinity,3|3,0|-0,0|-0,NaN|NaN,NaN|NaN,5|1,9|-1,2.7|1,NaN|NaN,conv300,72:104,111:111,33:NaN,NaN:NaN,NaN:NaN,72:104,72:104,33:NaN,72:104,NaN:NaN,NaN:NaN,108:108,72:104,72:104,101:233,108:108,72,104,NaN,98,1|72|72:1|104|104,1|101|101:1|233|233,1|44|44:1|55357|128512,1|32|32:1|56832|56832,1|119|119:1|120|120,0|NaN|undefined:0|NaN|undefined,0|NaN|undefined:0|NaN|undefined,1|72|72:1|104|104,1|108|108:1|108|108,66,51,conv360,true,29,3,patched9,3,8,3,5,own,3,foo2,getter,true,1,7,3,seven,own7,ABC,UP:ABC,XYZ,t*  t   true,true,y*** y yfalse,true;2.5;undefined;null;[object Object];two;1;undefined,0;2.5;1.5;undefined,undefined,3;undefined;1;undefined,3;proto1;1;undefined,true,true,b,1,499500,0,1,2,-1,3,4,5,-1,6,7,7,-1,9,10,-1,1,2,2,-1,-1,-1,-1,2,2,-1,-1,1,-1,2"
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script)
+        #expect(interpVm.readString(interpVal) == expected)
+
+        // 2. Full C11 AOT + UBSan
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "interp_builtin_fast_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == expected)
+
+        // 3. Interpreter under GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVm.readString(stressVal) == expected)
+        #expect(stressVm.heap.minorGCs > 10)
+
+        // 4. Interpreter with a fuel limit
+        let fuelVm = JSVM()
+        fuelVm.setFuelBudget(50_000_000)
+        let fuelVal = try fuelVm.evaluate(script)
+        #expect(fuelVm.readString(fuelVal) == expected)
+
+        // 5. C11 AOT under GC stress
+        let aotStressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        aotStressVm.heap.gcStress = true
+        let (aotStressVal, aotStressLib) = try aotStressVm.evaluateAOT(script, moduleName: "interp_builtin_fast_stress")
+        _ = aotStressLib
+        #expect(aotStressVm.readString(aotStressVal) == expected)
+    }
+
+    @Test("Interpreter construct frames (new F) and store runs (object literals, o.x = ... stores) match AOT, Node, and GC stress")
+    func interpreterConstructAndStoreRuns() throws {
+        // Expected output comes from Node. Each `rep` call warms the inline caches, then the script
+        // changes prototypes, freezes objects, and adds setters and read-only properties.
+        let script = #"""
+            const out = [];
+            // Runs f 30 times so the inline caches and fast paths in f are warm, and returns the last result.
+            function rep(f) { let r; for (let k = 0; k < 30; k++) r = f(k); return r; }
+            function fmt(x) { return Object.is(x, -0) ? "-0" : (typeof x === "object" && x !== null ? "{" + Object.keys(x).map(k => k + ":" + fmt(x[k])).join(";") + "}" : typeof x === "function" ? "fn" : String(x)); }
+
+            // new F(): plain constructors, prototypes, return values, new.target, arguments.
+            function P(x, y) { this.x = x; this.y = y; this.z = 0; }
+            P.prototype.sum = function () { return this.x + this.y; };
+            out.push(rep(k => { const p = new P(k, 2); return fmt(p) + "|" + p.sum() + "|" + (p instanceof P) + "|" + (Object.getPrototypeOf(p) === P.prototype); }));
+            function R() { this.a = 1; return { b: 2 }; }
+            function S() { this.a = 1; return 5; }
+            function T() { this.a = 1; return function () { return 7; }; }
+            function Nl() { this.a = 1; return null; }
+            function Str() { this.a = 1; return "s"; }
+            function Un() { this.a = 1; return undefined; }
+            function Arr() { this.a = 1; return [1, 2]; }
+            out.push(rep(() => [fmt(new R()), fmt(new S()), new T()(), fmt(new Nl()), fmt(new Str()), fmt(new Un()), fmt(new Arr())].join(" ")));
+            function N() { this.t = new.target === N; this.u = typeof new.target; }
+            out.push(rep(() => fmt(new N())));
+            function Ar() { this.n = arguments.length; this.s = Array.prototype.join.call(arguments, "+"); }
+            out.push(rep(k => fmt(new Ar(1, 2, 3, 4, 5, 6, 7, 8, 9, k)) + fmt(new Ar()) + fmt(new Ar("x"))));
+            function Few(a, b, c) { this.v = [a, b, c].map(String).join(","); }
+            out.push(rep(() => fmt(new Few(1))));
+            function U() { this.k = this instanceof U; this.self = this.constructor === U; }
+            out.push(rep(() => fmt(new U())));
+            function V() { this.v = 1; this.get = () => this.v; }
+            out.push(rep(k => { const v = new V(); v.v = k; return v.get(); }));
+            function Big() { for (let i = 0; i < 12; i++) this["p" + i] = i; this.last = "L"; }
+            out.push(rep(() => fmt(new Big())));
+            function Tree(d) { this.l = d > 0 ? new Tree(d - 1) : null; this.r = d > 0 ? new Tree(d - 1) : null; }
+            function count(t) { return t === null ? 0 : 1 + count(t.l) + count(t.r); }
+            out.push(rep(() => count(new Tree(8))));
+            function TF() { try { this.a = 1; return 3; } finally { this.b = 2; } }
+            out.push(rep(() => fmt(new TF())));
+            function Thrower(x) { this.a = 1; if (x > 2) throw new Error("boom" + x); this.b = 2; }
+            out.push(rep(k => { try { return fmt(new Thrower(k % 5)); } catch (e) { return e.message; } }));
+            const plain = {}; P.call(plain, 3, 4);
+            out.push(fmt(plain));
+
+            // F.prototype changes: a new object, a primitive (Object.prototype is used), a function.
+            function Q() { this.q = 1; }
+            const qp1 = Q.prototype;
+            out.push(rep(() => Object.getPrototypeOf(new Q()) === qp1));
+            Q.prototype = { tag: "second" };
+            out.push(rep(() => new Q().tag));
+            Q.prototype = 42;
+            out.push(rep(() => Object.getPrototypeOf(new Q()) === Object.prototype));
+            Q.prototype = function protoFn() {};
+            out.push(rep(() => typeof Object.getPrototypeOf(new Q()) + Object.getPrototypeOf(new Q()).name));
+            function Self() { Self.prototype = { gen: (Self.prototype.gen || 0) + 1 }; this.g = 1; }
+            out.push(rep(() => new Self().gen));
+
+            // Classes: fields, private fields, implicit constructors, derived classes, accessors.
+            class A { x = 1; #p = 2; constructor(v) { this.y = v; } getP() { return this.#p; } }
+            class B { z = 3; }
+            class C2 extends A { constructor() { super(5); this.w = 1; } }
+            class D extends B { }
+            class E { constructor() { return { e: 1 }; } }
+            out.push(rep(k => fmt(new A(k)) + new A(k).getP() + fmt(new B()) + fmt(new C2()) + new C2().getP() + fmt(new D()) + fmt(new E()) + (new C2() instanceof A)));
+            try { A(); } catch (e) { out.push(e instanceof TypeError); }
+
+            // Values that are not constructors, and native / bound constructors.
+            for (const f of [() => 1, ({ m() {} }).m, function* g() {}, async function af() {}, 5, "s", undefined, Math.max]) {
+                try { new f(); out.push("constructed"); } catch (e) { out.push(e instanceof TypeError); }
+            }
+            out.push(rep(() => fmt(new (P.bind(null, 1))(2))));
+            out.push(rep(() => new Array(3).length + "|" + new Map([[1, 2]]).get(1) + "|" + new Date(0).getTime() + "|" + fmt(new Object()) + "|" + new String("ab").length));
+            out.push(rep(k => { const arr = []; for (let i = 0; i < 200; i++) arr.push(new P(i, k)); return arr.reduce((s, p) => s + p.sum(), 0); }));
+
+            // Object literals: every value kind, computed values in between, order, and layout.
+            let sideLog = "";
+            function side(v) { sideLog += v; return v; }
+            const objV = { k: 1 };
+            function fnV() { return 1; }
+            function lit(x) { return { a: 1, b: x, c: null, d: undefined, e: true, f: false, g: "str", h: 2.5, i: -0, j: 1e10, k: objV, l: fnV, m: -7, n: 32767, o: -32768 }; }
+            out.push(rep(k => fmt(lit(k))));
+            out.push(rep(k => { sideLog = ""; const o = { a: side(1), b: 2, c: side(3), d: "d", e: side(k) }; return fmt(o) + sideLog; }));
+            out.push(rep(() => Object.keys({ z: 1, y: 2, x: 3, 1: "one", 0: "zero", w: 4 }).join("")));
+            out.push(rep(k => fmt({ a: { b: { c: k } }, d: [1, { e: 2 }].length })));
+            out.push(rep(() => fmt({ a: 1, a: 2, b: 3, a: 4 })));
+            const key = "dyn";
+            out.push(rep(() => fmt({ [key]: 1, b: 2, ["c" + 1]: 3 })));
+            const src = { s1: 1, s2: 2 };
+            out.push(rep(() => fmt({ ...src, a: 1, s1: "over" })));
+            out.push(rep(() => { const o = { get g() { return 9; }, a: 2, set s(v) { this.a = v; } }; o.s = 5; return o.g + "|" + o.a; }));
+            out.push(rep(() => { const o = { __proto__: P.prototype, x: 1, y: 2 }; return o.sum() + "|" + fmt(o); }));
+            out.push(rep(k => fmt({ p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, p9: 9, p10: 10, p11: 11, p12: 12, p13: 13, p14: 14, p15: k, p16: "x", p17: null, p18: true, p19: 19 })));
+
+            // Runs of `o.x = ...` stores: polymorphic objects, frozen / sealed / non-extensible objects,
+            // setters and read-only properties on the prototype chain, arrays, functions.
+            function setAll(o, v) { o.a = v; o.b = 1; o.c = "c"; o.d = null; return o; }
+            out.push(rep(k => [fmt(setAll({}, k)), fmt(setAll({ a: 0, b: 0, c: 0, d: 0 }, k)), fmt(setAll({ z: 1 }, k)), fmt(setAll({ d: 1, c: 2, b: 3, a: 4 }, k))].join(" ")));
+            out.push(rep(k => fmt(setAll(Object.freeze({ a: 1, b: 2 }), k))));
+            out.push(rep(k => fmt(setAll(Object.seal({ a: 1, b: 2 }), k))));
+            out.push(rep(k => fmt(setAll(Object.preventExtensions({ a: 1, c: 2 }), k))));
+            function strictSetAll(o, v) { "use strict"; o.a = v; o.b = 1; return o; }
+            out.push(rep(k => { try { strictSetAll(Object.freeze({ a: 1 }), k); return "no"; } catch (e) { return e instanceof TypeError; } }));
+            let setterLog = "";
+            const withSetter = { set b(v) { setterLog += "b" + v; } };
+            out.push(rep(k => { setterLog = ""; const o = Object.create(withSetter); setAll(o, k); return fmt(o) + setterLog; }));
+            const readOnlyProto = Object.defineProperty({}, "c", { value: "ro", writable: false });
+            out.push(rep(k => { const o = Object.create(readOnlyProto); setAll(o, k); return fmt(o) + o.c; }));
+            const ownRo = (k) => { const o = { a: 0 }; Object.defineProperty(o, "b", { value: "fixed", writable: false, enumerable: true }); setAll(o, k); return fmt(o); };
+            out.push(rep(ownRo));
+            out.push(rep(k => { const a = [1, 2]; setAll(a, k); return a.a + "|" + a.b + "|" + a.length; }));
+            out.push(rep(k => { const f = function () {}; setAll(f, k); return f.a + "|" + f.c; }));
+            out.push(rep(k => { const o = { a: 1, b: 2, c: 3, d: 4 }; delete o.b; setAll(o, k); return fmt(o); }));
+            // Long-lived object (promoted under GC stress) that gets fresh nursery objects stored into it.
+            const holder = { a: null, b: null, c: null, d: null };
+            for (let i = 0; i < 2000; i++) { const t = { v: i }; holder.a = t; holder.b = "s" + (i % 10); holder.c = [i]; holder.d = { w: t }; }
+            out.push(holder.a.v + "|" + holder.b + "|" + holder.c[0] + "|" + holder.d.w.v);
+
+            // Loose equality (==, !=) across value types, and in conditions (fused compare + jump).
+            const eqVals = [undefined, null, 0, -0, 1, NaN, "", "0", "1", "a", "ab", true, false, objV, fnV, [], [0], { valueOf() { return 1; } }, Symbol.iterator, 10n];
+            out.push(rep(() => { let bits = ""; for (const x of eqVals) for (const y of eqVals) { bits += (x == y ? "1" : "0") + (x != y ? "" : "="); if (x == y) bits += "j"; if (x != y) bits += "k"; } return bits.length + ":" + bits.slice(0, 120) + bits.slice(-80); }));
+            let eqCalls = 0;
+            const eqObj = { valueOf() { eqCalls++; return 7; } };
+            out.push(rep(() => [eqObj == 7, eqObj != 7, 7 == eqObj, eqObj == null, null == eqObj, eqObj == eqObj, "7" == eqObj].join("")) + eqCalls);
+
+            // instanceof: plain functions, classes, derived classes, Symbol.hasInstance, bound functions,
+            // changed prototypes, null-prototype objects, arrays, functions, proxies, and primitives.
+            function IF() {}
+            class IC {}
+            class ID extends IC {}
+            class IH { static [Symbol.hasInstance](v) { return v === 1; } }
+            const IB = IF.bind(null);
+            const ifObj = new IF(), icObj = new IC(), idObj = new ID(), nullProto = Object.create(null), deepObj = Object.create(Object.create(Object.create(icObj)));
+            const proxyObj = new Proxy(icObj, {}), proxyProtoObj = Object.create(new Proxy(IC.prototype, {}));
+            out.push(rep(() => [ifObj instanceof IF, icObj instanceof IC, idObj instanceof IC, idObj instanceof ID, icObj instanceof ID, 1 instanceof IH, 2 instanceof IH, ifObj instanceof IB, nullProto instanceof IF, deepObj instanceof IC, [] instanceof Array, [] instanceof Object, IF instanceof Function, IF instanceof Object, "s" instanceof String, 5 instanceof Number, null instanceof IF, undefined instanceof IC, proxyObj instanceof IC, proxyProtoObj instanceof IC, (() => 1) instanceof Function, new Map() instanceof Map, ifObj instanceof Object].map(b => b ? 1 : 0).join("")));
+            out.push(rep(() => { const r = []; for (const f of [1, {}, () => 1, Math.max]) { try { r.push(ifObj instanceof f); } catch (e) { r.push(e.constructor.name); } } return r.join("/"); }));
+            function IP() {}
+            const ipOld = new IP();
+            out.push(rep(() => ipOld instanceof IP));
+            IP.prototype = {};
+            out.push(rep(() => (ipOld instanceof IP) + "|" + (new IP() instanceof IP)));
+            IP.prototype = 3;
+            out.push(rep(() => { try { return ipOld instanceof IP; } catch (e) { return e.constructor.name; } }));
+
+            // a[a.length] = v appends: holes, frozen and non-extensible arrays, typed arrays, and index setters.
+            out.push(rep(k => { const a = []; for (let j = 0; j < 20; j++) a[j] = j * k; return a.length + "|" + a[19] + "|" + a.join("").length; }));
+            out.push(rep(() => { const a = [1.5]; a[1] = 2.5; a[2] = "s"; a[3] = { x: 1 }; return a.length + "|" + a[2] + "|" + a[3].x; }));
+            out.push(rep(() => { const a = [1, , 3]; a[3] = 4; a[5] = 6; return a.length + "|" + (1 in a) + "|" + (4 in a); }));
+            out.push(rep(() => { const a = Object.freeze([1, 2]); a[2] = 3; return a.length; }));
+            out.push(rep(() => { const a = Object.preventExtensions([1, 2]); a[2] = 3; return a.length + "|" + a[2]; }));
+            out.push(rep(() => { "use strict"; const a = Object.preventExtensions([1]); try { a[1] = 2; return "no"; } catch (e) { return e.constructor.name; } }));
+            out.push(rep(() => { const t = new Uint8Array(2); t[2] = 5; return t.length + "|" + t[2]; }));
+            out.push(rep(() => { const a = [1]; a.extra = 1; a[1] = 2; return a.length + "|" + a.extra; }));
+            let idxSetterLog = "";
+            Object.defineProperty(Array.prototype, "3", { set(v) { idxSetterLog += "s" + v; }, configurable: true });
+            out.push(rep(() => { idxSetterLog = ""; const a = [0, 1, 2]; a[3] = 9; return a.length + "|" + idxSetterLog; }));
+            delete Array.prototype[3];
+            out.push(rep(() => { const a = [0, 1, 2]; a[3] = 9; return a.length + "|" + a[3]; }));
+            out.join(",");
+            """#
+        let expected = "{x:29;y:2;z:0}|31|true|true,{b:2} {a:1} 7 {a:1} {a:1} {a:1} {0:1;1:2},{t:true;u:function},{n:10;s:1+2+3+4+5+6+7+8+9+29}{n:0;s:}{n:1;s:x},{v:1,undefined,undefined},{k:true;self:true},29,{p0:0;p1:1;p2:2;p3:3;p4:4;p5:5;p6:6;p7:7;p8:8;p9:9;p10:10;p11:11;last:L},511,{a:1;b:2},boom4,{x:3;y:4;z:0},true,second,true,functionprotoFn,29,{x:1;y:29}2{z:3}{x:1;y:5;w:1}2{z:3}{e:1}true,true,true,true,true,true,true,true,true,true,{x:1;y:2;z:0},3|2|0|{}|2,25700,{a:1;b:29;c:null;d:undefined;e:true;f:false;g:str;h:2.5;i:-0;j:10000000000;k:{k:1};l:fn;m:-7;n:32767;o:-32768},{a:1;b:2;c:3;d:d;e:29}1329,01zyxw,{a:{b:{c:29}};d:2},{a:4;b:3},{dyn:1;b:2;c1:3},{s1:over;s2:2;a:1},9|5,3|{x:1;y:2},{p0:0;p1:1;p2:2;p3:3;p4:4;p5:5;p6:6;p7:7;p8:8;p9:9;p10:10;p11:11;p12:12;p13:13;p14:14;p15:29;p16:x;p17:null;p18:true;p19:19},{a:29;b:1;c:c;d:null} {a:29;b:1;c:c;d:null} {z:1;a:29;b:1;c:c;d:null} {d:null;c:c;b:1;a:29},{a:1;b:2},{a:29;b:1},{a:29;c:c},true,{a:29;c:c;d:null}b1,{a:29;b:1;d:null}ro,{a:29;b:fixed;c:c;d:null},29|1|2,29|c,{a:29;c:c;d:null;b:1},1999|s9|1999|1999,867:1=j1=j0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k1=j1=j0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k1=j1=j0k0k1=j1=j0k0k0k0k1=j0k0k10k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k1=j0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k1=j,truefalsetruefalsefalsetruetrue120,11110101011111000010111,TypeError/TypeError/TypeError/TypeError,true,false|true,TypeError,20|551|55,4|s|1,6|false|false,2,2|undefined,TypeError,2|undefined,2|1,3|s9,4|9"
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script)
+        #expect(interpVm.readString(interpVal) == expected)
+
+        // 2. Full C11 AOT + UBSan
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "interp_construct_store_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == expected)
+
+        // 3. Interpreter under GC stress
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script)
+        #expect(stressVm.readString(stressVal) == expected)
+        #expect(stressVm.heap.minorGCs > 10)
+
+        // 4. Interpreter with a fuel limit
+        let fuelVm = JSVM()
+        fuelVm.setFuelBudget(50_000_000)
+        let fuelVal = try fuelVm.evaluate(script)
+        #expect(fuelVm.readString(fuelVal) == expected)
+
+        // 5. C11 AOT under GC stress
+        let aotStressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        aotStressVm.heap.gcStress = true
+        let (aotStressVal, aotStressLib) = try aotStressVm.evaluateAOT(script, moduleName: "interp_construct_store_stress")
+        _ = aotStressLib
+        #expect(aotStressVm.readString(aotStressVal) == expected)
+    }
+
+    /// Runs `script` in the interpreter, in C11 AOT with UBSan, in the interpreter under GC stress, in the
+    /// interpreter with a fuel limit, and in C11 AOT under GC stress, and checks every result against
+    /// `expected` (the Node output).
+    private func expectInterpreterScriptMatches(_ script: String, expected: String, moduleName: String) throws {
+        let interpVm = JSVM()
+        #expect(interpVm.readString(try interpVm.evaluate(script)) == expected)
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "\(moduleName)_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == expected)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        #expect(stressVm.readString(try stressVm.evaluate(script)) == expected)
+        #expect(stressVm.heap.minorGCs > 10)
+
+        let fuelVm = JSVM()
+        fuelVm.setFuelBudget(50_000_000)
+        #expect(fuelVm.readString(try fuelVm.evaluate(script)) == expected)
+
+        let aotStressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        aotStressVm.heap.gcStress = true
+        let (aotStressVal, aotStressLib) = try aotStressVm.evaluateAOT(script, moduleName: "\(moduleName)_stress")
+        _ = aotStressLib
+        #expect(aotStressVm.readString(aotStressVal) == expected)
+    }
+
+    @Test("Interpreter arguments objects (mapped, unmapped, templates, callee, length) match AOT, Node, and GC stress")
+    func interpreterArgumentsObjectsMatchNode() throws {
+        let script = #"""
+            var out = [];
+            function log(x) { out.push(String(x)); }
+            // basic reads
+            function a0() { return arguments.length + ":" + arguments[0] + ":" + arguments[1] + ":" + arguments[-1] + ":" + arguments[0.5] + ":" + arguments[2]; }
+            log(a0()); log(a0(1)); log(a0(1, "x")); log(a0(1.5, -0)); log(a0(NaN, 2 ** 40, 3));
+            function sstrict() { "use strict"; return arguments.length + ":" + arguments[0] + ":" + arguments[1]; }
+            log(sstrict()); log(sstrict("a")); log(sstrict(null, undefined, true));
+            // many args
+            function many() { var s = 0; for (var i = 0; i < arguments.length; i++) s += arguments[i]; return arguments.length + ":" + s; }
+            log(many(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)); log(many(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)); log(many(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20));
+            var big = []; for (var i = 0; i < 300; i++) big.push(i);
+            log(many.apply(null, big)); log(many.apply(null, big.slice(0, 255))); log(many.apply(null, big.slice(0, 256)));
+            // callee
+            function sc() { return arguments.callee === sc; } log(sc(1));
+            function stc() { "use strict"; try { return arguments.callee; } catch (e) { return e.constructor.name; } } log(stc(1));
+            function stcd() { "use strict"; var d = Object.getOwnPropertyDescriptor(arguments, "callee"); return [d.get === d.set, typeof d.get, d.enumerable, d.configurable, "value" in d].join(); } log(stcd()); log(stcd(1, 2));
+            function stcset() { "use strict"; try { arguments.callee = 1; return "no"; } catch (e) { return e.constructor.name; } } log(stcset());
+            function dflt(a, b = 2) { try { return typeof Object.getOwnPropertyDescriptor(arguments, "callee").get; } catch (e) { return e.constructor.name; } } log(dflt(1));
+            // descriptors and keys
+            function desc() { var r = []; ["0", "length", "callee"].forEach(function (k) { var d = Object.getOwnPropertyDescriptor(arguments, k); r.push(k + "=" + (d ? [d.writable, d.enumerable, d.configurable].join("/") : "none")); }); var it = Object.getOwnPropertyDescriptor(arguments, Symbol.iterator); r.push("it=" + [it.writable, it.enumerable, it.configurable, it.value === Array.prototype.values].join("/")); return r.join(" "); }
+            log(desc(1)); log(desc());
+            function keys() { return Object.keys(arguments).join() + "|" + Object.getOwnPropertyNames(arguments).join() + "|" + JSON.stringify(arguments) + "|" + Object.prototype.toString.call(arguments); }
+            log(keys()); log(keys("a", 2));
+            function spread() { return [...arguments].join("-") + "|" + Array.prototype.slice.call(arguments, 1).join("-") + "|" + Array.from(arguments).length; }
+            log(spread(1, 2, 3)); log(spread());
+            function forof() { var r = []; for (var v of arguments) r.push(v); return r.join(); } log(forof("x", "y"));
+            // writes, deletes, redefinitions
+            function w1() { arguments[0] = 9; arguments.length = 5; return arguments[0] + ":" + arguments.length + ":" + arguments[1]; } log(w1(1, 2));
+            function w2() { "use strict"; arguments[1] = "z"; return arguments[1] + ":" + arguments.length; } log(w2(1, 2)); log(w2(1));
+            function d1() { delete arguments[0]; return arguments[0] + ":" + arguments.length + ":" + (0 in arguments); } log(d1(1, 2));
+            function d2() { delete arguments.length; return arguments.length + ":" + arguments[0]; } log(d2(1, 2));
+            function g1() { Object.defineProperty(arguments, "0", { get: function () { return "got"; } }); return arguments[0] + ":" + arguments.length; } log(g1(1));
+            function g2() { Object.defineProperty(arguments, "length", { get: function () { return 42; } }); return arguments.length + ":" + arguments[0]; } log(g2(7));
+            function fz() { "use strict"; Object.freeze(arguments); try { arguments[0] = 2; } catch (e) { return arguments[0] + ":" + e.constructor.name + ":" + Object.isFrozen(arguments); } return "nothrow"; } log(fz(1));
+            function ext() { arguments.foo = 1; arguments[5] = 3; return arguments.length + ":" + arguments[5] + ":" + arguments.foo + ":" + Object.keys(arguments).join(); } log(ext(1));
+            function lenStr() { arguments.length = "s"; return arguments.length; } log(lenStr(1));
+            // mapped
+            function m1(a) { arguments[0] = 5; return a; } log(m1(1)); log(m1());
+            function m2(a, b) { a = 7; b = 8; return arguments[0] + ":" + arguments[1] + ":" + arguments.length; } log(m2(1, 2)); log(m2(1));
+            function m3(a) { "use strict"; a = 7; return arguments[0]; } log(m3(1));
+            function m4(a, a2) { delete arguments[0]; a = 3; return arguments[0] + ":" + a; } log(m4(1, 2));
+            function m5(a, b, c) { arguments[2] = "z"; return [a, b, c, arguments.length].join(); } log(m5(1, 2)); log(m5(1, 2, 3));
+            function m6(a, a) { a = 9; return [arguments[0], arguments[1]].join(); } log(m6(1, 2)); log(m6(1));
+            function m7(a, b) { var f = function () { return a + b; }; arguments[0] = 10; return f(); } log(m7(1, 2));
+            function m8(a, b) { arguments[1] = "B"; return b + arguments.length + arguments[19]; } log(m8.apply(null, big.slice(0, 20))); log(m8.apply(null, big.slice(0, 15)));
+            function m9(a, b, c) { var r = arguments; return function () { r[0] = "x"; c = "y"; return a + ":" + r[2] + ":" + r.length; }; }
+            var mk = []; for (var i = 0; i < 300; i++) { mk.push(m9(i, i + 1, i + 2)); var junk2 = [i, { j: i }]; }
+            var mok = true; for (var i = 0; i < 300; i++) { var res = mk[i](); if (res !== "x:y:3") { mok = false; log("mbad " + i + " " + res); break; } } log("mapped keep " + mok);
+            function m10(a, b) { return Object.keys(arguments).join() + "|" + JSON.stringify(arguments) + "|" + Object.getOwnPropertyNames(arguments).join(); } log(m10(1, 2)); log(m10(1)); log(m10());
+            function m11(a) { Object.defineProperty(arguments, "0", { value: 5, writable: false }); a = 6; return arguments[0] + ":" + a; } log(m11(1));
+            // iterator intrinsic vs a changed Array.prototype[Symbol.iterator]
+            var origIt = Array.prototype[Symbol.iterator];
+            Array.prototype[Symbol.iterator] = function () { return [][Symbol.iterator].call(["patched"]); };
+            function itc() { return (arguments[Symbol.iterator] === Array.prototype.values) + ":" + (arguments[Symbol.iterator] === origIt); } log(itc(1)); log(itc());
+            Array.prototype[Symbol.iterator] = origIt;
+            // identity, survival across GC
+            var keep = [];
+            function save() { keep.push(arguments); return arguments; }
+            for (var i = 0; i < 5000; i++) { save(i, "s" + i, { v: i }, i * 0.5); var junk = { a: [i, i + 1], b: "x" + i }; }
+            var ok = true; for (var i = 0; i < 5000; i++) { var a = keep[i]; if (a.length !== 4 || a[0] !== i || a[1] !== "s" + i || a[2].v !== i || a[3] !== i * 0.5) { ok = false; log("bad " + i); break; } }
+            log("keep " + ok + " " + (keep[0] !== keep[1]));
+            // arrow and nested
+            function outer() { var f = () => arguments[0] + arguments.length; return f(9); } log(outer(1, 2));
+            function nest() { function inner() { return arguments.length; } return inner(1, 2, 3) + ":" + arguments.length; } log(nest());
+            // babel default param pattern
+            function bab() { "use strict"; var a = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : 1; var b = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : 2; return a + b; }
+            log(bab()); log(bab(5)); log(bab(5, undefined)); log(bab(undefined, 10));
+            // a getter receiver through the shared callee accessor in a loop
+            function cl() { "use strict"; var r = 0; for (var i = 0; i < 3; i++) { try { arguments.callee; } catch (e) { r++; } } return r; } log(cl()); log(cl(1, 2));
+            out.join(",");
+            """#
+        let expected = "0:undefined:undefined:undefined:undefined:undefined,1:1:undefined:undefined:undefined:undefined,2:1:x:undefined:undefined:undefined,2:1.5:0:undefined:undefined:undefined,3:NaN:1099511627776:undefined:undefined:3,0:undefined:undefined,1:a:undefined,3:null:undefined,15:120,16:136,20:210,300:44850,255:32385,256:32640,true,TypeError,true,function,false,false,false,true,function,false,false,false,TypeError,function,0=true/true/true length=true/false/true callee=true/false/true it=true/false/true/true,0=true/true/true length=true/false/true callee=true/false/true it=true/false/true/true,|length,callee|{}|[object Arguments],0,1|0,1,length,callee|{\"0\":\"a\",\"1\":2}|[object Arguments],1-2-3|2-3|3,||0,x,y,9:5:2,z:2,z:1,undefined:2:false,undefined:1,got:1,42:7,1:TypeError:true,1:3:1:0,5,foo,s,5,undefined,7:8:2,7:undefined:1,1,undefined:3,1,2,,2,1,2,z,3,1,9,1,,12,B2019,B15undefined,mapped keep true,0,1|{\"0\":1,\"1\":2}|0,1,length,callee,0|{\"0\":1}|0,length,callee,|{}|length,callee,5:6,true:true,true:true,keep true true,3,3:0,3,7,7,11,3,3"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_args")
+    }
+
+    @Test("Interpreter for-in key cache matches AOT, Node, and GC stress")
+    func interpreterForInMatchesNode() throws {
+        let script = #"""
+            var out = [];
+            function log(x) { out.push(String(x)); }
+            function keys(o) { var r = []; for (var k in o) r.push(k); return r.join("."); }
+            function keysLet(o) { var r = []; for (const k in o) { r.push(k + "=" + o[k]); } return r.join("."); }
+            var o1 = { a: 1, b: 2, c: 3 };
+            for (var i = 0; i < 3; i++) log(keys(o1));
+            log(keysLet(o1));
+            o1.d = 4; log(keys(o1));
+            delete o1.a; log(keys(o1));
+            var o2 = { b: 1, a: 2, 2: "x", 1: "y" }; log(keys(o2)); log(keys(o2));
+            // same shape, different protos
+            var P = { inherited: 1 }; var o3 = Object.create(P); o3.a = 1; var o4 = { a: 2 };
+            log(keys(o3)); log(keys(o4)); log(keys(o3)); log(keys(o4));
+            // proto gets an enumerable key later
+            var Q = {}; var o5 = Object.create(Q); o5.x = 1; log(keys(o5)); Q.late = 2; log(keys(o5)); delete Q.late; log(keys(o5));
+            // Object.prototype pollution
+            var o6 = { z: 1 }; log(keys(o6)); Object.prototype.polluted = 1; log(keys(o6)); log(keys({ z: 2 })); delete Object.prototype.polluted; log(keys(o6));
+            // non-enumerable own and shadowing
+            var o7 = { a: 1 }; Object.defineProperty(o7, "hidden", { value: 1, enumerable: false }); log(keys(o7));
+            var R = { s: 1 }; var o8 = Object.create(R); Object.defineProperty(o8, "s", { value: 2, enumerable: false }); log(keys(o8)); log(keys(o8));
+            // class instances
+            class A { constructor() { this.p = 1; this.q = 2; } m() {} }
+            class B extends A { constructor() { super(); this.r = 3; } n() {} }
+            log(keys(new A())); log(keys(new B())); log(keys(new A())); log(keys(new B()));
+            A.prototype.en = 1; log(keys(new A())); log(keys(new B())); delete A.prototype.en; log(keys(new B()));
+            // modifications during iteration
+            var seen;
+            var o10 = { a: 1, b: 2, c: 3 }; seen = []; for (var k in o10) { seen.push(k); } log(seen.join("."));
+            // arrays, strings, arguments, null, primitives, functions, proxies
+            log(keys([1, 2, 3])); var arr = [1, 2]; arr.extra = 1; log(keys(arr)); log(keys("hey")); log(keys(null)); log(keys(undefined)); log(keys(5));
+            (function () { log(keys(arguments)); })(1, 2);
+            function fnk() {} fnk.a = 1; log(keys(fnk));
+            log(keys(new Proxy({ a: 1, b: 2 }, { ownKeys: function () { return ["b", "a"]; } })));
+            // direct helper use cannot corrupt the cache
+            var o11 = { u: 1, v: 2 }; log(keys(o11));
+            try { var arr2 = __ch_for_in_keys(o11); arr2[0] = "bad"; arr2.push("evil"); } catch (e) {}
+            log(keys(o11)); log(keys({ u: 3, v: 4 }));
+            // getters, symbols, many keys, nested
+            var o12 = { get g() { return 1; }, [Symbol("s")]: 1, n: 2 }; log(keys(o12));
+            var big = {}; for (var i = 0; i < 40; i++) big["k" + i] = i; log(keys(big).length); var cnt = 0; for (var k in big) cnt += big[k]; log(cnt);
+            var nest = { a: { x: 1, y: 2 }, b: { x: 3, y: 4 } }; var acc = []; for (var k1 in nest) for (var k2 in nest[k1]) acc.push(k1 + k2 + nest[k1][k2]); log(acc.join());
+            // GC churn with cached keys
+            var total = 0; for (var i = 0; i < 2000; i++) { var t = { a: i, b: "s" + i, c: [i] }; for (var k in t) total += k.length; } log(total);
+            // frozen and sealed receivers
+            var fz = Object.freeze({ f1: 1, f2: 2 }); log(keys(fz)); log(keys(fz));
+            var dc = Object.create(null); dc.x = 1; dc.y = 2; log(keys(dc)); log(keys(dc));
+            out.join(",");
+            """#
+        let expected = "a.b.c,a.b.c,a.b.c,a=1.b=2.c=3,a.b.c.d,b.c.d,1.2.b.a,1.2.b.a,a.inherited,a,a.inherited,a,x,x.late,x,z,z.polluted,z.polluted,z,a,,,p.q,p.q.r,p.q,p.q.r,p.q.en,p.q.r.en,p.q.r,a.b.c,0.1.2,0.1.extra,0.1.2,,,,0.1,a,b.a,u.v,u.v,u.v,g.n,149,780,ax1,ay2,bx3,by4,6000,f1.f2,f1.f2,x.y,x.y"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_forin")
+    }
+
+    @Test("Interpreter for-of array iterator fast paths match AOT, Node, and GC stress")
+    func interpreterForOfMatchesNode() throws {
+        let script = #"""
+            var out = [];
+            function log(x) { out.push(String(x)); }
+            function sum(a) { var s = 0; for (const x of a) s += x; return s; }
+            function list(a) { var r = []; for (const x of a) r.push(String(x)); return r.join("."); }
+            log(sum([1, 2, 3])); log(sum([])); log(list([1.5, -0, NaN, 2 ** 31, "s", null, undefined, true, { a: 1 }]));
+            log(list([1, , 3])); Array.prototype[1] = "P"; log(list([1, , 3])); delete Array.prototype[1];
+            var grow = [1, 2]; var seen = []; for (const x of grow) { seen.push(x); if (grow.length < 5) grow.push(x * 10); } log(seen.join("."));
+            var shrink = [1, 2, 3, 4]; seen = []; for (const x of shrink) { seen.push(x); shrink.length = 2; } log(seen.join("."));
+            function brk(a) { var r = []; for (const x of a) { if (x === 3) break; if (x === 1) continue; r.push(x); } return r.join("."); } log(brk([1, 2, 3, 4]));
+            function ret(a) { for (const x of a) { if (x > 1) return x; } return -1; } log(ret([1, 5, 9]));
+            function thr(a) { try { for (const x of a) { if (x === 2) throw new Error("e" + x); } } catch (e) { return e.message; } } log(thr([1, 2, 3]));
+            log(list([1, 2].keys())); log(list([7, 8].entries())); log(list([7, 8].values()));
+            var it = [1, 2][Symbol.iterator](); var a1 = it.next(), a2 = it.next(), a3 = it.next(), a4 = it.next();
+            log([a1.value, a1.done, a2.value, a2.done, a3.value, a3.done, a4.value, a4.done, Object.keys(a1).join("+")].join());
+            var arr2 = [1]; var it2 = arr2[Symbol.iterator](); it2.next(); it2.next(); arr2.push(5); log(JSON.stringify(it2.next()));
+            var it3 = [4, 5].keys(); log(JSON.stringify([it3.next(), it3.next(), it3.next()]));
+            log(Object.prototype.toString.call([][Symbol.iterator]()) + Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())) === Object.getPrototypeOf(Object.getPrototypeOf((function* () {})())));
+            log(list(new Uint8Array([3, 4]))); log(list("héllo")); log(list(new Map([[1, 2]]))); log(list(new Set([5, 6])));
+            (function () { log(list(arguments)); })(9, 8);
+            log(list((function* () { yield 1; yield 2; })()));
+            class MyArr extends Array {} var ma = MyArr.from([1, 2, 3]); log(sum(ma));
+            var own = [1, 2]; own[Symbol.iterator] = function* () { yield "own"; }; log(list(own));
+            var saved = Array.prototype[Symbol.iterator];
+            Array.prototype[Symbol.iterator] = function* () { yield "patched"; }; log(list([1, 2])); var [pd] = [1, 2]; log(pd); log([...[1, 2]].join()); log(Array.from([1, 2]).join("+")); log(new Set([1, 2]).size);
+            Array.prototype[Symbol.iterator] = saved; log(list([1, 2]));
+            var aip = Object.getPrototypeOf([][Symbol.iterator]()); var savedNext = aip.next;
+            aip.next = function () { var r = savedNext.call(this); if (!r.done) r.value = "n" + r.value; return r; }; log(list([1, 2])); var [pn] = [3]; log(pn); log([...[4, 5]].join("+")); log(Array.from([6, 7]).join("+"));
+            aip.next = savedNext; log(list([1, 2]));
+            // destructuring and spread
+            var [x, y] = [1, 2]; log(x + y); var [p, , q = 9, ...rest] = [1, 2, undefined, 4, 5]; log([p, q, rest.join("|")].join());
+            var [d1 = "d"] = []; log(d1); var m1 = 1, m2 = 2; [m1, m2] = [m2, m1]; log(m1 + ":" + m2);
+            log([...[1, 2, 3]].join()); log(Math.max(...[1, 7, 3])); log([..."ab"].join()); log([...new Set([1, 1, 2])].join());
+            function dd([a, b] = [5, 6]) { return a * b; } log(dd()); log(dd([2, 3]));
+            var [[n1, n2], [n3]] = [[1, 2], [3]]; log(n1 + n2 + n3);
+            var dbl = [0.5, 1.25, -2.75, 3]; log(sum(dbl)); var [db1, db2] = dbl; log(db1 + db2);
+            // GC churn
+            var tot = 0; for (var i = 0; i < 3000; i++) { var arr = [i, "s" + i, { v: i }, i + 0.5]; for (const v of arr) { tot += typeof v === "object" ? v.v : (typeof v === "string" ? v.length : v); } } log(tot);
+            var big = []; for (var i = 0; i < 1000; i++) big.push(i * 1.5); log(sum(big));
+            var kept = []; for (var i = 0; i < 500; i++) { var itx = [i, i + 1][Symbol.iterator](); itx.next(); kept.push(itx); var junk = { j: [i] }; } var ks = 0; for (var i = 0; i < 500; i++) ks += kept[i].next().value; log(ks);
+            out.join(",");
+            """#
+        let expected = "6,0,1.5.0.NaN.2147483648.s.null.undefined.true.[object Object],1.undefined.3,1.P.3,1.2.10.20.100,1.2,2,5,e2,0.1,0,7.1,8,7.8,1,false,2,false,,true,,true,value+done,{\"done\":true},[{\"value\":0,\"done\":false},{\"value\":1,\"done\":false},{\"done\":true}],false,3.4,h.é.l.l.o,1,2,5.6,9.8,1.2,6,own,patched,patched,patched,patched,1,1.2,n1.n2,n3,n4+n5,n6+n7,1.2,3,1,9,4|5,d,2:1,1,2,3,7,a,b,1,2,30,6,6,2,1.75,13510890,749250,125250"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_forof")
+    }
+
+    @Test("Interpreter array spread and iterator close fast paths match AOT, Node, and GC stress")
+    func interpreterArraySpreadMatchesNode() throws {
+        let script = #"""
+            var out = [];
+            function show(a) { var s = []; for (var i = 0; i < a.length; i++) { var v = a[i]; s.push(Object.is(v, -0) ? "-0" : String(v)); } return "[" + s.join("|") + "]"; }
+            // plain spreads
+            var a = [1, 2, 3], b = ["x", {k: 1}.k, null];
+            out.push(show([...a]));
+            out.push(show([0, ...a, 4, ...b, 5]));
+            out.push(show([...[], ...a, ...[]]));
+            var d = [1.5, -0, 2, NaN, 3.25, 1e300];
+            out.push(show([...d]));
+            out.push(show(["p", ...d, "q"]));
+            var big = []; for (var i = 0; i < 1000; i++) big.push(i * 0.5);
+            var bs = [...big, ...big];
+            out.push(bs.length + ":" + bs[0] + ":" + bs[1999] + ":" + bs[1001]);
+            function sum() { var s = 0; for (var i = 0; i < arguments.length; i++) s += arguments[i]; return s; }
+            out.push(sum(...a, ...d.slice(0, 3)));
+            out.push(Math.max(...big));
+            // holes keep undefined
+            var h = [1, , 3];
+            out.push(show([...h]));
+            // own props on source and target
+            var p = [7, 8]; p.extra = 1;
+            out.push(show([...p]));
+            // repeated target growth in a loop
+            var acc = [];
+            for (var r = 0; r < 50; r++) acc = [...acc, r, ...a];
+            out.push(acc.length + ":" + acc[acc.length - 1]);
+            // patched Array.prototype[Symbol.iterator]
+            var savedIter = Array.prototype[Symbol.iterator];
+            Array.prototype[Symbol.iterator] = function* () { yield "patched"; };
+            out.push(show([...a]));
+            Array.prototype[Symbol.iterator] = savedIter;
+            out.push(show([...a]));
+            // patched %ArrayIteratorPrototype%.next
+            var AIP = Object.getPrototypeOf([][Symbol.iterator]());
+            var savedNext = AIP.next;
+            AIP.next = function () { var r = savedNext.call(this); if (!r.done) r.value = r.value * 10; return r; };
+            out.push(show([...a]));
+            AIP.next = savedNext;
+            out.push(show([...a]));
+            // own @@iterator on the array
+            var own = [1, 2]; own[Symbol.iterator] = function* () { yield 42; };
+            out.push(show([...own]));
+            // iterator close on for-of break and destructuring
+            var closed = 0;
+            for (var x of a) { if (x === 2) break; }
+            var [f1, f2] = a;
+            out.push(f1 + f2);
+            AIP.return = function () { closed++; return {}; };
+            for (var x2 of a) { if (x2 === 2) break; }
+            var [g1] = a;
+            out.push("closed:" + closed);
+            delete AIP.return;
+            for (var x3 of a) { if (x3 === 2) break; }
+            out.push("closed2:" + closed);
+            var IP = Object.getPrototypeOf(AIP);
+            IP.return = function () { closed += 10; return {}; };
+            for (var x4 of a) { if (x4 === 1) break; }
+            out.push("closed3:" + closed);
+            delete IP.return;
+            Object.prototype.return = function () { closed += 100; return {}; };
+            for (var x5 of a) { if (x5 === 1) break; }
+            delete Object.prototype.return;
+            out.push("closed4:" + closed);
+            for (var x6 of a) { if (x6 === 1) break; }
+            out.push("closed5:" + closed);
+            // spread after frozen target is impossible from syntax; spread into args of frozen source
+            var fz = Object.freeze([5, 6]);
+            out.push(show([...fz]));
+            // strings and objects keep identity
+            var o1 = {}, o2 = {};
+            var arr2 = [...[o1, o2]];
+            out.push((arr2[0] === o1) + "," + (arr2[1] === o2));
+            out.join(",");
+            """#
+        let expected = "[1|2|3],[0|1|2|3|4|x|1|null|5],[1|2|3],[1.5|-0|2|NaN|3.25|1e+300],[p|1.5|-0|2|NaN|3.25|1e+300|q],2000:0:499.5:0.5,9.5,499.5,[1|undefined|3],[7|8],200:3,[patched],[1|2|3],[10|20|30],[1|2|3],[42],3,closed:2,closed2:2,closed3:12,closed4:112,closed5:112,[5|6],true,true"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_spread")
+    }
+
+    @Test("Interpreter Function.prototype.apply / call and Reflect.apply fast paths match AOT, Node, and GC stress")
+    func interpreterApplyCallMatchesNode() throws {
+        let script = #"""
+            var out = [];
+            var G = this;
+            function sum3(a, b, c) { return a + b + c; }
+            function thisOf() { return this === G ? "global" : (this === undefined ? "undef" : typeof this); }
+            function strictThis() { "use strict"; return this === undefined ? "undef" : (this === null ? "null" : typeof this); }
+            function argsLen() { return arguments.length + ":" + Array.prototype.join.call(arguments, "|"); }
+            function rest(a, ...r) { return a + "/" + r.length + "/" + r.join(";"); }
+            function lazyArgs() { var x = 1, y = 2, z = x + y; var t = [x, y, z]; return arguments[0] + "," + arguments.length + "," + t.length; }
+            function mapped(a) { arguments[0] = 9; return a; }
+            function mapped2(a, b) { a = 5; return arguments[0] + arguments[1]; }
+            out.push(sum3.apply(null, [1, 2, 3]));
+            out.push(sum3.apply(null, [1.5, 2.25, -0]));
+            out.push(sum3.apply(null, ["a", "b", "c"]));
+            out.push(sum3.apply(null, [1]));
+            out.push(sum3.apply(null));
+            out.push(sum3.apply(null, null));
+            out.push(thisOf.apply(undefined, []) + "," + thisOf.apply(5, []) + "," + thisOf.apply({}, []));
+            out.push(strictThis.apply(undefined, []) + "," + strictThis.apply(null, []) + "," + strictThis.apply(5, []));
+            out.push(argsLen.apply(null, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]));
+            out.push(rest.apply(null, [1, 2, 3, 4]));
+            out.push(lazyArgs.apply(null, [7, 8, 9, 10, 11]));
+            out.push(mapped.apply(null, [1]) + "," + mapped2.apply(null, [1, 2]));
+            var big = []; for (var i = 0; i < 1000; i++) big.push(i);
+            out.push(argsLen.apply(null, big).length);
+            // holes go through the prototype
+            Array.prototype[1] = "P";
+            out.push(argsLen.apply(null, [1, , 3]));
+            delete Array.prototype[1];
+            out.push(argsLen.apply(null, [1, , 3]));
+            // array-likes
+            out.push(argsLen.apply(null, {length: 2, 0: "a", 1: "b"}));
+            var withProp = [1, 2]; withProp.foo = 1;
+            out.push(argsLen.apply(null, withProp));
+            // arguments forwarding
+            function fwd() { return argsLen.apply(this, arguments); }
+            out.push(fwd(1, 2, 3) + "," + fwd() + "," + fwd("x"));
+            function fwdStrict() { "use strict"; return argsLen.apply(this, arguments); }
+            out.push(fwdStrict(4, 5));
+            function fwdLen() { arguments.length = 1; return argsLen.apply(this, arguments); }
+            out.push(fwdLen(4, 5, 6));
+            function fwdMapped(a) { a = 42; return argsLen.apply(this, arguments); }
+            out.push(fwdMapped(1, 2));
+            // call
+            out.push(sum3.call(null, 1, 2, 3) + "," + sum3.call(null) + "," + thisOf.call(7) + "," + strictThis.call(7));
+            out.push(argsLen.call(null, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20));
+            // Reflect.apply
+            out.push(Reflect.apply(sum3, null, [4, 5, 6]) + "," + Reflect.apply(Math.max, null, [4, 9, 6]));
+            try { Reflect.apply(sum3, null); out.push("no throw"); } catch (e) { out.push(e instanceof TypeError); }
+            // natives
+            out.push(Math.max.apply(null, [1, 5, 3]) + "," + Math.min.apply(Math, [2.5, -1.5]) + "," + Math.max.apply(null, []));
+            out.push(Math.floor.call(null, 2.7) + "," + "abc".charCodeAt.call("xyz", 1));
+            out.push(Math.max(...big) + "," + Math.min(...[3, 1, 2]));
+            // class constructors throw
+            class K { constructor() { this.v = 1; } }
+            try { K.apply(null, []); out.push("no throw"); } catch (e) { out.push(e instanceof TypeError); }
+            try { K.call(null); out.push("no throw"); } catch (e) { out.push(e instanceof TypeError); }
+            // generators, async, arrows, bound functions
+            function* gen(a, b) { yield a; yield b; }
+            var it = gen.apply(null, [1, 2]);
+            out.push(it.next().value + "," + it.next().value);
+            var arrow = (a, b) => [this === G, a + b];
+            out.push(arrow.apply({}, [1, 2]).join("/"));
+            var bound = sum3.bind(null, 100);
+            out.push(bound.apply(null, [1, 2]) + "," + bound.call(null, 3, 4));
+            // exceptions from the callee
+            function thrower(m) { throw new Error(m); }
+            try { thrower.apply(null, ["boom"]); } catch (e) { out.push(e.message); }
+            try { thrower.call(null, "bang"); } catch (e) { out.push(e.message); }
+            function outer() { try { return thrower.apply(null, ["inner"]); } catch (e) { return "caught:" + e.message; } }
+            out.push(outer());
+            // recursion through apply and call
+            function fact(n) { return n <= 1 ? 1 : n * fact.apply(null, [n - 1]); }
+            function fib(n) { return n < 2 ? n : fib.call(null, n - 1) + fib.call(null, n - 2); }
+            out.push(fact(10) + "," + fib(15));
+            // methods via apply keep `this`
+            var obj = { k: 3, m: function (a) { return this.k * a; } };
+            out.push(obj.m.apply(obj, [5]) + "," + obj.m.call({k: 4}, 5));
+            // spread calls with allocation in the callee
+            function mk(a, b, c) { var o = []; for (var j = 0; j < 50; j++) o.push({a: a, b: b, c: c, j: j}); return o[49].a + o[49].b + o[49].c + o[49].j; }
+            var acc = 0;
+            for (var r = 0; r < 200; r++) acc += mk(...[r, "x", r * 0.5]).length;
+            out.push(acc);
+            function keep() { return arguments; }
+            var kept = keep.apply(null, [{q: 1}, "s", 2.5]);
+            for (var r2 = 0; r2 < 300; r2++) [r2, {r2: r2}];
+            out.push(kept[0].q + "," + kept[1] + "," + kept[2] + "," + kept.length);
+            // apply with this patched apply not used: own property on a function
+            function own() { return "own"; }
+            own.apply = function () { return "patched"; };
+            out.push(own.apply(null, []));
+            out.join(",");
+            """#
+        let expected = "6,3.75,abc,NaN,NaN,NaN,global,object,object,undef,null,number,12:1|2|3|4|5|6|7|8|9|10|11|12,1/3/2;3;4,7,5,3,9,7,3894,3:1|P|3,3:1||3,2:a|b,2:1|2,3:1|2|3,0:,1:x,2:4|5,1:4,2:42|2,6,NaN,object,number,20:1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20,15,9,true,5,-1.5,-Infinity,2,121,999,1,true,true,1,2,true/3,103,107,boom,bang,caught:inner,3628800,610,15,20,1670,1,s,2.5,3,patched"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_apply")
+    }
+
+    @Test("Interpreter property caches on closures and native functions match AOT, Node, and GC stress")
+    func interpreterFunctionPropertyCachesMatchNode() throws {
+        let script = #"""
+            var out = [];
+            function f(a, b) { return a + b; }
+            function g() { return this && this.k; }
+            function* gen() { yield 1; }
+            async function af() { return 1; }
+            var arrow = (x) => x * 2;
+            class A { static create(v) { return new A(v); } constructor(v) { this.v = v; } static get sg() { return "sg"; } }
+            A.field = 7;
+            class B extends A { static extra() { return "extra"; } }
+            function read(o, n) { var s = []; for (var i = 0; i < n; i++) s.push(typeof o.call + "|" + typeof o.apply + "|" + typeof o.bind); return s[n - 1]; }
+            function callIt(fn) { var s = 0; for (var i = 0; i < 20; i++) s += fn.call(null, i, 1); return s; }
+            out.push(callIt(f));
+            out.push(read(f, 5) + "," + read(gen, 5) + "," + read(af, 5) + "," + read(arrow, 5) + "," + read(A, 5));
+            out.push(callIt(arrow));
+            // static methods and fields
+            function st(K) { var r = []; for (var i = 0; i < 10; i++) r.push(K.create(i).v); return r.join(""); }
+            out.push(st(A) + "," + st(B));
+            function fld(K) { var s = 0; for (var i = 0; i < 10; i++) s += K.field; return s; }
+            out.push(fld(A) + "," + fld(B));
+            function sgx(K) { var s = ""; for (var i = 0; i < 3; i++) s += K.sg; return s; }
+            out.push(sgx(A) + "," + sgx(B));
+            function ex(K) { var s = ""; for (var i = 0; i < 3; i++) s += (K.extra ? K.extra() : "none"); return s; }
+            out.push(ex(B) + "," + ex(A));
+            // own properties on plain functions shadow Function.prototype
+            function h() { return "h"; }
+            out.push(callIt(f));
+            h.call = function () { return "own call"; };
+            function callH(fn) { var r = []; for (var i = 0; i < 3; i++) r.push(fn.call(null)); return r.join("/"); }
+            out.push(callH(h) + "," + callH(g));
+            // Function.prototype changes
+            var savedCall = Function.prototype.call;
+            Function.prototype.call = function () { return "patched"; };
+            out.push(callH(g));
+            Function.prototype.call = savedCall;
+            out.push(callH(g) === "undefined/undefined/undefined" || callH(g));
+            Function.prototype.extraM = function () { return "xm"; };
+            function xm(fn) { var r = ""; for (var i = 0; i < 3; i++) r += fn.extraM(); return r; }
+            out.push(xm(f) + "," + xm(A));
+            delete Function.prototype.extraM;
+            try { xm(f); out.push("no throw"); } catch (e) { out.push(e instanceof TypeError); }
+            Object.defineProperty(Function.prototype, "extraG", { get: function () { return "getter:" + typeof this; }, configurable: true });
+            function xg(fn) { var r = ""; for (var i = 0; i < 2; i++) r += fn.extraG; return r; }
+            out.push(xg(f));
+            delete Function.prototype.extraG;
+            out.push(xg(f));
+            // static method replaced and deleted
+            function cr(K) { try { return K.create(1).v; } catch (e) { return "err"; } }
+            for (var i = 0; i < 5; i++) cr(A);
+            A.create = function (v) { return { v: "re" + v }; };
+            out.push(cr(A));
+            delete A.create;
+            out.push(cr(A));
+            // static getter turns into data and back
+            Object.defineProperty(A, "field", { get: function () { return 100; }, configurable: true });
+            out.push(fld(A));
+            // Object.prototype methods on functions
+            function hop(fn) { var r = ""; for (var i = 0; i < 2; i++) r += fn.hasOwnProperty("prototype"); return r; }
+            out.push(hop(f) + "," + hop(arrow));
+            // name/length/prototype stay right at shared sites
+            function meta(fn) { return fn.name + ":" + fn.length + ":" + typeof fn.prototype; }
+            out.push([f, g, arrow, A, B, gen, af].map(meta).join(";"));
+            f.myProp = 3;
+            function mp(fn) { var s = 0; for (var i = 0; i < 4; i++) s += fn.myProp | 0; return s; }
+            out.push(mp(f) + "," + mp(g));
+            // prototype chain of a function changed
+            var pf = function () { return "pf"; };
+            Object.setPrototypeOf(pf, { call: function () { return "proto call"; } });
+            out.push(callH(pf));
+            // proto delete stale cache case
+            function P() {} P.prototype.x = 1; P.prototype.y = 2;
+            var po = new P();
+            var junk = []; for (var i = 0; i < 20000; i++) junk.push({i: i}); junk = null;
+            function gx(o) { return o.x; }
+            var sx = 0; for (var i = 0; i < 100; i++) sx += gx(po);
+            out.push(sx);
+            delete P.prototype.x;
+            out.push(String(gx(po)));
+            P.prototype.x = 5;
+            out.push(gx(po));
+            out.join(",");
+            """#
+        let expected = "210,function|function|function,function|function|function,function|function|function,function|function|function,function|function|function,380,0123456789,0123456789,70,70,sgsgsg,sgsgsg,extraextraextra,nonenonenone,210,own call/own call/own call,//,patched/patched/patched,//,xmxmxm,xmxmxm,true,getter:functiongetter:function,undefinedundefined,re1,err,1000,truetrue,falsefalse,f:2:object;g:0:object;arrow:1:undefined;A:1:object;B:0:object;gen:0:object;af:0:undefined,12,0,proto call/proto call/proto call,100,undefined,5"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_fnprop")
+    }
+
+    @Test("Interpreter reads of native function statics match AOT, Node, and GC stress")
+    func interpreterNativeStaticsMatchNode() throws {
+        let script = #"""
+            var out = [];
+            function useStatics() { var r = []; for (var i = 0; i < 4; i++) r.push(Object.keys({ a: 1, b: 2 }).length + Array.isArray([i]) + Number.isInteger(i) + typeof Date.now() + String.fromCharCode(65 + i)); return r.join("/"); }
+            out.push(useStatics());
+            function readStatic(F, n) { var r = []; for (var i = 0; i < 3; i++) r.push(typeof F[n]); return r.join(""); }
+            out.push(readStatic(Object, "keys") + readStatic(Array, "from") + readStatic(Math, "max") + readStatic(JSON, "parse"));
+            var savedKeys = Object.keys;
+            Object.keys = function () { return ["patched"]; };
+            out.push(useStatics());
+            Object.keys = savedKeys;
+            out.push(useStatics());
+            delete Array.isArray;
+            try { useStatics(); out.push("no throw"); } catch (e) { out.push(e instanceof TypeError); }
+            Array.isArray = function (x) { return "re"; };
+            out.push(useStatics());
+            Object.defineProperty(Number, "isInteger", { get: function () { return function () { return "G"; }; }, configurable: true });
+            out.push(useStatics());
+            // statics on Swift-registered constructors and their prototype property
+            function protoOf(F) { var r = []; for (var i = 0; i < 3; i++) r.push(F.prototype === Object.getPrototypeOf(new F())); return r.join(""); }
+            out.push(protoOf(Map) + protoOf(Set) + protoOf(Date));
+            function nm(F) { return F.name + ":" + F.length; }
+            out.push([Object.assign, Object.keys, Array.from, Math.max].map(nm).join(";"));
+            // own props added to builtin functions
+            Math.max.tag = "t1";
+            function tag(f) { var r = ""; for (var i = 0; i < 3; i++) r += f.tag; return r; }
+            out.push(tag(Math.max) + tag(Math.min));
+            Math.max.tag = "t2";
+            out.push(tag(Math.max));
+            // call / apply on natives
+            out.push(Array.prototype.slice.call([1, 2, 3], 1).join("") + Math.max.apply(Math, [4, 7]) + String.prototype.toUpperCase.call("ab"));
+            out.join(",");
+            """#
+        let expected = "4numberA/4numberB/4numberC/4numberD,functionfunctionfunctionfunctionfunctionfunctionfunctionfunctionfunctionfunctionfunctionfunction,3numberA/3numberB/3numberC/3numberD,4numberA/4numberB/4numberC/4numberD,true,2retruenumberA/2retruenumberB/2retruenumberC/2retruenumberD,2reGnumberA/2reGnumberB/2reGnumberC/2reGnumberD,truetruetruetruetruetruetruetruetrue,assign:2;keys:1;from:1;max:2,t1t1t1undefinedundefinedundefined,t2t2t2,237AB"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_natstat")
+    }
+
+    @Test("Interpreter Object.assign and object spread fast path matches AOT, Node, and GC stress")
+    func interpreterObjectAssignMatchesNode() throws {
+        let script = #"""
+            var out = [];
+            function dump(o) { return Object.keys(o).map(function (k) { var v = o[k]; return k + "=" + (typeof v === "object" && v !== null ? "{" + dump(v) + "}" : String(v)); }).join(";"); }
+            var s1 = { a: 1 };
+            var s4 = { a: 1, b: "two", c: 3.5, d: { n: 1 } };
+            var s10 = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6.25, g: "g", h: null, i: undefined, j: true };
+            for (var r = 0; r < 3; r++) {
+              out.push(dump(Object.assign({}, s1)) + "|" + dump({ ...s4 }) + "|" + dump({ ...s10 }));
+            }
+            var c4 = { ...s4 };
+            c4.a = 100; c4.d.n = 2; c4.z = 9;
+            out.push(dump(s4) + "|" + dump(c4) + "|" + (c4.d === s4.d));
+            var c10 = Object.assign({}, s10);
+            c10.k = 11; delete c10.a;
+            out.push(dump(c10) + "|" + dump(s10));
+            function rd(o) { var t = 0; for (var i = 0; i < 5; i++) t += o.a + o.c; return t; }
+            out.push(rd(s4) + "," + rd({ ...s4 }) + "," + rd(Object.assign({}, s4)));
+            // spread then more props
+            var m = { ...s4, e: 5, a: "over" };
+            out.push(dump(m));
+            // getters, non-enumerable, symbols
+            var calls = 0;
+            var gs = { a: 1, get b() { calls++; return "got"; } };
+            out.push(dump(Object.assign({}, gs)) + "," + calls);
+            var ne = { a: 1 }; Object.defineProperty(ne, "hidden", { value: 2, enumerable: false });
+            out.push(dump(Object.assign({}, ne)));
+            var sym = Symbol("s");
+            var ss = { a: 1 }; ss[sym] = "symval";
+            var cs = Object.assign({}, ss);
+            out.push(dump(cs) + "," + cs[sym]);
+            // index keys
+            var ik = { x: 1, 2: "b", 1: "a" };
+            out.push(Object.keys(Object.assign({}, ik)).join("") + "," + Object.keys({ ...ik }).join(""));
+            // own __proto__ data key from JSON
+            var pj = JSON.parse('{"__proto__": {"evil": 1}, "ok": 2}');
+            var cp = Object.assign({}, pj);
+            out.push(dump(cp) + "," + (Object.getPrototypeOf(cp) === Object.prototype) + "," + cp.evil);
+            // setter on Object.prototype
+            var setLog = [];
+            Object.defineProperty(Object.prototype, "a", { set: function (v) { setLog.push(v); }, get: function () { return "protoA"; }, configurable: true });
+            var withSetter = Object.assign({}, s4);
+            out.push(setLog.join("/") + "," + Object.keys(withSetter).join(""));
+            delete Object.prototype.a;
+            out.push(dump(Object.assign({}, s4)));
+            // deleted key in the source
+            var dk = { a: 1, b: 2, c: 3 }; delete dk.b;
+            out.push(dump(Object.assign({}, dk)) + "," + dump({ ...dk }));
+            // class instances and other sources
+            class P { constructor() { this.p = 1; this.q = 2; } get r() { return 3; } }
+            out.push(dump(Object.assign({}, new P())));
+            (function () { out.push(dump(Object.assign({}, arguments))); })("x", "y");
+            out.push(dump(Object.assign({}, ["p", "q"])) + "," + dump(Object.assign({}, "hi")));
+            out.push(dump(Object.assign({}, null, undefined, s1)));
+            out.push(dump(Object.assign({}, s1, { b: 2 }, { a: 3 })));
+            // non-empty, frozen, and null-proto targets
+            out.push(dump(Object.assign({ z: 0 }, s4)));
+            try { Object.assign(Object.freeze({}), s1); out.push("no throw"); } catch (e) { out.push(e instanceof TypeError); }
+            var np = Object.create(null);
+            Object.assign(np, s4);
+            out.push(Object.keys(np).join("") + "," + (Object.getPrototypeOf(np) === null));
+            // same object twice
+            var self = { a: 1 };
+            out.push(dump(Object.assign(self, self)));
+            // old-generation target with fresh nursery values
+            var oldT = {};
+            var junk = []; for (var i = 0; i < 20000; i++) junk.push({ i: i }); junk = null;
+            var fresh = { x: { deep: "v" }, y: [1, 2, 3], z: "s" + 1 };
+            Object.assign(oldT, fresh);
+            fresh = null;
+            var junk2 = []; for (var i = 0; i < 20000; i++) junk2.push({ i: i }); junk2 = null;
+            out.push(oldT.x.deep + "," + oldT.y.join("") + "," + oldT.z);
+            // many copies in a loop with allocation
+            var acc = 0;
+            for (var r2 = 0; r2 < 2000; r2++) { var cc = { ...s10, extra: { r2: r2 } }; acc += cc.extra.r2 + cc.a; }
+            out.push(acc);
+            out.join(",");
+            """#
+        let expected = "a=1|a=1;b=two;c=3.5;d={n=1}|a=1;b=2;c=3;d=4;e=5;f=6.25;g=g;h=null;i=undefined;j=true,a=1|a=1;b=two;c=3.5;d={n=1}|a=1;b=2;c=3;d=4;e=5;f=6.25;g=g;h=null;i=undefined;j=true,a=1|a=1;b=two;c=3.5;d={n=1}|a=1;b=2;c=3;d=4;e=5;f=6.25;g=g;h=null;i=undefined;j=true,a=1;b=two;c=3.5;d={n=2}|a=100;b=two;c=3.5;d={n=2};z=9|true,b=2;c=3;d=4;e=5;f=6.25;g=g;h=null;i=undefined;j=true;k=11|a=1;b=2;c=3;d=4;e=5;f=6.25;g=g;h=null;i=undefined;j=true,22.5,22.5,22.5,a=over;b=two;c=3.5;d={n=2};e=5,a=1;b=got,1,a=1,a=1,symval,12x,12x,ok=2,false,1,1,bcd,a=1;b=two;c=3.5;d={n=2},a=1;c=3,a=1;c=3,p=1;q=2,0=x;1=y,0=p;1=q,0=h;1=i,a=1,a=3;b=2,z=0;a=1;b=two;c=3.5;d={n=2},true,abcd,true,a=1,v,123,s1,2001000"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_assign")
+    }
+
+    @Test("Interpreter Object.keys cache matches AOT, Node, and GC stress")
+    func interpreterObjectKeysMatchesNode() throws {
+        let script = #"""
+            var out = [];
+            var o4 = { a: 1, b: 2, c: 3, d: 4 };
+            function k3(o) { var r = []; for (var i = 0; i < 3; i++) r.push(Object.keys(o).join("")); return r.join("/"); }
+            out.push(k3(o4) + "," + k3({}) + "," + k3({ z: 1 }));
+            var got = Object.keys(o4); got.push("x"); got[0] = "Q";
+            out.push(k3(o4) + "," + got.join(""));
+            out.push(k3({ x: 1, 2: "b", 1: "a" }));
+            var sym = Symbol("s"); var so = { a: 1 }; so[sym] = 2;
+            out.push(k3(so));
+            var ne = { a: 1, b: 2 }; Object.defineProperty(ne, "h", { value: 3, enumerable: false });
+            out.push(k3(ne));
+            var acc = { get g() { return 1; }, v: 2 };
+            out.push(k3(acc));
+            var dl = { a: 1, b: 2, c: 3 }; out.push(k3(dl)); delete dl.b; out.push(k3(dl)); dl.b = 5; out.push(k3(dl));
+            out.push(k3(Object.freeze({ f: 1, g: 2 })));
+            class C { constructor() { this.x = 1; this.y = 2; } m() {} }
+            out.push(k3(new C()));
+            (function () { out.push(k3(arguments)); })(1, 2);
+            out.push(k3([1, 2]) + "," + k3("ab") + "," + k3(function f() {}));
+            var np = Object.create(null); np.q = 1; out.push(k3(np));
+            var inh = Object.create({ p: 1 }); inh.own = 2; out.push(k3(inh));
+            // many objects and GC between calls
+            var total = 0;
+            for (var r = 0; r < 3000; r++) { var t = { a: r, b: { r: r }, c: "s" + r }; total += Object.keys(t).length + Object.keys(t.b).length; }
+            out.push(total);
+            var shapes = [{ a: 1 }, { a: 1, b: 2 }, { b: 1, a: 2 }, { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 }];
+            var sr = []; for (var r2 = 0; r2 < 3; r2++) for (var j = 0; j < shapes.length; j++) sr.push(Object.keys(shapes[j]).join(""));
+            out.push(sr.join("|"));
+            try { Object.keys(null); out.push("no throw"); } catch (e) { out.push(e instanceof TypeError); }
+            out.join(",");
+            """#
+        let expected = "abcd/abcd/abcd,//,z/z/z,abcd/abcd/abcd,Qbcdx,12x/12x/12x,a/a/a,ab/ab/ab,gv/gv/gv,abc/abc/abc,ac/ac/ac,acb/acb/acb,fg/fg/fg,xy/xy/xy,01/01/01,01/01/01,01/01/01,//,q/q/q,own/own/own,12000,a|ab|ba|abcdef|a|ab|ba|abcdef|a|ab|ba|abcdef,true"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_keys")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
