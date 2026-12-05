@@ -1101,6 +1101,13 @@ public final class JSCompiler {
         evalContext: EvalCompileContext? = nil,
         sourceText: String? = nil
     ) throws -> Int {
+        // Scalar replacement of object literals that never escape (ScalarReplacement.swift). Not for
+        // top-level code (its bindings are global), eval code, direct eval, generators and async
+        // functions (lowered bodies), or constructors with field initializers.
+        let body = (isTopLevel || evalContext != nil || generatorKind != 0 || !derivedFieldInitStmts.isEmpty
+            || Self.containsDirectEval(in: body, recurseIntoFunctions: true))
+            ? body
+            : Self.scalarReplaceObjectLiterals(in: body, params: params, restParam: restParam)
         let isStrict = forceStrict || (parent?.isStrict ?? false) || Self.hasUseStrictDirective(body)
         if isStrict {
             var seenParams: Set<String> = []

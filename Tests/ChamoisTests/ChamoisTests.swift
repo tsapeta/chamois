@@ -1933,6 +1933,167 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: expected, moduleName: "interp_keys")
     }
 
+    @Test("Scalar replacement of object literals that never escape matches AOT, Node, and GC stress")
+    func scalarReplacementOfObjectLiteralsMatchesNode() throws {
+        // Expected output comes from Node. Each tN function covers one case: replaced literals (reads,
+        // writes, compound and update assignments, destructuring and for-of targets, loops, labels,
+        // nested blocks) and literals that must stay objects (escapes, method calls, other keys, delete,
+        // optional chains, closures, classes, generators, with, switch cases, shadowed names, limits).
+        let script = #"""
+            const out = [];
+            let log = "";
+            function L(v) { log += v; return v; }
+            function rep(f) { let r; for (let k = 0; k < 30; k++) r = f(k); return r; }
+            var o = { a: "global-a", b: "global-b" };
+
+            // Replaced: reads, writes, compound and update assignments, nested values.
+            function t1(n) { let s = 0; for (let i = 0; i < n; i++) { const p = { a: i & 1, b: 1, c: 2, d: 3 }; s += p.a + p.d; } return s; }
+            out.push(rep(() => t1(100)));
+            function t2(k) { const p = { a: k, b: "x" }; p.a = p.a * 2; p.a += 3; p.a++; ++p.a; p.b += "y"; p.b ||= "no"; p.c0 = 0; return p.a + p.b; }
+            out.push(rep(t2));
+            function t2b(k) { const p = { a: k, b: "x" }; p.a = p.a * 2; p.a += 3; p.a++; ++p.a; p.b += "y"; p.b ||= "no"; p.b &&= p.b + "!"; return p.a + "|" + p.b + "|" + (p.a-- + --p.a); }
+            out.push(rep(t2b));
+            function t3(k) { const p = { a: { b: { c: k } }, d: [1, 2, k] }; return p.a.b.c + p.d.length + p.d[2]; }
+            out.push(rep(t3));
+            // Evaluation order and unused properties with effects.
+            function t4() { log = ""; const p = { a: L("1"), b: L("2"), c: 7, d: L("3") }; return p.d + p.a + log; }
+            out.push(rep(t4));
+            function t5() { log = ""; const p = { a: L("x"), b: 5 }; return log; }
+            out.push(rep(t5));
+            // Throwing initializer.
+            function thrower() { throw new Error("init"); }
+            function t6() { try { const p = { a: 1, b: thrower() }; return p.a; } catch (e) { return e.message; } }
+            out.push(rep(t6));
+            // Global and outer bindings with the same name stay separate.
+            function t7() { let r1, r2; { const o = { a: 1 }; r1 = o.a; } r2 = o.a; return r1 + "|" + r2; }
+            out.push(rep(t7));
+            function t8() { const o = { a: "outer" }; let r; { const o = { a: "inner" }; r = o.a; } return r + "|" + o.a; }
+            out.push(rep(t8));
+            // Not replaced: escapes, method calls (this), other keys, delete, optional chains, closures, typeof, in, spread.
+            function idf(x) { return x; }
+            function t9() { const p = { a: 1 }; return idf(p) === p ? "same" : "diff"; }
+            out.push(rep(t9));
+            function getA() { return this.a; }
+            function t10() { const p = { a: 5, f: getA }; return p.f(); }
+            out.push(rep(t10));
+            function t11() { const p = { a: 1 }; return String(p.b) + typeof p.toString + p.hasOwnProperty("a"); }
+            out.push(rep(t11));
+            function t12() { const p = { a: 1, b: 2 }; delete p.a; return Object.keys(p).join(); }
+            out.push(rep(t12));
+            function t13() { const p = { a: null, b: { c: 2 } }; return String(p.a?.x) + p.b?.c; }
+            out.push(rep(t13));
+            function t14() { const p = { a: 1 }; const g = () => p.a + 1; p.a = 10; return g(); }
+            out.push(rep(t14));
+            function t15() { const p = { a: 1 }; return typeof p + ("a" in p) + JSON.stringify({ ...p, z: 2 }); }
+            out.push(rep(t15));
+            function t16() { let p = { a: 1 }; const r = p.a; p = { a: 2 }; return r + p.a; }
+            out.push(rep(t16));
+            // Prototype accessors do not apply to own data properties of the literal.
+            Object.defineProperty(Object.prototype, "pa", { get() { return "proto-get"; }, set(v) { log += "proto-set"; }, configurable: true });
+            function t17() { log = ""; const p = { pa: 1 }; p.pa = 2; return p.pa + "|" + log; }
+            out.push(rep(t17));
+            function t17b() { log = ""; const p = { a: 1 }; p.pa = 2; return p.pa + "|" + log; }
+            out.push(rep(t17b));
+            delete Object.prototype.pa;
+            // Function values keep their inferred names (not replaced).
+            function t18() { const p = { f: function () {}, g: () => 1, h: class {} }; return p.f.name + p.g.name + p.h.name; }
+            out.push(rep(t18));
+            // TDZ: a hoisted function and a use before the declaration.
+            function t19() { try { return g(); } catch (e) { return e.constructor.name; } const p = { a: 1 }; function g() { return p.a; } }
+            out.push(rep(t19));
+            function t20() { try { { probe(); const p = { a: 1 }; return p.a; } } catch (e) { return e.constructor.name; } }
+            function probe() { return 1; }
+            out.push(rep(t20));
+            // Destructuring and for-in / for-of targets.
+            function t21() { const p = { a: 0, b: 0 }; ({ x: p.a, y: p.b } = { x: 3, y: 4 }); [p.a] = [p.a + 10]; return p.a + p.b; }
+            out.push(rep(t21));
+            function t22() { const p = { a: 0, k: "" }; for (p.a of [1, 2, 3]) {} for (p.k in { u: 1, v: 2 }) {} return p.a + p.k; }
+            out.push(rep(t22));
+            // Loops, labels, break, continue, and switch.
+            function t23(n) { let s = 0; outer: for (let i = 0; i < n; i++) { const p = { a: i, b: i * 2 }; if (p.a === 3) continue; if (p.b > 14) break outer; s += p.a + p.b; } return s; }
+            out.push(rep(() => t23(20)));
+            function t24(x) { switch (x) { case 1: const p = { a: "one" }; return p.a; default: return "other"; } }
+            out.push(rep(() => t24(1) + t24(2)));
+            function t25(x) { switch (x) { case 1: { const p = { a: "blk" }; return p.a; } default: return "d"; } }
+            out.push(rep(() => t25(1)));
+            // Many objects in one function (budget), let with sequence declarations, and nested blocks.
+            function t26(k) { const p = { a: 1, b: 2 }, q = { a: 3 }; let r = { c: k }; { const s = { d: p.a + q.a }; r.c += s.d; } return p.b + r.c; }
+            out.push(rep(t26));
+            function t27(k) { const a1 = {x:1,y:2,z:3,w:4,v:5,u:6,t:7,s:8}; const a2 = {x:1,y:2,z:3,w:4,v:5,u:6,t:7,s:8}; const a3 = {x:1,y:2,z:3,w:4,v:5,u:6,t:7,s:8}; const a4 = {x:k,y:2}; return a1.x + a2.y + a3.s + a4.x; }
+            out.push(rep(t27));
+            function t28(k) { const p = {a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:k}; return p.a + p.i; }
+            out.push(rep(t28));
+            // new on a property, typeof of a property, property values that are other bindings.
+            function Ctor(v) { this.v = v; }
+            function t29(k) { const p = { C: Ctor, n: k }; return new p.C(p.n).v + typeof p.C + typeof p.n; }
+            out.push(rep(t29));
+            // arguments, parameters with the same name, catch variables with the same name.
+            function t30(a) { const p = { a: arguments[0], b: a }; return p.a + p.b; }
+            out.push(rep(t30));
+            function t31(p) { { const q = { a: p }; return q.a; } }
+            out.push(rep(t31));
+            function t32() { try { throw 1; } catch (p) { const q = { a: p }; return q.a; } }
+            out.push(rep(t32));
+            function t33() { const p = { a: 1 }; try { throw 2; } catch (p) { return p; } }
+            out.push(rep(t33));
+            // Generators and async functions are not changed.
+            function* gen() { const p = { a: 1 }; yield p.a; p.a = 5; yield p.a; }
+            out.push([...gen()].join());
+            // eval and with.
+            function t35() { const p = { a: 1 }; with ({ p: { a: "with" } }) { return p.a; } }
+            out.push(t35());
+            // Strict mode and frozen-like writes on own data properties.
+            function t36(k) { "use strict"; const p = { a: k }; p.a = p.a + 1; return p.a; }
+            out.push(rep(t36));
+            // __proto__ key and computed keys keep the object.
+            function t37() { const p = { __proto__: { z: 9 }, a: 1 }; return p.z + p.a; }
+            out.push(rep(t37));
+            function t38(k) { const key = "a"; const p = { [key]: k, b: 1 }; return p.a + p.b; }
+            out.push(rep(t38));
+            // Numeric keys.
+            function t39() { const p = { 1: "one", a: 2 }; return p.a + p[1]; }
+            out.push(rep(t39));
+            function t40() { const p = { 1: "one", a: 2 }; return p.a; }
+            out.push(rep(t40));
+            // Value is the same name as an outer var.
+            function t41() { const v = { a: o.a }; return v.a; }
+            out.push(rep(t41));
+            // Class with extends expression that mentions the name.
+            function t42() { const p = { B: class { m() { return "bm"; } } }; class C extends p.B {} return new C().m(); }
+            out.push(rep(t42));
+            function t43() { const p = { a: 3 }; class C { x = p.a; } return new C().x; }
+            out.push(rep(t43));
+            // Long-lived values under GC: objects stored in fields survive.
+            function t44(n) { let keep = []; for (let i = 0; i < n; i++) { const p = { a: { i }, b: "s" + i }; keep.push(p.a); if (keep.length > 50) keep.shift(); } return keep[0].i + keep[keep.length - 1].i; }
+            out.push(rep(() => t44(500)));
+            out.join(",");
+            """#
+        let expected = "350,63xy,63|xy!|124,61,31123,x,init,1|global-a,inner|outer,same,5,undefinedfunctiontrue,b,undefined2,11,objecttrue{\"a\":1,\"z\":2},3,2|,proto-get|proto-set,fgh,ReferenceError,1,17,3v,75,oneother,blk,35,40,30,29functionnumber,58,29,1,2,1,5,with,30,10,30,2one,2,global-a,bm,3,949"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "scalar_replace")
+
+        // The replaced functions create no object, and the others keep theirs.
+        let bc = try JSCompiler.compile(script)
+        func newObjects(_ name: String) -> Int {
+            guard let fn = bc.functions.first(where: { $0.name == name }) else { return -1 }
+            // These opcodes take an extension word (see BytecodeModule.verifyFunction).
+            let extOps = Set([CH_OP_GET_PROP, CH_OP_SET_PROP, CH_OP_CALL_METHOD, CH_OP_GET_GLOBAL, CH_OP_SET_GLOBAL].map { UInt32($0.rawValue) })
+            var count = 0
+            var pc = 0
+            while pc < fn.code.count {
+                let op = fn.code[pc] & 0xff
+                if op == UInt32(CH_OP_NEW_OBJECT.rawValue) { count += 1 }
+                pc += extOps.contains(op) ? 2 : 1
+            }
+            return count
+        }
+        for name in ["t1", "t2b", "t4", "t5", "t7", "t17", "t20", "t23", "t25", "t26", "t29", "t36", "t40"] {
+            #expect(newObjects(name) == 0, "\(name) should not create an object")
+        }
+        for name in ["t2", "t9", "t10", "t11", "t12", "t14", "t16", "t17b", "t18", "t19", "t24", "t27", "t28", "t35", "t38", "t42"] {
+            #expect(newObjects(name) >= 1, "\(name) should keep its object")
+        }
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
