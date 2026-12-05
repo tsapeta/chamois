@@ -121,14 +121,27 @@ static inline __attribute__((always_inline)) int ch_interp_get_method_fast(const
  * and CH_PIC_STRING_PROTO_INLINE entries that JSVM.recordPrimitiveProtoPIC records. Every hit re-checks
  * the holder's offset and shape, and an accessor value is a miss.
  * Returns: 1 = hit (*outVal set), 0 = miss (no outputs written). */
+static inline int ch_pic_has_kind(const ChPic4 *ic, uint32_t kindEpoch) {
+    return ic->entries[0].kindEpoch == kindEpoch || ic->entries[1].kindEpoch == kindEpoch ||
+           ic->entries[2].kindEpoch == kindEpoch || ic->entries[3].kindEpoch == kindEpoch;
+}
+
 static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t recv, const ChPic4 *ic, uint64_t *outVal) {
     uint32_t holder, kind;
+    uint32_t auxKey = 0;
     if (ch_is_closure(recv)) {
-        /* CH_PIC_FN_OWN_INLINE / CH_PIC_CLOSURE_PROTO_INLINE (see DispatchABI.h) */
+        /* CH_PIC_FN_OWN_INLINE / CH_PIC_CLOSURE_PROTO_INLINE / CH_PIC_CLOSURE_PROTOTYPE (see DispatchABI.h) */
         const uint32_t off = ch_as_ptr(recv);
         if (off == 0) return 0;
         ChClosureCell cl;
         memcpy(&cl, cage + off, sizeof(cl));
+        if (cl.env != 0 && (cl.header.flags & CH_FLAG_NON_CTOR) == 0 &&
+            ch_pic_has_kind(ic, (epoch << 8) | CH_PIC_CLOSURE_PROTOTYPE)) {
+            ChCellHeader ph;
+            memcpy(&ph, cage + cl.env, sizeof(ph));
+            *outVal = (ph.kind == CH_CELL_CLOSURE ? CH_PTAG_CLOSURE : CH_PTAG_OBJECT) | (uint64_t)cl.env;
+            return 1;
+        }
         if (cl.pad != 0) {
             holder = cl.pad;
             kind = CH_PIC_FN_OWN_INLINE;
@@ -145,11 +158,21 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
         ChArrayCell ac;
         memcpy(&ac, cage + off, sizeof(ac));
         if (ac.header.kind == CH_CELL_NATIVE_FN) {
-            /* ChNativeFnCell.hostId is at the offset of ChArrayCell.storage. */
-            _Static_assert(offsetof(ChNativeFnCell, hostId) == offsetof(ChArrayCell, storage), "hostId offset");
-            if ((ac.header.flags & CH_FLAG_JSI_HOST_FN) != 0 || ac.storage == 0) return 0;
-            holder = ac.storage;
-            kind = CH_PIC_FN_OWN_INLINE;
+            ChNativeFnCell nf;
+            memcpy(&nf, cage + off, sizeof(nf));
+            if (nf.proto != 0 && ch_pic_has_kind(ic, (epoch << 8) | CH_PIC_NATIVE_PROTOTYPE)) {
+                *outVal = CH_PTAG_OBJECT | (uint64_t)nf.proto;
+                return 1;
+            }
+            if ((nf.header.flags & CH_FLAG_JSI_HOST_FN) != 0) return 0;
+            if (nf.hostId != 0) {
+                holder = nf.hostId;
+                kind = CH_PIC_FN_OWN_INLINE;
+            } else {
+                holder = vm->functionProto;
+                kind = CH_PIC_NATIVE_PROTO_INLINE;
+                auxKey = nf.header.extra;
+            }
         } else {
             if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
             holder = ac.proto;
@@ -169,8 +192,13 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
     for (int i = 0; i < 4; i++) {
         const ChPicEntry *e = &ic->entries[i];
         if (e->kindEpoch != want || e->shapeId != ho.header.extra) continue;
-        /* The OWN holder is the closure's own-property object, which differs per closure. */
-        if (kind != CH_PIC_FN_OWN_INLINE && e->aux != holder) continue;
+        /* The OWN holder is the closure's own-property object, which differs per closure.
+         * NATIVE_PROTO entries hold the native function id instead of the holder offset. */
+        if (kind == CH_PIC_NATIVE_PROTO_INLINE) {
+            if (e->aux != auxKey) continue;
+        } else if (kind != CH_PIC_FN_OWN_INLINE && e->aux != holder) {
+            continue;
+        }
         const uint32_t slot = e->slot;
         uint32_t sv;
         if (slot < ho.header.aux) {
@@ -637,6 +665,140 @@ static inline int ch_interp_apply_parts(uint32_t kind, uint64_t thisVal, const u
     return 1;
 }
 
+/* The SmallValue in slot `slot` of the CH_CELL_OBJECT at `off`, inline or in its overflow array. */
+static inline int ch_interp_obj_slot(const uint8_t *cage, uint32_t off, uint32_t slot, uint32_t *sv) {
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (slot < oc.header.aux) {
+        memcpy(sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+        return 1;
+    }
+    if (oc.overflow == 0) return 0;
+    uint32_t olen;
+    memcpy(&olen, cage + oc.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+    const uint32_t oi = slot - oc.header.aux;
+    if (oi >= olen) return 0;
+    memcpy(sv, cage + oc.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+    return 1;
+}
+
+/* 1 when ArraySpeciesCreate(array, n) (JSVM.arraySpeciesCreate) makes a plain array and reads of
+ * array properties that are not elements resolve on pristine prototypes: the array has no own
+ * properties besides its elements, its prototype is the main realm's Array.prototype with its start
+ * shape and Object.prototype as its prototype, Object.prototype has its start shape, `constructor`
+ * on Array.prototype is still %Array%, and %Array%[@@species] is still the builtin getter. VMs with
+ * extra realms return 0. */
+static int ch_interp_array_species_plain(const ChVmState *vm, const uint8_t *cage, const ChArrayCell *ac) {
+    if (ac->header.kind != CH_CELL_ARRAY || (ac->header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 ||
+        ac->proto == 0 || ac->proto != vm->arrayProto || vm->objectProto == 0 || vm->allFunctionProtoCount != 0 ||
+        vm->pristineArrayProtoCtorSlot == UINT32_MAX || vm->pristineArrayCtorSpeciesSlot == UINT32_MAX) {
+        return 0;
+    }
+    ChObjectCell ap;
+    memcpy(&ap, cage + ac->proto, sizeof(ap));
+    if (ap.header.extra != vm->pristineArrayProtoShape || ap.proto != vm->objectProto) return 0;
+    ChCellHeader oph;
+    memcpy(&oph, cage + vm->objectProto, sizeof(oph));
+    if (oph.extra != vm->pristineObjectProtoShape) return 0;
+    uint32_t csv;
+    if (!ch_interp_obj_slot(cage, ac->proto, vm->pristineArrayProtoCtorSlot, &csv)) return 0;
+    if ((csv & CH_STAG_MASK) != CH_STAG_OBJECT || (csv & ~7u) == 0) return 0;
+    ChNativeFnCell nf;
+    memcpy(&nf, cage + (csv & ~7u), sizeof(nf));
+    if (nf.header.kind != CH_CELL_NATIVE_FN || nf.header.extra != vm->arrayCtorNativeId || nf.hostId == 0) return 0;
+    ChCellHeader hph;
+    memcpy(&hph, cage + nf.hostId, sizeof(hph));
+    if (hph.kind != CH_CELL_OBJECT || hph.extra != vm->pristineArrayCtorPropsShape) return 0;
+    uint32_t ssv;
+    if (!ch_interp_obj_slot(cage, nf.hostId, vm->pristineArrayCtorSpeciesSlot, &ssv)) return 0;
+    if ((ssv & CH_STAG_MASK) != CH_STAG_OBJECT || (ssv & ~7u) == 0) return 0;
+    ChAccessorCell acc;
+    memcpy(&acc, cage + (ssv & ~7u), sizeof(acc));
+    return acc.header.kind == CH_CELL_ACCESSOR && acc.getterFnId == vm->arraySpeciesGetterId;
+}
+
+/* The elements of a CH_CELL_ARRAY: `len` doubles or SmallValues at `el`. */
+typedef struct {
+    const uint8_t *el;
+    uint32_t len;
+    int isDouble;
+    int isValue;    /* concat: a single non-array argument value instead of elements */
+} ChInterpDense;
+
+/* Fills *d for the array `ac`. Returns 0 when its storage is shorter than its length; holes
+ * (CH_SV_EMPTY) are for the caller to check. */
+static inline int ch_interp_dense(const uint8_t *cage, const ChArrayCell *ac, ChInterpDense *d) {
+    d->len = ac->header.extra;
+    d->isDouble = ac->header.aux == CH_ELEM_PACKED_DOUBLE;
+    d->isValue = 0;
+    d->el = NULL;
+    if (d->len == 0) return 1;
+    if (ac->storage == 0) return 0;
+    uint32_t slen;
+    if (d->isDouble) {
+        memcpy(&slen, cage + ac->storage + offsetof(ChDoubleArrayCell, len), 4);
+        d->el = cage + ac->storage + sizeof(ChDoubleArrayCell);
+    } else {
+        memcpy(&slen, cage + ac->storage + offsetof(ChSmallValueArrayCell, len), 4);
+        d->el = cage + ac->storage + sizeof(ChSmallValueArrayCell);
+    }
+    return slen >= d->len;
+}
+
+/* 1 when the SmallValues el[start ..< start + n] have no hole. */
+static inline int ch_interp_svs_packed(const uint8_t *el, uint32_t start, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t sv;
+        memcpy(&sv, el + (size_t)(start + i) * 4u, 4);
+        if (sv == CH_SV_EMPTY) return 0;
+    }
+    return 1;
+}
+
+/* A new nursery array of length `n` with double or SmallValue storage; *el points at its first
+ * element, which the caller must write before anything else allocates. Returns 0, with nothing
+ * allocated, when the nursery is full or under gcStress. */
+static inline int ch_interp_new_dense(ChVmState *vm, uint32_t n, int isDouble, uint64_t *out, uint8_t **el) {
+    if (!ch_new_array_fast(vm, n, isDouble ? CH_ELEM_PACKED_DOUBLE : CH_ELEM_PACKED_SV, out)) return 0;
+    uint8_t *cage = vm->cageBase;
+    const uint32_t arrOff = ch_as_ptr(*out);
+    ChArrayCell ac;
+    memcpy(&ac, cage + arrOff, sizeof(ac));
+    ac.header.extra = n;
+    memcpy(cage + arrOff, &ac, sizeof(ac));
+    if (isDouble) {
+        memcpy(cage + ac.storage + offsetof(ChDoubleArrayCell, len), &n, 4);
+        *el = cage + ac.storage + sizeof(ChDoubleArrayCell);
+    } else {
+        memcpy(cage + ac.storage + offsetof(ChSmallValueArrayCell, len), &n, 4);
+        *el = cage + ac.storage + sizeof(ChSmallValueArrayCell);
+    }
+    return 1;
+}
+
+/* Array.prototype.slice's relative index (ToIntegerOrInfinity, then clamped to [0, len]). */
+static inline uint32_t ch_interp_rel_index(double d, uint32_t len) {
+    if (isnan(d)) return 0;
+    if (isinf(d)) return d < 0.0 ? 0u : len;
+    const double t = trunc(d);
+    if (t < 0.0) {
+        const double r = (double)len + t;
+        return r <= 0.0 ? 0u : (uint32_t)r;
+    }
+    return t >= (double)len ? len : (uint32_t)t;
+}
+
+/* SameValueZero(v, search) for a search value that is not a cell (BigInt or symbol). */
+static inline int ch_interp_same_value_zero(const uint8_t *cage, uint64_t v, uint64_t search) {
+    if (ch_is_number(search)) {
+        if (!ch_is_number(v)) return 0;
+        const double a = ch_u64_to_f64(v), b = ch_u64_to_f64(search);
+        return a == b || (isnan(a) && isnan(b));
+    }
+    if (ch_is_string(search)) return ch_is_string(v) && ch_str_eq_fast(cage, v, search);
+    return v == search;
+}
+
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint8_t *cage = vm->cageBase;
     switch (kind) {
@@ -758,6 +920,79 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     case CH_NATIVE_FAST_STR_CHAR_AT:
         /* In-range integral positions only: other positions need ToIntegerOrInfinity or give "". */
         return argc >= 1 && ch_ascii_string_index(vm, thisVal, args[0], out);
+    case CH_NATIVE_FAST_HAS_OWN_PROPERTY:
+        return argc >= 1 && ch_ownkey_has_own(vm, thisVal, args[0], out);
+    case CH_NATIVE_FAST_OBJECT_HAS_OWN:
+        return argc >= 2 && ch_ownkey_has_own(vm, args[0], args[1], out);
+    case CH_NATIVE_FAST_IN:
+        return argc >= 2 && ch_ownkey_has_property(vm, args[0], args[1], out);
+    case CH_NATIVE_FAST_OBJECT_IS: {
+        /* SameValue (JSVM.sameValue). Distinct strings and distinct cells (BigInts) can still be
+         * equal by content, so they take the Swift path. */
+        const uint64_t a = argc > 0 ? args[0] : CH_ETAG_UNDEFINED;
+        const uint64_t b = argc > 1 ? args[1] : CH_ETAG_UNDEFINED;
+        if (ch_is_number(a) && ch_is_number(b)) {
+            const double x = ch_u64_to_f64(a);
+            const double y = ch_u64_to_f64(b);
+            int same;
+            if (isnan(x) && isnan(y)) same = 1;
+            else if (x == 0.0 && y == 0.0) same = (signbit(x) != 0) == (signbit(y) != 0);
+            else same = (x == y);
+            *out = same ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+            return 1;
+        }
+        if (a == b) {
+            *out = CH_ETAG_TRUE;
+            return 1;
+        }
+        if ((ch_is_string(a) && ch_is_string(b)) || (ch_is_cell(a) && ch_is_cell(b))) return 0;
+        *out = CH_ETAG_FALSE;
+        return 1;
+    }
+    case CH_NATIVE_FAST_GET_PROTOTYPE_OF: {
+        /* Plain objects and arrays only (JSVM.getPrototypeOfThrowing). */
+        if (argc < 1 || !ch_is_object(args[0])) return 0;
+        const uint32_t off = ch_as_ptr(args[0]);
+        if (off == 0) return 0;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        uint32_t proto;
+        if (hdr.kind == CH_CELL_OBJECT) {
+            memcpy(&proto, cage + off + offsetof(ChObjectCell, proto), 4);
+        } else if (hdr.kind == CH_CELL_ARRAY) {
+            memcpy(&proto, cage + off + offsetof(ChArrayCell, proto), 4);
+        } else {
+            return 0;
+        }
+        if (proto == 0) {
+            *out = CH_ETAG_NULL;
+            return 1;
+        }
+        ChCellHeader ph;
+        memcpy(&ph, cage + proto, sizeof(ph));
+        *out = (ph.kind == CH_CELL_CLOSURE ? CH_PTAG_CLOSURE : CH_PTAG_OBJECT) | (uint64_t)proto;
+        return 1;
+    }
+    case CH_NATIVE_FAST_ARRAY_IS_ARRAY: {
+        /* JSVM.isArrayThrowing: arrays, and the Array.prototype object of a realm. Proxies and
+         * VMs with extra realms take the Swift path. */
+        const uint64_t v = argc > 0 ? args[0] : CH_ETAG_UNDEFINED;
+        if (!ch_is_object(v)) {
+            *out = CH_ETAG_FALSE;
+            return 1;
+        }
+        const uint32_t off = ch_as_ptr(v);
+        if (off == 0) return 0;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        if (hdr.kind == CH_CELL_ARRAY) {
+            *out = CH_ETAG_TRUE;
+            return 1;
+        }
+        if (hdr.kind == CH_CELL_PROXY || vm->allFunctionProtoCount != 0) return 0;
+        *out = off == vm->arrayProto ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        return 1;
+    }
     case CH_NATIVE_FAST_FOR_IN_KEYS:
         return argc >= 1 && ch_for_in_cache_lookup(vm, args[0], out);
     case CH_NATIVE_FAST_ARRAY_ITER_NEXT:
@@ -858,6 +1093,181 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
             memcpy(mcage + ac.storage + offsetof(ChSmallValueArrayCell, len), &idx, 4);
         }
         *out = v;
+        return 1;
+    }
+    case CH_NATIVE_FAST_ARRAY_SLICE: {
+        /* `arr.slice(start, end)` with Number or undefined bounds on a packed array whose species is
+         * %Array% (ch_interp_array_species_plain). */
+        if (argc > 2u || !ch_is_object(thisVal)) return 0;
+        const uint32_t off = ch_as_ptr(thisVal);
+        if (off == 0) return 0;
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        ChInterpDense src;
+        if (!ch_interp_array_species_plain(vm, cage, &ac) || !ch_interp_dense(cage, &ac, &src)) return 0;
+        double sd = 0.0, ed = (double)src.len;
+        if (argc >= 1u && args[0] != CH_ETAG_UNDEFINED) {
+            if (!ch_is_number(args[0])) return 0;
+            sd = ch_u64_to_f64(args[0]);
+        }
+        if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) {
+            if (!ch_is_number(args[1])) return 0;
+            ed = ch_u64_to_f64(args[1]);
+        }
+        const uint32_t s = ch_interp_rel_index(sd, src.len);
+        const uint32_t e = ch_interp_rel_index(ed, src.len);
+        const uint32_t n = e > s ? e - s : 0u;
+        if (!src.isDouble && !ch_interp_svs_packed(src.el, s, n)) return 0;
+        uint8_t *dst;
+        if (!ch_interp_new_dense(vm, n, src.isDouble, out, &dst)) return 0;
+        const size_t w = src.isDouble ? 8u : 4u;
+        if (n > 0) memcpy(dst, src.el + (size_t)s * w, (size_t)n * w);
+        return 1;
+    }
+    case CH_NATIVE_FAST_ARRAY_CONCAT: {
+        /* `arr.concat(...items)` on a packed array whose species is %Array%, for items that are
+         * packed arrays with the same pristine prototype chain (so no @@isConcatSpreadable can
+         * apply) or non-object values. Double elements go into SmallValue storage only when they
+         * are SMIs. */
+        if (argc > 8u || !ch_is_object(thisVal)) return 0;
+        const uint32_t off = ch_as_ptr(thisVal);
+        if (off == 0) return 0;
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        ChInterpDense parts[9];
+        if (!ch_interp_array_species_plain(vm, cage, &ac) || !ch_interp_dense(cage, &ac, &parts[0])) return 0;
+        uint64_t total = parts[0].len;
+        int allDouble = parts[0].isDouble;
+        for (uint32_t i = 0; i < argc; i++) {
+            const uint64_t v = args[i];
+            ChInterpDense *p = &parts[i + 1u];
+            if (ch_is_object(v)) {
+                const uint32_t aoff = ch_as_ptr(v);
+                if (aoff == 0) return 0;
+                ChArrayCell aac;
+                memcpy(&aac, cage + aoff, sizeof(aac));
+                if (aac.header.kind != CH_CELL_ARRAY || (aac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 ||
+                    aac.proto != vm->arrayProto || !ch_interp_dense(cage, &aac, p)) {
+                    return 0;
+                }
+                allDouble &= p->isDouble;
+            } else if (ch_is_closure(v)) {
+                return 0;
+            } else {
+                p->el = NULL;
+                p->len = 1;
+                p->isDouble = 0;
+                p->isValue = 1;
+                allDouble &= ch_is_number(v);
+            }
+            total += p->len;
+        }
+        if (total > 0xffffffu) return 0;
+        if (!allDouble) {
+            for (uint32_t i = 0; i <= argc; i++) {
+                const ChInterpDense *p = &parts[i];
+                if (p->isValue) {
+                    uint32_t sv;
+                    if (!ch_try_pack_sv_noalloc(args[i - 1u], &sv)) return 0;
+                } else if (p->isDouble) {
+                    for (uint32_t k = 0; k < p->len; k++) {
+                        uint64_t bits;
+                        memcpy(&bits, p->el + (size_t)k * 8u, 8);
+                        uint32_t sv;
+                        if (!ch_try_pack_sv_noalloc(bits, &sv)) return 0;
+                    }
+                } else if (!ch_interp_svs_packed(p->el, 0, p->len)) {
+                    return 0;
+                }
+            }
+        }
+        uint8_t *dst;
+        if (!ch_interp_new_dense(vm, (uint32_t)total, allDouble, out, &dst)) return 0;
+        size_t at = 0;
+        for (uint32_t i = 0; i <= argc; i++) {
+            const ChInterpDense *p = &parts[i];
+            if (p->isValue) {
+                const uint64_t v = args[i - 1u];
+                if (allDouble) {
+                    memcpy(dst + at * 8u, &v, 8);
+                } else {
+                    uint32_t sv = CH_SV_UNDEFINED;
+                    (void)ch_try_pack_sv_noalloc(v, &sv);
+                    memcpy(dst + at * 4u, &sv, 4);
+                }
+                at++;
+                continue;
+            }
+            if (allDouble || !p->isDouble) {
+                const size_t w = allDouble ? 8u : 4u;
+                if (p->len > 0) memcpy(dst + at * w, p->el, (size_t)p->len * w);
+            } else {
+                for (uint32_t k = 0; k < p->len; k++) {
+                    uint64_t bits;
+                    memcpy(&bits, p->el + (size_t)k * 8u, 8);
+                    uint32_t sv = CH_SV_UNDEFINED;
+                    (void)ch_try_pack_sv_noalloc(bits, &sv);
+                    memcpy(dst + (at + k) * 4u, &sv, 4);
+                }
+            }
+            at += p->len;
+        }
+        return 1;
+    }
+    case CH_NATIVE_FAST_ARRAY_FROM: {
+        /* `Array.from(arr)` without a map function, for a packed array that iterates with the
+         * builtin array iterator. */
+        if (argc < 1u || (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) || !ch_is_object(thisVal) || !ch_is_object(args[0])) return 0;
+        if (vm->pristineArrayProtoCtorSlot == UINT32_MAX || vm->allFunctionProtoCount != 0) return 0;
+        const uint32_t cOff = ch_as_ptr(thisVal);
+        const uint32_t off = ch_as_ptr(args[0]);
+        if (cOff == 0 || off == 0) return 0;
+        ChCellHeader ch;
+        memcpy(&ch, cage + cOff, sizeof(ch));
+        if (ch.kind != CH_CELL_NATIVE_FN || ch.extra != vm->arrayCtorNativeId) return 0;
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        ChInterpDense src;
+        if (!ch_interp_array_has_intrinsic_iter(vm, cage, &ac) || !ch_interp_array_iter_next_is_intrinsic(vm, cage) ||
+            !ch_interp_dense(cage, &ac, &src)) {
+            return 0;
+        }
+        if (!src.isDouble && !ch_interp_svs_packed(src.el, 0, src.len)) return 0;
+        uint8_t *dst;
+        if (!ch_interp_new_dense(vm, src.len, src.isDouble, out, &dst)) return 0;
+        const size_t w = src.isDouble ? 8u : 4u;
+        if (src.len > 0) memcpy(dst, src.el, (size_t)src.len * w);
+        return 1;
+    }
+    case CH_NATIVE_FAST_ARRAY_INCLUDES: {
+        /* `arr.includes(x)` (no fromIndex) on a packed array, for a search value that is not a
+         * BigInt or symbol. */
+        if (argc != 1u || !ch_is_object(thisVal) || ch_is_cell(args[0])) return 0;
+        const uint64_t search = args[0];
+        const uint32_t off = ch_as_ptr(thisVal);
+        if (off == 0) return 0;
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        ChInterpDense src;
+        if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || !ch_interp_dense(cage, &ac, &src)) return 0;
+        int found = 0;
+        if (src.isDouble) {
+            if (ch_is_number(search)) {
+                for (uint32_t i = 0; i < src.len && !found; i++) {
+                    uint64_t bits;
+                    memcpy(&bits, src.el + (size_t)i * 8u, 8);
+                    found = ch_interp_same_value_zero(cage, bits, search);
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < src.len && !found; i++) {
+                uint32_t sv;
+                memcpy(&sv, src.el + (size_t)i * 4u, 4);
+                if (sv == CH_SV_EMPTY) return 0;
+                found = ch_interp_same_value_zero(cage, ch_unpack_sv(cage, sv), search);
+            }
+        }
+        *out = found ? CH_ETAG_TRUE : CH_ETAG_FALSE;
         return 1;
     }
     case CH_NATIVE_FAST_ARRAY_INDEX_OF: {

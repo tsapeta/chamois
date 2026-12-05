@@ -72,6 +72,57 @@ extension JSVM {
     }
 
     @discardableResult
+    /// The fields of a property descriptor object (ToPropertyDescriptor) read without side effects:
+    /// `desc` is a plain object whose prototype is Object.prototype with its start shape, which has
+    /// none of the six field names, and every field it has is an own data property. Returns nil for
+    /// any other descriptor (proxies, accessors, other prototypes), which takes the spec-order path.
+    /// Allocates nothing, so the values stay valid until the caller allocates.
+    func descriptorFieldsFast(_ desc: JSValue) -> (enumerable: JSValue?, configurable: JSValue?, value: JSValue?, writable: JSValue?, get: JSValue?, set: JSValue?)? {
+        guard desc.isObject, let ptr = desc.asPtr, !ptr.isNull, !objectProto.isNull else { return nil }
+        let raw = heap.rawPtr(ptr)
+        let oc = raw.load(as: ChObjectCell.self)
+        guard UInt32(oc.header.kind) == CH_CELL_OBJECT, oc.proto == objectProto.raw,
+              heap.rawPtr(objectProto).load(as: ChCellHeader.self).extra == statePtr.pointee.pristineObjectProtoShape else { return nil }
+        let atoms = descriptorFieldAtoms
+        guard atoms.protoClean else { return nil }
+        let shapeId = oc.header.extra
+        var bail = false
+        func field(_ atomId: UInt32) -> JSValue? {
+            guard !bail, let slot = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) else { return nil }
+            let sv: UInt32
+            if slot < oc.header.aux {
+                sv = raw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+            } else {
+                let ovfIdx = Int(slot - oc.header.aux)
+                guard oc.overflow != 0 else { bail = true; return nil }
+                let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+                guard ovfIdx < Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len) else { bail = true; return nil }
+                sv = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)
+            }
+            let v = heap.unpackSmallValue(SmallValue(raw: sv))
+            if asAccessorCell(v) != nil { bail = true; return nil }
+            return v
+        }
+        let e = field(atoms.enumerable), c = field(atoms.configurable), v = field(atoms.value)
+        let w = field(atoms.writable), g = field(atoms.get), st = field(atoms.set)
+        return bail ? nil : (e, c, v, w, g, st)
+    }
+
+    /// The atoms of the descriptor field names, and whether Object.prototype's start shape has none
+    /// of them.
+    var descriptorFieldAtoms: DescriptorFieldAtoms {
+        if let cached = descriptorFieldAtomsCache { return cached }
+        var a = DescriptorFieldAtoms(
+            enumerable: internAtom("enumerable"), configurable: internAtom("configurable"), value: internAtom("value"),
+            writable: internAtom("writable"), get: internAtom("get"), set: internAtom("set"), protoClean: false
+        )
+        let protoShape = statePtr.pointee.pristineObjectProtoShape
+        a.protoClean = !objectProto.isNull && protoShape != 0 &&
+            [a.enumerable, a.configurable, a.value, a.writable, a.get, a.set].allSatisfy { shapes.lookupSlot(shapeId: protoShape, atomId: $0) == nil }
+        descriptorFieldAtomsCache = a
+        return a
+    }
+
     func definePropertyWithDescriptor(target: JSValue, key keyStr: String, desc: JSValue, throwOnReject: Bool = true) throws -> Bool {
         guard desc.isObject || desc.isClosure else {
             throw VMError.jsException("TypeError: Property description must be an object")
@@ -90,39 +141,62 @@ extension JSVM {
         }
 
         // ECMA-262 6.2.5.5 ToPropertyDescriptor: read fields in spec order
-        let hasEnum = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "enumerable")
-        let reqEnum: Bool? = hasEnum ? isTruthy(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("enumerable"))) : nil
-        let hasConfig = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "configurable")
-        let reqConfig: Bool? = hasConfig ? isTruthy(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("configurable"))) : nil
-        let hasValue = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "value")
-        let valIdx: Int? = hasValue ? pushTempRoot(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("value"))) : nil
-        let hasWritable = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "writable")
-        let reqWritable: Bool? = hasWritable ? isTruthy(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("writable"))) : nil
-        let hasGet = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "get")
-        let getIdx: Int?
-        if hasGet {
-            let g = try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("get"))
-            let idx = pushTempRoot(g)
-            let gNow = tempRoot(at: idx)
-            if !gNow.isUndefined && !isCallable(gNow) {
+        let hasEnum: Bool, reqEnum: Bool?, hasConfig: Bool, reqConfig: Bool?
+        let hasValue: Bool, valIdx: Int?, hasWritable: Bool, reqWritable: Bool?
+        let hasGet: Bool, getIdx: Int?, hasSet: Bool, setIdx: Int?
+        if let f = descriptorFieldsFast(tempRoot(at: descIdx)) {
+            // Own data fields only, so reading them has no side effects (see descriptorFieldsFast).
+            hasEnum = f.enumerable != nil
+            reqEnum = f.enumerable.map { isTruthy($0) }
+            hasConfig = f.configurable != nil
+            reqConfig = f.configurable.map { isTruthy($0) }
+            hasWritable = f.writable != nil
+            reqWritable = f.writable.map { isTruthy($0) }
+            hasValue = f.value != nil
+            valIdx = f.value.map { pushTempRoot($0) }
+            hasGet = f.get != nil
+            getIdx = f.get.map { pushTempRoot($0) }
+            hasSet = f.set != nil
+            setIdx = f.set.map { pushTempRoot($0) }
+            if let getIdx, !tempRoot(at: getIdx).isUndefined && !isCallable(tempRoot(at: getIdx)) {
                 throw VMError.jsException("TypeError: Getter must be a function")
             }
-            getIdx = idx
-        } else {
-            getIdx = nil
-        }
-        let hasSet = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "set")
-        let setIdx: Int?
-        if hasSet {
-            let s = try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("set"))
-            let idx = pushTempRoot(s)
-            let sNow = tempRoot(at: idx)
-            if !sNow.isUndefined && !isCallable(sNow) {
+            if let setIdx, !tempRoot(at: setIdx).isUndefined && !isCallable(tempRoot(at: setIdx)) {
                 throw VMError.jsException("TypeError: Setter must be a function")
             }
-            setIdx = idx
         } else {
-            setIdx = nil
+            hasEnum = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "enumerable")
+            reqEnum = hasEnum ? isTruthy(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("enumerable"))) : nil
+            hasConfig = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "configurable")
+            reqConfig = hasConfig ? isTruthy(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("configurable"))) : nil
+            hasValue = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "value")
+            valIdx = hasValue ? pushTempRoot(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("value"))) : nil
+            hasWritable = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "writable")
+            reqWritable = hasWritable ? isTruthy(try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("writable"))) : nil
+            hasGet = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "get")
+            if hasGet {
+                let g = try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("get"))
+                let idx = pushTempRoot(g)
+                let gNow = tempRoot(at: idx)
+                if !gNow.isUndefined && !isCallable(gNow) {
+                    throw VMError.jsException("TypeError: Getter must be a function")
+                }
+                getIdx = idx
+            } else {
+                getIdx = nil
+            }
+            hasSet = try hasPropertyInThrowing(tempRoot(at: descIdx), key: "set")
+            if hasSet {
+                let s = try getPropertyThrowing(tempRoot(at: descIdx), atomId: internAtom("set"))
+                let idx = pushTempRoot(s)
+                let sNow = tempRoot(at: idx)
+                if !sNow.isUndefined && !isCallable(sNow) {
+                    throw VMError.jsException("TypeError: Setter must be a function")
+                }
+                setIdx = idx
+            } else {
+                setIdx = nil
+            }
         }
 
         if (hasGet || hasSet) && (hasValue || hasWritable) {
@@ -704,6 +778,7 @@ extension JSVM {
             }
             return .bool(vm.hasOwnProperty(cur, key: key))
         }, name: "hasOwn", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("hasOwn")), CH_NATIVE_FAST_OBJECT_HAS_OWN)
 
         try defineBuiltin(objCtor, name: "groupBy", value: try registerNativeFunction({ vm, _, args in
             guard args.count >= 2, !args[0].isUndefined && !args[0].isNull else {
@@ -1267,6 +1342,7 @@ extension JSVM {
             try vm.setProperty(vm.tempRoot(at: aIdx), atomId: lengthAtom, value: .number(Double(len)), strict: true)
             return vm.tempRoot(at: aIdx)
         }, name: "from", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrCtor, atomId: internAtom("from")), CH_NATIVE_FAST_ARRAY_FROM)
 
         // Array.prototype[Symbol.unscopables] (ES6-ES2023)
         let unscopablesPtr = try allocObjectCell(inlineCap: 16, proto: .null, oldGen: true)

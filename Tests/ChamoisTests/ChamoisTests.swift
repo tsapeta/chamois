@@ -2214,6 +2214,402 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: expected, moduleName: "map_set_index")
     }
 
+    @Test("Own-key cache (hasOwnProperty, Object.hasOwn, in), Object.is, getPrototypeOf, and Array.isArray match AOT, Node, and GC stress")
+    func ownKeyCacheAndObjectBuiltinsMatchNode() throws {
+        let script = #"""
+            (function () {
+              const out = [];
+              const hasOwn = Object.prototype.hasOwnProperty;
+              class Base { constructor(v) { this.v = v; } m() { return 1; } get g() { return 2; } }
+              class Derived extends Base { constructor(v) { super(v); this.w = v + 1; } n() { return 3; } }
+              const keys = ["a", "b", "v", "w", "m", "n", "g", "toString", "constructor", "missing", "0", "length",
+                "a_very_long_property_name_over_16", "été", "__proto__", "valueOf", ""];
+              function snapshot(o) {
+                const r = [];
+                for (let rep = 0; rep < 3; rep++) {
+                  let s = "";
+                  for (const k of keys) {
+                    let h1, h2, h3;
+                    try { h1 = o.hasOwnProperty ? o.hasOwnProperty(k) : hasOwn.call(o, k); } catch (e) { h1 = "E"; }
+                    try { h2 = Object.hasOwn(o, k); } catch (e) { h2 = "E"; }
+                    try { h3 = k in o; } catch (e) { h3 = "E"; }
+                    s += (h1 === true ? 1 : h1 === false ? 0 : h1) + "" + (h2 === true ? 1 : h2 === false ? 0 : h2) + (h3 === true ? 1 : h3 === false ? 0 : h3) + " ";
+                  }
+                  r.push(s);
+                }
+                return r[0] === r[1] && r[1] === r[2] ? r[0] : "UNSTABLE " + r.join("|");
+              }
+              const plain = { a: 1, b: 2 };
+              out.push("plain " + snapshot(plain));
+              out.push("derived " + snapshot(new Derived(5)));
+              out.push("nullproto " + snapshot(Object.assign(Object.create(null), { a: 1 })));
+              out.push("array " + snapshot([1, 2]));
+              out.push("fn " + snapshot(function a() {}));
+              out.push("str " + snapshot(new String("ab")));
+              const acc = {}; Object.defineProperty(acc, "a", { get() { return 1; }, enumerable: false });
+              out.push("acc " + snapshot(acc));
+              out.push("lit0 " + snapshot({ 0: 1, length: 2, a_very_long_property_name_over_16: 1, "été": 1 }));
+              // Mutations change the answers: add, delete, prototype changes, shared shapes.
+              const p = { };
+              const o = Object.create(p);
+              const seq = [];
+              for (let i = 0; i < 6; i++) {
+                seq.push(("x" in o) ? 1 : 0, hasOwn.call(o, "x") ? 1 : 0, Object.hasOwn(p, "x") ? 1 : 0);
+                if (i === 1) p.x = 1;
+                if (i === 2) o.x = 2;
+                if (i === 3) delete p.x;
+                if (i === 4) { delete o.x; Object.setPrototypeOf(o, { x: 9 }); }
+              }
+              out.push("mut " + seq.join(""));
+              // Same shape, different objects; the cache must not confuse them with other shapes.
+              const objs = [];
+              for (let i = 0; i < 40; i++) { const q = { a: i }; if (i % 3 === 0) q.b = 1; if (i % 5 === 0) delete q.a; objs.push(q); }
+              let sig = "";
+              for (let rep = 0; rep < 3; rep++) for (const q of objs) sig += (q.hasOwnProperty("a") ? 1 : 0) + ("b" in q ? 1 : 0);
+              out.push("shapes " + sig);
+              // Errors and conversions.
+              const errs = [];
+              try { hasOwn.call(null, "a"); errs.push("no"); } catch (e) { errs.push(e.constructor.name); }
+              try { Object.hasOwn(undefined, "a"); errs.push("no"); } catch (e) { errs.push(e.constructor.name); }
+              try { "a" in 5; errs.push("no"); } catch (e) { errs.push(e.constructor.name); }
+              errs.push("abc".hasOwnProperty("length"), "abc".hasOwnProperty(1), hasOwn.call(1, "a"), ({ 1: 2 }).hasOwnProperty(1));
+              errs.push(({ undefined: 1 }).hasOwnProperty(), Object.hasOwn({ a: 1 }, { toString() { return "a"; } }));
+              const sym = Symbol("s"); const so = { [sym]: 1 };
+              errs.push(so.hasOwnProperty(sym), sym in so, Object.hasOwn(so, sym), "x" in new Proxy({ x: 1 }, {}));
+              errs.push(typeof Object.prototype.hasOwnProperty.call(globalThis, "Object"));
+              out.push("errs " + errs.join(","));
+              // Object.is
+              const is = [];
+              const s1 = "ab" + String.fromCharCode(99), s2 = "abc";
+              const vals = [0, -0, NaN, 1, "abc", s1, s2, null, undefined, true, false, plain, {}, 1n, BigInt(1), sym];
+              for (let rep = 0; rep < 2; rep++) {
+                let s = "";
+                for (const x of vals) for (const y of vals) s += Object.is(x, y) ? 1 : 0;
+                is.push(s);
+              }
+              is.push(Object.is(), Object.is(undefined), Object.is(NaN, 0 / 0), Object.is(-0, 0 * -1));
+              out.push("is " + is.join(","));
+              // Object.getPrototypeOf
+              const gp = [];
+              const f = function () {};
+              const withFnProto = Object.setPrototypeOf({}, f);
+              const subjects = [plain, new Derived(1), [], Object.create(null), withFnProto, f, 1, "s", true, new Map()];
+              const protos = [Object.prototype, Derived.prototype, Array.prototype, null, f, Function.prototype, Number.prototype, String.prototype, Boolean.prototype, Map.prototype];
+              for (let rep = 0; rep < 3; rep++) for (let i = 0; i < subjects.length; i++) gp.push(Object.getPrototypeOf(subjects[i]) === protos[i] ? 1 : 0);
+              try { Object.getPrototypeOf(null); gp.push("no"); } catch (e) { gp.push(e.constructor.name); }
+              try { Object.getPrototypeOf(); gp.push("no"); } catch (e) { gp.push(e.constructor.name); }
+              out.push("gp " + gp.join(""));
+              // Array.isArray
+              const ia = [];
+              const iaVals = [[], [1], {}, Array.prototype, new Proxy([], {}), new Uint8Array(2), "abc", 1, null, undefined, f, { length: 0 }, Object.create(Array.prototype)];
+              for (let rep = 0; rep < 3; rep++) for (const v of iaVals) ia.push(Array.isArray(v) ? 1 : 0);
+              ia.push(Array.isArray() ? 1 : 0);
+              out.push("ia " + ia.join(""));
+              // Hot loops so the C paths run many times.
+              let hot = 0;
+              const d = new Derived(2);
+              for (let i = 0; i < 400; i++) {
+                if (hasOwn.call(plain, "b")) hot++;
+                if ("m" in d) hot++;
+                if (!("zz" in d)) hot++;
+                if (Object.is(d, d)) hot++;
+                if (Object.getPrototypeOf(d) === Derived.prototype) hot++;
+                if (Array.isArray(objs)) hot++;
+                if (d.hasOwnProperty("w")) hot++;
+              }
+              out.push("hot " + hot);
+              return out.join(";");
+            })()
+            """#
+        let expected = #"plain 111 111 000 000 000 000 000 001 001 000 000 000 000 000 001 001 000 ;derived 000 000 111 111 001 001 001 001 001 000 000 000 000 000 001 001 000 ;nullproto 111 000 000 000 000 000 000 000 000 000 000 000 000 000 000 000 000 ;array 000 000 000 000 000 000 000 001 001 000 111 111 000 000 001 001 000 ;fn 000 000 000 000 000 000 000 001 001 000 000 111 000 000 001 001 000 ;str 000 000 000 000 000 000 000 001 001 000 111 111 000 000 001 001 000 ;acc 111 000 000 000 000 000 000 001 001 000 000 000 000 000 001 001 000 ;lit0 000 000 000 000 000 000 000 001 001 000 111 111 111 111 001 001 000 ;mut 000000101111110100;shapes 111210211201211111210211201211111210211211121021120121111121021120121111121021121112102112012111112102112012111112102112;errs TypeError,TypeError,TypeError,true,true,false,true,true,true,true,true,true,true,boolean;is 1000000000000000010000000000000000100000000000000001000000000000000011100000000000001110000000000000111000000000000000010000000000000000100000000000000001000000000000000010000000000000000100000000000000001000000000000000011000000000000001100000000000000001,1000000000000000010000000000000000100000000000000001000000000000000011100000000000001110000000000000111000000000000000010000000000000000100000000000000001000000000000000010000000000000000100000000000000001000000000000000011000000000000001100000000000000001,true,true,true,true;gp 111111111111111111111111111111TypeErrorTypeError;ia 1101100000000110110000000011011000000000;hot 2800"#
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "own_key_cache")
+    }
+
+    @Test("Function receiver caches (native fn.call and apply, F.prototype) follow overrides and match AOT, Node, and GC stress")
+    func functionReceiverCachesMatchNode() throws {
+        let script = #"""
+            (function () {
+              const out = [];
+              function protoOf(F) { return F.prototype; }
+              function desc(v) {
+                if (v === undefined) return "u";
+                if (v === null) return "n";
+                if (typeof v === "function") return "f";
+                if (typeof v === "object") return "o" + Object.getOwnPropertyNames(v).length;
+                return typeof v + ":" + String(v);
+              }
+              class K { m() {} }
+              function F() {}
+              function G() {}
+              const arrow = () => 1;
+              const obj = { meth() {} };
+              function* gen() {}
+              async function af() {}
+              const bound = F.bind(null);
+              const subjects = [K, F, G, arrow, obj.meth, gen, af, bound, Array, Map, Math.max, Object, Function, Promise];
+              const seen = [];
+              for (let rep = 0; rep < 4; rep++) {
+                let s = "";
+                for (const f of subjects) s += desc(protoOf(f)) + " ";
+                seen.push(s);
+                if (rep === 1) { G.prototype = { a: 1, b: 2 }; }
+                if (rep === 2) { G.prototype = 5; }
+              }
+              out.push("protos " + seen.join("|"));
+              const kp = K.prototype, fp = F.prototype;
+              let same = 0;
+              for (let i = 0; i < 200; i++) { if (protoOf(K) === kp && protoOf(F) === fp && protoOf(Array) === Array.prototype) same++; }
+              out.push("same " + same);
+              // .call / .apply / .bind on native and closure receivers at one site.
+              const hasOwn = Object.prototype.hasOwnProperty;
+              const slice = Array.prototype.slice;
+              const toStr = Object.prototype.toString;
+              function callIt(fn, self, a, b) { return fn.call(self, a, b); }
+              function applyIt(fn, self, args) { return fn.apply(self, args); }
+              const res = [];
+              for (let rep = 0; rep < 3; rep++) {
+                res.push(callIt(hasOwn, { x: 1 }, "x"), callIt(slice, [1, 2, 3], 1), callIt(toStr, []), callIt(function (a, b) { return a + b + this.k; }, { k: 1 }, 2, 3));
+                res.push(applyIt(Math.max, null, [1, 5, 2]), applyIt(String.prototype.toUpperCase, "ab", []), applyIt(F, null, []));
+              }
+              out.push("calls " + res.map(desc).join(","));
+              // A native function that gets its own `call`, or a custom prototype.
+              const nat = Object.prototype.propertyIsEnumerable;
+              const nat2 = Object.prototype.isPrototypeOf;
+              const r2 = [];
+              for (let rep = 0; rep < 5; rep++) {
+                r2.push(callIt(nat, { y: 1 }, "y"), callIt(nat2, Object.prototype, {}));
+                if (rep === 1) nat.call = function () { return "own"; };
+                if (rep === 2) Object.setPrototypeOf(nat2, { call() { return "custom"; } });
+                if (rep === 3) { delete nat.call; }
+              }
+              out.push("override " + r2.map(desc).join(","));
+              // Function.prototype.call replaced and restored.
+              const origCall = Function.prototype.call;
+              const r3 = [];
+              for (let rep = 0; rep < 4; rep++) {
+                r3.push(callIt(hasOwn, { z: 1 }, "z"));
+                if (rep === 1) Function.prototype.call = function () { return "patched"; };
+                if (rep === 2) Function.prototype.call = origCall;
+              }
+              out.push("patched " + r3.map(desc).join(","));
+              // Accessor on Function.prototype for a new name.
+              Object.defineProperty(Function.prototype, "zzq", { get() { return "getter:" + typeof this; }, configurable: true });
+              const r4 = [];
+              for (let rep = 0; rep < 3; rep++) r4.push(hasOwn.zzq, F.zzq, Math.min.zzq);
+              delete Function.prototype.zzq;
+              r4.push(hasOwn.zzq);
+              out.push("acc " + r4.map(desc).join(","));
+              // Hot loop.
+              let hot = 0;
+              const o = { b: 1 };
+              for (let i = 0; i < 400; i++) {
+                if (hasOwn.call(o, "b")) hot++;
+                if (toStr.call(o) === "[object Object]") hot++;
+                if (K.prototype === kp) hot++;
+                if (Object.getPrototypeOf(new K()) === K.prototype) hot++;
+              }
+              out.push("hot " + hot);
+              return out.join(";");
+            })()
+            """#
+        let expected = #"protos o2 o1 o1 u u o0 u u o40 o13 u o12 f o4 |o2 o1 o1 u u o0 u u o40 o13 u o12 f o4 |o2 o1 o2 u u o0 u u o40 o13 u o12 f o4 |o2 o1 number:5 u u o0 u u o40 o13 u o12 f o4 ;same 200;calls boolean:true,o3,string:[object Array],number:6,number:5,string:AB,u,boolean:true,o3,string:[object Array],number:6,number:5,string:AB,u,boolean:true,o3,string:[object Array],number:6,number:5,string:AB,u;override boolean:true,boolean:true,boolean:true,boolean:true,string:own,boolean:true,string:own,string:custom,boolean:true,string:custom;patched boolean:true,boolean:true,string:patched,boolean:true;acc string:getter:function,string:getter:function,string:getter:function,string:getter:function,string:getter:function,string:getter:function,string:getter:function,string:getter:function,string:getter:function,u;hot 1600"#
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "fn_receiver_pics")
+    }
+
+    @Test("Array slice, concat, from, and includes fast paths follow species, holes, and iterator changes and match AOT, Node, and GC stress")
+    func arrayCopyBuiltinsMatchNode() throws {
+        let script = #"""
+            (function () {
+              const out = [];
+              function show(a) {
+                if (!Array.isArray(a)) return typeof a + ":" + String(a);
+                let s = "[";
+                for (let i = 0; i < a.length; i++) {
+                  if (!(i in a)) { s += "_,"; continue; }
+                  const v = a[i];
+                  s += (Object.is(v, -0) ? "-0" : typeof v === "string" ? JSON.stringify(v) : Array.isArray(v) ? "arr" : typeof v === "function" ? "fn" : String(v)) + ",";
+                }
+                return s + "]" + (Object.getPrototypeOf(a) === Array.prototype ? "" : "!proto");
+              }
+              const ints = [1, 2, 3, 4, 5];
+              const dbls = [1.5, -0, NaN, 2.25, 1e300];
+              const mixed = [1, "a", null, undefined, true, { k: 1 }, 2.5, -0];
+              const holey = [1, , 3];
+              const empty = [];
+              const sets = [ints, dbls, mixed, holey, empty];
+              const bounds = [[], [1], [-2], [1, 3], [3, 1], [-10, 10], [0, -1], [NaN], [Infinity], [-Infinity, 2], [undefined, 2], [1.7, 3.2], [2, undefined]];
+              for (let rep = 0; rep < 3; rep++) {
+                const r = [];
+                for (const a of sets) for (const b of bounds) r.push(show(a.slice(...b)));
+                out.push("slice" + rep + " " + r.join(" "));
+              }
+              for (let rep = 0; rep < 3; rep++) {
+                const r = [];
+                r.push(show(ints.concat()), show(ints.concat(dbls)), show(dbls.concat(dbls)), show(dbls.concat(1, 2)), show(dbls.concat("x")));
+                r.push(show(ints.concat([6], 7, "s", null, undefined, true)), show(empty.concat(empty, [], 1)), show(ints.concat(holey)), show(holey.concat(1)));
+                r.push(show(mixed.concat(dbls)), show(dbls.concat(1.5, 2 ** 40)), show(ints.concat(Symbol.iterator === Symbol.iterator ? [Symbol.iterator.description] : 0)));
+                r.push(show(ints.concat({ length: 1, 0: 9 })), show(ints.concat(function () {})), show(ints.concat(10n)));
+                out.push("concat" + rep + " " + r.join(" "));
+              }
+              for (let rep = 0; rep < 3; rep++) {
+                const r = [];
+                for (const a of sets) r.push(show(Array.from(a)));
+                r.push(show(Array.from(ints, (x) => x * 2)), show(Array.from("abc")), show(Array.from({ length: 2 })), show(Array.from(new Set([1, 1, 2]))));
+                out.push("from" + rep + " " + r.join(" "));
+              }
+              for (let rep = 0; rep < 3; rep++) {
+                const r = [];
+                const probes = [1, 2.25, NaN, -0, 0, "a", "b", null, undefined, true, false, 1e300, "1"];
+                for (const a of [ints, dbls, mixed, holey, empty, ["abc", "a" + "bc"]]) r.push(probes.map((p) => (a.includes(p) ? 1 : 0)).join(""));
+                r.push(ints.includes(3, 3) ? 1 : 0, ints.includes(1, -5) ? 1 : 0, [10n].includes(10n) ? 1 : 0, ["ab" + "c"].includes("abc") ? 1 : 0);
+                out.push("includes" + rep + " " + r.join(" "));
+              }
+              // Subclasses, species, and isConcatSpreadable change the results.
+              class MyArr extends Array {}
+              const my = MyArr.from([1, 2, 3]);
+              out.push("sub " + show(my.slice(1)) + " " + (my.slice(1) instanceof MyArr) + " " + (my.concat([4]) instanceof MyArr) + " " + show(MyArr.from(ints)) + " " + (MyArr.from(ints) instanceof MyArr));
+              const sp = [1, 2];
+              const notSpread = [7, 8]; notSpread[Symbol.isConcatSpreadable] = false;
+              const objSpread = { length: 2, 0: "x", 1: "y", [Symbol.isConcatSpreadable]: true };
+              out.push("spread " + show(sp.concat(notSpread)) + " " + show(sp.concat(objSpread)));
+              const seq = [];
+              for (let rep = 0; rep < 6; rep++) {
+                const a = [1, 2, 3];
+                const s1 = a.slice(1), c1 = a.concat([9]);
+                seq.push(show(s1) + (s1.constructor === Array ? "A" : "X") + show(c1) + (c1.tag || ""));
+                if (rep === 1) Array.prototype[Symbol.isConcatSpreadable] = false;
+                if (rep === 2) delete Array.prototype[Symbol.isConcatSpreadable];
+                if (rep === 3) { a.constructor; Array.prototype.constructor = function Fake(n) { const r = new Array(n); r.tag = "fake"; return r; }; Array.prototype.constructor[Symbol.species] = Array.prototype.constructor; }
+                if (rep === 4) Array.prototype.constructor = Array;
+              }
+              out.push("species " + seq.join(" "));
+              const seq2 = [];
+              const desc = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+              for (let rep = 0; rep < 4; rep++) {
+                seq2.push(show([1, 2].slice(0)) + ([1, 2].slice(0).tag || "") + ([1].concat(2).tag || ""));
+                if (rep === 1) Object.defineProperty(Array, Symbol.species, { get() { return function S(n) { const r = []; r.tag = "S" + n; return r; }; }, configurable: true });
+                if (rep === 2) Object.defineProperty(Array, Symbol.species, desc);
+              }
+              out.push("species2 " + seq2.join(" "));
+              const seq3 = [];
+              for (let rep = 0; rep < 4; rep++) {
+                seq3.push(show([1, , 3].slice(0)) + show([1, , 3].concat([4])) + show(Array.from([1, , 3])) + ([1, , 3].includes(undefined) ? "I" : "i"));
+                if (rep === 1) Array.prototype[1] = "proto";
+                if (rep === 2) delete Array.prototype[1];
+              }
+              out.push("holes " + seq3.join(" "));
+              const seq4 = [];
+              const origIter = Array.prototype[Symbol.iterator];
+              for (let rep = 0; rep < 4; rep++) {
+                seq4.push(show(Array.from([1, 2])));
+                if (rep === 1) Array.prototype[Symbol.iterator] = function* () { yield "it"; };
+                if (rep === 2) Array.prototype[Symbol.iterator] = origIter;
+              }
+              out.push("iter " + seq4.join(" "));
+              // Large and hot.
+              const big = []; for (let i = 0; i < 600; i++) big.push(i % 7 === 0 ? i + 0.5 : i);
+              let hot = 0;
+              for (let i = 0; i < 300; i++) {
+                hot += big.slice(i, i + 3).length + ints.concat([i]).length + Array.from(ints).length + (big.includes(i) ? 1 : 0);
+              }
+              const bigCopy = big.slice();
+              out.push("hot " + hot + " " + bigCopy.length + " " + bigCopy[7] + " " + big.concat(big).length + " " + Array.from(big)[599]);
+              return out.join(";");
+            })()
+            """#
+        let expected = #"slice0 [1,2,3,4,5,] [2,3,4,5,] [4,5,] [2,3,] [] [1,2,3,4,5,] [1,2,3,4,] [1,2,3,4,5,] [] [1,2,] [1,2,] [2,3,] [3,4,5,] [1.5,-0,NaN,2.25,1e+300,] [-0,NaN,2.25,1e+300,] [2.25,1e+300,] [-0,NaN,] [] [1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,] [1.5,-0,NaN,2.25,1e+300,] [] [1.5,-0,] [1.5,-0,] [-0,NaN,] [NaN,2.25,1e+300,] [1,"a",null,undefined,true,[object Object],2.5,-0,] ["a",null,undefined,true,[object Object],2.5,-0,] [2.5,-0,] ["a",null,] [] [1,"a",null,undefined,true,[object Object],2.5,-0,] [1,"a",null,undefined,true,[object Object],2.5,] [1,"a",null,undefined,true,[object Object],2.5,-0,] [] [1,"a",] [1,"a",] ["a",null,] [null,undefined,true,[object Object],2.5,-0,] [1,_,3,] [_,3,] [_,3,] [_,3,] [] [1,_,3,] [1,_,] [1,_,3,] [] [1,_,] [1,_,] [_,3,] [3,] [] [] [] [] [] [] [] [] [] [] [] [] [];slice1 [1,2,3,4,5,] [2,3,4,5,] [4,5,] [2,3,] [] [1,2,3,4,5,] [1,2,3,4,] [1,2,3,4,5,] [] [1,2,] [1,2,] [2,3,] [3,4,5,] [1.5,-0,NaN,2.25,1e+300,] [-0,NaN,2.25,1e+300,] [2.25,1e+300,] [-0,NaN,] [] [1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,] [1.5,-0,NaN,2.25,1e+300,] [] [1.5,-0,] [1.5,-0,] [-0,NaN,] [NaN,2.25,1e+300,] [1,"a",null,undefined,true,[object Object],2.5,-0,] ["a",null,undefined,true,[object Object],2.5,-0,] [2.5,-0,] ["a",null,] [] [1,"a",null,undefined,true,[object Object],2.5,-0,] [1,"a",null,undefined,true,[object Object],2.5,] [1,"a",null,undefined,true,[object Object],2.5,-0,] [] [1,"a",] [1,"a",] ["a",null,] [null,undefined,true,[object Object],2.5,-0,] [1,_,3,] [_,3,] [_,3,] [_,3,] [] [1,_,3,] [1,_,] [1,_,3,] [] [1,_,] [1,_,] [_,3,] [3,] [] [] [] [] [] [] [] [] [] [] [] [] [];slice2 [1,2,3,4,5,] [2,3,4,5,] [4,5,] [2,3,] [] [1,2,3,4,5,] [1,2,3,4,] [1,2,3,4,5,] [] [1,2,] [1,2,] [2,3,] [3,4,5,] [1.5,-0,NaN,2.25,1e+300,] [-0,NaN,2.25,1e+300,] [2.25,1e+300,] [-0,NaN,] [] [1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,] [1.5,-0,NaN,2.25,1e+300,] [] [1.5,-0,] [1.5,-0,] [-0,NaN,] [NaN,2.25,1e+300,] [1,"a",null,undefined,true,[object Object],2.5,-0,] ["a",null,undefined,true,[object Object],2.5,-0,] [2.5,-0,] ["a",null,] [] [1,"a",null,undefined,true,[object Object],2.5,-0,] [1,"a",null,undefined,true,[object Object],2.5,] [1,"a",null,undefined,true,[object Object],2.5,-0,] [] [1,"a",] [1,"a",] ["a",null,] [null,undefined,true,[object Object],2.5,-0,] [1,_,3,] [_,3,] [_,3,] [_,3,] [] [1,_,3,] [1,_,] [1,_,3,] [] [1,_,] [1,_,] [_,3,] [3,] [] [] [] [] [] [] [] [] [] [] [] [] [];concat0 [1,2,3,4,5,] [1,2,3,4,5,1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,1e+300,1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,1e+300,1,2,] [1.5,-0,NaN,2.25,1e+300,"x",] [1,2,3,4,5,6,7,"s",null,undefined,true,] [1,] [1,2,3,4,5,1,_,3,] [1,_,3,1,] [1,"a",null,undefined,true,[object Object],2.5,-0,1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,1e+300,1.5,1099511627776,] [1,2,3,4,5,"Symbol.iterator",] [1,2,3,4,5,[object Object],] [1,2,3,4,5,fn,] [1,2,3,4,5,10,];concat1 [1,2,3,4,5,] [1,2,3,4,5,1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,1e+300,1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,1e+300,1,2,] [1.5,-0,NaN,2.25,1e+300,"x",] [1,2,3,4,5,6,7,"s",null,undefined,true,] [1,] [1,2,3,4,5,1,_,3,] [1,_,3,1,] [1,"a",null,undefined,true,[object Object],2.5,-0,1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,1e+300,1.5,1099511627776,] [1,2,3,4,5,"Symbol.iterator",] [1,2,3,4,5,[object Object],] [1,2,3,4,5,fn,] [1,2,3,4,5,10,];concat2 [1,2,3,4,5,] [1,2,3,4,5,1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,1e+300,1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,1e+300,1,2,] [1.5,-0,NaN,2.25,1e+300,"x",] [1,2,3,4,5,6,7,"s",null,undefined,true,] [1,] [1,2,3,4,5,1,_,3,] [1,_,3,1,] [1,"a",null,undefined,true,[object Object],2.5,-0,1.5,-0,NaN,2.25,1e+300,] [1.5,-0,NaN,2.25,1e+300,1.5,1099511627776,] [1,2,3,4,5,"Symbol.iterator",] [1,2,3,4,5,[object Object],] [1,2,3,4,5,fn,] [1,2,3,4,5,10,];from0 [1,2,3,4,5,] [1.5,-0,NaN,2.25,1e+300,] [1,"a",null,undefined,true,[object Object],2.5,-0,] [1,undefined,3,] [] [2,4,6,8,10,] ["a","b","c",] [undefined,undefined,] [1,2,];from1 [1,2,3,4,5,] [1.5,-0,NaN,2.25,1e+300,] [1,"a",null,undefined,true,[object Object],2.5,-0,] [1,undefined,3,] [] [2,4,6,8,10,] ["a","b","c",] [undefined,undefined,] [1,2,];from2 [1,2,3,4,5,] [1.5,-0,NaN,2.25,1e+300,] [1,"a",null,undefined,true,[object Object],2.5,-0,] [1,undefined,3,] [] [2,4,6,8,10,] ["a","b","c",] [undefined,undefined,] [1,2,];includes0 1000000000000 0111100000010 1001110111000 1000000010000 0000000000000 0000000000000 0 1 1 1;includes1 1000000000000 0111100000010 1001110111000 1000000010000 0000000000000 0000000000000 0 1 1 1;includes2 1000000000000 0111100000010 1001110111000 1000000010000 0000000000000 0000000000000 0 1 1 1;sub [2,3,]!proto true true [1,2,3,4,5,]!proto true;spread [1,2,arr,] [1,2,"x","y",];species [2,3,]A[1,2,3,9,] [2,3,]A[1,2,3,9,] [2,3,]A[arr,arr,] [2,3,]A[1,2,3,9,] [2,3,]X[1,2,3,9,]fake [2,3,]A[1,2,3,9,];species2 [1,2,] [1,2,] [1,2,]S2S0 [1,2,];holes [1,_,3,][1,_,3,4,][1,undefined,3,]I [1,_,3,][1,_,3,4,][1,undefined,3,]I [1,"proto",3,][1,"proto",3,4,][1,"proto",3,]i [1,_,3,][1,_,3,4,][1,undefined,3,]I;iter [1,2,] [1,2,] ["it",] [1,2,];hot 4457 600 7.5 1200 599"#
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "array_copy_builtins")
+    }
+
+    @Test("Object.defineProperty plain descriptor reads keep spec order and redefinition rules and match AOT, Node, and GC stress")
+    func definePropertyDescriptorsMatchNode() throws {
+        let script = #"""
+            (function () {
+              const out = [];
+              function d(o, k) {
+                const x = Object.getOwnPropertyDescriptor(o, k);
+                if (!x) return "none";
+                return ("value" in x ? "v=" + String(x.value) : "g=" + typeof x.get + ",s=" + typeof x.set) + (x.writable ? "W" : "") + (x.enumerable ? "E" : "") + (x.configurable ? "C" : "");
+              }
+              function tryDef(o, k, desc) {
+                try { Object.defineProperty(o, k, desc); return d(o, k); } catch (e) { return e.constructor.name; }
+              }
+              const descs = [
+                { value: 1, enumerable: true, writable: true, configurable: true },
+                { value: 2 },
+                { enumerable: true },
+                { get() { return 3; }, configurable: true },
+                { set(v) {}, enumerable: 0 },
+                { get: undefined, set: undefined },
+                { value: 4, get() { return 1; } },
+                { get: 5 },
+                { set: "x" },
+                { writable: 1, value: "s", enumerable: "", configurable: null },
+                Object.assign(Object.create({ value: "inherited", enumerable: true }), { configurable: true }),
+                Object.assign(Object.create(null), { value: "nullproto", writable: true }),
+                (() => { const q = { configurable: true }; Object.defineProperty(q, "value", { get() { return "viaGetter"; }, enumerable: true }); return q; })(),
+                new (class D { constructor() { this.value = "cls"; this.enumerable = true; } })(),
+                [],
+              ];
+              for (let rep = 0; rep < 3; rep++) {
+                const r = [];
+                for (const ds of descs) r.push(tryDef({}, "x", ds));
+                out.push("fresh" + rep + " " + r.join(" "));
+              }
+              // Redefinition rules.
+              const r2 = [];
+              for (let rep = 0; rep < 2; rep++) {
+                const o = {};
+                r2.push(tryDef(o, "a", { value: 1 }), tryDef(o, "a", { value: 1 }), tryDef(o, "a", { value: 2 }), tryDef(o, "a", { enumerable: true }));
+                const p = { a: 1 };
+                r2.push(tryDef(p, "a", { value: 5 }), tryDef(p, "a", { get() { return 6; } }), tryDef(p, "a", { value: 7, writable: false, configurable: false }), tryDef(p, "a", { value: 8 }));
+                const ne = Object.preventExtensions({ b: 1 });
+                r2.push(tryDef(ne, "c", { value: 1 }), tryDef(ne, "b", { value: 2 }));
+                const arr = [1, 2, 3];
+                r2.push(tryDef(arr, "length", { value: 1 }), String(arr), tryDef(arr, "5", { value: 9, enumerable: true }), arr.length, tryDef(arr, "foo", { value: "bar" }));
+                const fn = function f() {};
+                r2.push(tryDef(fn, "prototype", { value: 1 }), tryDef(fn, "q", { value: 1, enumerable: true }));
+              }
+              out.push("redef " + r2.join(" "));
+              // Object.prototype gets a descriptor field: inherited fields must be read.
+              const r3 = [];
+              for (let rep = 0; rep < 4; rep++) {
+                r3.push(tryDef({}, "z", { value: rep }));
+                if (rep === 1) Object.prototype.enumerable = true;
+                if (rep === 2) delete Object.prototype.enumerable;
+              }
+              out.push("protoField " + r3.join(" "));
+              // Getter order on the descriptor (spec order: enumerable, configurable, value, writable, get, set).
+              const order = [];
+              const traced = {};
+              for (const k of ["set", "get", "writable", "value", "configurable", "enumerable"]) {
+                Object.defineProperty(traced, k, { get() { order.push(k); return k === "get" || k === "set" ? undefined : true; }, enumerable: true });
+              }
+              out.push("order " + tryDef({}, "t", traced) + " " + order.join(","));
+              // Other entry points.
+              const r4 = [];
+              r4.push(Reflect.defineProperty(Object.freeze({}), "a", { value: 1 }), Reflect.defineProperty({}, "a", { value: 1 }));
+              const dp = Object.defineProperties({}, { a: { value: 1, enumerable: true }, b: { get() { return 2; } } });
+              r4.push(d(dp, "a"), d(dp, "b"), JSON.stringify(dp));
+              const oc = Object.create({ base: 1 }, { own: { value: 3, writable: true } });
+              r4.push(d(oc, "own"), oc.base);
+              out.push("others " + r4.join(" "));
+              // Hot loop like Babel's _defineProperty.
+              let s = 0;
+              for (let i = 0; i < 400; i++) {
+                const o = {};
+                Object.defineProperty(o, "x", { value: i, enumerable: true, writable: true, configurable: true });
+                Object.defineProperty(o, "y", { value: 1 });
+                s += o.x + o.y + Object.keys(o).length;
+              }
+              out.push("hot " + s);
+              return out.join(";");
+            })()
+            """#
+        let expected = #"fresh0 v=1WEC v=2 v=undefinedE g=function,s=undefinedC g=undefined,s=function g=undefined,s=undefined TypeError TypeError TypeError v=sW v=inheritedEC v=nullprotoW v=viaGetterC v=clsE v=undefined;fresh1 v=1WEC v=2 v=undefinedE g=function,s=undefinedC g=undefined,s=function g=undefined,s=undefined TypeError TypeError TypeError v=sW v=inheritedEC v=nullprotoW v=viaGetterC v=clsE v=undefined;fresh2 v=1WEC v=2 v=undefinedE g=function,s=undefinedC g=undefined,s=function g=undefined,s=undefined TypeError TypeError TypeError v=sW v=inheritedEC v=nullprotoW v=viaGetterC v=clsE v=undefined;redef v=1 v=1 TypeError TypeError v=5WEC g=function,s=undefinedEC v=7E TypeError TypeError v=2WEC v=1W 1 v=9E 6 v=bar v=1W v=1E v=1 v=1 TypeError TypeError v=5WEC g=function,s=undefinedEC v=7E TypeError TypeError v=2WEC v=1W 1 v=9E 6 v=bar v=1W v=1E;protoField v=0 v=1 v=2E v=3;order TypeError enumerable,configurable,value,writable,get,set;others false true v=1E g=function,s=undefined {"a":1} v=3W 1;hot 80600"#
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "define_property_desc")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

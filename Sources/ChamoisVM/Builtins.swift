@@ -1090,6 +1090,7 @@ extension JSVM {
             guard let a0 = args.first else { return .bool(false) }
             return .bool(try vm.isArrayThrowing(a0))
         }, name: "isArray", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrCtor, atomId: internAtom("isArray")), CH_NATIVE_FAST_ARRAY_IS_ARRAY)
         let arrSpeciesGetter = try registerNativeFunction({ _, thisVal, _ in
             thisVal
         }, name: "get [Symbol.species]", length: 0)
@@ -1558,6 +1559,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         }, name: "slice", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("slice")), CH_NATIVE_FAST_ARRAY_SLICE)
         try defineBuiltin(arrProtoVal, name: "indexOf", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
@@ -1644,6 +1646,7 @@ extension JSVM {
             }
             return .bool(false)
         }, name: "includes", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("includes")), CH_NATIVE_FAST_ARRAY_INCLUDES)
         try defineBuiltin(arrProtoVal, name: "concat", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
@@ -1712,6 +1715,7 @@ extension JSVM {
             try vm.setProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom("length"), value: .number(Double(outLen)), strict: true)
             return vm.tempRoot(at: outIdx)
         }, name: "concat", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("concat")), CH_NATIVE_FAST_ARRAY_CONCAT)
         try defineBuiltin(arrProtoVal, name: "reverse", value: try registerNativeFunction({ vm, thisVal, _ in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
@@ -2458,6 +2462,7 @@ extension JSVM {
             }
             return .bool(vm.hasOwnProperty(obj, key: key))
         }, name: "hasOwnProperty", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objProtoVal, atomId: internAtom("hasOwnProperty")), CH_NATIVE_FAST_HAS_OWN_PROPERTY)
         try defineBuiltin(objProtoVal, name: "propertyIsEnumerable", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -2723,6 +2728,7 @@ extension JSVM {
             }
             return try vm.getPrototypeOfThrowing(arg)
         }, name: "getPrototypeOf", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("getPrototypeOf")), CH_NATIVE_FAST_GET_PROTOTYPE_OF)
         try defineBuiltin(objCtor, name: "setPrototypeOf", value: try registerNativeFunction({ vm, _, args in
             let objArg = args.count > 0 ? args[0] : .undefined
             let protoArg = args.count > 1 ? args[1] : .undefined
@@ -2770,6 +2776,7 @@ extension JSVM {
             let b = args.count > 1 ? args[1] : .undefined
             return .bool(vm.sameValue(a, b))
         }, name: "is", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("is")), CH_NATIVE_FAST_OBJECT_IS)
         try defineBuiltin(objCtor, name: "assign", value: try registerNativeFunction({ vm, _, args in
             guard let targetArg = args.first else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -2873,6 +2880,7 @@ extension JSVM {
             let key = try vm.toPropertyKey(args[0])
             return .bool(try vm.hasPropertyInThrowing(vm.tempRoot(at: mark), key: key))
         })
+        setNativeFastKind(getGlobal("__ch_in"), CH_NATIVE_FAST_IN)
         try setGlobal("__ch_typeof_global", try registerNativeFunction { vm, _, args in
             guard let first = args.first, let name = vm.readString(first) else {
                 return JSValue(raw: vm.statePtr.pointee.typeofUndefined)

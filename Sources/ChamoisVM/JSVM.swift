@@ -266,6 +266,7 @@ public final class JSVM: GCRootVisitor {
     /// ChVmState.asciiCharStrings: the one-character strings for code units 0 ..< 128 (old gen,
     /// rooted in visitRoots), or 0 before they exist.
     private let asciiCharStringsBuf: UnsafeMutablePointer<UInt64>
+    private let ownKeyCacheBuf: UnsafeMutablePointer<ChOwnKeyEntry>
     var weakObjectSlots: ContiguousArray<WeakObjectSlot> = []
     var freeWeakObjectSlots: ContiguousArray<UInt32> = []
     var activeWeakObjectCount: Int = 0 {
@@ -389,6 +390,11 @@ public final class JSVM: GCRootVisitor {
     /// The last other shape seen by collectionIdOf with its collection-id slot (shapes never change),
     /// or shape .max. Map objects built by `new Map` and subclass instances have such shapes.
     var collectionSlotCache: (shape: UInt32, slot: UInt16) = (.max, 0)
+    struct DescriptorFieldAtoms {
+        var enumerable: UInt32, configurable: UInt32, value: UInt32, writable: UInt32, get: UInt32, set: UInt32
+        var protoClean: Bool
+    }
+    var descriptorFieldAtomsCache: DescriptorFieldAtoms?
     var externalMemoryPressureBytes: Int = 0
     /// Lazy expando objects for `CH_CELL_ARRAY` cells with custom properties, accessors, or sparse huge indices.
     /// Keyed by `arrayPtr.raw`, GC-traced as ephemerons and pruned/re-keyed on GC compaction.
@@ -459,6 +465,8 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     func setNativeFnCustomProto(_ fnId: UInt32, _ value: JSValue) {
         nativeFnCustomProto[fnId] = value
+        // CH_PIC_NATIVE_PROTO_INLINE entries assume that the function's prototype is functionProto.
+        invalidatePICs()
         if value.isHeapPtr, let ptr = value.asPtr, !ptr.isNull, heap.isInNursery(ptr.raw) {
             nurseryNativeFnProtoKeys.append(fnId)
         }
@@ -550,6 +558,8 @@ public final class JSVM: GCRootVisitor {
         self.jsiHostFnCtxBuf.initialize(repeating: nil, count: jsiHostFnCtxCap)
         self.asciiCharStringsBuf = UnsafeMutablePointer<UInt64>.allocate(capacity: 128)
         self.asciiCharStringsBuf.initialize(repeating: 0, count: 128)
+        self.ownKeyCacheBuf = UnsafeMutablePointer<ChOwnKeyEntry>.allocate(capacity: Int(CH_OWNKEY_CACHE_SIZE))
+        self.ownKeyCacheBuf.initialize(repeating: ChOwnKeyEntry(), count: Int(CH_OWNKEY_CACHE_SIZE))
         self.jsiHostObjCtxBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: jsiHostObjCtxCap)
         self.jsiHostObjCtxBuf.initialize(repeating: nil, count: jsiHostObjCtxCap)
         self.fastGetterBuf = UnsafeMutablePointer<ChFastGetterFn?>.allocate(capacity: fastGetterCap)
@@ -740,6 +750,7 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             self.statePtr.pointee.asciiCharStrings = self.asciiCharStringsBuf
+            self.statePtr.pointee.ownKeyCache = self.ownKeyCacheBuf
             try installBuiltins()
             if !self.arrayProto.isNull && !self.objectProto.isNull {
                 self.statePtr.pointee.pristineArrayProtoShape = self.heap.rawPtr(self.arrayProto).load(as: ChCellHeader.self).extra
@@ -749,6 +760,7 @@ public final class JSVM: GCRootVisitor {
                 if let iterSlot = self.shapes.lookupSlot(shapeId: apHdr.extra, atomId: self.internAtom(JSVM.symIterator)) {
                     self.statePtr.pointee.pristineArrayProtoIterSlot = UInt32(iterSlot)
                 }
+                self.recordPristineArraySpecies(arrayProtoShape: apHdr.extra)
             }
             var resShape = self.shapes.transitionAdd(from: self.shapes.rootShapeId, atomId: self.internAtom("value")).nextShape
             resShape = self.shapes.transitionAdd(from: resShape, atomId: self.internAtom("done")).nextShape
@@ -805,6 +817,7 @@ public final class JSVM: GCRootVisitor {
         jsiHostFnCtxBuf.deallocate()
         jsiHostObjCtxBuf.deallocate()
         asciiCharStringsBuf.deallocate()
+        ownKeyCacheBuf.deallocate()
         fastGetterBuf.deallocate()
         fastSetterBuf.deallocate()
         funcMetaPtr.deallocate()
@@ -3793,6 +3806,9 @@ public final class JSVM: GCRootVisitor {
                 if cl.env == 0 && cl.pad != 0 && hasOwnProperty(.object(HeapPtr32(unchecked: cl.pad)), key: "prototype") {
                     return try getPropertyThrowing(.object(HeapPtr32(unchecked: cl.pad)), atomId: atomId)
                 }
+                if let ic, (cl.header.flags & UInt8(CH_FLAG_NON_CTOR)) == 0 {
+                    recordPIC(ic: ic, shapeId: UInt32.max, kind: CH_PIC_CLOSURE_PROTOTYPE, slot: 0, aux: 0)
+                }
                 let protoPtr = try ensureClosurePrototype(objVal)
                 let pk = UInt32(heap.rawPtr(protoPtr).load(as: ChCellHeader.self).kind)
                 return pk == CH_CELL_CLOSURE ? .closure(protoPtr) : .object(protoPtr)
@@ -3968,6 +3984,9 @@ public final class JSVM: GCRootVisitor {
             let nf = raw.load(as: ChNativeFnCell.self)
             let propName = atomName(atomId)
             if propName == "prototype" && nf.proto != 0 {
+                if let ic {
+                    recordPIC(ic: ic, shapeId: UInt32.max - 1, kind: CH_PIC_NATIVE_PROTOTYPE, slot: 0, aux: 0)
+                }
                 return .object(HeapPtr32(unchecked: nf.proto))
             }
             let nfProtoPtr: HeapPtr32 = {
@@ -4003,6 +4022,9 @@ public final class JSVM: GCRootVisitor {
                 if propName == "length" {
                     return .number(Double(nativeFnMeta[nfId].length))
                 }
+            }
+            if let ic, nfProtoPtr == functionProto, nativeFnCustomProto[nf.header.extra] == nil, JSVM.closurePICAllowed(propName) {
+                recordNativeProtoPIC(ic: ic, fnId: nf.header.extra, atomId: atomId)
             }
             return try lookupProtoProperty(receiver: objVal, proto: nfProtoPtr, atomId: atomId, receiverShape: nil, ic: nil)
 
@@ -4108,7 +4130,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     @inline(__always)
-    private func asAccessorCell(_ val: JSValue) -> ChAccessorCell? {
+    func asAccessorCell(_ val: JSValue) -> ChAccessorCell? {
         guard val.isObject, let p = val.asPtr, !p.isNull else { return nil }
         let raw = heap.rawPtr(p)
         let hdr = raw.load(as: ChCellHeader.self)
@@ -6016,7 +6038,11 @@ public final class JSVM: GCRootVisitor {
         case CH_CELL_OBJECT:
             if key.hasPrefix(JSVM.internalPrefix) { return nil }
             let atom = internAtom(key)
-            guard shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) != nil else { return nil }
+            guard shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) != nil else {
+                recordOwnKey(shapeId: hdr.extra, key: key, present: false)
+                return nil
+            }
+            recordOwnKey(shapeId: hdr.extra, key: key, present: true)
             return shapes.attrs(of: hdr.extra, atomId: atom)
         case CH_CELL_ARRAY:
             if key == "length" {
@@ -6173,6 +6199,15 @@ public final class JSVM: GCRootVisitor {
                         return
                     }
                     if entries[i].shapeId == shapeId {
+                        // NATIVE_PROTO entries share the holder shape but differ by native function id,
+                        // and other kinds may use the same holder shape, so only an exact repeat replaces one.
+                        if kind == CH_PIC_NATIVE_PROTO_INLINE || curKind == CH_PIC_NATIVE_PROTO_INLINE {
+                            if curKind == kind && entries[i].aux == aux {
+                                entries[i] = entry
+                                return
+                            }
+                            continue
+                        }
                         let curProtoKeyed = (curKind == CH_PIC_PROTO_INLINE || curKind == CH_PIC_PROTO_ACCESSOR)
                         if !isProtoKeyed || !curProtoKeyed || entries[i].aux == aux {
                             entries[i] = entry
@@ -6186,8 +6221,31 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
-    /// Tags a builtin native function with a `CH_NATIVE_FAST_*` kind (`ChNativeFnCell` header.aux), so
-    /// the interpreter runs its C version (`ch_interp_call_builtin`) for arguments that need no conversion.
+    /// Fills the ChVmState array species fields (see DispatchABI.h) from the builtins as installed,
+    /// or leaves the slots at UINT32_MAX when they do not have the expected form.
+    private func recordPristineArraySpecies(arrayProtoShape: UInt32) {
+        let st = statePtr
+        st.pointee.pristineArrayProtoCtorSlot = UInt32.max
+        st.pointee.pristineArrayCtorSpeciesSlot = UInt32.max
+        let arrCtor = getGlobal("Array")
+        guard arrCtor.isObject, let ctorPtr = arrCtor.asPtr, !ctorPtr.isNull else { return }
+        let nf = heap.rawPtr(ctorPtr).load(as: ChNativeFnCell.self)
+        guard UInt32(nf.header.kind) == CH_CELL_NATIVE_FN, nf.hostId != 0,
+              let ctorSlot = shapes.lookupSlot(shapeId: arrayProtoShape, atomId: internAtom("constructor")),
+              getProperty(.object(arrayProto), atomId: internAtom("constructor")) == arrCtor else { return }
+        let propsHdr = heap.rawPtr(HeapPtr32(unchecked: nf.hostId)).load(as: ChCellHeader.self)
+        let speciesAtom = internAtom("\(JSVM.symPrefix)species")
+        guard UInt32(propsHdr.kind) == CH_CELL_OBJECT,
+              let speciesSlot = shapes.lookupSlot(shapeId: propsHdr.extra, atomId: speciesAtom),
+              let acc = lookupOwnAccessor(HeapPtr32(unchecked: nf.hostId), atomId: speciesAtom),
+              acc.getterFnId != CH_NO_ACCESSOR_FN else { return }
+        st.pointee.arrayCtorNativeId = nf.header.extra
+        st.pointee.pristineArrayCtorPropsShape = propsHdr.extra
+        st.pointee.arraySpeciesGetterId = acc.getterFnId
+        st.pointee.pristineArrayProtoCtorSlot = UInt32(ctorSlot)
+        st.pointee.pristineArrayCtorSpeciesSlot = UInt32(speciesSlot)
+    }
+
     /// The cached one-character string for an ASCII code unit (ChVmState.asciiCharStrings), or nil.
     func asciiCharString(_ c: UInt8) -> JSValue? {
         guard c < 128 else { return nil }
@@ -6208,6 +6266,26 @@ public final class JSVM: GCRootVisitor {
         return try allocStringFromUTF16Slice(units, start: index, end: index + 1)
     }
 
+    /// Records in ChVmState.ownKeyCache whether objects with shape `shapeId` have the own property
+    /// `key`. Only ASCII keys of at most 16 bytes fit; the C readers pack keys the same way.
+    @inline(__always)
+    func recordOwnKey(shapeId: UInt32, key: String, present: Bool) {
+        let utf8 = key.utf8
+        guard utf8.count <= 16 else { return }
+        _ = utf8.withContiguousStorageIfAvailable { buf in
+            for b in buf where b >= 0x80 { return }
+            var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0
+            guard ch_ownkey_pack_bytes(buf.baseAddress, UInt32(buf.count), &lo, &hi, &len) != 0 else { return }
+            let idx = Int(ch_ownkey_index(lo, hi, len, shapeId))
+            ownKeyCacheBuf[idx] = ChOwnKeyEntry(
+                keyLo: lo, keyHi: hi, shapeId: shapeId, keyLen: len,
+                state: present ? CH_OWNKEY_PRESENT : CH_OWNKEY_ABSENT, pad: 0
+            )
+        }
+    }
+
+    /// Tags a builtin native function with a `CH_NATIVE_FAST_*` kind (`ChNativeFnCell` header.aux), so
+    /// the interpreter runs its C version (`ch_interp_call_builtin`) for arguments that need no conversion.
     func setNativeFastKind(_ fn: JSValue, _ kind: UInt32) {
         guard fn.isObject, let p = fn.asPtr, !p.isNull else { return }
         let hdr = heap.rawPtr(p).assumingMemoryBound(to: ChCellHeader.self)
@@ -6230,25 +6308,39 @@ public final class JSVM: GCRootVisitor {
         recordPrimitiveProtoPIC(ic: ic, holder: holder, atomId: atomId, kind: kind)
     }
 
-    private func recordPrimitiveProtoPIC(ic: UnsafeMutablePointer<ChPic4>, holder: HeapPtr32, atomId: UInt32, kind: UInt32) {
-        guard !holder.isNull else { return }
+    /// Records a CH_PIC_NATIVE_PROTO_INLINE entry for the native function `fnId` when `atomId` is a
+    /// data property directly on functionProto (see DispatchABI.h).
+    private func recordNativeProtoPIC(ic: UnsafeMutablePointer<ChPic4>, fnId: UInt32, atomId: UInt32) {
+        guard let (shapeId, slot) = protoDataSlot(holder: functionProto, atomId: atomId) else { return }
+        recordPIC(ic: ic, shapeId: shapeId, kind: CH_PIC_NATIVE_PROTO_INLINE, slot: slot, aux: fnId)
+    }
+
+    /// The shape of `holder` and the slot of `atomId` on it, when `holder` is a plain object and
+    /// `atomId` is an own data property (not an accessor).
+    private func protoDataSlot(holder: HeapPtr32, atomId: UInt32) -> (UInt32, UInt32)? {
+        guard !holder.isNull else { return nil }
         let raw = heap.rawPtr(holder)
         let hdr = raw.load(as: ChCellHeader.self)
-        guard UInt32(hdr.kind) == CH_CELL_OBJECT, (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 else { return }
-        guard let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) else { return }
+        guard UInt32(hdr.kind) == CH_CELL_OBJECT, (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 else { return nil }
+        guard let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) else { return nil }
         let sv: UInt32
         if slot < hdr.aux {
             sv = raw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
         } else {
             let obj = raw.load(as: ChObjectCell.self)
-            guard obj.overflow != 0 else { return }
+            guard obj.overflow != 0 else { return nil }
             let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
             let ovfIdx = Int(slot - hdr.aux)
-            guard ovfIdx < Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len) else { return }
+            guard ovfIdx < Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len) else { return nil }
             sv = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)
         }
-        if asAccessorCell(heap.unpackSmallValue(SmallValue(raw: sv))) != nil { return }
-        recordPIC(ic: ic, shapeId: hdr.extra, kind: kind, slot: UInt32(slot), aux: holder.raw)
+        if asAccessorCell(heap.unpackSmallValue(SmallValue(raw: sv))) != nil { return nil }
+        return (hdr.extra, UInt32(slot))
+    }
+
+    private func recordPrimitiveProtoPIC(ic: UnsafeMutablePointer<ChPic4>, holder: HeapPtr32, atomId: UInt32, kind: UInt32) {
+        guard let (shapeId, slot) = protoDataSlot(holder: holder, atomId: atomId) else { return }
+        recordPIC(ic: ic, shapeId: shapeId, kind: kind, slot: slot, aux: holder.raw)
     }
 
     public func setGlobal(_ name: String, _ value: JSValue) throws {

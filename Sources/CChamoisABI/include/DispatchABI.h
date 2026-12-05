@@ -323,6 +323,16 @@ typedef struct {
 #define CH_NATIVE_FAST_OBJECT_KEYS       23u /* Object.keys */
 #define CH_NATIVE_FAST_REQUIRE_OBJ       24u /* the compiler's __ch_require_obj helper (destructuring) */
 #define CH_NATIVE_FAST_STR_CHAR_AT       25u /* String.prototype.charAt */
+#define CH_NATIVE_FAST_HAS_OWN_PROPERTY  26u /* Object.prototype.hasOwnProperty */
+#define CH_NATIVE_FAST_OBJECT_HAS_OWN    27u /* Object.hasOwn */
+#define CH_NATIVE_FAST_IN                28u /* the compiler's __ch_in helper (the `in` operator) */
+#define CH_NATIVE_FAST_OBJECT_IS         29u /* Object.is */
+#define CH_NATIVE_FAST_GET_PROTOTYPE_OF  30u /* Object.getPrototypeOf */
+#define CH_NATIVE_FAST_ARRAY_IS_ARRAY    31u /* Array.isArray */
+#define CH_NATIVE_FAST_ARRAY_SLICE       32u /* Array.prototype.slice */
+#define CH_NATIVE_FAST_ARRAY_CONCAT      33u /* Array.prototype.concat */
+#define CH_NATIVE_FAST_ARRAY_FROM        34u /* Array.from */
+#define CH_NATIVE_FAST_ARRAY_INCLUDES    35u /* Array.prototype.includes */
 
 /* Prototype getter/setter accessor descriptor for live Swift properties */
 typedef struct {
@@ -499,6 +509,16 @@ enum ChOpcode {
  * active realm, so its prototype is vm->functionProto; aux = the holder's offset. */
 #define CH_PIC_FN_OWN_INLINE        11u
 #define CH_PIC_CLOSURE_PROTO_INLINE 12u
+/* NATIVE_PROTO: like CLOSURE_PROTO for a native function (not a JSI host function) with no own
+ * properties (hostId 0) and no custom prototype, so its prototype is vm->functionProto. aux = the
+ * native function id instead of the holder offset; JSVM.setNativeFnCustomProto bumps picEpoch. */
+#define CH_PIC_NATIVE_PROTO_INLINE  13u
+/* `F.prototype` reads, recorded only at sites whose atom is `prototype`, with a shapeId that no
+ * shape has (UINT32_MAX and UINT32_MAX - 1), so no other reader matches them.
+ * CLOSURE_PROTOTYPE: a closure without CH_FLAG_NON_CTOR whose prototype object exists
+ * (ChClosureCell.env). NATIVE_PROTOTYPE: a native function with ChNativeFnCell.proto set. */
+#define CH_PIC_CLOSURE_PROTOTYPE    14u
+#define CH_PIC_NATIVE_PROTOTYPE     15u
 
 typedef struct {
     uint32_t shapeId;
@@ -525,6 +545,25 @@ typedef struct {
     uint32_t keyLen;
     uint32_t pad;
 } ChByValEntry;
+
+/* Direct-mapped cache of own-property answers for `hasOwnProperty`, `Object.hasOwn`, and `in` on
+ * CH_CELL_OBJECT receivers. The own properties of such an object are a function of its shape
+ * (JSVM.getOwnPropertyAttrs), and shapes never change after creation, so an entry stays valid for
+ * the life of the VM. Keys are ASCII strings of at most 16 bytes, stored by value. */
+#define CH_OWNKEY_CACHE_SIZE  512u
+#define CH_OWNKEY_CACHE_MASK  511u
+#define CH_OWNKEY_EMPTY       0u
+#define CH_OWNKEY_ABSENT      1u
+#define CH_OWNKEY_PRESENT     2u
+
+typedef struct {
+    uint64_t keyLo;
+    uint64_t keyHi;
+    uint32_t shapeId;
+    uint32_t keyLen;
+    uint32_t state;     /* CH_OWNKEY_EMPTY, CH_OWNKEY_ABSENT, or CH_OWNKEY_PRESENT */
+    uint32_t pad;
+} ChOwnKeyEntry;
 
 /* -------------------------------------------------------------------------
  * Dispatch Statuses & AOT ABI
@@ -805,6 +844,18 @@ struct ChVmState {
      * and String.prototype.charAt on ASCII strings. Swift owns the buffer (JSVM.asciiCharStrings),
      * roots its values in visitRoots, and fills it before any script runs; NULL until then. */
     uint64_t *asciiCharStrings;
+    /* CH_OWNKEY_CACHE_SIZE entries owned by Swift (JSVM.ownKeyCacheBuf); NULL until set. */
+    ChOwnKeyEntry *ownKeyCache;
+    /* Array species state at VM start, for the interpreter's array-creating builtins: the native
+     * function id of the main realm's %Array%, the slot of `constructor` in pristineArrayProtoShape,
+     * the shape of %Array%'s own-property object (ChNativeFnCell.hostId) and the slot of its @@species
+     * accessor there, and that accessor's getter id. UINT32_MAX slots turn the fast paths off. */
+    uint32_t arrayCtorNativeId;
+    uint32_t pristineArrayProtoCtorSlot;
+    uint32_t pristineArrayCtorPropsShape;
+    uint32_t pristineArrayCtorSpeciesSlot;
+    uint32_t arraySpeciesGetterId;
+    uint32_t pad5;
 };
 
 
@@ -1689,6 +1740,107 @@ static inline int ch_ascii_string_index(const ChVmState *vm, uint64_t str, uint6
     if (v == 0) return 0;
     *out = v;
     return 1;
+}
+
+/* Packs `n` bytes at `p` (at most 16) as an ownKeyCache key. */
+static inline int ch_ownkey_pack_bytes(const uint8_t *p, uint32_t n, uint64_t *lo, uint64_t *hi, uint32_t *len) {
+    if (n > 16u) return 0;
+    uint64_t l = 0, h = 0;
+    if (n <= 8u) {
+        if (n > 0) memcpy(&l, p, n);
+    } else {
+        memcpy(&l, p, 8u);
+        memcpy(&h, p + 8u, n - 8u);
+    }
+    *lo = l;
+    *hi = h;
+    *len = n;
+    return 1;
+}
+
+/* Packs the ASCII string `keyVal` (at most 16 bytes) as an ownKeyCache key. Returns 0 for every
+ * other value. */
+static inline int ch_ownkey_pack(const uint8_t *cage, uint64_t keyVal, uint64_t *lo, uint64_t *hi, uint32_t *len) {
+    if ((keyVal & CH_PTAG_MASK) != CH_PTAG_STRING) return 0;
+    const uint32_t off = (uint32_t)keyVal;
+    if (off == 0) return 0;
+    ChCellHeader kh;
+    memcpy(&kh, cage + off, sizeof(kh));
+    if ((kh.flags & CH_FLAG_ASCII) == 0 || kh.extra > 16u) return 0;
+    const uint8_t *kp;
+    if (kh.kind == CH_CELL_STRING_INLINE) {
+        kp = cage + off + sizeof(ChStringInlineCell);
+    } else if (kh.kind == CH_CELL_STRING_EXT) {
+        memcpy(&kp, cage + off + offsetof(ChStringExternalCell, ptr), sizeof(kp));
+        if (kp == NULL && kh.extra > 0) return 0;
+    } else {
+        return 0;
+    }
+    return ch_ownkey_pack_bytes(kp, kh.extra, lo, hi, len);
+}
+
+static inline uint32_t ch_ownkey_index(uint64_t lo, uint64_t hi, uint32_t len, uint32_t shapeId) {
+    const uint32_t h = (uint32_t)((lo ^ (lo >> 32) ^ hi ^ (hi >> 32)) * 2654435761u) ^ (shapeId * 2246822519u) ^ len;
+    return (h ^ (h >> 16)) & CH_OWNKEY_CACHE_MASK;
+}
+
+/* Whether a CH_CELL_OBJECT with shape `shapeId` has the own property with the packed key: 1 for
+ * yes, 0 for no, and -1 when ownKeyCache has no answer. */
+static inline int ch_ownkey_lookup(const ChVmState *vm, uint32_t shapeId, uint64_t lo, uint64_t hi, uint32_t len) {
+    const ChOwnKeyEntry *e = &vm->ownKeyCache[ch_ownkey_index(lo, hi, len, shapeId)];
+    if (e->state == CH_OWNKEY_EMPTY || e->shapeId != shapeId || e->keyLo != lo || e->keyHi != hi || e->keyLen != len) {
+        return -1;
+    }
+    return e->state == CH_OWNKEY_PRESENT;
+}
+
+/* HasOwnProperty(objVal, keyVal) for a CH_CELL_OBJECT and an ASCII string key that ownKeyCache
+ * answers. Returns 0, with nothing written, for every other case. */
+static inline int ch_ownkey_has_own(const ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t *out) {
+    if ((objVal & CH_PTAG_MASK) != CH_PTAG_OBJECT || vm->ownKeyCache == NULL) return 0;
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t off = (uint32_t)objVal;
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (hdr.kind != CH_CELL_OBJECT) return 0;
+    uint64_t lo, hi;
+    uint32_t len;
+    if (!ch_ownkey_pack(cage, keyVal, &lo, &hi, &len)) return 0;
+    const int r = ch_ownkey_lookup(vm, hdr.extra, lo, hi, len);
+    if (r < 0) return 0;
+    *out = r ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    return 1;
+}
+
+/* `keyVal in objVal` (JSVM.hasPropertyInThrowing) for an ASCII string key and a prototype chain of
+ * CH_CELL_OBJECT cells that ownKeyCache answers at every step. Returns 0, with nothing written, for
+ * every other case. */
+static inline int ch_ownkey_has_property(const ChVmState *vm, uint64_t keyVal, uint64_t objVal, uint64_t *out) {
+    if ((objVal & CH_PTAG_MASK) != CH_PTAG_OBJECT || vm->ownKeyCache == NULL) return 0;
+    const uint8_t *cage = vm->cageBase;
+    uint64_t lo, hi;
+    uint32_t len;
+    if (!ch_ownkey_pack(cage, keyVal, &lo, &hi, &len)) return 0;
+    uint32_t off = (uint32_t)objVal;
+    for (uint32_t depth = 0; depth < 16u; depth++) {
+        if (off == 0) return 0;
+        ChObjectCell oc;
+        memcpy(&oc, cage + off, sizeof(oc));
+        if (oc.header.kind != CH_CELL_OBJECT) return 0;
+        const int r = ch_ownkey_lookup(vm, oc.header.extra, lo, hi, len);
+        if (r < 0) return 0;
+        if (r > 0) {
+            *out = CH_ETAG_TRUE;
+            return 1;
+        }
+        if (oc.proto == 0) {
+            *out = CH_ETAG_FALSE;
+            return 1;
+        }
+        off = oc.proto;
+    }
+    return 0;
 }
 
 /* Inline fast-path indexed element read for Arrays, TypedArrays, and ByVal string-keyed Objects */
