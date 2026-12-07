@@ -191,7 +191,7 @@ public enum AOTEmitter {
             labelPcs: &labelPcs
         )
         // Detect fused object & array literal construction sequences (1 nursery bump, final shape/length directly)
-        let fusedLiterals = detectFusedLiterals(insts: decodedInsts, module: module, labelPcs: &labelPcs)
+        let fusedLiterals = detectFusedLiterals(insts: decodedInsts, module: module, closureBase: Int(fn.closureBase), labelPcs: &labelPcs)
         // Detect allocating / global-accessing hot loops for zero-clobber LICM + unboxed int64 fast loop versioning
         let allocLoops = useScalarRegs
             ? AllocLoopOpt.detectLoops(
@@ -605,7 +605,7 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_NEW_CLOSURE.rawValue):
                 out += "    {\n"
-                out += "        uint32_t _gfn = (fp->fnId - \(fnId)u) + \(bx)u;\n"
+                out += "        uint32_t _gfn = (fp->fnId - \(fnId)u) + \(Int(fn.closureBase) + bx)u;\n"
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        if (__builtin_expect(!ch_new_closure_fast(vm, _gfn, &_out), 0)) {\n"
                 emitSpill("            ")
@@ -1094,7 +1094,8 @@ public enum AOTEmitter {
         }
     }
 
-    private static func detectFusedLiterals(insts: [DecodedInst], module: BytecodeModule, labelPcs: inout Set<Int>) -> [Int: FusedLiteral] {
+    /// `closureBase` is the FunctionBytecode.closureBase of the function that `insts` belong to.
+    private static func detectFusedLiterals(insts: [DecodedInst], module: BytecodeModule, closureBase: Int, labelPcs: inout Set<Int>) -> [Int: FusedLiteral] {
         var result: [Int: FusedLiteral] = [:]
         var i = 0
         while i < insts.count {
@@ -1160,7 +1161,7 @@ public enum AOTEmitter {
                 }
             } else if ins.op == UInt32(CH_OP_NEW_CLOSURE.rawValue) {
                 let dstReg = ins.a
-                let localFnId = ins.bx
+                let localFnId = closureBase + ins.bx
                 var upvals: [(slot: Int, srcReg: Int)] = []
                 var j = i + 1
                 var endPc = ins.pc + ins.len

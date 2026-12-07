@@ -5664,6 +5664,59 @@ struct ChamoisTests {
         }
     }
 
+    @Test("A module with more than 65,536 functions, and function ids above 65,536, match Node")
+    func moreThan65536FunctionsMatchNode() throws {
+        // 280 functions that each create 250 arrow functions: 70,281 functions in one module.
+        // NEW_CLOSURE finds each arrow from the closure base of the function that creates it.
+        let makers = (0..<280).map { i in
+            "function mk\(i)(k) { return [" + (0..<250).map { j in "() => k * \(j) + \(i)" }.joined(separator: ", ") + "]; }"
+        }.joined(separator: "\n")
+        let big = """
+            \(makers)
+            var mks = [\((0..<280).map { "mk\($0)" }.joined(separator: ", "))];
+            var total = 0;
+            for (var i = 0; i < 280; i += 7) { var fs = mks[i](i); total += fs[0]() + fs[249]() + fs[i % 250](); }
+            String(total);
+            """
+        // Loaded after `big`, so its functions have VM-wide ids above 70,000.
+        let small = """
+            (function () {
+              class Point { constructor(x) { this.x = x; } get double() { return () => this.x * 2; } }
+              function* gen(n) { for (var i = 0; i < n; i++) yield (m) => m + i; }
+              var fs = [1, 2, 3].map((x) => () => new Point(x).double());
+              var gs = Array.from(gen(3), (g) => g(10));
+              return fs.map((f) => f()).join(",") + "|" + gs.join(",");
+            })();
+            """
+        let bigExpected = "2119880"
+        let smallExpected = "2,4,6|10,11,12"
+
+        let vm = JSVM()
+        #expect(vm.readString(try vm.evaluate(big)) == bigExpected)
+        #expect(vm.readString(try vm.evaluate(small)) == smallExpected)
+        // AOT code computes the global id from fp->fnId. Clang would need too long for `big`.
+        let (aotVal, aotLib) = try vm.evaluateAOT(small, moduleName: "function_ids_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(vm.readString(aotVal) == smallExpected)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        #expect(stressVm.readString(try stressVm.evaluate(big)) == bigExpected)
+        #expect(stressVm.readString(try stressVm.evaluate(small)) == smallExpected)
+        #expect(stressVm.heap.minorGCs > 10)
+
+        // Property names still have 16-bit operands: a compile error, not a crash.
+        let setters = (0..<70).map { f in
+            "function set\(f)(o) { " + (0..<1_000).map { "o.p\(f * 1_000 + $0) = 1;" }.joined(separator: " ") + " }"
+        }.joined(separator: "\n")
+        do {
+            _ = try JSCompiler.compile(setters)
+            Issue.record("A script with 70,000 property names compiled")
+        } catch {
+            #expect("\(error)".contains("different property names"))
+        }
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

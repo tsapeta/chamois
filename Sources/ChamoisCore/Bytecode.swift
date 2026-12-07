@@ -20,6 +20,11 @@ public struct FunctionBytecode: Sendable {
     public let code: [UInt32]
     public let consts: [Double]
     public let sourceText: String?
+    /// The module-local id of the function that this function's first NEW_CLOSURE target has. The
+    /// BX operand of NEW_CLOSURE is an offset from it, so a module can hold more than 65,536
+    /// functions. The compiler orders the functions so that the closures each function creates
+    /// have adjacent ids (`JSCompiler.orderFunctionsByCreator`).
+    public private(set) var closureBase: UInt32 = 0
 
     public init(
         name: String,
@@ -55,6 +60,12 @@ public struct FunctionBytecode: Sendable {
         self.code = code
         self.consts = consts
         self.sourceText = sourceText
+    }
+
+    public func withClosureBase(_ base: UInt32) -> FunctionBytecode {
+        var copy = self
+        copy.closureBase = base
+        return copy
     }
 }
 
@@ -207,8 +218,8 @@ public struct BytecodeModule: Sendable {
                 try checkReg(b + 1 + c)
             case UInt32(CH_OP_NEW_CLOSURE.rawValue):
                 try checkReg(a)
-                guard bx < functions.count else {
-                    throw BytecodeVerifyError.invalidFunctionId(bx)
+                guard Int(fn.closureBase) + bx < functions.count else {
+                    throw BytecodeVerifyError.invalidFunctionId(Int(fn.closureBase) + bx)
                 }
             case UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_SET_GLOBAL.rawValue):
                 try checkReg(a)
@@ -256,6 +267,7 @@ public struct BytecodeModule: Sendable {
                 | (fn.isDerivedConstructor ? 64 : 0)
                 | (fn.isTopLevel ? 128 : 0)
             appendU32(fnFlags)
+            appendU32(fn.closureBase)
             appendU32(UInt32(fn.code.count))
             for w in fn.code { appendU32(w) }
             for d in fn.consts {

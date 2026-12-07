@@ -512,7 +512,7 @@ enum ChOpcode {
     CH_OP_GET_LENGTH = 36,    /* a = b.length */
     CH_OP_ARRAY_PUSH = 37,    /* a.push(b) */
 
-    CH_OP_NEW_CLOSURE = 38,   /* a = new Closure(fnId=bx) */
+    CH_OP_NEW_CLOSURE = 38,   /* a = new Closure(fnId = current function's closureBase + bx) */
     CH_OP_SET_CL_UPVAL = 39,  /* closure(a).upval[b] = c */
     CH_OP_GET_UPVAL = 40,     /* a = curClosure.upval[b] */
     CH_OP_NEW_CELL = 41,      /* a = new UpvalCell(init=b) */
@@ -864,6 +864,9 @@ typedef struct {
      * CH_CTOR_INLINE_DEFAULT. JSVM.noteConstructorOverflow raises it (a multiple of 4, at most
      * CH_CTOR_INLINE_MAX) when the constructor adds a property past the inline slots of `this`. */
     uint16_t ctorInlineCap;
+    /* Global function id of this function's first NEW_CLOSURE target (the loaded module's first
+     * function id plus FunctionBytecode.closureBase). NEW_CLOSURE creates closureBase + bx. */
+    uint32_t closureBase;
 } ChFuncMeta;
 
 #define CH_CTOR_INLINE_DEFAULT 8u

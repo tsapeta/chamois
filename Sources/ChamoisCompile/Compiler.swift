@@ -122,10 +122,12 @@ public final class JSCompiler {
         }
     }
 
+    /// Strings and atoms have 16-bit operands. Past 65,536 the ids wrap, and `finishModule`
+    /// throws before anything uses them.
     private func internString(_ s: String) -> UInt16 {
         let key = RawUTF8Key(s)
         if let idx = stringMap[key] { return idx }
-        let idx = UInt16(strings.count)
+        let idx = UInt16(truncatingIfNeeded: strings.count)
         strings.append(s)
         stringMap[key] = idx
         return idx
@@ -134,7 +136,7 @@ public final class JSCompiler {
     private func internAtom(_ s: String) -> UInt16 {
         let key = RawUTF8Key(s)
         if let idx = atomMap[key] { return idx }
-        let idx = UInt16(atoms.count)
+        let idx = UInt16(truncatingIfNeeded: atoms.count)
         atoms.append(s)
         atomMap[key] = idx
         return idx
@@ -149,16 +151,7 @@ public final class JSCompiler {
             parent: nil,
             isTopLevel: true
         )
-        let module = BytecodeModule(
-            functions: functions,
-            strings: strings,
-            atoms: atoms,
-            entryFunctionId: UInt32(entryId)
-        )
-        for id in 0..<module.functions.count {
-            try module.verifyFunction(id: id)
-        }
-        return module
+        return try finishModule(entryId: entryId)
     }
 
     private func compileEvalProgram(
@@ -205,16 +198,59 @@ public final class JSCompiler {
             homeObjectExpr: context.allowSuperProp ? .member(.identifier("__ch_eval_env"), "__home") : nil,
             evalContext: context
         )
+        return try finishModule(entryId: entryId)
+    }
+
+    private func finishModule(entryId: Int) throws -> BytecodeModule {
+        for (count, what) in [(strings.count, "strings"), (atoms.count, "property names")] where count > 65_536 {
+            throw CompileError.codegenError("The script has \(count) different \(what): the limit is 65,536")
+        }
         let module = BytecodeModule(
-            functions: functions,
+            functions: try orderFunctionsByCreator(entryId: entryId),
             strings: strings,
             atoms: atoms,
-            entryFunctionId: UInt32(entryId)
+            entryFunctionId: 0
         )
         for id in 0..<module.functions.count {
             try module.verifyFunction(id: id)
         }
         return module
+    }
+
+    /// Numbers the functions so that the functions each function creates (its closure targets)
+    /// have adjacent ids, and sets every function's `closureBase` to the id of its first target.
+    /// NEW_CLOSURE then finds its function at `closureBase + bx`, so a module can hold any number
+    /// of functions while one function can create up to 65,536. The order is breadth-first from
+    /// the entry function, which gets id 0. When a function is visited, its targets get the next
+    /// ids, in closure-list order.
+    private func orderFunctionsByCreator(entryId: Int) throws -> [FunctionBytecode] {
+        let count = functions.count
+        var newId = [Int](repeating: -1, count: count)
+        var bases = [UInt32](repeating: 0, count: count)
+        var order: [Int] = []
+        order.reserveCapacity(count)
+        // A function that no closure creates starts its own walk (the entry function first).
+        for root in [entryId] + Array(0..<count) where newId[root] < 0 {
+            newId[root] = order.count
+            order.append(root)
+            var head = order.count - 1
+            while head < order.count {
+                let creator = order[head]
+                head += 1
+                let targets = closureTargets[creator] ?? []
+                guard !targets.isEmpty else { continue }
+                bases[creator] = UInt32(order.count)
+                for target in targets {
+                    // The compiler creates each nested function from one place only.
+                    guard newId[target] < 0 else {
+                        throw CompileError.codegenError("Function '\(functions[target].name)' is created by more than one function")
+                    }
+                    newId[target] = order.count
+                    order.append(target)
+                }
+            }
+        }
+        return order.map { functions[$0].withClosureBase(bases[$0]) }
     }
 
     // MARK: - Per-Function Codegen Context
@@ -295,6 +331,10 @@ public final class JSCompiler {
         var code: [UInt32] = []
         var consts: [Double] = []
         var constMap: [UInt64: UInt16] = [:]
+        /// The functions that this function's NEW_CLOSURE instructions create, in first-use
+        /// order. The BX operand of NEW_CLOSURE is an index into this list.
+        var closureTargets: [Int] = []
+        var closureIndex: [Int: Int] = [:]
         var numICs: UInt16 = 0
         var locals: [Local] = []
         var upvalues: [UpvalueRef] = []
@@ -456,16 +496,23 @@ public final class JSCompiler {
             return base
         }
 
+        /// Set when an operand of the function does not fit: more than 65,536 numeric constants,
+        /// 65,535 inline caches, or 256 captured variables, or a jump longer than 32,767
+        /// instructions. The value wraps, and the compiler throws when the function is finished.
+        var operandOverflow: String? = nil
+
         func addConst(_ d: Double) -> UInt16 {
             let bits = d.bitPattern
             if let idx = constMap[bits] { return idx }
-            let idx = UInt16(consts.count)
+            if consts.count > Int(UInt16.max) { operandOverflow = "numeric constants" }
+            let idx = UInt16(truncatingIfNeeded: consts.count)
             consts.append(d)
             constMap[bits] = idx
             return idx
         }
 
         func allocIC() -> UInt16 {
+            if numICs == UInt16.max { operandOverflow = "property access sites" }
             let ic = numICs
             numICs &+= 1
             return ic
@@ -480,10 +527,11 @@ public final class JSCompiler {
 
         func patchJump(at pc: Int, target: Int) {
             let rel = target - (pc + 1)
+            if rel < Int(Int16.min) || rel > Int(Int16.max) { operandOverflow = "instructions in one jump" }
             let w = code[pc]
             let op = w & 0xff
             let a = (w >> 8) & 0xff
-            let sbx = UInt32(UInt16(bitPattern: Int16(rel)))
+            let sbx = UInt32(UInt16(bitPattern: Int16(truncatingIfNeeded: rel)))
             code[pc] = op | (a << 8) | (sbx << 16)
         }
 
@@ -504,6 +552,11 @@ public final class JSCompiler {
             return nil
         }
 
+        private func nextUpvalueIndex() -> UInt8 {
+            if upvalues.count > Int(UInt8.max) { operandOverflow = "captured variables" }
+            return UInt8(truncatingIfNeeded: upvalues.count)
+        }
+
         func resolveUpvalue(_ name: String) -> (index: UInt8, isBoxed: Bool, withDepthAtDecl: Int, evalVarDepthAtDecl: Int, isConst: Bool, isSelfFnName: Bool)? {
             if let existing = upvalues.firstIndex(where: { $0.name == name }) {
                 let u = upvalues[existing]
@@ -511,12 +564,12 @@ public final class JSCompiler {
             }
             guard let parent else { return nil }
             if let pl = parent.lookupLocal(name) {
-                let idx = UInt8(upvalues.count)
+                let idx = nextUpvalueIndex()
                 upvalues.append(UpvalueRef(name: name, fromParentLocalReg: parent.spillSlot(of: pl) == nil ? pl.reg : nil, fromParentUpvalIdx: nil, isBoxed: pl.isBoxed, withDepthAtDecl: pl.withDepthAtDecl, evalVarDepthAtDecl: pl.evalVarDepthAtDecl, isConst: pl.isConst, isSelfFnName: pl.isSelfFnName))
                 return (idx, pl.isBoxed, pl.withDepthAtDecl, pl.evalVarDepthAtDecl, pl.isConst, pl.isSelfFnName)
             }
             if let pu = parent.resolveUpvalue(name) {
-                let idx = UInt8(upvalues.count)
+                let idx = nextUpvalueIndex()
                 upvalues.append(UpvalueRef(name: name, fromParentLocalReg: nil, fromParentUpvalIdx: pu.index, isBoxed: pu.isBoxed, withDepthAtDecl: pu.withDepthAtDecl, evalVarDepthAtDecl: pu.evalVarDepthAtDecl, isConst: pu.isConst, isSelfFnName: pu.isSelfFnName))
                 return (idx, pu.isBoxed, pu.withDepthAtDecl, pu.evalVarDepthAtDecl, pu.isConst, pu.isSelfFnName)
             }
@@ -1226,7 +1279,10 @@ public final class JSCompiler {
             for levels in [32, 16, 8, 4] {
                 guard let outlined = RegisterOutlining.outline(body, levels: levels, allowThis: derivedClassName == nil) else { continue }
                 // Drop the functions of the failed attempt, so this function keeps its id.
-                for id in functionsAtStart..<functions.count { upvalueTables[id] = nil }
+                for id in functionsAtStart..<functions.count {
+                    upvalueTables[id] = nil
+                    closureTargets[id] = nil
+                }
                 functions.removeSubrange(functionsAtStart...)
                 do {
                     return try compileFunctionOnce(
@@ -1768,6 +1824,9 @@ public final class JSCompiler {
         }
         }
 
+        if let what = fb.operandOverflow {
+            throw CompileError.codegenError("Function '\(name)' has too many \(what) for the bytecode operands")
+        }
         functions[fnId] = FunctionBytecode(
             name: name,
             numRegs: max(UInt16(fb.maxRegs), UInt16(params.count) + 1),
@@ -1788,6 +1847,7 @@ public final class JSCompiler {
         )
 
         upvalueTables[fnId] = fb.upvalues
+        closureTargets[fnId] = fb.closureTargets
         return fnId
     }
 
@@ -1979,6 +2039,8 @@ public final class JSCompiler {
     }
 
     private var upvalueTables: [Int: [FuncBuilder.UpvalueRef]] = [:]
+    /// FuncBuilder.closureTargets of every finished function, by function id.
+    private var closureTargets: [Int: [Int]] = [:]
 
     // MARK: - Statement Emission
 
@@ -3085,7 +3147,18 @@ public final class JSCompiler {
     }
 
     private func emitNewClosure(fnId: Int, into dst: UInt8, fb: FuncBuilder) throws {
-        fb.emit(Insn.abx(CH_OP_NEW_CLOSURE, a: dst, bx: UInt16(fnId)))
+        let index: Int
+        if let known = fb.closureIndex[fnId] {
+            index = known
+        } else {
+            index = fb.closureTargets.count
+            guard index <= Int(UInt16.max) else {
+                throw CompileError.codegenError("Function '\(fb.name)' creates more than 65,536 different functions")
+            }
+            fb.closureTargets.append(fnId)
+            fb.closureIndex[fnId] = index
+        }
+        fb.emit(Insn.abx(CH_OP_NEW_CLOSURE, a: dst, bx: UInt16(index)))
         if let upvals = upvalueTables[fnId] {
             for (idx, uv) in upvals.enumerated() {
                 if let localReg = uv.fromParentLocalReg {

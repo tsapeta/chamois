@@ -1541,28 +1541,9 @@ public final class JSVM: GCRootVisitor {
             let codeCount = max(fn.code.count, 1)
             let codeBuf = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: codeCount)
             codeBuf.initialize(repeating: 0)
-            var pc = 0
-            while pc < fn.code.count {
-                let w = fn.code[pc]
-                let op = w & 0xff
-                if op == UInt32(CH_OP_NEW_CLOSURE.rawValue) {
-                    let a = (w >> 8) & 0xff
-                    let localFn = (w >> 16) & 0xffff
-                    let globalFn = localFn + baseFnId
-                    codeBuf[pc] = UInt32(CH_OP_NEW_CLOSURE.rawValue) | (a << 8) | (globalFn << 16)
-                } else {
-                    codeBuf[pc] = w
-                    if op == UInt32(CH_OP_GET_PROP.rawValue) ||
-                       op == UInt32(CH_OP_SET_PROP.rawValue) ||
-                       op == UInt32(CH_OP_CALL_METHOD.rawValue) ||
-                       op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
-                       op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
-                        pc += 1
-                        if pc < fn.code.count { codeBuf[pc] = fn.code[pc] }
-                    }
-                }
-                pc += 1
-            }
+            // A plain copy: NEW_CLOSURE keeps its BX operand, and the interpreter adds
+            // ChFuncMeta.closureBase to it.
+            _ = codeBuf.update(fromContentsOf: fn.code)
             // Interpreter superinstructions: rewrites only this private copy (AOT compiles `fn.code`).
             chamois_interp_fuse(codeBuf.baseAddress!, UInt32(fn.code.count), doneLocalAtom, valueLocalAtom)
             codeBufs.append(codeBuf)
@@ -1679,7 +1660,8 @@ public final class JSVM: GCRootVisitor {
                 closureFlags: cFlags,
                 pad0: fFlags,
                 pad1: UInt16(activeRealmId),
-                ctorInlineCap: 0
+                ctorInlineCap: 0,
+                closureBase: baseFnId + fn.closureBase
             )
         }
         statePtr.pointee.numFuncs = UInt32(funcCount)

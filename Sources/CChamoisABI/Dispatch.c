@@ -4565,7 +4565,7 @@ L_x_str_array_push: {
 
 L_new_closure: {
     uint8_t a = A_OF(w);
-    uint16_t fnId = BX_OF(w);
+    const uint32_t fnId = fm->closureBase + BX_OF(w);
     uint64_t out = CH_ETAG_UNDEFINED;
     if (__builtin_expect(ch_new_closure_fast(vm, fnId, &out), 1)) {
         regs[a] = out;
@@ -5671,7 +5671,7 @@ L_x_iter_step: {
 L_x_new_closure_upvals: {
     const uint8_t a = A_OF(w);
     uint64_t out = CH_ETAG_UNDEFINED;
-    if (__builtin_expect(!ch_new_closure_fast(vm, BX_OF(w), &out), 0)) goto L_new_closure;
+    if (__builtin_expect(!ch_new_closure_fast(vm, fm->closureBase + BX_OF(w), &out), 0)) goto L_new_closure;
     regs[a] = out;
     uint8_t *const upvals = vm->cageBase + ch_as_ptr(out) + sizeof(ChClosureCell);
     for (;;) {
