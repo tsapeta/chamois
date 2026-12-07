@@ -24,13 +24,113 @@ public final class ShapeTable {
         public let slot: UInt16
         public let propCount: UInt16
         public var transitions: [UInt32: UInt32]
-        public var slotMap: [UInt32: UInt16]
-        /// Only stores non-default property attributes so normal JS objects have zero extra overhead.
-        public var attrMap: [UInt32: UInt8]
+        /// The shape's properties are the first `tableCount` entries of `tables[table]`.
+        let table: UInt32
+        let tableCount: UInt32
+        /// No property of the shape has non-default attributes.
+        let defaultAttrsOnly: Bool
     }
 
     public private(set) var shapes: [Shape] = []
     public let rootShapeId: UInt32 = 0
+
+    private struct Entry {
+        let atom: UInt32
+        let slot: UInt16
+        let attrs: UInt8
+    }
+
+    /// The live properties of shapes, in insertion order. A shape sees a prefix of one table, and
+    /// shapes on one chain of adds share the table: an add from the shape that sees the whole table
+    /// appends to it. Only an add from another shape of the chain, a delete, or an attribute change
+    /// copies the entries. Before, every shape had its own copy of the slot and attribute maps, so
+    /// an object that got N properties one by one kept N shapes with N / 2 map entries on average.
+    private final class PropertyTable {
+        var entries: [Entry] = []
+        /// Entry index by atom, made when the table has more than `linearLimit` entries. An atom is
+        /// in a table at most once.
+        var index: [UInt32: UInt32] = [:]
+        static let linearLimit = 8
+
+        init() {}
+
+        init(_ entries: [Entry]) {
+            self.entries = entries
+            if entries.count > Self.linearLimit {
+                index.reserveCapacity(entries.count)
+                for (i, e) in entries.enumerated() { index[e.atom] = UInt32(i) }
+            }
+        }
+
+        func append(_ e: Entry) {
+            entries.append(e)
+            if entries.count > Self.linearLimit {
+                if index.isEmpty {
+                    for (i, e) in entries.enumerated() { index[e.atom] = UInt32(i) }
+                } else {
+                    index[e.atom] = UInt32(entries.count - 1)
+                }
+            }
+        }
+
+        /// The index of `atom` among the first `count` entries.
+        @inline(__always)
+        func find(_ atom: UInt32, count: Int) -> Int? {
+            if index.isEmpty {
+                var i = 0
+                while i < count {
+                    if entries[i].atom == atom { return i }
+                    i += 1
+                }
+                return nil
+            }
+            if let i = index[atom], Int(i) < count { return Int(i) }
+            return nil
+        }
+    }
+
+    private var tables: [PropertyTable] = [PropertyTable()]
+
+    @inline(__always)
+    private func entry(of shapeId: UInt32, atomId: UInt32) -> Entry? {
+        let s = shapes[Int(shapeId)]
+        let t = tables[Int(s.table)]
+        guard let i = t.find(atomId, count: Int(s.tableCount)) else { return nil }
+        return t.entries[i]
+    }
+
+    /// Adds `e` after the properties of `s`. Returns the table and the entry count of the new shape.
+    private func appendEntry(after s: Shape, _ e: Entry) -> (table: UInt32, count: UInt32) {
+        let t = tables[Int(s.table)]
+        if Int(s.tableCount) == t.entries.count {
+            t.append(e)
+            return (s.table, s.tableCount + 1)
+        }
+        var copy = Array(t.entries[0..<Int(s.tableCount)])
+        copy.append(e)
+        return (addTable(copy), s.tableCount + 1)
+    }
+
+    private func addTable(_ entries: [Entry]) -> UInt32 {
+        tables.append(PropertyTable(entries))
+        return UInt32(tables.count - 1)
+    }
+
+    /// The number of property entries that all tables hold together (for tests: it grows linearly
+    /// when an object gets properties one by one).
+    public var storedEntryCount: Int {
+        tables.reduce(0) { $0 + $1.entries.count }
+    }
+
+    /// The number of live properties of the shape.
+    public func liveCount(of shapeId: UInt32) -> Int {
+        Int(shapes[Int(shapeId)].tableCount)
+    }
+
+    /// No property of the shape has non-default attributes.
+    public func hasDefaultAttrsOnly(_ shapeId: UInt32) -> Bool {
+        shapes[Int(shapeId)].defaultAttrsOnly
+    }
 
     /// The kinds of transitions that `Shape.transitions` does not hold.
     private enum TransitionKind: UInt8 {
@@ -100,8 +200,9 @@ public final class ShapeTable {
             slot: 0,
             propCount: 0,
             transitions: [:],
-            slotMap: [:],
-            attrMap: [:]
+            table: 0,
+            tableCount: 0,
+            defaultAttrsOnly: true
         ))
     }
 
@@ -130,7 +231,7 @@ public final class ShapeTable {
 
     @inline(never)
     private func lookupSlotMiss(shapeId: UInt32, atomId: UInt32, key: UInt64, h: Int) -> UInt16? {
-        let slot = shapes[Int(shapeId)].slotMap[atomId]
+        let slot = entry(of: shapeId, atomId: atomId)?.slot
         slotKeys[h] = key
         slotVals[h] = slot.map { UInt32($0) } ?? UInt32.max
         return slot
@@ -138,8 +239,8 @@ public final class ShapeTable {
 
     @inline(__always)
     public func attrs(of shapeId: UInt32, atomId: UInt32) -> PropAttrs {
-        if shapes[Int(shapeId)].attrMap.isEmpty { return .defaultData }
-        return PropAttrs(rawValue: shapes[Int(shapeId)].attrMap[atomId] ?? PropAttrs.defaultData.rawValue)
+        if shapes[Int(shapeId)].defaultAttrsOnly { return .defaultData }
+        return PropAttrs(rawValue: entry(of: shapeId, atomId: atomId)?.attrs ?? PropAttrs.defaultData.rawValue)
     }
 
     /// Follow or create a transition edge adding `atomId` to `shapeId`.
@@ -193,12 +294,8 @@ public final class ShapeTable {
             return (next, shapes[Int(next)].slot)
         }
         let newId = UInt32(shapes.count)
-        var newMap = shapes[idx].slotMap
-        newMap[atomId] = newSlot
-        var newAttrs = shapes[idx].attrMap
-        if attrs != .defaultData {
-            newAttrs[atomId] = attrs.rawValue
-        }
+        let parent = shapes[idx]
+        let added = appendEntry(after: parent, Entry(atom: atomId, slot: newSlot, attrs: attrs.rawValue))
         shapes.append(Shape(
             id: newId,
             parent: shapeId,
@@ -206,8 +303,9 @@ public final class ShapeTable {
             slot: newSlot,
             propCount: newSlot &+ 1,
             transitions: [:],
-            slotMap: newMap,
-            attrMap: newAttrs
+            table: added.table,
+            tableCount: added.count,
+            defaultAttrsOnly: parent.defaultAttrsOnly && attrs == .defaultData
         ))
         if plain {
             shapes[idx].transitions[atomId] = newId
@@ -251,29 +349,28 @@ public final class ShapeTable {
         kindChanged: Bool = false
     ) -> UInt32 {
         let idx = Int(shapeId)
-        guard shapes[idx].slotMap[atomId] != nil else { return shapeId }
+        let s = shapes[idx]
+        let t = tables[Int(s.table)]
+        guard let i = t.find(atomId, count: Int(s.tableCount)) else { return shapeId }
         if !kindChanged && self.attrs(of: shapeId, atomId: atomId) == attrs { return shapeId }
         let key = TransitionKey(
             shape: shapeId, atom: atomId, kind: TransitionKind.setAttrs.rawValue, attrs: attrs.rawValue,
             accessor: accessor, overflow: false
         )
         if let next = otherTransitions[key] { return next }
-        var newAttrs = shapes[idx].attrMap
-        if attrs == .defaultData {
-            newAttrs.removeValue(forKey: atomId)
-        } else {
-            newAttrs[atomId] = attrs.rawValue
-        }
+        var entries = Array(t.entries[0..<Int(s.tableCount)])
+        entries[i] = Entry(atom: atomId, slot: entries[i].slot, attrs: attrs.rawValue)
         let newId = UInt32(shapes.count)
         shapes.append(Shape(
             id: newId,
             parent: shapeId,
             atomId: 0,
             slot: 0,
-            propCount: shapes[idx].propCount,
+            propCount: s.propCount,
             transitions: [:],
-            slotMap: shapes[idx].slotMap,
-            attrMap: newAttrs
+            table: addTable(entries),
+            tableCount: s.tableCount,
+            defaultAttrsOnly: entries.allSatisfy { $0.attrs == PropAttrs.defaultData.rawValue }
         ))
         otherTransitions[key] = newId
         return newId
@@ -282,23 +379,24 @@ public final class ShapeTable {
     /// Create a shape with `atomId` removed (keeps existing slot indices valid).
     public func transitionDelete(from shapeId: UInt32, atomId: UInt32) -> UInt32 {
         let idx = Int(shapeId)
-        guard shapes[idx].slotMap[atomId] != nil else { return shapeId }
+        let s = shapes[idx]
+        let t = tables[Int(s.table)]
+        guard let i = t.find(atomId, count: Int(s.tableCount)) else { return shapeId }
         let key = TransitionKey(shape: shapeId, atom: atomId, kind: TransitionKind.delete.rawValue, attrs: 0, accessor: false, overflow: false)
         if let next = otherTransitions[key] { return next }
-        var newMap = shapes[idx].slotMap
-        newMap.removeValue(forKey: atomId)
-        var newAttrs = shapes[idx].attrMap
-        newAttrs.removeValue(forKey: atomId)
+        var entries = Array(t.entries[0..<Int(s.tableCount)])
+        entries.remove(at: i)
         let newId = UInt32(shapes.count)
         shapes.append(Shape(
             id: newId,
             parent: shapeId,
             atomId: 0,
             slot: 0,
-            propCount: shapes[idx].propCount,
+            propCount: s.propCount,
             transitions: [:],
-            slotMap: newMap,
-            attrMap: newAttrs
+            table: addTable(entries),
+            tableCount: s.tableCount - 1,
+            defaultAttrsOnly: entries.allSatisfy { $0.attrs == PropAttrs.defaultData.rawValue }
         ))
         otherTransitions[key] = newId
         return newId
@@ -306,23 +404,18 @@ public final class ShapeTable {
 
     /// Return ordered `(atomId, slot)` pairs for `Object.keys` / `Object.getOwnPropertyNames`.
     public func orderedEntries(of shapeId: UInt32, enumerableOnly: Bool = false) -> [(atomId: UInt32, slot: UInt16)] {
-        let finalMap = shapes[Int(shapeId)].slotMap
-        if finalMap.isEmpty { return [] }
-        let attrMap = shapes[Int(shapeId)].attrMap
-        var result: [(UInt32, UInt16)] = []
-        var seen: Set<UInt32> = []
-        var cur = shapeId
-        while cur != rootShapeId {
-            let s = shapes[Int(cur)]
-            if s.atomId != 0, let liveSlot = finalMap[s.atomId], liveSlot == s.slot, !seen.contains(s.atomId) {
-                seen.insert(s.atomId)
-                if !enumerableOnly || ((attrMap[s.atomId] ?? PropAttrs.defaultData.rawValue) & PropAttrs.enumerable.rawValue) != 0 {
-                    result.append((s.atomId, s.slot))
-                }
+        let s = shapes[Int(shapeId)]
+        let count = Int(s.tableCount)
+        if count == 0 { return [] }
+        let t = tables[Int(s.table)]
+        var result: [(atomId: UInt32, slot: UInt16)] = []
+        result.reserveCapacity(count)
+        for i in 0..<count {
+            let e = t.entries[i]
+            if !enumerableOnly || (e.attrs & PropAttrs.enumerable.rawValue) != 0 {
+                result.append((e.atom, e.slot))
             }
-            cur = s.parent
         }
-        result.reverse()
         return result
     }
 }

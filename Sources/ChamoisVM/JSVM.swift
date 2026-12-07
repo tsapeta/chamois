@@ -3359,7 +3359,7 @@ public final class JSVM: GCRootVisitor {
         guard shapeId != shapes.rootShapeId, Int(shapeId) < shapes.shapes.count else { return 0 }
         let s = shapes.shapes[Int(shapeId)]
         let n = Int(s.propCount)
-        guard n > 0, n <= 255, s.slotMap.count == n, s.attrMap.isEmpty else { return 0 }
+        guard n > 0, n <= 255, shapes.liveCount(of: shapeId) == n, shapes.hasDefaultAttrsOnly(shapeId) else { return 0 }
         let entries = shapes.orderedEntries(of: shapeId)
         guard entries.count == n else { return 0 }
         for (i, entry) in entries.enumerated() {

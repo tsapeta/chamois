@@ -5875,6 +5875,105 @@ struct ChamoisTests {
         #expect(cache[0].kindEpoch == 0 && cache[1].kindEpoch == 0)
     }
 
+    @Test("Shapes that share property tables and the 2-way ByVal caches match Node, AOT, and GC stress")
+    func sharedPropertyTablesAndByValCachesMatchNode() throws {
+        let script = #"""
+            var out = [];
+            // One object that gets 300 accessor properties one by one, and a plain object with 300 data properties.
+            var acc = {};
+            for (var i = 0; i < 300; i++) {
+              (function (k) { Object.defineProperty(acc, "g" + k, { enumerable: k % 3 !== 0, configurable: true, get: function () { return k * 2; } }); })(i);
+            }
+            var plain = {};
+            for (var i = 0; i < 300; i++) plain["p" + i] = i;
+            out.push(Object.keys(acc).length, Object.getOwnPropertyNames(acc).length, acc.g299, acc.g150, Object.keys(acc).slice(0, 4).join(","));
+            out.push(Object.keys(plain).length, plain.p0 + plain.p299, Object.keys(plain).slice(-3).join(","));
+            // Branches from the middle of a chain share a prefix with the first chain.
+            function build(n, last) { var o = {}; for (var i = 0; i < n; i++) o["p" + i] = i; o[last] = -1; return o; }
+            var b1 = build(10, "x"), b2 = build(10, "y"), b3 = build(5, "x"), b4 = build(10, "x");
+            out.push(Object.keys(b1).join(""), Object.keys(b2).slice(-2).join(""), Object.keys(b3).join(""), b1.x + b2.y + b3.x, b3.p9, "p9" in b3);
+            // Delete, re-add, attribute changes, freeze.
+            var d = { a: 1, b: 2, c: 3, d: 4 };
+            delete d.b; d.e = 5; d.b = 6;
+            Object.defineProperty(d, "c", { enumerable: false });
+            out.push(Object.keys(d).join(""), Object.getOwnPropertyNames(d).join(""), JSON.stringify(d), d.c);
+            var f = Object.freeze({ x: 1, y: 2 });
+            "use strict";
+            try { f.x = 9; } catch (e) {}
+            out.push(f.x, Object.isFrozen(f), Object.getOwnPropertyDescriptor(f, "y").writable);
+            // Objects that reach the same properties in another order have other shapes.
+            var o1 = { m: 1, n: 2 }, o2 = { n: 2, m: 1 };
+            out.push(Object.keys(o1).join(""), Object.keys(o2).join(""));
+            // Dynamic keyed reads, writes and defines across many keys and shapes (fills the ByVal caches).
+            var objs = [];
+            for (var s = 0; s < 8; s++) { var o = {}; for (var j = 0; j <= s; j++) o["k" + j] = j; objs.push(o); }
+            var sum = 0;
+            for (var r = 0; r < 3; r++) {
+              for (var k = 0; k < 2000; k++) {
+                var key = "key" + (k % 1500);
+                var o = objs[k & 7];
+                if (r === 0) o[key] = k; else sum += o[key] | 0;
+                var t = {};
+                Object.defineProperty(t, key, { value: k, writable: true, enumerable: true, configurable: true });
+                sum += t[key] & 1;
+              }
+            }
+            out.push(sum, Object.keys(objs[3]).length, objs[5].key1499);
+            out.join("|");
+            """#
+        try expectInterpreterScriptMatches(
+            script,
+            expected: "200|300|598|300|g1,g2,g4,g5|300|299|p297,p298,p299|p0p1p2p3p4p5p6p7p8p9x|p9y|p0p1p2p3p4x|-3||false"
+                + "|adeb|acdeb|{\"a\":1,\"d\":4,\"e\":5,\"b\":6}|3|1|true|false|mn|nm|4001000|254|",
+            moduleName: "shared_property_tables")
+    }
+
+    @Test("A chain of adds shares one property table, so shape memory grows linearly")
+    func shapeChainsShareOnePropertyTable() {
+        let table = ShapeTable()
+        var chain: [UInt32] = [table.rootShapeId]
+        for atom in 1...3000 {
+            let next = table.transitionAdd(from: chain.last!, atomId: UInt32(atom), inlineCap: ShapeTable.allInline)
+            #expect(Int(next.slot) == atom - 1)
+            chain.append(next.nextShape)
+        }
+        // Before, every shape had its own slot map: 3000 shapes with 1500 entries on average.
+        #expect(table.storedEntryCount == 3000)
+        #expect(table.lookupSlot(shapeId: chain[3000], atomId: 2999) == 2998)
+        #expect(table.lookupSlot(shapeId: chain[1000], atomId: 1000) == 999)
+        #expect(table.lookupSlot(shapeId: chain[1000], atomId: 1001) == nil)
+        #expect(table.lookupSlot(shapeId: chain[4], atomId: 5) == nil)
+
+        // An add from the middle of the chain copies the prefix once.
+        let branch = table.transitionAdd(from: chain[1000], atomId: 9999, inlineCap: ShapeTable.allInline)
+        #expect(branch.slot == 1000)
+        #expect(table.storedEntryCount == 3000 + 1001)
+        #expect(table.lookupSlot(shapeId: branch.nextShape, atomId: 9999) == 1000)
+        #expect(table.lookupSlot(shapeId: branch.nextShape, atomId: 1001) == nil)
+        #expect(table.lookupSlot(shapeId: chain[3000], atomId: 9999) == nil)
+        let keys = table.orderedEntries(of: branch.nextShape)
+        #expect(keys.count == 1001 && keys.first?.atomId == 1 && keys.last?.atomId == 9999)
+
+        // The same edge again gives the same shape and stores nothing.
+        #expect(table.transitionAdd(from: chain[1000], atomId: 9999, inlineCap: ShapeTable.allInline) == branch)
+        #expect(table.storedEntryCount == 3000 + 1001)
+
+        // Delete and attribute changes keep the other slots and the insertion order.
+        let deleted = table.transitionDelete(from: chain[5], atomId: 2)
+        #expect(table.lookupSlot(shapeId: deleted, atomId: 2) == nil)
+        #expect(table.lookupSlot(shapeId: deleted, atomId: 5) == 4)
+        #expect(table.orderedEntries(of: deleted).map(\.atomId) == [1, 3, 4, 5])
+        #expect(table.hasDefaultAttrsOnly(deleted))
+        let readOnly = table.transitionSetAttrs(from: chain[5], atomId: 3, attrs: [.enumerable, .configurable])
+        #expect(!table.hasDefaultAttrsOnly(readOnly))
+        #expect(table.attrs(of: readOnly, atomId: 3) == [.enumerable, .configurable])
+        #expect(table.attrs(of: readOnly, atomId: 4) == .defaultData)
+        #expect(table.lookupSlot(shapeId: readOnly, atomId: 3) == 2)
+        #expect(table.orderedEntries(of: readOnly).map(\.atomId) == [1, 2, 3, 4, 5])
+        let hidden = table.transitionSetAttrs(from: chain[5], atomId: 4, attrs: [.writable, .configurable])
+        #expect(table.orderedEntries(of: hidden, enumerableOnly: true).map(\.atomId) == [1, 2, 3, 5])
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
