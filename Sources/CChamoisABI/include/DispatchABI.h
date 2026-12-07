@@ -848,7 +848,7 @@ typedef struct {
     ChPic4 *ics;
     const double *consts;
     const uint64_t *strPool;
-    const uint32_t *atomMap;
+    const uint32_t *atomMap; /* atomMapCount entries, then 2 more (see chamois_interp_fuse_on_entry) */
     ChAotFn aotFn;
     uint32_t codeLen;
     uint32_t numStrings;
@@ -1205,6 +1205,13 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
  * module-local atom ids of `done` and `value` (UINT32_MAX when the module has none), for the
  * iterator-step superinstructions. */
 void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom);
+
+/* Runs chamois_interp_fuse when the interpreter first runs the function, not at load: most functions
+ * of a large bundle never run. `code` is a ChFuncMeta.code buffer of codeLen + 1 words. This moves
+ * word 0 to word codeLen and writes an interpreter-only opcode to word 0. That opcode puts word 0
+ * back and fuses the code with the atom ids that follow the module's atom map (ChFuncMeta.atomMap
+ * has atomMapCount + 2 entries: the last two are the doneAtom and valueAtom of chamois_interp_fuse). */
+void chamois_interp_fuse_on_entry(uint32_t *code, uint32_t codeLen);
 
 /* Direct host -> JS call for embedders such as the JSI adapter. It runs the same steps as
  * JSVM.callLocked for a plain closure in the active realm, without the C -> Swift -> C round trip.

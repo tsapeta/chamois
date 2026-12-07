@@ -31,9 +31,13 @@ public final class LoadedModule {
     public let baseFnId: UInt32
     public let atomMap: [UInt32]
     public let sourceURL: String
-    let codeBuffers: [UnsafeMutableBufferPointer<UInt32>]
-    let constBuffers: [UnsafeMutableBufferPointer<Double>]
-    let icBuffers: [UnsafeMutableBufferPointer<ChPic4>]
+    /// The interpreter's copy of the code of all functions, one after another. Each function has
+    /// one more word than its code (see `chamois_interp_fuse_on_entry`).
+    let codeBuf: UnsafeMutableBufferPointer<UInt32>
+    let constBuf: UnsafeMutableBufferPointer<Double>
+    /// The inline caches of all functions, from `calloc`: the pages of caches that no code uses
+    /// stay untouched, so they use no memory.
+    let icBuf: UnsafeMutablePointer<ChPic4>
     let strPoolBuf: UnsafeMutableBufferPointer<UInt64>
     let atomMapBuf: UnsafeMutableBufferPointer<UInt32>
     public var cachedStrings: [JSValue]
@@ -43,9 +47,9 @@ public final class LoadedModule {
         baseFnId: UInt32,
         atomMap: [UInt32],
         sourceURL: String = "",
-        codeBuffers: [UnsafeMutableBufferPointer<UInt32>],
-        constBuffers: [UnsafeMutableBufferPointer<Double>],
-        icBuffers: [UnsafeMutableBufferPointer<ChPic4>],
+        codeBuf: UnsafeMutableBufferPointer<UInt32>,
+        constBuf: UnsafeMutableBufferPointer<Double>,
+        icBuf: UnsafeMutablePointer<ChPic4>,
         strPoolBuf: UnsafeMutableBufferPointer<UInt64>,
         atomMapBuf: UnsafeMutableBufferPointer<UInt32>
     ) {
@@ -53,18 +57,18 @@ public final class LoadedModule {
         self.baseFnId = baseFnId
         self.atomMap = atomMap
         self.sourceURL = sourceURL
-        self.codeBuffers = codeBuffers
-        self.constBuffers = constBuffers
-        self.icBuffers = icBuffers
+        self.codeBuf = codeBuf
+        self.constBuf = constBuf
+        self.icBuf = icBuf
         self.strPoolBuf = strPoolBuf
         self.atomMapBuf = atomMapBuf
         self.cachedStrings = Array(repeating: .empty, count: bytecode.strings.count)
     }
 
     deinit {
-        for b in codeBuffers { b.deallocate() }
-        for b in constBuffers { b.deallocate() }
-        for b in icBuffers { b.deallocate() }
+        codeBuf.deallocate()
+        constBuf.deallocate()
+        free(icBuf)
         strPoolBuf.deallocate()
         atomMapBuf.deallocate()
     }
@@ -1533,52 +1537,71 @@ public final class JSVM: GCRootVisitor {
         let atomMap = module.atoms.map { internAtom($0) }
         let doneLocalAtom = module.atoms.firstIndex(of: "done").map { UInt32($0) } ?? UInt32.max
         let valueLocalAtom = module.atoms.firstIndex(of: "value").map { UInt32($0) } ?? UInt32.max
-        var codeBufs: [UnsafeMutableBufferPointer<UInt32>] = []
-        var constBufs: [UnsafeMutableBufferPointer<Double>] = []
-        var icBufs: [UnsafeMutableBufferPointer<ChPic4>] = []
 
+        // One buffer each for the code, the constants, and the inline caches of all functions.
+        var codeWords = 0, constCount = 0, icCount = 0
         for fn in module.functions {
-            let codeCount = max(fn.code.count, 1)
-            let codeBuf = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: codeCount)
-            codeBuf.initialize(repeating: 0)
+            codeWords += fn.code.count + 1
+            constCount += fn.consts.count
+            icCount += Int(fn.numICs)
+        }
+        let codeBuf = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: codeWords + 1)
+        let constBuf = UnsafeMutableBufferPointer<Double>.allocate(capacity: constCount + 1)
+        guard let icRaw = calloc(icCount + 1, MemoryLayout<ChPic4>.stride) else {
+            codeBuf.deallocate()
+            constBuf.deallocate()
+            throw VMError.outOfMemory
+        }
+        let icBuf = icRaw.bindMemory(to: ChPic4.self, capacity: icCount + 1)
+        var codeOffsets: [Int] = []
+        var constOffsets: [Int] = []
+        var icOffsets: [Int] = []
+        codeOffsets.reserveCapacity(module.functions.count)
+        constOffsets.reserveCapacity(module.functions.count)
+        icOffsets.reserveCapacity(module.functions.count)
+        var codeAt = 0, constAt = 0, icAt = 0
+        for fn in module.functions {
+            codeOffsets.append(codeAt)
+            constOffsets.append(constAt)
+            icOffsets.append(icAt)
             // A plain copy: NEW_CLOSURE keeps its BX operand, and the interpreter adds
             // ChFuncMeta.closureBase to it.
-            _ = codeBuf.update(fromContentsOf: fn.code)
-            // Interpreter superinstructions: rewrites only this private copy (AOT compiles `fn.code`).
-            chamois_interp_fuse(codeBuf.baseAddress!, UInt32(fn.code.count), doneLocalAtom, valueLocalAtom)
-            codeBufs.append(codeBuf)
-
-            let constCount = max(fn.consts.count, 1)
-            let constBuf = UnsafeMutableBufferPointer<Double>.allocate(capacity: constCount)
-            constBuf.initialize(repeating: 0.0)
-            for (i, d) in fn.consts.enumerated() { constBuf[i] = d }
-            constBufs.append(constBuf)
-
-            let icCount = max(Int(fn.numICs), 1)
-            let icBuf = UnsafeMutableBufferPointer<ChPic4>.allocate(capacity: icCount)
-            icBuf.initialize(repeating: ChPic4())
-            icBufs.append(icBuf)
+            let code = codeBuf.baseAddress! + codeAt
+            _ = UnsafeMutableBufferPointer(start: code, count: fn.code.count).initialize(fromContentsOf: fn.code)
+            code[fn.code.count] = 0
+            // Interpreter superinstructions, on the first run: rewrites only this private copy
+            // (AOT compiles `fn.code`).
+            chamois_interp_fuse_on_entry(code, UInt32(fn.code.count))
+            codeAt += fn.code.count + 1
+            _ = UnsafeMutableBufferPointer(start: constBuf.baseAddress! + constAt, count: fn.consts.count)
+                .initialize(fromContentsOf: fn.consts)
+            constAt += fn.consts.count
+            icAt += Int(fn.numICs)
         }
+        codeBuf[codeAt] = 0
+        constBuf[constAt] = 0
 
         let strCount = max(module.strings.count, 1)
         let strPoolBuf = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: strCount)
         strPoolBuf.initialize(repeating: CH_ETAG_UNDEFINED)
 
-        let atomBufCount = max(atomMap.count, 1)
-        let atomMapBuf = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: atomBufCount)
-        atomMapBuf.initialize(repeating: 0)
+        // The atom map, then the module-local ids of `done` and `value` for the interpreter's
+        // superinstructions (see chamois_interp_fuse_on_entry).
+        let atomMapBuf = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: atomMap.count + 2)
         for (i, a) in atomMap.enumerated() {
             atomMapBuf[i] = a
         }
+        atomMapBuf[atomMap.count] = doneLocalAtom
+        atomMapBuf[atomMap.count + 1] = valueLocalAtom
 
         let loaded = LoadedModule(
             bytecode: module,
             baseFnId: baseFnId,
             atomMap: atomMap,
             sourceURL: sourceURL,
-            codeBuffers: codeBufs,
-            constBuffers: constBufs,
-            icBuffers: icBufs,
+            codeBuf: codeBuf,
+            constBuf: constBuf,
+            icBuf: icBuf,
             strPoolBuf: strPoolBuf,
             atomMapBuf: atomMapBuf
         )
@@ -1646,9 +1669,9 @@ public final class JSVM: GCRootVisitor {
             if fn.isStrict || fn.hasNonSimpleParams { fFlags |= UInt8(CH_FUNC_FLAG_UNMAPPED_ARGS) }
             if fn.generatorKind == 0 { fFlags |= UInt8(CH_FUNC_FLAG_PLAIN_FN_PROTO) }
             funcMetaPtr[idx] = ChFuncMeta(
-                code: UnsafePointer(codeBufs[i].baseAddress),
-                ics: icBufs[i].baseAddress,
-                consts: UnsafePointer(constBufs[i].baseAddress),
+                code: UnsafePointer(codeBuf.baseAddress! + codeOffsets[i]),
+                ics: icBuf + icOffsets[i],
+                consts: UnsafePointer(constBuf.baseAddress! + constOffsets[i]),
                 strPool: UnsafePointer(strPoolBuf.baseAddress),
                 atomMap: UnsafePointer(atomMapBuf.baseAddress),
                 aotFn: nil,

@@ -2963,6 +2963,8 @@ enum {
     CH_XOP_MV_ARRAY_PUSH,
     CH_XOP_IMM_ARRAY_PUSH,
     CH_XOP_STR_ARRAY_PUSH,
+    /* Word 0 of a function that has not run yet (see chamois_interp_fuse_on_entry). */
+    CH_XOP_FUSE_ENTRY,
     CH_XOP_COUNT
 };
 _Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
@@ -3601,6 +3603,7 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_IMM_ARRAY_PUSH] = &&L_x_imm_array_push,
         [CH_XOP_STR_ARRAY_PUSH] = &&L_x_str_array_push,
         [CH_XOP_UNDEF_PROLOGUE] = &&L_x_undef_prologue,
+        [CH_XOP_FUSE_ENTRY] = &&L_x_fuse_entry,
     };
 
     uint32_t w;
@@ -5351,6 +5354,18 @@ L_x_undef_prologue:
     regs[A_OF(w)] = CH_ETAG_UNDEFINED;
     DISPATCH();
 
+/* The first run of a function (CH_XOP_FUSE_ENTRY, see chamois_interp_fuse_on_entry): puts word 0
+ * back, fuses the code, and runs it from pc 0. Every frame push starts at pc 0 and no jump goes to
+ * pc 0 before the first run, so no other frame of this function exists yet. */
+L_x_fuse_entry: {
+    fm = &vm->funcs[fp->fnId];
+    uint32_t *code = (uint32_t *)(uintptr_t)fm->code;
+    code[0] = code[fm->codeLen];
+    chamois_interp_fuse(code, fm->codeLen, fm->atomMap[fm->atomMapCount], fm->atomMap[fm->atomMapCount + 1u]);
+    ip = code;
+    DISPATCH();
+}
+
 /* LOAD_IMM t, k; STRICT_EQ or STRICT_NEQ c, x, t (or c, t, x); JMP_FALSE or JMP_TRUE c. An immediate
  * is strictly equal only to itself, so the compare is one 64-bit compare. chamois_interp_fuse
  * guarantees that exactly one compare operand is t. */
@@ -6040,6 +6055,12 @@ static void ch_fuse_undef_prologue(uint32_t *code, uint32_t codeLen) {
         pc += ch_interp_insn_words(op);
     }
     code[0] = (uint32_t)CH_XOP_UNDEF_PROLOGUE | ((uint32_t)A_OF(code[0]) << 8) | (run << 16) | (minReg << 24);
+}
+
+void chamois_interp_fuse_on_entry(uint32_t *code, uint32_t codeLen) {
+    if (codeLen == 0u) return;
+    code[codeLen] = code[0];
+    code[0] = (uint32_t)CH_XOP_FUSE_ENTRY;
 }
 
 void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom) {

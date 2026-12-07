@@ -5783,6 +5783,63 @@ struct ChamoisTests {
         }
     }
 
+    @Test("Functions fused on their first run work from every entry path, in the interpreter, AOT, GC stress, and with fuel, matching Node")
+    func firstRunFusionMatchesNode() throws {
+        // The loader fuses a function's code when the function first runs. Each function here
+        // first runs through a different entry: an accessor, `new`, `super`, call, apply, bind,
+        // callbacks from built-ins, ToPrimitive, recursion, a loop at pc 0, for-of, a generator,
+        // and hoisted `var`s that arguments fill.
+        let script = #"""
+            var out = [];
+            var acc = { _v: 1, get v() { var a, b; a = this._v; b = a + 1; return b; }, set v(x) { var t; t = x * 10; this._v = t; } };
+            acc.v = 4; out.push(acc.v);
+            function P(x) { var s; s = x + 1; this.s = s; }
+            class Q extends P { constructor(x) { super(x * 2); this.q = this.s + 1; } }
+            out.push(new P(1).s, new Q(2).q);
+            function add3(a, b, c) { var u, v; u = a + b; v = u + c; return v; }
+            function mul3(a, b, c) { return a * b * c; }
+            function sub2(a, b) { return a - b; }
+            out.push(add3.call(null, 1, 2, 3), mul3.apply(null, [2, 3, 4]), sub2.bind(null, 10)(4));
+            out.push([1, 2, 3].map(function (x) { return x * x; }).join(","));
+            out.push([3, 1, 2].sort(function (a, b) { return a - b; }).join(""));
+            out.push("a-b".replace(/-/, function (m) { return "+" + m + "+"; }));
+            out.push(String({ toString() { return "ts"; } }), { valueOf() { return 41; } } + 1);
+            function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+            out.push(fib(15));
+            function countdown(n) { while (n > 0) n--; return n; }
+            out.push(countdown(5));
+            function sumIt(it) { var s = 0; for (var v of it) s += v; return s; }
+            var it = { [Symbol.iterator]() { var i = 0; return { next() { i++; return { done: i > 4, value: i }; } }; } };
+            out.push(sumIt(it), sumIt([5, 6]));
+            function* g(n) { for (var i = 0; i < n; i++) yield i * 3; }
+            out.push([...g(4)].join(","));
+            function hoist(a, b) { var c, d, e; c = a; d = b; return [a, b, c, d, e].join("/"); }
+            out.push(hoist(1), hoist(1, 2, 3));
+            function neverCalled() { return missing.value; }
+            out.join("|");
+            """#
+        try expectInterpreterScriptMatches(
+            script, expected: "41|2|6|6|24|6|1,4,9|123|a+-+b|ts|42|610|0|10|11|0,3,6,9|1//1//|1/2/1/2/",
+            moduleName: "first_run_fusion")
+
+        // A second module has other local ids for the `done` and `value` atoms of its for-of loops.
+        let second = """
+            (function () {
+              var pairs = "";
+              for (const [k, v] of Object.entries({ x: 1, y: 2 })) pairs += k + v;
+              function total(it) { var s = 0; for (var v of it) s += v.value; return s; }
+              return pairs + "|" + total([{ value: 4 }, { value: 6 }]) + "|" + sumIt([7, 8]);
+            })();
+            """
+        let vm = JSVM()
+        _ = try vm.evaluate(script)
+        #expect(vm.readString(try vm.evaluate(second)) == "x1y2|10|15")
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        _ = try stressVm.evaluate(script)
+        #expect(stressVm.readString(try stressVm.evaluate(second)) == "x1y2|10|15")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")
