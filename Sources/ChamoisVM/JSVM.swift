@@ -1598,7 +1598,9 @@ public final class JSVM: GCRootVisitor {
             case "symbol":    val = JSValue(raw: statePtr.pointee.typeofSymbol)
             case "bigint":    val = JSValue(raw: statePtr.pointee.typeofBigInt)
             default:
-                if s.contains("\u{E004}") {
+                // U+E004 is EE 80 84 in UTF-8. Foundation's `contains` took most of the load time
+                // of a large bundle, so test the bytes first.
+                if s.utf8.contains(0xEE) && s.unicodeScalars.contains(where: { $0.value == 0xE004 }) {
                     var wtf8: [UInt8] = []
                     wtf8.reserveCapacity(s.utf8.count)
                     let scalars = Array(s.unicodeScalars)

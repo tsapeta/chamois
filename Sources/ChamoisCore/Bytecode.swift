@@ -95,6 +95,15 @@ public struct BytecodeModule: Sendable {
         )
     }
 
+    /// For a module read from a `.chbc` file, which stores the hash that the compiler computed.
+    init(functions: [FunctionBytecode], strings: [String], atoms: [String], entryFunctionId: UInt32, contentHash: UInt64) {
+        self.functions = functions
+        self.strings = strings
+        self.atoms = atoms
+        self.entryFunctionId = entryFunctionId
+        self.contentHash = contentHash
+    }
+
     /// Lightweight per-function verifier (can be called lazily on first invocation or ahead of AOT).
     public func verifyFunction(id: Int) throws {
         guard id >= 0 && id < functions.count else {

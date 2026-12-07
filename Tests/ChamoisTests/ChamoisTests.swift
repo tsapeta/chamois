@@ -5717,6 +5717,72 @@ struct ChamoisTests {
         }
     }
 
+    @Test("Bytecode files round-trip and run like source in the interpreter, AOT, and GC stress, matching Node")
+    func bytecodeFileRoundTripMatchesNode() throws {
+        let script = #"""
+            var out = [];
+            class Shape { constructor(n) { this.n = n; } area() { return 0; } get label() { return "shape " + this.n; } }
+            class Sq extends Shape { constructor(s) { super("sq"); this.s = s; } area() { return this.s * this.s; } }
+            var o = { m() { return "method"; }, ["k" + 1]: 2.5, [Symbol.iterator]: function* () { yield 1; yield 2; } };
+            async function af(x) { await null; return x * 2; }
+            out.push(new Sq(3).area(), new Sq(2).label, o.m.toString(), o.k1, [...o].join("+"), "café \u{1F600}".length, 1 / -0, 0.1 + 0.2, NaN !== NaN);
+            af(21).then((v) => out.push(v));
+            "setup";
+            """#
+        let expected = #"9|shape sq|m() { return "method"; }|2.5|1+2|7|-Infinity|0.30000000000000004|true|42"#
+        let compiled = try JSCompiler.compile(script, moduleName: "bytecode_file")
+        let file = compiled.serialized()
+        #expect(file.starts(with: BytecodeModule.fileMagic))
+        let module = try file.withUnsafeBytes { try BytecodeModule(serialized: $0) }
+
+        #expect(module.contentHash == compiled.contentHash)
+        #expect(module.entryFunctionId == compiled.entryFunctionId)
+        #expect(module.strings == compiled.strings)
+        #expect(module.atoms == compiled.atoms)
+        #expect(module.functions.count == compiled.functions.count)
+        for (a, b) in zip(module.functions, compiled.functions) {
+            #expect(a.name == b.name && a.code == b.code && a.sourceText == b.sourceText)
+            #expect(a.consts.map(\.bitPattern) == b.consts.map(\.bitPattern))
+            #expect(a.numRegs == b.numRegs && a.numParams == b.numParams && a.formalLength == b.formalLength)
+            #expect(a.numUpvalues == b.numUpvalues && a.numICs == b.numICs && a.closureBase == b.closureBase)
+            #expect(a.generatorKind == b.generatorKind && a.isStrict == b.isStrict && a.isTopLevel == b.isTopLevel)
+            #expect(a.isClassConstructor == b.isClassConstructor && a.isDerivedConstructor == b.isDerivedConstructor)
+            #expect(a.isNonConstructor == b.isNonConstructor && a.hasNonSimpleParams == b.hasNonSimpleParams)
+        }
+        #expect(module.serialized() == file)
+
+        func run(_ vm: JSVM, aot: Bool) throws -> String? {
+            var lib: CompiledAOTLibrary?
+            let result = try vm.withBoundary {
+                let loaded = try vm.loadModule(module)
+                if aot {
+                    lib = try ClangAOTDriver.compileAndLoad(module, options: AOTEmitOptions(), ubsan: true)
+                    try vm.registerAOTModule(lib!.modulePointer, for: loaded)
+                }
+                return try vm.run(loaded)
+            }
+            #expect(vm.readString(result) == "setup")
+            _ = try vm.drainMicrotasks()
+            defer { _ = lib }
+            return vm.readString(try vm.evaluate(#"out.join("|")"#))
+        }
+        #expect(try run(JSVM(), aot: false) == expected)
+        #expect(try run(JSVM(), aot: true) == expected)
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        #expect(try run(stressVm, aot: false) == expected)
+        #expect(stressVm.heap.minorGCs > 10)
+
+        // Damaged files throw.
+        var flipped = file
+        flipped[flipped.count / 2] ^= 0x40
+        for bad in [Array(file.prefix(file.count / 2)), flipped, Array("var x = 1;".utf8)] {
+            #expect(throws: BytecodeFileError.self) {
+                _ = try bad.withUnsafeBytes { try BytecodeModule(serialized: $0) }
+            }
+        }
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

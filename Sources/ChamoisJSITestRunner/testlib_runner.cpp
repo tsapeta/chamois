@@ -1,3 +1,4 @@
+#include "ChamoisJSIBridge.h"
 #include "ChamoisJSIRuntime.h"
 
 #include <cstdlib>
@@ -11,6 +12,51 @@
 // Chamois-specific tests for the direct C++ -> JS call path (chamois_jsi_call_fast) and its
 // fallback to the Swift call path. They run on every runtime from runtimeGenerators(), so with
 // CHAMOIS_JSI_GC_STRESS=1 they also run with a minor GC on every allocation.
+
+TEST_P(JSITest, ChamoisBytecodeFile) {
+  // evaluateJavaScript and prepareJavaScript take a `.chbc` bytecode file as well as source. The
+  // script runs twice, so it declares no top-level `class`.
+  const std::string src =
+      "var chbcLog = [];"
+      "var P = class { constructor(x) { this.x = x; } twice() { return () => this.x * 2; } };"
+      "chbcLog.push([1, 2, 3].map(function (x) { return new P(x).twice()(); }).join(','));"
+      "chbcLog.push('caf\\u00e9 \\u{1F600}'.length);"
+      "chbcLog.join('|')";
+  uint8_t* bytes = nullptr;
+  size_t len = 0;
+  EXPECT_EQ(
+      chamois_jsi_compile_bytecode(
+          reinterpret_cast<const uint8_t*>(src.data()), src.size(), "bytecode.js", &bytes, &len),
+      1);
+  const std::string chbc(reinterpret_cast<const char*>(bytes), len);
+  free(bytes);
+  EXPECT_EQ(chbc.compare(0, 4, "CHBC"), 0);
+
+  EXPECT_EQ(
+      rt.evaluateJavaScript(std::make_shared<StringBuffer>(chbc), "bytecode.chbc")
+          .getString(rt)
+          .utf8(rt),
+      "2,4,6|7");
+  auto prepared = rt.prepareJavaScript(std::make_shared<StringBuffer>(chbc), "bytecode.chbc");
+  EXPECT_EQ(rt.evaluatePreparedJavaScript(prepared).getString(rt).utf8(rt), "2,4,6|7");
+
+  // A damaged file is an error, not a crash.
+  EXPECT_THROW(
+      rt.evaluateJavaScript(std::make_shared<StringBuffer>(chbc.substr(0, chbc.size() / 2)), "half.chbc"),
+      JSIException);
+  std::string flipped = chbc;
+  flipped[flipped.size() - 5] ^= 0x40;
+  EXPECT_THROW(rt.evaluateJavaScript(std::make_shared<StringBuffer>(flipped), "flipped.chbc"), JSIException);
+
+  // A compile error comes back as a message.
+  const std::string broken = "var = 1;";
+  EXPECT_EQ(
+      chamois_jsi_compile_bytecode(
+          reinterpret_cast<const uint8_t*>(broken.data()), broken.size(), nullptr, &bytes, &len),
+      0);
+  EXPECT_NE(std::string(reinterpret_cast<const char*>(bytes)).find("Parse"), std::string::npos);
+  free(bytes);
+}
 
 TEST_P(JSITest, ChamoisDirectCallArgumentsAndThis) {
   Function sum = function("function(a, b, c) { return a + b + (c === undefined ? 100 : c); }");

@@ -21,6 +21,7 @@ var products: [Product] = [
     .library(name: "ChamoisAOT", targets: ["ChamoisAOT"]),
     .executable(name: "chamois-bench", targets: ["ChamoisBench"]),
     .executable(name: "chamois-test262", targets: ["ChamoisTest262"]),
+    .executable(name: "chamoisc", targets: ["ChamoisCompilerCLI"]),
 ]
 
 var targets: [Target] = [
@@ -67,6 +68,11 @@ var targets: [Target] = [
     .executableTarget(
         name: "ChamoisTest262",
         dependencies: ["Chamois"]
+    ),
+    .executableTarget(
+        name: "ChamoisCompilerCLI",
+        dependencies: ["ChamoisCore", "ChamoisCompile"],
+        swiftSettings: runtimeSwiftSettings
     ),
     .testTarget(
         name: "ChamoisTests",
