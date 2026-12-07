@@ -5875,6 +5875,46 @@ struct ChamoisTests {
         #expect(cache[0].kindEpoch == 0 && cache[1].kindEpoch == 0)
     }
 
+    @Test("Arrow functions in field initializers of derived classes keep the instance as `this`, matching Node")
+    func derivedClassFieldArrowsCaptureThis() throws {
+        // A derived constructor runs its field initializers after `super()`. An arrow function there
+        // must use the new instance as `this`, also when it is called without a receiver.
+        let script = #"""
+            var out = [];
+            class Base { constructor(p) { this.p = p; } }
+            class D extends Base {
+              static s = 1;
+              _a = () => this._m();
+              _b = e => { if (this._m()) { return this.p + e; } return 0; };
+              constructor(p) { super(p); this.x = this._a(); }
+              _m() { return 42; }
+            }
+            var d = new D(5);
+            out.push(d.x, d._a(), d._b(1));
+            var f = d._b; out.push(f(2));
+            class E extends Base { _g = () => this._h(); _h() { return "h" + this.p; } }
+            var g = new E(7)._g; out.push(g());
+            class F extends Base {
+              _refs = { 1: 9 };
+              _k = keys => keys.map(key => key != null && this._refs[key]).join(",");
+            }
+            var k = new F(1)._k; out.push(k([1, null]));
+            class G extends Base {
+              #n = 3;
+              get = () => this.#n + this.p;
+              constructor() { var run = () => super(10); run(); }
+            }
+            var gg = new G().get; out.push(gg());
+            class H extends Base { self = () => this; nested = () => () => this.p; }
+            var h = new H(4); var s = h.self, n = h.nested; out.push(s() === h, n()());
+            class I extends H { more = () => this.p * 2; }
+            var i = new I(6); var m = i.more, s2 = i.self; out.push(m(), s2() === i);
+            out.join("|");
+            """#
+        try expectInterpreterScriptMatches(
+            script, expected: "42|42|6|7|h7|9,false|13|true|4|12|true", moduleName: "derived_field_arrows")
+    }
+
     @Test("Shapes that share property tables and the 2-way ByVal caches match Node, AOT, and GC stress")
     func sharedPropertyTablesAndByValCachesMatchNode() throws {
         let script = #"""

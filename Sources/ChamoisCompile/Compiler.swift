@@ -1467,7 +1467,10 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: tr, b: 4)) // CH_ETAG_EMPTY (uninitialized `this`)
             fb.derivedThisReg = tr
         }
-        if !isArrow && (Self.usesThisInArrow(in: body) || (isDerivedCtor && hasDescendantEval)) {
+        // A derived constructor runs the field initializers after `super()`, so an arrow function in
+        // a field initializer captures the constructor's `this` too.
+        if !isArrow && (Self.usesThisInArrow(in: body) || Self.usesThisInArrow(in: derivedFieldInitStmts)
+            || (isDerivedCtor && hasDescendantEval)) {
             let thisLocalReg = try fb.allocReg()
             if let tr = fb.derivedThisReg {
                 fb.emit(Insn.abc(CH_OP_NEW_CELL, a: thisLocalReg, b: tr))
