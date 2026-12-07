@@ -62,6 +62,19 @@ public struct Parser {
         return "\(prefix)\(tmpSeq)"
     }
 
+    /// The nesting depth of the binding pattern that `desugarBinding` is expanding. Its temporaries
+    /// are named by this depth instead of by `tmpSeq`, so all destructuring declarations of a
+    /// function share one set of `var` temporaries per depth. A declaration finishes with its
+    /// temporaries before the next one starts, and a nested pattern uses the next depth. Without
+    /// this, every `var [x, setX] = useState()` would keep 8 registers for the whole function.
+    var bindingDepth: Int = 0
+    /// Created on the thread that runs the parse. Copies of the parser share it.
+    let stackGuard: StackGuard
+
+    private func checkStack() throws {
+        if stackGuard.isExhausted { throw CompileError.parseError(StackGuard.message, current.line, current.col) }
+    }
+
     private indirect enum BindingPattern {
         case ident(String)
         case array([(BindingPattern?, Expr?)], rest: BindingPattern?)
@@ -69,6 +82,11 @@ public struct Parser {
     }
 
     public init(_ tokens: [Token], isModule: Bool = false, source: String = "") {
+        self.init(tokens, isModule: isModule, source: source, stackGuard: StackGuard())
+    }
+
+    init(_ tokens: [Token], isModule: Bool = false, source: String = "", stackGuard: StackGuard) {
+        self.stackGuard = stackGuard
         self.tokens = tokens
         self.isModule = isModule
         self.sourceText = source
@@ -780,6 +798,7 @@ public struct Parser {
     }
 
     mutating func parseStatement(allowLexDecl: Bool = true, allowFuncDecl: Bool = true, allowUsingDecl: Bool = false) throws -> Stmt {
+        try checkStack()
         switch current.kind {
         case .lBrace:
             return .block(try parseBlock())
@@ -1165,6 +1184,7 @@ public struct Parser {
     }
 
     private mutating func parseBindingPattern(declKind: VarDeclKind?) throws -> BindingPattern {
+        try checkStack()
         if match(.lBracket) {
             var elems: [(BindingPattern?, Expr?)] = []
             var rest: BindingPattern? = nil
@@ -1269,10 +1289,13 @@ public struct Parser {
             }
         case .array(let elems, let rest):
             // ES6 IteratorDestructuringAssignmentEvaluation: GetIterator -> cached next -> IteratorClose on abrupt/normal exit
-            let iterTmp = freshTemp("__ch_it")
-            let nextTmp = freshTemp("__ch_nx")
-            let doneTmp = freshTemp("__ch_dn")
-            let errTmp = freshTemp("__ch_ie")
+            let depth = bindingDepth
+            bindingDepth += 1
+            defer { bindingDepth -= 1 }
+            let iterTmp = "__ch_bit\(depth)"
+            let nextTmp = "__ch_bnx\(depth)"
+            let doneTmp = "__ch_bdn\(depth)"
+            let errTmp = "__ch_bie\(depth)"
             let iterId = Expr.identifier(iterTmp)
             let nextId = Expr.identifier(nextTmp)
             let doneId = Expr.identifier(doneTmp)
@@ -1285,8 +1308,8 @@ public struct Parser {
 
             var tryStmts: [Stmt] = []
             for (subPat, defExpr) in elems {
-                let itemTmp = freshTemp("__ch_el")
-                let stepTmp = freshTemp("__ch_st")
+                let itemTmp = "__ch_bel\(depth)"
+                let stepTmp = "__ch_bst\(depth)"
                 tryStmts.append(.varDecl(kind: .varKind, name: itemTmp, initExpr: .undefined))
                 // Set done = true before step() so if next() or step.done throws, IteratorClose is NOT invoked per ES6
                 tryStmts.append(.ifStmt(
@@ -1318,8 +1341,8 @@ public struct Parser {
             }
 
             if let rest {
-                let restTmp = freshTemp("__ch_rs")
-                let stepTmp = freshTemp("__ch_st")
+                let restTmp = "__ch_brs\(depth)"
+                let stepTmp = "__ch_bst\(depth)"
                 tryStmts.append(.varDecl(kind: .varKind, name: restTmp, initExpr: .array([])))
                 tryStmts.append(.whileStmt(
                     cond: .unary(.not, doneId),
@@ -1367,23 +1390,27 @@ public struct Parser {
             ))
             return stmts
         case .object(let props, let rest):
-            let tmp = freshTemp("__ch_obj")
+            let depth = bindingDepth
+            bindingDepth += 1
+            defer { bindingDepth -= 1 }
+            let tmp = "__ch_bobj\(depth)"
             var stmts: [Stmt] = [.varDecl(kind: .varKind, name: tmp, initExpr: .call(.identifier("__ch_require_obj"), [srcExpr]))]
             let srcId = Expr.identifier(tmp)
             var excluded: [Expr] = []
-            for (keyExpr, staticKey, target, defExpr) in props {
+            for (propIdx, (keyExpr, staticKey, target, defExpr)) in props.enumerated() {
                 let propExpr: Expr
                 if let sk = staticKey {
                     propExpr = .member(srcId, sk)
                     excluded.append(.string(sk))
                 } else {
-                    let kTmp = freshTemp("__ch_k")
+                    // One temporary per computed key: a rest element reads all of them at the end.
+                    let kTmp = "__ch_bk\(depth)_\(propIdx)"
                     stmts.append(.varDecl(kind: .varKind, name: kTmp, initExpr: .call(.identifier("__ch_to_prop_key"), [keyExpr])))
                     propExpr = .index(srcId, .identifier(kTmp))
                     excluded.append(.identifier(kTmp))
                 }
                 if let defExpr {
-                    let valTmp = freshTemp("__ch_v")
+                    let valTmp = "__ch_bv\(depth)"
                     let namedDef: Expr = {
                         if case .ident(let n) = target { return Self.inferName(defExpr, name: n) }
                         return defExpr
@@ -2496,6 +2523,7 @@ public struct Parser {
     }
 
     mutating func parseAssignment() throws -> Expr {
+        try checkStack()
         // ES6 YieldExpression inside generator functions (`yield`, `yield expr`, `yield* expr`)
         if generatorDepth > 0, case .identifier("yield") = current.kind, !current.escaped {
             let yieldTok = advance()
@@ -2850,6 +2878,7 @@ public struct Parser {
 
     @inline(never)
     private mutating func parseUnary(isUnaryOperand: Bool = false) throws -> Expr {
+        try checkStack()
         let tok = current
         switch tok.kind {
         case .minus: advance(); return .unary(.neg, try parseUnary(isUnaryOperand: true))

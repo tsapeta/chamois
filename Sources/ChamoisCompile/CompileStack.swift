@@ -1,0 +1,95 @@
+import Foundation
+
+/// Stack protection for the compiler.
+///
+/// The parser, the lowering passes, and the code generator recurse once per nesting level of the
+/// source. In debug builds some of these functions use 15 to 20 KiB of stack, so about six nested
+/// JS functions can fill the 512 KiB stack of a secondary thread (for example a GCD or Swift
+/// Testing thread). The parser and the code generator check a `StackGuard`, which throws a compile
+/// error before the stack overflows. `CompileStack.run` then compiles again on a thread with a
+/// large stack. Most sources compile on the first try, so they do not pay for a new thread.
+enum CompileStack {
+    /// The stack size of a compile thread: 256 MiB of address space. Only the pages that a
+    /// compile touches use memory.
+    static let threadStackSize = 256 << 20
+
+    /// Runs `body` on the current thread. When the stack runs out and the current thread has a
+    /// smaller stack than `threadStackSize`, runs `body` again on a new thread with that stack.
+    /// `body` must not have side effects that a second run would repeat.
+    static func run<T: Sendable>(_ body: @escaping @Sendable (StackGuard) throws -> T) throws -> T {
+        let stack = StackGuard()
+        let result = Result { try body(stack) }
+        if !stack.tripped { return try result.get() }
+        if StackGuard.stackSize() >= UInt(threadStackSize) { throw StackGuard.error }
+
+        let box = ResultBox<T>()
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            let bigStack = StackGuard()
+            let result = Result { try body(bigStack) }
+            // The parser catches some errors to try another parse. A run whose guard tripped
+            // never returns a result, even when an error was caught on the way out.
+            box.result = bigStack.tripped ? .failure(StackGuard.error) : result
+            done.signal()
+        }
+        thread.stackSize = threadStackSize
+        thread.qualityOfService = Thread.current.qualityOfService
+        thread.start()
+        done.wait()
+        return try box.result!.get()
+    }
+
+    /// Written once by the compile thread before it signals, read by the caller after the wait.
+    private final class ResultBox<T>: @unchecked Sendable {
+        var result: Result<T, any Error>?
+    }
+}
+
+/// Throws before the stack of the current thread overflows. Create it on the thread that uses it.
+/// It is a class so that the parser's copies of itself (for backtracking) share one `tripped` flag.
+final class StackGuard {
+    static let message = "Maximum call stack size exceeded: the code is nested too deeply"
+    static let error = CompileError.codegenError(message)
+
+    /// The lowest stack address that a check accepts.
+    private let limit: UInt
+    /// Set by the first check that fails. All later checks fail too.
+    private(set) var tripped = false
+
+    init() {
+        let (low, size) = Self.stackBounds()
+        // The largest debug frames are about 40 KiB, and a few of them can run between two
+        // checks. A small stack keeps a quarter as the reserve.
+        limit = low + min(1 << 20, size / 4)
+    }
+
+    /// True when less than the reserve is left, or when an earlier check failed.
+    @inline(__always)
+    var isExhausted: Bool {
+        if tripped || Self.currentAddress() < limit {
+            tripped = true
+            return true
+        }
+        return false
+    }
+
+    @inline(__always)
+    func check() throws {
+        if isExhausted { throw Self.error }
+    }
+
+    static func stackSize() -> UInt { stackBounds().size }
+
+    private static func stackBounds() -> (low: UInt, size: UInt) {
+        let thread = pthread_self()
+        let top = UInt(bitPattern: pthread_get_stackaddr_np(thread))
+        let size = UInt(pthread_get_stacksize_np(thread))
+        return (top - size, size)
+    }
+
+    @inline(__always)
+    private static func currentAddress() -> UInt {
+        var marker: UInt8 = 0
+        return withUnsafeMutablePointer(to: &marker) { UInt(bitPattern: $0) }
+    }
+}

@@ -5463,6 +5463,207 @@ struct ChamoisTests {
         try expectInterpreterScriptMatches(script, expected: ##"4:[0,1,2,3]|5:[1.5,2,0,3.25,1e+300]|8:["x","s0",true,null,null,false,{"n":0},0]|6:[0,0.5,536870912,-268435456,268435455,268435456]|false3|5:[0,7,8,"z",9]|3:[[1,2],["s0",[3]],{"k":0}]|3:["small",0,2];4:[1,1,2,3]|5:[1.5,2,0,3.25,1e+300]|8:["x","s1",true,null,null,false,{"n":1},1]|6:[1,1.5,536870912,-268435456,268435455,268435456]|false3|5:[1,7,8,"z",9]|3:[[1,2],["s1",[3]],{"k":1}]|3:["small",1,1];4:[0,1,2,3]|5:[1.5,2,0,3.25,1e+300]|8:["x","s2",true,null,null,false,{"n":2},2]|6:[2,2.5,536870912,-268435456,268435455,268435456]|false3|5:[2,7,8,"z",9]|3:[[1,2],["s2",[3]],{"k":2}]|3:["small",2,1];4:[1,1,2,3]|5:[1.5,2,0,3.25,1e+300]|8:["x","s3",true,null,null,false,{"n":3},3]|6:[3,3.5,536870912,-268435456,268435455,268435456]|false3|5:[3,7,8,"z",9]|3:[[1,2],["s3",[3]],{"k":3}]|3:["big",3,1];-Infinity,Infinity,true,1.5,4:[1,2.5,"s",3];72,63,64,b,70,64,69.5;8p2000q00010true/8p2001q11110true/8p2002q22210true;500,5:[5,5,"m",5,6];"##, moduleName: "array_items")
     }
 
+    @Test("await in switch cases and optional chains matches Node in the interpreter, AOT, and GC stress")
+    func awaitInSwitchAndOptionalChainsMatchNode() throws {
+        // A React Native bundle (bare-expo) had both forms; the async lowering left the await in place.
+        let script = #"""
+            var out = [];
+            function P(v) { return Promise.resolve(v); }
+            var obj = { a: { b: 5 }, f() { return this.a.b; }, n: null };
+            async function chain() {
+              out.push((await P(obj))?.a?.b);
+              out.push((await P(null))?.a.b);
+              out.push((await P(obj)).n?.x.y);
+              out.push(obj?.[await P("a")]?.b);
+              out.push(obj.n?.[await P("a")]);
+              out.push(obj?.f(await P(1)));
+              out.push(obj.n?.f(await P(1)));
+              out.push(obj.f?.(await P(2)));
+              out.push(obj.g?.(await P(2)));
+              out.push(typeof (await P(undefined))?.());
+              return "chain";
+            }
+            async function sw(t) {
+              var r = [];
+              switch (t) {
+                case 1: { r.push("one"); await P(0); r.push("one-b"); }
+                case 2: r.push("two"); break;
+                case await P(3): r.push("three"); await 0; break;
+                default: r.push("def"); await 0;
+                case 4: r.push("four");
+              }
+              for (var i = 0; i < 4; i++) {
+                switch (i % 2) {
+                  case 0: await 0; continue;
+                  case 1: r.push("odd" + i); break;
+                }
+                r.push("after" + i);
+              }
+              lbl: switch (t) { case 1: await 0; break lbl; default: r.push("lbl-def"); }
+              try { switch (t) { case 2: await P(0); throw new Error("x" + t); } } catch (e) { r.push(e.message); }
+              return r.join(",");
+            }
+            async function adestr() { var [a, b = await P(5)] = [1]; var { c = await P(7), d } = { d: 2 }; switch (a) { case 1: var [e] = [await P(3)]; } return a + b + c + d + e; }
+            var done = [];
+            adestr().then(v => done.push("ad:" + v));
+            chain().then(v => done.push(v));
+            [1, 2, 3, 4, 5].forEach(t => sw(t).then(v => done.push(t + ":" + v)));
+            "setup";
+            """#
+        let post = #"JSON.stringify(out) + "|" + done.join("|")"#
+        let expected = #"[5,null,null,5,null,5,null,5,null,"undefined"]|ad:18|2:two,odd1,after1,odd3,after3,lbl-def,x2|4:four,odd1,after1,odd3,after3,lbl-def|1:one,one-b,two,odd1,after1,odd3,after3|3:three,odd1,after1,odd3,after3,lbl-def|5:def,four,odd1,after1,odd3,after3,lbl-def|chain"#
+
+        let interpVm = JSVM()
+        #expect(interpVm.readString(try interpVm.evaluate(script)) == "setup")
+        _ = try interpVm.drainMicrotasks()
+        #expect(interpVm.readString(try interpVm.evaluate(post)) == expected)
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "await_switch_chain_ubsan", ubsan: true)
+        #expect(aotVm.readString(aotVal) == "setup")
+        _ = try aotVm.drainMicrotasks()
+        #expect(aotVm.readString(try aotVm.evaluate(post)) == expected)
+        withExtendedLifetime(aotLib) {}
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        #expect(stressVm.readString(try stressVm.evaluate(script)) == "setup")
+        _ = try stressVm.drainMicrotasks()
+        #expect(stressVm.readString(try stressVm.evaluate(post)) == expected)
+        #expect(stressVm.heap.minorGCs > 10)
+    }
+
+    @Test("Destructuring declarations share their temporaries and fit in the registers, matching Node")
+    func destructuringDeclarationsShareTemporariesMatchNode() throws {
+        // `n` pairs of array and object patterns. Each pattern used to keep 8 or more registers of
+        // temporaries for the whole function, so 12 pairs (like 12 `useState` hooks in one
+        // component) ran out of registers.
+        func big(_ n: Int) -> String {
+            let decls = (0..<n).map { i in
+                "  var [a\(i), b\(i) = 100, , ...r\(i)] = [\(i), undefined, 0, \(i) + 1, \(i) + 2]; var { x: x\(i), y: [y\(i)], [\"z\" + \(i)]: z\(i), ...o\(i) } = obj(\(i));"
+            }.joined(separator: "\n")
+            let sums = (0..<n).map { i in
+                "  sum += a\(i) + b\(i) + r\(i)[1] + x\(i) + y\(i) + z\(i) + o\(i).k.length;"
+            }.joined(separator: "\n")
+            let l = n - 1
+            return #"""
+                function big() {
+                \#(decls)
+                  var fs = [() => a\#(l) + b\#(l) + r\#(l).length + x\#(l) + y\#(l) + z\#(l) + Object.keys(o\#(l)).join("/")];
+                  var sum = 0;
+                \#(sums)
+                  return sum + ":" + fs[0]();
+                }
+                """#
+        }
+        let objFn = #"function obj(i) { var o = { x: i, y: [i + 1], k: "k" + i }; o["z" + i] = i * 3; return o; }"#
+
+        // Register pressure. Only the interpreter runs this script: Clang needs most of a minute for
+        // these long functions, and the AOT code runs the same bytecode that `script` below checks.
+        let wideDecls = (0..<30).map { i in
+            "  var { x: p\(i), k: q\(i), [\"z\" + \(i)]: s\(i), y: { 0: t\(i) }, ...u\(i) } = obj(\(i)); var { x: v\(i), k: w\(i) = \"d\" } = obj(\(i) + 1);"
+        }.joined(separator: "\n")
+        let wideSums = (0..<30).map { i in
+            "  sum += p\(i) + q\(i).length + s\(i) + t\(i) + Object.keys(u\(i)).length + v\(i) + w\(i).length;"
+        }.joined(separator: "\n")
+        let pressure = #"""
+            var out = [];
+            \#(objFn)
+            \#(big(12))
+            function wide() {
+            \#(wideDecls)
+              var sum = 0;
+            \#(wideSums)
+              return sum;
+            }
+            out.push(big(), wide());
+            out.join("|");
+            """#
+        let interpVm = JSVM()
+        #expect(interpVm.readString(try interpVm.evaluate(pressure)) == "1724:169k|2831")
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+        stressVm.heap.gcStress = true
+        #expect(stressVm.readString(try stressVm.evaluate(pressure)) == "1724:169k|2831")
+        #expect(stressVm.heap.minorGCs > 10)
+
+        let script = #"""
+            var out = [];
+            function pair(i) { return [i, i * 2]; }
+            \#(objFn)
+            \#(big(3))
+            out.push(big());
+            function nested() {
+              var [[p, [q = 5]], { r: [s, ...t] = [9, 8, 7] }] = [[1, []], {}];
+              const [u, v] = pair(3), { x: w } = obj(4);
+              let [m = (() => { var [n1, n2] = pair(10); return n1 + n2; })()] = [];
+              return [p, q, s, t.join(""), u, v, w, m].join(",");
+            }
+            out.push(nested());
+            function* gen() { var [a, b = yield "need-b"] = [1]; var [c] = [yield a + b]; return c; }
+            var g = gen(); out.push(g.next().value, g.next(2).value, g.next(9).value);
+            for (var [k, v] of [[1, 2], [3, 4]]) { var [kk, vv] = [v, k]; out.push(k + v + kk + vv); }
+            try { throw [1, [2, 3]]; } catch ([e1, [e2, e3]]) { var [f1, f2] = [e3, e2]; out.push(e1 + f1 + f2); }
+            function params([a, b], { c, d: [e] = [6] }) { var [x, y] = [b, a]; return a + b + c + e + x + y; }
+            out.push(params([1, 2], { c: 3 }));
+            var closed = 0;
+            var iter = { [Symbol.iterator]() { var i = 0; return { next() { return { value: i++, done: false }; }, return() { closed++; return {}; } }; } };
+            function closeTest() { var [i0, i1] = iter; var [j0] = iter; return i0 + i1 + j0; }
+            out.push(closeTest(), closed);
+            var undefIter = { [Symbol.iterator]() { return { next() { return { value: undefined, done: false }; }, return() { closed += 10; return {}; } }; } };
+            function throwing() { try { var [a, b = (() => { throw new Error("def"); })()] = undefIter; } catch (e) { return e.message + closed; } }
+            out.push(throwing());
+            out.join("|");
+            """#
+        try expectInterpreterScriptMatches(script, expected: "336:115k|1,5,9,87,3,6,4,30|need-b|3|9|6|14|6|15|1|2|def12", moduleName: "destructuring_temps")
+    }
+
+    @Test("Functions nested deeper than the registers allow compile through arrow functions, matching Node")
+    func deepNestingCompilesThroughArrowsMatchNode() throws {
+        // 30 levels of JSX-like calls, or 50 levels of simpler calls, need more registers than one
+        // window has. The compiler retries such a function with every 32nd nesting level moved into
+        // an arrow function.
+        var inner = "x"
+        for i in 0..<30 {
+            inner = "(0, R.jsxs)(\"L\(i)\", { n: \(i), t: this.tag, c: count++, f: () => this.tag + \(i), children: [(0, R.jsx)(\"T\", { children: x + \(i) }), ...[\(inner)]] })"
+        }
+        var inner2 = "p.v"
+        for i in 0..<50 {
+            inner2 = "h(\"M\(i)\", { k: this.props.k + \(i), children: [\(inner2), new Box(\(i)).v] })"
+        }
+        let script = #"""
+            var out = [];
+            function h(tag, props) { var kids = props.children; var extra = props.f ? props.f() : ""; return tag + (props.c === undefined ? "" : props.c) + extra + "(" + (Array.isArray(kids) ? kids.join(",") : String(kids)) + ")"; }
+            var R = { jsx: h, jsxs: h };
+            function Box(v) { this.v = v; }
+            function digest(s) { var sum = 0; for (var i = 0; i < s.length; i++) sum = (sum * 31 + s.charCodeAt(i)) % 1000000007; return s.length + ":" + sum; }
+            function Deep(x) {
+              var count = 0;
+              var r = \#(inner);
+              return digest(r) + ":" + count;
+            }
+            out.push(Deep.call({ tag: "o" }, 5));
+            class Comp {
+              constructor(k) { this.props = { k: k }; }
+              render(p) { return \#(inner2); }
+            }
+            out.push(digest(new Comp(3).render({ v: "leaf" })));
+            out.join("|");
+            """#
+        try expectInterpreterScriptMatches(script, expected: "446:301648772:30|384:64027895", moduleName: "deep_nesting")
+
+        // Nesting that would overflow even the compile thread's stack throws a compile error.
+        for source in [String(repeating: "[", count: 1_000_000) + String(repeating: "]", count: 1_000_000),
+                       String(repeating: "-", count: 1_000_000) + "1",
+                       String(repeating: "{", count: 1_000_000) + String(repeating: "}", count: 1_000_000)] {
+            do {
+                _ = try JSCompiler.compile(source)
+                Issue.record("A source nested 1,000,000 levels deep compiled")
+            } catch {
+                #expect("\(error)".contains("nested too deeply"))
+            }
+        }
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

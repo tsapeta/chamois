@@ -968,10 +968,44 @@ enum AsyncLowering {
 
             case .switchStmt(let disc, let cases):
                 let dExpr = lowerExpr(disc)
-                emit(.switchStmt(
-                    discriminant: dExpr,
-                    cases: cases.map { SwitchCase(test: $0.test.map { rewriteThis($0) }, body: $0.body.map { rewritePureStmt($0) }) }
-                ))
+                let anyAwait = cases.contains { c in
+                    (c.test.map { containsAwait(expr: $0) } ?? false) || containsAwait(stmts: c.body)
+                }
+                if !anyAwait {
+                    emit(.switchStmt(
+                        discriminant: dExpr,
+                        cases: cases.map { SwitchCase(test: $0.test.map { rewriteThis($0) }, body: $0.body.map { rewritePureStmt($0) }) }
+                    ))
+                    return
+                }
+                // Each case body becomes a state. The tests run in order and jump to the first
+                // match, then the bodies fall through to the next case state.
+                let discTmp = freshTemp()
+                emit(.expr(.assign(.identifier(discTmp), .assign, dExpr)))
+                let exitState = newState()
+                var caseStates: [Int] = []
+                for _ in cases { caseStates.append(newState()) }
+                for (i, c) in cases.enumerated() {
+                    guard let test = c.test else { continue }
+                    let tVal = lowerExpr(test)
+                    emit(.ifStmt(
+                        cond: .binary(.strictEq, .identifier(discTmp), tVal),
+                        thenBranch: .block([
+                            .expr(.assign(.identifier("$ch_a_st"), .assign, .number(Double(caseStates[i])))),
+                            .breakStmt(nil),
+                        ]),
+                        elseBranch: nil
+                    ))
+                }
+                jumpTo(cases.firstIndex { $0.test == nil }.map { caseStates[$0] } ?? exitState)
+                loopTargets.append(.init(label: nil, breakState: exitState, continueState: nil, asyncIterVar: nil, tryCatchDepth: tryCatchDepth))
+                for (i, c) in cases.enumerated() {
+                    currentState = caseStates[i]
+                    for s in c.body { lowerStmt(s) }
+                    jumpTo(i + 1 < caseStates.count ? caseStates[i + 1] : exitState)
+                }
+                loopTargets.removeLast()
+                currentState = exitState
 
             case .breakStmt(let lbl):
                 if let targetIdx = lbl != nil
@@ -1788,9 +1822,108 @@ enum AsyncLowering {
             case .classExpr(let name, let sc, let ctor, let methods, let fields, let sb):
                 return lowerClassExpr(name: name, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sb)
 
+            case .optionalChain(let base, let ops):
+                return lowerOptionalChain(base: base, ops: ops)
+
             default:
                 return rewriteThis(expr)
             }
+        }
+
+        /// Lowers `base?.op...` when the base or an op contains `await`. When only the base
+        /// awaits, the chain stays one expression over the awaited value. Otherwise each link
+        /// gets its own temp, and a nullish `?.` link jumps to the join state with `undefined`.
+        private mutating func lowerOptionalChain(base: Expr, ops: [OptionalOp]) -> Expr {
+            let opsAwait = ops.contains { op in
+                switch op {
+                case .member, .privateMember: return false
+                case .index(let e, _): return containsAwait(expr: e)
+                case .call(let args, _): return args.contains { containsAwait(expr: $0) }
+                }
+            }
+            if !opsAwait {
+                return rewriteThis(.optionalChain(base: lowerExpr(base), ops: ops))
+            }
+            let resTmp = freshTemp()
+            let joinState = newState()
+            var cur = freshTemp()
+            // A member base keeps its object as the receiver, so `o.f?.(await x)` calls f with this = o.
+            var receiver: String? = nil
+            switch base {
+            case .member(let o, let name):
+                let oTmp = freshTemp()
+                emit(.expr(.assign(.identifier(oTmp), .assign, lowerExpr(o))))
+                emit(.expr(.assign(.identifier(cur), .assign, .member(.identifier(oTmp), name))))
+                receiver = oTmp
+            case .privateMember(let o, let name):
+                let oTmp = freshTemp()
+                emit(.expr(.assign(.identifier(oTmp), .assign, lowerExpr(o))))
+                emit(.expr(.assign(.identifier(cur), .assign, .privateMember(.identifier(oTmp), name))))
+                receiver = oTmp
+            case .index(let o, let k):
+                let oTmp = freshTemp()
+                emit(.expr(.assign(.identifier(oTmp), .assign, lowerExpr(o))))
+                let key = lowerExpr(k)
+                emit(.expr(.assign(.identifier(cur), .assign, .index(.identifier(oTmp), key))))
+                receiver = oTmp
+            default:
+                emit(.expr(.assign(.identifier(cur), .assign, lowerExpr(base))))
+            }
+            for op in ops {
+                let isOptional: Bool
+                switch op {
+                case .member(_, let o), .privateMember(_, let o), .index(_, let o), .call(_, let o): isOptional = o
+                }
+                if isOptional {
+                    let contState = newState()
+                    emit(.ifStmt(
+                        cond: .binary(.eq, .identifier(cur), .null),
+                        thenBranch: .block([
+                            .expr(.assign(.identifier(resTmp), .assign, .undefined)),
+                            .expr(.assign(.identifier("$ch_a_st"), .assign, .number(Double(joinState)))),
+                            .breakStmt(nil),
+                        ]),
+                        elseBranch: nil
+                    ))
+                    jumpTo(contState)
+                    currentState = contState
+                }
+                let next = freshTemp()
+                switch op {
+                case .member(let name, _):
+                    emit(.expr(.assign(.identifier(next), .assign, .member(.identifier(cur), name))))
+                    receiver = cur
+                case .privateMember(let name, _):
+                    emit(.expr(.assign(.identifier(next), .assign, .privateMember(.identifier(cur), name))))
+                    receiver = cur
+                case .index(let e, _):
+                    let key = lowerExpr(e)
+                    emit(.expr(.assign(.identifier(next), .assign, .index(.identifier(cur), key))))
+                    receiver = cur
+                case .call(let args, _):
+                    var loweredArgs: [Expr] = []
+                    for (idx, arg) in args.enumerated() {
+                        let aVal = lowerExpr(arg)
+                        if args[(idx + 1)...].contains(where: { containsAwait(expr: $0) }) {
+                            let t = freshTemp()
+                            emit(.expr(.assign(.identifier(t), .assign, aVal)))
+                            loweredArgs.append(.identifier(t))
+                        } else {
+                            loweredArgs.append(aVal)
+                        }
+                    }
+                    let callExpr: Expr = receiver.map {
+                        .call(.identifier("__ch_async_call_method"), [.identifier($0), .identifier(cur)] + loweredArgs)
+                    } ?? .call(.identifier(cur), loweredArgs)
+                    emit(.expr(.assign(.identifier(next), .assign, callExpr)))
+                    receiver = nil
+                }
+                cur = next
+            }
+            emit(.expr(.assign(.identifier(resTmp), .assign, .identifier(cur))))
+            jumpTo(joinState)
+            currentState = joinState
+            return .identifier(resTmp)
         }
 
         // MARK: - Pure statement/this rewriters

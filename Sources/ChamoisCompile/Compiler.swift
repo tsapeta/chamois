@@ -71,6 +71,8 @@ public final class JSCompiler {
     /// before any code of the script runs. A `typeof` of such a name that no inner scope binds is a
     /// plain global read (GET_GLOBAL, which throws in the TDZ as `typeof` must), not __ch_typeof_global.
     private var scriptLexNames: Set<String> = []
+    /// Created on the thread that runs the compile.
+    private let stackGuard: StackGuard
 
     private func resolvePrivateKey(_ name: String) throws -> Expr {
         for scope in privateScopes.reversed() {
@@ -79,15 +81,23 @@ public final class JSCompiler {
         throw CompileError.codegenError("Private field '\(name)' must be declared in an enclosing class")
     }
 
-    public init() {}
+    public init() {
+        stackGuard = StackGuard()
+    }
+
+    init(stackGuard: StackGuard) {
+        self.stackGuard = stackGuard
+    }
 
     public static func compile(_ source: String, moduleName: String = "<main>") throws -> BytecodeModule {
-        var lexer = Lexer(source)
-        let tokens = try lexer.tokenize()
-        var parser = Parser(tokens, source: source)
-        let stmts = try parser.parseProgram()
-        let compiler = JSCompiler()
-        return try compiler.compileProgram(stmts, moduleName: moduleName)
+        try CompileStack.run { stack in
+            var lexer = Lexer(source)
+            let tokens = try lexer.tokenize()
+            var parser = Parser(tokens, source: source, stackGuard: stack)
+            let stmts = try parser.parseProgram()
+            let compiler = JSCompiler(stackGuard: stack)
+            return try compiler.compileProgram(stmts, moduleName: moduleName)
+        }
     }
 
     public static func compileEval(
@@ -95,19 +105,21 @@ public final class JSCompiler {
         moduleName: String = "<eval>",
         context: EvalCompileContext = EvalCompileContext()
     ) throws -> BytecodeModule {
-        var lexer = Lexer(source)
-        let tokens = try lexer.tokenize()
-        var parser = Parser(tokens, source: source)
-        let parseCtx = EvalParseContext(
-            isStrict: context.isStrictCaller,
-            allowSuperProp: context.allowSuperProp,
-            allowSuperCall: context.allowSuperCall,
-            allowNewTarget: context.allowNewTarget,
-            inClassField: context.inClassField
-        )
-        let stmts = try parser.parseProgram(evalContext: parseCtx)
-        let compiler = JSCompiler()
-        return try compiler.compileEvalProgram(stmts, moduleName: moduleName, context: context)
+        try CompileStack.run { stack in
+            var lexer = Lexer(source)
+            let tokens = try lexer.tokenize()
+            var parser = Parser(tokens, source: source, stackGuard: stack)
+            let parseCtx = EvalParseContext(
+                isStrict: context.isStrictCaller,
+                allowSuperProp: context.allowSuperProp,
+                allowSuperCall: context.allowSuperCall,
+                allowNewTarget: context.allowNewTarget,
+                inClassField: context.inClassField
+            )
+            let stmts = try parser.parseProgram(evalContext: parseCtx)
+            let compiler = JSCompiler(stackGuard: stack)
+            return try compiler.compileEvalProgram(stmts, moduleName: moduleName, context: context)
+        }
     }
 
     private func internString(_ s: String) -> UInt16 {
@@ -1156,7 +1168,100 @@ public final class JSCompiler {
         fb.addLocal(.init(name: "__ch_evar_env", reg: envReg, isBoxed: false, isConst: true, declKind: .constKind, depth: fb.scopeDepth, withDepthAtDecl: fb.totalWithDepth, evalVarDepthAtDecl: fb.totalEvalVarDepth))
     }
 
+    /// Compiles one function. When the function needs more than 250 registers, it compiles the
+    /// function again with deep sub-expressions moved into arrow functions (RegisterOutlining.swift),
+    /// first every 32 nesting levels, then every 16, 8, and 4. Functions that fit compile once.
     private func compileFunction(
+        name: String,
+        params: [String],
+        formalLength: Int? = nil,
+        restParam: String? = nil,
+        body: [Stmt],
+        parent: FuncBuilder?,
+        isTopLevel: Bool,
+        isArrow: Bool = false,
+        isClassConstructor: Bool = false,
+        isNonConstructor: Bool = false,
+        hasNonSimpleParams: Bool = false,
+        generatorKind: UInt8 = 0,
+        forceStrict: Bool = false,
+        derivedClassName: String? = nil,
+        superClassExpr: Expr? = nil,
+        homeObjectExpr: Expr? = nil,
+        derivedFieldInitStmts: [Stmt] = [],
+        currentClassCtorName: String? = nil,
+        selfBindingName: String? = nil,
+        inClassField: Bool = false,
+        evalContext: EvalCompileContext? = nil,
+        sourceText: String? = nil
+    ) throws -> Int {
+        let functionsAtStart = functions.count
+        do {
+            return try compileFunctionOnce(
+                name: name,
+                params: params,
+                formalLength: formalLength,
+                restParam: restParam,
+                body: body,
+                parent: parent,
+                isTopLevel: isTopLevel,
+                isArrow: isArrow,
+                isClassConstructor: isClassConstructor,
+                isNonConstructor: isNonConstructor,
+                hasNonSimpleParams: hasNonSimpleParams,
+                generatorKind: generatorKind,
+                forceStrict: forceStrict,
+                derivedClassName: derivedClassName,
+                superClassExpr: superClassExpr,
+                homeObjectExpr: homeObjectExpr,
+                derivedFieldInitStmts: derivedFieldInitStmts,
+                currentClassCtorName: currentClassCtorName,
+                selfBindingName: selfBindingName,
+                inClassField: inClassField,
+                evalContext: evalContext,
+                sourceText: sourceText
+            )
+        } catch CompileError.codegenError(let msg) where msg == "Register overflow in function '\(name)'" && evalContext == nil {
+            var lastError: Error = CompileError.codegenError(msg)
+            for levels in [32, 16, 8, 4] {
+                guard let outlined = RegisterOutlining.outline(body, levels: levels, allowThis: derivedClassName == nil) else { continue }
+                // Drop the functions of the failed attempt, so this function keeps its id.
+                for id in functionsAtStart..<functions.count { upvalueTables[id] = nil }
+                functions.removeSubrange(functionsAtStart...)
+                do {
+                    return try compileFunctionOnce(
+                        name: name,
+                        params: params,
+                        formalLength: formalLength,
+                        restParam: restParam,
+                        body: outlined,
+                        parent: parent,
+                        isTopLevel: isTopLevel,
+                        isArrow: isArrow,
+                        isClassConstructor: isClassConstructor,
+                        isNonConstructor: isNonConstructor,
+                        hasNonSimpleParams: hasNonSimpleParams,
+                        generatorKind: generatorKind,
+                        forceStrict: forceStrict,
+                        derivedClassName: derivedClassName,
+                        superClassExpr: superClassExpr,
+                        homeObjectExpr: homeObjectExpr,
+                        derivedFieldInitStmts: derivedFieldInitStmts,
+                        currentClassCtorName: currentClassCtorName,
+                        selfBindingName: selfBindingName,
+                        inClassField: inClassField,
+                        evalContext: evalContext,
+                        sourceText: sourceText
+                    )
+                } catch CompileError.codegenError(let m) where m == msg {
+                    lastError = CompileError.codegenError(m)
+                }
+            }
+            throw lastError
+        }
+    }
+
+    private func compileFunctionOnce(
         name: String,
         params: [String],
         formalLength: Int? = nil,
@@ -1737,7 +1842,12 @@ public final class JSCompiler {
         for stmt in body {
             if case .funcDecl(let name, _, _, _, _, _, _, _) = stmt { consider(name) }
         }
-        let needed = Int(fb.nextReg) + candidates.count + collectImmediateLexDecls(in: body).count
+        // Compiler temporaries (`__ch_`, `$ch_`) stay in registers, but they still count.
+        var temps: Set<String> = []
+        for v in hoistedVars where (v.hasPrefix("__ch_") || v.hasPrefix("$ch_")) && fb.lookupLocal(v) == nil {
+            temps.insert(v)
+        }
+        let needed = Int(fb.nextReg) + candidates.count + temps.count + collectImmediateLexDecls(in: body).count
         guard needed > Self.spillThreshold else { return }
         let captured = candidates.filter { fb.capturedNames.contains($0) }
         let others = candidates.filter { !fb.capturedNames.contains($0) }
@@ -1961,6 +2071,7 @@ public final class JSCompiler {
     }
 
     private func emitStmt(_ stmt: Stmt, fb: FuncBuilder, completionReg: UInt8? = nil) throws {
+        try stackGuard.check()
         let savedReg = fb.nextReg
         switch stmt {
         case .expr(let e):
@@ -3325,6 +3436,7 @@ public final class JSCompiler {
     }
 
     private func emitExpr(_ expr: Expr, into dst: UInt8, fb: FuncBuilder) throws {
+        try stackGuard.check()
         let savedReg = fb.nextReg
         switch expr {
         case .number(let n):
@@ -3802,6 +3914,7 @@ public final class JSCompiler {
 
     @inline(never)
     private func emitTryCatchStmt(tryBody: [Stmt], catchVar: String?, catchBody: [Stmt]?, finallyBody: [Stmt]?, keepOuterScope: Bool, fb: FuncBuilder, completionReg: UInt8?, savedReg: UInt8) throws {
+        let localsAtStart = fb.locals.count
         if let catchBody {
             let excReg = try fb.allocReg()
             let enterPc = fb.emit(Insn.asbx(CH_OP_ENTER_TRY, a: excReg, sbx: 0))
@@ -3882,7 +3995,9 @@ public final class JSCompiler {
             fb.emit(Insn.abc(CH_OP_THROW, a: excReg))
             fb.patchJump(at: jmpEnd, target: fb.code.count)
         }
-        if !keepOuterScope { fb.nextReg = savedReg }
+        // A try that keeps the outer scope (destructuring) frees its registers too, unless it left
+        // a binding in a register above `savedReg`.
+        if !keepOuterScope || fb.locals.count == localsAtStart { fb.nextReg = savedReg }
     }
 
     @inline(never)
