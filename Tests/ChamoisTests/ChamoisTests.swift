@@ -5840,6 +5840,41 @@ struct ChamoisTests {
         #expect(stressVm.readString(try stressVm.evaluate(second)) == "x1y2|10|15")
     }
 
+    @Test("A set of a ByVal cache keeps two keys, updates a key in place, and keeps the newest two of three")
+    func byValCacheSetsKeepTwoKeys() {
+        var cache = [ChByValEntry](repeating: ChByValEntry(), count: 4)
+        func store(_ idx: UInt32, shape: UInt32, key: UInt64, slot: UInt32, epoch: UInt32 = 1) {
+            var e = ChByValEntry(keyLo: key, keyHi: 0, shapeId: shape, aux: 0, slot: slot,
+                                 kindEpoch: (epoch << 8) | CH_PIC_OWN_INLINE, keyLen: 1, pad: 0)
+            cache.withUnsafeMutableBufferPointer { ch_byval_store($0.baseAddress!, idx, &e) }
+        }
+        func find(_ idx: UInt32, shape: UInt32, key: UInt64, epoch: UInt32 = 1) -> UInt32? {
+            cache.withUnsafeBufferPointer { ch_byval_find($0.baseAddress!, idx, shape, key, 0, 1, epoch)?.pointee.slot }
+        }
+        // Keys whose indices are 2 and 3 share a set. Each fills an empty slot, so both stay.
+        store(2, shape: 10, key: 0x61, slot: 1)
+        store(3, shape: 11, key: 0x62, slot: 2)
+        #expect(find(2, shape: 10, key: 0x61) == 1 && find(3, shape: 11, key: 0x62) == 2)
+        // Storing a key again replaces its entry, wherever it is.
+        store(3, shape: 10, key: 0x61, slot: 3)
+        #expect(cache.filter { $0.shapeId == 10 }.count == 1)
+        store(2, shape: 10, key: 0x61, slot: 4)
+        #expect(find(2, shape: 10, key: 0x61) == 4 && find(3, shape: 11, key: 0x62) == 2)
+        // A third key goes to its own slot, and the entry that was there replaces the other one.
+        store(2, shape: 12, key: 0x63, slot: 5)
+        #expect(find(2, shape: 12, key: 0x63) == 5 && find(2, shape: 10, key: 0x61) == 4)
+        #expect(find(3, shape: 11, key: 0x62) == nil)
+        store(3, shape: 11, key: 0x62, slot: 6)
+        #expect(find(3, shape: 11, key: 0x62) == 6 && find(2, shape: 10, key: 0x61) == 4)
+        #expect(find(2, shape: 12, key: 0x63) == nil)
+        // Entries of an old epoch are free slots, and lookups with a new epoch do not see them.
+        #expect(find(3, shape: 11, key: 0x62, epoch: 2) == nil)
+        store(2, shape: 13, key: 0x64, slot: 7, epoch: 2)
+        store(3, shape: 14, key: 0x65, slot: 8, epoch: 2)
+        #expect(find(2, shape: 13, key: 0x64, epoch: 2) == 7 && find(3, shape: 14, key: 0x65, epoch: 2) == 8)
+        #expect(cache[0].kindEpoch == 0 && cache[1].kindEpoch == 0)
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

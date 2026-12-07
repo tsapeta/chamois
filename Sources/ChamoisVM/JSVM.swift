@@ -6342,7 +6342,7 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
-    /// Populate direct-mapped ByVal string-key cache for dynamic `obj[keyStr]` reads & writes.
+    /// Populate the 2-way ByVal string-key cache for dynamic `obj[keyStr]` reads & writes.
     func recordByValGet(obj: JSValue, key: JSValue, atomId: UInt32) {
         guard obj.isObject, key.isString, let ptr = obj.asPtr, !ptr.isNull else { return }
         let raw = heap.rawPtr(ptr)
@@ -6374,9 +6374,10 @@ public final class JSVM: GCRootVisitor {
             slotIdx = UInt32(ovIdx)
         }
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
-        byValGetBuf[Int(cIdx)] = ChByValEntry(
+        var entry = ChByValEntry(
             keyLo: lo, keyHi: hi, shapeId: shapeId, aux: 0, slot: slotIdx, kindEpoch: ke, keyLen: len, pad: 0
         )
+        ch_byval_store(byValGetBuf, cIdx, &entry)
     }
 
     func recordByValSet(oldShape: UInt32, newShape: UInt32, obj: JSValue, key: JSValue, atomId: UInt32) {
@@ -6401,10 +6402,11 @@ public final class JSVM: GCRootVisitor {
         guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, oldShape) != 0 else { return }
         let kind = isNew ? CH_PIC_ADD_INLINE : CH_PIC_OWN_INLINE
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
-        byValSetBuf[Int(cIdx)] = ChByValEntry(
+        var entry = ChByValEntry(
             keyLo: lo, keyHi: hi, shapeId: oldShape, aux: isNew ? newShape : 0, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
             pad: protoGuard
         )
+        ch_byval_store(byValSetBuf, cIdx, &entry)
     }
 
     /// The prototype guard for an add-property cache entry (CH_PIC_ADD_INLINE_PROTO, or a byValSet
@@ -6465,10 +6467,11 @@ public final class JSVM: GCRootVisitor {
         var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
         guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, oldShape) != 0 else { return }
         let ke = (statePtr.pointee.picEpoch << 8) | (CH_PIC_ADD_INLINE & 0xff)
-        byValDefineBuf[Int(cIdx)] = ChByValEntry(
+        var entry = ChByValEntry(
             keyLo: lo, keyHi: hi, shapeId: oldShape, aux: newShape, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
             pad: UInt32(attrs.rawValue)
         )
+        ch_byval_store(byValDefineBuf, cIdx, &entry)
 
         guard desc.isObject, let dp = desc.asPtr, !dp.isNull, descriptorFieldsFast(desc) != nil else { return }
         let dc = heap.rawPtr(dp).load(as: ChObjectCell.self)

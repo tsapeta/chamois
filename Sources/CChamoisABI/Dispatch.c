@@ -991,9 +991,8 @@ static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, u
     uint64_t lo, hi;
     uint32_t len, cIdx;
     if (!ch_byval_pack_key(cage, args[1], &lo, &hi, &len, &cIdx, hdr.extra)) return 0;
-    const ChByValEntry *e = &vm->byValDefine[cIdx];
-    if (e->shapeId != hdr.extra || e->keyLo != lo || e->keyHi != hi || e->keyLen != len ||
-        e->kindEpoch != ((vm->picEpoch << 8) | CH_PIC_ADD_INLINE) || e->slot >= hdr.aux || e->pad != attrs) {
+    const ChByValEntry *e = ch_byval_find(vm->byValDefine, cIdx, hdr.extra, lo, hi, len, vm->picEpoch);
+    if (e == NULL || (e->kindEpoch & 0xffu) != CH_PIC_ADD_INLINE || e->slot >= hdr.aux || e->pad != attrs) {
         return 0;
     }
     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &valueSv, 4);

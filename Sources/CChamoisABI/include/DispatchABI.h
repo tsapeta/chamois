@@ -654,7 +654,8 @@ typedef struct {
 #define CH_PROP_ENUMERABLE   2u
 #define CH_PROP_CONFIGURABLE 4u
 
-/* Direct-mapped string-keyed property cache entry (value-copied bytes, zero GC pointers) */
+/* String-keyed property cache entry of a 2-way ByVal cache (value-copied bytes, zero GC
+ * pointers; see ch_byval_find and ch_byval_store) */
 typedef struct {
     uint64_t keyLo;
     uint64_t keyHi;
@@ -2020,6 +2021,48 @@ static inline int ch_byval_pack_key(const uint8_t *cage, uint64_t keyVal, uint64
     return 1;
 }
 
+/* The ByVal caches (byValGet, byValSet, byValDefine) are 2-way set associative: the entry for
+ * index `idx` of ch_byval_pack_key is at `idx` or at `idx ^ 1` (ch_byval_store). Returns the
+ * entry for the key and shape with the current epoch, or NULL. */
+static inline const ChByValEntry *ch_byval_find(const ChByValEntry *cache, uint32_t idx, uint32_t shapeId,
+                                                uint64_t lo, uint64_t hi, uint32_t len, uint32_t epoch) {
+    const ChByValEntry *e = &cache[idx];
+    if (e->shapeId == shapeId && e->keyLo == lo && e->keyHi == hi && e->keyLen == len && (e->kindEpoch >> 8) == epoch) {
+        return e;
+    }
+    e = &cache[idx ^ 1u];
+    if (e->shapeId == shapeId && e->keyLo == lo && e->keyHi == hi && e->keyLen == len && (e->kindEpoch >> 8) == epoch) {
+        return e;
+    }
+    return NULL;
+}
+
+static inline int ch_byval_same_key(const ChByValEntry *a, const ChByValEntry *b) {
+    return a->shapeId == b->shapeId && a->keyLo == b->keyLo && a->keyHi == b->keyHi && a->keyLen == b->keyLen;
+}
+
+/* Puts `entry` (index `idx` of ch_byval_pack_key) in its set of 2 slots, `idx` and `idx ^ 1`: over
+ * the entry for the same key and shape, else in a slot whose entry has another epoch (an empty
+ * slot too), else in slot `idx`, and the entry that was there moves to `idx ^ 1`. So two hot keys
+ * of one set both stay cached. */
+static inline void ch_byval_store(ChByValEntry *cache, uint32_t idx, const ChByValEntry *entry) {
+    ChByValEntry *a = &cache[idx];
+    ChByValEntry *b = &cache[idx ^ 1u];
+    uint32_t epoch = entry->kindEpoch >> 8;
+    if (ch_byval_same_key(a, entry)) {
+        *a = *entry;
+    } else if (ch_byval_same_key(b, entry)) {
+        *b = *entry;
+    } else if ((a->kindEpoch >> 8) != epoch) {
+        *a = *entry;
+    } else if ((b->kindEpoch >> 8) != epoch) {
+        *b = *entry;
+    } else {
+        *b = *a;
+        *a = *entry;
+    }
+}
+
 /* The code unit at index `key` of the ASCII string `str`, as a cached one-character string (see
  * ChVmState.asciiCharStrings). Returns 0, with nothing written, for any other case: non-ASCII or
  * rope strings, a key that is not an integral Number in range, or no table yet. */
@@ -2269,10 +2312,9 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
             uint32_t shapeId = hdr.extra;
             uint64_t lo, hi; uint32_t len, cIdx;
             if (ch_byval_pack_key(cage, keyVal, &lo, &hi, &len, &cIdx, shapeId)) {
-                const ChByValEntry *e = &vm->byValGet[cIdx];
-                uint32_t ke = e->kindEpoch;
-                if (e->shapeId == shapeId && e->keyLo == lo && e->keyHi == hi && e->keyLen == len && (ke >> 8) == vm->picEpoch) {
-                    uint32_t kind = ke & 0xffu;
+                const ChByValEntry *e = ch_byval_find(vm->byValGet, cIdx, shapeId, lo, hi, len, vm->picEpoch);
+                if (e != NULL) {
+                    uint32_t kind = e->kindEpoch & 0xffu;
                     if (kind == CH_PIC_OWN_INLINE) {
                         uint32_t sv;
                         memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
@@ -2400,10 +2442,9 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
             uint32_t shapeId = hdr.extra;
             uint64_t lo, hi; uint32_t len, cIdx;
             if (ch_byval_pack_key(cage, keyVal, &lo, &hi, &len, &cIdx, shapeId)) {
-                const ChByValEntry *e = &vm->byValSet[cIdx];
-                uint32_t ke = e->kindEpoch;
-                if (e->shapeId == shapeId && e->keyLo == lo && e->keyHi == hi && e->keyLen == len && (ke >> 8) == vm->picEpoch) {
-                    uint32_t kind = ke & 0xffu;
+                const ChByValEntry *e = ch_byval_find(vm->byValSet, cIdx, shapeId, lo, hi, len, vm->picEpoch);
+                if (e != NULL) {
+                    uint32_t kind = e->kindEpoch & 0xffu;
                     if (kind == CH_PIC_OWN_INLINE) {
                         uint32_t sv;
                         if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
