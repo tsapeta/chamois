@@ -5915,6 +5915,29 @@ struct ChamoisTests {
             script, expected: "42|42|6|7|h7|9,false|13|true|4|12|true", moduleName: "derived_field_arrows")
     }
 
+    @Test("atob, btoa, escape, and unescape match Node")
+    func base64AndEscapeFunctionsMatchNode() throws {
+        let script = #"""
+            var out = [];
+            function t(f) { try { return f(); } catch (e) { return "err"; } }
+            out.push(btoa(""), btoa("f"), btoa("fo"), btoa("foo"), btoa("foob"), btoa("\xff\xfe\x00"), btoa(12345), btoa(null));
+            out.push(t(() => btoa("Ā")), t(() => btoa("€")));
+            out.push(atob(""), atob("Zg=="), atob("Zm8="), atob("Zm9v"), atob(" Zm9v\nYg== "), atob("Zm9vYg"), atob("Zh"), escape(atob("//79")));
+            out.push(t(() => atob("Z")), t(() => atob("Zm9v=")), t(() => atob("Zg===")), t(() => atob("Z=g=")), t(() => atob("Zm9v!")), t(() => atob("éAAA")), t(() => atob(undefined)));
+            var all = ""; for (var i = 0; i < 256; i++) all += String.fromCharCode(i);
+            out.push(atob(btoa(all)) === all, btoa(all).length);
+            out.push(escape("a b+c/d@e*f_g-h.i"), escape("é€\u0000\n😀"), unescape("%41%u20AC%zz%u12%4"), unescape(escape("é€😀 x")) === "é€😀 x");
+            out.push(typeof atob, atob.length, btoa.length, escape.length, unescape.length, atob.name);
+            out.join("|");
+            """#
+        try expectInterpreterScriptMatches(
+            script,
+            expected: "|Zg==|Zm8=|Zm9v|Zm9vYg==|//4A|MTIzNDU=|bnVsbA==|err|err||f|fo|foo|foob|foob|f|%FF%FE%FD"
+                + "|err|err|err|err|err|err|err|true|344|a%20b+c/d@e*f_g-h.i|%E9%u20AC%00%0A%uD83D%uDE00"
+                + "|A€%zz%u12%4|true|function|1|1|1|1|atob",
+            moduleName: "base64_escape")
+    }
+
     @Test("Shapes that share property tables and the 2-way ByVal caches match Node, AOT, and GC stress")
     func sharedPropertyTablesAndByValCachesMatchNode() throws {
         let script = #"""
