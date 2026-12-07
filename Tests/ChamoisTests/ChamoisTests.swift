@@ -5974,6 +5974,21 @@ struct ChamoisTests {
         #expect(table.orderedEntries(of: hidden, enumerableOnly: true).map(\.atomId) == [1, 2, 3, 5])
     }
 
+    @Test("A loaded module keeps no copy of the function code, and its functions still run")
+    func loadedModuleDropsBytecodeArrays() throws {
+        let vm = JSVM()
+        let bc = try JSCompiler.compile(
+            "function add(a, b) { return a + b + 0.5; } var s = 'x'; String(add(1, 2)) + s + add.name + add.length;",
+            moduleName: "drop_code")
+        #expect(bc.functions.contains { !$0.code.isEmpty })
+        let loaded = try vm.loadModule(bc)
+        #expect(loaded.bytecode.functions.count == bc.functions.count)
+        #expect(loaded.bytecode.functions.allSatisfy { $0.code.isEmpty && $0.consts.isEmpty })
+        #expect(loaded.bytecode.contentHash == bc.contentHash)
+        #expect(loaded.bytecode.functions.map(\.name) == bc.functions.map(\.name))
+        #expect(vm.readString(try vm.run(loaded)) == "3.5xadd2")
+    }
+
     // MARK: - 6. Native C11 JSON.parse & JSON.stringify (Spec, Edge Cases, UBSan, GC Stress)
 
     @Test("JSON.parse and JSON.stringify handle full RFC 8259, Unicode, toJSON, reviver/replacer, errors, and GC stress")

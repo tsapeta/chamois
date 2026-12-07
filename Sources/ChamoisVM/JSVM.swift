@@ -1595,7 +1595,8 @@ public final class JSVM: GCRootVisitor {
         atomMapBuf[atomMap.count + 1] = valueLocalAtom
 
         let loaded = LoadedModule(
-            bytecode: module,
+            // The buffers above hold the code and the constants.
+            bytecode: module.withoutCode(),
             baseFnId: baseFnId,
             atomMap: atomMap,
             sourceURL: sourceURL,
