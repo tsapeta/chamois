@@ -3247,9 +3247,8 @@ extension JSVM {
                                 return ns
                             }
                             if let ctorV = readProtoSlot("constructor"), ctorV.isClosure, let cp = ctorV.asPtr, !cp.isNull {
-                                let fnId = Int(heap.rawPtr(cp).load(as: ChCellHeader.self).extra)
-                                if let mod = moduleForFunction(fnId) {
-                                    let localId = fnId - Int(mod.baseFnId)
+                                let rawFnId = heap.rawPtr(cp).load(as: ChCellHeader.self).extra
+                                if let (mod, localId) = resolveFunctionOrigin(rawFnId) {
                                     if localId >= 0 && localId < mod.functionCount {
                                         let fnName = mod.functionName(localId: localId)
                                         if !fnName.isEmpty && fnName != "<anonymous>" { return fnName }

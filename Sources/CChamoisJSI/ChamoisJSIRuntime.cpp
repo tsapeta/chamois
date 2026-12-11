@@ -1649,8 +1649,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
           size_t count = keys.size();
           if (count <= 256) {
             // Ensure all atom cache entries are populated before bumping nursery
+            const AtomCacheEntry* atomEntries[256];
             for (size_t i = 0; i < count; ++i) {
-              (void)getAtomCacheEntry(keys[i]);
+              atomEntries[i] = &getAtomCacheEntry(keys[i]);
             }
             uint32_t savedNursery = vmState_->nurseryPtr;
             uint32_t cap = (count == 0) ? 4u : static_cast<uint32_t>(count);
@@ -1674,7 +1675,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
               bool ok = true;
               for (size_t i = 0; i < count; ++i) {
-                const AtomCacheEntry& ae = atomCache_[keys[i]];
+                const AtomCacheEntry& ae = *atomEntries[i];
                 size_t len = ae.u8.size();
                 if (len > 4096) {
                   ok = false;
@@ -2709,11 +2710,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   const std::vector<uint32_t>& getShapeKeys(uint32_t shapeId) {
-    if (shapeId >= shapeKeysCache_.size()) {
-      shapeKeysCache_.resize(static_cast<size_t>(shapeId) + 1);
-    }
-    ShapeKeysCacheEntry& entry = shapeKeysCache_[shapeId];
-    if (!entry.populated) {
+    auto [it, inserted] = shapeKeysCache_.try_emplace(shapeId);
+    ShapeKeysCacheEntry& entry = it->second;
+    if (inserted || !entry.populated) {
       ops_.readShapeEnumerableKeys(
           swiftVm_,
           shapeId,
@@ -2730,11 +2729,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   const AtomCacheEntry& getAtomCacheEntry(uint32_t atomId) {
-    if (atomId >= atomCache_.size()) {
-      atomCache_.resize(static_cast<size_t>(atomId) + 1);
-    }
-    AtomCacheEntry& entry = atomCache_[atomId];
-    if (!entry.populated) {
+    auto [it, inserted] = atomCache_.try_emplace(atomId);
+    AtomCacheEntry& entry = it->second;
+    if (inserted || !entry.populated) {
       ops_.readAtomUtf8(
           swiftVm_,
           atomId,
@@ -2998,8 +2995,10 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   uint32_t jsErrorDepth_ = 0;
   ChJsiHandlePool* pool_ = nullptr;
   std::unique_ptr<ChamoisInstrumentation> instrumentation_;
-  std::vector<AtomCacheEntry> atomCache_;
-  std::vector<ShapeKeysCacheEntry> shapeKeysCache_;
+  // Sparse maps keyed by atomId / shapeId: JSI callers only touch a tiny subset of the VM's
+  // atoms and shapes, so dense vectors would waste megabytes on untouched slots.
+  std::unordered_map<uint32_t, AtomCacheEntry> atomCache_;
+  std::unordered_map<uint32_t, ShapeKeysCacheEntry> shapeKeysCache_;
   std::array<PropGetCacheSet, kPropCacheSets> propGetCache_{};
   std::array<PropTransCacheSet, kPropCacheSets> propTransCache_{};
   std::array<Utf8AtomCacheEntry, kUtf8AtomCacheSize> utf8AtomCache_{};

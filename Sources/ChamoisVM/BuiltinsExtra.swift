@@ -42,32 +42,84 @@ extension JSVM {
         return raw.load(as: ChArrayCell.self).storage == 0
     }
 
+    @inline(__always)
+    func ensurePropDescShapes() -> (data: UInt32, accessor: UInt32) {
+        if dataPropDescShape != 0 {
+            return (dataPropDescShape, accessorPropDescShape)
+        }
+        let atoms = descriptorFieldAtoms
+        var ds = shapes.rootShapeId
+        ds = shapes.transitionAdd(from: ds, atomId: atoms.value, inlineCap: ShapeTable.allInline, attrs: .defaultData).nextShape
+        ds = shapes.transitionAdd(from: ds, atomId: atoms.writable, inlineCap: ShapeTable.allInline, attrs: .defaultData).nextShape
+        ds = shapes.transitionAdd(from: ds, atomId: atoms.enumerable, inlineCap: ShapeTable.allInline, attrs: .defaultData).nextShape
+        ds = shapes.transitionAdd(from: ds, atomId: atoms.configurable, inlineCap: ShapeTable.allInline, attrs: .defaultData).nextShape
+        var acs = shapes.rootShapeId
+        acs = shapes.transitionAdd(from: acs, atomId: atoms.get, inlineCap: ShapeTable.allInline, attrs: .defaultData).nextShape
+        acs = shapes.transitionAdd(from: acs, atomId: atoms.set, inlineCap: ShapeTable.allInline, attrs: .defaultData).nextShape
+        acs = shapes.transitionAdd(from: acs, atomId: atoms.enumerable, inlineCap: ShapeTable.allInline, attrs: .defaultData).nextShape
+        acs = shapes.transitionAdd(from: acs, atomId: atoms.configurable, inlineCap: ShapeTable.allInline, attrs: .defaultData).nextShape
+        dataPropDescShape = ds
+        accessorPropDescShape = acs
+        return (ds, acs)
+    }
+
+    func allocDataPropertyDescriptor(value: JSValue, attrs: PropAttrs) throws -> JSValue {
+        let shape = ensurePropDescShapes().data
+        let valIdx = pushTempRoot(value)
+        defer { popTempRoots(to: valIdx) }
+        let descPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
+        let descIdx = pushTempRoot(.object(descPtr))
+        // All 4 inline slots are initialized to CH_SV_UNDEFINED, so setting the shape is GC-safe.
+        heap.rawPtr(descPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.extra = shape
+        syncFromC()
+        let valSv = try heap.packSmallValue(tempRoot(at: valIdx), roots: self)
+        syncToC()
+        let curPtr = tempRoot(at: descIdx).asPtr!
+        let slots = heap.rawPtr(curPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+        slots[0] = valSv.raw
+        slots[1] = attrs.contains(.writable) ? CH_SV_TRUE : CH_SV_FALSE
+        slots[2] = attrs.contains(.enumerable) ? CH_SV_TRUE : CH_SV_FALSE
+        slots[3] = attrs.contains(.configurable) ? CH_SV_TRUE : CH_SV_FALSE
+        heap.writeBarrier(container: curPtr.raw, stored: valSv)
+        return tempRoot(at: descIdx)
+    }
+
+    func allocAccessorPropertyDescriptor(get gVal: JSValue, set sVal: JSValue, attrs: PropAttrs) throws -> JSValue {
+        let shape = ensurePropDescShapes().accessor
+        let gIdx = pushTempRoot(gVal)
+        let sIdx = pushTempRoot(sVal)
+        defer { popTempRoots(to: gIdx) }
+        let descPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
+        let descIdx = pushTempRoot(.object(descPtr))
+        heap.rawPtr(descPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.extra = shape
+        syncFromC()
+        let gSv = try heap.packSmallValue(tempRoot(at: gIdx), roots: self)
+        do {
+            let curPtr = tempRoot(at: descIdx).asPtr!
+            let slots = heap.rawPtr(curPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[0] = gSv.raw
+            heap.writeBarrier(container: curPtr.raw, stored: gSv)
+        }
+        let sSv = try heap.packSmallValue(tempRoot(at: sIdx), roots: self)
+        syncToC()
+        let curPtr = tempRoot(at: descIdx).asPtr!
+        let slots = heap.rawPtr(curPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+        slots[1] = sSv.raw
+        slots[2] = attrs.contains(.enumerable) ? CH_SV_TRUE : CH_SV_FALSE
+        slots[3] = attrs.contains(.configurable) ? CH_SV_TRUE : CH_SV_FALSE
+        heap.writeBarrier(container: curPtr.raw, stored: sSv)
+        return tempRoot(at: descIdx)
+    }
+
     func makePropertyDescriptorObject(for obj: JSValue, key: String) throws -> JSValue {
         guard let info = try getOwnPropertyDescriptorInfo(obj, key: key) else {
             return .undefined
         }
         switch info {
         case .data(let val, let attrs):
-            let valIdx = pushTempRoot(val)
-            defer { popTempRoots(to: valIdx) }
-            let descPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
-            let descIdx = pushTempRoot(.object(descPtr))
-            try setProperty(tempRoot(at: descIdx), atomId: internAtom("value"), value: tempRoot(at: valIdx))
-            try setProperty(tempRoot(at: descIdx), atomId: internAtom("writable"), value: .bool(attrs.contains(.writable)))
-            try setProperty(tempRoot(at: descIdx), atomId: internAtom("enumerable"), value: .bool(attrs.contains(.enumerable)))
-            try setProperty(tempRoot(at: descIdx), atomId: internAtom("configurable"), value: .bool(attrs.contains(.configurable)))
-            return tempRoot(at: descIdx)
+            return try allocDataPropertyDescriptor(value: val, attrs: attrs)
         case .accessor(let gVal, let sVal, let attrs):
-            let gIdx = pushTempRoot(gVal)
-            let sIdx = pushTempRoot(sVal)
-            defer { popTempRoots(to: gIdx) }
-            let descPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
-            let descIdx = pushTempRoot(.object(descPtr))
-            try setProperty(tempRoot(at: descIdx), atomId: internAtom("get"), value: tempRoot(at: gIdx))
-            try setProperty(tempRoot(at: descIdx), atomId: internAtom("set"), value: tempRoot(at: sIdx))
-            try setProperty(tempRoot(at: descIdx), atomId: internAtom("enumerable"), value: .bool(attrs.contains(.enumerable)))
-            try setProperty(tempRoot(at: descIdx), atomId: internAtom("configurable"), value: .bool(attrs.contains(.configurable)))
-            return tempRoot(at: descIdx)
+            return try allocAccessorPropertyDescriptor(get: gVal, set: sVal, attrs: attrs)
         }
     }
 
@@ -430,12 +482,8 @@ extension JSVM {
         let mark = pushTempRoot(target)
         let valIdx = pushTempRoot(value)
         defer { popTempRoots(to: mark) }
-        let descPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
-        let descIdx = pushTempRoot(.object(descPtr))
-        try setProperty(tempRoot(at: descIdx), atomId: internAtom("value"), value: tempRoot(at: valIdx))
-        try setProperty(tempRoot(at: descIdx), atomId: internAtom("writable"), value: .bool(true))
-        try setProperty(tempRoot(at: descIdx), atomId: internAtom("enumerable"), value: .bool(true))
-        try setProperty(tempRoot(at: descIdx), atomId: internAtom("configurable"), value: .bool(true))
+        let desc = try allocDataPropertyDescriptor(value: tempRoot(at: valIdx), attrs: .defaultData)
+        let descIdx = pushTempRoot(desc)
         _ = try definePropertyWithDescriptor(target: tempRoot(at: mark), key: key, desc: tempRoot(at: descIdx), throwOnReject: true)
     }
 

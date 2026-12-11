@@ -56,6 +56,7 @@ public final class LoadedModule {
     public let valueLocalAtom: UInt32
     public let realmId: UInt16
     public let isMappedZeroCopy: Bool
+    var moduleIndex: UInt32 = 0
 
     /// Metadata-only `BytecodeModule` (with `code` and `consts` stripped) when loaded from an
     /// in-memory `BytecodeModule`; `nil` for zero-copy `.chbc` v2 `MappedBytecodeImage`s.
@@ -258,50 +259,84 @@ public final class JSVM: GCRootVisitor {
     public let shapes = ShapeTable()
     public let statePtr: UnsafeMutablePointer<ChVmState>
 
-    // Contiguous VM register stack and call frame stack
+    // Contiguous VM register stack and call frame stack (demand-paged anonymous mmap so
+    // unused deep stack pages stay clean kernel zero pages with 0 bytes physical footprint).
     private let regStack: UnsafeMutablePointer<UInt64>
     private let regCapacity: Int
+    private let regStackMmapBytes: Int
     private let frameStack: UnsafeMutablePointer<ChCallFrame>
     private let frameCapacity: Int
+    private let frameStackMmapBytes: Int
 
-    // Function metadata table shared with C dispatch and AOT.
-    // Large tables (>= 4096 entries) are demand-paged via mmap(MAP_PRIVATE | MAP_ANON) so untouched
-    // slots stay clean kernel zero pages (0 bytes physical footprint, pad1 == 0).
+    // Dense function metadata table shared with C dispatch and AOT (only actually-materialized
+    // functions occupy slots 0 ..< funcCount). Mapped .chbc v2 functions use virtual IDs with
+    // CH_UNMAT_FN_BIT set; mappedFuncSlotsPtr[mappedIdx] holds 0 until first execution, then denseId + 1.
+    private struct FuncOrigin {
+        let modIndex: UInt32
+        let localId: UInt32
+    }
     private var funcMetaCap: Int = 256
     private var funcMetaMmapBytes: Int = 0
     var funcMetaPtr: UnsafeMutablePointer<ChFuncMeta>
     private var retiredFuncMetaPtrs: [(ptr: UnsafeMutablePointer<ChFuncMeta>, mmapBytes: Int)] = []
     var funcCount: Int = 0
-    private var lastModuleCache: LoadedModule?
+    private var funcOrigins: [FuncOrigin] = []
+    private var mappedModules: [LoadedModule] = []
+    private var mappedSlotCount: Int = 0
+    private var mappedFuncSlotsCap: Int = 0
+    private var mappedFuncSlotsMmapBytes: Int = 0
+    private var mappedFuncSlotsPtr: UnsafeMutablePointer<UInt32>?
+    private var retiredMappedSlotsPtrs: [(ptr: UnsafeMutablePointer<UInt32>, mmapBytes: Int)] = []
+    private var lastMappedModuleCache: LoadedModule?
     public private(set) var loadedModules: [LoadedModule] = []
 
     @inline(__always)
-    func moduleForFunction(_ fnId: Int) -> LoadedModule? {
-        if let cached = lastModuleCache {
-            let base = Int(cached.baseFnId)
-            if fnId >= base && fnId < base + cached.functionCount {
-                return cached
-            }
+    func resolveDenseFnId(_ rawFnId: UInt32) -> UInt32? {
+        if (rawFnId & CH_UNMAT_FN_BIT) == 0 {
+            return Int(rawFnId) < funcCount ? rawFnId : nil
         }
-        return moduleForFunctionSlow(fnId)
+        let mappedIdx = Int(rawFnId & ~CH_UNMAT_FN_BIT)
+        guard mappedIdx < mappedSlotCount, let slots = mappedFuncSlotsPtr else { return nil }
+        let slot = slots[mappedIdx]
+        return slot != 0 ? (slot - 1) : nil
+    }
+
+    @inline(__always)
+    func resolveFunctionOrigin(_ rawFnId: UInt32) -> (mod: LoadedModule, localId: Int)? {
+        if (rawFnId & CH_UNMAT_FN_BIT) == 0 {
+            let idx = Int(rawFnId)
+            guard idx < funcOrigins.count else { return nil }
+            let o = funcOrigins[idx]
+            return (loadedModules[Int(o.modIndex)], Int(o.localId))
+        }
+        return resolveMappedFunctionOrigin(rawFnId)
+    }
+
+    @inline(__always)
+    func resolveFunctionOrigin(_ fnId: Int) -> (mod: LoadedModule, localId: Int)? {
+        guard fnId >= 0 else { return nil }
+        return resolveFunctionOrigin(UInt32(truncatingIfNeeded: fnId))
     }
 
     @inline(never)
-    private func moduleForFunctionSlow(_ fnId: Int) -> LoadedModule? {
-        guard fnId >= 0 && fnId < funcCount else { return nil }
+    private func resolveMappedFunctionOrigin(_ rawFnId: UInt32) -> (mod: LoadedModule, localId: Int)? {
+        if let cached = lastMappedModuleCache {
+            if rawFnId >= cached.baseFnId && rawFnId < cached.baseFnId &+ UInt32(cached.functionCount) {
+                return (cached, Int(rawFnId - cached.baseFnId))
+            }
+        }
         var lo = 0
-        var hi = loadedModules.count - 1
+        var hi = mappedModules.count - 1
         while lo <= hi {
             let mid = (lo + hi) >> 1
-            let m = loadedModules[mid]
-            let base = Int(m.baseFnId)
-            if fnId < base {
+            let m = mappedModules[mid]
+            if rawFnId < m.baseFnId {
                 hi = mid - 1
-            } else if fnId >= base + m.functionCount {
+            } else if rawFnId >= m.baseFnId &+ UInt32(m.functionCount) {
                 lo = mid + 1
             } else {
-                lastModuleCache = m
-                return m
+                lastMappedModuleCache = m
+                return (m, Int(rawFnId - m.baseFnId))
             }
         }
         return nil
@@ -309,10 +344,13 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func funcRealmId(_ fnId: Int) -> UInt32 {
-        guard fnId >= 0 && fnId < funcCount else { return activeRealmId }
-        let p = funcMetaPtr[fnId].pad1 & UInt16(CH_FUNC_PAD1_REALM_MASK)
-        if p > 0 { return UInt32(p - 1) }
-        if let mod = moduleForFunction(fnId) { return UInt32(mod.realmId) }
+        guard fnId >= 0 else { return activeRealmId }
+        let raw = UInt32(truncatingIfNeeded: fnId)
+        if let denseId = resolveDenseFnId(raw) {
+            let p = funcMetaPtr[Int(denseId)].pad1 & UInt16(CH_FUNC_PAD1_REALM_MASK)
+            if p > 0 { return UInt32(p - 1) }
+        }
+        if let (mod, _) = resolveFunctionOrigin(raw) { return UInt32(mod.realmId) }
         return activeRealmId
     }
 
@@ -572,8 +610,7 @@ public final class JSVM: GCRootVisitor {
         guard let topFp = statePtr.pointee.fp else { return "<main>" }
         var cur = topFp
         while cur >= frameStack {
-            let fnId = Int(cur.pointee.fnId)
-            if let mod = moduleForFunction(fnId) {
+            if let (mod, _) = resolveFunctionOrigin(cur.pointee.fnId) {
                 let entryIdx = Int(mod.entryFunctionId)
                 if entryIdx >= 0 && entryIdx < mod.functionCount {
                     let name = mod.functionName(localId: entryIdx)
@@ -602,6 +639,9 @@ public final class JSVM: GCRootVisitor {
         var protoClean: Bool
     }
     var descriptorFieldAtomsCache: DescriptorFieldAtoms?
+    /// Pre-built 4-slot shapes for `Object.getOwnPropertyDescriptor` results.
+    var dataPropDescShape: UInt32 = 0
+    var accessorPropDescShape: UInt32 = 0
     /// The atom of `JSVM.symPrim`, the internal property of primitive wrapper objects.
     lazy var symPrimAtom: UInt32 = internAtom(JSVM.symPrim)
     var externalMemoryPressureBytes: Int = 0
@@ -677,12 +717,11 @@ public final class JSVM: GCRootVisitor {
     /// "bound <name>" strings (old gen) for closure targets, direct-mapped by function id.
     var boundNameCache: [(fnId: UInt32, name: JSValue)] = Array(repeating: (UInt32.max, JSValue.undefined), count: 64)
     var nativeCtorProtoKind: [UInt32: RealmProtoKind] = [:]
-    /// JS getter/setter function values stored for `ChAccessorCell` native IDs (GC-traced).
+    /// JS-visible function values stored for native builtin `ChAccessorCell` IDs (GC-traced).
+    /// User-defined JS accessors (`defineJSAccessor`) store their JS callables directly as
+    /// GC-traced `SmallValue`s inside `ChAccessorCell` with zero Swift closure or dictionary overhead.
     var accessorJSValues: [UInt32: JSValue] = [:]
     private var nurseryAccessorKeys: [UInt32] = []
-    /// The C view of accessorJSValues (ChVmState.accessorFnVals): raw values by id, 0 for none.
-    private var accessorFnValsBuf: UnsafeMutablePointer<UInt64>?
-    private var accessorFnValsCap = 0
 
     /// `invalidate` may be false only for an id that no script has seen yet.
     @inline(__always)
@@ -698,21 +737,6 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     func setAccessorJSValue(_ fnId: UInt32, _ value: JSValue) {
         accessorJSValues[fnId] = value
-        let idx = Int(fnId)
-        if idx >= accessorFnValsCap {
-            let newCap = max(64, max(accessorFnValsCap * 2, idx + 1))
-            let newBuf = UnsafeMutablePointer<UInt64>.allocate(capacity: newCap)
-            newBuf.initialize(repeating: 0, count: newCap)
-            if let old = accessorFnValsBuf {
-                newBuf.update(from: old, count: accessorFnValsCap)
-                old.deallocate()
-            }
-            accessorFnValsBuf = newBuf
-            accessorFnValsCap = newCap
-            statePtr.pointee.accessorFnVals = newBuf
-            statePtr.pointee.accessorFnCount = UInt32(newCap)
-        }
-        accessorFnValsBuf![idx] = value.raw
         if value.isHeapPtr, let ptr = value.asPtr, !ptr.isNull, heap.isInNursery(ptr.raw) {
             nurseryAccessorKeys.append(fnId)
         }
@@ -784,10 +808,27 @@ public final class JSVM: GCRootVisitor {
         )
         self.regCapacity = regStackCapacity
         self.frameCapacity = frameStackCapacity
-        self.regStack = UnsafeMutablePointer<UInt64>.allocate(capacity: regStackCapacity)
-        self.regStack.initialize(repeating: CH_ETAG_UNDEFINED, count: regStackCapacity)
-        self.frameStack = UnsafeMutablePointer<ChCallFrame>.allocate(capacity: frameStackCapacity)
-        self.frameStack.initialize(repeating: ChCallFrame(), count: frameStackCapacity)
+        let stackPageSize = 16_384
+        let regRawBytes = ((regStackCapacity * MemoryLayout<UInt64>.stride) + stackPageSize - 1) & ~(stackPageSize - 1)
+        let regMapped = mmap(nil, regRawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        if regMapped != MAP_FAILED, let ptr = regMapped {
+            self.regStack = ptr.assumingMemoryBound(to: UInt64.self)
+            self.regStackMmapBytes = regRawBytes
+        } else {
+            self.regStack = UnsafeMutablePointer<UInt64>.allocate(capacity: regStackCapacity)
+            self.regStack.initialize(repeating: CH_ETAG_UNDEFINED, count: regStackCapacity)
+            self.regStackMmapBytes = 0
+        }
+        let frameRawBytes = ((frameStackCapacity * MemoryLayout<ChCallFrame>.stride) + stackPageSize - 1) & ~(stackPageSize - 1)
+        let frameMapped = mmap(nil, frameRawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        if frameMapped != MAP_FAILED, let ptr = frameMapped {
+            self.frameStack = ptr.assumingMemoryBound(to: ChCallFrame.self)
+            self.frameStackMmapBytes = frameRawBytes
+        } else {
+            self.frameStack = UnsafeMutablePointer<ChCallFrame>.allocate(capacity: frameStackCapacity)
+            self.frameStack.initialize(repeating: ChCallFrame(), count: frameStackCapacity)
+            self.frameStackMmapBytes = 0
+        }
         self.funcMetaPtr = UnsafeMutablePointer<ChFuncMeta>.allocate(capacity: funcMetaCap)
         self.funcMetaPtr.initialize(repeating: ChFuncMeta(), count: funcMetaCap)
         self.hostPtrBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: hostPtrCap)
@@ -1017,8 +1058,11 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.megaGetCache = self.megaGetCacheBuf
             self.statePtr.pointee.megaSetCache = self.megaSetCacheBuf
             self.statePtr.pointee.mappedFuncTable = nil
+            self.statePtr.pointee.mappedFuncSlots = nil
+            self.statePtr.pointee.mappedSlotCount = 0
             self.statePtr.pointee.mappedBaseFnId = 0
             self.statePtr.pointee.mappedFuncCount = 0
+            self.statePtr.pointee.mappedRealmPad = 0
             try installBuiltins()
             // From here on, a new shape with @@hasInstance means user code defined one (see
             // ChVmState.hasInstanceDefined); Function.prototype's own one is already in place.
@@ -1090,7 +1134,6 @@ public final class JSVM: GCRootVisitor {
         byValDefineBuf.deallocate()
         statePtr.pointee.collCache = nil
         collCacheBuf.deallocate()
-        accessorFnValsBuf?.deallocate()
         hostPtrBuf.deallocate()
         jsiHostFnCtxBuf.deallocate()
         jsiHostObjCtxBuf.deallocate()
@@ -1115,8 +1158,31 @@ public final class JSVM: GCRootVisitor {
             }
         }
         retiredFuncMetaPtrs.removeAll()
-        frameStack.deallocate()
-        regStack.deallocate()
+        if let slotsPtr = mappedFuncSlotsPtr {
+            if mappedFuncSlotsMmapBytes > 0 {
+                _ = munmap(slotsPtr, mappedFuncSlotsMmapBytes)
+            } else {
+                slotsPtr.deallocate()
+            }
+        }
+        for old in retiredMappedSlotsPtrs {
+            if old.mmapBytes > 0 {
+                _ = munmap(old.ptr, old.mmapBytes)
+            } else {
+                old.ptr.deallocate()
+            }
+        }
+        retiredMappedSlotsPtrs.removeAll()
+        if frameStackMmapBytes > 0 {
+            _ = munmap(frameStack, frameStackMmapBytes)
+        } else {
+            frameStack.deallocate()
+        }
+        if regStackMmapBytes > 0 {
+            _ = munmap(regStack, regStackMmapBytes)
+        } else {
+            regStack.deallocate()
+        }
         allFunctionProtosBuf?.deallocate()
         statePtr.deallocate()
         if let lockPtr = reentrantLock {
@@ -1420,7 +1486,6 @@ public final class JSVM: GCRootVisitor {
                 if var v = accessorJSValues[key] {
                     visitValue(&v)
                     accessorJSValues[key] = v
-                    accessorFnValsBuf?[Int(key)] = v.raw
                 }
             }
             nurseryAccessorKeys.removeAll(keepingCapacity: true)
@@ -1531,7 +1596,6 @@ public final class JSVM: GCRootVisitor {
                 if var v = accessorJSValues[key] {
                     visitValue(&v)
                     accessorJSValues[key] = v
-                    accessorFnValsBuf?[Int(key)] = v.raw
                 }
             }
             nurseryAccessorKeys.removeAll(keepingCapacity: true)
@@ -1721,7 +1785,7 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func resolveCurrentModuleAtom(_ localAtomId: UInt32) -> UInt32 {
-        if let fp = statePtr.pointee.fp, let mod = moduleForFunction(Int(fp.pointee.fnId)) {
+        if let fp = statePtr.pointee.fp, let (mod, _) = resolveFunctionOrigin(fp.pointee.fnId) {
             let i = Int(localAtomId)
             if i < mod.atomCount {
                 return resolveModuleAtomLocked(mod, localAtomId: i)
@@ -1758,29 +1822,19 @@ public final class JSVM: GCRootVisitor {
             let newBuf: UnsafeMutablePointer<ChFuncMeta>
             let newCap: Int
             let newMmapBytes: Int
-            if needed >= 4096 {
-                // Demand-paged anonymous mmap so untouched ChFuncMeta slots stay clean kernel
-                // zero pages (0 bytes physical footprint, pad1 == 0) and include headroom so
-                // subsequent small eval/Function loads do not trigger a multi-megabyte resize.
-                let minEntries = max(funcMetaCap * 2, needed + 4096)
-                let pageSize = 16_384
-                let rawBytes = ((minEntries * stride) + pageSize - 1) & ~(pageSize - 1)
-                let mapped = mmap(nil, rawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-                if mapped != MAP_FAILED, let rawPtr = mapped {
-                    newCap = rawBytes / stride
-                    newMmapBytes = rawBytes
-                    newBuf = rawPtr.assumingMemoryBound(to: ChFuncMeta.self)
-                    if funcCount > 0 {
-                        memcpy(newBuf, funcMetaPtr, funcCount * stride)
-                    }
-                } else {
-                    newCap = max(funcMetaCap * 2, needed)
-                    newMmapBytes = 0
-                    newBuf = UnsafeMutablePointer<ChFuncMeta>.allocate(capacity: newCap)
-                    newBuf.initialize(repeating: ChFuncMeta(), count: newCap)
-                    if funcCount > 0 {
-                        newBuf.update(from: funcMetaPtr, count: funcCount)
-                    }
+            // Jump straight to a demand-paged anonymous mmap (32,768 entries = 2.62 MiB virtual,
+            // 0 bytes physical until touched) on the first growth past the initial 256-entry table.
+            // This avoids retiring intermediate 512/1K/2K/4K/8K buffers (~1.3 MiB dead RAM).
+            let minEntries = max(32_768, max(funcMetaCap * 2, needed + 4096))
+            let pageSize = 16_384
+            let rawBytes = ((minEntries * stride) + pageSize - 1) & ~(pageSize - 1)
+            let mapped = mmap(nil, rawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+            if mapped != MAP_FAILED, let rawPtr = mapped {
+                newCap = rawBytes / stride
+                newMmapBytes = rawBytes
+                newBuf = rawPtr.assumingMemoryBound(to: ChFuncMeta.self)
+                if funcCount > 0 {
+                    memcpy(newBuf, funcMetaPtr, funcCount * stride)
                 }
             } else {
                 newCap = max(funcMetaCap * 2, needed)
@@ -1799,6 +1853,51 @@ public final class JSVM: GCRootVisitor {
             funcMetaMmapBytes = newMmapBytes
             statePtr.pointee.funcs = funcMetaPtr
         }
+    }
+
+    private func ensureMappedSlotsCapacity(_ needed: Int) {
+        guard needed > mappedFuncSlotsCap else { return }
+        let stride = MemoryLayout<UInt32>.stride
+        let newBuf: UnsafeMutablePointer<UInt32>
+        let newCap: Int
+        let newMmapBytes: Int
+        if needed >= 4096 {
+            let minEntries = max(mappedFuncSlotsCap * 2, needed + 4096)
+            let pageSize = 16_384
+            let rawBytes = ((minEntries * stride) + pageSize - 1) & ~(pageSize - 1)
+            let mapped = mmap(nil, rawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+            if mapped != MAP_FAILED, let rawPtr = mapped {
+                newCap = rawBytes / stride
+                newMmapBytes = rawBytes
+                newBuf = rawPtr.assumingMemoryBound(to: UInt32.self)
+                if mappedSlotCount > 0, let old = mappedFuncSlotsPtr {
+                    memcpy(newBuf, old, mappedSlotCount * stride)
+                }
+            } else {
+                newCap = max(mappedFuncSlotsCap * 2, needed)
+                newMmapBytes = 0
+                newBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: newCap)
+                newBuf.initialize(repeating: 0, count: newCap)
+                if mappedSlotCount > 0, let old = mappedFuncSlotsPtr {
+                    newBuf.update(from: old, count: mappedSlotCount)
+                }
+            }
+        } else {
+            newCap = max(256, max(mappedFuncSlotsCap * 2, needed))
+            newMmapBytes = 0
+            newBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: newCap)
+            newBuf.initialize(repeating: 0, count: newCap)
+            if mappedSlotCount > 0, let old = mappedFuncSlotsPtr {
+                newBuf.update(from: old, count: mappedSlotCount)
+            }
+        }
+        if let old = mappedFuncSlotsPtr {
+            retiredMappedSlotsPtrs.append((ptr: old, mmapBytes: mappedFuncSlotsMmapBytes))
+        }
+        mappedFuncSlotsPtr = newBuf
+        mappedFuncSlotsCap = newCap
+        mappedFuncSlotsMmapBytes = newMmapBytes
+        statePtr.pointee.mappedFuncSlots = newBuf
     }
 
     private func allocModuleTables(
@@ -1911,14 +2010,18 @@ public final class JSVM: GCRootVisitor {
             strPoolCount: strPoolCount,
             atomMapBuf: atomMapBuf
         )
+        let modIndex = UInt32(loadedModules.count)
+        loaded.moduleIndex = modIndex
         loadedModules.append(loaded)
 
         let prepStub = chamois_interp_prep_stub_ptr()
         let emptyCode = chamois_interp_empty_code_ptr()
         let encodedRealm = UInt16(activeRealmId + 1)
+        funcOrigins.reserveCapacity(funcCount + fnCount)
         for (i, fn) in module.functions.enumerated() {
             let idx = funcCount
             funcCount += 1
+            funcOrigins.append(FuncOrigin(modIndex: modIndex, localId: UInt32(i)))
             var cFlags: UInt8 = 0
             if fn.isClassConstructor { cFlags |= UInt8(CH_FLAG_CLASS_CTOR) }
             if fn.isNonConstructor { cFlags |= UInt8(CH_FLAG_NON_CTOR) }
@@ -1955,10 +2058,11 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func loadMappedModuleLocked(_ image: MappedBytecodeImage, sourceURL: String = "") throws -> LoadedModule {
-        let baseFnId = UInt32(funcCount)
+        let mappedBase = UInt32(mappedSlotCount)
+        let baseFnId = CH_UNMAT_FN_BIT | mappedBase
         let fnCount = image.functionCount
 
-        ensureFuncMetaCapacity(funcCount + fnCount)
+        ensureMappedSlotsCapacity(mappedSlotCount + fnCount)
 
         let (strPoolBuf, strPoolCount, atomMapBuf) = try allocModuleTables(
             stringCount: image.stringCount,
@@ -1984,34 +2088,47 @@ public final class JSVM: GCRootVisitor {
             strPoolCount: strPoolCount,
             atomMapBuf: atomMapBuf
         )
+        loaded.moduleIndex = UInt32(loadedModules.count)
         loadedModules.append(loaded)
-        // Leave mapped ChFuncMeta slots untouched in demand-paged mmap memory (pad1 == 0).
-        // Each slot is materialized lazily on first execution (or AOT attachment), while
-        // CH_OP_NEW_CLOSURE reads numUpvalues/flags straight from mappedFuncTable so uncalled
-        // closures never dirty a VM page.
+        mappedModules.append(loaded)
+        mappedSlotCount += fnCount
+        statePtr.pointee.mappedSlotCount = UInt32(mappedSlotCount)
+        // Mapped .chbc v2 functions consume 0 ChFuncMeta entries until first execution; each executed
+        // function gets a compact dense ChFuncMeta slot indexed via mappedFuncSlots (4 B/fn vs 80 B/fn).
         if fnCount > Int(statePtr.pointee.mappedFuncCount) {
             statePtr.pointee.mappedFuncTable = image.funcTableBytesPtr
             statePtr.pointee.mappedBaseFnId = baseFnId
             statePtr.pointee.mappedFuncCount = UInt32(fnCount)
+            statePtr.pointee.mappedRealmPad = UInt32(loaded.realmId) + 1
         }
-        funcCount += fnCount
-        statePtr.pointee.numFuncs = UInt32(funcCount)
         return loaded
     }
 
-    /// Lazily materializes a single `ChFuncMeta` slot for a mapped `.chbc` v2 function on first
-    /// closure creation (or entry execution). Validates descriptor bounds before writing.
-    func materializeFuncMetaLocked(fnId: UInt32) throws {
-        let idx = Int(fnId)
-        guard idx >= 0 && idx < funcCount else {
-            throw VMError.runtimeError("Invalid function id \(fnId)")
+    /// Lazily materializes a single dense `ChFuncMeta` slot for a mapped `.chbc` v2 function on first
+    /// execution (or AOT attachment). Validates descriptor bounds before writing and returns the dense fnId.
+    @discardableResult
+    func materializeFuncMetaLocked(fnId: UInt32) throws -> UInt32 {
+        if (fnId & CH_UNMAT_FN_BIT) == 0 {
+            let idx = Int(fnId)
+            guard idx < funcCount else {
+                throw VMError.runtimeError("Invalid function id \(fnId)")
+            }
+            return fnId
         }
-        if funcMetaPtr[idx].pad1 != 0 { return }
-        guard let mod = moduleForFunction(idx) else {
+        let mappedIdx = Int(fnId & ~CH_UNMAT_FN_BIT)
+        guard mappedIdx < mappedSlotCount, let slots = mappedFuncSlotsPtr else {
+            throw VMError.runtimeError("Invalid mapped function id \(fnId)")
+        }
+        let existing = slots[mappedIdx]
+        if existing != 0 {
+            return existing - 1
+        }
+        guard let (mod, localId) = resolveFunctionOrigin(fnId) else {
             throw VMError.runtimeError("Missing module for function id \(fnId)")
         }
-        guard case .mapped(let img) = mod.backing else { return }
-        let localId = idx - Int(mod.baseFnId)
+        guard case .mapped(let img) = mod.backing else {
+            throw VMError.runtimeError("Expected mapped module for function id \(fnId)")
+        }
         let d = img.funcDesc(at: localId)
         try img.validateDescBounds(d)
         var cFlags: UInt8 = 0
@@ -2026,7 +2143,11 @@ public final class JSVM: GCRootVisitor {
             fFlags |= UInt8(CH_FUNC_FLAG_UNMAPPED_ARGS)
         }
         if d.generatorKind == 0 { fFlags |= UInt8(CH_FUNC_FLAG_PLAIN_FN_PROTO) }
-        funcMetaPtr[idx] = ChFuncMeta(
+        let denseIdx = funcCount
+        ensureFuncMetaCapacity(denseIdx + 1)
+        funcCount = denseIdx + 1
+        funcOrigins.append(FuncOrigin(modIndex: mod.moduleIndex, localId: UInt32(localId)))
+        funcMetaPtr[denseIdx] = ChFuncMeta(
             code: d.codeLen == 0 ? chamois_interp_empty_code_ptr() : chamois_interp_prep_stub_ptr(),
             ics: nil,
             consts: img.constPointer(for: d),
@@ -2046,6 +2167,10 @@ public final class JSVM: GCRootVisitor {
             ctorInlineCap: 0,
             closureBase: mod.baseFnId + d.closureBase
         )
+        let denseId = UInt32(denseIdx)
+        slots[mappedIdx] = denseId + 1
+        statePtr.pointee.numFuncs = UInt32(funcCount)
+        return denseId
     }
 
     private func verifyAndInternAtomsLocked(
@@ -2145,13 +2270,8 @@ public final class JSVM: GCRootVisitor {
     /// - `warm == true` (2nd call or loop back-edge OSR): allocates fused code in `codeSlabs` and
     ///   `ChPic4` inline caches in `icSlabs`, clearing `CH_FUNC_FLAG_COLD`.
     func prepareFunctionLocked(fnId: UInt32, warm: Bool) throws {
-        let idx = Int(fnId)
-        guard idx >= 0 && idx < funcCount else {
-            throw VMError.runtimeError("Invalid function id \(fnId)")
-        }
-        if funcMetaPtr[idx].pad1 == 0 {
-            try materializeFuncMetaLocked(fnId: fnId)
-        }
+        let denseId = try materializeFuncMetaLocked(fnId: fnId)
+        let idx = Int(denseId)
         let isUnprepared = funcMetaPtr[idx].code == chamois_interp_prep_stub_ptr()
         let isCold = (funcMetaPtr[idx].pad0 & UInt8(CH_FUNC_FLAG_COLD)) != 0
         if !warm {
@@ -2159,10 +2279,9 @@ public final class JSVM: GCRootVisitor {
         } else {
             if !isUnprepared && !isCold { return }
         }
-        guard let mod = moduleForFunction(idx) else {
-            throw VMError.runtimeError("Missing module for function id \(fnId)")
+        guard let (mod, localId) = resolveFunctionOrigin(denseId) else {
+            throw VMError.runtimeError("Missing module for function id \(denseId)")
         }
-        let localId = idx - Int(mod.baseFnId)
         guard localId >= 0 && localId < mod.functionCount else {
             throw VMError.runtimeError("Invalid local function id \(localId)")
         }
@@ -2398,10 +2517,8 @@ public final class JSVM: GCRootVisitor {
                 _ = try materializeModuleStringLocked(loaded, index: s)
             }
             for i in 0..<loaded.functionCount {
-                let idx = Int(loaded.baseFnId) + i
-                if funcMetaPtr[idx].pad1 == 0 {
-                    try materializeFuncMetaLocked(fnId: UInt32(idx))
-                }
+                let denseId = try materializeFuncMetaLocked(fnId: loaded.baseFnId &+ UInt32(i))
+                let idx = Int(denseId)
                 if (funcMetaPtr[idx].pad0 & UInt8(CH_FUNC_FLAG_COLD)) != 0 {
                     funcMetaPtr[idx].pad0 &= ~UInt8(CH_FUNC_FLAG_COLD)
                     funcMetaPtr[idx].pad1 &= UInt16(CH_FUNC_PAD1_REALM_MASK)
@@ -2421,8 +2538,8 @@ public final class JSVM: GCRootVisitor {
     @discardableResult
     public func run(_ loaded: LoadedModule) throws -> JSValue {
         try withBoundary {
-            let entryFnId = loaded.baseFnId + loaded.entryFunctionId
-            guard moduleForFunction(Int(entryFnId)) === loaded else {
+            let entryFnId = loaded.baseFnId &+ loaded.entryFunctionId
+            guard resolveFunctionOrigin(entryFnId)?.mod === loaded else {
                 throw VMError.foreignValue("LoadedModule does not belong to this JSVM")
             }
             let clVal = try allocClosure(fnId: entryFnId)
@@ -2433,8 +2550,8 @@ public final class JSVM: GCRootVisitor {
     @discardableResult
     public func runEval(_ loaded: LoadedModule, thisVal: JSValue, envObj: JSValue) throws -> JSValue {
         try withBoundary {
-            let entryFnId = loaded.baseFnId + loaded.entryFunctionId
-            guard moduleForFunction(Int(entryFnId)) === loaded else {
+            let entryFnId = loaded.baseFnId &+ loaded.entryFunctionId
+            guard resolveFunctionOrigin(entryFnId)?.mod === loaded else {
                 throw VMError.foreignValue("LoadedModule does not belong to this JSVM")
             }
             let mark = pushTempRoot(thisVal)
@@ -2511,9 +2628,10 @@ public final class JSVM: GCRootVisitor {
         }
         syncFromC()
         let hdr = heap.rawPtr(clPtr).load(as: ChCellHeader.self)
-        let fnId = hdr.extra
-        if funcMetaPtr[Int(fnId)].pad1 == 0 {
-            try materializeFuncMetaLocked(fnId: fnId)
+        let rawFnId = hdr.extra
+        let fnId = try materializeFuncMetaLocked(fnId: rawFnId)
+        if fnId != rawFnId {
+            heap.rawPtr(clPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.extra = fnId
         }
         if (funcMetaPtr[Int(fnId)].pad0 & UInt8(CH_FUNC_FLAG_COLD)) != 0 {
             let p1 = funcMetaPtr[Int(fnId)].pad1
@@ -2672,21 +2790,26 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func allocClosureLocked(fnId: UInt32) throws -> JSValue {
-        let idx = Int(fnId)
         let numUpvals: UInt16
         let extraFlags: UInt8
-        if funcMetaPtr[idx].pad1 != 0 {
+        let storedFnId: UInt32
+        if let denseId = resolveDenseFnId(fnId) {
+            let idx = Int(denseId)
+            storedFnId = denseId
             numUpvals = funcMetaPtr[idx].numUpvalues
             extraFlags = funcMetaPtr[idx].closureFlags
-        } else if let mod = moduleForFunction(idx), case .mapped(let img) = mod.backing {
-            let d = img.funcDesc(at: idx - Int(mod.baseFnId))
+        } else if let (mod, localId) = resolveFunctionOrigin(fnId), case .mapped(let img) = mod.backing {
+            let d = img.funcDesc(at: localId)
+            storedFnId = fnId
             numUpvals = d.numUpvalues
             var cFlags: UInt8 = 0
             if d.flags.contains(.isClassConstructor) { cFlags |= UInt8(CH_FLAG_CLASS_CTOR) }
             if d.flags.contains(.isNonConstructor) { cFlags |= UInt8(CH_FLAG_NON_CTOR) }
             extraFlags = cFlags
         } else {
-            try materializeFuncMetaLocked(fnId: fnId)
+            let denseId = try materializeFuncMetaLocked(fnId: fnId)
+            let idx = Int(denseId)
+            storedFnId = denseId
             numUpvals = funcMetaPtr[idx].numUpvalues
             extraFlags = funcMetaPtr[idx].closureFlags
         }
@@ -2701,7 +2824,7 @@ public final class JSVM: GCRootVisitor {
             kind: UInt8(CH_CELL_CLOSURE),
             flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | extraFlags,
             aux: numUpvals,
-            extra: fnId
+            extra: storedFnId
         )
         cl.pointee.env = 0
         cl.pointee.pad = 0
@@ -3718,31 +3841,57 @@ public final class JSVM: GCRootVisitor {
         let targetIdx = pushTempRoot(target)
         defer { popTempRoots(to: rootMark) }
 
+        var accAux: UInt16 = 0
         if mergeExisting, let existingAcc = lookupOwnAccessorValue(target, atomId: atom) {
-            if getterId == CH_NO_ACCESSOR_FN { getterId = existingAcc.getterFnId }
-            if setterId == CH_NO_ACCESSOR_FN { setterId = existingAcc.setterFnId }
+            if getterId == CH_NO_ACCESSOR_FN {
+                getterId = existingAcc.getterFnId
+                accAux |= (existingAcc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER))
+            }
+            if setterId == CH_NO_ACCESSOR_FN {
+                setterId = existingAcc.setterFnId
+                accAux |= (existingAcc.header.aux & UInt16(CH_ACC_AUX_JS_SETTER))
+            }
             if fastGId == CH_NO_ACCESSOR_FN { fastGId = existingAcc.fastGetterId }
             if fastSId == CH_NO_ACCESSOR_FN { fastSId = existingAcc.fastSetterId }
         }
+        // Root any preserved JS accessor callables across the allocating allocOld below.
+        let keptGetIdx: Int? = (accAux & UInt16(CH_ACC_AUX_JS_GETTER)) != 0
+            ? pushTempRoot(heap.unpackSmallValue(SmallValue(raw: getterId))) : nil
+        let keptSetIdx: Int? = (accAux & UInt16(CH_ACC_AUX_JS_SETTER)) != 0
+            ? pushTempRoot(heap.unpackSmallValue(SmallValue(raw: setterId))) : nil
 
         syncFromC()
         let accPtr = try heap.allocOld(bytes: MemoryLayout<ChAccessorCell>.stride, roots: self)
+        let accIdx = pushTempRoot(.object(accPtr))
+        if let kgIdx = keptGetIdx {
+            getterId = try heap.packSmallValue(tempRoot(at: kgIdx), roots: self).raw
+        }
+        if let ksIdx = keptSetIdx {
+            setterId = try heap.packSmallValue(tempRoot(at: ksIdx), roots: self).raw
+        }
         syncToC()
 
-        let cell = heap.rawPtr(accPtr).assumingMemoryBound(to: ChAccessorCell.self)
+        let movedAccPtr = tempRoot(at: accIdx).asPtr!
+        let cell = heap.rawPtr(movedAccPtr).assumingMemoryBound(to: ChAccessorCell.self)
         cell.pointee.header = ChCellHeader(
             kind: UInt8(CH_CELL_ACCESSOR),
             flags: UInt8(CH_FLAG_OLD_GEN),
-            aux: 0,
+            aux: accAux,
             extra: 0
         )
         cell.pointee.getterFnId = getterId
         cell.pointee.setterFnId = setterId
         cell.pointee.fastGetterId = fastGId
         cell.pointee.fastSetterId = fastSId
+        if (accAux & UInt16(CH_ACC_AUX_JS_GETTER)) != 0 {
+            heap.writeBarrier(container: movedAccPtr.raw, stored: SmallValue(raw: getterId))
+        }
+        if (accAux & UInt16(CH_ACC_AUX_JS_SETTER)) != 0 {
+            heap.writeBarrier(container: movedAccPtr.raw, stored: SmallValue(raw: setterId))
+        }
 
         let shapeBefore = plainObjectShape(tempRoot(at: targetIdx))
-        try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: .object(accPtr), attrs: attrs)
+        try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: .object(movedAccPtr), attrs: attrs)
         invalidatePICsAfterAccessorDefine(tempRoot(at: targetIdx), shapeBefore: shapeBefore)
     }
 
@@ -3767,7 +3916,8 @@ public final class JSVM: GCRootVisitor {
         return lookupOwnAccessor(ptr, atomId: atomId)
     }
 
-    /// Define a JS-callable getter and/or setter accessor without leaking HostRoots.
+    /// Define a JS-callable getter and/or setter accessor directly inside `ChAccessorCell`
+    /// with zero Swift closure allocation, zero `nativeFunctions` growth, and nursery allocation.
     func defineJSAccessor(
         on target: JSValue,
         name: String,
@@ -3776,62 +3926,99 @@ public final class JSVM: GCRootVisitor {
         mergeExisting: Bool,
         attrs: PropAttrs
     ) throws {
+        try defineJSAccessor(
+            on: target,
+            atomId: internAtom(name),
+            getter: getter,
+            setter: setter,
+            mergeExisting: mergeExisting,
+            attrs: attrs
+        )
+    }
+
+    func defineJSAccessor(
+        on target: JSValue,
+        atomId atom: UInt32,
+        getter: JSValue?,
+        setter: JSValue?,
+        mergeExisting: Bool,
+        attrs: PropAttrs
+    ) throws {
         let mark = tempRoots.count
         let targetIdx = pushTempRoot(target)
-        let getIdx = getter.map { pushTempRoot($0) }
-        let setIdx = setter.map { pushTempRoot($0) }
+        var getIdx: Int? = getter.flatMap { $0.isUndefined ? nil : pushTempRoot($0) }
+        var setIdx: Int? = setter.flatMap { $0.isUndefined ? nil : pushTempRoot($0) }
         defer { popTempRoots(to: mark) }
 
-        var getterId = CH_NO_ACCESSOR_FN
-        var setterId = CH_NO_ACCESSOR_FN
-        if let gIdx = getIdx {
-            let gVal = tempRoot(at: gIdx)
-            if !gVal.isUndefined {
-                let id = UInt32(nativeFunctions.count)
-                setAccessorJSValue(id, gVal)
-                getterId = registerNativeId { vm2, tv, _ in
-                    guard let fn = vm2.accessorJSValues[id] else { return .undefined }
-                    return try vm2.call(fn, thisVal: tv, args: [])
-                }
-            }
-        }
-        if let sIdx = setIdx {
-            let sVal = tempRoot(at: sIdx)
-            if !sVal.isUndefined {
-                let id = UInt32(nativeFunctions.count)
-                setAccessorJSValue(id, sVal)
-                setterId = registerNativeId { vm2, tv, a in
-                    guard let fn = vm2.accessorJSValues[id] else { return .undefined }
-                    return try vm2.call(fn, thisVal: tv, args: Array(a))
-                }
-            }
-        }
+        var nativeGetterId = CH_NO_ACCESSOR_FN
+        var nativeSetterId = CH_NO_ACCESSOR_FN
+        var fastGetterId = CH_NO_ACCESSOR_FN
+        var fastSetterId = CH_NO_ACCESSOR_FN
 
-        let atom = internAtom(name)
-        let curTarget = tempRoot(at: targetIdx)
-        if mergeExisting, let existingAcc = lookupOwnAccessorValue(curTarget, atomId: atom) {
-            if getIdx == nil { getterId = existingAcc.getterFnId }
-            if setIdx == nil { setterId = existingAcc.setterFnId }
+        if mergeExisting, let existingAcc = lookupOwnAccessorValue(tempRoot(at: targetIdx), atomId: atom) {
+            if getter == nil {
+                if (existingAcc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) != 0 {
+                    getIdx = pushTempRoot(heap.unpackSmallValue(SmallValue(raw: existingAcc.getterFnId)))
+                } else {
+                    nativeGetterId = existingAcc.getterFnId
+                    fastGetterId = existingAcc.fastGetterId
+                }
+            }
+            if setter == nil {
+                if (existingAcc.header.aux & UInt16(CH_ACC_AUX_JS_SETTER)) != 0 {
+                    setIdx = pushTempRoot(heap.unpackSmallValue(SmallValue(raw: existingAcc.setterFnId)))
+                } else {
+                    nativeSetterId = existingAcc.setterFnId
+                    fastSetterId = existingAcc.fastSetterId
+                }
+            }
         }
 
         syncFromC()
-        let accPtr = try heap.allocOld(bytes: MemoryLayout<ChAccessorCell>.stride, roots: self)
+        let accPtr = try heap.alloc(bytes: MemoryLayout<ChAccessorCell>.stride, roots: self)
+        let accIdx = pushTempRoot(.object(accPtr))
+        // Initialize header/fields cleanly before any further packSmallValue allocation could GC.
+        do {
+            let initCell = heap.rawPtr(accPtr).assumingMemoryBound(to: ChAccessorCell.self)
+            initCell.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_ACCESSOR),
+                flags: !heap.isInNursery(accPtr.raw) ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: 0,
+                extra: 0
+            )
+            initCell.pointee.getterFnId = nativeGetterId
+            initCell.pointee.setterFnId = nativeSetterId
+            initCell.pointee.fastGetterId = fastGetterId
+            initCell.pointee.fastSetterId = fastSetterId
+        }
+        var accAux: UInt16 = 0
+        var getterSlotVal = nativeGetterId
+        var setterSlotVal = nativeSetterId
+        if let gIdx = getIdx {
+            let sv = try heap.packSmallValue(tempRoot(at: gIdx), roots: self)
+            getterSlotVal = sv.raw
+            accAux |= UInt16(CH_ACC_AUX_JS_GETTER)
+            let curAcc = tempRoot(at: accIdx).asPtr!
+            let cell = heap.rawPtr(curAcc).assumingMemoryBound(to: ChAccessorCell.self)
+            cell.pointee.getterFnId = getterSlotVal
+            cell.pointee.header.aux = accAux
+            heap.writeBarrier(container: curAcc.raw, stored: sv)
+        }
+        if let sIdx = setIdx {
+            let sv = try heap.packSmallValue(tempRoot(at: sIdx), roots: self)
+            setterSlotVal = sv.raw
+            accAux |= UInt16(CH_ACC_AUX_JS_SETTER)
+            let curAcc = tempRoot(at: accIdx).asPtr!
+            let cell = heap.rawPtr(curAcc).assumingMemoryBound(to: ChAccessorCell.self)
+            cell.pointee.setterFnId = setterSlotVal
+            cell.pointee.header.aux = accAux
+            heap.writeBarrier(container: curAcc.raw, stored: sv)
+        }
         syncToC()
 
-        let cell = heap.rawPtr(accPtr).assumingMemoryBound(to: ChAccessorCell.self)
-        cell.pointee.header = ChCellHeader(
-            kind: UInt8(CH_CELL_ACCESSOR),
-            flags: UInt8(CH_FLAG_OLD_GEN),
-            aux: 0,
-            extra: 0
-        )
-        cell.pointee.getterFnId = getterId
-        cell.pointee.setterFnId = setterId
-        cell.pointee.fastGetterId = CH_NO_ACCESSOR_FN
-        cell.pointee.fastSetterId = CH_NO_ACCESSOR_FN
-
+        let movedAcc = tempRoot(at: accIdx)
         let shapeBefore = plainObjectShape(tempRoot(at: targetIdx))
-        try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: .object(accPtr), attrs: attrs)
+        try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: movedAcc, attrs: attrs)
         invalidatePICsAfterAccessorDefine(tempRoot(at: targetIdx), shapeBefore: shapeBefore)
     }
 
@@ -3972,8 +4159,7 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func closureGeneratorKind(fnId: Int) -> UInt8 {
-        if let mod = moduleForFunction(fnId) {
-            let localId = fnId - Int(mod.baseFnId)
+        if let (mod, localId) = resolveFunctionOrigin(fnId) {
             if localId >= 0 && localId < mod.functionCount {
                 return mod.functionGeneratorKind(localId: localId)
             }
@@ -4001,8 +4187,7 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func closureIsUnmappedArguments(fnId: Int) -> Bool {
-        if let mod = moduleForFunction(fnId) {
-            let localId = fnId - Int(mod.baseFnId)
+        if let (mod, localId) = resolveFunctionOrigin(fnId) {
             if localId >= 0 && localId < mod.functionCount {
                 return mod.functionIsUnmappedArguments(localId: localId)
             }
@@ -4074,29 +4259,35 @@ public final class JSVM: GCRootVisitor {
         if !argumentsCalleeAccessor.isNull { return argumentsCalleeAccessor }
         let thrower = throwTypeErrorFn
         guard thrower.isObject || thrower.isClosure else { throw VMError.jsException("TypeError: %ThrowTypeError% is not available") }
-        let id = UInt32(nativeFunctions.count)
-        setAccessorJSValue(id, thrower)
-        let fnId = registerNativeId { vm2, tv, a in
-            guard let fn = vm2.accessorJSValues[id] else { return .undefined }
-            return try vm2.call(fn, thisVal: tv, args: Array(a))
-        }
+        let mark = pushTempRoot(thrower)
+        defer { popTempRoots(to: mark) }
         syncFromC()
         let accPtr = try heap.allocOld(bytes: MemoryLayout<ChAccessorCell>.stride, roots: self)
+        let accIdx = pushTempRoot(.object(accPtr))
+        do {
+            let initCell = heap.rawPtr(accPtr).assumingMemoryBound(to: ChAccessorCell.self)
+            initCell.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_ACCESSOR),
+                flags: UInt8(CH_FLAG_OLD_GEN),
+                aux: 0,
+                extra: 0
+            )
+            initCell.pointee.getterFnId = CH_NO_ACCESSOR_FN
+            initCell.pointee.setterFnId = CH_NO_ACCESSOR_FN
+            initCell.pointee.fastGetterId = CH_NO_ACCESSOR_FN
+            initCell.pointee.fastSetterId = CH_NO_ACCESSOR_FN
+        }
+        let sv = try heap.packSmallValue(tempRoot(at: mark), roots: self)
         syncToC()
-        let cell = heap.rawPtr(accPtr).assumingMemoryBound(to: ChAccessorCell.self)
-        cell.pointee.header = ChCellHeader(
-            kind: UInt8(CH_CELL_ACCESSOR),
-            flags: UInt8(CH_FLAG_OLD_GEN),
-            aux: 0,
-            extra: 0
-        )
-        cell.pointee.getterFnId = fnId
-        cell.pointee.setterFnId = fnId
-        cell.pointee.fastGetterId = CH_NO_ACCESSOR_FN
-        cell.pointee.fastSetterId = CH_NO_ACCESSOR_FN
-        argumentsCalleeAccessor = accPtr
-        statePtr.pointee.argsCalleeAccessor = accPtr.raw
-        return accPtr
+        let movedAcc = tempRoot(at: accIdx).asPtr!
+        let cell = heap.rawPtr(movedAcc).assumingMemoryBound(to: ChAccessorCell.self)
+        cell.pointee.header.aux = UInt16(CH_ACC_AUX_JS_GETTER | CH_ACC_AUX_JS_SETTER)
+        cell.pointee.getterFnId = sv.raw
+        cell.pointee.setterFnId = sv.raw
+        heap.writeBarrier(container: movedAcc.raw, stored: sv)
+        argumentsCalleeAccessor = movedAcc
+        statePtr.pointee.argsCalleeAccessor = movedAcc.raw
+        return movedAcc
     }
 
     /// Publishes the shape of a plain source object to `ChVmState.assignShapes` when Object.assign
@@ -4393,8 +4584,7 @@ public final class JSVM: GCRootVisitor {
 
     /// The `name` of a closure without its own-property object (ChClosureCell.pad == 0).
     func closureIntrinsicName(fnId: Int) -> String {
-        if let mod = moduleForFunction(fnId) {
-            let localId = fnId - Int(mod.baseFnId)
+        if let (mod, localId) = resolveFunctionOrigin(fnId) {
             if localId >= 0 && localId < mod.functionCount {
                 let rawName = mod.functionName(localId: localId)
                 return rawName == "<anonymous>" ? "" : rawName
@@ -4404,13 +4594,15 @@ public final class JSVM: GCRootVisitor {
     }
 
     func closureFormalLength(fnId: Int) -> Int {
-        if let mod = moduleForFunction(fnId) {
-            let localId = fnId - Int(mod.baseFnId)
+        if let (mod, localId) = resolveFunctionOrigin(fnId) {
             if localId >= 0 && localId < mod.functionCount {
                 return mod.functionFormalLength(localId: localId)
             }
         }
-        return fnId < funcCount ? Int(funcMetaPtr[fnId].numParams) : 0
+        if fnId >= 0, let denseId = resolveDenseFnId(UInt32(truncatingIfNeeded: fnId)) {
+            return Int(funcMetaPtr[Int(denseId)].numParams)
+        }
+        return 0
     }
 
     func ensureClosureProps(_ closureVal: JSValue) throws -> HeapPtr32 {
@@ -4429,8 +4621,7 @@ public final class JSVM: GCRootVisitor {
         let fnId = Int(cl0.header.extra)
         let paramLen = closureFormalLength(fnId: fnId)
         var fnName = ""
-        if let mod = moduleForFunction(fnId) {
-            let localId = fnId - Int(mod.baseFnId)
+        if let (mod, localId) = resolveFunctionOrigin(fnId) {
             if localId >= 0 && localId < mod.functionCount {
                 let rawName = mod.functionName(localId: localId)
                 fnName = rawName == "<anonymous>" ? "" : rawName
@@ -4520,9 +4711,8 @@ public final class JSVM: GCRootVisitor {
                 let fnId = Int(cur.pointee.fnId)
                 var fnName = "<anonymous>"
                 var url = ""
-                if let mod = moduleForFunction(fnId) {
+                if let (mod, localId) = resolveFunctionOrigin(fnId) {
                     url = mod.sourceURL
-                    let localId = fnId - Int(mod.baseFnId)
                     if localId >= 0 && localId < mod.functionCount {
                         let raw = mod.functionName(localId: localId)
                         if !raw.isEmpty { fnName = raw }
@@ -4687,9 +4877,8 @@ public final class JSVM: GCRootVisitor {
     /// The inline capacity for an object that `new` makes with `newTarget` (ChFuncMeta.ctorInlineCap).
     func constructorInlineCap(_ newTarget: JSValue) -> UInt16 {
         guard newTarget.isClosure, let p = newTarget.asPtr, !p.isNull else { return UInt16(CH_CTOR_INLINE_DEFAULT) }
-        let fnId = Int(heap.rawPtr(p).load(as: ChCellHeader.self).extra)
-        guard fnId < funcCount else { return UInt16(CH_CTOR_INLINE_DEFAULT) }
-        return UInt16(ch_ctor_inline_cap(funcMetaPtr.advanced(by: fnId)))
+        guard let denseId = resolveDenseFnId(heap.rawPtr(p).load(as: ChCellHeader.self).extra) else { return UInt16(CH_CTOR_INLINE_DEFAULT) }
+        return UInt16(ch_ctor_inline_cap(funcMetaPtr.advanced(by: Int(denseId))))
     }
 
     /// Called when a property add puts `slot` of `obj` in the overflow array. When the current frame
@@ -4700,8 +4889,8 @@ public final class JSVM: GCRootVisitor {
         guard let fp = statePtr.pointee.fp, fp.pointee.thisVal == obj.raw else { return }
         let nt = JSValue(raw: fp.pointee.newTarget)
         guard nt.isClosure, let p = nt.asPtr, !p.isNull else { return }
-        let fnId = Int(heap.rawPtr(p).load(as: ChCellHeader.self).extra)
-        guard fnId < funcCount else { return }
+        guard let denseId = resolveDenseFnId(heap.rawPtr(p).load(as: ChCellHeader.self).extra) else { return }
+        let fnId = Int(denseId)
         let want = UInt16(min((Int(slot) + 4) & ~3, Int(CH_CTOR_INLINE_MAX)))
         if funcMetaPtr[fnId].pad1 != 0 && want > funcMetaPtr[fnId].ctorInlineCap {
             funcMetaPtr[fnId].ctorInlineCap = want
@@ -4709,10 +4898,13 @@ public final class JSVM: GCRootVisitor {
     }
 
     func funcFlagsWithoutMaterialize(_ fnId: Int) -> UInt8 {
-        guard fnId >= 0 && fnId < funcCount else { return 0 }
-        if funcMetaPtr[fnId].pad1 != 0 { return funcMetaPtr[fnId].pad0 }
-        guard let mod = moduleForFunction(fnId), case .mapped(let img) = mod.backing else { return 0 }
-        let d = img.funcDesc(at: fnId - Int(mod.baseFnId))
+        guard fnId >= 0 else { return 0 }
+        let raw = UInt32(truncatingIfNeeded: fnId)
+        if let denseId = resolveDenseFnId(raw) {
+            return funcMetaPtr[Int(denseId)].pad0
+        }
+        guard let (mod, localId) = resolveFunctionOrigin(raw), case .mapped(let img) = mod.backing else { return 0 }
+        let d = img.funcDesc(at: localId)
         var fFlags: UInt8 = 0
         if d.flags.contains(.isStrict) { fFlags |= UInt8(CH_FUNC_FLAG_STRICT) }
         if d.flags.contains(.isDerivedConstructor) { fFlags |= UInt8(CH_FUNC_FLAG_DERIVED_CTOR) }
@@ -4773,9 +4965,9 @@ public final class JSVM: GCRootVisitor {
                     return try allocStringFromUTF16Slice(units, start: idx, end: idx + 1)
                 }
             }
-            if let ic, UInt64(propName) == nil {
+            if UInt64(propName) == nil {
                 recordPrimitiveProtoPIC(ic: ic, holder: stringProto, atomId: atomId, kind: CH_PIC_STRING_PROTO_INLINE)
-                if recordHolderAbsentPIC(ic: ic, holder: stringProto, atomId: atomId) {
+                if let ic, recordHolderAbsentPIC(ic: ic, holder: stringProto, atomId: atomId) {
                     return .undefined
                 }
             }
@@ -4816,44 +5008,41 @@ public final class JSVM: GCRootVisitor {
             // Function.prototype's own `caller` accessor descriptor strictly equal to %ThrowTypeError%.
             if propName == "caller" {
                 let fnId = Int(cl.header.extra)
-                if fnId < funcCount {
-                    let fFlags = funcFlagsWithoutMaterialize(fnId)
-                    let isSloppyOrdinaryFn = (fFlags & UInt8(CH_FUNC_FLAG_STRICT | CH_FUNC_FLAG_NON_CTOR | CH_FUNC_FLAG_TOP_LEVEL)) == 0
-                        && (cl.header.flags & UInt8(CH_FLAG_CLASS_CTOR)) == 0
-                    if isSloppyOrdinaryFn {
-                        let fnProtoPtr: HeapPtr32 = cl.pad != 0
-                            ? HeapPtr32(unchecked: heap.rawPtr(HeapPtr32(unchecked: cl.pad)).load(as: ChObjectCell.self).proto)
-                            : closureDefaultProto(fnId: fnId)
-                        if !fnProtoPtr.isNull && isAnyRealmFunctionProto(fnProtoPtr),
-                           let acc = lookupOwnAccessor(fnProtoPtr, atomId: atomId),
-                           acc.getterFnId != CH_NO_ACCESSOR_FN,
-                           accessorJSValues[acc.getterFnId] == throwTypeErrorFn {
-                            if let topFp = statePtr.pointee.fp {
-                                var cur = topFp
-                                while cur >= frameStack {
-                                    if cur.pointee.closure == ptr.raw {
-                                        if cur > frameStack {
-                                            let callerFp = cur.advanced(by: -1)
-                                            let callerFnId = Int(callerFp.pointee.fnId)
-                                            if callerFnId < funcCount {
-                                                let callerFm = funcMetaPtr[callerFnId]
-                                                if (callerFm.pad0 & UInt8(CH_FUNC_FLAG_TOP_LEVEL)) != 0 || callerFp.pointee.closure == 0 {
-                                                    return .null
-                                                }
-                                                if (callerFm.pad0 & UInt8(CH_FUNC_FLAG_STRICT)) != 0 {
-                                                    throw VMError.jsException("TypeError: 'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
-                                                }
-                                                return .closure(HeapPtr32(unchecked: callerFp.pointee.closure))
+                let fFlags = funcFlagsWithoutMaterialize(fnId)
+                let isSloppyOrdinaryFn = (fFlags & UInt8(CH_FUNC_FLAG_STRICT | CH_FUNC_FLAG_NON_CTOR | CH_FUNC_FLAG_TOP_LEVEL)) == 0
+                    && (cl.header.flags & UInt8(CH_FLAG_CLASS_CTOR)) == 0
+                if isSloppyOrdinaryFn {
+                    let fnProtoPtr: HeapPtr32 = cl.pad != 0
+                        ? HeapPtr32(unchecked: heap.rawPtr(HeapPtr32(unchecked: cl.pad)).load(as: ChObjectCell.self).proto)
+                        : closureDefaultProto(fnId: fnId)
+                    if !fnProtoPtr.isNull && isAnyRealmFunctionProto(fnProtoPtr),
+                       let acc = lookupOwnAccessor(fnProtoPtr, atomId: atomId),
+                       accessorGetterJSValue(acc) == throwTypeErrorFn {
+                        if let topFp = statePtr.pointee.fp {
+                            var cur = topFp
+                            while cur >= frameStack {
+                                if cur.pointee.closure == ptr.raw {
+                                    if cur > frameStack {
+                                        let callerFp = cur.advanced(by: -1)
+                                        let callerFnId = Int(callerFp.pointee.fnId)
+                                        if callerFnId < funcCount {
+                                            let callerFm = funcMetaPtr[callerFnId]
+                                            if (callerFm.pad0 & UInt8(CH_FUNC_FLAG_TOP_LEVEL)) != 0 || callerFp.pointee.closure == 0 {
+                                                return .null
                                             }
+                                            if (callerFm.pad0 & UInt8(CH_FUNC_FLAG_STRICT)) != 0 {
+                                                throw VMError.jsException("TypeError: 'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
+                                            }
+                                            return .closure(HeapPtr32(unchecked: callerFp.pointee.closure))
                                         }
-                                        return .null
                                     }
-                                    if cur == frameStack { break }
-                                    cur = cur.advanced(by: -1)
+                                    return .null
                                 }
+                                if cur == frameStack { break }
+                                cur = cur.advanced(by: -1)
                             }
-                            return .null
                         }
+                        return .null
                     }
                 }
             }
@@ -4874,15 +5063,13 @@ public final class JSVM: GCRootVisitor {
                 return .number(Double(closureFormalLength(fnId: fnId)))
             }
             let defaultProto = closureDefaultProto(fnId: Int(cl.header.extra))
-            if let ic, defaultProto == functionProto, JSVM.closurePICAllowed(propName) {
+            if defaultProto == functionProto, JSVM.closurePICAllowed(propName) {
                 let fnId = Int(cl.header.extra)
-                if fnId < funcCount {
-                    let fm = funcMetaPtr[fnId]
-                    if (fm.pad0 & UInt8(CH_FUNC_FLAG_PLAIN_FN_PROTO)) != 0 && funcRealmId(fnId) == activeRealmId {
-                        recordClosurePIC(ic: ic, holder: functionProto, atomId: atomId, kind: CH_PIC_CLOSURE_PROTO_INLINE)
-                        if recordHolderAbsentPIC(ic: ic, holder: functionProto, atomId: atomId) {
-                            return .undefined
-                        }
+                let fFlags = funcFlagsWithoutMaterialize(fnId)
+                if (fFlags & UInt8(CH_FUNC_FLAG_PLAIN_FN_PROTO)) != 0 && funcRealmId(fnId) == activeRealmId {
+                    recordClosurePIC(ic: ic, holder: functionProto, atomId: atomId, kind: CH_PIC_CLOSURE_PROTO_INLINE)
+                    if let ic, recordHolderAbsentPIC(ic: ic, holder: functionProto, atomId: atomId) {
+                        return .undefined
                     }
                 }
             }
@@ -4906,7 +5093,15 @@ public final class JSVM: GCRootVisitor {
                     let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
                     let val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
                     if let acc = asAccessorCell(val) {
-                        return try invokeGetter(acc, receiver: objVal, receiverShape: nil, ic: nil)
+                        let cacheOwn = (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0
+                        return try invokeGetter(
+                            acc,
+                            receiver: objVal,
+                            receiverShape: cacheOwn ? shapeId : nil,
+                            ic: cacheOwn ? ic : nil,
+                            ownSlot: cacheOwn ? UInt32(slot) : nil,
+                            ownAtomId: cacheOwn ? atomId : nil
+                        )
                     }
                     if (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
                         recordMegaGet(shapeId: shapeId, atomId: atomId, kind: CH_PIC_OWN_INLINE, slot: UInt32(slot), aux: 0, holderShape: 0)
@@ -4923,7 +5118,15 @@ public final class JSVM: GCRootVisitor {
                         let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
                         let val = heap.unpackSmallValue(SmallValue(raw: slots[ovfIdx]))
                         if let acc = asAccessorCell(val) {
-                            return try invokeGetter(acc, receiver: objVal, receiverShape: nil, ic: nil)
+                            let cacheOwn = (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0
+                            return try invokeGetter(
+                                acc,
+                                receiver: objVal,
+                                receiverShape: cacheOwn ? shapeId : nil,
+                                ic: cacheOwn ? ic : nil,
+                                ownSlot: cacheOwn ? UInt32(slot) : nil,
+                                ownAtomId: cacheOwn ? atomId : nil
+                            )
                         }
                         if (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
                             recordMegaGet(shapeId: shapeId, atomId: atomId, kind: CH_PIC_OWN_OVERFLOW, slot: UInt32(ovfIdx), aux: 0, holderShape: 0)
@@ -5075,9 +5278,9 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             let arr = raw.load(as: ChArrayCell.self)
-            if let ic, (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0, UInt64(propName) == nil {
+            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0, UInt64(propName) == nil {
                 recordPrimitiveProtoPIC(ic: ic, holder: HeapPtr32(unchecked: arr.proto), atomId: atomId, kind: CH_PIC_ARRAY_PROTO_INLINE)
-                if recordHolderAbsentPIC(ic: ic, holder: HeapPtr32(unchecked: arr.proto), atomId: atomId) {
+                if let ic, recordHolderAbsentPIC(ic: ic, holder: HeapPtr32(unchecked: arr.proto), atomId: atomId) {
                     return .undefined
                 }
             }
@@ -5137,12 +5340,58 @@ public final class JSVM: GCRootVisitor {
         return raw.load(as: ChAccessorCell.self)
     }
 
+    @inline(__always)
+    func accessorHasSetter(_ acc: ChAccessorCell) -> Bool {
+        (acc.header.aux & UInt16(CH_ACC_AUX_JS_SETTER)) != 0 || acc.setterFnId != CH_NO_ACCESSOR_FN
+    }
+
+    @inline(__always)
+    func accessorGetterJSValue(_ acc: ChAccessorCell) -> JSValue {
+        if (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) != 0 {
+            return heap.unpackSmallValue(SmallValue(raw: acc.getterFnId))
+        }
+        if acc.getterFnId != CH_NO_ACCESSOR_FN {
+            return accessorJSValues[acc.getterFnId] ?? .undefined
+        }
+        return .undefined
+    }
+
+    @inline(__always)
+    func accessorSetterJSValue(_ acc: ChAccessorCell) -> JSValue {
+        if (acc.header.aux & UInt16(CH_ACC_AUX_JS_SETTER)) != 0 {
+            return heap.unpackSmallValue(SmallValue(raw: acc.setterFnId))
+        }
+        if acc.setterFnId != CH_NO_ACCESSOR_FN {
+            return accessorJSValues[acc.setterFnId] ?? .undefined
+        }
+        return .undefined
+    }
+
+    @inline(__always)
+    private func invokeAccessorSetter(_ acc: ChAccessorCell, receiver: JSValue, value: JSValue) throws {
+        var argVal = value
+        if (acc.header.aux & UInt16(CH_ACC_AUX_JS_SETTER)) != 0 {
+            let fn = heap.unpackSmallValue(SmallValue(raw: acc.setterFnId))
+            _ = try withUnsafePointer(to: &argVal) { p in
+                try callLocked(fn, thisVal: receiver, args: UnsafeBufferPointer(start: p, count: 1))
+            }
+        } else {
+            _ = try withUnsafePointer(to: &argVal) { p in
+                try invokeNativeId(acc.setterFnId, thisVal: receiver, args: UnsafeBufferPointer(start: p, count: 1))
+            }
+        }
+    }
+
     private func invokeGetter(
         _ acc: ChAccessorCell,
         receiver: JSValue,
         receiverShape: UInt32?,
         ic: UnsafeMutablePointer<ChPic4>?,
-        protoGuard: UInt32 = 0
+        protoGuard: UInt32 = 0,
+        ownSlot: UInt32? = nil,
+        ownAtomId: UInt32? = nil,
+        protoSlot: UInt32? = nil,
+        protoHolderShape: UInt32 = 0
     ) throws -> JSValue {
         if acc.fastGetterId != CH_NO_ACCESSOR_FN {
             if let ic, let rShape = receiverShape {
@@ -5155,9 +5404,44 @@ public final class JSVM: GCRootVisitor {
                 }
             }
         }
-        guard acc.getterFnId != CH_NO_ACCESSOR_FN else { return .undefined }
+        if (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) != 0 {
+            if let rShape = receiverShape {
+                if let slot = ownSlot {
+                    if let atomId = ownAtomId {
+                        recordMegaGet(shapeId: rShape, atomId: atomId, kind: CH_PIC_OWN_ACCESSOR, slot: slot, aux: 0, holderShape: 0)
+                    }
+                    if let ic {
+                        recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_OWN_ACCESSOR, slot: slot, aux: 0)
+                    }
+                } else if let pSlot = protoSlot, protoGuard != 0 {
+                    if let atomId = ownAtomId, protoHolderShape != 0 {
+                        recordMegaGet(shapeId: rShape, atomId: atomId, kind: CH_PIC_PROTO_SLOT_ACCESSOR, slot: pSlot, aux: protoGuard, holderShape: protoHolderShape)
+                    }
+                    if let ic {
+                        recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_SLOT_ACCESSOR, slot: pSlot, aux: protoGuard)
+                    }
+                }
+            }
+            let fn = heap.unpackSmallValue(SmallValue(raw: acc.getterFnId))
+            return try callLocked(fn, thisVal: receiver, args: UnsafeBufferPointer(start: nil, count: 0))
+        }
+        guard acc.getterFnId != CH_NO_ACCESSOR_FN else {
+            if let rShape = receiverShape, let slot = ownSlot {
+                if let atomId = ownAtomId {
+                    recordMegaGet(shapeId: rShape, atomId: atomId, kind: CH_PIC_OWN_ACCESSOR, slot: slot, aux: 0, holderShape: 0)
+                }
+                if let ic {
+                    recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_OWN_ACCESSOR, slot: slot, aux: 0)
+                }
+            }
+            return .undefined
+        }
         if let ic, let rShape = receiverShape {
-            recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_ACCESSOR, slot: acc.getterFnId, aux: protoGuard)
+            if let slot = ownSlot {
+                recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_OWN_ACCESSOR, slot: slot, aux: 0)
+            } else {
+                recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_ACCESSOR, slot: acc.getterFnId, aux: protoGuard)
+            }
         }
         return try invokeNativeId(acc.getterFnId, thisVal: receiver, args: UnsafeBufferPointer(start: nil, count: 0))
     }
@@ -5202,11 +5486,8 @@ public final class JSVM: GCRootVisitor {
                     let eHdr = heap.rawPtr(expPtr).load(as: ChCellHeader.self)
                     if shapes.lookupSlot(shapeId: eHdr.extra, atomId: atomId) != nil {
                         if let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
-                            if acc.setterFnId != CH_NO_ACCESSOR_FN {
-                                var argVal = tempRoot(at: valIdx)
-                                _ = try withUnsafePointer(to: &argVal) { p in
-                                    try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: receiverIdx), args: UnsafeBufferPointer(start: p, count: 1))
-                                }
+                            if accessorHasSetter(acc) {
+                                try invokeAccessorSetter(acc, receiver: tempRoot(at: receiverIdx), value: tempRoot(at: valIdx))
                             } else if strict {
                                 throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
                             }
@@ -5230,11 +5511,8 @@ public final class JSVM: GCRootVisitor {
             if pKind == CH_CELL_OBJECT {
                 if shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId) != nil {
                     if let acc = lookupOwnAccessor(pPtr, atomId: atomId) {
-                        if acc.setterFnId != CH_NO_ACCESSOR_FN {
-                            var argVal = tempRoot(at: valIdx)
-                            _ = try withUnsafePointer(to: &argVal) { p in
-                                try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: receiverIdx), args: UnsafeBufferPointer(start: p, count: 1))
-                            }
+                        if accessorHasSetter(acc) {
+                            try invokeAccessorSetter(acc, receiver: tempRoot(at: receiverIdx), value: tempRoot(at: valIdx))
                         } else if strict {
                             throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
                         }
@@ -5255,11 +5533,8 @@ public final class JSVM: GCRootVisitor {
                     let eHdr = heap.rawPtr(expPtr).load(as: ChCellHeader.self)
                     if shapes.lookupSlot(shapeId: eHdr.extra, atomId: atomId) != nil {
                         if let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
-                            if acc.setterFnId != CH_NO_ACCESSOR_FN {
-                                var argVal = tempRoot(at: valIdx)
-                                _ = try withUnsafePointer(to: &argVal) { p in
-                                    try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: receiverIdx), args: UnsafeBufferPointer(start: p, count: 1))
-                                }
+                            if accessorHasSetter(acc) {
+                                try invokeAccessorSetter(acc, receiver: tempRoot(at: receiverIdx), value: tempRoot(at: valIdx))
                             } else if strict {
                                 throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
                             }
@@ -5472,9 +5747,7 @@ public final class JSVM: GCRootVisitor {
                     cur = HeapPtr32(unchecked: pRaw.load(as: ChObjectCell.self).proto)
                 } else {
                     if propName == "name" {
-                        let fnId = Int(cl.header.extra)
-                        if let mod = moduleForFunction(fnId) {
-                            let localId = fnId - Int(mod.baseFnId)
+                        if let (mod, localId) = resolveFunctionOrigin(cl.header.extra) {
                             if localId >= 0 && localId < mod.functionCount {
                                 let rawName = mod.functionName(localId: localId)
                                 return try allocString(rawName == "<anonymous>" ? "" : rawName)
@@ -5577,12 +5850,20 @@ public final class JSVM: GCRootVisitor {
                     let isOld = (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
                     let canCacheProto = isOld && interOld && (!isPlainObjReceiver || steps == 1)
                     if let acc = asAccessorCell(val) {
+                        let directPlain = isPlainObjReceiver && steps == 1 && canCacheProto
+                        let notArgs = directPlain && {
+                            guard let rp = receiver.asPtr, !rp.isNull else { return false }
+                            return (heap.rawPtr(rp).load(as: ChCellHeader.self).flags & UInt8(CH_FLAG_ARGUMENTS)) == 0
+                        }()
                         return try invokeGetter(
                             acc,
                             receiver: receiver,
                             receiverShape: canCacheProto ? receiverShape : nil,
                             ic: canCacheProto ? ic : nil,
-                            protoGuard: isPlainObjReceiver ? proto.raw : 0
+                            protoGuard: isPlainObjReceiver ? proto.raw : 0,
+                            ownAtomId: notArgs ? atomId : nil,
+                            protoSlot: directPlain ? UInt32(slot) : nil,
+                            protoHolderShape: directPlain ? hdr.extra : 0
                         )
                     }
                     if let rShape = receiverShape, canCacheProto {
@@ -5817,14 +6098,11 @@ public final class JSVM: GCRootVisitor {
                     syncToC()
                     return
                 }
-                if found.acc.setterFnId != CH_NO_ACCESSOR_FN {
-                    if let ic, found.isOldProto {
+                if accessorHasSetter(found.acc) {
+                    if let ic, found.isOldProto, (found.acc.header.aux & UInt16(CH_ACC_AUX_JS_SETTER)) == 0 {
                         recordPIC(ic: ic, shapeId: hdr.extra, kind: CH_PIC_PROTO_ACCESSOR, slot: found.acc.setterFnId, aux: 0)
                     }
-                    var argVal = tempRoot(at: valIdx)
-                    _ = try withUnsafePointer(to: &argVal) { p in
-                        try invokeNativeId(found.acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
-                    }
+                    try invokeAccessorSetter(found.acc, receiver: tempRoot(at: objIdx), value: tempRoot(at: valIdx))
                 }
                 syncToC()
                 return
@@ -5922,11 +6200,8 @@ public final class JSVM: GCRootVisitor {
             var hadOwnInExpando = false
             if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr {
                 if let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
-                    if acc.setterFnId != CH_NO_ACCESSOR_FN {
-                        var argVal = tempRoot(at: valIdx)
-                        _ = try withUnsafePointer(to: &argVal) { p in
-                            try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
-                        }
+                    if accessorHasSetter(acc) {
+                        try invokeAccessorSetter(acc, receiver: tempRoot(at: objIdx), value: tempRoot(at: valIdx))
                     } else if strict {
                         syncToC()
                         throw VMError.jsException("TypeError: Cannot set property \(propName) which has only a getter")
@@ -6051,11 +6326,11 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             if let acc = asAccessorCell(ownVal) {
-                if acc.setterFnId != CH_NO_ACCESSOR_FN {
-                    var argVal = tempRoot(at: valIdx)
-                    _ = try withUnsafePointer(to: &argVal) { p in
-                        try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
+                if accessorHasSetter(acc) {
+                    if let ic, (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_FROZEN)) == 0 {
+                        recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_OWN_ACCESSOR, slot: UInt32(existingSlot), aux: 0)
                     }
+                    try invokeAccessorSetter(acc, receiver: tempRoot(at: objIdx), value: tempRoot(at: valIdx))
                 } else if strict {
                     syncToC()
                     throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
@@ -6116,11 +6391,8 @@ public final class JSVM: GCRootVisitor {
                         let eHdr = heap.rawPtr(expPtr).load(as: ChCellHeader.self)
                         if shapes.lookupSlot(shapeId: eHdr.extra, atomId: atomId) != nil {
                             if let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
-                                if acc.setterFnId != CH_NO_ACCESSOR_FN {
-                                    var argVal = tempRoot(at: valIdx)
-                                    _ = try withUnsafePointer(to: &argVal) { p in
-                                        try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
-                                    }
+                                if accessorHasSetter(acc) {
+                                    try invokeAccessorSetter(acc, receiver: tempRoot(at: objIdx), value: tempRoot(at: valIdx))
                                 } else if strict {
                                     syncToC()
                                     throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
@@ -6164,14 +6436,17 @@ public final class JSVM: GCRootVisitor {
                             }
                         }
                         if let acc = asAccessorCell(pVal) {
-                            if acc.setterFnId != CH_NO_ACCESSOR_FN {
+                            if accessorHasSetter(acc) {
                                 if let ic, (pHdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 && pSteps == 0 {
-                                    recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_PROTO_ACCESSOR, slot: acc.setterFnId, aux: obj.proto)
+                                    if (acc.header.aux & UInt16(CH_ACC_AUX_JS_SETTER)) != 0 {
+                                        if pSlot < pHdr.aux {
+                                            recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_PROTO_SLOT_ACCESSOR, slot: UInt32(pSlot), aux: obj.proto)
+                                        }
+                                    } else {
+                                        recordPIC(ic: ic, shapeId: oldShape, kind: CH_PIC_PROTO_ACCESSOR, slot: acc.setterFnId, aux: obj.proto)
+                                    }
                                 }
-                                var argVal = tempRoot(at: valIdx)
-                                _ = try withUnsafePointer(to: &argVal) { p in
-                                    try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
-                                }
+                                try invokeAccessorSetter(acc, receiver: tempRoot(at: objIdx), value: tempRoot(at: valIdx))
                             } else if strict {
                                 syncToC()
                                 throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
@@ -6197,11 +6472,8 @@ public final class JSVM: GCRootVisitor {
                         let eHdr = eRaw.load(as: ChCellHeader.self)
                         if shapes.lookupSlot(shapeId: eHdr.extra, atomId: atomId) != nil {
                             if let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
-                                if acc.setterFnId != CH_NO_ACCESSOR_FN {
-                                    var argVal = tempRoot(at: valIdx)
-                                    _ = try withUnsafePointer(to: &argVal) { p in
-                                        try invokeNativeId(acc.setterFnId, thisVal: tempRoot(at: objIdx), args: UnsafeBufferPointer(start: p, count: 1))
-                                    }
+                                if accessorHasSetter(acc) {
+                                    try invokeAccessorSetter(acc, receiver: tempRoot(at: objIdx), value: tempRoot(at: valIdx))
                                 } else if strict {
                                     syncToC()
                                     throw VMError.jsException("TypeError: Cannot set property \(atomName(atomId)) which has only a getter")
@@ -6918,10 +7190,8 @@ public final class JSVM: GCRootVisitor {
                 return try getOwnPropertyDescriptorInfo(.object(HeapPtr32(unchecked: cl.pad)), key: key)
             }
             if key == "name" {
-                let fnId = Int(cl.header.extra)
                 var nameStr = ""
-                if let mod = moduleForFunction(fnId) {
-                    let localId = fnId - Int(mod.baseFnId)
+                if let (mod, localId) = resolveFunctionOrigin(cl.header.extra) {
                     if localId >= 0 && localId < mod.functionCount {
                         let rawName = mod.functionName(localId: localId)
                         nameStr = (rawName == "<anonymous>") ? "" : rawName
@@ -6959,19 +7229,7 @@ public final class JSVM: GCRootVisitor {
                 slotVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
             }
             if let acc = asAccessorCell(slotVal) {
-                let gVal: JSValue
-                if acc.getterFnId != CH_NO_ACCESSOR_FN {
-                    gVal = accessorJSValues[acc.getterFnId] ?? .undefined
-                } else {
-                    gVal = .undefined
-                }
-                let sVal: JSValue
-                if acc.setterFnId != CH_NO_ACCESSOR_FN {
-                    sVal = accessorJSValues[acc.setterFnId] ?? .undefined
-                } else {
-                    sVal = .undefined
-                }
-                return .accessor(get: gVal, set: sVal, attrs: attrs)
+                return .accessor(get: accessorGetterJSValue(acc), set: accessorSetterJSValue(acc), attrs: attrs)
             }
             return .data(value: slotVal, attrs: attrs)
         case CH_CELL_ARRAY:
@@ -7319,13 +7577,16 @@ public final class JSVM: GCRootVisitor {
     /// wrapper, whose shapes have the symPrim property), and a descriptor whose own properties are
     /// some of the four data descriptor fields and nothing else, with a clean Object.prototype.
     func noteDefineProperty(target: JSValue, key: JSValue, keyName: String, oldShape: UInt32, desc: JSValue) {
+        noteDefinePropertyByAtom(target: target, key: key, atomId: internAtom(keyName), oldShape: oldShape, desc: desc)
+    }
+
+    func noteDefinePropertyByAtom(target: JSValue, key: JSValue, atomId: UInt32, oldShape: UInt32, desc: JSValue) {
         guard target.isObject, key.isString, let ptr = target.asPtr, !ptr.isNull, !isAnyRealmGlobalObject(ptr) else { return }
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT, hdr.extra != oldShape,
               (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE)) == 0,
               shapes.lookupSlot(shapeId: oldShape, atomId: symPrimAtom) == nil else { return }
         let newShape = hdr.extra
-        let atomId = internAtom(keyName)
         // The data-property edge from oldShape for the key with these attributes leads to newShape,
         // so newShape is oldShape plus that one property.
         let attrs = shapes.attrs(of: newShape, atomId: atomId)
@@ -7432,7 +7693,7 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func recordMegaGet(shapeId: UInt32, atomId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, holderShape: UInt32) {
-        let idx = Int((((shapeId &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 22) & CH_MEGA_GET_MASK)
+        let idx = Int((((shapeId &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_GET_MASK)
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
         megaGetCacheBuf[idx] = ChMegaGetEntry(
             shapeId: shapeId, atomId: atomId, aux: aux, slot: slot, kindEpoch: ke, holderShape: holderShape
@@ -7441,7 +7702,7 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func recordMegaSet(shapeId: UInt32, atomId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, defaultAttrs: Bool) {
-        let idx = Int((((shapeId &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 22) & CH_MEGA_SET_MASK)
+        let idx = Int((((shapeId &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_SET_MASK)
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
         megaSetCacheBuf[idx] = ChMegaSetEntry(
             shapeId: shapeId, atomId: atomId, aux: aux, slot: slot, kindEpoch: ke, pad: defaultAttrs ? 1 : 0
@@ -7485,8 +7746,8 @@ public final class JSVM: GCRootVisitor {
         let epoch = statePtr.pointee.picEpoch
         let ke = (epoch << 8) | (kind & 0xff)
         let entry = ChPicEntry(shapeId: shapeId, aux: aux, slot: slot, kindEpoch: ke)
-        let isProtoKeyed = (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_ACCESSOR || kind == CH_PIC_PROTO_ABSENT
-            || kind == CH_PIC_ADD_INLINE_PROTO)
+        let isProtoKeyed = (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_ACCESSOR || kind == CH_PIC_PROTO_SLOT_ACCESSOR
+            || kind == CH_PIC_PROTO_ABSENT || kind == CH_PIC_ADD_INLINE_PROTO)
         withUnsafeMutablePointer(to: &ic.pointee.entries) { tuplePtr in
             tuplePtr.withMemoryRebound(to: ChPicEntry.self, capacity: 4) { entries in
                 for i in 0..<4 {
@@ -7506,8 +7767,8 @@ public final class JSVM: GCRootVisitor {
                             }
                             continue
                         }
-                        let curProtoKeyed = (curKind == CH_PIC_PROTO_INLINE || curKind == CH_PIC_PROTO_ACCESSOR || curKind == CH_PIC_PROTO_ABSENT
-                            || curKind == CH_PIC_ADD_INLINE_PROTO)
+                        let curProtoKeyed = (curKind == CH_PIC_PROTO_INLINE || curKind == CH_PIC_PROTO_ACCESSOR || curKind == CH_PIC_PROTO_SLOT_ACCESSOR
+                            || curKind == CH_PIC_PROTO_ABSENT || curKind == CH_PIC_ADD_INLINE_PROTO)
                         if !isProtoKeyed || !curProtoKeyed || entries[i].aux == aux {
                             entries[i] = entry
                             return
@@ -7536,11 +7797,21 @@ public final class JSVM: GCRootVisitor {
         let speciesAtom = internAtom("\(JSVM.symPrefix)species")
         guard UInt32(propsHdr.kind) == CH_CELL_OBJECT,
               let speciesSlot = shapes.lookupSlot(shapeId: propsHdr.extra, atomId: speciesAtom),
-              let acc = lookupOwnAccessor(HeapPtr32(unchecked: nf.hostId), atomId: speciesAtom),
-              acc.getterFnId != CH_NO_ACCESSOR_FN else { return }
+              let acc = lookupOwnAccessor(HeapPtr32(unchecked: nf.hostId), atomId: speciesAtom) else { return }
+        let speciesGetterId: UInt32
+        if (acc.header.aux & UInt16(CH_ACC_AUX_JS_GETTER)) != 0 {
+            let gVal = heap.unpackSmallValue(SmallValue(raw: acc.getterFnId))
+            guard gVal.isObject, let gp = gVal.asPtr, !gp.isNull else { return }
+            let gh = heap.rawPtr(gp).load(as: ChCellHeader.self)
+            guard UInt32(gh.kind) == CH_CELL_NATIVE_FN, (gh.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0 else { return }
+            speciesGetterId = gh.extra
+        } else {
+            guard acc.getterFnId != CH_NO_ACCESSOR_FN else { return }
+            speciesGetterId = acc.getterFnId
+        }
         st.pointee.arrayCtorNativeId = nf.header.extra
         st.pointee.pristineArrayCtorPropsShape = propsHdr.extra
-        st.pointee.arraySpeciesGetterId = acc.getterFnId
+        st.pointee.arraySpeciesGetterId = speciesGetterId
         st.pointee.pristineArrayProtoCtorSlot = UInt32(ctorSlot)
         st.pointee.pristineArrayCtorSpeciesSlot = UInt32(speciesSlot)
     }
@@ -7603,7 +7874,7 @@ public final class JSVM: GCRootVisitor {
 
     /// Records a CH_PIC_FN_OWN_INLINE or CH_PIC_CLOSURE_PROTO_INLINE entry when `atomId` is a
     /// data property directly on `holder` (see DispatchABI.h).
-    private func recordClosurePIC(ic: UnsafeMutablePointer<ChPic4>, holder: HeapPtr32, atomId: UInt32, kind: UInt32) {
+    private func recordClosurePIC(ic: UnsafeMutablePointer<ChPic4>?, holder: HeapPtr32, atomId: UInt32, kind: UInt32) {
         recordPrimitiveProtoPIC(ic: ic, holder: holder, atomId: atomId, kind: kind)
     }
 
@@ -7650,9 +7921,21 @@ public final class JSVM: GCRootVisitor {
         return (hdr.extra, UInt32(slot))
     }
 
-    private func recordPrimitiveProtoPIC(ic: UnsafeMutablePointer<ChPic4>, holder: HeapPtr32, atomId: UInt32, kind: UInt32) {
+    private func recordPrimitiveProtoPIC(ic: UnsafeMutablePointer<ChPic4>?, holder: HeapPtr32, atomId: UInt32, kind: UInt32) {
         guard let (shapeId, slot) = protoDataSlot(holder: holder, atomId: atomId) else { return }
-        recordPIC(ic: ic, shapeId: shapeId, kind: kind, slot: slot, aux: holder.raw)
+        if let ic {
+            recordPIC(ic: ic, shapeId: shapeId, kind: kind, slot: slot, aux: holder.raw)
+        }
+        let hHdr = heap.rawPtr(holder).load(as: ChCellHeader.self)
+        if (hHdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 && slot < UInt32(hHdr.aux) {
+            if kind == CH_PIC_ARRAY_PROTO_INLINE {
+                recordMegaGet(shapeId: CH_MEGA_SHAPE_ARRAY_PROTO, atomId: atomId, kind: CH_PIC_PROTO_INLINE, slot: slot, aux: holder.raw, holderShape: shapeId)
+            } else if kind == CH_PIC_STRING_PROTO_INLINE {
+                recordMegaGet(shapeId: CH_MEGA_SHAPE_STRING_PROTO, atomId: atomId, kind: CH_PIC_PROTO_INLINE, slot: slot, aux: holder.raw, holderShape: shapeId)
+            } else if kind == CH_PIC_CLOSURE_PROTO_INLINE {
+                recordMegaGet(shapeId: CH_MEGA_SHAPE_CLOSURE_PROTO, atomId: atomId, kind: CH_PIC_PROTO_INLINE, slot: slot, aux: holder.raw, holderShape: shapeId)
+            }
+        }
     }
 
     public func setGlobal(_ name: String, _ value: JSValue) throws {
@@ -9564,11 +9847,12 @@ public final class JSVM: GCRootVisitor {
             if (cHdr.flags & UInt8(CH_FLAG_NON_CTOR)) != 0 {
                 throw VMError.jsException("TypeError: Value is not a constructor")
             }
-            let fnId = Int(cHdr.extra)
-            if fnId < funcCount && funcMetaPtr[fnId].pad1 == 0 {
-                try materializeFuncMetaLocked(fnId: UInt32(fnId))
+            let rawFnId = cHdr.extra
+            let denseFnId = try materializeFuncMetaLocked(fnId: rawFnId)
+            if denseFnId != rawFnId {
+                heap.rawPtr(ptr).assumingMemoryBound(to: ChCellHeader.self).pointee.extra = denseFnId
             }
-            let isDerivedCtor = fnId < funcCount && (funcMetaPtr[fnId].pad0 & UInt8(CH_FUNC_FLAG_DERIVED_CTOR)) != 0
+            let isDerivedCtor = Int(denseFnId) < funcCount && (funcMetaPtr[Int(denseFnId)].pad0 & UInt8(CH_FUNC_FLAG_DERIVED_CTOR)) != 0
             let rootMark = tempRoots.count
             let calleeIdx = pushTempRoot(callee)
             let ntIdx = pushTempRoot(newTarget ?? callee)

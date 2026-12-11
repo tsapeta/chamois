@@ -9811,11 +9811,15 @@ struct ChamoisTests {
         try vm.collectMajorGC()
         #expect(vm.readString(vm.getGlobal("retainedLong")) == "\(longPayload)retained")
 
-        // Uncalled closures in mapped .chbc v2 modules must NOT materialize ChFuncMeta (pad1 == 0).
+        // Uncalled closures in mapped .chbc v2 modules must NOT materialize dense ChFuncMeta entries.
         let uncalledClosure = try vm.evaluate("__mods[200];")
         if let clPtr = uncalledClosure.asPtr {
-            let uncalledFnId = Int(vm.heap.rawPtr(clPtr).load(as: ChCellHeader.self).extra)
-            #expect(vm.statePtr.pointee.funcs[uncalledFnId].pad1 == 0)
+            let uncalledFnId = vm.heap.rawPtr(clPtr).load(as: ChCellHeader.self).extra
+            #expect((uncalledFnId & CH_UNMAT_FN_BIT) != 0)
+            let mappedIdx = Int(uncalledFnId & ~CH_UNMAT_FN_BIT)
+            #expect(vm.statePtr.pointee.mappedFuncSlots[mappedIdx] == 0)
+            // Dense funcMetaPtr only holds built-in + actually-executed functions (far below 300+).
+            #expect(vm.statePtr.pointee.numFuncs < 80)
         } else {
             Issue.record("Expected __mods[200] to be a closure")
         }
@@ -10081,5 +10085,131 @@ struct ChamoisTests {
         #expect(stressVm.readString(try stressVm.run(stressLoaded)) == expected)
         try stressVm.collectMajorGC()
         #expect(stressVm.readString(try stressVm.evaluate("new RegExp('abc', 'ig').flags")) == "gi")
+    }
+
+    @Test("Inline JS accessors, own/proto-accessor PICs, dense ChFuncMeta, cold call/construct, and descriptor/rest fast paths pass interpreter, AOT UBSan, and GC stress")
+    func pass3InlineAccessorsDenseFuncMetaAndColdPaths() throws {
+        // Build a mapped module with 400 unused closures plus exercised Cold/Warm accessors,
+        // apply/call/bind, new/Reflect.construct, array iteration, descriptors, and object rest.
+        var unused = ""
+        for i in 0..<400 {
+            unused += "function __unused\(i)(a) { return a + \(i); }\n"
+        }
+        let script = """
+            \(unused)
+            function exercise() {
+                // 1. Babel/Metro ES module own-property getters + setters (inline ChAccessorCell)
+                var exports = {};
+                var counter = 10;
+                Object.defineProperty(exports, '__esModule', { value: true });
+                Object.defineProperty(exports, 'val', {
+                    enumerable: true,
+                    configurable: true,
+                    get: function () { return counter; },
+                    set: function (v) { counter = v * 2; }
+                });
+                Object.defineProperty(exports, 'fn', {
+                    enumerable: true,
+                    get: function () { return function (k) { return this.tag + ':' + (counter + k); }; }
+                });
+                exports.tag = 'E';
+                // Read via own-accessor PIC and megaGetCache, write via own-accessor setter PIC,
+                // and invoke via CALL_METHOD on an own getter returning a function.
+                var accSum = 0;
+                for (var i = 0; i < 6; i++) {
+                    accSum += exports.val;
+                    exports.val = i + 1;
+                }
+                var methodRes = exports.fn(3) + '/' + exports.fn(5);
+
+                // Prototype JS accessor via class getter/setter
+                class Box {
+                    constructor(n) { this._n = n; }
+                    get doubled() { return this._n * 2; }
+                    set doubled(v) { this._n = v / 2; }
+                }
+                var b1 = new Box(4);
+                var b2 = new Box(7);
+                b1.doubled = 20;
+                var protoAcc = b1.doubled + b2.doubled;
+
+                // 2. Cold & unmaterialized targets via apply, call, bind, forEach, map, new, Reflect.construct
+                function coldAdd(a, b) { return this.base + a + b; }
+                function coldCtor(x) { this.x = x + 1; }
+                class ColdBase { constructor(v) { this.v = v; } }
+                class ColdSub extends ColdBase { constructor(v) { super(v * 3); } }
+                var ctx = { base: 100 };
+                var c1 = coldAdd.call(ctx, 1, 2);
+                var c2 = coldAdd.apply(ctx, [3, 4]);
+                var bound = coldAdd.bind(ctx, 5);
+                var c3 = bound(6);
+                var c4 = coldAdd.call(ctx, 7, 8); // 4th call promotes Cold -> Warm
+                var mapped = [1, 2, 3, 4, 5].map(function (v) { return v * 10; });
+                var iterSum = 0;
+                mapped.forEach(function (v) { iterSum += v; });
+                var inst1 = new coldCtor(10);
+                var inst2 = new coldCtor(20);
+                var sub1 = new ColdSub(5);
+                var rc = Reflect.construct(coldCtor, [30]);
+
+                // 3. Object.getOwnPropertyDescriptor fast path (data, accessor, absent, String wrapper)
+                var dData = Object.getOwnPropertyDescriptor(exports, '__esModule');
+                var dAcc = Object.getOwnPropertyDescriptor(exports, 'val');
+                var dMiss = Object.getOwnPropertyDescriptor(exports, 'missingKey');
+                var dStr = Object.getOwnPropertyDescriptor(new String('hi'), '0');
+                var descSummary = [
+                    dData.value, dData.writable, dData.enumerable, dData.configurable,
+                    typeof dAcc.get, typeof dAcc.set, dAcc.enumerable, dAcc.configurable,
+                    dMiss === undefined,
+                    dStr.value, dStr.writable
+                ].join(',');
+
+                // 4. Object rest destructuring fast path + fallback (indices, getters, symbols)
+                var props = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 };
+                var { a, c, ...rest } = props;
+                var restKeys = Object.keys(rest).join('');
+                var restSum = rest.b + rest.d + rest.e + rest.f;
+                var sym = Symbol('s');
+                var complex = { 2: 'two', 0: 'zero', x: 9, [sym]: 42 };
+                var { x, ...complexRest } = complex;
+                var complexStr = Object.keys(complexRest).join('') + ':' + complexRest[sym];
+
+                return [
+                    accSum, methodRes, protoAcc,
+                    c1, c2, c3, c4, iterSum,
+                    inst1.x, inst2.x, sub1.v, rc.x,
+                    descSummary,
+                    a + c, restKeys, restSum, complexStr
+                ].join('|');
+            }
+            exercise();
+            """
+        let expected = "40|E:15/E:17|34|103|107|111|115|150|11|21|15|31|true,false,false,false,function,function,true,true,true,h,false|4|bdef|17|02:42"
+
+        // 1. Mapped .chbc v2 execution: verify dense ChFuncMeta stays compact and inline ChAccessorCell
+        // stores JS getter/setter SmallValues directly without allocating Swift closures.
+        let bc = try JSCompiler.compile(script, moduleName: "pass3.js")
+        let bytes = bc.serialized()
+        let vm = JSVM()
+        let loaded = try bytes.withUnsafeBytes { try vm.loadSerializedModule($0) }
+        #expect(vm.readString(try vm.run(loaded)) == expected)
+        #expect(vm.statePtr.pointee.numFuncs < 120)
+        // Verify inline ChAccessorCell JS callables survive major GC intact
+        try vm.collectMajorGC()
+        #expect(vm.readString(try vm.evaluate("exercise()")) == expected)
+
+        // 2. Full AOT + Clang UBSan parity (compile the exercised function without 400 unused fns)
+        let smallScript = String(script.dropFirst(unused.count))
+        let aotVm = JSVM()
+        let aot = try aotVm.evaluateAOT(smallScript, ubsan: true)
+        #expect(aotVm.readString(aot.result) == expected)
+
+        // 3. GC stress mode (minor GC on every allocation) + major GC
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressLoaded = try bytes.withUnsafeBytes { try stressVm.loadSerializedModule($0) }
+        #expect(stressVm.readString(try stressVm.run(stressLoaded)) == expected)
+        try stressVm.collectMajorGC()
+        #expect(stressVm.readString(try stressVm.evaluate("exercise()")) == expected)
     }
 }

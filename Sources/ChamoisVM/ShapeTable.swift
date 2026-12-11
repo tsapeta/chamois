@@ -168,6 +168,20 @@ public final class AtomTable {
         }
     }
 
+    /// True when atom `id` is a plain string property name that cannot be a canonical array index,
+    /// symbol (`\u{E000}`), private field (`\u{E001}`), or internal slot (`\u{E002}`).
+    @inline(__always)
+    public func isPlainNonIndexStringAtom(_ id: UInt32) -> Bool {
+        let i = Int(id)
+        guard i < metas.count else { return false }
+        let m = metas[i]
+        if m.len == 0 { return true }
+        let b0 = bytes[Int(m.off)]
+        if b0 == 0xEE { return false }
+        if b0 >= 0x30 && b0 <= 0x39 { return false }
+        return true
+    }
+
     @inline(__always)
     public func withUTF8<R>(for id: UInt32, _ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
         let i = Int(id)
@@ -527,6 +541,12 @@ public final class ShapeTable {
     public func attrs(of shapeId: UInt32, atomId: UInt32) -> PropAttrs {
         if shapes[Int(shapeId)].defaultAttrsOnly { return .defaultData }
         return PropAttrs(rawValue: entry(of: shapeId, atomId: atomId)?.attrs ?? PropAttrs.defaultData.rawValue)
+    }
+
+    @inline(__always)
+    public func lookupSlotAndAttrs(shapeId: UInt32, atomId: UInt32) -> (slot: UInt16, attrs: PropAttrs)? {
+        guard let e = entry(of: shapeId, atomId: atomId) else { return nil }
+        return (e.slot, PropAttrs(rawValue: e.attrs))
     }
 
     /// Follow or create a transition edge adding `atomId` to `shapeId`.

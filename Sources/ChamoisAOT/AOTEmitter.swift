@@ -511,7 +511,9 @@ public enum AOTEmitter {
                 out += "        int _hit = ch_pic_get_prop_fast(vm, cage, vm->picEpoch, r\(b), &ics[\(icIdx)], &_out, &_accFn);\n"
                 out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
                 emitSpill("            ")
-                out += "            int32_t _st = (_hit == 2)\n"
+                out += "            int32_t _st = (_hit == 3)\n"
+                out += "                ? ch_slow_call_native(vm, _out, r\(b), NULL, 0, &_out)\n"
+                out += "                : (_hit == 2)\n"
                 out += "                ? ch_slow_call_native_id(vm, _accFn, r\(b), NULL, 0, &_out)\n"
                 out += "                : ch_slow_get_prop(vm, r\(b), \(atomId)u, &ics[\(icIdx)], &_out);\n"
                 emitReload("            ")
@@ -531,7 +533,10 @@ public enum AOTEmitter {
                 out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
                 emitSpill("            ")
                 out += "            int32_t _st;\n"
-                out += "            if (_hit == 2) {\n"
+                out += "            if (_hit == 3) {\n"
+            out += "                uint64_t _fn = ch_unpack_sv(cage, _accFn), _v = r\(b), _ign = CH_ETAG_UNDEFINED;\n"
+            out += "                _st = ch_slow_call_native(vm, _fn, r\(a), &_v, 1, &_ign);\n"
+            out += "            } else if (_hit == 2) {\n"
                 out += "                uint64_t _v = r\(b), _ign = CH_ETAG_UNDEFINED;\n"
                 out += "                _st = ch_slow_call_native_id(vm, _accFn, r\(a), &_v, 1, &_ign);\n"
                 out += "            } else {\n"
@@ -971,7 +976,9 @@ public enum AOTEmitter {
             out += "        int _hit = ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _thisVal, &ics[\(ic)], &_callee, &_accFn);\n"
             out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
             out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "            ")
-            out += "            int32_t _st0 = (_hit == 2)\n"
+            out += "            int32_t _st0 = (_hit == 3)\n"
+            out += "                ? ch_slow_call_native(vm, _callee, _thisVal, NULL, 0, &_callee)\n"
+            out += "                : (_hit == 2)\n"
             out += "                ? ch_slow_call_native_id(vm, _accFn, _thisVal, NULL, 0, &_callee)\n"
             out += "                : ch_slow_get_prop(vm, _thisVal, \(atomId)u, &ics[\(ic)], &_callee);\n"
             out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "            ")
@@ -1717,7 +1724,7 @@ public enum AOTEmitter {
                         out += "              int _hit = ch_pic_get_prop_fast(vm, cage, vm->picEpoch, r\(bb), &ics[\(bIns.extIC)], &_out, &_accFn);\n"
                         out += "              if (__builtin_expect(_hit != 1, 0)) {\n"
                         out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                  ")
-                        out += "                  int32_t _st = (_hit == 2) ? ch_slow_call_native_id(vm, _accFn, r\(bb), NULL, 0, &_out) : ch_slow_get_prop(vm, r\(bb), \(bIns.extAtom)u, &ics[\(bIns.extIC)], &_out);\n"
+                        out += "                  int32_t _st = (_hit == 3) ? ch_slow_call_native(vm, _out, r\(bb), NULL, 0, &_out) : (_hit == 2) ? ch_slow_call_native_id(vm, _accFn, r\(bb), NULL, 0, &_out) : ch_slow_get_prop(vm, r\(bb), \(bIns.extAtom)u, &ics[\(bIns.extIC)], &_out);\n"
                         out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                  ")
                         out += checkStatusCode("_st", indent: "                  ")
                         out += "              }\n"

@@ -662,11 +662,7 @@ extension JSVM {
             depth += 1
             if cur.isClosure, let ptr = cur.asPtr, !ptr.isNull {
                 let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-                let fnId = Int(hdr.extra)
-                if fnId >= 0 && fnId < funcCount {
-                    return funcRealmId(fnId)
-                }
-                return activeRealmId
+                return funcRealmId(Int(hdr.extra))
             }
             if cur.isObject, let ptr = cur.asPtr, !ptr.isNull {
                 let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)

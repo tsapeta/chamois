@@ -650,6 +650,18 @@ public final class HeapCage {
             let nf = raw.assumingMemoryBound(to: ChNativeFnCell.self)
             visitPtr(&nf.pointee.hostId)
             visitPtr(&nf.pointee.proto)
+        case CH_CELL_ACCESSOR:
+            let acc = raw.assumingMemoryBound(to: ChAccessorCell.self)
+            if (hdr.aux & UInt16(CH_ACC_AUX_JS_GETTER)) != 0 {
+                var sv = SmallValue(raw: acc.pointee.getterFnId)
+                visitSv(&sv)
+                acc.pointee.getterFnId = sv.raw
+            }
+            if (hdr.aux & UInt16(CH_ACC_AUX_JS_SETTER)) != 0 {
+                var sv = SmallValue(raw: acc.pointee.setterFnId)
+                visitSv(&sv)
+                acc.pointee.setterFnId = sv.raw
+            }
         case CH_CELL_SYMBOL:
             let sym = raw.assumingMemoryBound(to: ChSymbolCell.self)
             visitPtr(&sym.pointee.descOff)

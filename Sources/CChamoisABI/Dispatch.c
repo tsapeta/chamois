@@ -170,9 +170,17 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
             holder = cl.pad;
             kind = CH_PIC_FN_OWN_INLINE;
         } else {
-            if (cl.header.extra >= vm->numFuncs) return 0;
-            const ChFuncMeta *cfm = &vm->funcs[cl.header.extra];
-            if ((cfm->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 || (cfm->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast) return 0;
+            const uint32_t denseId = ch_resolve_dense_fn_id(vm, cl.header.extra);
+            if (denseId != UINT32_MAX) {
+                const ChFuncMeta *cfm = &vm->funcs[denseId];
+                if ((cfm->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 || (cfm->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast) return 0;
+            } else {
+                const uint32_t rawFnId = cl.header.extra;
+                if (vm->mappedFuncTable == NULL || rawFnId < vm->mappedBaseFnId ||
+                    vm->mappedRealmPad != vm->padFast) return 0;
+                const uint32_t localId = rawFnId - vm->mappedBaseFnId;
+                if (localId >= vm->mappedFuncCount || vm->mappedFuncTable[(size_t)localId * 48u + 47u] != 0u) return 0;
+            }
             holder = vm->functionProto;
             kind = CH_PIC_CLOSURE_PROTO_INLINE;
         }
@@ -844,7 +852,14 @@ static int ch_interp_array_species_plain(const ChVmState *vm, const uint8_t *cag
     if ((ssv & CH_STAG_MASK) != CH_STAG_OBJECT || (ssv & ~7u) == 0) return 0;
     ChAccessorCell acc;
     memcpy(&acc, cage + (ssv & ~7u), sizeof(acc));
-    return acc.header.kind == CH_CELL_ACCESSOR && acc.getterFnId == vm->arraySpeciesGetterId;
+    if (acc.header.kind != CH_CELL_ACCESSOR) return 0;
+    if ((acc.header.aux & CH_ACC_AUX_JS_GETTER) != 0) {
+        if ((acc.getterFnId & CH_STAG_MASK) != CH_STAG_OBJECT || (acc.getterFnId & ~7u) == 0) return 0;
+        ChCellHeader gh;
+        memcpy(&gh, cage + (acc.getterFnId & ~7u), sizeof(gh));
+        return gh.kind == CH_CELL_NATIVE_FN && (gh.flags & CH_FLAG_JSI_HOST_FN) == 0 && gh.extra == vm->arraySpeciesGetterId;
+    }
+    return acc.getterFnId == vm->arraySpeciesGetterId;
 }
 
 /* The elements of a CH_CELL_ARRAY: `len` doubles or SmallValues at `el`. */
@@ -1640,8 +1655,9 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
             if (pad != 0) {
                 memcpy(&proto, cage + pad + offsetof(ChObjectCell, proto), 4);
             } else {
-                if (hdr.extra >= vm->numFuncs) return 0;
-                const ChFuncMeta *m = &vm->funcs[hdr.extra];
+                const uint32_t denseId = ch_resolve_dense_fn_id(vm, hdr.extra);
+                if (denseId == UINT32_MAX) return 0;
+                const ChFuncMeta *m = &vm->funcs[denseId];
                 if ((m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 || (m->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast || vm->functionProto == 0) return 0;
                 proto = vm->functionProto;
             }
@@ -2068,8 +2084,9 @@ static int ch_interp_default_has_instance(const ChVmState *vm, const uint8_t *ca
                 continue;
             }
             /* No own properties: its prototype is the default one (JSVM.closureDefaultProto). */
-            if (c2.header.extra >= vm->numFuncs) return 0;
-            const ChFuncMeta *m = &vm->funcs[c2.header.extra];
+            const uint32_t denseId = ch_resolve_dense_fn_id(vm, c2.header.extra);
+            if (denseId == UINT32_MAX) return 0;
+            const ChFuncMeta *m = &vm->funcs[denseId];
             return (m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) != 0 && (m->pad1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast;
         } else {
             return 0;
@@ -2165,6 +2182,8 @@ static __attribute__((noinline)) int ch_interp_set_elem_append(ChVmState *vm, ui
 static ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst);
 static ChCallFrame *ch_interp_bound_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t fnOff, const uint64_t *args, uint32_t argc, uint32_t dst);
 static ChCallFrame *ch_interp_reflect_construct_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, const uint64_t *args, uint32_t argc, uint32_t dst, int direct);
+static inline uint32_t ch_interp_prepare_closure_target(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint32_t clOff, uint8_t rejectFlags, int allowAot);
+static inline uint32_t ch_interp_plain_call_target(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t target);
 
 /* Returned only by ch_interp_call_native: it pushed a callee frame at fp + 1 (not yet active). */
 #define CH_INTERP_FRAME_PUSHED 100
@@ -2338,12 +2357,13 @@ static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChC
     if (makesArray && !ch_interp_array_species_plain(vm, cage, &ac)) return CH_DISPATCH_FALLBACK;
     const uint64_t cb = args[0];
     if (!ch_is_closure(cb) || ch_as_ptr(cb) == 0) return CH_DISPATCH_FALLBACK;
-    ChCellHeader ch;
-    memcpy(&ch, cage + ch_as_ptr(cb), sizeof(ch));
-    if ((ch.flags & CH_FLAG_CLASS_CTOR) != 0 || ch.extra >= vm->numFuncs) return CH_DISPATCH_FALLBACK;
-    const uint32_t fnId = ch.extra;
+    const uint32_t fnId = ch_interp_prepare_closure_target(vm, fp, ip, ch_as_ptr(cb), CH_FLAG_CLASS_CTOR, 1);
+    if (fnId == UINT32_MAX) return CH_DISPATCH_FALLBACK;
+    if ((vm->funcs[fnId].pad0 & CH_FUNC_FLAG_COLD) != 0u && src.len >= 4u) {
+        ch_sync_before_slow(vm, fp, ip);
+        if (vm->ops.prepareFunc(vm, fnId, 1u) != CH_DISPATCH_OK) return CH_DISPATCH_FALLBACK;
+    }
     const uint32_t numRegs = vm->funcs[fnId].numRegs;
-    if (vm->funcs[fnId].pad1 != (uint16_t)vm->padFast) return CH_DISPATCH_FALLBACK;
     /* Every call uses the same frame (fp + 1) and registers, so one check covers them all. */
     if (fp + 1 >= vm->frameEnd || fp->regs + vm->funcs[fp->fnId].numRegs + 4u + numRegs > vm->regEnd) return CH_DISPATCH_FALLBACK;
     const int isReduce = kind == CH_NATIVE_FAST_ARRAY_REDUCE;
@@ -2465,8 +2485,9 @@ static __attribute__((noinline)) int ch_interp_call_method_prim(const ChVmState 
     return ch_interp_get_prim_method(vm, vm->cageBase, vm->picEpoch, recv, ic, outCallee);
 }
 
-/* CALL_METHOD lookup after a ch_pic_get_prop_fast miss (`hit` 0) or slow accessor hit (`hit` 2):
- * tries the array / string prototype entries first, then calls the Swift slow path. */
+/* CALL_METHOD lookup after a ch_pic_get_prop_fast miss (`hit` 0), native accessor hit (`hit` 2),
+ * or JS accessor hit (`hit` 3): tries prim-method / mega cache, runs plain JS getters directly in C,
+ * then falls back to the Swift slow path. */
 static __attribute__((noinline)) int32_t ch_interp_call_method_lookup_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t recv, uint32_t atomId, ChPic4 *ic, int hit, uint32_t accFnId, uint64_t *outCallee) {
     if (hit == 0) {
         if (ic != NULL && ch_interp_get_prim_method(vm, vm->cageBase, vm->picEpoch, recv, ic, outCallee)) {
@@ -2474,11 +2495,30 @@ static __attribute__((noinline)) int32_t ch_interp_call_method_lookup_slow(ChVmS
         }
         const ChFuncMeta *fm = &vm->funcs[fp->fnId];
         const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-        if (ch_mega_get_fast(vm, vm->cageBase, recv, globalAtom, outCallee, ic)) {
+        const int mhit = ch_mega_get_fast(vm, vm->cageBase, recv, globalAtom, outCallee, ic);
+        if (mhit == 1) {
             return CH_DISPATCH_OK;
+        }
+        if (mhit == 3) {
+            hit = 3;
+        }
+    }
+    if (hit == 3 && vm->hasFuelLimit == 0 && vm->hostCallDepth < vm->hostCallDepthMax) {
+        const uint64_t getter = *outCallee;
+        const uint32_t gFnId = ch_interp_plain_call_target(vm, fp, ip, getter);
+        if (gFnId != UINT32_MAX) {
+            const uint32_t gRegs = vm->funcs[gFnId].numRegs;
+            uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+            if (fp + 1 < vm->frameEnd && base + gRegs <= vm->regEnd) {
+                ch_sync_before_slow(vm, fp, ip);
+                return ch_interp_call_closure_nested(vm, ch_as_ptr(getter), gFnId, recv, NULL, 0, outCallee);
+            }
         }
     }
     ch_sync_before_slow(vm, fp, ip);
+    if (hit == 3) {
+        return vm->ops.callNative(vm, *outCallee, recv, NULL, 0, outCallee);
+    }
     if (hit == 2) {
         return vm->ops.callNativeId(vm, accFnId, recv, NULL, 0, outCallee);
     }
@@ -3124,27 +3164,73 @@ static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uin
     vm->curIp = ip;
 }
 
-/* The function id of `target` when it is a plain closure that L_do_call could call directly (not a
- * class constructor, fast entry, no AOT code), else UINT32_MAX. Also admits same-realm Cold closures
- * that still have remaining cold-call budget (decrementing in place without a Swift round-trip). */
-static inline uint32_t ch_interp_plain_call_target(ChVmState *vm, uint64_t target) {
-    if (!ch_is_closure(target)) return UINT32_MAX;
+/* Resolves and prepares a closure at `clOff` for direct C call or construct dispatch.
+ * Handles dense warm closures, unmaterialized mapped .chbc v2 closures (resolving via
+ * mappedFuncSlots or calling ops.prepareFunc and patching header.extra), and Cold-tier
+ * closures (decrementing countdown or promoting on the 4th call). Returns dense fnId
+ * (< vm->numFuncs) ready for active-realm execution, or UINT32_MAX to fall back to Swift. */
+static inline uint32_t ch_interp_prepare_closure_target(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    const uint32_t *ip,
+    uint32_t clOff,
+    uint8_t rejectFlags,
+    int allowAot
+) {
+    uint8_t *cage = vm->cageBase;
     ChCellHeader ch;
-    memcpy(&ch, vm->cageBase + ch_as_ptr(target), sizeof(ch));
-    if ((ch.flags & CH_FLAG_CLASS_CTOR) != 0 || ch.extra >= vm->numFuncs) return UINT32_MAX;
-    ChFuncMeta *cfm = &vm->funcs[ch.extra];
-    if (cfm->aotFn != NULL) return UINT32_MAX;
-    const uint16_t p1 = cfm->pad1;
-    if (p1 != (uint16_t)vm->padFast) {
-        if ((p1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast &&
-            (cfm->pad0 & CH_FUNC_FLAG_COLD) != 0 &&
-            (p1 & CH_FUNC_PAD1_COUNT_MASK) != 0u) {
-            cfm->pad1 = (uint16_t)(p1 - CH_FUNC_PAD1_COUNT_STEP);
-            return ch.extra;
+    memcpy(&ch, cage + clOff, sizeof(ch));
+    if ((ch.flags & rejectFlags) != 0u) return UINT32_MAX;
+    uint32_t fnId = ch.extra;
+    int justPrepared = 0;
+    if (__builtin_expect((fnId & CH_UNMAT_FN_BIT) != 0u, 0)) {
+        const uint32_t mappedIdx = fnId & ~CH_UNMAT_FN_BIT;
+        uint32_t slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
+            ? vm->mappedFuncSlots[mappedIdx] : 0u;
+        if (slot == 0u) {
+            if (fp != NULL) ch_sync_before_slow(vm, fp, ip);
+            if (vm->ops.prepareFunc(vm, fnId, 0u) != CH_DISPATCH_OK) return UINT32_MAX;
+            slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
+                ? vm->mappedFuncSlots[mappedIdx] : 0u;
+            if (slot == 0u) return UINT32_MAX;
+            justPrepared = 1;
         }
-        return UINT32_MAX;
+        fnId = slot - 1u;
+        /* Patch closure header.extra to the dense ID so future calls skip mappedFuncSlots. */
+        memcpy(vm->cageBase + clOff + offsetof(ChCellHeader, extra), &fnId, 4);
     }
-    return ch.extra;
+    if (__builtin_expect(fnId >= vm->numFuncs, 0)) return UINT32_MAX;
+    ChFuncMeta *cfm = &vm->funcs[fnId];
+    if (!allowAot && cfm->aotFn != NULL) return UINT32_MAX;
+    const uint16_t p1 = cfm->pad1;
+    if (__builtin_expect(p1 != (uint16_t)vm->padFast, 0)) {
+        if ((p1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast) return UINT32_MAX;
+        if ((cfm->pad0 & CH_FUNC_FLAG_COLD) != 0u) {
+            if (!justPrepared) {
+                if ((p1 & CH_FUNC_PAD1_COUNT_MASK) != 0u) {
+                    cfm->pad1 = (uint16_t)(p1 - CH_FUNC_PAD1_COUNT_STEP);
+                } else {
+                    if (fp != NULL) ch_sync_before_slow(vm, fp, ip);
+                    if (vm->ops.prepareFunc(vm, fnId, 1u) != CH_DISPATCH_OK) return UINT32_MAX;
+                    cfm = &vm->funcs[fnId];
+                    if (!allowAot && cfm->aotFn != NULL) return UINT32_MAX;
+                }
+            }
+        } else {
+            return UINT32_MAX;
+        }
+    }
+    return fnId;
+}
+
+/* The function id of `target` when it is a plain closure that L_do_call could call directly (not a
+ * class constructor, active realm, no AOT code), else UINT32_MAX. Prepares unmaterialized / Cold
+ * closures directly without falling back to Swift callLocked. */
+static inline uint32_t ch_interp_plain_call_target(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t target) {
+    if (!ch_is_closure(target)) return UINT32_MAX;
+    const uint32_t clOff = ch_as_ptr(target);
+    if (clOff == 0) return UINT32_MAX;
+    return ch_interp_prepare_closure_target(vm, fp, ip, clOff, CH_FLAG_CLASS_CTOR, 0);
 }
 
 /* Fills in the frame at fp + 1 for the closure at clOff (function calleeFnId, from
@@ -3172,16 +3258,14 @@ static inline ChCallFrame *ch_interp_finish_arg_frame(ChVmState *vm, ChCallFrame
     return nxt;
 }
 
-/* Frame push for a JS getter or setter (a ch_pic_get_prop_fast / ch_pic_set_prop_fast accessor hit
- * with native id accFnId) whose function is a plain closure (ch_interp_plain_call_target), with
- * `this` = recv. A getter (val NULL) has no arguments and returns into register dst. A setter has
- * the one argument *val, and its result goes to the first register after the caller's registers,
- * which nothing uses once the frame returns. Returns the new frame (not yet active), or NULL when
- * the Swift path must run. No allocation. */
-static __attribute__((noinline)) ChCallFrame *ch_interp_accessor_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t accFnId, uint64_t recv, const uint64_t *val, uint32_t dst) {
-    if (vm->hasFuelLimit != 0 || accFnId >= vm->accessorFnCount) return NULL;
-    const uint64_t target = vm->accessorFnVals[accFnId];
-    const uint32_t calleeFnId = ch_interp_plain_call_target(vm, target);
+/* Frame push for a JS getter or setter (`target` is the JS callable unpacked from ChAccessorCell)
+ * whose function is a plain closure (ch_interp_plain_call_target), with `this` = recv. A getter
+ * (val NULL) has no arguments and returns into register dst. A setter has the one argument *val,
+ * and its result goes to the first register after the caller's registers, which nothing uses once
+ * the frame returns. Returns the new frame (not yet active), or NULL when the Swift path must run. */
+static __attribute__((noinline)) ChCallFrame *ch_interp_accessor_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t target, uint64_t recv, const uint64_t *val, uint32_t dst) {
+    if (vm->hasFuelLimit != 0) return NULL;
+    const uint32_t calleeFnId = ch_interp_plain_call_target(vm, fp, ip, target);
     if (calleeFnId == UINT32_MAX) return NULL;
     const uint32_t numRegs = vm->funcs[fp->fnId].numRegs;
     uint64_t *base = fp->regs + numRegs;
@@ -3207,7 +3291,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_apply_frame(ChVmState *v
     const uint64_t *raw;
     uint32_t rawN;
     if (!ch_interp_apply_parts(kind, thisVal, args, argc, &target, &thisArg, &list, &raw, &rawN)) return NULL;
-    const uint32_t calleeFnId = ch_interp_plain_call_target(vm, target);
+    const uint32_t calleeFnId = ch_interp_plain_call_target(vm, fp, ip, target);
     if (calleeFnId == UINT32_MAX) return NULL;
     const ChFuncMeta *fm = &vm->funcs[fp->fnId];
     uint64_t *base = fp->regs + fm->numRegs;
@@ -3243,7 +3327,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_bound_frame(ChVmState *v
     uint32_t sv[3];
     memcpy(sv, cage + propsOff + sizeof(ChObjectCell), sizeof(sv));
     const uint64_t target = ch_unpack_sv(cage, sv[CH_BOUND_SLOT_TARGET]);
-    const uint32_t calleeFnId = ch_interp_plain_call_target(vm, target);
+    const uint32_t calleeFnId = ch_interp_plain_call_target(vm, fp, ip, target);
     if (calleeFnId == UINT32_MAX) return NULL;
     const ChFuncMeta *fm = &vm->funcs[fp->fnId];
     uint64_t *base = fp->regs + fm->numRegs;
@@ -3268,7 +3352,6 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_bound_frame(ChVmState *v
  * other callees, a fuel limit, no stack space, or an allocation failure.
  * Out of line, so the code does not change register allocation in the dispatch loop. */
 static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmState *vm, ChCallFrame *fp, uint64_t *regs, const uint32_t *ip, ChPic4 *ics, uint32_t w) {
-    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
     const uint32_t dst = A_OF(w);
     const uint32_t calleeReg = B_OF(w);
     const uint32_t argc = C_OF(w);
@@ -3276,12 +3359,15 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
     uint64_t callee = regs[calleeReg];
     if (!ch_is_closure(callee) || vm->hasFuelLimit != 0) return NULL;
     uint32_t clOff = ch_as_ptr(callee);
+    if (clOff == 0) return NULL;
     ChClosureCell cl;
     memcpy(&cl, cage + clOff, sizeof(cl));
-    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.header.extra >= vm->numFuncs) return NULL;
-    const uint32_t calleeFnId = cl.header.extra;
+    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0) return NULL;
+    if (cl.env == 0 && (cl.header.flags & CH_FLAG_CLASS_CTOR) == 0) return NULL;
+    const uint32_t calleeFnId = ch_interp_prepare_closure_target(vm, fp, ip, clOff, CH_FLAG_NON_CTOR, 0);
+    if (calleeFnId == UINT32_MAX) return NULL;
+    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
     const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
-    if (cfm->pad1 != (uint16_t)vm->padFast || cfm->aotFn != NULL) return NULL;
     const int derived = (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0;
     if (!derived && cl.env == 0) return NULL;
     ChCallFrame *nxt = fp + 1;
@@ -3354,18 +3440,22 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     uint64_t newTarget = direct ? args[1] : (argc >= 3 ? args[2] : target);
     if (!ch_is_closure(target) || !ch_is_closure(newTarget)) return NULL;
     ChClosureCell cl, nt;
-    memcpy(&cl, cage + ch_as_ptr(target), sizeof(cl));
-    memcpy(&nt, cage + ch_as_ptr(newTarget), sizeof(nt));
-    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.header.extra >= vm->numFuncs) return NULL;
+    const uint32_t clOff = ch_as_ptr(target);
+    const uint32_t ntOff = ch_as_ptr(newTarget);
+    if (clOff == 0 || ntOff == 0) return NULL;
+    memcpy(&cl, cage + clOff, sizeof(cl));
+    memcpy(&nt, cage + ntOff, sizeof(nt));
+    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0) return NULL;
     if ((nt.header.flags & CH_FLAG_NON_CTOR) != 0 || nt.env == 0) return NULL;
-    const uint32_t calleeFnId = cl.header.extra;
+    const uint32_t calleeFnId = ch_interp_prepare_closure_target(vm, fp, ip, clOff, CH_FLAG_NON_CTOR, 0);
+    if (calleeFnId == UINT32_MAX) return NULL;
     const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
-    if (cfm->pad1 != (uint16_t)vm->padFast || cfm->aotFn != NULL) return NULL;
     const int derived = (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0;
     uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
     if (fp + 1 >= vm->frameEnd || base >= vm->regEnd) return NULL;
 
-    const uint32_t objCap = nt.header.extra < vm->numFuncs ? ch_ctor_inline_cap(&vm->funcs[nt.header.extra]) : CH_CTOR_INLINE_DEFAULT;
+    const uint32_t ntDenseId = ch_resolve_dense_fn_id(vm, nt.header.extra);
+    const uint32_t objCap = ntDenseId != UINT32_MAX ? ch_ctor_inline_cap(&vm->funcs[ntDenseId]) : CH_CTOR_INLINE_DEFAULT;
     const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)objCap * 4u + 7u) & ~7u);
     uint32_t objOff = vm->nurseryPtr;
     if (derived) {
@@ -4480,8 +4570,8 @@ L_get_prop: {
         regs[A_OF(w)] = out;
         DISPATCH();
     }
-    if (hit == 2) {
-        ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, accFnId, obj, NULL, A_OF(w));
+    if (hit == 3) {
+        ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, out, obj, NULL, A_OF(w));
         if (nxt != NULL) {
             fp = nxt;
             vm->fp = fp;
@@ -4491,6 +4581,9 @@ L_get_prop: {
             ics = fm->ics;
             DISPATCH();
         }
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.callNative(vm, out, obj, NULL, 0, &out));
+    } else if (hit == 2) {
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, obj, NULL, 0, &out));
     } else {
@@ -4529,7 +4622,25 @@ L_get_prop: {
             DISPATCH();
         }
         const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-        if (ch_mega_get_fast(vm, cage, obj, globalAtom, &out, ic)) {
+        const int mhit = ch_mega_get_fast(vm, cage, obj, globalAtom, &out, ic);
+        if (mhit == 1) {
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
+        if (mhit == 3) {
+            ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, out, obj, NULL, A_OF(w));
+            if (nxt != NULL) {
+                fp = nxt;
+                vm->fp = fp;
+                fm = &vm->funcs[fp->fnId];
+                ip = fm->code;
+                regs = fp->regs;
+                ics = fm->ics;
+                DISPATCH();
+            }
+            ch_sync_before_slow(vm, fp, ip);
+            HANDLE_STATUS(vm->ops.callNative(vm, out, obj, NULL, 0, &out));
+            cage = vm->cageBase;
             regs[A_OF(w)] = out;
             DISPATCH();
         }
@@ -4568,8 +4679,9 @@ L_set_prop: {
     ext = ip[-1];
     atomId = ext & 0xffffu;
     ic = (ics != NULL) ? &ics[ext >> 16] : NULL;
-    if (hit == 2) {
-        ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, accFnId, obj, &val, 0);
+    if (hit == 3) {
+        const uint64_t setterTarget = ch_unpack_sv(cage, accFnId);
+        ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, setterTarget, obj, &val, 0);
         if (nxt != NULL) {
             fp = nxt;
             vm->fp = fp;
@@ -4579,6 +4691,10 @@ L_set_prop: {
             ics = fm->ics;
             DISPATCH();
         }
+        ch_sync_before_slow(vm, fp, ip);
+        uint64_t ignored = CH_ETAG_UNDEFINED;
+        HANDLE_STATUS(vm->ops.callNative(vm, setterTarget, obj, &val, 1, &ignored));
+    } else if (hit == 2) {
         ch_sync_before_slow(vm, fp, ip);
         uint64_t ignored = CH_ETAG_UNDEFINED;
         HANDLE_STATUS(vm->ops.callNativeId(vm, accFnId, obj, &val, 1, &ignored));
@@ -4642,9 +4758,22 @@ L_get_elem: {
                 if (kh.kind == CH_CELL_SYMBOL) {
                     uint32_t symAtom;
                     memcpy(&symAtom, cage + kOff + offsetof(ChSymbolCell, atomId), 4);
-                    if (ch_mega_get_fast(vm, cage, obj, symAtom, &hitVal, NULL)) {
+                    const int mhit = ch_mega_get_fast(vm, cage, obj, symAtom, &hitVal, NULL);
+                    if (mhit == 1) {
                         regs[A_OF(w)] = hitVal;
                         DISPATCH();
+                    }
+                    if (mhit == 3) {
+                        ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, hitVal, obj, NULL, A_OF(w));
+                        if (nxt != NULL) {
+                            fp = nxt;
+                            vm->fp = fp;
+                            fm = &vm->funcs[fp->fnId];
+                            ip = fm->code;
+                            regs = fp->regs;
+                            ics = fm->ics;
+                            DISPATCH();
+                        }
                     }
                     if (ch_interp_absent_cache_hit(vm, cage, obj, symAtom)) {
                         regs[A_OF(w)] = CH_ETAG_UNDEFINED;
@@ -4965,31 +5094,43 @@ L_do_call: {
             goto L_call_slow;
         }
         uint32_t calleeFnId = hdr.extra;
-        ChFuncMeta *cfm = &vm->funcs[calleeFnId];
-        if (__builtin_expect(cfm->pad1 != (uint16_t)vm->padFast, 0)) {
-            const uint16_t p1 = cfm->pad1;
-            if (p1 == 0u) {
-                /* 1st call to an unmaterialized mapped closure: materialize + prepare Cold in one call. */
+        int justPrepared = 0;
+        if (__builtin_expect((calleeFnId & CH_UNMAT_FN_BIT) != 0u, 0)) {
+            const uint32_t mappedIdx = calleeFnId & ~CH_UNMAT_FN_BIT;
+            uint32_t slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
+                ? vm->mappedFuncSlots[mappedIdx] : 0u;
+            if (slot == 0u) {
+                /* 1st call to an unmaterialized mapped closure: materialize dense ChFuncMeta + prepare Cold. */
                 ch_sync_before_slow(vm, fp, ip);
                 HANDLE_STATUS(vm->ops.prepareFunc(vm, calleeFnId, 0u));
                 cage = vm->cageBase;
                 fm = &vm->funcs[fp->fnId];
-                cfm = &vm->funcs[calleeFnId];
-                if (__builtin_expect((cfm->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast, 0)) {
-                    goto L_call_slow;
-                }
-            } else if ((p1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast &&
-                       (cfm->pad0 & CH_FUNC_FLAG_COLD) != 0) {
-                if ((p1 & CH_FUNC_PAD1_COUNT_MASK) != 0u) {
-                    /* Stay in Cold tier until the cold-call countdown reaches 0 (loop OSR still promotes). */
-                    cfm->pad1 = (uint16_t)(p1 - CH_FUNC_PAD1_COUNT_STEP);
-                } else {
-                    /* Promote to Warm tier (fused code + per-site ChPic4 ICs). */
-                    ch_sync_before_slow(vm, fp, ip);
-                    HANDLE_STATUS(vm->ops.prepareFunc(vm, calleeFnId, 1u));
-                    cage = vm->cageBase;
-                    fm = &vm->funcs[fp->fnId];
-                    cfm = &vm->funcs[calleeFnId];
+                slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
+                    ? vm->mappedFuncSlots[mappedIdx] : 0u;
+                if (slot == 0u) goto L_call_slow;
+                justPrepared = 1;
+            }
+            calleeFnId = slot - 1u;
+            /* Patch closure header.extra to the dense ID so future calls skip mappedFuncSlots. */
+            memcpy(cage + clOff + offsetof(ChCellHeader, extra), &calleeFnId, 4);
+        }
+        ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+        if (__builtin_expect(cfm->pad1 != (uint16_t)vm->padFast, 0)) {
+            const uint16_t p1 = cfm->pad1;
+            if ((p1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast &&
+                (cfm->pad0 & CH_FUNC_FLAG_COLD) != 0) {
+                if (!justPrepared) {
+                    if ((p1 & CH_FUNC_PAD1_COUNT_MASK) != 0u) {
+                        /* Stay in Cold tier until the cold-call countdown reaches 0 (loop OSR still promotes). */
+                        cfm->pad1 = (uint16_t)(p1 - CH_FUNC_PAD1_COUNT_STEP);
+                    } else {
+                        /* Promote to Warm tier (fused code + per-site ChPic4 ICs). */
+                        ch_sync_before_slow(vm, fp, ip);
+                        HANDLE_STATUS(vm->ops.prepareFunc(vm, calleeFnId, 1u));
+                        cage = vm->cageBase;
+                        fm = &vm->funcs[fp->fnId];
+                        cfm = &vm->funcs[calleeFnId];
+                    }
                 }
             } else {
                 goto L_call_slow;
@@ -5145,6 +5286,8 @@ L_call_method: {
         /* One out-of-line call for every miss case keeps the register allocation of the hot
          * CALL_METHOD / CALL paths unchanged. */
         HANDLE_STATUS(ch_interp_call_method_lookup_slow(vm, fp, ip, callThis, atomId, ic, hit, accFnId, &calleeOut));
+        cage = vm->cageBase;
+        fm = &vm->funcs[fp->fnId];
         callThis = regs[callReg]; /* reload in case GC moved receiver */
     }
     callCallee = calleeOut;
@@ -5175,6 +5318,8 @@ L_construct: {
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
     HANDLE_STATUS(vm->ops.construct(vm, regs[calleeReg], &regs[calleeReg + 1], argc, &out));
+    cage = vm->cageBase;
+    fm = &vm->funcs[fp->fnId];
     regs[dst] = out;
     DISPATCH();
 }
@@ -6793,19 +6938,11 @@ int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, 
     if (__builtin_expect(clOff == 0, 0)) {
         return CH_DISPATCH_FALLBACK;
     }
-    ChCellHeader hdr;
-    memcpy(&hdr, vm->cageBase + clOff, sizeof(hdr));
-    if (__builtin_expect((hdr.flags & CH_FLAG_CLASS_CTOR) != 0, 0)) {
-        return CH_DISPATCH_FALLBACK;
-    }
-    uint32_t fnId = hdr.extra;
-    if (__builtin_expect(fnId >= vm->numFuncs, 0)) {
+    const uint32_t fnId = ch_interp_prepare_closure_target(vm, NULL, NULL, clOff, CH_FLAG_CLASS_CTOR, 1);
+    if (__builtin_expect(fnId == UINT32_MAX, 0)) {
         return CH_DISPATCH_FALLBACK;
     }
     const ChFuncMeta *fm = &vm->funcs[fnId];
-    if (__builtin_expect(fm->pad1 != (uint16_t)vm->padFast, 0)) {
-        return CH_DISPATCH_FALLBACK;
-    }
     uint32_t numRegs = fm->numRegs;
     if (__builtin_expect(argc > numRegs, 0)) {
         return CH_DISPATCH_FALLBACK;
