@@ -268,6 +268,151 @@ extension JSVM {
         }
     }
 
+    /// Fast lookup of `CompiledJSRegExp` using the old-gen `(patOff, flgOff)` direct-mapped cache.
+    /// Avoids all Swift `String` allocations on cache hits for regex literals and `RegExp` instances.
+    func compileRegExpFromValues(patternVal: JSValue, flagsVal: JSValue?) throws -> CompiledJSRegExp {
+        let majorEpoch = heap.majorGCs
+        if oldGenRegExpCacheEpoch != majorEpoch {
+            oldGenRegExpCacheEpoch = majorEpoch
+            for i in 0..<oldGenRegExpCache.count {
+                oldGenRegExpCache[i] = OldGenRegExpCacheEntry()
+            }
+        }
+        let patOff = patternVal.asPtr?.raw ?? 0
+        let flgOff = flagsVal?.asPtr?.raw ?? 0
+        let canCache = patOff != 0 && !heap.isInNursery(patOff) && (flgOff == 0 || !heap.isInNursery(flgOff))
+        if canCache {
+            let idx = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 24) & 255
+            let entry = oldGenRegExpCache[idx]
+            if entry.patOff == patOff && entry.flgOff == flgOff, let compiled = entry.compiled {
+                return compiled
+            }
+            let rawFlags = flagsVal.flatMap { readString($0) } ?? ""
+            let compiled: CompiledJSRegExp
+            if isAsciiString(patternVal) {
+                compiled = try compileRegExpCached(pattern: readString(patternVal) ?? "", flags: rawFlags)
+            } else {
+                compiled = try compileRegExpCached(units: readStringUTF16(patternVal), flags: rawFlags)
+            }
+            oldGenRegExpCache[idx] = OldGenRegExpCacheEntry(patOff: patOff, flgOff: flgOff, compiled: compiled)
+            return compiled
+        }
+        let rawFlags = flagsVal.flatMap { readString($0) } ?? ""
+        if isAsciiString(patternVal) {
+            return try compileRegExpCached(pattern: readString(patternVal) ?? "", flags: rawFlags)
+        }
+        return try compileRegExpCached(units: readStringUTF16(patternVal), flags: rawFlags)
+    }
+
+    /// True when `val` is a pristine `RegExp` instance (`shape == regExpShapeId`, `proto == regexpProto`,
+    /// unmodified `RegExp.prototype` shape/accessors, and live `RegExp.prototype.exec` still points to
+    /// the built-in `exec` native function).
+    @inline(__always)
+    func isPristineRegExp(_ val: JSValue) -> Bool {
+        guard pristineRegExpProtoShape != 0,
+              !regExpProtoAccessorsMutated,
+              !regexpProto.isNull,
+              regExpShapeId != 0,
+              val.isObject,
+              let ptr = val.asPtr, !ptr.isNull else { return false }
+        let oc = heap.rawPtr(ptr).load(as: ChObjectCell.self)
+        guard UInt32(oc.header.kind) == CH_CELL_OBJECT,
+              oc.header.extra == regExpShapeId,
+              oc.proto == regexpProto.raw,
+              (oc.header.flags & UInt8(CH_FLAG_FROZEN)) == 0 else { return false }
+        let rpRaw = heap.rawPtr(regexpProto)
+        let rpHdr = rpRaw.load(as: ChCellHeader.self)
+        guard rpHdr.extra == pristineRegExpProtoShape,
+              pristineRegExpProtoExecSlot != .max else { return false }
+        let execSlot = Int(pristineRegExpProtoExecSlot)
+        let execSv: UInt32
+        if execSlot < Int(rpHdr.aux) {
+            execSv = rpRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + execSlot * 4).load(as: UInt32.self)
+        } else {
+            let rpObj = rpRaw.load(as: ChObjectCell.self)
+            guard rpObj.overflow != 0 else { return false }
+            let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: rpObj.overflow))
+            let ovfIdx = execSlot - Int(rpHdr.aux)
+            guard ovfIdx < Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len) else { return false }
+            execSv = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)
+        }
+        guard (execSv & CH_STAG_MASK) == CH_STAG_OBJECT else { return false }
+        let execOff = execSv & ~UInt32(7)
+        guard execOff != 0 else { return false }
+        let eh = heap.rawPtr(HeapPtr32(unchecked: execOff)).load(as: ChCellHeader.self)
+        return UInt32(eh.kind) == CH_CELL_NATIVE_FN &&
+               (eh.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0 &&
+               eh.extra == defaultRegExpExecNativeId
+    }
+
+    @inline(__always)
+    func pristineRegExpSlots(_ ptr: HeapPtr32) -> (src: JSValue, flg: JSValue, lastIndex: JSValue) {
+        let slots = heap.rawPtr(ptr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+        return (
+            heap.unpackSmallValue(SmallValue(raw: slots[0])),
+            heap.unpackSmallValue(SmallValue(raw: slots[1])),
+            heap.unpackSmallValue(SmallValue(raw: slots[2]))
+        )
+    }
+
+    @inline(__always)
+    func writePristineRegExpLastIndex(_ ptr: HeapPtr32, _ value: Int) throws {
+        if value >= 0 && value <= 0x0FFF_FFFF {
+            let smi = (UInt32(value) << 3) | CH_STAG_SMI
+            heap.rawPtr(ptr).advanced(by: MemoryLayout<ChObjectCell>.stride + 8).storeBytes(of: smi, as: UInt32.self)
+            return
+        }
+        let rxIdx = pushTempRoot(.object(ptr))
+        defer { popTempRoots(to: rxIdx) }
+        syncFromC()
+        let sv = try heap.packSmallValue(.number(Double(value)), roots: self)
+        syncToC()
+        let curPtr = tempRoot(at: rxIdx).asPtr!
+        heap.rawPtr(curPtr).advanced(by: MemoryLayout<ChObjectCell>.stride + 8).storeBytes(of: sv.raw, as: UInt32.self)
+        heap.writeBarrier(container: curPtr.raw, stored: sv)
+    }
+
+    @inline(__always)
+    private static func toLengthFromNumber(_ n: Double) -> Double {
+        if n.isNaN || n <= 0.0 { return 0.0 }
+        if !n.isFinite || n >= 9007199254740991.0 { return 9007199254740991.0 }
+        return trunc(n)
+    }
+
+    func createRegExpObject(patternVal: JSValue, flagsVal: JSValue?, proto: HeapPtr32? = nil) throws -> JSValue {
+        let patRoot = pushTempRoot(patternVal)
+        defer { popTempRoots(to: patRoot) }
+        let compiled = try compileRegExpFromValues(patternVal: patternVal, flagsVal: flagsVal)
+        let flgVal = try cachedRegExpFlagsString(compiled.flags)
+        let flgIdx = pushTempRoot(flgVal)
+        let protoPtr = proto ?? regexpProto
+        if regExpShapeId != 0 {
+            let objPtr = try allocObjectCell(inlineCap: 4, shapeId: regExpShapeId, proto: protoPtr)
+            let raw = heap.rawPtr(objPtr)
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            let curPatPtr = tempRoot(at: patRoot).asPtr!
+            let curFlgPtr = tempRoot(at: flgIdx).asPtr!
+            let patSv = SmallValue.string(curPatPtr)
+            let flgSv = SmallValue.string(curFlgPtr)
+            slots[0] = patSv.raw
+            slots[1] = flgSv.raw
+            slots[2] = CH_STAG_SMI
+            heap.writeBarrier(container: objPtr.raw, stored: patSv)
+            heap.writeBarrier(container: objPtr.raw, stored: flgSv)
+            let resolvedProto = raw.load(as: ChObjectCell.self).proto
+            if resolvedProto != 0 {
+                heap.writeBarrier(container: objPtr.raw, stored: .object(HeapPtr32(unchecked: resolvedProto)))
+            }
+            return .object(objPtr)
+        }
+        let objPtr = try allocObjectCell(inlineCap: 4, proto: protoPtr)
+        let mark = pushTempRoot(.object(objPtr))
+        try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reSourceAtomName), value: tempRoot(at: patRoot), attrs: [])
+        try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reFlagsAtomName), value: tempRoot(at: flgIdx), attrs: [])
+        try defineOwnProperty(tempRoot(at: mark), atomId: internAtom("lastIndex"), value: .number(0), attrs: [.writable])
+        return tempRoot(at: mark)
+    }
+
     func createRegExpObject(patternVal: JSValue, flags: String, proto: HeapPtr32? = nil) throws -> JSValue {
         let patRoot = pushTempRoot(patternVal)
         defer { popTempRoots(to: patRoot) }
@@ -347,13 +492,7 @@ extension JSVM {
         let lastIndexAtom = lastIndexAtomId != 0 ? lastIndexAtomId : internAtom("lastIndex")
         let srcVal = getProperty(tempRoot(at: mark), atomId: srcAtom)
         let flgVal = getProperty(tempRoot(at: mark), atomId: flgAtom)
-        let rawFlags = readString(flgVal) ?? ""
-        let compiled: CompiledJSRegExp
-        if isAsciiString(srcVal) {
-            compiled = try compileRegExpCached(pattern: readString(srcVal) ?? "", flags: rawFlags)
-        } else {
-            compiled = try compileRegExpCached(units: readStringUTF16(srcVal), flags: rawFlags)
-        }
+        let compiled = try compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal)
         let flags = compiled.flags
         let isGlobal = flags.contains(.global)
         let isSticky = flags.contains(.sticky)
@@ -362,8 +501,20 @@ extension JSVM {
         // Step 4-6: always read and ToLength(lastIndex) before deciding whether to use it
         let liVal = try getPropertyThrowing(tempRoot(at: mark), atomId: lastIndexAtom)
         let liNum = try toLengthThrowing(liVal)
-        let nsStr = readStringAsNSString(tempRoot(at: strIdx))
-        let strLen = nsStr.length
+        let strIsAscii = isAsciiString(tempRoot(at: strIdx))
+        let asciiStr: String
+        let nsStrOpt: NSString?
+        let strLen: Int
+        if strIsAscii {
+            asciiStr = readString(tempRoot(at: strIdx)) ?? ""
+            nsStrOpt = nil
+            strLen = asciiStr.utf8.count
+        } else {
+            let ns = readStringAsNSString(tempRoot(at: strIdx))
+            nsStrOpt = ns
+            asciiStr = ns as String
+            strLen = ns.length
+        }
 
         var startIdx = 0
         if isGlobal || isSticky {
@@ -384,7 +535,7 @@ extension JSVM {
             throw VMError.jsException("SyntaxError: \(error)")
         }
         let searchRange = NSRange(location: startIdx, length: strLen - startIdx)
-        let foundMatch = regex.firstMatch(in: nsStr as String, options: matchOpts, range: searchRange)
+        let foundMatch = regex.firstMatch(in: asciiStr, options: matchOpts, range: searchRange)
         guard let match = foundMatch, (!isSticky || match.range.location == startIdx) else {
             if isGlobal || isSticky {
                 try setProperty(tempRoot(at: mark), atomId: lastIndexAtom, value: .number(0), strict: true)
@@ -405,7 +556,9 @@ extension JSVM {
             if r.location == NSNotFound {
                 try arrayPush(arrayVal: tempRoot(at: arrIdx), element: .undefined)
             } else {
-                let s = try allocStringFromNSString(nsStr, range: r)
+                let s = strIsAscii
+                    ? try allocAsciiSubstring(rootIdx: strIdx, start: r.location, len: r.length)
+                    : try allocStringFromNSString(nsStrOpt!, range: r)
                 try arrayPush(arrayVal: tempRoot(at: arrIdx), element: s)
             }
         }
@@ -422,7 +575,9 @@ extension JSVM {
                 for capIdx in ng.captureIndices where capIdx < numRanges {
                     let r = match.range(at: capIdx)
                     if r.location != NSNotFound {
-                        capturedVal = try allocStringFromNSString(nsStr, range: r)
+                        capturedVal = strIsAscii
+                            ? try allocAsciiSubstring(rootIdx: strIdx, start: r.location, len: r.length)
+                            : try allocStringFromNSString(nsStrOpt!, range: r)
                         break
                     }
                 }
@@ -625,6 +780,9 @@ extension JSVM {
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: RegExp.prototype.flags getter called on non-object")
             }
+            if vm.isPristineRegExp(thisVal), let p = thisVal.asPtr {
+                return vm.pristineRegExpSlots(p).flg
+            }
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             var out = ""
@@ -674,7 +832,7 @@ extension JSVM {
         }
 
         // RegExp.prototype.exec
-        try defineBuiltin(regexpProtoVal, name: "exec", value: try registerNativeFunction({ vm, thisVal, args in
+        let regExpExecFnVal = try registerNativeFunction({ vm, thisVal, args in
             guard vm.isRegExpObject(thisVal) else {
                 throw VMError.jsException("TypeError: RegExp.prototype.exec called on incompatible receiver")
             }
@@ -683,7 +841,11 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let strVal = a0 >= 0 ? try vm.toJSStringValue(vm.tempRoot(at: a0)) : try vm.allocString("undefined")
             return try vm.regExpBuiltinExec(vm.tempRoot(at: mark), stringVal: strVal)
-        }, name: "exec", length: 1), attrs: .builtinMethod)
+        }, name: "exec", length: 1)
+        try defineBuiltin(regexpProtoVal, name: "exec", value: regExpExecFnVal, attrs: .builtinMethod)
+        if let execPtr = regExpExecFnVal.asPtr {
+            defaultRegExpExecNativeId = heap.rawPtr(execPtr).load(as: ChCellHeader.self).extra
+        }
 
         // RegExp.prototype.test
         try defineBuiltin(regexpProtoVal, name: "test", value: try registerNativeFunction({ vm, thisVal, args in
@@ -694,7 +856,59 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
             let strVal = a0 >= 0 ? try vm.toJSStringValue(vm.tempRoot(at: a0)) : try vm.allocString("undefined")
-            let res = try vm.regExpExec(vm.tempRoot(at: mark), stringVal: strVal)
+            let strIdx = vm.pushTempRoot(strVal)
+            // Fast path for pristine RegExp: match directly in ICU with zero Array/capture allocations.
+            let rxCur = vm.tempRoot(at: mark)
+            if vm.isPristineRegExp(rxCur), let rxPtr = rxCur.asPtr {
+                let (srcVal, flgVal, liVal) = vm.pristineRegExpSlots(rxPtr)
+                if let liDouble = liVal.asNumber {
+                    let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal)
+                    let isGlobal = compiled.flags.contains(.global)
+                    let isSticky = compiled.flags.contains(.sticky)
+                    let liNum = JSVM.toLengthFromNumber(liDouble)
+                    let curStr = vm.tempRoot(at: strIdx)
+                    let strIsAscii = vm.isAsciiString(curStr)
+                    let targetStr: String
+                    let strLen: Int
+                    if strIsAscii {
+                        targetStr = vm.readString(curStr) ?? ""
+                        strLen = targetStr.utf8.count
+                    } else {
+                        let ns = vm.readStringAsNSString(curStr)
+                        targetStr = ns as String
+                        strLen = ns.length
+                    }
+                    var startIdx = 0
+                    if isGlobal || isSticky {
+                        if liNum > Double(strLen) {
+                            try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, 0)
+                            return .bool(false)
+                        }
+                        startIdx = Int(liNum)
+                    }
+                    let matchOpts: NSRegularExpression.MatchingOptions = isSticky
+                        ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
+                        : [.withTransparentBounds, .withoutAnchoringBounds]
+                    let regex: NSRegularExpression
+                    do {
+                        regex = try compiled.resolvedICURegex()
+                    } catch {
+                        throw VMError.jsException("SyntaxError: \(error)")
+                    }
+                    let found = regex.firstMatch(in: targetStr, options: matchOpts, range: NSRange(location: startIdx, length: strLen - startIdx))
+                    guard let match = found, (!isSticky || match.range.location == startIdx) else {
+                        if isGlobal || isSticky {
+                            try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, 0)
+                        }
+                        return .bool(false)
+                    }
+                    if isGlobal || isSticky {
+                        try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, match.range.location + match.range.length)
+                    }
+                    return .bool(true)
+                }
+            }
+            let res = try vm.regExpExec(vm.tempRoot(at: mark), stringVal: vm.tempRoot(at: strIdx))
             return .bool(!res.isNull)
         }, name: "test", length: 1), attrs: .builtinMethod)
 
@@ -720,6 +934,75 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let strVal = a0 >= 0 ? try vm.toJSStringValue(vm.tempRoot(at: a0)) : try vm.allocString("undefined")
             let strIdx = vm.pushTempRoot(strVal)
+            let rxCur = vm.tempRoot(at: mark)
+            if vm.isPristineRegExp(rxCur), let rxPtr = rxCur.asPtr {
+                let (srcVal, flgVal, _) = vm.pristineRegExpSlots(rxPtr)
+                let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal)
+                if compiled.flags.contains(.global) {
+                    let isSticky = compiled.flags.contains(.sticky)
+                    let fullUnicode = compiled.flags.isUnicodeMode
+                    try vm.writePristineRegExpLastIndex(rxPtr, 0)
+                    let regex: NSRegularExpression
+                    do {
+                        regex = try compiled.resolvedICURegex()
+                    } catch {
+                        throw VMError.jsException("SyntaxError: \(error)")
+                    }
+                    let curStr = vm.tempRoot(at: strIdx)
+                    let strIsAscii = vm.isAsciiString(curStr)
+                    let targetStr: String
+                    let nsStrOpt: NSString?
+                    let sLen: Int
+                    var sUnitsCache: [UInt16]? = nil
+                    if strIsAscii {
+                        targetStr = vm.readString(curStr) ?? ""
+                        nsStrOpt = nil
+                        sLen = targetStr.utf8.count
+                    } else {
+                        let ns = vm.readStringAsNSString(curStr)
+                        nsStrOpt = ns
+                        targetStr = ns as String
+                        sLen = ns.length
+                    }
+                    let matchOpts: NSRegularExpression.MatchingOptions = isSticky
+                        ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
+                        : [.withTransparentBounds, .withoutAnchoringBounds]
+                    var ranges: [NSRange] = []
+                    var searchPos = 0
+                    while searchPos <= sLen {
+                        if vm.statePtr.pointee.hasFuelLimit != 0 {
+                            vm.statePtr.pointee.fuelBudgetLeft -= 1
+                            if vm.statePtr.pointee.fuelBudgetLeft <= 0 { throw VMError.outOfFuel }
+                        }
+                        guard let match = regex.firstMatch(in: targetStr, options: matchOpts, range: NSRange(location: searchPos, length: sLen - searchPos)),
+                              (!isSticky || match.range.location == searchPos) else {
+                            break
+                        }
+                        let r = match.range
+                        ranges.append(r)
+                        if r.length == 0 {
+                            if strIsAscii || !fullUnicode {
+                                searchPos = r.location + 1
+                            } else {
+                                if sUnitsCache == nil { sUnitsCache = vm.readStringUTF16(vm.tempRoot(at: strIdx)) }
+                                searchPos = JSVM.advanceStringIndex(sUnitsCache!, index: r.location, unicode: true)
+                            }
+                        } else {
+                            searchPos = r.location + r.length
+                        }
+                    }
+                    if ranges.isEmpty { return .null }
+                    let outArr = try vm.allocArray(capacity: ranges.count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                    let arrIdx = vm.pushTempRoot(outArr)
+                    for r in ranges {
+                        let s = strIsAscii
+                            ? try vm.allocAsciiSubstring(rootIdx: strIdx, start: r.location, len: r.length)
+                            : try vm.allocStringFromNSString(nsStrOpt!, range: r)
+                        try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: s)
+                    }
+                    return vm.tempRoot(at: arrIdx)
+                }
+            }
             let flagsStr = try vm.toJSString(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("flags")))
             let isGlobal = flagsStr.contains("g")
             if !isGlobal {
@@ -854,15 +1137,273 @@ extension JSVM {
 
             let strVal = a0 >= 0 ? try vm.toJSStringValue(vm.tempRoot(at: a0)) : try vm.allocString("undefined")
             let strIdx = vm.pushTempRoot(strVal)
-            let sUnits = vm.readStringUTF16(vm.tempRoot(at: strIdx))
-            let sLen = sUnits.count
 
             let repArg = a1 >= 0 ? vm.tempRoot(at: a1) : .undefined
             let isFunctional = vm.isCallable(repArg)
-            var repTemplateUnits: [UInt16] = []
+            var repValIdx = -1
             if !isFunctional {
-                repTemplateUnits = try vm.toJSStringUTF16(repArg)
+                let rv = try vm.toJSStringValue(repArg)
+                repValIdx = vm.pushTempRoot(rv)
             }
+
+            // Fast path for pristine RegExp with no named capture groups: single ICU pass over one
+            // string with zero intermediate match Arrays, zero flags getter loops, and zero UTF-16
+            // copies for ASCII non-`$` string replacements.
+            let rxCur = vm.tempRoot(at: mark)
+            if vm.isPristineRegExp(rxCur), let rxPtr = rxCur.asPtr {
+                let (srcVal, flgVal, liVal) = vm.pristineRegExpSlots(rxPtr)
+                let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal)
+                let isGlobal = compiled.flags.contains(.global)
+                let isSticky = compiled.flags.contains(.sticky)
+                let fullUnicode = compiled.flags.isUnicodeMode
+                if compiled.namedGroups.isEmpty && (isGlobal || liVal.isNumber) {
+                    let regex: NSRegularExpression
+                    do {
+                        regex = try compiled.resolvedICURegex()
+                    } catch {
+                        throw VMError.jsException("SyntaxError: \(error)")
+                    }
+                    if isGlobal {
+                        try vm.writePristineRegExpLastIndex(rxPtr, 0)
+                    }
+                    let curStr = vm.tempRoot(at: strIdx)
+                    let strIsAscii = vm.isAsciiString(curStr)
+                    let targetStr: String
+                    let nsStrOpt: NSString?
+                    let sLen: Int
+                    var sUnitsCache: [UInt16]? = nil
+                    if strIsAscii {
+                        targetStr = vm.readString(curStr) ?? ""
+                        nsStrOpt = nil
+                        sLen = targetStr.utf8.count
+                    } else {
+                        let ns = vm.readStringAsNSString(curStr)
+                        nsStrOpt = ns
+                        targetStr = ns as String
+                        sLen = ns.length
+                    }
+                    let matchOpts: NSRegularExpression.MatchingOptions = isSticky
+                        ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
+                        : [.withTransparentBounds, .withoutAnchoringBounds]
+                    var matches: [NSTextCheckingResult] = []
+                    if isGlobal {
+                        var searchPos = 0
+                        while searchPos <= sLen {
+                            if vm.statePtr.pointee.hasFuelLimit != 0 {
+                                vm.statePtr.pointee.fuelBudgetLeft -= 1
+                                if vm.statePtr.pointee.fuelBudgetLeft <= 0 { throw VMError.outOfFuel }
+                            }
+                            guard let match = regex.firstMatch(in: targetStr, options: matchOpts, range: NSRange(location: searchPos, length: sLen - searchPos)),
+                                  (!isSticky || match.range.location == searchPos) else {
+                                break
+                            }
+                            matches.append(match)
+                            let r = match.range
+                            if r.length == 0 {
+                                if strIsAscii || !fullUnicode {
+                                    searchPos = r.location + 1
+                                } else {
+                                    if sUnitsCache == nil { sUnitsCache = vm.readStringUTF16(vm.tempRoot(at: strIdx)) }
+                                    searchPos = JSVM.advanceStringIndex(sUnitsCache!, index: r.location, unicode: true)
+                                }
+                            } else {
+                                searchPos = r.location + r.length
+                            }
+                        }
+                        try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, 0)
+                    } else {
+                        if vm.statePtr.pointee.hasFuelLimit != 0 {
+                            vm.statePtr.pointee.fuelBudgetLeft -= 1
+                            if vm.statePtr.pointee.fuelBudgetLeft <= 0 { throw VMError.outOfFuel }
+                        }
+                        let liNum = JSVM.toLengthFromNumber(liVal.asNumber ?? 0)
+                        var startIdx = 0
+                        var outOfBounds = false
+                        if isSticky {
+                            if liNum > Double(sLen) {
+                                try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, 0)
+                                outOfBounds = true
+                            } else {
+                                startIdx = Int(liNum)
+                            }
+                        }
+                        if !outOfBounds {
+                            if let match = regex.firstMatch(in: targetStr, options: matchOpts, range: NSRange(location: startIdx, length: sLen - startIdx)),
+                               (!isSticky || match.range.location == startIdx) {
+                                matches.append(match)
+                                if isSticky {
+                                    try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, match.range.location + match.range.length)
+                                }
+                            } else if isSticky {
+                                try vm.writePristineRegExpLastIndex(vm.tempRoot(at: mark).asPtr!, 0)
+                            }
+                        }
+                    }
+
+                    if matches.isEmpty {
+                        return vm.tempRoot(at: strIdx)
+                    }
+
+                    if !isFunctional {
+                        let repVal = vm.tempRoot(at: repValIdx)
+                        if strIsAscii && vm.isAsciiString(repVal),
+                           let repBuf = vm.readStringBytes(repVal) {
+                            let repLen = repBuf.count
+                            let hasDollar = repLen > 0 && repBuf.baseAddress != nil && memchr(repBuf.baseAddress!, 0x24, repLen) != nil
+                            if !hasDollar {
+                                var outLen = 0
+                                var nextPos = 0
+                                for m in matches {
+                                    let r = m.range
+                                    if r.location >= nextPos {
+                                        outLen += (r.location - nextPos) + repLen
+                                        nextPos = r.location + r.length
+                                    }
+                                }
+                                if nextPos < sLen { outLen += (sLen - nextPos) }
+                                if outLen == 0 { return try vm.allocString("") }
+                                let total = MemoryLayout<ChStringInlineCell>.stride + outLen
+                                vm.syncFromC()
+                                let outPtr = try vm.heap.alloc(bytes: total, roots: vm)
+                                vm.syncToC()
+                                guard let sBuf2 = vm.readStringBytes(vm.tempRoot(at: strIdx)),
+                                      let repBuf2 = vm.readStringBytes(vm.tempRoot(at: repValIdx)) else {
+                                    return try vm.allocString("")
+                                }
+                                let isOld = !vm.heap.isInNursery(outPtr.raw)
+                                let dstRaw = vm.heap.rawPtr(outPtr)
+                                let cell = dstRaw.assumingMemoryBound(to: ChStringInlineCell.self)
+                                cell.pointee.header = ChCellHeader(
+                                    kind: UInt8(CH_CELL_STRING_INLINE),
+                                    flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | UInt8(CH_FLAG_ASCII),
+                                    aux: 0,
+                                    extra: UInt32(outLen)
+                                )
+                                cell.pointee.hash = 0
+                                cell.pointee.pad = 0
+                                let dstBody = dstRaw.advanced(by: MemoryLayout<ChStringInlineCell>.stride)
+                                var dstOff = 0
+                                nextPos = 0
+                                let sb = sBuf2.baseAddress
+                                let rb = repBuf2.baseAddress
+                                for m in matches {
+                                    let r = m.range
+                                    if r.location >= nextPos {
+                                        let gap = r.location - nextPos
+                                        if gap > 0, let sb {
+                                            memcpy(dstBody.advanced(by: dstOff), sb.advanced(by: nextPos), gap)
+                                            dstOff += gap
+                                        }
+                                        if repLen > 0, let rb {
+                                            memcpy(dstBody.advanced(by: dstOff), rb, repLen)
+                                            dstOff += repLen
+                                        }
+                                        nextPos = r.location + r.length
+                                    }
+                                }
+                                if nextPos < sLen, let sb {
+                                    memcpy(dstBody.advanced(by: dstOff), sb.advanced(by: nextPos), sLen - nextPos)
+                                }
+                                return .string(outPtr)
+                            }
+                        }
+                        // General string replacement (with `$` or non-ASCII) directly from NSTextCheckingResult ranges.
+                        let sUnits = sUnitsCache ?? vm.readStringUTF16(vm.tempRoot(at: strIdx))
+                        let repUnits = vm.readStringUTF16(repVal)
+                        var acc: [UInt16] = []
+                        acc.reserveCapacity(sUnits.count + 16)
+                        var nextPos = 0
+                        for m in matches {
+                            let r0 = m.range
+                            let posInt = r0.location
+                            let nCaps = max(m.numberOfRanges - 1, 0)
+                            let matchedUnits = Array(sUnits[posInt..<(posInt + r0.length)])
+                            var capUnits: [[UInt16]?] = []
+                            if nCaps > 0 {
+                                capUnits.reserveCapacity(nCaps)
+                                for k in 1...nCaps {
+                                    let cr = m.range(at: k)
+                                    if cr.location == NSNotFound {
+                                        capUnits.append(nil)
+                                    } else {
+                                        capUnits.append(Array(sUnits[cr.location..<(cr.location + cr.length)]))
+                                    }
+                                }
+                            }
+                            let repl = try vm.getSubstitutionUTF16(
+                                matched: matchedUnits,
+                                str: sUnits,
+                                position: posInt,
+                                captures: capUnits,
+                                namedCaptures: .undefined,
+                                template: repUnits
+                            )
+                            if posInt >= nextPos {
+                                if posInt > nextPos { acc.append(contentsOf: sUnits[nextPos..<posInt]) }
+                                acc.append(contentsOf: repl)
+                                nextPos = posInt + r0.length
+                            }
+                        }
+                        if nextPos < sUnits.count {
+                            acc.append(contentsOf: sUnits[nextPos..<sUnits.count])
+                        }
+                        return try vm.allocStringFromUTF16Slice(acc, start: 0, end: acc.count)
+                    } else {
+                        // Functional replacement on pristine RegExp: all matches already collected above.
+                        let sUnits = sUnitsCache ?? vm.readStringUTF16(vm.tempRoot(at: strIdx))
+                        var acc: [UInt16] = []
+                        acc.reserveCapacity(sUnits.count + 16)
+                        var nextPos = 0
+                        for m in matches {
+                            let r0 = m.range
+                            let posInt = r0.location
+                            let nCaps = max(m.numberOfRanges - 1, 0)
+                            let loopMark = vm.tempRoots.count
+                            let mVal = strIsAscii
+                                ? try vm.allocAsciiSubstring(rootIdx: strIdx, start: r0.location, len: r0.length)
+                                : try vm.allocStringFromNSString(nsStrOpt!, range: r0)
+                            let mIdx = vm.pushTempRoot(mVal)
+                            var capRoots: [Int] = []
+                            if nCaps > 0 {
+                                capRoots.reserveCapacity(nCaps)
+                                for k in 1...nCaps {
+                                    let cr = m.range(at: k)
+                                    if cr.location == NSNotFound {
+                                        capRoots.append(vm.pushTempRoot(.undefined))
+                                    } else {
+                                        let cv = strIsAscii
+                                            ? try vm.allocAsciiSubstring(rootIdx: strIdx, start: cr.location, len: cr.length)
+                                            : try vm.allocStringFromNSString(nsStrOpt!, range: cr)
+                                        capRoots.append(vm.pushTempRoot(cv))
+                                    }
+                                }
+                            }
+                            var callArgs: [JSValue] = []
+                            callArgs.reserveCapacity(nCaps + 3)
+                            callArgs.append(vm.tempRoot(at: mIdx))
+                            for cIdx in capRoots { callArgs.append(vm.tempRoot(at: cIdx)) }
+                            callArgs.append(.number(Double(posInt)))
+                            callArgs.append(vm.tempRoot(at: strIdx))
+                            let repOut = try vm.call(vm.tempRoot(at: a1), thisVal: .undefined, args: callArgs)
+                            let repl = try vm.toJSStringUTF16(repOut)
+                            vm.popTempRoots(to: loopMark)
+                            if posInt >= nextPos {
+                                if posInt > nextPos { acc.append(contentsOf: sUnits[nextPos..<posInt]) }
+                                acc.append(contentsOf: repl)
+                                nextPos = posInt + r0.length
+                            }
+                        }
+                        if nextPos < sUnits.count {
+                            acc.append(contentsOf: sUnits[nextPos..<sUnits.count])
+                        }
+                        return try vm.allocStringFromUTF16Slice(acc, start: 0, end: acc.count)
+                    }
+                }
+            }
+
+            let sUnits = vm.readStringUTF16(vm.tempRoot(at: strIdx))
+            let sLen = sUnits.count
+            let repTemplateUnits: [UInt16] = repValIdx >= 0 ? vm.readStringUTF16(vm.tempRoot(at: repValIdx)) : []
 
             let flagsStr = try vm.toJSString(try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("flags")))
             let isGlobal = flagsStr.contains("g")
@@ -1156,11 +1697,10 @@ extension JSVM {
             // (or flags omitted/undefined), so IsRegExp(pat) is guaranteed false with zero lookups.
             if isConstruct && args.count >= 1 && args[0].isString {
                 if args.count == 1 || args[1].isUndefined {
-                    return try vm.createRegExpObject(patternVal: args[0], flags: "", proto: vm.regexpProto)
+                    return try vm.createRegExpObject(patternVal: args[0], flagsVal: nil, proto: vm.regexpProto)
                 }
                 if args[1].isString {
-                    let rawFlags = vm.readString(args[1]) ?? ""
-                    return try vm.createRegExpObject(patternVal: args[0], flags: rawFlags, proto: vm.regexpProto)
+                    return try vm.createRegExpObject(patternVal: args[0], flagsVal: args[1], proto: vm.regexpProto)
                 }
             }
             let mark = vm.tempRoots.count
@@ -1302,6 +1842,12 @@ extension JSVM {
 
         try defineBuiltin(regexpProtoVal, name: "constructor", value: regexpCtor, attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "RegExp", value: regexpCtor, attrs: .builtinMethod)
+        if !regexpProto.isNull {
+            let rpShape = heap.rawPtr(regexpProto).load(as: ChCellHeader.self).extra
+            pristineRegExpProtoShape = rpShape
+            pristineRegExpProtoExecSlot = shapes.lookupSlot(shapeId: rpShape, atomId: internAtom("exec")).map { UInt32($0) } ?? .max
+            regExpProtoAccessorsMutated = false
+        }
     }
 
     func makeIterResult(value: JSValue, done: Bool) throws -> JSValue {

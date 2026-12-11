@@ -10294,4 +10294,158 @@ struct ChamoisTests {
         let stressLoaded = try bytes.withUnsafeBytes { try stressVm.loadSerializedModule($0) }
         #expect(stressVm.readString(try stressVm.run(stressLoaded)) == expected)
     }
+
+    @Test("Pass 5: pristine RegExp fast paths, ASCII replace, fast defineProperty/Object ops, and Cold array runs pass interpreter, AOT UBSan, major GC, and GC stress")
+    func pass5RegExpDescriptorsObjectOpsAndColdArrayRuns() throws {
+        // 1. Core parity test across interpreter (.chbc v2 Cold + Warm), AOT UBSan, and GC stress
+        let script = """
+            function runSuite() {
+                var out = [];
+
+                // Pristine RegExp: flags, test, match, replace (ASCII non-$, $, functional, /gy, /u)
+                var reG = /foo/gi;
+                out.push(reG.flags);
+                out.push(String(reG.test("xxFOOyy")) + ":" + reG.lastIndex);
+                out.push(String(reG.test("xxFOOyy")) + ":" + reG.lastIndex);
+                out.push(("aFooBfooc".match(/foo/gi) || []).join(","));
+                out.push("aFooBfooc".replace(/foo/gi, "X"));
+                out.push("noMatchHere".replace(/zzz/g, "X"));
+                out.push("ab12cd34".replace(/([a-z]+)(\\d+)/g, "$2-$1-$$"));
+                out.push("ab12cd34".replace(/([a-z]+)(\\d+)/g, function (m, a, b, pos) {
+                    return a.toUpperCase() + ":" + b + "@" + pos;
+                }));
+                var reGY = /a/gy;
+                out.push("aabaa".replace(reGY, "X") + ":" + reGY.lastIndex);
+                var reY = /b/y;
+                reY.lastIndex = 1;
+                out.push("aba".replace(reY, "Z") + ":" + reY.lastIndex);
+                // Unicode empty-match surrogate advancement
+                out.push(("\u{1F600}a".match(/(?:)/gu) || []).length);
+
+                // ASCII plain String.prototype.replace (1-byte memchr, multi-byte memmem, empty, miss, $)
+                out.push("hello world".replace("o", "0"));
+                out.push("hello world".replace("world", "chamois"));
+                out.push("hello".replace("", "!"));
+                out.push("hello".replace("zzz", "x"));
+                out.push("hello".replace("ell", "[$&|$$]"));
+
+                // Object.defineProperty brand-new plain-object accessors (inline + overflow > 4) + descShapeCache + getOwnPropertyDescriptor + hasOwnProperty
+                var exp = {};
+                var accSum = 0;
+                for (var i = 0; i < 8; i++) {
+                    (function (n) {
+                        Object.defineProperty(exp, "k" + n, { enumerable: true, configurable: true, get: function () { return n * 10; } });
+                    })(i);
+                }
+                for (var i = 0; i < 8; i++) accSum += exp["k" + i];
+                var d0 = Object.getOwnPropertyDescriptor(exp, "k5");
+                var dMiss = Object.getOwnPropertyDescriptor(exp, "nope");
+                out.push(accSum + ":" + (typeof d0.get) + ":" + d0.enumerable + ":" + (dMiss === undefined));
+                out.push(String(exp.hasOwnProperty("k7")) + ":" + String(exp.hasOwnProperty("nope")));
+
+                // Object.assign / Object.keys / Object.entries / Object.values (plain, symbols, indices, mutating getter)
+                var sym = Symbol("s");
+                var src = { a: 1, b: 2 };
+                src[sym] = 99;
+                var assigned = Object.assign({}, null, undefined, src);
+                out.push(assigned.a + "," + assigned.b + "," + assigned[sym]);
+                out.push(Object.keys({ b: 1, a: 2, 10: 3, 2: 4 }).join(","));
+                out.push(Object.entries({ x: 7, y: 8 }).map(function (p) { return p[0] + "=" + p[1]; }).join(","));
+                out.push(Object.values({ x: 7, y: 8 }).join(","));
+
+                // Getter changing enumerability of a subsequent property during Object.assign / Object.values
+                var mut = {};
+                Object.defineProperty(mut, "a", {
+                    enumerable: true, configurable: true,
+                    get: function () {
+                        Object.defineProperty(mut, "b", { enumerable: true, configurable: true, value: 55 });
+                        return 11;
+                    }
+                });
+                Object.defineProperty(mut, "b", { enumerable: false, configurable: true, value: 22 });
+                out.push(Object.values(mut).join(","));
+
+                // Cold-tier unfused array literal runs (ints, floats, strings, bools, null, > initial cap)
+                var coldInts = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                var coldMix = [1, 2.5, "hi", true, false, null, undefined, 42];
+                out.push(coldInts.length + ":" + coldInts[15] + ":" + coldMix.length + ":" + coldMix[2] + ":" + coldMix[7]);
+
+                // Object.assign single-arg and null/undefined source C fast path
+                var single = { z: 3 };
+                out.push(String(Object.assign(single) === single) + ":" + String(Object.assign(single, undefined) === single));
+
+                return out.join("|");
+            }
+            runSuite();
+            """
+
+        let expected = [
+            "gi",
+            "true:5",
+            "false:0",
+            "Foo,foo",
+            "aXBXc",
+            "noMatchHere",
+            "12-ab-$34-cd-$",
+            "AB:12@0CD:34@4",
+            "XXbaa:0",
+            "aZa:2",
+            "3",
+            "hell0 world",
+            "hello chamois",
+            "!hello",
+            "hello",
+            "h[ell|$]o",
+            "280:function:true:true",
+            "true:false",
+            "1,2,99",
+            "2,10,b,a",
+            "x=7,y=8",
+            "7,8",
+            "11,55",
+            "16:15:8:hi:42",
+            "true:true",
+        ].joined(separator: "|")
+
+        // 1. Mapped .chbc v2 (Cold tier first run) + major GC + second run (Warm tier + oldGenRegExpCache invalidation)
+        let bc = try JSCompiler.compile(script, moduleName: "pass5.js")
+        let bytes = bc.serialized()
+        let mvm = JSVM()
+        let loaded = try bytes.withUnsafeBytes { try mvm.loadSerializedModule($0) }
+        #expect(mvm.readString(try mvm.run(loaded)) == expected)
+        try mvm.collectMajorGC()
+        #expect(mvm.readString(try mvm.evaluate("runSuite()")) == expected)
+
+        // 2. Full C11 AOT + Clang UBSan
+        let aotVm = JSVM()
+        let aot = try aotVm.evaluateAOT(script, ubsan: true)
+        #expect(aotVm.readString(aot.result) == expected)
+
+        // 3. Aggressive GC stress on mapped .chbc v2
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressLoaded = try bytes.withUnsafeBytes { try stressVm.loadSerializedModule($0) }
+        #expect(stressVm.readString(try stressVm.run(stressLoaded)) == expected)
+
+        // 4. Pristine RegExp deopt checks: overriding RegExp.prototype.exec or RegExp.prototype.global or lastIndex.valueOf
+        let deoptVm = JSVM()
+        let deoptRes = try deoptVm.evaluate("""
+            var log = [];
+            var r1 = /a/g;
+            r1.lastIndex = { valueOf: function () { log.push("li"); return 0; } };
+            r1.test("a");
+            var origExec = RegExp.prototype.exec;
+            RegExp.prototype.exec = function (s) { log.push("exec"); return origExec.call(this, s); };
+            /b/.test("b");
+            "bb".replace(/b/g, "x");
+            RegExp.prototype.exec = origExec;
+            Object.defineProperty(RegExp.prototype, "global", {
+                configurable: true,
+                get: function () { log.push("g"); return false; }
+            });
+            var fl = /c/g.flags;
+            log.join(",") + "|" + fl;
+            """)
+        #expect(deoptVm.readString(deoptRes) == "li,exec,exec,exec,exec,g|")
+    }
 }

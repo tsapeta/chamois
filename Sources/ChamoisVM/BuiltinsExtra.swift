@@ -67,19 +67,36 @@ extension JSVM {
         let shape = ensurePropDescShapes().data
         let valIdx = pushTempRoot(value)
         defer { popTempRoots(to: valIdx) }
-        let descPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
-        let descIdx = pushTempRoot(.object(descPtr))
-        // All 4 inline slots are initialized to CH_SV_UNDEFINED, so setting the shape is GC-safe.
-        heap.rawPtr(descPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.extra = shape
+        let total = MemoryLayout<ChObjectCell>.stride + 16
         syncFromC()
+        let descPtr = try heap.alloc(bytes: total, roots: self)
+        let descIdx = pushTempRoot(.object(descPtr))
+        do {
+            let isOld = !heap.isInNursery(descPtr.raw)
+            let raw = heap.rawPtr(descPtr)
+            let cell = raw.assumingMemoryBound(to: ChObjectCell.self)
+            cell.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_OBJECT),
+                flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: 4,
+                extra: shape
+            )
+            cell.pointee.overflow = 0
+            cell.pointee.proto = objectProto.raw
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[0] = CH_SV_UNDEFINED
+            slots[1] = attrs.contains(.writable) ? CH_SV_TRUE : CH_SV_FALSE
+            slots[2] = attrs.contains(.enumerable) ? CH_SV_TRUE : CH_SV_FALSE
+            slots[3] = attrs.contains(.configurable) ? CH_SV_TRUE : CH_SV_FALSE
+            if isOld && !objectProto.isNull {
+                heap.writeBarrier(container: descPtr.raw, stored: .object(objectProto))
+            }
+        }
         let valSv = try heap.packSmallValue(tempRoot(at: valIdx), roots: self)
         syncToC()
         let curPtr = tempRoot(at: descIdx).asPtr!
         let slots = heap.rawPtr(curPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
         slots[0] = valSv.raw
-        slots[1] = attrs.contains(.writable) ? CH_SV_TRUE : CH_SV_FALSE
-        slots[2] = attrs.contains(.enumerable) ? CH_SV_TRUE : CH_SV_FALSE
-        slots[3] = attrs.contains(.configurable) ? CH_SV_TRUE : CH_SV_FALSE
         heap.writeBarrier(container: curPtr.raw, stored: valSv)
         return tempRoot(at: descIdx)
     }
@@ -89,10 +106,31 @@ extension JSVM {
         let gIdx = pushTempRoot(gVal)
         let sIdx = pushTempRoot(sVal)
         defer { popTempRoots(to: gIdx) }
-        let descPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
-        let descIdx = pushTempRoot(.object(descPtr))
-        heap.rawPtr(descPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.extra = shape
+        let total = MemoryLayout<ChObjectCell>.stride + 16
         syncFromC()
+        let descPtr = try heap.alloc(bytes: total, roots: self)
+        let descIdx = pushTempRoot(.object(descPtr))
+        do {
+            let isOld = !heap.isInNursery(descPtr.raw)
+            let raw = heap.rawPtr(descPtr)
+            let cell = raw.assumingMemoryBound(to: ChObjectCell.self)
+            cell.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_OBJECT),
+                flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: 4,
+                extra: shape
+            )
+            cell.pointee.overflow = 0
+            cell.pointee.proto = objectProto.raw
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[0] = CH_SV_UNDEFINED
+            slots[1] = CH_SV_UNDEFINED
+            slots[2] = attrs.contains(.enumerable) ? CH_SV_TRUE : CH_SV_FALSE
+            slots[3] = attrs.contains(.configurable) ? CH_SV_TRUE : CH_SV_FALSE
+            if isOld && !objectProto.isNull {
+                heap.writeBarrier(container: descPtr.raw, stored: .object(objectProto))
+            }
+        }
         let gSv = try heap.packSmallValue(tempRoot(at: gIdx), roots: self)
         do {
             let curPtr = tempRoot(at: descIdx).asPtr!
@@ -105,8 +143,6 @@ extension JSVM {
         let curPtr = tempRoot(at: descIdx).asPtr!
         let slots = heap.rawPtr(curPtr).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
         slots[1] = sSv.raw
-        slots[2] = attrs.contains(.enumerable) ? CH_SV_TRUE : CH_SV_FALSE
-        slots[3] = attrs.contains(.configurable) ? CH_SV_TRUE : CH_SV_FALSE
         heap.writeBarrier(container: curPtr.raw, stored: sSv)
         return tempRoot(at: descIdx)
     }
@@ -138,9 +174,24 @@ extension JSVM {
         let atoms = descriptorFieldAtoms
         guard atoms.protoClean else { return nil }
         let shapeId = oc.header.extra
+        let cacheIdx = Int(shapeId & 15)
+        var layout = descShapeCache[cacheIdx]
+        if layout.shapeId != shapeId {
+            layout = DescShapeLayout(
+                shapeId: shapeId,
+                enumerableSlot: shapes.lookupSlot(shapeId: shapeId, atomId: atoms.enumerable) ?? .max,
+                configurableSlot: shapes.lookupSlot(shapeId: shapeId, atomId: atoms.configurable) ?? .max,
+                valueSlot: shapes.lookupSlot(shapeId: shapeId, atomId: atoms.value) ?? .max,
+                writableSlot: shapes.lookupSlot(shapeId: shapeId, atomId: atoms.writable) ?? .max,
+                getSlot: shapes.lookupSlot(shapeId: shapeId, atomId: atoms.get) ?? .max,
+                setSlot: shapes.lookupSlot(shapeId: shapeId, atomId: atoms.set) ?? .max
+            )
+            descShapeCache[cacheIdx] = layout
+        }
         var bail = false
-        func field(_ atomId: UInt32) -> JSValue? {
-            guard !bail, let slot = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) else { return nil }
+        @inline(__always)
+        func fieldAt(_ slot: UInt16) -> JSValue? {
+            if slot == .max || bail { return nil }
             let sv: UInt32
             if slot < oc.header.aux {
                 sv = raw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
@@ -155,8 +206,12 @@ extension JSVM {
             if asAccessorCell(v) != nil { bail = true; return nil }
             return v
         }
-        let e = field(atoms.enumerable), c = field(atoms.configurable), v = field(atoms.value)
-        let w = field(atoms.writable), g = field(atoms.get), st = field(atoms.set)
+        let e = fieldAt(layout.enumerableSlot)
+        let c = fieldAt(layout.configurableSlot)
+        let v = fieldAt(layout.valueSlot)
+        let w = fieldAt(layout.writableSlot)
+        let g = fieldAt(layout.getSlot)
+        let st = fieldAt(layout.setSlot)
         return bail ? nil : (e, c, v, w, g, st)
     }
 

@@ -1723,10 +1723,24 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         return 1;
     case CH_NATIVE_FAST_OBJECT_KEYS:
         return argc >= 1 && ch_interp_object_keys(vm, args[0], out);
-    case CH_NATIVE_FAST_OBJECT_ASSIGN:
-        if (argc != 2 || !ch_interp_object_assign(vm, args[0], args[1])) return 0;
-        *out = args[0];
-        return 1;
+    case CH_NATIVE_FAST_OBJECT_ASSIGN: {
+        if (argc < 1) return 0;
+        if (argc == 1 && ch_is_object(args[0])) {
+            *out = args[0];
+            return 1;
+        }
+        if (argc == 2) {
+            if (args[1] == CH_ETAG_UNDEFINED || args[1] == CH_ETAG_NULL) {
+                if (!ch_is_object(args[0])) return 0;
+                *out = args[0];
+                return 1;
+            }
+            if (!ch_interp_object_assign(vm, args[0], args[1])) return 0;
+            *out = args[0];
+            return 1;
+        }
+        return 0;
+    }
     case CH_NATIVE_FAST_BIND_MAPPED_ARG: {
         /* Same result as the Swift __ch_bind_mapped_arg (JSVM.bindMappedArgument) for a binding
          * that Swift has cached in argsMapCache, when the slot is inline. No allocation. */
@@ -3531,6 +3545,32 @@ static inline __attribute__((always_inline)) int ch_interp_strict_eq(const uint8
  * clear when the instruction at ip[-1] (with `ip` advanced) must run canonically; the register
  * writes of the instructions before it are done. It is out of line to keep register pressure in
  * chamois_dispatch_run low. */
+/* Classifies the next instruction at `ip[0]` for `ch_interp_array_run`:
+ * 0..4 = fused CH_XOP_*_ARRAY_PUSH or unfused LOAD_INT/LOAD_CONST/MOVE/LOAD_IMM/LOAD_STR + ARRAY_PUSH,
+ * 5 = standalone CH_OP_ARRAY_PUSH on `arrReg`, 6 = end of run.
+ * Reading `ip[1]` when `op` is a non-terminator is always in bounds: Warm code has 2 zero sentinel
+ * words after `codeLen`, and Cold mapped code only enters Tier 1 when it ends with RET/THROW/JMP. */
+static inline uint32_t ch_array_run_next_kind(const uint32_t *ip, uint32_t arrReg, uint32_t nw) {
+    const uint32_t op = OP_OF(nw);
+    const uint32_t fk = op - CH_XOP_KI_ARRAY_PUSH;
+    if (fk < 5u) return A_OF(ip[1]) == arrReg ? fk : 6u;
+    if (op == CH_OP_ARRAY_PUSH) return A_OF(nw) == arrReg ? 5u : 6u;
+    uint32_t uk;
+    switch (op) {
+        case CH_OP_LOAD_INT:   uk = 0u; break;
+        case CH_OP_LOAD_CONST: uk = 1u; break;
+        case CH_OP_MOVE:       uk = 2u; break;
+        case CH_OP_LOAD_IMM:   uk = 3u; break;
+        case CH_OP_LOAD_STR:   uk = 4u; break;
+        default: return 6u;
+    }
+    const uint32_t w2 = ip[1];
+    if (OP_OF(w2) == CH_OP_ARRAY_PUSH && A_OF(w2) == arrReg && B_OF(w2) == A_OF(nw) && A_OF(nw) != arrReg) {
+        return uk;
+    }
+    return 6u;
+}
+
 static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uint64_t *regs, const uint32_t *ip,
                                                              uint32_t w, const ChFuncMeta *fm) {
     const uint32_t *const ip0 = ip;
@@ -3591,8 +3631,8 @@ static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uin
                 ip++;
             }
             const uint32_t nw = ip[0];
-            const uint32_t nk = OP_OF(nw) - CH_XOP_KI_ARRAY_PUSH;
-            if (nk < 5u ? A_OF(ip[1]) != arrReg : (OP_OF(nw) != CH_OP_ARRAY_PUSH || A_OF(nw) != arrReg)) {
+            const uint32_t nk = ch_array_run_next_kind(ip, arrReg, nw);
+            if (nk >= 6u) {
                 done = 1;
                 break;
             }
@@ -3622,8 +3662,8 @@ static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uin
                 ip++;
             }
             const uint32_t nw = ip[0];
-            const uint32_t nk = OP_OF(nw) - CH_XOP_KI_ARRAY_PUSH;
-            if (nk < 5u ? A_OF(ip[1]) != arrReg : (OP_OF(nw) != CH_OP_ARRAY_PUSH || A_OF(nw) != arrReg)) {
+            const uint32_t nk = ch_array_run_next_kind(ip, arrReg, nw);
+            if (nk >= 6u) {
                 done = 1;
                 break;
             }
@@ -3635,6 +3675,12 @@ static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uin
     if (len != len0) {
         memcpy(cage + off + offsetof(ChCellHeader, extra), &len, 4);
         memcpy(cage + st + offsetof(ChSmallValueArrayCell, len), &len, 4);
+    }
+    /* If we bailed on an unfused Cold-tier LOAD_star/MOVE item (already stepped past via ip++),
+     * rewind `ip` by 1 and set done=1 so the dispatch loop executes that canonical instruction. */
+    if (done == 0 && OP_OF(w) < CH_XOP_KI_ARRAY_PUSH && OP_OF(w) != CH_OP_ARRAY_PUSH) {
+        ip--;
+        done = 1;
     }
     return ((uint32_t)(ip - ip0) << 1) | done;
 }
@@ -4992,6 +5038,15 @@ L_get_global: {
     if (__builtin_expect(ics != NULL, 1)) {
         uint64_t hitVal;
         if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[ip[0] >> 16], &hitVal), 1)) {
+            regs[A_OF(w)] = hitVal;
+            ip++;
+            DISPATCH();
+        }
+    } else {
+        uint64_t hitVal;
+        const uint32_t atomId0 = ip[0] & 0xffffu;
+        const uint32_t globalAtom0 = (atomId0 < fm->atomMapCount) ? fm->atomMap[atomId0] : atomId0;
+        if (__builtin_expect(ch_global_cache_get_fast(vm, cage, globalAtom0, &hitVal, NULL), 1)) {
             regs[A_OF(w)] = hitVal;
             ip++;
             DISPATCH();

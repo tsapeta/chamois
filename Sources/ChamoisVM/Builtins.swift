@@ -2180,10 +2180,86 @@ extension JSVM {
             let searchIdx = vm.pushTempRoot(searchVal)
             let repArg = a1 >= 0 ? vm.tempRoot(at: a1) : .undefined
             let isFunctional = vm.isCallable(repArg)
-            var repTemplateUnits: [UInt16] = []
+            var repIdx = -1
             if !isFunctional {
-                repTemplateUnits = try vm.toJSStringUTF16(repArg)
+                let repVal = try vm.toJSStringValue(repArg)
+                repIdx = vm.pushTempRoot(repVal)
             }
+
+            // ASCII fast path for non-functional plain string replace: uses memchr/memmem directly
+            // on cage bytes and copies prefix + replacement + suffix in one allocation when no '$'.
+            if !isFunctional,
+               vm.isAsciiString(vm.tempRoot(at: sIdx)),
+               vm.isAsciiString(vm.tempRoot(at: searchIdx)),
+               vm.isAsciiString(vm.tempRoot(at: repIdx)),
+               let sBuf = vm.readStringBytes(vm.tempRoot(at: sIdx)),
+               let searchBuf = vm.readStringBytes(vm.tempRoot(at: searchIdx)),
+               let repBuf = vm.readStringBytes(vm.tempRoot(at: repIdx)) {
+                let sLen = sBuf.count
+                let searchLen = searchBuf.count
+                let foundBytePos: Int?
+                if searchLen == 0 {
+                    foundBytePos = 0
+                } else if searchLen > sLen {
+                    foundBytePos = nil
+                } else if let sBase = sBuf.baseAddress, let qBase = searchBuf.baseAddress {
+                    if searchLen == 1 {
+                        if let hit = memchr(sBase, Int32(qBase[0]), sLen) {
+                            foundBytePos = UnsafeRawPointer(hit) - UnsafeRawPointer(sBase)
+                        } else {
+                            foundBytePos = nil
+                        }
+                    } else if let hit = memmem(sBase, sLen, qBase, searchLen) {
+                        foundBytePos = UnsafeRawPointer(hit) - UnsafeRawPointer(sBase)
+                    } else {
+                        foundBytePos = nil
+                    }
+                } else {
+                    foundBytePos = nil
+                }
+                guard let pos = foundBytePos else { return vm.tempRoot(at: sIdx) }
+                let repLen = repBuf.count
+                let hasDollar = repLen > 0 && repBuf.baseAddress != nil && memchr(repBuf.baseAddress!, 0x24, repLen) != nil
+                if !hasDollar {
+                    let outLen = sLen - searchLen + repLen
+                    if outLen == 0 { return try vm.allocString("") }
+                    let total = MemoryLayout<ChStringInlineCell>.stride + outLen
+                    vm.syncFromC()
+                    let outPtr = try vm.heap.alloc(bytes: total, roots: vm)
+                    vm.syncToC()
+                    // Re-derive source cage pointers after heap.alloc (GC may have relocated cells).
+                    guard let sBuf2 = vm.readStringBytes(vm.tempRoot(at: sIdx)),
+                          let repBuf2 = vm.readStringBytes(vm.tempRoot(at: repIdx)) else {
+                        return try vm.allocString("")
+                    }
+                    let isOld = !vm.heap.isInNursery(outPtr.raw)
+                    let dstRaw = vm.heap.rawPtr(outPtr)
+                    let cell = dstRaw.assumingMemoryBound(to: ChStringInlineCell.self)
+                    cell.pointee.header = ChCellHeader(
+                        kind: UInt8(CH_CELL_STRING_INLINE),
+                        flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | UInt8(CH_FLAG_ASCII),
+                        aux: 0,
+                        extra: UInt32(outLen)
+                    )
+                    cell.pointee.hash = 0
+                    cell.pointee.pad = 0
+                    let dstBody = dstRaw.advanced(by: MemoryLayout<ChStringInlineCell>.stride)
+                    if pos > 0, let sb = sBuf2.baseAddress {
+                        memcpy(dstBody, sb, pos)
+                    }
+                    if repLen > 0, let rb = repBuf2.baseAddress {
+                        memcpy(dstBody.advanced(by: pos), rb, repLen)
+                    }
+                    let suffixStart = pos + searchLen
+                    let suffixLen = sLen - suffixStart
+                    if suffixLen > 0, let sb = sBuf2.baseAddress {
+                        memcpy(dstBody.advanced(by: pos + repLen), sb.advanced(by: suffixStart), suffixLen)
+                    }
+                    return .string(outPtr)
+                }
+            }
+
+            let repTemplateUnits: [UInt16] = repIdx >= 0 ? vm.readStringUTF16(vm.tempRoot(at: repIdx)) : []
 
             let sUnits = vm.readStringUTF16(vm.tempRoot(at: sIdx))
             let searchUnits = vm.readStringUTF16(vm.tempRoot(at: searchIdx))
@@ -2393,6 +2469,15 @@ extension JSVM {
             return try vm.call(toStr, thisVal: vm.tempRoot(at: mark), args: [])
         }, name: "toLocaleString", length: 0), attrs: .builtinMethod)
         try defineBuiltin(objProtoVal, name: "hasOwnProperty", value: try registerNativeFunction({ vm, thisVal, args in
+            if thisVal.isObject, let p = thisVal.asPtr, !p.isNull, args.count > 0 {
+                let hdr = vm.heap.rawPtr(p).load(as: ChCellHeader.self)
+                if UInt32(hdr.kind) == CH_CELL_OBJECT,
+                   (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
+                   !vm.shapes.hasSymPrim(hdr.extra),
+                   let atom = vm.internAtomFromAsciiString(args[0]) {
+                    return .bool(vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) != nil)
+                }
+            }
             let mark = vm.pushTempRoot(thisVal)
             let keyArgIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
@@ -2572,12 +2657,69 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
             }
             let mark = vm.pushTempRoot(arg)
+            defer { vm.popTempRoots(to: mark) }
+            // Fast path for plain non-global, non-arguments objects whose own keys are all plain non-index strings.
+            if arg.isObject, let ptr = arg.asPtr, !ptr.isNull, !vm.isAnyRealmGlobalObject(ptr) {
+                let hdr0 = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr0.kind) == CH_CELL_OBJECT, (hdr0.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
+                    let shape0 = hdr0.extra
+                    var allPlain = true
+                    var enumCount = 0
+                    vm.shapes.forEachEntry(of: shape0, enumerableOnly: false) { atom, _, attrs in
+                        if !vm.atomTable.isPlainNonIndexStringAtom(atom) {
+                            if !vm.atomTable.isSpecialPrefixAtom(atom) { allPlain = false }
+                        } else if attrs.contains(.enumerable) {
+                            enumCount += 1
+                        }
+                    }
+                    if allPlain {
+                        let outArr = try vm.allocArray(capacity: min(max(enumCount, 1), 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                        let outIdx = vm.pushTempRoot(outArr)
+                        try vm.shapes.forEachEntry(of: shape0, enumerableOnly: false) { atom, slot, attrs in
+                            guard vm.atomTable.isPlainNonIndexStringAtom(atom) else { return }
+                            let curObj = vm.tempRoot(at: mark)
+                            let curPtr = curObj.asPtr!
+                            let curRaw = vm.heap.rawPtr(curPtr)
+                            let curHdr = curRaw.load(as: ChCellHeader.self)
+                            if curHdr.extra == shape0 {
+                                guard attrs.contains(.enumerable) else { return }
+                                let val: JSValue
+                                if slot < curHdr.aux {
+                                    let sv = curRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+                                    val = vm.heap.unpackSmallValue(SmallValue(raw: sv))
+                                } else {
+                                    let oc = curRaw.load(as: ChObjectCell.self)
+                                    if oc.overflow != 0 {
+                                        let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+                                        let ovfIdx = Int(slot - curHdr.aux)
+                                        let ovfLen = Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len)
+                                        val = ovfIdx < ovfLen
+                                            ? vm.heap.unpackSmallValue(SmallValue(raw: ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)))
+                                            : .undefined
+                                    } else {
+                                        val = .undefined
+                                    }
+                                }
+                                let finalVal = vm.asAccessorCell(val) != nil
+                                    ? try vm.getPropertyThrowing(curObj, atomId: atom)
+                                    : val
+                                try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: finalVal)
+                            } else {
+                                guard let (_, curAttrs) = vm.shapes.lookupSlotAndAttrs(shapeId: curHdr.extra, atomId: atom),
+                                      curAttrs.contains(.enumerable) else { return }
+                                let val = try vm.getPropertyThrowing(curObj, atomId: atom)
+                                try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: val)
+                            }
+                        }
+                        return vm.tempRoot(at: outIdx)
+                    }
+                }
+            }
             let keysArr = try vm.ownPropertyNamesArray(vm.tempRoot(at: mark), onlyEnumerable: false)
             let keysIdx = vm.pushTempRoot(keysArr)
             let len = vm.getArrayLikeLength(keysArr)
             let outArr = try vm.allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let outIdx = vm.pushTempRoot(outArr)
-            defer { vm.popTempRoots(to: mark) }
             for i in 0..<len {
                 let k = vm.getIndexedElement(vm.tempRoot(at: keysIdx), index: i)
                 if let ks = vm.readString(k) {
@@ -2598,12 +2740,77 @@ extension JSVM {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
             }
             let mark = vm.pushTempRoot(arg)
+            defer { vm.popTempRoots(to: mark) }
+            // Fast path for plain non-global, non-arguments objects whose own keys are all plain non-index strings.
+            if arg.isObject, let ptr = arg.asPtr, !ptr.isNull, !vm.isAnyRealmGlobalObject(ptr) {
+                let hdr0 = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if UInt32(hdr0.kind) == CH_CELL_OBJECT, (hdr0.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
+                    let shape0 = hdr0.extra
+                    var allPlain = true
+                    var enumCount = 0
+                    vm.shapes.forEachEntry(of: shape0, enumerableOnly: false) { atom, _, attrs in
+                        if !vm.atomTable.isPlainNonIndexStringAtom(atom) {
+                            if !vm.atomTable.isSpecialPrefixAtom(atom) { allPlain = false }
+                        } else if attrs.contains(.enumerable) {
+                            enumCount += 1
+                        }
+                    }
+                    if allPlain {
+                        let outArr = try vm.allocArray(capacity: min(max(enumCount, 1), 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                        let outIdx = vm.pushTempRoot(outArr)
+                        try vm.shapes.forEachEntry(of: shape0, enumerableOnly: false) { atom, slot, attrs in
+                            guard vm.atomTable.isPlainNonIndexStringAtom(atom) else { return }
+                            let curObj = vm.tempRoot(at: mark)
+                            let curPtr = curObj.asPtr!
+                            let curRaw = vm.heap.rawPtr(curPtr)
+                            let curHdr = curRaw.load(as: ChCellHeader.self)
+                            let finalVal: JSValue
+                            if curHdr.extra == shape0 {
+                                guard attrs.contains(.enumerable) else { return }
+                                let val: JSValue
+                                if slot < curHdr.aux {
+                                    let sv = curRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+                                    val = vm.heap.unpackSmallValue(SmallValue(raw: sv))
+                                } else {
+                                    let oc = curRaw.load(as: ChObjectCell.self)
+                                    if oc.overflow != 0 {
+                                        let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+                                        let ovfIdx = Int(slot - curHdr.aux)
+                                        let ovfLen = Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len)
+                                        val = ovfIdx < ovfLen
+                                            ? vm.heap.unpackSmallValue(SmallValue(raw: ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)))
+                                            : .undefined
+                                    } else {
+                                        val = .undefined
+                                    }
+                                }
+                                finalVal = vm.asAccessorCell(val) != nil
+                                    ? try vm.getPropertyThrowing(curObj, atomId: atom)
+                                    : val
+                            } else {
+                                guard let (_, curAttrs) = vm.shapes.lookupSlotAndAttrs(shapeId: curHdr.extra, atomId: atom),
+                                      curAttrs.contains(.enumerable) else { return }
+                                finalVal = try vm.getPropertyThrowing(curObj, atomId: atom)
+                            }
+                            let valIdx = vm.pushTempRoot(finalVal)
+                            let kVal = try vm.allocStringFromAtom(atom)
+                            let kIdx = vm.pushTempRoot(kVal)
+                            let pair = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                            let pairIdx = vm.pushTempRoot(pair)
+                            try vm.arrayPush(arrayVal: vm.tempRoot(at: pairIdx), element: vm.tempRoot(at: kIdx))
+                            try vm.arrayPush(arrayVal: vm.tempRoot(at: pairIdx), element: vm.tempRoot(at: valIdx))
+                            try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: vm.tempRoot(at: pairIdx))
+                            vm.popTempRoots(to: valIdx)
+                        }
+                        return vm.tempRoot(at: outIdx)
+                    }
+                }
+            }
             let keysArr = try vm.ownPropertyNamesArray(vm.tempRoot(at: mark), onlyEnumerable: false)
             let keysIdx = vm.pushTempRoot(keysArr)
             let len = vm.getArrayLikeLength(keysArr)
             let outArr = try vm.allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let outIdx = vm.pushTempRoot(outArr)
-            defer { vm.popTempRoots(to: mark) }
             for i in 0..<len {
                 let k = vm.getIndexedElement(vm.tempRoot(at: keysIdx), index: i)
                 let kIdx = vm.pushTempRoot(k)
@@ -2703,7 +2910,7 @@ extension JSVM {
                 let tHdr = vm.heap.rawPtr(tPtr).load(as: ChCellHeader.self)
                 if UInt32(tHdr.kind) == CH_CELL_OBJECT,
                    (tHdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS)) == 0,
-                   vm.shapes.lookupSlot(shapeId: tHdr.extra, atomId: vm.symPrimAtom) == nil,
+                   !vm.shapes.hasSymPrim(tHdr.extra),
                    let atom = vm.internAtomFromAsciiString(keyArg),
                    vm.shapes.lookupSlot(shapeId: tHdr.extra, atomId: atom) == nil,
                    let f = vm.descriptorFieldsFast(descArg) {
@@ -2726,12 +2933,11 @@ extension JSVM {
                     let mark = vm.pushTempRoot(target)
                     defer { vm.popTempRoots(to: mark) }
                     if hasGet || hasSet {
-                        try vm.defineJSAccessor(
+                        try vm.defineNewPlainObjectAccessor(
                             on: target,
                             atomId: atom,
                             getter: hasGet ? f.get! : .undefined,
                             setter: hasSet ? f.set! : .undefined,
-                            mergeExisting: false,
                             attrs: attrs
                         )
                         return vm.tempRoot(at: mark)
@@ -2776,7 +2982,7 @@ extension JSVM {
                 let hdr = raw.load(as: ChCellHeader.self)
                 if UInt32(hdr.kind) == CH_CELL_OBJECT,
                    (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
-                   vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: vm.symPrimAtom) == nil,
+                   !vm.shapes.hasSymPrim(hdr.extra),
                    let atom = vm.internAtomFromAsciiString(args[1]) {
                     guard let (slot, attrs) = vm.shapes.lookupSlotAndAttrs(shapeId: hdr.extra, atomId: atom) else {
                         return .undefined
@@ -2860,6 +3066,110 @@ extension JSVM {
                     }
                     vm.popTempRoots(to: fromIdx)
                     continue
+                }
+                // Fast path for plain non-global, non-arguments objects with no canonical array indices:
+                // walks shape entries directly without allocating key/symbol JS arrays or Swift strings.
+                let curFrom = vm.tempRoot(at: fromIdx)
+                if curFrom.isObject, let fPtr = curFrom.asPtr, !fPtr.isNull, !vm.isAnyRealmGlobalObject(fPtr) {
+                    let fHdr = vm.heap.rawPtr(fPtr).load(as: ChCellHeader.self)
+                    if UInt32(fHdr.kind) == CH_CELL_OBJECT,
+                       (fHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
+                       !vm.shapes.hasSymPrim(fHdr.extra) {
+                        let srcShape = fHdr.extra
+                        var hasIndex = false
+                        var hasSymbols = false
+                        vm.shapes.forEachEntry(of: srcShape, enumerableOnly: false) { atom, _, _ in
+                            if !vm.atomTable.isPlainNonIndexStringAtom(atom) {
+                                if vm.atomTable.isSymbolAtom(atom) {
+                                    hasSymbols = true
+                                } else if !vm.atomTable.isSpecialPrefixAtom(atom) {
+                                    hasIndex = true
+                                }
+                            }
+                        }
+                        if !hasIndex {
+                            var symAtoms: [(atom: UInt32, slot: UInt16, attrs: PropAttrs)] = []
+                            try vm.shapes.forEachEntry(of: srcShape, enumerableOnly: false) { atom, slot, attrs in
+                                if vm.atomTable.isSymbolAtom(atom) {
+                                    if hasSymbols { symAtoms.append((atom, slot, attrs)) }
+                                    return
+                                }
+                                guard vm.atomTable.isPlainNonIndexStringAtom(atom) else { return }
+                                let srcNow = vm.tempRoot(at: fromIdx)
+                                let sPtr = srcNow.asPtr!
+                                let sRaw = vm.heap.rawPtr(sPtr)
+                                let sHdr = sRaw.load(as: ChCellHeader.self)
+                                let val: JSValue
+                                if sHdr.extra == srcShape {
+                                    guard attrs.contains(.enumerable) else { return }
+                                    let rawVal: JSValue
+                                    if slot < sHdr.aux {
+                                        let sv = sRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+                                        rawVal = vm.heap.unpackSmallValue(SmallValue(raw: sv))
+                                    } else {
+                                        let oc = sRaw.load(as: ChObjectCell.self)
+                                        if oc.overflow != 0 {
+                                            let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+                                            let ovfIdx = Int(slot - sHdr.aux)
+                                            let ovfLen = Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len)
+                                            rawVal = ovfIdx < ovfLen
+                                                ? vm.heap.unpackSmallValue(SmallValue(raw: ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)))
+                                                : .undefined
+                                        } else {
+                                            rawVal = .undefined
+                                        }
+                                    }
+                                    val = vm.asAccessorCell(rawVal) != nil
+                                        ? try vm.getPropertyThrowing(srcNow, atomId: atom)
+                                        : rawVal
+                                } else {
+                                    guard let (_, curAttrs) = vm.shapes.lookupSlotAndAttrs(shapeId: sHdr.extra, atomId: atom),
+                                          curAttrs.contains(.enumerable) else { return }
+                                    val = try vm.getPropertyThrowing(srcNow, atomId: atom)
+                                }
+                                try vm.setProperty(vm.tempRoot(at: mark), atomId: atom, value: val, strict: true)
+                            }
+                            if !symAtoms.isEmpty {
+                                for (atom, slot, attrs) in symAtoms {
+                                    let srcNow = vm.tempRoot(at: fromIdx)
+                                    let sPtr = srcNow.asPtr!
+                                    let sRaw = vm.heap.rawPtr(sPtr)
+                                    let sHdr = sRaw.load(as: ChCellHeader.self)
+                                    let val: JSValue
+                                    if sHdr.extra == srcShape {
+                                        guard attrs.contains(.enumerable) else { continue }
+                                        let rawVal: JSValue
+                                        if slot < sHdr.aux {
+                                            let sv = sRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+                                            rawVal = vm.heap.unpackSmallValue(SmallValue(raw: sv))
+                                        } else {
+                                            let oc = sRaw.load(as: ChObjectCell.self)
+                                            if oc.overflow != 0 {
+                                                let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
+                                                let ovfIdx = Int(slot - sHdr.aux)
+                                                let ovfLen = Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len)
+                                                rawVal = ovfIdx < ovfLen
+                                                    ? vm.heap.unpackSmallValue(SmallValue(raw: ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)))
+                                                    : .undefined
+                                            } else {
+                                                rawVal = .undefined
+                                            }
+                                        }
+                                        val = vm.asAccessorCell(rawVal) != nil
+                                            ? try vm.getPropertyThrowing(srcNow, atomId: atom)
+                                            : rawVal
+                                    } else {
+                                        guard let (_, curAttrs) = vm.shapes.lookupSlotAndAttrs(shapeId: sHdr.extra, atomId: atom),
+                                              curAttrs.contains(.enumerable) else { continue }
+                                        val = try vm.getPropertyThrowing(srcNow, atomId: atom)
+                                    }
+                                    try vm.setProperty(vm.tempRoot(at: mark), atomId: atom, value: val, strict: true)
+                                }
+                            }
+                            vm.popTempRoots(to: fromIdx)
+                            continue
+                        }
+                    }
                 }
                 let keysArr = try vm.ownPropertyNamesArray(vm.tempRoot(at: fromIdx), onlyEnumerable: true)
                 let keysIdx = vm.pushTempRoot(keysArr)
@@ -3591,7 +3901,7 @@ extension JSVM {
                 let srcHdr = srcRaw.load(as: ChCellHeader.self)
                 if UInt32(srcHdr.kind) == CH_CELL_OBJECT,
                    (srcHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
-                   vm.shapes.lookupSlot(shapeId: srcHdr.extra, atomId: vm.symPrimAtom) == nil {
+                   !vm.shapes.hasSymPrim(srcHdr.extra) {
                     var exclAtoms: [UInt32] = []
                     var exclOk = true
                     if args.count > 1 {
@@ -4231,29 +4541,44 @@ extension JSVM {
         into arrRootIdx: Int,
         skipCompilerHelpers: Bool = false
     ) throws {
-        let entries = shapes.orderedEntries(of: shapeId, enumerableOnly: onlyEnumerable)
-        var indices: [(UInt32, String)] = []
-        var others: [String] = []
-        others.reserveCapacity(entries.count)
-        for (atomId, _) in entries {
-            let name = atomName(atomId)
-            if name.hasPrefix(JSVM.symPrefix) || name.hasPrefix(JSVM.privPrefix) || name.hasPrefix(JSVM.internalPrefix) { continue }
-            if skipCompilerHelpers && name.hasPrefix("__ch_") { continue }
-            if let idx = Self.parseCanonicalArrayIndex(name) {
-                indices.append((idx, name))
+        var allPlainNonIndex = true
+        shapes.forEachEntry(of: shapeId, enumerableOnly: onlyEnumerable) { atomId, _, _ in
+            if !atomTable.isPlainNonIndexStringAtom(atomId) {
+                if !atomTable.isSpecialPrefixAtom(atomId) {
+                    allPlainNonIndex = false
+                }
+            }
+        }
+        if allPlainNonIndex {
+            try shapes.forEachEntry(of: shapeId, enumerableOnly: onlyEnumerable) { atomId, _, _ in
+                guard atomTable.isPlainNonIndexStringAtom(atomId) else { return }
+                if skipCompilerHelpers && atomTable.isCompilerHelperAtom(atomId) { return }
+                let s = try allocStringFromAtom(atomId)
+                try arrayPush(arrayVal: tempRoot(at: arrRootIdx), element: s)
+            }
+            return
+        }
+        var indices: [(UInt32, UInt32)] = []
+        var others: [UInt32] = []
+        others.reserveCapacity(shapes.liveCount(of: shapeId))
+        shapes.forEachEntry(of: shapeId, enumerableOnly: onlyEnumerable) { atomId, _, _ in
+            if atomTable.isSpecialPrefixAtom(atomId) { return }
+            if skipCompilerHelpers && atomTable.isCompilerHelperAtom(atomId) { return }
+            if let idx = atomTable.parseCanonicalArrayIndex(atomId) {
+                indices.append((idx, atomId))
             } else {
-                others.append(name)
+                others.append(atomId)
             }
         }
         if indices.count > 1 {
             indices.sort { $0.0 < $1.0 }
         }
-        for (_, name) in indices {
-            let s = try allocString(name)
+        for (_, atomId) in indices {
+            let s = try allocStringFromAtom(atomId)
             try arrayPush(arrayVal: tempRoot(at: arrRootIdx), element: s)
         }
-        for name in others {
-            let s = try allocString(name)
+        for atomId in others {
+            let s = try allocStringFromAtom(atomId)
             try arrayPush(arrayVal: tempRoot(at: arrRootIdx), element: s)
         }
     }
@@ -4307,7 +4632,8 @@ extension JSVM {
         switch UInt32(hdr.kind) {
         case CH_CELL_OBJECT:
             let shapeId = hdr.extra
-            let arr = try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let cap = min(max(shapes.liveCount(of: shapeId), 4), 4096)
+            let arr = try allocArray(capacity: cap, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let mark = pushTempRoot(arr)
             defer { popTempRoots(to: mark) }
             try pushOrderedShapeKeys(shapeId: shapeId, onlyEnumerable: onlyEnumerable, into: mark, skipCompilerHelpers: isAnyRealmGlobalObject(ptr))

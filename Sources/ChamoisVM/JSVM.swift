@@ -639,16 +639,43 @@ public final class JSVM: GCRootVisitor {
         var protoClean: Bool
     }
     var descriptorFieldAtomsCache: DescriptorFieldAtoms?
+    /// Direct-mapped cache mapping a plain descriptor object's `shapeId` to its 6 field slot
+    /// indices (`0xFFFF` = absent). Shapes are immutable, so entries never go stale.
+    struct DescShapeLayout {
+        var shapeId: UInt32 = .max
+        var enumerableSlot: UInt16 = .max
+        var configurableSlot: UInt16 = .max
+        var valueSlot: UInt16 = .max
+        var writableSlot: UInt16 = .max
+        var getSlot: UInt16 = .max
+        var setSlot: UInt16 = .max
+    }
+    var descShapeCache = ContiguousArray<DescShapeLayout>(repeating: DescShapeLayout(), count: 16)
     /// Pre-built 4-slot shapes for `Object.getOwnPropertyDescriptor` results.
     var dataPropDescShape: UInt32 = 0
     var accessorPropDescShape: UInt32 = 0
+    /// Pristine `RegExp.prototype` fast-path metadata (recorded at end of `installRegExpBuiltin`).
+    var pristineRegExpProtoShape: UInt32 = 0
+    var pristineRegExpProtoExecSlot: UInt32 = .max
+    var defaultRegExpExecNativeId: UInt32 = .max
+    var regExpProtoAccessorsMutated: Bool = false
+    /// 256-entry direct-mapped cache mapping old-gen `(patOff, flgOff)` string offsets to
+    /// `CompiledJSRegExp` with zero Swift `String` allocation on hit. Invalidated automatically
+    /// whenever `heap.majorGCs != oldGenRegExpCacheEpoch`.
+    struct OldGenRegExpCacheEntry {
+        var patOff: UInt32 = 0
+        var flgOff: UInt32 = 0
+        var compiled: CompiledJSRegExp? = nil
+    }
+    var oldGenRegExpCache = ContiguousArray<OldGenRegExpCacheEntry>(repeating: OldGenRegExpCacheEntry(), count: 256)
+    var oldGenRegExpCacheEpoch: Int = -1
     /// Old-gen `CH_CELL_OBJECT` offsets referenced as prototypes by any live PIC/cache entry in the
     /// current `picEpoch` (cleared in `invalidatePICs()`). Lets `defineJSAccessor`, non-writable
     /// `defineOwnProperty`, and `deleteProperty` skip full-VM `picEpoch` bumps on plain objects
     /// (such as ES module `exports`) that are never used as prototypes.
     private var picPrototypeHolders: Set<UInt32> = []
     /// The atom of `JSVM.symPrim`, the internal property of primitive wrapper objects.
-    lazy var symPrimAtom: UInt32 = internAtom(JSVM.symPrim)
+    var symPrimAtom: UInt32 = 0
     var externalMemoryPressureBytes: Int = 0
     /// Lazy expando objects for `CH_CELL_ARRAY` cells with custom properties, accessors, or sparse huge indices.
     /// Keyed by `arrayPtr.raw`, GC-traced as ephemerons and pruned/re-keyed on GC compaction.
@@ -1068,6 +1095,8 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.mappedBaseFnId = 0
             self.statePtr.pointee.mappedFuncCount = 0
             self.statePtr.pointee.mappedRealmPad = 0
+            self.symPrimAtom = self.internAtom(JSVM.symPrim)
+            self.shapes.symPrimAtom = self.symPrimAtom
             try installBuiltins()
             // From here on, a new shape with @@hasInstance means user code defined one (see
             // ChVmState.hasInstanceDefined); Function.prototype's own one is already in place.
@@ -2950,6 +2979,84 @@ public final class JSVM: GCRootVisitor {
         return .string(ptr)
     }
 
+    /// Allocates a nursery `ChStringInlineCell` directly from `AtomTable` UTF-8 storage using its
+    /// cached ASCII flag (zero Swift `String` allocation, zero ASCII rescan).
+    func allocStringFromAtom(_ atomId: UInt32) throws -> JSValue {
+        guard let info = atomTable.utf8Info(for: atomId) else {
+            return try allocString("")
+        }
+        let len = info.len
+        let total = MemoryLayout<ChStringInlineCell>.stride + len
+        syncFromC()
+        let ptr = try heap.alloc(bytes: total, roots: self)
+        syncToC()
+        // Re-read utf8Info in case atomTable never moved (it lives outside the heap cage, so ptr stays valid).
+        let isOld = !heap.isInNursery(ptr.raw)
+        let raw = heap.rawPtr(ptr)
+        let cell = raw.assumingMemoryBound(to: ChStringInlineCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_STRING_INLINE),
+            flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | (info.isAscii ? UInt8(CH_FLAG_ASCII) : 0),
+            aux: 0,
+            extra: UInt32(len)
+        )
+        cell.pointee.hash = 0
+        cell.pointee.pad = 0
+        if len > 0 {
+            memcpy(raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride), info.ptr, len)
+        }
+        return .string(ptr)
+    }
+
+    /// Allocates a nursery ASCII `ChStringInlineCell` from an external (non-cage) byte buffer.
+    func allocAsciiBytes(_ bytes: UnsafeBufferPointer<UInt8>) throws -> JSValue {
+        let len = bytes.count
+        let total = MemoryLayout<ChStringInlineCell>.stride + len
+        syncFromC()
+        let ptr = try heap.alloc(bytes: total, roots: self)
+        syncToC()
+        let isOld = !heap.isInNursery(ptr.raw)
+        let raw = heap.rawPtr(ptr)
+        let cell = raw.assumingMemoryBound(to: ChStringInlineCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_STRING_INLINE),
+            flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | UInt8(CH_FLAG_ASCII),
+            aux: 0,
+            extra: UInt32(len)
+        )
+        cell.pointee.hash = 0
+        cell.pointee.pad = 0
+        if len > 0, let base = bytes.baseAddress {
+            memcpy(raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride), base, len)
+        }
+        return .string(ptr)
+    }
+
+    /// Allocates a nursery ASCII substring from a rooted ASCII JS string at `tempRoot(at: rootIdx)`.
+    /// Re-derives the source pointer after `heap.alloc` so moving GC stays completely safe.
+    func allocAsciiSubstring(rootIdx: Int, start: Int, len: Int) throws -> JSValue {
+        if len <= 0 { return try allocString("") }
+        let total = MemoryLayout<ChStringInlineCell>.stride + len
+        syncFromC()
+        let ptr = try heap.alloc(bytes: total, roots: self)
+        syncToC()
+        let isOld = !heap.isInNursery(ptr.raw)
+        let raw = heap.rawPtr(ptr)
+        let cell = raw.assumingMemoryBound(to: ChStringInlineCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_STRING_INLINE),
+            flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | UInt8(CH_FLAG_ASCII),
+            aux: 0,
+            extra: UInt32(len)
+        )
+        cell.pointee.hash = 0
+        cell.pointee.pad = 0
+        if let srcBuf = readStringBytes(tempRoot(at: rootIdx)), let base = srcBuf.baseAddress, start + len <= srcBuf.count {
+            memcpy(raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride), base.advanced(by: start), len)
+        }
+        return .string(ptr)
+    }
+
     /// Allocates a 24-byte `CH_CELL_STRING_EXT` in old gen pointing directly into an immutable
     /// pinned buffer owned for the lifetime of this VM (such as a `MappedBytecodeImage` UTF-8 blob).
     /// Because `CH_FLAG_HOST_ARENA` is not set, minor and major GC never copy the payload bytes.
@@ -3918,6 +4025,9 @@ public final class JSVM: GCRootVisitor {
         }
 
         let shapeBefore = plainObjectShape(tempRoot(at: targetIdx))
+        if pristineRegExpProtoShape != 0, tempRoot(at: targetIdx).asPtr == regexpProto {
+            regExpProtoAccessorsMutated = true
+        }
         try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: .object(movedAccPtr), attrs: attrs)
         invalidatePICsAfterAccessorDefine(tempRoot(at: targetIdx), shapeBefore: shapeBefore)
     }
@@ -4045,8 +4155,151 @@ public final class JSVM: GCRootVisitor {
 
         let movedAcc = tempRoot(at: accIdx)
         let shapeBefore = plainObjectShape(tempRoot(at: targetIdx))
+        if pristineRegExpProtoShape != 0, tempRoot(at: targetIdx).asPtr == regexpProto {
+            regExpProtoAccessorsMutated = true
+        }
         try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: movedAcc, attrs: attrs)
         invalidatePICsAfterAccessorDefine(tempRoot(at: targetIdx), shapeBefore: shapeBefore)
+    }
+
+    /// Fast path for `Object.defineProperty` adding a brand-new JS accessor property onto a plain
+    /// extensible `CH_CELL_OBJECT` that does not yet have `atomId` (e.g. Babel ES module export
+    /// getters). Single `syncFromC`/`syncToC` pair, zero duplicate shape lookups, and direct
+    /// `SmallValue` packing for closure/object callables.
+    func defineNewPlainObjectAccessor(
+        on target: JSValue,
+        atomId atom: UInt32,
+        getter: JSValue,
+        setter: JSValue,
+        attrs: PropAttrs
+    ) throws {
+        let mark = tempRoots.count
+        let targetIdx = pushTempRoot(target)
+        let getIdx: Int? = getter.isUndefined ? nil : pushTempRoot(getter)
+        let setIdx: Int? = setter.isUndefined ? nil : pushTempRoot(setter)
+        defer { popTempRoots(to: mark) }
+
+        @inline(__always)
+        func packCallableFast(_ val: JSValue) throws -> SmallValue {
+            if val.isClosure, let p = val.asPtr { return SmallValue.closure(p) }
+            if val.isObject, let p = val.asPtr { return SmallValue.object(p) }
+            return try heap.packSmallValue(val, roots: self)
+        }
+
+        syncFromC()
+        let accPtr = try heap.alloc(bytes: MemoryLayout<ChAccessorCell>.stride, roots: self)
+        let accIdx = pushTempRoot(.object(accPtr))
+        do {
+            let initCell = heap.rawPtr(accPtr).assumingMemoryBound(to: ChAccessorCell.self)
+            initCell.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_ACCESSOR),
+                flags: !heap.isInNursery(accPtr.raw) ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                aux: 0,
+                extra: 0
+            )
+            initCell.pointee.getterFnId = CH_NO_ACCESSOR_FN
+            initCell.pointee.setterFnId = CH_NO_ACCESSOR_FN
+            initCell.pointee.fastGetterId = CH_NO_ACCESSOR_FN
+            initCell.pointee.fastSetterId = CH_NO_ACCESSOR_FN
+        }
+        var accAux: UInt16 = 0
+        if let gIdx = getIdx {
+            let sv = try packCallableFast(tempRoot(at: gIdx))
+            accAux |= UInt16(CH_ACC_AUX_JS_GETTER)
+            let curAcc = tempRoot(at: accIdx).asPtr!
+            let cell = heap.rawPtr(curAcc).assumingMemoryBound(to: ChAccessorCell.self)
+            cell.pointee.getterFnId = sv.raw
+            cell.pointee.header.aux = accAux
+            heap.writeBarrier(container: curAcc.raw, stored: sv)
+        }
+        if let sIdx = setIdx {
+            let sv = try packCallableFast(tempRoot(at: sIdx))
+            accAux |= UInt16(CH_ACC_AUX_JS_SETTER)
+            let curAcc = tempRoot(at: accIdx).asPtr!
+            let cell = heap.rawPtr(curAcc).assumingMemoryBound(to: ChAccessorCell.self)
+            cell.pointee.setterFnId = sv.raw
+            cell.pointee.header.aux = accAux
+            heap.writeBarrier(container: curAcc.raw, stored: sv)
+        }
+
+        var ptr = tempRoot(at: targetIdx).asPtr!
+        var raw = heap.rawPtr(ptr)
+        let hdr0 = raw.load(as: ChCellHeader.self)
+        let oldShape = hdr0.extra
+        let inlineCap = hdr0.aux
+        let (targetShape, slot) = shapes.transitionAdd(
+            from: oldShape,
+            atomId: atom,
+            inlineCap: inlineCap,
+            attrs: attrs,
+            accessor: true
+        )
+
+        if slot < inlineCap {
+            let accSv = SmallValue.object(tempRoot(at: accIdx).asPtr!)
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[Int(slot)] = accSv.raw
+            heap.writeBarrier(container: ptr.raw, stored: accSv)
+        } else {
+            let ovfIdx = Int(slot - inlineCap)
+            let objCell = raw.load(as: ChObjectCell.self)
+            let ovfPtr = HeapPtr32(unchecked: objCell.overflow)
+            let curCap = ovfPtr.isNull ? 0 : Int(heap.rawPtr(ovfPtr).load(as: ChCellHeader.self).extra)
+            if ovfPtr.isNull || ovfIdx >= curCap {
+                let newCap = max(ovfIdx + 1, max(curCap * 2, 4))
+                let newOvf = try heap.alloc(bytes: MemoryLayout<ChSmallValueArrayCell>.stride + newCap * 4, roots: self)
+                ptr = tempRoot(at: targetIdx).asPtr!
+                raw = heap.rawPtr(ptr)
+                let movedObj = raw.assumingMemoryBound(to: ChObjectCell.self)
+                let prevOvf = HeapPtr32(unchecked: movedObj.pointee.overflow)
+                let newSa = heap.rawPtr(newOvf).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                newSa.pointee.header = ChCellHeader(
+                    kind: UInt8(CH_CELL_SV_ARRAY),
+                    flags: !heap.isInNursery(newOvf.raw) ? UInt8(CH_FLAG_OLD_GEN) : 0,
+                    aux: 0,
+                    extra: UInt32(newCap)
+                )
+                newSa.pointee.len = UInt32(ovfIdx + 1)
+                newSa.pointee.pad = 0
+                let dstSlots = heap.rawPtr(newOvf).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                for i in 0..<newCap { dstSlots[i] = CH_SV_UNDEFINED }
+                if !prevOvf.isNull {
+                    let prevLen = Int(heap.rawPtr(prevOvf).load(as: ChSmallValueArrayCell.self).len)
+                    memcpy(dstSlots, heap.rawPtr(prevOvf).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride), prevLen * 4)
+                    if !heap.isInNursery(newOvf.raw) {
+                        for i in 0..<prevLen {
+                            heap.writeBarrier(container: newOvf.raw, stored: SmallValue(raw: dstSlots[i]))
+                        }
+                    }
+                }
+                movedObj.pointee.overflow = newOvf.raw
+                heap.writeBarrier(container: ptr.raw, stored: .object(newOvf))
+                let accSv = SmallValue.object(tempRoot(at: accIdx).asPtr!)
+                dstSlots[ovfIdx] = accSv.raw
+                heap.writeBarrier(container: newOvf.raw, stored: accSv)
+                noteConstructorOverflow(tempRoot(at: targetIdx), slot: slot)
+            } else {
+                let sa = heap.rawPtr(ovfPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                if UInt32(ovfIdx + 1) > sa.pointee.len { sa.pointee.len = UInt32(ovfIdx + 1) }
+                let accSv = SmallValue.object(tempRoot(at: accIdx).asPtr!)
+                let slots = heap.rawPtr(ovfPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slots[ovfIdx] = accSv.raw
+                heap.writeBarrier(container: ovfPtr.raw, stored: accSv)
+                noteConstructorOverflow(tempRoot(at: targetIdx), slot: slot)
+            }
+        }
+
+        ptr = tempRoot(at: targetIdx).asPtr!
+        raw = heap.rawPtr(ptr)
+        raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = targetShape
+        if pristineRegExpProtoShape != 0 && ptr == regexpProto {
+            regExpProtoAccessorsMutated = true
+        }
+        let finalFlags = raw.load(as: ChCellHeader.self).flags
+        if targetShape == oldShape || ((finalFlags & UInt8(CH_FLAG_OLD_GEN)) != 0 && picPrototypeHolders.contains(ptr.raw)) {
+            invalidatePICs()
+        }
+        syncToC()
     }
 
     func lookupOwnAccessor(_ objPtr: HeapPtr32, atomId: UInt32) -> ChAccessorCell? {
@@ -7637,7 +7890,7 @@ public final class JSVM: GCRootVisitor {
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT, hdr.extra != oldShape,
               (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE)) == 0,
-              shapes.lookupSlot(shapeId: oldShape, atomId: symPrimAtom) == nil else { return }
+              !shapes.hasSymPrim(oldShape) else { return }
         let newShape = hdr.extra
         // The data-property edge from oldShape for the key with these attributes leads to newShape,
         // so newShape is oldShape plus that one property.

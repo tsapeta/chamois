@@ -1,84 +1,146 @@
+import Darwin
 import Foundation
 
 /// Compact flat UTF-8 atom table with zero-allocation byte-slice lookup and open-addressed FNV-1a hashing.
 public final class AtomTable {
     private struct Meta {
         let off: UInt32
-        let len: UInt32
+        /// Low 31 bits: UTF-8 byte length; bit 31: 1 when every byte is ASCII (< 0x80).
+        let lenAndFlags: UInt32
         let hash: UInt32
+
+        @inline(__always) var len: Int { Int(lenAndFlags & 0x7FFF_FFFF) }
+        @inline(__always) var isAscii: Bool { (lenAndFlags & 0x8000_0000) != 0 }
     }
 
-    private struct MetaList {
-        private static let slabShift = 11
-        private static let slabSize = 1 << slabShift // 2048 entries = 24 KB
-        private static let slabMask = slabSize - 1
-        private var slabs: [UnsafeMutablePointer<Meta>] = []
-        private(set) var count: Int = 0
+    private static let initialByteArenaSize = 2 * 1024 * 1024 // 2 MiB demand-paged virtual
+    private static let initialMetaCap = 65_536                // 768 KiB demand-paged virtual
 
-        @inline(__always)
-        subscript(index: Int) -> Meta {
-            slabs[index >> Self.slabShift][index & Self.slabMask]
-        }
+    private var byteBase: UnsafeMutablePointer<UInt8>
+    private var byteCount: Int = 0
+    private var byteCap: Int
+    private var byteIsMmap: Bool
 
-        @inline(__always)
-        mutating func append(_ meta: Meta) {
-            let idx = count
-            let slabIdx = idx >> Self.slabShift
-            if slabIdx == slabs.count {
-                slabs.append(UnsafeMutablePointer<Meta>.allocate(capacity: Self.slabSize))
-            }
-            slabs[slabIdx].advanced(by: idx & Self.slabMask).initialize(to: meta)
-            count = idx + 1
-        }
+    private var metaBase: UnsafeMutablePointer<Meta>
+    private var metaCount: Int = 0
+    private var metaCap: Int
+    private var metaMmapBytes: Int
 
-        mutating func deallocateAll() {
-            for slab in slabs { slab.deallocate() }
-            slabs.removeAll()
-            count = 0
-        }
-    }
-
-    private var bytes: ContiguousArray<UInt8> = []
-    private var metas = MetaList()
     /// Open-addressed bucket table storing `atomId + 1` (0 = empty). Always a power of two.
     private var buckets: UnsafeMutablePointer<UInt32>
     private var bucketCap: Int
 
-    public var count: Int { metas.count }
+    public var count: Int { metaCount }
+
+    private static func allocRawBytes(_ size: Int) -> (UnsafeMutablePointer<UInt8>, Bool) {
+        let pageSize = 16_384
+        let rounded = (size + pageSize - 1) & ~(pageSize - 1)
+        let mapped = mmap(nil, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        if mapped != MAP_FAILED, let raw = mapped {
+            return (raw.assumingMemoryBound(to: UInt8.self), true)
+        }
+        return (UnsafeMutablePointer<UInt8>.allocate(capacity: rounded), false)
+    }
+
+    private static func allocRawMetas(_ cap: Int) -> (UnsafeMutablePointer<Meta>, Int, Int) {
+        let stride = MemoryLayout<Meta>.stride
+        let pageSize = 16_384
+        let rawBytes = ((cap * stride) + pageSize - 1) & ~(pageSize - 1)
+        let mapped = mmap(nil, rawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        if mapped != MAP_FAILED, let raw = mapped {
+            return (raw.assumingMemoryBound(to: Meta.self), rawBytes / stride, rawBytes)
+        }
+        return (UnsafeMutablePointer<Meta>.allocate(capacity: cap), cap, 0)
+    }
 
     public init(initialBuckets: Int = 2048) {
+        let (bPtr, bMmap) = Self.allocRawBytes(Self.initialByteArenaSize)
+        self.byteBase = bPtr
+        self.byteCap = Self.initialByteArenaSize
+        self.byteIsMmap = bMmap
+
+        let (mPtr, mCap, mBytes) = Self.allocRawMetas(Self.initialMetaCap)
+        self.metaBase = mPtr
+        self.metaCap = mCap
+        self.metaMmapBytes = mBytes
+
         self.bucketCap = max(initialBuckets, 64)
         self.buckets = UnsafeMutablePointer<UInt32>.allocate(capacity: bucketCap)
         self.buckets.initialize(repeating: 0, count: bucketCap)
-        self.bytes.reserveCapacity(16_384)
         // Atom 0 is reserved as ShapeTable's root sentinel so empty-string property key `""` gets a non-zero atomId.
         _ = intern("\u{E002}@@reserved_atom_0")
     }
 
     deinit {
         buckets.deallocate()
-        metas.deallocateAll()
+        if byteIsMmap {
+            munmap(byteBase, byteCap)
+        } else {
+            byteBase.deallocate()
+        }
+        if metaMmapBytes > 0 {
+            munmap(metaBase, metaMmapBytes)
+        } else {
+            metaBase.deallocate()
+        }
+    }
+
+    private func growBytes(needed: Int) {
+        var newCap = byteCap
+        while newCap < needed { newCap <<= 1 }
+        let (newPtr, newMmap) = Self.allocRawBytes(newCap)
+        if byteCount > 0 {
+            memcpy(newPtr, byteBase, byteCount)
+        }
+        if byteIsMmap {
+            munmap(byteBase, byteCap)
+        } else {
+            byteBase.deallocate()
+        }
+        byteBase = newPtr
+        byteCap = newCap
+        byteIsMmap = newMmap
+    }
+
+    private func growMetas(needed: Int) {
+        let newTarget = max(metaCap * 2, needed)
+        let (newPtr, newCap, newBytes) = Self.allocRawMetas(newTarget)
+        if metaCount > 0 {
+            memcpy(newPtr, metaBase, metaCount * MemoryLayout<Meta>.stride)
+        }
+        if metaMmapBytes > 0 {
+            munmap(metaBase, metaMmapBytes)
+        } else {
+            metaBase.deallocate()
+        }
+        metaBase = newPtr
+        metaCap = newCap
+        metaMmapBytes = newBytes
     }
 
     @inline(__always)
-    private static func hashBytes(_ ptr: UnsafePointer<UInt8>?, _ len: Int) -> UInt32 {
+    private static func hashBytesAndAscii(_ ptr: UnsafePointer<UInt8>?, _ len: Int) -> (hash: UInt32, isAscii: Bool) {
         var h: UInt32 = 2166136261
-        guard let ptr else { return h }
+        var orAll: UInt8 = 0
+        guard let ptr else { return (h, true) }
         var i = 0
         while i < len {
-            h ^= UInt32(ptr[i])
+            let b = ptr[i]
+            orAll |= b
+            h ^= UInt32(b)
             h &*= 16777619
             i += 1
         }
-        return h
+        return (h, (orAll & 0x80) == 0)
     }
 
     private func rehash(newCap: Int) {
         let newBuckets = UnsafeMutablePointer<UInt32>.allocate(capacity: newCap)
         newBuckets.initialize(repeating: 0, count: newCap)
         let mask = newCap - 1
-        for id in 0..<metas.count {
-            var h = Int(metas[id].hash) & mask
+        let mPtr = metaBase
+        for id in 0..<metaCount {
+            var h = Int(mPtr[id].hash) & mask
             while newBuckets[h] != 0 { h = (h + 1) & mask }
             newBuckets[h] = UInt32(id + 1)
         }
@@ -92,34 +154,40 @@ public final class AtomTable {
     public func internUTF8(_ buf: UnsafeBufferPointer<UInt8>) -> UInt32 {
         let len = buf.count
         let ptr = buf.baseAddress
-        let hash = Self.hashBytes(ptr, len)
+        let (hash, isAscii) = Self.hashBytesAndAscii(ptr, len)
         let mask = bucketCap - 1
         var h = Int(hash) & mask
         let bPtr = buckets
-        if let found = bytes.withUnsafeBufferPointer({ arena -> UInt32? in
-            let arenaBase = arena.baseAddress
-            while true {
-                let entry = bPtr[h]
-                if entry == 0 { return nil }
-                let id = Int(entry - 1)
-                let m = metas[id]
-                if m.hash == hash && Int(m.len) == len {
-                    if len == 0 || (ptr != nil && arenaBase != nil && memcmp(arenaBase!.advanced(by: Int(m.off)), ptr!, len) == 0) {
-                        return UInt32(id)
-                    }
+        let mPtr = metaBase
+        let arenaBase = byteBase
+        while true {
+            let entry = bPtr[h]
+            if entry == 0 { break }
+            let id = Int(entry - 1)
+            let m = mPtr[id]
+            if m.hash == hash && m.len == len {
+                if len == 0 || (ptr != nil && memcmp(arenaBase.advanced(by: Int(m.off)), ptr!, len) == 0) {
+                    return UInt32(id)
                 }
-                h = (h + 1) & mask
             }
-        }) {
-            return found
+            h = (h + 1) & mask
         }
-        let id = UInt32(metas.count)
-        let off = UInt32(bytes.count)
+        let id = UInt32(metaCount)
+        let off = UInt32(byteCount)
         if len > 0, let ptr {
-            bytes.append(contentsOf: UnsafeBufferPointer(start: ptr, count: len))
+            if byteCount + len > byteCap {
+                growBytes(needed: byteCount + len)
+            }
+            memcpy(byteBase.advanced(by: byteCount), ptr, len)
+            byteCount += len
         }
-        metas.append(Meta(off: off, len: UInt32(len), hash: hash))
-        if metas.count * 10 >= bucketCap * 7 {
+        if metaCount >= metaCap {
+            growMetas(needed: metaCount + 1)
+        }
+        let lenAndFlags = UInt32(len & 0x7FFF_FFFF) | (isAscii ? 0x8000_0000 : 0)
+        metaBase[metaCount] = Meta(off: off, lenAndFlags: lenAndFlags, hash: hash)
+        metaCount += 1
+        if metaCount * 10 >= bucketCap * 7 {
             rehash(newCap: bucketCap << 1)
         } else {
             buckets[h] = id + 1
@@ -158,14 +226,11 @@ public final class AtomTable {
 
     public func name(for id: UInt32) -> String {
         let i = Int(id)
-        guard i < metas.count else { return "" }
-        let m = metas[i]
-        let len = Int(m.len)
+        guard i < metaCount else { return "" }
+        let m = metaBase[i]
+        let len = m.len
         if len == 0 { return "" }
-        let off = Int(m.off)
-        return bytes.withUnsafeBufferPointer { arena in
-            String(decoding: UnsafeBufferPointer(start: arena.baseAddress!.advanced(by: off), count: len), as: UTF8.self)
-        }
+        return String(decoding: UnsafeBufferPointer(start: byteBase.advanced(by: Int(m.off)), count: len), as: UTF8.self)
     }
 
     /// True when atom `id` is a plain string property name that cannot be a canonical array index,
@@ -173,30 +238,93 @@ public final class AtomTable {
     @inline(__always)
     public func isPlainNonIndexStringAtom(_ id: UInt32) -> Bool {
         let i = Int(id)
-        guard i < metas.count else { return false }
-        let m = metas[i]
+        guard i < metaCount else { return false }
+        let m = metaBase[i]
         if m.len == 0 { return true }
-        let b0 = bytes[Int(m.off)]
+        let b0 = byteBase[Int(m.off)]
         if b0 == 0xEE { return false }
         if b0 >= 0x30 && b0 <= 0x39 { return false }
         return true
     }
 
+    /// True when atom `id` starts with `\u{E000}` (symbol), `\u{E001}` (private field), or `\u{E002}` (internal slot).
+    @inline(__always)
+    public func isSpecialPrefixAtom(_ id: UInt32) -> Bool {
+        let i = Int(id)
+        guard i < metaCount else { return false }
+        let m = metaBase[i]
+        if m.len < 3 { return false }
+        let off = Int(m.off)
+        return byteBase[off] == 0xEE && byteBase[off + 1] == 0x80 && byteBase[off + 2] <= 0x82
+    }
+
+    /// True when atom `id` starts with `\u{E000}` (JS Symbol key).
+    @inline(__always)
+    public func isSymbolAtom(_ id: UInt32) -> Bool {
+        let i = Int(id)
+        guard i < metaCount else { return false }
+        let m = metaBase[i]
+        if m.len < 3 { return false }
+        let off = Int(m.off)
+        return byteBase[off] == 0xEE && byteBase[off + 1] == 0x80 && byteBase[off + 2] == 0x80
+    }
+
+    /// True when atom `id` starts with `"__ch_"` (compiler runtime helper).
+    @inline(__always)
+    public func isCompilerHelperAtom(_ id: UInt32) -> Bool {
+        let i = Int(id)
+        guard i < metaCount else { return false }
+        let m = metaBase[i]
+        if m.len < 5 { return false }
+        let off = Int(m.off)
+        return byteBase[off] == 0x5F && byteBase[off + 1] == 0x5F &&
+               byteBase[off + 2] == 0x63 && byteBase[off + 3] == 0x68 && byteBase[off + 4] == 0x5F
+    }
+
+    /// Parses atom `id` as a canonical array index (`0 <= idx < 2^32 - 1`) without allocating a Swift `String`.
+    @inline(__always)
+    public func parseCanonicalArrayIndex(_ id: UInt32) -> UInt32? {
+        let i = Int(id)
+        guard i < metaCount else { return nil }
+        let m = metaBase[i]
+        let len = m.len
+        guard len > 0 && len <= 10 else { return nil }
+        let p = byteBase.advanced(by: Int(m.off))
+        let first = p[0]
+        if first == 0x30 { return len == 1 ? 0 : nil }
+        if first < 0x31 || first > 0x39 { return nil }
+        var val: UInt64 = UInt64(first - 0x30)
+        var k = 1
+        while k < len {
+            let b = p[k]
+            if b < 0x30 || b > 0x39 { return nil }
+            val = val * 10 + UInt64(b - 0x30)
+            k += 1
+        }
+        return val < UInt64(UInt32.max) ? UInt32(val) : nil
+    }
+
+    /// Returns the raw UTF-8 pointer, byte count, and cached ASCII flag for `id`.
+    @inline(__always)
+    public func utf8Info(for id: UInt32) -> (ptr: UnsafePointer<UInt8>, len: Int, isAscii: Bool)? {
+        let i = Int(id)
+        guard i < metaCount else { return nil }
+        let m = metaBase[i]
+        return (UnsafePointer(byteBase.advanced(by: Int(m.off))), m.len, m.isAscii)
+    }
+
     @inline(__always)
     public func withUTF8<R>(for id: UInt32, _ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
         let i = Int(id)
-        guard i < metas.count else {
+        guard i < metaCount else {
             return try body(UnsafeBufferPointer(start: nil, count: 0))
         }
-        let m = metas[i]
-        let len = Int(m.len)
+        let m = metaBase[i]
+        let len = m.len
         if len == 0 {
             return try body(UnsafeBufferPointer(start: nil, count: 0))
         }
-        let off = Int(m.off)
-        return try bytes.withUnsafeBufferPointer { arena in
-            try body(UnsafeBufferPointer(start: arena.baseAddress!.advanced(by: off), count: len))
-        }
+        return try body(UnsafeBufferPointer(start: byteBase.advanced(by: Int(m.off)), count: len))
     }
 }
 
@@ -236,6 +364,8 @@ public final class ShapeTable {
         var firstEdgeMeta: UInt8
         /// No property of the shape has non-default attributes.
         let defaultAttrsOnly: Bool
+        /// True when the shape contains the internal boxed-primitive slot (`symPrimAtom`).
+        let hasSymPrim: Bool
     }
 
     /// Fixed-slab chunked storage for trivial `Shape` values (2,048 shapes = 64 KB per slab),
@@ -481,6 +611,8 @@ public final class ShapeTable {
     /// to 1. JSVM watches @@hasInstance this way (ChVmState.hasInstanceDefined).
     public var watchedAtom: UInt32 = UInt32.max
     public var watchedAtomFlag: UnsafeMutablePointer<UInt32>?
+    /// Internal boxed-primitive atom tracked in O(1) via `Shape.hasSymPrim`.
+    public var symPrimAtom: UInt32 = UInt32.max
 
     public init() {
         slotKeys = .allocate(capacity: Self.cacheSize)
@@ -501,13 +633,19 @@ public final class ShapeTable {
             firstEdgeAtom: UInt32.max,
             firstEdgeTarget: 0,
             firstEdgeMeta: 0,
-            defaultAttrsOnly: true
+            defaultAttrsOnly: true,
+            hasSymPrim: false
         ))
     }
 
     @inline(__always)
     public func propCount(of shapeId: UInt32) -> UInt16 {
         shapes[Int(shapeId)].propCount
+    }
+
+    @inline(__always)
+    public func hasSymPrim(_ shapeId: UInt32) -> Bool {
+        shapes[Int(shapeId)].hasSymPrim
     }
 
     deinit {
@@ -606,7 +744,8 @@ public final class ShapeTable {
             firstEdgeAtom: UInt32.max,
             firstEdgeTarget: 0,
             firstEdgeMeta: 0,
-            defaultAttrsOnly: parent.defaultAttrsOnly && attrs == .defaultData
+            defaultAttrsOnly: parent.defaultAttrsOnly && attrs == .defaultData,
+            hasSymPrim: parent.hasSymPrim || atomId == symPrimAtom
         ))
         if !unique {
             recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
@@ -664,7 +803,8 @@ public final class ShapeTable {
             firstEdgeAtom: UInt32.max,
             firstEdgeTarget: 0,
             firstEdgeMeta: 0,
-            defaultAttrsOnly: entries.allSatisfy { $0.attrs == PropAttrs.defaultData.rawValue }
+            defaultAttrsOnly: entries.allSatisfy { $0.attrs == PropAttrs.defaultData.rawValue },
+            hasSymPrim: s.hasSymPrim
         ))
         recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
         return newId
@@ -691,10 +831,32 @@ public final class ShapeTable {
             firstEdgeAtom: UInt32.max,
             firstEdgeTarget: 0,
             firstEdgeMeta: 0,
-            defaultAttrsOnly: entries.allSatisfy { $0.attrs == PropAttrs.defaultData.rawValue }
+            defaultAttrsOnly: entries.allSatisfy { $0.attrs == PropAttrs.defaultData.rawValue },
+            hasSymPrim: s.hasSymPrim && atomId != symPrimAtom
         ))
         recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
         return newId
+    }
+
+    /// Visits every property of `shapeId` in insertion order without allocating a temporary array.
+    /// Safe across shape creation and re-entrant JS execution because the prefix `0..<tableCount`
+    /// of a `PropertyTable` is immutable.
+    @inline(__always)
+    public func forEachEntry(
+        of shapeId: UInt32,
+        enumerableOnly: Bool = false,
+        _ body: (UInt32, UInt16, PropAttrs) throws -> Void
+    ) rethrows {
+        let s = shapes[Int(shapeId)]
+        let count = Int(s.tableCount)
+        if count == 0 { return }
+        let t = tables[Int(s.table)]
+        for i in 0..<count {
+            let e = t.entries[i]
+            if !enumerableOnly || (e.attrs & PropAttrs.enumerable.rawValue) != 0 {
+                try body(e.atom, e.slot, PropAttrs(rawValue: e.attrs))
+            }
+        }
     }
 
     /// Return ordered `(atomId, slot)` pairs for `Object.keys` / `Object.getOwnPropertyNames`.
