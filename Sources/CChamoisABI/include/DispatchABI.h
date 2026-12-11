@@ -16,6 +16,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if !defined(__swift__) && (defined(__aarch64__) || defined(_M_ARM64))
+#include <arm_neon.h>
+#endif
+#if !defined(__swift__) && defined(__ARM_FEATURE_JCVT)
+#include <arm_acle.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -1769,7 +1775,18 @@ static inline int ch_inline_truthy(ChVmState *vm, uint64_t v) {
     return ch_inline_truthy_cage(vm->cageBase, v);
 }
 
+static inline __attribute__((always_inline)) uint64_t ch_box_arith_result(double d) {
+#if defined(__aarch64__)
+    return ch_f64_to_u64_nonan(d);
+#else
+    return ch_f64_to_u64(d);
+#endif
+}
+
 static inline int32_t ch_f64_to_i32(double d) {
+#if !defined(__swift__) && defined(__ARM_FEATURE_JCVT)
+    return __jcvt(d);
+#else
     if (__builtin_expect(d >= -2147483648.0 && d <= 2147483647.0, 1)) {
         return (int32_t)d;
     }
@@ -1779,6 +1796,7 @@ static inline int32_t ch_f64_to_i32(double d) {
     if (m < 0.0) m += 4294967296.0;
     uint32_t u = (uint32_t)m;
     return (int32_t)u;
+#endif
 }
 
 static inline uint32_t ch_f64_to_u32(double d) {
@@ -3989,6 +4007,367 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_instanceof_fast(const ChVmS
     }
     return cur == 0 ? 0 : -1;
 }
+
+#if !defined(__swift__)
+/* Stores undefined in n registers, two per store pair. The empty asm statements keep Clang from
+ * turning the loop into an out-of-line memset_pattern16 call on every JS call frame push. */
+static inline __attribute__((always_inline)) void ch_fill_undefined_regs(uint64_t *dst, uint32_t n) {
+    uint64_t undefBits = CH_ETAG_UNDEFINED;
+    __asm__("" : "+r"(undefBits));
+    while (n >= 2u) {
+        __asm__("" : "+r"(dst));
+        dst[0] = undefBits;
+        dst[1] = undefBits;
+        dst += 2;
+        n -= 2u;
+    }
+    if (n != 0u) *dst = undefBits;
+}
+
+/* -------------------------------------------------------------------------
+ * Compact AOT Inline Helpers (small always_inline hot paths + cold fallbacks)
+ *
+ * Keeps large multi-hundred-function AOT modules (like v8-v7) fast to compile
+ * and tight in I-cache while executing monomorphic & 4-shape polymorphic
+ * property/method/array operations 100% inline with zero function calls.
+ * ------------------------------------------------------------------------- */
+
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST uint64_t ch_aot_unpack_sv_cold(const uint8_t *cage, uint32_t sv) {
+    return ch_unpack_sv(cage, sv);
+}
+
+static inline __attribute__((always_inline)) uint64_t ch_aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
+    uint32_t tag = sv & CH_STAG_MASK;
+    if (__builtin_expect(tag == CH_STAG_SMI, 1)) {
+        return ch_f64_to_u64_nonan((double)(((int32_t)sv) >> 3));
+    }
+    if (tag == CH_STAG_OBJECT) return CH_PTAG_OBJECT | (uint64_t)(sv & ~7u);
+    if (tag == CH_STAG_BOXED_DOUBLE) {
+        double d;
+        memcpy(&d, cage + (sv & ~7u) + 8u, sizeof(d));
+        return ch_f64_to_u64(d);
+    }
+    if (sv == CH_SV_NULL) return CH_ETAG_NULL;
+    return ch_aot_unpack_sv_cold(cage, sv);
+}
+
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_pack_sv_noalloc_cold(uint64_t v, uint32_t *outSv) {
+    return ch_try_pack_sv_noalloc(v, outSv);
+}
+
+static inline __attribute__((always_inline)) int ch_aot_pack_sv_noalloc(uint64_t v, uint32_t *outSv) {
+    if (v < CH_FIRST_TAG_BITS) {
+        if (v == 0) { *outSv = CH_STAG_SMI; return 1; }
+        double d = ch_u64_to_f64(v);
+        if (__builtin_expect(d >= -268435456.0 && d <= 268435455.0, 1)) {
+            int32_t i = (int32_t)d;
+            if (__builtin_expect((double)i == d && v != UINT64_C(0x8000000000000000), 1)) {
+                *outSv = ((uint32_t)i << 3) | CH_STAG_SMI;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if ((v & CH_PTAG_MASK) == CH_PTAG_OBJECT) { *outSv = ((uint32_t)v) | CH_STAG_OBJECT; return 1; }
+    if (v == CH_ETAG_NULL) { *outSv = CH_SV_NULL; return 1; }
+    return ch_aot_pack_sv_noalloc_cold(v, outSv);
+}
+
+static inline __attribute__((always_inline)) int ch_aot_get_prop(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    const ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    if (__builtin_expect(ch_is_object(objVal), 1)) {
+        uint32_t off = ch_as_ptr(objVal);
+        if (__builtin_expect(off != 0, 1)) {
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (__builtin_expect(hdr.kind == CH_CELL_OBJECT, 1)) {
+                uint32_t sh = hdr.extra;
+                uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
+                const ChPicEntry *e = &ic->entries[0];
+                if (__builtin_expect(e->shapeId != sh, 0)) {
+                    const ChPicEntry *end = &ic->entries[4];
+                    ++e;
+#pragma clang loop unroll(disable)
+                    while (e != end) {
+                        if (e->shapeId == sh) goto found;
+                        if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) return 0;
+                        ++e;
+                    }
+                    return 0;
+                }
+            found:;
+                if (__builtin_expect(e->kindEpoch == ownKE, 1)) {
+                    uint32_t sv;
+                    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+                    *outVal = ch_aot_unpack_sv(cage, sv);
+                    return 1;
+                }
+            }
+            return ch_pic_get_prop_poly(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
+        }
+    }
+    return 0;
+}
+
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_prop_cold(
+    ChVmState *vm,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint64_t val,
+    const ChPic4 *ic,
+    uint32_t *outAccFnId
+) {
+    return ch_pic_set_prop_fast(vm, epoch, objVal, val, ic, outAccFnId);
+}
+
+static inline __attribute__((always_inline)) int ch_aot_set_prop(
+    ChVmState *vm,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint64_t val,
+    const ChPic4 *ic,
+    uint32_t *outAccFnId
+) {
+    if (__builtin_expect(ch_is_object(objVal), 1)) {
+        uint32_t off = ch_as_ptr(objVal);
+        if (__builtin_expect(off != 0, 1)) {
+            uint8_t *cage = vm->cageBase;
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (__builtin_expect(hdr.kind == CH_CELL_OBJECT && !(hdr.flags & CH_FLAG_FROZEN), 1)) {
+                uint32_t sh = hdr.extra;
+                const ChPicEntry *e = &ic->entries[0];
+                if (__builtin_expect(e->shapeId != sh, 0)) {
+                    const ChPicEntry *end = &ic->entries[4];
+                    ++e;
+#pragma clang loop unroll(disable)
+                    while (e != end) {
+                        if (e->shapeId == sh) goto found;
+                        if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) return 0;
+                        ++e;
+                    }
+                    return 0;
+                }
+            found:;
+                uint32_t ke = e->kindEpoch;
+                uint32_t sv;
+                if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
+                    if (__builtin_expect(ch_aot_pack_sv_noalloc(val, &sv), 1)) {
+                        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
+                        if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
+                            ch_slow_write_barrier(vm, off, sv);
+                        }
+                        return 1;
+                    }
+                } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE) &&
+                           e->slot < hdr.aux &&
+                           !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)) &&
+                           ch_aot_pack_sv_noalloc(val, &sv)) {
+                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
+                    uint32_t newSh = e->aux;
+                    memcpy(cage + off + offsetof(ChCellHeader, extra), &newSh, 4);
+                    return 1;
+                }
+            }
+            return ch_aot_set_prop_cold(vm, epoch, objVal, val, ic, outAccFnId);
+        }
+    }
+    return 0;
+}
+
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_method_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    const ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    return ch_pic_get_method_fast(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
+}
+
+static inline __attribute__((always_inline)) int ch_aot_get_method(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    const ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    if (__builtin_expect(ch_is_object(objVal), 1)) {
+        uint32_t off = ch_as_ptr(objVal);
+        if (__builtin_expect(off != 0, 1)) {
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (__builtin_expect(hdr.kind == CH_CELL_OBJECT, 1)) {
+                uint32_t sh = hdr.extra;
+                const ChPicEntry *e = &ic->entries[0];
+                if (__builtin_expect(e->shapeId != sh, 0)) {
+                    const ChPicEntry *end = &ic->entries[4];
+                    ++e;
+#pragma clang loop unroll(disable)
+                    while (e != end) {
+                        if (e->shapeId == sh) goto found;
+                        if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) return 0;
+                        ++e;
+                    }
+                    return 0;
+                }
+            found:;
+                uint32_t ke = e->kindEpoch;
+                uint32_t holder = 0;
+                uint32_t slot = e->slot;
+                if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_PROTO_INLINE), 1)) {
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    if (__builtin_expect(objProto != 0 && objProto == e->aux, 1)) {
+                        holder = objProto;
+                    }
+                } else if (ke == ((epoch << 8) | CH_PIC_OWN_INLINE)) {
+                    holder = off;
+                }
+                if (__builtin_expect(holder != 0, 1)) {
+                    uint32_t sv;
+                    memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+                    if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_CLOSURE, 1)) {
+                        *outVal = CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+                    } else {
+                        *outVal = ch_aot_unpack_sv(cage, sv);
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    return ch_aot_get_method_cold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
+}
+
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t *outVal
+) {
+    return ch_get_elem_fast(vm, cage, objVal, keyVal, outVal);
+}
+
+static inline __attribute__((always_inline)) int ch_aot_array_index(double kd, uint32_t *outIdx) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    uint64_t i = vcvtd_u64_f64(kd);
+    if (__builtin_expect((double)i != kd || i >= 2147483647u, 0)) return 0;
+    *outIdx = (uint32_t)i;
+    return 1;
+#else
+    if (kd < 0.0 || kd >= 2147483647.0) return 0;
+    uint32_t i = (uint32_t)kd;
+    if ((double)i != kd) return 0;
+    *outIdx = i;
+    return 1;
+#endif
+}
+
+static inline __attribute__((always_inline)) int ch_aot_get_elem(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t *outVal
+) {
+    if (__builtin_expect(ch_is_object(objVal) && ch_is_number(keyVal), 1)) {
+        uint32_t off = ch_as_ptr(objVal);
+        uint32_t idx;
+        if (__builtin_expect(off != 0 && ch_aot_array_index(ch_u64_to_f64(keyVal), &idx), 1)) {
+            ChArrayCell ac;
+            memcpy(&ac, cage + off, sizeof(ac));
+            if (__builtin_expect(ac.header.kind == CH_CELL_ARRAY && (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0 && idx < ac.header.extra && ac.storage != 0, 1)) {
+                if (__builtin_expect(ac.header.aux == CH_ELEM_PACKED_SV, 1)) {
+                    uint32_t slen;
+                    memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+                    if (__builtin_expect(idx < slen, 1)) {
+                        uint32_t sv;
+                        memcpy(&sv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
+                        if (__builtin_expect(sv != CH_SV_EMPTY, 1)) {
+                            *outVal = ch_aot_unpack_sv(cage, sv);
+                            return 1;
+                        }
+                    }
+                } else if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+                    uint32_t dlen;
+                    memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
+                    if (__builtin_expect(idx < dlen, 1)) {
+                        double d;
+                        memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)idx * 8u, 8);
+                        *outVal = ch_f64_to_u64(d);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return ch_aot_get_elem_cold(vm, cage, objVal, keyVal, outVal);
+}
+
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_elem_cold(
+    ChVmState *vm,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t val
+) {
+    return ch_set_elem_fast(vm, objVal, keyVal, val);
+}
+
+static inline __attribute__((always_inline)) int ch_aot_set_elem(
+    ChVmState *vm,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t val
+) {
+    if (__builtin_expect(ch_is_object(objVal) && ch_is_number(keyVal), 1)) {
+        uint32_t off = ch_as_ptr(objVal);
+        uint32_t idx;
+        if (__builtin_expect(off != 0 && ch_aot_array_index(ch_u64_to_f64(keyVal), &idx), 1)) {
+            uint8_t *cage = vm->cageBase;
+            ChArrayCell ac;
+            memcpy(&ac, cage + off, sizeof(ac));
+            if (__builtin_expect(ac.header.kind == CH_CELL_ARRAY && (ac.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN)) == 0 && idx < ac.header.extra && ac.storage != 0, 1)) {
+                if (__builtin_expect(ac.header.aux == CH_ELEM_PACKED_SV, 1)) {
+                    uint32_t slen;
+                    memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+                    if (__builtin_expect(idx < slen, 1)) {
+                        uint32_t curSv;
+                        memcpy(&curSv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
+                        uint32_t sv;
+                        if (__builtin_expect(curSv != CH_SV_EMPTY && ch_aot_pack_sv_noalloc(val, &sv), 1)) {
+                            memcpy(cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, &sv, 4);
+                            ch_check_write_barrier(vm, ac.storage, sv);
+                            return 1;
+                        }
+                    }
+                } else if (ac.header.aux == CH_ELEM_PACKED_DOUBLE && ch_is_number(val)) {
+                    uint32_t dlen;
+                    memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
+                    if (__builtin_expect(idx < dlen, 1)) {
+                        double d = ch_u64_to_f64(val);
+                        memcpy(cage + ac.storage + sizeof(ChDoubleArrayCell) + (size_t)idx * 8u, &d, 8);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return ch_aot_set_elem_cold(vm, objVal, keyVal, val);
+}
+#endif /* !defined(__swift__) */
 
 #ifdef __cplusplus
 }

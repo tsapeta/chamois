@@ -23,30 +23,10 @@
 
 /* ---- Interpreter-only fast-path helpers (AOT code does not use them) ---- */
 
-/* Boxes the result of + - * / on two number operands. Number operands are already canonical
- * (every producer boxes NaN as CH_CANONICAL_NAN_BITS; INC_REG / DEC_REG rely on the same fact).
- * On AArch64 these operations return an input NaN unchanged and produce the default NaN
- * 0x7ff8000000000000 (== CH_CANONICAL_NAN_BITS) for invalid operations, so the result is
- * already canonical and the isnan() select is skipped. Other targets canonicalize explicitly
- * (x86 produces a negative default NaN). */
-static inline __attribute__((always_inline)) uint64_t ch_box_arith_result(double d) {
-#if defined(__aarch64__)
-    _Static_assert(CH_CANONICAL_NAN_BITS == 0x7ff8000000000000ULL, "AArch64 default NaN must be the canonical NaN");
-    return ch_f64_to_u64_nonan(d);
-#else
-    return ch_f64_to_u64(d);
-#endif
-}
-
-/* ECMAScript ToInt32 for the interpreter's bitwise fast paths. With FEAT_JSCVT (Apple M1 and later
- * macOS targets) it is the single FJCVTZS instruction, which implements ToInt32 exactly (modulo 2^32,
- * NaN and infinities to 0). Other targets use the shared ch_f64_to_i32. */
+/* ECMAScript ToInt32 for the interpreter's bitwise fast paths (delegates to shared ch_f64_to_i32
+ * which emits single-instruction FJCVTZS under __ARM_FEATURE_JCVT). */
 static inline __attribute__((always_inline)) int32_t ch_interp_to_i32(double d) {
-#if defined(__ARM_FEATURE_JCVT)
-    return __jcvt(d);
-#else
     return ch_f64_to_i32(d);
-#endif
 }
 
 /* Converts a number key to an array index. Accepts exactly the keys that ch_get_elem_fast accepts:
@@ -2172,22 +2152,6 @@ static inline uint32_t ch_interp_plain_call_target(ChVmState *vm, ChCallFrame *f
 
 /* Returned only by ch_interp_call_native: it pushed a callee frame at fp + 1 (not yet active). */
 #define CH_INTERP_FRAME_PUSHED 100
-
-/* Stores undefined in n registers, two per store pair. The empty asm statements keep Clang from
- * turning the loop into a memset_pattern16 call, which costs more than the few stores a frame
- * needs (see L_do_call). */
-static inline __attribute__((always_inline)) void ch_fill_undefined_regs(uint64_t *dst, uint32_t n) {
-    uint64_t undefBits = CH_ETAG_UNDEFINED;
-    __asm__("" : "+r"(undefBits));
-    while (n >= 2u) {
-        __asm__("" : "+r"(dst));
-        dst[0] = undefBits;
-        dst[1] = undefBits;
-        dst += 2;
-        n -= 2u;
-    }
-    if (n != 0u) *dst = undefBits;
-}
 
 /* Stores CH_SV_UNDEFINED in the `cap` (even) inline slots at `slots`, 8 bytes at a time, with no
  * memset_pattern16 call (see ch_fill_undefined_regs). */
