@@ -1004,6 +1004,7 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.byValDefine = byValDefineBuf
         self.statePtr.pointee.collCache = collCacheBuf
         self.statePtr.pointee.ops = Self.makeSlowOps()
+        chamois_init_aot_helpers(self.statePtr)
 
         // Wire GC finalizer callbacks using `unowned(unsafe)` so JSVM allocates zero Swift weak side tables.
         // All callbacks are explicitly cleared at the start of `JSVM.deinit`.

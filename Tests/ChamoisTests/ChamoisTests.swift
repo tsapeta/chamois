@@ -10613,4 +10613,152 @@ struct ChamoisTests {
         svm.heap.gcStress = true
         #expect(svm.readString(try svm.evaluate(script)) == expected)
     }
+
+    @Test("AOT shared C fast-path helpers (construct, call/apply/bound, loose eq, instanceof, method PICs, arguments, append)")
+    func aotSharedCFastPathHelpersAndUBSan() throws {
+        let script = """
+            function Base(x) {
+                this.x = x;
+            }
+            Base.prototype.doubleX = function () { return this.x * 2; };
+
+            function Sub(x, y) {
+                Base.call(this, x);
+                this.y = y;
+            }
+            Sub.prototype = Object.create(Base.prototype);
+            Sub.prototype.constructor = Sub;
+            Sub.prototype.sum = function (z) { return this.x + this.y + z; };
+
+            function CustomReturn(v) {
+                this.ignored = v;
+                if (v > 0) return { custom: v * 10 };
+                return 42; // primitive return must be ignored by `new`
+            }
+
+            function ManyArgs(a) {
+                var s = a;
+                for (var i = 0; i < arguments.length; i++) {
+                    s += arguments[i];
+                }
+                return { total: s, len: arguments.length };
+            }
+
+            function run() {
+                var out = [];
+
+                // 1. new Ctor() fast path + instanceof + multi-hop method PICs + extra args
+                var s1 = new Sub(3, 4);
+                var b1 = new Base(5);
+                var cObj = new CustomReturn(7);
+                var cPrim = new CustomReturn(-2);
+                var ma = new ManyArgs(1, 2, 3, 4, 5, 6);
+                out.push([
+                    s1.sum(5),
+                    s1.doubleX(),
+                    b1.doubleX(),
+                    s1 instanceof Sub,
+                    s1 instanceof Base,
+                    b1 instanceof Sub,
+                    ({} instanceof Base),
+                    cObj.custom,
+                    cPrim.ignored,
+                    ma.total,
+                    ma.len
+                ].join(","));
+
+                // 2. Loose equality (== / !=) across null/undefined/booleans/strings/objects
+                var obj = {};
+                out.push([
+                    null == undefined,
+                    undefined == null,
+                    null == 0,
+                    undefined == false,
+                    "abc" == "abc",
+                    "abc" == "def",
+                    true == 1,
+                    false == 0,
+                    obj == obj,
+                    obj != {},
+                    "42" == 42,
+                    NaN == NaN
+                ].join(","));
+
+                // 3. Array/String prototype method PICs + arr.push fast path + array append + str[i]
+                var arr = [];
+                for (var i = 0; i < 16; i++) {
+                    if ((i & 1) === 0) arr.push(i);
+                    else arr[arr.length] = i;
+                }
+                var mapped = arr.map(function (v) { return v + 1; });
+                var filtered = mapped.filter(function (v) { return (v & 1) === 0; });
+                var reduced = filtered.reduce(function (acc, v) { return acc + v; }, 0);
+                var str = "ChamoisAOT";
+                var codes = 0;
+                var chars = "";
+                for (var i = 0; i < str.length; i++) {
+                    codes += str.charCodeAt(i);
+                    chars += str[i];
+                }
+                out.push(arr.length + ":" + reduced + ":" + codes + ":" + chars);
+
+                // 4. Function.prototype.call, apply, and bound functions
+                function add3(a, b, c) { return this.base + a + b + c; }
+                var ctx = { base: 100 };
+                var bound = add3.bind(ctx, 10);
+                out.push([
+                    add3.call(ctx, 1, 2, 3),
+                    add3.apply(ctx, [4, 5, 6]),
+                    bound(20, 30)
+                ].join(","));
+
+                // 5. Megamorphic property reads & writes + JS getter
+                var shapes = [];
+                for (var i = 0; i < 8; i++) {
+                    var o = {};
+                    o["p" + i] = i;
+                    o.val = i * 3;
+                    shapes.push(o);
+                }
+                var getterObj = {
+                    _v: 50,
+                    get val() { return this._v + 5; }
+                };
+                shapes.push(getterObj);
+                var mSum = 0;
+                for (var r = 0; r < 3; r++) {
+                    for (var i = 0; i < shapes.length; i++) {
+                        mSum += shapes[i].val;
+                    }
+                }
+                for (var i = 0; i < 8; i++) {
+                    shapes[i].val = shapes[i].val + 1;
+                }
+                var mSum2 = 0;
+                for (var i = 0; i < 8; i++) mSum2 += shapes[i].val;
+                out.push(mSum + ":" + mSum2);
+
+                return out.join(" | ");
+            }
+            run();
+            """
+        // 1: s1.sum(5)=12, s1.doubleX()=6, b1.doubleX()=10, true, true, false, false, 70, -2, 1+(1+2+3+4+5+6)=22, 6
+        // 2: true,true,false,false,true,false,true,true,true,true,true,false
+        // 3: arr=0..15, mapped=1..16, filtered=2,4,6,8,10,12,14,16 -> sum=72; "ChamoisAOT" charCodes=67+104+97+109+111+105+115+65+79+84=936
+        // 4: 106,115,160
+        // 5: sum(0..7)*3 = 84, +55 = 139, *3 = 417; after +1 on 0..7: 84+8 = 92
+        let expected = "12,6,10,true,true,false,false,70,-2,22,6 | true,true,false,false,true,false,true,true,true,true,true,false | 16:72:936:ChamoisAOT | 106,115,160 | 417:92"
+
+        let ivm = JSVM()
+        #expect(ivm.readString(try ivm.evaluate(script)) == expected)
+
+        let avm = JSVM()
+        let aot = try avm.evaluateAOT(script, ubsan: true)
+        #expect(avm.readString(aot.result) == expected)
+
+        let avmStress = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        avmStress.heap.gcStress = true
+        let aotStress = try avmStress.evaluateAOT(script, ubsan: true)
+        #expect(avmStress.readString(aotStress.result) == expected)
+    }
 }

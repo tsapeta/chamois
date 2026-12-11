@@ -2068,92 +2068,11 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
  * objects and functions by identity). Returns 1 or 0, or -1 when ToPrimitive / ToNumber is needed
  * (the Swift abstractEq path). */
 static inline __attribute__((always_inline)) int ch_interp_loose_eq(const uint8_t *cage, uint64_t a, uint64_t b) {
-    const int aNullish = a == CH_ETAG_UNDEFINED || a == CH_ETAG_NULL;
-    const int bNullish = b == CH_ETAG_UNDEFINED || b == CH_ETAG_NULL;
-    if (aNullish || bNullish) {
-        if (aNullish && bNullish) return 1;
-        /* The other value is a number, string, boolean, object, function, symbol, or BigInt. */
-        const uint64_t other = aNullish ? b : a;
-        if (ch_is_number(other) || ch_is_string(other) || ch_is_object(other) || ch_is_closure(other) ||
-            ch_is_cell(other) || other == CH_ETAG_FALSE || other == CH_ETAG_TRUE) {
-            return 0;
-        }
-        return -1;
-    }
-    if (ch_is_string(a) && ch_is_string(b)) return ch_str_eq_fast(cage, a, b);
-    if ((ch_is_object(a) || ch_is_closure(a)) && (ch_is_object(b) || ch_is_closure(b))) return a == b;
-    if ((a == CH_ETAG_FALSE || a == CH_ETAG_TRUE) && (b == CH_ETAG_FALSE || b == CH_ETAG_TRUE)) return a == b;
-    return -1;
+    return ch_loose_eq_fast(cage, a, b);
 }
 
-/* 1 when GetMethod(F, @@hasInstance) for the closure `cl` with an own-property object
- * (ChClosureCell.pad) gives %Function.prototype%[@@hasInstance] or undefined, so that `instanceof`
- * is OrdinaryHasInstance: no object besides Function.prototype has an own @@hasInstance
- * (ChVmState.hasInstanceDefined), and F's prototype chain, up to the main realm's
- * Function.prototype or null, holds only ordinary objects and closures (no proxies or host objects,
- * which could run code for the lookup). Else 0. */
-static int ch_interp_default_has_instance(const ChVmState *vm, const uint8_t *cage, const ChClosureCell *cl) {
-    if (vm->hasInstanceDefined != 0) return 0;
-    uint32_t cur;
-    memcpy(&cur, cage + cl->pad + offsetof(ChObjectCell, proto), sizeof(cur));
-    for (uint32_t steps = 0; steps < 64u; steps++) {
-        if (cur == 0 || cur == vm->functionProto) return 1;
-        ChCellHeader hdr;
-        memcpy(&hdr, cage + cur, sizeof(hdr));
-        if (hdr.kind == CH_CELL_OBJECT) {
-            memcpy(&cur, cage + cur + offsetof(ChObjectCell, proto), sizeof(cur));
-        } else if (hdr.kind == CH_CELL_CLOSURE) {
-            ChClosureCell c2;
-            memcpy(&c2, cage + cur, sizeof(c2));
-            if (c2.pad != 0) {
-                memcpy(&cur, cage + c2.pad + offsetof(ChObjectCell, proto), sizeof(cur));
-                continue;
-            }
-            /* No own properties: its prototype is the default one (JSVM.closureDefaultProto). */
-            const uint32_t denseId = ch_resolve_dense_fn_id(vm, c2.header.extra);
-            if (denseId == UINT32_MAX) return 0;
-            const ChFuncMeta *m = &vm->funcs[denseId];
-            return (m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) != 0 && (m->pad1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast;
-        } else {
-            return 0;
-        }
-    }
-    return 0;
-}
-
-/* Interpreter-only `lhs instanceof F` for a plain constructor function F: a closure that is a
- * constructor and has a `prototype` object (ChClosureCell.env), and either has no own-property
- * object (ChClosureCell.pad == 0, so its prototype is Function.prototype and Symbol.hasInstance is
- * the built-in, non-writable one) or passes ch_interp_default_has_instance. Then the result is
- * OrdinaryHasInstance: false for primitives, otherwise a walk of lhs's prototype chain. The walk
- * handles plain objects and arrays; any other cell kind on the chain (proxies, functions, typed
- * arrays, ...) returns -1, so the Swift path runs. Returns 1, 0, or -1. Nothing is written. */
-static __attribute__((noinline)) int ch_interp_instanceof_fast(const ChVmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs) {
-    if (!ch_is_closure(rhs)) return -1;
-    ChClosureCell cl;
-    memcpy(&cl, cage + ch_as_ptr(rhs), sizeof(cl));
-    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.env == 0) return -1;
-    if (cl.pad != 0 && !ch_interp_default_has_instance(vm, cage, &cl)) return -1;
-    if (!ch_is_object(lhs)) {
-        /* Primitives are never instances (functions as lhs take the Swift path). */
-        return ch_is_closure(lhs) ? -1 : 0;
-    }
-    uint32_t cur = ch_as_ptr(lhs);
-    for (uint32_t steps = 0; steps <= 128u && cur != 0; steps++) {
-        ChCellHeader hdr;
-        memcpy(&hdr, cage + cur, sizeof(hdr));
-        uint32_t proto;
-        if (hdr.kind == CH_CELL_OBJECT) {
-            memcpy(&proto, cage + cur + offsetof(ChObjectCell, proto), sizeof(proto));
-        } else if (hdr.kind == CH_CELL_ARRAY) {
-            memcpy(&proto, cage + cur + offsetof(ChArrayCell, proto), sizeof(proto));
-        } else {
-            return -1;
-        }
-        if (proto == cl.env) return 1;
-        cur = proto;
-    }
-    return cur == 0 ? 0 : -1;
+static inline int ch_interp_instanceof_fast(const ChVmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs) {
+    return ch_instanceof_fast(vm, cage, lhs, rhs);
 }
 
 /* Interpreter-only `a[i] = v` on a plain array that ch_set_elem_fast does not take: i == a.length
@@ -7064,4 +6983,295 @@ int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, 
     vm->fp = prevFp;
     *outRet = ret;
     return st;
+}
+
+/* ============================================================================
+ * Shared C Fast-Path Helpers for AOT Dylibs (via vm->aot*)
+ * ============================================================================ */
+
+static inline uint32_t ch_aot_ready_closure_fn(const ChVmState *vm, uint64_t target, uint8_t forbidFlag) {
+    if (!ch_is_closure(target)) return UINT32_MAX;
+    const uint32_t clOff = ch_as_ptr(target);
+    if (clOff == 0) return UINT32_MAX;
+    ChCellHeader hdr;
+    memcpy(&hdr, vm->cageBase + clOff, sizeof(hdr));
+    if (hdr.kind != CH_CELL_CLOSURE || (hdr.flags & forbidFlag) != 0) return UINT32_MAX;
+    const uint32_t fnId = hdr.extra;
+    if ((fnId & CH_UNMAT_FN_BIT) != 0u || fnId >= vm->numFuncs) return UINT32_MAX;
+    if (vm->funcs[fnId].pad1 != (uint16_t)vm->padFast) return UINT32_MAX;
+    return fnId;
+}
+
+static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
+    if (ch_is_closure(callee) && fp != NULL && vm->hasFuelLimit == 0 &&
+        vm->hostCallDepth < vm->hostCallDepthMax && vm->aotDepth < CH_AOT_MAX_DEPTH) {
+        const uint32_t fnId = ch_aot_ready_closure_fn(vm, callee, CH_FLAG_CLASS_CTOR);
+        if (fnId != UINT32_MAX) {
+            const uint32_t numRegs = vm->funcs[fnId].numRegs;
+            const uint32_t extra = argc > numRegs ? argc : 0u;
+            uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+            if (fp + 1 < vm->frameEnd && base + extra + numRegs <= vm->regEnd) {
+                return ch_interp_call_closure_nested(vm, ch_as_ptr(callee), fnId, thisVal, args, argc, outRet);
+            }
+        }
+    }
+    if (ch_is_object(callee)) {
+        const uint32_t off = ch_as_ptr(callee);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_NATIVE_FN) {
+                if ((hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
+                    if (hdr.aux == CH_NATIVE_FAST_BOUND && fp != NULL && vm->hasFuelLimit == 0 &&
+                        vm->boundFnShape != 0 && vm->hostCallDepth < vm->hostCallDepthMax && vm->aotDepth < CH_AOT_MAX_DEPTH) {
+                        const uint8_t *cage = vm->cageBase;
+                        uint32_t propsOff;
+                        memcpy(&propsOff, cage + off + offsetof(ChNativeFnCell, hostId), sizeof(propsOff));
+                        if (propsOff != 0) {
+                            ChCellHeader ph;
+                            memcpy(&ph, cage + propsOff, sizeof(ph));
+                            if (ph.kind == CH_CELL_OBJECT && ph.extra == vm->boundFnShape && ph.aux > CH_BOUND_SLOT_ARGS) {
+                                uint32_t sv[3];
+                                memcpy(sv, cage + propsOff + sizeof(ChObjectCell), sizeof(sv));
+                                const uint64_t target = ch_unpack_sv(cage, sv[CH_BOUND_SLOT_TARGET]);
+                                const uint32_t fnId = ch_aot_ready_closure_fn(vm, target, CH_FLAG_CLASS_CTOR);
+                                if (fnId != UINT32_MAX) {
+                                    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+                                    if (fp + 1 < vm->frameEnd && base < vm->regEnd) {
+                                        const size_t room = (size_t)(vm->regEnd - base);
+                                        const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
+                                        uint32_t nb = 0;
+                                        if (ch_interp_list_elems(vm, ch_unpack_sv(cage, sv[CH_BOUND_SLOT_ARGS]), base, cap, &nb) &&
+                                            argc <= cap - nb) {
+                                            const uint32_t totalN = nb + argc;
+                                            const uint32_t numRegs = vm->funcs[fnId].numRegs;
+                                            const uint32_t extra = totalN > numRegs ? totalN : 0u;
+                                            if (base + extra + numRegs <= vm->regEnd) {
+                                                for (uint32_t i = 0; i < argc; i++) base[nb + i] = args[i];
+                                                return ch_interp_call_closure_nested(
+                                                    vm, ch_as_ptr(target), fnId,
+                                                    ch_unpack_sv(cage, sv[CH_BOUND_SLOT_THIS]),
+                                                    base, totalN, outRet
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (((hdr.aux >= CH_NATIVE_FAST_ARRAY_FOR_EACH && hdr.aux <= CH_NATIVE_FAST_ARRAY_FIND_INDEX) ||
+                                hdr.aux == CH_NATIVE_FAST_ARRAY_REDUCE) && fp != NULL) {
+                        const int32_t st = ch_interp_array_iter(vm, fp, NULL, hdr.aux, thisVal, args, argc, outRet);
+                        if (st != CH_DISPATCH_FALLBACK) return st;
+                    } else if ((hdr.aux == CH_NATIVE_FAST_FN_APPLY || hdr.aux == CH_NATIVE_FAST_FN_CALL || hdr.aux == CH_NATIVE_FAST_REFLECT_APPLY) &&
+                               fp != NULL && vm->hasFuelLimit == 0 && vm->hostCallDepth < vm->hostCallDepthMax && vm->aotDepth < CH_AOT_MAX_DEPTH) {
+                        uint64_t target, thisArg, list;
+                        const uint64_t *raw;
+                        uint32_t rawN;
+                        if (ch_interp_apply_parts(hdr.aux, thisVal, args, argc, &target, &thisArg, &list, &raw, &rawN)) {
+                            const uint32_t fnId = ch_aot_ready_closure_fn(vm, target, CH_FLAG_CLASS_CTOR);
+                            if (fnId != UINT32_MAX) {
+                                uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+                                if (fp + 1 < vm->frameEnd && base < vm->regEnd) {
+                                    const size_t room = (size_t)(vm->regEnd - base);
+                                    const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
+                                    const uint32_t numRegs = vm->funcs[fnId].numRegs;
+                                    if (raw != NULL) {
+                                        const uint32_t extra = rawN > numRegs ? rawN : 0u;
+                                        if (rawN <= cap && base + extra + numRegs <= vm->regEnd) {
+                                            return ch_interp_call_closure_nested(vm, ch_as_ptr(target), fnId, thisArg, raw, rawN, outRet);
+                                        }
+                                    } else {
+                                        uint32_t n = 0;
+                                        if (ch_interp_list_elems(vm, list, base, cap, &n)) {
+                                            const uint32_t extra = n > numRegs ? n : 0u;
+                                            if (base + extra + numRegs <= vm->regEnd) {
+                                                return ch_interp_call_closure_nested(vm, ch_as_ptr(target), fnId, thisArg, base, n, outRet);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, outRet)) {
+                        return CH_DISPATCH_OK;
+                    }
+                    if (argc == 1u && hdr.extra == vm->arrayPushNativeId &&
+                        ch_try_array_push_1_fast(vm, vm->cageBase, callee, thisVal, args[0], outRet)) {
+                        return CH_DISPATCH_OK;
+                    }
+                } else if (vm->jsiHostCallFast != NULL && hdr.extra < vm->jsiHostFnCount) {
+                    void *ctx = vm->jsiHostFnCtxs[hdr.extra];
+                    if (ctx != NULL) {
+                        return vm->jsiHostCallFast(vm, ctx, thisVal, args, argc, outRet);
+                    }
+                }
+            }
+        }
+    }
+    return vm->ops.callNative(vm, callee, thisVal, args, argc, outRet);
+}
+
+static int32_t chamois_aot_construct_c(ChVmState *vm, ChCallFrame *fp, uint64_t callee, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
+    if (fp != NULL && ch_is_closure(callee) && vm->hasFuelLimit == 0 && vm->gcStress == 0 &&
+        vm->aotDepth < CH_AOT_MAX_DEPTH && vm->hostCallDepth < vm->hostCallDepthMax) {
+        const uint32_t clOff = ch_as_ptr(callee);
+        if (clOff != 0) {
+            uint8_t *cage = vm->cageBase;
+            ChClosureCell cl;
+            memcpy(&cl, cage + clOff, sizeof(cl));
+            if ((cl.header.flags & CH_FLAG_NON_CTOR) == 0 && cl.env != 0 &&
+                (cl.header.extra & CH_UNMAT_FN_BIT) == 0 && cl.header.extra < vm->numFuncs) {
+                const uint32_t calleeFnId = cl.header.extra;
+                const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+                if (cfm->pad1 == (uint16_t)vm->padFast && (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) == 0) {
+                    const uint32_t calleeRegs = cfm->numRegs;
+                    const uint32_t extra = argc > calleeRegs ? argc : 0u;
+                    ChCallFrame *nxt = fp + 1;
+                    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+                    uint64_t *newRegs = base + extra;
+                    if (nxt < vm->frameEnd && newRegs + calleeRegs <= vm->regEnd) {
+                        const uint32_t cap = ch_ctor_inline_cap(cfm);
+                        const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
+                        const uint32_t objOff = vm->nurseryPtr;
+                        if (objOff + objSize <= vm->nurseryEnd) {
+                            vm->nurseryPtr = objOff + objSize;
+                            ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, cl.env };
+                            memcpy(cage + objOff, &oc, sizeof(oc));
+                            ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), cap);
+                            for (uint32_t i = 0; i < extra; i++) base[i] = args[i];
+                            const uint32_t copyCount = argc < calleeRegs ? argc : calleeRegs;
+                            for (uint32_t i = 0; i < copyCount; i++) newRegs[i] = args[i];
+                            ch_fill_undefined_regs(newRegs + copyCount, calleeRegs - copyCount);
+                            nxt->savedIp = NULL;
+                            nxt->savedRegs = NULL;
+                            nxt->savedIcs = NULL;
+                            nxt->regs = newRegs;
+                            nxt->argPtr = extra != 0 ? base : (args != NULL ? args : newRegs);
+                            nxt->fnId = calleeFnId;
+                            nxt->closure = clOff;
+                            nxt->thisVal = CH_PTAG_OBJECT | (uint64_t)objOff;
+                            nxt->newTarget = callee;
+                            nxt->argc = (uint16_t)argc;
+                            nxt->dstReg = 0;
+                            nxt->tryDepth = 0;
+                            vm->fp = nxt;
+                            uint64_t ret = CH_ETAG_UNDEFINED;
+                            int32_t st;
+                            const ChAotFn aotFn = cfm->aotFn;
+                            if (aotFn != NULL) {
+                                vm->aotDepth++;
+                                st = aotFn(vm, nxt, &ret);
+                                vm->aotDepth--;
+                            } else {
+                                vm->hostCallDepth++;
+                                st = chamois_dispatch_run(vm, nxt, &ret);
+                                vm->hostCallDepth--;
+                            }
+                            const uint64_t instVal = nxt->thisVal;
+                            vm->fp = fp;
+                            if (st != CH_DISPATCH_OK) return st;
+                            *outRet = (ch_is_object(ret) || ch_is_closure(ret)) ? ret : instVal;
+                            return CH_DISPATCH_OK;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return vm->ops.construct(vm, callee, args, argc, outRet);
+}
+
+static int32_t chamois_aot_get_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal) {
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t globalAtom = (fp != NULL && fp->fnId < vm->numFuncs && atomId < vm->funcs[fp->fnId].atomMapCount)
+        ? vm->funcs[fp->fnId].atomMap[atomId] : atomId;
+    if (ch_is_object(obj) && vm->jsiHostObjGetFast != NULL) {
+        const uint32_t off = ch_as_ptr(obj);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_JSI_HOST_OBJ && hdr.extra < vm->jsiHostObjCount) {
+                void *ctx = vm->jsiHostObjCtxs[hdr.extra];
+                if (ctx != NULL) {
+                    uint64_t roots[1] = { obj };
+                    ChRootBlock block = { vm->cRootChain, roots, 1u, 0 };
+                    vm->cRootChain = &block;
+                    int32_t st = vm->jsiHostObjGetFast(vm, ctx, globalAtom, outVal);
+                    if (st == CH_DISPATCH_OK && *outVal == CH_ETAG_UNDEFINED && ch_is_object(roots[0])) {
+                        ChJsiHostObjectCell hoc;
+                        memcpy(&hoc, vm->cageBase + ch_as_ptr(roots[0]), sizeof(hoc));
+                        if (hoc.proto != 0) {
+                            st = vm->ops.getProtoProp(vm, roots[0], hoc.proto, atomId, outVal);
+                        }
+                    }
+                    vm->cRootChain = block.prev;
+                    return st;
+                }
+            }
+        }
+    }
+    if (ic != NULL && ch_interp_get_prim_method(vm, cage, vm->picEpoch, obj, ic, outVal)) {
+        return CH_DISPATCH_OK;
+    }
+    const int mhit = ch_mega_get_fast(vm, cage, obj, globalAtom, outVal, ic);
+    if (mhit == 1) {
+        return CH_DISPATCH_OK;
+    }
+    if (mhit == 3) {
+        return chamois_aot_call_native_c(vm, fp, *outVal, obj, NULL, 0, outVal);
+    }
+    if (ch_interp_absent_cache_hit(vm, cage, obj, globalAtom)) {
+        *outVal = CH_ETAG_UNDEFINED;
+        return CH_DISPATCH_OK;
+    }
+    return vm->ops.getProp(vm, obj, atomId, ic, outVal);
+}
+
+static int32_t chamois_aot_set_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t rawAtom, uint64_t val, ChPic4 *ic) {
+    const uint32_t localAtom = rawAtom & 0x7fffffffu;
+    const int isDefine = (rawAtom & 0x80000000u) != 0;
+    const uint32_t globalAtom = (fp != NULL && fp->fnId < vm->numFuncs && localAtom < vm->funcs[fp->fnId].atomMapCount)
+        ? vm->funcs[fp->fnId].atomMap[localAtom] : localAtom;
+    if (ch_is_object(obj) && vm->jsiHostObjSetFast != NULL) {
+        const uint32_t off = ch_as_ptr(obj);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_JSI_HOST_OBJ && hdr.extra < vm->jsiHostObjCount) {
+                void *ctx = vm->jsiHostObjCtxs[hdr.extra];
+                if (ctx != NULL) {
+                    return vm->jsiHostObjSetFast(vm, ctx, globalAtom, val);
+                }
+            }
+        }
+    }
+    if (ch_mega_set_fast(vm, obj, globalAtom, val, isDefine, ic)) {
+        return CH_DISPATCH_OK;
+    }
+    return vm->ops.setProp(vm, obj, rawAtom, val, ic);
+}
+
+static int32_t chamois_aot_set_elem_slow_c(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint64_t key, uint64_t val) {
+    (void)fp;
+    if (ch_interp_set_elem_append(vm, obj, key, val)) {
+        return CH_DISPATCH_OK;
+    }
+    return vm->ops.setElem(vm, obj, key, val);
+}
+
+static int32_t chamois_aot_new_arguments_c(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal) {
+    if (restStart == 0xffffu && fp != NULL && ch_interp_new_arguments(vm, fp, outVal)) {
+        return CH_DISPATCH_OK;
+    }
+    return vm->ops.newArguments(vm, fp, restStart, outVal);
+}
+
+void chamois_init_aot_helpers(ChVmState *vm) {
+    vm->aotCallNative = chamois_aot_call_native_c;
+    vm->aotConstruct = chamois_aot_construct_c;
+    vm->aotGetPropSlow = chamois_aot_get_prop_slow_c;
+    vm->aotSetPropSlow = chamois_aot_set_prop_slow_c;
+    vm->aotSetElemSlow = chamois_aot_set_elem_slow_c;
+    vm->aotNewArguments = chamois_aot_new_arguments_c;
 }

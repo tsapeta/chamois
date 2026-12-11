@@ -37,6 +37,16 @@ public enum AOTEmitter {
             for i in 0..<nf {
                 compiled[i] = i < mask.count ? mask[i] : false
             }
+        } else if nf > 32 {
+            // Skip giant functions (such as huge top-level bundle initializers or giant
+            // unrolled data builders) so they execute in the C interpreter without
+            // bloating the generated C11 translation unit or stalling Clang compile times.
+            for i in 0..<nf {
+                let fn = module.functions[i]
+                if fn.code.count > 3000 || (fn.code.count > 800 && !Self.functionHasBackwardJump(fn)) {
+                    compiled[i] = false
+                }
+            }
         }
 
         // Analyze numeric fast-leaf functions, speculative inline leaves, and sunk object-mapper loops
@@ -113,9 +123,34 @@ public enum AOTEmitter {
         return out
     }
 
+    private static func functionHasBackwardJump(_ fn: FunctionBytecode) -> Bool {
+        var pc = 0
+        while pc < fn.code.count {
+            let w = fn.code[pc]
+            let op = w & 0xff
+            if op == UInt32(CH_OP_JMP.rawValue) ||
+               op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+               op == UInt32(CH_OP_JMP_TRUE.rawValue) {
+                let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
+                if sbx < 0 { return true }
+            }
+            if op == UInt32(CH_OP_GET_PROP.rawValue) ||
+               op == UInt32(CH_OP_SET_PROP.rawValue) ||
+               op == UInt32(CH_OP_CALL_METHOD.rawValue) ||
+               op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
+               op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
+                pc += 1
+            }
+            pc += 1
+        }
+        return false
+    }
+
     private static func emitFunction(_ fn: FunctionBytecode, fnId: Int, module: BytecodeModule, prefix: String, leafSpec: NumericLeafSpec?, inlineLeaves: [InlineLeafSpec], sunkLoops: [SunkObjLoopSpec], into out: inout String) {
         let nregs = Int(fn.numRegs)
-        let useScalarRegs = (nregs <= 24 && fn.code.count <= 450)
+        let useScalarRegs = (module.functions.count <= 64)
+            ? (nregs <= 24 && fn.code.count <= 450)
+            : (nregs <= 20 && fn.code.count <= 220)
         var needsTdzThrowLabel = false
         out += "/* JS function '\(fn.name)' (id=\(fnId), regs=\(nregs), params=\(fn.numParams)) */\n"
         out += "static int32_t \(prefix)_fn_\(fnId)(ChVmState * __restrict vm, ChCallFrame * __restrict fp, uint64_t * __restrict outRet) {\n"
@@ -427,11 +462,16 @@ public enum AOTEmitter {
                 out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
                 out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(fastOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 out += "    } else {\n"
-                emitSpill()
-                out += "        int32_t _cr = ch_slow_abstract_eq(vm, r\(b), r\(c));\n"
-                emitReload()
-                out += "        if (__builtin_expect(_cr < 0, 0)) { goto L_unwind_throw; }\n"
-                out += "        r\(a) = _cr ? \(tVal) : \(fVal);\n"
+                out += "        int _eq = ch_loose_eq_fast(cage, r\(b), r\(c));\n"
+                out += "        if (__builtin_expect(_eq >= 0, 1)) {\n"
+                out += "            r\(a) = _eq ? \(tVal) : \(fVal);\n"
+                out += "        } else {\n"
+                emitSpill("            ")
+                out += "            int32_t _cr = ch_slow_abstract_eq(vm, r\(b), r\(c));\n"
+                emitReload("            ")
+                out += "            if (__builtin_expect(_cr < 0, 0)) { goto L_unwind_throw; }\n"
+                out += "            r\(a) = _cr ? \(tVal) : \(fVal);\n"
+                out += "        }\n"
                 out += "    }\n"
 
             case UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
@@ -808,11 +848,14 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_INSTANCEOF.rawValue):
                 out += "    {\n"
-                emitSpill()
-                out += "        int32_t _io = ch_slow_instance_of(vm, r\(b), r\(c));\n"
-                emitReload()
+                out += "        int _io = ch_instanceof_fast(vm, cage, r\(b), r\(c));\n"
                 out += "        if (__builtin_expect(_io < 0, 0)) {\n"
-                emitCheckStatus("CH_DISPATCH_THROW", indent: "            ")
+                emitSpill("            ")
+                out += "            _io = ch_slow_instance_of(vm, r\(b), r\(c));\n"
+                emitReload("            ")
+                out += "            if (__builtin_expect(_io < 0, 0)) {\n"
+                emitCheckStatus("CH_DISPATCH_THROW", indent: "                ")
+                out += "            }\n"
                 out += "        }\n"
                 out += "        r\(a) = _io ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 out += "    }\n"
@@ -973,7 +1016,7 @@ public enum AOTEmitter {
             out += "        uint64_t _thisVal = r\(calleeReg);\n"
             out += "        uint64_t _callee = CH_ETAG_UNDEFINED;\n"
             out += "        uint32_t _accFn = 0;\n"
-            out += "        int _hit = ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _thisVal, &ics[\(ic)], &_callee, &_accFn);\n"
+            out += "        int _hit = ch_pic_get_method_fast(vm, cage, vm->picEpoch, _thisVal, &ics[\(ic)], &_callee, &_accFn);\n"
             out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
             out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "            ")
             out += "            int32_t _st0 = (_hit == 3)\n"
