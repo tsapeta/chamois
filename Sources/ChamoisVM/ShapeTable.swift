@@ -875,4 +875,18 @@ public final class ShapeTable {
         }
         return result
     }
+
+    /// True if any own property on `shapeId` is a canonical array index (`0 <= idx < 2^32 - 1`).
+    public func shapeHasArrayIndexKey(_ shapeId: UInt32, atoms: AtomTable) -> Bool {
+        let s = shapes[Int(shapeId)]
+        let count = Int(s.tableCount)
+        if count == 0 { return false }
+        let t = tables[Int(s.table)]
+        for i in 0..<count {
+            if atoms.parseCanonicalArrayIndex(t.entries[i].atom) != nil {
+                return true
+            }
+        }
+        return false
+    }
 }

@@ -1166,8 +1166,12 @@ public final class JSVM: GCRootVisitor {
             self.shapes.watchedAtomFlag = (UnsafeMutableRawPointer(self.statePtr) + MemoryLayout<ChVmState>.offset(of: \ChVmState.hasInstanceDefined)!)
                 .assumingMemoryBound(to: UInt32.self)
             if !self.arrayProto.isNull && !self.objectProto.isNull {
-                self.statePtr.pointee.pristineArrayProtoShape = self.heap.rawPtr(self.arrayProto).load(as: ChCellHeader.self).extra
-                self.statePtr.pointee.pristineObjectProtoShape = self.heap.rawPtr(self.objectProto).load(as: ChCellHeader.self).extra
+                let initApShape = self.heap.rawPtr(self.arrayProto).load(as: ChCellHeader.self).extra
+                let initOpShape = self.heap.rawPtr(self.objectProto).load(as: ChCellHeader.self).extra
+                self.statePtr.pointee.pristineArrayProtoShape = initApShape
+                self.statePtr.pointee.pristineObjectProtoShape = initOpShape
+                self.statePtr.pointee.safeArrayProtoShape = initApShape
+                self.statePtr.pointee.safeObjectProtoShape = initOpShape
                 let apHdr = self.heap.rawPtr(self.arrayProto).load(as: ChCellHeader.self)
                 self.statePtr.pointee.pristineArrayProtoIterSlot = UInt32.max
                 if let iterSlot = self.shapes.lookupSlot(shapeId: apHdr.extra, atomId: self.internAtom(JSVM.symIterator)) {

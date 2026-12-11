@@ -1501,6 +1501,33 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         if (argc < 1u || args[0] == CH_ETAG_UNDEFINED || args[0] == CH_ETAG_NULL) return 0;
         *out = args[0];
         return 1;
+    case CH_NATIVE_FAST_TO_PROP_KEY: {
+        const uint64_t v = argc >= 1u ? args[0] : CH_ETAG_UNDEFINED;
+        if (ch_is_string(v)) {
+            *out = v;
+            return 1;
+        }
+        if (ch_is_number(v)) {
+            const double d = ch_u64_to_f64(v);
+            if (d >= 0.0 && d <= 4294967294.0 && trunc(d) == d) {
+                *out = v;
+                return 1;
+            }
+            return 0;
+        }
+        if (ch_is_cell(v)) {
+            const uint32_t off = ch_as_ptr(v);
+            if (off != 0) {
+                ChCellHeader h;
+                memcpy(&h, cage + off, sizeof(h));
+                if (h.kind == CH_CELL_SYMBOL) {
+                    *out = v;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
     case CH_NATIVE_FAST_MATH_FLOOR:
     case CH_NATIVE_FAST_MATH_CEIL:
     case CH_NATIVE_FAST_MATH_TRUNC:
@@ -2118,8 +2145,8 @@ static __attribute__((noinline)) int ch_interp_set_elem_append(ChVmState *vm, ui
     ChObjectCell ap, op;
     memcpy(&ap, cage + vm->arrayProto, sizeof(ap));
     memcpy(&op, cage + vm->objectProto, sizeof(op));
-    if (ap.header.extra != vm->pristineArrayProtoShape || ap.proto != vm->objectProto ||
-        op.header.extra != vm->pristineObjectProtoShape || op.proto != 0) {
+    if (ap.header.extra != vm->safeArrayProtoShape || ap.proto != vm->objectProto ||
+        op.header.extra != vm->safeObjectProtoShape || op.proto != 0) {
         return 0;
     }
     uint32_t slen;
@@ -3169,6 +3196,8 @@ enum {
     CH_XOP_KI_LE_JF,
     CH_XOP_KI_GT_JF,
     CH_XOP_KI_GE_JF,
+    CH_XOP_KI_EQ_JF,
+    CH_XOP_KI_NEQ_JF,
     CH_XOP_KI_STRICT_EQ_JF,
     CH_XOP_KI_STRICT_NEQ_JF,
     /* LOAD_CONST k + compare against k + JMP_FALSE (loop bounds above the int16 range). */
@@ -3176,6 +3205,8 @@ enum {
     CH_XOP_KC_LE_JF,
     CH_XOP_KC_GT_JF,
     CH_XOP_KC_GE_JF,
+    CH_XOP_KC_EQ_JF,
+    CH_XOP_KC_NEQ_JF,
     CH_XOP_KC_STRICT_EQ_JF,
     CH_XOP_KC_STRICT_NEQ_JF,
     /* INC_REG + JMP back to a loop header, with the header's bound check done in the same handler
@@ -3233,6 +3264,9 @@ enum {
     /* LOAD_IMM t, k; STRICT_EQ or STRICT_NEQ c, x, t (or c, t, x); JMP_FALSE or JMP_TRUE c
      * (`x !== null`, `null === x`). */
     CH_XOP_IMM_STRICT_JMP,
+    /* LOAD_IMM t, 0/1 (undefined/null); EQ or NEQ c, x, t (or c, t, x); JMP_FALSE or JMP_TRUE c
+     * (`x == null`, `x != null`, `x == undefined`, `x != undefined`). */
+    CH_XOP_IMM_NULLISH_JMP,
     /* LOAD_IMM or MOVE + RET (`return null`, `return x`). */
     CH_XOP_IMM_RET,
     CH_XOP_MOVE_RET,
@@ -3941,12 +3975,16 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_KI_LE_JF] = &&L_x_ki_le_jf,
         [CH_XOP_KI_GT_JF] = &&L_x_ki_gt_jf,
         [CH_XOP_KI_GE_JF] = &&L_x_ki_ge_jf,
+        [CH_XOP_KI_EQ_JF] = &&L_x_ki_eq_jf,
+        [CH_XOP_KI_NEQ_JF] = &&L_x_ki_neq_jf,
         [CH_XOP_KI_STRICT_EQ_JF] = &&L_x_ki_strict_eq_jf,
         [CH_XOP_KI_STRICT_NEQ_JF] = &&L_x_ki_strict_neq_jf,
         [CH_XOP_KC_LT_JF] = &&L_x_kc_lt_jf,
         [CH_XOP_KC_LE_JF] = &&L_x_kc_le_jf,
         [CH_XOP_KC_GT_JF] = &&L_x_kc_gt_jf,
         [CH_XOP_KC_GE_JF] = &&L_x_kc_ge_jf,
+        [CH_XOP_KC_EQ_JF] = &&L_x_kc_eq_jf,
+        [CH_XOP_KC_NEQ_JF] = &&L_x_kc_neq_jf,
         [CH_XOP_KC_STRICT_EQ_JF] = &&L_x_kc_strict_eq_jf,
         [CH_XOP_KC_STRICT_NEQ_JF] = &&L_x_kc_strict_neq_jf,
         [CH_XOP_KI_SET_PROP] = &&L_x_ki_set_prop,
@@ -3973,6 +4011,7 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_UPVAL_LOAD_CELL] = &&L_x_upval_load_cell,
         [CH_XOP_UPVAL_STORE_CELL] = &&L_x_upval_store_cell,
         [CH_XOP_IMM_STRICT_JMP] = &&L_x_imm_strict_jmp,
+        [CH_XOP_IMM_NULLISH_JMP] = &&L_x_imm_nullish_jmp,
         [CH_XOP_IMM_RET] = &&L_x_imm_ret,
         [CH_XOP_MOVE_RET] = &&L_x_move_ret,
         [CH_XOP_MOVE2] = &&L_x_move2,
@@ -5821,16 +5860,49 @@ CH_FUSED_CMP_JUMP(L_x_lt_jf, L_lt, <, 0)
 CH_FUSED_CMP_JUMP(L_x_le_jf, L_le, <=, 0)
 CH_FUSED_CMP_JUMP(L_x_gt_jf, L_gt, >, 0)
 CH_FUSED_CMP_JUMP(L_x_ge_jf, L_ge, >=, 0)
-CH_FUSED_CMP_JUMP(L_x_eq_jf, L_eq, ==, 0)
-CH_FUSED_CMP_JUMP(L_x_neq_jf, L_neq, !=, 0)
 
 CH_FUSED_CMP_JUMP(L_x_lt_jt, L_lt, <, 1)
 CH_FUSED_CMP_JUMP(L_x_le_jt, L_le, <=, 1)
 CH_FUSED_CMP_JUMP(L_x_gt_jt, L_gt, >, 1)
 CH_FUSED_CMP_JUMP(L_x_ge_jt, L_ge, >=, 1)
-CH_FUSED_CMP_JUMP(L_x_eq_jt, L_eq, ==, 1)
-CH_FUSED_CMP_JUMP(L_x_neq_jt, L_neq, !=, 1)
 #undef CH_FUSED_CMP_JUMP
+
+/* EQ / NEQ + conditional jump: handles numbers, same-type objects/closures, and nullish
+ * comparisons inline (avoiding out-of-line ch_loose_eq_fast on `a == b` and `x == null`). */
+#define CH_FUSED_LOOSE_EQ_JUMP(LABEL, CANON, NEGATE, JUMP_WHEN) \
+LABEL: { \
+    const uint64_t lb = regs[B_OF(w)]; \
+    const uint64_t rb = regs[C_OF(w)]; \
+    int eq; \
+    if (ch_is_number(lb) && ch_is_number(rb)) { \
+        eq = (ch_u64_to_f64(lb) == ch_u64_to_f64(rb)); \
+    } else if ((ch_is_object(lb) || ch_is_closure(lb)) && (ch_is_object(rb) || ch_is_closure(rb))) { \
+        eq = (lb == rb); \
+    } else if (lb == CH_ETAG_NULL || lb == CH_ETAG_UNDEFINED) { \
+        eq = (rb == CH_ETAG_NULL || rb == CH_ETAG_UNDEFINED); \
+    } else if (rb == CH_ETAG_NULL || rb == CH_ETAG_UNDEFINED) { \
+        eq = 0; \
+    } else { \
+        goto CANON; \
+    } \
+    const int cond = eq != (NEGATE); \
+    regs[A_OF(w)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
+    if (cond == (JUMP_WHEN)) { \
+        const int16_t off = SBX_OF(ip[0]); \
+        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) { \
+            DISPATCH(); \
+        } \
+        ip += off; \
+    } \
+    ip++; \
+    DISPATCH(); \
+}
+
+CH_FUSED_LOOSE_EQ_JUMP(L_x_eq_jf, L_eq, 0, 0)
+CH_FUSED_LOOSE_EQ_JUMP(L_x_neq_jf, L_neq, 1, 0)
+CH_FUSED_LOOSE_EQ_JUMP(L_x_eq_jt, L_eq, 0, 1)
+CH_FUSED_LOOSE_EQ_JUMP(L_x_neq_jt, L_neq, 1, 1)
+#undef CH_FUSED_LOOSE_EQ_JUMP
 
 /* STRICT_EQ / STRICT_NEQ + conditional jump. ch_interp_strict_eq answers every case with no call,
  * so only a taken backward jump under a fuel limit goes to the canonical jump (for the fuel). */
@@ -5958,6 +6030,28 @@ L_x_imm_strict_jmp: {
     const uint32_t w3 = ip[1];
     const uint32_t xr = B_OF(w2) == A_OF(w) ? C_OF(w2) : B_OF(w2);
     const int cond = (regs[xr] == kv) != (OP_OF(w2) == CH_OP_STRICT_NEQ);
+    regs[A_OF(w2)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    if (cond == (OP_OF(w3) == CH_OP_JMP_TRUE)) {
+        const int16_t off = SBX_OF(w3);
+        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
+            ip++;
+            DISPATCH();
+        }
+        ip += off;
+    }
+    ip += 2;
+    DISPATCH();
+}
+
+L_x_imm_nullish_jmp: {
+    const uint64_t kv = ch_interp_imm_value(B_OF(w));
+    regs[A_OF(w)] = kv;
+    const uint32_t w2 = ip[0];
+    const uint32_t w3 = ip[1];
+    const uint32_t xr = B_OF(w2) == A_OF(w) ? C_OF(w2) : B_OF(w2);
+    const uint64_t xv = regs[xr];
+    const int isNullish = (xv == CH_ETAG_NULL || xv == CH_ETAG_UNDEFINED);
+    const int cond = isNullish != (OP_OF(w2) == CH_OP_NEQ);
     regs[A_OF(w2)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE;
     if (cond == (OP_OF(w3) == CH_OP_JMP_TRUE)) {
         const int16_t off = SBX_OF(w3);
@@ -6175,12 +6269,16 @@ CH_FUSED_K_CMP_JF(L_x_ki_lt_jf, CH_K_INT, <)
 CH_FUSED_K_CMP_JF(L_x_ki_le_jf, CH_K_INT, <=)
 CH_FUSED_K_CMP_JF(L_x_ki_gt_jf, CH_K_INT, >)
 CH_FUSED_K_CMP_JF(L_x_ki_ge_jf, CH_K_INT, >=)
+CH_FUSED_K_CMP_JF(L_x_ki_eq_jf, CH_K_INT, ==)
+CH_FUSED_K_CMP_JF(L_x_ki_neq_jf, CH_K_INT, !=)
 CH_FUSED_K_CMP_JF(L_x_ki_strict_eq_jf, CH_K_INT, ==)
 CH_FUSED_K_CMP_JF(L_x_ki_strict_neq_jf, CH_K_INT, !=)
 CH_FUSED_K_CMP_JF(L_x_kc_lt_jf, CH_K_CONST, <)
 CH_FUSED_K_CMP_JF(L_x_kc_le_jf, CH_K_CONST, <=)
 CH_FUSED_K_CMP_JF(L_x_kc_gt_jf, CH_K_CONST, >)
 CH_FUSED_K_CMP_JF(L_x_kc_ge_jf, CH_K_CONST, >=)
+CH_FUSED_K_CMP_JF(L_x_kc_eq_jf, CH_K_CONST, ==)
+CH_FUSED_K_CMP_JF(L_x_kc_neq_jf, CH_K_CONST, !=)
 CH_FUSED_K_CMP_JF(L_x_kc_strict_eq_jf, CH_K_CONST, ==)
 CH_FUSED_K_CMP_JF(L_x_kc_strict_neq_jf, CH_K_CONST, !=)
 #undef CH_FUSED_K_ARITH
@@ -6932,12 +7030,14 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
                     case CH_OP_LE:
                     case CH_OP_GT:
                     case CH_OP_GE:
+                    case CH_OP_EQ:
+                    case CH_OP_NEQ:
                     case CH_OP_STRICT_EQ:
                     case CH_OP_STRICT_NEQ: {
                         const uint32_t pc3 = pc2 + len2;
                         if (pc3 < codeLen && OP_OF(code[pc3]) == CH_OP_JMP_FALSE && A_OF(code[pc3]) == A_OF(w2)) {
-                            static const uint8_t kiCmp[] = { CH_XOP_KI_LT_JF, CH_XOP_KI_LE_JF, CH_XOP_KI_GT_JF, CH_XOP_KI_GE_JF, 0, 0, CH_XOP_KI_STRICT_EQ_JF, CH_XOP_KI_STRICT_NEQ_JF };
-                            static const uint8_t kcCmp[] = { CH_XOP_KC_LT_JF, CH_XOP_KC_LE_JF, CH_XOP_KC_GT_JF, CH_XOP_KC_GE_JF, 0, 0, CH_XOP_KC_STRICT_EQ_JF, CH_XOP_KC_STRICT_NEQ_JF };
+                            static const uint8_t kiCmp[] = { CH_XOP_KI_LT_JF, CH_XOP_KI_LE_JF, CH_XOP_KI_GT_JF, CH_XOP_KI_GE_JF, CH_XOP_KI_EQ_JF, CH_XOP_KI_NEQ_JF, CH_XOP_KI_STRICT_EQ_JF, CH_XOP_KI_STRICT_NEQ_JF };
+                            static const uint8_t kcCmp[] = { CH_XOP_KC_LT_JF, CH_XOP_KC_LE_JF, CH_XOP_KC_GT_JF, CH_XOP_KC_GE_JF, CH_XOP_KC_EQ_JF, CH_XOP_KC_NEQ_JF, CH_XOP_KC_STRICT_EQ_JF, CH_XOP_KC_STRICT_NEQ_JF };
                             fused = isInt ? kiCmp[op2 - CH_OP_LT] : kcCmp[op2 - CH_OP_LT];
                             fusedEnd = pc3 + 1;
                         } else if (isInt && op2 == CH_OP_STRICT_EQ && B_OF(w2) != k && pc3 < codeLen &&
@@ -7059,6 +7159,12 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
                        (OP_OF(code[pc2 + len2]) == CH_OP_JMP_FALSE || OP_OF(code[pc2 + len2]) == CH_OP_JMP_TRUE) &&
                        A_OF(code[pc2 + len2]) == A_OF(w2)) {
                 fused = CH_XOP_IMM_STRICT_JMP;
+                fusedEnd = pc2 + len2 + 1;
+            } else if (op1 == CH_OP_LOAD_IMM && B_OF(w1) <= 1u && (op2 == CH_OP_EQ || op2 == CH_OP_NEQ) &&
+                       (C_OF(w2) == A_OF(w1)) != (B_OF(w2) == A_OF(w1)) && pc2 + len2 < codeLen &&
+                       (OP_OF(code[pc2 + len2]) == CH_OP_JMP_FALSE || OP_OF(code[pc2 + len2]) == CH_OP_JMP_TRUE) &&
+                       A_OF(code[pc2 + len2]) == A_OF(w2)) {
+                fused = CH_XOP_IMM_NULLISH_JMP;
                 fusedEnd = pc2 + len2 + 1;
             } else if ((op1 == CH_OP_LOAD_IMM || op1 == CH_OP_MOVE) && op2 == CH_OP_RET) {
                 fused = op1 == CH_OP_LOAD_IMM ? CH_XOP_IMM_RET : CH_XOP_MOVE_RET;

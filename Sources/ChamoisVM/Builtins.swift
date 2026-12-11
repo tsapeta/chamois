@@ -1074,19 +1074,19 @@ extension JSVM {
         let arrayPushFn = try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
-            var argRoots: [Int] = []
-            for a in args { argRoots.append(vm.pushTempRoot(a)) }
+            let argCount = args.count
+            for a in args { _ = vm.pushTempRoot(a) }
             defer { vm.popTempRoots(to: mark) }
             if vm.isArrayValue(vm.tempRoot(at: mark)), let p0 = vm.tempRoot(at: mark).asPtr, !p0.isNull {
                 let ac0 = vm.heap.rawPtr(p0).load(as: ChArrayCell.self)
                 let fastOk = ac0.storage != 0
                     && ac0.proto == vm.arrayProto.raw
                     && (ac0.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) == 0
-                    && Int64(ac0.header.extra) + Int64(argRoots.count) <= 65_536
+                    && Int64(ac0.header.extra) + Int64(argCount) <= 65_536
                     && !vm.arrayProtoChainHasIndex(Int(ac0.header.extra))
                 if fastOk {
-                    for r in argRoots {
-                        try vm.arrayPush(arrayVal: vm.tempRoot(at: mark), element: vm.tempRoot(at: r))
+                    for i in 0..<argCount {
+                        try vm.arrayPush(arrayVal: vm.tempRoot(at: mark), element: vm.tempRoot(at: mark + 1 + i))
                     }
                     if let p = vm.tempRoot(at: mark).asPtr {
                         let hdr = vm.heap.rawPtr(p).load(as: ChCellHeader.self)
@@ -1096,11 +1096,11 @@ extension JSVM {
                 }
             }
             var len = try vm.getArrayLikeLength64Throwing(vm.tempRoot(at: mark))
-            if Double(len) + Double(argRoots.count) > 9_007_199_254_740_991.0 {
+            if Double(len) + Double(argCount) > 9_007_199_254_740_991.0 {
                 throw VMError.jsException("TypeError: Array length exceeds 2^53 - 1")
             }
-            for r in argRoots {
-                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(String(len)), value: vm.tempRoot(at: r), strict: true)
+            for i in 0..<argCount {
+                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(String(len)), value: vm.tempRoot(at: mark + 1 + i), strict: true)
                 len += 1
             }
             try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("length"), value: .number(Double(len)), strict: true)
@@ -1110,7 +1110,7 @@ extension JSVM {
         if statePtr.pointee.arrayPushNativeId == 0, let p = arrayPushFn.asPtr, !p.isNull {
             statePtr.pointee.arrayPushNativeId = heap.rawPtr(p).load(as: ChCellHeader.self).extra
         }
-        try defineBuiltin(arrProtoVal, name: "pop", value: try registerNativeFunction({ vm, thisVal, _ in
+        let arrayPopFn = try registerNativeFunction({ vm, thisVal, _ in
             let obj = try vm.toObjectThrowing(thisVal)
             if obj.isObject, let ptr = obj.asPtr, !ptr.isNull {
                 let ac = vm.heap.rawPtr(ptr).assumingMemoryBound(to: ChArrayCell.self)
@@ -1151,8 +1151,9 @@ extension JSVM {
             try vm.deletePropertyOrThrow(vm.tempRoot(at: mark), key: keyStr)
             try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("length"), value: .number(Double(idx)), strict: true)
             return vm.tempRoot(at: elIdx)
-        }, name: "pop", length: 0), attrs: .builtinMethod)
-        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("pop")), CH_NATIVE_FAST_ARRAY_POP)
+        }, name: "pop", length: 0)
+        setNativeFastKind(arrayPopFn, CH_NATIVE_FAST_ARRAY_POP)
+        try defineBuiltin(arrProtoVal, name: "pop", value: arrayPopFn, attrs: .builtinMethod)
         try defineBuiltin(arrProtoVal, name: "map", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
@@ -3383,6 +3384,7 @@ extension JSVM {
             let s = try vm.toJSString(prim)
             return try vm.allocString(s)
         })
+        setNativeFastKind(getGlobal("__ch_to_prop_key"), CH_NATIVE_FAST_TO_PROP_KEY)
         try setGlobal("__ch_class_extends", try registerNativeFunction { vm, _, args in
             guard args.count >= 3 else { return .undefined }
             let ctor = args[0]
@@ -4477,7 +4479,13 @@ extension JSVM {
         let ap = heap.rawPtr(arrayProto).load(as: ChObjectCell.self)
         let op = heap.rawPtr(objectProto).load(as: ChObjectCell.self)
         guard ap.proto == objectProto.raw && op.proto == 0 else { return true }
-        if ap.header.extra == statePtr.pointee.pristineArrayProtoShape && op.header.extra == statePtr.pointee.pristineObjectProtoShape {
+        if ap.header.extra == statePtr.pointee.safeArrayProtoShape && op.header.extra == statePtr.pointee.safeObjectProtoShape {
+            return false
+        }
+        if !shapes.shapeHasArrayIndexKey(ap.header.extra, atoms: atomTable) &&
+           !shapes.shapeHasArrayIndexKey(op.header.extra, atoms: atomTable) {
+            statePtr.pointee.safeArrayProtoShape = ap.header.extra
+            statePtr.pointee.safeObjectProtoShape = op.header.extra
             return false
         }
         let key = String(idx)

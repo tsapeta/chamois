@@ -438,6 +438,8 @@ typedef struct {
 #define CH_NATIVE_FAST_STR_INCLUDES      62u
 /* Generator.prototype.next on pre-shaped generator objects (ch_interp_gen_next in Dispatch.c). */
 #define CH_NATIVE_FAST_GEN_NEXT          63u
+/* Compiler __ch_to_prop_key helper for string, symbol, and canonical array-index number keys. */
+#define CH_NATIVE_FAST_TO_PROP_KEY       64u
 
 /* A Symbol.for cache entry: a string key of at most 16 bytes in ch_byval_pack_key form, and its
  * registered symbol (a raw JSValue; 0 = an empty entry). The symbol is a heap pointer, so every GC
@@ -1170,6 +1172,11 @@ struct ChVmState {
     uint32_t gcEpoch;
     uint32_t pristineArrayProtoShape;
     uint32_t pristineObjectProtoShape;
+    /* Shapes of Array.prototype and Object.prototype verified to contain zero canonical array-index
+     * properties. Starts equal to pristine*ProtoShape and updates lazily if non-index methods (e.g.
+     * Object.prototype.inheritsFrom) are added, keeping Array push/append/hole fast paths alive. */
+    uint32_t safeArrayProtoShape;
+    uint32_t safeObjectProtoShape;
     ChSlowOps ops;
     /* Host -> JS call nesting depth. JSVM.callLocked (Swift) and chamois_jsi_call_fast (C) share
      * this counter and its limit, so both entry paths enforce one recursion bound. */
@@ -1720,7 +1727,7 @@ static inline int ch_sv_is_nursery_ptr(uint32_t nurseryEnd, uint32_t sv) {
     return (uint32_t)(sv - 8u) < (uint32_t)(nurseryEnd - 8u) && ch_sv_is_ptr(sv);
 }
 
-static inline void ch_check_write_barrier(ChVmState *vm, uint32_t objOff, uint32_t sv) {
+static inline __attribute__((always_inline)) void ch_check_write_barrier(ChVmState *vm, uint32_t objOff, uint32_t sv) {
     uint32_t nurseryEnd = vm->nurseryEnd;
     if (__builtin_expect(objOff < nurseryEnd, 1)) return;
     if (__builtin_expect(!ch_sv_is_nursery_ptr(nurseryEnd, sv), 1)) return;
@@ -3819,9 +3826,9 @@ static inline int ch_try_array_append_fast(
     memcpy(&ap, cage + vm->arrayProto, sizeof(ap));
     memcpy(&op, cage + vm->objectProto, sizeof(op));
     if (__builtin_expect(
-            ap.header.extra != vm->pristineArrayProtoShape ||
+            ap.header.extra != vm->safeArrayProtoShape ||
             ap.proto != vm->objectProto ||
-            op.header.extra != vm->pristineObjectProtoShape ||
+            op.header.extra != vm->safeObjectProtoShape ||
             op.proto != 0, 0)) {
         return 0;
     }
