@@ -10541,4 +10541,76 @@ struct ChamoisTests {
         svm.heap.gcStress = true
         #expect(svm.readString(try svm.evaluate(script)) == expected)
     }
+
+    @Test("Multi-hop prototype PICs, prototype overflow slots, absent chains, and shadowing invalidation")
+    func multiHopPrototypePICsAndInvalidation() throws {
+        let script = """
+            function Base() {}
+            for (var i = 0; i < 20; i++) {
+                Base.prototype["m" + i] = (function (k) { return function () { return this.v + k; }; })(i);
+            }
+            Base.prototype.deep = function () { return this.v * 2; };
+
+            function Mid() {}
+            Mid.prototype = Object.create(Base.prototype);
+            Mid.prototype.constructor = Mid;
+
+            function SubA(v) { this.v = v; }
+            SubA.prototype = Object.create(Mid.prototype);
+            SubA.prototype.tag = function () { return "A:" + this.v; };
+
+            function SubB(v) { this.a = 1; this.v = v; }
+            SubB.prototype = Object.create(Mid.prototype);
+            SubB.prototype.tag = function () { return "B:" + this.v; };
+
+            // Force prototypes into old gen by triggering nursery churn
+            for (var g = 0; g < 6000; g++) { var tmp = { a: g, b: g + 1, c: g + 2 }; }
+
+            function callPoly(list) {
+                var s = 0;
+                for (var r = 0; r < 5; r++) {
+                    for (var i = 0; i < list.length; i++) {
+                        var o = list[i];
+                        s += o.deep();     // 2-hop inline (CH_PIC_PROTO_DEEP_INLINE)
+                        s += o.m18();      // 2-hop overflow (CH_PIC_PROTO_OVERFLOW)
+                        s += o.m0();       // 2-hop inline
+                        if (o.missingProp !== undefined) s += o.missingProp; // 3-hop absent
+                    }
+                }
+                return s;
+            }
+
+            var items = [new SubA(10), new SubB(20)];
+            var before = callPoly(items);
+
+            // Now shadow `deep`, `m18`, and `missingProp` on Mid.prototype (must invalidate PICs!)
+            Mid.prototype.deep = function () { return this.v * 3; };
+            Mid.prototype.m18 = function () { return this.v + 100; };
+            Mid.prototype.missingProp = 7;
+            var afterShadow = callPoly(items);
+
+            // Delete shadows and verify fallback back to Base.prototype + undefined
+            delete Mid.prototype.deep;
+            delete Mid.prototype.m18;
+            delete Mid.prototype.missingProp;
+            var afterDelete = callPoly(items);
+
+            before + "|" + afterShadow + "|" + afterDelete;
+            """
+        // before: per iter: SubA(10): 20+28+10=58, SubB(20): 40+38+20=98 -> 156 * 5 = 780
+        // afterShadow: SubA(10): 30+110+10+7=157, SubB(20): 60+120+20+7=207 -> 364 * 5 = 1820
+        // afterDelete: 780
+        let expected = "780|1820|780"
+
+        let ivm = JSVM()
+        #expect(ivm.readString(try ivm.evaluate(script)) == expected)
+
+        let avm = JSVM()
+        let aot = try avm.evaluateAOT(script, ubsan: true)
+        #expect(avm.readString(aot.result) == expected)
+
+        let svm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        svm.heap.gcStress = true
+        #expect(svm.readString(try svm.evaluate(script)) == expected)
+    }
 }

@@ -97,18 +97,30 @@ static inline __attribute__((always_inline)) int ch_interp_get_method_fast(const
     if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || e0->shapeId != hdr.extra, 0)) return 0;
     const uint32_t ke = e0->kindEpoch;
     uint32_t holder;
+    uint32_t slot = e0->slot;
     if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_PROTO_INLINE), 1)) {
         uint32_t objProto;
         memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
         if (__builtin_expect(objProto == 0 || objProto != e0->aux, 0)) return 0;
         holder = objProto;
+    } else if (ke == ((epoch << 8) | CH_PIC_PROTO_DEEP_INLINE)) {
+        uint32_t objProto;
+        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+        if (__builtin_expect(objProto == 0 || objProto != e0->aux, 0)) return 0;
+        uint32_t hops = slot >> 16;
+        slot &= 0xffffu;
+        holder = objProto;
+        do {
+            memcpy(&holder, cage + holder + offsetof(ChObjectCell, proto), 4);
+            if (__builtin_expect(holder == 0, 0)) return 0;
+        } while (--hops > 0);
     } else if (ke == ((epoch << 8) | CH_PIC_OWN_INLINE)) {
         holder = off;
     } else {
         return 0;
     }
     uint32_t sv;
-    memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+    memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
     if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_CLOSURE, 1)) {
         *outVal = CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
     } else {
@@ -289,7 +301,7 @@ static inline int ch_interp_absent_cache_hit(const ChVmState *vm, const uint8_t 
     }
     ChObjectCell po;
     memcpy(&po, cage + oc.proto, sizeof(po));
-    return po.header.kind == CH_CELL_OBJECT && po.header.extra == e->protoShape && po.proto == 0;
+    return po.header.kind == CH_CELL_OBJECT && po.header.extra == e->protoShape;
 }
 
 static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip);
@@ -483,7 +495,7 @@ static int ch_interp_object_assign(ChVmState *vm, uint64_t target, uint64_t src)
     if (shape != sc.header.extra || n == 0) return 0;
     memcpy(&tc, cage + tOff, sizeof(tc));
     if (tc.header.kind != CH_CELL_OBJECT || tc.header.extra != 0 || tc.overflow != 0 || tc.proto != vm->objectProto ||
-        (tc.header.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) != 0) {
+        (tc.header.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)) != 0) {
         return 0;
     }
     ChObjectCell op;
@@ -999,7 +1011,7 @@ static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, u
     }
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
-    if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE)) != 0) return 0;
+    if (hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)) != 0) return 0;
     /* A read-only property on an old-generation object can be on the prototype chain of an
      * add-property cache entry (CH_PIC_ADD_INLINE_PROTO): Swift defines it and changes picEpoch. */
     if ((attrs & CH_PROP_WRITABLE) == 0 && (hdr.flags & CH_FLAG_OLD_GEN) != 0) return 0;
@@ -2546,25 +2558,25 @@ static __attribute__((noinline)) int32_t ch_interp_call_method_lookup_slow(ChVmS
  * Returns: 1 = hit (*outVal set), 0 = not an own-inline hit (no outputs written). */
 static inline __attribute__((always_inline)) int ch_pic_get_prop_own4(const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal) {
     if (__builtin_expect(!ch_is_object(objVal), 0)) return 0;
-    uint32_t off = ch_as_ptr(objVal);
+    const uint32_t off = ch_as_ptr(objVal);
     if (__builtin_expect(off == 0, 0)) return 0;
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
     if (__builtin_expect(hdr.kind != CH_CELL_OBJECT, 0)) return 0;
-    /* Monomorphic hit on entry 0: one compare checks kind and epoch together, as in
-     * ch_pic_get_prop_fast. The loop below handles every other case, entry 0 included. */
+    const uint32_t shape = hdr.extra;
+    const uint32_t wantKE = (epoch << 8) | CH_PIC_OWN_INLINE;
     const ChPicEntry *e0 = &ic->entries[0];
-    if (__builtin_expect(e0->shapeId == hdr.extra && e0->kindEpoch == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
+    if (__builtin_expect(e0->shapeId == shape && e0->kindEpoch == wantKE, 1)) {
         uint32_t sv;
         memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
         *outVal = ch_unpack_sv_hot(cage, sv);
         return 1;
     }
-    for (int i = 0; i < 4; i++) {
+    for (int i = 1; i < 4; i++) {
         const ChPicEntry *e = &ic->entries[i];
-        uint32_t ke = e->kindEpoch;
-        uint32_t kind = ke & 0xffu;
-        if (__builtin_expect(e->shapeId == hdr.extra && (ke >> 8) == epoch, 1)) {
+        const uint32_t ke = e->kindEpoch;
+        const uint32_t kind = ke & 0xffu;
+        if (__builtin_expect(e->shapeId == shape && (ke >> 8) == epoch, 1)) {
             if (__builtin_expect(kind != CH_PIC_OWN_INLINE, 0)) return 0;
             uint32_t sv;
             memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
@@ -2801,7 +2813,7 @@ static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(uint8_t
         } else if (ke != ((epoch << 8) | CH_PIC_ADD_INLINE)) {
             return 0;
         }
-        if (slot >= hdr.aux || (hdr.flags & CH_FLAG_NON_EXTENSIBLE) != 0) return 0;
+        if (slot >= hdr.aux || (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)) != 0) return 0;
     }
     uint32_t sv;
     if (__builtin_expect(!ch_interp_pack_sv_noalloc(val, &sv), 0)) return 0;
@@ -5326,9 +5338,7 @@ L_call_method: {
     if (__builtin_expect(ic != NULL, 1)) {
         uint64_t hitVal;
         const uint32_t epoch = vm->picEpoch;
-        if (__builtin_expect(ch_interp_get_method_fast(cage, epoch, callThis, ic, &hitVal), 1) ||
-            ch_pic_get_prop_own4(cage, epoch, callThis, ic, &hitVal) ||
-            ch_interp_call_method_prim(vm, callThis, ic, &hitVal)) {
+        if (__builtin_expect(ch_interp_get_method_fast(cage, epoch, callThis, ic, &hitVal), 1)) {
             callCallee = hitVal;
             goto L_do_call;
         }
@@ -5338,6 +5348,10 @@ L_call_method: {
     uint32_t accFnId = 0;
     int hit = (ic != NULL) ? ch_pic_get_prop_fast(vm, vm->cageBase, vm->picEpoch, callThis, ic, &calleeOut, &accFnId) : 0;
     if (__builtin_expect(hit != 1, 0)) {
+        if (hit == 0 && ic != NULL && ch_interp_call_method_prim(vm, callThis, ic, &calleeOut)) {
+            callCallee = calleeOut;
+            goto L_do_call;
+        }
         /* One out-of-line call for every miss case keeps the register allocation of the hot
          * CALL_METHOD / CALL paths unchanged. */
         HANDLE_STATUS(ch_interp_call_method_lookup_slow(vm, fp, ip, callThis, atomId, ic, hit, accFnId, &calleeOut));
@@ -6203,7 +6217,7 @@ L_x_str_set_prop: {
         const uint32_t addKE = (vm->picEpoch << 8) | CH_PIC_ADD_INLINE;
         const uint32_t addProtoKE = (vm->picEpoch << 8) | CH_PIC_ADD_INLINE_PROTO;
         /* Add transitions need slot < capacity; a non-extensible object takes none. */
-        const uint32_t addCap = (hdr.flags & CH_FLAG_NON_EXTENSIBLE) != 0 ? 0u : (uint32_t)hdr.aux;
+        const uint32_t addCap = (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)) != 0 ? 0u : (uint32_t)hdr.aux;
         const int ptrNeedsBarrier = (hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN;
         uint8_t *const slots = cage + off + sizeof(ChObjectCell);
         uint32_t objProto;
