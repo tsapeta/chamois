@@ -2388,6 +2388,188 @@ static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChC
     return st;
 }
 
+/* Generator.prototype.next fast path in C (shared by interpreter and AOT).
+ * Runs pre-shaped generator objects (vm->genShapeId: slot 0 = step closure, slot 1 = state SMI)
+ * directly through ch_interp_call_closure_nested without crossing into Swift.
+ * Returns CH_DISPATCH_OK / CH_DISPATCH_THROW / CH_DISPATCH_OOM, or CH_DISPATCH_FALLBACK with no
+ * side effects whenever Swift generatorResume must handle the call. */
+static __attribute__((noinline)) int32_t ch_interp_gen_next(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    const uint32_t *ip,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+) {
+    if (fp == NULL || vm->genShapeId == 0 || vm->iterResultShape == 0 ||
+        vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax ||
+        !ch_is_object(thisVal)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t genOff = ch_as_ptr(thisVal);
+    if (genOff == 0) return CH_DISPATCH_FALLBACK;
+    uint8_t *cage = vm->cageBase;
+    ChCellHeader gh;
+    memcpy(&gh, cage + genOff, sizeof(gh));
+    if (gh.kind != CH_CELL_OBJECT || gh.extra != vm->genShapeId ||
+        gh.aux < 2u || (gh.flags & CH_FLAG_FROZEN) != 0) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    uint32_t stepSv, stateSv;
+    memcpy(&stepSv, cage + genOff + sizeof(ChObjectCell), 4);
+    memcpy(&stateSv, cage + genOff + sizeof(ChObjectCell) + 4u, 4);
+    if ((stepSv & CH_STAG_MASK) != CH_STAG_CLOSURE || (stateSv & CH_STAG_MASK) != CH_STAG_SMI) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const int32_t state = (int32_t)stateSv >> 3;
+    if (state == 3) {
+        if (vm->gcStress != 0 || vm->objectProto == 0) return CH_DISPATCH_FALLBACK;
+        const uint32_t resSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u);
+        const uint32_t resOff = vm->nurseryPtr;
+        if (resOff + resSize > vm->nurseryEnd || resOff + resSize < resOff) return CH_DISPATCH_FALLBACK;
+        vm->nurseryPtr = resOff + resSize;
+        ChObjectCell rc = { { CH_CELL_OBJECT, 0, 4u, vm->iterResultShape }, 0, vm->objectProto };
+        memcpy(cage + resOff, &rc, sizeof(rc));
+        const uint32_t resSlots[4] = { CH_SV_UNDEFINED, CH_SV_TRUE, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
+        memcpy(cage + resOff + sizeof(ChObjectCell), resSlots, sizeof(resSlots));
+        *out = CH_PTAG_OBJECT | (uint64_t)resOff;
+        return CH_DISPATCH_OK;
+    }
+    if (state != 0 && state != 2) return CH_DISPATCH_FALLBACK;
+    const uint32_t stepOff = stepSv & ~7u;
+    if (stepOff == 0) return CH_DISPATCH_FALLBACK;
+    ChCellHeader sh;
+    memcpy(&sh, cage + stepOff, sizeof(sh));
+    if (sh.kind != CH_CELL_CLOSURE || (sh.flags & CH_FLAG_CLASS_CTOR) != 0) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t stepFnId = sh.extra;
+    if ((stepFnId & CH_UNMAT_FN_BIT) != 0u || stepFnId >= vm->numFuncs) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const ChFuncMeta *cfm = &vm->funcs[stepFnId];
+    if (cfm->pad1 != (uint16_t)vm->padFast) return CH_DISPATCH_FALLBACK;
+    if (cfm->aotFn != NULL && vm->aotDepth >= CH_AOT_MAX_DEPTH) return CH_DISPATCH_FALLBACK;
+    const uint32_t stepRegs = cfm->numRegs;
+    const uint32_t extra = 2u > stepRegs ? 2u : 0u;
+    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+    if (fp + 1 >= vm->frameEnd || base + extra + stepRegs > vm->regEnd) {
+        return CH_DISPATCH_FALLBACK;
+    }
+
+    const uint32_t stateRunning = (1u << 3) | CH_STAG_SMI;
+    memcpy(cage + genOff + sizeof(ChObjectCell) + 4u, &stateRunning, 4);
+
+    vm->fp = fp;
+    if (ip != NULL) vm->curIp = ip;
+    uint64_t roots[2] = { thisVal, CH_ETAG_UNDEFINED };
+    ChRootBlock block = { vm->cRootChain, roots, 2u, 0 };
+    vm->cRootChain = &block;
+
+    const uint64_t argVal = argc > 0u ? args[0] : CH_ETAG_UNDEFINED;
+    uint64_t *newRegs = base + extra;
+    if (extra != 0u) {
+        base[0] = ch_f64_to_u64_nonan(0.0);
+        base[1] = argVal;
+    }
+    if (stepRegs > 0u) newRegs[0] = ch_f64_to_u64_nonan(0.0);
+    if (stepRegs > 1u) newRegs[1] = argVal;
+    const uint32_t copy = 2u < stepRegs ? 2u : stepRegs;
+    ch_fill_undefined_regs(newRegs + copy, stepRegs - copy);
+    ChCallFrame *frame = fp + 1;
+    frame->savedIp = NULL;
+    frame->savedRegs = NULL;
+    frame->savedIcs = NULL;
+    frame->regs = newRegs;
+    frame->argPtr = extra != 0u ? base : newRegs;
+    frame->fnId = stepFnId;
+    frame->closure = stepOff;
+    frame->thisVal = CH_ETAG_UNDEFINED;
+    frame->newTarget = CH_ETAG_UNDEFINED;
+    frame->argc = 2u;
+    frame->dstReg = 0;
+    frame->tryDepth = 0;
+
+    vm->fp = frame;
+    vm->hostCallDepth++;
+    uint64_t res = CH_ETAG_UNDEFINED;
+    int32_t st;
+    const ChAotFn aotFn = cfm->aotFn;
+    if (aotFn != NULL) {
+        vm->aotDepth++;
+        st = aotFn(vm, frame, &res);
+        vm->aotDepth--;
+    } else {
+        st = chamois_dispatch_run(vm, frame, &res);
+    }
+    vm->hostCallDepth--;
+    vm->fp = fp;
+    cage = vm->cageBase;
+    if (__builtin_expect(st != CH_DISPATCH_OK, 0)) {
+        if (ch_is_object(roots[0])) {
+            const uint32_t go = ch_as_ptr(roots[0]);
+            if (go != 0) {
+                const uint32_t stateDone = (3u << 3) | CH_STAG_SMI;
+                memcpy(cage + go + sizeof(ChObjectCell) + 4u, &stateDone, 4);
+            }
+        }
+        vm->cRootChain = block.prev;
+        vm->fp = fp;
+        return st;
+    }
+
+    int isDone = 0;
+    int gotDone = 0;
+    if (__builtin_expect(ch_is_object(res), 1)) {
+        const uint32_t resOff = ch_as_ptr(res);
+        if (__builtin_expect(resOff != 0, 1)) {
+            ChCellHeader rh;
+            memcpy(&rh, cage + resOff, sizeof(rh));
+            if (__builtin_expect(rh.kind == CH_CELL_OBJECT && rh.extra == vm->iterResultShape && rh.aux >= 2u, 1)) {
+                uint32_t doneSv;
+                memcpy(&doneSv, cage + resOff + sizeof(ChObjectCell) + 4u, 4);
+                isDone = (doneSv == CH_SV_TRUE) ? 1 : (doneSv == CH_SV_FALSE) ? 0 : ch_inline_truthy_cage(cage, ch_unpack_sv(cage, doneSv));
+                gotDone = 1;
+            }
+        }
+    }
+    if (__builtin_expect(!gotDone, 0)) {
+        roots[1] = res;
+        vm->fp = fp;
+        if (ip != NULL) vm->curIp = ip;
+        uint64_t doneVal = CH_ETAG_UNDEFINED;
+        const int32_t gst = vm->ops.getElem(vm, res, vm->doneStr, &doneVal);
+        res = roots[1];
+        cage = vm->cageBase;
+        if (gst != CH_DISPATCH_OK) {
+            if (ch_is_object(roots[0])) {
+                const uint32_t go = ch_as_ptr(roots[0]);
+                if (go != 0) {
+                    const uint32_t stateDone = (3u << 3) | CH_STAG_SMI;
+                    memcpy(cage + go + sizeof(ChObjectCell) + 4u, &stateDone, 4);
+                }
+            }
+            vm->cRootChain = block.prev;
+            vm->fp = fp;
+            return gst;
+        }
+        isDone = ch_inline_truthy_cage(cage, doneVal);
+    }
+
+    if (ch_is_object(roots[0])) {
+        const uint32_t go = ch_as_ptr(roots[0]);
+        if (go != 0) {
+            const uint32_t nextStateSv = ((isDone ? 3u : 2u) << 3) | CH_STAG_SMI;
+            memcpy(cage + go + sizeof(ChObjectCell) + 4u, &nextStateSv, 4);
+        }
+    }
+    vm->cRootChain = block.prev;
+    vm->fp = fp;
+    *out = res;
+    return CH_DISPATCH_OK;
+}
+
 static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst, uint64_t *out) {
     if (ch_is_object(callee)) {
         const uint32_t off = ch_as_ptr(callee);
@@ -2395,7 +2577,10 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
             ChCellHeader hdr;
             memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
-                if (hdr.aux == CH_NATIVE_FAST_BOUND) {
+                if (hdr.aux == CH_NATIVE_FAST_GEN_NEXT) {
+                    const int32_t st = ch_interp_gen_next(vm, fp, ip, thisVal, args, argc, out);
+                    if (st != CH_DISPATCH_FALLBACK) return st;
+                } else if (hdr.aux == CH_NATIVE_FAST_BOUND) {
                     if (ch_interp_bound_frame(vm, fp, ip, ics, off, args, argc, dst) != NULL) return CH_INTERP_FRAME_PUSHED;
                 } else if ((hdr.aux >= CH_NATIVE_FAST_ARRAY_FOR_EACH && hdr.aux <= CH_NATIVE_FAST_ARRAY_FIND_INDEX) ||
                            hdr.aux == CH_NATIVE_FAST_ARRAY_REDUCE) {
@@ -7022,7 +7207,10 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
             memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_NATIVE_FN) {
                 if ((hdr.flags & CH_FLAG_JSI_HOST_FN) == 0) {
-                    if (hdr.aux == CH_NATIVE_FAST_BOUND && fp != NULL && vm->hasFuelLimit == 0 &&
+                    if (hdr.aux == CH_NATIVE_FAST_GEN_NEXT && fp != NULL) {
+                        const int32_t st = ch_interp_gen_next(vm, fp, NULL, thisVal, args, argc, outRet);
+                        if (st != CH_DISPATCH_FALLBACK) return st;
+                    } else if (hdr.aux == CH_NATIVE_FAST_BOUND && fp != NULL && vm->hasFuelLimit == 0 &&
                         vm->boundFnShape != 0 && vm->hostCallDepth < vm->hostCallDepthMax && vm->aotDepth < CH_AOT_MAX_DEPTH) {
                         const uint8_t *cage = vm->cageBase;
                         uint32_t propsOff;

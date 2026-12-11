@@ -1137,6 +1137,7 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.typeofFunction = try allocString("function", oldGen: true).raw
             self.statePtr.pointee.typeofSymbol = try allocString("symbol", oldGen: true).raw
             self.statePtr.pointee.typeofBigInt = try allocString("bigint", oldGen: true).raw
+            self.statePtr.pointee.doneStr = try allocString("done", oldGen: true).raw
             for c in 0..<128 {
                 var b = UInt8(c)
                 self.asciiCharStringsBuf[c] = try withUnsafePointer(to: &b) { ptr in
@@ -1850,6 +1851,7 @@ public final class JSVM: GCRootVisitor {
             s = JSValue(raw: statePtr.pointee.typeofFunction); visitValue(&s); statePtr.pointee.typeofFunction = s.raw
             s = JSValue(raw: statePtr.pointee.typeofSymbol); visitValue(&s); statePtr.pointee.typeofSymbol = s.raw
             s = JSValue(raw: statePtr.pointee.typeofBigInt); visitValue(&s); statePtr.pointee.typeofBigInt = s.raw
+            s = JSValue(raw: statePtr.pointee.doneStr); visitValue(&s); statePtr.pointee.doneStr = s.raw
             for c in 0..<128 where asciiCharStringsBuf[c] != 0 {
                 s = JSValue(raw: asciiCharStringsBuf[c]); visitValue(&s); asciiCharStringsBuf[c] = s.raw
             }
@@ -4903,10 +4905,10 @@ public final class JSVM: GCRootVisitor {
         let protoPtr: HeapPtr32
         if genKind == 1 {
             let gProto = (fnRealm == activeRealmId || realms.isEmpty) ? generatorProto : realms[Int(fnRealm)].generatorProto
-            protoPtr = try allocObjectCell(inlineCap: 4, proto: gProto, oldGen: false)
+            protoPtr = try allocObjectCell(inlineCap: 4, proto: gProto, oldGen: true)
         } else if genKind == 2 {
             let agProto = (fnRealm == activeRealmId || realms.isEmpty) ? asyncGeneratorProto : realms[Int(fnRealm)].asyncGeneratorProto
-            protoPtr = try allocObjectCell(inlineCap: 4, proto: agProto, oldGen: false)
+            protoPtr = try allocObjectCell(inlineCap: 4, proto: agProto, oldGen: true)
         } else {
             let oProto = realmPrototype(realmId: fnRealm, kind: .object)
             protoPtr = try allocObjectCell(inlineCap: 16, proto: oProto, oldGen: true)

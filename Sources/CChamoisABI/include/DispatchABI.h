@@ -436,6 +436,8 @@ typedef struct {
 #define CH_NATIVE_FAST_STR_STARTS_WITH   60u
 #define CH_NATIVE_FAST_STR_ENDS_WITH     61u
 #define CH_NATIVE_FAST_STR_INCLUDES      62u
+/* Generator.prototype.next on pre-shaped generator objects (ch_interp_gen_next in Dispatch.c). */
+#define CH_NATIVE_FAST_GEN_NEXT          63u
 
 /* A Symbol.for cache entry: a string key of at most 16 bytes in ch_byval_pack_key form, and its
  * registered symbol (a raw JSValue; 0 = an empty entry). The symbol is a heap pointer, so every GC
@@ -1279,6 +1281,8 @@ struct ChVmState {
     /* Pre-built unique generator shape ({ gen_step, gen_state }) for CH_NATIVE_FAST_GEN_NEXT */
     uint32_t genShapeId;
     uint32_t genPad;
+    /* Pre-interned old-gen "done" string for generator fallback done-property reads (traced by visitRoots) */
+    uint64_t doneStr;
 };
 
 
@@ -2635,11 +2639,31 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
             } else {
                 return 0;
             }
-            if (ic != NULL && (ic->entries[0].kindEpoch & 0xffu) == CH_PIC_EMPTY) {
-                ic->entries[0].shapeId = e->shapeId;
-                ic->entries[0].aux = e->aux;
-                ic->entries[0].slot = e->slot;
-                ic->entries[0].kindEpoch = ke;
+            if (ic != NULL) {
+                uint32_t epoch = vm->picEpoch;
+                if ((ic->entries[0].kindEpoch >> 8) != epoch) {
+                    ic->entries[0].shapeId = e->shapeId;
+                    ic->entries[0].aux = e->aux;
+                    ic->entries[0].slot = e->slot;
+                    ic->entries[0].kindEpoch = ke;
+                    ic->entries[1].kindEpoch = 0u;
+                    ic->entries[2].kindEpoch = 0u;
+                    ic->entries[3].kindEpoch = 0u;
+                } else {
+                    for (int pi = 0; pi < 4; pi++) {
+                        uint32_t pke = ic->entries[pi].kindEpoch;
+                        if ((pke & 0xffu) == CH_PIC_EMPTY || (pke >> 8) != epoch) {
+                            ic->entries[pi].shapeId = e->shapeId;
+                            ic->entries[pi].aux = e->aux;
+                            ic->entries[pi].slot = e->slot;
+                            ic->entries[pi].kindEpoch = ke;
+                            break;
+                        }
+                        if (ic->entries[pi].shapeId == e->shapeId && pke == ke && ic->entries[pi].aux == e->aux) {
+                            break;
+                        }
+                    }
+                }
             }
             return ret;
         }
@@ -2782,11 +2806,31 @@ static inline int ch_mega_set_fast(ChVmState *vm, uint64_t objVal, uint32_t glob
     } else {
         return 0;
     }
-    if (ic != NULL && (ic->entries[0].kindEpoch & 0xffu) == CH_PIC_EMPTY) {
-        ic->entries[0].shapeId = e->shapeId;
-        ic->entries[0].aux = e->aux;
-        ic->entries[0].slot = e->slot;
-        ic->entries[0].kindEpoch = ke;
+    if (ic != NULL) {
+        uint32_t epoch = vm->picEpoch;
+        if ((ic->entries[0].kindEpoch >> 8) != epoch) {
+            ic->entries[0].shapeId = e->shapeId;
+            ic->entries[0].aux = e->aux;
+            ic->entries[0].slot = e->slot;
+            ic->entries[0].kindEpoch = ke;
+            ic->entries[1].kindEpoch = 0u;
+            ic->entries[2].kindEpoch = 0u;
+            ic->entries[3].kindEpoch = 0u;
+        } else {
+            for (int pi = 0; pi < 4; pi++) {
+                uint32_t pke = ic->entries[pi].kindEpoch;
+                if ((pke & 0xffu) == CH_PIC_EMPTY || (pke >> 8) != epoch) {
+                    ic->entries[pi].shapeId = e->shapeId;
+                    ic->entries[pi].aux = e->aux;
+                    ic->entries[pi].slot = e->slot;
+                    ic->entries[pi].kindEpoch = ke;
+                    break;
+                }
+                if (ic->entries[pi].shapeId == e->shapeId && pke == ke && ic->entries[pi].aux == e->aux) {
+                    break;
+                }
+            }
+        }
     }
     return 1;
 }
@@ -3713,7 +3757,7 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
  * (handles both in-capacity append and nursery-bump doubling with rollback). */
 static inline int ch_try_array_append_fast(ChVmState *vm, uint8_t *cage, uint64_t thisVal, uint64_t arg0, uint64_t *outRet);
 
-static inline int ch_try_array_push_1_fast(
+CH_HOT_INLINE int ch_try_array_push_1_fast(
     ChVmState *vm,
     uint8_t *cage,
     uint64_t callee,

@@ -469,6 +469,7 @@ enum GeneratorLowering {
             }
 
             let stepBody: [Stmt] = [
+                .varDecl(kind: .varKind, name: "$ch_g_yv", initExpr: nil),
                 .whileStmt(cond: .bool(true), body: .block([loopInner])),
             ]
 
@@ -1029,7 +1030,16 @@ enum GeneratorLowering {
                 loopTargets.append(.init(label: label, breakState: exitState, continueState: updateState, iterVar: nil, isAsyncIter: false, finallyDepth: activeFinallyStates.count, handlerDepth: handlerDepth))
                 lowerStmt(body)
                 loopTargets.removeLast()
-                jumpTo(updateState)
+                if let update {
+                    if !containsSuspend(expr: update) {
+                        emit(.expr(rewriteExpr(update)))
+                        jumpTo(condState)
+                    } else {
+                        jumpTo(updateState)
+                    }
+                } else {
+                    jumpTo(condState)
+                }
 
                 currentState = updateState
                 if let update {
@@ -1239,30 +1249,27 @@ enum GeneratorLowering {
                     let yVal = isAsync ? emitAsyncAwait(rawVal) : rawVal
                     let resumeState = newState()
                     let resTmp = freshTemp()
+                    emit(.expr(.assign(.identifier("$ch_g_yv"), .assign, yVal)))
                     emit(.expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(resumeState)))))
-                    emit(.returnStmt(iterResult(value: yVal, done: false)))
+                    emit(.returnStmt(iterResult(value: .identifier("$ch_g_yv"), done: false)))
                     currentState = resumeState
-                    emit(.ifStmt(
-                        cond: .binary(.strictEq, .identifier("$ch_g_cmd"), .number(2)),
-                        thenBranch: .block([
-                            .expr(.assign(.identifier("$ch_g_cmd"), .assign, .number(0))),
-                            .throwStmt(.identifier("$ch_g_arg")),
-                        ]),
-                        elseBranch: nil
-                    ))
                     let retState = newState()
-                    let normState = newState()
                     emit(.ifStmt(
-                        cond: .binary(.strictEq, .identifier("$ch_g_cmd"), .number(1)),
-                        thenBranch: .block([
-                            .expr(.assign(.identifier("$ch_g_cmd"), .assign, .number(0))),
-                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(retState)))),
-                            .breakStmt(nil),
-                        ]),
+                        cond: .binary(.strictEq, .identifier("$ch_g_cmd"), .number(0)),
+                        thenBranch: .expr(.assign(.identifier(resTmp), .assign, .identifier("$ch_g_arg"))),
                         elseBranch: .block([
-                            .expr(.assign(.identifier(resTmp), .assign, .identifier("$ch_g_arg"))),
-                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(normState)))),
-                            .breakStmt(nil),
+                            .ifStmt(
+                                cond: .binary(.strictEq, .identifier("$ch_g_cmd"), .number(2)),
+                                thenBranch: .block([
+                                    .expr(.assign(.identifier("$ch_g_cmd"), .assign, .number(0))),
+                                    .throwStmt(.identifier("$ch_g_arg")),
+                                ]),
+                                elseBranch: .block([
+                                    .expr(.assign(.identifier("$ch_g_cmd"), .assign, .number(0))),
+                                    .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(retState)))),
+                                    .breakStmt(nil),
+                                ])
+                            ),
                         ])
                     ))
                     currentState = retState
@@ -1272,7 +1279,7 @@ enum GeneratorLowering {
                     } else {
                         emitGenReturn(.identifier("$ch_g_arg"))
                     }
-                    currentState = normState
+                    currentState = resumeState
                     return .identifier(resTmp)
                 }
 

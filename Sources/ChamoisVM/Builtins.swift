@@ -3730,11 +3730,35 @@ extension JSVM {
         let genStepAtom = internAtom("\(JSVM.internalPrefix)gen_step")
         let genStateAtom = internAtom("\(JSVM.internalPrefix)gen_state")
 
+        func generatorShape(_ vm: JSVM) -> UInt32 {
+            let cached = vm.statePtr.pointee.genShapeId
+            if cached != 0 { return cached }
+            var shape = vm.shapes.rootShapeId
+            shape = vm.shapes.transitionAdd(from: shape, atomId: genStepAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+            shape = vm.shapes.transitionAdd(from: shape, atomId: genStateAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true).nextShape
+            vm.statePtr.pointee.genShapeId = shape
+            return shape
+        }
+
         func makeIterResult(_ vm: JSVM, value: JSValue, done: Bool) throws -> JSValue {
             let vIdx = vm.pushTempRoot(value)
-            let obj = try vm.allocObjectCell(inlineCap: 2, proto: vm.objectProto)
-            let oIdx = vm.pushTempRoot(.object(obj))
             defer { vm.popTempRoots(to: vIdx) }
+            let shape = vm.statePtr.pointee.iterResultShape
+            if shape != 0 {
+                let obj = try vm.allocObjectCell(inlineCap: 4, shapeId: shape, proto: vm.objectProto)
+                let oIdx = vm.pushTempRoot(.object(obj))
+                vm.syncFromC()
+                let valSv = try vm.heap.packSmallValue(vm.tempRoot(at: vIdx), roots: vm)
+                vm.syncToC()
+                let cur = vm.tempRoot(at: oIdx).asPtr!
+                let slots = vm.heap.rawPtr(cur).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                slots[0] = valSv.raw
+                slots[1] = done ? CH_SV_TRUE : CH_SV_FALSE
+                vm.heap.writeBarrier(container: cur.raw, stored: valSv)
+                return vm.tempRoot(at: oIdx)
+            }
+            let obj = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+            let oIdx = vm.pushTempRoot(.object(obj))
             try vm.setProperty(vm.tempRoot(at: oIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: vIdx))
             try vm.setProperty(vm.tempRoot(at: oIdx), atomId: vm.internAtom("done"), value: .bool(done))
             return vm.tempRoot(at: oIdx)
@@ -3790,9 +3814,11 @@ extension JSVM {
             }
         }
 
-        try defineBuiltin(genProtoVal, name: "next", value: try registerNativeFunction({ vm, tv, args in
+        let genNextFn = try registerNativeFunction({ vm, tv, args in
             try generatorResume(vm, tv, cmd: 0, arg: args.first ?? .undefined, method: "next")
-        }, name: "next", length: 1), attrs: .builtinMethod)
+        }, name: "next", length: 1)
+        setNativeFastKind(genNextFn, CH_NATIVE_FAST_GEN_NEXT)
+        try defineBuiltin(genProtoVal, name: "next", value: genNextFn, attrs: .builtinMethod)
         try defineBuiltin(genProtoVal, name: "return", value: try registerNativeFunction({ vm, tv, args in
             try generatorResume(vm, tv, cmd: 1, arg: args.first ?? .undefined, method: "return")
         }, name: "return", length: 1), attrs: .builtinMethod)
@@ -3813,10 +3839,17 @@ extension JSVM {
                 }
             }
             let protoIdx = vm.pushTempRoot(.object(instProto))
-            let genPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.tempRoot(at: protoIdx).asPtr ?? vm.generatorProto)
+            let genShape = generatorShape(vm)
+            let genPtr = try vm.allocObjectCell(inlineCap: 4, shapeId: genShape, proto: vm.tempRoot(at: protoIdx).asPtr ?? vm.generatorProto)
             let genIdx = vm.pushTempRoot(.object(genPtr))
-            try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStepAtom, value: vm.tempRoot(at: mark))
-            try vm.setProperty(vm.tempRoot(at: genIdx), atomId: genStateAtom, value: .number(0))
+            vm.syncFromC()
+            let stepSv = try vm.heap.packSmallValue(vm.tempRoot(at: mark), roots: vm)
+            vm.syncToC()
+            let cur = vm.tempRoot(at: genIdx).asPtr!
+            let slots = vm.heap.rawPtr(cur).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            slots[0] = stepSv.raw
+            slots[1] = CH_STAG_SMI
+            vm.heap.writeBarrier(container: cur.raw, stored: stepSv)
             return vm.tempRoot(at: genIdx)
         })
 

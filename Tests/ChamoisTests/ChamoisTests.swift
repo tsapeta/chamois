@@ -10761,4 +10761,195 @@ struct ChamoisTests {
         let aotStress = try avmStress.evaluateAOT(script, ubsan: true)
         #expect(avmStress.readString(aotStress.result) == expected)
     }
+
+    @Test("Fast C generator next, pre-shaped generators, switch jump tables, and edge cases pass interpreter, AOT UBSan, and GC stress")
+    func fastCGeneratorNextAndLoweringParity() throws {
+        let script = """
+            "use strict";
+            function* pipeline(n) {
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    const step = yield { tag: "inc", delta: (i & 7) + 1, idx: i };
+                    acc += step;
+                }
+                return acc;
+            }
+            function* withContinue() {
+                let sum = 0;
+                for (let i = 0; i < 6; i++) {
+                    if (i === 2 || i === 4) continue;
+                    const v = yield i;
+                    sum += v;
+                }
+                return sum;
+            }
+            function* nestedYields() {
+                return (yield 10) + (yield 20);
+            }
+            function* throwingGen() {
+                yield 1;
+                throw new Error("boom");
+            }
+            function* catchThrowGen() {
+                try {
+                    const x = yield "a";
+                    yield "no:" + x;
+                } catch (e) {
+                    yield "caught:" + e;
+                } finally {
+                    yield "fin";
+                }
+                return "end";
+            }
+            function* delegateOuter() {
+                yield* [1, 2];
+                const r = yield* nestedYields();
+                return r;
+            }
+            function* reentrantGen(box) {
+                yield "before";
+                try {
+                    box.g.next();
+                    yield "bad";
+                } catch (e) {
+                    yield e.name;
+                }
+                return "ok";
+            }
+            function run() {
+                var out = [];
+
+                // 1. Pipeline + exhausted next() calls
+                var g1 = pipeline(40);
+                var nv = 0;
+                var finalVal = 0;
+                while (true) {
+                    var r = g1.next(nv);
+                    if (r.done) { finalVal = r.value; break; }
+                    nv = r.value.delta + (r.value.idx & 1);
+                }
+                var after1 = g1.next(999);
+                var after2 = g1.next();
+                out.push(finalVal + ":" + after1.done + ":" + String(after1.value) + ":" + after2.done);
+
+                // 2. for-loop with continue + inlined update
+                var g2 = withContinue();
+                var y2 = [];
+                var r2 = g2.next();
+                while (!r2.done) {
+                    y2.push(r2.value);
+                    r2 = g2.next(r2.value * 10);
+                }
+                out.push(y2.join(",") + "=" + r2.value);
+
+                // 3. Nested yields in single expression
+                var g3 = nestedYields();
+                var a3 = g3.next().value;
+                var b3 = g3.next(7).value;
+                var c3 = g3.next(8);
+                out.push(a3 + "," + b3 + "," + c3.value + ":" + c3.done);
+
+                // 4. Uncaught throw inside generator sets state to completed (3)
+                var g4 = throwingGen();
+                var first4 = g4.next().value;
+                var threw4 = "";
+                try { g4.next(); } catch (e) { threw4 = e.message; }
+                var post4 = g4.next();
+                out.push(first4 + ":" + threw4 + ":" + post4.done + ":" + String(post4.value));
+
+                // 5. throw() caught + finally + return()
+                var g5 = catchThrowGen();
+                out.push([
+                    g5.next().value,
+                    g5.throw("err1").value,
+                    g5.next().value,
+                    g5.next().value
+                ].join(","));
+                var g5r = catchThrowGen();
+                out.push([
+                    g5r.next().value,
+                    g5r.return("early").value,
+                    g5r.next().value
+                ].join(","));
+
+                // 6. yield* delegation
+                var g6 = delegateOuter();
+                out.push([
+                    g6.next().value,
+                    g6.next().value,
+                    g6.next().value,
+                    g6.next(3).value,
+                    g6.next(4).value
+                ].join(","));
+
+                // 7. Re-entrant next() throws TypeError
+                var box = {};
+                box.g = reentrantGen(box);
+                out.push([
+                    box.g.next().value,
+                    box.g.next().value,
+                    box.g.next().value
+                ].join(","));
+
+                // 8. Adding own property to generator mid-stream falls back cleanly
+                var g8 = pipeline(5);
+                var s8 = 0;
+                var r8 = g8.next(0);
+                s8 += r8.value.delta;
+                g8.extra = 123;
+                while (!r8.done) {
+                    r8 = g8.next(1);
+                    if (!r8.done) s8 += r8.value.delta;
+                }
+                out.push(s8 + ":" + r8.value + ":" + g8.extra);
+
+                // 9. Incompatible receiver throws TypeError
+                var badRecv = "";
+                try { g8.next.call({}); } catch (e) { badRecv = e.name; }
+                out.push(badRecv);
+
+                // 10. Object.prototype.done setter must not interfere with { value, done }
+                var getterHit = 0;
+                Object.defineProperty(Object.prototype, "done", {
+                    get: function () { getterHit++; return true; },
+                    set: function () { getterHit++; },
+                    configurable: true
+                });
+                var g10 = nestedYields();
+                var v10 = g10.next().value + g10.next(1).value + g10.next(2).value;
+                delete Object.prototype.done;
+                out.push(v10 + ":" + getterHit);
+
+                return out.join(" | ");
+            }
+            run();
+            """
+        // 1: 40 iterations -> 5 blocks of 8; each block delta sum = 1..8 = 36, idx&1 sum = 4 -> 40/block * 5 = 200
+        // 2: yielded 0,1,3,5 -> passed 0,10,30,50 -> sum=90
+        // 3: 10,20,15:true
+        // 4: 1:boom:true:undefined
+        // 5: a,caught:err1,fin,end | a,fin,early
+        // 6: 1,2,10,20,7
+        // 7: before,TypeError,ok
+        // 8: deltas for i=0..4: 1+2+3+4+5 = 15, return acc = 5 (five steps of 1), extra = 123
+        // 9: TypeError
+        // 10: 10+20+3=33:0
+        let expected = "200:true:undefined:true | 0,1,3,5=90 | 10,20,15:true | 1:boom:true:undefined | a,caught:err1,fin,end | a,fin,early | 1,2,10,20,7 | before,TypeError,ok | 15:5:123 | TypeError | 33:0"
+
+        let ivm = JSVM()
+        #expect(ivm.readString(try ivm.evaluate(script)) == expected)
+
+        let avm = JSVM()
+        let aot = try avm.evaluateAOT(script, ubsan: true)
+        #expect(avm.readString(aot.result) == expected)
+
+        let svm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        svm.heap.gcStress = true
+        #expect(svm.readString(try svm.evaluate(script)) == expected)
+
+        let asvm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        asvm.heap.gcStress = true
+        let aotStress = try asvm.evaluateAOT(script, ubsan: true)
+        #expect(asvm.readString(aotStress.result) == expected)
+    }
 }
