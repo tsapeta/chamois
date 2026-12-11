@@ -17,9 +17,14 @@ public struct FunctionBytecode: Sendable {
     public let generatorKind: UInt8
     public let numUpvalues: UInt16
     public let numICs: UInt16
-    public let code: [UInt32]
-    public let consts: [Double]
+    public private(set) var code: [UInt32]
+    public private(set) var consts: [Double]
     public let sourceText: String?
+    /// The module-local id of the function that this function's first NEW_CLOSURE target has. The
+    /// BX operand of NEW_CLOSURE is an offset from it, so a module can hold more than 65,536
+    /// functions. The compiler orders the functions so that the closures each function creates
+    /// have adjacent ids (`JSCompiler.orderFunctionsByCreator`).
+    public private(set) var closureBase: UInt32 = 0
 
     public init(
         name: String,
@@ -56,6 +61,20 @@ public struct FunctionBytecode: Sendable {
         self.consts = consts
         self.sourceText = sourceText
     }
+
+    /// This function without its code and constants (see `BytecodeModule.withoutCode`).
+    public func withoutCode() -> FunctionBytecode {
+        var copy = self
+        copy.code = []
+        copy.consts = []
+        return copy
+    }
+
+    public func withClosureBase(_ base: UInt32) -> FunctionBytecode {
+        var copy = self
+        copy.closureBase = base
+        return copy
+    }
 }
 
 /// Complete compiled bytecode module (`.chbc`), shippable AOT without any parser.
@@ -82,6 +101,25 @@ public struct BytecodeModule: Sendable {
             atoms: atoms,
             entryFunctionId: entryFunctionId
         )
+    }
+
+    /// For a module read from a `.chbc` file, which stores the hash that the compiler computed.
+    init(functions: [FunctionBytecode], strings: [String], atoms: [String], entryFunctionId: UInt32, contentHash: UInt64) {
+        self.functions = functions
+        self.strings = strings
+        self.atoms = atoms
+        self.entryFunctionId = entryFunctionId
+        self.contentHash = contentHash
+    }
+
+    /// This module without the code and constants of its functions. The rest (function names and
+    /// flags, strings, atoms, the content hash) stays. `JSVM.loadModule` copies the code and the
+    /// constants into its own buffers and keeps only this copy, so the arrays of a module read from
+    /// a file are freed after the load.
+    public func withoutCode() -> BytecodeModule {
+        BytecodeModule(
+            functions: functions.map { $0.withoutCode() }, strings: strings, atoms: atoms,
+            entryFunctionId: entryFunctionId, contentHash: contentHash)
     }
 
     /// Lightweight per-function verifier (can be called lazily on first invocation or ahead of AOT).
@@ -207,8 +245,8 @@ public struct BytecodeModule: Sendable {
                 try checkReg(b + 1 + c)
             case UInt32(CH_OP_NEW_CLOSURE.rawValue):
                 try checkReg(a)
-                guard bx < functions.count else {
-                    throw BytecodeVerifyError.invalidFunctionId(bx)
+                guard Int(fn.closureBase) + bx < functions.count else {
+                    throw BytecodeVerifyError.invalidFunctionId(Int(fn.closureBase) + bx)
                 }
             case UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_SET_GLOBAL.rawValue):
                 try checkReg(a)
@@ -256,6 +294,7 @@ public struct BytecodeModule: Sendable {
                 | (fn.isDerivedConstructor ? 64 : 0)
                 | (fn.isTopLevel ? 128 : 0)
             appendU32(fnFlags)
+            appendU32(fn.closureBase)
             appendU32(UInt32(fn.code.count))
             for w in fn.code { appendU32(w) }
             for d in fn.consts {

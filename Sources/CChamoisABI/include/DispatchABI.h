@@ -21,6 +21,17 @@
 extern "C" {
 #endif
 
+/* Hot fast-path helpers shared by the interpreter and AOT modules.
+ * Dispatch.c defines CH_INTERP_FORCE_INLINE so Clang always inlines them into the
+ * computed-goto loop (its inliner otherwise gives up on the very large dispatch function).
+ * Every other translation unit, including emitted AOT C11, keeps plain `static inline`,
+ * so AOT code generation is unchanged. */
+#if defined(CH_INTERP_FORCE_INLINE)
+#define CH_HOT_INLINE static inline __attribute__((always_inline))
+#else
+#define CH_HOT_INLINE static inline
+#endif
+
 /* -------------------------------------------------------------------------
  * Portable Clang / GCC Optimization Attributes (C11-compatible)
  * ------------------------------------------------------------------------- */
@@ -326,6 +337,112 @@ typedef struct {
     uint32_t proto;     /* `.prototype` HeapPtr32 for constructors, or 0 */
 } ChNativeFnCell;
 
+/* ChNativeFnCell header.aux on builtins that the interpreter runs in C (ch_interp_call_builtin in
+ * Dispatch.c) when their arguments need no conversion; 0 = always call the Swift builtin. The C code
+ * must give the same result as the Swift builtin, and it returns "not handled" for any other case. */
+#define CH_NATIVE_FAST_NONE              0u
+#define CH_NATIVE_FAST_MATH_FLOOR        1u
+#define CH_NATIVE_FAST_MATH_CEIL         2u
+#define CH_NATIVE_FAST_MATH_TRUNC        3u
+#define CH_NATIVE_FAST_MATH_ABS          4u
+#define CH_NATIVE_FAST_MATH_SQRT         5u
+#define CH_NATIVE_FAST_MATH_ROUND        6u
+#define CH_NATIVE_FAST_MATH_MIN          7u
+#define CH_NATIVE_FAST_MATH_MAX          8u
+#define CH_NATIVE_FAST_STR_CHAR_CODE_AT  9u
+#define CH_NATIVE_FAST_ARRAY_POP         10u
+#define CH_NATIVE_FAST_ARRAY_INDEX_OF    11u
+#define CH_NATIVE_FAST_BIND_MAPPED_ARG   12u /* the compiler's __ch_bind_mapped_arg helper */
+#define CH_NATIVE_FAST_FOR_IN_KEYS       13u /* the compiler's __ch_for_in_keys helper */
+#define CH_NATIVE_FAST_ARRAY_ITER_NEXT   14u /* %ArrayIteratorPrototype%.next */
+#define CH_NATIVE_FAST_ITER_STEP         15u /* the compiler's __ch_iter_step helper */
+#define CH_NATIVE_FAST_GET_ITER          16u /* the compiler's __ch_get_iter helper */
+#define CH_NATIVE_FAST_ITER_CLOSE        17u /* the compiler's __ch_iter_close helper */
+#define CH_NATIVE_FAST_SPREAD_INTO       18u /* the compiler's __ch_spread_into helper */
+#define CH_NATIVE_FAST_FN_APPLY          19u /* Function.prototype.apply */
+#define CH_NATIVE_FAST_FN_CALL           20u /* Function.prototype.call */
+#define CH_NATIVE_FAST_REFLECT_APPLY     21u /* Reflect.apply */
+#define CH_NATIVE_FAST_OBJECT_ASSIGN     22u /* Object.assign (and object literal spread) */
+#define CH_NATIVE_FAST_OBJECT_KEYS       23u /* Object.keys */
+#define CH_NATIVE_FAST_REQUIRE_OBJ       24u /* the compiler's __ch_require_obj helper (destructuring) */
+#define CH_NATIVE_FAST_STR_CHAR_AT       25u /* String.prototype.charAt */
+#define CH_NATIVE_FAST_HAS_OWN_PROPERTY  26u /* Object.prototype.hasOwnProperty */
+#define CH_NATIVE_FAST_OBJECT_HAS_OWN    27u /* Object.hasOwn */
+#define CH_NATIVE_FAST_IN                28u /* the compiler's __ch_in helper (the `in` operator) */
+#define CH_NATIVE_FAST_OBJECT_IS         29u /* Object.is */
+#define CH_NATIVE_FAST_GET_PROTOTYPE_OF  30u /* Object.getPrototypeOf */
+#define CH_NATIVE_FAST_ARRAY_IS_ARRAY    31u /* Array.isArray */
+#define CH_NATIVE_FAST_ARRAY_SLICE       32u /* Array.prototype.slice */
+#define CH_NATIVE_FAST_ARRAY_CONCAT      33u /* Array.prototype.concat */
+#define CH_NATIVE_FAST_ARRAY_FROM        34u /* Array.from */
+#define CH_NATIVE_FAST_ARRAY_INCLUDES    35u /* Array.prototype.includes */
+/* A bound function made by Function.prototype.bind (JSVM.makeBoundFunction). Every one shares the
+ * native id JSVM.boundFnCallId or JSVM.boundFnCtorId, and ChNativeFnCell.hostId is its own-property
+ * object. While that object has shape vm->boundFnShape, its inline slots are: 0 the target
+ * function, 1 the bound `this`, 2 an array of the bound arguments or undefined, 3 `length`,
+ * 4 `name`. ch_interp_call_native handles this kind; ch_interp_call_builtin does not. */
+#define CH_NATIVE_FAST_BOUND             36u
+#define CH_BOUND_SLOT_TARGET 0u
+#define CH_BOUND_SLOT_THIS   1u
+#define CH_BOUND_SLOT_ARGS   2u
+/* Array.prototype iteration methods. ch_interp_call_native runs them in C for arrays and plain
+ * closure callbacks (see ch_interp_array_iter in Dispatch.c). */
+#define CH_NATIVE_FAST_ARRAY_FOR_EACH    37u
+#define CH_NATIVE_FAST_ARRAY_MAP         38u
+#define CH_NATIVE_FAST_ARRAY_FILTER      39u
+#define CH_NATIVE_FAST_ARRAY_SOME        40u
+#define CH_NATIVE_FAST_ARRAY_EVERY       41u
+#define CH_NATIVE_FAST_ARRAY_FIND        42u
+#define CH_NATIVE_FAST_ARRAY_FIND_INDEX  43u
+/* Reflect.construct. ch_interp_call_native pushes a construct frame for plain constructor closures
+ * (see ch_interp_reflect_construct_frame in Dispatch.c). */
+#define CH_NATIVE_FAST_REFLECT_CONSTRUCT 44u
+/* Object.defineProperty. ch_interp_call_builtin adds a new data property to a plain object in C,
+ * from the byValDefine and dataDescShapes caches that JSVM fills (JSVM.noteDefineProperty). */
+#define CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY 45u
+/* String called as a function, and the compiler's __ch_to_str helper (template literals). */
+#define CH_NATIVE_FAST_TO_STRING         46u
+/* The compiler's __ch_super_get(homeObject, receiver, key) helper (`super.key`, `super[key]`):
+ * ch_interp_call_builtin reads an own data property of the plain-object [[Prototype]] of a plain-object
+ * home object through the byValGet cache, which the Swift helper fills (JSVM.recordByValGet). */
+#define CH_NATIVE_FAST_SUPER_GET         47u
+/* String.prototype.split. ch_interp_call_builtin splits an ASCII string on a non-empty ASCII string
+ * separator with no limit (ch_interp_string_split in Dispatch.c). */
+#define CH_NATIVE_FAST_STR_SPLIT         48u
+/* Map.prototype.get / set / has and Set.prototype.has / add on plain Map and Set objects, through
+ * the ChCollTable of the receiver (ch_interp_coll_op in Dispatch.c). */
+#define CH_NATIVE_FAST_MAP_GET           49u
+#define CH_NATIVE_FAST_MAP_SET           50u
+#define CH_NATIVE_FAST_MAP_HAS           51u
+#define CH_NATIVE_FAST_SET_HAS           52u
+#define CH_NATIVE_FAST_SET_ADD           53u
+/* String.prototype.toUpperCase / toLowerCase on an ASCII string (ch_interp_string_case). */
+#define CH_NATIVE_FAST_STR_TO_UPPER      54u
+#define CH_NATIVE_FAST_STR_TO_LOWER      55u
+/* Array.prototype.reduce: ch_interp_call_native runs it with the iteration methods above
+ * (ch_interp_array_iter in Dispatch.c). */
+#define CH_NATIVE_FAST_ARRAY_REDUCE      56u
+/* Symbol.for: ch_interp_call_builtin returns the registered symbol for a string key from
+ * ChVmState.symForCache, which the Swift Symbol.for fills (JSVM.noteSymbolFor). */
+#define CH_NATIVE_FAST_SYMBOL_FOR        57u
+/* The compiler's __ch_construct_args(target, newTarget, ...args) helper (`super(args)` with no
+ * spread): Reflect.construct(target, args, newTarget) with the arguments passed directly, so no
+ * argument array is made. ch_interp_call_native pushes a construct frame for plain constructor
+ * closures (see ch_interp_reflect_construct_frame in Dispatch.c). */
+#define CH_NATIVE_FAST_CONSTRUCT_ARGS    58u
+
+/* A Symbol.for cache entry: a string key of at most 16 bytes in ch_byval_pack_key form, and its
+ * registered symbol (a raw JSValue; 0 = an empty entry). The symbol is a heap pointer, so every GC
+ * empties the cache (JSVM.visitRoots). */
+typedef struct {
+    uint64_t keyLo;
+    uint64_t keyHi;
+    uint32_t keyLen;
+    uint32_t pad;
+    uint64_t sym;
+} ChSymForEntry;
+#define CH_SYMFOR_CACHE_SIZE 16u
+
 /* Prototype getter/setter accessor descriptor for live Swift properties */
 typedef struct {
     ChCellHeader header;
@@ -438,7 +555,7 @@ enum ChOpcode {
     CH_OP_GET_LENGTH = 36,    /* a = b.length */
     CH_OP_ARRAY_PUSH = 37,    /* a.push(b) */
 
-    CH_OP_NEW_CLOSURE = 38,   /* a = new Closure(fnId=bx) */
+    CH_OP_NEW_CLOSURE = 38,   /* a = new Closure(fnId = current function's closureBase + bx) */
     CH_OP_SET_CL_UPVAL = 39,  /* closure(a).upval[b] = c */
     CH_OP_GET_UPVAL = 40,     /* a = curClosure.upval[b] */
     CH_OP_NEW_CELL = 41,      /* a = new UpvalCell(init=b) */
@@ -483,6 +600,72 @@ enum ChOpcode {
 #define CH_PIC_FAST_ACCESSOR        6u
 #define CH_PIC_GLOBAL_LEX_INLINE    7u
 #define CH_PIC_GLOBAL_LEX_OVERFLOW  8u
+/* Method lookups on primitive-like receivers that resolve on their prototype object (`arr.push`,
+ * `str.charCodeAt`). shapeId = the holder's shape, aux = the holder's offset, slot = an inline slot
+ * on the holder. ARRAY: the receiver is a CH_CELL_ARRAY without own named properties and its `proto`
+ * is the holder. STRING: the receiver is a string primitive and vm->stringProto is the holder. The
+ * atom is never `length` or an array index. Readers check the holder's current shape, so deletes and
+ * accessor redefinitions on the holder miss. */
+#define CH_PIC_ARRAY_PROTO_INLINE   9u
+#define CH_PIC_STRING_PROTO_INLINE  10u
+/* Reads on function receivers (`fn.call`, `Klass.staticMethod`, `Object.assign`), recorded by
+ * JSVM.recordClosurePIC and read only by the interpreter. The atom is never `prototype`, `caller`,
+ * `arguments`, `name`, or `length`. shapeId = the holder's shape, slot = a slot on the holder;
+ * readers check the holder's current shape, so deletes and accessor redefinitions miss.
+ * FN_OWN: the holder is the object with the function's own properties: ChClosureCell.pad of a
+ * closure, or ChNativeFnCell.hostId of a native function that is not a JSI host function.
+ * CLOSURE_PROTO: the closure has no own properties, CH_FUNC_FLAG_PLAIN_FN_PROTO, and belongs to the
+ * active realm, so its prototype is vm->functionProto; aux = the holder's offset. */
+#define CH_PIC_FN_OWN_INLINE        11u
+#define CH_PIC_CLOSURE_PROTO_INLINE 12u
+/* NATIVE_PROTO: like CLOSURE_PROTO for a native function (not a JSI host function) with no own
+ * properties (hostId 0) and no custom prototype, so its prototype is vm->functionProto. aux = the
+ * native function id instead of the holder offset; JSVM.setNativeFnCustomProto bumps picEpoch. */
+#define CH_PIC_NATIVE_PROTO_INLINE  13u
+/* `F.prototype` reads, recorded only at sites whose atom is `prototype`, with a shapeId that no
+ * shape has (UINT32_MAX and UINT32_MAX - 1), so no other reader matches them.
+ * CLOSURE_PROTOTYPE: a closure without CH_FLAG_NON_CTOR whose prototype object exists
+ * (ChClosureCell.env). NATIVE_PROTOTYPE: a native function with ChNativeFnCell.proto set. */
+#define CH_PIC_CLOSURE_PROTOTYPE    14u
+#define CH_PIC_NATIVE_PROTOTYPE     15u
+/* FN_PROTO: a read on a closure with own properties (ChClosureCell.pad) that resolves on the
+ * prototype of the own-property object (`method.apply` on a class method), recorded by
+ * JSVM.recordFnProtoPIC and read only by the interpreter. shapeId = the own-property object's
+ * shape, aux = its prototype (an old-generation plain object, the holder), slot = an inline slot on
+ * the holder. The guards are those of CH_PIC_PROTO_INLINE, with the own-property object as the
+ * receiver; the atom is one that JSVM.closurePICAllowed accepts. */
+#define CH_PIC_FN_PROTO_INLINE      16u
+/* PROTO_ABSENT: a read of a property that neither the receiver (a plain object) nor its prototype
+ * has, where the prototype is a plain object with no prototype (`props.ref` when props has no
+ * `ref`, which ends at Object.prototype). The result is undefined. shapeId = the receiver's shape,
+ * aux = the prototype's offset, slot = the prototype's shape. Readers check the receiver's shape and
+ * prototype, and the prototype's kind, shape, and null prototype, so these guards alone fix the
+ * result: an object at that offset with that shape and no prototype does not have the property. */
+#define CH_PIC_PROTO_ABSENT         17u
+/* HOLDER_ABSENT: like PROTO_ABSENT for the holders of CH_PIC_ARRAY_PROTO_INLINE,
+ * CH_PIC_CLOSURE_PROTO_INLINE, and CH_PIC_STRING_PROTO_INLINE (an array's prototype,
+ * Function.prototype, String.prototype): neither the holder nor its prototype has the property, and
+ * that prototype has no prototype (`arr.type`, `fn.defaultProps`, `"View".defaultProps`). The
+ * result is undefined. shapeId = the holder's shape, slot = the shape of the holder's prototype.
+ * Read only by the interpreter (ch_interp_get_prim_method), which applies the receiver checks of
+ * those kinds; the atom is one they allow. */
+#define CH_PIC_HOLDER_ABSENT        18u
+/* ADD_INLINE_PROTO: a [[Set]] that adds the property to a plain, extensible object in a free inline
+ * slot (`this.x = v` in a constructor), recorded by JSVM.setPropertyLocked. shapeId = the receiver's
+ * shape before the add, aux = the receiver's prototype (an offset, or 0 for none), slot = the target
+ * shape << 8 | the inline slot (CH_PIC_ADD_PROTO_SHAPE, CH_PIC_ADD_PROTO_SLOT). Readers check the
+ * receiver's shape and prototype. Shapes do not record the prototype, so the prototype check is what
+ * keeps a setter or a read-only property on another prototype from being skipped.
+ * Swift records it only when every object on the prototype chain is an old-generation plain object
+ * and none has an accessor or a read-only data property with the atom. Such a chain gets one only
+ * through steps that change picEpoch:
+ * an accessor or read-only data property defined on an old-generation object, a new prototype, a
+ * freeze, and a major GC (which moves old-generation objects).
+ * CH_PIC_ADD_INLINE is the same transition without the prototype check: define sites (object
+ * literals, class fields) record it, because a define does not look at the prototype chain. */
+#define CH_PIC_ADD_INLINE_PROTO     19u
+#define CH_PIC_ADD_PROTO_SLOT(s)    ((s) & 0xffu)
+#define CH_PIC_ADD_PROTO_SHAPE(s)   ((s) >> 8)
 
 typedef struct {
     uint32_t shapeId;
@@ -498,7 +681,24 @@ typedef struct {
 #define CH_BYVAL_CACHE_SIZE   1024u
 #define CH_BYVAL_CACHE_MASK   1023u
 
-/* Direct-mapped string-keyed property cache entry (value-copied bytes, zero GC pointers) */
+/* A property descriptor object shape for the Object.defineProperty fast path: a plain-object shape
+ * whose own properties are some of `value`, `enumerable`, `configurable`, and `writable` (in any
+ * order) and nothing else, all data properties. slots[] are their slots, in that order, or
+ * CH_DATA_DESC_ABSENT when the shape does not have the field. shape 0 = an empty entry. */
+typedef struct {
+    uint32_t shape;
+    uint8_t slots[4];
+} ChDataDescShape;
+#define CH_DATA_DESC_SHAPES 4u
+#define CH_DATA_DESC_ABSENT 0xFFu
+
+/* Property attribute bits, the same as PropAttrs in ShapeTable.swift. */
+#define CH_PROP_WRITABLE     1u
+#define CH_PROP_ENUMERABLE   2u
+#define CH_PROP_CONFIGURABLE 4u
+
+/* String-keyed property cache entry of a 2-way ByVal cache (value-copied bytes, zero GC
+ * pointers; see ch_byval_find and ch_byval_store) */
 typedef struct {
     uint64_t keyLo;
     uint64_t keyHi;
@@ -507,8 +707,49 @@ typedef struct {
     uint32_t slot;
     uint32_t kindEpoch; /* low 8 bits = kind, upper 24 bits = epoch */
     uint32_t keyLen;
+    /* byValSet ADD_INLINE: the receiver's prototype, with the guards of CH_PIC_ADD_INLINE_PROTO.
+     * byValDefine: the CH_PROP_* attributes. */
     uint32_t pad;
 } ChByValEntry;
+
+/* Direct-mapped cache of own-property answers for `hasOwnProperty`, `Object.hasOwn`, and `in` on
+ * CH_CELL_OBJECT receivers. The own properties of such an object are a function of its shape
+ * (JSVM.getOwnPropertyAttrs), and shapes never change after creation, so an entry stays valid for
+ * the life of the VM. Keys are ASCII strings of at most 16 bytes, stored by value. */
+#define CH_OWNKEY_CACHE_SIZE  512u
+#define CH_OWNKEY_CACHE_MASK  511u
+#define CH_OWNKEY_EMPTY       0u
+#define CH_OWNKEY_ABSENT      1u
+#define CH_OWNKEY_PRESENT     2u
+
+typedef struct {
+    uint64_t keyLo;
+    uint64_t keyHi;
+    uint32_t shapeId;
+    uint32_t keyLen;
+    uint32_t state;     /* CH_OWNKEY_EMPTY, CH_OWNKEY_ABSENT, or CH_OWNKEY_PRESENT */
+    uint32_t pad;
+} ChOwnKeyEntry;
+
+/* Direct-mapped cache of property reads that give undefined, for GET_PROP sites whose PIC has no
+ * room left (more than 4 receiver shapes, as at `element.props.ref` in React). An entry has the
+ * meaning of a CH_PIC_PROTO_ABSENT PIC entry for one (receiver shape, global atom) pair: a plain
+ * object with shape `shapeId` and prototype `protoOff` has no property `atomId` when the object at
+ * `protoOff` is a plain object with shape `protoShape` and no prototype. Readers check all of
+ * these and `epoch` (the picEpoch when the entry was made). Swift owns the buffer
+ * (JSVM.absentCacheBuf) and fills it in recordProtoAbsentPIC. */
+#define CH_ABSENT_CACHE_SIZE  512u
+#define CH_ABSENT_CACHE_INDEX(shape, atom) \
+    (((((uint32_t)(shape) * 2654435761u) ^ ((uint32_t)(atom) * 2246822519u)) >> 23) & (CH_ABSENT_CACHE_SIZE - 1u))
+
+typedef struct {
+    uint32_t shapeId;
+    uint32_t atomId;    /* global atom id; UINT32_MAX in an empty entry */
+    uint32_t protoOff;
+    uint32_t protoShape;
+    uint32_t epoch;
+    uint32_t pad;
+} ChAbsentCacheEntry;
 
 /* -------------------------------------------------------------------------
  * Dispatch Statuses & AOT ABI
@@ -518,10 +759,58 @@ typedef struct {
 #define CH_DISPATCH_THROW       1
 #define CH_DISPATCH_OOM         2
 #define CH_DISPATCH_BUDGET      3
+/* Returned only by chamois_jsi_call_fast: the call was not started; take the Swift call path. */
+#define CH_DISPATCH_FALLBACK    (-1)
 
 #define CH_AOT_ABI_VERSION      1u
 #define CH_AOT_MAX_DEPTH        256u
 #define CH_MAX_TRY_DEPTH        32u
+
+/* One Map or Set entry. key is the SameValueZero-normalized key (the element, for a Set) and value
+ * the Map value, as raw JSValues. Entries live outside the cage: the GC visits them as roots, so
+ * stores need no write barrier. A deleted entry stays dead in place (alive = 0, key and value
+ * undefined), so live iterators keep their positions. */
+typedef struct {
+    uint64_t key;
+    uint64_t value;
+    uint32_t hash;
+    uint8_t alive;
+    uint8_t byAddress; /* hash is the key's address (objects, functions, symbols) */
+    uint16_t pad;
+} ChCollEntry;
+
+/* The entries and hash index of a Map or Set (JSMapBacking / JSSetBacking own it). slots holds
+ * entry position + 1 per slot, CH_COLL_EMPTY_SLOT, or CH_COLL_DELETED_SLOT; slotCount is 0 or a power
+ * of two with at most half of the slots in use. Address hashes go stale when the GC moves their keys:
+ * validEpoch is the ChVmState.gcEpoch at which Swift last knew them to be current
+ * (JSVM.collectionIndexRefresh), and a reader that looks up an address key needs addressKeys == 0 or
+ * validEpoch == gcEpoch. Lookups of other keys do not depend on address hashes. */
+typedef struct {
+    ChCollEntry *entries;
+    uint32_t *slots;
+    uint32_t count;      /* entries in use, alive or dead */
+    uint32_t cap;        /* entries capacity */
+    uint32_t slotCount;
+    uint32_t used;       /* slots that are not empty (deleted slots too) */
+    uint32_t liveCount;
+    uint32_t addressKeys;
+    uint32_t youngAddressKeys;
+    uint32_t minorGCs;   /* HeapCage GC counts when Swift computed the address hashes */
+    uint32_t majorGCs;
+    uint32_t validEpoch;
+    uint32_t isSet;
+    uint32_t pad;
+} ChCollTable;
+
+#define CH_COLL_EMPTY_SLOT   0u
+#define CH_COLL_DELETED_SLOT 0xffffffffu
+#define CH_COLL_CACHE_SIZE   64u
+
+typedef struct {
+    uint32_t id;
+    uint32_t pad;
+    ChCollTable *table;
+} ChCollCacheEntry;
 
 typedef struct ChVmState ChVmState;
 typedef struct ChCallFrame ChCallFrame;
@@ -533,13 +822,77 @@ typedef void (*ChFastSetterFn)(void *swiftObj, uint64_t rawVal);
 #define CH_FUNC_FLAG_DERIVED_CTOR 0x02u
 #define CH_FUNC_FLAG_TOP_LEVEL    0x04u
 #define CH_FUNC_FLAG_NON_CTOR     0x08u
+#define CH_FUNC_FLAG_UNMAPPED_ARGS 0x10u /* strict or non-simple parameters: unmapped `arguments` */
+#define CH_FUNC_FLAG_PLAIN_FN_PROTO 0x20u /* not a generator or async function: closures default to %Function.prototype% */
+
+/* Largest argument count that the interpreter's C `arguments` object path handles */
+#define CH_ARGS_FAST_MAX 15u
+
+/* One mapped `arguments` binding (__ch_bind_mapped_arg) that Swift has run: adding the internal
+ * mapping property of argument `idx` to an arguments object of shape fromShape gives shape toShape,
+ * with the mapping in slot `slot`. lenSlot is the slot of `length` in fromShape. fromShape == 0
+ * marks an empty entry. */
+typedef struct {
+    uint32_t fromShape;
+    uint32_t toShape;
+    uint16_t idx;
+    uint16_t slot;
+    uint16_t lenSlot;
+    uint16_t pad;
+} ChArgsMapEntry;
+
+/* One cached for-in key list (__ch_for_in_keys): a CH_CELL_OBJECT receiver with shape `shape`
+ * whose prototype chain is exactly protos[0 ..< depth] (each a CH_CELL_OBJECT with the matching
+ * protoShapes entry) followed by null enumerates `keys`, an array of key strings that only the
+ * for-in loops read. keys == 0 marks an empty entry. JSVM.visitRoots clears the whole cache at
+ * every GC, so the entries never hold moved or freed offsets. */
+#define CH_FOR_IN_MAX_DEPTH 4u
+typedef struct {
+    uint32_t shape;
+    uint32_t keys;
+    uint32_t depth;
+    uint32_t protos[CH_FOR_IN_MAX_DEPTH];
+    uint32_t protoShapes[CH_FOR_IN_MAX_DEPTH];
+} ChForInCacheEntry;
+
+#define CH_FOR_IN_CACHE_SIZE 64u
+#define CH_FOR_IN_CACHE_INDEX(shape, proto) ((((shape) * 31u) ^ ((proto) >> 3)) & (CH_FOR_IN_CACHE_SIZE - 1u))
+
+/* Object shapes whose properties Object.assign can copy slot for slot (JSVM.noteAssignSource):
+ * `count` (> 0) string-keyed, enumerable, default-attribute data properties in slots 0..count-1,
+ * in enumeration order, with no symbol, private, internal, or `__proto__` keys and no deleted
+ * slots. Shape ids never change meaning, so entries never go stale. */
+typedef struct {
+    uint32_t shape;
+    uint32_t count;
+} ChAssignShapeEntry;
+
+/* JSON.parse gives an object min(property count, CH_JSON_OBJ_INLINE_MAX) inline slots (4 when it
+ * has none), so slot i of a parsed object is inline when i < CH_JSON_OBJ_INLINE_MAX. Its shape
+ * transitions use that capacity (see ShapeTable.transitionAdd). */
+#define CH_JSON_OBJ_INLINE_MAX  256u
+
+#define CH_ASSIGN_SHAPE_CACHE_SIZE 64u
+#define CH_ASSIGN_SHAPE_INDEX(shape) ((((shape) * 2654435761u) >> 26) & (CH_ASSIGN_SHAPE_CACHE_SIZE - 1u))
+
+/* Object.keys results per shape (JSVM.recordObjectKeys): `keys` is a private PACKED_SV array of
+ * the key strings that Object.keys returns for a plain object (not arguments, native-state, or a
+ * realm global object) with that shape, or 0. The entries hold raw offsets, so JSVM.visitRoots
+ * clears them before every GC. Indexed with CH_ASSIGN_SHAPE_INDEX. */
+typedef struct {
+    uint32_t shape;
+    uint32_t keys;
+} ChObjectKeysCacheEntry;
+
+#define CH_ARGS_MAP_CACHE_SIZE 64u
+#define CH_ARGS_MAP_CACHE_INDEX(fromShape, idx) ((((fromShape) * 7u) + (idx)) & (CH_ARGS_MAP_CACHE_SIZE - 1u))
 
 typedef struct {
     const uint32_t *code;
     ChPic4 *ics;
     const double *consts;
     const uint64_t *strPool;
-    const uint32_t *atomMap;
+    const uint32_t *atomMap; /* atomMapCount entries, then 2 more (see chamois_interp_fuse_on_entry) */
     ChAotFn aotFn;
     uint32_t codeLen;
     uint32_t numStrings;
@@ -551,7 +904,21 @@ typedef struct {
     uint8_t closureFlags;
     uint8_t pad0; /* CH_FUNC_FLAG_* */
     uint16_t pad1; /* realmId */
+    /* Inline slots of the objects that `new` makes when this function is new.target; 0 means
+     * CH_CTOR_INLINE_DEFAULT. JSVM.noteConstructorOverflow raises it (a multiple of 4, at most
+     * CH_CTOR_INLINE_MAX) when the constructor adds a property past the inline slots of `this`. */
+    uint16_t ctorInlineCap;
+    /* Global function id of this function's first NEW_CLOSURE target (the loaded module's first
+     * function id plus FunctionBytecode.closureBase). NEW_CLOSURE creates closureBase + bx. */
+    uint32_t closureBase;
 } ChFuncMeta;
+
+#define CH_CTOR_INLINE_DEFAULT 8u
+#define CH_CTOR_INLINE_MAX     64u
+
+static inline uint32_t ch_ctor_inline_cap(const ChFuncMeta *fm) {
+    return fm->ctorInlineCap > CH_CTOR_INLINE_DEFAULT ? (uint32_t)fm->ctorInlineCap : CH_CTOR_INLINE_DEFAULT;
+}
 
 typedef struct {
     uint32_t catchPc;
@@ -610,7 +977,25 @@ typedef struct {
     int32_t (*dispatchInterpreted)(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);
     int32_t (*binaryOp)(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
     int32_t (*boxThis)(ChVmState *vm, uint64_t val, uint64_t *outVal);
+    /* Element `index` of `obj` for the array iteration builtins, as JSVM's Array.prototype methods
+     * read it: when checkHas is nonzero, HasProperty first (*present = 0 and no Get when it is
+     * absent), then Get into *outVal with *present = 1. */
+    int32_t (*iterElement)(ChVmState *vm, uint64_t obj, uint32_t index, uint32_t checkHas, int32_t *present, uint64_t *outVal);
+    /* Sets the exception for a derived class constructor frame that returned `retVal`, which is not
+     * an object: a ReferenceError when `this` was never bound (CH_ETAG_EMPTY), else a TypeError.
+     * Returns CH_DISPATCH_THROW. */
+    int32_t (*derivedCtorReturn)(ChVmState *vm, uint64_t retVal);
 } ChSlowOps;
+
+/* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
+ * lives on the C stack and is linked into ChVmState.cRootChain while the call runs; JSVM.visitRoots
+ * updates vals[0 ..< count] in every linked block. Unlike cTempRoots, blocks nest. */
+typedef struct ChRootBlock {
+    struct ChRootBlock *prev;
+    uint64_t *vals;
+    uint32_t count;
+    uint32_t pad;
+} ChRootBlock;
 
 typedef void (*ChJsiRootSlotVisitFn)(void *ctx, uint64_t *valSlot);
 typedef void (*ChJsiVisitHandlesFn)(void *pool, void *ctx, ChJsiRootSlotVisitFn visit);
@@ -682,7 +1067,124 @@ struct ChVmState {
     uint32_t pristineArrayProtoShape;
     uint32_t pristineObjectProtoShape;
     ChSlowOps ops;
+    /* Host -> JS call nesting depth. JSVM.callLocked (Swift) and chamois_jsi_call_fast (C) share
+     * this counter and its limit, so both entry paths enforce one recursion bound. */
+    uint32_t hostCallDepth;
+    uint32_t hostCallDepthMax;
+    /* Nonzero when chamois_jsi_call_fast may run a call without the Swift VM boundary: Swift sets it
+     * only for VMs with VMThreadSafetyMode.unchecked and validateForeignValues == false. */
+    uint32_t hostCallFastEnabled;
+    /* String.prototype of the active realm (synced by JSVM.syncToC), or 0 */
+    uint32_t stringProto;
+    /* Interpreter `arguments` objects (CH_OP_LOAD_ARGUMENTS) of the active realm. Swift owns these
+     * values. argsShapes[u * (CH_ARGS_FAST_MAX + 1) + n] is the final shape of an arguments object
+     * with n arguments (u = 1 when unmapped), or 0 until Swift builds it. argsCalleeAccessor is the
+     * shared %ThrowTypeError% accessor cell of an unmapped `callee` (0 until built), and
+     * argsValuesFn is %Array.prototype.values%. Swift keeps both rooted and copies them here in
+     * syncToC and on a realm switch. */
+    uint32_t argsCalleeAccessor;
+    uint64_t argsValuesFn;
+    uint32_t argsShapes[2u * (CH_ARGS_FAST_MAX + 1u)];
+    /* Direct-mapped cache of mapped `arguments` bindings, indexed by CH_ARGS_MAP_CACHE_INDEX.
+     * Shapes never change, so entries stay valid in every realm. */
+    ChArgsMapEntry argsMapCache[CH_ARGS_MAP_CACHE_SIZE];
+    /* for-in key lists, indexed by CH_FOR_IN_CACHE_INDEX (see ChForInCacheEntry) */
+    ChForInCacheEntry forInCache[CH_FOR_IN_CACHE_SIZE];
+    /* Shape of every array iterator (JSVM.createArrayIterator): inline slots 0, 1, 2 hold the
+     * iterated object (undefined when done), the next index, and the kind (0 keys, 1 values,
+     * 2 entries). 0 until Swift builds it. */
+    uint32_t arrayIterShape;
+    /* Shape of an iterator result object { value, done } (slots 0 and 1) */
+    uint32_t iterResultShape;
+    /* %ArrayIteratorPrototype% of the active realm (synced by JSVM.syncToC) */
+    uint32_t arrayIterProto;
+    /* Slot of @@iterator in the main realm's pristine Array.prototype shape (inline when below
+     * the object's cap, otherwise in its overflow array), or UINT32_MAX */
+    uint32_t pristineArrayProtoIterSlot;
+    /* Main-realm shapes of %ArrayIteratorPrototype% and %IteratorPrototype% at VM start, when
+     * neither of them (nor Object.prototype) has a `return` property; 0 otherwise */
+    uint32_t pristineArrayIterProtoShape;
+    uint32_t pristineIteratorProtoShape;
+    /* Inline slot of `next` in pristineArrayIterProtoShape, or UINT32_MAX */
+    uint32_t pristineArrayIterProtoNextSlot;
+    ChAssignShapeEntry assignShapes[CH_ASSIGN_SHAPE_CACHE_SIZE];
+    ChObjectKeysCacheEntry objectKeysCache[CH_ASSIGN_SHAPE_CACHE_SIZE];
+    /* The one-character strings "\x00" ..< "\x7f" in old gen, indexed by code unit, for `str[i]`
+     * and String.prototype.charAt on ASCII strings. Swift owns the buffer (JSVM.asciiCharStrings),
+     * roots its values in visitRoots, and fills it before any script runs; NULL until then. */
+    uint64_t *asciiCharStrings;
+    /* CH_OWNKEY_CACHE_SIZE entries owned by Swift (JSVM.ownKeyCacheBuf); NULL until set. */
+    ChOwnKeyEntry *ownKeyCache;
+    /* CH_ABSENT_CACHE_SIZE entries owned by Swift (JSVM.absentCacheBuf); NULL until set. */
+    ChAbsentCacheEntry *absentCache;
+    /* Array species state at VM start, for the interpreter's array-creating builtins: the native
+     * function id of the main realm's %Array%, the slot of `constructor` in pristineArrayProtoShape,
+     * the shape of %Array%'s own-property object (ChNativeFnCell.hostId) and the slot of its @@species
+     * accessor there, and that accessor's getter id. UINT32_MAX slots turn the fast paths off. */
+    uint32_t arrayCtorNativeId;
+    uint32_t pristineArrayProtoCtorSlot;
+    uint32_t pristineArrayCtorPropsShape;
+    uint32_t pristineArrayCtorSpeciesSlot;
+    uint32_t arraySpeciesGetterId;
+    /* The own-property object shape of a bound function before any change (CH_NATIVE_FAST_BOUND);
+     * 0 until the first Function.prototype.bind call. */
+    uint32_t boundFnShape;
+    /* Innermost linked ChRootBlock, or NULL. */
+    ChRootBlock *cRootChain;
+    /* 1 once any object other than the main realm's Function.prototype got an own @@hasInstance
+     * property (ShapeTable.watchedAtom), else 0. While it is 0, a lookup of @@hasInstance on a chain
+     * of ordinary objects and closures finds %Function.prototype%[@@hasInstance] or nothing. */
+    uint32_t hasInstanceDefined;
+    /* Object.defineProperty fast path (CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY). byValDefine holds
+     * CH_PIC_ADD_INLINE entries (CH_BYVAL_CACHE_SIZE, owned by Swift): adding the key to a plain
+     * object of shapeId as a data property with the attributes in `pad` (CH_PROP_*) gives shape aux
+     * and inline slot `slot`. It is a separate cache from byValSet because a define does not look at
+     * the prototype chain. */
+    ChByValEntry *byValDefine;
+    ChDataDescShape dataDescShapes[CH_DATA_DESC_SHAPES];
+    /* The JS functions of getters and setters, indexed by the native id in ChAccessorCell
+     * (getterFnId / setterFnId): the raw JSValue, or 0 for an id without one. accessorFnCount
+     * entries. Swift owns the array and keeps it current across GCs (JSVM.setAccessorJSValue,
+     * JSVM.visitRoots); the interpreter pushes frames for plain closures from it. */
+    uint64_t *accessorFnVals;
+    uint32_t accessorFnCount;
+    /* Map and Set tables (ChCollTable) by collection id: a direct-mapped cache (id & 63,
+     * CH_COLL_CACHE_SIZE entries) that JSVM fills when Swift looks up a backing, and that keeps the
+     * backing (and so its table) alive while the entry holds it. collShape is the shape of Map, Set,
+     * WeakMap, WeakSet, WeakRef, and FinalizationRegistry objects without other own properties
+     * (JSVM.collectionShape): inline slot 0 holds the collection id. 0 until JSVM installs them. */
+    ChCollCacheEntry *collCache;
+    uint32_t collShape;
+    /* Symbol.for results by key (CH_NATIVE_FAST_SYMBOL_FOR), at index ch_byval_pack_key's index &
+     * (CH_SYMFOR_CACHE_SIZE - 1). */
+    ChSymForEntry symForCache[CH_SYMFOR_CACHE_SIZE];
 };
+
+
+/* The cached for-in key array of objVal, if forInCache has a valid entry for it. Used by the
+ * interpreter's C builtin and by the Swift __ch_for_in_keys. */
+static inline int ch_for_in_cache_lookup(const ChVmState *vm, uint64_t objVal, uint64_t *outKeys) {
+    if ((objVal & CH_PTAG_MASK) != CH_PTAG_OBJECT) return 0;
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t off = (uint32_t)objVal;
+    if (off == 0) return 0;
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT || (oc.header.flags & CH_FLAG_ARGUMENTS) != 0) return 0;
+    const ChForInCacheEntry *e = &vm->forInCache[CH_FOR_IN_CACHE_INDEX(oc.header.extra, oc.proto)];
+    if (e->keys == 0 || e->shape != oc.header.extra || e->depth > CH_FOR_IN_MAX_DEPTH) return 0;
+    uint32_t cur = oc.proto;
+    for (uint32_t d = 0; d < e->depth; d++) {
+        if (cur == 0 || cur != e->protos[d]) return 0;
+        ChObjectCell pc;
+        memcpy(&pc, cage + cur, sizeof(pc));
+        if (pc.header.kind != CH_CELL_OBJECT || pc.header.extra != e->protoShapes[d]) return 0;
+        cur = pc.proto;
+    }
+    if (cur != 0) return 0;
+    *outKeys = CH_PTAG_OBJECT | (uint64_t)e->keys;
+    return 1;
+}
 
 /* Native C11 JSON.parse / JSON.stringify host callbacks */
 typedef void (*ChJsonAddPropFn)(void *ctx, const uint8_t *keyBytes, uint32_t keyLen, uint16_t slot, uint8_t isToJson);
@@ -737,6 +1239,31 @@ typedef struct {
 
 /* C interpreter entry point (tail-call threaded on Clang arm64/x86_64, computed-goto fallback) */
 int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);
+
+/* Load-time superinstruction pass for the interpreter. It rewrites, in place, the interpreter's
+ * private copy of one function's code (the ChFuncMeta.code buffer): for some adjacent instruction
+ * pairs it replaces the opcode byte of the first instruction with an interpreter-only fused opcode
+ * (value >= CH_OP_COUNT). Operand fields and the second instruction stay unchanged, so jump targets
+ * and code layout are preserved. Canonical bytecode (BytecodeModule) and AOT input never contain
+ * fused opcodes. Opcodes it does not know are left unchanged. doneAtom and valueAtom are the
+ * module-local atom ids of `done` and `value` (UINT32_MAX when the module has none), for the
+ * iterator-step superinstructions. */
+void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, uint32_t valueAtom);
+
+/* Runs chamois_interp_fuse when the interpreter first runs the function, not at load: most functions
+ * of a large bundle never run. `code` is a ChFuncMeta.code buffer of codeLen + 1 words. This moves
+ * word 0 to word codeLen and writes an interpreter-only opcode to word 0. That opcode puts word 0
+ * back and fuses the code with the atom ids that follow the module's atom map (ChFuncMeta.atomMap
+ * has atomMapCount + 2 entries: the last two are the doneAtom and valueAtom of chamois_interp_fuse). */
+void chamois_interp_fuse_on_entry(uint32_t *code, uint32_t codeLen);
+
+/* Direct host -> JS call for embedders such as the JSI adapter. It runs the same steps as
+ * JSVM.callLocked for a plain closure in the active realm, without the C -> Swift -> C round trip.
+ * Returns CH_DISPATCH_FALLBACK, with no side effects, when the call needs the Swift path (fast path
+ * disabled, fuel limit, non-closure or class-constructor callee, other realm, more arguments than
+ * registers, depth limit, or stack overflow). Otherwise it returns the dispatch status: on
+ * CH_DISPATCH_OK *outRet holds the result, and on CH_DISPATCH_THROW vm->exception holds the value. */
+int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 
 /* -------------------------------------------------------------------------
  * Out-of-Line preserve_most Slow-Path Wrappers
@@ -894,7 +1421,7 @@ static inline uint32_t ch_as_ptr(uint64_t v) {
     return (uint32_t)v;
 }
 
-static inline uint64_t ch_unpack_sv(const uint8_t *cage, uint32_t sv) {
+CH_HOT_INLINE uint64_t ch_unpack_sv(const uint8_t *cage, uint32_t sv) {
     uint32_t tag = sv & CH_STAG_MASK;
     if (__builtin_expect(tag == CH_STAG_SMI, 1)) {
         int32_t smi = ((int32_t)sv) >> 3;
@@ -965,8 +1492,21 @@ static inline int ch_try_pack_sv_noalloc(uint64_t v, uint32_t *outSv) {
     return 1;
 }
 
+/* Packs vals[0 ..< n] (n <= 8) into the SmallValue slots at `slots` without allocation. Returns 0,
+ * with nothing written, when a value needs a heap double. One call for Swift callers that fill
+ * several slots (JSVM.makeBoundFunction). */
+static inline int ch_try_store_svs_noalloc(uint8_t *slots, const uint64_t *vals, uint32_t n) {
+    uint32_t tmp[8];
+    if (n > 8u) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!ch_try_pack_sv_noalloc(vals[i], &tmp[i])) return 0;
+    }
+    memcpy(slots, tmp, (size_t)n * 4u);
+    return 1;
+}
+
 /* Fast pack without GC safepoint; returns 1 on success, 0 if boxed double needs slow path. */
-static inline int ch_try_pack_sv_fast(ChVmState *vm, uint64_t v, uint32_t *outSv) {
+CH_HOT_INLINE int ch_try_pack_sv_fast(ChVmState *vm, uint64_t v, uint32_t *outSv) {
     if (v < CH_FIRST_TAG_BITS) {
         if (v == 0) {
             *outSv = CH_STAG_SMI;
@@ -1134,6 +1674,18 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_get_prop_poly(const ChV
                         *outAccFnId = slot;
                         return 2;
                     }
+                } else if (kind == CH_PIC_PROTO_ABSENT) {
+                    uint32_t protoOff = ic->entries[i].aux;
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    if (protoOff != 0 && objProto == protoOff) {
+                        ChObjectCell po;
+                        memcpy(&po, cage + protoOff, sizeof(po));
+                        if (po.header.kind == CH_CELL_OBJECT && po.header.extra == slot && po.proto == 0) {
+                            *outVal = CH_ETAG_UNDEFINED;
+                            return 1;
+                        }
+                    }
                 }
             }
         }
@@ -1208,10 +1760,18 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_set_prop_poly(ChVmState
                         ch_check_write_barrier(vm, ovfOff, sv);
                         return 1;
                     }
-                } else if (kind == CH_PIC_ADD_INLINE && slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE)) {
+                } else if (kind == CH_PIC_ADD_INLINE || kind == CH_PIC_ADD_INLINE_PROTO) {
+                    uint32_t newShape = ic->entries[i].aux;
+                    if (kind == CH_PIC_ADD_INLINE_PROTO) {
+                        uint32_t objProto;
+                        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                        if (objProto != newShape) continue;
+                        newShape = CH_PIC_ADD_PROTO_SHAPE(slot);
+                        slot = CH_PIC_ADD_PROTO_SLOT(slot);
+                    }
+                    if (slot >= hdr.aux || (hdr.flags & CH_FLAG_NON_EXTENSIBLE)) continue;
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
-                    uint32_t newShape = ic->entries[i].aux;
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
                     hdr.extra = newShape;
                     memcpy(cage + off, &hdr, sizeof(hdr));
@@ -1264,7 +1824,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_set_prop_poly(ChVmState
  * Polymorphic entries 1..3, overflow slots, prototype hits, and HostObjects fall back out-of-line
  * so hot AOT loops stay tiny and register-pressure-free.
  * Returns: 1 = hit (*outVal set), 2 = slow accessor hit (*outAccFnId set), 0 = miss. */
-static inline int ch_pic_get_prop_fast(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal, uint32_t *outAccFnId) {
+CH_HOT_INLINE int ch_pic_get_prop_fast(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal, uint32_t *outAccFnId) {
     if (__builtin_expect(ch_is_object(objVal), 1)) {
         uint32_t off = ch_as_ptr(objVal);
         if (__builtin_expect(off != 0, 1)) {
@@ -1285,7 +1845,7 @@ static inline int ch_pic_get_prop_fast(const ChVmState *vm, const uint8_t *cage,
 
 /* Inline monomorphic PIC property write fast path (shared by interpreter and AOT).
  * Returns: 1 = hit (including inline fast Swift setter), 2 = slow accessor hit, 0 = miss. */
-static inline int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t objVal, uint64_t val, const ChPic4 *ic, uint32_t *outAccFnId) {
+CH_HOT_INLINE int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t objVal, uint64_t val, const ChPic4 *ic, uint32_t *outAccFnId) {
     if (__builtin_expect(ch_is_object(objVal), 1)) {
         uint32_t off = ch_as_ptr(objVal);
         if (__builtin_expect(off != 0, 1)) {
@@ -1304,11 +1864,21 @@ static inline int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
                     }
                     return 1;
                 }
-                if (__builtin_expect(e0->shapeId == hdr.extra && e0ke == ((epoch << 8) | CH_PIC_ADD_INLINE) && e0->slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE), 1)) {
+                /* Add transitions: ADD_INLINE_PROTO (set sites) also checks the prototype. */
+                uint32_t slot = e0->slot, newShape = e0->aux;
+                int addHit = e0ke == ((epoch << 8) | CH_PIC_ADD_INLINE);
+                if (e0ke == ((epoch << 8) | CH_PIC_ADD_INLINE_PROTO)) {
+                    uint32_t objProto;
+                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                    addHit = objProto == newShape;
+                    newShape = CH_PIC_ADD_PROTO_SHAPE(slot);
+                    slot = CH_PIC_ADD_PROTO_SLOT(slot);
+                }
+                if (__builtin_expect(e0->shapeId == hdr.extra && addHit && slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE), 1)) {
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
-                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
-                    hdr.extra = e0->aux;
+                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
+                    hdr.extra = newShape;
                     memcpy(cage + off, &hdr, sizeof(hdr));
                     if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
                         ch_slow_write_barrier(vm, off, sv);
@@ -1597,6 +2167,197 @@ static inline int ch_byval_pack_key(const uint8_t *cage, uint64_t keyVal, uint64
     return 1;
 }
 
+/* The ByVal caches (byValGet, byValSet, byValDefine) are 2-way set associative: the entry for
+ * index `idx` of ch_byval_pack_key is at `idx` or at `idx ^ 1` (ch_byval_store). Returns the
+ * entry for the key and shape with the current epoch, or NULL. */
+static inline const ChByValEntry *ch_byval_find(const ChByValEntry *cache, uint32_t idx, uint32_t shapeId,
+                                                uint64_t lo, uint64_t hi, uint32_t len, uint32_t epoch) {
+    const ChByValEntry *e = &cache[idx];
+    if (e->shapeId == shapeId && e->keyLo == lo && e->keyHi == hi && e->keyLen == len && (e->kindEpoch >> 8) == epoch) {
+        return e;
+    }
+    e = &cache[idx ^ 1u];
+    if (e->shapeId == shapeId && e->keyLo == lo && e->keyHi == hi && e->keyLen == len && (e->kindEpoch >> 8) == epoch) {
+        return e;
+    }
+    return NULL;
+}
+
+static inline int ch_byval_same_key(const ChByValEntry *a, const ChByValEntry *b) {
+    return a->shapeId == b->shapeId && a->keyLo == b->keyLo && a->keyHi == b->keyHi && a->keyLen == b->keyLen;
+}
+
+/* Puts `entry` (index `idx` of ch_byval_pack_key) in its set of 2 slots, `idx` and `idx ^ 1`: over
+ * the entry for the same key and shape, else in a slot whose entry has another epoch (an empty
+ * slot too), else in slot `idx`, and the entry that was there moves to `idx ^ 1`. So two hot keys
+ * of one set both stay cached. */
+static inline void ch_byval_store(ChByValEntry *cache, uint32_t idx, const ChByValEntry *entry) {
+    ChByValEntry *a = &cache[idx];
+    ChByValEntry *b = &cache[idx ^ 1u];
+    uint32_t epoch = entry->kindEpoch >> 8;
+    if (ch_byval_same_key(a, entry)) {
+        *a = *entry;
+    } else if (ch_byval_same_key(b, entry)) {
+        *b = *entry;
+    } else if ((a->kindEpoch >> 8) != epoch) {
+        *a = *entry;
+    } else if ((b->kindEpoch >> 8) != epoch) {
+        *b = *entry;
+    } else {
+        *b = *a;
+        *a = *entry;
+    }
+}
+
+/* The code unit at index `key` of the ASCII string `str`, as a cached one-character string (see
+ * ChVmState.asciiCharStrings). Returns 0, with nothing written, for any other case: non-ASCII or
+ * rope strings, a key that is not an integral Number in range, or no table yet. */
+static inline int ch_ascii_string_index(const ChVmState *vm, uint64_t str, uint64_t key, uint64_t *out) {
+    if ((str & CH_PTAG_MASK) != CH_PTAG_STRING || vm->asciiCharStrings == NULL || !ch_is_number(key)) return 0;
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t off = (uint32_t)str;
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if ((hdr.flags & CH_FLAG_ASCII) == 0) return 0;
+    const double d = ch_u64_to_f64(key);
+    if (!(d >= 0.0 && d < (double)hdr.extra)) return 0;
+    const uint32_t idx = (uint32_t)d;
+    if ((double)idx != d) return 0;
+    const uint8_t *bytes;
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        bytes = cage + off + sizeof(ChStringInlineCell);
+    } else if (hdr.kind == CH_CELL_STRING_EXT) {
+        memcpy(&bytes, cage + off + offsetof(ChStringExternalCell, ptr), sizeof(bytes));
+        if (bytes == NULL) return 0;
+    } else {
+        return 0;
+    }
+    const uint8_t c = bytes[idx];
+    if (c >= 128u) return 0;
+    const uint64_t v = vm->asciiCharStrings[c];
+    if (v == 0) return 0;
+    *out = v;
+    return 1;
+}
+
+/* Packs `n` bytes at `p` (at most 16) as an ownKeyCache key. */
+static inline int ch_ownkey_pack_bytes(const uint8_t *p, uint32_t n, uint64_t *lo, uint64_t *hi, uint32_t *len) {
+    if (n > 16u) return 0;
+    uint64_t l = 0, h = 0;
+    if (n <= 8u) {
+        if (n > 0) memcpy(&l, p, n);
+    } else {
+        memcpy(&l, p, 8u);
+        memcpy(&h, p + 8u, n - 8u);
+    }
+    *lo = l;
+    *hi = h;
+    *len = n;
+    return 1;
+}
+
+/* Packs the ASCII string `keyVal` (at most 16 bytes) as an ownKeyCache key. Returns 0 for every
+ * other value. */
+static inline int ch_ownkey_pack(const uint8_t *cage, uint64_t keyVal, uint64_t *lo, uint64_t *hi, uint32_t *len) {
+    if ((keyVal & CH_PTAG_MASK) != CH_PTAG_STRING) return 0;
+    const uint32_t off = (uint32_t)keyVal;
+    if (off == 0) return 0;
+    ChCellHeader kh;
+    memcpy(&kh, cage + off, sizeof(kh));
+    if ((kh.flags & CH_FLAG_ASCII) == 0 || kh.extra > 16u) return 0;
+    const uint8_t *kp;
+    if (kh.kind == CH_CELL_STRING_INLINE) {
+        /* An inline string cell is padded to 8 bytes, so whole-word reads stay in the cell (as in
+         * ch_byval_pack_key). */
+        kp = cage + off + sizeof(ChStringInlineCell);
+        const uint32_t n = kh.extra;
+        uint64_t l = 0, h = 0;
+        if (n > 0) {
+            memcpy(&l, kp, 8u);
+            if (n < 8u) l &= (UINT64_C(1) << (n * 8u)) - 1u;
+        }
+        if (n > 8u) {
+            memcpy(&h, kp + 8u, 8u);
+            if (n < 16u) h &= (UINT64_C(1) << ((n - 8u) * 8u)) - 1u;
+        }
+        *lo = l;
+        *hi = h;
+        *len = n;
+        return 1;
+    } else if (kh.kind == CH_CELL_STRING_EXT) {
+        memcpy(&kp, cage + off + offsetof(ChStringExternalCell, ptr), sizeof(kp));
+        if (kp == NULL && kh.extra > 0) return 0;
+    } else {
+        return 0;
+    }
+    return ch_ownkey_pack_bytes(kp, kh.extra, lo, hi, len);
+}
+
+static inline uint32_t ch_ownkey_index(uint64_t lo, uint64_t hi, uint32_t len, uint32_t shapeId) {
+    const uint32_t h = (uint32_t)((lo ^ (lo >> 32) ^ hi ^ (hi >> 32)) * 2654435761u) ^ (shapeId * 2246822519u) ^ len;
+    return (h ^ (h >> 16)) & CH_OWNKEY_CACHE_MASK;
+}
+
+/* Whether a CH_CELL_OBJECT with shape `shapeId` has the own property with the packed key: 1 for
+ * yes, 0 for no, and -1 when ownKeyCache has no answer. */
+static inline int ch_ownkey_lookup(const ChVmState *vm, uint32_t shapeId, uint64_t lo, uint64_t hi, uint32_t len) {
+    const ChOwnKeyEntry *e = &vm->ownKeyCache[ch_ownkey_index(lo, hi, len, shapeId)];
+    if (e->state == CH_OWNKEY_EMPTY || e->shapeId != shapeId || e->keyLo != lo || e->keyHi != hi || e->keyLen != len) {
+        return -1;
+    }
+    return e->state == CH_OWNKEY_PRESENT;
+}
+
+/* HasOwnProperty(objVal, keyVal) for a CH_CELL_OBJECT and an ASCII string key that ownKeyCache
+ * answers. Returns 0, with nothing written, for every other case. */
+static inline int ch_ownkey_has_own(const ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t *out) {
+    if ((objVal & CH_PTAG_MASK) != CH_PTAG_OBJECT || vm->ownKeyCache == NULL) return 0;
+    const uint8_t *cage = vm->cageBase;
+    const uint32_t off = (uint32_t)objVal;
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (hdr.kind != CH_CELL_OBJECT) return 0;
+    uint64_t lo, hi;
+    uint32_t len;
+    if (!ch_ownkey_pack(cage, keyVal, &lo, &hi, &len)) return 0;
+    const int r = ch_ownkey_lookup(vm, hdr.extra, lo, hi, len);
+    if (r < 0) return 0;
+    *out = r ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+    return 1;
+}
+
+/* `keyVal in objVal` (JSVM.hasPropertyInThrowing) for an ASCII string key and a prototype chain of
+ * CH_CELL_OBJECT cells that ownKeyCache answers at every step. Returns 0, with nothing written, for
+ * every other case. */
+static inline int ch_ownkey_has_property(const ChVmState *vm, uint64_t keyVal, uint64_t objVal, uint64_t *out) {
+    if ((objVal & CH_PTAG_MASK) != CH_PTAG_OBJECT || vm->ownKeyCache == NULL) return 0;
+    const uint8_t *cage = vm->cageBase;
+    uint64_t lo, hi;
+    uint32_t len;
+    if (!ch_ownkey_pack(cage, keyVal, &lo, &hi, &len)) return 0;
+    uint32_t off = (uint32_t)objVal;
+    for (uint32_t depth = 0; depth < 16u; depth++) {
+        if (off == 0) return 0;
+        ChObjectCell oc;
+        memcpy(&oc, cage + off, sizeof(oc));
+        if (oc.header.kind != CH_CELL_OBJECT) return 0;
+        const int r = ch_ownkey_lookup(vm, oc.header.extra, lo, hi, len);
+        if (r < 0) return 0;
+        if (r > 0) {
+            *out = CH_ETAG_TRUE;
+            return 1;
+        }
+        if (oc.proto == 0) {
+            *out = CH_ETAG_FALSE;
+            return 1;
+        }
+        off = oc.proto;
+    }
+    return 0;
+}
+
 /* Inline fast-path indexed element read for Arrays, TypedArrays, and ByVal string-keyed Objects */
 static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint64_t keyVal, uint64_t *outVal) {
     if (!ch_is_object(objVal)) return 0;
@@ -1697,10 +2458,9 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
             uint32_t shapeId = hdr.extra;
             uint64_t lo, hi; uint32_t len, cIdx;
             if (ch_byval_pack_key(cage, keyVal, &lo, &hi, &len, &cIdx, shapeId)) {
-                const ChByValEntry *e = &vm->byValGet[cIdx];
-                uint32_t ke = e->kindEpoch;
-                if (e->shapeId == shapeId && e->keyLo == lo && e->keyHi == hi && e->keyLen == len && (ke >> 8) == vm->picEpoch) {
-                    uint32_t kind = ke & 0xffu;
+                const ChByValEntry *e = ch_byval_find(vm->byValGet, cIdx, shapeId, lo, hi, len, vm->picEpoch);
+                if (e != NULL) {
+                    uint32_t kind = e->kindEpoch & 0xffu;
                     if (kind == CH_PIC_OWN_INLINE) {
                         uint32_t sv;
                         memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
@@ -1828,10 +2588,9 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
             uint32_t shapeId = hdr.extra;
             uint64_t lo, hi; uint32_t len, cIdx;
             if (ch_byval_pack_key(cage, keyVal, &lo, &hi, &len, &cIdx, shapeId)) {
-                const ChByValEntry *e = &vm->byValSet[cIdx];
-                uint32_t ke = e->kindEpoch;
-                if (e->shapeId == shapeId && e->keyLo == lo && e->keyHi == hi && e->keyLen == len && (ke >> 8) == vm->picEpoch) {
-                    uint32_t kind = ke & 0xffu;
+                const ChByValEntry *e = ch_byval_find(vm->byValSet, cIdx, shapeId, lo, hi, len, vm->picEpoch);
+                if (e != NULL) {
+                    uint32_t kind = e->kindEpoch & 0xffu;
                     if (kind == CH_PIC_OWN_INLINE) {
                         uint32_t sv;
                         if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
@@ -1839,6 +2598,9 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
                         ch_check_write_barrier(vm, off, sv);
                         return 1;
                     } else if (kind == CH_PIC_ADD_INLINE && e->slot < hdr.aux && !(hdr.flags & CH_FLAG_NON_EXTENSIBLE)) {
+                        uint32_t objProto;
+                        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                        if (objProto != e->pad) return 0;
                         uint32_t sv;
                         if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                         memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
@@ -1984,8 +2746,63 @@ static inline int ch_new_cell_fast(ChVmState *vm, uint64_t initVal, uint64_t *ou
     return 1;
 }
 
+/* `s + n` and `n + s` for an inline string s and an integral number n of magnitude below 2^53:
+ * the digits of n are its ToString (every such integer is exact, so its shortest round-trip form
+ * is the integer itself, and -0 is "0"). The digits are ASCII, so the result keeps the ASCII flag
+ * of s. Returns 0 for other values; the caller then takes the generic slow path. */
+static __attribute__((noinline, unused)) int ch_concat_str_int(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
+    const int numLeft = ch_is_number(lhs);
+    const uint64_t sv = numLeft ? rhs : lhs;
+    const double d = ch_u64_to_f64(numLeft ? lhs : rhs);
+    if (!(d > -9007199254740992.0 && d < 9007199254740992.0)) return 0;
+    const int64_t iv = (int64_t)d;
+    if ((double)iv != d) return 0;
+    uint8_t *cage = vm->cageBase;
+    const uint32_t soff = ch_as_ptr(sv);
+    if (soff == 0) return 0;
+    ChCellHeader sh;
+    memcpy(&sh, cage + soff, sizeof(sh));
+    if (sh.kind != CH_CELL_STRING_INLINE) return 0;
+    uint8_t num[20];
+    uint32_t pos = sizeof(num);
+    uint64_t u = iv < 0 ? (uint64_t)0 - (uint64_t)iv : (uint64_t)iv;
+    do {
+        num[--pos] = (uint8_t)('0' + (u % 10u));
+        u /= 10u;
+    } while (u != 0);
+    if (iv < 0) num[--pos] = '-';
+    const uint32_t nlen = (uint32_t)sizeof(num) - pos;
+    const uint32_t slen = sh.extra;
+    const uint32_t totalLen = slen + nlen;
+    if (__builtin_expect(totalLen > 256u, 0)) return 0;
+    const uint32_t sz = (uint32_t)(((sizeof(ChStringInlineCell) + (size_t)totalLen) + 7u) & ~7u);
+    const uint32_t off = vm->nurseryPtr;
+    const uint32_t next = off + sz;
+    if (__builtin_expect(next > vm->nurseryEnd || next < off, 0)) return 0;
+    vm->nurseryPtr = next;
+    ChStringInlineCell hdr = { { CH_CELL_STRING_INLINE, (uint8_t)(sh.flags & CH_FLAG_ASCII), 0, totalLen }, 0, 0 };
+    memcpy(cage + off, &hdr, sizeof(hdr));
+    uint8_t *body = cage + off + sizeof(ChStringInlineCell);
+    const uint8_t *ssrc = cage + soff + sizeof(ChStringInlineCell);
+    if (numLeft) {
+        memcpy(body, num + pos, nlen);
+        if (slen > 0) memcpy(body + nlen, ssrc, slen);
+    } else {
+        if (slen > 0) memcpy(body, ssrc, slen);
+        memcpy(body + slen, num + pos, nlen);
+    }
+    *outVal = CH_PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
 static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
-    if (__builtin_expect(vm->gcStress != 0 || !ch_is_string(lhs) || !ch_is_string(rhs), 0)) return 0;
+    if (__builtin_expect(vm->gcStress != 0, 0)) return 0;
+    if (__builtin_expect(!ch_is_string(lhs) || !ch_is_string(rhs), 0)) {
+        if ((ch_is_string(lhs) && ch_is_number(rhs)) || (ch_is_number(lhs) && ch_is_string(rhs))) {
+            return ch_concat_str_int(vm, lhs, rhs, outVal);
+        }
+        return 0;
+    }
     uint8_t *cage = vm->cageBase;
     uint32_t loff = ch_as_ptr(lhs), roff = ch_as_ptr(rhs);
     if (loff == 0 || roff == 0) return 0;
@@ -2042,6 +2859,8 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
 
 /* Inline fast path for 1-arg `Array.prototype.push(x)` on pristine dense arrays
  * (handles both in-capacity append and nursery-bump doubling with rollback). */
+static inline int ch_try_array_append_fast(ChVmState *vm, uint8_t *cage, uint64_t thisVal, uint64_t arg0, uint64_t *outRet);
+
 static inline int ch_try_array_push_1_fast(
     ChVmState *vm,
     uint8_t *cage,
@@ -2050,7 +2869,7 @@ static inline int ch_try_array_push_1_fast(
     uint64_t arg0,
     uint64_t *outRet
 ) {
-    if (__builtin_expect(vm->arrayPushNativeId == 0 || vm->gcStress != 0 || !ch_is_object(callee) || !ch_is_object(thisVal), 0)) {
+    if (__builtin_expect(vm->arrayPushNativeId == 0 || !ch_is_object(callee), 0)) {
         return 0;
     }
     uint32_t fnOff = ch_as_ptr(callee);
@@ -2061,6 +2880,25 @@ static inline int ch_try_array_push_1_fast(
             fnHdr.kind != CH_CELL_NATIVE_FN ||
             fnHdr.extra != vm->arrayPushNativeId ||
             (fnHdr.flags & CH_FLAG_JSI_HOST_FN) != 0, 0)) {
+        return 0;
+    }
+    return ch_try_array_append_fast(vm, cage, thisVal, arg0, outRet);
+}
+
+/* Appends one element to a plain array at index `length` (the steps of Array.prototype.push for one
+ * argument, and of `a[a.length] = v`): an extensible ARRAY with Array.prototype as its proto and no
+ * named properties, while Array.prototype and Object.prototype keep their pristine shapes (so no
+ * prototype setter or read-only property applies to the new index). It grows the storage in the
+ * nursery when it is full. Sets *outRet to the new length. Returns 0, with nothing changed, in
+ * every other case. */
+static inline int ch_try_array_append_fast(
+    ChVmState *vm,
+    uint8_t *cage,
+    uint64_t thisVal,
+    uint64_t arg0,
+    uint64_t *outRet
+) {
+    if (__builtin_expect(vm->gcStress != 0 || !ch_is_object(thisVal), 0)) {
         return 0;
     }
     uint32_t arrOff = ch_as_ptr(thisVal);

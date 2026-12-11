@@ -262,6 +262,7 @@ extension JSVM {
         try installWithRuntimeHelpers()
         try installSuppressedErrorAndDisposableStacks()
         try installURIFunctions()
+        try installBase64AndEscapeFunctions()
         try installWeakRefAndFinalizationRegistry()
         try installDynamicImportHelpers()
         try installAbstractModuleSource()
@@ -1648,6 +1649,127 @@ extension JSVM {
             let decoded = try decodeURIStr(units, preserveReserved: false)
             return try vm.allocStringFromUTF16Slice(decoded, start: 0, end: decoded.count)
         }, name: "decodeURIComponent", length: 1), attrs: .builtinMethod)
+    }
+
+    // MARK: - atob, btoa, escape, unescape
+
+    /// Globals that React Native code expects from the engine, because Hermes has them: `atob`
+    /// and `btoa` (HTML, forgiving-base64) and `escape` and `unescape` (ECMA-262 Annex B). The
+    /// errors are plain `Error`s with the Hermes messages, as Hermes has no `DOMException`.
+    private func installBase64AndEscapeFunctions() throws {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+        var decodeTable = [Int8](repeating: -1, count: 128)
+        for (i, c) in alphabet.enumerated() { decodeTable[Int(c)] = Int8(i) }
+        let base64Value = decodeTable
+
+        try defineBuiltin(.object(globalObject), name: "btoa", value: try registerNativeFunction({ vm, _, args in
+            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
+            var out: [UInt8] = []
+            out.reserveCapacity((units.count + 2) / 3 * 4)
+            var i = 0
+            while i < units.count {
+                let n = min(3, units.count - i)
+                var chunk: UInt32 = 0
+                for k in 0..<3 {
+                    let u = k < n ? units[i + k] : 0
+                    if u > 0xFF { throw VMError.jsException("Error: Found invalid character when converting to base64") }
+                    chunk = (chunk << 8) | UInt32(u)
+                }
+                for k in 0..<4 {
+                    out.append(k <= n ? alphabet[Int((chunk >> (18 - 6 * UInt32(k))) & 0x3F)] : UInt8(ascii: "="))
+                }
+                i += 3
+            }
+            return try vm.allocString(String(decoding: out, as: UTF8.self))
+        }, name: "btoa", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(.object(globalObject), name: "atob", value: try registerNativeFunction({ vm, _, args in
+            let invalid = VMError.jsException("Error: Found invalid character when decoding base64 string")
+            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
+            // Remove ASCII whitespace, then up to two `=` when the length is a multiple of 4.
+            var data: [UInt8] = []
+            data.reserveCapacity(units.count)
+            for u in units {
+                switch u {
+                case 0x09, 0x0A, 0x0C, 0x0D, 0x20: continue
+                default:
+                    if u > 0x7F { throw invalid }
+                    data.append(UInt8(u))
+                }
+            }
+            if data.count % 4 == 0 {
+                if data.last == UInt8(ascii: "=") { data.removeLast() }
+                if data.last == UInt8(ascii: "=") { data.removeLast() }
+            }
+            if data.count % 4 == 1 { throw invalid }
+            var out: [UInt16] = []
+            out.reserveCapacity(data.count * 3 / 4)
+            var buffer: UInt32 = 0
+            var bits = 0
+            for c in data {
+                let v = base64Value[Int(c)]
+                if v < 0 { throw invalid }
+                buffer = (buffer << 6) | UInt32(v)
+                bits += 6
+                if bits >= 8 {
+                    bits -= 8
+                    out.append(UInt16((buffer >> UInt32(bits)) & 0xFF))
+                }
+            }
+            return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
+        }, name: "atob", length: 1), attrs: .builtinMethod)
+
+        func hexDigit(_ v: UInt16) -> UInt16 { v < 10 ? 0x30 + v : 0x41 + v - 10 }
+        func hexValue(_ u: UInt16) -> UInt16? {
+            switch u {
+            case 0x30...0x39: return u - 0x30
+            case 0x41...0x46: return u - 0x41 + 10
+            case 0x61...0x66: return u - 0x61 + 10
+            default: return nil
+            }
+        }
+
+        try defineBuiltin(.object(globalObject), name: "escape", value: try registerNativeFunction({ vm, _, args in
+            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
+            var out: [UInt16] = []
+            out.reserveCapacity(units.count)
+            for u in units {
+                switch u {
+                case 0x41...0x5A, 0x61...0x7A, 0x30...0x39, 0x40, 0x2A, 0x5F, 0x2B, 0x2D, 0x2E, 0x2F:
+                    out.append(u)
+                case 0..<0x100:
+                    out.append(contentsOf: [0x25, hexDigit(u >> 4), hexDigit(u & 0xF)])
+                default:
+                    out.append(contentsOf: [0x25, 0x75, hexDigit(u >> 12), hexDigit((u >> 8) & 0xF),
+                                            hexDigit((u >> 4) & 0xF), hexDigit(u & 0xF)])
+                }
+            }
+            return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
+        }, name: "escape", length: 1), attrs: .builtinMethod)
+
+        try defineBuiltin(.object(globalObject), name: "unescape", value: try registerNativeFunction({ vm, _, args in
+            let units = try vm.toJSStringUTF16(args.first ?? .undefined)
+            var out: [UInt16] = []
+            out.reserveCapacity(units.count)
+            var k = 0
+            while k < units.count {
+                var c = units[k]
+                if c == 0x25 {
+                    if k + 6 <= units.count, units[k + 1] == 0x75,
+                       let a = hexValue(units[k + 2]), let b = hexValue(units[k + 3]),
+                       let d = hexValue(units[k + 4]), let e = hexValue(units[k + 5]) {
+                        c = (a << 12) | (b << 8) | (d << 4) | e
+                        k += 5
+                    } else if k + 3 <= units.count, let a = hexValue(units[k + 1]), let b = hexValue(units[k + 2]) {
+                        c = (a << 4) | b
+                        k += 2
+                    }
+                }
+                out.append(c)
+                k += 1
+            }
+            return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
+        }, name: "unescape", length: 1), attrs: .builtinMethod)
     }
 
     // MARK: - 4. WeakRef & FinalizationRegistry (GC-Integrated)

@@ -711,13 +711,39 @@ enum LoopOpt {
         written.remove(condReg)
         liveIn.remove(condReg)
         if calleeGlobalIC != nil {
-            written.remove(callInst.b)
-            liveIn.remove(callInst.b)
+            // The specialized loop reads the callee once, before the loop, from the GET_GLOBAL IC, so
+            // the callee register can also hold a number in the header (for example, the loop bound
+            // when the register allocator reuses it): a separate live range, kept in `written`, that
+            // the header writes before it reads it. Between the GET_GLOBAL and the next header the
+            // register holds the callee, so no numeric instruction there may read or write it, and
+            // the call must not put its result in it.
+            let calleeReg = callInst.b
+            func numericReads(_ ins: DecodedInst) -> [Int] {
+                switch ins.op {
+                case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue): return []
+                case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue): return [ins.b]
+                case UInt32(CH_OP_INC_REG.rawValue): return [ins.a]
+                default: return [ins.b, ins.c]
+                }
+            }
+            if callInst.a == calleeReg { return nil }
+            for ins in preCall + postCall where ins.a == calleeReg || numericReads(ins).contains(calleeReg) {
+                return nil
+            }
+            var headerWrote = false
+            for ins in header {
+                if !headerWrote && numericReads(ins).contains(calleeReg) { return nil }
+                if ins.a == calleeReg { headerWrote = true }
+            }
+            liveIn.remove(calleeReg)
+            if !headerWrote { written.remove(calleeReg) }
+        } else if written.contains(callInst.b) {
+            return nil
         }
         // Soundness check for exact deopt: no live-in numeric reg may be clobbered before the call!
         if !liveIn.isDisjoint(with: writtenBeforeCall) { return nil }
         // Ensure calleeReg isn't also used as a numeric reg
-        if liveIn.contains(callInst.b) || written.contains(callInst.b) { return nil }
+        if liveIn.contains(callInst.b) { return nil }
 
         return .hoistedLeafCall(
             loopTopPc: loopTopPc,

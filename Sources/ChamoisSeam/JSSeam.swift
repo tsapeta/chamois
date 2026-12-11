@@ -416,7 +416,7 @@ public extension JSVM {
             atoms.reserveCapacity(fields.count)
             for name in fields {
                 let atom = internAtom(name)
-                let (nextShape, _) = shapes.transitionAdd(from: shapeId, atomId: atom)
+                let (nextShape, _) = shapes.transitionAdd(from: shapeId, atomId: atom, inlineCap: UInt16(max(fields.count, 4)))
                 shapeId = nextShape
                 atoms.append(atom)
             }

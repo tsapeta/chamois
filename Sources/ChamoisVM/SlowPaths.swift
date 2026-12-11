@@ -284,14 +284,11 @@ extension JSVM {
                     return CH_DISPATCH_OK
                 }
                 if let keyStr = vm.readString(key) {
-                    if obj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr {
-                        let units = vm.readStringUTF16(obj)
-                        if idx < units.count {
-                            let ch = try vm.allocStringFromUTF16Slice(units, start: idx, end: idx + 1)
-                            vm.syncToC()
-                            outVal!.pointee = ch.raw
-                            return CH_DISPATCH_OK
-                        }
+                    if obj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr,
+                       let ch = try vm.stringCodeUnitString(obj, index: idx) {
+                        vm.syncToC()
+                        outVal!.pointee = ch.raw
+                        return CH_DISPATCH_OK
                     }
                     let atom = vm.internAtom(keyStr)
                     vm.recordByValGet(obj: obj, key: key, atomId: atom)
@@ -313,15 +310,11 @@ extension JSVM {
                         return CH_DISPATCH_OK
                     }
                 }
-                if obj.isString, let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n {
-                    let units = vm.readStringUTF16(obj)
-                    let i = Int(n)
-                    if i < units.count {
-                        let ch = try vm.allocStringFromUTF16Slice(units, start: i, end: i + 1)
-                        vm.syncToC()
-                        outVal!.pointee = ch.raw
-                        return CH_DISPATCH_OK
-                    }
+                if obj.isString, let n = key.asNumber, n.isFinite, n >= 0, n < 4294967296.0, trunc(n) == n,
+                   let ch = try vm.stringCodeUnitString(obj, index: Int(n)) {
+                    vm.syncToC()
+                    outVal!.pointee = ch.raw
+                    return CH_DISPATCH_OK
                 }
                 let mark = vm.tempRoots.count
                 let objIdx = vm.pushTempRoot(obj)
@@ -330,14 +323,11 @@ extension JSVM {
                 let atom = try vm.toPropertyAtom(vm.tempRoot(at: keyIdx))
                 let curObj = vm.tempRoot(at: objIdx)
                 let keyStr = vm.atomName(atom)
-                if curObj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr {
-                    let units = vm.readStringUTF16(curObj)
-                    if idx < units.count {
-                        let ch = try vm.allocStringFromUTF16Slice(units, start: idx, end: idx + 1)
-                        vm.syncToC()
-                        outVal!.pointee = ch.raw
-                        return CH_DISPATCH_OK
-                    }
+                if curObj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr,
+                   let ch = try vm.stringCodeUnitString(curObj, index: idx) {
+                    vm.syncToC()
+                    outVal!.pointee = ch.raw
+                    return CH_DISPATCH_OK
                 }
                 let val = try vm.getPropertyThrowing(curObj, atomId: atom)
                 vm.syncToC()
@@ -420,7 +410,7 @@ extension JSVM {
                        (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_NON_EXTENSIBLE)) == 0 &&
                        arrCell.storage != 0 &&
                        arrCell.proto == vm.arrayProto.raw &&
-                       !vm.hasOwnProperty(.object(vm.arrayProto), key: String(idx)) {
+                       !vm.arrayProtoChainHasIndex(idx) {
                         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
                             if strict {
                                 throw VMError.jsException("TypeError: Cannot assign to read only property '\(idx)' of object")
@@ -763,7 +753,15 @@ extension JSVM {
                 }
             }
             do {
-                if restStart == 0xFFFF {
+                if restStart == 0xFFFF,
+                   let argsObj = try vm.makeArgumentsObject(
+                       argc: argc,
+                       argRootBase: mark,
+                       fp: fp,
+                       unmapped: vm.closureIsUnmappedArguments(fnId: Int(fp.pointee.fnId))
+                   ) {
+                    outVal!.pointee = argsObj.raw
+                } else if restStart == 0xFFFF {
                     let cap = UInt16(min(max(argc + 2, 4), 16))
                     let objPtr = try vm.allocObjectCell(inlineCap: cap)
                     let hdrPtr = vm.heap.rawPtr(objPtr).assumingMemoryBound(to: ChCellHeader.self)
@@ -854,6 +852,38 @@ extension JSVM {
                 let boxed = try vm.toObjectThrowing(JSValue(raw: valRaw))
                 vm.syncToC()
                 outVal!.pointee = boxed.raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
+        }
+
+        ops.derivedCtorReturn = { state, retRaw in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            let err: VMError = JSValue(raw: retRaw).isEmpty
+                ? .jsException("ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+                : .jsException("TypeError: Derived constructors may only return object or undefined")
+            return handleSlowError(err, vm: vm, state: state)
+        }
+
+        ops.iterElement = { state, objRaw, index, checkHas, present, outVal in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            let mark = vm.pushTempRoot(JSValue(raw: objRaw))
+            defer { vm.popTempRoots(to: mark) }
+            do {
+                if checkHas != 0, !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(index))) {
+                    vm.syncToC()
+                    present!.pointee = 0
+                    return CH_DISPATCH_OK
+                }
+                let val = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(index))
+                vm.syncToC()
+                present!.pointee = 1
+                outVal!.pointee = val.raw
                 return CH_DISPATCH_OK
             } catch {
                 return handleSlowError(error, vm: vm, state: state)

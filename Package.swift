@@ -6,6 +6,14 @@ let enableJSI = ProcessInfo.processInfo.environment["CHAMOIS_ENABLE_JSI"] == "1"
 let rnJsiPath = ProcessInfo.processInfo.environment["CHAMOIS_RN_JSI_PATH"]
     ?? "/Users/agent/dev/react-native/packages/react-native/ReactCommon/jsi"
 
+// Release builds skip Swift's dynamic exclusivity checks (`swift_beginAccess`). Every C slow path,
+// native builtin call, and JSI call reads many `JSVM` / `HeapCage` class properties, and these
+// checks took 40% to 60% of the time of a builtin call such as `Math.floor` or `Array.prototype.push`.
+// Debug builds (and plain `swift test`) keep the checks, so tests still catch access conflicts.
+let runtimeSwiftSettings: [SwiftSetting] = [
+    .unsafeFlags(["-enforce-exclusivity=unchecked"], .when(configuration: .release)),
+]
+
 var products: [Product] = [
     .library(name: "Chamois", targets: ["Chamois"]),
     .library(name: "ChamoisRuntime", targets: ["ChamoisCore", "ChamoisVM", "ChamoisSeam"]),
@@ -13,6 +21,7 @@ var products: [Product] = [
     .library(name: "ChamoisAOT", targets: ["ChamoisAOT"]),
     .executable(name: "chamois-bench", targets: ["ChamoisBench"]),
     .executable(name: "chamois-test262", targets: ["ChamoisTest262"]),
+    .executable(name: "chamoisc", targets: ["ChamoisCompilerCLI"]),
 ]
 
 var targets: [Target] = [
@@ -25,23 +34,28 @@ var targets: [Target] = [
     ),
     .target(
         name: "ChamoisCore",
-        dependencies: ["CChamoisABI"]
+        dependencies: ["CChamoisABI"],
+        swiftSettings: runtimeSwiftSettings
     ),
     .target(
         name: "ChamoisVM",
-        dependencies: ["CChamoisABI", "ChamoisCore"]
+        dependencies: ["CChamoisABI", "ChamoisCore"],
+        swiftSettings: runtimeSwiftSettings
     ),
     .target(
         name: "ChamoisSeam",
-        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM"]
+        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM"],
+        swiftSettings: runtimeSwiftSettings
     ),
     .target(
         name: "ChamoisCompile",
-        dependencies: ["ChamoisCore"]
+        dependencies: ["ChamoisCore"],
+        swiftSettings: runtimeSwiftSettings
     ),
     .target(
         name: "ChamoisAOT",
-        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM"]
+        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM"],
+        swiftSettings: runtimeSwiftSettings
     ),
     .target(
         name: "Chamois",
@@ -54,6 +68,11 @@ var targets: [Target] = [
     .executableTarget(
         name: "ChamoisTest262",
         dependencies: ["Chamois"]
+    ),
+    .executableTarget(
+        name: "ChamoisCompilerCLI",
+        dependencies: ["ChamoisCore", "ChamoisCompile"],
+        swiftSettings: runtimeSwiftSettings
     ),
     .testTarget(
         name: "ChamoisTests",
@@ -73,7 +92,8 @@ if enableJSI {
     targets.append(contentsOf: [
         .target(
             name: "ChamoisJSI",
-            dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisCompile"]
+            dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisCompile"],
+            swiftSettings: runtimeSwiftSettings
         ),
         .target(
             name: "CChamoisJSI",

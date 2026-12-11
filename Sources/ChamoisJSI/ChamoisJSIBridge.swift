@@ -27,11 +27,45 @@ private func decodeUTF8String(_ ptr: UnsafePointer<UInt8>?, _ len: Int) -> Strin
     return String(decoding: UnsafeBufferPointer(start: ptr, count: len), as: UTF8.self)
 }
 
+/// A script buffer holds JavaScript source or a `.chbc` bytecode file (BytecodeFile.swift), which a
+/// build step makes with `chamoisc`. Bytecode skips the parser and the compiler.
+private func moduleFromScript(_ ptr: UnsafePointer<UInt8>?, _ len: Int, moduleName: String) throws -> BytecodeModule {
+    if let ptr, len > 0 {
+        let bytes = UnsafeRawBufferPointer(start: ptr, count: len)
+        if BytecodeModule.isSerialized(bytes) { return try BytecodeModule(serialized: bytes) }
+    }
+    return try JSCompiler.compile(decodeUTF8String(ptr, len), moduleName: moduleName)
+}
+
 @inline(__always)
 private func decodeCStringLen(_ ptr: UnsafePointer<CChar>?, _ len: Int) -> String {
     guard len > 0, let ptr else { return "" }
     return ptr.withMemoryRebound(to: UInt8.self, capacity: len) { u8 in
         String(decoding: UnsafeBufferPointer(start: u8, count: len), as: UTF8.self)
+    }
+}
+
+@_cdecl("chamois_jsi_compile_bytecode")
+public func chamoisJsiCompileBytecode(
+    _ src: UnsafePointer<UInt8>?,
+    _ len: Int,
+    _ moduleName: UnsafePointer<CChar>?,
+    _ outBytes: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    _ outLen: UnsafeMutablePointer<Int>?
+) -> Int32 {
+    func give(_ bytes: [UInt8]) {
+        let buf = malloc(max(bytes.count, 1))!.assumingMemoryBound(to: UInt8.self)
+        bytes.withUnsafeBufferPointer { buf.update(from: $0.baseAddress!, count: bytes.count) }
+        outBytes?.pointee = buf
+        outLen?.pointee = bytes.count
+    }
+    let name = moduleName.map { String(cString: $0) } ?? "<main>"
+    do {
+        give(try JSCompiler.compile(decodeUTF8String(src, len), moduleName: name).serialized())
+        return 1
+    } catch {
+        give(Array(String(describing: error).utf8) + [0])
+        return 0
     }
 }
 
@@ -119,10 +153,9 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
 
     ops.compileScript = { swiftVm, utf8, len, sourceUrl, sourceUrlLen, outPrepared in
         let vm = unwrapVM(swiftVm)
-        let src = decodeUTF8String(utf8, Int(len))
         let url = decodeCStringLen(sourceUrl, Int(sourceUrlLen))
         do {
-            let bc = try JSCompiler.compile(src, moduleName: url.isEmpty ? "<main>" : url)
+            let bc = try moduleFromScript(utf8, Int(len), moduleName: url.isEmpty ? "<main>" : url)
             let box = PreparedScriptBox(bytecode: bc, sourceURL: url)
             outPrepared?.pointee = Unmanaged.passRetained(box).toOpaque()
             return CH_DISPATCH_OK
@@ -139,10 +172,9 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
 
     ops.evalScript = { swiftVm, utf8, len, sourceUrl, sourceUrlLen, outVal in
         let vm = unwrapVM(swiftVm)
-        let src = decodeUTF8String(utf8, Int(len))
         let url = decodeCStringLen(sourceUrl, Int(sourceUrlLen))
         do {
-            let bc = try JSCompiler.compile(src, moduleName: url.isEmpty ? "<main>" : url)
+            let bc = try moduleFromScript(utf8, Int(len), moduleName: url.isEmpty ? "<main>" : url)
             let loaded = try vm.loadModule(bc, sourceURL: url)
             let (st, res) = vm.jsiRunLoadedModule(loaded)
             outVal?.pointee = res.raw

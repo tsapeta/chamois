@@ -143,16 +143,26 @@ struct ChJsiHandle final : fjsi::Runtime::PointerValue {
   ChJsiHandlePool* pool = nullptr;
   uint64_t raw = CH_ETAG_UNDEFINED;
   std::atomic<uint32_t> refCount{0};
-  uint32_t slotIndex = 0;
   HandleKind kind = HandleKind::Free;
+  // The next slot on ChJsiHandlePool::released_ or ChJsiHandlePool::free_ while this slot is on
+  // one of those lists.
+  ChJsiHandle* nextFree = nullptr;
 
   void invalidate() noexcept override;
 };
 
+// Handle slots for jsi::Value pointers, PropNameIDs, and WeakObjects. A slot whose reference count
+// drops to zero (on any thread) goes onto `released_`, a lock-free list: the thread pushes it with
+// one compare-and-swap and takes no lock. Allocation pops `free_`, and when `free_` is empty it
+// takes the whole `released_` list in one exchange. A released slot keeps its kind until
+// allocation reuses it (finishOne), so `liveSlots_` counts it until then. In thread-safety mode 0
+// (one thread uses the runtime) allocation takes no lock; the other modes allocate under `lock_`.
+// Teardown closes `released_` (releasedClosed()), so a later release takes the locked path, which
+// counts down `liveSlots_` and deletes the pool after the last slot.
 class ChJsiHandlePool {
  public:
-  ChJsiHandlePool(const ChJsiBridgeOps* ops, void* swiftVm) noexcept
-      : ops_(ops), swiftVm_(swiftVm) {
+  ChJsiHandlePool(const ChJsiBridgeOps* ops, void* swiftVm, bool lockedAlloc) noexcept
+      : ops_(ops), swiftVm_(swiftVm), lockedAlloc_(lockedAlloc) {
     lock_ = OS_UNFAIR_LOCK_INIT;
   }
 
@@ -170,6 +180,12 @@ class ChJsiHandlePool {
       ops_ = nullptr;
       swiftVm_ = nullptr;
       runtimeDestroyed_ = true;
+      // Close `released_`: this takes every slot released so far, and every later release sees
+      // the marker and takes releaseSlotLocked. Then end the released slots on both lists, so
+      // liveSlots_ counts only slots that still have references.
+      finishList(released_.exchange(releasedClosed(), std::memory_order_acq_rel));
+      finishList(free_);
+      free_ = nullptr;
       if (liveSlots_ == 0) {
         deleteSelf = true;
       }
@@ -199,27 +215,17 @@ class ChJsiHandlePool {
     return h;
   }
 
-  void releaseSlot(ChJsiHandle* h) noexcept {
-    bool deleteSelf = false;
-    {
-      os_unfair_lock_lock(&lock_);
-      if (h->kind == HandleKind::WeakObject &&
-          !shuttingDown_.load(std::memory_order_acquire) &&
-          ops_ && ops_->releaseWeakObject && swiftVm_) {
-        ops_->releaseWeakObject(swiftVm_, h->raw);
+  // Called once when the reference count of `h` drops to zero, on any thread.
+  void release(ChJsiHandle* h) noexcept {
+    ChJsiHandle* head = released_.load(std::memory_order_relaxed);
+    while (head != releasedClosed()) {
+      h->nextFree = head;
+      if (released_.compare_exchange_weak(
+              head, h, std::memory_order_release, std::memory_order_relaxed)) {
+        return;
       }
-      h->kind = HandleKind::Free;
-      h->raw = CH_ETAG_UNDEFINED;
-      freeList_.push_back(h->slotIndex);
-      --liveSlots_;
-      if (liveSlots_ == 0 && runtimeDestroyed_) {
-        deleteSelf = true;
-      }
-      os_unfair_lock_unlock(&lock_);
     }
-    if (deleteSelf) {
-      delete this;
-    }
+    releaseSlotLocked(h);
   }
 
   static void visitCallback(
@@ -243,49 +249,118 @@ class ChJsiHandlePool {
  private:
   using Chunk = std::array<ChJsiHandle, kHandleChunkSize>;
 
+  // The `released_` value after teardown (no slot has this address).
+  static ChJsiHandle* releasedClosed() noexcept {
+    return reinterpret_cast<ChJsiHandle*>(uintptr_t{1});
+  }
+
+  // A released slot after teardown: frees it, and deletes the pool after the last one.
+  void releaseSlotLocked(ChJsiHandle* h) noexcept {
+    bool deleteSelf = false;
+    {
+      os_unfair_lock_lock(&lock_);
+      finishOne(h);
+      if (liveSlots_ == 0 && runtimeDestroyed_) {
+        deleteSelf = true;
+      }
+      os_unfair_lock_unlock(&lock_);
+    }
+    if (deleteSelf) {
+      delete this;
+    }
+  }
+
+  // Ends the use of a released slot (kind not Free): the Swift WeakObject release, and the
+  // `liveSlots_` count. Runs on the allocating thread (or under `lock_`), so the Swift call sees
+  // no other runtime call at the same time.
+  void finishOne(ChJsiHandle* h) noexcept {
+    if (h->kind == HandleKind::WeakObject) {
+      releaseWeak(h->raw);
+    }
+    h->kind = HandleKind::Free;
+    h->raw = CH_ETAG_UNDEFINED;
+    --liveSlots_;
+  }
+
+  void releaseWeak(uint64_t packed) noexcept {
+    if (!shuttingDown_.load(std::memory_order_acquire) && ops_ && ops_->releaseWeakObject && swiftVm_) {
+      ops_->releaseWeakObject(swiftVm_, packed);
+    }
+  }
+
+  // Ends every released slot on `list` (teardown).
+  void finishList(ChJsiHandle* list) noexcept {
+    for (; list != nullptr; list = list->nextFree) {
+      if (list->kind != HandleKind::Free) {
+        finishOne(list);
+      }
+    }
+  }
+
   ChJsiHandle* allocSlot(HandleKind kind, uint64_t rawVal) {
-    os_unfair_lock_lock(&lock_);
-    if (freeList_.empty()) {
-      uint32_t base = static_cast<uint32_t>(chunks_.size()) * kHandleChunkSize;
+    if (lockedAlloc_) {
+      os_unfair_lock_lock(&lock_);
+    }
+    if (free_ == nullptr) {
+      free_ = released_.exchange(nullptr, std::memory_order_acquire);
+    }
+    if (free_ == nullptr) {
       auto chunk = std::make_unique<Chunk>();
-      freeList_.reserve(freeList_.size() + kHandleChunkSize);
       for (uint32_t i = kHandleChunkSize; i > 0; --i) {
-        uint32_t localIdx = i - 1;
-        ChJsiHandle& slot = (*chunk)[localIdx];
+        ChJsiHandle& slot = (*chunk)[i - 1];
         slot.pool = this;
         slot.raw = CH_ETAG_UNDEFINED;
         slot.refCount.store(0, std::memory_order_relaxed);
-        slot.slotIndex = base + localIdx;
         slot.kind = HandleKind::Free;
-        freeList_.push_back(base + localIdx);
+        slot.nextFree = free_;
+        free_ = &slot;
       }
-      chunks_.push_back(std::move(chunk));
+      // visitCallback reads chunks_ under lock_.
+      if (lockedAlloc_) {
+        chunks_.push_back(std::move(chunk));
+      } else {
+        os_unfair_lock_lock(&lock_);
+        chunks_.push_back(std::move(chunk));
+        os_unfair_lock_unlock(&lock_);
+      }
     }
-    uint32_t idx = freeList_.back();
-    freeList_.pop_back();
-    ChJsiHandle* slot =
-        &(*chunks_[idx / kHandleChunkSize])[idx % kHandleChunkSize];
+    ChJsiHandle* slot = free_;
+    free_ = slot->nextFree;
+    // A released slot is still counted in liveSlots_, so only a WeakObject needs work: the Swift
+    // release, after the pool lock is dropped (a GC holds the VM lock and then takes the pool lock).
+    const bool weakReleased = slot->kind == HandleKind::WeakObject;
+    const uint64_t weakPacked = slot->raw;
+    if (slot->kind == HandleKind::Free) {
+      ++liveSlots_;
+    }
     slot->raw = rawVal;
     slot->kind = kind;
     slot->refCount.store(1, std::memory_order_release);
-    ++liveSlots_;
-    os_unfair_lock_unlock(&lock_);
+    if (lockedAlloc_) {
+      os_unfair_lock_unlock(&lock_);
+    }
+    if (weakReleased) {
+      releaseWeak(weakPacked);
+    }
     return slot;
   }
 
   const ChJsiBridgeOps* ops_;
   void* swiftVm_;
+  const bool lockedAlloc_;
   std::atomic<bool> shuttingDown_{false};
   bool runtimeDestroyed_ = false;
   uint32_t liveSlots_ = 0;
   os_unfair_lock lock_;
+  std::atomic<ChJsiHandle*> released_{nullptr};
+  // Slots ready for allocation: new ones (kind Free) and released ones (kind not Free).
+  ChJsiHandle* free_ = nullptr;
   std::vector<std::unique_ptr<Chunk>> chunks_;
-  std::vector<uint32_t> freeList_;
 };
 
 void ChJsiHandle::invalidate() noexcept {
   if (refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-    pool->releaseSlot(this);
+    pool->release(this);
   }
 }
 
@@ -410,7 +485,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     chamois_jsi_get_bridge_ops(&ops_);
     swiftVm_ = ops_.vmCreate(&config);
     vmState_ = ops_.vmGetState(swiftVm_);
-    pool_ = new ChJsiHandlePool(&ops_, swiftVm_);
+    pool_ = new ChJsiHandlePool(&ops_, swiftVm_, threadSafetyMode_ != 0);
     instrumentation_ = std::make_unique<ChamoisInstrumentation>(&ops_, swiftVm_);
 
     vmState_->jsiHandlePool = pool_;
@@ -2092,8 +2167,19 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       argPtr = heapArgs.data();
     }
     uint64_t outRaw = CH_ETAG_UNDEFINED;
-    checkStatus(ops_.call(
-        swiftVm_, rawOf(fn), rawFromValue(jsThis), argPtr, count, &outRaw));
+    const uint64_t fnRaw = rawOf(fn);
+    const uint64_t thisRaw = rawFromValue(jsThis);
+    // Direct C entry into the interpreter (or AOT code) for plain closures. It returns
+    // CH_DISPATCH_FALLBACK, without side effects, for every case the Swift call path must handle.
+    int32_t status = CH_DISPATCH_FALLBACK;
+    if (count <= UINT16_MAX) {
+      status = chamois_jsi_call_fast(
+          vmState_, fnRaw, thisRaw, argPtr, static_cast<uint32_t>(count), &outRaw);
+    }
+    if (status == CH_DISPATCH_FALLBACK) {
+      status = ops_.call(swiftVm_, fnRaw, thisRaw, argPtr, count, &outRaw);
+    }
+    checkStatus(status);
     return valueFromRaw(outRaw);
   }
 
@@ -2305,10 +2391,31 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     cell.header.extra = static_cast<uint32_t>(len);
     cell.hash = 0;
     cell.pad = 0;
-    std::memcpy(vmState_->cageBase + ptr, &cell, sizeof(cell));
-    if (len > 0 && bytes) {
-      std::memcpy(
-          vmState_->cageBase + ptr + sizeof(ChStringInlineCell), bytes, len);
+    uint8_t* const cellPtr = vmState_->cageBase + ptr;
+    std::memcpy(cellPtr, &cell, sizeof(cell));
+    uint8_t* const dst = cellPtr + sizeof(ChStringInlineCell);
+    if (len > 0 && bytes != nullptr) {
+      // Strings of at most 16 bytes take two fixed-size copies that may overlap (no call to
+      // memmove).
+      if (len >= 8 && len <= 16) {
+        uint64_t head, tail;
+        std::memcpy(&head, bytes, 8);
+        std::memcpy(&tail, bytes + len - 8, 8);
+        std::memcpy(dst, &head, 8);
+        std::memcpy(dst + len - 8, &tail, 8);
+      } else if (len >= 4 && len < 8) {
+        uint32_t head, tail;
+        std::memcpy(&head, bytes, 4);
+        std::memcpy(&tail, bytes + len - 4, 4);
+        std::memcpy(dst, &head, 4);
+        std::memcpy(dst + len - 4, &tail, 4);
+      } else if (len < 4) {
+        dst[0] = bytes[0];
+        dst[len / 2] = bytes[len / 2];
+        dst[len - 1] = bytes[len - 1];
+      } else {
+        std::memcpy(dst, bytes, len);
+      }
     }
     return CH_PTAG_STRING | static_cast<uint64_t>(ptr);
   }

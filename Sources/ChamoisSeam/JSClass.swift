@@ -248,7 +248,7 @@ public extension JSVM {
 
         let protoPtr = try allocObjectCell(inlineCap: 16, proto: parentProto, oldGen: true)
         let markerAtom = internAtom("__swift_class_\(className)_\(ObjectIdentifier(T.self).hashValue)")
-        let (classShapeId, _) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: markerAtom)
+        let (classShapeId, _) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: markerAtom, inlineCap: ShapeTable.allInline, unique: true)
 
         let builder = JSClassBuilder<T>(vm: self, protoPtr: protoPtr, shapeId: classShapeId)
         try configure(builder)

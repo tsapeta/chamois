@@ -26,14 +26,47 @@ extension JSVM {
     private static let ihAuxAtomName = "\(internalPrefix)ih_ax"
     private static let ihAux2AtomName = "\(internalPrefix)ih_a2"
 
+    /// The shape of every array iterator: the internal slots ai_t, ai_i, and ai_k in inline slots
+    /// 0, 1, and 2 (see `ChVmState.arrayIterShape`). The slots are internal, non-configurable data
+    /// properties, so all iterators share it. It is built once here, with unique transitions, so
+    /// that a script can not make a plain object with this shape.
+    func arrayIteratorShape() -> UInt32 {
+        let cached = statePtr.pointee.arrayIterShape
+        if cached != 0 { return cached }
+        var shape = shapes.rootShapeId
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterTargetAtomName), inlineCap: ShapeTable.allInline, attrs: [], unique: true).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterIndexAtomName), inlineCap: ShapeTable.allInline, attrs: [], unique: true).nextShape
+        shape = shapes.transitionAdd(from: shape, atomId: internAtom(JSVM.arrIterKindAtomName), inlineCap: ShapeTable.allInline, attrs: [], unique: true).nextShape
+        statePtr.pointee.arrayIterShape = shape
+        return shape
+    }
+
+    /// True when iterating an array whose @@iterator is `iterFn` runs no user code, so a builtin
+    /// can read the elements directly: `iterFn` is %Array.prototype.values% and the `next` of
+    /// %ArrayIteratorPrototype% is still the builtin.
+    func usesIntrinsicArrayIteration(_ iterFn: JSValue) -> Bool {
+        guard !arrayValuesFn.isUndefined, iterFn == arrayValuesFn, !arrayIterProto.isNull else { return false }
+        let nextFn = getProperty(.object(arrayIterProto), atomId: internAtom("next"))
+        guard nextFn.isObject, let p = nextFn.asPtr, !p.isNull else { return false }
+        let hdr = heap.rawPtr(p).load(as: ChCellHeader.self)
+        return UInt32(hdr.kind) == CH_CELL_NATIVE_FN && UInt32(hdr.aux) == CH_NATIVE_FAST_ARRAY_ITER_NEXT
+    }
+
     func createArrayIterator(target: JSValue, kind: Int) throws -> JSValue {
         let mark = pushTempRoot(target)
         defer { popTempRoots(to: mark) }
-        let iterPtr = try allocObjectCell(inlineCap: 4, proto: arrayIterProto)
+        let iterPtr = try allocObjectCell(inlineCap: 4, shapeId: arrayIteratorShape(), proto: arrayIterProto)
         let iterIdx = pushTempRoot(.object(iterPtr))
-        try defineOwnProperty(tempRoot(at: iterIdx), atomId: internAtom(JSVM.arrIterTargetAtomName), value: tempRoot(at: mark), attrs: [])
-        try defineOwnProperty(tempRoot(at: iterIdx), atomId: internAtom(JSVM.arrIterIndexAtomName), value: .number(0), attrs: [])
-        try defineOwnProperty(tempRoot(at: iterIdx), atomId: internAtom(JSVM.arrIterKindAtomName), value: .number(Double(kind)), attrs: [])
+        syncFromC()
+        // Packing the target can allocate a heap double (a GC point), so read the iterator after it.
+        let targetSv = try heap.packSmallValue(tempRoot(at: mark), roots: self)
+        let cur = tempRoot(at: iterIdx).asPtr!
+        let slots = heap.rawPtr(cur).advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+        slots[0] = targetSv.raw
+        slots[1] = UInt32(CH_STAG_SMI)
+        slots[2] = (UInt32(kind) << 3) | UInt32(CH_STAG_SMI)
+        heap.writeBarrier(container: cur.raw, stored: targetSv)
+        syncToC()
         return tempRoot(at: iterIdx)
     }
 
@@ -181,6 +214,7 @@ extension JSVM {
             }
             return try makeResult(vm, value: outVal, done: false)
         }, name: "next", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrIterProtoVal, atomId: nextAtom), CH_NATIVE_FAST_ARRAY_ITER_NEXT)
 
         // MARK: - ECMA-262 Iterator Abstract Operations
 

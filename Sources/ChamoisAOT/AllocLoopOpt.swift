@@ -41,6 +41,7 @@ enum AllocLoopOpt {
         let globals: [HoistedGlobal]
         let getPropICs: [UInt32]
         let upvalCells: [Int]       // registers holding loop-invariant ChUpvalCells
+        let renewedCells: Set<Int>  // upval cell registers that get a fresh cell per iteration (`for (let ...)` copies)
         let intRegs: Set<Int>       // loop-carried integer registers (unboxed to int64_t)
         let loopCarriedRegs: [Int]  // written registers that are live at loopTopPc (snapshotted)
         let deadWrittenRegs: [Int]  // written registers that are dead at loopTopPc (cleared on bailout)
@@ -98,6 +99,7 @@ enum AllocLoopOpt {
             var getPropICs: [UInt32] = []
             var seenPropICs: Set<UInt32> = []
             var cellRegs: Set<Int> = []
+            var renewedCells: Set<Int> = []
             var hasExitToAfter = false
             var hasWorthwhileOp = false
             var valid = true
@@ -186,6 +188,18 @@ enum AllocLoopOpt {
                 case UInt32(CH_OP_STORE_CELL.rawValue):
                     cellRegs.insert(ins.a)
 
+                case UInt32(CH_OP_NEW_CELL.rawValue):
+                    // Only the per-iteration copy of a `for (let ...)` binding: `LOAD_CELL t, r; NEW_CELL r, t`.
+                    guard let prev = bodyInsts.last, prev.op == UInt32(CH_OP_LOAD_CELL.rawValue),
+                          fusedLiterals[prev.pc] == nil, prev.a == ins.b, prev.b == ins.a,
+                          !internalLabels.contains(ins.pc) else {
+                        valid = false
+                        break
+                    }
+                    renewedCells.insert(ins.a)
+                    hasWorthwhileOp = true
+                    globalRegMap.removeValue(forKey: ins.a)
+
                 case UInt32(CH_OP_CALL.rawValue):
                     let matching = readOnlyLeaves.filter { $0.numParams == ins.c }
                     if matching.isEmpty { valid = false }
@@ -225,6 +239,7 @@ enum AllocLoopOpt {
             // Compute read/written registers and verify upval cells are never overwritten as registers.
             var allWritten: Set<Int> = []
             var allRead: Set<Int> = []
+            var copyWritten: Set<Int> = []
             for ins in bodyInsts {
                 if let fused = fusedLiterals[ins.pc] {
                     switch fused {
@@ -249,11 +264,17 @@ enum AllocLoopOpt {
                         allWritten.insert(dstReg)
                         for u in upvals { allRead.insert(u.srcReg) }
                     }
+                } else if ins.op == UInt32(CH_OP_NEW_CELL.rawValue) {
+                    // Checked above: the per-iteration copy of a cell register.
+                    allRead.insert(ins.b)
+                    copyWritten.insert(ins.a)
                 } else {
                     collectRegUse(ins, read: &allRead, written: &allWritten)
                 }
             }
+            // Cell registers may only be rewritten by their per-iteration copies.
             if !cellRegs.isDisjoint(with: allWritten) { continue }
+            allWritten.formUnion(copyWritten)
 
             // Snapshot only registers that are BOTH written in the loop AND live at loopTopPc.
             // Dead written registers are cleared to undefined on bailout so no rolled-back nursery ptr survives.
@@ -302,6 +323,7 @@ enum AllocLoopOpt {
                 globals: hoistedGlobals,
                 getPropICs: getPropICs,
                 upvalCells: Array(cellRegs).sorted(),
+                renewedCells: renewedCells,
                 intRegs: intRegs,
                 loopCarriedRegs: loopCarried,
                 deadWrittenRegs: deadWritten,
@@ -437,7 +459,8 @@ enum AllocLoopOpt {
             read.insert(ins.a)
         case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue),
              UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_GET_PROP.rawValue),
-             UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue):
+             UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
+             UInt32(CH_OP_NEW_CELL.rawValue):
             read.insert(ins.b)
             written.insert(ins.a)
         case UInt32(CH_OP_STORE_CELL.rawValue):
@@ -467,47 +490,69 @@ enum AllocLoopOpt {
         let spec: InlineLeafSpec
         let insts: [DecodedInst]
         let retReg: Int
+        /// Upvalue indices that the leaf reads through LOAD_CELL (boxed captures, a ChUpvalCell) and
+        /// directly (captures by value, stored in the ChClosureCell).
+        let cellUpvals: Set<Int>
+        let valueUpvals: Set<Int>
+
+        /// Whether a closure made in the loop from the registers `upvalSrcs` matches the leaf: every
+        /// upvalue that the leaf reads by value comes from a register that is not an upvalue cell, and
+        /// every other upvalue is a tracked upvalue cell.
+        func accepts(upvalSrcs: [Int], upvalCells: Set<Int>) -> Bool {
+            valueUpvals.allSatisfy { $0 < upvalSrcs.count }
+                && upvalSrcs.enumerated().allSatisfy { valueUpvals.contains($0.offset) != upvalCells.contains($0.element) }
+        }
     }
 
-    /// Analyze a 0-arg read-only `InlineLeafSpec` that computes a pure int64 expression from boxed upval cells
-    /// (e.g. `() => i & 1`), enabling direct register-only inlining without touching `_cage`.
+    /// Analyze a 0-arg read-only `InlineLeafSpec` that computes a pure int64 expression from its upvalues
+    /// (e.g. `() => i & 1`), enabling direct register-only inlining. A boxed upvalue is read from its loop
+    /// cell register; an upvalue captured by value is read from the closure, as a SMI (else the loop bails).
     private static func analyzeInt64UpvalLeaf(_ spec: InlineLeafSpec) -> Int64UpvalLeaf? {
         guard !spec.allocates && spec.numParams == 0 else { return nil }
-        var cellUpvalReg: [Int: Int] = [:] // leaf reg -> upval index holding a ChUpvalCell
+        var rawUpvalReg: [Int: Int] = [:] // leaf reg -> upval index, as GET_UPVAL left it
         var intRegs: Set<Int> = []
+        var cellUpvals: Set<Int> = []
+        var valueUpvals: Set<Int> = []
         var live: [DecodedInst] = []
+        // A raw upvalue used as a number is a capture by value.
+        func readInt(_ r: Int) -> Bool {
+            if intRegs.contains(r) { return true }
+            if let u = rawUpvalReg[r] { valueUpvals.insert(u); return true }
+            return false
+        }
         for ins in spec.insts {
             switch ins.op {
             case UInt32(CH_OP_NOP.rawValue):
                 break
             case UInt32(CH_OP_GET_UPVAL.rawValue):
-                cellUpvalReg[ins.a] = ins.b
+                rawUpvalReg[ins.a] = ins.b
                 intRegs.remove(ins.a)
                 live.append(ins)
             case UInt32(CH_OP_LOAD_CELL.rawValue):
-                guard cellUpvalReg[ins.b] != nil else { return nil }
-                cellUpvalReg.removeValue(forKey: ins.a)
+                guard let u = rawUpvalReg[ins.b] else { return nil }
+                cellUpvals.insert(u)
+                rawUpvalReg.removeValue(forKey: ins.a)
                 intRegs.insert(ins.a)
                 live.append(ins)
             case UInt32(CH_OP_LOAD_INT.rawValue):
-                cellUpvalReg.removeValue(forKey: ins.a)
+                rawUpvalReg.removeValue(forKey: ins.a)
                 intRegs.insert(ins.a)
                 live.append(ins)
             case UInt32(CH_OP_MOVE.rawValue):
-                guard intRegs.contains(ins.b) else { return nil }
-                cellUpvalReg.removeValue(forKey: ins.a)
+                guard readInt(ins.b) else { return nil }
+                rawUpvalReg.removeValue(forKey: ins.a)
                 intRegs.insert(ins.a)
                 live.append(ins)
             case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
                  UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
                  UInt32(CH_OP_BIT_XOR.rawValue):
-                guard intRegs.contains(ins.b) && intRegs.contains(ins.c) else { return nil }
-                cellUpvalReg.removeValue(forKey: ins.a)
+                guard readInt(ins.b) && readInt(ins.c) else { return nil }
+                rawUpvalReg.removeValue(forKey: ins.a)
                 intRegs.insert(ins.a)
                 live.append(ins)
             case UInt32(CH_OP_RET.rawValue):
-                guard intRegs.contains(ins.a) else { return nil }
-                return Int64UpvalLeaf(spec: spec, insts: live, retReg: ins.a)
+                guard readInt(ins.a), cellUpvals.isDisjoint(with: valueUpvals) else { return nil }
+                return Int64UpvalLeaf(spec: spec, insts: live, retReg: ins.a, cellUpvals: cellUpvals, valueUpvals: valueUpvals)
             default:
                 return nil
             }
@@ -640,8 +685,8 @@ enum AllocLoopOpt {
                     }
                 case UInt32(CH_OP_CALL.rawValue):
                     knownCl.removeValue(forKey: ins.a)
-                    if ins.c == 0, let kc = knownCl[ins.b], upvalLeafById[kc.fnId] != nil,
-                       kc.upvals.allSatisfy({ upvalCells.contains($0) }) {
+                    if ins.c == 0, let kc = knownCl[ins.b], let ul = upvalLeafById[kc.fnId],
+                       ul.accepts(upvalSrcs: kc.upvals, upvalCells: upvalCells) {
                         regIsInt.insert(ins.a)
                         if loopCarriedSet.contains(ins.a) { candidates.insert(ins.a) }
                     } else {
@@ -656,6 +701,10 @@ enum AllocLoopOpt {
                         regIsInt.remove(wr)
                         knownCl.removeValue(forKey: wr)
                         if loopCarriedSet.contains(wr) && disqualified.insert(wr).inserted { changed = true }
+                    }
+                    if ins.op == UInt32(CH_OP_NEW_CELL.rawValue) {
+                        // Closures made before a per-iteration copy keep the old cell.
+                        knownCl = knownCl.filter { !$0.value.upvals.contains(ins.a) }
                     }
                 }
             }
@@ -770,9 +819,10 @@ enum AllocLoopOpt {
 
         // 4. Validate & hoist loop-invariant ChUpvalCells (e.g. `i` in m-alloc-closure)
         for cr in loop.upvalCells {
+            let cellQual = loop.renewedCells.contains(cr) ? "" : "const "
             out += "        if (__builtin_expect(!ch_is_cell(r\(cr)) || ch_as_ptr(r\(cr)) == 0, 0)) break;\n"
-            out += "        const uint32_t _cellOff_\(cr) = ch_as_ptr(r\(cr));\n"
-            out += "        const uint32_t _cellSv_\(cr) = CH_STAG_CELL | _cellOff_\(cr);\n"
+            out += "        \(cellQual)uint32_t _cellOff_\(cr) = ch_as_ptr(r\(cr));\n"
+            out += "        \(cellQual)uint32_t _cellSv_\(cr) = CH_STAG_CELL | _cellOff_\(cr);\n"
             out += "        (void)_cellSv_\(cr);\n"
             out += "        uint32_t _cellInitSv_\(cr) = 0; memcpy(&_cellInitSv_\(cr), _cage + _cellOff_\(cr) + offsetof(ChUpvalCell, slot), 4);\n"
             out += "        if (__builtin_expect((_cellInitSv_\(cr) & CH_STAG_MASK) != CH_STAG_SMI, 0)) break;\n"
@@ -812,6 +862,9 @@ enum AllocLoopOpt {
         for cr in loop.upvalCells {
             out += "        uint32_t _snap_cell_\(cr) = _cellInitSv_\(cr);\n"
         }
+        for cr in loop.renewedCells.sorted() {
+            out += "        uint32_t _snap_cellOff_\(cr) = _cellOff_\(cr);\n"
+        }
 
         // 7. Fast loop body (ZERO vm->ops.* calls!)
         out += "        while (1) {\n"
@@ -825,6 +878,9 @@ enum AllocLoopOpt {
         }
         for cr in loop.upvalCells {
             out += "            _snap_cell_\(cr) = ((uint32_t)(int32_t)_cellVal_\(cr) << 3) | CH_STAG_SMI;\n"
+        }
+        for cr in loop.renewedCells.sorted() {
+            out += "            _snap_cellOff_\(cr) = _cellOff_\(cr);\n"
         }
 
         // Pre-compute Int64UpvalLeaf table & whether EVERY CALL in the loop is provably inlined via register upval cells
@@ -851,14 +907,17 @@ enum AllocLoopOpt {
                 if ins.op == UInt32(CH_OP_MOVE.rawValue) {
                     if let kc = simCl[ins.b] { simCl[ins.a] = kc } else { simCl.removeValue(forKey: ins.a) }
                 } else if ins.op == UInt32(CH_OP_CALL.rawValue) {
-                    guard ins.c == 0, let kc = simCl[ins.b], upvalLeafById[kc.fnId] != nil,
-                          kc.upvals.allSatisfy({ upvalCellSet.contains($0) }) else { return false }
+                    guard ins.c == 0, let kc = simCl[ins.b], let ul = upvalLeafById[kc.fnId],
+                          ul.accepts(upvalSrcs: kc.upvals, upvalCells: upvalCellSet) else { return false }
                     simCl.removeValue(forKey: ins.a)
                 } else {
                     var r: Set<Int> = []
                     var w: Set<Int> = []
                     collectRegUse(ins, read: &r, written: &w)
                     for wr in w { simCl.removeValue(forKey: wr) }
+                    if ins.op == UInt32(CH_OP_NEW_CELL.rawValue) {
+                        simCl = simCl.filter { !$0.value.upvals.contains(ins.a) }
+                    }
                 }
             }
             return true
@@ -1492,6 +1551,26 @@ enum AllocLoopOpt {
             case UInt32(CH_OP_LOAD_CELL.rawValue):
                 writeInt(ins.a, expr: "_cellVal_\(ins.b)", pc: ins.pc)
 
+            case UInt32(CH_OP_NEW_CELL.rawValue):
+                // Per-iteration copy (`LOAD_CELL t, r; NEW_CELL r, t`): the old cell keeps this iteration's
+                // final value for the closures that captured it, and a fresh nursery cell carries the value
+                // into the next iteration. Both hold SMIs, so no write barrier is needed.
+                let cr = ins.a
+                out += "            {\n"
+                out += "                const uint32_t _ncOff = _nPtr, _ncNext = _ncOff + (uint32_t)sizeof(ChUpvalCell);\n"
+                out += "                if (__builtin_expect(_ncNext > _nEnd, 0)) \(bail);\n"
+                out += "                _nPtr = _ncNext;\n"
+                out += "                const uint32_t _ncSv = ((uint32_t)(int32_t)_cellVal_\(cr) << 3) | CH_STAG_SMI;\n"
+                out += "                memcpy(_cage + _cellOff_\(cr) + offsetof(ChUpvalCell, slot), &_ncSv, 4);\n"
+                out += "                const ChUpvalCell _nc = { { CH_CELL_UPVAL_CELL, 0, 0, 0 }, _ncSv, 0 };\n"
+                out += "                memcpy(_cage + _ncOff, &_nc, sizeof(_nc));\n"
+                out += "                _cellOff_\(cr) = _ncOff;\n"
+                out += "                _cellSv_\(cr) = CH_STAG_CELL | _ncOff;\n"
+                out += "                r\(cr) = CH_PTAG_CELL | (uint64_t)_ncOff;\n"
+                out += "            }\n"
+                writeGeneral(cr)
+                knownClosure = knownClosure.filter { !$0.value.upvals.contains(cr) }
+
             case UInt32(CH_OP_STORE_CELL.rawValue):
                 if let sb = intShadow[ins.b] {
                     out += "            { int64_t _cv = \(sb);\n"
@@ -1518,7 +1597,7 @@ enum AllocLoopOpt {
 
             case UInt32(CH_OP_CALL.rawValue):
                 if ins.c == 0, let kc = knownClosure[ins.b], let uleaf = upvalLeafById[kc.fnId],
-                   kc.upvals.allSatisfy({ upvalCellSet.contains($0) }) {
+                   uleaf.accepts(upvalSrcs: kc.upvals, upvalCells: upvalCellSet) {
                     // Direct register-only int64 inlining of known freshly-allocated closure (zero cage loads, zero boxing!)
                     let pfx = "_ul_\(tid)_\(ins.pc)"
                     out += "            int64_t \(pfx)_ret = 0;\n"
@@ -1531,6 +1610,12 @@ enum AllocLoopOpt {
                         switch lins.op {
                         case UInt32(CH_OP_GET_UPVAL.rawValue):
                             upvalRegMap[lins.a] = kc.upvals[lins.b]
+                            if uleaf.valueUpvals.contains(lins.b) {
+                                // Captured by value: the SMI in the closure that the loop just made.
+                                out += "                { uint32_t _uv; memcpy(&_uv, _cage + ch_as_ptr(r\(ins.b)) + sizeof(ChClosureCell) + (size_t)\(lins.b)u * 4u, 4);\n"
+                                out += "                  if (__builtin_expect((_uv & CH_STAG_MASK) != CH_STAG_SMI, 0)) \(bail);\n"
+                                out += "                  \(pfx)_r\(lins.a) = (int64_t)((int32_t)_uv >> 3); }\n"
+                            }
                         case UInt32(CH_OP_LOAD_CELL.rawValue):
                             let cellReg = upvalRegMap[lins.b]!
                             out += "                \(pfx)_r\(lins.a) = _cellVal_\(cellReg);\n"
@@ -1625,6 +1710,9 @@ enum AllocLoopOpt {
         }
         for r in loop.deadWrittenRegs where !loop.intRegs.contains(r) {
             out += "        r\(r) = CH_ETAG_UNDEFINED;\n"
+        }
+        for cr in loop.renewedCells.sorted() {
+            out += "        _cellOff_\(cr) = _snap_cellOff_\(cr);\n"
         }
         for cr in loop.upvalCells {
             out += "        memcpy(_cage + _cellOff_\(cr) + offsetof(ChUpvalCell, slot), &_snap_cell_\(cr), 4);\n"
@@ -1928,7 +2016,9 @@ enum AllocLoopOpt {
         case .closure(let spc, _, let dstReg, _, let clFlags, let upvals):
             out += "            {\n"
             out += "                uint32_t _usvs[\(max(upvals.count, 1))];\n"
-            for (ui, u) in upvals.enumerated() {
+            // An upvalue read from dstReg is the new closure itself (SET_CL_UPVAL runs after
+            // NEW_CLOSURE has written dstReg); it is filled in once _off is known.
+            for (ui, u) in upvals.enumerated() where u.srcReg != dstReg {
                 if upvalCells.contains(u.srcReg) {
                     out += "                _usvs[\(ui)] = _cellSv_\(u.srcReg);\n"
                 } else if let ie = intShadow[u.srcReg] {
@@ -1942,6 +2032,9 @@ enum AllocLoopOpt {
             out += "                uint32_t _off = _nPtr, _next = _off + _sz;\n"
             out += "                if (__builtin_expect(_next > _nEnd, 0)) \(bail);\n"
             out += "                _nPtr = _next;\n"
+            for (ui, u) in upvals.enumerated() where u.srcReg == dstReg {
+                out += "                _usvs[\(ui)] = _off | CH_STAG_CLOSURE;\n"
+            }
             out += "                ChClosureCell _cl = { { CH_CELL_CLOSURE, \(clFlags)u, \(upvals.count)u, _clGfn_\(spc) }, 0, 0 };\n"
             out += "                memcpy(_cage + _off, &_cl, sizeof(_cl));\n"
             if !upvals.isEmpty {

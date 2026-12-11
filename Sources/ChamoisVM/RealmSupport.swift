@@ -118,6 +118,8 @@ struct JSRealmState {
     var abstractModuleSourceCtor: JSValue = .undefined
     var defaultIteratorCtor: JSValue = .undefined
     var defaultSetValuesFn: JSValue = .undefined
+    var arrayValuesFn: JSValue = .undefined
+    var argumentsCalleeAccessor: HeapPtr32 = .null
     var defaultSetIterNextFn: JSValue = .undefined
     var defaultRegExpCtor: JSValue = .undefined
     var defaultSetIterProtoShape: UInt32 = 0
@@ -184,6 +186,10 @@ struct JSRealmState {
         visitValue(&abstractModuleSourceCtor)
         visitValue(&defaultIteratorCtor)
         visitValue(&defaultSetValuesFn)
+        visitValue(&arrayValuesFn)
+        if !argumentsCalleeAccessor.isNull {
+            visitPtr(&argumentsCalleeAccessor)
+        }
         visitValue(&defaultSetIterNextFn)
         visitValue(&defaultRegExpCtor)
         for key in errorCtors.keys {
@@ -318,6 +324,8 @@ extension JSVM {
         r.abstractModuleSourceCtor = abstractModuleSourceCtor
         r.defaultIteratorCtor = defaultIteratorCtor
         r.defaultSetValuesFn = defaultSetValuesFn
+        r.arrayValuesFn = arrayValuesFn
+        r.argumentsCalleeAccessor = argumentsCalleeAccessor
         r.defaultSetIterNextFn = defaultSetIterNextFn
         r.defaultRegExpCtor = defaultRegExpCtor
         r.defaultSetIterProtoShape = defaultSetIterProtoShape
@@ -390,6 +398,8 @@ extension JSVM {
         abstractModuleSourceCtor = r.abstractModuleSourceCtor
         defaultIteratorCtor = r.defaultIteratorCtor
         defaultSetValuesFn = r.defaultSetValuesFn
+        arrayValuesFn = r.arrayValuesFn
+        argumentsCalleeAccessor = r.argumentsCalleeAccessor
         defaultSetIterNextFn = r.defaultSetIterNextFn
         defaultRegExpCtor = r.defaultRegExpCtor
         defaultSetIterProtoShape = r.defaultSetIterProtoShape
@@ -399,8 +409,11 @@ extension JSVM {
         statePtr.pointee.objectProto = objectProto.raw
         statePtr.pointee.arrayProto = arrayProto.raw
         statePtr.pointee.functionProto = functionProto.raw
+        statePtr.pointee.stringProto = stringProto.raw
+        statePtr.pointee.arrayIterProto = arrayIterProto.raw
         statePtr.pointee.padFast = activeRealmId
         statePtr.pointee.picEpoch &+= 1
+        syncArgumentsStateToC()
         syncRealmFunctionProtosToC()
     }
 
@@ -526,6 +539,8 @@ extension JSVM {
                 self.typedArraySuperCtor = .undefined
                 self.defaultIteratorCtor = .undefined
                 self.defaultSetValuesFn = .undefined
+                self.arrayValuesFn = .undefined
+                self.argumentsCalleeAccessor = .null
                 self.defaultSetIterNextFn = .undefined
                 self.defaultRegExpCtor = .undefined
                 self.defaultSetIterProtoShape = 0
@@ -540,7 +555,10 @@ extension JSVM {
                 self.statePtr.pointee.globalObj = self.globalObject.raw
                 self.statePtr.pointee.objectProto = self.objectProto.raw
                 self.statePtr.pointee.arrayProto = self.arrayProto.raw
+                self.statePtr.pointee.stringProto = self.stringProto.raw
+                self.statePtr.pointee.arrayIterProto = self.arrayIterProto.raw
                 self.statePtr.pointee.picEpoch &+= 1
+                self.syncArgumentsStateToC()
 
                 try installBuiltins()
                 if let hook = self.onRealmCreated {
@@ -664,8 +682,8 @@ extension JSVM {
                     continue
                 }
                 if kind == CH_CELL_NATIVE_FN {
-                    if let targetRoot = boundFnTarget[hdr.extra] {
-                        cur = getRoot(targetRoot)
+                    if let target = boundTargetFunction(ptr) {
+                        cur = target
                         continue
                     }
                     return nativeFnRealm[hdr.extra] ?? 0
@@ -697,6 +715,7 @@ extension JSVM {
 
     func isAnyRealmArrayProto(_ ptr: HeapPtr32) -> Bool {
         if ptr == arrayProto { return true }
+        if realms.isEmpty { return false }
         for r in realms {
             if r.arrayProto == ptr { return true }
         }

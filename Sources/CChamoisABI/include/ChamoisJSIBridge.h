@@ -233,6 +233,13 @@ typedef struct ChJsiBridgeOps {
 // Implemented in Swift (`ChamoisJSI` target) via `@_cdecl("chamois_jsi_get_bridge_ops")`.
 extern void chamois_jsi_get_bridge_ops(ChJsiBridgeOps* outOps);
 
+// Implemented in Swift (`ChamoisJSI` target). Compiles JavaScript source to a `.chbc` bytecode file,
+// the format that evaluateJavaScript and prepareJavaScript also take, for example to cache a
+// compiled bundle. Returns 1 and a buffer in `*outBytes` (`*outLen` bytes), or 0 and a
+// NUL-terminated error message in `*outBytes`. The caller frees the buffer with free().
+extern int32_t chamois_jsi_compile_bytecode(
+    const uint8_t* src, size_t len, const char* moduleName, uint8_t** outBytes, size_t* outLen);
+
 #ifdef __cplusplus
 }
 #endif

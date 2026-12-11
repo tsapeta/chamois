@@ -384,6 +384,7 @@ extension JSVM {
             let callArgs: [JSValue] = args.count > 1 ? Array(args[1...]) : []
             return try vm.call(thisVal, thisVal: targetThis, args: callArgs)
         }, name: "call", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(fnProtoVal, atomId: internAtom("call")), CH_NATIVE_FAST_FN_CALL)
         try defineBuiltin(fnProtoVal, name: "apply", value: try registerNativeFunction({ vm, thisVal, args in
             guard vm.isCallable(thisVal) else {
                 throw VMError.jsException("TypeError: Function.prototype.apply called on non-callable")
@@ -417,83 +418,12 @@ extension JSVM {
             }
             return try vm.call(thisVal, thisVal: targetThis, args: [])
         }, name: "apply", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(fnProtoVal, atomId: internAtom("apply")), CH_NATIVE_FAST_FN_APPLY)
         try defineBuiltin(fnProtoVal, name: "bind", value: try registerNativeFunction({ vm, thisVal, args in
             guard vm.isCallable(thisVal) else {
                 throw VMError.jsException("TypeError: Bind must be called on a function")
             }
-            let mark = vm.pushTempRoot(thisVal)
-            let thisArg = args.isEmpty ? .undefined : args[0]
-            let thisIdx = vm.pushTempRoot(thisArg)
-            var bArgIdxs: [Int] = []
-            if args.count > 1 {
-                for i in 1..<args.count { bArgIdxs.append(vm.pushTempRoot(args[i])) }
-            }
-            defer { vm.popTempRoots(to: mark) }
-            let origNameVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("name"))
-            let origName = (origNameVal.isString && !vm.isSymbolValue(origNameVal)) ? (vm.readString(origNameVal) ?? "") : ""
-            var boundLenD: Double = 0.0
-            if try vm.getOwnPropertyDescriptorInfo(vm.tempRoot(at: mark), key: "length") != nil {
-                let origLenVal = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("length"))
-                if let origLenD = origLenVal.asNumber {
-                    if origLenD.isInfinite {
-                        boundLenD = origLenD > 0 ? Double.infinity : 0.0
-                    } else if !origLenD.isNaN {
-                        boundLenD = max(0.0, trunc(origLenD) - Double(bArgIdxs.count))
-                    }
-                }
-            }
-            let boundLenInt = (boundLenD.isFinite && boundLenD <= Double(Int32.max)) ? Int(boundLenD) : 0
-            let targetIsCtor = vm.isConstructorValue(vm.tempRoot(at: mark))
-            let fnRoot = vm.pinRoot(vm.tempRoot(at: mark))
-            let thisRoot = vm.pinRoot(vm.tempRoot(at: thisIdx))
-            let boundRoots: [HostRoot] = bArgIdxs.map { vm.pinRoot(vm.tempRoot(at: $0)) }
-            let boundCall: NativeFunction = { vm2, _, callArgs in
-                var allArgs: [JSValue] = []
-                allArgs.reserveCapacity(boundRoots.count + callArgs.count)
-                for r in boundRoots { allArgs.append(vm2.getRoot(r)) }
-                for a in callArgs { allArgs.append(a) }
-                let fnVal = vm2.getRoot(fnRoot)
-                let boundThis = vm2.getRoot(thisRoot)
-                return try vm2.call(fnVal, thisVal: boundThis, args: allArgs)
-            }
-            let boundCtor: NativeFunction? = targetIsCtor ? { vm2, _, callArgs in
-                var allArgs: [JSValue] = []
-                allArgs.reserveCapacity(boundRoots.count + callArgs.count)
-                for r in boundRoots { allArgs.append(vm2.getRoot(r)) }
-                for a in callArgs { allArgs.append(a) }
-                let fnVal = vm2.getRoot(fnRoot)
-                let curNT = vm2.currentNewTarget
-                let isSelfBound: Bool = {
-                    if curNT.isUndefined { return true }
-                    if curNT.isObject, let cp = curNT.asPtr, !cp.isNull {
-                        let h = vm2.heap.rawPtr(cp).load(as: ChCellHeader.self)
-                        if UInt32(h.kind) == CH_CELL_NATIVE_FN && vm2.boundFnTarget[h.extra] == fnRoot {
-                            return true
-                        }
-                    }
-                    return false
-                }()
-                let passNT: JSValue = isSelfBound ? fnVal : curNT
-                return try allArgs.withUnsafeBufferPointer { buf in
-                    try vm2.constructValue(fnVal, args: buf, newTarget: passNT)
-                }
-            } : nil
-            let targetProto = try vm.getPrototypeOfThrowing(vm.tempRoot(at: mark))
-            let tpIdx = vm.pushTempRoot(targetProto)
-            let boundFn = try vm.registerNativeFunction(boundCall, name: "bound \(origName)", length: boundLenInt, isConstructor: targetIsCtor, constructor: boundCtor)
-            let bfIdx = vm.pushTempRoot(boundFn)
-            if !boundLenD.isFinite || boundLenD > Double(Int32.max) {
-                try vm.defineOwnProperty(vm.tempRoot(at: bfIdx), atomId: vm.internAtom("length"), value: .number(boundLenD), attrs: .builtinMeta)
-            }
-            if let bp = vm.tempRoot(at: bfIdx).asPtr {
-                let bid = vm.heap.rawPtr(bp).load(as: ChCellHeader.self).extra
-                vm.boundFnTarget[bid] = fnRoot
-                let tp = vm.tempRoot(at: tpIdx)
-                if tp != .object(vm.functionProto) {
-                    vm.setNativeFnCustomProto(bid, tp)
-                }
-            }
-            return vm.tempRoot(at: bfIdx)
+            return try vm.bindFunction(thisVal, args: args)
         }, name: "bind", length: 1), attrs: .builtinMethod)
         try defineBuiltin(fnProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
             guard vm.isCallable(thisVal) else {
@@ -655,62 +585,72 @@ extension JSVM {
         try defineBuiltin(mathObj, name: "SQRT2", value: .number(2.0.squareRoot()), attrs: .builtinConst)
         try defineBuiltin(mathObj, name: JSVM.symToStringTag, value: try allocString("Math", oldGen: true), attrs: .builtinMeta)
 
+        let mathFastKinds: [String: UInt32] = [
+            "floor": CH_NATIVE_FAST_MATH_FLOOR, "ceil": CH_NATIVE_FAST_MATH_CEIL,
+            "trunc": CH_NATIVE_FAST_MATH_TRUNC, "abs": CH_NATIVE_FAST_MATH_ABS,
+            "sqrt": CH_NATIVE_FAST_MATH_SQRT, "round": CH_NATIVE_FAST_MATH_ROUND,
+            "min": CH_NATIVE_FAST_MATH_MIN, "max": CH_NATIVE_FAST_MATH_MAX,
+        ]
         func addMathFn(_ name: String, length: Int, _ fn: @escaping NativeFunction) throws {
             let f = try registerNativeFunction(fn, name: name, length: length)
+            if let kind = mathFastKinds[name] { setNativeFastKind(f, kind) }
             try defineBuiltin(mathObj, name: name, value: f, attrs: .builtinMethod)
         }
 
         try addMathFn("abs", length: 1) { vm, _, args in
-            .number(fabs(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(fabs(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("acos", length: 1) { vm, _, args in
-            .number(acos(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(acos(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("acosh", length: 1) { vm, _, args in
-            .number(acosh(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(acosh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("asin", length: 1) { vm, _, args in
-            .number(asin(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(asin(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("asinh", length: 1) { vm, _, args in
-            .number(asinh(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(asinh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("atan", length: 1) { vm, _, args in
-            .number(atan(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(atan(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("atanh", length: 1) { vm, _, args in
-            .number(atanh(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(atanh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("atan2", length: 2) { vm, _, args in
-            let y = args.count > 0 ? vm.toNumber(args[0]) : .nan
-            let x = args.count > 1 ? vm.toNumber(args[1]) : .nan
+            let mark = vm.tempRoots.count
+            for a in args { _ = vm.pushTempRoot(a) }
+            defer { vm.popTempRoots(to: mark) }
+            let y = args.count > 0 ? try vm.toNumberThrowing(vm.tempRoot(at: mark)) : .nan
+            let x = args.count > 1 ? try vm.toNumberThrowing(vm.tempRoot(at: mark + 1)) : .nan
             return .number(atan2(y, x))
         }
         try addMathFn("cbrt", length: 1) { vm, _, args in
-            .number(cbrt(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(cbrt(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("ceil", length: 1) { vm, _, args in
-            .number(ceil(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(ceil(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("clz32", length: 1) { vm, _, args in
-            let x = args.isEmpty ? 0.0 : vm.toNumber(args[0])
+            let x = args.isEmpty ? 0.0 : try vm.toNumberThrowing(args[0])
             let u = UInt32(bitPattern: ch_f64_to_i32(x))
             return .number(Double(u.leadingZeroBitCount))
         }
         try addMathFn("cos", length: 1) { vm, _, args in
-            .number(cos(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(cos(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("cosh", length: 1) { vm, _, args in
-            .number(cosh(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(cosh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("exp", length: 1) { vm, _, args in
-            .number(exp(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(exp(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("expm1", length: 1) { vm, _, args in
-            .number(expm1(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(expm1(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("floor", length: 1) { vm, _, args in
-            .number(floor(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(floor(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("fround", length: 1) { vm, _, args in
             let x = args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])
@@ -1017,13 +957,13 @@ extension JSVM {
             }
         }
         try addMathFn("tan", length: 1) { vm, _, args in
-            .number(tan(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(tan(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("tanh", length: 1) { vm, _, args in
-            .number(tanh(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(tanh(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try addMathFn("trunc", length: 1) { vm, _, args in
-            .number(trunc(args.isEmpty ? .nan : vm.toNumber(args[0])))
+            .number(trunc(args.isEmpty ? .nan : try vm.toNumberThrowing(args[0])))
         }
         try defineBuiltin(.object(globalObject), name: "Math", value: mathObj, attrs: .builtinMethod)
 
@@ -1078,6 +1018,7 @@ extension JSVM {
             guard let a0 = args.first else { return .bool(false) }
             return .bool(try vm.isArrayThrowing(a0))
         }, name: "isArray", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrCtor, atomId: internAtom("isArray")), CH_NATIVE_FAST_ARRAY_IS_ARRAY)
         let arrSpeciesGetter = try registerNativeFunction({ _, thisVal, _ in
             thisVal
         }, name: "get [Symbol.species]", length: 0)
@@ -1145,7 +1086,7 @@ extension JSVM {
                     && ac0.proto == vm.arrayProto.raw
                     && (ac0.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) == 0
                     && Int64(ac0.header.extra) + Int64(argRoots.count) <= 65_536
-                    && !vm.hasOwnProperty(.object(vm.arrayProto), key: String(ac0.header.extra))
+                    && !vm.arrayProtoChainHasIndex(Int(ac0.header.extra))
                 if fastOk {
                     for r in argRoots {
                         try vm.arrayPush(arrayVal: vm.tempRoot(at: mark), element: vm.tempRoot(at: r))
@@ -1214,6 +1155,7 @@ extension JSVM {
             try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("length"), value: .number(Double(idx)), strict: true)
             return vm.tempRoot(at: elIdx)
         }, name: "pop", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("pop")), CH_NATIVE_FAST_ARRAY_POP)
         try defineBuiltin(arrProtoVal, name: "map", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
@@ -1545,6 +1487,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         }, name: "slice", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("slice")), CH_NATIVE_FAST_ARRAY_SLICE)
         try defineBuiltin(arrProtoVal, name: "indexOf", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
@@ -1586,6 +1529,7 @@ extension JSVM {
             }
             return .number(-1)
         }, name: "indexOf", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("indexOf")), CH_NATIVE_FAST_ARRAY_INDEX_OF)
         try defineBuiltin(arrProtoVal, name: "includes", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
@@ -1630,6 +1574,15 @@ extension JSVM {
             }
             return .bool(false)
         }, name: "includes", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("includes")), CH_NATIVE_FAST_ARRAY_INCLUDES)
+        let iterKinds: [(String, UInt32)] = [
+            ("forEach", CH_NATIVE_FAST_ARRAY_FOR_EACH), ("map", CH_NATIVE_FAST_ARRAY_MAP), ("filter", CH_NATIVE_FAST_ARRAY_FILTER),
+            ("some", CH_NATIVE_FAST_ARRAY_SOME), ("every", CH_NATIVE_FAST_ARRAY_EVERY),
+            ("reduce", CH_NATIVE_FAST_ARRAY_REDUCE),
+        ]
+        for (name, kind) in iterKinds {
+            setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom(name)), kind)
+        }
         try defineBuiltin(arrProtoVal, name: "concat", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
@@ -1698,6 +1651,7 @@ extension JSVM {
             try vm.setProperty(vm.tempRoot(at: outIdx), atomId: vm.internAtom("length"), value: .number(Double(outLen)), strict: true)
             return vm.tempRoot(at: outIdx)
         }, name: "concat", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("concat")), CH_NATIVE_FAST_ARRAY_CONCAT)
         try defineBuiltin(arrProtoVal, name: "reverse", value: try registerNativeFunction({ vm, thisVal, _ in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
@@ -1805,6 +1759,7 @@ extension JSVM {
             return try vm.allocStringFromUTF16Slice(units, start: 0, end: units.count)
         }, name: "fromCharCode", length: 1), attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "String", value: strCtor, attrs: .builtinMethod)
+        setNativeFastKind(strCtor, CH_NATIVE_FAST_TO_STRING)
 
         let strProtoVal = JSValue.object(stringProto)
         try defineOwnProperty(strProtoVal, atomId: internAtom(JSVM.symPrim), value: try allocString("", oldGen: true), attrs: [])
@@ -1832,18 +1787,40 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
             let curThis = vm.tempRoot(at: mark)
+            if vm.isAsciiString(curThis) {
+                // ASCII strings index by byte. ToString(this) is the identity for a string, so
+                // running ToNumber(pos) first is not observable; re-read the rooted string after it.
+                let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
+                guard let bytes = vm.readStringBytes(vm.tempRoot(at: mark)) else { return .nan }
+                let idx = idxD.isNaN ? 0 : safeBoundedInt(idxD, min: -1, max: bytes.count)
+                guard idx >= 0 && idx < bytes.count else { return .nan }
+                return .number(Double(bytes[idx]))
+            }
             let units: [UInt16] = curThis.isString ? vm.readStringUTF16(curThis) : Array(try vm.toJSString(curThis).utf16)
             let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let idx = idxD.isNaN ? 0 : safeBoundedInt(idxD, min: -1, max: units.count)
             guard idx >= 0 && idx < units.count else { return .nan }
             return .number(Double(units[idx]))
         }, name: "charCodeAt", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("charCodeAt")), CH_NATIVE_FAST_STR_CHAR_CODE_AT)
         try defineBuiltin(strProtoVal, name: "charAt", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.charAt called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
             let curThis = vm.tempRoot(at: mark)
+            if vm.isAsciiString(curThis) {
+                // Same order argument as charCodeAt. Copy the byte out before the allocation can move it.
+                let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
+                guard let bytes = vm.readStringBytes(vm.tempRoot(at: mark)) else { return try vm.allocString("") }
+                let idx = idxD.isNaN ? 0 : safeBoundedInt(idxD, min: -1, max: bytes.count)
+                guard idx >= 0 && idx < bytes.count else { return try vm.allocString("") }
+                var b = bytes[idx]
+                if let c = vm.asciiCharString(b) { return c }
+                return try withUnsafePointer(to: &b) { ptr in
+                    try vm.allocStringInline(bytes: UnsafeBufferPointer(start: ptr, count: 1))
+                }
+            }
             let units: [UInt16] = curThis.isString ? vm.readStringUTF16(curThis) : Array(try vm.toJSString(curThis).utf16)
             let idxD = a0 >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
             let idx = idxD.isNaN ? 0 : safeBoundedInt(idxD, min: -1, max: units.count)
@@ -1853,6 +1830,7 @@ extension JSVM {
                 try vm.allocStringFromUTF16(ptr, count: 1)
             }
         }, name: "charAt", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("charAt")), CH_NATIVE_FAST_STR_CHAR_AT)
         try defineBuiltin(strProtoVal, name: "slice", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.slice called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
@@ -2065,6 +2043,7 @@ extension JSVM {
             try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: tail)
             return vm.tempRoot(at: arrIdx)
         }, name: "split", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("split")), CH_NATIVE_FAST_STR_SPLIT)
         try defineBuiltin(strProtoVal, name: "toLowerCase", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.toLowerCase called on null or undefined") }
             return try vm.allocString(JSVM.jsToLowerCase(try vm.toJSString(thisVal)))
@@ -2073,6 +2052,8 @@ extension JSVM {
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.toUpperCase called on null or undefined") }
             return try vm.allocString(try vm.toJSString(thisVal).uppercased())
         }, name: "toUpperCase", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("toUpperCase")), CH_NATIVE_FAST_STR_TO_UPPER)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("toLowerCase")), CH_NATIVE_FAST_STR_TO_LOWER)
         try defineBuiltin(strProtoVal, name: "trim", value: try registerNativeFunction({ vm, thisVal, _ in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.trim called on null or undefined") }
             return try vm.allocString(JSVM.trimJSWhitespace(try vm.toJSString(thisVal)))
@@ -2421,6 +2402,7 @@ extension JSVM {
             }
             return .bool(vm.hasOwnProperty(obj, key: key))
         }, name: "hasOwnProperty", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objProtoVal, atomId: internAtom("hasOwnProperty")), CH_NATIVE_FAST_HAS_OWN_PROPERTY)
         try defineBuiltin(objProtoVal, name: "propertyIsEnumerable", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -2580,8 +2562,10 @@ extension JSVM {
             if arg.isUndefined || arg.isNull {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
             }
-            return try vm.ownPropertyNamesArray(arg, onlyEnumerable: true)
+            let keys = try vm.ownPropertyNamesArray(arg, onlyEnumerable: true)
+            return try vm.recordObjectKeys(target: arg, keys: keys)
         }, name: "keys", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("keys")), CH_NATIVE_FAST_OBJECT_KEYS)
         try defineBuiltin(objCtor, name: "values", value: try registerNativeFunction({ vm, _, args in
             guard let arg = args.first, !arg.isUndefined && !arg.isNull else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -2684,6 +2668,7 @@ extension JSVM {
             }
             return try vm.getPrototypeOfThrowing(arg)
         }, name: "getPrototypeOf", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("getPrototypeOf")), CH_NATIVE_FAST_GET_PROTOTYPE_OF)
         try defineBuiltin(objCtor, name: "setPrototypeOf", value: try registerNativeFunction({ vm, _, args in
             let objArg = args.count > 0 ? args[0] : .undefined
             let protoArg = args.count > 1 ? args[1] : .undefined
@@ -2714,9 +2699,19 @@ extension JSVM {
             let descIdx = vm.pushTempRoot(descArg)
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(keyArg)
+            let keyIdx = vm.pushTempRoot(keyArg)
+            let t0 = vm.tempRoot(at: mark)
+            let oldShape: UInt32? = t0.isObject ? t0.asPtr.map { vm.heap.rawPtr($0).load(as: ChCellHeader.self).extra } : nil
             try vm.definePropertyWithDescriptor(target: vm.tempRoot(at: mark), key: keyStr, desc: vm.tempRoot(at: descIdx))
+            if let oldShape {
+                vm.noteDefineProperty(
+                    target: vm.tempRoot(at: mark), key: vm.tempRoot(at: keyIdx), keyName: keyStr, oldShape: oldShape,
+                    desc: vm.tempRoot(at: descIdx)
+                )
+            }
             return vm.tempRoot(at: mark)
         }, name: "defineProperty", length: 3), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("defineProperty")), CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY)
         try defineBuiltin(objCtor, name: "getOwnPropertyDescriptor", value: try registerNativeFunction({ vm, _, args in
             guard let obj = args.first, !obj.isUndefined && !obj.isNull else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -2731,6 +2726,7 @@ extension JSVM {
             let b = args.count > 1 ? args[1] : .undefined
             return .bool(vm.sameValue(a, b))
         }, name: "is", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("is")), CH_NATIVE_FAST_OBJECT_IS)
         try defineBuiltin(objCtor, name: "assign", value: try registerNativeFunction({ vm, _, args in
             guard let targetArg = args.first else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -2745,6 +2741,7 @@ extension JSVM {
             for sr in srcRoots {
                 let rawSrc = vm.tempRoot(at: sr)
                 if rawSrc.isUndefined || rawSrc.isNull { continue }
+                vm.noteAssignSource(rawSrc)
                 let fromObj = try vm.toObjectThrowing(rawSrc)
                 let fromIdx = vm.pushTempRoot(fromObj)
                 if vm.isProxyValue(vm.tempRoot(at: fromIdx)) {
@@ -2800,6 +2797,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: mark)
         }, name: "assign", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("assign")), CH_NATIVE_FAST_OBJECT_ASSIGN)
         try defineBuiltin(.object(globalObject), name: "Object", value: objCtor, attrs: .builtinMethod)
 
         // 11. Reflect (full namespace installed in BuiltinsExtra.swift)
@@ -2832,6 +2830,7 @@ extension JSVM {
             let key = try vm.toPropertyKey(args[0])
             return .bool(try vm.hasPropertyInThrowing(vm.tempRoot(at: mark), key: key))
         })
+        setNativeFastKind(getGlobal("__ch_in"), CH_NATIVE_FAST_IN)
         try setGlobal("__ch_typeof_global", try registerNativeFunction { vm, _, args in
             guard let first = args.first, let name = vm.readString(first) else {
                 return JSValue(raw: vm.statePtr.pointee.typeofUndefined)
@@ -2869,6 +2868,7 @@ extension JSVM {
             if v.isString && !vm.isSymbolValue(v) { return v }
             return try vm.toJSStringValue(v)
         })
+        setNativeFastKind(getGlobal("__ch_to_str"), CH_NATIVE_FAST_TO_STRING)
         try setGlobal("__ch_set_proto_init", try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else { return .undefined }
             let proto = args[1]
@@ -2913,10 +2913,10 @@ extension JSVM {
             let lenVal = vm.getProperty(curArgs, atomId: vm.internAtom("length"))
             let argc = Int(trunc(lenVal.asNumber ?? 0.0))
             guard idx < argc else { return .undefined }
-            let mapAtom = vm.internAtom("\(JSVM.internalPrefix)am_\(idx)")
-            try vm.defineOwnProperty(curArgs, atomId: mapAtom, value: vm.tempRoot(at: cellIdx), attrs: [])
+            try vm.bindMappedArgument(argsIdx: mark, index: idx, cellIdx: cellIdx)
             return .undefined
         })
+        setNativeFastKind(getGlobal("__ch_bind_mapped_arg"), CH_NATIVE_FAST_BIND_MAPPED_ARG)
         try setGlobal("__ch_to_numeric", try registerNativeFunction { vm, _, args in
             let v = args.first ?? .undefined
             if v.isNumber || vm.isBigIntValue(v) { return v }
@@ -2962,6 +2962,7 @@ extension JSVM {
             }
             return v
         })
+        setNativeFastKind(getGlobal("__ch_require_obj"), CH_NATIVE_FAST_REQUIRE_OBJ)
         try setGlobal("__ch_to_prop_key", try registerNativeFunction { vm, _, args in
             let v = args.first ?? .undefined
             if vm.isSymbolValue(v) { return v }
@@ -3154,12 +3155,17 @@ extension JSVM {
             guard let target = args.first, !target.isUndefined && !target.isNull else {
                 return try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             }
+            var cachedKeys: UInt64 = 0
+            if ch_for_in_cache_lookup(vm.statePtr, target.raw, &cachedKeys) != 0 {
+                return JSValue(raw: cachedKeys)
+            }
             let mark = vm.pushTempRoot(target)
-            let curIdx = mark
+            let curIdx = vm.pushTempRoot(target)
             let outArr = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let outIdx = vm.pushTempRoot(outArr)
             defer { vm.popTempRoots(to: mark) }
             var seen: Set<String> = []
+            var keyFromProto = false
             var steps = 0
             while steps < 64 {
                 let cur = vm.tempRoot(at: curIdx)
@@ -3179,6 +3185,7 @@ extension JSVM {
                             }
                             if isEnum {
                                 try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: vm.tempRoot(at: kIdx))
+                                if steps > 0 { keyFromProto = true }
                             }
                         }
                     }
@@ -3189,8 +3196,10 @@ extension JSVM {
                 vm.tempRoots[curIdx] = nextProto
                 steps += 1
             }
+            vm.recordForInCache(target: vm.tempRoot(at: mark), keys: vm.tempRoot(at: outIdx), fromProto: keyFromProto)
             return vm.tempRoot(at: outIdx)
         })
+        setNativeFastKind(getGlobal("__ch_for_in_keys"), CH_NATIVE_FAST_FOR_IN_KEYS)
         try setGlobal("__ch_slice", try registerNativeFunction { vm, _, args in
             guard let src = args.first else {
                 return try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
@@ -3226,6 +3235,7 @@ extension JSVM {
             }
             return iter
         })
+        setNativeFastKind(getGlobal("__ch_get_iter"), CH_NATIVE_FAST_GET_ITER)
         try setGlobal("__ch_iter_step", try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else {
                 throw VMError.jsException("TypeError: Iterator next is not callable")
@@ -3236,6 +3246,7 @@ extension JSVM {
             }
             return step
         })
+        setNativeFastKind(getGlobal("__ch_iter_step"), CH_NATIVE_FAST_ITER_STEP)
         try setGlobal("__ch_iter_step_arg", try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else {
                 throw VMError.jsException("TypeError: Iterator next is not callable")
@@ -3416,6 +3427,7 @@ extension JSVM {
             }
             return .undefined
         })
+        setNativeFastKind(getGlobal("__ch_iter_close"), CH_NATIVE_FAST_ITER_CLOSE)
         try setGlobal("__ch_iter_close_quiet", try registerNativeFunction { vm, _, args in
             guard let iter = args.first, iter.isObject || iter.isClosure else { return .undefined }
             let mark = vm.pushTempRoot(iter)
@@ -3438,8 +3450,7 @@ extension JSVM {
             }
             if vm.isArrayValue(src) {
                 let iterFn = try vm.getPropertyThrowing(vm.tempRoot(at: srcIdx), atomId: vm.internAtom(JSVM.symIterator))
-                let defaultIter = vm.getProperty(.object(vm.arrayProto), atomId: vm.internAtom(JSVM.symIterator))
-                if iterFn.isUndefined || iterFn == defaultIter {
+                if vm.usesIntrinsicArrayIteration(iterFn) {
                     let len = vm.getArrayLikeLength(vm.tempRoot(at: srcIdx))
                     for i in 0..<len {
                         let el = vm.getIndexedElement(vm.tempRoot(at: srcIdx), index: i)
@@ -3473,6 +3484,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: mark)
         })
+        setNativeFastKind(getGlobal("__ch_spread_into"), CH_NATIVE_FAST_SPREAD_INTO)
         try setGlobal("__ch_obj_rest", try registerNativeFunction { vm, _, args in
             guard let src = args.first, !src.isUndefined && !src.isNull else {
                 throw VMError.jsException("TypeError: Cannot destructure null or undefined")
@@ -3797,8 +3809,14 @@ extension JSVM {
             if superProto.isNull || superProto.isUndefined {
                 throw VMError.jsException("TypeError: Cannot read properties of null (reading '\(keyStr)')")
             }
-            return try vm.lookupPropertyWithReceiver(on: superProto, receiver: vm.tempRoot(at: recvIdx), atomId: vm.internAtom(keyStr))
+            let atomId = vm.internAtom(keyStr)
+            if vm.tempRoot(at: keyIdx).isString {
+                // Lets the C path (CH_NATIVE_FAST_SUPER_GET) read an own data property next time.
+                vm.recordByValGet(obj: superProto, key: vm.tempRoot(at: keyIdx), atomId: atomId)
+            }
+            return try vm.lookupPropertyWithReceiver(on: superProto, receiver: vm.tempRoot(at: recvIdx), atomId: atomId)
         })
+        setNativeFastKind(getGlobal("__ch_super_get"), CH_NATIVE_FAST_SUPER_GET)
         try setGlobal("__ch_super_set", try registerNativeFunction { vm, _, args in
             guard args.count >= 4 else { return .undefined }
             let mark = vm.pushTempRoot(args[0])
@@ -3843,6 +3861,20 @@ extension JSVM {
                 try vm.constructValue(vm.tempRoot(at: mark), args: buf, newTarget: nt)
             }
         })
+        // The same steps as Reflect.construct for closure targets and array argument lists.
+        setNativeFastKind(getGlobal("__ch_construct"), CH_NATIVE_FAST_REFLECT_CONSTRUCT)
+        // `super(args)` with no spread: __ch_construct_args(target, newTarget, ...args), the steps
+        // of __ch_construct with the arguments passed directly instead of in an array.
+        try setGlobal("__ch_construct_args", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else {
+                throw VMError.jsException("TypeError: Value is not a constructor")
+            }
+            let mark = vm.pushTempRoot(args[0])
+            let ntIdx = vm.pushTempRoot(args[1])
+            defer { vm.popTempRoots(to: mark) }
+            return try vm.constructValue(vm.tempRoot(at: mark), args: UnsafeBufferPointer(rebasing: args[2...]), newTarget: vm.tempRoot(at: ntIdx))
+        })
+        setNativeFastKind(getGlobal("__ch_construct_args"), CH_NATIVE_FAST_CONSTRUCT_ARGS)
 
         // 13. Symbol, BigInt, Promise & Microtasks (JSIPrimitives.swift)
         try installSymbolBuiltin()
@@ -3895,6 +3927,23 @@ extension JSVM {
 
     func hasOwnProperty(_ obj: JSValue, key: String) -> Bool {
         getOwnPropertyAttrs(obj, key: key) != nil
+    }
+
+    /// Whether the prototype chain of a plain array may have a property named by the array index
+    /// `idx` (a setter or a read-only property there changes `a[idx] = v` for a hole or a new
+    /// element). The pristine shapes of Array.prototype and Object.prototype
+    /// (ChVmState.pristineArrayProtoShape, pristineObjectProtoShape) have no index keys, so that case
+    /// needs no string key. Another chain counts as having one.
+    func arrayProtoChainHasIndex(_ idx: Int) -> Bool {
+        if arrayProto.isNull || objectProto.isNull { return true }
+        let ap = heap.rawPtr(arrayProto).load(as: ChObjectCell.self)
+        let op = heap.rawPtr(objectProto).load(as: ChObjectCell.self)
+        guard ap.proto == objectProto.raw && op.proto == 0 else { return true }
+        if ap.header.extra == statePtr.pointee.pristineArrayProtoShape && op.header.extra == statePtr.pointee.pristineObjectProtoShape {
+            return false
+        }
+        let key = String(idx)
+        return hasOwnProperty(.object(arrayProto), key: key) || hasOwnProperty(.object(objectProto), key: key)
     }
 
     @inline(__always)
@@ -3966,6 +4015,10 @@ extension JSVM {
     }
 
     @inline(__always)
+    static func isCanonicalArrayIndex(_ s: String) -> Bool {
+        return parseCanonicalArrayIndex(s) != nil
+    }
+
     private static func parseCanonicalArrayIndex(_ s: String) -> UInt32? {
         let utf8 = s.utf8
         guard !utf8.isEmpty && utf8.count <= 10 else { return nil }

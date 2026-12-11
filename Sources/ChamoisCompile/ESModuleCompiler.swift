@@ -513,9 +513,15 @@ extension JSCompiler {
     /// Compile an ES Module source string into a `CompiledESModule`.
     /// Running the module's bytecode returns a JS executor function `(importsArr, registerExportFn, evalDepsFn) => resultOrPromise`.
     public static func compileModule(_ source: String, moduleName: String = "<module>", forceAsync: Bool = false) throws -> CompiledESModule {
+        try CompileStack.run { stack in
+            try compileModule(source, moduleName: moduleName, forceAsync: forceAsync, stackGuard: stack)
+        }
+    }
+
+    private static func compileModule(_ source: String, moduleName: String, forceAsync: Bool, stackGuard: StackGuard) throws -> CompiledESModule {
         var lexer = Lexer(source)
         let tokens = try lexer.tokenize()
-        var parser = Parser(tokens, isModule: true)
+        var parser = Parser(tokens, isModule: true, stackGuard: stackGuard)
         let parsed = try parser.parseModule()
 
         // Map imported local identifier names -> (importIdx, importedName?)
@@ -747,7 +753,7 @@ extension JSCompiler {
             isArrow: false,
             isNonConstructor: true
         )
-        let compiler = JSCompiler()
+        let compiler = JSCompiler(stackGuard: stackGuard)
         let bc = try compiler.compileProgram([.expr(wrapperFn)], moduleName: moduleName)
         return CompiledESModule(
             bytecode: bc,

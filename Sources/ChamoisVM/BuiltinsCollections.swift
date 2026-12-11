@@ -8,41 +8,50 @@ struct JSMapEntry {
     var key: JSValue
     var value: JSValue
     var alive: Bool
+    /// Index hash of `key` (see CollectionIndex.swift).
+    var hash: UInt32 = 0
+    /// True when `hash` is the key's address (objects, functions, symbols).
+    var byAddress: Bool = false
 }
 
+/// The entries and index of a Map live in `table` (see CollectionIndex.swift).
 final class JSMapBacking {
     var ownerPtr: HeapPtr32
-    var entries: [JSMapEntry]
-    var liveCount: Int
+    let table: UnsafeMutablePointer<ChCollTable>
 
-    init(ownerPtr: HeapPtr32, entries: [JSMapEntry] = [], liveCount: Int = 0) {
+    init(ownerPtr: HeapPtr32) {
         self.ownerPtr = ownerPtr
-        self.entries = entries
-        self.liveCount = liveCount
+        self.table = JSCollTables.make(isSet: false)
     }
+
+    deinit { JSCollTables.destroy(table) }
+
+    @inline(__always) var entries: JSCollEntries<JSMapEntry> { JSCollEntries(table: table) }
 }
 
 struct JSSetEntry {
     var value: JSValue
     var alive: Bool
+    /// Index hash of `value` (see CollectionIndex.swift).
+    var hash: UInt32 = 0
+    /// True when `hash` is the value's address (objects, functions, symbols).
+    var byAddress: Bool = false
 }
 
+/// The entries and index of a Set live in `table` (see CollectionIndex.swift); the element is the
+/// entry's key.
 final class JSSetBacking {
     var ownerPtr: HeapPtr32
-    var entries: [JSSetEntry]
-    var liveCount: Int
-    /// O(1) index for non-heap primitive values (canonicalized -0 -> +0 and canonical NaN -> entry index).
-    var primIndex: [UInt64: Int] = [:]
-    /// O(1) index for JS string values (String -> entry index).
-    var strIndex: [String: Int] = [:]
-    /// Indices into `entries` holding heap-allocated non-string values (objects, symbols, bigints).
-    var heapIndices: [Int] = []
+    let table: UnsafeMutablePointer<ChCollTable>
 
-    init(ownerPtr: HeapPtr32, entries: [JSSetEntry] = [], liveCount: Int = 0) {
+    init(ownerPtr: HeapPtr32) {
         self.ownerPtr = ownerPtr
-        self.entries = entries
-        self.liveCount = liveCount
+        self.table = JSCollTables.make(isSet: true)
     }
+
+    deinit { JSCollTables.destroy(table) }
+
+    @inline(__always) var entries: JSCollEntries<JSSetEntry> { JSCollEntries(table: table) }
 }
 
 struct JSWeakMapEntry {
@@ -109,9 +118,16 @@ extension JSVM {
         if !mapBackings.isEmpty {
             for (_, backing) in mapBackings {
                 guard resolveAlive(backing.ownerPtr.raw) != nil else { continue }
-                for i in 0..<backing.entries.count where backing.entries[i].alive {
-                    visitValue(&backing.entries[i].key)
-                    visitValue(&backing.entries[i].value)
+                let t = backing.table
+                let n = Int(t.pointee.count)
+                guard n > 0, let ents = t.pointee.entries else { continue }
+                for i in 0..<n where ents[i].alive != 0 {
+                    var k = JSValue(raw: ents[i].key)
+                    visitValue(&k)
+                    ents[i].key = k.raw
+                    var v = JSValue(raw: ents[i].value)
+                    visitValue(&v)
+                    ents[i].value = v.raw
                     visitedAny = true
                 }
             }
@@ -119,8 +135,13 @@ extension JSVM {
         if !setBackings.isEmpty {
             for (_, backing) in setBackings {
                 guard resolveAlive(backing.ownerPtr.raw) != nil else { continue }
-                for i in 0..<backing.entries.count where backing.entries[i].alive {
-                    visitValue(&backing.entries[i].value)
+                let t = backing.table
+                let n = Int(t.pointee.count)
+                guard n > 0, let ents = t.pointee.entries else { continue }
+                for i in 0..<n where ents[i].alive != 0 {
+                    var k = JSValue(raw: ents[i].key)
+                    visitValue(&k)
+                    ents[i].key = k.raw
                     visitedAny = true
                 }
             }
@@ -2620,13 +2641,41 @@ extension JSVM {
 
     // MARK: - Map & Set
 
+    /// Stores collection id `id` in the new, property-less object at temp root `objIdx`: inline slot 0
+    /// under `collectionShape` (as for Sets), which lets the interpreter find the Map's ChCollTable.
+    func setCollectionId(objIdx: Int, id: UInt32, cidAtom: UInt32) throws {
+        let shape = collectionShape
+        if shape == 0 {
+            try defineOwnProperty(tempRoot(at: objIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
+            return
+        }
+        syncFromC()
+        let idSv = try heap.packSmallValue(.number(Double(id)), roots: self)
+        let objPtr = tempRoot(at: objIdx).asPtr!
+        let rawObj = heap.rawPtr(objPtr)
+        precondition(rawObj.load(as: ChCellHeader.self).aux >= 1, "collection object without an inline slot")
+        rawObj.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = shape
+        rawObj.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[0] = idSv.raw
+        heap.writeBarrier(container: objPtr.raw, stored: idSv)
+        syncToC()
+    }
+
     func collectionIdOf(_ val: JSValue) -> UInt32? {
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
         let raw = heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT else { return nil }
-        let atom = internAtom(JSVM.collectionIdAtomName)
-        guard let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) else { return nil }
+        let slot: UInt16
+        if hdr.extra == collectionShape && collectionShape != 0 {
+            slot = 0
+        } else if hdr.extra == collectionSlotCache.shape {
+            slot = collectionSlotCache.slot
+        } else {
+            if collectionIdAtomCached == .max { collectionIdAtomCached = internAtom(JSVM.collectionIdAtomName) }
+            guard let s = shapes.lookupSlot(shapeId: hdr.extra, atomId: collectionIdAtomCached) else { return nil }
+            collectionSlotCache = (hdr.extra, s)
+            slot = s
+        }
         let v: JSValue
         if slot < hdr.aux {
             let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
@@ -2696,7 +2745,7 @@ extension JSVM {
             let tgt = vm.getProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom)
             var idx = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom).asNumber ?? 0)
             let kind = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterKindAtom).asNumber ?? 0)
-            if !tgt.isUndefined, let id = vm.collectionIdOf(tgt), let b = vm.mapBackings[id] {
+            if !tgt.isUndefined, let id = vm.collectionIdOf(tgt), let b = vm.mapBacking(id) {
                 while idx < b.entries.count {
                     let e = b.entries[idx]
                     idx += 1
@@ -2748,7 +2797,7 @@ extension JSVM {
             let tgt = vm.getProperty(vm.tempRoot(at: mark), atomId: iterTargetAtom)
             var idx = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterIndexAtom).asNumber ?? 0)
             let kind = Int(vm.getProperty(vm.tempRoot(at: mark), atomId: iterKindAtom).asNumber ?? 1)
-            if !tgt.isUndefined, let id = vm.collectionIdOf(tgt), let b = vm.setBackings[id] {
+            if !tgt.isUndefined, let id = vm.collectionIdOf(tgt), let b = vm.setBacking(id) {
                 while idx < b.entries.count {
                     let e = b.entries[idx]
                     idx += 1
@@ -2807,8 +2856,8 @@ extension JSVM {
             let objIdx = vm.pushTempRoot(.object(objPtr))
             let id = vm.nextCollectionId
             vm.nextCollectionId &+= 1
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
-            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!, entries: [], liveCount: 0)
+            try vm.setCollectionId(objIdx: objIdx, id: id, cidAtom: cidAtom)
+            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!)
             if iterIdx >= 0 {
                 let setFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("set"))
                 guard vm.isCallable(setFn) else {
@@ -2900,8 +2949,8 @@ extension JSVM {
             let mapIdx = vm.pushTempRoot(.object(mapPtr))
             let id = vm.nextCollectionId
             vm.nextCollectionId &+= 1
-            try vm.defineOwnProperty(vm.tempRoot(at: mapIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
-            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: mapIdx).asPtr!, entries: [], liveCount: 0)
+            try vm.setCollectionId(objIdx: mapIdx, id: id, cidAtom: cidAtom)
+            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: mapIdx).asPtr!)
             var k = 0
             while true {
                 let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
@@ -2918,18 +2967,18 @@ extension JSVM {
                     var key = try vm.call(vm.tempRoot(at: cbIdx), thisVal: .undefined, args: [vm.tempRoot(at: elIdx), .number(Double(k))])
                     if let n = key.asNumber, n == 0.0 { key = .number(0.0) }
                     let keyIdx = vm.pushTempRoot(key)
-                    if let b = vm.mapBackings[id] {
-                        if let existingIdx = b.entries.firstIndex(where: { $0.alive && vm.sameValueZero($0.key, vm.tempRoot(at: keyIdx)) }) {
+                    if let b = vm.mapBacking(id) {
+                        if let existingIdx = vm.mapFind(b, vm.tempRoot(at: keyIdx)) {
                             let bucket = b.entries[existingIdx].value
                             try vm.arrayPush(arrayVal: bucket, element: vm.tempRoot(at: elIdx))
                         } else {
                             let bucket = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
                             let bIdx = vm.pushTempRoot(bucket)
                             try vm.arrayPush(arrayVal: vm.tempRoot(at: bIdx), element: vm.tempRoot(at: elIdx))
-                            if let bNow = vm.mapBackings[id] {
-                                bNow.entries.append(JSMapEntry(key: vm.tempRoot(at: keyIdx), value: vm.tempRoot(at: bIdx), alive: true))
-                                bNow.liveCount += 1
-                                vm.mapBackings[id] = bNow
+                            if let bNow = vm.mapBacking(id) {
+                                // The allocations above can run a GC: refresh the index, then append.
+                                vm.collectionIndexRefresh(bNow)
+                                vm.mapAppend(bNow, key: vm.collectionKey(vm.tempRoot(at: keyIdx)), value: vm.tempRoot(at: bIdx))
                             }
                         }
                     }
@@ -2948,7 +2997,7 @@ extension JSVM {
         try defineBuiltin(mapProtoVal, name: JSVM.symToStringTag, value: try allocString("Map", oldGen: true), attrs: .builtinMeta)
 
         let mapSizeGetter: NativeFunction = { vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method get Map.prototype.size called on incompatible receiver")
             }
             return .number(Double(b.liveCount))
@@ -2956,88 +3005,60 @@ extension JSVM {
         try defineAccessor(on: mapProto, name: "size", getter: mapSizeGetter, setter: nil, getterValue: try registerNativeFunction(mapSizeGetter, name: "get size", length: 0), attrs: [.configurable])
 
         try defineBuiltin(mapProtoVal, name: "get", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.get called on incompatible receiver")
             }
-            let key = args.isEmpty ? .undefined : args[0]
-            for e in b.entries where e.alive {
-                if vm.sameValueZero(e.key, key) { return e.value }
-            }
-            return .undefined
+            guard let pos = vm.mapFind(b, args.isEmpty ? .undefined : args[0]) else { return .undefined }
+            return b.entries[pos].value
         }, name: "get", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(mapProtoVal, name: "has", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.has called on incompatible receiver")
             }
-            let key = args.isEmpty ? .undefined : args[0]
-            for e in b.entries where e.alive {
-                if vm.sameValueZero(e.key, key) { return .bool(true) }
-            }
-            return .bool(false)
+            return .bool(vm.mapFind(b, args.isEmpty ? .undefined : args[0]) != nil)
         }, name: "has", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(mapProtoVal, name: "set", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.set called on incompatible receiver")
             }
-            var key = args.count > 0 ? args[0] : .undefined
-            if let n = key.asNumber, n == 0.0 { key = .number(0.0) }
-            let val = args.count > 1 ? args[1] : .undefined
-            for i in 0..<b.entries.count where b.entries[i].alive {
-                if vm.sameValueZero(b.entries[i].key, key) {
-                    b.entries[i].value = val
-                    return thisVal
-                }
-            }
-            b.entries.append(JSMapEntry(key: key, value: val, alive: true))
-            b.liveCount += 1
+            vm.mapSet(b, key: args.count > 0 ? args[0] : .undefined, value: args.count > 1 ? args[1] : .undefined)
             return thisVal
         }, name: "set", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("get")), CH_NATIVE_FAST_MAP_GET)
+        setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("has")), CH_NATIVE_FAST_MAP_HAS)
+        setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("set")), CH_NATIVE_FAST_MAP_SET)
 
         try defineBuiltin(mapProtoVal, name: "delete", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.delete called on incompatible receiver")
             }
-            let key = args.isEmpty ? .undefined : args[0]
-            for i in 0..<b.entries.count where b.entries[i].alive {
-                if vm.sameValueZero(b.entries[i].key, key) {
-                    b.entries[i].alive = false
-                    b.entries[i].key = .undefined
-                    b.entries[i].value = .undefined
-                    b.liveCount -= 1
-                    return .bool(true)
-                }
-            }
-            return .bool(false)
+            return .bool(vm.mapDelete(b, key: args.isEmpty ? .undefined : args[0]))
         }, name: "delete", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(mapProtoVal, name: "clear", value: try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.clear called on incompatible receiver")
             }
-            b.entries.removeAll(keepingCapacity: true)
-            b.liveCount = 0
+            vm.mapClear(b)
             return .undefined
         }, name: "clear", length: 0), attrs: .builtinMethod)
 
         try defineBuiltin(mapProtoVal, name: "getOrInsert", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
                 throw VMError.jsException("TypeError: Method Map.prototype.getOrInsert called on incompatible receiver")
             }
-            var key = args.count > 0 ? args[0] : .undefined
-            if let n = key.asNumber, n == 0.0 { key = .number(0.0) }
             let defaultVal = args.count > 1 ? args[1] : .undefined
-            for e in b.entries where e.alive {
-                if vm.sameValueZero(e.key, key) { return e.value }
-            }
-            b.entries.append(JSMapEntry(key: key, value: defaultVal, alive: true))
-            b.liveCount += 1
+            vm.collectionIndexRefresh(b)
+            let key = vm.collectionKey(args.count > 0 ? args[0] : .undefined)
+            if let pos = vm.collectionIndexFind(b, key) { return b.entries[pos].value }
+            vm.mapAppend(b, key: key, value: defaultVal)
             return defaultVal
         }, name: "getOrInsert", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(mapProtoVal, name: "getOrInsertComputed", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.getOrInsertComputed called on incompatible receiver")
             }
             var key = args.count > 0 ? args[0] : .undefined
@@ -3046,10 +3067,8 @@ extension JSVM {
             guard vm.isCallable(cb) else {
                 throw VMError.jsException("TypeError: Map.prototype.getOrInsertComputed callback is not a function")
             }
-            if let b = vm.mapBackings[id] {
-                for e in b.entries where e.alive {
-                    if vm.sameValueZero(e.key, key) { return e.value }
-                }
+            if let b = vm.mapBacking(id), let pos = vm.mapFind(b, key) {
+                return b.entries[pos].value
             }
             let mark = vm.pushTempRoot(thisVal)
             let kIdx = vm.pushTempRoot(key)
@@ -3057,21 +3076,14 @@ extension JSVM {
             defer { vm.popTempRoots(to: mark) }
             let computed = try vm.call(vm.tempRoot(at: cbIdx), thisVal: .undefined, args: [vm.tempRoot(at: kIdx)])
             let curKey = vm.tempRoot(at: kIdx)
-            if let bNow = vm.mapBackings[id] {
-                for i in 0..<bNow.entries.count where bNow.entries[i].alive {
-                    if vm.sameValueZero(bNow.entries[i].key, curKey) {
-                        bNow.entries[i].value = computed
-                        return computed
-                    }
-                }
-                bNow.entries.append(JSMapEntry(key: curKey, value: computed, alive: true))
-                bNow.liveCount += 1
+            if let bNow = vm.mapBacking(id) {
+                vm.mapSet(bNow, key: curKey, value: computed)
             }
             return computed
         }, name: "getOrInsertComputed", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(mapProtoVal, name: "forEach", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.forEach called on incompatible receiver")
             }
             guard let cb = args.first, vm.isCallable(cb) else {
@@ -3082,7 +3094,7 @@ extension JSVM {
             let tArgIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
             var i = 0
-            while let b = vm.mapBackings[id], i < b.entries.count {
+            while let b = vm.mapBacking(id), i < b.entries.count {
                 let entry = b.entries[i]
                 i += 1
                 if !entry.alive { continue }
@@ -3093,21 +3105,21 @@ extension JSVM {
         }, name: "forEach", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(mapProtoVal, name: "keys", value: try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.keys called on incompatible receiver")
             }
             return try makeCollectionIterator(vm, target: thisVal, proto: vm.mapIterProto, kind: 0)
         }, name: "keys", length: 0), attrs: .builtinMethod)
 
         try defineBuiltin(mapProtoVal, name: "values", value: try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.values called on incompatible receiver")
             }
             return try makeCollectionIterator(vm, target: thisVal, proto: vm.mapIterProto, kind: 1)
         }, name: "values", length: 0), attrs: .builtinMethod)
 
         let mapEntriesFn = try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), vm.mapBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Map.prototype.entries called on incompatible receiver")
             }
             return try makeCollectionIterator(vm, target: thisVal, proto: vm.mapIterProto, kind: 2)
@@ -3116,96 +3128,26 @@ extension JSVM {
         try defineBuiltin(mapProtoVal, name: JSVM.symIterator, value: mapEntriesFn, attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "Map", value: mapCtor, attrs: .builtinMethod)
 
-        // O(1) primitive/string Set helpers (100% GC-safe: no cage offsets in indices)
-        @inline(__always)
-        func canonicalPrimKey(_ v: JSValue) -> UInt64? {
-            if let n = v.asNumber {
-                if n.isNaN { return JSValue.nan.raw }
-                if n == 0.0 { return JSValue.number(0.0).raw }
-                return v.raw
-            }
-            if v.isBool || v.isNull || v.isUndefined { return v.raw }
-            return nil
-        }
-
+        // Set helpers over the backing's ChCollTable index (CollectionIndex.swift)
         @inline(__always)
         func setHasFast(_ vm: JSVM, backing: JSSetBacking, rawVal: JSValue) -> Bool {
-            var val = rawVal
-            if let n = val.asNumber, n == 0.0 { val = .number(0.0) }
-            if let pk = canonicalPrimKey(val) {
-                return backing.primIndex[pk] != nil
-            }
-            if val.isString, let s = vm.readString(val) {
-                return backing.strIndex[s] != nil
-            }
-            for hi in backing.heapIndices where backing.entries[hi].alive {
-                if vm.sameValueZero(backing.entries[hi].value, val) { return true }
-            }
-            return false
+            vm.setHas(backing, rawVal)
         }
 
         @inline(__always)
         func setAddFast(_ vm: JSVM, backing: JSSetBacking, rawVal: JSValue) {
-            var val = rawVal
-            if let n = val.asNumber, n == 0.0 { val = .number(0.0) }
-            if let pk = canonicalPrimKey(val) {
-                if backing.primIndex[pk] != nil { return }
-                let idx = backing.entries.count
-                backing.entries.append(JSSetEntry(value: val, alive: true))
-                backing.primIndex[pk] = idx
-                backing.liveCount += 1
-                return
-            }
-            if val.isString, let s = vm.readString(val) {
-                if backing.strIndex[s] != nil { return }
-                let idx = backing.entries.count
-                backing.entries.append(JSSetEntry(value: val, alive: true))
-                backing.strIndex[s] = idx
-                backing.liveCount += 1
-                return
-            }
-            for hi in backing.heapIndices {
-                if backing.entries[hi].alive && vm.sameValueZero(backing.entries[hi].value, val) {
-                    return
-                }
-            }
-            let idx = backing.entries.count
-            backing.entries.append(JSSetEntry(value: val, alive: true))
-            backing.heapIndices.append(idx)
-            backing.liveCount += 1
+            vm.setAdd(backing, rawVal)
         }
 
         @inline(__always)
         func setDeleteFast(_ vm: JSVM, backing: JSSetBacking, rawVal: JSValue) -> Bool {
-            var val = rawVal
-            if let n = val.asNumber, n == 0.0 { val = .number(0.0) }
-            if let pk = canonicalPrimKey(val) {
-                guard let idx = backing.primIndex.removeValue(forKey: pk) else { return false }
-                backing.entries[idx].alive = false
-                backing.entries[idx].value = .undefined
-                backing.liveCount -= 1
-                return true
-            }
-            if val.isString, let s = vm.readString(val) {
-                guard let idx = backing.strIndex.removeValue(forKey: s) else { return false }
-                backing.entries[idx].alive = false
-                backing.entries[idx].value = .undefined
-                backing.liveCount -= 1
-                return true
-            }
-            for hi in backing.heapIndices where backing.entries[hi].alive {
-                if vm.sameValueZero(backing.entries[hi].value, val) {
-                    backing.entries[hi].alive = false
-                    backing.entries[hi].value = .undefined
-                    backing.liveCount -= 1
-                    return true
-                }
-            }
-            return false
+            vm.setDelete(backing, rawVal)
         }
 
         // Pre-built 1-slot shape for Set/Map instances (slot 0 = cidAtom, non-writable/non-enumerable/non-configurable)
-        let collectionShapeId = shapes.transitionAdd(from: shapes.rootShapeId, atomId: cidAtom, attrs: []).nextShape
+        let collectionShapeId = shapes.transitionAdd(from: shapes.rootShapeId, atomId: cidAtom, inlineCap: ShapeTable.allInline, attrs: [], unique: true).nextShape
+        self.collectionShape = collectionShapeId
+        statePtr.pointee.collShape = collectionShapeId
         let addAtom = internAtom("add")
         let symIterAtom = internAtom(JSVM.symIterator)
 
@@ -3230,7 +3172,7 @@ extension JSVM {
 
         func cloneSetBacking(_ vm: JSVM, from srcId: UInt32) throws -> (obj: JSValue, id: UInt32, backing: JSSetBacking) {
             let (outObj, outId, outBacking) = try allocFreshSet(vm)
-            if let src = vm.setBackings[srcId] {
+            if let src = vm.setBacking(srcId) {
                 outBacking.entries.reserveCapacity(src.liveCount)
                 for e in src.entries where e.alive {
                     setAddFast(vm, backing: outBacking, rawVal: e.value)
@@ -3324,8 +3266,7 @@ extension JSVM {
                         isDefaultAdd = (UInt32(aHdr.kind) == CH_CELL_NATIVE_FN && aHdr.extra == defaultSetAddFnId)
                     }
                     let arrIter = vm.getProperty(iterVal, atomId: symIterAtom)
-                    let defaultArrIter = vm.getProperty(.object(vm.arrayProto), atomId: symIterAtom)
-                    if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 && isDefaultAdd && arrIter == defaultArrIter {
+                    if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 && isDefaultAdd && vm.usesIntrinsicArrayIteration(arrIter) {
                         let ac = vm.heap.rawPtr(arrPtr).load(as: ChArrayCell.self)
                         let len = Int(hdr.extra)
                         if ac.storage != 0 {
@@ -3335,7 +3276,6 @@ extension JSVM {
                                 let da = stRaw.load(as: ChDoubleArrayCell.self)
                                 let n = min(len, Int(da.len))
                                 let elems = stRaw.advanced(by: MemoryLayout<ChDoubleArrayCell>.stride).assumingMemoryBound(to: Double.self)
-                                backing.primIndex.reserveCapacity(n)
                                 for i in 0..<n {
                                     setAddFast(vm, backing: backing, rawVal: .number(elems[i]))
                                 }
@@ -3346,7 +3286,6 @@ extension JSVM {
                                 let sa = stRaw.load(as: ChSmallValueArrayCell.self)
                                 let n = min(len, Int(sa.len))
                                 let elems = stRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                                backing.primIndex.reserveCapacity(n)
                                 for i in 0..<n {
                                     let sv = elems[i]
                                     let el: JSValue = (sv == CH_SV_EMPTY) ? .undefined : vm.heap.unpackSmallValue(SmallValue(raw: sv))
@@ -3407,7 +3346,7 @@ extension JSVM {
         try defineBuiltin(setProtoVal, name: JSVM.symToStringTag, value: try allocString("Set", oldGen: true), attrs: .builtinMeta)
 
         let setSizeGetter: NativeFunction = { vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
                 throw VMError.jsException("TypeError: Method get Set.prototype.size called on incompatible receiver")
             }
             return .number(Double(b.liveCount))
@@ -3415,7 +3354,7 @@ extension JSVM {
         try defineAccessor(on: setProto, name: "size", getter: setSizeGetter, setter: nil, getterValue: try registerNativeFunction(setSizeGetter, name: "get size", length: 0), attrs: [.configurable])
 
         try defineBuiltin(setProtoVal, name: "has", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
                 throw VMError.jsException("TypeError: Method Set.prototype.has called on incompatible receiver")
             }
             let val = args.isEmpty ? .undefined : args[0]
@@ -3423,7 +3362,7 @@ extension JSVM {
         }, name: "has", length: 1), attrs: .builtinMethod)
 
         let setAddBuiltin = try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
                 throw VMError.jsException("TypeError: Method Set.prototype.add called on incompatible receiver")
             }
             let val = args.isEmpty ? .undefined : args[0]
@@ -3434,9 +3373,11 @@ extension JSVM {
             defaultSetAddFnId = heap.rawPtr(ap).load(as: ChCellHeader.self).extra
         }
         try defineBuiltin(setProtoVal, name: "add", value: setAddBuiltin, attrs: .builtinMethod)
+        setNativeFastKind(getProperty(setProtoVal, atomId: internAtom("has")), CH_NATIVE_FAST_SET_HAS)
+        setNativeFastKind(setAddBuiltin, CH_NATIVE_FAST_SET_ADD)
 
         try defineBuiltin(setProtoVal, name: "delete", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
                 throw VMError.jsException("TypeError: Method Set.prototype.delete called on incompatible receiver")
             }
             let val = args.isEmpty ? .undefined : args[0]
@@ -3444,19 +3385,15 @@ extension JSVM {
         }, name: "delete", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(setProtoVal, name: "clear", value: try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
                 throw VMError.jsException("TypeError: Method Set.prototype.clear called on incompatible receiver")
             }
-            b.entries.removeAll(keepingCapacity: true)
-            b.primIndex.removeAll(keepingCapacity: true)
-            b.strIndex.removeAll(keepingCapacity: true)
-            b.heapIndices.removeAll(keepingCapacity: true)
-            b.liveCount = 0
+            vm.setClear(b)
             return .undefined
         }, name: "clear", length: 0), attrs: .builtinMethod)
 
         try defineBuiltin(setProtoVal, name: "forEach", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.forEach called on incompatible receiver")
             }
             guard let cb = args.first, vm.isCallable(cb) else {
@@ -3467,7 +3404,7 @@ extension JSVM {
             let tArgIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
             var i = 0
-            while let b = vm.setBackings[id], i < b.entries.count {
+            while let b = vm.setBacking(id), i < b.entries.count {
                 let e = b.entries[i]; i += 1
                 if !e.alive { continue }
                 let thisArg = tArgIdx >= 0 ? vm.tempRoot(at: tArgIdx) : .undefined
@@ -3477,7 +3414,7 @@ extension JSVM {
         }, name: "forEach", length: 1), attrs: .builtinMethod)
 
         let setValuesFn = try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.values called on incompatible receiver")
             }
             return try makeCollectionIterator(vm, target: thisVal, proto: vm.setIterProto, kind: 1)
@@ -3487,7 +3424,7 @@ extension JSVM {
         try defineBuiltin(setProtoVal, name: "keys", value: setValuesFn, attrs: .builtinMethod)
         try defineBuiltin(setProtoVal, name: JSVM.symIterator, value: setValuesFn, attrs: .builtinMethod)
         try defineBuiltin(setProtoVal, name: "entries", value: try registerNativeFunction({ vm, thisVal, _ in
-            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.entries called on incompatible receiver")
             }
             return try makeCollectionIterator(vm, target: thisVal, proto: vm.setIterProto, kind: 2)
@@ -3496,7 +3433,7 @@ extension JSVM {
         // ES2025 Set Methods: union, intersection, difference, symmetricDifference,
         // isSubsetOf, isSupersetOf, isDisjointFrom
         try defineBuiltin(setProtoVal, name: "union", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.union called on incompatible receiver")
             }
             let mark = vm.pushTempRoot(thisVal)
@@ -3507,7 +3444,7 @@ extension JSVM {
             let (resObj, resId, _) = try cloneSetBacking(vm, from: id)
             let resIdx = vm.pushTempRoot(resObj)
             while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
-                if let resB = vm.setBackings[resId] {
+                if let resB = vm.setBacking(resId) {
                     setAddFast(vm, backing: resB, rawVal: nextVal)
                 }
             }
@@ -3515,7 +3452,7 @@ extension JSVM {
         }, name: "union", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(setProtoVal, name: "intersection", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.intersection called on incompatible receiver")
             }
             let mark = vm.pushTempRoot(thisVal)
@@ -3524,15 +3461,15 @@ extension JSVM {
             let rec = try getSetRecord(vm, other)
             let (resObj, resId, _) = try allocFreshSet(vm)
             let resIdx = vm.pushTempRoot(resObj)
-            let thisCount = Double(vm.setBackings[id]?.liveCount ?? 0)
+            let thisCount = Double(vm.setBacking(id)?.liveCount ?? 0)
             if thisCount <= rec.size {
                 var i = 0
-                while let curB = vm.setBackings[id], i < curB.entries.count {
+                while let curB = vm.setBacking(id), i < curB.entries.count {
                     let e = curB.entries[i]; i += 1
                     if !e.alive { continue }
                     let eIdx = vm.pushTempRoot(e.value)
                     let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [vm.tempRoot(at: eIdx)]))
-                    if inOther, let resB = vm.setBackings[resId] {
+                    if inOther, let resB = vm.setBacking(resId) {
                         setAddFast(vm, backing: resB, rawVal: vm.tempRoot(at: eIdx))
                     }
                     vm.popTempRoots(to: eIdx)
@@ -3540,8 +3477,8 @@ extension JSVM {
             } else {
                 let (itIdx, nextIdx) = try getKeysIterator(vm, objIdx: rec.objIdx, keysIdx: rec.keysIdx)
                 while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
-                    if let curB = vm.setBackings[id], setHasFast(vm, backing: curB, rawVal: nextVal),
-                       let resB = vm.setBackings[resId] {
+                    if let curB = vm.setBacking(id), setHasFast(vm, backing: curB, rawVal: nextVal),
+                       let resB = vm.setBacking(resId) {
                         setAddFast(vm, backing: resB, rawVal: nextVal)
                     }
                 }
@@ -3550,7 +3487,7 @@ extension JSVM {
         }, name: "intersection", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(setProtoVal, name: "difference", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.difference called on incompatible receiver")
             }
             let mark = vm.pushTempRoot(thisVal)
@@ -3559,15 +3496,15 @@ extension JSVM {
             let rec = try getSetRecord(vm, other)
             let (resObj, resId, _) = try cloneSetBacking(vm, from: id)
             let resIdx = vm.pushTempRoot(resObj)
-            let thisCount = Double(vm.setBackings[id]?.liveCount ?? 0)
+            let thisCount = Double(vm.setBacking(id)?.liveCount ?? 0)
             if thisCount <= rec.size {
                 var i = 0
-                while let resB = vm.setBackings[resId], i < resB.entries.count {
+                while let resB = vm.setBacking(resId), i < resB.entries.count {
                     let e = resB.entries[i]; i += 1
                     if !e.alive { continue }
                     let eIdx = vm.pushTempRoot(e.value)
                     let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [vm.tempRoot(at: eIdx)]))
-                    if inOther, let curResB = vm.setBackings[resId] {
+                    if inOther, let curResB = vm.setBacking(resId) {
                         _ = setDeleteFast(vm, backing: curResB, rawVal: vm.tempRoot(at: eIdx))
                     }
                     vm.popTempRoots(to: eIdx)
@@ -3575,7 +3512,7 @@ extension JSVM {
             } else {
                 let (itIdx, nextIdx) = try getKeysIterator(vm, objIdx: rec.objIdx, keysIdx: rec.keysIdx)
                 while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
-                    if let curResB = vm.setBackings[resId] {
+                    if let curResB = vm.setBacking(resId) {
                         _ = setDeleteFast(vm, backing: curResB, rawVal: nextVal)
                     }
                 }
@@ -3584,7 +3521,7 @@ extension JSVM {
         }, name: "difference", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(setProtoVal, name: "symmetricDifference", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.symmetricDifference called on incompatible receiver")
             }
             let mark = vm.pushTempRoot(thisVal)
@@ -3595,7 +3532,7 @@ extension JSVM {
             let (resObj, resId, _) = try cloneSetBacking(vm, from: id)
             let resIdx = vm.pushTempRoot(resObj)
             while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
-                if let curResB = vm.setBackings[resId], let origB = vm.setBackings[id] {
+                if let curResB = vm.setBacking(resId), let origB = vm.setBacking(id) {
                     let inResult = setHasFast(vm, backing: curResB, rawVal: nextVal)
                     if setHasFast(vm, backing: origB, rawVal: nextVal) {
                         if inResult { _ = setDeleteFast(vm, backing: curResB, rawVal: nextVal) }
@@ -3608,17 +3545,17 @@ extension JSVM {
         }, name: "symmetricDifference", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(setProtoVal, name: "isSubsetOf", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.isSubsetOf called on incompatible receiver")
             }
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             let other = args.isEmpty ? .undefined : args[0]
             let rec = try getSetRecord(vm, other)
-            let thisCount = Double(vm.setBackings[id]?.liveCount ?? 0)
+            let thisCount = Double(vm.setBacking(id)?.liveCount ?? 0)
             if thisCount > rec.size { return .bool(false) }
             var i = 0
-            while let curB = vm.setBackings[id], i < curB.entries.count {
+            while let curB = vm.setBacking(id), i < curB.entries.count {
                 let e = curB.entries[i]; i += 1
                 if !e.alive { continue }
                 let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [e.value]))
@@ -3628,18 +3565,18 @@ extension JSVM {
         }, name: "isSubsetOf", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(setProtoVal, name: "isSupersetOf", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.isSupersetOf called on incompatible receiver")
             }
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             let other = args.isEmpty ? .undefined : args[0]
             let rec = try getSetRecord(vm, other)
-            let thisCount = Double(vm.setBackings[id]?.liveCount ?? 0)
+            let thisCount = Double(vm.setBacking(id)?.liveCount ?? 0)
             if thisCount < rec.size { return .bool(false) }
             let (itIdx, nextIdx) = try getKeysIterator(vm, objIdx: rec.objIdx, keysIdx: rec.keysIdx)
             while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
-                if let curB = vm.setBackings[id], !setHasFast(vm, backing: curB, rawVal: nextVal) {
+                if let curB = vm.setBacking(id), !setHasFast(vm, backing: curB, rawVal: nextVal) {
                     try vm.iteratorCloseNormal(vm.tempRoot(at: itIdx))
                     return .bool(false)
                 }
@@ -3648,17 +3585,17 @@ extension JSVM {
         }, name: "isSupersetOf", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(setProtoVal, name: "isDisjointFrom", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), vm.setBackings[id] != nil else {
+            guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {
                 throw VMError.jsException("TypeError: Method Set.prototype.isDisjointFrom called on incompatible receiver")
             }
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             let other = args.isEmpty ? .undefined : args[0]
             let rec = try getSetRecord(vm, other)
-            let thisCount = Double(vm.setBackings[id]?.liveCount ?? 0)
+            let thisCount = Double(vm.setBacking(id)?.liveCount ?? 0)
             if thisCount <= rec.size {
                 var i = 0
-                while let curB = vm.setBackings[id], i < curB.entries.count {
+                while let curB = vm.setBacking(id), i < curB.entries.count {
                     let e = curB.entries[i]; i += 1
                     if !e.alive { continue }
                     let inOther = vm.isTruthy(try vm.call(vm.tempRoot(at: rec.hasIdx), thisVal: vm.tempRoot(at: rec.objIdx), args: [e.value]))
@@ -3667,7 +3604,7 @@ extension JSVM {
             } else {
                 let (itIdx, nextIdx) = try getKeysIterator(vm, objIdx: rec.objIdx, keysIdx: rec.keysIdx)
                 while let nextVal = try stepKeysIterator(vm, iterIdx: itIdx, nextIdx: nextIdx) {
-                    if let curB = vm.setBackings[id], setHasFast(vm, backing: curB, rawVal: nextVal) {
+                    if let curB = vm.setBacking(id), setHasFast(vm, backing: curB, rawVal: nextVal) {
                         try vm.iteratorCloseNormal(vm.tempRoot(at: itIdx))
                         return .bool(false)
                     }
