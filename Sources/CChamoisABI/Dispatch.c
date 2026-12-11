@@ -172,7 +172,7 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
         } else {
             if (cl.header.extra >= vm->numFuncs) return 0;
             const ChFuncMeta *cfm = &vm->funcs[cl.header.extra];
-            if ((cfm->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 || cfm->pad1 != (uint16_t)vm->padFast) return 0;
+            if ((cfm->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 || (cfm->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast) return 0;
             holder = vm->functionProto;
             kind = CH_PIC_CLOSURE_PROTO_INLINE;
         }
@@ -1544,7 +1544,7 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
             } else {
                 if (hdr.extra >= vm->numFuncs) return 0;
                 const ChFuncMeta *m = &vm->funcs[hdr.extra];
-                if ((m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 || m->pad1 != (uint16_t)vm->padFast || vm->functionProto == 0) return 0;
+                if ((m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 || (m->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast || vm->functionProto == 0) return 0;
                 proto = vm->functionProto;
             }
         } else if (hdr.kind == CH_CELL_OBJECT) {
@@ -1972,7 +1972,7 @@ static int ch_interp_default_has_instance(const ChVmState *vm, const uint8_t *ca
             /* No own properties: its prototype is the default one (JSVM.closureDefaultProto). */
             if (c2.header.extra >= vm->numFuncs) return 0;
             const ChFuncMeta *m = &vm->funcs[c2.header.extra];
-            return (m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) != 0 && m->pad1 == (uint16_t)vm->padFast;
+            return (m->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) != 0 && (m->pad1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast;
         } else {
             return 0;
         }
@@ -2370,7 +2370,7 @@ static __attribute__((noinline)) int ch_interp_call_method_prim(const ChVmState 
 /* CALL_METHOD lookup after a ch_pic_get_prop_fast miss (`hit` 0) or slow accessor hit (`hit` 2):
  * tries the array / string prototype entries first, then calls the Swift slow path. */
 static __attribute__((noinline)) int32_t ch_interp_call_method_lookup_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t recv, uint32_t atomId, ChPic4 *ic, int hit, uint32_t accFnId, uint64_t *outCallee) {
-    if (hit == 0 && ch_interp_get_prim_method(vm, vm->cageBase, vm->picEpoch, recv, ic, outCallee)) {
+    if (hit == 0 && ic != NULL && ch_interp_get_prim_method(vm, vm->cageBase, vm->picEpoch, recv, ic, outCallee)) {
         return CH_DISPATCH_OK;
     }
     ch_sync_before_slow(vm, fp, ip);
@@ -4226,12 +4226,25 @@ L_strict_neq: {
 
 L_jmp: {
     int16_t off = SBX_OF(w);
-    if (off < 0 && vm->hasFuelLimit) {
-        vm->fuelSpent++;
-        if (--vm->fuelBudgetLeft <= 0) {
-            vm->entryFp = prevEntry;
-            return CH_DISPATCH_BUDGET;
+    if (__builtin_expect(off < 0, 0)) {
+        if (vm->hasFuelLimit) {
+            vm->fuelSpent++;
+            if (--vm->fuelBudgetLeft <= 0) {
+                vm->entryFp = prevEntry;
+                return CH_DISPATCH_BUDGET;
+            }
         }
+        ip += off;
+        if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0)) {
+            const ptrdiff_t targetPc = ip - fm->code;
+            ch_sync_before_slow(vm, fp, ip);
+            HANDLE_STATUS(vm->ops.prepareFunc(vm, fp->fnId, 1u));
+            cage = vm->cageBase;
+            fm = &vm->funcs[fp->fnId];
+            ics = fm->ics;
+            ip = fm->code + targetPc;
+        }
+        DISPATCH();
     }
     ip += off;
     DISPATCH();
@@ -4243,12 +4256,25 @@ L_jmp_false: {
     /* TRUE and FALSE differ only in bit 0, so one compare classifies both booleans. */
     uint64_t boolBits = v ^ CH_ETAG_FALSE;
     if (__builtin_expect(boolBits <= 1u, 1) ? boolBits == 0 : !ch_inline_truthy(vm, v)) {
-        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
-            vm->fuelSpent++;
-            if (--vm->fuelBudgetLeft <= 0) {
-                vm->entryFp = prevEntry;
-                return CH_DISPATCH_BUDGET;
+        if (__builtin_expect(off < 0, 0)) {
+            if (vm->hasFuelLimit) {
+                vm->fuelSpent++;
+                if (--vm->fuelBudgetLeft <= 0) {
+                    vm->entryFp = prevEntry;
+                    return CH_DISPATCH_BUDGET;
+                }
             }
+            ip += off;
+            if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0)) {
+                const ptrdiff_t targetPc = ip - fm->code;
+                ch_sync_before_slow(vm, fp, ip);
+                HANDLE_STATUS(vm->ops.prepareFunc(vm, fp->fnId, 1u));
+                cage = vm->cageBase;
+                fm = &vm->funcs[fp->fnId];
+                ics = fm->ics;
+                ip = fm->code + targetPc;
+            }
+            DISPATCH();
         }
         ip += off;
     }
@@ -4260,12 +4286,25 @@ L_jmp_true: {
     uint64_t v = regs[A_OF(w)];
     uint64_t boolBits = v ^ CH_ETAG_FALSE;
     if (__builtin_expect(boolBits <= 1u, 1) ? boolBits != 0 : ch_inline_truthy(vm, v)) {
-        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
-            vm->fuelSpent++;
-            if (--vm->fuelBudgetLeft <= 0) {
-                vm->entryFp = prevEntry;
-                return CH_DISPATCH_BUDGET;
+        if (__builtin_expect(off < 0, 0)) {
+            if (vm->hasFuelLimit) {
+                vm->fuelSpent++;
+                if (--vm->fuelBudgetLeft <= 0) {
+                    vm->entryFp = prevEntry;
+                    return CH_DISPATCH_BUDGET;
+                }
             }
+            ip += off;
+            if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0)) {
+                const ptrdiff_t targetPc = ip - fm->code;
+                ch_sync_before_slow(vm, fp, ip);
+                HANDLE_STATUS(vm->ops.prepareFunc(vm, fp->fnId, 1u));
+                cage = vm->cageBase;
+                fm = &vm->funcs[fp->fnId];
+                ics = fm->ics;
+                ip = fm->code + targetPc;
+            }
+            DISPATCH();
         }
         ip += off;
     }
@@ -4302,7 +4341,7 @@ L_new_array: {
 }
 
 L_get_prop: {
-    {
+    if (__builtin_expect(ics != NULL, 1)) {
         /* Own-inline hit on any PIC entry, with the result kept in a register. The fast path
          * reads the ext word in place and steps over it only on exit, so no copy of `ip` or of
          * the operand fields has to stay live for the slow path below. */
@@ -4316,11 +4355,11 @@ L_get_prop: {
     CH_SLOW_PATH_BARRIER();
     uint32_t ext = *ip++;
     uint64_t obj = regs[B_OF(w)];
-    ChPic4 *ic = &ics[ext >> 16];
+    ChPic4 *ic = (ics != NULL) ? &ics[ext >> 16] : NULL;
     uint32_t atomId = ext & 0xffffu;
     uint64_t out = CH_ETAG_UNDEFINED;
     uint32_t accFnId = 0;
-    int hit = ch_pic_get_prop_fast(vm, cage, vm->picEpoch, obj, ic, &out, &accFnId);
+    int hit = (ic != NULL) ? ch_pic_get_prop_fast(vm, cage, vm->picEpoch, obj, ic, &out, &accFnId) : 0;
     if (__builtin_expect(hit == 1, 1)) {
         regs[A_OF(w)] = out;
         DISPATCH();
@@ -4369,7 +4408,7 @@ L_get_prop: {
                 }
             }
         }
-        if (ch_interp_get_prim_method(vm, cage, vm->picEpoch, obj, ic, &out)) {
+        if (ic != NULL && ch_interp_get_prim_method(vm, cage, vm->picEpoch, obj, ic, &out)) {
             regs[A_OF(w)] = out;
             DISPATCH();
         }
@@ -4386,7 +4425,7 @@ L_get_prop: {
 }
 
 L_set_prop: {
-    if (__builtin_expect(ch_interp_set_prop_fast(cage, vm->picEpoch, regs[A_OF(w)], regs[B_OF(w)], &ics[ip[0] >> 16]), 1)) {
+    if (__builtin_expect(ics != NULL && ch_interp_set_prop_fast(cage, vm->picEpoch, regs[A_OF(w)], regs[B_OF(w)], &ics[ip[0] >> 16]), 1)) {
         ip++;
         DISPATCH();
     }
@@ -4397,8 +4436,8 @@ L_set_prop: {
     uint64_t obj = regs[A_OF(w)];
     uint64_t val = regs[B_OF(w)];
     uint32_t accFnId = 0;
-    ChPic4 *ic = &ics[icIdx];
-    int hit = ch_pic_set_prop_fast(vm, vm->picEpoch, obj, val, ic, &accFnId);
+    ChPic4 *ic = (ics != NULL) ? &ics[icIdx] : NULL;
+    int hit = (ic != NULL) ? ch_pic_set_prop_fast(vm, vm->picEpoch, obj, val, ic, &accFnId) : 0;
     if (__builtin_expect(hit == 1, 1)) {
         DISPATCH();
     }
@@ -4407,7 +4446,7 @@ L_set_prop: {
     val = regs[B_OF(w)];
     ext = ip[-1];
     atomId = ext & 0xffffu;
-    ic = &ics[ext >> 16];
+    ic = (ics != NULL) ? &ics[ext >> 16] : NULL;
     if (hit == 2) {
         ChCallFrame *nxt = ch_interp_accessor_frame(vm, fp, ip, ics, accFnId, obj, &val, 0);
         if (nxt != NULL) {
@@ -4663,7 +4702,7 @@ L_store_cell: {
 }
 
 L_get_global: {
-    {
+    if (__builtin_expect(ics != NULL, 1)) {
         uint64_t hitVal;
         if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[ip[0] >> 16], &hitVal), 1)) {
             regs[A_OF(w)] = hitVal;
@@ -4675,13 +4714,15 @@ L_get_global: {
     uint32_t ext = *ip++;
     uint32_t atomId = ext & 0xffffu;
     uint32_t icIdx = ext >> 16;
-    ChPic4 *ic = &ics[icIdx];
+    ChPic4 *ic = (ics != NULL) ? &ics[icIdx] : NULL;
     uint64_t out = CH_ETAG_UNDEFINED;
-    uint64_t gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
-    uint32_t accFnId = 0;
-    if (ch_pic_get_prop_fast(vm, cage, vm->picEpoch, gObj, ic, &out, &accFnId) == 1) {
-        regs[A_OF(w)] = out;
-        DISPATCH();
+    if (ic != NULL) {
+        uint64_t gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+        uint32_t accFnId = 0;
+        if (ch_pic_get_prop_fast(vm, cage, vm->picEpoch, gObj, ic, &out, &accFnId) == 1) {
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
     }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.getGlobal(vm, atomId, ic, &out));
@@ -4695,14 +4736,16 @@ L_set_global: {
     uint32_t atomId = ext & 0xffffu;
     uint32_t icIdx = ext >> 16;
     uint64_t val = regs[A_OF(w)];
-    ChPic4 *ic = &ics[icIdx];
-    if (__builtin_expect(ch_pic_set_global_fast(vm, vm->picEpoch, val, ic), 1)) {
-        DISPATCH();
-    }
-    uint64_t gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
-    uint32_t accFnId = 0;
-    if (ch_pic_set_prop_fast(vm, vm->picEpoch, gObj, val, ic, &accFnId) == 1) {
-        DISPATCH();
+    ChPic4 *ic = (ics != NULL) ? &ics[icIdx] : NULL;
+    if (ic != NULL) {
+        if (__builtin_expect(ch_pic_set_global_fast(vm, vm->picEpoch, val, ic), 1)) {
+            DISPATCH();
+        }
+        uint64_t gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;
+        uint32_t accFnId = 0;
+        if (ch_pic_set_prop_fast(vm, vm->picEpoch, gObj, val, ic, &accFnId) == 1) {
+            DISPATCH();
+        }
     }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.setGlobal(vm, atomId, val, ic));
@@ -4759,7 +4802,17 @@ L_do_call: {
         uint32_t calleeFnId = hdr.extra;
         ChFuncMeta *cfm = &vm->funcs[calleeFnId];
         if (__builtin_expect(cfm->pad1 != (uint16_t)vm->padFast, 0)) {
-            goto L_call_slow;
+            if ((cfm->pad1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast &&
+                (cfm->pad0 & CH_FUNC_FLAG_COLD) != 0) {
+                /* 2nd call to a same-realm cold function: promote to warm (fused code + ICs). */
+                ch_sync_before_slow(vm, fp, ip);
+                HANDLE_STATUS(vm->ops.prepareFunc(vm, calleeFnId, 1u));
+                cage = vm->cageBase;
+                fm = &vm->funcs[fp->fnId];
+                cfm = &vm->funcs[calleeFnId];
+            } else {
+                goto L_call_slow;
+            }
         }
 
         ChCallFrame *nxt = fp + 1;
@@ -4892,8 +4945,8 @@ L_call_method: {
     callArgStart = (uint8_t)(callReg + 1u);
     callArgc = C_OF(w);
     callThis = regs[callReg];
-    ChPic4 *ic = &ics[icIdx];
-    {
+    ChPic4 *ic = (ics != NULL) ? &ics[icIdx] : NULL;
+    if (__builtin_expect(ic != NULL, 1)) {
         uint64_t hitVal;
         const uint32_t epoch = vm->picEpoch;
         if (__builtin_expect(ch_interp_get_method_fast(cage, epoch, callThis, ic, &hitVal), 1) ||
@@ -4906,7 +4959,7 @@ L_call_method: {
     /* `calleeOut` takes the address-of uses, so `callCallee` itself can stay in a register. */
     uint64_t calleeOut = CH_ETAG_UNDEFINED;
     uint32_t accFnId = 0;
-    int hit = ch_pic_get_prop_fast(vm, vm->cageBase, vm->picEpoch, callThis, ic, &calleeOut, &accFnId);
+    int hit = (ic != NULL) ? ch_pic_get_prop_fast(vm, vm->cageBase, vm->picEpoch, callThis, ic, &calleeOut, &accFnId) : 0;
     if (__builtin_expect(hit != 1, 0)) {
         /* One out-of-line call for every miss case keeps the register allocation of the hot
          * CALL_METHOD / CALL paths unchanged. */
@@ -5368,7 +5421,7 @@ L_x_fuse_entry: {
     fm = &vm->funcs[fp->fnId];
     if (__builtin_expect(fm->code == chamois_interp_prep_stub_ptr(), 1)) {
         ch_sync_before_slow(vm, fp, ip);
-        HANDLE_STATUS(vm->ops.prepareFunc(vm, fp->fnId));
+        HANDLE_STATUS(vm->ops.prepareFunc(vm, fp->fnId, 0u));
         cage = vm->cageBase;
         fm = &vm->funcs[fp->fnId];
         ip = fm->code;
@@ -6125,6 +6178,193 @@ uint64_t chamois_chbc_checksum(const uint8_t *bytes, size_t len) {
         i += 1u;
     }
     return h ^ (h >> 29);
+}
+
+int32_t chamois_verify_and_scan_atoms(
+    const uint32_t *code,
+    uint32_t codeLen,
+    uint16_t numRegs,
+    uint16_t numParams,
+    uint32_t constCount,
+    uint32_t stringCount,
+    uint32_t atomCount,
+    uint32_t functionCount,
+    uint16_t numICs,
+    uint32_t closureBase,
+    const uint32_t *atomMap,
+    uint32_t *missingAtoms,
+    uint32_t missingCap,
+    uint32_t *outMissingCount,
+    uint8_t *outHasMoreMissing,
+    uint8_t *outEndsWithTerm
+) {
+    if (numRegs < numParams) return 1;
+    uint32_t missingCount = 0;
+    uint8_t hasMore = 0;
+    if (codeLen == 0u) {
+        if (outMissingCount) *outMissingCount = 0u;
+        if (outHasMoreMissing) *outHasMoreMissing = 0u;
+        if (outEndsWithTerm) *outEndsWithTerm = 1u;
+        return 0;
+    }
+    if (code == NULL) return 2;
+    const uint32_t nr = (uint32_t)numRegs;
+    const uint32_t nic = (uint32_t)numICs;
+    uint32_t lastOp = CH_OP_NOP;
+    uint32_t pc = 0;
+    while (pc < codeLen) {
+        const uint32_t w = code[pc];
+        const uint32_t op = w & 0xffu;
+        if (__builtin_expect(op >= CH_OP_COUNT, 0)) return 3;
+        lastOp = op;
+        const uint32_t a = (w >> 8) & 0xffu;
+        const uint32_t b = (w >> 16) & 0xffu;
+        const uint32_t c = (w >> 24) & 0xffu;
+        const uint32_t bx = w >> 16;
+        const int32_t sbx = (int32_t)(int16_t)(uint16_t)(w >> 16);
+
+        switch (op) {
+            case CH_OP_LOAD_CONST:
+                if (__builtin_expect(a >= nr || bx >= constCount, 0)) return 4;
+                break;
+            case CH_OP_LOAD_INT:
+            case CH_OP_LOAD_IMM:
+            case CH_OP_LOAD_THIS:
+            case CH_OP_INC_REG:
+            case CH_OP_DEC_REG:
+            case CH_OP_RET:
+            case CH_OP_THROW:
+            case CH_OP_LOAD_ARGUMENTS:
+                if (__builtin_expect(a >= nr, 0)) return 5;
+                break;
+            case CH_OP_LOAD_STR:
+                if (__builtin_expect(a >= nr || bx >= stringCount, 0)) return 6;
+                break;
+            case CH_OP_MOVE:
+            case CH_OP_NEG:
+            case CH_OP_NOT:
+            case CH_OP_BIT_NOT:
+            case CH_OP_GET_LENGTH:
+            case CH_OP_ARRAY_PUSH:
+            case CH_OP_NEW_CELL:
+            case CH_OP_LOAD_CELL:
+            case CH_OP_STORE_CELL:
+            case CH_OP_TYPEOF:
+            case CH_OP_SET_PROTO:
+                if (__builtin_expect(a >= nr || b >= nr, 0)) return 7;
+                break;
+            case CH_OP_ADD:
+            case CH_OP_SUB:
+            case CH_OP_MUL:
+            case CH_OP_DIV:
+            case CH_OP_MOD:
+            case CH_OP_BIT_AND:
+            case CH_OP_BIT_OR:
+            case CH_OP_BIT_XOR:
+            case CH_OP_SHL:
+            case CH_OP_SHR:
+            case CH_OP_USHR:
+            case CH_OP_LT:
+            case CH_OP_LE:
+            case CH_OP_GT:
+            case CH_OP_GE:
+            case CH_OP_EQ:
+            case CH_OP_NEQ:
+            case CH_OP_STRICT_EQ:
+            case CH_OP_STRICT_NEQ:
+            case CH_OP_GET_ELEM:
+            case CH_OP_SET_ELEM:
+            case CH_OP_INSTANCEOF:
+            case CH_OP_SUPER_INIT:
+                if (__builtin_expect(a >= nr || b >= nr || c >= nr, 0)) return 8;
+                break;
+            case CH_OP_JMP: {
+                const int64_t target = (int64_t)pc + 1 + (int64_t)sbx;
+                if (__builtin_expect(target < 0 || target >= (int64_t)codeLen, 0)) return 9;
+                break;
+            }
+            case CH_OP_JMP_FALSE:
+            case CH_OP_JMP_TRUE:
+            case CH_OP_ENTER_TRY: {
+                if (__builtin_expect(a >= nr, 0)) return 10;
+                const int64_t target = (int64_t)pc + 1 + (int64_t)sbx;
+                if (__builtin_expect(target < 0 || target >= (int64_t)codeLen, 0)) return 11;
+                break;
+            }
+            case CH_OP_GET_PROP:
+            case CH_OP_SET_PROP: {
+                if (__builtin_expect(a >= nr || b >= nr, 0)) return 12;
+                pc++;
+                if (__builtin_expect(pc >= codeLen, 0)) return 13;
+                const uint32_t ext = code[pc];
+                const uint32_t atomIdx = ext & 0xffffu;
+                const uint32_t icIdx = ext >> 16;
+                if (__builtin_expect(atomIdx >= atomCount || icIdx >= nic, 0)) return 14;
+                if (atomMap != NULL && atomMap[atomIdx] == UINT32_MAX) {
+                    if (missingCount < missingCap) {
+                        missingAtoms[missingCount++] = atomIdx;
+                    } else {
+                        hasMore = 1u;
+                    }
+                }
+                break;
+            }
+            case CH_OP_CALL_METHOD: {
+                if (__builtin_expect(a >= nr || b >= nr || (c > 0u && b + c >= nr), 0)) return 15;
+                pc++;
+                if (__builtin_expect(pc >= codeLen, 0)) return 16;
+                const uint32_t ext = code[pc];
+                const uint32_t atomIdx = ext & 0xffffu;
+                const uint32_t icIdx = ext >> 16;
+                if (__builtin_expect(atomIdx >= atomCount || icIdx >= nic, 0)) return 17;
+                if (atomMap != NULL && atomMap[atomIdx] == UINT32_MAX) {
+                    if (missingCount < missingCap) {
+                        missingAtoms[missingCount++] = atomIdx;
+                    } else {
+                        hasMore = 1u;
+                    }
+                }
+                break;
+            }
+            case CH_OP_CALL:
+            case CH_OP_CONSTRUCT:
+                if (__builtin_expect(a >= nr || b >= nr || (c > 0u && b + c >= nr), 0)) return 18;
+                break;
+            case CH_OP_CALL_THIS:
+                if (__builtin_expect(a >= nr || b >= nr || b + 1u + c >= nr, 0)) return 19;
+                break;
+            case CH_OP_NEW_CLOSURE:
+                if (__builtin_expect(a >= nr || (uint64_t)closureBase + (uint64_t)bx >= (uint64_t)functionCount, 0)) return 20;
+                break;
+            case CH_OP_GET_GLOBAL:
+            case CH_OP_SET_GLOBAL: {
+                if (__builtin_expect(a >= nr, 0)) return 21;
+                pc++;
+                if (__builtin_expect(pc >= codeLen, 0)) return 22;
+                const uint32_t ext = code[pc];
+                const uint32_t atomIdx = ext & 0xffffu;
+                const uint32_t icIdx = ext >> 16;
+                if (__builtin_expect(atomIdx >= atomCount || icIdx >= nic, 0)) return 23;
+                if (atomMap != NULL && atomMap[atomIdx] == UINT32_MAX) {
+                    if (missingCount < missingCap) {
+                        missingAtoms[missingCount++] = atomIdx;
+                    } else {
+                        hasMore = 1u;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        pc++;
+    }
+    if (outMissingCount) *outMissingCount = missingCount;
+    if (outHasMoreMissing) *outHasMoreMissing = hasMore;
+    if (outEndsWithTerm) {
+        *outEndsWithTerm = (lastOp == CH_OP_RET || lastOp == CH_OP_THROW || lastOp == CH_OP_JMP) ? 1u : 0u;
+    }
+    return 0;
 }
 
 void chamois_interp_fuse_on_entry(uint32_t *code, uint32_t codeLen) {

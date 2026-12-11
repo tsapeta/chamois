@@ -824,6 +824,14 @@ typedef void (*ChFastSetterFn)(void *swiftObj, uint64_t rawVal);
 #define CH_FUNC_FLAG_NON_CTOR     0x08u
 #define CH_FUNC_FLAG_UNMAPPED_ARGS 0x10u /* strict or non-simple parameters: unmapped `arguments` */
 #define CH_FUNC_FLAG_PLAIN_FN_PROTO 0x20u /* not a generator or async function: closures default to %Function.prototype% */
+#define CH_FUNC_FLAG_COLD         0x40u /* 1st-tier cold execution: runs mmap raw code directly with ics == NULL */
+
+/* ChFuncMeta.pad1 encoding:
+ *   0                          = unmaterialized slot in demand-paged mmap funcMetaPtr
+ *   (realmId + 1)              = materialized & warm (or unprepared with code == prepStub)
+ *   (realmId + 1) | 0x8000u    = materialized & cold (triggers warm promotion on 2nd call) */
+#define CH_FUNC_PAD1_COLD         0x8000u
+#define CH_FUNC_PAD1_REALM_MASK   0x7fffu
 
 /* Largest argument count that the interpreter's C `arguments` object path handles */
 #define CH_ARGS_FAST_MAX 15u
@@ -985,10 +993,12 @@ typedef struct {
      * an object: a ReferenceError when `this` was never bound (CH_ETAG_EMPTY), else a TypeError.
      * Returns CH_DISPATCH_THROW. */
     int32_t (*derivedCtorReturn)(ChVmState *vm, uint64_t retVal);
-    /* Prepares a function on its first execution: lazily verifies its bytecode, interns its local
-     * atoms, allocates its ChPic4 inline caches, copies and fuses its bytecode into a writable code
-     * slab, and installs vm->funcs[fnId].code and vm->funcs[fnId].ics. */
-    int32_t (*prepareFunc)(ChVmState *vm, uint32_t fnId);
+    /* Prepares or promotes a function:
+     *   warm == 0: 1st execution. Verifies bytecode, interns referenced atoms, and for mapped
+     *              .chbc v2 functions runs raw mmap code in place with ics == NULL (cold tier).
+     *   warm == 1: 2nd call or loop back-edge. Allocates writable fused code slab + ChPic4 ICs
+     *              and promotes the function to warm tier. */
+    int32_t (*prepareFunc)(ChVmState *vm, uint32_t fnId, uint32_t warm);
 } ChSlowOps;
 
 /* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
@@ -1271,6 +1281,27 @@ const uint32_t *chamois_interp_empty_code_ptr(void);
 
 /* Fast 4-way unrolled non-cryptographic checksum for .chbc v2 files (strict-aliasing clean). */
 uint64_t chamois_chbc_checksum(const uint8_t *bytes, size_t len);
+
+/* Single-pass C11 bytecode verifier + un-interned local atom scanner.
+ * Returns 0 on valid bytecode, non-zero if malformed (caller can re-run Swift verifier for full error). */
+int32_t chamois_verify_and_scan_atoms(
+    const uint32_t *code,
+    uint32_t codeLen,
+    uint16_t numRegs,
+    uint16_t numParams,
+    uint32_t constCount,
+    uint32_t stringCount,
+    uint32_t atomCount,
+    uint32_t functionCount,
+    uint16_t numICs,
+    uint32_t closureBase,
+    const uint32_t *atomMap,
+    uint32_t *missingAtoms,
+    uint32_t missingCap,
+    uint32_t *outMissingCount,
+    uint8_t *outHasMoreMissing,
+    uint8_t *outEndsWithTerm
+);
 
 /* Direct host -> JS call for embedders such as the JSI adapter. It runs the same steps as
  * JSVM.callLocked for a plain closure in the active realm, without the C -> Swift -> C round trip.
@@ -2729,7 +2760,7 @@ static inline int ch_array_push_fast(ChVmState *vm, uint64_t arrVal, uint64_t va
 }
 
 static inline int ch_new_closure_fast(ChVmState *vm, uint32_t fnId, uint64_t *outVal) {
-    if (__builtin_expect(vm->gcStress != 0, 0)) return 0;
+    if (__builtin_expect(vm->gcStress != 0 || vm->funcs[fnId].pad1 == 0u, 0)) return 0;
     uint16_t nuv = vm->funcs[fnId].numUpvalues;
     uint32_t sz = (uint32_t)(((sizeof(ChClosureCell) + (size_t)nuv * 4u) + 7u) & ~7u);
     uint32_t off = vm->nurseryPtr;

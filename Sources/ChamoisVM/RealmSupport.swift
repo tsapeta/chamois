@@ -411,7 +411,7 @@ extension JSVM {
         statePtr.pointee.functionProto = functionProto.raw
         statePtr.pointee.stringProto = stringProto.raw
         statePtr.pointee.arrayIterProto = arrayIterProto.raw
-        statePtr.pointee.padFast = activeRealmId
+        statePtr.pointee.padFast = activeRealmId + 1
         statePtr.pointee.picEpoch &+= 1
         syncArgumentsStateToC()
         syncRealmFunctionProtosToC()
@@ -479,7 +479,7 @@ extension JSVM {
             // Append placeholder slot so activeRealmId is valid during installBuiltins()
             realms.append(JSRealmState(realmId: newId))
             activeRealmId = newId
-            statePtr.pointee.padFast = newId
+            statePtr.pointee.padFast = newId + 1
 
             do {
                 // Allocate fresh intrinsic prototypes & global object in old gen
@@ -664,7 +664,7 @@ extension JSVM {
                 let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
                 let fnId = Int(hdr.extra)
                 if fnId >= 0 && fnId < funcCount {
-                    return UInt32(funcMetaPtr[fnId].pad1)
+                    return funcRealmId(fnId)
                 }
                 return activeRealmId
             }

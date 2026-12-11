@@ -49,8 +49,7 @@ extension JSVM {
             vm.hasPendingJSException = false
             guard let fp = state!.pointee.fp else { return CH_DISPATCH_THROW }
             let fnId = Int(fp.pointee.fnId)
-            guard fnId >= 0 && fnId < vm.fnToModule.count else { return CH_DISPATCH_THROW }
-            let mod = vm.fnToModule[fnId]
+            guard let mod = vm.moduleForFunction(fnId) else { return CH_DISPATCH_THROW }
             let i = Int(strIdx)
             guard i >= 0 && i < mod.stringCount else { return CH_DISPATCH_THROW }
             let cached = mod.strPoolBuf[i]
@@ -869,12 +868,12 @@ extension JSVM {
             return handleSlowError(err, vm: vm, state: state)
         }
 
-        ops.prepareFunc = { state, fnId in
+        ops.prepareFunc = { state, fnId, warm in
             let vm = recoverVM(state)
             vm.syncFromC()
             vm.hasPendingJSException = false
             do {
-                try vm.prepareFunctionLocked(fnId: fnId)
+                try vm.prepareFunctionLocked(fnId: fnId, warm: warm != 0)
                 vm.syncToC()
                 return CH_DISPATCH_OK
             } catch let err as BytecodeVerifyError {

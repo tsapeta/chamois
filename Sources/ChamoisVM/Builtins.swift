@@ -432,8 +432,7 @@ extension JSVM {
             if thisVal.isClosure, let ptr = thisVal.asPtr {
                 let cl = vm.heap.rawPtr(ptr).load(as: ChClosureCell.self)
                 let fnId = Int(cl.header.extra)
-                if fnId < vm.fnToModule.count {
-                    let mod = vm.fnToModule[fnId]
+                if let mod = vm.moduleForFunction(fnId) {
                     let localId = fnId - Int(mod.baseFnId)
                     if localId >= 0 && localId < mod.functionCount,
                        let src = mod.functionSourceText(localId: localId) {

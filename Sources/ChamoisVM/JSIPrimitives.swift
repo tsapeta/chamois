@@ -3248,8 +3248,7 @@ extension JSVM {
                             }
                             if let ctorV = readProtoSlot("constructor"), ctorV.isClosure, let cp = ctorV.asPtr, !cp.isNull {
                                 let fnId = Int(heap.rawPtr(cp).load(as: ChCellHeader.self).extra)
-                                if fnId < fnToModule.count {
-                                    let mod = fnToModule[fnId]
+                                if let mod = moduleForFunction(fnId) {
                                     let localId = fnId - Int(mod.baseFnId)
                                     if localId >= 0 && localId < mod.functionCount {
                                         let fnName = mod.functionName(localId: localId)
@@ -3522,23 +3521,36 @@ extension JSVM {
 
     public func jsiInternAtom(utf8: UnsafeBufferPointer<UInt8>) -> UInt32 {
         withBoundary {
-            if utf8.isEmpty { return internAtom("") }
-            return internAtom(String(decoding: utf8, as: UTF8.self))
+            atomTable.internUntrustedUTF8(utf8)
         }
     }
 
     public func jsiInternAtom(utf16: UnsafeBufferPointer<UInt16>) -> UInt32 {
         withBoundary {
-            if utf16.isEmpty { return internAtom("") }
-            return internAtom(String(decoding: utf16, as: UTF16.self))
+            if utf16.isEmpty { return atomTable.intern("") }
+            return atomTable.intern(String(decoding: utf16, as: UTF16.self))
         }
     }
 
     public func jsiInternAtom(fromString val: JSValue) -> UInt32 {
         withBoundary {
             syncFromC()
-            guard let s = readString(val) else { return internAtom("") }
-            return internAtom(s)
+            if val.isString, let ptr = val.asPtr, !ptr.isNull {
+                let raw = heap.rawPtr(ptr)
+                let hdr = raw.load(as: ChCellHeader.self)
+                if (hdr.flags & UInt8(CH_FLAG_ASCII)) != 0 {
+                    let len = Int(hdr.extra)
+                    if UInt32(hdr.kind) == CH_CELL_STRING_INLINE {
+                        let base = raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride).assumingMemoryBound(to: UInt8.self)
+                        return atomTable.internUTF8(UnsafeBufferPointer(start: base, count: len))
+                    } else if UInt32(hdr.kind) == CH_CELL_STRING_EXT {
+                        let ext = raw.load(as: ChStringExternalCell.self)
+                        return atomTable.internUTF8(UnsafeBufferPointer(start: ext.ptr, count: len))
+                    }
+                }
+            }
+            guard let s = readString(val) else { return atomTable.intern("") }
+            return atomTable.intern(s)
         }
     }
 

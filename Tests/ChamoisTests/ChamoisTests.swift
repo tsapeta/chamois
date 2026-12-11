@@ -9811,10 +9811,43 @@ struct ChamoisTests {
         try vm.collectMajorGC()
         #expect(vm.readString(vm.getGlobal("retainedLong")) == "\(longPayload)retained")
 
-        // Calling a previously cold function lazily prepares it on demand.
+        // Calling a previously cold function lazily prepares it in Cold tier (direct mmap code,
+        // zero IC/code slab allocation); a 2nd call promotes it to Warm tier.
+        let warmBeforeCold = loaded.warmFunctionCount
+        let icBeforeCold = loaded.allocatedICBytes
+        let codeBeforeCold = loaded.allocatedCodeBytes
         let coldRes = try vm.evaluate("__mods[250]({ base: 3 });")
         #expect(coldRes.asNumber == Double(3 + 250 + 1 + (longPayload.count + 3)))
         #expect(loaded.preparedFunctionCount == 15)
+        #expect(loaded.warmFunctionCount == warmBeforeCold)
+        #expect(loaded.allocatedICBytes == icBeforeCold)
+        #expect(loaded.allocatedCodeBytes == codeBeforeCold)
+
+        // Calling the same cold function a 2nd time promotes it to Warm tier.
+        let warmRes = try vm.evaluate("__mods[250]({ base: 5 });")
+        #expect(warmRes.asNumber == Double(5 + 250 + 1 + (longPayload.count + 3)))
+        #expect(loaded.preparedFunctionCount == 15)
+        #expect(loaded.warmFunctionCount == warmBeforeCold + 1)
+
+        // A 1-shot mapped function with a loop OSR-promotes to Warm tier on its backward jump.
+        let osrScript = """
+            function sumLoop(n) {
+                var acc = { total: 0 };
+                for (var i = 1; i <= n; i++) {
+                    acc.total += i;
+                }
+                return acc.total;
+            }
+            sumLoop(200);
+            """
+        let osrBc = try JSCompiler.compile(osrScript, moduleName: "osr_loop.js")
+        let osrBytes = osrBc.serialized()
+        let osrVm = JSVM()
+        let osrLoaded = try osrBytes.withUnsafeBytes { try osrVm.loadSerializedModule($0) }
+        #expect(try osrVm.run(osrLoaded).asNumber == 20100.0)
+        // Top-level stays Cold (straight-line); sumLoop OSR-promotes to Warm on its loop back-edge.
+        #expect(osrLoaded.preparedFunctionCount == 2)
+        #expect(osrLoaded.warmFunctionCount == 1)
 
         // 2. GC stress mode on mmap'd .chbc v2 file.
         let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
