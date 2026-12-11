@@ -658,6 +658,15 @@ public final class JSVM: GCRootVisitor {
     var pristineRegExpProtoShape: UInt32 = 0
     var pristineRegExpProtoExecSlot: UInt32 = .max
     var defaultRegExpExecNativeId: UInt32 = .max
+    var pristineRegExpProtoReplaceSlot: UInt32 = .max
+    var defaultRegExpReplaceNativeId: UInt32 = .max
+    var pristineRegExpProtoSplitSlot: UInt32 = .max
+    var defaultRegExpSplitNativeId: UInt32 = .max
+    var pristineRegExpProtoMatchSlot: UInt32 = .max
+    var defaultRegExpMatchNativeId: UInt32 = .max
+    var pristineRegExpProtoCtorSlot: UInt32 = .max
+    var pristineRegExpCtorShape: UInt32 = 0
+    var regExpResultExpandoShapeId: UInt32 = 0
     var regExpProtoAccessorsMutated: Bool = false
     /// 256-entry direct-mapped cache mapping old-gen `(patOff, flgOff)` string offsets to
     /// `CompiledJSRegExp` with zero Swift `String` allocation on hit. Invalidated automatically
@@ -665,9 +674,12 @@ public final class JSVM: GCRootVisitor {
     struct OldGenRegExpCacheEntry {
         var patOff: UInt32 = 0
         var flgOff: UInt32 = 0
+        var nativeRegex: OpaquePointer? = nil
+        var flagsRaw: UInt8 = 0
+        var hasNamedGroups: Bool = false
         var compiled: CompiledJSRegExp? = nil
     }
-    var oldGenRegExpCache = ContiguousArray<OldGenRegExpCacheEntry>(repeating: OldGenRegExpCacheEntry(), count: 256)
+    var oldGenRegExpCache = ContiguousArray<OldGenRegExpCacheEntry>(repeating: OldGenRegExpCacheEntry(), count: 1024)
     var oldGenRegExpCacheEpoch: Int = -1
     /// Old-gen `CH_CELL_OBJECT` offsets referenced as prototypes by any live PIC/cache entry in the
     /// current `picEpoch` (cleared in `invalidatePICs()`). Lets `defineJSAccessor`, non-writable
@@ -692,9 +704,56 @@ public final class JSVM: GCRootVisitor {
     private var hostRootSlots: ContiguousArray<HostRootSlot> = []
     private var freeHostRootSlots: ContiguousArray<UInt32> = []
     private var activeHostRootCount: Int = 0
+    /// Unmanaged raw pointer root stack (zero COW uniqueness checks, zero memmove on pop).
+    struct RawRootStack {
+        var buf: UnsafeMutablePointer<JSValue>
+        var count: Int = 0
+        var capacity: Int
+
+        init(initialCapacity: Int = 256) {
+            self.capacity = initialCapacity
+            self.buf = UnsafeMutablePointer<JSValue>.allocate(capacity: initialCapacity)
+        }
+
+        @inline(__always)
+        subscript(index: Int) -> JSValue {
+            get { buf[index] }
+            set { buf[index] = newValue }
+        }
+
+        @inline(__always)
+        mutating func append(_ val: JSValue) {
+            let c = count
+            if c == capacity {
+                grow()
+            }
+            buf[c] = val
+            count = c &+ 1
+        }
+
+        @inline(never)
+        private mutating func grow() {
+            let newCap = capacity * 2
+            let newBuf = UnsafeMutablePointer<JSValue>.allocate(capacity: newCap)
+            newBuf.initialize(from: buf, count: count)
+            buf.deallocate()
+            buf = newBuf
+            capacity = newCap
+        }
+
+        @inline(__always)
+        mutating func truncate(to n: Int) {
+            if count > n { count = n }
+        }
+
+        func deallocate() {
+            buf.deallocate()
+        }
+    }
+
     /// Permanently old-gen intrinsic roots (visited only on major GC).
     var oldIntrinsicRoots: [JSValue] = []
-    var tempRoots: [JSValue] = []
+    var tempRoots = RawRootStack()
 
     // Host object table (flat O(1) index-addressed ARC storage + raw C pointer mirror)
     private var hostObjects: [AnyObject?] = [nil] // 0 reserved
@@ -1174,6 +1233,7 @@ public final class JSVM: GCRootVisitor {
         asciiCharStringsBuf.deallocate()
         ownKeyCacheBuf.deallocate()
         absentCacheBuf.deallocate()
+        tempRoots.deallocate()
         globalCacheBuf.deallocate()
         megaGetCacheBuf.deallocate()
         megaSetCacheBuf.deallocate()
@@ -1456,9 +1516,7 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func popTempRoots(to count: Int) {
-        if tempRoots.count > count {
-            tempRoots.removeLast(tempRoots.count - count)
-        }
+        tempRoots.truncate(to: count)
     }
 
     public func collectMinorGC() throws {
@@ -1547,7 +1605,7 @@ public final class JSVM: GCRootVisitor {
             nurseryAccessorKeys.removeAll(keepingCapacity: true)
         }
         for i in 0..<tempRoots.count {
-            visitValue(&tempRoots[i])
+            visitValue(&tempRoots.buf[i])
         }
         if let cRoots = statePtr.pointee.cTempRoots {
             let cCount = Int(statePtr.pointee.cTempRootCount)
@@ -3143,21 +3201,26 @@ public final class JSVM: GCRootVisitor {
         return .string(ptr)
     }
 
+    @inline(__always)
+    func readStringBytesLocked(_ val: JSValue) -> UnsafeBufferPointer<UInt8>? {
+        guard val.isString, let ptr = val.asPtr, !ptr.isNull else { return nil }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        let len = Int(hdr.extra)
+        if UInt32(hdr.kind) == CH_CELL_STRING_INLINE {
+            let p = raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride).assumingMemoryBound(to: UInt8.self)
+            return UnsafeBufferPointer(start: p, count: len)
+        } else if UInt32(hdr.kind) == CH_CELL_STRING_EXT {
+            let ext = raw.load(as: ChStringExternalCell.self)
+            return UnsafeBufferPointer(start: ext.ptr, count: len)
+        }
+        return nil
+    }
+
     public func readStringBytes(_ val: JSValue) -> UnsafeBufferPointer<UInt8>? {
         withBoundary {
             if validateForeignValues && !isValidValue(val) { return nil }
-            guard val.isString, let ptr = val.asPtr, !ptr.isNull else { return nil }
-            let raw = heap.rawPtr(ptr)
-            let hdr = raw.load(as: ChCellHeader.self)
-            let len = Int(hdr.extra)
-            if UInt32(hdr.kind) == CH_CELL_STRING_INLINE {
-                let p = raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride).assumingMemoryBound(to: UInt8.self)
-                return UnsafeBufferPointer(start: p, count: len)
-            } else if UInt32(hdr.kind) == CH_CELL_STRING_EXT {
-                let ext = raw.load(as: ChStringExternalCell.self)
-                return UnsafeBufferPointer(start: ext.ptr, count: len)
-            }
-            return nil
+            return readStringBytesLocked(val)
         }
     }
 

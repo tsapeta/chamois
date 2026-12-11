@@ -1,3 +1,4 @@
+import CChamoisABI
 import Foundation
 
 public struct JSRegExpFlags: OptionSet, Hashable, Sendable {
@@ -88,6 +89,13 @@ public final class CompiledJSRegExp: @unchecked Sendable {
     private var cachedICURegex: NSRegularExpression?
     public let totalCaptures: Int
     public let namedGroups: [JSRegExpNamedGroup]
+    public let nativeRegex: OpaquePointer?
+
+    deinit {
+        if let nr = nativeRegex {
+            ch_re_free(nr)
+        }
+    }
 
     public func resolvedICURegex() throws -> NSRegularExpression {
         if let cached = cachedICURegex {
@@ -109,7 +117,8 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         icuOptions: NSRegularExpression.Options,
         icuRegex: NSRegularExpression?,
         totalCaptures: Int,
-        namedGroups: [JSRegExpNamedGroup]
+        namedGroups: [JSRegExpNamedGroup],
+        nativeRegex: OpaquePointer?
     ) {
         self.pattern = pattern
         self.flags = flags
@@ -118,6 +127,7 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         self.cachedICURegex = icuRegex
         self.totalCaptures = totalCaptures
         self.namedGroups = namedGroups
+        self.nativeRegex = nativeRegex
     }
 }
 
@@ -208,6 +218,14 @@ public enum JSRegExpCompiler {
         // or uses lookbehind assertions (which ICU can reject if unbounded). All other ECMAScript
         // syntax validation is performed by Translator.translate(), so NSRegularExpression
         // compilation can be deferred until the first match.
+        let nativeRe: OpaquePointer? = namedGroups.isEmpty ? pattern.utf8.withContiguousStorageIfAvailable { buf in
+            ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
+        } ?? {
+            let bytes = Array(pattern.utf8)
+            return bytes.withUnsafeBufferPointer { buf in
+                ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
+            }
+        }() : nil
         let needsEagerICU = effective.utf8.count > 256 || effective.contains("(?<=") || effective.contains("(?<!")
         if needsEagerICU {
             do {
@@ -219,9 +237,11 @@ public enum JSRegExpCompiler {
                     icuOptions: opts,
                     icuRegex: regex,
                     totalCaptures: totalCaptures,
-                    namedGroups: namedGroups
+                    namedGroups: namedGroups,
+                    nativeRegex: nativeRe
                 )
             } catch {
+                if let nr = nativeRe { ch_re_free(nr) }
                 throw JSRegExpError.invalidPattern("/\(pattern)/\(flags.canonicalString)")
             }
         }
@@ -232,7 +252,8 @@ public enum JSRegExpCompiler {
             icuOptions: opts,
             icuRegex: nil,
             totalCaptures: totalCaptures,
-            namedGroups: namedGroups
+            namedGroups: namedGroups,
+            nativeRegex: nativeRe
         )
     }
 

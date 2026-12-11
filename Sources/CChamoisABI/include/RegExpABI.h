@@ -1,0 +1,119 @@
+#ifndef CHAMOIS_REGEXP_ABI_H
+#define CHAMOIS_REGEXP_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ChRegex ChRegex;
+
+/* Matches JSRegExpFlags rawValue */
+#define CH_RE_FLAG_HAS_INDICES  (1u << 0)
+#define CH_RE_FLAG_GLOBAL       (1u << 1)
+#define CH_RE_FLAG_ICASE        (1u << 2)
+#define CH_RE_FLAG_MULTILINE    (1u << 3)
+#define CH_RE_FLAG_DOTALL       (1u << 4)
+#define CH_RE_FLAG_UNICODE      (1u << 5)
+#define CH_RE_FLAG_UNICODE_SETS (1u << 6)
+#define CH_RE_FLAG_STICKY       (1u << 7)
+
+#define CH_RE_MAX_CAPTURES 32 /* includes group 0 (up to 31 capturing groups) */
+
+/* Compile an ECMAScript regex pattern for fast native ASCII execution.
+ * Returns NULL if the pattern uses features handled by the ICU fallback
+ * (e.g., lookbehind, named groups, \p{}, v-mode sets, >31 captures, or
+ * unicode-mode non-ASCII escapes). Syntax validity is pre-checked by caller. */
+ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags);
+void ch_re_free(ChRegex *re);
+
+/* Number of capture groups INCLUDING group 0 (>= 1). */
+int32_t ch_re_capture_count(const ChRegex *re);
+
+/* Non-zero if this compiled regex can execute directly on BMP WTF-8 byte buffers. */
+int32_t ch_re_is_utf8_safe(const ChRegex *re);
+
+/* Execute on ASCII byte buffer input[0..input_len) starting at start_pos.
+ * sticky: if non-zero, only matches beginning at start_pos.
+ * out_caps: int32_t array of length out_caps_len (pairs [start, end], -1 if unset).
+ *           May be NULL if only existence is needed.
+ * max_steps: step budget (0 = default 250000).
+ * Returns: 1 = matched, 0 = no match, -1 = step budget bailout (fall back to ICU). */
+int32_t ch_re_exec_ascii(
+    const ChRegex *re,
+    const uint8_t *input,
+    size_t input_len,
+    size_t start_pos,
+    int32_t sticky,
+    int32_t *out_caps,
+    int32_t out_caps_len,
+    int32_t max_steps
+);
+
+/* Fast ASCII test (skips full capture materialization when possible).
+ * If out_start / out_end are non-NULL and matched, writes match span [start, end).
+ * Returns: 1 = matched, 0 = no match, -1 = bailout. */
+int32_t ch_re_test_ascii(
+    const ChRegex *re,
+    const uint8_t *input,
+    size_t input_len,
+    size_t start_pos,
+    int32_t sticky,
+    int32_t *out_start,
+    int32_t *out_end,
+    int32_t max_steps
+);
+
+/* Fast ASCII RegExp replace supporting full ECMA-262 GetSubstitution
+ * ($$, $&, $`, $', $n, $nn) when pattern has no named capture groups.
+ * If result fits in inline_buf[0..inline_cap), writes there with *out_heap = 0;
+ * otherwise allocates via malloc() with *out_heap = 1 (caller frees *out_buf).
+ * If no match occurred, sets *out_matched = 0 and *out_buf = NULL.
+ * Returns: 0 = ok, -1 = bailout/OOM (fall back to ICU). */
+int32_t ch_re_replace_ascii(
+    const ChRegex *re,
+    const uint8_t *input,
+    size_t input_len,
+    size_t start_pos,
+    int32_t global,
+    int32_t sticky,
+    const uint8_t *replacement,
+    size_t replacement_len,
+    uint8_t *inline_buf,
+    size_t inline_cap,
+    uint8_t **out_buf,
+    size_t *out_len,
+    int32_t *out_heap,
+    int32_t *out_matched,
+    int32_t *out_last_index,
+    int32_t max_steps
+);
+
+/* Fast UTF-8/WTF-8 RegExp replace (same contract as ch_re_replace_ascii, requires
+ * ch_re_is_utf8_safe(re) != 0; bails with -1 on 4-byte astral sequences). */
+int32_t ch_re_replace_utf8(
+    const ChRegex *re,
+    const uint8_t *input,
+    size_t input_len,
+    size_t start_pos,
+    int32_t global,
+    int32_t sticky,
+    const uint8_t *replacement,
+    size_t replacement_len,
+    uint8_t *inline_buf,
+    size_t inline_cap,
+    uint8_t **out_buf,
+    size_t *out_len,
+    int32_t *out_heap,
+    int32_t *out_matched,
+    int32_t *out_last_index,
+    int32_t max_steps
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CHAMOIS_REGEXP_ABI_H */

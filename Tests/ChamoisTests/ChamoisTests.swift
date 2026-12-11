@@ -10477,4 +10477,68 @@ struct ChamoisTests {
         svm.heap.gcStress = true
         #expect(svm.readString(try svm.evaluate(script)) == expected)
     }
+
+    @Test("Native C RegExp engine: tiers, captures, UTF-8 replace, split, and gcStress")
+    func nativeCRegExpEngineSemanticsAndGCStress() throws {
+        let script = """
+            function run() {
+                var out = [];
+                // Tier 0 literal + icase literal across > 32 bytes (NEON scan path)
+                var longStr = "0123456789abcdefghijklmnopqrstuvwxyz_TARGET_tail";
+                var mLit = /_target_/i.exec(longStr);
+                out.push(mLit[0] + "@" + mLit.index + ":" + (mLit.input === longStr) + ":" + (mLit.groups === undefined) + ":" + Array.isArray(mLit));
+
+                // Tier 0 class+ and never-match
+                out.push(/[0-9]+/.exec("abc98765xyz")[0]);
+                out.push(/a^b/.test("ab"));
+
+                // Tier 1 DFA + Tier 2 captures, optional captures, backrefs, lookahead, capture reset
+                var mCap = /([a-z]+)(?:_(\\d+))?_\\1(?=!)/.exec("xx foo_42_foo! yy");
+                out.push(mCap[0] + "|" + mCap[1] + "|" + mCap[2] + "@" + mCap.index);
+                var mReset = /(?:(a)|(b))+/.exec("ab");
+                out.push(mReset[0] + "|" + mReset[1] + "|" + mReset[2]);
+                var mEmpty = /(a*)*/.exec("aa");
+                out.push(mEmpty[0] + "|" + mEmpty[1]);
+
+                // Global & sticky lastIndex + zero-length advances
+                var rg = /\\d*/g;
+                var hits = [];
+                for (var k = 0; k < 5; k++) {
+                    var r = rg.exec("a1b");
+                    if (!r) break;
+                    hits.push(r[0] + "@" + r.index);
+                    if (r[0].length === 0) rg.lastIndex++;
+                }
+                out.push(hits.join(","));
+
+                // Replace with GetSubstitution ($$, $&, $`, $', $1, $2) on ASCII and BMP UTF-8
+                out.push("a1b2".replace(/([a-z])(\\d)/g, "$2:$1[$&]$$"));
+                var utf = "alpha \\u2014 **bold** \\u2030 *em* \\xa4 end";
+                out.push(utf.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>").replace(/\\*([^*]+)\\*/g, "<em>$1</em>"));
+                out.push("x--y".replace(/--/, "($`|$')"));
+
+                // Split with captures and empty matches
+                out.push("a1b22c".split(/(\\d+)/).join("/"));
+                out.push("ab".split(/(?:)/).join(","));
+
+                // Global match
+                out.push("foo1 bar22 baz333".match(/[a-z]+\\d+/g).join(","));
+
+                return out.join(" ; ");
+            }
+            run();
+            """
+        let expected = "_TARGET_@36:true:true:true ; 98765 ; false ; foo_42_foo|foo|42@3 ; ab|undefined|b ; aa|aa ; @0,1@1,@2,@3 ; 1:a[a1]$2:b[b2]$ ; alpha \u{2014} <strong>bold</strong> \u{2030} <em>em</em> \u{00a4} end ; x(x|y)y ; a/1/b/22/c ; a,b ; foo1,bar22,baz333"
+
+        let ivm = JSVM()
+        #expect(ivm.readString(try ivm.evaluate(script)) == expected)
+
+        let avm = JSVM()
+        let aot = try avm.evaluateAOT(script, ubsan: true)
+        #expect(avm.readString(aot.result) == expected)
+
+        let svm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        svm.heap.gcStress = true
+        #expect(svm.readString(try svm.evaluate(script)) == expected)
+    }
 }

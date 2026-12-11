@@ -2166,6 +2166,9 @@ extension JSVM {
             if a0 >= 0 {
                 let sv = vm.tempRoot(at: a0)
                 if sv.isObject || sv.isClosure {
+                    if a1 >= 0, let fast = try vm.tryPristineStringReplaceRegExp(strIdx: mark, rxIdx: a0, repIdx: a1) {
+                        return fast
+                    }
                     if let replacer = try vm.getMethodThrowing(sv, atomId: vm.internAtom(JSVM.symReplace)) {
                         let rIdx = vm.pushTempRoot(replacer)
                         let repArg = a1 >= 0 ? vm.tempRoot(at: a1) : .undefined
