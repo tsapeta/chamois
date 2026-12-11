@@ -109,6 +109,44 @@ pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
 #endif
 
 do {
+    if let idx = CommandLine.arguments.firstIndex(of: "--eval-file"), idx + 1 < CommandLine.arguments.count {
+        let path = CommandLine.arguments[idx + 1]
+        let useAOT = CommandLine.arguments.contains("--aot")
+        var nurseryMB = 16
+        var oldMB = 128
+        if let nIdx = CommandLine.arguments.firstIndex(of: "--nursery-mb"), nIdx + 1 < CommandLine.arguments.count, let v = Int(CommandLine.arguments[nIdx + 1]) {
+            nurseryMB = v
+        }
+        if let oIdx = CommandLine.arguments.firstIndex(of: "--old-mb"), oIdx + 1 < CommandLine.arguments.count, let v = Int(CommandLine.arguments[oIdx + 1]) {
+            oldMB = v
+        }
+        let src = try String(contentsOfFile: path, encoding: .utf8)
+        let tCompile0 = DispatchTime.now().uptimeNanoseconds
+        let bc = try JSCompiler.compile(src, moduleName: (path as NSString).lastPathComponent)
+        let compileMs = Double(DispatchTime.now().uptimeNanoseconds - tCompile0) / 1_000_000.0
+        let vm = JSVM(nurseryBytes: nurseryMB * 1024 * 1024, oldSemiSpaceBytes: oldMB * 1024 * 1024)
+        try vm.setGlobal("print", try vm.registerNativeFunction({ vm, _, args in
+            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
+            print(line)
+            fflush(stdout)
+            return .undefined
+        }, name: "print", length: 1))
+        let loaded = try vm.loadModule(bc, sourceURL: path)
+        var aotLib: CompiledAOTLibrary? = nil
+        if useAOT {
+            let tAot0 = DispatchTime.now().uptimeNanoseconds
+            let lib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: "eval_aot"))
+            try vm.registerAOTModule(lib.modulePointer, for: loaded)
+            aotLib = lib
+            let aotMs = Double(DispatchTime.now().uptimeNanoseconds - tAot0) / 1_000_000.0
+            fputs(String(format: "[chamois-aot] compile=%.1fms aot=%.1fms\n", compileMs, aotMs), stderr)
+        } else {
+            fputs(String(format: "[chamois-interp] compile=%.1fms\n", compileMs), stderr)
+        }
+        _ = try vm.run(loaded)
+        _ = aotLib
+        exit(0)
+    }
     if CommandLine.arguments.contains("--ibex3") {
         try runIbex3Suite()
         exit(0)

@@ -10448,4 +10448,33 @@ struct ChamoisTests {
             """)
         #expect(deoptVm.readString(deoptRes) == "li,exec,exec,exec,exec,g|")
     }
+
+    @Test("RegExp literals use intrinsic %RegExp% when global or local RegExp is shadowed")
+    func regExpLiteralIgnoresShadowedRegExp() throws {
+        let script = """
+            var RegExp = { notACtor: true };
+            function check() {
+                var r1 = /abc(\\d+)/gi;
+                var m = r1.exec("xxABC42yy");
+                var local = (function () {
+                    var RegExp = 123;
+                    return /foo/i.test("FOO");
+                })();
+                return (r1 instanceof Object) + ":" + (m ? m[1] : "null") + ":" + r1.flags + ":" + local + ":" + RegExp.notACtor;
+            }
+            check();
+            """
+        let expected = "true:42:gi:true:true"
+
+        let ivm = JSVM()
+        #expect(ivm.readString(try ivm.evaluate(script)) == expected)
+
+        let avm = JSVM()
+        let aot = try avm.evaluateAOT(script, ubsan: true)
+        #expect(avm.readString(aot.result) == expected)
+
+        let svm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        svm.heap.gcStress = true
+        #expect(svm.readString(try svm.evaluate(script)) == expected)
+    }
 }

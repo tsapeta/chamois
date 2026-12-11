@@ -3371,7 +3371,7 @@ public struct Parser {
             return try parseUntaggedTemplate()
         case .regex(let pat, let flags):
             advance()
-            return .newExpr(.identifier("RegExp"), [.string(pat), .string(flags)])
+            return .call(.identifier("__ch_regexp"), [.string(pat), .string(flags)])
         case .kwTrue:
             advance()
             return .bool(true)

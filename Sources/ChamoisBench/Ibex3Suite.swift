@@ -112,6 +112,53 @@ func runIbex3Suite() throws {
         }
         """
 
+    let j5GenSrc = """
+        "use strict";
+        function* pipeline(n) {
+          let acc = 0;
+          for (let i = 0; i < n; i++) {
+            const step = yield { tag: "inc", delta: (i & 7) + 1, idx: i };
+            acc += step;
+          }
+          return acc;
+        }
+        function runEffect(gen) {
+          let nextVal = 0;
+          while (true) {
+            const res = gen.next(nextVal);
+            if (res.done) return res.value;
+            nextVal = res.value.delta + (res.value.idx & 1);
+          }
+        }
+        function benchMain() {
+          return runEffect(pipeline(10000));
+        }
+        """
+
+    let j6MarkedSrc = #"""
+        "use strict";
+        const DOC_LINES = [];
+        for (let i = 0; i < 400; i++) {
+          DOC_LINES.push("## Section " + i + " \u2014 Overview");
+          DOC_LINES.push("This has **bold_" + i + "** and *italic_" + i + "* and `code_" + i + "` plus [link](https://expo.dev/" + i + ").");
+          DOC_LINES.push("- item " + i + " value=" + (i * 7));
+        }
+        const MD = DOC_LINES.join("\n");
+        const RE_HEADING = /^##\s+(.+)$/gm;
+        const RE_BOLD = /\*\*([^*]+)\*\*/g;
+        const RE_ITALIC = /\*([^*]+)\*/g;
+        const RE_CODE = /`([^`]+)`/g;
+        const RE_LINK = /\[([^\]]+)\]\(([^)]+)\)/g;
+        function benchMain() {
+          let html = MD.replace(RE_HEADING, "<h2>$1</h2>");
+          html = html.replace(RE_BOLD, "<strong>$1</strong>");
+          html = html.replace(RE_ITALIC, "<em>$1</em>");
+          html = html.replace(RE_CODE, "<code>$1</code>");
+          html = html.replace(RE_LINK, '<a href="$2">$1</a>');
+          return html.length;
+        }
+        """#
+
     let j7Src = """
         function benchMain() {
           const buf = new Uint8Array(16 * 1024 * 1024);
@@ -142,6 +189,8 @@ func runIbex3Suite() throws {
         ("j1-4shape", j1Src(4), 82_862_080),
         ("j3-json-1m", j3JsonSrc, 4096),
         ("j4-schema", j4SchemaSrc, 1_000_050_040_000),
+        ("j5-gen", j5GenSrc, 50_000),
+        ("j6-marked", j6MarkedSrc, 73_179),
         ("j7-u8-16m", j7Src, 50_331_652),
         ("m-loop", microSrc("", "s += i & 1"), 500_000),
         ("m-call0", microSrc("const f = opaque(function () { return 1; });", "s += f()"), 1_000_000),

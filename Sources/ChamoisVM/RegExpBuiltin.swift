@@ -1842,6 +1842,12 @@ extension JSVM {
 
         try defineBuiltin(regexpProtoVal, name: "constructor", value: regexpCtor, attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "RegExp", value: regexpCtor, attrs: .builtinMethod)
+        let literalRegExpFn = try registerNativeFunction({ vm, _, args in
+            let patVal = args.count > 0 ? args[0] : .undefined
+            let flgVal = args.count > 1 ? args[1] : .undefined
+            return try vm.createRegExpObject(patternVal: patVal, flagsVal: flgVal, proto: vm.regexpProto)
+        }, name: "__ch_regexp", length: 2)
+        try defineBuiltin(.object(globalObject), name: "__ch_regexp", value: literalRegExpFn, attrs: .builtinMethod)
         if !regexpProto.isNull {
             let rpShape = heap.rawPtr(regexpProto).load(as: ChCellHeader.self).extra
             pristineRegExpProtoShape = rpShape
