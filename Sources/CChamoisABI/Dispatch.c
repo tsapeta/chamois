@@ -1337,6 +1337,97 @@ static int ch_interp_string_split(ChVmState *vm, uint64_t thisVal, const uint64_
     return 1;
 }
 
+/* ASCII fast path for String.prototype.startsWith / endsWith / includes. */
+static __attribute__((noinline)) int ch_interp_string_match_ascii(const uint8_t *cage, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    if (argc < 1u || !ch_is_string(thisVal) || !ch_is_string(args[0])) return 0;
+    const uint32_t off = ch_as_ptr(thisVal);
+    const uint32_t soff = ch_as_ptr(args[0]);
+    if (off == 0 || soff == 0) return 0;
+    ChCellHeader hdr, shdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    memcpy(&shdr, cage + soff, sizeof(shdr));
+    if (((hdr.flags & shdr.flags) & CH_FLAG_ASCII) == 0) return 0;
+    const uint8_t *bytes;
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        bytes = cage + off + sizeof(ChStringInlineCell);
+    } else if (hdr.kind == CH_CELL_STRING_EXT) {
+        memcpy(&bytes, cage + off + offsetof(ChStringExternalCell, ptr), sizeof(bytes));
+        if (bytes == NULL && hdr.extra > 0) return 0;
+    } else {
+        return 0;
+    }
+    const uint8_t *sbytes;
+    if (shdr.kind == CH_CELL_STRING_INLINE) {
+        sbytes = cage + soff + sizeof(ChStringInlineCell);
+    } else if (shdr.kind == CH_CELL_STRING_EXT) {
+        memcpy(&sbytes, cage + soff + offsetof(ChStringExternalCell, ptr), sizeof(sbytes));
+        if (sbytes == NULL && shdr.extra > 0) return 0;
+    } else {
+        return 0;
+    }
+    const uint32_t len = hdr.extra;
+    const uint32_t slen = shdr.extra;
+    if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED && !ch_is_number(args[1])) return 0;
+    if (kind == CH_NATIVE_FAST_STR_ENDS_WITH) {
+        uint32_t endPos = len;
+        if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) {
+            const double d = ch_u64_to_f64(args[1]);
+            if (isnan(d) || d <= 0.0) {
+                endPos = 0u;
+            } else if (d < (double)len) {
+                endPos = (uint32_t)trunc(d);
+            }
+        }
+        if (slen > endPos) {
+            *out = CH_ETAG_FALSE;
+            return 1;
+        }
+        *out = (slen == 0u || memcmp(bytes + (endPos - slen), sbytes, slen) == 0) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        return 1;
+    }
+    uint32_t pos = 0u;
+    if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) {
+        const double d = ch_u64_to_f64(args[1]);
+        if (!isnan(d) && d > 0.0) {
+            pos = (d >= (double)len) ? len : (uint32_t)trunc(d);
+        }
+    }
+    if (kind == CH_NATIVE_FAST_STR_STARTS_WITH) {
+        if (slen > len || pos > len - slen) {
+            *out = CH_ETAG_FALSE;
+            return 1;
+        }
+        *out = (slen == 0u || memcmp(bytes + pos, sbytes, slen) == 0) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        return 1;
+    }
+    /* CH_NATIVE_FAST_STR_INCLUDES */
+    if (slen == 0u) {
+        *out = CH_ETAG_TRUE;
+        return 1;
+    }
+    if (slen > len || pos > len - slen) {
+        *out = CH_ETAG_FALSE;
+        return 1;
+    }
+    const uint8_t first = sbytes[0];
+    const uint8_t *cur = bytes + pos;
+    const uint8_t *end = bytes + (len - slen) + 1u;
+    while (cur < end) {
+        const uint8_t *found = (const uint8_t *)memchr(cur, first, (size_t)(end - cur));
+        if (found == NULL) {
+            *out = CH_ETAG_FALSE;
+            return 1;
+        }
+        if (slen == 1u || memcmp(found + 1u, sbytes + 1u, slen - 1u) == 0) {
+            *out = CH_ETAG_TRUE;
+            return 1;
+        }
+        cur = found + 1u;
+    }
+    *out = CH_ETAG_FALSE;
+    return 1;
+}
+
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint8_t *cage = vm->cageBase;
     switch (kind) {
@@ -1458,6 +1549,13 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     case CH_NATIVE_FAST_STR_CHAR_AT:
         /* In-range integral positions only: other positions need ToIntegerOrInfinity or give "". */
         return argc >= 1 && ch_ascii_string_index(vm, thisVal, args[0], out);
+    case CH_NATIVE_FAST_BOOLEAN:
+        *out = (argc > 0u && ch_inline_truthy_cage(cage, args[0])) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
+        return 1;
+    case CH_NATIVE_FAST_STR_STARTS_WITH:
+    case CH_NATIVE_FAST_STR_ENDS_WITH:
+    case CH_NATIVE_FAST_STR_INCLUDES:
+        return ch_interp_string_match_ascii(cage, kind, thisVal, args, argc, out);
     case CH_NATIVE_FAST_HAS_OWN_PROPERTY:
         return argc >= 1 && ch_ownkey_has_own(vm, thisVal, args[0], out);
     case CH_NATIVE_FAST_OBJECT_HAS_OWN:
@@ -2370,8 +2468,15 @@ static __attribute__((noinline)) int ch_interp_call_method_prim(const ChVmState 
 /* CALL_METHOD lookup after a ch_pic_get_prop_fast miss (`hit` 0) or slow accessor hit (`hit` 2):
  * tries the array / string prototype entries first, then calls the Swift slow path. */
 static __attribute__((noinline)) int32_t ch_interp_call_method_lookup_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, uint64_t recv, uint32_t atomId, ChPic4 *ic, int hit, uint32_t accFnId, uint64_t *outCallee) {
-    if (hit == 0 && ic != NULL && ch_interp_get_prim_method(vm, vm->cageBase, vm->picEpoch, recv, ic, outCallee)) {
-        return CH_DISPATCH_OK;
+    if (hit == 0) {
+        if (ic != NULL && ch_interp_get_prim_method(vm, vm->cageBase, vm->picEpoch, recv, ic, outCallee)) {
+            return CH_DISPATCH_OK;
+        }
+        const ChFuncMeta *fm = &vm->funcs[fp->fnId];
+        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        if (ch_mega_get_fast(vm, vm->cageBase, recv, globalAtom, outCallee, ic)) {
+            return CH_DISPATCH_OK;
+        }
     }
     ch_sync_before_slow(vm, fp, ip);
     if (hit == 2) {
@@ -3020,14 +3125,25 @@ static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uin
 }
 
 /* The function id of `target` when it is a plain closure that L_do_call could call directly (not a
- * class constructor, fast entry, no AOT code), else UINT32_MAX. */
-static inline uint32_t ch_interp_plain_call_target(const ChVmState *vm, uint64_t target) {
+ * class constructor, fast entry, no AOT code), else UINT32_MAX. Also admits same-realm Cold closures
+ * that still have remaining cold-call budget (decrementing in place without a Swift round-trip). */
+static inline uint32_t ch_interp_plain_call_target(ChVmState *vm, uint64_t target) {
     if (!ch_is_closure(target)) return UINT32_MAX;
     ChCellHeader ch;
     memcpy(&ch, vm->cageBase + ch_as_ptr(target), sizeof(ch));
     if ((ch.flags & CH_FLAG_CLASS_CTOR) != 0 || ch.extra >= vm->numFuncs) return UINT32_MAX;
-    const ChFuncMeta *cfm = &vm->funcs[ch.extra];
-    if (cfm->pad1 != (uint16_t)vm->padFast || cfm->aotFn != NULL) return UINT32_MAX;
+    ChFuncMeta *cfm = &vm->funcs[ch.extra];
+    if (cfm->aotFn != NULL) return UINT32_MAX;
+    const uint16_t p1 = cfm->pad1;
+    if (p1 != (uint16_t)vm->padFast) {
+        if ((p1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast &&
+            (cfm->pad0 & CH_FUNC_FLAG_COLD) != 0 &&
+            (p1 & CH_FUNC_PAD1_COUNT_MASK) != 0u) {
+            cfm->pad1 = (uint16_t)(p1 - CH_FUNC_PAD1_COUNT_STEP);
+            return ch.extra;
+        }
+        return UINT32_MAX;
+    }
     return ch.extra;
 }
 
@@ -4412,7 +4528,12 @@ L_get_prop: {
             regs[A_OF(w)] = out;
             DISPATCH();
         }
-        if (ch_interp_absent_cache_hit(vm, cage, obj, atomId < fm->atomMapCount ? fm->atomMap[atomId] : atomId)) {
+        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        if (ch_mega_get_fast(vm, cage, obj, globalAtom, &out, ic)) {
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
+        if (ch_interp_absent_cache_hit(vm, cage, obj, globalAtom)) {
             regs[A_OF(w)] = CH_ETAG_UNDEFINED;
             DISPATCH();
         }
@@ -4480,6 +4601,10 @@ L_set_prop: {
                 }
             }
         }
+        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        if (ch_mega_set_fast(vm, obj, globalAtom, val, C_OF(w) != 0, ic)) {
+            DISPATCH();
+        }
         ch_sync_before_slow(vm, fp, ip);
         HANDLE_STATUS(vm->ops.setProp(vm, obj, atomId | ((uint32_t)C_OF(w) << 31), val, ic));
     }
@@ -4509,6 +4634,25 @@ L_get_elem: {
             regs[A_OF(w)] = hitVal;
             DISPATCH();
         }
+        if (ch_is_cell(key)) {
+            const uint32_t kOff = ch_as_ptr(key);
+            if (kOff != 0) {
+                ChCellHeader kh;
+                memcpy(&kh, cage + kOff, sizeof(kh));
+                if (kh.kind == CH_CELL_SYMBOL) {
+                    uint32_t symAtom;
+                    memcpy(&symAtom, cage + kOff + offsetof(ChSymbolCell, atomId), 4);
+                    if (ch_mega_get_fast(vm, cage, obj, symAtom, &hitVal, NULL)) {
+                        regs[A_OF(w)] = hitVal;
+                        DISPATCH();
+                    }
+                    if (ch_interp_absent_cache_hit(vm, cage, obj, symAtom)) {
+                        regs[A_OF(w)] = CH_ETAG_UNDEFINED;
+                        DISPATCH();
+                    }
+                }
+            }
+        }
     }
     uint64_t out = CH_ETAG_UNDEFINED;
     ch_sync_before_slow(vm, fp, ip);
@@ -4527,6 +4671,20 @@ L_set_elem: {
     }
     if (ch_interp_set_elem_append(vm, obj, key, val)) {
         DISPATCH();
+    }
+    if (ch_is_cell(key)) {
+        const uint32_t kOff = ch_as_ptr(key);
+        if (kOff != 0) {
+            ChCellHeader kh;
+            memcpy(&kh, cage + kOff, sizeof(kh));
+            if (kh.kind == CH_CELL_SYMBOL) {
+                uint32_t symAtom;
+                memcpy(&symAtom, cage + kOff + offsetof(ChSymbolCell, atomId), 4);
+                if (ch_mega_set_fast(vm, obj, symAtom, val, 0, NULL)) {
+                    DISPATCH();
+                }
+            }
+        }
     }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.setElem(vm, obj, key, val));
@@ -4724,6 +4882,13 @@ L_get_global: {
             DISPATCH();
         }
     }
+    {
+        const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+        if (ch_global_cache_get_fast(vm, cage, globalAtom, &out, ic)) {
+            regs[A_OF(w)] = out;
+            DISPATCH();
+        }
+    }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.getGlobal(vm, atomId, ic, &out));
     cage = vm->cageBase;
@@ -4802,14 +4967,30 @@ L_do_call: {
         uint32_t calleeFnId = hdr.extra;
         ChFuncMeta *cfm = &vm->funcs[calleeFnId];
         if (__builtin_expect(cfm->pad1 != (uint16_t)vm->padFast, 0)) {
-            if ((cfm->pad1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast &&
-                (cfm->pad0 & CH_FUNC_FLAG_COLD) != 0) {
-                /* 2nd call to a same-realm cold function: promote to warm (fused code + ICs). */
+            const uint16_t p1 = cfm->pad1;
+            if (p1 == 0u) {
+                /* 1st call to an unmaterialized mapped closure: materialize + prepare Cold in one call. */
                 ch_sync_before_slow(vm, fp, ip);
-                HANDLE_STATUS(vm->ops.prepareFunc(vm, calleeFnId, 1u));
+                HANDLE_STATUS(vm->ops.prepareFunc(vm, calleeFnId, 0u));
                 cage = vm->cageBase;
                 fm = &vm->funcs[fp->fnId];
                 cfm = &vm->funcs[calleeFnId];
+                if (__builtin_expect((cfm->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast, 0)) {
+                    goto L_call_slow;
+                }
+            } else if ((p1 & CH_FUNC_PAD1_REALM_MASK) == (uint16_t)vm->padFast &&
+                       (cfm->pad0 & CH_FUNC_FLAG_COLD) != 0) {
+                if ((p1 & CH_FUNC_PAD1_COUNT_MASK) != 0u) {
+                    /* Stay in Cold tier until the cold-call countdown reaches 0 (loop OSR still promotes). */
+                    cfm->pad1 = (uint16_t)(p1 - CH_FUNC_PAD1_COUNT_STEP);
+                } else {
+                    /* Promote to Warm tier (fused code + per-site ChPic4 ICs). */
+                    ch_sync_before_slow(vm, fp, ip);
+                    HANDLE_STATUS(vm->ops.prepareFunc(vm, calleeFnId, 1u));
+                    cage = vm->cageBase;
+                    fm = &vm->funcs[fp->fnId];
+                    cfm = &vm->funcs[calleeFnId];
+                }
             } else {
                 goto L_call_slow;
             }

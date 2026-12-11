@@ -83,20 +83,39 @@ public struct JSRegExpNamedGroup: Sendable {
 public final class CompiledJSRegExp: @unchecked Sendable {
     public let pattern: String
     public let flags: JSRegExpFlags
-    public let icuRegex: NSRegularExpression
+    public let icuPattern: String
+    private let icuOptions: NSRegularExpression.Options
+    private var cachedICURegex: NSRegularExpression?
     public let totalCaptures: Int
     public let namedGroups: [JSRegExpNamedGroup]
+
+    public func resolvedICURegex() throws -> NSRegularExpression {
+        if let cached = cachedICURegex {
+            return cached
+        }
+        do {
+            let compiled = try NSRegularExpression(pattern: icuPattern, options: icuOptions)
+            cachedICURegex = compiled
+            return compiled
+        } catch {
+            throw JSRegExpError.invalidPattern("/\(pattern)/\(flags.canonicalString)")
+        }
+    }
 
     init(
         pattern: String,
         flags: JSRegExpFlags,
-        icuRegex: NSRegularExpression,
+        icuPattern: String,
+        icuOptions: NSRegularExpression.Options,
+        icuRegex: NSRegularExpression?,
         totalCaptures: Int,
         namedGroups: [JSRegExpNamedGroup]
     ) {
         self.pattern = pattern
         self.flags = flags
-        self.icuRegex = icuRegex
+        self.icuPattern = icuPattern
+        self.icuOptions = icuOptions
+        self.cachedICURegex = icuRegex
         self.totalCaptures = totalCaptures
         self.namedGroups = namedGroups
     }
@@ -185,18 +204,36 @@ public enum JSRegExpCompiler {
         if flags.contains(.ignoreCase) { opts.insert(.caseInsensitive) }
         if flags.contains(.multiline) { opts.insert(.anchorsMatchLines) }
         let effective = icuPattern.isEmpty ? "(?:)" : icuPattern
-        do {
-            let regex = try NSRegularExpression(pattern: effective, options: opts)
-            return CompiledJSRegExp(
-                pattern: pattern,
-                flags: flags,
-                icuRegex: regex,
-                totalCaptures: totalCaptures,
-                namedGroups: namedGroups
-            )
-        } catch {
-            throw JSRegExpError.invalidPattern("/\(pattern)/\(flags.canonicalString)")
+        // Eagerly invoke ICU when the translated pattern is large (can hit ICU nesting limits)
+        // or uses lookbehind assertions (which ICU can reject if unbounded). All other ECMAScript
+        // syntax validation is performed by Translator.translate(), so NSRegularExpression
+        // compilation can be deferred until the first match.
+        let needsEagerICU = effective.utf8.count > 256 || effective.contains("(?<=") || effective.contains("(?<!")
+        if needsEagerICU {
+            do {
+                let regex = try NSRegularExpression(pattern: effective, options: opts)
+                return CompiledJSRegExp(
+                    pattern: pattern,
+                    flags: flags,
+                    icuPattern: effective,
+                    icuOptions: opts,
+                    icuRegex: regex,
+                    totalCaptures: totalCaptures,
+                    namedGroups: namedGroups
+                )
+            } catch {
+                throw JSRegExpError.invalidPattern("/\(pattern)/\(flags.canonicalString)")
+            }
         }
+        return CompiledJSRegExp(
+            pattern: pattern,
+            flags: flags,
+            icuPattern: effective,
+            icuOptions: opts,
+            icuRegex: nil,
+            totalCaptures: totalCaptures,
+            namedGroups: namedGroups
+        )
     }
 
     // MARK: - ECMAScript Unicode Property Tables

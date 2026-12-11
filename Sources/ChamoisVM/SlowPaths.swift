@@ -283,19 +283,28 @@ extension JSVM {
                     outVal!.pointee = val.raw
                     return CH_DISPATCH_OK
                 }
-                if let keyStr = vm.readString(key) {
-                    if obj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr,
-                       let ch = try vm.stringCodeUnitString(obj, index: idx) {
+                if key.isString {
+                    if !obj.isString, let atom = vm.internAtomFromAsciiString(key) {
+                        vm.recordByValGet(obj: obj, key: key, atomId: atom)
+                        let val = try vm.getPropertyThrowing(obj, atomId: atom)
                         vm.syncToC()
-                        outVal!.pointee = ch.raw
+                        outVal!.pointee = val.raw
                         return CH_DISPATCH_OK
                     }
-                    let atom = vm.internAtom(keyStr)
-                    vm.recordByValGet(obj: obj, key: key, atomId: atom)
-                    let val = try vm.getPropertyThrowing(obj, atomId: atom)
-                    vm.syncToC()
-                    outVal!.pointee = val.raw
-                    return CH_DISPATCH_OK
+                    if let keyStr = vm.readString(key) {
+                        if obj.isString, let idx = Int(keyStr), idx >= 0, String(idx) == keyStr,
+                           let ch = try vm.stringCodeUnitString(obj, index: idx) {
+                            vm.syncToC()
+                            outVal!.pointee = ch.raw
+                            return CH_DISPATCH_OK
+                        }
+                        let atom = vm.internAtom(keyStr)
+                        vm.recordByValGet(obj: obj, key: key, atomId: atom)
+                        let val = try vm.getPropertyThrowing(obj, atomId: atom)
+                        vm.syncToC()
+                        outVal!.pointee = val.raw
+                        return CH_DISPATCH_OK
+                    }
                 }
                 if obj.isObject, let ptr = obj.asPtr, !ptr.isNull,
                    let n = key.asNumber, n.isFinite, n >= 0, trunc(n) == n {
@@ -376,8 +385,15 @@ extension JSVM {
                         return CH_DISPATCH_OK
                     }
                 }
-                if let keyStr = vm.readString(key) {
-                    let atom = vm.internAtom(keyStr)
+                if key.isString {
+                    let atom: UInt32
+                    if let asciiAtom = vm.internAtomFromAsciiString(key) {
+                        atom = asciiAtom
+                    } else if let keyStr = vm.readString(key) {
+                        atom = vm.internAtom(keyStr)
+                    } else {
+                        atom = vm.internAtom("")
+                    }
                     let oldShape: UInt32? = {
                         guard obj.isObject, let p = obj.asPtr, !p.isNull else { return nil }
                         let h = vm.heap.rawPtr(p).load(as: ChCellHeader.self)
@@ -518,6 +534,7 @@ extension JSVM {
                         throw VMError.jsException("ReferenceError: Cannot access '\(vm.atomName(atomId))' before initialization")
                     }
                     let val = try vm.getPropertyThrowing(.object(vm.globalLexEnv), atomId: atomId, ic: nil)
+                    vm.recordGlobalCache(atomId: atomId, isLex: true)
                     if let ic = ic {
                         vm.recordGlobalLexPIC(ic: ic, atomId: atomId)
                     }
@@ -529,6 +546,7 @@ extension JSVM {
                     throw VMError.jsException("ReferenceError: \(vm.atomName(atomId)) is not defined")
                 }
                 let val = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: atomId, ic: ic)
+                vm.recordGlobalCache(atomId: atomId, isLex: false)
                 vm.syncToC()
                 outVal!.pointee = val.raw
                 return CH_DISPATCH_OK

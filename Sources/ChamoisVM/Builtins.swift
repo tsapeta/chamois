@@ -1929,6 +1929,7 @@ extension JSVM {
             }
             return .bool(false)
         }, name: "includes", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("includes")), CH_NATIVE_FAST_STR_INCLUDES)
         try defineBuiltin(strProtoVal, name: "startsWith", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.startsWith called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
@@ -1947,6 +1948,7 @@ extension JSVM {
             }
             return .bool(true)
         }, name: "startsWith", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("startsWith")), CH_NATIVE_FAST_STR_STARTS_WITH)
         try defineBuiltin(strProtoVal, name: "endsWith", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.endsWith called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
@@ -1968,6 +1970,7 @@ extension JSVM {
             }
             return .bool(true)
         }, name: "endsWith", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("endsWith")), CH_NATIVE_FAST_STR_ENDS_WITH)
         try defineBuiltin(strProtoVal, name: "split", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.split called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
@@ -2336,6 +2339,7 @@ extension JSVM {
             return vm.tempRoot(at: mark)
         }, prototype: booleanProto)
         try defineBuiltin(.object(globalObject), name: "Boolean", value: boolCtor, attrs: .builtinMethod)
+        setNativeFastKind(boolCtor, CH_NATIVE_FAST_BOOLEAN)
 
         let boolProtoVal = JSValue.object(booleanProto)
         try defineOwnProperty(boolProtoVal, atomId: internAtom(JSVM.symPrim), value: .bool(false), attrs: [])

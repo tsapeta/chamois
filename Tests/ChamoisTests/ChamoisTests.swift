@@ -9811,19 +9811,30 @@ struct ChamoisTests {
         try vm.collectMajorGC()
         #expect(vm.readString(vm.getGlobal("retainedLong")) == "\(longPayload)retained")
 
+        // Uncalled closures in mapped .chbc v2 modules must NOT materialize ChFuncMeta (pad1 == 0).
+        let uncalledClosure = try vm.evaluate("__mods[200];")
+        if let clPtr = uncalledClosure.asPtr {
+            let uncalledFnId = Int(vm.heap.rawPtr(clPtr).load(as: ChCellHeader.self).extra)
+            #expect(vm.statePtr.pointee.funcs[uncalledFnId].pad1 == 0)
+        } else {
+            Issue.record("Expected __mods[200] to be a closure")
+        }
+
         // Calling a previously cold function lazily prepares it in Cold tier (direct mmap code,
-        // zero IC/code slab allocation); a 2nd call promotes it to Warm tier.
+        // zero IC/code slab allocation); calls 1..3 stay Cold and the 4th call promotes it to Warm.
         let warmBeforeCold = loaded.warmFunctionCount
         let icBeforeCold = loaded.allocatedICBytes
         let codeBeforeCold = loaded.allocatedCodeBytes
-        let coldRes = try vm.evaluate("__mods[250]({ base: 3 });")
-        #expect(coldRes.asNumber == Double(3 + 250 + 1 + (longPayload.count + 3)))
-        #expect(loaded.preparedFunctionCount == 15)
-        #expect(loaded.warmFunctionCount == warmBeforeCold)
-        #expect(loaded.allocatedICBytes == icBeforeCold)
-        #expect(loaded.allocatedCodeBytes == codeBeforeCold)
+        for step in 1...3 {
+            let coldRes = try vm.evaluate("__mods[250]({ base: \(step + 2) });")
+            #expect(coldRes.asNumber == Double(step + 2 + 250 + 1 + (longPayload.count + 3)))
+            #expect(loaded.preparedFunctionCount == 15)
+            #expect(loaded.warmFunctionCount == warmBeforeCold)
+            #expect(loaded.allocatedICBytes == icBeforeCold)
+            #expect(loaded.allocatedCodeBytes == codeBeforeCold)
+        }
 
-        // Calling the same cold function a 2nd time promotes it to Warm tier.
+        // Calling the same cold function a 4th time promotes it to Warm tier.
         let warmRes = try vm.evaluate("__mods[250]({ base: 5 });")
         #expect(warmRes.asNumber == Double(5 + 250 + 1 + (longPayload.count + 3)))
         #expect(loaded.preparedFunctionCount == 15)
@@ -9963,5 +9974,112 @@ struct ChamoisTests {
                 #expect(msg.contains("SyntaxError"))
             }
         }
+    }
+
+    @Test func startupCachesSymbolFastPathsAndRegExpFastPath() throws {
+        let script = """
+            const symA = Symbol('a');
+            const symB = Symbol('b');
+            const symMissing = Symbol('missing');
+            function exercise() {
+                // 1. Shared global / megaGet / megaSet caches across plain & overflow objects
+                let sum = 0;
+                const proto = { pVal: 10 };
+                for (let i = 0; i < 6; i++) {
+                    const o = Object.create(proto);
+                    o.k0 = i; o.k1 = i + 1; o.k2 = i + 2; o.k3 = i + 3;
+                    o.k4 = i + 4; o.k5 = i + 5; // overflow slots
+                    o.k5 = o.k5 + 1;
+                    o[symA] = i * 2;
+                    o[symB] = i * 3;
+                    o[symA] = o[symA] + 1;
+                    const miss = o[symMissing] === undefined ? 1 : 0;
+                    sum += o.k0 + o.k5 + o.pVal + o[symA] + o[symB] + miss;
+                }
+                // ByVal overflow update + null-proto absent cache
+                const dict = Object.create(null);
+                const keys = ['a0', 'a1', 'a2', 'a3', 'a4', 'a5'];
+                for (let i = 0; i < keys.length; i++) dict[keys[i]] = i;
+                for (let i = 0; i < keys.length; i++) dict[keys[i]] = dict[keys[i]] + 10;
+                const absentNull = dict['nope'] === undefined && dict['nope'] === undefined;
+                const plain = {};
+                const absentPlain = plain['nope'] === undefined && plain['nope'] === undefined;
+
+                // 2. Boolean / startsWith / endsWith / includes C fast paths + edge cases
+                const bools = [
+                    Boolean(), Boolean(0), Boolean(-0), Boolean(NaN), Boolean(''), Boolean(null), Boolean(undefined),
+                    Boolean(1), Boolean(-1), Boolean('x'), Boolean({}), Boolean(0n), Boolean(1n)
+                ].map(b => b ? '1' : '0').join('');
+                const strChecks = [
+                    'hello world'.startsWith('hello'),
+                    'hello world'.startsWith('world', 6),
+                    'hello world'.startsWith('hello', NaN),
+                    'hello world'.startsWith('hello', -5),
+                    'hello world'.startsWith('', 999),
+                    'hello world'.startsWith('x', 999),
+                    'hello world'.endsWith('world'),
+                    'hello world'.endsWith('hello', 5),
+                    'hello world'.endsWith('hello', NaN),
+                    'hello world'.endsWith('', 0),
+                    'hello world'.includes('lo wo'),
+                    'hello world'.includes('lo wo', 3),
+                    'hello world'.includes('lo wo', 4),
+                    'hello world'.includes('z'),
+                    'hello world'.includes('', 999)
+                ].map(b => b ? '1' : '0').join('');
+                let reErr = 0;
+                try { 'abc'.startsWith(/a/); } catch (e) { if (e instanceof TypeError) reErr += 1; }
+                try { 'abc'.endsWith(/c/); } catch (e) { if (e instanceof TypeError) reErr += 2; }
+                try { 'abc'.includes(/b/); } catch (e) { if (e instanceof TypeError) reErr += 4; }
+
+                // 3. Fast RegExp construction, lazy ICU compile, subclassing, syntax error, compile()
+                const r1 = /foo(\\d+)/gi;
+                const r2 = new RegExp('bar([a-z]+)', 'ig');
+                const unused1 = /never_executed_1_[a-z]+/m;
+                const unused2 = new RegExp('^unused_[0-9]+$', 'i');
+                let synErr = false;
+                try { new RegExp('[unterminated', 'g'); } catch (e) { synErr = e instanceof SyntaxError; }
+                class SubRE extends RegExp {}
+                const sub = new SubRE('hi(\\\\d+)', 'i');
+                const m1 = r1.exec('xxFOO42yy');
+                const m2 = r2.exec('BARbaz');
+                const mSub = sub.exec('HI9');
+                r2.compile('qux(\\\\d+)', 'g');
+                const m3 = r2.exec('qux77');
+
+                return [
+                    sum, dict.a5, absentNull, absentPlain,
+                    bools, strChecks, reErr,
+                    r1.flags, unused1.source, unused2.flags, synErr,
+                    sub instanceof SubRE, sub instanceof RegExp,
+                    m1[1], m2[1], mSub[1], m3[1]
+                ].join('|');
+            }
+            exercise();
+            """
+        let expected = "213|15|true|true|0000000111101|111110110111001|7|gi|never_executed_1_[a-z]+|i|true|true|true|42|baz|9|77"
+
+        // 1. Interpreter + mapped .chbc v2 Cold tier execution
+        let bc = try JSCompiler.compile(script, moduleName: "pass2.js")
+        let bytes = bc.serialized()
+        let vm = JSVM()
+        let loaded = try bytes.withUnsafeBytes { try vm.loadSerializedModule($0) }
+        #expect(vm.readString(try vm.run(loaded)) == expected)
+        // Verify cached RegExp flag strings survive major GC intact
+        try vm.collectMajorGC()
+        #expect(vm.readString(try vm.evaluate("new RegExp('abc', 'ig').flags + ':' + /xyz/gi.test('XYZ')")) == "gi:true")
+
+        // 2. Full AOT + Clang UBSan parity
+        let aotVm = JSVM()
+        let aot = try aotVm.evaluateAOT(script, ubsan: true)
+        #expect(aotVm.readString(aot.result) == expected)
+
+        // 3. GC stress mode (minor GC on every allocation) + major GC
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressLoaded = try bytes.withUnsafeBytes { try stressVm.loadSerializedModule($0) }
+        #expect(stressVm.readString(try stressVm.run(stressLoaded)) == expected)
+        try stressVm.collectMajorGC()
+        #expect(stressVm.readString(try stressVm.evaluate("new RegExp('abc', 'ig').flags")) == "gi")
     }
 }

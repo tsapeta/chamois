@@ -153,7 +153,9 @@ extension JSVM {
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT else { return false }
-        return shapes.lookupSlot(shapeId: hdr.extra, atomId: internAtom(JSVM.reSourceAtomName)) != nil
+        if regExpShapeId != 0 && hdr.extra == regExpShapeId { return true }
+        let atom = reSourceAtomId != 0 ? reSourceAtomId : internAtom(JSVM.reSourceAtomName)
+        return shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) != nil
     }
 
     /// ECMA-262 7.2.8 IsRegExp(argument)
@@ -221,11 +223,21 @@ extension JSVM {
         } catch {
             throw VMError.jsException("SyntaxError: \(error)")
         }
-        if regExpCache.count >= 256 {
+        if regExpCache.count >= 2048 {
             regExpCache.removeAll(keepingCapacity: true)
         }
         regExpCache[key] = compiled
         return compiled
+    }
+
+    func cachedRegExpFlagsString(_ flags: JSRegExpFlags) throws -> JSValue {
+        let raw = flags.rawValue
+        if let cached = regExpFlagsStrings[raw] {
+            return cached
+        }
+        let s = try allocString(flags.canonicalString, oldGen: true)
+        regExpFlagsStrings[raw] = s
+        return s
     }
 
     func compileRegExpCached(units: [UInt16], flags: String) throws -> CompiledJSRegExp {
@@ -259,14 +271,37 @@ extension JSVM {
     func createRegExpObject(patternVal: JSValue, flags: String, proto: HeapPtr32? = nil) throws -> JSValue {
         let patRoot = pushTempRoot(patternVal)
         defer { popTempRoots(to: patRoot) }
-        let units = readStringUTF16(tempRoot(at: patRoot))
-        let compiled = try compileRegExpCached(units: units, flags: flags)
-        let canonicalFlags = compiled.flags.canonicalString
+        let compiled: CompiledJSRegExp
+        if isAsciiString(patternVal) {
+            compiled = try compileRegExpCached(pattern: readString(patternVal) ?? "", flags: flags)
+        } else {
+            let units = readStringUTF16(tempRoot(at: patRoot))
+            compiled = try compileRegExpCached(units: units, flags: flags)
+        }
+        let flgVal = try cachedRegExpFlagsString(compiled.flags)
+        let flgIdx = pushTempRoot(flgVal)
         let protoPtr = proto ?? regexpProto
+        if regExpShapeId != 0 {
+            let objPtr = try allocObjectCell(inlineCap: 4, shapeId: regExpShapeId, proto: protoPtr)
+            let raw = heap.rawPtr(objPtr)
+            let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            let curPatPtr = tempRoot(at: patRoot).asPtr!
+            let curFlgPtr = tempRoot(at: flgIdx).asPtr!
+            let patSv = SmallValue.string(curPatPtr)
+            let flgSv = SmallValue.string(curFlgPtr)
+            slots[0] = patSv.raw
+            slots[1] = flgSv.raw
+            slots[2] = CH_STAG_SMI
+            heap.writeBarrier(container: objPtr.raw, stored: patSv)
+            heap.writeBarrier(container: objPtr.raw, stored: flgSv)
+            let resolvedProto = raw.load(as: ChObjectCell.self).proto
+            if resolvedProto != 0 {
+                heap.writeBarrier(container: objPtr.raw, stored: .object(HeapPtr32(unchecked: resolvedProto)))
+            }
+            return .object(objPtr)
+        }
         let objPtr = try allocObjectCell(inlineCap: 4, proto: protoPtr)
         let mark = pushTempRoot(.object(objPtr))
-        let flgVal = try allocString(canonicalFlags)
-        let flgIdx = pushTempRoot(flgVal)
         try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reSourceAtomName), value: tempRoot(at: patRoot), attrs: [])
         try defineOwnProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reFlagsAtomName), value: tempRoot(at: flgIdx), attrs: [])
         try defineOwnProperty(tempRoot(at: mark), atomId: internAtom("lastIndex"), value: .number(0), attrs: [.writable])
@@ -307,16 +342,22 @@ extension JSVM {
         let strIdx = pushTempRoot(stringVal)
         defer { popTempRoots(to: mark) }
 
-        let srcVal = getProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reSourceAtomName))
-        let flgVal = getProperty(tempRoot(at: mark), atomId: internAtom(JSVM.reFlagsAtomName))
-        let rawUnits = readStringUTF16(srcVal)
+        let srcAtom = reSourceAtomId != 0 ? reSourceAtomId : internAtom(JSVM.reSourceAtomName)
+        let flgAtom = reFlagsAtomId != 0 ? reFlagsAtomId : internAtom(JSVM.reFlagsAtomName)
+        let lastIndexAtom = lastIndexAtomId != 0 ? lastIndexAtomId : internAtom("lastIndex")
+        let srcVal = getProperty(tempRoot(at: mark), atomId: srcAtom)
+        let flgVal = getProperty(tempRoot(at: mark), atomId: flgAtom)
         let rawFlags = readString(flgVal) ?? ""
-        let compiled = try compileRegExpCached(units: rawUnits, flags: rawFlags)
+        let compiled: CompiledJSRegExp
+        if isAsciiString(srcVal) {
+            compiled = try compileRegExpCached(pattern: readString(srcVal) ?? "", flags: rawFlags)
+        } else {
+            compiled = try compileRegExpCached(units: readStringUTF16(srcVal), flags: rawFlags)
+        }
         let flags = compiled.flags
         let isGlobal = flags.contains(.global)
         let isSticky = flags.contains(.sticky)
         let hasIndices = flags.contains(.hasIndices)
-        let lastIndexAtom = internAtom("lastIndex")
 
         // Step 4-6: always read and ToLength(lastIndex) before deciding whether to use it
         let liVal = try getPropertyThrowing(tempRoot(at: mark), atomId: lastIndexAtom)
@@ -336,8 +377,14 @@ extension JSVM {
         let matchOpts: NSRegularExpression.MatchingOptions = isSticky
             ? [.withTransparentBounds, .withoutAnchoringBounds, .anchored]
             : [.withTransparentBounds, .withoutAnchoringBounds]
+        let regex: NSRegularExpression
+        do {
+            regex = try compiled.resolvedICURegex()
+        } catch {
+            throw VMError.jsException("SyntaxError: \(error)")
+        }
         let searchRange = NSRange(location: startIdx, length: strLen - startIdx)
-        let foundMatch = compiled.icuRegex.firstMatch(in: nsStr as String, options: matchOpts, range: searchRange)
+        let foundMatch = regex.firstMatch(in: nsStr as String, options: matchOpts, range: searchRange)
         guard let match = foundMatch, (!isSticky || match.range.location == startIdx) else {
             if isGlobal || isSticky {
                 try setProperty(tempRoot(at: mark), atomId: lastIndexAtom, value: .number(0), strict: true)
@@ -532,6 +579,15 @@ extension JSVM {
         let reSrcAtom = internAtom(JSVM.reSourceAtomName)
         let reFlgAtom = internAtom(JSVM.reFlagsAtomName)
         let lastIndexAtom = internAtom("lastIndex")
+        reSourceAtomId = reSrcAtom
+        reFlagsAtomId = reFlgAtom
+        lastIndexAtomId = lastIndexAtom
+        if regExpShapeId == 0 {
+            var s = shapes.transitionAdd(from: shapes.rootShapeId, atomId: reSrcAtom, inlineCap: 4, attrs: [], unique: true).nextShape
+            s = shapes.transitionAdd(from: s, atomId: reFlgAtom, inlineCap: 4, attrs: [], unique: true).nextShape
+            s = shapes.transitionAdd(from: s, atomId: lastIndexAtom, inlineCap: 4, attrs: [.writable], unique: true).nextShape
+            regExpShapeId = s
+        }
 
         // Helper to install non-enumerable, configurable prototype getter with exact spec name
         func defineRegExpGetter(name: String, body: @escaping NativeFunction) throws {
@@ -1096,6 +1152,17 @@ extension JSVM {
 
         // RegExp constructor (ECMA-262 22.2.4.1)
         func runRegExpCtor(_ vm: JSVM, isConstruct: Bool, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+            // Fast path for RegExp literals (`new RegExp("pat", "flags")`): both args are strings
+            // (or flags omitted/undefined), so IsRegExp(pat) is guaranteed false with zero lookups.
+            if isConstruct && args.count >= 1 && args[0].isString {
+                if args.count == 1 || args[1].isUndefined {
+                    return try vm.createRegExpObject(patternVal: args[0], flags: "", proto: vm.regexpProto)
+                }
+                if args[1].isString {
+                    let rawFlags = vm.readString(args[1]) ?? ""
+                    return try vm.createRegExpObject(patternVal: args[0], flags: rawFlags, proto: vm.regexpProto)
+                }
+            }
             let mark = vm.tempRoots.count
             let pIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let fIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1

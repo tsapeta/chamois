@@ -8,8 +8,38 @@ public final class AtomTable {
         let hash: UInt32
     }
 
+    private struct MetaList {
+        private static let slabShift = 11
+        private static let slabSize = 1 << slabShift // 2048 entries = 24 KB
+        private static let slabMask = slabSize - 1
+        private var slabs: [UnsafeMutablePointer<Meta>] = []
+        private(set) var count: Int = 0
+
+        @inline(__always)
+        subscript(index: Int) -> Meta {
+            slabs[index >> Self.slabShift][index & Self.slabMask]
+        }
+
+        @inline(__always)
+        mutating func append(_ meta: Meta) {
+            let idx = count
+            let slabIdx = idx >> Self.slabShift
+            if slabIdx == slabs.count {
+                slabs.append(UnsafeMutablePointer<Meta>.allocate(capacity: Self.slabSize))
+            }
+            slabs[slabIdx].advanced(by: idx & Self.slabMask).initialize(to: meta)
+            count = idx + 1
+        }
+
+        mutating func deallocateAll() {
+            for slab in slabs { slab.deallocate() }
+            slabs.removeAll()
+            count = 0
+        }
+    }
+
     private var bytes: ContiguousArray<UInt8> = []
-    private var metas: ContiguousArray<Meta> = []
+    private var metas = MetaList()
     /// Open-addressed bucket table storing `atomId + 1` (0 = empty). Always a power of two.
     private var buckets: UnsafeMutablePointer<UInt32>
     private var bucketCap: Int
@@ -21,13 +51,13 @@ public final class AtomTable {
         self.buckets = UnsafeMutablePointer<UInt32>.allocate(capacity: bucketCap)
         self.buckets.initialize(repeating: 0, count: bucketCap)
         self.bytes.reserveCapacity(16_384)
-        self.metas.reserveCapacity(1024)
         // Atom 0 is reserved as ShapeTable's root sentinel so empty-string property key `""` gets a non-zero atomId.
         _ = intern("\u{E002}@@reserved_atom_0")
     }
 
     deinit {
         buckets.deallocate()
+        metas.deallocateAll()
     }
 
     @inline(__always)
@@ -194,7 +224,41 @@ public final class ShapeTable {
         let defaultAttrsOnly: Bool
     }
 
-    public private(set) var shapes: [Shape] = []
+    /// Fixed-slab chunked storage for trivial `Shape` values (2,048 shapes = 64 KB per slab),
+    /// eliminating Swift `Array` capacity-doubling slack (~1.4 MB saved on large RN bundles)
+    /// and avoiding ever copying existing shapes on growth.
+    public struct ShapeList {
+        private static let slabShift = 11
+        private static let slabSize = 1 << slabShift // 2048 shapes = 64 KB
+        private static let slabMask = slabSize - 1
+        private var slabs: [UnsafeMutablePointer<Shape>] = []
+        public private(set) var count: Int = 0
+
+        @inline(__always)
+        public subscript(index: Int) -> Shape {
+            get { slabs[index >> Self.slabShift][index & Self.slabMask] }
+            set { slabs[index >> Self.slabShift][index & Self.slabMask] = newValue }
+        }
+
+        @inline(__always)
+        mutating func append(_ shape: Shape) {
+            let idx = count
+            let slabIdx = idx >> Self.slabShift
+            if slabIdx == slabs.count {
+                slabs.append(UnsafeMutablePointer<Shape>.allocate(capacity: Self.slabSize))
+            }
+            slabs[slabIdx].advanced(by: idx & Self.slabMask).initialize(to: shape)
+            count = idx + 1
+        }
+
+        mutating func deallocateAll() {
+            for slab in slabs { slab.deallocate() }
+            slabs.removeAll()
+            count = 0
+        }
+    }
+
+    public private(set) var shapes = ShapeList()
     public let rootShapeId: UInt32 = 0
 
     private struct Entry {
@@ -437,6 +501,7 @@ public final class ShapeTable {
         slotVals.deallocate()
         addKeys.deallocate()
         addVals.deallocate()
+        shapes.deallocateAll()
     }
 
     @inline(__always)

@@ -82,6 +82,9 @@ public final class MappedBytecodeImage: @unchecked Sendable {
 
     private let basePtr: UnsafePointer<UInt8>
     private let funcTablePtr: UnsafeRawPointer
+    public var funcTableBytesPtr: UnsafePointer<UInt8> {
+        funcTablePtr.assumingMemoryBound(to: UInt8.self)
+    }
     public let codeSectionPtr: UnsafePointer<UInt32>
     public let constSectionPtr: UnsafePointer<Double>
     private let stringTablePtr: UnsafeRawPointer
