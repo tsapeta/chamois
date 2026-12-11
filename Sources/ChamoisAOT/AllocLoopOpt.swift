@@ -1605,7 +1605,7 @@ enum AllocLoopOpt {
             out += "            } else {\n"
             for r in 0..<nregs { out += "                fregs[\(r)] = r\(r);\n" }
             out += "                vm->fp = fp;\n"
-            out += "                int32_t _st = vm->ops.setGlobal(vm, \(a)u, _gv_\(a), &ics[\(g.repIC)]);\n"
+            out += "                int32_t _st = ch_slow_set_global(vm, \(a)u, _gv_\(a), &ics[\(g.repIC)]);\n"
             out += "                cage = vm->cageBase;\n"
             for r in 0..<nregs { out += "                r\(r) = fregs[\(r)];\n" }
             out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; return _st; }\n"
@@ -1639,7 +1639,7 @@ enum AllocLoopOpt {
             out += "            } else {\n"
             for r in 0..<nregs { out += "                fregs[\(r)] = r\(r);\n" }
             out += "                vm->fp = fp;\n"
-            out += "                int32_t _st = vm->ops.setGlobal(vm, \(a)u, _snap_gv_\(a), &ics[\(g.repIC)]);\n"
+            out += "                int32_t _st = ch_slow_set_global(vm, \(a)u, _snap_gv_\(a), &ics[\(g.repIC)]);\n"
             out += "                cage = vm->cageBase;\n"
             for r in 0..<nregs { out += "                r\(r) = fregs[\(r)];\n" }
             out += "                if (__builtin_expect(_st != CH_DISPATCH_OK, 0)) { if (_st == CH_DISPATCH_THROW) goto L_unwind_throw; return _st; }\n"

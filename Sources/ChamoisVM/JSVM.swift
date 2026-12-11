@@ -1060,6 +1060,10 @@ public final class JSVM: GCRootVisitor {
         // Permanently old-gen roots only relocate on major GC (nursery refs stored into them use write barriers)
         guard isMajor else { return }
 
+        // Major GC relocates all old-gen prototypes; bump picEpoch so cached CH_PIC_PROTO_* offsets
+        // never reference stale semi-space addresses or clog entries[0] with outdated protoOffs.
+        invalidatePICs()
+
         // 2b. Major GC: visit all old-gen intrinsic roots, accessors, and native-fn custom prototypes
         for i in 0..<oldIntrinsicRoots.count {
             visitValue(&oldIntrinsicRoots[i])

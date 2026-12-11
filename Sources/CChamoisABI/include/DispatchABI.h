@@ -22,6 +22,49 @@ extern "C" {
 #endif
 
 /* -------------------------------------------------------------------------
+ * Portable Clang / GCC Optimization Attributes (C11-compatible)
+ * ------------------------------------------------------------------------- */
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CH_NOINLINE __attribute__((noinline))
+#define CH_COLD     __attribute__((cold))
+#define CH_UNUSED   __attribute__((unused))
+#else
+#define CH_NOINLINE
+#define CH_COLD
+#define CH_UNUSED
+#endif
+
+#if defined(__clang__) && defined(__has_attribute)
+#  if __has_attribute(preserve_most) && (defined(__aarch64__) || defined(__x86_64__))
+#    define CH_PRESERVE_MOST __attribute__((preserve_most))
+#  else
+#    define CH_PRESERVE_MOST
+#  endif
+#  if !defined(CH_HAVE_TAIL_DISPATCH)
+#    if __has_attribute(preserve_none) && __has_attribute(musttail) && (defined(__aarch64__) || defined(__x86_64__))
+#      define CH_HAVE_TAIL_DISPATCH 1
+#    else
+#      define CH_HAVE_TAIL_DISPATCH 0
+#    endif
+#  endif
+#  if CH_HAVE_TAIL_DISPATCH
+#    define CH_PRESERVE_NONE __attribute__((preserve_none))
+#    define CH_MUSTTAIL      __attribute__((musttail))
+#  else
+#    define CH_PRESERVE_NONE
+#    define CH_MUSTTAIL
+#  endif
+#else
+#  define CH_PRESERVE_MOST
+#  if !defined(CH_HAVE_TAIL_DISPATCH)
+#    define CH_HAVE_TAIL_DISPATCH 0
+#  endif
+#  define CH_PRESERVE_NONE
+#  define CH_MUSTTAIL
+#endif
+
+/* -------------------------------------------------------------------------
  * 64-bit NaN-boxed Value & 32-bit Heap SmallValue
  * ------------------------------------------------------------------------- */
 
@@ -692,8 +735,111 @@ typedef struct {
     const ChAotFn *functions;
 } ChAotModule;
 
-/* C computed-goto interpreter entry point */
+/* C interpreter entry point (tail-call threaded on Clang arm64/x86_64, computed-goto fallback) */
 int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);
+
+/* -------------------------------------------------------------------------
+ * Out-of-Line preserve_most Slow-Path Wrappers
+ *
+ * Forwarding indirect vm->ops.* callbacks through static noinline preserve_most
+ * trampolines keeps caller-saved GPRs (x9..x15 on arm64) live across cold
+ * guards in hot AOT loops and interpreter handlers while preserving standard
+ * C ABI compatibility for Swift @convention(c) callbacks.
+ * ------------------------------------------------------------------------- */
+
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_write_barrier(ChVmState *vm, uint32_t objOff, uint32_t sv) {
+    return vm->ops.writeBarrier(vm, objOff, sv);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_load_str(ChVmState *vm, uint32_t strIdx, uint64_t *outVal) {
+    return vm->ops.loadStr(vm, strIdx, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_add(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
+    return vm->ops.add(vm, lhs, rhs, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_to_number(ChVmState *vm, uint64_t val, double *outNum) {
+    return vm->ops.toNumber(vm, val, outNum);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_abstract_eq(ChVmState *vm, uint64_t lhs, uint64_t rhs) {
+    return vm->ops.abstractEq(vm, lhs, rhs);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_compare_lt(ChVmState *vm, uint64_t lhs, uint64_t rhs) {
+    return vm->ops.compareLt(vm, lhs, rhs);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_compare_le(ChVmState *vm, uint64_t lhs, uint64_t rhs) {
+    return vm->ops.compareLe(vm, lhs, rhs);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_object(ChVmState *vm, uint32_t inlineCap, uint64_t *outVal) {
+    return vm->ops.newObject(vm, inlineCap, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_array(ChVmState *vm, uint32_t len, uint32_t elemKind, uint64_t *outVal) {
+    return vm->ops.newArray(vm, len, elemKind, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_get_prop(ChVmState *vm, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal) {
+    return vm->ops.getProp(vm, obj, atomId, ic, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_get_proto_prop(ChVmState *vm, uint64_t receiver, uint32_t protoOff, uint32_t localAtomId, uint64_t *outVal) {
+    return vm->ops.getProtoProp(vm, receiver, protoOff, localAtomId, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_set_prop(ChVmState *vm, uint64_t obj, uint32_t atomId, uint64_t val, ChPic4 *ic) {
+    return vm->ops.setProp(vm, obj, atomId, val, ic);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_get_elem(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t *outVal) {
+    return vm->ops.getElem(vm, obj, key, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_set_elem(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t val) {
+    return vm->ops.setElem(vm, obj, key, val);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_get_length(ChVmState *vm, uint64_t obj, uint64_t *outVal) {
+    return vm->ops.getLength(vm, obj, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_array_push(ChVmState *vm, uint64_t arr, uint64_t val) {
+    return vm->ops.arrayPush(vm, arr, val);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_closure(ChVmState *vm, uint32_t fnId, uint64_t *outVal) {
+    return vm->ops.newClosure(vm, fnId, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_cell(ChVmState *vm, uint64_t initVal, uint64_t *outVal) {
+    return vm->ops.newCell(vm, initVal, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_box_double(ChVmState *vm, double num, uint32_t *outSv) {
+    return vm->ops.boxDouble(vm, num, outSv);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_get_global(ChVmState *vm, uint32_t atomId, ChPic4 *ic, uint64_t *outVal) {
+    return vm->ops.getGlobal(vm, atomId, ic, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_set_global(ChVmState *vm, uint32_t atomId, uint64_t val, ChPic4 *ic) {
+    return vm->ops.setGlobal(vm, atomId, val, ic);
+}
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_call_native(ChVmState *vm, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
+    return vm->ops.callNative(vm, callee, thisVal, args, argc, outRet);
+}
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_call_native_id(ChVmState *vm, uint32_t nativeFnId, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
+    return vm->ops.callNativeId(vm, nativeFnId, thisVal, args, argc, outRet);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_construct(ChVmState *vm, uint64_t callee, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
+    return vm->ops.construct(vm, callee, args, argc, outRet);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_instance_of(ChVmState *vm, uint64_t lhs, uint64_t rhs) {
+    return vm->ops.instanceOf(vm, lhs, rhs);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_set_proto(ChVmState *vm, uint64_t obj, uint64_t proto) {
+    return vm->ops.setProto(vm, obj, proto);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_super_init(ChVmState *vm, uint64_t instance, uint64_t targetCtor, uint64_t *outVal) {
+    return vm->ops.superInit(vm, instance, targetCtor, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_arguments(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal) {
+    return vm->ops.newArguments(vm, fp, restStart, outVal);
+}
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_dispatch_interpreted(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
+    return vm->ops.dispatchInterpreted(vm, entryFp, outRet);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_binary_op(ChVmState *vm, uint32_t op, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
+    return vm->ops.binaryOp(vm, op, lhs, rhs, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_box_this(ChVmState *vm, uint64_t val, uint64_t *outVal) {
+    return vm->ops.boxThis(vm, val, outVal);
+}
 
 /* -------------------------------------------------------------------------
  * Inline NaN-box & SmallValue Helpers (strict-aliasing clean via memcpy)
@@ -750,6 +896,10 @@ static inline uint32_t ch_as_ptr(uint64_t v) {
 
 static inline uint64_t ch_unpack_sv(const uint8_t *cage, uint32_t sv) {
     uint32_t tag = sv & CH_STAG_MASK;
+    if (__builtin_expect(tag == CH_STAG_SMI, 1)) {
+        int32_t smi = ((int32_t)sv) >> 3;
+        return ch_f64_to_u64_nonan((double)smi);
+    }
     switch (tag) {
         case CH_STAG_OBJECT:
             return CH_PTAG_OBJECT | (uint64_t)(sv & ~7u);
@@ -760,10 +910,6 @@ static inline uint64_t ch_unpack_sv(const uint8_t *cage, uint32_t sv) {
             double d;
             memcpy(&d, cage + off + 8u, sizeof(d));
             return ch_f64_to_u64(d);
-        }
-        case CH_STAG_SMI: {
-            int32_t smi = ((int32_t)sv) >> 3;
-            return ch_f64_to_u64_nonan((double)smi);
         }
         case CH_STAG_CLOSURE:
             return CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
@@ -874,8 +1020,8 @@ static inline void ch_check_write_barrier(ChVmState *vm, uint32_t objOff, uint32
     if (!ch_sv_is_ptr(sv)) return;
     ChCellHeader hdr;
     memcpy(&hdr, vm->cageBase + objOff, sizeof(hdr));
-    if ((hdr.flags & CH_FLAG_OLD_GEN) && !(hdr.flags & CH_FLAG_REMEMBERED)) {
-        vm->ops.writeBarrier(vm, objOff, sv);
+    if (__builtin_expect((hdr.flags & CH_FLAG_OLD_GEN) && !(hdr.flags & CH_FLAG_REMEMBERED), 0)) {
+        ch_slow_write_barrier(vm, objOff, sv);
     }
 }
 
@@ -944,7 +1090,7 @@ static inline int ch_sv_to_f64_fast(const uint8_t *cage, uint32_t sv, double *ou
 /* Out-of-line polymorphic / host-object / overflow PIC fallback helpers.
  * Declared static noinline in DispatchABI.h so both Dispatch.c and standalone AOT dylibs
  * keep hot loops tiny without requiring external symbol linkage. */
-static __attribute__((noinline)) int ch_pic_get_prop_poly(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal, uint32_t *outAccFnId) {
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_get_prop_poly(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal, uint32_t *outAccFnId) {
     uint32_t off = ch_as_ptr(objVal);
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
@@ -1030,7 +1176,7 @@ static __attribute__((noinline)) int ch_pic_get_prop_poly(const ChVmState *vm, c
     return 0;
 }
 
-static __attribute__((noinline)) int ch_pic_set_prop_poly(ChVmState *vm, uint32_t epoch, uint64_t objVal, uint64_t val, const ChPic4 *ic, uint32_t *outAccFnId) {
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_set_prop_poly(ChVmState *vm, uint32_t epoch, uint64_t objVal, uint64_t val, const ChPic4 *ic, uint32_t *outAccFnId) {
     uint32_t off = ch_as_ptr(objVal);
     uint8_t *cage = vm->cageBase;
     ChCellHeader hdr;
@@ -1049,7 +1195,7 @@ static __attribute__((noinline)) int ch_pic_set_prop_poly(ChVmState *vm, uint32_
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
                     if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
-                        vm->ops.writeBarrier(vm, off, sv);
+                        ch_slow_write_barrier(vm, off, sv);
                     }
                     return 1;
                 } else if (kind == CH_PIC_OWN_OVERFLOW) {
@@ -1070,7 +1216,7 @@ static __attribute__((noinline)) int ch_pic_set_prop_poly(ChVmState *vm, uint32_
                     hdr.extra = newShape;
                     memcpy(cage + off, &hdr, sizeof(hdr));
                     if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
-                        vm->ops.writeBarrier(vm, off, sv);
+                        ch_slow_write_barrier(vm, off, sv);
                     }
                     return 1;
                 } else if (kind == CH_PIC_PROTO_ACCESSOR) {
@@ -1154,7 +1300,7 @@ static inline int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
                     if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
-                        vm->ops.writeBarrier(vm, off, sv);
+                        ch_slow_write_barrier(vm, off, sv);
                     }
                     return 1;
                 }
@@ -1165,7 +1311,7 @@ static inline int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
                     hdr.extra = e0->aux;
                     memcpy(cage + off, &hdr, sizeof(hdr));
                     if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
-                        vm->ops.writeBarrier(vm, off, sv);
+                        ch_slow_write_barrier(vm, off, sv);
                     }
                     return 1;
                 }
@@ -1248,7 +1394,7 @@ static inline int ch_pic_set_global_fast(ChVmState *vm, uint32_t epoch, uint64_t
             if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
             memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
             if (__builtin_expect(!(hdr.flags & CH_FLAG_REMEMBERED) && ch_sv_is_ptr(sv), 0)) {
-                vm->ops.writeBarrier(vm, off, sv);
+                ch_slow_write_barrier(vm, off, sv);
             }
             return 1;
         }
@@ -1267,7 +1413,7 @@ static inline int ch_pic_set_global_fast(ChVmState *vm, uint32_t epoch, uint64_t
             if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
             memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
             if (__builtin_expect(!(hdr.flags & CH_FLAG_REMEMBERED) && ch_sv_is_ptr(sv), 0)) {
-                vm->ops.writeBarrier(vm, off, sv);
+                ch_slow_write_barrier(vm, off, sv);
             }
             return 1;
         }

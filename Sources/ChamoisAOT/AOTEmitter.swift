@@ -272,7 +272,7 @@ public enum AOTEmitter {
                 out += "    } else {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = vm->ops.loadStr(vm, \(bx)u, &_out);\n"
+                out += "        int32_t _st = ch_slow_load_str(vm, \(bx)u, &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
@@ -290,7 +290,7 @@ public enum AOTEmitter {
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        if (__builtin_expect(!ch_concat_str_fast(vm, r\(b), r\(c), &_out), 0)) {\n"
                 emitSpill("            ")
-                out += "            int32_t _st = vm->ops.add(vm, r\(b), r\(c), &_out);\n"
+                out += "            int32_t _st = ch_slow_add(vm, r\(b), r\(c), &_out);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
@@ -319,15 +319,15 @@ public enum AOTEmitter {
                 out += "    } else if (__builtin_expect(ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c)), 0)) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
                 out += "    } else {\n"
                 emitSpill()
                 out += "        double _l = 0.0, _r = 0.0;\n"
-                out += "        int32_t _st = vm->ops.toNumber(vm, r\(b), &_l);\n"
-                out += "        if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = vm->ops.toNumber(vm, fregs[\(c)], &_r);\n"
+                out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
+                out += "        if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = ch_slow_to_number(vm, fregs[\(c)], &_r);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = ch_f64_to_u64(\(exprSlow));\n"
@@ -339,14 +339,14 @@ public enum AOTEmitter {
                 out += "    } else if (__builtin_expect(ch_may_be_bigint(r\(b)), 0)) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
+                out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
                 out += "    } else {\n"
                 emitSpill()
                 out += "        double _l = 0.0;\n"
-                out += "        int32_t _st = vm->ops.toNumber(vm, r\(b), &_l);\n"
+                out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = ch_f64_to_u64(-_l);\n"
@@ -360,7 +360,7 @@ public enum AOTEmitter {
                 out += "    if (__builtin_expect(ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c)), 0)) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
@@ -370,8 +370,8 @@ public enum AOTEmitter {
                 out += "            _l = ch_u64_to_f64(r\(b)); _r = ch_u64_to_f64(r\(c));\n"
                 out += "        } else {\n"
                 emitSpill()
-                out += "            int32_t _st = vm->ops.toNumber(vm, r\(b), &_l);\n"
-                out += "            if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = vm->ops.toNumber(vm, fregs[\(c)], &_r);\n"
+                out += "            int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
+                out += "            if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = ch_slow_to_number(vm, fregs[\(c)], &_r);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        }\n"
@@ -394,7 +394,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue):
                 let isLe = op == UInt32(CH_OP_LE.rawValue)
                 let cmpOp = isLe ? "<=" : "<"
-                let slowCall = isLe ? "vm->ops.compareLe(vm, r\(b), r\(c))" : "vm->ops.compareLt(vm, r\(b), r\(c))"
+                let slowCall = isLe ? "ch_slow_compare_le(vm, r\(b), r\(c))" : "ch_slow_compare_lt(vm, r\(b), r\(c))"
                 out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
                 out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 out += "    } else {\n"
@@ -413,7 +413,7 @@ public enum AOTEmitter {
                 out += "    } else {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_FALSE;\n"
-                out += "        int32_t _st = vm->ops.binaryOp(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
@@ -428,7 +428,7 @@ public enum AOTEmitter {
                 out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(fastOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 out += "    } else {\n"
                 emitSpill()
-                out += "        int32_t _cr = vm->ops.abstractEq(vm, r\(b), r\(c));\n"
+                out += "        int32_t _cr = ch_slow_abstract_eq(vm, r\(b), r\(c));\n"
                 emitReload()
                 out += "        if (__builtin_expect(_cr < 0, 0)) { goto L_unwind_throw; }\n"
                 out += "        r\(a) = _cr ? \(tVal) : \(fVal);\n"
@@ -481,7 +481,7 @@ public enum AOTEmitter {
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        if (__builtin_expect(!ch_new_object_fast(vm, \(b)u, &_out), 0)) {\n"
                 emitSpill("            ")
-                out += "            int32_t _st = vm->ops.newObject(vm, \(b)u, &_out);\n"
+                out += "            int32_t _st = ch_slow_new_object(vm, \(b)u, &_out);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
@@ -493,7 +493,7 @@ public enum AOTEmitter {
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        if (__builtin_expect(!ch_new_array_fast(vm, \(b)u, \(c)u, &_out), 0)) {\n"
                 emitSpill("            ")
-                out += "            int32_t _st = vm->ops.newArray(vm, \(b)u, \(c)u, &_out);\n"
+                out += "            int32_t _st = ch_slow_new_array(vm, \(b)u, \(c)u, &_out);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
@@ -512,8 +512,8 @@ public enum AOTEmitter {
                 out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
                 emitSpill("            ")
                 out += "            int32_t _st = (_hit == 2)\n"
-                out += "                ? vm->ops.callNativeId(vm, _accFn, r\(b), NULL, 0, &_out)\n"
-                out += "                : vm->ops.getProp(vm, r\(b), \(atomId)u, &ics[\(icIdx)], &_out);\n"
+                out += "                ? ch_slow_call_native_id(vm, _accFn, r\(b), NULL, 0, &_out)\n"
+                out += "                : ch_slow_get_prop(vm, r\(b), \(atomId)u, &ics[\(icIdx)], &_out);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
@@ -533,10 +533,10 @@ public enum AOTEmitter {
                 out += "            int32_t _st;\n"
                 out += "            if (_hit == 2) {\n"
                 out += "                uint64_t _v = r\(b), _ign = CH_ETAG_UNDEFINED;\n"
-                out += "                _st = vm->ops.callNativeId(vm, _accFn, r\(a), &_v, 1, &_ign);\n"
+                out += "                _st = ch_slow_call_native_id(vm, _accFn, r\(a), &_v, 1, &_ign);\n"
                 out += "            } else {\n"
                 let rawAtom: UInt32 = atomId | (c != 0 ? 0x8000_0000 : 0)
-                out += "                _st = vm->ops.setProp(vm, r\(a), \(rawAtom)u, r\(b), &ics[\(icIdx)]);\n"
+                out += "                _st = ch_slow_set_prop(vm, r\(a), \(rawAtom)u, r\(b), &ics[\(icIdx)]);\n"
                 out += "            }\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
@@ -548,7 +548,7 @@ public enum AOTEmitter {
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        if (__builtin_expect(!ch_get_elem_fast(vm, cage, r\(b), r\(c), &_out), 0)) {\n"
                 emitSpill("            ")
-                out += "            int32_t _st = vm->ops.getElem(vm, r\(b), r\(c), &_out);\n"
+                out += "            int32_t _st = ch_slow_get_elem(vm, r\(b), r\(c), &_out);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
@@ -558,7 +558,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_SET_ELEM.rawValue):
                 out += "    if (__builtin_expect(!ch_set_elem_fast(vm, r\(a), r\(b), r\(c)), 0)) {\n"
                 emitSpill()
-                out += "        int32_t _st = vm->ops.setElem(vm, r\(a), r\(b), r\(c));\n"
+                out += "        int32_t _st = ch_slow_set_elem(vm, r\(a), r\(b), r\(c));\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "    }\n"
@@ -588,7 +588,7 @@ public enum AOTEmitter {
                 out += "        if (!_hit) {\n"
                 emitSpill("            ")
                 out += "            uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "            int32_t _st = vm->ops.getLength(vm, r\(b), &_out);\n"
+                out += "            int32_t _st = ch_slow_get_length(vm, r\(b), &_out);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "            r\(a) = _out;\n"
@@ -598,7 +598,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_ARRAY_PUSH.rawValue):
                 out += "    if (__builtin_expect(!ch_array_push_fast(vm, r\(a), r\(b)), 0)) {\n"
                 emitSpill()
-                out += "        int32_t _st = vm->ops.arrayPush(vm, r\(a), r\(b));\n"
+                out += "        int32_t _st = ch_slow_array_push(vm, r\(a), r\(b));\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "    }\n"
@@ -609,7 +609,7 @@ public enum AOTEmitter {
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        if (__builtin_expect(!ch_new_closure_fast(vm, _gfn, &_out), 0)) {\n"
                 emitSpill("            ")
-                out += "            int32_t _st = vm->ops.newClosure(vm, _gfn, &_out);\n"
+                out += "            int32_t _st = ch_slow_new_closure(vm, _gfn, &_out);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
@@ -621,7 +621,7 @@ public enum AOTEmitter {
                 out += "        uint32_t _sv;\n"
                 out += "        if (!ch_try_pack_sv_fast(vm, r\(c), &_sv)) {\n"
                 emitSpill("            ")
-                out += "            int32_t _st = vm->ops.boxDouble(vm, ch_u64_to_f64(r\(c)), &_sv);\n"
+                out += "            int32_t _st = ch_slow_box_double(vm, ch_u64_to_f64(r\(c)), &_sv);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
@@ -642,7 +642,7 @@ public enum AOTEmitter {
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        if (__builtin_expect(!ch_new_cell_fast(vm, r\(b), &_out), 0)) {\n"
                 emitSpill("            ")
-                out += "            int32_t _st = vm->ops.newCell(vm, r\(b), &_out);\n"
+                out += "            int32_t _st = ch_slow_new_cell(vm, r\(b), &_out);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
@@ -669,7 +669,7 @@ public enum AOTEmitter {
                 out += "        uint32_t _sv;\n"
                 out += "        if (!ch_try_pack_sv_fast(vm, r\(b), &_sv)) {\n"
                 emitSpill("            ")
-                out += "            int32_t _st = vm->ops.boxDouble(vm, ch_u64_to_f64(r\(b)), &_sv);\n"
+                out += "            int32_t _st = ch_slow_box_double(vm, ch_u64_to_f64(r\(b)), &_sv);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
@@ -690,7 +690,7 @@ public enum AOTEmitter {
                 out += "            uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
                 out += "            if (ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _gObj, &ics[\(icIdx)], &_out, &_accFn) != 1) {\n"
                 emitSpill("                ")
-                out += "                int32_t _st = vm->ops.getGlobal(vm, \(atomId)u, &ics[\(icIdx)], &_out);\n"
+                out += "                int32_t _st = ch_slow_get_global(vm, \(atomId)u, &ics[\(icIdx)], &_out);\n"
                 emitReload("                ")
                 emitCheckStatus("_st", indent: "                ")
                 out += "            }\n"
@@ -708,7 +708,7 @@ public enum AOTEmitter {
                 out += "        uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
                 out += "        if (ch_pic_set_prop_fast(vm, vm->picEpoch, _gObj, r\(a), &ics[\(icIdx)], &_accFn) != 1) {\n"
                 emitSpill("            ")
-                out += "            int32_t _st = vm->ops.setGlobal(vm, \(atomId)u, r\(a), &ics[\(icIdx)]);\n"
+                out += "            int32_t _st = ch_slow_set_global(vm, \(atomId)u, r\(a), &ics[\(icIdx)]);\n"
                 emitReload("            ")
                 emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
@@ -732,7 +732,7 @@ public enum AOTEmitter {
                 out += "    {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = vm->ops.construct(vm, fregs[\(b)], &fregs[\(b + 1)], \(c)u, &_out);\n"
+                out += "        int32_t _st = ch_slow_construct(vm, fregs[\(b)], &fregs[\(b + 1)], \(c)u, &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
@@ -766,13 +766,13 @@ public enum AOTEmitter {
                 out += "    } else if (ch_may_be_bigint(r\(a))) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_INC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
+                out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_INC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
                 out += "    } else {\n"
                 emitSpill()
-                out += "        double _n = 0.0; int32_t _st = vm->ops.toNumber(vm, r\(a), &_n);\n"
+                out += "        double _n = 0.0; int32_t _st = ch_slow_to_number(vm, r\(a), &_n);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = ch_f64_to_u64(_n + 1.0);\n"
@@ -793,7 +793,7 @@ public enum AOTEmitter {
                     out += "    } else {\n"
                     emitSpill()
                     out += "        uint64_t _boxed = CH_ETAG_UNDEFINED;\n"
-                    out += "        int32_t _st = vm->ops.boxThis(vm, fp->thisVal, &_boxed);\n"
+                    out += "        int32_t _st = ch_slow_box_this(vm, fp->thisVal, &_boxed);\n"
                     emitReload()
                     emitCheckStatus("_st")
                     out += "        fp->thisVal = _boxed;\n"
@@ -804,7 +804,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_INSTANCEOF.rawValue):
                 out += "    {\n"
                 emitSpill()
-                out += "        int32_t _io = vm->ops.instanceOf(vm, r\(b), r\(c));\n"
+                out += "        int32_t _io = ch_slow_instance_of(vm, r\(b), r\(c));\n"
                 emitReload()
                 out += "        if (__builtin_expect(_io < 0, 0)) {\n"
                 emitCheckStatus("CH_DISPATCH_THROW", indent: "            ")
@@ -815,7 +815,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_SET_PROTO.rawValue):
                 out += "    {\n"
                 emitSpill()
-                out += "        int32_t _st = vm->ops.setProto(vm, r\(a), r\(b));\n"
+                out += "        int32_t _st = ch_slow_set_proto(vm, r\(a), r\(b));\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "    }\n"
@@ -824,7 +824,7 @@ public enum AOTEmitter {
                 out += "    {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = vm->ops.superInit(vm, r\(b), r\(c), &_out);\n"
+                out += "        int32_t _st = ch_slow_super_init(vm, r\(b), r\(c), &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
@@ -834,7 +834,7 @@ public enum AOTEmitter {
                 out += "    {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = vm->ops.newArguments(vm, fp, \(bx)u, &_out);\n"
+                out += "        int32_t _st = ch_slow_new_arguments(vm, fp, \(bx)u, &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
@@ -846,13 +846,13 @@ public enum AOTEmitter {
                 out += "    } else if (ch_may_be_bigint(r\(b))) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_BIT_NOT, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
+                out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_BIT_NOT, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
                 out += "    } else {\n"
                 emitSpill()
-                out += "        double _ln = 0.0; int32_t _st = vm->ops.toNumber(vm, r\(b), &_ln);\n"
+                out += "        double _ln = 0.0; int32_t _st = ch_slow_to_number(vm, r\(b), &_ln);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(_ln)));\n"
@@ -864,13 +864,13 @@ public enum AOTEmitter {
                 out += "    } else if (ch_may_be_bigint(r\(a))) {\n"
                 emitSpill()
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_DEC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
+                out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_DEC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = _out;\n"
                 out += "    } else {\n"
                 emitSpill()
-                out += "        double _n = 0.0; int32_t _st = vm->ops.toNumber(vm, r\(a), &_n);\n"
+                out += "        double _n = 0.0; int32_t _st = ch_slow_to_number(vm, r\(a), &_n);\n"
                 emitReload()
                 emitCheckStatus("_st")
                 out += "        r\(a) = ch_f64_to_u64(_n - 1.0);\n"
@@ -905,7 +905,7 @@ public enum AOTEmitter {
             out += "    {\n"
             out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
             emitSpill("        ")
-            out += "        int32_t _st = vm->ops.binaryOp(vm, CH_OP_LOAD_CELL, CH_ETAG_EMPTY, CH_ETAG_EMPTY, &_out);\n"
+            out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_LOAD_CELL, CH_ETAG_EMPTY, CH_ETAG_EMPTY, &_out);\n"
             emitReload("        ")
             out += "        if (_st == CH_DISPATCH_THROW) goto L_unwind_throw;\n"
             out += "        return _st;\n"
@@ -972,8 +972,8 @@ public enum AOTEmitter {
             out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
             out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "            ")
             out += "            int32_t _st0 = (_hit == 2)\n"
-            out += "                ? vm->ops.callNativeId(vm, _accFn, _thisVal, NULL, 0, &_callee)\n"
-            out += "                : vm->ops.getProp(vm, _thisVal, \(atomId)u, &ics[\(ic)], &_callee);\n"
+            out += "                ? ch_slow_call_native_id(vm, _accFn, _thisVal, NULL, 0, &_callee)\n"
+            out += "                : ch_slow_get_prop(vm, _thisVal, \(atomId)u, &ics[\(ic)], &_callee);\n"
             out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "            ")
             out += checkStatusCode("_st0", indent: "            ")
             out += "            _thisVal = r\(calleeReg);\n"
@@ -1024,7 +1024,7 @@ public enum AOTEmitter {
         out += "            uint32_t _calleeFnId = _hdr.extra;\n"
         out += "            ChFuncMeta *_cfm = &vm->funcs[_calleeFnId];\n"
         out += "            if (__builtin_expect((_hdr.flags & CH_FLAG_CLASS_CTOR) != 0 || _cfm->pad1 != (uint16_t)vm->padFast, 0)) {\n"
-        out += "                _st = vm->ops.callNative(vm, _callee, _thisVal, \(argc > 0 ? "&fregs[\(argBase)]" : "NULL"), \(argc)u, &_ret);\n"
+        out += "                _st = ch_slow_call_native(vm, _callee, _thisVal, \(argc > 0 ? "&fregs[\(argBase)]" : "NULL"), \(argc)u, &_ret);\n"
         out += "            } else {\n"
         out += "            ChCallFrame *_nxt = fp + 1;\n"
         out += "            uint64_t *_newRegs = fregs + \(nregs);\n"
@@ -1049,12 +1049,12 @@ public enum AOTEmitter {
         out += "                _st = _cfm->aotFn(vm, _nxt, &_ret);\n"
         out += "                vm->aotDepth--;\n"
         out += "            } else {\n"
-        out += "                _st = vm->ops.dispatchInterpreted(vm, _nxt, &_ret);\n"
+        out += "                _st = ch_slow_dispatch_interpreted(vm, _nxt, &_ret);\n"
         out += "            }\n"
         out += "            vm->fp = fp;\n"
         out += "            }\n"
         out += "        } else {\n"
-        out += "            _st = vm->ops.callNative(vm, _callee, _thisVal, \(argc > 0 ? "&fregs[\(argBase)]" : "NULL"), \(argc)u, &_ret);\n"
+        out += "            _st = ch_slow_call_native(vm, _callee, _thisVal, \(argc > 0 ? "&fregs[\(argBase)]" : "NULL"), \(argc)u, &_ret);\n"
         out += "        }\n"
         out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "        ")
         out += checkStatusCode("_st", indent: "        ")
@@ -1711,7 +1711,7 @@ public enum AOTEmitter {
                         out += "              int _hit = ch_pic_get_prop_fast(vm, cage, vm->picEpoch, r\(bb), &ics[\(bIns.extIC)], &_out, &_accFn);\n"
                         out += "              if (__builtin_expect(_hit != 1, 0)) {\n"
                         out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                  ")
-                        out += "                  int32_t _st = (_hit == 2) ? vm->ops.callNativeId(vm, _accFn, r\(bb), NULL, 0, &_out) : vm->ops.getProp(vm, r\(bb), \(bIns.extAtom)u, &ics[\(bIns.extIC)], &_out);\n"
+                        out += "                  int32_t _st = (_hit == 2) ? ch_slow_call_native_id(vm, _accFn, r\(bb), NULL, 0, &_out) : ch_slow_get_prop(vm, r\(bb), \(bIns.extAtom)u, &ics[\(bIns.extIC)], &_out);\n"
                         out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                  ")
                         out += checkStatusCode("_st", indent: "                  ")
                         out += "              }\n"
@@ -1722,7 +1722,7 @@ public enum AOTEmitter {
                     out += "            else {\n"
                     out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                ")
                     out += "                uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "                int32_t _st = vm->ops.binaryOp(vm, CH_OP_INC_REG, r\(ba), CH_ETAG_UNDEFINED, &_out);\n"
+                    out += "                int32_t _st = ch_slow_binary_op(vm, CH_OP_INC_REG, r\(ba), CH_ETAG_UNDEFINED, &_out);\n"
                     out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                ")
                     out += checkStatusCode("_st", indent: "                ")
                     out += "                r\(ba) = _out;\n"
@@ -1732,7 +1732,7 @@ public enum AOTEmitter {
                     out += "            else {\n"
                     out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                ")
                     out += "                uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "                int32_t _st = vm->ops.binaryOp(vm, CH_OP_DEC_REG, r\(ba), CH_ETAG_UNDEFINED, &_out);\n"
+                    out += "                int32_t _st = ch_slow_binary_op(vm, CH_OP_DEC_REG, r\(ba), CH_ETAG_UNDEFINED, &_out);\n"
                     out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                ")
                     out += checkStatusCode("_st", indent: "                ")
                     out += "                r\(ba) = _out;\n"
@@ -1743,7 +1743,7 @@ public enum AOTEmitter {
                     out += "                uint64_t _out = CH_ETAG_UNDEFINED;\n"
                     out += "                if (__builtin_expect(!ch_concat_str_fast(vm, r\(bb), r\(bc), &_out), 0)) {\n"
                     out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                    ")
-                    out += "                    int32_t _st = vm->ops.add(vm, r\(bb), r\(bc), &_out);\n"
+                    out += "                    int32_t _st = ch_slow_add(vm, r\(bb), r\(bc), &_out);\n"
                     out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                    ")
                     out += checkStatusCode("_st", indent: "                    ")
                     out += "                }\n"
@@ -1755,7 +1755,7 @@ public enum AOTEmitter {
                     out += "            else {\n"
                     out += spillCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                ")
                     out += "                uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                    out += "                int32_t _st = vm->ops.binaryOp(vm, \(bIns.op)u, r\(bb), r\(bc), &_out);\n"
+                    out += "                int32_t _st = ch_slow_binary_op(vm, \(bIns.op)u, r\(bb), r\(bc), &_out);\n"
                     out += reloadCode(nregs: nregs, useScalarRegs: useScalarRegs, indent: "                ")
                     out += checkStatusCode("_st", indent: "                ")
                     out += "                r\(ba) = _out;\n"
