@@ -4,14 +4,19 @@ import ChamoisCore
 import ChamoisVM
 import Foundation
 
+private enum PreparedBacking {
+    case bytecode(BytecodeModule)
+    case mapped(MappedBytecodeImage)
+}
+
 private final class PreparedScriptBox {
-    let bytecode: BytecodeModule
+    let backing: PreparedBacking
     let sourceURL: String
     var cachedVmId: UInt32 = 0
     var cachedLoaded: LoadedModule?
 
-    init(bytecode: BytecodeModule, sourceURL: String) {
-        self.bytecode = bytecode
+    init(backing: PreparedBacking, sourceURL: String) {
+        self.backing = backing
         self.sourceURL = sourceURL
     }
 }
@@ -28,13 +33,53 @@ private func decodeUTF8String(_ ptr: UnsafePointer<UInt8>?, _ len: Int) -> Strin
 }
 
 /// A script buffer holds JavaScript source or a `.chbc` bytecode file (BytecodeFile.swift), which a
-/// build step makes with `chamoisc`. Bytecode skips the parser and the compiler.
-private func moduleFromScript(_ ptr: UnsafePointer<UInt8>?, _ len: Int, moduleName: String) throws -> BytecodeModule {
+/// build step makes with `chamoisc`. `.chbc` v2 files stay zero-copy in place by retaining
+/// `bufferOwner` inside `MappedBytecodeImage`; ownership of `bufferOwner` is always consumed and
+/// released exactly once (on error, immediately for v1/unaligned buffers, or on image `deinit`).
+private func prepareScriptBacking(
+    _ ptr: UnsafePointer<UInt8>?,
+    _ len: Int,
+    moduleName: String,
+    bufferOwner: UnsafeMutableRawPointer?,
+    bufferRelease: ChJsiReleaseFn?,
+    verifyChecksum: Bool
+) throws -> PreparedBacking {
+    var ownershipTransferred = false
+    defer {
+        if !ownershipTransferred, let owner = bufferOwner, let rel = bufferRelease {
+            rel(owner)
+        }
+    }
     if let ptr, len > 0 {
         let bytes = UnsafeRawBufferPointer(start: ptr, count: len)
-        if BytecodeModule.isSerialized(bytes) { return try BytecodeModule(serialized: bytes) }
+        if BytecodeModule.isSerialized(bytes) {
+            if BytecodeModule.serializedVersion(bytes) == BytecodeModule.fileVersion {
+                if let owner = bufferOwner, let rel = bufferRelease {
+                    ownershipTransferred = true
+                    let image = try MappedBytecodeImage(
+                        pinnedBase: ptr,
+                        count: len,
+                        verifyChecksum: verifyChecksum,
+                        release: { rel(owner) }
+                    )
+                    return .mapped(image)
+                }
+                let image = try MappedBytecodeImage(copying: bytes, verifyChecksum: verifyChecksum)
+                return .mapped(image)
+            }
+            return .bytecode(try BytecodeModule(serialized: bytes))
+        }
     }
-    return try JSCompiler.compile(decodeUTF8String(ptr, len), moduleName: moduleName)
+    return .bytecode(try JSCompiler.compile(decodeUTF8String(ptr, len), moduleName: moduleName))
+}
+
+private func loadPreparedBacking(_ backing: PreparedBacking, into vm: JSVM, sourceURL: String) throws -> LoadedModule {
+    switch backing {
+    case .mapped(let image):
+        return try vm.loadMappedModule(image, sourceURL: sourceURL)
+    case .bytecode(let module):
+        return try vm.loadModule(module, sourceURL: sourceURL)
+    }
 }
 
 @inline(__always)
@@ -83,7 +128,8 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         let mode = VMThreadSafetyMode(rawValue: cfg.threadSafetyMode) ?? .unchecked
         let vmConfig = JSVMConfiguration(
             threadSafety: mode,
-            validateForeignValues: cfg.validateForeignValues != 0
+            validateForeignValues: cfg.validateForeignValues != 0,
+            skipBytecodeChecksum: cfg.skipBytecodeChecksum != 0
         )
         let vm = JSVM(
             nurseryBytes: nursery,
@@ -151,12 +197,19 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
 
     // MARK: Compilation, evaluation, microtasks
 
-    ops.compileScript = { swiftVm, utf8, len, sourceUrl, sourceUrlLen, outPrepared in
+    ops.compileScript = { swiftVm, utf8, len, sourceUrl, sourceUrlLen, bufferOwner, bufferRelease, outPrepared in
         let vm = unwrapVM(swiftVm)
         let url = decodeCStringLen(sourceUrl, Int(sourceUrlLen))
         do {
-            let bc = try moduleFromScript(utf8, Int(len), moduleName: url.isEmpty ? "<main>" : url)
-            let box = PreparedScriptBox(bytecode: bc, sourceURL: url)
+            let backing = try prepareScriptBacking(
+                utf8,
+                Int(len),
+                moduleName: url.isEmpty ? "<main>" : url,
+                bufferOwner: bufferOwner,
+                bufferRelease: bufferRelease,
+                verifyChecksum: !vm.configuration.skipBytecodeChecksum
+            )
+            let box = PreparedScriptBox(backing: backing, sourceURL: url)
             outPrepared?.pointee = Unmanaged.passRetained(box).toOpaque()
             return CH_DISPATCH_OK
         } catch {
@@ -170,12 +223,19 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         Unmanaged<PreparedScriptBox>.fromOpaque(prepared).release()
     }
 
-    ops.evalScript = { swiftVm, utf8, len, sourceUrl, sourceUrlLen, outVal in
+    ops.evalScript = { swiftVm, utf8, len, sourceUrl, sourceUrlLen, bufferOwner, bufferRelease, outVal in
         let vm = unwrapVM(swiftVm)
         let url = decodeCStringLen(sourceUrl, Int(sourceUrlLen))
         do {
-            let bc = try moduleFromScript(utf8, Int(len), moduleName: url.isEmpty ? "<main>" : url)
-            let loaded = try vm.loadModule(bc, sourceURL: url)
+            let backing = try prepareScriptBacking(
+                utf8,
+                Int(len),
+                moduleName: url.isEmpty ? "<main>" : url,
+                bufferOwner: bufferOwner,
+                bufferRelease: bufferRelease,
+                verifyChecksum: !vm.configuration.skipBytecodeChecksum
+            )
+            let loaded = try loadPreparedBacking(backing, into: vm, sourceURL: url)
             let (st, res) = vm.jsiRunLoadedModule(loaded)
             outVal?.pointee = res.raw
             return st
@@ -198,7 +258,7 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
             loaded = cached
         } else {
             do {
-                let l = try vm.loadModule(box.bytecode, sourceURL: box.sourceURL)
+                let l = try loadPreparedBacking(box.backing, into: vm, sourceURL: box.sourceURL)
                 box.cachedVmId = vm.vmId
                 box.cachedLoaded = l
                 loaded = l

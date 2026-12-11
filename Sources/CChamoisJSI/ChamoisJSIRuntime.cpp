@@ -573,19 +573,39 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   // MARK: Evaluation & Microtasks
 
+  struct JsiBufferPin {
+    std::shared_ptr<const fjsi::Buffer> buffer;
+  };
+
+  static void releaseJsiBufferPin(void* ctx) noexcept {
+    delete static_cast<JsiBufferPin*>(ctx);
+  }
+
+  static bool isChbcMagic(const uint8_t* data, size_t len) noexcept {
+    static constexpr uint8_t kMagic[8] = {
+        0x43, 0x48, 0x42, 0x43, 0x00, 0x0D, 0x0A, 0x1A};
+    return data != nullptr && len >= 8 && std::memcmp(data, kMagic, 8) == 0;
+  }
+
   fjsi::Value evaluateJavaScript(
       const std::shared_ptr<const fjsi::Buffer>& buffer,
       const std::string& sourceURL) override {
     if (!buffer) {
       return fjsi::Value::undefined();
     }
+    const uint8_t* data = buffer->data();
+    const size_t size = buffer->size();
+    void* owner = isChbcMagic(data, size) ? new JsiBufferPin{buffer} : nullptr;
+    ChJsiReleaseFn releaseFn = owner ? &releaseJsiBufferPin : nullptr;
     uint64_t outRaw = CH_ETAG_UNDEFINED;
     int32_t st = ops_.evalScript(
         swiftVm_,
-        buffer->data(),
-        buffer->size(),
+        data,
+        size,
         sourceURL.data(),
         sourceURL.size(),
+        owner,
+        releaseFn,
         &outRaw);
     checkStatus(st);
     return valueFromRaw(outRaw);
@@ -597,13 +617,19 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     if (!buffer) {
       throw fjsi::JSINativeException("prepareJavaScript received null buffer");
     }
+    const uint8_t* data = buffer->data();
+    const size_t size = buffer->size();
+    void* owner = isChbcMagic(data, size) ? new JsiBufferPin{buffer} : nullptr;
+    ChJsiReleaseFn releaseFn = owner ? &releaseJsiBufferPin : nullptr;
     void* prepared = nullptr;
     int32_t st = ops_.compileScript(
         swiftVm_,
-        buffer->data(),
-        buffer->size(),
+        data,
+        size,
         sourceURL.data(),
         sourceURL.size(),
+        owner,
+        releaseFn,
         &prepared);
     checkStatus(st);
     return std::make_shared<ChamoisPreparedJavaScript>(

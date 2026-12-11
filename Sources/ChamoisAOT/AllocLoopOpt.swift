@@ -1093,7 +1093,7 @@ enum AllocLoopOpt {
 
             case UInt32(CH_OP_LOAD_STR.rawValue):
                 writeGeneral(ins.a)
-                out += "            if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings, 0)) \(bail);\n"
+                out += "            if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings || fm->strPool[\(ins.bx)] == 0u, 0)) \(bail);\n"
                 out += "            r\(ins.a) = fm->strPool[\(ins.bx)];\n"
 
             case UInt32(CH_OP_MOVE.rawValue):
@@ -1868,7 +1868,7 @@ enum AllocLoopOpt {
                 out += "                r\(ci.a) = \(tag);\n"
             case UInt32(CH_OP_LOAD_STR.rawValue):
                 localInt.removeValue(forKey: ci.a)
-                out += "                if (__builtin_expect(fm->strPool == NULL || \(ci.bx)u >= fm->numStrings, 0)) \(bail);\n"
+                out += "                if (__builtin_expect(fm->strPool == NULL || \(ci.bx)u >= fm->numStrings || fm->strPool[\(ci.bx)] == 0u, 0)) \(bail);\n"
                 out += "                r\(ci.a) = fm->strPool[\(ci.bx)];\n"
             case UInt32(CH_OP_MOVE.rawValue):
                 if let s = localInt[ci.b] { localInt[ci.a] = s }

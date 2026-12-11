@@ -3370,6 +3370,7 @@ static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uin
                     const uint32_t idx = BX_OF(w);
                     if (__builtin_expect(fm->strPool == NULL || idx >= fm->numStrings, 0)) break;
                     v = fm->strPool[idx];
+                    if (__builtin_expect(v == 0u, 0)) break;
                 } else {
                     /* MOVE and ARRAY_PUSH: the value is the B register. */
                     v = regs[B_OF(w)];
@@ -3656,12 +3657,17 @@ L_load_str: {
     uint8_t a = A_OF(w);
     uint16_t idx = BX_OF(w);
     if (__builtin_expect(fm->strPool != NULL && idx < fm->numStrings, 1)) {
-        regs[a] = fm->strPool[idx];
-        DISPATCH();
+        uint64_t sv = fm->strPool[idx];
+        if (__builtin_expect(sv != 0u, 1)) {
+            regs[a] = sv;
+            DISPATCH();
+        }
     }
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
     HANDLE_STATUS(vm->ops.loadStr(vm, idx, &out));
+    cage = vm->cageBase;
+    fm = &vm->funcs[fp->fnId];
     regs[a] = out;
     DISPATCH();
 }
@@ -5353,15 +5359,27 @@ L_x_undef_prologue:
     regs[A_OF(w)] = CH_ETAG_UNDEFINED;
     DISPATCH();
 
-/* The first run of a function (CH_XOP_FUSE_ENTRY, see chamois_interp_fuse_on_entry): puts word 0
- * back, fuses the code, and runs it from pc 0. Every frame push starts at pc 0 and no jump goes to
- * pc 0 before the first run, so no other frame of this function exists yet. */
+/* The first run of a function (CH_XOP_FUSE_ENTRY): either prepares an unprepared function via
+ * vm->ops.prepareFunc (lazy verification, atom interning, IC allocation, and code fusion) or,
+ * for legacy pre-copied buffers from chamois_interp_fuse_on_entry, restores word 0 and fuses in
+ * place. Every frame push starts at pc 0 and no jump goes to pc 0 before the first run, so no
+ * other frame of this function exists yet. */
 L_x_fuse_entry: {
     fm = &vm->funcs[fp->fnId];
+    if (__builtin_expect(fm->code == chamois_interp_prep_stub_ptr(), 1)) {
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(vm->ops.prepareFunc(vm, fp->fnId));
+        cage = vm->cageBase;
+        fm = &vm->funcs[fp->fnId];
+        ip = fm->code;
+        ics = fm->ics;
+        DISPATCH();
+    }
     uint32_t *code = (uint32_t *)(uintptr_t)fm->code;
     code[0] = code[fm->codeLen];
     chamois_interp_fuse(code, fm->codeLen, fm->atomMap[fm->atomMapCount], fm->atomMap[fm->atomMapCount + 1u]);
     ip = code;
+    ics = fm->ics;
     DISPATCH();
 }
 
@@ -5710,6 +5728,7 @@ L_x_typeof_is: {
     const uint32_t idx = BX_OF(w2);
     if (__builtin_expect(fm->strPool == NULL || idx >= fm->numStrings, 0)) DISPATCH();
     const uint64_t k = fm->strPool[idx];
+    if (__builtin_expect(k == 0u, 0)) DISPATCH();
     regs[A_OF(w2)] = k;
     const uint32_t w3 = ip[1];
     const int eq = t == k || (ch_is_string(k) && ch_str_eq_fast(vm->cageBase, t, k));
@@ -5800,6 +5819,7 @@ L_x_str_set_prop: {
                 const uint32_t idx = BX_OF(w);
                 if (__builtin_expect(fm->strPool == NULL || idx >= fm->numStrings, 0)) break;
                 v = fm->strPool[idx];
+                if (__builtin_expect(v == 0u, 0)) break;
                 if (__builtin_expect(!ch_interp_pack_sv_noalloc(v, &sv), 0)) break;
             }
             if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_ptr(sv), 0)) break;
@@ -6054,6 +6074,57 @@ static void ch_fuse_undef_prologue(uint32_t *code, uint32_t codeLen) {
         pc += ch_interp_insn_words(op);
     }
     code[0] = (uint32_t)CH_XOP_UNDEF_PROLOGUE | ((uint32_t)A_OF(code[0]) << 8) | (run << 16) | (minReg << 24);
+}
+
+static const uint32_t ch_interp_prep_stub_word = (uint32_t)CH_XOP_FUSE_ENTRY;
+static const uint32_t ch_interp_empty_code_word = (uint32_t)CH_OP_RET;
+
+const uint32_t *chamois_interp_prep_stub_ptr(void) {
+    return &ch_interp_prep_stub_word;
+}
+
+const uint32_t *chamois_interp_empty_code_ptr(void) {
+    return &ch_interp_empty_code_word;
+}
+
+uint64_t chamois_chbc_checksum(const uint8_t *bytes, size_t len) {
+    const uint64_t kMul1 = 0xFF51AFD7ED558CCDULL;
+    const uint64_t kMul2 = 0xC4CEB9FE1A85EC53ULL;
+    uint64_t h0 = 0x9E3779B97F4A7C15ULL ^ (uint64_t)len;
+    uint64_t h1 = 0xBF58476D1CE4E5B9ULL ^ ((uint64_t)len * kMul1);
+    uint64_t h2 = 0x94D049BB133111EBULL ^ ((uint64_t)len * kMul2);
+    uint64_t h3 = 0xD6E8FEB86659FD93ULL ^ ((uint64_t)len >> 1);
+    size_t i = 0;
+    while (i + 32u <= len) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, bytes + i, 8);
+        memcpy(&w1, bytes + i + 8u, 8);
+        memcpy(&w2, bytes + i + 16u, 8);
+        memcpy(&w3, bytes + i + 24u, 8);
+        h0 = (h0 ^ w0) * kMul1; h0 ^= h0 >> 32;
+        h1 = (h1 ^ w1) * kMul1; h1 ^= h1 >> 32;
+        h2 = (h2 ^ w2) * kMul1; h2 ^= h2 >> 32;
+        h3 = (h3 ^ w3) * kMul1; h3 ^= h3 >> 32;
+        i += 32u;
+    }
+    uint64_t h = h0 ^ (h1 * kMul2);
+    h ^= h >> 31;
+    h = (h ^ h2) * kMul1;
+    h ^= h >> 32;
+    h = (h ^ h3) * kMul2;
+    h ^= h >> 29;
+    while (i + 8u <= len) {
+        uint64_t w;
+        memcpy(&w, bytes + i, 8);
+        h = (h ^ w) * kMul1;
+        h ^= h >> 32;
+        i += 8u;
+    }
+    while (i < len) {
+        h = (h ^ (uint64_t)bytes[i]) * kMul2;
+        i += 1u;
+    }
+    return h ^ (h >> 29);
 }
 
 void chamois_interp_fuse_on_entry(uint32_t *code, uint32_t codeLen) {

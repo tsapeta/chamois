@@ -26,51 +26,197 @@ public enum VMError: Error, CustomStringConvertible {
 public typealias NativeFunction = (_ vm: JSVM, _ thisVal: JSValue, _ args: UnsafeBufferPointer<JSValue>) throws -> JSValue
 
 /// Loaded module pinned in memory so C interpreter and AOT code execute its code & constants in place.
+///
+/// Supports both compiled-in-memory `BytecodeModule`s and zero-copy read-only `MappedBytecodeImage`s
+/// (backed by `mmap(2)` or a pinned `jsi::Buffer`). Inline caches (`ChPic4`), fused bytecode copies,
+/// literal string cells, and module-local atoms are all materialized lazily per executed function so
+/// loading a large React Native bundle allocates near-zero dirty memory upfront.
 public final class LoadedModule {
-    public let bytecode: BytecodeModule
+    enum Backing {
+        case bytecode(meta: BytecodeModule, constCounts: [Int])
+        case mapped(MappedBytecodeImage)
+    }
+
+    static public let defaultICSlabEntries = 256       // 256 * 64 B = 16 KiB (1 ARM64 VM page)
+    static public let defaultCodeSlabWords = 4096      // 4096 * 4 B = 16 KiB (1 ARM64 VM page)
+
+    let backing: Backing
+    /// Raw canonical code slices for in-memory `BytecodeModule` functions not yet prepared.
+    /// Each slot is cleared as soon as its function is copied and fused into `codeSlabs`, so no
+    /// function ever holds two copies of its code in RAM simultaneously. Always empty for mapped images.
+    var pendingBytecodeCode: [[UInt32]]
     public let baseFnId: UInt32
-    public let atomMap: [UInt32]
     public let sourceURL: String
-    /// The interpreter's copy of the code of all functions, one after another. Each function has
-    /// one more word than its code (see `chamois_interp_fuse_on_entry`).
-    let codeBuf: UnsafeMutableBufferPointer<UInt32>
-    let constBuf: UnsafeMutableBufferPointer<Double>
-    /// The inline caches of all functions, from `calloc`: the pages of caches that no code uses
-    /// stay untouched, so they use no memory.
-    let icBuf: UnsafeMutablePointer<ChPic4>
-    let strPoolBuf: UnsafeMutableBufferPointer<UInt64>
-    let atomMapBuf: UnsafeMutableBufferPointer<UInt32>
-    public var cachedStrings: [JSValue]
+    public let contentHash: UInt64
+    public let entryFunctionId: UInt32
+    public let functionCount: Int
+    public let stringCount: Int
+    public let atomCount: Int
+    public let doneLocalAtom: UInt32
+    public let valueLocalAtom: UInt32
+    public let isMappedZeroCopy: Bool
+
+    /// Metadata-only `BytecodeModule` (with `code` and `consts` stripped) when loaded from an
+    /// in-memory `BytecodeModule`; `nil` for zero-copy `.chbc` v2 `MappedBytecodeImage`s.
+    public var bytecode: BytecodeModule? {
+        if case .bytecode(let meta, _) = backing { return meta }
+        return nil
+    }
+
+    /// Constant table for in-memory `BytecodeModule`s; nil for zero-copy `MappedBytecodeImage`s
+    /// (whose `ChFuncMeta.consts` point directly into the read-only mapped `constSectionPtr`).
+    let constBuf: UnsafeMutableBufferPointer<Double>?
+    /// Zero-initialized (`calloc`) string pool; 0 means unmaterialized, non-zero is an old-gen JSValue.
+    let strPoolBuf: UnsafeMutablePointer<UInt64>
+    let strPoolCount: Int
+    var minMaterializedStr: Int = Int.max
+    var maxMaterializedStr: Int = -1
+    /// Module-local -> global atom map (`UInt32.max` = not yet interned), followed by 2 trailing
+    /// words holding `doneLocalAtom` and `valueLocalAtom` for `chamois_interp_fuse`.
+    let atomMapBuf: UnsafeMutablePointer<UInt32>
+
+    /// Chunked bump slabs for lazily allocated `ChPic4` inline caches (0 bytes at load time).
+    private var icSlabs: [(ptr: UnsafeMutablePointer<ChPic4>, cap: Int)] = []
+    private var icSlabUsed: Int = 0
+    /// Chunked bump slabs for lazily copied and fused interpreter bytecode (0 bytes at load time).
+    private var codeSlabs: [(ptr: UnsafeMutablePointer<UInt32>, cap: Int)] = []
+    private var codeSlabUsed: Int = 0
+
+    public internal(set) var preparedFunctionCount: Int = 0
+    public private(set) var allocatedICBytes: Int = 0
+    public private(set) var allocatedCodeBytes: Int = 0
+    public internal(set) var materializedStringCount: Int = 0
+    public internal(set) var internedAtomCount: Int = 0
 
     init(
-        bytecode: BytecodeModule,
+        backing: Backing,
+        pendingBytecodeCode: [[UInt32]] = [],
         baseFnId: UInt32,
-        atomMap: [UInt32],
-        sourceURL: String = "",
-        codeBuf: UnsafeMutableBufferPointer<UInt32>,
-        constBuf: UnsafeMutableBufferPointer<Double>,
-        icBuf: UnsafeMutablePointer<ChPic4>,
-        strPoolBuf: UnsafeMutableBufferPointer<UInt64>,
-        atomMapBuf: UnsafeMutableBufferPointer<UInt32>
+        sourceURL: String,
+        contentHash: UInt64,
+        entryFunctionId: UInt32,
+        functionCount: Int,
+        stringCount: Int,
+        atomCount: Int,
+        doneLocalAtom: UInt32,
+        valueLocalAtom: UInt32,
+        constBuf: UnsafeMutableBufferPointer<Double>?,
+        strPoolBuf: UnsafeMutablePointer<UInt64>,
+        strPoolCount: Int,
+        atomMapBuf: UnsafeMutablePointer<UInt32>
     ) {
-        self.bytecode = bytecode
+        self.backing = backing
+        self.pendingBytecodeCode = pendingBytecodeCode
         self.baseFnId = baseFnId
-        self.atomMap = atomMap
         self.sourceURL = sourceURL
-        self.codeBuf = codeBuf
+        self.contentHash = contentHash
+        self.entryFunctionId = entryFunctionId
+        self.functionCount = functionCount
+        self.stringCount = stringCount
+        self.atomCount = atomCount
+        self.doneLocalAtom = doneLocalAtom
+        self.valueLocalAtom = valueLocalAtom
+        if case .mapped = backing {
+            self.isMappedZeroCopy = true
+        } else {
+            self.isMappedZeroCopy = false
+        }
         self.constBuf = constBuf
-        self.icBuf = icBuf
         self.strPoolBuf = strPoolBuf
+        self.strPoolCount = strPoolCount
         self.atomMapBuf = atomMapBuf
-        self.cachedStrings = Array(repeating: .empty, count: bytecode.strings.count)
+    }
+
+    func allocICs(_ count: Int) throws -> UnsafeMutablePointer<ChPic4> {
+        precondition(count > 0)
+        if let last = icSlabs.last, icSlabUsed + count <= last.cap {
+            let ptr = last.ptr.advanced(by: icSlabUsed)
+            icSlabUsed += count
+            return ptr
+        }
+        let cap = max(Self.defaultICSlabEntries, count)
+        guard let raw = calloc(cap, MemoryLayout<ChPic4>.stride) else {
+            throw VMError.outOfMemory
+        }
+        let slab = raw.bindMemory(to: ChPic4.self, capacity: cap)
+        icSlabs.append((ptr: slab, cap: cap))
+        icSlabUsed = count
+        allocatedICBytes += cap * MemoryLayout<ChPic4>.stride
+        return slab
+    }
+
+    func allocCode(_ words: Int) throws -> UnsafeMutablePointer<UInt32> {
+        precondition(words > 0)
+        if let last = codeSlabs.last, codeSlabUsed + words <= last.cap {
+            let ptr = last.ptr.advanced(by: codeSlabUsed)
+            codeSlabUsed += words
+            return ptr
+        }
+        let cap = max(Self.defaultCodeSlabWords, words)
+        guard let raw = malloc(cap * MemoryLayout<UInt32>.stride) else {
+            throw VMError.outOfMemory
+        }
+        let slab = raw.bindMemory(to: UInt32.self, capacity: cap)
+        codeSlabs.append((ptr: slab, cap: cap))
+        codeSlabUsed = words
+        allocatedCodeBytes += cap * MemoryLayout<UInt32>.stride
+        return slab
+    }
+
+    @inline(__always)
+    func functionName(localId: Int) -> String {
+        guard localId >= 0 && localId < functionCount else { return "" }
+        switch backing {
+        case .bytecode(let mod, _): return mod.functions[localId].name
+        case .mapped(let img): return img.functionName(at: localId)
+        }
+    }
+
+    @inline(__always)
+    func functionSourceText(localId: Int) -> String? {
+        guard localId >= 0 && localId < functionCount else { return nil }
+        switch backing {
+        case .bytecode(let mod, _): return mod.functions[localId].sourceText
+        case .mapped(let img): return img.functionSourceText(at: localId)
+        }
+    }
+
+    @inline(__always)
+    func functionFormalLength(localId: Int) -> Int {
+        guard localId >= 0 && localId < functionCount else { return 0 }
+        switch backing {
+        case .bytecode(let mod, _): return Int(mod.functions[localId].formalLength)
+        case .mapped(let img): return Int(img.functionFormalLength(at: localId))
+        }
+    }
+
+    @inline(__always)
+    func functionGeneratorKind(localId: Int) -> UInt8 {
+        guard localId >= 0 && localId < functionCount else { return 0 }
+        switch backing {
+        case .bytecode(let mod, _): return mod.functions[localId].generatorKind
+        case .mapped(let img): return img.functionGeneratorKind(at: localId)
+        }
+    }
+
+    @inline(__always)
+    func functionIsUnmappedArguments(localId: Int) -> Bool {
+        guard localId >= 0 && localId < functionCount else { return false }
+        switch backing {
+        case .bytecode(let mod, _):
+            let fn = mod.functions[localId]
+            return fn.isStrict || fn.hasNonSimpleParams
+        case .mapped(let img):
+            return img.functionIsUnmappedArguments(at: localId)
+        }
     }
 
     deinit {
-        codeBuf.deallocate()
-        constBuf.deallocate()
-        free(icBuf)
-        strPoolBuf.deallocate()
+        constBuf?.deallocate()
+        free(strPoolBuf)
         atomMapBuf.deallocate()
+        for slab in icSlabs { free(slab.ptr) }
+        for slab in codeSlabs { free(slab.ptr) }
     }
 }
 
@@ -391,9 +537,9 @@ public final class JSVM: GCRootVisitor {
             let fnId = Int(cur.pointee.fnId)
             if fnId >= 0 && fnId < fnToModule.count {
                 let mod = fnToModule[fnId]
-                let entryIdx = Int(mod.bytecode.entryFunctionId)
-                if entryIdx >= 0 && entryIdx < mod.bytecode.functions.count {
-                    let name = mod.bytecode.functions[entryIdx].name
+                let entryIdx = Int(mod.entryFunctionId)
+                if entryIdx >= 0 && entryIdx < mod.functionCount {
+                    let name = mod.functionName(localId: entryIdx)
                     if !name.isEmpty && !name.hasPrefix("<") {
                         return name
                     }
@@ -1455,18 +1601,12 @@ public final class JSVM: GCRootVisitor {
             }
         }
 
-        // 4. Module string caches (always allocated in oldGen)
-        for mod in loadedModules {
-            for i in 0..<mod.cachedStrings.count {
-                var s = mod.cachedStrings[i]
-                if !s.isEmpty {
-                    visitValue(&s)
-                    mod.cachedStrings[i] = s
-                }
-            }
-            for i in 0..<mod.strPoolBuf.count {
-                var s = JSValue(raw: mod.strPoolBuf[i])
-                if !s.isEmpty && !s.isUndefined {
+        // 4. Module string caches (always allocated in oldGen; only scan materialized range)
+        for mod in loadedModules where mod.minMaterializedStr <= mod.maxMaterializedStr {
+            for i in mod.minMaterializedStr...mod.maxMaterializedStr {
+                let raw = mod.strPoolBuf[i]
+                if raw != 0 {
+                    var s = JSValue(raw: raw)
                     visitValue(&s)
                     mod.strPoolBuf[i] = s.raw
                 }
@@ -1509,22 +1649,36 @@ public final class JSVM: GCRootVisitor {
         if let fp = statePtr.pointee.fp {
             let mod = fnToModule[Int(fp.pointee.fnId)]
             let i = Int(localAtomId)
-            if i < mod.atomMap.count {
-                return mod.atomMap[i]
+            if i < mod.atomCount {
+                return resolveModuleAtomLocked(mod, localAtomId: i)
             }
         }
         return localAtomId
     }
 
-    public func loadModule(_ module: BytecodeModule, sourceURL: String = "") throws -> LoadedModule {
-        try withBoundary {
-            try loadModuleLocked(module, sourceURL: sourceURL)
+    @inline(__always)
+    func resolveModuleAtomLocked(_ mod: LoadedModule, localAtomId: Int) -> UInt32 {
+        let cached = mod.atomMapBuf[localAtomId]
+        if cached != UInt32.max {
+            return cached
         }
+        let atomId: UInt32
+        switch mod.backing {
+        case .bytecode(let bc, _):
+            atomId = internAtom(bc.atoms[localAtomId])
+        case .mapped(let img):
+            if let span = try? img.atomUTF8Span(at: localAtomId) {
+                atomId = internAtom(span.isEmpty ? "" : String(decoding: span, as: UTF8.self))
+            } else {
+                atomId = internAtom("")
+            }
+        }
+        mod.atomMapBuf[localAtomId] = atomId
+        mod.internedAtomCount += 1
+        return atomId
     }
 
-    private func loadModuleLocked(_ module: BytecodeModule, sourceURL: String = "") throws -> LoadedModule {
-        let baseFnId = UInt32(funcCount)
-        let needed = funcCount + module.functions.count
+    private func ensureFuncMetaCapacity(_ needed: Int) {
         if needed > funcMetaCap {
             let newCap = max(funcMetaCap * 2, needed)
             let newBuf = UnsafeMutablePointer<ChFuncMeta>.allocate(capacity: newCap)
@@ -1537,127 +1691,123 @@ public final class JSVM: GCRootVisitor {
             funcMetaCap = newCap
             statePtr.pointee.funcs = funcMetaPtr
         }
+    }
 
-        let atomMap = module.atoms.map { internAtom($0) }
+    private func allocModuleTables(
+        stringCount: Int,
+        atomCount: Int,
+        doneLocalAtom: UInt32,
+        valueLocalAtom: UInt32
+    ) throws -> (strPoolBuf: UnsafeMutablePointer<UInt64>, strPoolCount: Int, atomMapBuf: UnsafeMutablePointer<UInt32>) {
+        let strPoolCount = max(stringCount, 1)
+        guard let strRaw = calloc(strPoolCount, MemoryLayout<UInt64>.stride) else {
+            throw VMError.outOfMemory
+        }
+        let strPoolBuf = strRaw.bindMemory(to: UInt64.self, capacity: strPoolCount)
+        let atomMapBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: atomCount + 2)
+        if atomCount > 0 {
+            memset(atomMapBuf, 0xFF, atomCount * MemoryLayout<UInt32>.stride)
+        }
+        atomMapBuf[atomCount] = doneLocalAtom
+        atomMapBuf[atomCount + 1] = valueLocalAtom
+        return (strPoolBuf, strPoolCount, atomMapBuf)
+    }
+
+    public func loadModule(_ module: BytecodeModule, sourceURL: String = "") throws -> LoadedModule {
+        try withBoundary {
+            try loadModuleLocked(module, sourceURL: sourceURL)
+        }
+    }
+
+    /// Loads a zero-copy `.chbc` v2 image directly without copying code or constants,
+    /// without eagerly allocating inline caches, and without eagerly interning strings or atoms.
+    public func loadMappedModule(_ image: MappedBytecodeImage, sourceURL: String = "") throws -> LoadedModule {
+        try withBoundary {
+            try loadMappedModuleLocked(image, sourceURL: sourceURL)
+        }
+    }
+
+    /// Maps a `.chbc` v2 file on disk via `mmap(PROT_READ, MAP_PRIVATE)` and loads it in place.
+    public func loadBytecodeFile(path: String, sourceURL: String? = nil, verifyChecksum: Bool? = nil) throws -> LoadedModule {
+        let check = verifyChecksum ?? !configuration.skipBytecodeChecksum
+        let image = try MappedBytecodeImage(contentsOfFile: path, verifyChecksum: check)
+        return try loadMappedModule(image, sourceURL: sourceURL ?? path)
+    }
+
+    /// Loads serialized `.chbc` bytes (v2 zero-copy aligned path or legacy v1 fallback).
+    public func loadSerializedModule(_ bytes: UnsafeRawBufferPointer, sourceURL: String = "", verifyChecksum: Bool? = nil) throws -> LoadedModule {
+        if BytecodeModule.serializedVersion(bytes) == BytecodeModule.fileVersion {
+            let check = verifyChecksum ?? !configuration.skipBytecodeChecksum
+            let image = try MappedBytecodeImage(copying: bytes, verifyChecksum: check)
+            return try loadMappedModule(image, sourceURL: sourceURL)
+        }
+        let module = try BytecodeModule(serialized: bytes)
+        return try loadModule(module, sourceURL: sourceURL)
+    }
+
+    private func loadModuleLocked(_ module: BytecodeModule, sourceURL: String = "") throws -> LoadedModule {
+        let baseFnId = UInt32(funcCount)
+        let fnCount = module.functions.count
+        ensureFuncMetaCapacity(funcCount + fnCount)
+
         let doneLocalAtom = module.atoms.firstIndex(of: "done").map { UInt32($0) } ?? UInt32.max
         let valueLocalAtom = module.atoms.firstIndex(of: "value").map { UInt32($0) } ?? UInt32.max
 
-        // One buffer each for the code, the constants, and the inline caches of all functions.
-        var codeWords = 0, constCount = 0, icCount = 0
-        for fn in module.functions {
-            codeWords += fn.code.count + 1
-            constCount += fn.consts.count
-            icCount += Int(fn.numICs)
-        }
-        let codeBuf = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: codeWords + 1)
+        var constCount = 0
+        for fn in module.functions { constCount += fn.consts.count }
         let constBuf = UnsafeMutableBufferPointer<Double>.allocate(capacity: constCount + 1)
-        guard let icRaw = calloc(icCount + 1, MemoryLayout<ChPic4>.stride) else {
-            codeBuf.deallocate()
-            constBuf.deallocate()
-            throw VMError.outOfMemory
-        }
-        let icBuf = icRaw.bindMemory(to: ChPic4.self, capacity: icCount + 1)
-        var codeOffsets: [Int] = []
         var constOffsets: [Int] = []
-        var icOffsets: [Int] = []
-        codeOffsets.reserveCapacity(module.functions.count)
-        constOffsets.reserveCapacity(module.functions.count)
-        icOffsets.reserveCapacity(module.functions.count)
-        var codeAt = 0, constAt = 0, icAt = 0
+        constOffsets.reserveCapacity(fnCount)
+        var constAt = 0
         for fn in module.functions {
-            codeOffsets.append(codeAt)
             constOffsets.append(constAt)
-            icOffsets.append(icAt)
-            // A plain copy: NEW_CLOSURE keeps its BX operand, and the interpreter adds
-            // ChFuncMeta.closureBase to it.
-            let code = codeBuf.baseAddress! + codeAt
-            _ = UnsafeMutableBufferPointer(start: code, count: fn.code.count).initialize(fromContentsOf: fn.code)
-            code[fn.code.count] = 0
-            // Interpreter superinstructions, on the first run: rewrites only this private copy
-            // (AOT compiles `fn.code`).
-            chamois_interp_fuse_on_entry(code, UInt32(fn.code.count))
-            codeAt += fn.code.count + 1
-            _ = UnsafeMutableBufferPointer(start: constBuf.baseAddress! + constAt, count: fn.consts.count)
-                .initialize(fromContentsOf: fn.consts)
-            constAt += fn.consts.count
-            icAt += Int(fn.numICs)
+            if !fn.consts.isEmpty {
+                _ = UnsafeMutableBufferPointer(start: constBuf.baseAddress! + constAt, count: fn.consts.count)
+                    .initialize(fromContentsOf: fn.consts)
+                constAt += fn.consts.count
+            }
         }
-        codeBuf[codeAt] = 0
         constBuf[constAt] = 0
 
-        let strCount = max(module.strings.count, 1)
-        let strPoolBuf = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: strCount)
-        strPoolBuf.initialize(repeating: CH_ETAG_UNDEFINED)
+        let (strPoolBuf, strPoolCount, atomMapBuf) = try allocModuleTables(
+            stringCount: module.strings.count,
+            atomCount: module.atoms.count,
+            doneLocalAtom: doneLocalAtom,
+            valueLocalAtom: valueLocalAtom
+        )
 
-        // The atom map, then the module-local ids of `done` and `value` for the interpreter's
-        // superinstructions (see chamois_interp_fuse_on_entry).
-        let atomMapBuf = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: atomMap.count + 2)
-        for (i, a) in atomMap.enumerated() {
-            atomMapBuf[i] = a
+        var constCounts: [Int] = []
+        constCounts.reserveCapacity(fnCount)
+        var pendingCode: [[UInt32]] = []
+        pendingCode.reserveCapacity(fnCount)
+        for fn in module.functions {
+            constCounts.append(fn.consts.count)
+            pendingCode.append(fn.code)
         }
-        atomMapBuf[atomMap.count] = doneLocalAtom
-        atomMapBuf[atomMap.count + 1] = valueLocalAtom
 
         let loaded = LoadedModule(
-            // The buffers above hold the code and the constants.
-            bytecode: module.withoutCode(),
+            backing: .bytecode(meta: module.withoutCode(), constCounts: constCounts),
+            pendingBytecodeCode: pendingCode,
             baseFnId: baseFnId,
-            atomMap: atomMap,
             sourceURL: sourceURL,
-            codeBuf: codeBuf,
+            contentHash: module.contentHash,
+            entryFunctionId: module.entryFunctionId,
+            functionCount: fnCount,
+            stringCount: module.strings.count,
+            atomCount: module.atoms.count,
+            doneLocalAtom: doneLocalAtom,
+            valueLocalAtom: valueLocalAtom,
             constBuf: constBuf,
-            icBuf: icBuf,
             strPoolBuf: strPoolBuf,
+            strPoolCount: strPoolCount,
             atomMapBuf: atomMapBuf
         )
         loadedModules.append(loaded)
 
-        // Pre-intern module literal strings into old gen so CH_OP_LOAD_STR is a single memory load.
-        // Reuse canonical typeof strings so `typeof v === "string"` hits pointer equality in 1 cycle.
-        for (i, s) in module.strings.enumerated() {
-            let val: JSValue
-            switch s {
-            case "undefined": val = JSValue(raw: statePtr.pointee.typeofUndefined)
-            case "boolean":   val = JSValue(raw: statePtr.pointee.typeofBoolean)
-            case "number":    val = JSValue(raw: statePtr.pointee.typeofNumber)
-            case "string":    val = JSValue(raw: statePtr.pointee.typeofString)
-            case "object":    val = JSValue(raw: statePtr.pointee.typeofObject)
-            case "function":  val = JSValue(raw: statePtr.pointee.typeofFunction)
-            case "symbol":    val = JSValue(raw: statePtr.pointee.typeofSymbol)
-            case "bigint":    val = JSValue(raw: statePtr.pointee.typeofBigInt)
-            default:
-                // U+E004 is EE 80 84 in UTF-8. Foundation's `contains` took most of the load time
-                // of a large bundle, so test the bytes first.
-                if s.utf8.contains(0xEE) && s.unicodeScalars.contains(where: { $0.value == 0xE004 }) {
-                    var wtf8: [UInt8] = []
-                    wtf8.reserveCapacity(s.utf8.count)
-                    let scalars = Array(s.unicodeScalars)
-                    var si = 0
-                    while si < scalars.count {
-                        if scalars[si].value == 0xE004 && si + 4 < scalars.count {
-                            let hexStr = String(String.UnicodeScalarView(scalars[(si + 1)...(si + 4)]))
-                            if let cp = UInt32(hexStr, radix: 16), cp <= 0xFFFF {
-                                wtf8.append(UInt8(0xE0 | (cp >> 12)))
-                                wtf8.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
-                                wtf8.append(UInt8(0x80 | (cp & 0x3F)))
-                                si += 5
-                                continue
-                            }
-                        }
-                        wtf8.append(contentsOf: String(scalars[si]).utf8)
-                        si += 1
-                    }
-                    val = try wtf8.withUnsafeBufferPointer { buf in
-                        try allocStringInline(bytes: buf, oldGen: true)
-                    }
-                } else {
-                    val = try allocString(s, oldGen: true)
-                }
-            }
-            strPoolBuf[i] = val.raw
-            loaded.cachedStrings[i] = val
-        }
-
+        let prepStub = chamois_interp_prep_stub_ptr()
+        let emptyCode = chamois_interp_empty_code_ptr()
+        fnToModule.reserveCapacity(funcCount + fnCount)
+        fnClosureFlags.reserveCapacity(funcCount + fnCount)
         for (i, fn) in module.functions.enumerated() {
             let idx = funcCount
             funcCount += 1
@@ -1674,15 +1824,15 @@ public final class JSVM: GCRootVisitor {
             if fn.isStrict || fn.hasNonSimpleParams { fFlags |= UInt8(CH_FUNC_FLAG_UNMAPPED_ARGS) }
             if fn.generatorKind == 0 { fFlags |= UInt8(CH_FUNC_FLAG_PLAIN_FN_PROTO) }
             funcMetaPtr[idx] = ChFuncMeta(
-                code: UnsafePointer(codeBuf.baseAddress! + codeOffsets[i]),
-                ics: icBuf + icOffsets[i],
+                code: fn.code.isEmpty ? emptyCode : prepStub,
+                ics: nil,
                 consts: UnsafePointer(constBuf.baseAddress! + constOffsets[i]),
-                strPool: UnsafePointer(strPoolBuf.baseAddress),
-                atomMap: UnsafePointer(atomMapBuf.baseAddress),
+                strPool: UnsafePointer(strPoolBuf),
+                atomMap: UnsafePointer(atomMapBuf),
                 aotFn: nil,
                 codeLen: UInt32(fn.code.count),
                 numStrings: UInt32(module.strings.count),
-                atomMapCount: UInt32(atomMap.count),
+                atomMapCount: UInt32(module.atoms.count),
                 numRegs: fn.numRegs,
                 numParams: fn.numParams,
                 numUpvalues: fn.numUpvalues,
@@ -1698,6 +1848,309 @@ public final class JSVM: GCRootVisitor {
         return loaded
     }
 
+    private func loadMappedModuleLocked(_ image: MappedBytecodeImage, sourceURL: String = "") throws -> LoadedModule {
+        let baseFnId = UInt32(funcCount)
+        let fnCount = image.functionCount
+
+        // Validate every function descriptor's section bounds up front (pure integer range checks)
+        // before mutating VM state, so a truncated file fails cleanly with no half-loaded module.
+        for i in 0..<fnCount {
+            try image.validateDescBounds(image.funcDesc(at: i))
+        }
+
+        ensureFuncMetaCapacity(funcCount + fnCount)
+
+        let (strPoolBuf, strPoolCount, atomMapBuf) = try allocModuleTables(
+            stringCount: image.stringCount,
+            atomCount: image.atomCount,
+            doneLocalAtom: image.doneLocalAtom,
+            valueLocalAtom: image.valueLocalAtom
+        )
+
+        let loaded = LoadedModule(
+            backing: .mapped(image),
+            baseFnId: baseFnId,
+            sourceURL: sourceURL,
+            contentHash: image.contentHash,
+            entryFunctionId: image.entryFunctionId,
+            functionCount: fnCount,
+            stringCount: image.stringCount,
+            atomCount: image.atomCount,
+            doneLocalAtom: image.doneLocalAtom,
+            valueLocalAtom: image.valueLocalAtom,
+            constBuf: nil,
+            strPoolBuf: strPoolBuf,
+            strPoolCount: strPoolCount,
+            atomMapBuf: atomMapBuf
+        )
+        loadedModules.append(loaded)
+
+        let prepStub = chamois_interp_prep_stub_ptr()
+        let emptyCode = chamois_interp_empty_code_ptr()
+        let strPtr = UnsafePointer(strPoolBuf)
+        let atomPtr = UnsafePointer(atomMapBuf)
+        let realmId16 = UInt16(activeRealmId)
+        let numStrings32 = UInt32(image.stringCount)
+        let atomMapCount32 = UInt32(image.atomCount)
+
+        fnToModule.reserveCapacity(funcCount + fnCount)
+        fnClosureFlags.reserveCapacity(funcCount + fnCount)
+        for i in 0..<fnCount {
+            let d = image.funcDesc(at: i)
+            let idx = funcCount
+            funcCount += 1
+            fnToModule.append(loaded)
+            var cFlags: UInt8 = 0
+            if d.flags.contains(.isClassConstructor) { cFlags |= UInt8(CH_FLAG_CLASS_CTOR) }
+            if d.flags.contains(.isNonConstructor) { cFlags |= UInt8(CH_FLAG_NON_CTOR) }
+            fnClosureFlags.append(cFlags)
+            var fFlags: UInt8 = 0
+            if d.flags.contains(.isStrict) { fFlags |= UInt8(CH_FUNC_FLAG_STRICT) }
+            if d.flags.contains(.isDerivedConstructor) { fFlags |= UInt8(CH_FUNC_FLAG_DERIVED_CTOR) }
+            if d.flags.contains(.isTopLevel) { fFlags |= UInt8(CH_FUNC_FLAG_TOP_LEVEL) }
+            if d.flags.contains(.isNonConstructor) { fFlags |= UInt8(CH_FUNC_FLAG_NON_CTOR) }
+            if d.flags.contains(.isStrict) || d.flags.contains(.hasNonSimpleParams) {
+                fFlags |= UInt8(CH_FUNC_FLAG_UNMAPPED_ARGS)
+            }
+            if d.generatorKind == 0 { fFlags |= UInt8(CH_FUNC_FLAG_PLAIN_FN_PROTO) }
+            funcMetaPtr[idx] = ChFuncMeta(
+                code: d.codeLen == 0 ? emptyCode : prepStub,
+                ics: nil,
+                consts: image.constPointer(for: d),
+                strPool: strPtr,
+                atomMap: atomPtr,
+                aotFn: nil,
+                codeLen: d.codeLen,
+                numStrings: numStrings32,
+                atomMapCount: atomMapCount32,
+                numRegs: d.numRegs,
+                numParams: d.numParams,
+                numUpvalues: d.numUpvalues,
+                numIcs: d.numICs,
+                closureFlags: cFlags,
+                pad0: fFlags,
+                pad1: realmId16,
+                ctorInlineCap: 0,
+                closureBase: baseFnId + d.closureBase
+            )
+        }
+        statePtr.pointee.numFuncs = UInt32(funcCount)
+        return loaded
+    }
+
+    /// Lazily prepares a function on its very first interpreter execution:
+    /// 1. Verifies its raw canonical bytecode (catching malformed files lazily per function).
+    /// 2. Interns any module-local atoms referenced by this function.
+    /// 3. Allocates its `ChPic4` inline cache slice from the module's chunked IC slab (only if `numIcs > 0`).
+    /// 4. Copies its bytecode into the module's chunked code slab and runs `chamois_interp_fuse` in place.
+    func prepareFunctionLocked(fnId: UInt32) throws {
+        let idx = Int(fnId)
+        guard idx >= 0 && idx < funcCount else {
+            throw VMError.runtimeError("Invalid function id \(fnId)")
+        }
+        if funcMetaPtr[idx].code != chamois_interp_prep_stub_ptr() {
+            return
+        }
+        let mod = fnToModule[idx]
+        let localId = idx - Int(mod.baseFnId)
+        guard localId >= 0 && localId < mod.functionCount else {
+            throw VMError.runtimeError("Invalid local function id \(localId)")
+        }
+
+        let codeLen: Int
+        let numICs: Int
+        let dst: UnsafeMutablePointer<UInt32>
+
+        switch mod.backing {
+        case .mapped(let img):
+            let d = img.funcDesc(at: localId)
+            codeLen = Int(d.codeLen)
+            numICs = Int(d.numICs)
+            let rawCode = img.codePointer(for: d)
+            try BytecodeModule.verifyFunctionCode(
+                name: { img.functionName(at: localId) },
+                code: rawCode,
+                codeLen: codeLen,
+                numRegs: d.numRegs,
+                numParams: d.numParams,
+                constCount: Int(d.constLen),
+                stringCount: img.stringCount,
+                atomCount: img.atomCount,
+                functionCount: img.functionCount,
+                numICs: d.numICs,
+                closureBase: d.closureBase,
+                onAtom: { localAtom in
+                    _ = self.resolveModuleAtomLocked(mod, localAtomId: localAtom)
+                }
+            )
+            dst = try mod.allocCode(codeLen + 2)
+            if codeLen > 0 {
+                memcpy(dst, rawCode, codeLen * MemoryLayout<UInt32>.stride)
+            }
+        case .bytecode(let bc, let constCounts):
+            let fn = bc.functions[localId]
+            let rawCode = mod.pendingBytecodeCode[localId]
+            codeLen = rawCode.count
+            numICs = Int(fn.numICs)
+            try rawCode.withUnsafeBufferPointer { buf in
+                try BytecodeModule.verifyFunctionCode(
+                    name: { fn.name },
+                    code: buf.baseAddress,
+                    codeLen: codeLen,
+                    numRegs: fn.numRegs,
+                    numParams: fn.numParams,
+                    constCount: constCounts[localId],
+                    stringCount: bc.strings.count,
+                    atomCount: bc.atoms.count,
+                    functionCount: bc.functions.count,
+                    numICs: fn.numICs,
+                    closureBase: fn.closureBase,
+                    onAtom: { localAtom in
+                        _ = self.resolveModuleAtomLocked(mod, localAtomId: localAtom)
+                    }
+                )
+            }
+            dst = try mod.allocCode(codeLen + 2)
+            if codeLen > 0 {
+                rawCode.withUnsafeBufferPointer { buf in
+                    _ = memcpy(dst, buf.baseAddress!, codeLen * MemoryLayout<UInt32>.stride)
+                }
+            }
+            mod.pendingBytecodeCode[localId] = []
+        }
+
+        dst[codeLen] = 0
+        dst[codeLen + 1] = 0
+        chamois_interp_fuse(dst, UInt32(codeLen), mod.doneLocalAtom, mod.valueLocalAtom)
+
+        if funcMetaPtr[idx].ics == nil && numICs > 0 {
+            funcMetaPtr[idx].ics = try mod.allocICs(numICs)
+        }
+        funcMetaPtr[idx].code = UnsafePointer(dst)
+        mod.preparedFunctionCount += 1
+    }
+
+    /// Lazily materializes a module literal string into old-gen heap on first `CH_OP_LOAD_STR`.
+    /// Reuses canonical `typeof` strings for 1-cycle pointer equality and uses zero-copy
+    /// `CH_CELL_STRING_EXT` cells for large strings (> 64 bytes) inside pinned mapped `.chbc` v2 images.
+    func materializeModuleStringLocked(_ mod: LoadedModule, index: Int) throws -> JSValue {
+        guard index >= 0 && index < mod.stringCount else {
+            throw VMError.runtimeError("String pool index \(index) out of range")
+        }
+        let existing = mod.strPoolBuf[index]
+        if existing != 0 {
+            return JSValue(raw: existing)
+        }
+
+        @inline(__always)
+        func matchCanonicalTypeof(_ buf: UnsafeBufferPointer<UInt8>) -> UInt64 {
+            let len = buf.count
+            guard len >= 6 && len <= 9, let p = buf.baseAddress else { return 0 }
+            switch (len, p[0]) {
+            case (9, 0x75): // "undefined"
+                if p[1] == 0x6E && p[2] == 0x64 && p[3] == 0x65 && p[4] == 0x66 && p[5] == 0x69 && p[6] == 0x6E && p[7] == 0x65 && p[8] == 0x64 {
+                    return statePtr.pointee.typeofUndefined
+                }
+            case (7, 0x62): // "boolean"
+                if p[1] == 0x6F && p[2] == 0x6F && p[3] == 0x6C && p[4] == 0x65 && p[5] == 0x61 && p[6] == 0x6E {
+                    return statePtr.pointee.typeofBoolean
+                }
+            case (6, 0x6E): // "number"
+                if p[1] == 0x75 && p[2] == 0x6D && p[3] == 0x62 && p[4] == 0x65 && p[5] == 0x72 {
+                    return statePtr.pointee.typeofNumber
+                }
+            case (6, 0x73): // "string" or "symbol"
+                if p[1] == 0x74 && p[2] == 0x72 && p[3] == 0x69 && p[4] == 0x6E && p[5] == 0x67 {
+                    return statePtr.pointee.typeofString
+                }
+                if p[1] == 0x79 && p[2] == 0x6D && p[3] == 0x62 && p[4] == 0x6F && p[5] == 0x6C {
+                    return statePtr.pointee.typeofSymbol
+                }
+            case (6, 0x6F): // "object"
+                if p[1] == 0x62 && p[2] == 0x6A && p[3] == 0x65 && p[4] == 0x63 && p[5] == 0x74 {
+                    return statePtr.pointee.typeofObject
+                }
+            case (8, 0x66): // "function"
+                if p[1] == 0x75 && p[2] == 0x6E && p[3] == 0x63 && p[4] == 0x74 && p[5] == 0x69 && p[6] == 0x6F && p[7] == 0x6E {
+                    return statePtr.pointee.typeofFunction
+                }
+            case (6, 0x62): // "bigint"
+                if p[1] == 0x69 && p[2] == 0x67 && p[3] == 0x69 && p[4] == 0x6E && p[5] == 0x74 {
+                    return statePtr.pointee.typeofBigInt
+                }
+            default:
+                break
+            }
+            return 0
+        }
+
+        @inline(__always)
+        func containsLoneSurrogateEscape(_ buf: UnsafeBufferPointer<UInt8>) -> Bool {
+            let n = buf.count
+            guard n >= 3, let p = buf.baseAddress else { return false }
+            var i = 0
+            while i + 2 < n {
+                if p[i] == 0xEE && p[i + 1] == 0x80 && p[i + 2] == 0x84 {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+
+        func allocFromUTF8(_ buf: UnsafeBufferPointer<UInt8>, pinnedExternal: Bool) throws -> JSValue {
+            let canon = matchCanonicalTypeof(buf)
+            if canon != 0 {
+                return JSValue(raw: canon)
+            }
+            if containsLoneSurrogateEscape(buf) {
+                let s = String(decoding: buf, as: UTF8.self)
+                var wtf8: [UInt8] = []
+                wtf8.reserveCapacity(buf.count)
+                let scalars = Array(s.unicodeScalars)
+                var si = 0
+                while si < scalars.count {
+                    if scalars[si].value == 0xE004 && si + 4 < scalars.count {
+                        let hexStr = String(String.UnicodeScalarView(scalars[(si + 1)...(si + 4)]))
+                        if let cp = UInt32(hexStr, radix: 16), cp <= 0xFFFF {
+                            wtf8.append(UInt8(0xE0 | (cp >> 12)))
+                            wtf8.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+                            wtf8.append(UInt8(0x80 | (cp & 0x3F)))
+                            si += 5
+                            continue
+                        }
+                    }
+                    wtf8.append(contentsOf: String(scalars[si]).utf8)
+                    si += 1
+                }
+                return try wtf8.withUnsafeBufferPointer { wbuf in
+                    try allocStringInlineLocked(bytes: wbuf, oldGen: true)
+                }
+            }
+            if pinnedExternal && buf.count > 64, let base = buf.baseAddress {
+                return try allocStringExternalPinnedOldLocked(ptr: base, len: buf.count)
+            }
+            return try allocStringInlineLocked(bytes: buf, oldGen: true)
+        }
+
+        let val: JSValue
+        switch mod.backing {
+        case .mapped(let img):
+            let span = try img.stringUTF8Span(at: index)
+            val = try allocFromUTF8(span, pinnedExternal: true)
+        case .bytecode(let bc, _):
+            var s = bc.strings[index]
+            val = try s.withUTF8 { buf in
+                try allocFromUTF8(buf, pinnedExternal: false)
+            }
+        }
+        mod.strPoolBuf[index] = val.raw
+        if index < mod.minMaterializedStr { mod.minMaterializedStr = index }
+        if index > mod.maxMaterializedStr { mod.maxMaterializedStr = index }
+        mod.materializedStringCount += 1
+        return val
+    }
+
     /// Attach a compiled C11 AOT module (`ChAotModule`) onto a loaded bytecode module.
     /// Non-null function slots run natively; `nil` slots stay interpreted (transparent mixed-mode).
     public func registerAOTModule(_ aotMod: UnsafePointer<ChAotModule>, for loaded: LoadedModule) throws {
@@ -1705,15 +2158,28 @@ public final class JSVM: GCRootVisitor {
             guard aotMod.pointee.abiVersion == CH_AOT_ABI_VERSION else {
                 throw VMError.aotMismatch("ABI version mismatch")
             }
-            guard aotMod.pointee.moduleHash == loaded.bytecode.contentHash else {
+            guard aotMod.pointee.moduleHash == loaded.contentHash else {
                 throw VMError.aotMismatch("Module content hash mismatch")
             }
-            guard Int(aotMod.pointee.numFunctions) == loaded.bytecode.functions.count else {
+            guard Int(aotMod.pointee.numFunctions) == loaded.functionCount else {
                 throw VMError.aotMismatch("Function count mismatch")
             }
             guard let fnTable = aotMod.pointee.functions else { return }
-            for i in 0..<loaded.bytecode.functions.count {
-                funcMetaPtr[Int(loaded.baseFnId) + i].aotFn = fnTable[i]
+            // AOT code and speculative fast leaves read atoms, ICs, and strPool entries directly,
+            // so materialize the module's atoms, ICs, and strings once upon AOT attachment.
+            for a in 0..<loaded.atomCount {
+                _ = resolveModuleAtomLocked(loaded, localAtomId: a)
+            }
+            for s in 0..<loaded.stringCount {
+                _ = try materializeModuleStringLocked(loaded, index: s)
+            }
+            for i in 0..<loaded.functionCount {
+                let idx = Int(loaded.baseFnId) + i
+                let nIcs = Int(funcMetaPtr[idx].numIcs)
+                if funcMetaPtr[idx].ics == nil && nIcs > 0 {
+                    funcMetaPtr[idx].ics = try loaded.allocICs(nIcs)
+                }
+                funcMetaPtr[idx].aotFn = fnTable[i]
             }
         }
     }
@@ -1724,7 +2190,10 @@ public final class JSVM: GCRootVisitor {
     @discardableResult
     public func run(_ loaded: LoadedModule) throws -> JSValue {
         try withBoundary {
-            let entryFnId = loaded.baseFnId + loaded.bytecode.entryFunctionId
+            let entryFnId = loaded.baseFnId + loaded.entryFunctionId
+            guard Int(entryFnId) < funcCount && fnToModule[Int(entryFnId)] === loaded else {
+                throw VMError.foreignValue("LoadedModule does not belong to this JSVM")
+            }
             let clVal = try allocClosure(fnId: entryFnId)
             return try call(clVal, thisVal: .object(globalObject), args: [])
         }
@@ -1733,10 +2202,13 @@ public final class JSVM: GCRootVisitor {
     @discardableResult
     public func runEval(_ loaded: LoadedModule, thisVal: JSValue, envObj: JSValue) throws -> JSValue {
         try withBoundary {
+            let entryFnId = loaded.baseFnId + loaded.entryFunctionId
+            guard Int(entryFnId) < funcCount && fnToModule[Int(entryFnId)] === loaded else {
+                throw VMError.foreignValue("LoadedModule does not belong to this JSVM")
+            }
             let mark = pushTempRoot(thisVal)
             let envIdx = pushTempRoot(envObj)
             defer { popTempRoots(to: mark) }
-            let entryFnId = loaded.baseFnId + loaded.bytecode.entryFunctionId
             let clVal = try allocClosure(fnId: entryFnId)
             return try call(clVal, thisVal: tempRoot(at: mark), args: [tempRoot(at: envIdx)])
         }
@@ -2068,6 +2540,42 @@ public final class JSVM: GCRootVisitor {
             memcpy(raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride), base, len)
         }
         return .string(ptr)
+    }
+
+    /// Allocates a 24-byte `CH_CELL_STRING_EXT` in old gen pointing directly into an immutable
+    /// pinned buffer owned for the lifetime of this VM (such as a `MappedBytecodeImage` UTF-8 blob).
+    /// Because `CH_FLAG_HOST_ARENA` is not set, minor and major GC never copy the payload bytes.
+    private func allocStringExternalPinnedOldLocked(ptr dataPtr: UnsafePointer<UInt8>, len: Int) throws -> JSValue {
+        var isAscii = true
+        if len > 0 {
+            var i = 0
+            while i + 8 <= len {
+                var w: UInt64 = 0
+                memcpy(&w, dataPtr + i, 8)
+                if (w & 0x8080_8080_8080_8080) != 0 { isAscii = false; break }
+                i += 8
+            }
+            if isAscii {
+                while i < len {
+                    if dataPtr[i] >= 0x80 { isAscii = false; break }
+                    i += 1
+                }
+            }
+        }
+        syncFromC()
+        let cellPtr = try heap.allocOld(bytes: MemoryLayout<ChStringExternalCell>.stride, roots: self)
+        syncToC()
+        let cell = heap.rawPtr(cellPtr).assumingMemoryBound(to: ChStringExternalCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_STRING_EXT),
+            flags: UInt8(CH_FLAG_OLD_GEN) | (isAscii ? UInt8(CH_FLAG_ASCII) : 0),
+            aux: 0,
+            extra: UInt32(len)
+        )
+        cell.pointee.hash = 0
+        cell.pointee.arenaId = 0
+        cell.pointee.ptr = dataPtr
+        return .string(cellPtr)
     }
 
     /// Zero-copy borrowed ASCII string into the nursery (`HostArena`, copy-on-promotion on minor GC).
@@ -3209,8 +3717,8 @@ public final class JSVM: GCRootVisitor {
         if fnId < fnToModule.count {
             let mod = fnToModule[fnId]
             let localId = fnId - Int(mod.baseFnId)
-            if localId >= 0 && localId < mod.bytecode.functions.count {
-                return mod.bytecode.functions[localId].generatorKind
+            if localId >= 0 && localId < mod.functionCount {
+                return mod.functionGeneratorKind(localId: localId)
             }
         }
         return 0
@@ -3239,9 +3747,8 @@ public final class JSVM: GCRootVisitor {
         if fnId < fnToModule.count {
             let mod = fnToModule[fnId]
             let localId = fnId - Int(mod.baseFnId)
-            if localId >= 0 && localId < mod.bytecode.functions.count {
-                let fn = mod.bytecode.functions[localId]
-                return fn.isStrict || fn.hasNonSimpleParams
+            if localId >= 0 && localId < mod.functionCount {
+                return mod.functionIsUnmappedArguments(localId: localId)
             }
         }
         return false
@@ -3633,8 +4140,8 @@ public final class JSVM: GCRootVisitor {
         if fnId < fnToModule.count {
             let mod = fnToModule[fnId]
             let localId = fnId - Int(mod.baseFnId)
-            if localId >= 0 && localId < mod.bytecode.functions.count {
-                let rawName = mod.bytecode.functions[localId].name
+            if localId >= 0 && localId < mod.functionCount {
+                let rawName = mod.functionName(localId: localId)
                 return rawName == "<anonymous>" ? "" : rawName
             }
         }
@@ -3645,8 +4152,8 @@ public final class JSVM: GCRootVisitor {
         if fnId < fnToModule.count {
             let mod = fnToModule[fnId]
             let localId = fnId - Int(mod.baseFnId)
-            if localId >= 0 && localId < mod.bytecode.functions.count {
-                return Int(mod.bytecode.functions[localId].formalLength)
+            if localId >= 0 && localId < mod.functionCount {
+                return mod.functionFormalLength(localId: localId)
             }
         }
         return fnId < funcCount ? Int(funcMetaPtr[fnId].numParams) : 0
@@ -3671,8 +4178,8 @@ public final class JSVM: GCRootVisitor {
         if fnId < fnToModule.count {
             let mod = fnToModule[fnId]
             let localId = fnId - Int(mod.baseFnId)
-            if localId >= 0 && localId < mod.bytecode.functions.count {
-                let rawName = mod.bytecode.functions[localId].name
+            if localId >= 0 && localId < mod.functionCount {
+                let rawName = mod.functionName(localId: localId)
                 fnName = rawName == "<anonymous>" ? "" : rawName
             }
         }
@@ -3764,8 +4271,8 @@ public final class JSVM: GCRootVisitor {
                     let mod = fnToModule[fnId]
                     url = mod.sourceURL
                     let localId = fnId - Int(mod.baseFnId)
-                    if localId >= 0 && localId < mod.bytecode.functions.count {
-                        let raw = mod.bytecode.functions[localId].name
+                    if localId >= 0 && localId < mod.functionCount {
+                        let raw = mod.functionName(localId: localId)
                         if !raw.isEmpty { fnName = raw }
                     }
                 }
@@ -4688,8 +5195,8 @@ public final class JSVM: GCRootVisitor {
                         if fnId < fnToModule.count {
                             let mod = fnToModule[fnId]
                             let localId = fnId - Int(mod.baseFnId)
-                            if localId >= 0 && localId < mod.bytecode.functions.count {
-                                let rawName = mod.bytecode.functions[localId].name
+                            if localId >= 0 && localId < mod.functionCount {
+                                let rawName = mod.functionName(localId: localId)
                                 return try allocString(rawName == "<anonymous>" ? "" : rawName)
                             }
                         }
@@ -6096,8 +6603,8 @@ public final class JSVM: GCRootVisitor {
                 if fnId < fnToModule.count {
                     let mod = fnToModule[fnId]
                     let localId = fnId - Int(mod.baseFnId)
-                    if localId >= 0 && localId < mod.bytecode.functions.count {
-                        let rawName = mod.bytecode.functions[localId].name
+                    if localId >= 0 && localId < mod.functionCount {
+                        let rawName = mod.functionName(localId: localId)
                         nameStr = (rawName == "<anonymous>") ? "" : rawName
                     }
                 }

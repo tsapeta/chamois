@@ -30,12 +30,20 @@ public struct JSVMConfiguration: Sendable, Equatable {
     /// Defaults to `false` for zero hot-path overhead.
     public var validateForeignValues: Bool
 
+    /// When `true`, skips the full-file `.chbc` v2 checksum scan on `MappedBytecodeImage` loads
+    /// (still verifies magic, version, opcode count, header checksum, section bounds, and lazily
+    /// verifies every executed function on first run). Intended for code-signed app bundles so
+    /// untouched bytecode pages never fault in from flash at startup. Defaults to `false`.
+    public var skipBytecodeChecksum: Bool
+
     public init(
         threadSafety: VMThreadSafetyMode = .unchecked,
-        validateForeignValues: Bool = false
+        validateForeignValues: Bool = false,
+        skipBytecodeChecksum: Bool = false
     ) {
         self.threadSafety = threadSafety
         self.validateForeignValues = validateForeignValues
+        self.skipBytecodeChecksum = skipBytecodeChecksum
     }
 }
 

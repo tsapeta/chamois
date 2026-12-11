@@ -857,7 +857,7 @@ enum FastLeaf {
                 let tag = b == 1 ? "CH_ETAG_NULL" : (b == 2 ? "CH_ETAG_FALSE" : (b == 3 ? "CH_ETAG_TRUE" : (b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
                 out += "    r\(a) = \(tag);\n"
             case UInt32(CH_OP_LOAD_STR.rawValue):
-                out += "    if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings, 0)) \(bail)\n"
+                out += "    if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings || fm->strPool[\(ins.bx)] == 0u, 0)) \(bail)\n"
                 out += "    r\(a) = fm->strPool[\(ins.bx)];\n"
             case UInt32(CH_OP_TYPEOF.rawValue):
                 out += "    r\(a) = ch_typeof_fast(vm, cage, r\(b));\n"
@@ -1047,7 +1047,7 @@ enum FastLeaf {
                 let tag = b == 1 ? "CH_ETAG_NULL" : (b == 2 ? "CH_ETAG_FALSE" : (b == 3 ? "CH_ETAG_TRUE" : (b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
                 out += "    r\(a) = \(tag);\n"
             case UInt32(CH_OP_LOAD_STR.rawValue):
-                out += "    if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings, 0)) return 0;\n"
+                out += "    if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings || fm->strPool[\(ins.bx)] == 0u, 0)) return 0;\n"
                 out += "    r\(a) = fm->strPool[\(ins.bx)];\n"
             case UInt32(CH_OP_TYPEOF.rawValue):
                 out += "    r\(a) = ch_typeof_fast(vm, cage, r\(b));\n"

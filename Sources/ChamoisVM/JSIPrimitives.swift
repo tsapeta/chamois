@@ -3251,8 +3251,8 @@ extension JSVM {
                                 if fnId < fnToModule.count {
                                     let mod = fnToModule[fnId]
                                     let localId = fnId - Int(mod.baseFnId)
-                                    if localId >= 0 && localId < mod.bytecode.functions.count {
-                                        let fnName = mod.bytecode.functions[localId].name
+                                    if localId >= 0 && localId < mod.functionCount {
+                                        let fnName = mod.functionName(localId: localId)
                                         if !fnName.isEmpty && fnName != "<anonymous>" { return fnName }
                                     }
                                 }

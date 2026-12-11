@@ -985,6 +985,10 @@ typedef struct {
      * an object: a ReferenceError when `this` was never bound (CH_ETAG_EMPTY), else a TypeError.
      * Returns CH_DISPATCH_THROW. */
     int32_t (*derivedCtorReturn)(ChVmState *vm, uint64_t retVal);
+    /* Prepares a function on its first execution: lazily verifies its bytecode, interns its local
+     * atoms, allocates its ChPic4 inline caches, copies and fuses its bytecode into a writable code
+     * slab, and installs vm->funcs[fnId].code and vm->funcs[fnId].ics. */
+    int32_t (*prepareFunc)(ChVmState *vm, uint32_t fnId);
 } ChSlowOps;
 
 /* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
@@ -1256,6 +1260,17 @@ void chamois_interp_fuse(uint32_t *code, uint32_t codeLen, uint32_t doneAtom, ui
  * back and fuses the code with the atom ids that follow the module's atom map (ChFuncMeta.atomMap
  * has atomMapCount + 2 entries: the last two are the doneAtom and valueAtom of chamois_interp_fuse). */
 void chamois_interp_fuse_on_entry(uint32_t *code, uint32_t codeLen);
+
+/* Shared 1-word sentinel bytecode pointer for functions that have not been prepared yet.
+ * Executing pc 0 dispatches directly to L_x_fuse_entry, which invokes vm->ops.prepareFunc to
+ * lazily verify, intern atoms, allocate ChPic4 ICs, and fuse code on first run. */
+const uint32_t *chamois_interp_prep_stub_ptr(void);
+
+/* Shared 1-word sentinel bytecode pointer (CH_OP_RET of reg 0) for degenerate zero-length functions. */
+const uint32_t *chamois_interp_empty_code_ptr(void);
+
+/* Fast 4-way unrolled non-cryptographic checksum for .chbc v2 files (strict-aliasing clean). */
+uint64_t chamois_chbc_checksum(const uint8_t *bytes, size_t len);
 
 /* Direct host -> JS call for embedders such as the JSI adapter. It runs the same steps as
  * JSVM.callLocked for a plain closure in the active realm, without the C -> Swift -> C round trip.

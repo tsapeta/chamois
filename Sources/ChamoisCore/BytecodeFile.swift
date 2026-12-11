@@ -1,7 +1,8 @@
 import CChamoisABI
+import Darwin
 import Foundation
 
-/// Errors from `BytecodeModule(serialized:)`.
+/// Errors from `BytecodeModule(serialized:)` and `MappedBytecodeImage`.
 public enum BytecodeFileError: Error, Equatable, CustomStringConvertible {
     case notBytecode
     case unsupportedVersion(UInt32)
@@ -9,6 +10,7 @@ public enum BytecodeFileError: Error, Equatable, CustomStringConvertible {
     case truncated
     case invalid(String)
     case checksumMismatch
+    case ioError(String)
 
     public var description: String {
         switch self {
@@ -18,111 +20,768 @@ public enum BytecodeFileError: Error, Equatable, CustomStringConvertible {
         case .truncated: return "The bytecode file is truncated"
         case .invalid(let what): return "The bytecode file is not valid: \(what)"
         case .checksumMismatch: return "The bytecode file is damaged (checksum mismatch)"
+        case .ioError(let msg): return "Cannot map bytecode file: \(msg)"
         }
     }
 }
 
-/// The `.chbc` file: a compiled `BytecodeModule` that a VM can load without the parser and the
-/// compiler. A build step makes it from the JavaScript bundle (`chamoisc`), and the JSI runtime
-/// loads it when the script buffer starts with `fileMagic`.
+/// Zero-copy read-only view over an 8-byte-aligned `.chbc` v2 bytecode image backed by `mmap(2)`,
+/// an externally pinned buffer (such as a React Native `jsi::Buffer`), or an aligned heap copy.
 ///
-/// All integers are little-endian. Strings are a `u32` byte count and UTF-8 bytes.
+/// The VM reads constants directly from `constSectionPtr` with zero copying, populates `ChFuncMeta`
+/// in one tight linear scan of `funcTablePtr`, and lazily verifies, interns atoms, allocates ICs,
+/// and fuses bytecode only for functions that actually execute. Cold `sourceText` lives at the tail
+/// of the UTF-8 blob so unused pages never fault in during startup.
+public final class MappedBytecodeImage: @unchecked Sendable {
+    public static let headerSize = 128
+    public static let funcDescSize = 48
+    public static let strEntrySize = 8
+
+    public struct FunctionFlags: OptionSet, Sendable {
+        public let rawValue: UInt8
+        public init(rawValue: UInt8) { self.rawValue = rawValue }
+        public static let isStrict = FunctionFlags(rawValue: 1 << 0)
+        public static let isClassConstructor = FunctionFlags(rawValue: 1 << 1)
+        public static let isDerivedConstructor = FunctionFlags(rawValue: 1 << 2)
+        public static let isTopLevel = FunctionFlags(rawValue: 1 << 3)
+        public static let isNonConstructor = FunctionFlags(rawValue: 1 << 4)
+        public static let hasNonSimpleParams = FunctionFlags(rawValue: 1 << 5)
+        public static let hasSourceText = FunctionFlags(rawValue: 1 << 6)
+    }
+
+    public struct FuncDesc: Sendable {
+        public let codeWordOffset: UInt32
+        public let codeLen: UInt32
+        public let constOffset: UInt32
+        public let constLen: UInt32
+        public let nameOff: UInt32
+        public let nameLen: UInt32
+        public let sourceOff: UInt32
+        public let sourceLen: UInt32
+        public let closureBase: UInt32
+        public let numRegs: UInt16
+        public let numParams: UInt16
+        public let formalLength: UInt16
+        public let numUpvalues: UInt16
+        public let numICs: UInt16
+        public let flags: FunctionFlags
+        public let generatorKind: UInt8
+    }
+
+    public let byteCount: Int
+    public let contentHash: UInt64
+    public let entryFunctionId: UInt32
+    public let functionCount: Int
+    public let stringCount: Int
+    public let atomCount: Int
+    public let doneLocalAtom: UInt32
+    public let valueLocalAtom: UInt32
+    public let totalCodeWords: Int
+    public let totalConsts: Int
+    public let utf8BlobSize: Int
+
+    private let basePtr: UnsafePointer<UInt8>
+    private let funcTablePtr: UnsafeRawPointer
+    public let codeSectionPtr: UnsafePointer<UInt32>
+    public let constSectionPtr: UnsafePointer<Double>
+    private let stringTablePtr: UnsafeRawPointer
+    private let atomTablePtr: UnsafeRawPointer
+    private let utf8BlobPtr: UnsafePointer<UInt8>
+    private let cleanup: (() -> Void)?
+
+    /// Maps a `.chbc` v2 file read-only via `mmap(PROT_READ, MAP_PRIVATE)`.
+    /// The file descriptor is closed immediately after mapping; `deinit` calls `munmap`.
+    public convenience init(contentsOfFile path: String, verifyChecksum: Bool = true) throws {
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else {
+            throw BytecodeFileError.ioError("open(\(path)) failed: \(String(cString: strerror(errno)))")
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let err = errno
+            close(fd)
+            throw BytecodeFileError.ioError("fstat(\(path)) failed: \(String(cString: strerror(err)))")
+        }
+        let size = Int(st.st_size)
+        guard size >= Self.headerSize + 8 else {
+            close(fd)
+            throw BytecodeFileError.truncated
+        }
+        let mapped = mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0)
+        let mapErr = errno
+        close(fd)
+        guard mapped != MAP_FAILED, let mapped else {
+            throw BytecodeFileError.ioError("mmap(\(path)) failed: \(String(cString: strerror(mapErr)))")
+        }
+        let rawBase = UnsafePointer(mapped.assumingMemoryBound(to: UInt8.self))
+        try self.init(
+            validatedBase: rawBase,
+            count: size,
+            verifyChecksum: verifyChecksum,
+            cleanup: { _ = munmap(mapped, size) }
+        )
+    }
+
+    /// Creates a zero-copy image backed by an externally pinned buffer (for example a React Native
+    /// `std::shared_ptr<const facebook::jsi::Buffer>`). Takes ownership of `release` and guarantees
+    /// `release` is invoked exactly once (immediately on error or if an unaligned buffer must be
+    /// copied to an 8-byte-aligned allocation, otherwise in `deinit`).
+    public convenience init(
+        pinnedBase: UnsafePointer<UInt8>,
+        count: Int,
+        verifyChecksum: Bool = true,
+        release: (() -> Void)? = nil
+    ) throws {
+        if (UInt(bitPattern: pinnedBase) & 7) == 0 {
+            try self.init(validatedBase: pinnedBase, count: count, verifyChecksum: verifyChecksum, cleanup: release)
+        } else {
+            defer { release?() }
+            guard count >= Self.headerSize + 8 else { throw BytecodeFileError.truncated }
+            let aligned = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: 16)
+            memcpy(aligned, pinnedBase, count)
+            let rawBase = UnsafePointer(aligned.assumingMemoryBound(to: UInt8.self))
+            try self.init(
+                validatedBase: rawBase,
+                count: count,
+                verifyChecksum: verifyChecksum,
+                cleanup: { aligned.deallocate() }
+            )
+        }
+    }
+
+    /// Copies a `.chbc` v2 buffer into a 16-byte-aligned allocation and validates its header.
+    public convenience init(copying bytes: UnsafeRawBufferPointer, verifyChecksum: Bool = true) throws {
+        guard bytes.count >= Self.headerSize + 8, let src = bytes.baseAddress else {
+            throw BytecodeFileError.truncated
+        }
+        let aligned = UnsafeMutableRawPointer.allocate(byteCount: bytes.count, alignment: 16)
+        memcpy(aligned, src, bytes.count)
+        let rawBase = UnsafePointer(aligned.assumingMemoryBound(to: UInt8.self))
+        try self.init(
+            validatedBase: rawBase,
+            count: bytes.count,
+            verifyChecksum: verifyChecksum,
+            cleanup: { aligned.deallocate() }
+        )
+    }
+
+    private init(
+        validatedBase base: UnsafePointer<UInt8>,
+        count: Int,
+        verifyChecksum: Bool,
+        cleanup: (() -> Void)?
+    ) throws {
+        var committed = false
+        defer {
+            if !committed { cleanup?() }
+        }
+
+        let rawBuf = UnsafeRawBufferPointer(start: base, count: count)
+        guard BytecodeModule.isSerialized(rawBuf) else { throw BytecodeFileError.notBytecode }
+        guard count >= Self.headerSize + 8 else { throw BytecodeFileError.truncated }
+        guard (UInt(bitPattern: base) & 7) == 0 else {
+            throw BytecodeFileError.invalid("base address is not 8-byte aligned")
+        }
+
+        @inline(__always)
+        func loadU32(_ off: Int) -> UInt32 {
+            UInt32(littleEndian: rawBuf.load(fromByteOffset: off, as: UInt32.self))
+        }
+        @inline(__always)
+        func loadU64(_ off: Int) -> UInt64 {
+            UInt64(littleEndian: rawBuf.load(fromByteOffset: off, as: UInt64.self))
+        }
+
+        let version = loadU32(8)
+        guard version == BytecodeModule.fileVersion else {
+            throw BytecodeFileError.unsupportedVersion(version)
+        }
+        guard loadU32(12) == UInt32(CH_OP_COUNT.rawValue) else {
+            throw BytecodeFileError.instructionSetMismatch
+        }
+        let storedHeaderChecksum = loadU64(120)
+        let actualHeaderChecksum = chamois_chbc_checksum(base, 120)
+        guard storedHeaderChecksum == actualHeaderChecksum else {
+            throw BytecodeFileError.checksumMismatch
+        }
+
+        let payloadEnd = UInt64(count - 8)
+        if verifyChecksum {
+            let storedFileChecksum = loadU64(count - 8)
+            let actualFileChecksum = chamois_chbc_checksum(base, count - 8)
+            guard storedFileChecksum == actualFileChecksum else {
+                throw BytecodeFileError.checksumMismatch
+            }
+        }
+
+        let contentHash = loadU64(16)
+        let entryFunctionId = loadU32(24)
+        let fnCount = Int(loadU32(28))
+        let strCount = Int(loadU32(32))
+        let atCount = Int(loadU32(36))
+        let doneAtom = loadU32(40)
+        let valueAtom = loadU32(44)
+
+        let funcTableOff = loadU64(48)
+        let codeSecOff = loadU64(56)
+        let totalCodeWordsU64 = loadU64(64)
+        let constSecOff = loadU64(72)
+        let totalConstsU64 = loadU64(80)
+        let strTableOff = loadU64(88)
+        let atomTableOff = loadU64(96)
+        let utf8Off = loadU64(104)
+        let utf8SizeU64 = loadU64(112)
+
+        func validateSection(_ name: String, offset: UInt64, byteLen: UInt64) throws {
+            guard (offset & 7) == 0 else {
+                throw BytecodeFileError.invalid("\(name) offset \(offset) is not 8-byte aligned")
+            }
+            guard offset >= UInt64(Self.headerSize) else {
+                throw BytecodeFileError.invalid("\(name) overlaps header")
+            }
+            let (end, overflow) = offset.addingReportingOverflow(byteLen)
+            guard !overflow && end <= payloadEnd else {
+                throw BytecodeFileError.truncated
+            }
+        }
+
+        let (funcBytes, fOv) = UInt64(fnCount).multipliedReportingOverflow(by: UInt64(Self.funcDescSize))
+        guard !fOv else { throw BytecodeFileError.truncated }
+        try validateSection("funcTable", offset: funcTableOff, byteLen: funcBytes)
+
+        let (strBytes, sOv) = UInt64(strCount).multipliedReportingOverflow(by: UInt64(Self.strEntrySize))
+        guard !sOv else { throw BytecodeFileError.truncated }
+        try validateSection("stringTable", offset: strTableOff, byteLen: strBytes)
+
+        let (atomBytes, aOv) = UInt64(atCount).multipliedReportingOverflow(by: UInt64(Self.strEntrySize))
+        guard !aOv else { throw BytecodeFileError.truncated }
+        try validateSection("atomTable", offset: atomTableOff, byteLen: atomBytes)
+
+        let (constBytes, kOv) = totalConstsU64.multipliedReportingOverflow(by: 8)
+        guard !kOv else { throw BytecodeFileError.truncated }
+        try validateSection("constSection", offset: constSecOff, byteLen: constBytes)
+
+        let (codeBytes, cOv) = totalCodeWordsU64.multipliedReportingOverflow(by: 4)
+        guard !cOv else { throw BytecodeFileError.truncated }
+        try validateSection("codeSection", offset: codeSecOff, byteLen: codeBytes)
+
+        try validateSection("utf8Blob", offset: utf8Off, byteLen: utf8SizeU64)
+
+        guard utf8SizeU64 <= UInt64(UInt32.max) else {
+            throw BytecodeFileError.invalid("UTF-8 blob exceeds 4 GiB")
+        }
+        guard fnCount == 0 || Int(entryFunctionId) < fnCount else {
+            throw BytecodeFileError.invalid("entry function \(entryFunctionId)")
+        }
+        guard doneAtom == UInt32.max || Int(doneAtom) < atCount else {
+            throw BytecodeFileError.invalid("doneLocalAtom \(doneAtom)")
+        }
+        guard valueAtom == UInt32.max || Int(valueAtom) < atCount else {
+            throw BytecodeFileError.invalid("valueLocalAtom \(valueAtom)")
+        }
+
+        let rawBasePtr = UnsafeRawPointer(base)
+        self.byteCount = count
+        self.contentHash = contentHash
+        self.entryFunctionId = entryFunctionId
+        self.functionCount = fnCount
+        self.stringCount = strCount
+        self.atomCount = atCount
+        self.doneLocalAtom = doneAtom
+        self.valueLocalAtom = valueAtom
+        self.totalCodeWords = Int(totalCodeWordsU64)
+        self.totalConsts = Int(totalConstsU64)
+        self.utf8BlobSize = Int(utf8SizeU64)
+        self.basePtr = base
+        self.funcTablePtr = rawBasePtr.advanced(by: Int(funcTableOff))
+        self.codeSectionPtr = rawBasePtr.advanced(by: Int(codeSecOff)).assumingMemoryBound(to: UInt32.self)
+        self.constSectionPtr = rawBasePtr.advanced(by: Int(constSecOff)).assumingMemoryBound(to: Double.self)
+        self.stringTablePtr = rawBasePtr.advanced(by: Int(strTableOff))
+        self.atomTablePtr = rawBasePtr.advanced(by: Int(atomTableOff))
+        self.utf8BlobPtr = base.advanced(by: Int(utf8Off))
+        self.cleanup = cleanup
+        committed = true
+    }
+
+    deinit {
+        cleanup?()
+    }
+
+    /// Reads the 48-byte function descriptor at `localId` in O(1) without allocations.
+    @inline(__always)
+    public func funcDesc(at localId: Int) -> FuncDesc {
+        precondition(localId >= 0 && localId < functionCount)
+        let p = funcTablePtr.advanced(by: localId * Self.funcDescSize)
+        return FuncDesc(
+            codeWordOffset: UInt32(littleEndian: p.load(fromByteOffset: 0, as: UInt32.self)),
+            codeLen: UInt32(littleEndian: p.load(fromByteOffset: 4, as: UInt32.self)),
+            constOffset: UInt32(littleEndian: p.load(fromByteOffset: 8, as: UInt32.self)),
+            constLen: UInt32(littleEndian: p.load(fromByteOffset: 12, as: UInt32.self)),
+            nameOff: UInt32(littleEndian: p.load(fromByteOffset: 16, as: UInt32.self)),
+            nameLen: UInt32(littleEndian: p.load(fromByteOffset: 20, as: UInt32.self)),
+            sourceOff: UInt32(littleEndian: p.load(fromByteOffset: 24, as: UInt32.self)),
+            sourceLen: UInt32(littleEndian: p.load(fromByteOffset: 28, as: UInt32.self)),
+            closureBase: UInt32(littleEndian: p.load(fromByteOffset: 32, as: UInt32.self)),
+            numRegs: UInt16(littleEndian: p.load(fromByteOffset: 36, as: UInt16.self)),
+            numParams: UInt16(littleEndian: p.load(fromByteOffset: 38, as: UInt16.self)),
+            formalLength: UInt16(littleEndian: p.load(fromByteOffset: 40, as: UInt16.self)),
+            numUpvalues: UInt16(littleEndian: p.load(fromByteOffset: 42, as: UInt16.self)),
+            numICs: UInt16(littleEndian: p.load(fromByteOffset: 44, as: UInt16.self)),
+            flags: FunctionFlags(rawValue: p.load(fromByteOffset: 46, as: UInt8.self)),
+            generatorKind: p.load(fromByteOffset: 47, as: UInt8.self)
+        )
+    }
+
+    /// Validates that all section slice ranges inside `desc` lie within this image.
+    @inline(__always)
+    public func validateDescBounds(_ desc: FuncDesc) throws {
+        let codeEnd = UInt64(desc.codeWordOffset) + UInt64(desc.codeLen)
+        guard codeEnd <= UInt64(totalCodeWords) else {
+            throw BytecodeFileError.truncated
+        }
+        let constEnd = UInt64(desc.constOffset) + UInt64(desc.constLen)
+        guard constEnd <= UInt64(totalConsts) else {
+            throw BytecodeFileError.truncated
+        }
+        let nameEnd = UInt64(desc.nameOff) + UInt64(desc.nameLen)
+        guard nameEnd <= UInt64(utf8BlobSize) else {
+            throw BytecodeFileError.truncated
+        }
+        if desc.flags.contains(.hasSourceText) {
+            let srcEnd = UInt64(desc.sourceOff) + UInt64(desc.sourceLen)
+            guard srcEnd <= UInt64(utf8BlobSize) else {
+                throw BytecodeFileError.truncated
+            }
+        }
+    }
+
+    @inline(__always)
+    public func codePointer(for desc: FuncDesc) -> UnsafePointer<UInt32> {
+        codeSectionPtr.advanced(by: Int(desc.codeWordOffset))
+    }
+
+    @inline(__always)
+    public func constPointer(for desc: FuncDesc) -> UnsafePointer<Double> {
+        constSectionPtr.advanced(by: Int(desc.constOffset))
+    }
+
+    @inline(__always)
+    public func stringUTF8Span(at index: Int) throws -> UnsafeBufferPointer<UInt8> {
+        guard index >= 0 && index < stringCount else {
+            throw BytecodeFileError.invalid("string index \(index)")
+        }
+        let p = stringTablePtr.advanced(by: index * Self.strEntrySize)
+        let off = UInt32(littleEndian: p.load(fromByteOffset: 0, as: UInt32.self))
+        let len = UInt32(littleEndian: p.load(fromByteOffset: 4, as: UInt32.self))
+        guard UInt64(off) + UInt64(len) <= UInt64(utf8BlobSize) else {
+            throw BytecodeFileError.truncated
+        }
+        return UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(off)), count: Int(len))
+    }
+
+    @inline(__always)
+    public func atomUTF8Span(at index: Int) throws -> UnsafeBufferPointer<UInt8> {
+        guard index >= 0 && index < atomCount else {
+            throw BytecodeFileError.invalid("atom index \(index)")
+        }
+        let p = atomTablePtr.advanced(by: index * Self.strEntrySize)
+        let off = UInt32(littleEndian: p.load(fromByteOffset: 0, as: UInt32.self))
+        let len = UInt32(littleEndian: p.load(fromByteOffset: 4, as: UInt32.self))
+        guard UInt64(off) + UInt64(len) <= UInt64(utf8BlobSize) else {
+            throw BytecodeFileError.truncated
+        }
+        return UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(off)), count: Int(len))
+    }
+
+    public func functionName(at localId: Int) -> String {
+        guard localId >= 0 && localId < functionCount else { return "" }
+        let d = funcDesc(at: localId)
+        guard d.nameLen > 0, UInt64(d.nameOff) + UInt64(d.nameLen) <= UInt64(utf8BlobSize) else {
+            return ""
+        }
+        let span = UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(d.nameOff)), count: Int(d.nameLen))
+        return String(decoding: span, as: UTF8.self)
+    }
+
+    public func functionSourceText(at localId: Int) -> String? {
+        guard localId >= 0 && localId < functionCount else { return nil }
+        let d = funcDesc(at: localId)
+        guard d.flags.contains(.hasSourceText) else { return nil }
+        guard UInt64(d.sourceOff) + UInt64(d.sourceLen) <= UInt64(utf8BlobSize) else { return nil }
+        if d.sourceLen == 0 { return "" }
+        let span = UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(d.sourceOff)), count: Int(d.sourceLen))
+        return String(decoding: span, as: UTF8.self)
+    }
+
+    public func functionFormalLength(at localId: Int) -> UInt16 {
+        guard localId >= 0 && localId < functionCount else { return 0 }
+        return funcDesc(at: localId).formalLength
+    }
+
+    public func functionGeneratorKind(at localId: Int) -> UInt8 {
+        guard localId >= 0 && localId < functionCount else { return 0 }
+        return funcDesc(at: localId).generatorKind
+    }
+
+    public func functionIsUnmappedArguments(at localId: Int) -> Bool {
+        guard localId >= 0 && localId < functionCount else { return false }
+        let flags = funcDesc(at: localId).flags
+        return flags.contains(.isStrict) || flags.contains(.hasNonSimpleParams)
+    }
+
+    /// Materializes a full `BytecodeModule` value from this mapped image (for tests and AOT).
+    public func materializeBytecodeModule(verify: Bool = true) throws -> BytecodeModule {
+        var strings: [String] = []
+        strings.reserveCapacity(stringCount)
+        for i in 0..<stringCount {
+            strings.append(String(decoding: try stringUTF8Span(at: i), as: UTF8.self))
+        }
+        var atoms: [String] = []
+        atoms.reserveCapacity(atomCount)
+        for i in 0..<atomCount {
+            atoms.append(String(decoding: try atomUTF8Span(at: i), as: UTF8.self))
+        }
+        var functions: [FunctionBytecode] = []
+        functions.reserveCapacity(functionCount)
+        for i in 0..<functionCount {
+            let d = funcDesc(at: i)
+            try validateDescBounds(d)
+            let codeCount = Int(d.codeLen)
+            let code = [UInt32](unsafeUninitializedCapacity: codeCount) { buf, initialized in
+                if codeCount > 0 {
+                    let src = codePointer(for: d)
+                    for j in 0..<codeCount {
+                        buf[j] = UInt32(littleEndian: src[j])
+                    }
+                }
+                initialized = codeCount
+            }
+            let constCount = Int(d.constLen)
+            let consts = [Double](unsafeUninitializedCapacity: constCount) { buf, initialized in
+                if constCount > 0 {
+                    let src = UnsafeRawPointer(constPointer(for: d))
+                    for j in 0..<constCount {
+                        let bits = UInt64(littleEndian: src.load(fromByteOffset: j * 8, as: UInt64.self))
+                        buf[j] = Double(bitPattern: bits)
+                    }
+                }
+                initialized = constCount
+            }
+            let nameSpan = UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(d.nameOff)), count: Int(d.nameLen))
+            let name = d.nameLen > 0 ? String(decoding: nameSpan, as: UTF8.self) : ""
+            let sourceText: String?
+            if d.flags.contains(.hasSourceText) {
+                if d.sourceLen == 0 {
+                    sourceText = ""
+                } else {
+                    let sSpan = UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(d.sourceOff)), count: Int(d.sourceLen))
+                    sourceText = String(decoding: sSpan, as: UTF8.self)
+                }
+            } else {
+                sourceText = nil
+            }
+            functions.append(FunctionBytecode(
+                name: name,
+                numRegs: d.numRegs,
+                numParams: d.numParams,
+                formalLength: d.formalLength,
+                isStrict: d.flags.contains(.isStrict),
+                isClassConstructor: d.flags.contains(.isClassConstructor),
+                isDerivedConstructor: d.flags.contains(.isDerivedConstructor),
+                isTopLevel: d.flags.contains(.isTopLevel),
+                isNonConstructor: d.flags.contains(.isNonConstructor),
+                hasNonSimpleParams: d.flags.contains(.hasNonSimpleParams),
+                generatorKind: d.generatorKind,
+                numUpvalues: d.numUpvalues,
+                numICs: d.numICs,
+                code: code,
+                consts: consts,
+                sourceText: sourceText
+            ).withClosureBase(d.closureBase))
+        }
+        let mod = BytecodeModule(
+            functions: functions,
+            strings: strings,
+            atoms: atoms,
+            entryFunctionId: entryFunctionId,
+            contentHash: contentHash
+        )
+        if verify {
+            for id in 0..<functions.count {
+                try mod.verifyFunction(id: id)
+            }
+        }
+        return mod
+    }
+}
+
+/// The `.chbc` file: a compiled `BytecodeModule` that a VM can execute directly from `mmap(2)` or
+/// a pinned `jsi::Buffer` without the parser, compiler, or upfront bytecode decoding.
 ///
-///     magic          8 bytes   fileMagic
-///     version        u32       fileVersion
-///     opcodes        u32       CH_OP_COUNT, so that a file for another instruction set fails
-///     contentHash    u64       BytecodeModule.contentHash
-///     entryFunction  u32
-///     strings        u32 count, then the strings
-///     atoms          u32 count, then the strings
-///     functions      u32 count, then for each function:
-///       name           string
-///       numRegs, numParams, formalLength, numUpvalues, numICs: u16 each
-///       flags          u16 (FunctionFlags)
-///       generatorKind  u8, then one zero byte
-///       closureBase    u32
-///       code           u32 count, then the instruction words
-///       consts         u32 count, then the IEEE-754 bit patterns (u64)
-///       sourceText     string, only when the flags have hasSourceText
-///     checksum       u64       BytecodeModule.fileChecksum of all the bytes before it
+/// Version 2 binary layout (all integers little-endian, every section 8-byte aligned):
+///
+///   Header (128 bytes):
+///     0   8B   magic ("CHBC\0\r\n\x1A")
+///     8   u32  version (= 2)
+///     12  u32  opCount (CH_OP_COUNT)
+///     16  u64  contentHash
+///     24  u32  entryFunctionId
+///     28  u32  functionCount
+///     32  u32  stringCount
+///     36  u32  atomCount
+///     40  u32  doneLocalAtom (UINT32_MAX if absent)
+///     44  u32  valueLocalAtom (UINT32_MAX if absent)
+///     48  u64  funcTableOffset      (functionCount * 48 bytes)
+///     56  u64  codeSectionOffset    (totalCodeWords * 4 bytes, padded to 8)
+///     64  u64  totalCodeWords
+///     72  u64  constSectionOffset   (totalConsts * 8 bytes)
+///     80  u64  totalConsts
+///     88  u64  stringTableOffset    (stringCount * 8 bytes: u32 off, u32 len)
+///     96  u64  atomTableOffset      (atomCount * 8 bytes: u32 off, u32 len)
+///     104 u64  utf8BlobOffset       (utf8BlobSize bytes, padded to 8; cold sourceText at tail)
+///     112 u64  utf8BlobSize
+///     120 u64  headerChecksum       (chamois_chbc_checksum over bytes 0..<120)
+///
+///   Sections (each 8-byte aligned):
+///     FuncTable, StringTable, AtomTable, ConstSection, CodeSection, Utf8Blob
+///
+///   Trailer (8 bytes):
+///     fileChecksum (chamois_chbc_checksum over all preceding bytes)
 extension BytecodeModule {
     public static let fileMagic: [UInt8] = [0x43, 0x48, 0x42, 0x43, 0x00, 0x0D, 0x0A, 0x1A]  // "CHBC\0\r\n\x1A"
-    public static let fileVersion: UInt32 = 1
+    public static let fileVersion: UInt32 = 2
+    public static let fileVersionV1: UInt32 = 1
 
-    private struct FunctionFlags: OptionSet {
+    private struct FunctionFlagsV1: OptionSet {
         let rawValue: UInt16
-        static let isStrict = FunctionFlags(rawValue: 1 << 0)
-        static let isClassConstructor = FunctionFlags(rawValue: 1 << 1)
-        static let isDerivedConstructor = FunctionFlags(rawValue: 1 << 2)
-        static let isTopLevel = FunctionFlags(rawValue: 1 << 3)
-        static let isNonConstructor = FunctionFlags(rawValue: 1 << 4)
-        static let hasNonSimpleParams = FunctionFlags(rawValue: 1 << 5)
-        static let hasSourceText = FunctionFlags(rawValue: 1 << 6)
+        static let isStrict = FunctionFlagsV1(rawValue: 1 << 0)
+        static let isClassConstructor = FunctionFlagsV1(rawValue: 1 << 1)
+        static let isDerivedConstructor = FunctionFlagsV1(rawValue: 1 << 2)
+        static let isTopLevel = FunctionFlagsV1(rawValue: 1 << 3)
+        static let isNonConstructor = FunctionFlagsV1(rawValue: 1 << 4)
+        static let hasNonSimpleParams = FunctionFlagsV1(rawValue: 1 << 5)
+        static let hasSourceText = FunctionFlagsV1(rawValue: 1 << 6)
     }
 
     /// True when `bytes` starts with `fileMagic`.
+    @inline(__always)
     public static func isSerialized(_ bytes: UnsafeRawBufferPointer) -> Bool {
         bytes.count >= fileMagic.count && zip(bytes, fileMagic).allSatisfy { $0 == $1 }
     }
 
-    /// The module as a `.chbc` file.
+    /// Returns the `.chbc` format version if `bytes` starts with `fileMagic` and has a version field.
+    @inline(__always)
+    public static func serializedVersion(_ bytes: UnsafeRawBufferPointer) -> UInt32? {
+        guard isSerialized(bytes), bytes.count >= fileMagic.count + 4 else { return nil }
+        return UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: fileMagic.count, as: UInt32.self))
+    }
+
+    @inline(__always)
+    private static func align8(_ n: Int) -> Int {
+        (n + 7) & ~7
+    }
+
+    /// Serializes this module into a zero-copy-ready `.chbc` v2 binary image.
     public func serialized() -> [UInt8] {
-        var out: [UInt8] = []
-        out.reserveCapacity(64 + functions.reduce(0) { $0 + 32 + $1.code.count * 4 + $1.consts.count * 8 })
-        func u8(_ v: UInt8) { out.append(v) }
-        func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
-        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
-        func u64(_ v: UInt64) { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
-        func string(_ s: String) {
-            var s = s
-            s.withUTF8 { utf8 in
-                u32(UInt32(utf8.count))
-                out.append(contentsOf: utf8)
+        let doneLocalAtom = atoms.firstIndex(of: "done").map { UInt32($0) } ?? UInt32.max
+        let valueLocalAtom = atoms.firstIndex(of: "value").map { UInt32($0) } ?? UInt32.max
+
+        // Build UTF-8 blob hot-to-cold: atoms -> literal strings -> deduplicated names -> cold sourceText.
+        var utf8Blob: [UInt8] = []
+        var estUtf8 = 0
+        for a in atoms { estUtf8 += a.utf8.count }
+        for s in strings { estUtf8 += s.utf8.count }
+        for fn in functions {
+            estUtf8 += fn.name.utf8.count
+            if let src = fn.sourceText { estUtf8 += src.utf8.count }
+        }
+        utf8Blob.reserveCapacity(estUtf8)
+
+        @inline(__always)
+        func appendUTF8(_ s: String) -> (UInt32, UInt32) {
+            var copy = s
+            return copy.withUTF8 { buf in
+                let off = UInt32(utf8Blob.count)
+                utf8Blob.append(contentsOf: buf)
+                return (off, UInt32(buf.count))
             }
         }
 
-        out.append(contentsOf: Self.fileMagic)
-        u32(Self.fileVersion)
-        u32(UInt32(CH_OP_COUNT.rawValue))
-        u64(contentHash)
-        u32(entryFunctionId)
-        u32(UInt32(strings.count))
-        for s in strings { string(s) }
-        u32(UInt32(atoms.count))
-        for s in atoms { string(s) }
-        u32(UInt32(functions.count))
+        var atomEntries: [(UInt32, UInt32)] = []
+        atomEntries.reserveCapacity(atoms.count)
+        for a in atoms { atomEntries.append(appendUTF8(a)) }
+
+        var stringEntries: [(UInt32, UInt32)] = []
+        stringEntries.reserveCapacity(strings.count)
+        for s in strings { stringEntries.append(appendUTF8(s)) }
+
+        var nameIntern: [String: (UInt32, UInt32)] = [:]
+        var nameEntries: [(UInt32, UInt32)] = []
+        nameEntries.reserveCapacity(functions.count)
         for fn in functions {
-            string(fn.name)
-            u16(fn.numRegs)
-            u16(fn.numParams)
-            u16(fn.formalLength)
-            u16(fn.numUpvalues)
-            u16(fn.numICs)
-            var flags: FunctionFlags = []
-            if fn.isStrict { flags.insert(.isStrict) }
-            if fn.isClassConstructor { flags.insert(.isClassConstructor) }
-            if fn.isDerivedConstructor { flags.insert(.isDerivedConstructor) }
-            if fn.isTopLevel { flags.insert(.isTopLevel) }
-            if fn.isNonConstructor { flags.insert(.isNonConstructor) }
-            if fn.hasNonSimpleParams { flags.insert(.hasNonSimpleParams) }
-            if fn.sourceText != nil { flags.insert(.hasSourceText) }
-            u16(flags.rawValue)
-            u8(fn.generatorKind)
-            u8(0)
-            u32(fn.closureBase)
-            u32(UInt32(fn.code.count))
-            for w in fn.code { u32(w) }
-            u32(UInt32(fn.consts.count))
-            for d in fn.consts { u64(d.bitPattern) }
-            if let src = fn.sourceText { string(src) }
+            if fn.name.isEmpty {
+                nameEntries.append((0, 0))
+            } else if let existing = nameIntern[fn.name] {
+                nameEntries.append(existing)
+            } else {
+                let entry = appendUTF8(fn.name)
+                nameIntern[fn.name] = entry
+                nameEntries.append(entry)
+            }
         }
-        out.withUnsafeBytes { u64(Self.fileChecksum($0)) }
-        return out
+
+        var sourceEntries: [(UInt32, UInt32)] = []
+        sourceEntries.reserveCapacity(functions.count)
+        for fn in functions {
+            if let src = fn.sourceText {
+                sourceEntries.append(appendUTF8(src))
+            } else {
+                sourceEntries.append((UInt32.max, 0))
+            }
+        }
+
+        var totalCodeWords = 0
+        var totalConsts = 0
+        for fn in functions {
+            totalCodeWords += fn.code.count
+            totalConsts += fn.consts.count
+        }
+
+        let funcTableOff = MappedBytecodeImage.headerSize
+        let funcTableBytes = functions.count * MappedBytecodeImage.funcDescSize
+        let stringTableOff = funcTableOff + funcTableBytes
+        let stringTableBytes = strings.count * MappedBytecodeImage.strEntrySize
+        let atomTableOff = stringTableOff + stringTableBytes
+        let atomTableBytes = atoms.count * MappedBytecodeImage.strEntrySize
+        let constSecOff = atomTableOff + atomTableBytes
+        let constSecBytes = totalConsts * 8
+        let codeSecOff = constSecOff + constSecBytes
+        let codeSecPaddedBytes = Self.align8(totalCodeWords * 4)
+        let utf8BlobOff = codeSecOff + codeSecPaddedBytes
+        let utf8BlobPaddedBytes = Self.align8(utf8Blob.count)
+        let totalBytes = utf8BlobOff + utf8BlobPaddedBytes + 8
+
+        return [UInt8](unsafeUninitializedCapacity: totalBytes) { buf, initialized in
+            let raw = UnsafeMutableRawPointer(buf.baseAddress!)
+            memset(raw, 0, totalBytes)
+
+            @inline(__always)
+            func putU8(_ off: Int, _ v: UInt8) {
+                raw.storeBytes(of: v, toByteOffset: off, as: UInt8.self)
+            }
+            @inline(__always)
+            func putU16(_ off: Int, _ v: UInt16) {
+                raw.storeBytes(of: v.littleEndian, toByteOffset: off, as: UInt16.self)
+            }
+            @inline(__always)
+            func putU32(_ off: Int, _ v: UInt32) {
+                raw.storeBytes(of: v.littleEndian, toByteOffset: off, as: UInt32.self)
+            }
+            @inline(__always)
+            func putU64(_ off: Int, _ v: UInt64) {
+                raw.storeBytes(of: v.littleEndian, toByteOffset: off, as: UInt64.self)
+            }
+
+            // Header (128 bytes)
+            for (i, b) in Self.fileMagic.enumerated() { buf[i] = b }
+            putU32(8, Self.fileVersion)
+            putU32(12, UInt32(CH_OP_COUNT.rawValue))
+            putU64(16, contentHash)
+            putU32(24, entryFunctionId)
+            putU32(28, UInt32(functions.count))
+            putU32(32, UInt32(strings.count))
+            putU32(36, UInt32(atoms.count))
+            putU32(40, doneLocalAtom)
+            putU32(44, valueLocalAtom)
+            putU64(48, UInt64(funcTableOff))
+            putU64(56, UInt64(codeSecOff))
+            putU64(64, UInt64(totalCodeWords))
+            putU64(72, UInt64(constSecOff))
+            putU64(80, UInt64(totalConsts))
+            putU64(88, UInt64(stringTableOff))
+            putU64(96, UInt64(atomTableOff))
+            putU64(104, UInt64(utf8BlobOff))
+            putU64(112, UInt64(utf8Blob.count))
+            let hdrCheck = chamois_chbc_checksum(buf.baseAddress!, 120)
+            putU64(120, hdrCheck)
+
+            // FuncTable + ConstSection + CodeSection
+            var curCodeWord: UInt32 = 0
+            var curConst: UInt32 = 0
+            for (i, fn) in functions.enumerated() {
+                let fOff = funcTableOff + i * MappedBytecodeImage.funcDescSize
+                var flags: MappedBytecodeImage.FunctionFlags = []
+                if fn.isStrict { flags.insert(.isStrict) }
+                if fn.isClassConstructor { flags.insert(.isClassConstructor) }
+                if fn.isDerivedConstructor { flags.insert(.isDerivedConstructor) }
+                if fn.isTopLevel { flags.insert(.isTopLevel) }
+                if fn.isNonConstructor { flags.insert(.isNonConstructor) }
+                if fn.hasNonSimpleParams { flags.insert(.hasNonSimpleParams) }
+                if fn.sourceText != nil { flags.insert(.hasSourceText) }
+
+                putU32(fOff + 0, curCodeWord)
+                putU32(fOff + 4, UInt32(fn.code.count))
+                putU32(fOff + 8, curConst)
+                putU32(fOff + 12, UInt32(fn.consts.count))
+                putU32(fOff + 16, nameEntries[i].0)
+                putU32(fOff + 20, nameEntries[i].1)
+                putU32(fOff + 24, sourceEntries[i].0)
+                putU32(fOff + 28, sourceEntries[i].1)
+                putU32(fOff + 32, fn.closureBase)
+                putU16(fOff + 36, fn.numRegs)
+                putU16(fOff + 38, fn.numParams)
+                putU16(fOff + 40, fn.formalLength)
+                putU16(fOff + 42, fn.numUpvalues)
+                putU16(fOff + 44, fn.numICs)
+                putU8(fOff + 46, flags.rawValue)
+                putU8(fOff + 47, fn.generatorKind)
+
+                if !fn.consts.isEmpty {
+                    let baseConstOff = constSecOff + Int(curConst) * 8
+                    for (j, d) in fn.consts.enumerated() {
+                        putU64(baseConstOff + j * 8, d.bitPattern)
+                    }
+                    curConst &+= UInt32(fn.consts.count)
+                }
+                if !fn.code.isEmpty {
+                    let baseCodeOff = codeSecOff + Int(curCodeWord) * 4
+                    for (j, w) in fn.code.enumerated() {
+                        putU32(baseCodeOff + j * 4, w)
+                    }
+                    curCodeWord &+= UInt32(fn.code.count)
+                }
+            }
+
+            // StringTable
+            for (i, e) in stringEntries.enumerated() {
+                let sOff = stringTableOff + i * MappedBytecodeImage.strEntrySize
+                putU32(sOff + 0, e.0)
+                putU32(sOff + 4, e.1)
+            }
+
+            // AtomTable
+            for (i, e) in atomEntries.enumerated() {
+                let aOff = atomTableOff + i * MappedBytecodeImage.strEntrySize
+                putU32(aOff + 0, e.0)
+                putU32(aOff + 4, e.1)
+            }
+
+            // Utf8Blob
+            if !utf8Blob.isEmpty {
+                utf8Blob.withUnsafeBytes { src in
+                    _ = memcpy(raw.advanced(by: utf8BlobOff), src.baseAddress!, src.count)
+                }
+            }
+
+            // Trailing full-file checksum
+            let fileCheck = chamois_chbc_checksum(buf.baseAddress!, totalBytes - 8)
+            putU64(totalBytes - 8, fileCheck)
+            initialized = totalBytes
+        }
     }
 
-    /// A fast checksum (not cryptographic) that finds damaged and truncated files. It reads
-    /// 8 bytes per step, so the 30 MB file of a large app takes a few milliseconds.
-    static func fileChecksum(_ bytes: UnsafeRawBufferPointer) -> UInt64 {
+    /// Legacy v1 checksum (used only when decoding legacy `.chbc` v1 files).
+    static func fileChecksumV1(_ bytes: UnsafeRawBufferPointer) -> UInt64 {
         var h: UInt64 = 0x9E37_79B9_7F4A_7C15 ^ UInt64(bytes.count)
         var i = 0
         while i + 8 <= bytes.count {
@@ -137,19 +796,27 @@ extension BytecodeModule {
         return h ^ (h >> 29)
     }
 
-    /// Reads a `.chbc` file. The checksum is always checked. With `verify`, every function also
-    /// goes through `verifyFunction`, so a file from another compiler version or a bad tool throws
+    /// Reads a `.chbc` file (supports both v2 zero-copy aligned format and legacy v1).
+    /// The checksum is always checked. With `verify`, every function also goes through
+    /// `verifyFunction`, so a file from another compiler version or a bad tool throws
     /// instead of reaching the interpreter.
     public init(serialized file: UnsafeRawBufferPointer, verify: Bool = true) throws {
         guard Self.isSerialized(file) else { throw BytecodeFileError.notBytecode }
         guard file.count >= Self.fileMagic.count + 8 else { throw BytecodeFileError.truncated }
+        let version = UInt32(littleEndian: file.loadUnaligned(fromByteOffset: Self.fileMagic.count, as: UInt32.self))
+        if version == Self.fileVersion {
+            let img = try MappedBytecodeImage(copying: file, verifyChecksum: true)
+            self = try img.materializeBytecodeModule(verify: verify)
+            return
+        }
+        guard version == Self.fileVersionV1 else {
+            throw BytecodeFileError.unsupportedVersion(version)
+        }
         let bytes = UnsafeRawBufferPointer(rebasing: file[0..<(file.count - 8)])
         let checksum = UInt64(littleEndian: file.loadUnaligned(fromByteOffset: file.count - 8, as: UInt64.self))
-        guard Self.fileChecksum(bytes) == checksum else { throw BytecodeFileError.checksumMismatch }
+        guard Self.fileChecksumV1(bytes) == checksum else { throw BytecodeFileError.checksumMismatch }
         var r = Reader(bytes: bytes)
-        r.offset = Self.fileMagic.count
-        let version = try r.u32()
-        guard version == Self.fileVersion else { throw BytecodeFileError.unsupportedVersion(version) }
+        r.offset = Self.fileMagic.count + 4
         guard try r.u32() == UInt32(CH_OP_COUNT.rawValue) else { throw BytecodeFileError.instructionSetMismatch }
         let hash = try r.u64()
         let entry = try r.u32()
@@ -165,7 +832,7 @@ extension BytecodeModule {
             let formalLength = try r.u16()
             let numUpvalues = try r.u16()
             let numICs = try r.u16()
-            let flags = FunctionFlags(rawValue: try r.u16())
+            let flags = FunctionFlagsV1(rawValue: try r.u16())
             let generatorKind = try r.u8()
             _ = try r.u8()
             let closureBase = try r.u32()
@@ -200,7 +867,7 @@ extension BytecodeModule {
         }
     }
 
-    /// A bounds-checked little-endian cursor.
+    /// A bounds-checked little-endian cursor (for legacy v1 decoding).
     private struct Reader {
         let bytes: UnsafeRawBufferPointer
         var offset = 0
@@ -216,8 +883,6 @@ extension BytecodeModule {
         mutating func u32() throws -> UInt32 { UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: try take(4), as: UInt32.self)) }
         mutating func u64() throws -> UInt64 { UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: try take(8), as: UInt64.self)) }
 
-        /// A count of items that take at least `minimumBytesEach` bytes, so that a damaged count
-        /// cannot make the reader reserve more memory than the file can fill.
         mutating func count(minimumBytesEach: Int) throws -> Int {
             let n = Int(try u32())
             guard n <= (bytes.count - offset) / minimumBytesEach else { throw BytecodeFileError.truncated }
@@ -238,7 +903,6 @@ extension BytecodeModule {
             return out
         }
 
-        /// `count` little-endian integers, copied in one block.
         mutating func array<T: FixedWidthInteger>(count: Int) throws -> [T] {
             let start = try take(count * MemoryLayout<T>.size)
             return [T](unsafeUninitializedCapacity: count) { buffer, initialized in

@@ -15,7 +15,7 @@ typedef struct ChJsiRuntimeConfig {
     uint8_t threadSafetyMode;       // 0 = unchecked, 1 = assertSingleThread, 2 = locked
     uint8_t validateForeignValues;  // 0 = off, 1 = on
     uint8_t gcStress;               // 0 = off, 1 = minor GC on every allocation
-    uint8_t reserved;
+    uint8_t skipBytecodeChecksum;   // 0 = verify full .chbc checksum (default), 1 = header + lazy per-fn verify only
 } ChJsiRuntimeConfig;
 
 typedef struct ChJsiHeapInfo {
@@ -90,6 +90,8 @@ typedef struct ChJsiBridgeOps {
         size_t len,
         const char* sourceUrl,
         size_t sourceUrlLen,
+        void* bufferOwner,
+        ChJsiReleaseFn bufferRelease,
         void** outPrepared
     );
     void (*freePreparedScript)(void* prepared);
@@ -99,6 +101,8 @@ typedef struct ChJsiBridgeOps {
         size_t len,
         const char* sourceUrl,
         size_t sourceUrlLen,
+        void* bufferOwner,
+        ChJsiReleaseFn bufferRelease,
         uint64_t* outVal
     );
     int32_t (*evalPrepared)(void* swiftVm, void* prepared, uint64_t* outVal);

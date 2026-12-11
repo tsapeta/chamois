@@ -128,15 +128,50 @@ public struct BytecodeModule: Sendable {
             throw BytecodeVerifyError.invalidFunctionId(id)
         }
         let fn = functions[id]
-        guard fn.numRegs >= fn.numParams else {
-            throw BytecodeVerifyError.invalidRegisterCount(fn.name)
+        try fn.code.withUnsafeBufferPointer { codeBuf in
+            try Self.verifyFunctionCode(
+                name: { fn.name },
+                code: codeBuf.baseAddress,
+                codeLen: codeBuf.count,
+                numRegs: fn.numRegs,
+                numParams: fn.numParams,
+                constCount: fn.consts.count,
+                stringCount: strings.count,
+                atomCount: atoms.count,
+                functionCount: functions.count,
+                numICs: fn.numICs,
+                closureBase: fn.closureBase
+            )
         }
+    }
+
+    /// Verifies a raw canonical bytecode slice in place with zero allocations.
+    /// When `onAtom` is provided, invokes it for every module-local atom operand referenced by the
+    /// function, enabling single-pass lazy verification + lazy atom interning on first run.
+    public static func verifyFunctionCode(
+        name: () -> String,
+        code: UnsafePointer<UInt32>?,
+        codeLen: Int,
+        numRegs: UInt16,
+        numParams: UInt16,
+        constCount: Int,
+        stringCount: Int,
+        atomCount: Int,
+        functionCount: Int,
+        numICs: UInt16,
+        closureBase: UInt32,
+        onAtom: ((Int) -> Void)? = nil
+    ) throws {
+        guard numRegs >= numParams else {
+            throw BytecodeVerifyError.invalidRegisterCount(name())
+        }
+        guard codeLen > 0, let code else { return }
         var pc = 0
-        while pc < fn.code.count {
-            let w = fn.code[pc]
+        while pc < codeLen {
+            let w = code[pc]
             let op = w & 0xff
             guard op < UInt32(CH_OP_COUNT.rawValue) else {
-                throw BytecodeVerifyError.invalidOpcode(fn.name, pc, op)
+                throw BytecodeVerifyError.invalidOpcode(name(), pc, op)
             }
             let a = Int((w >> 8) & 0xff)
             let b = Int((w >> 16) & 0xff)
@@ -144,17 +179,18 @@ public struct BytecodeModule: Sendable {
             let bx = Int(w >> 16)
             let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
 
+            @inline(__always)
             func checkReg(_ r: Int) throws {
-                guard r < Int(fn.numRegs) else {
-                    throw BytecodeVerifyError.registerOutOfBounds(fn.name, pc, r, Int(fn.numRegs))
+                guard r < Int(numRegs) else {
+                    throw BytecodeVerifyError.registerOutOfBounds(name(), pc, r, Int(numRegs))
                 }
             }
 
             switch op {
             case UInt32(CH_OP_LOAD_CONST.rawValue):
                 try checkReg(a)
-                guard bx < fn.consts.count else {
-                    throw BytecodeVerifyError.constOutOfBounds(fn.name, pc, bx)
+                guard bx < constCount else {
+                    throw BytecodeVerifyError.constOutOfBounds(name(), pc, bx)
                 }
             case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
                  UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_INC_REG.rawValue),
@@ -164,8 +200,8 @@ public struct BytecodeModule: Sendable {
                 try checkReg(a)
             case UInt32(CH_OP_LOAD_STR.rawValue):
                 try checkReg(a)
-                guard bx < strings.count else {
-                    throw BytecodeVerifyError.stringOutOfBounds(fn.name, pc, bx)
+                guard bx < stringCount else {
+                    throw BytecodeVerifyError.stringOutOfBounds(name(), pc, bx)
                 }
             case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue),
                  UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
@@ -192,49 +228,51 @@ public struct BytecodeModule: Sendable {
                 try checkReg(c)
             case UInt32(CH_OP_JMP.rawValue):
                 let target = pc + 1 + sbx
-                guard target >= 0 && target < fn.code.count else {
-                    throw BytecodeVerifyError.jumpOutOfBounds(fn.name, pc, target)
+                guard target >= 0 && target < codeLen else {
+                    throw BytecodeVerifyError.jumpOutOfBounds(name(), pc, target)
                 }
             case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
                  UInt32(CH_OP_ENTER_TRY.rawValue):
                 try checkReg(a)
                 let target = pc + 1 + sbx
-                guard target >= 0 && target < fn.code.count else {
-                    throw BytecodeVerifyError.jumpOutOfBounds(fn.name, pc, target)
+                guard target >= 0 && target < codeLen else {
+                    throw BytecodeVerifyError.jumpOutOfBounds(name(), pc, target)
                 }
             case UInt32(CH_OP_GET_PROP.rawValue), UInt32(CH_OP_SET_PROP.rawValue):
                 try checkReg(a)
                 try checkReg(b)
                 pc += 1
-                guard pc < fn.code.count else {
-                    throw BytecodeVerifyError.truncatedInstruction(fn.name, pc - 1)
+                guard pc < codeLen else {
+                    throw BytecodeVerifyError.truncatedInstruction(name(), pc - 1)
                 }
-                let ext = fn.code[pc]
+                let ext = code[pc]
                 let atomIdx = Int(ext & 0xffff)
                 let icIdx = Int(ext >> 16)
-                guard atomIdx < atoms.count else {
-                    throw BytecodeVerifyError.atomOutOfBounds(fn.name, pc - 1, atomIdx)
+                guard atomIdx < atomCount else {
+                    throw BytecodeVerifyError.atomOutOfBounds(name(), pc - 1, atomIdx)
                 }
-                guard icIdx < Int(fn.numICs) else {
-                    throw BytecodeVerifyError.icOutOfBounds(fn.name, pc - 1, icIdx)
+                guard icIdx < Int(numICs) else {
+                    throw BytecodeVerifyError.icOutOfBounds(name(), pc - 1, icIdx)
                 }
+                onAtom?(atomIdx)
             case UInt32(CH_OP_CALL_METHOD.rawValue):
                 try checkReg(a)
                 try checkReg(b)
                 if c > 0 { try checkReg(b + c) }
                 pc += 1
-                guard pc < fn.code.count else {
-                    throw BytecodeVerifyError.truncatedInstruction(fn.name, pc - 1)
+                guard pc < codeLen else {
+                    throw BytecodeVerifyError.truncatedInstruction(name(), pc - 1)
                 }
-                let ext = fn.code[pc]
+                let ext = code[pc]
                 let atomIdx = Int(ext & 0xffff)
                 let icIdx = Int(ext >> 16)
-                guard atomIdx < atoms.count else {
-                    throw BytecodeVerifyError.atomOutOfBounds(fn.name, pc - 1, atomIdx)
+                guard atomIdx < atomCount else {
+                    throw BytecodeVerifyError.atomOutOfBounds(name(), pc - 1, atomIdx)
                 }
-                guard icIdx < Int(fn.numICs) else {
-                    throw BytecodeVerifyError.icOutOfBounds(fn.name, pc - 1, icIdx)
+                guard icIdx < Int(numICs) else {
+                    throw BytecodeVerifyError.icOutOfBounds(name(), pc - 1, icIdx)
                 }
+                onAtom?(atomIdx)
             case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CONSTRUCT.rawValue):
                 try checkReg(a)
                 try checkReg(b)
@@ -245,24 +283,25 @@ public struct BytecodeModule: Sendable {
                 try checkReg(b + 1 + c)
             case UInt32(CH_OP_NEW_CLOSURE.rawValue):
                 try checkReg(a)
-                guard Int(fn.closureBase) + bx < functions.count else {
-                    throw BytecodeVerifyError.invalidFunctionId(Int(fn.closureBase) + bx)
+                guard Int(closureBase) + bx < functionCount else {
+                    throw BytecodeVerifyError.invalidFunctionId(Int(closureBase) + bx)
                 }
             case UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_SET_GLOBAL.rawValue):
                 try checkReg(a)
                 pc += 1
-                guard pc < fn.code.count else {
-                    throw BytecodeVerifyError.truncatedInstruction(fn.name, pc - 1)
+                guard pc < codeLen else {
+                    throw BytecodeVerifyError.truncatedInstruction(name(), pc - 1)
                 }
-                let ext = fn.code[pc]
+                let ext = code[pc]
                 let atomIdx = Int(ext & 0xffff)
                 let icIdx = Int(ext >> 16)
-                guard atomIdx < atoms.count else {
-                    throw BytecodeVerifyError.atomOutOfBounds(fn.name, pc - 1, atomIdx)
+                guard atomIdx < atomCount else {
+                    throw BytecodeVerifyError.atomOutOfBounds(name(), pc - 1, atomIdx)
                 }
-                guard icIdx < Int(fn.numICs) else {
-                    throw BytecodeVerifyError.icOutOfBounds(fn.name, pc - 1, icIdx)
+                guard icIdx < Int(numICs) else {
+                    throw BytecodeVerifyError.icOutOfBounds(name(), pc - 1, icIdx)
                 }
+                onAtom?(atomIdx)
             default:
                 break
             }

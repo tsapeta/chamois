@@ -267,7 +267,7 @@ public enum AOTEmitter {
                 out += "    r\(a) = \(tag);\n"
 
             case UInt32(CH_OP_LOAD_STR.rawValue):
-                out += "    if (__builtin_expect(fm->strPool != NULL && \(bx)u < fm->numStrings, 1)) {\n"
+                out += "    if (__builtin_expect(fm->strPool != NULL && \(bx)u < fm->numStrings && fm->strPool[\(bx)] != 0u, 1)) {\n"
                 out += "        r\(a) = fm->strPool[\(bx)];\n"
                 out += "    } else {\n"
                 emitSpill()
@@ -1203,7 +1203,7 @@ public enum AOTEmitter {
             let tag = b == 1 ? "CH_ETAG_NULL" : (b == 2 ? "CH_ETAG_FALSE" : (b == 3 ? "CH_ETAG_TRUE" : (b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
             out += "\(indent)r\(a) = \(tag);\n"
         case UInt32(CH_OP_LOAD_STR.rawValue):
-            out += "\(indent)if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings, 0)) break;\n"
+            out += "\(indent)if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings || fm->strPool[\(ins.bx)] == 0u, 0)) break;\n"
             out += "\(indent)r\(a) = fm->strPool[\(ins.bx)];\n"
         case UInt32(CH_OP_MOVE.rawValue):
             if a != b { out += "\(indent)r\(a) = r\(b);\n" }

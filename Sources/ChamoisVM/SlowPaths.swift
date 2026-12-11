@@ -46,24 +46,25 @@ extension JSVM {
         ops.loadStr = { state, strIdx, outVal in
             let vm = recoverVM(state)
             vm.syncFromC()
+            vm.hasPendingJSException = false
             guard let fp = state!.pointee.fp else { return CH_DISPATCH_THROW }
-            let mod = vm.loadedModules.first { mod in
-                let base = mod.baseFnId
-                return fp.pointee.fnId >= base && fp.pointee.fnId < base + UInt32(mod.bytecode.functions.count)
-            }
-            guard let mod else { return CH_DISPATCH_THROW }
+            let fnId = Int(fp.pointee.fnId)
+            guard fnId >= 0 && fnId < vm.fnToModule.count else { return CH_DISPATCH_THROW }
+            let mod = vm.fnToModule[fnId]
             let i = Int(strIdx)
-            if !mod.cachedStrings[i].isEmpty {
-                outVal!.pointee = mod.cachedStrings[i].raw
+            guard i >= 0 && i < mod.stringCount else { return CH_DISPATCH_THROW }
+            let cached = mod.strPoolBuf[i]
+            if cached != 0 {
+                outVal!.pointee = cached
                 return CH_DISPATCH_OK
             }
             do {
-                let s = try vm.allocString(mod.bytecode.strings[i], oldGen: true)
-                mod.cachedStrings[i] = s
+                let s = try vm.materializeModuleStringLocked(mod, index: i)
+                vm.syncToC()
                 outVal!.pointee = s.raw
                 return CH_DISPATCH_OK
             } catch {
-                return CH_DISPATCH_OOM
+                return handleSlowError(error, vm: vm, state: state)
             }
         }
 
@@ -866,6 +867,23 @@ extension JSVM {
                 ? .jsException("ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
                 : .jsException("TypeError: Derived constructors may only return object or undefined")
             return handleSlowError(err, vm: vm, state: state)
+        }
+
+        ops.prepareFunc = { state, fnId in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            do {
+                try vm.prepareFunctionLocked(fnId: fnId)
+                vm.syncToC()
+                return CH_DISPATCH_OK
+            } catch let err as BytecodeVerifyError {
+                return handleSlowError(VMError.jsException("SyntaxError: \(err)"), vm: vm, state: state)
+            } catch let err as BytecodeFileError {
+                return handleSlowError(VMError.jsException("SyntaxError: \(err)"), vm: vm, state: state)
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
         }
 
         ops.iterElement = { state, objRaw, index, checkHas, present, outVal in

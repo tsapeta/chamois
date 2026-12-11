@@ -6045,10 +6045,11 @@ struct ChamoisTests {
             moduleName: "drop_code")
         #expect(bc.functions.contains { !$0.code.isEmpty })
         let loaded = try vm.loadModule(bc)
-        #expect(loaded.bytecode.functions.count == bc.functions.count)
-        #expect(loaded.bytecode.functions.allSatisfy { $0.code.isEmpty && $0.consts.isEmpty })
-        #expect(loaded.bytecode.contentHash == bc.contentHash)
-        #expect(loaded.bytecode.functions.map(\.name) == bc.functions.map(\.name))
+        let loadedBc = try #require(loaded.bytecode)
+        #expect(loadedBc.functions.count == bc.functions.count)
+        #expect(loadedBc.functions.allSatisfy { $0.code.isEmpty && $0.consts.isEmpty })
+        #expect(loadedBc.contentHash == bc.contentHash)
+        #expect(loadedBc.functions.map(\.name) == bc.functions.map(\.name))
         #expect(vm.readString(try vm.run(loaded)) == "3.5xadd2")
     }
 
@@ -9713,6 +9714,221 @@ struct ChamoisTests {
             let singleBack: PointRecord = try recVm.readRecord(single, shape: ptShape)
             #expect(singleBack == rows[123])
             #expect(recVm.heap.minorGCs > 0)
+        }
+    }
+
+    @Test("Zero-copy mmap .chbc v2 loading, lazy per-function ICs/code/atoms/strings, pinned external strings, and lazy verification pass interpreter, AOT UBSan, and GC stress")
+    func zeroCopyMmapChbcV2AndLazyICs() throws {
+        // Build a Metro-style 300-module bundle (`__d(function(o) { ... }, id)`) where only 10
+        // modules execute during startup. Includes short strings, long >64B strings
+        // (CH_CELL_STRING_EXT), typeof comparisons, lone surrogates, property ICs, closures, and
+        // Function.prototype.toString on both executed and never-executed functions.
+        let longPayload = String(repeating: "chamois_zero_copy_mmap_segment_", count: 4) // 124 bytes > 64
+        var parts: [String] = []
+        parts.reserveCapacity(310)
+        parts.append("var __mods = []; function __d(fn, id) { __mods[id] = fn; }")
+        for i in 0..<300 {
+            parts.append(
+                """
+                __d(function fn_\(i)(o) {
+                    var s = "short_\(i)";
+                    var big = "\(longPayload)\(i)";
+                    var t = typeof s === "string" ? 1 : 0;
+                    o.a_\(i) = (o.base || 0) + \(i);
+                    o.b_\(i) = o.a_\(i) + t;
+                    o.c_\(i) = o.b_\(i) + big.length;
+                    return o.c_\(i);
+                }, \(i));
+                """
+            )
+        }
+        parts.append(
+            """
+            var hotObj = { hotMethod() { return 1; } };
+            var coldObj = { coldMethod() { return 2; } };
+            function runStartup() {
+                var acc = hotObj.hotMethod();
+                var o = { base: 7 };
+                for (var k = 0; k < 10; k++) {
+                    acc += __mods[k](o);
+                }
+                var lone = "\\uD800x";
+                return acc + "|" + (hotObj.hotMethod.toString().indexOf("hotMethod") >= 0) + "|" + (coldObj.coldMethod.toString().indexOf("coldMethod") >= 0) + "|" + lone.length + "|" + ("\(longPayload)0".length);
+            }
+            var startupOut = runStartup();
+            var retainedLong = "\(longPayload)retained";
+            startupOut;
+            """
+        )
+        let script = parts.joined(separator: "\n")
+        let compiled = try JSCompiler.compile(script, moduleName: "lazy_bundle.js")
+        let chbcBytes = compiled.serialized()
+        #expect(BytecodeModule.serializedVersion(chbcBytes.withUnsafeBytes { $0 }) == 2)
+        var eagerICCount = 0
+        for fn in compiled.functions { eagerICCount += Int(fn.numICs) }
+        let eagerICBytes = eagerICCount * MemoryLayout<ChPic4>.stride
+
+        // Write .chbc v2 to a temporary file and map it with mmap(PROT_READ, MAP_PRIVATE).
+        let tmpPath = NSTemporaryDirectory() + "chamois_v2_test_\(UUID().uuidString).chbc"
+        try Data(chbcBytes).write(to: URL(fileURLWithPath: tmpPath))
+        defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+
+        // 1. Interpreter via mmap(2) file load: assert zero upfront preparation/ICs/code/strings/atoms.
+        let vm = JSVM()
+        let loaded = try vm.loadBytecodeFile(path: tmpPath, sourceURL: "lazy_bundle.chbc")
+        #expect(loaded.isMappedZeroCopy)
+        #expect(loaded.functionCount == compiled.functions.count)
+        #expect(loaded.preparedFunctionCount == 0)
+        #expect(loaded.allocatedICBytes == 0)
+        #expect(loaded.allocatedCodeBytes == 0)
+        #expect(loaded.materializedStringCount == 0)
+        #expect(loaded.internedAtomCount == 0)
+
+        let res = try vm.run(loaded)
+        let refVm = JSVM()
+        let expected = refVm.readString(try refVm.evaluate(script))
+        #expect(vm.readString(res) == expected)
+        #expect(expected?.contains("|true|true|2|125") == true)
+
+        // Only top-level + __d + hotMethod + runStartup + fn_0..fn_9 (14 of 305 functions) should be prepared!
+        #expect(loaded.preparedFunctionCount == 14)
+        #expect(loaded.allocatedICBytes < eagerICBytes / 3)
+        #expect(loaded.materializedStringCount < loaded.stringCount / 10)
+        #expect(loaded.internedAtomCount < loaded.atomCount / 10)
+
+        // Verify the >64B mapped string is stored as a pinned CH_CELL_STRING_EXT (not HOST_ARENA)
+        // and survives major GC intact.
+        let retainedVal = vm.getGlobal("retainedLong")
+        #expect(vm.readString(retainedVal) == "\(longPayload)retained")
+        if let ptr = retainedVal.asPtr {
+            let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            #expect(UInt32(hdr.kind) == CH_CELL_STRING_EXT)
+            #expect((hdr.flags & UInt8(CH_FLAG_HOST_ARENA)) == 0)
+            #expect((hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0)
+        } else {
+            Issue.record("Expected retainedLong to be a string cell")
+        }
+        try vm.collectMajorGC()
+        #expect(vm.readString(vm.getGlobal("retainedLong")) == "\(longPayload)retained")
+
+        // Calling a previously cold function lazily prepares it on demand.
+        let coldRes = try vm.evaluate("__mods[250]({ base: 3 });")
+        #expect(coldRes.asNumber == Double(3 + 250 + 1 + (longPayload.count + 3)))
+        #expect(loaded.preparedFunctionCount == 15)
+
+        // 2. GC stress mode on mmap'd .chbc v2 file.
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressLoaded = try stressVm.loadBytecodeFile(path: tmpPath)
+        #expect(stressVm.readString(try stressVm.run(stressLoaded)) == expected)
+        #expect(stressVm.heap.minorGCs > 10)
+        try stressVm.collectMajorGC()
+        #expect(stressVm.readString(stressVm.getGlobal("retainedLong")) == "\(longPayload)retained")
+
+        // 3. C11 AOT with UBSan on a smaller mapped .chbc v2 module.
+        let smallScript = """
+            function addMul(a, b) {
+                var tag = "\(longPayload)";
+                return a * b + tag.length;
+            }
+            addMul(6, 7);
+            """
+        let smallBc = try JSCompiler.compile(smallScript, moduleName: "aot_mapped.js")
+        let smallBytes = smallBc.serialized()
+        let aotVm = JSVM()
+        let aotLoaded = try smallBytes.withUnsafeBytes { try aotVm.loadSerializedModule($0) }
+        #expect(aotLoaded.isMappedZeroCopy)
+        let aotLib = try ClangAOTDriver.compileAndLoad(smallBc, options: AOTEmitOptions(), ubsan: true)
+        try aotVm.registerAOTModule(aotLib.modulePointer, for: aotLoaded)
+        #expect(try aotVm.run(aotLoaded).asNumber == Double(42 + longPayload.count))
+        withExtendedLifetime(aotLib) {}
+
+        // 4. Pinned buffer ownership: release callback fires exactly once for aligned, unaligned, and invalid buffers.
+        do {
+            var releaseCount = 0
+            let alignedBuf = UnsafeMutableRawPointer.allocate(byteCount: smallBytes.count, alignment: 16)
+            smallBytes.withUnsafeBytes { _ = memcpy(alignedBuf, $0.baseAddress!, $0.count) }
+            do {
+                let img = try MappedBytecodeImage(
+                    pinnedBase: UnsafePointer(alignedBuf.assumingMemoryBound(to: UInt8.self)),
+                    count: smallBytes.count,
+                    verifyChecksum: true,
+                    release: {
+                        releaseCount += 1
+                        alignedBuf.deallocate()
+                    }
+                )
+                #expect(releaseCount == 0)
+                let pvm = JSVM()
+                let pl = try pvm.loadMappedModule(img)
+                #expect(try pvm.run(pl).asNumber == Double(42 + longPayload.count))
+            }
+            #expect(releaseCount == 1)
+
+            // Unaligned (+1 byte offset): copies into aligned storage and calls release immediately.
+            var unalignedReleases = 0
+            let rawPad = UnsafeMutableRawPointer.allocate(byteCount: smallBytes.count + 1, alignment: 16)
+            let unalignedPtr = rawPad.advanced(by: 1)
+            smallBytes.withUnsafeBytes { _ = memcpy(unalignedPtr, $0.baseAddress!, $0.count) }
+            let unalignedImg = try MappedBytecodeImage(
+                pinnedBase: UnsafePointer(unalignedPtr.assumingMemoryBound(to: UInt8.self)),
+                count: smallBytes.count,
+                verifyChecksum: true,
+                release: {
+                    unalignedReleases += 1
+                    rawPad.deallocate()
+                }
+            )
+            #expect(unalignedReleases == 1)
+            let uvm = JSVM()
+            #expect(try uvm.run(try uvm.loadMappedModule(unalignedImg)).asNumber == Double(42 + longPayload.count))
+
+            // Invalid/damaged buffer: release still fires exactly once on error.
+            var errorReleases = 0
+            let badBuf = UnsafeMutableRawPointer.allocate(byteCount: 16, alignment: 16)
+            memset(badBuf, 0x55, 16)
+            #expect(throws: BytecodeFileError.self) {
+                _ = try MappedBytecodeImage(
+                    pinnedBase: UnsafePointer(badBuf.assumingMemoryBound(to: UInt8.self)),
+                    count: 16,
+                    verifyChecksum: true,
+                    release: {
+                        errorReleases += 1
+                        badBuf.deallocate()
+                    }
+                )
+            }
+            #expect(errorReleases == 1)
+        }
+
+        // 5. skipBytecodeChecksum / verifyChecksum: false still lazily catches a bad opcode on first run.
+        do {
+            var badOp = smallBytes
+            // Header offset 56 holds codeSectionOffset (u64 LE).
+            let codeSecOff = badOp.withUnsafeBytes {
+                Int(UInt64(littleEndian: $0.load(fromByteOffset: 56, as: UInt64.self)))
+            }
+            // Corrupt opcode byte of the entry function's first instruction to an invalid opcode 0xFE.
+            let funcTableOff = MappedBytecodeImage.headerSize
+            let entryId = Int(smallBc.entryFunctionId)
+            let entryCodeWordOff = badOp.withUnsafeBytes {
+                Int(UInt32(littleEndian: $0.load(fromByteOffset: funcTableOff + entryId * MappedBytecodeImage.funcDescSize, as: UInt32.self)))
+            }
+            badOp[codeSecOff + entryCodeWordOff * 4] = 0xFE
+            // With verifyChecksum: true it fails immediately on checksumMismatch.
+            #expect(throws: BytecodeFileError.checksumMismatch) {
+                _ = try badOp.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }
+            }
+            // With verifyChecksum: false it loads in O(1), then lazily throws SyntaxError on first execution!
+            let uncheckedImg = try badOp.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: false) }
+            let badVm = JSVM()
+            let badLoaded = try badVm.loadMappedModule(uncheckedImg)
+            do {
+                _ = try badVm.run(badLoaded)
+                Issue.record("Expected lazy verification to throw SyntaxError on invalid opcode")
+            } catch VMError.jsException(let msg) {
+                #expect(msg.contains("SyntaxError"))
+            }
         }
     }
 }

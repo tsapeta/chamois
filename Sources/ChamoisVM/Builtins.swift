@@ -435,8 +435,8 @@ extension JSVM {
                 if fnId < vm.fnToModule.count {
                     let mod = vm.fnToModule[fnId]
                     let localId = fnId - Int(mod.baseFnId)
-                    if localId >= 0 && localId < mod.bytecode.functions.count,
-                       let src = mod.bytecode.functions[localId].sourceText {
+                    if localId >= 0 && localId < mod.functionCount,
+                       let src = mod.functionSourceText(localId: localId) {
                         return try vm.allocString(src)
                     }
                 }

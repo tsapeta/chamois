@@ -56,6 +56,51 @@ TEST_P(JSITest, ChamoisBytecodeFile) {
       0);
   EXPECT_NE(std::string(reinterpret_cast<const char*>(bytes)).find("Parse"), std::string::npos);
   free(bytes);
+
+  // Zero-copy .chbc v2 buffer pinning: a closure returned by evaluateJavaScript keeps the
+  // jsi::Buffer alive after the caller drops its own shared_ptr, so lazy preparation, constants,
+  // and external long strings still work after the caller releases the buffer.
+  const std::string bigLiteral =
+      "chamois_pinned_jsi_buffer_0123456789_0123456789_0123456789_0123456789_end";
+  const std::string lazySrc =
+      "var bigStr = '" + bigLiteral + "';"
+      "function coldFn(x) { return bigStr.length + x + 3.5; }"
+      "coldFn;";
+  EXPECT_EQ(
+      chamois_jsi_compile_bytecode(
+          reinterpret_cast<const uint8_t*>(lazySrc.data()), lazySrc.size(), "pinned.js", &bytes, &len),
+      1);
+  struct TrackedBuffer final : public Buffer {
+    std::vector<uint8_t> storage;
+    std::shared_ptr<bool> alive;
+    TrackedBuffer(const uint8_t* p, size_t n, std::shared_ptr<bool> flag)
+        : storage(p, p + n), alive(std::move(flag)) {
+      *alive = true;
+    }
+    ~TrackedBuffer() override { *alive = false; }
+    size_t size() const override { return storage.size(); }
+    const uint8_t* data() const override { return storage.data(); }
+  };
+  auto bufferAlive = std::make_shared<bool>(false);
+  bool wasAligned = false;
+  {
+    auto ownedRt = chamois::jsi::makeChamoisJSIRuntime();
+    Value fnVal = Value::undefined();
+    {
+      auto buf = std::make_shared<TrackedBuffer>(bytes, len, bufferAlive);
+      free(bytes);
+      wasAligned = (reinterpret_cast<uintptr_t>(buf->data()) & 7u) == 0u;
+      fnVal = ownedRt->evaluateJavaScript(buf, "pinned.chbc");
+    }
+    // Caller dropped `buf`; Chamois's MappedBytecodeImage keeps aligned buffers pinned zero-copy.
+    if (wasAligned) {
+      EXPECT_TRUE(*bufferAlive);
+    }
+    Function coldFn = fnVal.asObject(*ownedRt).asFunction(*ownedRt);
+    EXPECT_EQ(coldFn.call(*ownedRt, 10).getNumber(), static_cast<double>(bigLiteral.size()) + 13.5);
+  }
+  // Destroying the runtime releases the pinned jsi::Buffer cleanly (no leaks).
+  EXPECT_FALSE(*bufferAlive);
 }
 
 TEST_P(JSITest, ChamoisDirectCallArgumentsAndThis) {
