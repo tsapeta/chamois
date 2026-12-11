@@ -10212,4 +10212,86 @@ struct ChamoisTests {
         try stressVm.collectMajorGC()
         #expect(stressVm.readString(try stressVm.evaluate("exercise()")) == expected)
     }
+
+    @Test("picPrototypeHolders preserves picEpoch across old-gen exports mutations while invalidating prototype mutations, and megaGetCache serves native-fn/overflow methods")
+    func pass4PicPrototypeHoldersAndNativeFnMegaCache() throws {
+        // 1. Verify old-gen non-prototype objects (e.g. promoted Metro `exports`) do NOT bump picEpoch
+        //    on accessor define, non-writable define, or delete, while actual prototypes DO.
+        let vm = JSVM()
+        _ = try vm.evaluate("""
+            globalThis.expObj = {};
+            globalThis.baseProto = { a: 1, b: 2 };
+            globalThis.child = Object.create(baseProto);
+            function readA(o) { return o.a; }
+            function writeX(o, v) { 'use strict'; o.x = v; }
+            """)
+        // Promote expObj and baseProto to old gen so both have CH_FLAG_OLD_GEN set.
+        try vm.collectMinorGC()
+        // Populate prototype PICs referencing baseProto.
+        #expect(try vm.evaluate("readA(child) + readA(child)").asNumber == 2)
+        _ = try vm.evaluate("writeX(child, 10); writeX(Object.create(baseProto), 20);")
+        let epochBeforeExports = vm.statePtr.pointee.picEpoch
+        _ = try vm.evaluate("""
+            Object.defineProperty(expObj, '__esModule', { value: true });
+            Object.defineProperty(expObj, 'Foo', { enumerable: true, configurable: true, get: function () { return 42; } });
+            expObj.tmp = 1;
+            delete expObj.tmp;
+            """)
+        // Defining non-writable/accessor/deleting on old-gen non-prototype `expObj` must NOT wipe PICs!
+        #expect(vm.statePtr.pointee.picEpoch == epochBeforeExports)
+        #expect(try vm.evaluate("expObj.Foo").asNumber == 42)
+
+        // Mutating an actual prototype referenced by PICs (`baseProto`) MUST invalidate PICs and take effect!
+        _ = try vm.evaluate("""
+            Object.defineProperty(baseProto, 'a', { configurable: true, get: function () { return 99; } });
+            """)
+        #expect(vm.statePtr.pointee.picEpoch != epochBeforeExports)
+        #expect(try vm.evaluate("readA(child)").asNumber == 99)
+
+        let epochBeforeReadOnly = vm.statePtr.pointee.picEpoch
+        _ = try vm.evaluate("""
+            var c2 = Object.create(baseProto);
+            writeX(c2, 1);
+            Object.defineProperty(baseProto, 'x', { value: 7, writable: false, configurable: true });
+            """)
+        #expect(vm.statePtr.pointee.picEpoch != epochBeforeReadOnly)
+        #expect(vm.readString(try vm.evaluate("""
+            var c3 = Object.create(baseProto);
+            (function () { try { writeX(c3, 5); return 'ok'; } catch (e) { return e.name; } })();
+            """)) == "TypeError")
+
+        let epochBeforeDelete = vm.statePtr.pointee.picEpoch
+        _ = try vm.evaluate("function readB(o) { return o.b; } readB(child); readB(child); delete baseProto.b;")
+        #expect(vm.statePtr.pointee.picEpoch != epochBeforeDelete)
+        #expect(try vm.evaluate("readB(child)").isUndefined)
+
+        // 2. Cold mapped .chbc v2 reads of CH_CELL_NATIVE_FN static methods (Object.defineProperty,
+        //    Object.keys, Array.isArray) and overflow prototype methods (Array/String/Function) match AOT UBSan & GC stress.
+        let coldScript = """
+            function runCold() {
+                var e = {};
+                Object.defineProperty(e, 'k', { value: 7, enumerable: true });
+                var ks = Object.keys(e).join(',');
+                var arr = [1, 2];
+                arr.push(3);
+                var s = 'hello world'.replace('world', 'chamois');
+                var fn = function (a, b) { return a + b; };
+                return [ks, e.k, Array.isArray(arr), arr.join('-'), s, fn.apply(null, [4, 5]), fn.call(null, 6, 7)].join('|');
+            }
+            runCold();
+            """
+        let expected = "k|7|true|1-2-3|hello chamois|9|13"
+        let bc = try JSCompiler.compile(coldScript, moduleName: "pass4.js")
+        let bytes = bc.serialized()
+        let mvm = JSVM()
+        let loaded = try bytes.withUnsafeBytes { try mvm.loadSerializedModule($0) }
+        #expect(mvm.readString(try mvm.run(loaded)) == expected)
+        let aotVm = JSVM()
+        let aot = try aotVm.evaluateAOT(coldScript, ubsan: true)
+        #expect(aotVm.readString(aot.result) == expected)
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressLoaded = try bytes.withUnsafeBytes { try stressVm.loadSerializedModule($0) }
+        #expect(stressVm.readString(try stressVm.run(stressLoaded)) == expected)
+    }
 }
