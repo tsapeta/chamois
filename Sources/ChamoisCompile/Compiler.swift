@@ -368,6 +368,7 @@ public final class JSCompiler {
         var activeLabels: Set<String> = []
         var capturedNames: Set<String>
         var derivedThisReg: UInt8? = nil
+        var cachedThisReg: UInt8? = nil
         var derivedClassName: String? = nil
         var superClassExpr: Expr? = nil
         var homeObjectExpr: Expr? = nil
@@ -1080,6 +1081,117 @@ public final class JSCompiler {
         return stmts.contains { scanStmt($0, inArrow: false) }
     }
 
+    /// Returns true when the current function body references `this` at least twice (or at least
+    /// once inside a loop), making a single function-entry `LOAD_THIS` into a local register a win
+    /// (enabling `GET_PROP2`, constructor `SET_PROP` store-run fusion, and loop-invariant `this`).
+    private static func shouldCacheThis(in stmts: [Stmt]) -> Bool {
+        var score = 0
+        func scanExpr(_ e: Expr, inLoop: Bool) {
+            if score >= 2 { return }
+            switch e {
+            case .this:
+                score += inLoop ? 2 : 1
+            case .array(let xs):
+                for x in xs { scanExpr(x, inLoop: inLoop) }
+            case .object(let ps):
+                for p in ps { scanExpr(p.1, inLoop: inLoop) }
+            case .objectRich(let items):
+                for it in items {
+                    switch it {
+                    case .staticProp(_, let v), .setProto(let v): scanExpr(v, inLoop: inLoop)
+                    case .computedProp(let k, let v): scanExpr(k, inLoop: inLoop); scanExpr(v, inLoop: inLoop)
+                    case .spread(let x): scanExpr(x, inLoop: inLoop)
+                    case .getter(let k, let f), .setter(let k, let f): scanExpr(k, inLoop: inLoop); scanExpr(f, inLoop: inLoop)
+                    }
+                }
+            case .spread(let x), .unary(_, let x), .awaitExpr(let x), .update(_, _, let x),
+                 .member(let x, _), .privateMember(let x, _), .privateIn(_, let x):
+                scanExpr(x, inLoop: inLoop)
+            case .yieldExpr(let x, _):
+                if let x { scanExpr(x, inLoop: inLoop) }
+            case .binary(_, let l, let r), .assign(let l, _, let r), .index(let l, let r):
+                scanExpr(l, inLoop: inLoop); scanExpr(r, inLoop: inLoop)
+            case .ternary(let c, let t, let f):
+                scanExpr(c, inLoop: inLoop); scanExpr(t, inLoop: inLoop); scanExpr(f, inLoop: inLoop)
+            case .optionalChain(let base, let ops):
+                scanExpr(base, inLoop: inLoop)
+                for op in ops {
+                    switch op {
+                    case .member, .privateMember: break
+                    case .index(let k, _): scanExpr(k, inLoop: inLoop)
+                    case .call(let args, _): for a in args { scanExpr(a, inLoop: inLoop) }
+                    }
+                }
+            case .sequence(let es):
+                for x in es { scanExpr(x, inLoop: inLoop) }
+            case .call(let c, let args), .newExpr(let c, let args):
+                scanExpr(c, inLoop: inLoop)
+                for a in args { scanExpr(a, inLoop: inLoop) }
+            case .dynamicImport(let spec, let opt, _):
+                scanExpr(spec, inLoop: inLoop)
+                if let opt { scanExpr(opt, inLoop: inLoop) }
+            case .classExpr(_, let superClass, _, let methods, let fields, _):
+                if let superClass { scanExpr(superClass, inLoop: inLoop) }
+                for m in methods { if let k = m.keyExpr { scanExpr(k, inLoop: inLoop) } }
+                for f in fields { if let k = f.keyExpr { scanExpr(k, inLoop: inLoop) } }
+            default:
+                break
+            }
+        }
+        func scanStmt(_ s: Stmt, inLoop: Bool) {
+            if score >= 2 { return }
+            switch s {
+            case .expr(let e): scanExpr(e, inLoop: inLoop)
+            case .varDecl(_, _, let initE): if let initE { scanExpr(initE, inLoop: inLoop) }
+            case .block(let bs), .seq(let bs): for b in bs { scanStmt(b, inLoop: inLoop) }
+            case .labeled(_, let body): scanStmt(body, inLoop: inLoop)
+            case .ifStmt(let c, let t, let e):
+                scanExpr(c, inLoop: inLoop); scanStmt(t, inLoop: inLoop)
+                if let e { scanStmt(e, inLoop: inLoop) }
+            case .whileStmt(let c, let b):
+                scanExpr(c, inLoop: true); scanStmt(b, inLoop: true)
+            case .doWhileStmt(let b, let c):
+                scanStmt(b, inLoop: true); scanExpr(c, inLoop: true)
+            case .switchStmt(let d, let cases):
+                scanExpr(d, inLoop: inLoop)
+                for c in cases {
+                    if let t = c.test { scanExpr(t, inLoop: inLoop) }
+                    for b in c.body { scanStmt(b, inLoop: inLoop) }
+                }
+            case .forStmt(let i, let c, let u, let b):
+                if let i { scanStmt(i, inLoop: inLoop) }
+                if let c { scanExpr(c, inLoop: true) }
+                if let u { scanExpr(u, inLoop: true) }
+                scanStmt(b, inLoop: true)
+            case .forInStmt(_, _, let target, let iterable, let b),
+                 .forOfStmt(_, _, let target, let iterable, let b),
+                 .forAwaitOfStmt(_, _, let target, let iterable, let b):
+                scanExpr(iterable, inLoop: inLoop)
+                scanExpr(target, inLoop: true)
+                scanStmt(b, inLoop: true)
+            case .returnStmt(let e): if let e { scanExpr(e, inLoop: inLoop) }
+            case .throwStmt(let e): scanExpr(e, inLoop: inLoop)
+            case .tryCatch(let tb, _, let cb, let fb, _):
+                for x in tb { scanStmt(x, inLoop: inLoop) }
+                if let cb { for x in cb { scanStmt(x, inLoop: inLoop) } }
+                if let fb { for x in fb { scanStmt(x, inLoop: inLoop) } }
+            case .withStmt(let obj, let b):
+                scanExpr(obj, inLoop: inLoop); scanStmt(b, inLoop: inLoop)
+            case .classDecl(_, let superClass, _, let methods, let fields, _):
+                if let superClass { scanExpr(superClass, inLoop: inLoop) }
+                for m in methods { if let k = m.keyExpr { scanExpr(k, inLoop: inLoop) } }
+                for f in fields { if let k = f.keyExpr { scanExpr(k, inLoop: inLoop) } }
+            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt:
+                break
+            }
+        }
+        for s in stmts {
+            scanStmt(s, inLoop: false)
+            if score >= 2 { return true }
+        }
+        return false
+    }
+
     private static func containsDirectEval(in stmts: [Stmt], recurseIntoFunctions: Bool) -> Bool {
         func scanExpr(_ e: Expr) -> Bool {
             switch e {
@@ -1478,6 +1590,7 @@ public final class JSCompiler {
             } else {
                 fb.emit(Insn.abc(CH_OP_LOAD_THIS, a: thisLocalReg, b: isStrict ? 1 : 0))
                 fb.addLocal(.init(name: "__ch_this", reg: thisLocalReg, isBoxed: false, isConst: true, declKind: .constKind, depth: 0))
+                fb.cachedThisReg = thisLocalReg
             }
             let ntLocalReg = try fb.allocReg()
             fb.emit(Insn.abc(CH_OP_LOAD_THIS, a: ntLocalReg, b: 3))
@@ -1790,6 +1903,14 @@ public final class JSCompiler {
                 }
                 fb.addLocal(.init(name: selfName, reg: r, isBoxed: boxed, isConst: true, declKind: .constKind, depth: 0, isSelfFnName: true))
             }
+        }
+
+        if !isTopLevel, evalContext == nil, !isArrow, !isDerivedCtor,
+           fb.cachedThisReg == nil, fb.synthThisExpr == nil, !fb.isEvalDerivedCtorInScope(),
+           fb.nextReg < 200, Self.shouldCacheThis(in: body) {
+            let tr = try fb.allocReg()
+            fb.emit(Insn.abc(CH_OP_LOAD_THIS, a: tr, b: isStrict ? 1 : 0))
+            fb.cachedThisReg = tr
         }
 
         let isCompletionMode = isTopLevel || (evalContext != nil)
@@ -3439,6 +3560,9 @@ public final class JSCompiler {
     }
 
     private func emitExprRead(_ expr: Expr, fb: FuncBuilder, allowDirectLocal: Bool) throws -> UInt8 {
+        if case .this = expr, let tr = fb.cachedThisReg, fb.synthThisExpr == nil, !fb.isEvalDerivedCtorInScope() {
+            return tr
+        }
         if allowDirectLocal, case .identifier(let name) = expr,
            !fb.needsWithLookup(name),
            let local = fb.lookupLocal(name), !local.isBoxed, !local.isUninitialized {
@@ -3572,6 +3696,8 @@ public final class JSCompiler {
             } else if let localThis = fb.lookupLocal("__ch_this"), localThis.isBoxed {
                 fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: dst, b: localThis.reg))
             } else if let tr = fb.derivedThisReg {
+                if tr != dst { fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: tr)) }
+            } else if let tr = fb.cachedThisReg {
                 if tr != dst { fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: tr)) }
             } else if fb.isArrow, let uv = fb.resolveUpvalue("__ch_this") {
                 if uv.isBoxed {
@@ -4639,10 +4765,15 @@ public final class JSCompiler {
                 try emitExpr(.call(.member(callee, "apply"), [.undefined, .array(args)]), into: dst, fb: fb)
             }
         } else if case .member(let receiver, let method) = callee {
-            let base = try fb.allocContiguous(1 + args.count)
-            try emitExpr(receiver, into: base, fb: fb)
-            for (i, arg) in args.enumerated() {
-                try emitExpr(arg, into: base &+ UInt8(1 + i), fb: fb)
+            let base: UInt8
+            if args.isEmpty {
+                base = try emitExprRead(receiver, fb: fb, allowDirectLocal: true)
+            } else {
+                base = try fb.allocContiguous(1 + args.count)
+                try emitExpr(receiver, into: base, fb: fb)
+                for (i, arg) in args.enumerated() {
+                    try emitExpr(arg, into: base &+ UInt8(1 + i), fb: fb)
+                }
             }
             let atom = internAtom(method)
             let ic = fb.allocIC()
@@ -4650,10 +4781,15 @@ public final class JSCompiler {
             fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
             fb.nextReg = savedReg
         } else {
-            let base = try fb.allocContiguous(1 + args.count)
-            try emitExpr(callee, into: base, fb: fb)
-            for (i, arg) in args.enumerated() {
-                try emitExpr(arg, into: base &+ UInt8(1 + i), fb: fb)
+            let base: UInt8
+            if args.isEmpty {
+                base = try emitExprRead(callee, fb: fb, allowDirectLocal: true)
+            } else {
+                base = try fb.allocContiguous(1 + args.count)
+                try emitExpr(callee, into: base, fb: fb)
+                for (i, arg) in args.enumerated() {
+                    try emitExpr(arg, into: base &+ UInt8(1 + i), fb: fb)
+                }
             }
             fb.emit(Insn.abc(CH_OP_CALL, a: dst, b: base, c: UInt8(args.count)))
             fb.nextReg = savedReg
@@ -4997,8 +5133,7 @@ public final class JSCompiler {
         let curReg = (op == .andAssign || op == .orAssign || op == .nullishAssign) ? valReg : try fb.allocReg()
         switch target {
         case .member(let obj, let prop):
-            let objReg = try fb.allocReg()
-            try emitExpr(obj, into: objReg, fb: fb)
+            let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: false)
             if prop == "length" {
                 fb.emit(Insn.abc(CH_OP_GET_LENGTH, a: curReg, b: objReg))
             } else {
@@ -5199,8 +5334,7 @@ public final class JSCompiler {
         }
         switch target {
         case .member(let obj, let prop):
-            let objReg = try fb.allocReg()
-            try emitExpr(obj, into: objReg, fb: fb)
+            let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: false)
             if prop == "length" {
                 fb.emit(Insn.abc(CH_OP_GET_LENGTH, a: oldReg, b: objReg))
             } else {

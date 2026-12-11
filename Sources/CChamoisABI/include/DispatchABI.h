@@ -1710,17 +1710,23 @@ CH_HOT_INLINE int ch_try_pack_sv_fast(ChVmState *vm, uint64_t v, uint32_t *outSv
 }
 
 static inline int ch_sv_is_ptr(uint32_t sv) {
-    uint32_t tag = sv & CH_STAG_MASK;
-    return tag == CH_STAG_OBJECT || tag == CH_STAG_STRING ||
-           tag == CH_STAG_BOXED_DOUBLE || tag == CH_STAG_CLOSURE ||
-           tag == CH_STAG_CELL;
+    return ((0x37u >> (sv & CH_STAG_MASK)) & 1u) != 0;
+}
+
+/* True iff `sv` is a non-null heap pointer residing in the nursery (< nurseryEnd).
+ * Because nurseryEnd is 8-byte aligned and every live cell offset is >= 8,
+ * (off != 0 && off < nurseryEnd) is equivalent to ((uint32_t)(sv - 8u) < (uint32_t)(nurseryEnd - 8u)). */
+static inline int ch_sv_is_nursery_ptr(uint32_t nurseryEnd, uint32_t sv) {
+    return (uint32_t)(sv - 8u) < (uint32_t)(nurseryEnd - 8u) && ch_sv_is_ptr(sv);
 }
 
 static inline void ch_check_write_barrier(ChVmState *vm, uint32_t objOff, uint32_t sv) {
-    if (!ch_sv_is_ptr(sv)) return;
+    uint32_t nurseryEnd = vm->nurseryEnd;
+    if (__builtin_expect(objOff < nurseryEnd, 1)) return;
+    if (__builtin_expect(!ch_sv_is_nursery_ptr(nurseryEnd, sv), 1)) return;
     ChCellHeader hdr;
     memcpy(&hdr, vm->cageBase + objOff, sizeof(hdr));
-    if (__builtin_expect((hdr.flags & CH_FLAG_OLD_GEN) && !(hdr.flags & CH_FLAG_REMEMBERED), 0)) {
+    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN, 0)) {
         ch_slow_write_barrier(vm, objOff, sv);
     }
 }
@@ -2003,7 +2009,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_set_prop_poly(ChVmState
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
-                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
+                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
                         ch_slow_write_barrier(vm, off, sv);
                     }
                     return 1;
@@ -2032,7 +2038,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_set_prop_poly(ChVmState
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
                     hdr.extra = newShape;
                     memcpy(cage + off, &hdr, sizeof(hdr));
-                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
+                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
                         ch_slow_write_barrier(vm, off, sv);
                     }
                     return 1;
@@ -2278,7 +2284,7 @@ CH_HOT_INLINE int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
-                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
+                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
                         ch_slow_write_barrier(vm, off, sv);
                     }
                     return 1;
@@ -2299,7 +2305,7 @@ CH_HOT_INLINE int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
                     hdr.extra = newShape;
                     memcpy(cage + off, &hdr, sizeof(hdr));
-                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
+                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
                         ch_slow_write_barrier(vm, off, sv);
                     }
                     return 1;
@@ -2382,7 +2388,7 @@ static inline int ch_pic_set_global_fast(ChVmState *vm, uint32_t epoch, uint64_t
             uint32_t sv;
             if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
             memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
-            if (__builtin_expect(!(hdr.flags & CH_FLAG_REMEMBERED) && ch_sv_is_ptr(sv), 0)) {
+            if (__builtin_expect(!(hdr.flags & CH_FLAG_REMEMBERED) && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
                 ch_slow_write_barrier(vm, off, sv);
             }
             return 1;
@@ -2401,7 +2407,7 @@ static inline int ch_pic_set_global_fast(ChVmState *vm, uint32_t epoch, uint64_t
             uint32_t sv;
             if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
             memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
-            if (__builtin_expect(!(hdr.flags & CH_FLAG_REMEMBERED) && ch_sv_is_ptr(sv), 0)) {
+            if (__builtin_expect(!(hdr.flags & CH_FLAG_REMEMBERED) && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
                 ch_slow_write_barrier(vm, off, sv);
             }
             return 1;

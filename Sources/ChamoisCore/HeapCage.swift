@@ -359,7 +359,7 @@ public final class HeapCage {
     /// Record old-gen -> nursery reference for write barrier.
     @inline(__always)
     public func writeBarrier(container off: UInt32, stored sv: SmallValue) {
-        guard sv.isHeapPtr else { return }
+        guard !isInNursery(off), let target = sv.asPtr, isInNursery(target.raw) else { return }
         let hdrPtr = base.advanced(by: Int(off)).assumingMemoryBound(to: ChCellHeader.self)
         if (hdrPtr.pointee.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 &&
            (hdrPtr.pointee.flags & UInt8(CH_FLAG_REMEMBERED)) == 0 {

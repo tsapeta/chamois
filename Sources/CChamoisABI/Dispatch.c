@@ -82,10 +82,11 @@ static inline __attribute__((always_inline)) uint64_t ch_unpack_sv_hot(const uin
     return ch_unpack_sv(cage, sv);
 }
 
-/* Interpreter-only CALL_METHOD callee read for PIC entry 0: an own inline slot, or an inline slot
- * of the prototype (class and built-in prototype methods). It applies the checks of the
- * OWN_INLINE and PROTO_INLINE branches of ch_pic_get_prop_poly for that entry, with one compare
- * for kind and epoch together. The value is usually a closure, so that tag is unpacked first.
+/* Interpreter-only CALL_METHOD callee read across the 4-entry PIC: an own inline slot, or an inline
+ * slot of the prototype (1-hop or deep multi-hop). Entry 0 is checked straight-line; entries 1..3
+ * scan in a non-unrolled loop so register pressure stays low on the monomorphic path while
+ * polymorphic method calls (e.g. DeltaBlue constraints, Richards tasks) avoid ch_pic_get_prop_poly.
+ * The value is usually a closure, so that tag is unpacked first.
  * Returns 1 = hit (*outVal set), 0 = not handled (the caller falls back to the full PIC read). */
 static inline __attribute__((always_inline)) int ch_interp_get_method_fast(const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal) {
     if (__builtin_expect(!ch_is_object(objVal), 0)) return 0;
@@ -93,8 +94,20 @@ static inline __attribute__((always_inline)) int ch_interp_get_method_fast(const
     if (__builtin_expect(off == 0, 0)) return 0;
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
+    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT, 0)) return 0;
     const ChPicEntry *e0 = &ic->entries[0];
-    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || e0->shapeId != hdr.extra, 0)) return 0;
+    if (__builtin_expect(e0->shapeId != hdr.extra, 0)) {
+        const ChPicEntry *end = &ic->entries[4];
+        ++e0;
+#pragma clang loop unroll(disable)
+        while (e0 != end) {
+            if (e0->shapeId == hdr.extra) goto found;
+            if ((e0->kindEpoch & 0xffu) == CH_PIC_EMPTY) return 0;
+            ++e0;
+        }
+        return 0;
+    }
+found:;
     const uint32_t ke = e0->kindEpoch;
     uint32_t holder;
     uint32_t slot = e0->slot;
@@ -2891,7 +2904,7 @@ static inline __attribute__((always_inline)) const ChPicEntry *ch_interp_set_sca
  * whenever the general path is needed: other PIC kinds, frozen or non-extensible objects, values
  * that need a heap double, and stores that need a write barrier.
  * Returns: 1 = stored, 0 = not handled (the caller falls back to ch_pic_set_prop_fast). */
-static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(uint8_t *cage, uint32_t epoch, uint64_t objVal, uint64_t val, const ChPic4 *ic) {
+static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(uint8_t *cage, uint32_t nurseryEnd, uint32_t epoch, uint64_t objVal, uint64_t val, const ChPic4 *ic) {
     if (__builtin_expect(!ch_is_object(objVal), 0)) return 0;
     const uint32_t off = ch_as_ptr(objVal);
     if (__builtin_expect(off == 0, 0)) return 0;
@@ -2921,7 +2934,7 @@ static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(uint8_t
     }
     uint32_t sv;
     if (__builtin_expect(!ch_interp_pack_sv_noalloc(val, &sv), 0)) return 0;
-    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_ptr(sv), 0)) {
+    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(nurseryEnd, sv), 0)) {
         return 0;
     }
     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
@@ -3687,7 +3700,7 @@ static inline uint32_t ch_array_run_next_kind(const uint32_t *ip, uint32_t arrRe
     return 6u;
 }
 
-static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uint64_t *regs, const uint32_t *ip,
+static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uint32_t nurseryEnd, uint64_t *regs, const uint32_t *ip,
                                                              uint32_t w, const ChFuncMeta *fm) {
     const uint32_t *const ip0 = ip;
     uint32_t kind = OP_OF(w) - CH_XOP_KI_ARRAY_PUSH; /* 5 or more for ARRAY_PUSH */
@@ -3738,7 +3751,7 @@ static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uin
                     v = regs[B_OF(w)];
                 }
                 if (__builtin_expect(!ch_interp_pack_sv_noalloc(v, &sv), 0)) break;
-                if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_ptr(sv), 0)) break;
+                if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_nursery_ptr(nurseryEnd, sv), 0)) break;
             }
             memcpy(elems + (size_t)len * 4u, &sv, 4);
             len++;
@@ -4819,7 +4832,7 @@ L_get_prop: {
 }
 
 L_set_prop: {
-    if (__builtin_expect(ics != NULL && ch_interp_set_prop_fast(cage, vm->picEpoch, regs[A_OF(w)], regs[B_OF(w)], &ics[ip[0] >> 16]), 1)) {
+    if (__builtin_expect(ics != NULL && ch_interp_set_prop_fast(cage, vm->nurseryEnd, vm->picEpoch, regs[A_OF(w)], regs[B_OF(w)], &ics[ip[0] >> 16]), 1)) {
         ip++;
         DISPATCH();
     }
@@ -5035,7 +5048,7 @@ L_x_mv_array_push:
 L_x_imm_array_push:
 L_x_str_array_push: {
     {
-        const uint32_t r = ch_interp_array_run(cage, regs, ip, w, fm);
+        const uint32_t r = ch_interp_array_run(cage, vm->nurseryEnd, regs, ip, w, fm);
         ip += r >> 1;
         if (__builtin_expect((r & 1u) != 0, 1)) {
             DISPATCH();
@@ -6374,7 +6387,7 @@ L_x_str_set_prop: {
                 if (__builtin_expect(v == 0u, 0)) break;
                 if (__builtin_expect(!ch_interp_pack_sv_noalloc(v, &sv), 0)) break;
             }
-            if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_ptr(sv), 0)) break;
+            if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) break;
             regs[A_OF(w)] = v;
             memcpy(slots + (size_t)slot * 4u, &sv, 4);
             shape = newShape;
