@@ -1,6 +1,24 @@
-# Chamois
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/chamois-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/chamois-banner-light.svg">
+    <img alt="Chamois: Swift-Native JavaScript Engine" src="assets/chamois-banner-dark.svg" width="100%">
+  </picture>
+</p>
 
-A Swift-native JavaScript engine with ahead-of-time (AOT) bytecode and selective GNU C11 native compilation, inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and designed for zero-copy Swift <-> JS value sharing (including Expo Modules v2 macro ergonomics).
+<p align="center">
+  <strong>Zero-JIT, Swift-native JavaScript engine with ahead-of-time bytecode, selective GNU C11 native compilation, and zero-copy Swift interop.</strong>
+</p>
+
+Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built for Swift 6 (macOS 14+ / iOS 17+), React Native, and Expo Modules v2 macro ergonomics.
+
+## Why Chamois?
+
+- **AOT-native speed with zero JIT:** Compiles JavaScript to register bytecode and selective GNU C11 native modules (counted-loop specialization, ARM64 NEON vectorization, speculative leaf inlining, and native C11 NEON `JSON.parse`/`JSON.stringify`). Ranks #1 across all 16 `expo/ibex3` workloads and 6 realistic application benchmarks against Bun (JSC FTL), Node.js (V8), Static Hermes, and Hermes, with no JIT entitlements required on iOS.
+- **Zero-copy Swift 6 <-> JS seam:** Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, and raw binary buffers (`JSReadView` / `DetachedBufferScope` using Swift 6 `~Copyable` lifetime enforcement) with no JSON serialization. Direct `@convention(c)` Swift property reads run in 9 ns (4 ns writes), and passing a 1 MiB Swift buffer into AOT JS takes 9,190 ns.
+- **98.9% Test262 conformance:** 42,638 / 43,103 passing across 91 `built-ins/*` and `language/*` suites (83 suites at 100.0%), covering ES2025/ES2026 features including `Iterator` helpers, `Uint8Array` Base64/Hex, `Float16`, `DisposableStack`, `ShadowRealm`, `WeakRef`/`FinalizationRegistry`, `Proxy`, `BigInt`, `Atomics`, and ES modules.
+- **Opt-in React Native & Expo JSI adapter:** Enable `ChamoisJSI` (`CHAMOIS_ENABLE_JSI=1`) for a C++ `facebook::jsi::Runtime` implementation with set-associative property caches, zero-copy `ArrayBuffer` interop, and a 108-test JSI compliance suite.
+- **Predictable, embeddable runtime:** Zero mutable global state for lock-free multi-VM parallelism, opt-in re-entrant `os_unfair_lock` synchronization (`LockedJSVM`), deterministic instruction fuel budgets, cross-VM value validation and zero-copy `ArrayBuffer` transfer, and Clang UBSan + `gcStress` test coverage.
 
 ## Architecture
 

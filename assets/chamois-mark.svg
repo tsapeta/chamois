@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="186 116 628 770" width="628" height="770" fill="none">
+  <defs>
+    <linearGradient id="msHornFront" x1="380" y1="130" x2="565" y2="405" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fcd34d"/>
+      <stop offset="48%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <linearGradient id="msHornBack" x1="400" y1="160" x2="545" y2="405" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#d94e07"/>
+    </linearGradient>
+    <linearGradient id="msHornRightFront" x1="520" y1="138" x2="620" y2="388" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fcd34d"/>
+      <stop offset="52%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+    <linearGradient id="msHornRightBack" x1="535" y1="160" x2="600" y2="385" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#c2410c"/>
+    </linearGradient>
+    <linearGradient id="msNeckMain" x1="210" y1="590" x2="560" y2="855" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="38%" stop-color="#f97316"/>
+      <stop offset="78%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#c2410c"/>
+    </linearGradient>
+    <linearGradient id="msNeckFold" x1="370" y1="490" x2="535" y2="840" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="52%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#c2410c"/>
+    </linearGradient>
+    <linearGradient id="msNeckThroat" x1="455" y1="550" x2="560" y2="790" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c2410c"/>
+      <stop offset="65%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <linearGradient id="msHeadGrad" x1="455" y1="370" x2="775" y2="645" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="46%" stop-color="#f59e0b"/>
+      <stop offset="82%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <linearGradient id="msJawGrad" x1="480" y1="530" x2="755" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <linearGradient id="msEarOuter" x1="306" y1="300" x2="480" y2="465" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fcd34d"/>
+      <stop offset="55%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+    <linearGradient id="msEarInner" x1="325" y1="335" x2="455" y2="450" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#c2410c"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Right (back) horn -->
+  <path d="M572,356 C578,266 572,188 544,167 C533,159 523,163 514,173 C536,143 566,138 588,154 C617,176 626,258 611,389 L576,368 Z" fill="url(#msHornRightFront)"/>
+  <path d="M572,356 C578,266 572,188 544,167 C533,159 523,163 514,173 C539,150 562,152 577,175 C595,205 599,276 593,377 L576,368 Z" fill="url(#msHornRightBack)"/>
+
+  <!-- Smooth flowing neck & back wing -->
+  <path d="M402,462 C360,522 292,585 206,620 C318,645 430,722 508,868 C538,795 544,724 554,660 C562,626 575,616 592,608 L466,472 Z" fill="url(#msNeckMain)"/>
+  <path d="M404,468 C374,548 378,632 430,710 C464,760 492,812 508,868 C520,796 512,724 484,658 C458,596 452,534 468,480 Z" fill="url(#msNeckFold)"/>
+  <path d="M464,516 C456,574 472,632 518,676 C532,690 542,714 544,742 C552,694 562,644 590,612 L478,504 Z" fill="url(#msNeckThroat)"/>
+  <path d="M402,462 C364,518 302,576 206,620 C294,598 358,548 398,486 Z" fill="#fcd34d" fill-opacity="0.58"/>
+  <path d="M402,462 C386,522 384,590 416,658 C444,716 480,776 504,846 C482,772 444,704 422,642 C398,574 402,512 420,468 Z" fill="#fbbf24" fill-opacity="0.34"/>
+
+  <!-- Smooth sculpted head -->
+  <path d="M456,396 C486,368 544,360 586,374 C612,384 636,404 652,434 C664,458 686,480 718,508 C750,536 774,556 788,570 C795,578 794,590 788,608 C781,628 766,646 746,656 C726,666 704,660 676,642 C644,622 602,616 552,612 C510,608 480,584 468,540 C460,510 454,480 444,462 Z" fill="url(#msHeadGrad)"/>
+
+  <!-- Smooth sculpted ear -->
+  <path d="M306,300 C372,324 440,356 488,412 L462,480 C396,458 340,422 318,364 C312,344 308,322 306,300 Z" fill="url(#msEarOuter)"/>
+  <path d="M326,326 C378,350 426,382 464,444 C410,432 364,404 338,362 C332,350 328,338 326,326 Z" fill="url(#msEarInner)"/>
+  <path d="M332,332 C374,354 414,382 446,430 C414,412 384,394 358,366 Z" fill="#f97316" fill-opacity="0.46"/>
+
+  <!-- Forehead & nose bridge highlight -->
+  <path d="M554,370 C596,380 628,402 648,434 C666,464 720,512 788,570 C792,576 792,582 788,586 C738,560 662,506 616,466 C590,444 568,424 546,408 Z" fill="#fcd34d" fill-opacity="0.68"/>
+
+  <!-- Smooth cheek & jaw sculpting -->
+  <path d="M466,506 C476,562 508,594 558,600 C614,606 662,618 708,644 C732,658 750,654 764,642 C746,658 724,666 700,656 C666,640 618,622 552,612 C508,606 478,582 468,540 Z" fill="url(#msJawGrad)" fill-opacity="0.86"/>
+  <path d="M478,476 C490,522 520,556 568,574 C606,590 648,596 692,610 C642,612 586,604 542,588 C502,574 478,542 474,496 Z" fill="#ea580c" fill-opacity="0.38"/>
+
+  <!-- Left (front) horn -->
+  <path d="M506,389 C496,282 471,197 434,172 C414,159 396,170 379,195 C401,142 438,128 470,145 C514,169 551,254 574,392 C558,402 544,406 530,404 Z" fill="url(#msHornFront)"/>
+  <path d="M506,389 C496,282 471,197 434,172 C414,159 396,170 379,195 C404,155 434,150 460,174 C495,207 522,292 542,404 C528,402 516,396 506,389 Z" fill="url(#msHornBack)"/>
+
+  <!-- Deep slate eye, bridle stripe, nostril & mouth -->
+  <g fill="#0c1017">
+    <path d="M526,464 C554,458 580,458 598,468 L614,484 L696,554 C658,532 624,512 598,496 C576,498 556,496 544,486 Z"/>
+    <path d="M744,572 C758,580 770,586 780,588 C786,588 790,584 793,580 C793,588 789,596 781,604 C775,612 771,622 768,634 L760,634 C763,622 766,612 768,604 C758,598 748,590 742,582 Z"/>
+    <path d="M686,616 C714,626 738,634 764,634 C759,642 748,646 732,644 C714,640 698,630 686,616 Z"/>
+  </g>
+</svg>
