@@ -178,18 +178,18 @@ public final class MappedBytecodeImage: @unchecked Sendable {
 
         let rawBuf = UnsafeRawBufferPointer(start: base, count: count)
         guard BytecodeModule.isSerialized(rawBuf) else { throw BytecodeFileError.notBytecode }
-        guard count >= Self.headerSize + 8 else { throw BytecodeFileError.truncated }
+        guard count >= Self.headerSize + 8, (count & 7) == 0 else { throw BytecodeFileError.truncated }
         guard (UInt(bitPattern: base) & 7) == 0 else {
             throw BytecodeFileError.invalid("base address is not 8-byte aligned")
         }
 
         @inline(__always)
         func loadU32(_ off: Int) -> UInt32 {
-            UInt32(littleEndian: rawBuf.load(fromByteOffset: off, as: UInt32.self))
+            UInt32(littleEndian: rawBuf.loadUnaligned(fromByteOffset: off, as: UInt32.self))
         }
         @inline(__always)
         func loadU64(_ off: Int) -> UInt64 {
-            UInt64(littleEndian: rawBuf.load(fromByteOffset: off, as: UInt64.self))
+            UInt64(littleEndian: rawBuf.loadUnaligned(fromByteOffset: off, as: UInt64.self))
         }
 
         let version = loadU32(8)

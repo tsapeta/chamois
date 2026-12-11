@@ -10,7 +10,15 @@ class ChamoisRuntimeFactory final : public facebook::react::JSRuntimeFactory {
  public:
   std::unique_ptr<facebook::react::JSRuntime> createJSRuntime(
       std::shared_ptr<facebook::react::MessageQueueThread> /*msgQueueThread*/) noexcept override {
-    return std::make_unique<facebook::react::JSIRuntimeHolder>(chamois::jsi::makeChamoisJSIRuntime());
+    ChJsiRuntimeConfig config{};
+#ifndef DEBUG
+    // Match Hermes's Release behavior: skip full-file bytecode checksum verification
+    // so untouched mmap pages are not faulted at launch. The 128-byte header checksum,
+    // section bounds, and per-function lazy bytecode verification still run.
+    config.skipBytecodeChecksum = 1;
+#endif
+    return std::make_unique<facebook::react::JSIRuntimeHolder>(
+        chamois::jsi::makeChamoisJSIRuntime(config));
   }
 };
 
