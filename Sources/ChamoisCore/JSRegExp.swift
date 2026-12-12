@@ -89,12 +89,45 @@ public final class CompiledJSRegExp: @unchecked Sendable {
     private var cachedICURegex: NSRegularExpression?
     public let totalCaptures: Int
     public let namedGroups: [JSRegExpNamedGroup]
-    public let nativeRegex: OpaquePointer?
+    private var cachedNativeRegex: OpaquePointer?
+    private var nativeRegexChecked: Bool
 
     deinit {
-        if let nr = nativeRegex {
+        if let nr = cachedNativeRegex {
             ch_re_free(nr)
         }
+    }
+
+    public var peekNativeRegex: OpaquePointer? {
+        cachedNativeRegex
+    }
+
+    public var isNativeRegexChecked: Bool {
+        nativeRegexChecked
+    }
+
+    @inline(__always)
+    public func resolvedNativeRegex() -> OpaquePointer? {
+        if nativeRegexChecked {
+            return cachedNativeRegex
+        }
+        return compileNativeRegexSlow()
+    }
+
+    @inline(never)
+    private func compileNativeRegexSlow() -> OpaquePointer? {
+        nativeRegexChecked = true
+        guard namedGroups.isEmpty else { return nil }
+        let nr: OpaquePointer? = pattern.utf8.withContiguousStorageIfAvailable { buf in
+            ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
+        } ?? {
+            let bytes = Array(pattern.utf8)
+            return bytes.withUnsafeBufferPointer { buf in
+                ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
+            }
+        }()
+        cachedNativeRegex = nr
+        return nr
     }
 
     public func resolvedICURegex() throws -> NSRegularExpression {
@@ -117,8 +150,7 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         icuOptions: NSRegularExpression.Options,
         icuRegex: NSRegularExpression?,
         totalCaptures: Int,
-        namedGroups: [JSRegExpNamedGroup],
-        nativeRegex: OpaquePointer?
+        namedGroups: [JSRegExpNamedGroup]
     ) {
         self.pattern = pattern
         self.flags = flags
@@ -127,7 +159,8 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         self.cachedICURegex = icuRegex
         self.totalCaptures = totalCaptures
         self.namedGroups = namedGroups
-        self.nativeRegex = nativeRegex
+        self.cachedNativeRegex = nil
+        self.nativeRegexChecked = !namedGroups.isEmpty
     }
 }
 
@@ -216,16 +249,8 @@ public enum JSRegExpCompiler {
         let effective = icuPattern.isEmpty ? "(?:)" : icuPattern
         // Eagerly invoke ICU when the translated pattern is large (can hit ICU nesting limits)
         // or uses lookbehind assertions (which ICU can reject if unbounded). All other ECMAScript
-        // syntax validation is performed by Translator.translate(), so NSRegularExpression
-        // compilation can be deferred until the first match.
-        let nativeRe: OpaquePointer? = namedGroups.isEmpty ? pattern.utf8.withContiguousStorageIfAvailable { buf in
-            ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
-        } ?? {
-            let bytes = Array(pattern.utf8)
-            return bytes.withUnsafeBufferPointer { buf in
-                ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
-            }
-        }() : nil
+        // syntax validation is performed by Translator.translate(), so both native C and ICU
+        // regex compilation are deferred until the first match.
         let needsEagerICU = effective.utf8.count > 256 || effective.contains("(?<=") || effective.contains("(?<!")
         if needsEagerICU {
             do {
@@ -237,11 +262,9 @@ public enum JSRegExpCompiler {
                     icuOptions: opts,
                     icuRegex: regex,
                     totalCaptures: totalCaptures,
-                    namedGroups: namedGroups,
-                    nativeRegex: nativeRe
+                    namedGroups: namedGroups
                 )
             } catch {
-                if let nr = nativeRe { ch_re_free(nr) }
                 throw JSRegExpError.invalidPattern("/\(pattern)/\(flags.canonicalString)")
             }
         }
@@ -252,8 +275,7 @@ public enum JSRegExpCompiler {
             icuOptions: opts,
             icuRegex: nil,
             totalCaptures: totalCaptures,
-            namedGroups: namedGroups,
-            nativeRegex: nativeRe
+            namedGroups: namedGroups
         )
     }
 

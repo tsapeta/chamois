@@ -1000,13 +1000,14 @@ static void ast_extract_req_lit(
  * ============================================================================ */
 
 typedef struct {
-    uint8_t trans[CH_RE_DFA_MAX_STATES][128];
     uint64_t accept;
     uint64_t accept_eof;
     uint64_t first_mask[2];
     uint8_t num_states;
     uint8_t anchored_start;
     uint8_t exact_end;
+    uint8_t pad_[5];
+    uint8_t trans[][128];
 } ChRegexDfa;
 
 typedef enum {
@@ -1186,9 +1187,9 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
     if (!b.ok || start_node < 0) return NULL;
     if (b.has_bol && !ast_starts_with_bol(p, root)) return NULL;
 
-    ChRegexDfa *dfa = (ChRegexDfa *)calloc(1, sizeof(ChRegexDfa));
-    if (!dfa) return NULL;
-    memset(dfa->trans, CH_RE_DFA_DEAD, sizeof(dfa->trans));
+    uint8_t trans_buf[CH_RE_DFA_MAX_STATES][128];
+    uint64_t accept = 0;
+    uint64_t accept_eof = 0;
 
     uint64_t states[CH_RE_DFA_MAX_STATES];
     uint64_t start_set = dfa_eps_closure(&b, (uint64_t)1u << (unsigned)start_node, 0);
@@ -1199,9 +1200,9 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
 
     for (uint8_t s = 0; s < num_states; s++) {
         uint64_t cur = states[s];
-        if (cur & match_bit) dfa->accept |= ((uint64_t)1u << s);
+        if (cur & match_bit) accept |= ((uint64_t)1u << s);
         uint64_t eof_cl = dfa_eps_closure(&b, cur, 1);
-        if (eof_cl & match_bit) dfa->accept_eof |= ((uint64_t)1u << s);
+        if (eof_cl & match_bit) accept_eof |= ((uint64_t)1u << s);
 
         for (uint8_t ch = 0; ch < 128; ch++) {
             uint64_t next_raw = 0;
@@ -1214,7 +1215,7 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
                 }
             }
             if (!next_raw) {
-                dfa->trans[s][ch] = CH_RE_DFA_DEAD;
+                trans_buf[s][ch] = CH_RE_DFA_DEAD;
                 continue;
             }
             uint64_t next_set = dfa_eps_closure(&b, next_raw, 0);
@@ -1224,21 +1225,25 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
             }
             if (found == CH_RE_DFA_DEAD) {
                 if (num_states >= CH_RE_DFA_MAX_STATES) {
-                    free(dfa);
                     return NULL;
                 }
                 found = num_states;
                 states[num_states++] = next_set;
             }
-            dfa->trans[s][ch] = found;
+            trans_buf[s][ch] = found;
         }
     }
 
+    ChRegexDfa *dfa = (ChRegexDfa *)malloc(sizeof(ChRegexDfa) + (size_t)num_states * 128u);
+    if (!dfa) return NULL;
+    dfa->accept = accept;
+    dfa->accept_eof = accept_eof;
     dfa->num_states = num_states;
     dfa->anchored_start = b.has_bol ? 1u : 0u;
+    memset(dfa->pad_, 0, sizeof(dfa->pad_));
     mask_clear(dfa->first_mask);
     for (uint8_t ch = 0; ch < 128; ch++) {
-        if (dfa->trans[0][ch] != CH_RE_DFA_DEAD) mask_set(dfa->first_mask, ch);
+        if (trans_buf[0][ch] != CH_RE_DFA_DEAD) mask_set(dfa->first_mask, ch);
     }
 
     /* exact_end is provably true if there is no alternation (pure greedy chain),
@@ -1246,13 +1251,14 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
      * OR acceptance only occurs at EOF (accept == 0). */
     int prefix_free = 1;
     for (uint8_t s = 0; s < num_states && prefix_free; s++) {
-        if ((dfa->accept >> s) & 1u) {
+        if ((accept >> s) & 1u) {
             for (uint8_t ch = 0; ch < 128; ch++) {
-                if (dfa->trans[s][ch] != CH_RE_DFA_DEAD) { prefix_free = 0; break; }
+                if (trans_buf[s][ch] != CH_RE_DFA_DEAD) { prefix_free = 0; break; }
             }
         }
     }
-    dfa->exact_end = (!b.has_alt || dfa->accept == 0 || prefix_free) ? 1u : 0u;
+    dfa->exact_end = (!b.has_alt || accept == 0 || prefix_free) ? 1u : 0u;
+    memcpy(dfa->trans, trans_buf, (size_t)num_states * 128u);
     return dfa;
 }
 
@@ -1431,7 +1437,7 @@ struct ChRegex {
 static int emit_insn(ChRegex *re, ChReOp op, uint32_t a, uint32_t b, uint32_t c) {
     if (re->code_len >= 8192) return -1;
     if (re->code_len >= re->code_cap) {
-        uint32_t ncap = re->code_cap ? re->code_cap * 2 : 64;
+        uint32_t ncap = re->code_cap ? re->code_cap * 2 : 16;
         ChReInsn *nc = (ChReInsn *)realloc(re->code, (size_t)ncap * sizeof(ChReInsn));
         if (!nc) return -1;
         re->code = nc;
@@ -1448,7 +1454,7 @@ static int emit_insn(ChRegex *re, ChReOp op, uint32_t a, uint32_t b, uint32_t c)
 
 static int32_t emit_lit_bytes(ChRegex *re, const uint8_t *bytes, uint32_t len, int icase) {
     if (re->lit_len + len > re->lit_cap) {
-        uint32_t ncap = re->lit_cap ? re->lit_cap * 2 : 64;
+        uint32_t ncap = re->lit_cap ? re->lit_cap * 2 : 32;
         while (ncap < re->lit_len + len) ncap *= 2;
         uint8_t *np = (uint8_t *)realloc(re->lit_pool, ncap);
         if (!np) return -1;

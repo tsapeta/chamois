@@ -270,7 +270,9 @@ extension JSVM {
 
     /// Fast lookup of `CompiledJSRegExp` using the old-gen `(patOff, flgOff)` direct-mapped cache.
     /// Avoids all Swift `String` allocations on cache hits for regex literals and `RegExp` instances.
-    func compileRegExpFromValues(patternVal: JSValue, flagsVal: JSValue?) throws -> CompiledJSRegExp {
+    /// Pass `resolveNative: true` on match paths so the native C regex is compiled lazily on first match
+    /// and cached directly in `oldGenRegExpCache`.
+    func compileRegExpFromValues(patternVal: JSValue, flagsVal: JSValue?, resolveNative: Bool = false) throws -> CompiledJSRegExp {
         let majorEpoch = heap.majorGCs
         if oldGenRegExpCacheEpoch != majorEpoch {
             oldGenRegExpCacheEpoch = majorEpoch
@@ -285,6 +287,11 @@ extension JSVM {
             let idx = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 22) & 1023
             let entry = oldGenRegExpCache[idx]
             if entry.patOff == patOff && entry.flgOff == flgOff, let compiled = entry.compiled {
+                if resolveNative && !entry.nativeChecked {
+                    let nr = compiled.resolvedNativeRegex()
+                    oldGenRegExpCache[idx].nativeRegex = nr
+                    oldGenRegExpCache[idx].nativeChecked = true
+                }
                 return compiled
             }
             let rawFlags = flagsVal.flatMap { readString($0) } ?? ""
@@ -294,12 +301,22 @@ extension JSVM {
             } else {
                 compiled = try compileRegExpCached(units: readStringUTF16(patternVal), flags: rawFlags)
             }
+            let nr: OpaquePointer?
+            let checked: Bool
+            if resolveNative {
+                nr = compiled.resolvedNativeRegex()
+                checked = true
+            } else {
+                nr = compiled.peekNativeRegex
+                checked = compiled.isNativeRegexChecked
+            }
             oldGenRegExpCache[idx] = OldGenRegExpCacheEntry(
                 patOff: patOff,
                 flgOff: flgOff,
-                nativeRegex: compiled.nativeRegex,
+                nativeRegex: nr,
                 flagsRaw: compiled.flags.rawValue,
                 hasNamedGroups: !compiled.namedGroups.isEmpty,
+                nativeChecked: checked,
                 compiled: compiled
             )
             return compiled
@@ -311,7 +328,18 @@ extension JSVM {
         return try compileRegExpCached(units: readStringUTF16(patternVal), flags: rawFlags)
     }
 
+    @inline(never)
+    private func resolveCachedNativeRegExpSlow(idx: Int) -> (nativeRegex: OpaquePointer, flags: JSRegExpFlags)? {
+        guard let compiled = oldGenRegExpCache[idx].compiled else { return nil }
+        let nr = compiled.resolvedNativeRegex()
+        oldGenRegExpCache[idx].nativeRegex = nr
+        oldGenRegExpCache[idx].nativeChecked = true
+        guard let nr else { return nil }
+        return (nr, JSRegExpFlags(rawValue: oldGenRegExpCache[idx].flagsRaw))
+    }
+
     /// Zero-retain fast lookup for `(nativeRegex, flags)` on cache hits in `oldGenRegExpCache`.
+    /// Lazily compiles the native C regex on the first match against an already-cached literal.
     /// Returns `nil` on cache miss, named groups, or non-native patterns.
     /// Caller must finish using the returned `OpaquePointer` before any operation that could trigger major GC.
     @inline(__always)
@@ -321,14 +349,25 @@ extension JSVM {
         let flgOff = flagsVal?.asPtr?.raw ?? 0
         guard patOff != 0, !heap.isInNursery(patOff), (flgOff == 0 || !heap.isInNursery(flgOff)) else { return nil }
         let idx = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 22) & 1023
-        return oldGenRegExpCache.withUnsafeBufferPointer { buf in
+        var needsLazyCompile = false
+        let fastHit: (nativeRegex: OpaquePointer, flags: JSRegExpFlags)? = oldGenRegExpCache.withUnsafeBufferPointer { buf in
             let p = buf.baseAddress!.advanced(by: idx)
             guard p.pointee.patOff == patOff,
                   p.pointee.flgOff == flgOff,
-                  !p.pointee.hasNamedGroups,
-                  let nr = p.pointee.nativeRegex else { return nil }
-            return (nr, JSRegExpFlags(rawValue: p.pointee.flagsRaw))
+                  !p.pointee.hasNamedGroups else { return nil }
+            if let nr = p.pointee.nativeRegex {
+                return (nr, JSRegExpFlags(rawValue: p.pointee.flagsRaw))
+            }
+            if !p.pointee.nativeChecked {
+                needsLazyCompile = true
+            }
+            return nil
         }
+        if let fastHit { return fastHit }
+        if needsLazyCompile {
+            return resolveCachedNativeRegExpSlow(idx: idx)
+        }
+        return nil
     }
 
     /// True when `val` is a pristine `RegExp` instance (`shape == regExpShapeId`, `proto == regexpProto`,
@@ -823,7 +862,7 @@ extension JSVM {
             }
         }
 
-        let compiled = try compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal)
+        let compiled = try compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal, resolveNative: true)
         let flags = compiled.flags
         let isGlobal = flags.contains(.global)
         let isSticky = flags.contains(.sticky)
@@ -842,7 +881,7 @@ extension JSVM {
 
         // Native C ASCII RegExp fast path (zero Swift String / NSString / ICU overhead)
         if strIsAscii, !hasIndices, compiled.namedGroups.isEmpty,
-           let nativeRe = compiled.nativeRegex,
+           let nativeRe = compiled.resolvedNativeRegex(),
            let sBuf = readStringBytesLocked(strCur) {
             let sLen = sBuf.count
             var startIdx = 0
@@ -1292,11 +1331,11 @@ extension JSVM {
                             return .bool(true)
                         }
                     }
-                    let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal)
+                    let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal, resolveNative: true)
                     let isGlobal = compiled.flags.contains(.global)
                     let isSticky = compiled.flags.contains(.sticky)
                     let liNum = JSVM.toLengthFromNumber(liDouble)
-                    if strIsAscii, let nativeRe = compiled.nativeRegex, let sBuf = vm.readStringBytesLocked(curStr) {
+                    if strIsAscii, let nativeRe = compiled.resolvedNativeRegex(), let sBuf = vm.readStringBytesLocked(curStr) {
                         let sLen = sBuf.count
                         var startIdx = 0
                         if isGlobal || isSticky {
@@ -1413,7 +1452,7 @@ extension JSVM {
             let rxCur = vm.tempRoot(at: mark)
             if vm.isPristineRegExp(rxCur), let rxPtr = rxCur.asPtr {
                 let (srcVal, flgVal, _) = vm.pristineRegExpSlots(rxPtr)
-                let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal)
+                let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal, resolveNative: true)
                 if !compiled.flags.contains(.global) {
                     return try vm.regExpBuiltinExec(rxCur, stringVal: vm.tempRoot(at: strIdx))
                 }
@@ -1423,7 +1462,7 @@ extension JSVM {
                     try vm.writePristineRegExpLastIndex(rxPtr, 0)
                     let curStr = vm.tempRoot(at: strIdx)
                     let strIsAscii = vm.isAsciiString(curStr)
-                    if strIsAscii, let nativeRe = compiled.nativeRegex, let sBuf = vm.readStringBytes(curStr) {
+                    if strIsAscii, let nativeRe = compiled.resolvedNativeRegex(), let sBuf = vm.readStringBytes(curStr) {
                         let sLen = sBuf.count
                         var spans: [(Int, Int)] = []
                         var searchPos = 0
@@ -1665,13 +1704,13 @@ extension JSVM {
             let rxCur = vm.tempRoot(at: mark)
             if vm.isPristineRegExp(rxCur), let rxPtr = rxCur.asPtr {
                 let (srcVal, flgVal, liVal) = vm.pristineRegExpSlots(rxPtr)
-                let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal)
+                let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal, resolveNative: !isFunctional)
                 let isGlobal = compiled.flags.contains(.global)
                 let isSticky = compiled.flags.contains(.sticky)
                 let fullUnicode = compiled.flags.isUnicodeMode
                 if compiled.namedGroups.isEmpty && (isGlobal || liVal.isNumber) {
                     if !isFunctional,
-                       let nativeRe = compiled.nativeRegex,
+                       let nativeRe = compiled.resolvedNativeRegex(),
                        let sBuf = vm.readStringBytes(vm.tempRoot(at: strIdx)),
                        let rBuf = vm.readStringBytes(vm.tempRoot(at: repValIdx)) {
                         let sIsAscii = vm.isAsciiString(vm.tempRoot(at: strIdx))
@@ -2175,8 +2214,8 @@ extension JSVM {
                let rxPtr = rxCur.asPtr,
                vm.isAsciiString(vm.tempRoot(at: strIdx)) {
                 let (srcVal, flgVal, _) = vm.pristineRegExpSlots(rxPtr)
-                let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal)
-                if let nativeRe = compiled.nativeRegex {
+                let compiled = try vm.compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal, resolveNative: true)
+                if let nativeRe = compiled.resolvedNativeRegex() {
                     let lim: UInt32
                     if a1 < 0 || vm.tempRoot(at: a1).isUndefined {
                         lim = UInt32.max
@@ -2583,8 +2622,8 @@ extension JSVM {
             nativeRe = fastRe.nativeRegex
             reFlags = fastRe.flags
         } else {
-            let compiled = try compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal)
-            guard compiled.namedGroups.isEmpty, let nr = compiled.nativeRegex else { return nil }
+            let compiled = try compileRegExpFromValues(patternVal: srcVal, flagsVal: flgVal, resolveNative: true)
+            guard compiled.namedGroups.isEmpty, let nr = compiled.resolvedNativeRegex() else { return nil }
             keepAliveCompiled = compiled
             nativeRe = nr
             reFlags = compiled.flags

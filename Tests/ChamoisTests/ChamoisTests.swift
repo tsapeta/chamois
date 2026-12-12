@@ -10540,6 +10540,29 @@ struct ChamoisTests {
         let svm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
         svm.heap.gcStress = true
         #expect(svm.readString(try svm.evaluate(script)) == expected)
+
+        // Lazy native C RegExp compilation: construction must not eagerly allocate a native regex;
+        // first match lazily compiles and backfills the oldGenRegExpCache fast path.
+        let compiled = try JSRegExpCompiler.compile(pattern: "^[a-z]+[0-9]+$", flags: "i")
+        #expect(!compiled.isNativeRegexChecked)
+        #expect(compiled.peekNativeRegex == nil)
+        #expect(compiled.resolvedNativeRegex() != nil)
+        #expect(compiled.isNativeRegexChecked)
+        #expect(compiled.peekNativeRegex != nil)
+
+        let lazyVm = JSVM()
+        let lazyScript = """
+            var unusedRe = /never_matched_[0-9]+/g;
+            var hotRe = /^(foo|bar)_[0-9]+$/;
+            var hits = 0;
+            for (var i = 0; i < 4; i++) {
+                if (hotRe.test(i % 2 === 0 ? "foo_123" : "bar_456")) hits++;
+            }
+            hits + ":" + unusedRe.flags;
+            """
+        #expect(lazyVm.readString(try lazyVm.evaluate(lazyScript)) == "4:g")
+        try lazyVm.collectMajorGC()
+        #expect(lazyVm.readString(try lazyVm.evaluate("hotRe.test('foo_99') + ':' + hotRe.test('baz_99')")) == "true:false")
     }
 
     @Test("Multi-hop prototype PICs, prototype overflow slots, absent chains, and shadowing invalidation")

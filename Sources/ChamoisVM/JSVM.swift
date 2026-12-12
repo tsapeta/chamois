@@ -677,6 +677,7 @@ public final class JSVM: GCRootVisitor {
         var nativeRegex: OpaquePointer? = nil
         var flagsRaw: UInt8 = 0
         var hasNamedGroups: Bool = false
+        var nativeChecked: Bool = false
         var compiled: CompiledJSRegExp? = nil
     }
     var oldGenRegExpCache = ContiguousArray<OldGenRegExpCacheEntry>(repeating: OldGenRegExpCacheEntry(), count: 1024)
