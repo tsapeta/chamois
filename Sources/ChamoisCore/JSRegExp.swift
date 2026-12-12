@@ -398,6 +398,11 @@ public enum JSRegExpCompiler {
         var namedGroupsOrder: [String] = []
         var namedGroupIndices: [String: [Int]] = [:]
 
+        init(units: [UInt16], flags: JSRegExpFlags) {
+            self.units = units
+            self.flags = flags
+        }
+
         var isUnicode: Bool { flags.contains(.unicode) || flags.contains(.unicodeSets) }
         var isVMode: Bool { flags.contains(.unicodeSets) }
 
