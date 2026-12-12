@@ -1803,6 +1803,49 @@ static inline uint32_t ch_f64_to_u32(double d) {
     return (uint32_t)ch_f64_to_i32(d);
 }
 
+static inline uint8_t ch_f64_to_u8_clamped(double d) {
+    double c = (d > 0.0) ? ((d >= 255.0) ? 255.0 : rint(d)) : 0.0;
+    return (uint8_t)c;
+}
+
+static inline uint32_t ch_closure_fn_id(const uint8_t *cage, uint64_t val) {
+    uint32_t off = ch_as_ptr(val);
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    return hdr.extra;
+}
+
+static inline int ch_is_native_fast_kind(const uint8_t *cage, uint64_t val, uint16_t fastKind) {
+    if (!ch_is_object(val)) return 0;
+    uint32_t off = ch_as_ptr(val);
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    return hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0 && hdr.aux == fastKind;
+}
+
+static inline double ch_js_math_round(double x) {
+    if (!isfinite(x) || x == 0.0) return x;
+    if (x < 0.0 && x >= -0.5) return -0.0;
+    if (x > 0.0 && x < 0.5) return 0.0;
+    double f = floor(x);
+    return (x - f >= 0.5) ? (f + 1.0) : f;
+}
+
+static inline double ch_js_math_min2(double a, double b) {
+    if (isnan(a) || isnan(b)) return NAN;
+    if (a < b) return a;
+    if (b < a) return b;
+    return signbit(a) ? a : b;
+}
+
+static inline double ch_js_math_max2(double a, double b) {
+    if (isnan(a) || isnan(b)) return NAN;
+    if (a > b) return a;
+    if (b > a) return b;
+    return signbit(a) ? b : a;
+}
+
 /* Fast inline SmallValue -> double helper (29-bit SMI in 2 cycles, boxed double fallback). */
 static inline int ch_sv_to_f64_fast(const uint8_t *cage, uint32_t sv, double *out) {
     uint32_t tag = sv & CH_STAG_MASK;
@@ -3431,17 +3474,7 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
                 ab.data[ta.byteOffset + idx] = (uint8_t)(int8_t)ch_f64_to_i32(d);
                 return 1;
             } else if (hdr.aux == CH_TA_UINT8_CLAMPED) {
-                uint8_t c;
-                if (isnan(d) || d <= 0.0) c = 0u;
-                else if (d >= 255.0) c = 255u;
-                else {
-                    double fl = floor(d);
-                    double diff = d - fl;
-                    if (diff < 0.5) c = (uint8_t)fl;
-                    else if (diff > 0.5) c = (uint8_t)(fl + 1.0);
-                    else c = ((((uint32_t)fl) & 1u) != 0u) ? (uint8_t)(fl + 1.0) : (uint8_t)fl;
-                }
-                ab.data[ta.byteOffset + idx] = c;
+                ab.data[ta.byteOffset + idx] = ch_f64_to_u8_clamped(d);
                 return 1;
             } else if (hdr.aux == CH_TA_INT16) {
                 int16_t v = (int16_t)ch_f64_to_i32(d);

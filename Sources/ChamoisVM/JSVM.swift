@@ -2429,7 +2429,7 @@ public final class JSVM: GCRootVisitor {
                 )
                 mod.preparedFunctionCount += 1
             }
-            if !warm && endsWithTerm && codeLen > 0 {
+            if !warm && funcMetaPtr[idx].aotFn == nil && endsWithTerm && codeLen > 0 {
                 // Tier 1 (Cold): run directly out of read-only mmap codeSection with ics == nil.
                 // Stays Cold for 3 calls (1st run + 2 decrements) and promotes on the 4th call or any loop back-edge.
                 funcMetaPtr[idx].code = rawCode

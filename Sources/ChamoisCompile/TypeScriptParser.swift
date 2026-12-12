@@ -1,3 +1,4 @@
+import ChamoisCore
 import Foundation
 
 /// Source language mode accepted by `JSCompiler` and `JSVM`.
@@ -105,7 +106,43 @@ extension Parser {
         }
     }
 
-    // MARK: - TypeScript Type Skipping
+    // MARK: - TypeScript Type Skipping & Hint Capture
+
+    private static func mapSimpleTSTypeToken(_ tok: Token) -> TypeHint {
+        guard !tok.escaped, case .identifier(let name) = tok.kind else { return .any }
+        switch name {
+        case "number": return .number
+        case "boolean": return .boolean
+        case "string": return .string
+        case "Uint8Array": return .uint8Array
+        case "Int8Array": return .int8Array
+        case "Uint8ClampedArray": return .uint8ClampedArray
+        case "Int16Array": return .int16Array
+        case "Uint16Array": return .uint16Array
+        case "Int32Array": return .int32Array
+        case "Uint32Array": return .uint32Array
+        case "Float32Array": return .float32Array
+        case "Float64Array": return .float64Array
+        default: return .any
+        }
+    }
+
+    /// Skip an optional `: Type` annotation and return its simple `TypeHint` (or `.any` for compound/other types).
+    mutating func parseOptionalTSTypeAnnotationHint() throws -> TypeHint {
+        guard isTypeScript, match(.colon) else { return .any }
+        let startPos = pos
+        let firstTok = current
+        try skipTSType(allowFunctionType: true, allowConditional: true)
+        return (pos == startPos + 1) ? Self.mapSimpleTSTypeToken(firstTok) : .any
+    }
+
+    /// Skip a return type annotation after `:` and return its simple `TypeHint` (or `.any` for compound/predicate/other types).
+    mutating func parseTSReturnTypeHint(allowFunctionType: Bool = true) throws -> TypeHint {
+        let startPos = pos
+        let firstTok = current
+        try skipTSReturnType(allowFunctionType: allowFunctionType)
+        return (pos == startPos + 1) ? Self.mapSimpleTSTypeToken(firstTok) : .any
+    }
 
     /// Skip an optional `: Type` annotation.
     mutating func skipOptionalTSTypeAnnotation() throws {
@@ -1081,7 +1118,7 @@ extension Parser {
         switch stmt {
         case .varDecl(_, let name, _):
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
-        case .funcDecl(let name, _, _, _, _, _, _, _):
+        case .funcDecl(let name, _, _, _, _, _, _, _, _):
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
         case .classDecl(let name, _, _, _, _, _):
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }

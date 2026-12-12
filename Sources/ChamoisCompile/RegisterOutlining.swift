@@ -131,7 +131,7 @@ enum RegisterOutlining {
                     if !allowThis { ok = false }
                 case .identifier(let n):
                     if n == "arguments" || n == "eval" { ok = false }
-                case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _, _, let genKind, _):
+                case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _, _, let genKind, _, _):
                     // An arrow shares `this`, `arguments`, and `super` with the code around it.
                     if isArrow {
                         let isAsync = genKind == 3

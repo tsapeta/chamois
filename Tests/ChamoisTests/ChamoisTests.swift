@@ -11459,4 +11459,362 @@ struct ChamoisTests {
         let exportedNames = compiled.localExports.map(\.exportedName)
         #expect(exportedNames == ["exportedVal", "helper", "Shape", "Status", "Kind", "Util", "default"])
     }
+
+    @Test("TypeScript Level 2 AOT: guarded KnownNum seeding, unboxed double calls, Math.*, recursion, and sound fallbacks")
+    func typeScriptLevel2UnboxedNumericCallsAndKnownNum() throws {
+        let tsSource = """
+            function dot3(ax: number, ay: number, az: number, bx: number, by: number, bz: number): number {
+                return ax * bx + ay * by + az * bz;
+            }
+            function clamp(v: number, lo: number, hi: number): number {
+                return v < lo ? lo : (v > hi ? hi : v);
+            }
+            function shade(nx: number, ny: number, nz: number, lx: number, ly: number, lz: number): number {
+                const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+                const d = dot3(nx / len, ny / len, nz / len, lx, ly, lz);
+                return clamp(d, 0, 1);
+            }
+            function mathChecks(a: number, b: number): number {
+                return Math.abs(a) + Math.floor(b) + Math.ceil(a) + Math.trunc(b) + Math.round(b) + Math.min(a, b) + Math.max(a, b);
+            }
+            function bitMix(a: number, b: number): number {
+                return ((a | 0) ^ (b << 2)) + ((a >>> 1) & 0xff) + (~b);
+            }
+            function evenCount(n: number): number {
+                if (n <= 0) return 1;
+                return oddCount(n - 1) + 1;
+            }
+            function oddCount(n: number): number {
+                if (n <= 0) return 0;
+                return evenCount(n - 1) + 1;
+            }
+            function isPositive(x: number): boolean {
+                return x > 0;
+            }
+            function addNums(a: number, b: number): number {
+                return a + b;
+            }
+            function negateZero(x: number): number {
+                return Math.min(x, 0);
+            }
+            function loopShade(n: number): number {
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    acc += shade(i + 1, 2, 3, 0.6, 0.8, 0);
+                }
+                return acc;
+            }
+            function dynTarget(x: number): number {
+                return x + 10;
+            }
+            function callDyn(x: number): number {
+                return dynTarget(x) * 2;
+            }
+
+            function run(): string {
+                const out: string[] = [];
+                // Warm + run unboxed multi-helper chain & hoisted loop
+                let s0 = shade(3, 4, 0, 0.6, 0.8, 0);
+                let s1 = shade(3, 4, 0, 0.6, 0.8, 0);
+                out.push(s0.toFixed(6) + "," + s1.toFixed(6));
+                out.push(loopShade(200).toFixed(6));
+
+                // Math.* exactness including -0.0 and NaN
+                out.push(String(mathChecks(-2.5, 3.5)) + "," + String(mathChecks(-2.5, 3.5)));
+                out.push(String(Object.is(negateZero(-0), -0)) + "," + String(Object.is(negateZero(-0), -0)));
+                out.push(String(Number.isNaN(negateZero(NaN))) + "," + String(Number.isNaN(negateZero(NaN))));
+                out.push(String(Object.is(Math.round(-0.25), -0)) + "," + String(bitMix(12345, -7)));
+
+                // Mutual recursion + stack overflow bailout
+                out.push(String(evenCount(20)) + "," + String(evenCount(20)));
+                let overflowed = "";
+                try {
+                    evenCount(20000);
+                } catch (e) {
+                    overflowed = "threw:" + (e === undefined ? "stack" : (e as Error).name);
+                }
+                out.push(overflowed);
+
+                // Boolean-returning : number function must return actual boolean, not 1/0
+                out.push(typeof isPositive(5) + ":" + String(isPositive(5)) + ":" + String(isPositive(-1)));
+
+                // Soundness fallbacks: string, undefined, BigInt passed to `: number` function
+                const dynAdd: any = addNums;
+                out.push(String(dynAdd(3, 4)) + "," + String(dynAdd("hi", "!")) + "," + String(dynAdd(5)) + "," + String(dynAdd(10n, 20n)));
+
+                // Soundness fallback: global callee reassignment after warming PIC
+                const beforeReassign = callDyn(5) + callDyn(5);
+                (globalThis as any).dynTarget = function(x: number): number { return x * 100; };
+                const afterReassign = callDyn(5);
+                out.push(String(beforeReassign) + "," + String(afterReassign));
+
+                // Soundness fallback: Math.sqrt monkey-patch after warming PIC
+                const origSqrt = Math.sqrt;
+                const beforePatch = shade(3, 4, 0, 0.6, 0.8, 0);
+                (Math as any).sqrt = function(_x: number): number { return 10; };
+                const duringPatch = shade(3, 4, 0, 0.6, 0.8, 0);
+                Math.sqrt = origSqrt;
+                const afterRestore = shade(3, 4, 0, 0.6, 0.8, 0);
+                out.push(beforePatch.toFixed(4) + "," + duringPatch.toFixed(4) + "," + afterRestore.toFixed(4));
+
+                return out.join(" | ");
+            }
+            run();
+            """
+
+        // Verify Level 2 codegen actually emitted unboxed helpers, KnownNum entry guard, and hoisted call loop
+        let bytecode = try JSCompiler.compile(tsSource, moduleName: "ts_l2_num.ts", language: .typeScript)
+        let emittedC = try AOTEmitter.emitCModule(bytecode)
+        #expect(emittedC.contains("_unboxed_"))
+        #expect(emittedC.contains("TypeScript : number entry guard"))
+        #expect(emittedC.contains("Specialized hoisted TypeScript UnboxedNumSpec call loop"))
+
+        // Interpreter baseline
+        let ivm = JSVM()
+        let expected = ivm.readString(try ivm.evaluate(tsSource, language: .typeScript))
+        #expect(expected != nil && expected!.contains("boolean:true:false"))
+        #expect(expected!.contains("7,hi!,NaN,30"))
+        #expect(expected!.contains("60,1000"))
+
+        // Full AOT with Clang UBSan (reused across normal, gcStress, and mapped .chbc bailout)
+        let lib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
+        let avm = JSVM()
+        let aRes = try avm.withBoundary {
+            let loaded = try avm.loadModule(bytecode)
+            try avm.registerAOTModule(lib.modulePointer, for: loaded)
+            return try avm.run(loaded)
+        }
+        #expect(avm.readString(aRes) == expected)
+
+        // AOT + UBSan with gcStress = true
+        let svm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        svm.heap.gcStress = true
+        let sRes = try svm.withBoundary {
+            let loaded = try svm.loadModule(bytecode)
+            try svm.registerAOTModule(lib.modulePointer, for: loaded)
+            return try svm.run(loaded)
+        }
+        #expect(svm.readString(sRes) == expected)
+
+        // Mapped .chbc v2 + AOT entry-guard bailout to interpreter (verifies warm prepare path)
+        let chbcBytes = bytecode.serialized()
+        let mapped = try chbcBytes.withUnsafeBytes { raw in
+            try MappedBytecodeImage(copying: raw)
+        }
+        let mvm = JSVM()
+        let mRes = try mvm.withBoundary {
+            let loaded = try mvm.loadMappedModule(mapped)
+            try mvm.registerAOTModule(lib.modulePointer, for: loaded)
+            return try mvm.run(loaded)
+        }
+        #expect(mvm.readString(mRes) == expected)
+        withExtendedLifetime(lib) {}
+
+        // Fuel budget enforcement: unboxed guard must bail when hasFuelLimit is active
+        let fuelSrc = """
+            function spin(n: number): number {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += i;
+                return s;
+            }
+            spin(10000000);
+            """
+        let fvm = JSVM()
+        fvm.setFuelBudget(500)
+        var hitFuel = false
+        do {
+            let r = try fvm.evaluateAOT(fuelSrc, ubsan: false, language: .typeScript)
+            withExtendedLifetime(r.library) {}
+        } catch VMError.outOfFuel {
+            hitFuel = true
+        }
+        #expect(hitFuel)
+    }
+
+    @Test("TypeScript Level 2 AOT: hoisted TypedArray pointer loops (SAXPY, dot, stencil, RGBA, Int32, branches) and soundness")
+    func typeScriptLevel2TypedArrayKernelsAndSoundness() throws {
+        let tsSource = """
+            function saxpy(out: Float64Array, x: Float64Array, y: Float64Array, a: number): void {
+                const n = out.length;
+                for (let i = 0; i < n; i++) {
+                    out[i] = a * x[i] + y[i];
+                }
+            }
+            function dotF64(a: Float64Array, b: Float64Array): number {
+                let sum = 0;
+                for (let i = 0; i < a.length; i++) {
+                    sum += a[i] * b[i];
+                }
+                return sum;
+            }
+            function blur3F32(dst: Float32Array, src: Float32Array): void {
+                const n = src.length - 1;
+                for (let i = 1; i < n; i++) {
+                    dst[i] = 0.25 * src[i - 1] + 0.5 * src[i] + 0.25 * src[i + 1];
+                }
+            }
+            function reluClampF32(dst: Float32Array, src: Float32Array, gain: number, cap: number): number {
+                let kept = 0;
+                for (let i = 0; i < dst.length; i++) {
+                    const v = src[i] * gain;
+                    if (v <= 0) {
+                        dst[i] = 0;
+                        continue;
+                    }
+                    dst[i] = v < cap ? v : cap;
+                    kept += 1;
+                }
+                return kept;
+            }
+            function rgbaToGrayAffine(rgba: Uint8Array, gray: Uint8ClampedArray, pixels: number): void {
+                for (let i = 0; i < pixels; i++) {
+                    const base = i * 4;
+                    gray[i] = 0.299 * rgba[base] + 0.587 * rgba[base + 1] + 0.114 * rgba[base + 2];
+                }
+            }
+            function rgbaToGrayStride(rgba: Uint8Array, gray: Uint8ClampedArray): void {
+                const n = rgba.length;
+                for (let i = 0; i < n; i += 4) {
+                    gray[i >> 2] = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+                }
+            }
+            function clampedRound(dst: Uint8ClampedArray, src: Float64Array): void {
+                for (let i = 0; i < dst.length; i++) {
+                    dst[i] = src[i];
+                }
+            }
+            function xorMixI32(out: Int32Array, a: Int32Array, b: Int32Array, mask: number): void {
+                for (let i = 0; i < out.length; i++) {
+                    out[i] = (a[i] ^ b[i]) & mask;
+                }
+            }
+            function prefixSumInPlace(a: Float64Array): void {
+                for (let i = 1; i < a.length; i++) {
+                    a[i] = a[i] + a[i - 1];
+                }
+            }
+            function copyWithOffset(dst: Float64Array, src: Float64Array, n: number): void {
+                for (let i = 0; i < n; i++) {
+                    dst[i] = src[i] + 1;
+                }
+            }
+            function sumMasked(lut: Uint16Array, n: number): number {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += lut[i & 3];
+                }
+                return s;
+            }
+
+            function run(): string {
+                const out: string[] = [];
+
+                // 1. Float64Array SAXPY + dot product
+                const x = new Float64Array([1.5, -2.25, 3.0, 4.5, 5.125, -6.0, 7.25, 8.5]);
+                const y = new Float64Array([0.5, 1.0, -1.5, 2.0, 0.25, 3.0, -0.75, 4.0]);
+                const z = new Float64Array(8);
+                saxpy(z, x, y, 2.5);
+                out.push(Array.from(z).map(v => v.toFixed(4)).join(","));
+                out.push(dotF64(x, z).toFixed(4));
+
+                // 2. Float32Array 3-tap blur + conditional ReLU/clamp with continue
+                const s32 = new Float32Array([-4, -1, 0, 1, 2, 5, 10, -2]);
+                const b32 = new Float32Array(8);
+                blur3F32(b32, s32);
+                out.push(Array.from(b32).map(v => v.toFixed(3)).join(","));
+                const r32 = new Float32Array(8);
+                const kept = reluClampF32(r32, s32, 1.5, 6.0);
+                out.push(String(kept) + ":" + Array.from(r32).map(v => v.toFixed(2)).join(","));
+
+                // 3. RGBA -> Grayscale (both i*4 affine and i+=4 / i>>2 stride) + Uint8ClampedArray rounding
+                const rgba = new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 128, 128, 128, 255]);
+                const g1 = new Uint8ClampedArray(4);
+                const g2 = new Uint8ClampedArray(4);
+                rgbaToGrayAffine(rgba, g1, 4);
+                rgbaToGrayStride(rgba, g2);
+                out.push(Array.from(g1).join(",") + "=" + Array.from(g2).join(","));
+
+                const edgeDoubles = new Float64Array([-10, -0.0, 0.5, 1.5, 2.5, 3.5, 254.5, 255.5, 300, NaN, Infinity]);
+                const clamped = new Uint8ClampedArray(edgeDoubles.length);
+                clampedRound(clamped, edgeDoubles);
+                out.push(Array.from(clamped).join(","));
+
+                // 4. Int32Array bitwise transform + Uint16Array masked LUT + in-place prefix sum
+                const ia = new Int32Array([0x12345678, -1, 42, 0x7fffffff]);
+                const ib = new Int32Array([0x0f0f0f0f, 0x00ff00ff, 15, -100]);
+                const io = new Int32Array(4);
+                xorMixI32(io, ia, ib, 0x00ffff0f);
+                out.push(Array.from(io).join(","));
+                const lut = new Uint16Array([10, 20, 30, 40]);
+                out.push(String(sumMasked(lut, 10)));
+                const ps = new Float64Array([1, 2, 3, 4, 5]);
+                prefixSumInPlace(ps);
+                out.push(Array.from(ps).join(","));
+
+                // 5. Zero-iteration loop soundness
+                const empty = new Float64Array(0);
+                out.push(String(dotF64(empty, empty)));
+
+                // 6. Soundness bailout: overlapping aliased subarray views on SAME ArrayBuffer!
+                const shared = new Float64Array([10, 0, 0, 0, 0, 0]);
+                const dstAlias = shared.subarray(1, 6);
+                const srcAlias = shared.subarray(0, 5);
+                copyWithOffset(dstAlias, srcAlias, 5);
+                out.push(Array.from(shared).join(","));
+
+                // 7. Soundness bailout: plain JS Array & wrong TypedArray type passed to typed function
+                const plainOut: any = [0, 0, 0];
+                (saxpy as any)(plainOut, [1, 2, 3], [10, 20, 30], 2);
+                out.push(plainOut.join(","));
+                const f32Wrong = new Float32Array([1, 2, 3]);
+                const f32Out = new Float32Array(3);
+                (saxpy as any)(f32Out, f32Wrong, f32Wrong, 3);
+                out.push(Array.from(f32Out).join(","));
+
+                // 8. Soundness bailout: out-of-bounds `n` > arr.length
+                const smallDst = new Float64Array([0, 0]);
+                const smallSrc = new Float64Array([5, 6]);
+                copyWithOffset(smallDst, smallSrc, 4);
+                out.push(Array.from(smallDst).join(","));
+
+                // 9. Soundness bailout: detached ArrayBuffer via transfer()
+                const ab = new ArrayBuffer(16);
+                const detView = new Float64Array(ab);
+                detView[0] = 9; detView[1] = 8;
+                ab.transfer();
+                const detSum = dotF64(detView, detView);
+                out.push(String(detSum));
+
+                return out.join(" | ");
+            }
+            run();
+            """
+
+        // Verify TypedArrayLoopOpt actually specialized the kernels in emitted C
+        let bytecode = try JSCompiler.compile(tsSource, moduleName: "ts_l2_ta.ts", language: .typeScript)
+        let emittedC = try AOTEmitter.emitCModule(bytecode)
+        #expect(emittedC.contains("Specialized hoisted TypedArray kernel"))
+        #expect(emittedC.contains("ch_f64_to_u8_clamped"))
+
+        // Interpreter baseline
+        let ivm = JSVM()
+        let expected = ivm.readString(try ivm.evaluate(tsSource, language: .typeScript))
+        // Verify cascading overlap produced 10,11,12,13,14,15 (would be 10,11,1,1,1,1 if unsafely vectorized!)
+        #expect(expected != nil && expected!.contains("10,11,12,13,14,15"))
+        // Verify round-half-to-even on Uint8ClampedArray: 0.5->0, 1.5->2, 2.5->2, 3.5->4, 254.5->254
+        #expect(expected!.contains("0,0,0,2,2,4,254,255,255,0,255"))
+
+        // Full AOT with Clang UBSan
+        let avm = JSVM()
+        let aot = try avm.evaluateAOT(tsSource, ubsan: true, language: .typeScript)
+        #expect(avm.readString(aot.result) == expected)
+        withExtendedLifetime(aot.library) {}
+
+        // AOT with gcStress = true
+        let svm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        svm.heap.gcStress = true
+        let aotStress = try svm.evaluateAOT(tsSource, ubsan: false, language: .typeScript)
+        #expect(svm.readString(aotStress.result) == expected)
+        withExtendedLifetime(aotStress.library) {}
+    }
 }

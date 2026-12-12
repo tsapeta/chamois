@@ -104,7 +104,7 @@ enum AsyncLowering {
             for s in stmts {
                 switch s {
                 case .varDecl(_, let n, _): shadowed.insert(n)
-                case .funcDecl(let n, _, _, _, _, _, _, _): shadowed.insert(n)
+                case .funcDecl(let n, _, _, _, _, _, _, _, _): shadowed.insert(n)
                 case .classDecl(let n, _, _, _, _, _): shadowed.insert(n)
                 case .seq(let list): collectInnerBlockNames(list, into: &shadowed)
                 case .tryCatch(let tb, _, _, _, let keepOuter) where keepOuter:
@@ -216,7 +216,7 @@ enum AsyncLowering {
                 return .superCall(args.map { rwExpr($0, env: env, inNested: inNested) })
             case .superIndex(let i):
                 return .superIndex(rwExpr(i, env: env, inNested: inNested))
-            case .functionExpr(let name, let params, let fl, let rp, let body, let isA, let isNC, let isM, let hasExp, let nonS, let genK, let srcText):
+            case .functionExpr(let name, let params, let fl, let rp, let body, let isA, let isNC, let isM, let hasExp, let nonS, let genK, let srcText, let hints):
                 var nextEnv = env
                 if let name { nextEnv.removeValue(forKey: name) }
                 for p in params { nextEnv.removeValue(forKey: p) }
@@ -227,7 +227,7 @@ enum AsyncLowering {
                 return .functionExpr(
                     name: name, params: params, formalLength: fl, restParam: rp,
                     body: body.map { rwNestedStmt($0, env: nextEnv) },
-                    isArrow: isA, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonS, generatorKind: genK, sourceText: srcText
+                    isArrow: isA, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonS, generatorKind: genK, sourceText: srcText, typeHints: hints
                 )
             case .classExpr(let name, let sc, let ctor, let methods, let fields, let sbs):
                 var nextEnv = env
@@ -319,13 +319,13 @@ enum AsyncLowering {
                 var fEnv = env; if let fb { var sh3: Set<String> = []; collectInnerBlockNames(fb, into: &sh3); for n in sh3 { fEnv.removeValue(forKey: n) } }
                 return .tryCatch(tryBody: tb.map { rwNestedStmt($0, env: tEnv) }, catchVar: cv, catchBody: cb?.map { rwNestedStmt($0, env: cEnv) }, finallyBody: fb?.map { rwNestedStmt($0, env: fEnv) }, keepOuterScope: keep)
             case .withStmt(let o, let b): return .withStmt(object: rwExpr(o, env: env, inNested: true), body: rwNestedStmt(b, env: env))
-            case .funcDecl(let n, let ps, let fl, let rp, let body, let isNC, let nonS, let genK):
+            case .funcDecl(let n, let ps, let fl, let rp, let body, let isNC, let nonS, let genK, let hints):
                 var fEnv = env
                 for p in ps { fEnv.removeValue(forKey: p) }
                 if let rp { fEnv.removeValue(forKey: rp) }
                 var sh: Set<String> = []; collectInnerBlockNames(body, into: &sh)
                 for s in sh { fEnv.removeValue(forKey: s) }
-                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwNestedStmt($0, env: fEnv) }, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK)
+                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwNestedStmt($0, env: fEnv) }, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK, typeHints: hints)
             case .classDecl(let n, let sc, let ctor, let methods, let fields, let sbs):
                 var cEnv = env; cEnv.removeValue(forKey: n)
                 return .classDecl(name: n, superClass: sc.map { rwExpr($0, env: env, inNested: true) }, constructor: ctor.map { rwMethod($0, env: cEnv, keyEnv: env, inNested: true) }, methods: methods.map { rwMethod($0, env: cEnv, keyEnv: env, inNested: true) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, env: env, inNested: true) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, env: cEnv, inNested: true) }) }, staticBlocks: sbs.map { b in var sbEnv = cEnv; var sh: Set<String> = []; collectInnerBlockNames(b, into: &sh); for s in sh { sbEnv.removeValue(forKey: s) }; return b.map { rwNestedStmt($0, env: sbEnv) } })
@@ -465,13 +465,13 @@ enum AsyncLowering {
                 return .tryCatch(tryBody: rwTry, catchVar: cv, catchBody: rwCatch, finallyBody: rwFinally, keepOuterScope: keep)
             case .withStmt(let o, let b):
                 return .withStmt(object: rwExpr(o, env: env, inNested: false), body: rwStmt(b, env: env))
-            case .funcDecl(let n, let ps, let fl, let rp, let body, let isNC, let nonS, let genK):
+            case .funcDecl(let n, let ps, let fl, let rp, let body, let isNC, let nonS, let genK, let hints):
                 var fEnv = env
                 for p in ps { fEnv.removeValue(forKey: p) }
                 if let rp { fEnv.removeValue(forKey: rp) }
                 var sh: Set<String> = []; collectInnerBlockNames(body, into: &sh)
                 for s in sh { fEnv.removeValue(forKey: s) }
-                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwNestedStmt($0, env: fEnv) }, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK)
+                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwNestedStmt($0, env: fEnv) }, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK, typeHints: hints)
             case .classDecl(let n, let sc, let ctor, let methods, let fields, let sbs):
                 let rwSc = sc.map { rwExpr($0, env: env, inNested: false) }
                 var innerEnv = env
@@ -1217,12 +1217,12 @@ enum AsyncLowering {
             case .debuggerStmt:
                 break
 
-            case .funcDecl(let name, let params, let fl, let rp, let body, let isNonCtor, let hasNonSimple, let genKind):
+            case .funcDecl(let name, let params, let fl, let rp, let body, let isNonCtor, let hasNonSimple, let genKind, let hints):
                 addHoistedVar(name)
                 emit(.expr(.assign(
                     .identifier(name),
                     .assign,
-                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind)
+                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, typeHints: hints)
                 )))
 
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):
@@ -1986,12 +1986,12 @@ enum AsyncLowering {
                 )
             case .withStmt(let obj, let b):
                 return .withStmt(object: rewriteThis(obj), body: rewritePureStmt(b))
-            case .funcDecl(let name, let params, let fl, let rp, let body, let isNC, let nonS, let genK):
+            case .funcDecl(let name, let params, let fl, let rp, let body, let isNC, let nonS, let genK, let hints):
                 addHoistedVar(name)
                 return .expr(.assign(
                     .identifier(name),
                     .assign,
-                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK)
+                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK, typeHints: hints)
                 ))
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):
                 addHoistedVar(name)

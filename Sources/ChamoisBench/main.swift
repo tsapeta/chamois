@@ -161,6 +161,10 @@ do {
         try runJsonBenchSuite()
         exit(0)
     }
+    if CommandLine.arguments.contains("--ts-aot") {
+        try runTsAotBenchSuite()
+        exit(0)
+    }
     print("Chamois Benchmarks (best of 5 runs, all timings in ns)")
     print("| Workload               |        Interpreter |         C11 AOT    | Speedup |")
     print("| :--------------------- | -----------------: | -----------------: | ------: |")

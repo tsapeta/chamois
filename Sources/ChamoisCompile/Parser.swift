@@ -1,3 +1,4 @@
+import ChamoisCore
 import Foundation
 import os
 
@@ -278,7 +279,7 @@ public struct Parser {
                         throw CompileError.parseError("Identifier '\(name)' has already been declared", line, col)
                     }
                 }
-            case .funcDecl(let name, _, _, _, _, _, _, let genKind):
+            case .funcDecl(let name, _, _, _, _, _, _, let genKind, _):
                 if !isFunctionOrScript && !isSynthetic(name) {
                     if genKind != 0 {
                         if !lexNames.insert(name).inserted || blockFuncNames.contains(name) {
@@ -308,7 +309,7 @@ public struct Parser {
                 if kind == .varKind && !isSynthetic(name) {
                     varNames.insert(name)
                 }
-            case .funcDecl(let name, _, _, _, _, _, _, _):
+            case .funcDecl(let name, _, _, _, _, _, _, _, _):
                 if isFunctionOrScript && !isSynthetic(name) {
                     varNames.insert(name)
                 }
@@ -503,7 +504,7 @@ public struct Parser {
                 case .call(let args, _): return args.contains(where: exprContainsDirectArguments)
                 }
             }
-        case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _, _, _, _):
+        case .functionExpr(_, _, _, _, let body, let isArrow, _, _, _, _, _, _, _):
             // Arrow functions inherit `arguments` from enclosing scope!
             if isArrow {
                 return stmtsContainDirectArguments(body)
@@ -739,8 +740,8 @@ public struct Parser {
     /// Infer `.name` for anonymous function/arrow/class expressions when bound to a static name.
     static func inferName(_ expr: Expr, name: String) -> Expr {
         switch expr {
-        case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod, _, let hasNonSimple, let genKind, let srcText):
-            return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod, hasExplicitName: false, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, sourceText: srcText)
+        case .functionExpr(nil, let params, let fl, let rest, let body, let isArrow, let isNonCtor, let isMethod, _, let hasNonSimple, let genKind, let srcText, let typeHints):
+            return .functionExpr(name: name, params: params, formalLength: fl, restParam: rest, body: body, isArrow: isArrow, isNonConstructor: isNonCtor, isMethod: isMethod, hasExplicitName: false, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, sourceText: srcText, typeHints: typeHints)
         case .classExpr(nil, let sc, let ctor, let methods, let fields, let sbs):
             return .classExpr(name: name, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sbs)
         default:
@@ -1508,6 +1509,7 @@ public struct Parser {
 
     private struct ParamListResult {
         let params: [String]
+        let paramHints: [TypeHint]
         let formalLength: Int
         let restParam: String?
         let preamble: [Stmt]
@@ -1515,10 +1517,15 @@ public struct Parser {
         let isSimple: Bool
         let hasDuplicates: Bool
         let paramProps: [String]
+
+        func makeTypeHints(returnType: TypeHint) -> FunctionTypeHints? {
+            let h = FunctionTypeHints(params: paramHints, returnType: returnType)
+            return h.isEmpty ? nil : h
+        }
     }
 
     private enum ParamItem {
-        case simple(name: String, defaultExpr: Expr?)
+        case simple(name: String, defaultExpr: Expr?, typeHint: TypeHint)
         case pattern(paramName: String, pat: BindingPattern, defaultExpr: Expr?)
         case restIdent(name: String)
         case restPattern(paramName: String, pat: BindingPattern)
@@ -1616,9 +1623,13 @@ public struct Parser {
                     if inStrictMode && (pName == "eval" || pName == "arguments") {
                         throw CompileError.parseError("Unexpected '\(pName)' in strict mode", pTok.line, pTok.col)
                     }
+                    var paramHint: TypeHint = .any
                     if isTypeScript {
-                        _ = match(.question)
-                        try skipOptionalTSTypeAnnotation()
+                        let isOptional = match(.question)
+                        let parsedHint = try parseOptionalTSTypeAnnotationHint()
+                        if !isOptional {
+                            paramHint = parsedHint
+                        }
                     }
                     if isParamProp {
                         paramProps.append(pName)
@@ -1628,12 +1639,13 @@ public struct Parser {
                     var def: Expr? = nil
                     if match(.assign) {
                         hasComplexParam = true
+                        paramHint = .any
                         if formalLength == nil { formalLength = paramCount }
                         def = Self.inferName(try parseAssignment(), name: pName)
                         try ensureNoUncoveredInits()
                     }
                     paramCount += 1
-                    items.append(.simple(name: pName, defaultExpr: def))
+                    items.append(.simple(name: pName, defaultExpr: def, typeHint: paramHint))
                 }
             } while match(.comma)
         }
@@ -1643,13 +1655,15 @@ public struct Parser {
         }
 
         var params: [String] = []
+        var paramHints: [TypeHint] = []
         var restParam: String? = nil
         var preamble: [Stmt] = []
         var uninit = Set(allBoundNames)
         for item in items {
             switch item {
-            case .simple(let name, let def):
+            case .simple(let name, let def, let typeHint):
                 params.append(name)
+                paramHints.append(typeHint)
                 if let def {
                     let rwDef = Self.rewriteParamTDZ(def, uninitialized: uninit)
                     let cond = Expr.binary(.strictEq, .identifier(name), .undefined)
@@ -1658,6 +1672,7 @@ public struct Parser {
                 uninit.remove(name)
             case .pattern(let pName, let pat, let def):
                 params.append(pName)
+                paramHints.append(.any)
                 if let def {
                     let rwDef = Self.rewriteParamTDZ(def, uninitialized: uninit)
                     let cond = Expr.binary(.strictEq, .identifier(pName), .undefined)
@@ -1676,6 +1691,7 @@ public struct Parser {
         }
         return ParamListResult(
             params: params,
+            paramHints: paramHints,
             formalLength: formalLength ?? params.count,
             restParam: restParam,
             preamble: preamble,
@@ -1731,8 +1747,9 @@ public struct Parser {
         nonArrowFunctionDepth += 1
         defer { nonArrowFunctionDepth -= 1 }
         let paramRes = try parseParamList()
+        var returnHint: TypeHint = .any
         if isTypeScript && match(.colon) {
-            try skipTSReturnType(allowFunctionType: true)
+            returnHint = try parseTSReturnTypeHint(allowFunctionType: true)
         }
         if isTypeScript && current.kind != .lBrace {
             // Bodyless TypeScript function overload signature
@@ -1786,7 +1803,8 @@ public struct Parser {
             body: body,
             isNonConstructor: isAsync || isGen,
             hasNonSimpleParams: !paramRes.isSimple,
-            generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0)
+            generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0),
+            typeHints: paramRes.makeTypeHints(returnType: returnHint)
         )
     }
 
@@ -2001,12 +2019,13 @@ public struct Parser {
                 switchDepth = 0
                 activeLabels = []
                 let paramRes: ParamListResult
+                var returnHint: TypeHint = .any
                 var blockBody: [Stmt] = []
                 var isOverloadOrAbstractSig = false
                 do {
                     paramRes = try parseParamList(disallowDuplicates: true, allowParamProps: isCtor)
                     if isTypeScript && match(.colon) {
-                        try skipTSReturnType(allowFunctionType: true)
+                        returnHint = try parseTSReturnTypeHint(allowFunctionType: true)
                     }
                     if isTypeScript && current.kind != .lBrace {
                         // Bodyless method/constructor overload or abstract signature
@@ -2089,7 +2108,8 @@ public struct Parser {
                         restParam: paramRes.restParam,
                         body: body,
                         isStatic: false,
-                        hasNonSimpleParams: !paramRes.isSimple
+                        hasNonSimpleParams: !paramRes.isSimple,
+                        typeHints: paramRes.makeTypeHints(returnType: returnHint)
                     )
                 } else {
                     let m = ClassMethod(
@@ -2103,7 +2123,8 @@ public struct Parser {
                         body: body,
                         isStatic: isStatic,
                         hasNonSimpleParams: !paramRes.isSimple,
-                        generatorKind: isMethodGen ? (isMethodAsync ? 2 : 1) : (isMethodAsync ? 3 : 0)
+                        generatorKind: isMethodGen ? (isMethodAsync ? 2 : 1) : (isMethodAsync ? 3 : 0),
+                        typeHints: paramRes.makeTypeHints(returnType: returnHint)
                     )
                     methods.append(m)
                 }
@@ -2783,6 +2804,7 @@ public struct Parser {
                 if let s = savedTS { tsCommit(s) }
                 let paramRes = ParamListResult(
                     params: [p],
+                    paramHints: [.any],
                     formalLength: 1,
                     restParam: nil,
                     preamble: [],
@@ -2791,7 +2813,7 @@ public struct Parser {
                     hasDuplicates: false,
                     paramProps: []
                 )
-                return try parseArrowBody(paramRes: paramRes, isAsync: isAsync, startTok: startTok)
+                return try parseArrowBody(paramRes: paramRes, returnHint: .any, isAsync: isAsync, startTok: startTok)
             }
         }
         if current.kind == .lParen {
@@ -2834,10 +2856,11 @@ public struct Parser {
                 generatorDepth = 0
                 inGeneratorParams = false
                 let paramRes: ParamListResult
+                var returnHint: TypeHint = .any
                 do {
                     paramRes = try parseParamList(disallowDuplicates: true)
                     if isTypeScript && match(.colon) {
-                        try skipTSReturnType(allowFunctionType: false)
+                        returnHint = try parseTSReturnTypeHint(allowFunctionType: false)
                     }
                 } catch {
                     asyncDepth = prevAsync; inAsyncParams = prevInAsyncParams
@@ -2847,7 +2870,7 @@ public struct Parser {
                 asyncDepth = prevAsync; inAsyncParams = prevInAsyncParams
                 generatorDepth = prevGen; inGeneratorParams = prevInGenParams
                 try expect(.arrow, "'=>'")
-                return try parseArrowBody(paramRes: paramRes, isAsync: isAsync, startTok: startTok)
+                return try parseArrowBody(paramRes: paramRes, returnHint: returnHint, isAsync: isAsync, startTok: startTok)
             }
         }
         if let s = savedTS { tsRestore(s) } else { pos = saved }
@@ -2863,7 +2886,7 @@ public struct Parser {
         }
     }
 
-    private mutating func parseArrowBody(paramRes: ParamListResult, isAsync: Bool = false, startTok: Token) throws -> Expr {
+    private mutating func parseArrowBody(paramRes: ParamListResult, returnHint: TypeHint = .any, isAsync: Bool = false, startTok: Token) throws -> Expr {
         let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
         if bodyHasUSD && !paramRes.isSimple {
             throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", startTok.line, startTok.col)
@@ -2935,7 +2958,8 @@ public struct Parser {
             isNonConstructor: true,
             isMethod: false,
             hasNonSimpleParams: !paramRes.isSimple,
-            generatorKind: isAsync ? 3 : 0
+            generatorKind: isAsync ? 3 : 0,
+            typeHints: paramRes.makeTypeHints(returnType: returnHint)
         )
     }
 
@@ -3764,8 +3788,9 @@ public struct Parser {
             try skipTSTypeParameters()
         }
         let paramRes = try parseParamList(disallowDuplicates: true)
+        var returnHint: TypeHint = .any
         if isTypeScript && match(.colon) {
-            try skipTSReturnType(allowFunctionType: true)
+            returnHint = try parseTSReturnTypeHint(allowFunctionType: true)
         }
         if accessorKind == "get" && (!paramRes.params.isEmpty || paramRes.restParam != nil) {
             throw CompileError.parseError("Getter must not have any formal parameters", tok.line, tok.col)
@@ -3818,7 +3843,8 @@ public struct Parser {
             isMethod: true,
             hasNonSimpleParams: !paramRes.isSimple,
             generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0),
-            sourceText: methodSrc
+            sourceText: methodSrc,
+            typeHints: paramRes.makeTypeHints(returnType: returnHint)
         )
     }
 
@@ -4043,8 +4069,9 @@ public struct Parser {
         nonArrowFunctionDepth += 1
         defer { nonArrowFunctionDepth -= 1 }
         let paramRes = try parseParamList()
+        var returnHint: TypeHint = .any
         if isTypeScript && match(.colon) {
-            try skipTSReturnType(allowFunctionType: true)
+            returnHint = try parseTSReturnTypeHint(allowFunctionType: true)
         }
         let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
         if bodyHasUSD && !paramRes.isSimple {
@@ -4099,7 +4126,8 @@ public struct Parser {
             isMethod: false,
             hasExplicitName: name != nil,
             hasNonSimpleParams: !paramRes.isSimple,
-            generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0)
+            generatorKind: isGen ? (isAsync ? 2 : 1) : (isAsync ? 3 : 0),
+            typeHints: paramRes.makeTypeHints(returnType: returnHint)
         )
     }
 }

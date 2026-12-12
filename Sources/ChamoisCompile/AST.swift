@@ -1,3 +1,4 @@
+import ChamoisCore
 import Foundation
 
 public enum BinaryOp: Equatable, Sendable {
@@ -93,7 +94,7 @@ public enum Expr: Sendable {
     case superCall([Expr])
     case superMember(String)
     indirect case superIndex(Expr)
-    indirect case functionExpr(name: String?, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isArrow: Bool = false, isNonConstructor: Bool = false, isMethod: Bool = false, hasExplicitName: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0, sourceText: String? = nil)
+    indirect case functionExpr(name: String?, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isArrow: Bool = false, isNonConstructor: Bool = false, isMethod: Bool = false, hasExplicitName: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0, sourceText: String? = nil, typeHints: FunctionTypeHints? = nil)
     indirect case classExpr(name: String?, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])
 }
 
@@ -109,6 +110,7 @@ public struct ClassMethod: Sendable {
     public let isStatic: Bool
     public let hasNonSimpleParams: Bool
     public let generatorKind: UInt8
+    public let typeHints: FunctionTypeHints?
 
     public init(
         name: String?,
@@ -121,7 +123,8 @@ public struct ClassMethod: Sendable {
         body: [Stmt],
         isStatic: Bool = false,
         hasNonSimpleParams: Bool = false,
-        generatorKind: UInt8 = 0
+        generatorKind: UInt8 = 0,
+        typeHints: FunctionTypeHints? = nil
     ) {
         self.name = name
         self.keyExpr = keyExpr
@@ -134,6 +137,7 @@ public struct ClassMethod: Sendable {
         self.isStatic = isStatic
         self.hasNonSimpleParams = hasNonSimpleParams
         self.generatorKind = generatorKind
+        self.typeHints = typeHints
     }
 }
 
@@ -174,6 +178,6 @@ public enum Stmt: Sendable {
     indirect case tryCatch(tryBody: [Stmt], catchVar: String?, catchBody: [Stmt]?, finallyBody: [Stmt]?, keepOuterScope: Bool = false)
     indirect case withStmt(object: Expr, body: Stmt)
     case debuggerStmt
-    indirect case funcDecl(name: String, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isNonConstructor: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0)
+    indirect case funcDecl(name: String, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isNonConstructor: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0, typeHints: FunctionTypeHints? = nil)
     indirect case classDecl(name: String, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])
 }

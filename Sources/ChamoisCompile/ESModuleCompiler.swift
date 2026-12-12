@@ -277,7 +277,7 @@ extension Parser {
         switch stmt {
         case .varDecl(_, let name, _):
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
-        case .funcDecl(let name, _, _, _, _, _, _, _):
+        case .funcDecl(let name, _, _, _, _, _, _, _, _):
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
         case .classDecl(let name, _, _, _, _, _):
             if !name.hasPrefix("__ch_") && !name.hasPrefix("$ch_") { out.append(name) }
@@ -489,7 +489,7 @@ extension Parser {
                         }()
                         if hasName {
                             let fnStmt = try parseFuncDecl(isAsync: isAsync)
-                            if case .funcDecl(let fname, _, _, _, _, _, _, _) = fnStmt {
+                            if case .funcDecl(let fname, _, _, _, _, _, _, _, _) = fnStmt {
                                 stmts.append(fnStmt)
                                 localExports.append(ESModuleLocalExport(exportedName: "default", localName: fname))
                             } else {
@@ -581,7 +581,7 @@ extension Parser {
         func collectAllTopDecls(_ s: Stmt) {
             switch s {
             case .varDecl(_, let n, _): allDeclared.insert(n)
-            case .funcDecl(let n, _, _, _, _, _, _, _): allDeclared.insert(n)
+            case .funcDecl(let n, _, _, _, _, _, _, _, _): allDeclared.insert(n)
             case .classDecl(let n, _, _, _, _, _): allDeclared.insert(n)
             case .seq(let list): for sub in list { collectAllTopDecls(sub) }
             case .block(let list):
@@ -748,13 +748,13 @@ extension JSCompiler {
                     case .call(let args, let opt): return .call(args.map { rwExpr($0, shadowed: shadowed) }, isOptional: opt)
                     }
                 })
-            case .functionExpr(let name, let params, let fl, let rp, let body, let isArrow, let isNC, let isM, let hasExp, let nonSimple, let genK, let srcText):
+            case .functionExpr(let name, let params, let fl, let rp, let body, let isArrow, let isNC, let isM, let hasExp, let nonSimple, let genK, let srcText, let hints):
                 var nextSh = shadowed
                 if let name, !isArrow && hasExp { nextSh.insert(name) }
                 for p in params { nextSh.insert(p) }
                 if let rp { nextSh.insert(rp) }
                 collectBlockDecls(body, into: &nextSh)
-                return .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: nextSh) }, isArrow: isArrow, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonSimple, generatorKind: genK, sourceText: srcText)
+                return .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: nextSh) }, isArrow: isArrow, isNonConstructor: isNC, isMethod: isM, hasExplicitName: hasExp, hasNonSimpleParams: nonSimple, generatorKind: genK, sourceText: srcText, typeHints: hints)
             case .classExpr(let name, let sc, let ctor, let methods, let fields, let sbs):
                 var nextSh = shadowed
                 if let name { nextSh.insert(name) }
@@ -790,7 +790,8 @@ extension JSCompiler {
                 body: m.body.map { rwStmt($0, shadowed: mSh) },
                 isStatic: m.isStatic,
                 hasNonSimpleParams: m.hasNonSimpleParams,
-                generatorKind: m.generatorKind
+                generatorKind: m.generatorKind,
+                typeHints: m.typeHints
             )
         }
 
@@ -798,7 +799,7 @@ extension JSCompiler {
             for s in stmts {
                 switch s {
                 case .varDecl(_, let n, _): sh.insert(n)
-                case .funcDecl(let n, _, _, _, _, _, _, _): sh.insert(n)
+                case .funcDecl(let n, _, _, _, _, _, _, _, _): sh.insert(n)
                 case .classDecl(let n, _, _, _, _, _): sh.insert(n)
                 case .seq(let list): collectBlockDecls(list, into: &sh)
                 default: break
@@ -847,12 +848,12 @@ extension JSCompiler {
                 var fSh = shadowed; if let fb { collectBlockDecls(fb, into: &fSh) }
                 return .tryCatch(tryBody: tb.map { rwStmt($0, shadowed: tSh) }, catchVar: cv, catchBody: cb?.map { rwStmt($0, shadowed: cSh) }, finallyBody: fb?.map { rwStmt($0, shadowed: fSh) }, keepOuterScope: keep)
             case .withStmt(let o, let b): return .withStmt(object: rwExpr(o, shadowed: shadowed), body: rwStmt(b, shadowed: shadowed))
-            case .funcDecl(let n, let ps, let fl, let rp, let body, let isNC, let nonSimple, let genK):
+            case .funcDecl(let n, let ps, let fl, let rp, let body, let isNC, let nonSimple, let genK, let hints):
                 var fSh = shadowed
                 for p in ps { fSh.insert(p) }
                 if let rp { fSh.insert(rp) }
                 collectBlockDecls(body, into: &fSh)
-                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: fSh) }, isNonConstructor: isNC, hasNonSimpleParams: nonSimple, generatorKind: genK)
+                return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwStmt($0, shadowed: fSh) }, isNonConstructor: isNC, hasNonSimpleParams: nonSimple, generatorKind: genK, typeHints: hints)
             case .classDecl(let n, let sc, let ctor, let methods, let fields, let sbs):
                 var cSh = shadowed; cSh.insert(n)
                 return .classDecl(name: n, superClass: sc.map { rwExpr($0, shadowed: shadowed) }, constructor: ctor.map { rwMethod($0, shadowed: cSh) }, methods: methods.map { rwMethod($0, shadowed: cSh) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, shadowed: cSh) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, shadowed: cSh) }) }, staticBlocks: sbs.map { b in var sbSh = cSh; collectBlockDecls(b, into: &sbSh); return b.map { rwStmt($0, shadowed: sbSh) } })

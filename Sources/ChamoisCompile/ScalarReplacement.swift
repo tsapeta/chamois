@@ -67,7 +67,7 @@ private struct ScalarReplacementPass {
             switch st {
             case .varDecl(_, let name, _):
                 counts[name, default: 0] += 1
-            case .funcDecl(let name, _, _, _, _, _, _, _):
+            case .funcDecl(let name, _, _, _, _, _, _, _, _):
                 counts[name, default: 0] += 1
                 srDeepNamesStmt(st, into: &nested)
                 return false
@@ -291,7 +291,7 @@ private func srDeepNames(_ e: Expr, into names: inout Set<String>) {
         switch x {
         case .identifier(let n):
             acc.insert(n)
-        case .functionExpr(let name, let params, _, let rest, _, _, _, _, _, _, _, _):
+        case .functionExpr(let name, let params, _, let rest, _, _, _, _, _, _, _, _, _):
             if let name { acc.insert(name) }
             for p in params { acc.insert(p) }
             if let rest { acc.insert(rest) }
@@ -339,7 +339,7 @@ private func srAddDeclaredNames(_ st: Stmt, into acc: inout Set<String>) {
     switch st {
     case .varDecl(_, let name, _):
         acc.insert(name)
-    case .funcDecl(let name, let params, _, let rest, _, _, _, _):
+    case .funcDecl(let name, let params, _, let rest, _, _, _, _, _):
         acc.insert(name)
         for p in params { acc.insert(p) }
         if let rest { acc.insert(rest) }
@@ -400,7 +400,7 @@ private func srVisitExpr(_ e: Expr, intoFunctions: Bool, onExpr: (Expr) -> Bool,
         v(c); args.forEach(v)
     case .dynamicImport(let spec, let opts, _):
         v(spec); if let opts { v(opts) }
-    case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _):
+    case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
         if intoFunctions { body.forEach(vs) }
     case .classExpr(_, let sup, let ctor, let methods, let fields, let blocks):
         if intoFunctions { srVisitClass(sup, ctor, methods, fields, blocks, v, vs) }
@@ -462,7 +462,7 @@ private func srVisitStmt(_ s: Stmt, intoFunctions: Bool, onExpr: (Expr) -> Bool,
         fb?.forEach(vs)
     case .withStmt(let o, let b):
         v(o); vs(b)
-    case .funcDecl(_, _, _, _, let body, _, _, _):
+    case .funcDecl(_, _, _, _, let body, _, _, _, _):
         if intoFunctions { body.forEach(vs) }
     case .classDecl(_, let sup, let ctor, let methods, let fields, let blocks):
         if intoFunctions { srVisitClass(sup, ctor, methods, fields, blocks, v, vs) }

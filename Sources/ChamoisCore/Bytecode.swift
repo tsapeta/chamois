@@ -1,6 +1,55 @@
 import CChamoisABI
 import Foundation
 
+/// Static type hint captured from TypeScript annotations for AOT specialization.
+/// Every AOT fast path guards these hints at runtime so untyped JS callers remain 100% sound.
+public enum TypeHint: UInt8, Equatable, Sendable {
+    case any = 0
+    case number = 1
+    case boolean = 2
+    case string = 3
+    case uint8Array = 4
+    case int8Array = 5
+    case uint8ClampedArray = 6
+    case int16Array = 7
+    case uint16Array = 8
+    case int32Array = 9
+    case uint32Array = 10
+    case float32Array = 11
+    case float64Array = 12
+
+    /// Corresponding `CH_TA_*` kind when this hint refers to a numeric TypedArray.
+    public var typedArrayKind: UInt16? {
+        switch self {
+        case .uint8Array: return UInt16(CH_TA_UINT8)
+        case .int8Array: return UInt16(CH_TA_INT8)
+        case .uint8ClampedArray: return UInt16(CH_TA_UINT8_CLAMPED)
+        case .int16Array: return UInt16(CH_TA_INT16)
+        case .uint16Array: return UInt16(CH_TA_UINT16)
+        case .int32Array: return UInt16(CH_TA_INT32)
+        case .uint32Array: return UInt16(CH_TA_UINT32)
+        case .float32Array: return UInt16(CH_TA_FLOAT32)
+        case .float64Array: return UInt16(CH_TA_FLOAT64)
+        default: return nil
+        }
+    }
+}
+
+/// Optional parameter and return type hints captured on a function declaration/expression.
+public struct FunctionTypeHints: Equatable, Sendable {
+    public let params: [TypeHint]
+    public let returnType: TypeHint
+
+    public init(params: [TypeHint] = [], returnType: TypeHint = .any) {
+        self.params = params
+        self.returnType = returnType
+    }
+
+    public var isEmpty: Bool {
+        returnType == .any && !params.contains(where: { $0 != .any })
+    }
+}
+
 /// Compiled function bytecode descriptor (immutable after compilation, executed in-place).
 public struct FunctionBytecode: Sendable {
     public let name: String
@@ -20,6 +69,10 @@ public struct FunctionBytecode: Sendable {
     public private(set) var code: [UInt32]
     public private(set) var consts: [Double]
     public let sourceText: String?
+    /// Optional TypeScript parameter type hints (parallel to `0..<numParams`, or empty for untyped JS).
+    public let paramTypeHints: [TypeHint]
+    /// Optional TypeScript return type hint (`.any` for untyped JS or unannotated functions).
+    public let returnTypeHint: TypeHint
     /// The module-local id of the function that this function's first NEW_CLOSURE target has. The
     /// BX operand of NEW_CLOSURE is an offset from it, so a module can hold more than 65,536
     /// functions. The compiler orders the functions so that the closures each function creates
@@ -42,7 +95,9 @@ public struct FunctionBytecode: Sendable {
         numICs: UInt16,
         code: [UInt32],
         consts: [Double],
-        sourceText: String? = nil
+        sourceText: String? = nil,
+        paramTypeHints: [TypeHint] = [],
+        returnTypeHint: TypeHint = .any
     ) {
         self.name = name
         self.numRegs = numRegs
@@ -60,6 +115,8 @@ public struct FunctionBytecode: Sendable {
         self.code = code
         self.consts = consts
         self.sourceText = sourceText
+        self.paramTypeHints = paramTypeHints
+        self.returnTypeHint = returnTypeHint
     }
 
     /// This function without its code and constants (see `BytecodeModule.withoutCode`).

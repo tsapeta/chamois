@@ -401,12 +401,12 @@ enum GeneratorLowering {
             // Hoist function declarations inside generator body (ES6 hoisting inside generator block)
             var hoistedFns: [Stmt] = []
             for s in body {
-                if case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor, let hasNonSimple, let genKind) = s {
+                if case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor, let hasNonSimple, let genKind, let hints) = s {
                     addHoistedVar(name)
                     hoistedFns.append(.expr(.assign(
                         .identifier(name),
                         .assign,
-                        .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind)
+                        .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, typeHints: hints)
                     )))
                 }
             }
@@ -848,12 +848,12 @@ enum GeneratorLowering {
             case .debuggerStmt:
                 break
 
-            case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor, let hasNonSimple, let genKind):
+            case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor, let hasNonSimple, let genKind, let hints):
                 let targetName = declareLocal(kind: .varKind, name: name)
                 emit(.expr(.assign(
                     .identifier(targetName),
                     .assign,
-                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind)
+                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, typeHints: hints)
                 )))
 
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):

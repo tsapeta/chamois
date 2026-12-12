@@ -122,6 +122,26 @@ enum SpecializedLoop {
         fnGlobalIC: UInt32?,
         candidateLeaves: [InlineLeafSpec]
     )
+    /// Counted numeric loop calling a loop-invariant TypeScript `UnboxedNumSpec` via `CALL` or `CALL_METHOD`.
+    /// Hoists global/method PIC, closure identity, and transitive callee guards once before the loop and
+    /// calls the direct C `static double` helper with zero NaN-boxing or frame setup.
+    case hoistedUnboxedCall(
+        loopTopPc: Int,
+        afterPc: Int,
+        headerInsts: [DecodedInst],
+        condReg: Int,
+        preCallInsts: [DecodedInst],
+        callInst: DecodedInst,
+        postCallInsts: [DecodedInst],
+        calleeGlobalIC: UInt32?,
+        liveInNumericRegs: [Int],
+        writtenNumericRegs: [Int],
+        candidateSpecs: [UnboxedNumSpec]
+    )
+    /// General hoisted TypedArray read/write compute loop (`Float64Array`, `Float32Array`,
+    /// `Int32Array`, `Uint32Array`, `Uint8Array`, `Uint8ClampedArray`, etc.) with hoisted
+    /// type, detachment, immutability, alignment, bounds, and disjointness guards for NEON vectorization.
+    case typedArrayKernel(TypedArrayKernelSpec)
 }
 
 enum LoopOpt {
@@ -129,6 +149,10 @@ enum LoopOpt {
         insts: [DecodedInst],
         consts: [Double],
         inlineLeaves: [InlineLeafSpec] = [],
+        unboxedSpecs: [Int: UnboxedNumSpec] = [:],
+        paramTypeHints: [TypeHint] = [],
+        catchPcs: Set<Int> = [],
+        liveAtPc: (Int) -> [Int]? = { _ in nil },
         labelPcs: inout Set<Int>
     ) -> [Int: SpecializedLoop] {
         var result: [Int: SpecializedLoop] = [:]
@@ -136,6 +160,8 @@ enum LoopOpt {
         for (i, inst) in insts.enumerated() { pcToIdx[inst.pc] = i }
 
         let readOnlyLeaves = inlineLeaves.filter { !$0.allocates }
+        let unboxedList = unboxedSpecs.keys.sorted().compactMap { unboxedSpecs[$0] }
+        let regTAHints = TypedArrayLoopOpt.collectTypedArrayHints(insts: insts, paramTypeHints: paramTypeHints)
 
         for (jmpIdx, inst) in insts.enumerated() {
             guard inst.op == UInt32(CH_OP_JMP.rawValue), inst.sbx < 0 else { continue }
@@ -143,9 +169,57 @@ enum LoopOpt {
             let afterPc = inst.pc + inst.len
             guard let topIdx = pcToIdx[loopTopPc], topIdx < jmpIdx else { continue }
 
-            // Require no external jump targets inside (loopTopPc ..< afterPc)
+            // Check whether any jump outside the loop (or a catch handler) targets inside `(loopTopPc ..< afterPc)`.
             let hasInternalLabel = labelPcs.contains { $0 > loopTopPc && $0 < afterPc }
-            if hasInternalLabel { continue }
+            if hasInternalLabel {
+                // Only `typedArrayKernel` supports internal forward-only branches inside the body.
+                guard !regTAHints.isEmpty else { continue }
+                let hasCatchInside = catchPcs.contains { $0 >= loopTopPc && $0 < afterPc }
+                if hasCatchInside { continue }
+                var hasExternalTarget = false
+                for (k, other) in insts.enumerated() where k < topIdx || k > jmpIdx {
+                    if other.op == UInt32(CH_OP_JMP.rawValue) ||
+                       other.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+                       other.op == UInt32(CH_OP_JMP_TRUE.rawValue) ||
+                       other.op == UInt32(CH_OP_ENTER_TRY.rawValue) {
+                        let t = other.pc + other.len + other.sbx
+                        if t > loopTopPc && t < afterPc { hasExternalTarget = true; break }
+                    }
+                }
+                if hasExternalTarget { continue }
+                // Find the first header exit `JMP_FALSE -> afterPc` (with no earlier jumps in header)
+                var exitIdx: Int? = nil
+                for k in topIdx..<jmpIdx {
+                    let op = insts[k].op
+                    if op == UInt32(CH_OP_JMP_FALSE.rawValue) {
+                        let target = insts[k].pc + insts[k].len + insts[k].sbx
+                        if target == afterPc {
+                            exitIdx = k
+                        }
+                        break
+                    } else if op == UInt32(CH_OP_JMP.rawValue) || op == UInt32(CH_OP_JMP_TRUE.rawValue) {
+                        break
+                    }
+                }
+                guard let headerExitIdx = exitIdx else { continue }
+                let header = Array(insts[topIdx..<headerExitIdx])
+                let body = Array(insts[(headerExitIdx + 1)..<jmpIdx])
+                let condReg = insts[headerExitIdx].a
+                if let taKernel = TypedArrayLoopOpt.matchKernel(
+                    loopTopPc: loopTopPc,
+                    afterPc: afterPc,
+                    header: header,
+                    condReg: condReg,
+                    body: body,
+                    consts: consts,
+                    regTAHints: regTAHints,
+                    liveOutAtAfterPc: liveAtPc(afterPc)
+                ) {
+                    labelPcs.insert(afterPc)
+                    result[loopTopPc] = .typedArrayKernel(taKernel)
+                }
+                continue
+            }
 
             // Find the single header exit `JMP_FALSE -> afterPc`
             var exitIdx: Int? = nil
@@ -170,7 +244,8 @@ enum LoopOpt {
             let condReg = insts[headerExitIdx].a
             if body.isEmpty { continue }
 
-            // Check Pattern 2 first: TypedArray / PackedDouble sum loop
+            // Check Pattern 2 first: TypedArray / PackedDouble sum loop (for Uint8Array & unhinted PackedDouble;
+            // let non-Uint8 hinted TypedArrays such as Float64Array / Int32Array fall through to `typedArrayKernel`).
             if let taLoop = matchTypedArraySum(
                 loopTopPc: loopTopPc,
                 afterPc: afterPc,
@@ -179,8 +254,34 @@ enum LoopOpt {
                 body: body,
                 consts: consts
             ) {
+                var preferGeneralKernel = false
+                if case .typedArraySum(_, _, _, _, _, _, _, _, _, let arrReg, let arrGlobalIC) = taLoop,
+                   arrGlobalIC == nil,
+                   let hintedKind = regTAHints[arrReg],
+                   hintedKind != UInt16(CH_TA_UINT8) {
+                    preferGeneralKernel = true
+                }
+                if !preferGeneralKernel {
+                    labelPcs.insert(afterPc)
+                    result[loopTopPc] = taLoop
+                    continue
+                }
+            }
+
+            // Check general hoisted TypedArray read/write compute kernel (TypeScript-guided)
+            if !regTAHints.isEmpty,
+               let taKernel = TypedArrayLoopOpt.matchKernel(
+                   loopTopPc: loopTopPc,
+                   afterPc: afterPc,
+                   header: header,
+                   condReg: condReg,
+                   body: body,
+                   consts: consts,
+                   regTAHints: regTAHints,
+                   liveOutAtAfterPc: liveAtPc(afterPc)
+               ) {
                 labelPcs.insert(afterPc)
-                result[loopTopPc] = taLoop
+                result[loopTopPc] = .typedArrayKernel(taKernel)
                 continue
             }
 
@@ -210,6 +311,21 @@ enum LoopOpt {
             ) {
                 labelPcs.insert(afterPc)
                 result[loopTopPc] = arrLeaf
+                continue
+            }
+
+            // Check Pattern 4b: Hoisted TypeScript UnboxedNumSpec call loop (direct C double call, up to 8 args + nested helpers)
+            if !unboxedList.isEmpty,
+               let unboxedLoop = matchHoistedUnboxedCall(
+                   loopTopPc: loopTopPc,
+                   afterPc: afterPc,
+                   header: header,
+                   condReg: condReg,
+                   body: body,
+                   unboxedSpecs: unboxedList
+               ) {
+                labelPcs.insert(afterPc)
+                result[loopTopPc] = unboxedLoop
                 continue
             }
 
@@ -757,6 +873,133 @@ enum LoopOpt {
             liveInNumericRegs: liveIn.sorted(),
             writtenNumericRegs: written.sorted(),
             candidateLeaves: candidates
+        )
+    }
+
+    // Pattern 4b: Hoisted TypeScript UnboxedNumSpec call loop
+    private static func matchHoistedUnboxedCall(
+        loopTopPc: Int,
+        afterPc: Int,
+        header: [DecodedInst],
+        condReg: Int,
+        body: [DecodedInst],
+        unboxedSpecs: [UnboxedNumSpec]
+    ) -> SpecializedLoop? {
+        guard !unboxedSpecs.isEmpty else { return nil }
+        guard let lastHdr = header.last,
+              (lastHdr.op == UInt32(CH_OP_LT.rawValue) || lastHdr.op == UInt32(CH_OP_LE.rawValue) ||
+               lastHdr.op == UInt32(CH_OP_GT.rawValue) || lastHdr.op == UInt32(CH_OP_GE.rawValue)),
+              lastHdr.a == condReg else {
+            return nil
+        }
+        for ins in header.dropLast() {
+            if !isPureNumericOp(ins.op) { return nil }
+        }
+
+        var callIdx: Int? = nil
+        var globalDef: (idx: Int, reg: Int, ic: UInt32)? = nil
+        for (i, ins) in body.enumerated() {
+            if ins.op == UInt32(CH_OP_CALL.rawValue) || ins.op == UInt32(CH_OP_CALL_METHOD.rawValue) {
+                guard callIdx == nil else { return nil }
+                callIdx = i
+            } else if ins.op == UInt32(CH_OP_GET_GLOBAL.rawValue) {
+                guard globalDef == nil && callIdx == nil else { return nil }
+                globalDef = (i, ins.a, ins.extIC)
+            } else if !isPureNumericOp(ins.op) {
+                return nil
+            }
+        }
+        guard let cIdx = callIdx else { return nil }
+        let callInst = body[cIdx]
+        let candidates = unboxedSpecs.filter { $0.numParams == callInst.c }
+        guard !candidates.isEmpty && candidates.count <= 16 else { return nil }
+
+        var calleeGlobalIC: UInt32? = nil
+        var preCall: [DecodedInst] = []
+        for (i, ins) in body[0..<cIdx].enumerated() {
+            if let gd = globalDef, i == gd.idx {
+                guard gd.reg == callInst.b else { return nil }
+                calleeGlobalIC = gd.ic
+                continue
+            }
+            if ins.a == callInst.b { return nil }
+            preCall.append(ins)
+        }
+        let postCall = Array(body[(cIdx + 1)...])
+        if calleeGlobalIC == nil {
+            for ins in header.dropLast() + postCall {
+                if ins.a == callInst.b { return nil }
+            }
+        }
+
+        var written: Set<Int> = []
+        var liveIn: Set<Int> = []
+        var writtenBeforeCall: Set<Int> = []
+        func markRead(_ r: Int) { if !written.contains(r) { liveIn.insert(r) } }
+        func markWrite(_ r: Int, beforeCall: Bool) {
+            written.insert(r)
+            if beforeCall { writtenBeforeCall.insert(r) }
+        }
+        func scanNum(_ ins: DecodedInst, beforeCall: Bool) {
+            switch ins.op {
+            case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue):
+                markWrite(ins.a, beforeCall: beforeCall)
+            case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue):
+                markRead(ins.b); markWrite(ins.a, beforeCall: beforeCall)
+            case UInt32(CH_OP_INC_REG.rawValue):
+                markRead(ins.a); markWrite(ins.a, beforeCall: beforeCall)
+            default:
+                markRead(ins.b); markRead(ins.c); markWrite(ins.a, beforeCall: beforeCall)
+            }
+        }
+
+        for ins in header { scanNum(ins, beforeCall: true) }
+        for ins in preCall { scanNum(ins, beforeCall: true) }
+        for k in 0..<callInst.c { markRead(callInst.b + 1 + k) }
+        markWrite(callInst.a, beforeCall: false)
+        for ins in postCall { scanNum(ins, beforeCall: false) }
+
+        written.remove(condReg)
+        liveIn.remove(condReg)
+        if calleeGlobalIC != nil {
+            let calleeReg = callInst.b
+            func numericReads(_ ins: DecodedInst) -> [Int] {
+                switch ins.op {
+                case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue): return []
+                case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue): return [ins.b]
+                case UInt32(CH_OP_INC_REG.rawValue): return [ins.a]
+                default: return [ins.b, ins.c]
+                }
+            }
+            if callInst.a == calleeReg { return nil }
+            for ins in preCall + postCall where ins.a == calleeReg || numericReads(ins).contains(calleeReg) {
+                return nil
+            }
+            var headerWrote = false
+            for ins in header {
+                if !headerWrote && numericReads(ins).contains(calleeReg) { return nil }
+                if ins.a == calleeReg { headerWrote = true }
+            }
+            liveIn.remove(calleeReg)
+            if !headerWrote { written.remove(calleeReg) }
+        } else if written.contains(callInst.b) {
+            return nil
+        }
+        if !liveIn.isDisjoint(with: writtenBeforeCall) { return nil }
+        if liveIn.contains(callInst.b) { return nil }
+
+        return .hoistedUnboxedCall(
+            loopTopPc: loopTopPc,
+            afterPc: afterPc,
+            headerInsts: header,
+            condReg: condReg,
+            preCallInsts: preCall,
+            callInst: callInst,
+            postCallInsts: postCall,
+            calleeGlobalIC: calleeGlobalIC,
+            liveInNumericRegs: liveIn.sorted(),
+            writtenNumericRegs: written.sorted(),
+            candidateSpecs: candidates
         )
     }
 
@@ -1760,6 +2003,102 @@ enum LoopOpt {
             out += "            }\n"
             out += "        }\n"
             out += "    }\n"
+
+        case .hoistedUnboxedCall(let topPc, let afterPc, let header, let condReg, let preCall, let callInst, let postCall, let calleeGlobalIC, let liveIn, let written, let candidates):
+            let allNumRegs = Array(Set(liveIn + written + [condReg])).sorted()
+            var condCheck = "!vm->hasFuelLimit"
+            for r in liveIn { condCheck += " && ch_is_number(r\(r))" }
+            let isMethod = callInst.op == UInt32(CH_OP_CALL_METHOD.rawValue)
+            out += "    /* Specialized hoisted TypeScript UnboxedNumSpec call loop @pc \(topPc) */\n"
+            out += "    if (__builtin_expect(\(condCheck), 1)) {\n"
+            out += "        uint64_t _baseV = CH_ETAG_UNDEFINED;\n"
+            if let gIC = calleeGlobalIC {
+                out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_baseV), 1)) {\n"
+            } else {
+                out += "        _baseV = r\(callInst.b);\n"
+                out += "        if (1) {\n"
+            }
+            if isMethod {
+                out += "            uint64_t _thisV = _baseV;\n"
+                out += "            uint64_t _calleeV = CH_ETAG_UNDEFINED; uint32_t _mAcc = 0;\n"
+                out += "            if (__builtin_expect(ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _thisV, &ics[\(callInst.extIC)], &_calleeV, &_mAcc) == 1 && ch_is_closure(_calleeV), 1)) {\n"
+            } else {
+                out += "            uint64_t _calleeV = _baseV;\n"
+                out += "            if (__builtin_expect(ch_is_closure(_calleeV), 1)) {\n"
+            }
+            out += "                uint32_t _clOff = ch_as_ptr(_calleeV);\n"
+            out += "                ChCellHeader _clHdr; memcpy(&_clHdr, cage + _clOff, sizeof(_clHdr));\n"
+            out += "                uint32_t _baseFn = fp->fnId - \(curFnId)u;\n"
+            let cmp = header.last!
+            let cmpOp: String = switch cmp.op {
+            case UInt32(CH_OP_LT.rawValue): "<"
+            case UInt32(CH_OP_LE.rawValue): "<="
+            case UInt32(CH_OP_GT.rawValue): ">"
+            default: ">="
+            }
+            for (idx, spec) in candidates.enumerated() {
+                let prefixIf = idx == 0 ? "if" : "else if"
+                out += "                \(prefixIf) (_clHdr.extra == _baseFn + \(spec.fnId)u) {\n"
+                let hasGuards = !spec.transitiveGlobalChecks.isEmpty || !spec.transitiveMathChecks.isEmpty
+                if hasGuards {
+                    out += "                    int _ubOk = 1;\n"
+                    UnboxedNumOpt.emitTransitiveGuards(spec, baseFnExpr: "_baseFn", okVar: "_ubOk", indent: "                    ", into: &out)
+                    out += "                    if (__builtin_expect(_ubOk, 1)) {\n"
+                }
+                let bi = hasGuards ? "                        " : "                    "
+                for r in allNumRegs {
+                    if liveIn.contains(r) {
+                        out += "\(bi)double _d\(r) = ch_u64_to_f64(r\(r));\n"
+                    } else {
+                        out += "\(bi)double _d\(r) = 0.0; (void)_d\(r);\n"
+                    }
+                }
+                if spec.isCyclic {
+                    out += "\(bi)int _ubBailed = 0;\n"
+                }
+                out += "\(bi)for (;;) {\n"
+                for ins in header.dropLast() {
+                    emitUnboxedNumericInst(ins, into: &out, indent: bi + "    ")
+                }
+                out += "\(bi)    if (!(_d\(cmp.b) \(cmpOp) _d\(cmp.c))) break;\n"
+                for ins in preCall {
+                    emitUnboxedNumericInst(ins, into: &out, indent: bi + "    ")
+                }
+                var args = (0..<callInst.c).map { "_d\(callInst.b + 1 + $0)" }
+                if spec.isCyclic {
+                    out += "\(bi)    int _ubOvf = 0;\n"
+                    args.append("250")
+                    args.append("&_ubOvf")
+                    out += "\(bi)    double _ubRet = \(prefix)_unboxed_\(spec.fnId)(\(args.joined(separator: ", ")));\n"
+                    out += "\(bi)    if (__builtin_expect(_ubOvf, 0)) { _ubBailed = 1; break; }\n"
+                    out += "\(bi)    _d\(callInst.a) = _ubRet;\n"
+                } else {
+                    out += "\(bi)    _d\(callInst.a) = \(prefix)_unboxed_\(spec.fnId)(\(args.joined(separator: ", ")));\n"
+                }
+                for ins in postCall {
+                    emitUnboxedNumericInst(ins, into: &out, indent: bi + "    ")
+                }
+                out += "\(bi)}\n"
+                for r in written {
+                    out += "\(bi)r\(r) = ch_f64_to_u64(_d\(r));\n"
+                }
+                if spec.isCyclic {
+                    out += "\(bi)if (__builtin_expect(!_ubBailed, 1)) { r\(condReg) = CH_ETAG_FALSE; goto L_pc_\(afterPc); }\n"
+                } else {
+                    out += "\(bi)r\(condReg) = CH_ETAG_FALSE;\n"
+                    out += "\(bi)goto L_pc_\(afterPc);\n"
+                }
+                if hasGuards {
+                    out += "                    }\n"
+                }
+                out += "                }\n"
+            }
+            out += "            }\n"
+            out += "        }\n"
+            out += "    }\n"
+
+        case .typedArrayKernel(let spec):
+            TypedArrayLoopOpt.emitKernel(spec, fnConsts: fnConsts, into: &out)
         }
     }
 
