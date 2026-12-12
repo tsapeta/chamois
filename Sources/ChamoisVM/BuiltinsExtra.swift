@@ -3227,121 +3227,123 @@ extension JSVM {
             return timeClip(utcFromLocal(baseMs))
         }
 
+        func parseISODateCString(_ cstr: UnsafePointer<CChar>, count: Int) -> Double {
+            var p = UnsafeRawPointer(cstr).assumingMemoryBound(to: UInt8.self)
+            var len = count
+            while len > 0 && (p[0] == 0x20 || p[0] == 0x09 || p[0] == 0x0A || p[0] == 0x0D) {
+                p += 1; len -= 1
+            }
+            while len > 0 && (p[len - 1] == 0x20 || p[len - 1] == 0x09 || p[len - 1] == 0x0A || p[len - 1] == 0x0D) {
+                len -= 1
+            }
+            guard len >= 4 else { return .nan }
+
+            @inline(__always)
+            func readDigits(_ idx: Int, _ count: Int) -> Int64? {
+                guard idx + count <= len else { return nil }
+                var v: Int64 = 0
+                for k in 0..<count {
+                    let b = p[idx + k]
+                    guard b >= 0x30 && b <= 0x39 else { return nil }
+                    v = v * 10 + Int64(b - 0x30)
+                }
+                return v
+            }
+
+            var idx = 0
+            let year: Int64
+            if p[0] == 0x2B || p[0] == 0x2D {
+                let neg = (p[0] == 0x2D)
+                guard let y6 = readDigits(1, 6) else { return .nan }
+                if neg && y6 == 0 { return .nan }
+                year = neg ? -y6 : y6
+                idx = 7
+            } else {
+                guard let y4 = readDigits(0, 4) else { return .nan }
+                year = y4
+                idx = 4
+            }
+
+            var month: Int64 = 1
+            var day: Int64 = 1
+            if idx < len && p[idx] == 0x2D {
+                guard let m = readDigits(idx + 1, 2), (1...12).contains(m) else { return .nan }
+                month = m
+                idx += 3
+                if idx < len && p[idx] == 0x2D {
+                    guard let d = readDigits(idx + 1, 2), (1...31).contains(d) else { return .nan }
+                    day = d
+                    idx += 3
+                }
+            }
+
+            if idx == len {
+                return timeClip(Double(daysFromCivil(year: year, month: month, day: day)) * 86_400_000.0)
+            }
+
+            guard p[idx] == 0x54 || p[idx] == 0x74 else { return .nan }
+            idx += 1
+            guard let hh = readDigits(idx, 2), idx + 2 < len, p[idx + 2] == 0x3A,
+                  let mm = readDigits(idx + 3, 2),
+                  (0...24).contains(hh), (0...59).contains(mm) else { return .nan }
+            idx += 5
+
+            var ss: Int64 = 0
+            var ms: Int64 = 0
+            if idx < len && p[idx] == 0x3A {
+                guard let sVal = readDigits(idx + 1, 2), (0...59).contains(sVal) else { return .nan }
+                ss = sVal
+                idx += 3
+                if idx < len && p[idx] == 0x2E {
+                    idx += 1
+                    var frac: Int64 = 0
+                    var digits = 0
+                    while idx < len && p[idx] >= 0x30 && p[idx] <= 0x39 {
+                        if digits < 3 {
+                            frac = frac * 10 + Int64(p[idx] - 0x30)
+                            digits += 1
+                        }
+                        idx += 1
+                    }
+                    if digits == 0 { return .nan }
+                    while digits < 3 { frac *= 10; digits += 1 }
+                    ms = frac
+                }
+            }
+            if hh == 24 && (mm != 0 || ss != 0 || ms != 0) { return .nan }
+
+            if idx < len {
+                var tzOffsetMs: Int64 = 0
+                if p[idx] == 0x5A || p[idx] == 0x7A {
+                    idx += 1
+                } else if p[idx] == 0x2B || p[idx] == 0x2D {
+                    let sign: Int64 = (p[idx] == 0x2D) ? -1 : 1
+                    idx += 1
+                    guard let tzh = readDigits(idx, 2), (0...23).contains(tzh) else { return .nan }
+                    idx += 2
+                    if idx < len && p[idx] == 0x3A { idx += 1 }
+                    guard let tzm = readDigits(idx, 2), (0...59).contains(tzm) else { return .nan }
+                    idx += 2
+                    tzOffsetMs = sign * (tzh * 60 + tzm) * 60_000
+                } else {
+                    return .nan
+                }
+                guard idx == len else { return .nan }
+                let days = daysFromCivil(year: year, month: month, day: day)
+                let utcMs = Double(days) * 86_400_000.0 + Double((hh * 3600 + mm * 60 + ss) * 1000 + ms - tzOffsetMs)
+                return timeClip(utcMs)
+            }
+
+            let days = daysFromCivil(year: year, month: month, day: day)
+            let localMs = Double(days) * 86_400_000.0 + Double((hh * 3600 + mm * 60 + ss) * 1000 + ms)
+            return timeClip(utcFromLocal(localMs))
+        }
+
         // Fast zero-allocation ISO-8601 date string parser with legacy RFC 2822 / toString fallback
         func parseJSDateString(_ raw: String) -> Double {
-            let utf8 = raw.utf8
-            guard !utf8.isEmpty else { return .nan }
-            let isoRes: Double = raw.withCString { cstr in
-                var p = UnsafeRawPointer(cstr).assumingMemoryBound(to: UInt8.self)
-                var len = raw.utf8.count
-                while len > 0 && (p[0] == 0x20 || p[0] == 0x09 || p[0] == 0x0A || p[0] == 0x0D) {
-                    p += 1; len -= 1
-                }
-                while len > 0 && (p[len - 1] == 0x20 || p[len - 1] == 0x09 || p[len - 1] == 0x0A || p[len - 1] == 0x0D) {
-                    len -= 1
-                }
-                guard len >= 4 else { return .nan }
-
-                @inline(__always)
-                func readDigits(_ idx: Int, _ count: Int) -> Int64? {
-                    guard idx + count <= len else { return nil }
-                    var v: Int64 = 0
-                    for k in 0..<count {
-                        let b = p[idx + k]
-                        guard b >= 0x30 && b <= 0x39 else { return nil }
-                        v = v * 10 + Int64(b - 0x30)
-                    }
-                    return v
-                }
-
-                var idx = 0
-                let year: Int64
-                if p[0] == 0x2B || p[0] == 0x2D {
-                    let neg = (p[0] == 0x2D)
-                    guard let y6 = readDigits(1, 6) else { return .nan }
-                    if neg && y6 == 0 { return .nan }
-                    year = neg ? -y6 : y6
-                    idx = 7
-                } else {
-                    guard let y4 = readDigits(0, 4) else { return .nan }
-                    year = y4
-                    idx = 4
-                }
-
-                var month: Int64 = 1
-                var day: Int64 = 1
-                if idx < len && p[idx] == 0x2D {
-                    guard let m = readDigits(idx + 1, 2), (1...12).contains(m) else { return .nan }
-                    month = m
-                    idx += 3
-                    if idx < len && p[idx] == 0x2D {
-                        guard let d = readDigits(idx + 1, 2), (1...31).contains(d) else { return .nan }
-                        day = d
-                        idx += 3
-                    }
-                }
-
-                if idx == len {
-                    return timeClip(Double(daysFromCivil(year: year, month: month, day: day)) * 86_400_000.0)
-                }
-
-                guard p[idx] == 0x54 || p[idx] == 0x74 else { return .nan }
-                idx += 1
-                guard let hh = readDigits(idx, 2), idx + 2 < len, p[idx + 2] == 0x3A,
-                      let mm = readDigits(idx + 3, 2),
-                      (0...24).contains(hh), (0...59).contains(mm) else { return .nan }
-                idx += 5
-
-                var ss: Int64 = 0
-                var ms: Int64 = 0
-                if idx < len && p[idx] == 0x3A {
-                    guard let sVal = readDigits(idx + 1, 2), (0...59).contains(sVal) else { return .nan }
-                    ss = sVal
-                    idx += 3
-                    if idx < len && p[idx] == 0x2E {
-                        idx += 1
-                        var frac: Int64 = 0
-                        var digits = 0
-                        while idx < len && p[idx] >= 0x30 && p[idx] <= 0x39 {
-                            if digits < 3 {
-                                frac = frac * 10 + Int64(p[idx] - 0x30)
-                                digits += 1
-                            }
-                            idx += 1
-                        }
-                        if digits == 0 { return .nan }
-                        while digits < 3 { frac *= 10; digits += 1 }
-                        ms = frac
-                    }
-                }
-                if hh == 24 && (mm != 0 || ss != 0 || ms != 0) { return .nan }
-
-                if idx < len {
-                    var tzOffsetMs: Int64 = 0
-                    if p[idx] == 0x5A || p[idx] == 0x7A {
-                        idx += 1
-                    } else if p[idx] == 0x2B || p[idx] == 0x2D {
-                        let sign: Int64 = (p[idx] == 0x2D) ? -1 : 1
-                        idx += 1
-                        guard let tzh = readDigits(idx, 2), (0...23).contains(tzh) else { return .nan }
-                        idx += 2
-                        if idx < len && p[idx] == 0x3A { idx += 1 }
-                        guard let tzm = readDigits(idx, 2), (0...59).contains(tzm) else { return .nan }
-                        idx += 2
-                        tzOffsetMs = sign * (tzh * 60 + tzm) * 60_000
-                    } else {
-                        return .nan
-                    }
-                    guard idx == len else { return .nan }
-                    let days = daysFromCivil(year: year, month: month, day: day)
-                    let utcMs = Double(days) * 86_400_000.0 + Double((hh * 3600 + mm * 60 + ss) * 1000 + ms - tzOffsetMs)
-                    return timeClip(utcMs)
-                }
-
-                let days = daysFromCivil(year: year, month: month, day: day)
-                let localMs = Double(days) * 86_400_000.0 + Double((hh * 3600 + mm * 60 + ss) * 1000 + ms)
-                return timeClip(utcFromLocal(localMs))
-            }
+            let count = raw.utf8.count
+            guard count > 0 else { return .nan }
+            let isoRes = raw.withCString { parseISODateCString($0, count: count) }
             if isoRes.isFinite { return isoRes }
             return parseLegacyDateString(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         }
