@@ -789,7 +789,7 @@ enum LoopOpt {
         let postCall = Array(body[(cIdx + 1)...])
         // Ensure callee reg isn't modified after the call if it was a live-in reg
         if calleeGlobalIC == nil {
-            for ins in header.dropLast() + postCall {
+            for ins in Array(header.dropLast()) + postCall {
                 if ins.a == callInst.b { return nil }
             }
         }
@@ -927,7 +927,7 @@ enum LoopOpt {
         }
         let postCall = Array(body[(cIdx + 1)...])
         if calleeGlobalIC == nil {
-            for ins in header.dropLast() + postCall {
+            for ins in Array(header.dropLast()) + postCall {
                 if ins.a == callInst.b { return nil }
             }
         }
@@ -1271,7 +1271,7 @@ enum LoopOpt {
 
             // Check if the entire loop uses only exact integer-safe ops (`LOAD_INT`, `LOAD_CONST`, `MOVE`, `ADD`, `SUB`, `BIT_*`, `INC_REG`, `LT`)
             // so we can run in 64-bit integer registers when inputs are exact int32s (enables Clang NEON vectorization!).
-            let canUseInt64 = (header.dropLast() + body).allSatisfy { ins in
+            let canUseInt64 = (Array(header.dropLast()) + body).allSatisfy { ins in
                 switch ins.op {
                 case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue),
                      UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_ADD.rawValue),
@@ -1288,7 +1288,7 @@ enum LoopOpt {
             // keeping a live-in written non-counter accumulator in `int32_t` with `__builtin_add_overflow`
             // eliminates ARM64 `sxtw` sign-extension on the loop-carried dependency chain (2 cycles vs 4 cycles),
             // while leaving pure reduction loops like `s += i & 1` on the NEON-vectorizable `int64_t` path.
-            let canUseInt32Ops = (header.dropLast() + body).allSatisfy { ins in
+            let canUseInt32Ops = (Array(header.dropLast()) + body).allSatisfy { ins in
                 switch ins.op {
                 case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue),
                      UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_ADD.rawValue),
@@ -1335,7 +1335,7 @@ enum LoopOpt {
                     out += "        double _in32_\(r) = ch_u64_to_f64(r\(r));\n"
                     int32Check += " && r\(r) != UINT64_C(0x8000000000000000) && _in32_\(r) >= -2147483648.0 && _in32_\(r) <= 2147483647.0 && (double)(int32_t)_in32_\(r) == _in32_\(r)"
                 }
-                for ins in header.dropLast() + body where ins.op == UInt32(CH_OP_LOAD_CONST.rawValue) {
+                for ins in Array(header.dropLast()) + body where ins.op == UInt32(CH_OP_LOAD_CONST.rawValue) {
                     int32Check += " && consts[\(ins.bx)] >= -2147483648.0 && consts[\(ins.bx)] <= 2147483647.0 && (double)(int32_t)consts[\(ins.bx)] == consts[\(ins.bx)]"
                 }
                 out += "        if (__builtin_expect(\(int32Check), 1)) {\n"
@@ -1382,7 +1382,7 @@ enum LoopOpt {
                     intCheck += " && _in\(r) >= -2147483648.0 && _in\(r) <= 2147483647.0 && (double)(int32_t)_in\(r) == _in\(r)"
                 }
                 // Check any LOAD_CONST in header/body are also exact int32s <= 100_000_000 (safe from int64/double precision drift)
-                for ins in header.dropLast() + body where ins.op == UInt32(CH_OP_LOAD_CONST.rawValue) {
+                for ins in Array(header.dropLast()) + body where ins.op == UInt32(CH_OP_LOAD_CONST.rawValue) {
                     intCheck += " && consts[\(ins.bx)] >= -100000000.0 && consts[\(ins.bx)] <= 100000000.0 && (double)(int32_t)consts[\(ins.bx)] == consts[\(ins.bx)]"
                 }
                 out += "        if (__builtin_expect(\(intCheck), 1)) {\n"
@@ -1601,7 +1601,7 @@ enum LoopOpt {
             case UInt32(CH_OP_GT.rawValue): ">"
             default: ">="
             }
-            let loopCanUseInt64 = (header.dropLast() + preCall + postCall).allSatisfy { ins in
+            let loopCanUseInt64 = (Array(header.dropLast()) + preCall + postCall).allSatisfy { ins in
                 switch ins.op {
                 case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue),
                      UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_ADD.rawValue),
@@ -1623,7 +1623,7 @@ enum LoopOpt {
                         out += "                    double _hin\(r) = ch_u64_to_f64(r\(r));\n"
                         intCheck += " && _hin\(r) >= -2147483648.0 && _hin\(r) <= 2147483647.0 && (double)(int32_t)_hin\(r) == _hin\(r)"
                     }
-                    for ins in header.dropLast() + preCall + postCall where ins.op == UInt32(CH_OP_LOAD_CONST.rawValue) {
+                    for ins in Array(header.dropLast()) + preCall + postCall where ins.op == UInt32(CH_OP_LOAD_CONST.rawValue) {
                         intCheck += " && consts[\(ins.bx)] >= -100000000.0 && consts[\(ins.bx)] <= 100000000.0 && (double)(int32_t)consts[\(ins.bx)] == consts[\(ins.bx)]"
                     }
                     out += "                    if (__builtin_expect(\(intCheck), 1)) {\n"
