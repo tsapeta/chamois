@@ -3,8 +3,9 @@ import Foundation
 import PackageDescription
 
 let enableJSI = ProcessInfo.processInfo.environment["CHAMOIS_ENABLE_JSI"] == "1"
+// Override with CHAMOIS_RN_JSI_PATH when building ChamoisJSI against a local React Native checkout.
 let rnJsiPath = ProcessInfo.processInfo.environment["CHAMOIS_RN_JSI_PATH"]
-    ?? "/Users/agent/dev/react-native/packages/react-native/ReactCommon/jsi"
+    ?? "../react-native/packages/react-native/ReactCommon/jsi"
 
 // Release builds skip Swift's dynamic exclusivity checks (`swift_beginAccess`). Every C slow path,
 // native builtin call, and JSI call reads many `JSVM` / `HeapCage` class properties, and these
@@ -19,6 +20,7 @@ var products: [Product] = [
     .library(name: "ChamoisRuntime", targets: ["ChamoisCore", "ChamoisVM", "ChamoisSeam"]),
     .library(name: "ChamoisCompile", targets: ["ChamoisCompile"]),
     .library(name: "ChamoisAOT", targets: ["ChamoisAOT"]),
+    .executable(name: "chamois", targets: ["ChamoisCLI"]),
     .executable(name: "chamois-bench", targets: ["ChamoisBench"]),
     .executable(name: "chamois-test262", targets: ["ChamoisTest262"]),
     .executable(name: "chamoisc", targets: ["ChamoisCompilerCLI"]),
@@ -60,6 +62,11 @@ var targets: [Target] = [
     .target(
         name: "Chamois",
         dependencies: ["ChamoisCore", "ChamoisVM", "ChamoisSeam", "ChamoisCompile", "ChamoisAOT"]
+    ),
+    .executableTarget(
+        name: "ChamoisCLI",
+        dependencies: ["Chamois"],
+        swiftSettings: runtimeSwiftSettings
     ),
     .executableTarget(
         name: "ChamoisBench",

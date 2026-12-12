@@ -601,7 +601,7 @@ extension JSVM {
             descRoots.append((k, pushTempRoot(dVal)))
         }
         for (k, dIdx) in descRoots {
-            try definePropertyWithDescriptor(target: tempRoot(at: mark), key: k, desc: tempRoot(at: dIdx))
+            _ = try definePropertyWithDescriptor(target: tempRoot(at: mark), key: k, desc: tempRoot(at: dIdx))
         }
     }
 

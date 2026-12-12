@@ -9338,7 +9338,6 @@ public final class JSVM: GCRootVisitor {
         let mark = tempRoots.count
         let lhsIdx = pushTempRoot(value)
         if ctor.isObject, let cp = ctor.asPtr, !cp.isNull {
-            let hdr = heap.rawPtr(cp).load(as: ChCellHeader.self)
             if let target = boundTargetFunction(cp) {
                 let tIdx = pushTempRoot(target)
                 defer { popTempRoots(to: mark) }
