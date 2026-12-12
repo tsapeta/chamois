@@ -235,11 +235,10 @@ public enum AOTEmitter {
         let liveness = useScalarRegs
             ? computeLiveness(insts: decodedInsts, nregs: nregs, numParams: Int(fn.numParams), catchPcs: catchPcs)
             : nil
+        let knownNums = computeKnownNums(insts: decodedInsts, nregs: nregs, catchPcs: catchPcs)
         var pcToInstIdx: [Int: Int] = [:]
-        if useScalarRegs {
-            pcToInstIdx.reserveCapacity(decodedInsts.count)
-            for (i, ins) in decodedInsts.enumerated() { pcToInstIdx[ins.pc] = i }
-        }
+        pcToInstIdx.reserveCapacity(decodedInsts.count)
+        for (i, ins) in decodedInsts.enumerated() { pcToInstIdx[ins.pc] = i }
         let allRegsMask = RegSet.all(count: nregs)
         let specializedLoops = LoopOpt.detectLoops(
             insts: decodedInsts,
@@ -310,10 +309,12 @@ public enum AOTEmitter {
             let bx = Int(w >> 16)
             let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
 
+            let instIdx = pcToInstIdx[pc]
+            let kn = instIdx.map { knownNums[$0] } ?? RegSet()
             let spillMask: RegSet
             let reloadEndMask: RegSet
             let reloadMidMask: RegSet
-            if let lv = liveness, let idx = pcToInstIdx[pc] {
+            if let lv = liveness, let idx = instIdx {
                 spillMask = lv.liveIn[idx]
                 reloadMidMask = lv.liveIn[idx]
                 reloadEndMask = lv.liveOut[idx].subtracting(lv.defs[idx])
@@ -361,18 +362,23 @@ public enum AOTEmitter {
                 }
 
             case UInt32(CH_OP_ADD.rawValue):
-                out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
-                out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
-                out += "    } else {\n"
-                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        if (__builtin_expect(!ch_concat_str_fast(vm, r\(b), r\(c), &_out), 0)) {\n"
-                emitSpillMask(spillMask, "            ")
-                out += "            int32_t _st = ch_slow_add(vm, r\(b), r\(c), &_out);\n"
-                emitReloadMask(reloadEndMask, "            ")
-                emitCheckStatus("_st", indent: "            ")
-                out += "        }\n"
-                out += "        r\(a) = _out;\n"
-                out += "    }\n"
+                if kn.contains(b) && kn.contains(c) {
+                    out += "    r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
+                } else {
+                    let numCond = kn.contains(b) ? "ch_is_number(r\(c))" : (kn.contains(c) ? "ch_is_number(r\(b))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
+                    out += "    if (__builtin_expect(\(numCond), 1)) {\n"
+                    out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
+                    out += "    } else {\n"
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        if (__builtin_expect(!ch_concat_str_fast(vm, r\(b), r\(c), &_out), 0)) {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            int32_t _st = ch_slow_add(vm, r\(b), r\(c), &_out);\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    emitCheckStatus("_st", indent: "            ")
+                    out += "        }\n"
+                    out += "        r\(a) = _out;\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue), UInt32(CH_OP_MOD.rawValue):
                 let exprFast: String
@@ -393,46 +399,60 @@ public enum AOTEmitter {
                     exprSlow = "fmod(_l, _r)"
                 }
                 let boxFn = isMod ? "ch_f64_to_u64" : "ch_box_arith_result"
-                out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
-                out += "        r\(a) = \(boxFn)(\(exprFast));\n"
-                out += "    } else if (__builtin_expect(ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c)), 0)) {\n"
-                emitSpillMask(spillMask)
-                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = _out;\n"
-                out += "    } else {\n"
-                emitSpillMask(spillMask)
-                out += "        double _l = 0.0, _r = 0.0;\n"
-                out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
-                out += "        if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = ch_slow_to_number(vm, fregs[\(c)], &_r);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = ch_f64_to_u64(\(exprSlow));\n"
-                out += "    }\n"
+                if kn.contains(b) && kn.contains(c) {
+                    out += "    r\(a) = \(boxFn)(\(exprFast));\n"
+                } else {
+                    let numCond = kn.contains(b) ? "ch_is_number(r\(c))" : (kn.contains(c) ? "ch_is_number(r\(b))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
+                    let biCond = kn.contains(b) ? "ch_may_be_bigint(r\(c))" : (kn.contains(c) ? "ch_may_be_bigint(r\(b))" : "ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c))")
+                    out += "    if (__builtin_expect(\(numCond), 1)) {\n"
+                    out += "        r\(a) = \(boxFn)(\(exprFast));\n"
+                    out += "    } else if (__builtin_expect(\(biCond), 0)) {\n"
+                    emitSpillMask(spillMask)
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = _out;\n"
+                    out += "    } else {\n"
+                    emitSpillMask(spillMask)
+                    out += "        double _l = 0.0, _r = 0.0;\n"
+                    out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
+                    out += "        if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = ch_slow_to_number(vm, fregs[\(c)], &_r);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = ch_f64_to_u64(\(exprSlow));\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_NEG.rawValue):
-                out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
-                out += "        r\(a) = ch_f64_to_u64(-ch_u64_to_f64(r\(b)));\n"
-                out += "    } else if (__builtin_expect(ch_may_be_bigint(r\(b)), 0)) {\n"
-                emitSpillMask(spillMask)
-                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = _out;\n"
-                out += "    } else {\n"
-                emitSpillMask(spillMask)
-                out += "        double _l = 0.0;\n"
-                out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = ch_f64_to_u64(-_l);\n"
-                out += "    }\n"
+                if kn.contains(b) {
+                    out += "    r\(a) = ch_f64_to_u64(-ch_u64_to_f64(r\(b)));\n"
+                } else {
+                    out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
+                    out += "        r\(a) = ch_f64_to_u64(-ch_u64_to_f64(r\(b)));\n"
+                    out += "    } else if (__builtin_expect(ch_may_be_bigint(r\(b)), 0)) {\n"
+                    emitSpillMask(spillMask)
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = _out;\n"
+                    out += "    } else {\n"
+                    emitSpillMask(spillMask)
+                    out += "        double _l = 0.0;\n"
+                    out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = ch_f64_to_u64(-_l);\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_NOT.rawValue):
-                out += "    r\(a) = ch_inline_truthy(vm, r\(b)) ? CH_ETAG_FALSE : CH_ETAG_TRUE;\n"
+                if kn.contains(b) {
+                    out += "    { double _d = ch_u64_to_f64(r\(b)); r\(a) = (_d != 0.0 && !isnan(_d)) ? CH_ETAG_FALSE : CH_ETAG_TRUE; }\n"
+                } else {
+                    out += "    r\(a) = ch_inline_truthy(vm, r\(b)) ? CH_ETAG_FALSE : CH_ETAG_TRUE;\n"
+                }
 
             case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
                  UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue), UInt32(CH_OP_USHR.rawValue):
@@ -451,90 +471,118 @@ public enum AOTEmitter {
                 default:
                     bitExpr = "(double)(ch_f64_to_u32(_l) >> (ch_f64_to_u32(_r) & 31u))"
                 }
-                out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
-                out += "        double _l = ch_u64_to_f64(r\(b)), _r = ch_u64_to_f64(r\(c));\n"
-                out += "        r\(a) = ch_f64_to_u64_nonan(\(bitExpr));\n"
-                out += "    } else if (__builtin_expect(ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c)), 0)) {\n"
-                emitSpillMask(spillMask)
-                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = _out;\n"
-                out += "    } else {\n"
-                emitSpillMask(spillMask)
-                out += "        double _l = 0.0, _r = 0.0;\n"
-                out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
-                out += "        if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = ch_slow_to_number(vm, fregs[\(c)], &_r);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = ch_f64_to_u64_nonan(\(bitExpr));\n"
-                out += "    }\n"
+                if kn.contains(b) && kn.contains(c) {
+                    out += "    { double _l = ch_u64_to_f64(r\(b)), _r = ch_u64_to_f64(r\(c)); r\(a) = ch_f64_to_u64_nonan(\(bitExpr)); }\n"
+                } else {
+                    let numCond = kn.contains(b) ? "ch_is_number(r\(c))" : (kn.contains(c) ? "ch_is_number(r\(b))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
+                    let biCond = kn.contains(b) ? "ch_may_be_bigint(r\(c))" : (kn.contains(c) ? "ch_may_be_bigint(r\(b))" : "ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c))")
+                    out += "    if (__builtin_expect(\(numCond), 1)) {\n"
+                    out += "        double _l = ch_u64_to_f64(r\(b)), _r = ch_u64_to_f64(r\(c));\n"
+                    out += "        r\(a) = ch_f64_to_u64_nonan(\(bitExpr));\n"
+                    out += "    } else if (__builtin_expect(\(biCond), 0)) {\n"
+                    emitSpillMask(spillMask)
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = _out;\n"
+                    out += "    } else {\n"
+                    emitSpillMask(spillMask)
+                    out += "        double _l = 0.0, _r = 0.0;\n"
+                    out += "        int32_t _st = ch_slow_to_number(vm, r\(b), &_l);\n"
+                    out += "        if (__builtin_expect(_st == CH_DISPATCH_OK, 1)) _st = ch_slow_to_number(vm, fregs[\(c)], &_r);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = ch_f64_to_u64_nonan(\(bitExpr));\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue):
                 let isLe = op == UInt32(CH_OP_LE.rawValue)
                 let cmpOp = isLe ? "<=" : "<"
-                let slowCall = isLe ? "ch_slow_compare_le(vm, r\(b), r\(c))" : "ch_slow_compare_lt(vm, r\(b), r\(c))"
-                out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
-                out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
-                out += "    } else {\n"
-                emitSpillMask(spillMask)
-                out += "        int32_t _cr = \(slowCall);\n"
-                emitReloadMask(reloadEndMask)
-                out += "        if (__builtin_expect(_cr < 0, 0)) { goto L_unwind_throw; }\n"
-                out += "        r\(a) = _cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
-                out += "    }\n"
+                if kn.contains(b) && kn.contains(c) {
+                    out += "    r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                } else {
+                    let slowCall = isLe ? "ch_slow_compare_le(vm, r\(b), r\(c))" : "ch_slow_compare_lt(vm, r\(b), r\(c))"
+                    let numCond = kn.contains(b) ? "ch_is_number(r\(c))" : (kn.contains(c) ? "ch_is_number(r\(b))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
+                    out += "    if (__builtin_expect(\(numCond), 1)) {\n"
+                    out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                    out += "    } else {\n"
+                    emitSpillMask(spillMask)
+                    out += "        int32_t _cr = \(slowCall);\n"
+                    emitReloadMask(reloadEndMask)
+                    out += "        if (__builtin_expect(_cr < 0, 0)) { goto L_unwind_throw; }\n"
+                    out += "        r\(a) = _cr ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue):
                 let isGe = op == UInt32(CH_OP_GE.rawValue)
                 let cmpOp = isGe ? ">=" : ">"
-                out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
-                out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
-                out += "    } else {\n"
-                emitSpillMask(spillMask)
-                out += "        uint64_t _out = CH_ETAG_FALSE;\n"
-                out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = _out;\n"
-                out += "    }\n"
+                if kn.contains(b) && kn.contains(c) {
+                    out += "    r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                } else {
+                    let numCond = kn.contains(b) ? "ch_is_number(r\(c))" : (kn.contains(c) ? "ch_is_number(r\(b))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
+                    out += "    if (__builtin_expect(\(numCond), 1)) {\n"
+                    out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                    out += "    } else {\n"
+                    emitSpillMask(spillMask)
+                    out += "        uint64_t _out = CH_ETAG_FALSE;\n"
+                    out += "        int32_t _st = ch_slow_binary_op(vm, \(op)u, r\(b), r\(c), &_out);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = _out;\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue):
                 let inv = op == UInt32(CH_OP_NEQ.rawValue)
                 let fastOp = inv ? "!=" : "=="
                 let tVal = inv ? "CH_ETAG_FALSE" : "CH_ETAG_TRUE"
                 let fVal = inv ? "CH_ETAG_TRUE" : "CH_ETAG_FALSE"
-                out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
-                out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(fastOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
-                out += "    } else {\n"
-                out += "        int _eq = ch_loose_eq_fast(cage, r\(b), r\(c));\n"
-                out += "        if (__builtin_expect(_eq >= 0, 1)) {\n"
-                out += "            r\(a) = _eq ? \(tVal) : \(fVal);\n"
-                out += "        } else {\n"
-                emitSpillMask(spillMask, "            ")
-                out += "            int32_t _cr = ch_slow_abstract_eq(vm, r\(b), r\(c));\n"
-                emitReloadMask(reloadEndMask, "            ")
-                out += "            if (__builtin_expect(_cr < 0, 0)) { goto L_unwind_throw; }\n"
-                out += "            r\(a) = _cr ? \(tVal) : \(fVal);\n"
-                out += "        }\n"
-                out += "    }\n"
+                if kn.contains(b) && kn.contains(c) {
+                    out += "    r\(a) = (ch_u64_to_f64(r\(b)) \(fastOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                } else {
+                    out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
+                    out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(fastOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                    out += "    } else {\n"
+                    out += "        int _eq = ch_loose_eq_fast(cage, r\(b), r\(c));\n"
+                    out += "        if (__builtin_expect(_eq >= 0, 1)) {\n"
+                    out += "            r\(a) = _eq ? \(tVal) : \(fVal);\n"
+                    out += "        } else {\n"
+                    emitSpillMask(spillMask, "            ")
+                    out += "            int32_t _cr = ch_slow_abstract_eq(vm, r\(b), r\(c));\n"
+                    emitReloadMask(reloadEndMask, "            ")
+                    out += "            if (__builtin_expect(_cr < 0, 0)) { goto L_unwind_throw; }\n"
+                    out += "            r\(a) = _cr ? \(tVal) : \(fVal);\n"
+                    out += "        }\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
                 let inv = op == UInt32(CH_OP_STRICT_NEQ.rawValue)
                 let fastOp = inv ? "!=" : "=="
                 let tVal = inv ? "CH_ETAG_FALSE" : "CH_ETAG_TRUE"
                 let fVal = inv ? "CH_ETAG_TRUE" : "CH_ETAG_FALSE"
-                out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
-                out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(fastOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
-                out += "    } else if (r\(b) == r\(c)) {\n"
-                out += "        r\(a) = \(tVal);\n"
-                out += "    } else if (ch_is_string(r\(b)) && ch_is_string(r\(c))) {\n"
-                out += "        r\(a) = ch_str_eq_fast(cage, r\(b), r\(c)) ? \(tVal) : \(fVal);\n"
-                out += "    } else if (__builtin_expect(ch_is_cell(r\(b)) && ch_is_cell(r\(c)), 0)) {\n"
-                out += "        r\(a) = ch_bigint_eq_fast(cage, r\(b), r\(c)) ? \(tVal) : \(fVal);\n"
-                out += "    } else {\n"
-                out += "        r\(a) = \(fVal);\n"
-                out += "    }\n"
+                if kn.contains(b) && kn.contains(c) {
+                    out += "    r\(a) = (ch_u64_to_f64(r\(b)) \(fastOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                } else if kn.contains(b) {
+                    out += "    r\(a) = (ch_is_number(r\(c)) && ch_u64_to_f64(r\(b)) == ch_u64_to_f64(r\(c))) ? \(tVal) : \(fVal);\n"
+                } else if kn.contains(c) {
+                    out += "    r\(a) = (ch_is_number(r\(b)) && ch_u64_to_f64(r\(b)) == ch_u64_to_f64(r\(c))) ? \(tVal) : \(fVal);\n"
+                } else {
+                    out += "    if (__builtin_expect(ch_is_number(r\(b)) && ch_is_number(r\(c)), 1)) {\n"
+                    out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(fastOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+                    out += "    } else if (r\(b) == r\(c)) {\n"
+                    out += "        r\(a) = \(tVal);\n"
+                    out += "    } else if (ch_is_string(r\(b)) && ch_is_string(r\(c))) {\n"
+                    out += "        r\(a) = ch_str_eq_fast(cage, r\(b), r\(c)) ? \(tVal) : \(fVal);\n"
+                    out += "    } else if (__builtin_expect(ch_is_cell(r\(b)) && ch_is_cell(r\(c)), 0)) {\n"
+                    out += "        r\(a) = ch_bigint_eq_fast(cage, r\(b), r\(c)) ? \(tVal) : \(fVal);\n"
+                    out += "    } else {\n"
+                    out += "        r\(a) = \(fVal);\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_JMP.rawValue):
                 let target = pc + 1 + sbx
@@ -545,21 +593,29 @@ public enum AOTEmitter {
 
             case UInt32(CH_OP_JMP_FALSE.rawValue):
                 let target = pc + 1 + sbx
-                out += "    if (r\(a) == CH_ETAG_FALSE || (r\(a) != CH_ETAG_TRUE && !ch_inline_truthy(vm, r\(a)))) {\n"
+                if kn.contains(a) {
+                    out += "    { double _jd = ch_u64_to_f64(r\(a)); if (!(_jd != 0.0 && !isnan(_jd))) {\n"
+                } else {
+                    out += "    if (r\(a) == CH_ETAG_FALSE || (r\(a) != CH_ETAG_TRUE && !ch_inline_truthy(vm, r\(a)))) {\n"
+                }
                 if sbx < 0 {
                     out += "        if (vm->hasFuelLimit) { vm->fuelSpent++; if (--vm->fuelBudgetLeft <= 0) return CH_DISPATCH_BUDGET; }\n"
                 }
                 out += "        goto L_pc_\(target);\n"
-                out += "    }\n"
+                out += kn.contains(a) ? "    } }\n" : "    }\n"
 
             case UInt32(CH_OP_JMP_TRUE.rawValue):
                 let target = pc + 1 + sbx
-                out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_inline_truthy(vm, r\(a)))) {\n"
+                if kn.contains(a) {
+                    out += "    { double _jd = ch_u64_to_f64(r\(a)); if (_jd != 0.0 && !isnan(_jd)) {\n"
+                } else {
+                    out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_inline_truthy(vm, r\(a)))) {\n"
+                }
                 if sbx < 0 {
                     out += "        if (vm->hasFuelLimit) { vm->fuelSpent++; if (--vm->fuelBudgetLeft <= 0) return CH_DISPATCH_BUDGET; }\n"
                 }
                 out += "        goto L_pc_\(target);\n"
-                out += "    }\n"
+                out += kn.contains(a) ? "    } }\n" : "    }\n"
 
             case UInt32(CH_OP_NEW_OBJECT.rawValue):
                 out += "    {\n"
@@ -851,22 +907,26 @@ public enum AOTEmitter {
                 out += "    if (fp->tryDepth > 0) fp->tryDepth--;\n"
 
             case UInt32(CH_OP_INC_REG.rawValue):
-                out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
-                out += "        r\(a) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(a)) + 1.0);\n"
-                out += "    } else if (ch_may_be_bigint(r\(a))) {\n"
-                emitSpillMask(spillMask)
-                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_INC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = _out;\n"
-                out += "    } else {\n"
-                emitSpillMask(spillMask)
-                out += "        double _n = 0.0; int32_t _st = ch_slow_to_number(vm, r\(a), &_n);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = ch_f64_to_u64(_n + 1.0);\n"
-                out += "    }\n"
+                if kn.contains(a) {
+                    out += "    r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(a)) + 1.0);\n"
+                } else {
+                    out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
+                    out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(a)) + 1.0);\n"
+                    out += "    } else if (ch_may_be_bigint(r\(a))) {\n"
+                    emitSpillMask(spillMask)
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_INC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = _out;\n"
+                    out += "    } else {\n"
+                    emitSpillMask(spillMask)
+                    out += "        double _n = 0.0; int32_t _st = ch_slow_to_number(vm, r\(a), &_n);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = ch_f64_to_u64(_n + 1.0);\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_LOAD_THIS.rawValue):
                 if b == 3 {
@@ -934,40 +994,48 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_BIT_NOT.rawValue):
-                out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
-                out += "        r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ch_u64_to_f64(r\(b)))));\n"
-                out += "    } else if (ch_may_be_bigint(r\(b))) {\n"
-                emitSpillMask(spillMask)
-                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_BIT_NOT, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = _out;\n"
-                out += "    } else {\n"
-                emitSpillMask(spillMask)
-                out += "        double _ln = 0.0; int32_t _st = ch_slow_to_number(vm, r\(b), &_ln);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(_ln)));\n"
-                out += "    }\n"
+                if kn.contains(b) {
+                    out += "    r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ch_u64_to_f64(r\(b)))));\n"
+                } else {
+                    out += "    if (__builtin_expect(ch_is_number(r\(b)), 1)) {\n"
+                    out += "        r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ch_u64_to_f64(r\(b)))));\n"
+                    out += "    } else if (ch_may_be_bigint(r\(b))) {\n"
+                    emitSpillMask(spillMask)
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_BIT_NOT, r\(b), CH_ETAG_UNDEFINED, &_out);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = _out;\n"
+                    out += "    } else {\n"
+                    emitSpillMask(spillMask)
+                    out += "        double _ln = 0.0; int32_t _st = ch_slow_to_number(vm, r\(b), &_ln);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(_ln)));\n"
+                    out += "    }\n"
+                }
 
             case UInt32(CH_OP_DEC_REG.rawValue):
-                out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
-                out += "        r\(a) = ch_f64_to_u64_nonan(ch_u64_to_f64(r\(a)) - 1.0);\n"
-                out += "    } else if (ch_may_be_bigint(r\(a))) {\n"
-                emitSpillMask(spillMask)
-                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_DEC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = _out;\n"
-                out += "    } else {\n"
-                emitSpillMask(spillMask)
-                out += "        double _n = 0.0; int32_t _st = ch_slow_to_number(vm, r\(a), &_n);\n"
-                emitReloadMask(reloadEndMask)
-                emitCheckStatus("_st")
-                out += "        r\(a) = ch_f64_to_u64(_n - 1.0);\n"
-                out += "    }\n"
+                if kn.contains(a) {
+                    out += "    r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(a)) - 1.0);\n"
+                } else {
+                    out += "    if (__builtin_expect(ch_is_number(r\(a)), 1)) {\n"
+                    out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(a)) - 1.0);\n"
+                    out += "    } else if (ch_may_be_bigint(r\(a))) {\n"
+                    emitSpillMask(spillMask)
+                    out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                    out += "        int32_t _st = ch_slow_binary_op(vm, CH_OP_DEC_REG, r\(a), CH_ETAG_UNDEFINED, &_out);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = _out;\n"
+                    out += "    } else {\n"
+                    emitSpillMask(spillMask)
+                    out += "        double _n = 0.0; int32_t _st = ch_slow_to_number(vm, r\(a), &_n);\n"
+                    emitReloadMask(reloadEndMask)
+                    emitCheckStatus("_st")
+                    out += "        r\(a) = ch_f64_to_u64(_n - 1.0);\n"
+                    out += "    }\n"
+                }
 
             default:
                 break
@@ -1050,6 +1118,10 @@ public enum AOTEmitter {
 
         @inline(__always) mutating func formUnion(_ other: RegSet) {
             w0 |= other.w0; w1 |= other.w1; w2 |= other.w2; w3 |= other.w3
+        }
+
+        @inline(__always) mutating func formIntersection(_ other: RegSet) {
+            w0 &= other.w0; w1 &= other.w1; w2 &= other.w2; w3 &= other.w3
         }
 
         @inline(__always) func union(_ other: RegSet) -> RegSet {
@@ -1199,6 +1271,136 @@ public enum AOTEmitter {
             }
         }
         return LivenessInfo(liveIn: liveIn, liveOut: liveOut, defs: defs)
+    }
+
+    /// Forward must-be-canonical-Number dataflow across the CFG.
+    /// A register bit is 1 in `knownIn[i]` iff every reachable execution path to instruction `i`
+    /// proves that register holds a canonical IEEE-754 Number (< CH_FIRST_TAG_BITS), allowing
+    /// arithmetic, bitwise, shift, inc/dec, and comparison ops to emit branchless C without
+    /// tag checks, BigInt checks, or safepoint spills.
+    private static func computeKnownNums(insts: [DecodedInst], nregs: Int, catchPcs: Set<Int>) -> [RegSet] {
+        let count = insts.count
+        if count == 0 { return [] }
+        var pcToIdx: [Int: Int] = [:]
+        pcToIdx.reserveCapacity(count)
+        for i in 0..<count { pcToIdx[insts[i].pc] = i }
+
+        var preds = Array(repeating: [Int](), count: count)
+        var succs = Array(repeating: [Int](), count: count)
+        for i in 0..<count {
+            let ins = insts[i]
+            switch ins.op {
+            case UInt32(CH_OP_RET.rawValue), UInt32(CH_OP_THROW.rawValue):
+                break
+            case UInt32(CH_OP_JMP.rawValue):
+                if let t = pcToIdx[ins.pc + 1 + ins.sbx] {
+                    succs[i].append(t); preds[t].append(i)
+                }
+            case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
+                 UInt32(CH_OP_ENTER_TRY.rawValue):
+                if i + 1 < count { succs[i].append(i + 1); preds[i + 1].append(i) }
+                if let t = pcToIdx[ins.pc + 1 + ins.sbx] {
+                    succs[i].append(t); preds[t].append(i)
+                }
+            default:
+                if i + 1 < count { succs[i].append(i + 1); preds[i + 1].append(i) }
+            }
+        }
+
+        // Reachability from entry and catch handlers
+        var reachable = Array(repeating: false, count: count)
+        var queue = [0]
+        reachable[0] = true
+        for cpc in catchPcs {
+            if let ci = pcToIdx[cpc], !reachable[ci] {
+                reachable[ci] = true; queue.append(ci)
+            }
+        }
+        var head = 0
+        while head < queue.count {
+            let cur = queue[head]; head += 1
+            for s in succs[cur] where !reachable[s] {
+                reachable[s] = true; queue.append(s)
+            }
+        }
+
+        let isCatch = Set(catchPcs.compactMap { pcToIdx[$0] })
+        let allSet = RegSet.all(count: nregs)
+        var knownIn = Array(repeating: allSet, count: count)
+        var knownOut = Array(repeating: allSet, count: count)
+        knownIn[0] = RegSet()
+        for i in 0..<count where !reachable[i] || isCatch.contains(i) {
+            knownIn[i] = RegSet()
+        }
+
+        @inline(__always)
+        func transfer(_ ins: DecodedInst, _ inSet: RegSet) -> RegSet {
+            var out = inSet
+            let a = ins.a, b = ins.b, c = ins.c
+            switch ins.op {
+            case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue),
+                 UInt32(CH_OP_USHR.rawValue):
+                out.insert(a)
+            case UInt32(CH_OP_MOVE.rawValue):
+                if inSet.contains(b) { out.insert(a) } else { out.remove(a) }
+            case UInt32(CH_OP_ADD.rawValue):
+                if inSet.contains(b) && inSet.contains(c) { out.insert(a) } else { out.remove(a) }
+            case UInt32(CH_OP_SUB.rawValue), UInt32(CH_OP_MUL.rawValue),
+                 UInt32(CH_OP_DIV.rawValue), UInt32(CH_OP_MOD.rawValue),
+                 UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+                 UInt32(CH_OP_BIT_XOR.rawValue), UInt32(CH_OP_SHL.rawValue),
+                 UInt32(CH_OP_SHR.rawValue):
+                // Mixing Number and BigInt always throws TypeError, so one KnownNum operand
+                // guarantees any non-throwing result is a canonical Number.
+                if inSet.contains(b) || inSet.contains(c) { out.insert(a) } else { out.remove(a) }
+            case UInt32(CH_OP_NEG.rawValue), UInt32(CH_OP_BIT_NOT.rawValue):
+                if inSet.contains(b) { out.insert(a) } else { out.remove(a) }
+            case UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_DEC_REG.rawValue):
+                if inSet.contains(a) { out.insert(a) } else { out.remove(a) }
+            case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
+                 UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
+                 UInt32(CH_OP_ENTER_TRY.rawValue), UInt32(CH_OP_LEAVE_TRY.rawValue),
+                 UInt32(CH_OP_SET_PROP.rawValue), UInt32(CH_OP_SET_ELEM.rawValue),
+                 UInt32(CH_OP_ARRAY_PUSH.rawValue), UInt32(CH_OP_SET_CL_UPVAL.rawValue),
+                 UInt32(CH_OP_STORE_CELL.rawValue), UInt32(CH_OP_SET_GLOBAL.rawValue),
+                 UInt32(CH_OP_SET_PROTO.rawValue), UInt32(CH_OP_RET.rawValue),
+                 UInt32(CH_OP_THROW.rawValue):
+                break
+            default:
+                out.remove(a)
+            }
+            return out
+        }
+
+        for i in 0..<count {
+            knownOut[i] = reachable[i] ? transfer(insts[i], knownIn[i]) : RegSet()
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            for i in 0..<count where reachable[i] {
+                let inSet: RegSet
+                if i == 0 || isCatch.contains(i) {
+                    inSet = RegSet()
+                } else {
+                    var acc = allSet
+                    var anyPred = false
+                    for p in preds[i] where reachable[p] {
+                        acc.formIntersection(knownOut[p])
+                        anyPred = true
+                    }
+                    inSet = anyPred ? acc : RegSet()
+                }
+                let outSet = transfer(insts[i], inSet)
+                if inSet != knownIn[i] || outSet != knownOut[i] {
+                    knownIn[i] = inSet
+                    knownOut[i] = outSet
+                    changed = true
+                }
+            }
+        }
+        return knownIn
     }
 
     private static func spillCode(nregs: Int, useScalarRegs: Bool, indent: String) -> String {
