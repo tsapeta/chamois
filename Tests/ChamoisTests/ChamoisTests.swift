@@ -10952,4 +10952,179 @@ struct ChamoisTests {
         let aotStress = try asvm.evaluateAOT(script, ubsan: true)
         #expect(asvm.readString(aotStress.result) == expected)
     }
+
+    @Test("AOT KnownNum, inline CONSTRUCT, zero-alloc apply(arguments), primitive/closure PICs, targeted inline leaves, and guarded devirtualization match interpreter, UBSan, and GC stress")
+    func testAOTKnownNumConstructApplyDevirtAndWriteBarriers() throws {
+        let script = """
+            // 1. KnownNum arithmetic/bitwise/compare + BigInt TypeError, NaN, -0.0, try/catch
+            function testKnownNum(x, y) {
+                var a = 10;
+                var b = 3;
+                var sum = (a + b) + (a - b) + (a * b) + ((a << 2) ^ (b | 5)) + (a >>> 1) + (~b);
+                var negZero = -0.0;
+                var isNegZero = (1 / negZero) === -Infinity;
+                var nanVal = 0 / 0;
+                var nanCmp = (nanVal === nanVal) || (nanVal == nanVal) || (nanVal < 1) || (nanVal >= 0);
+                var inc = 4;
+                inc++;
+                inc--;
+                var biErr = 0;
+                try { void (a - 1n); } catch (e) { if (e instanceof TypeError) biErr++; }
+                try { void (a & 1n); } catch (e) { if (e instanceof TypeError) biErr++; }
+                try { void (a + 1n); } catch (e) { if (e instanceof TypeError) biErr++; }
+                // Catch preserves live scalar registers across throwing op
+                var live = { v: 77 };
+                var caught = 0;
+                try {
+                    void (x - 1n);
+                } catch (e) {
+                    caught = live.v;
+                }
+                return [sum, isNegZero, nanCmp, inc, biErr, caught, (a === x), (a !== y)].join(",");
+            }
+
+            // 2. Prototype/Class.create zero-alloc fn.apply(this, arguments) with floats, extra args, and monkey-patching
+            var Class = {
+                create: function() {
+                    return function() {
+                        this.initialize.apply(this, arguments);
+                    };
+                }
+            };
+            var Vec = Class.create();
+            Vec.prototype = {
+                initialize: function(x, y, z) {
+                    this.x = x || 0;
+                    this.y = y || 0;
+                    this.z = z || 0;
+                },
+                dot: function(w) {
+                    return this.x * w.x + this.y * w.y + this.z * w.z;
+                }
+            };
+            Vec.prototype.add = function(v, w) {
+                return new Vec(v.x + w.x, v.y + w.y, v.z + w.z);
+            };
+            // Forwarding wrapper with >numRegs args + 0 args
+            function forwardAll() {
+                return sumMany.apply(null, arguments);
+            }
+            function sumMany(a, b) {
+                var s = (a || 0) + (b || 0);
+                for (var i = 2; i < arguments.length; i++) s += arguments[i];
+                return s;
+            }
+
+            // 3. Inline CONSTRUCT: normal, object return, primitive return, new.target, GC inside ctor
+            function Node(key, val) {
+                this.key = key;
+                this.val = val;
+                this.nt = (new.target === Node);
+                // Trigger allocations inside constructor to test GC relocation of `this`
+                var junk = [];
+                for (var i = 0; i < 12; i++) junk.push({ k: i + 0.5 });
+                this.extra = junk.length;
+            }
+            function OverrideObj(x) { this.x = x; return { custom: x * 2 }; }
+            function OverridePrim(x) { this.x = x; return 999; }
+
+            // 4. Targeted inline leaves (GET_ELEM, INSTANCEOF, GET_GLOBAL, == null, ===, BigInt ===)
+            function Pair(car, cdr) { this.car = car; this.cdr = cdr; }
+            function isPair(p) { return p instanceof Pair; }
+            function isNullish(v) { return v == null; }
+            function isStrictEq(a, b) { return a === b; }
+            function atIdx(arr, i) { return arr[i]; }
+            function bitNotDec(n) { var t = n; t--; return ~t; }
+
+            // 5. Guarded direct call dynamic rebinding + monkey-patched Function.prototype.apply fallback
+            function dynTarget(n) { return n + 1; }
+            function callDyn(n) { return dynTarget(n); }
+
+            // 6. Object.prototype non-index property vs index property + Array.prototype.pop + 4-way method PIC
+            function runAll() {
+                var out = [];
+                out.push(testKnownNum(10, 20));
+
+                var v1 = new Vec(1.5, 2.25, -0.5);
+                var v2 = new Vec(2.0, -4.0, 6.0);
+                var v3 = Vec.prototype.add(v1, v2);
+                var dot = v3.dot(v2);
+                out.push([v3.x, v3.y, v3.z, dot].join(","));
+                out.push(forwardAll() + ":" + forwardAll(1.5, 2.5, 3.5, 4.5, 5.5));
+
+                // Monkey-patch Function.prototype.apply and verify zero-alloc fusion falls back cleanly
+                var origApply = Function.prototype.apply;
+                var applyIntercepts = 0;
+                Function.prototype.apply = function(t, a) {
+                    applyIntercepts++;
+                    return origApply.call(this, t, a);
+                };
+                var v4 = new Vec(3.5, 4.5, 5.5);
+                Function.prototype.apply = origApply;
+                out.push(v4.x + "," + v4.y + "," + v4.z + ":" + applyIntercepts);
+
+                // Inline CONSTRUCT checks
+                var nd = new Node("k", 42);
+                var ov1 = new OverrideObj(7);
+                var ov2 = new OverridePrim(9);
+                out.push([nd.key, nd.val, nd.nt, nd.extra, ov1.custom, ov2.x].join(","));
+
+                // Targeted inline leaf checks
+                var p = new Pair(1, 2);
+                var arr = [10, 20, 30];
+                out.push([
+                    isPair(p), isPair(arr),
+                    isNullish(null), isNullish(undefined), isNullish(0), isNullish(false),
+                    isStrictEq(1n, 1n), isStrictEq(1n, 2n), isStrictEq(1, 1n),
+                    atIdx(arr, 1), bitNotDec(6)
+                ].join(","));
+
+                // Dynamic rebinding of devirtualized global
+                var d1 = callDyn(5);
+                dynTarget = function(n) { return n * 10; };
+                var d2 = callDyn(5);
+                out.push(d1 + ":" + d2);
+
+                // Safe non-index Object.prototype mutation + Array.push/pop + write barrier survival
+                Object.prototype.__chTestHelper = function() { return 1; };
+                var stack = [];
+                for (var i = 0; i < 40; i++) stack.push({ idx: i });
+                var popped = stack.pop().idx;
+                delete Object.prototype.__chTestHelper;
+                // Index property on Object.prototype must still be observable on holes
+                Object.prototype[1] = 777;
+                var holeArr = [10, , 30];
+                var holeRead = holeArr[1];
+                delete Object.prototype[1];
+                out.push(popped + ":" + stack.length + ":" + holeRead);
+
+                // Closure/String/Array primitive PICs in AOT
+                var str = "hello";
+                out.push(str.charCodeAt(1) + ":" + str.slice(1, 4) + ":" + (Vec.prototype.dot === v1.dot));
+
+                return out.join(" | ");
+            }
+            runAll();
+            """
+        // sum: 13 + 7 + 30 + (40 ^ 7 = 47) + 5 + (-4) = 98
+        let expected = "98,true,false,4,3,77,true,true | 3.5,-1.75,5.5,47 | 0:17.5 | 3.5,4.5,5.5:1 | k,42,true,12,14,9 | true,false,true,true,false,false,true,false,false,20,-6 | 6:50 | 39:39:777 | 101:ell:true"
+
+        let ivm = JSVM()
+        #expect(ivm.readString(try ivm.evaluate(script)) == expected)
+
+        let avm = JSVM()
+        let aot = try avm.evaluateAOT(script, ubsan: true)
+        #expect(avm.readString(aot.result) == expected)
+        withExtendedLifetime(aot.library) {}
+
+        let svm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        svm.heap.gcStress = true
+        #expect(svm.readString(try svm.evaluate(script)) == expected)
+
+        let asvm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        asvm.heap.gcStress = true
+        let aotStress = try asvm.evaluateAOT(script, ubsan: true)
+        #expect(asvm.readString(aotStress.result) == expected)
+        withExtendedLifetime(aotStress.library) {}
+    }
 }

@@ -4024,6 +4024,176 @@ static inline __attribute__((always_inline)) void ch_fill_undefined_regs(uint64_
     if (n != 0u) *dst = undefBits;
 }
 
+/* Stores CH_SV_UNDEFINED in the `cap` (even) inline slots at `slots`, 8 bytes at a time, with no
+ * memset_pattern16 call (see ch_fill_undefined_regs). */
+static inline __attribute__((always_inline)) void ch_fill_undefined_slots(uint8_t *slots, uint32_t cap) {
+    uint64_t undef2 = ((uint64_t)CH_SV_UNDEFINED << 32) | (uint64_t)CH_SV_UNDEFINED;
+    __asm__("" : "+r"(undef2));
+    for (uint32_t i = 0; i < cap; i += 2u) {
+        __asm__("" : "+r"(slots));
+        memcpy(slots + (size_t)i * 4u, &undef2, 8);
+    }
+}
+
+static inline int ch_pic_has_kind(const ChPic4 *ic, uint32_t kindEpoch) {
+    return ic->entries[0].kindEpoch == kindEpoch || ic->entries[1].kindEpoch == kindEpoch ||
+           ic->entries[2].kindEpoch == kindEpoch || ic->entries[3].kindEpoch == kindEpoch;
+}
+
+/* Shared PIC lookup for closure, native function, array, and string receivers: reads
+ * CH_PIC_CLOSURE_PROTOTYPE, CH_PIC_FN_OWN_INLINE, CH_PIC_FN_PROTO_INLINE,
+ * CH_PIC_CLOSURE_PROTO_INLINE, CH_PIC_NATIVE_PROTOTYPE, CH_PIC_NATIVE_PROTO_INLINE,
+ * CH_PIC_ARRAY_PROTO_INLINE, CH_PIC_STRING_PROTO_INLINE, and CH_PIC_HOLDER_ABSENT.
+ * Read-only (no allocations, no GC); returns 1 on hit (*outVal set), 0 on miss. */
+static inline __attribute__((always_inline)) int ch_get_prim_method_fast(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t recv,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    uint32_t holder, kind;
+    uint32_t auxKey = 0;
+    if (ch_is_closure(recv)) {
+        const uint32_t off = ch_as_ptr(recv);
+        if (off == 0) return 0;
+        ChClosureCell cl;
+        memcpy(&cl, cage + off, sizeof(cl));
+        if (cl.env != 0 && (cl.header.flags & CH_FLAG_NON_CTOR) == 0 &&
+            ch_pic_has_kind(ic, (epoch << 8) | CH_PIC_CLOSURE_PROTOTYPE)) {
+            ChCellHeader ph;
+            memcpy(&ph, cage + cl.env, sizeof(ph));
+            *outVal = (ph.kind == CH_CELL_CLOSURE ? CH_PTAG_CLOSURE : CH_PTAG_OBJECT) | (uint64_t)cl.env;
+            return 1;
+        }
+        if (cl.pad != 0) {
+            ChObjectCell po;
+            memcpy(&po, cage + cl.pad, sizeof(po));
+            if (po.proto != 0) {
+                const uint32_t fw = (epoch << 8) | CH_PIC_FN_PROTO_INLINE;
+                for (int i = 0; i < 4; i++) {
+                    const ChPicEntry *e = &ic->entries[i];
+                    if (e->kindEpoch != fw || e->shapeId != po.header.extra || e->aux != po.proto) continue;
+                    uint32_t sv;
+                    memcpy(&sv, cage + po.proto + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+                    if (sv == CH_SV_EMPTY) return 0;
+                    if ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
+                        *outVal = CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+                        return 1;
+                    }
+                    if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0) {
+                        ChCellHeader vh;
+                        memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+                        if (vh.kind == CH_CELL_ACCESSOR) return 0;
+                    }
+                    *outVal = ch_unpack_sv(cage, sv);
+                    return 1;
+                }
+            }
+            holder = cl.pad;
+            kind = CH_PIC_FN_OWN_INLINE;
+        } else {
+            const uint32_t denseId = ch_resolve_dense_fn_id(vm, cl.header.extra);
+            if (denseId != UINT32_MAX) {
+                const ChFuncMeta *cfm = &vm->funcs[denseId];
+                if ((cfm->pad0 & CH_FUNC_FLAG_PLAIN_FN_PROTO) == 0 || (cfm->pad1 & CH_FUNC_PAD1_REALM_MASK) != (uint16_t)vm->padFast) return 0;
+            } else {
+                const uint32_t rawFnId = cl.header.extra;
+                if (vm->mappedFuncTable == NULL || rawFnId < vm->mappedBaseFnId ||
+                    vm->mappedRealmPad != vm->padFast) return 0;
+                const uint32_t localId = rawFnId - vm->mappedBaseFnId;
+                if (localId >= vm->mappedFuncCount || vm->mappedFuncTable[(size_t)localId * 48u + 47u] != 0u) return 0;
+            }
+            holder = vm->functionProto;
+            kind = CH_PIC_CLOSURE_PROTO_INLINE;
+        }
+    } else if (ch_is_object(recv)) {
+        const uint32_t off = ch_as_ptr(recv);
+        if (off == 0) return 0;
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        if (ac.header.kind == CH_CELL_NATIVE_FN) {
+            ChNativeFnCell nf;
+            memcpy(&nf, cage + off, sizeof(nf));
+            if (nf.proto != 0 && ch_pic_has_kind(ic, (epoch << 8) | CH_PIC_NATIVE_PROTOTYPE)) {
+                *outVal = CH_PTAG_OBJECT | (uint64_t)nf.proto;
+                return 1;
+            }
+            if ((nf.header.flags & CH_FLAG_JSI_HOST_FN) != 0) return 0;
+            if (nf.hostId != 0) {
+                holder = nf.hostId;
+                kind = CH_PIC_FN_OWN_INLINE;
+            } else {
+                holder = vm->functionProto;
+                kind = CH_PIC_NATIVE_PROTO_INLINE;
+                auxKey = nf.header.extra;
+            }
+        } else {
+            if (ac.header.kind != CH_CELL_ARRAY || (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
+            holder = ac.proto;
+            kind = CH_PIC_ARRAY_PROTO_INLINE;
+        }
+    } else if (ch_is_string(recv)) {
+        holder = vm->stringProto;
+        kind = CH_PIC_STRING_PROTO_INLINE;
+    } else {
+        return 0;
+    }
+    if (holder == 0) return 0;
+    ChObjectCell ho;
+    memcpy(&ho, cage + holder, sizeof(ho));
+    if (ho.header.kind != CH_CELL_OBJECT) return 0;
+    const uint32_t want = (epoch << 8) | kind;
+    for (int i = 0; i < 4; i++) {
+        const ChPicEntry *e = &ic->entries[i];
+        if (e->kindEpoch != want || e->shapeId != ho.header.extra) continue;
+        if (kind == CH_PIC_NATIVE_PROTO_INLINE) {
+            if (e->aux != auxKey) continue;
+        } else if (kind != CH_PIC_FN_OWN_INLINE && e->aux != holder) {
+            continue;
+        }
+        const uint32_t slot = e->slot;
+        uint32_t sv;
+        if (slot < ho.header.aux) {
+            memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+        } else {
+            if (ho.overflow == 0) return 0;
+            const uint32_t oi = slot - ho.header.aux;
+            uint32_t olen;
+            memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+            if (oi >= olen) return 0;
+            memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+        }
+        if (sv == CH_SV_EMPTY) return 0;
+        if ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
+            *outVal = CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+            return 1;
+        }
+        if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0) {
+            ChCellHeader vh;
+            memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+            if (vh.kind == CH_CELL_ACCESSOR) return 0;
+        }
+        *outVal = ch_unpack_sv(cage, sv);
+        return 1;
+    }
+    if ((kind == CH_PIC_ARRAY_PROTO_INLINE || kind == CH_PIC_CLOSURE_PROTO_INLINE || kind == CH_PIC_STRING_PROTO_INLINE) &&
+        ho.proto != 0) {
+        const uint32_t aw = (epoch << 8) | CH_PIC_HOLDER_ABSENT;
+        for (int i = 0; i < 4; i++) {
+            const ChPicEntry *e = &ic->entries[i];
+            if (e->kindEpoch != aw || e->shapeId != ho.header.extra) continue;
+            ChObjectCell p2;
+            memcpy(&p2, cage + ho.proto, sizeof(p2));
+            if (p2.header.kind != CH_CELL_OBJECT || p2.header.extra != e->slot || p2.proto != 0) return 0;
+            *outVal = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* -------------------------------------------------------------------------
  * Compact AOT Inline Helpers (small always_inline hot paths + cold fallbacks)
  *
@@ -4073,6 +4243,20 @@ static inline __attribute__((always_inline)) int ch_aot_pack_sv_noalloc(uint64_t
     return ch_aot_pack_sv_noalloc_cold(v, outSv);
 }
 
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_prop_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    const ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    int hit = ch_pic_get_prop_poly(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
+    if (hit != 0) return hit;
+    return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
+}
+
 static inline __attribute__((always_inline)) int ch_aot_get_prop(
     const ChVmState *vm,
     const uint8_t *cage,
@@ -4110,10 +4294,10 @@ static inline __attribute__((always_inline)) int ch_aot_get_prop(
                     return 1;
                 }
             }
-            return ch_pic_get_prop_poly(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
+            return ch_aot_get_prop_cold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
         }
     }
-    return 0;
+    return ch_aot_get_prop_cold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
 }
 
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_prop_cold(
@@ -4191,7 +4375,9 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_method_cold(
     uint64_t *outVal,
     uint32_t *outAccFnId
 ) {
-    return ch_pic_get_method_fast(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
+    int hit = ch_pic_get_method_fast(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
+    if (hit != 0) return hit;
+    return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
 }
 
 static inline __attribute__((always_inline)) int ch_aot_get_method(
