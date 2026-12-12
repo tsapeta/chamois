@@ -594,7 +594,7 @@ public final class JSVM: GCRootVisitor {
     public var evalSourceHandler: ((JSVM, String) throws -> JSValue)? = nil
     public var onRealmCreated: ((JSVM) throws -> Void)? = nil
     public var canBlock: Bool = true
-    var atomicWaiters: [AtomicAsyncWaiter] = []
+    var asyncAtomicResolvers: [UInt64: HostRoot] = [:]
     // Active JSRecord slot-write tracking so writeInlineSlot stays sound if a slot allocation triggers GC.
     @_spi(ChamoisSeam) public var activeRecordRoot: HostRoot? = nil
     @_spi(ChamoisSeam) public var activeRecordContainerOff: UInt32 = 0
@@ -869,9 +869,13 @@ public final class JSVM: GCRootVisitor {
     private static let maxHostCallDepth: UInt32 = 96
     #endif
 
-    /// Optional log sink for `console.log`.
+    /// Optional log sinks for `console.log`/`info`/`debug`, `console.warn`, and `console.error`.
     public var onConsoleLog: ((String) -> Void)?
+    public var onConsoleWarn: ((String) -> Void)?
+    public var onConsoleError: ((String) -> Void)?
     public var consoleOutput: [String] = []
+    let vmStartUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    let vmTimeOriginMs: Double = Date().timeIntervalSince1970 * 1000.0
 
     public init(
         nurseryBytes: Int = 2 * 1024 * 1024,
@@ -1208,6 +1212,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     deinit {
+        GlobalAtomicWaiterRegistry.shared.cleanup(vmId: vmId)
         heap.onReleaseHostObject = nil
         heap.onReleaseJsiHostObject = nil
         heap.onReleaseNativeState = nil
@@ -3644,7 +3649,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func allocArrayBufferLocked(byteLength: Int, maxByteLength: Int?, isShared: Bool, isImmutable: Bool) throws -> JSValue {
-        let box = ExternalBufferBox(byteLength: byteLength, maxByteLength: maxByteLength)
+        let box = ExternalBufferBox(byteLength: byteLength, maxByteLength: maxByteLength, isShared: isShared)
         syncFromC()
         let extId = try heap.registerExternalBuffer(box, roots: self)
         let ptr = try heap.alloc(bytes: MemoryLayout<ChArrayBufferCell>.stride, roots: self)
@@ -3669,6 +3674,50 @@ public final class JSVM: GCRootVisitor {
         cell.pointee.data = box.pointer
         heap.registerFinalizer(ptr)
         return .object(ptr)
+    }
+
+    /// Extract the shared backing `ExternalBufferBox` from a `SharedArrayBuffer` for zero-copy
+    /// cross-agent sharing across parallel `JSVM` runtimes.
+    public func extractSharedBufferBox(_ val: JSValue) -> ExternalBufferBox? {
+        withBoundary {
+            syncFromC()
+            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
+            let cell = heap.rawPtr(ptr).load(as: ChArrayBufferCell.self)
+            guard UInt32(cell.header.kind) == CH_CELL_ARRAY_BUFFER,
+                  (cell.header.aux & UInt16(CH_AB_AUX_SHARED)) != 0,
+                  cell.externalId != 0 else {
+                return nil
+            }
+            return heap.externalBufferBox(id: cell.externalId)
+        }
+    }
+
+    /// Wrap an existing shared `ExternalBufferBox` as a `SharedArrayBuffer` in this VM with zero copy.
+    public func wrapSharedBufferBox(_ box: ExternalBufferBox) throws -> JSValue {
+        try withBoundary {
+            precondition(box.isShared, "wrapSharedBufferBox requires a shared ExternalBufferBox")
+            syncFromC()
+            let extId = try heap.registerExternalBuffer(box, roots: self)
+            let ptr = try heap.alloc(bytes: MemoryLayout<ChArrayBufferCell>.stride, roots: self)
+            syncToC()
+            let isOld = !heap.isInNursery(ptr.raw)
+            var flags: UInt8 = isOld ? UInt8(CH_FLAG_OLD_GEN) : 0
+            if box.maxByteLength != nil {
+                flags |= UInt8(CH_FLAG_AB_RESIZABLE)
+            }
+            let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChArrayBufferCell.self)
+            cell.pointee.header = ChCellHeader(
+                kind: UInt8(CH_CELL_ARRAY_BUFFER),
+                flags: flags,
+                aux: UInt16(CH_AB_AUX_SHARED),
+                extra: UInt32(box.byteLength)
+            )
+            cell.pointee.externalId = extId
+            cell.pointee.pad = 0
+            cell.pointee.data = box.pointer
+            heap.registerFinalizer(ptr)
+            return .object(ptr)
+        }
     }
 
     @inline(__always)

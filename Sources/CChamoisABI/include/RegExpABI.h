@@ -52,6 +52,20 @@ int32_t ch_re_exec_ascii(
     int32_t max_steps
 );
 
+/* Execute non-Unicode regex on UTF-16 code unit buffer input[0..input_len).
+ * Requires ch_re_is_utf8_safe(re) != 0; every '.' matches one UTF-16 code unit.
+ * Returns: 1 = matched, 0 = no match, -1 = bailout (fall back to ICU). */
+int32_t ch_re_exec_utf16(
+    const ChRegex *re,
+    const uint16_t *input,
+    size_t input_len,
+    size_t start_pos,
+    int32_t sticky,
+    int32_t *out_caps,
+    int32_t out_caps_len,
+    int32_t max_steps
+);
+
 /* Fast ASCII test (skips full capture materialization when possible).
  * If out_start / out_end are non-NULL and matched, writes match span [start, end).
  * Returns: 1 = matched, 0 = no match, -1 = bailout. */

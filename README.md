@@ -18,8 +18,8 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built for Swift 6 
 - **Direct TypeScript + type-guided AOT:** Parses and executes TypeScript directly (type annotations, interfaces, type aliases, enums, namespaces, parameter properties, `as`, `satisfies`), and uses `: number` and `TypedArray` annotations in C11 AOT to emit unboxed `double`/`int32_t` helpers and hoisted SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT).
 - **Zero-copy Swift 6 <-> JS seam:** Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, and raw binary buffers (`JSReadView` / `DetachedBufferScope` using Swift 6 `~Copyable` lifetime enforcement) with no JSON serialization. Direct `@convention(c)` Swift property reads run in 9 ns (4 ns writes), and passing a 1 MiB Swift buffer into AOT JS takes 9,190 ns.
 - **Real React Native & Expo JSI integration:** Enable `ChamoisJSI` (`CHAMOIS_ENABLE_JSI=1`) for a C++ `facebook::jsi::Runtime` adapter with zero-copy `mmap` `.chbc` v2 bytecode loading and a 108-test JSI compliance suite. On a physical iPhone 16 Pro running the Release `BareExpo` app, Chamois uses **11.6% less memory at first content** (`35,358,512 B` vs `39,995,184 B`) and **7.0% less settled memory** (`88,737,752 B` vs `95,389,656 B`) than Hermes, with a `145,700,000 ns` median cold startup (`136,100,000 ns` for Hermes).
-- **99.0% Test262 conformance:** **42,655 / 43,103** passing across 91 `built-ins/*` and `language/*` suites (83 suites at 100.0%, zero skips, runs in 6.6 s), backed by a native C RegExp engine and covering ES2025/ES2026 features including `Iterator` helpers, `Uint8Array` Base64/Hex, `Float16`, `DisposableStack`, `ShadowRealm`, `WeakRef`/`FinalizationRegistry`, `Proxy`, `BigInt`, `Atomics`, and ES modules.
-- **Predictable, embeddable runtime:** Zero mutable global state for lock-free multi-VM parallelism, opt-in re-entrant `os_unfair_lock` synchronization (`LockedJSVM`), deterministic instruction fuel budgets, cross-VM value validation and zero-copy `ArrayBuffer` transfer, and Clang UBSan + `gcStress` test coverage.
+- **99.4% Test262 conformance:** **42,843 / 43,103** passing across 91 `built-ins/*` and `language/*` suites (85 suites at 100.0%, including 61 of 63 `built-ins/*` suites at 100.0%, zero skips, runs in 10.4 s), backed by a native C RegExp engine and covering ES2025/ES2026 features including `Iterator` helpers, `Uint8Array` Base64/Hex, `Float16`, `DisposableStack`, `ShadowRealm`, `WeakRef`/`FinalizationRegistry`, `Proxy`, `BigInt`, multi-threaded `SharedArrayBuffer`/`Atomics`, and ES modules.
+- **Predictable, embeddable runtime:** Zero mutable global state for lock-free multi-VM parallelism, opt-in re-entrant `os_unfair_lock` synchronization (`LockedJSVM`), deterministic instruction fuel budgets, cross-VM value validation, zero-copy `ArrayBuffer` transfer and `SharedArrayBuffer` sharing, and Clang UBSan + `gcStress` test coverage.
 
 ## Quick Start
 
@@ -29,6 +29,9 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built for Swift 6 
 # Evaluate TypeScript or JavaScript directly (interpreter or native C11 AOT)
 swift run -c release chamois -p "const xs: number[] = [1, 2, 3]; xs.reduce((a, b) => a + b, 0)" --ts
 swift run -c release chamois run --aot script.ts
+
+# Run multi-file local ES modules (.mjs/.mts or top-level import/export auto-detected)
+swift run -c release chamois run --module app.ts
 
 # Precompile JS/TS to zero-copy mmap .chbc v2 bytecode and run it
 swift run -c release chamois compile app.ts -o app.chbc
@@ -129,7 +132,7 @@ let checksum = try frame.withUnsafeMutableBufferPointer { buf in
 - **Cross-runtime value safeguards:** Raw 64-bit `JSValue` heap pointers store 32-bit offsets relative to their owning VM's `HeapCage`. Passing a raw heap `JSValue` from `vmA` into `vmB` can alias offsets, corrupt GC tracing, or read out of bounds.
   - `HostRoot` and `RegisteredRecordShape` always embed `vmId` (and `HostRoot` uses a flat generational slot table) to trap cross-VM or stale-handle misuse in O(1).
   - Enabling `JSVMConfiguration(validateForeignValues: true)` validates heap-tagged `JSValue` alignment, live cage bounds, header kind, and metadata on Swift <-> VM boundaries (and staggers `nurseryStart` per VM).
-  - Transfer values safely across runtimes using `JSTransferValue` (`exportTransferValue` / `importTransferValue`), direct cage-to-cage `vmB.clone(val, from: vmA)` (with deterministic `vmId`-ordered locking to avoid AB-BA deadlocks), or zero-copy `vmB.transferArrayBuffer(ab, from: vmA)` / `vmB.transferTypedArray(ta, from: vmA)` (transfers the `ExternalBufferBox` with zero `memcpy` and immediately detaches the source buffer).
+  - Transfer values safely across runtimes using `JSTransferValue` (`exportTransferValue` / `importTransferValue`), direct cage-to-cage `vmB.clone(val, from: vmA)` (with deterministic `vmId`-ordered locking to avoid AB-BA deadlocks), zero-copy `vmB.transferArrayBuffer(ab, from: vmA)` / `vmB.transferTypedArray(ta, from: vmA)` (transfers the `ExternalBufferBox` with zero `memcpy` and immediately detaches the source buffer), or zero-copy `SharedArrayBuffer` sharing (`extractSharedBufferBox` / `wrapSharedBufferBox`) with process-wide cross-thread `Atomics.wait` / `Atomics.waitAsync` / `Atomics.notify`.
 
 ## Building & Testing
 
@@ -268,24 +271,26 @@ Runner options: `--suite <path>` (repeatable), `--filter <substring>`, `--failur
 
 ### Conformance Summary
 
-Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` across all 91 non-`Temporal` / non-`Intl` `built-ins/*` and `language/*` suites with zero skips (`pass / total`, full 43,103-test run completes in 6.6 s):
+Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` across all 91 non-`Temporal` / non-`Intl` `built-ins/*` and `language/*` suites with zero skips (`pass / total`, full 43,103-test run completes in 10.4 s including multi-threaded `$262.agent` Atomics tests):
 
 - **Default 3 suites** (`built-ins/JSON`, `language/types`, `built-ins/Math`): **606 / 606 (100.0%)**
-- **5-suite core benchmark** (`built-ins/JSON`, `language/types`, `built-ins/Math`, `language/statements`, `language/expressions`): **20,986 / 21,161 (99.2%)**
-- **All 91 suites below (83 at 100.0%)**: **42,655 / 43,103 (99.0%)**
+- **5-suite core benchmark** (`built-ins/JSON`, `language/types`, `built-ins/Math`, `language/statements`, `language/expressions`): **20,998 / 21,161 (99.2%)**
+- **All 91 suites below (85 at 100.0%)**: **42,843 / 43,103 (99.4%)**
 
-#### Built-ins Suites (63 suites: 59 at 100.0%)
+#### Built-ins Suites (63 suites: 61 at 100.0%)
 
 | Suite | Pass | Fail | Skip | Pass Rate |
 | :---- | ---: | ---: | ---: | --------: |
 | `built-ins/Object` | 3,411 | 0 | 0 | 100.0% |
 | `built-ins/Array` | 3,084 | 0 | 0 | 100.0% |
 | `built-ins/TypedArray` | 1,453 | 0 | 0 | 100.0% |
+| `built-ins/String` | 1,223 | 0 | 0 | 100.0% |
 | `built-ins/TypedArrayConstructors` | 744 | 0 | 0 | 100.0% |
 | `built-ins/Promise` | 732 | 0 | 0 | 100.0% |
 | `built-ins/Iterator` | 684 | 0 | 0 | 100.0% |
 | `built-ins/DataView` | 560 | 0 | 0 | 100.0% |
 | `built-ins/Function` | 509 | 0 | 0 | 100.0% |
+| `built-ins/Atomics` | 389 | 0 | 0 | 100.0% |
 | `built-ins/Set` | 383 | 0 | 0 | 100.0% |
 | `built-ins/Number` | 340 | 0 | 0 | 100.0% |
 | `built-ins/Math` | 327 | 0 | 0 | 100.0% |
@@ -337,11 +342,9 @@ Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` across 
 | `built-ins/StringIteratorPrototype` | 7 | 0 | 0 | 100.0% |
 | `built-ins/Infinity` | 6 | 0 | 0 | 100.0% |
 | `built-ins/NaN` | 6 | 0 | 0 | 100.0% |
-| `built-ins/String` | 1,220 | 3 | 0 | 99.8% |
 | `built-ins/Date` | 602 | 8 | 0 | 98.7% |
-| `built-ins/RegExp` | 1,779 | 100 | 0 | 94.7% |
-| `built-ins/Atomics` | 277 | 112 | 0 | 71.2% |
-| **Built-ins Subtotal** | **19,048** | **223** | **0** | **98.8%** |
+| `built-ins/RegExp` | 1,840 | 39 | 0 | 97.9% |
+| **Built-ins Subtotal** | **19,224** | **47** | **0** | **99.8%** |
 
 #### Language Suites (28 suites: 24 at 100.0%)
 
@@ -371,13 +374,13 @@ Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` across 
 | `language/rest-parameters` | 11 | 0 | 0 | 100.0% |
 | `language/export` | 3 | 0 | 0 | 100.0% |
 | `language/source-text` | 1 | 0 | 0 | 100.0% |
-| `language/expressions` | 11,070 | 86 | 0 | 99.2% |
+| `language/expressions` | 11,082 | 74 | 0 | 99.3% |
 | `language/statements` | 9,310 | 89 | 0 | 99.1% |
 | `language/module-code` | 562 | 37 | 0 | 93.8% |
 | `language/import` | 116 | 13 | 0 | 89.9% |
-| **Language Subtotal** | **23,607** | **225** | **0** | **99.1%** |
+| **Language Subtotal** | **23,619** | **213** | **0** | **99.1%** |
 
-*(Remaining failures across the 91 suites are concentrated in `$262.agent` worker-thread tests in `Atomics` (112), native C RegExp Unicode/lookbehind edge cases in `RegExp` and `String` (103), Stage 3 `Date.prototype.toTemporalInstant` (8), Stage 3 `@decorator` syntax, proper tail calls (TCO), and cyclic/deferred ES module edge cases.)*
+*(Remaining failures across the 91 suites are concentrated in variable-length lookbehind and emoji string-property RegExp edge cases (39), Stage 3 `Date.prototype.toTemporalInstant` (8), Stage 3 `@decorator` syntax, proper tail calls (TCO), and cyclic/deferred ES module edge cases.)*
 
 ## License
 

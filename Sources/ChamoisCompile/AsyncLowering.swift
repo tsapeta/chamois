@@ -1808,6 +1808,12 @@ enum AsyncLowering {
             case .member(let obj, let prop):
                 return .member(lowerExpr(obj), prop)
 
+            case .privateMember(let obj, let prop):
+                return .privateMember(lowerExpr(obj), prop)
+
+            case .privateIn(let pName, let rhs):
+                return .privateIn(pName, lowerExpr(rhs))
+
             case .index(let obj, let idx):
                 let oVal = lowerExpr(obj)
                 let iVal = lowerExpr(idx)

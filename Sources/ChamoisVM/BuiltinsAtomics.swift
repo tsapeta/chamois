@@ -1,16 +1,364 @@
 import CChamoisABI
 import ChamoisCore
+import Dispatch
 import Foundation
 
-/// Pending `Atomics.waitAsync` waiter entry tracked on the VM.
-struct AtomicAsyncWaiter {
+/// Physical shared-memory wait key `(baseAddr, byteOffset)` shared across all `JSVM` runtimes.
+struct AtomicWaitLocation: Hashable, Sendable {
     let bufferAddr: UInt
     let byteOffset: Int
-    let resolveRoot: HostRoot
+}
+
+final class GlobalAtomicWaiter: @unchecked Sendable {
+    enum Kind {
+        case sync(cond: NSCondition, vmId: UInt32)
+        case async(vmId: UInt32, waiterId: UInt64)
+    }
+
+    let loc: AtomicWaitLocation
+    let kind: Kind
+    let deadlineNs: UInt64?
     var notified: Bool = false
+    var aborted: Bool = false
+
+    init(loc: AtomicWaitLocation, kind: Kind, deadlineNs: UInt64?) {
+        self.loc = loc
+        self.kind = kind
+        self.deadlineNs = deadlineNs
+    }
+}
+
+/// Process-wide FIFO wait queue backing `Atomics.wait`, `Atomics.waitAsync`, and `Atomics.notify`
+/// across parallel `JSVM` worker threads sharing `SharedArrayBuffer` backing stores.
+final class GlobalAtomicWaiterRegistry: @unchecked Sendable {
+    static let shared = GlobalAtomicWaiterRegistry()
+
+    private let lock = NSLock()
+    private var nextWaiterId: UInt64 = 1
+    private var queues: [AtomicWaitLocation: [GlobalAtomicWaiter]] = [:]
+    private var syncByVM: [UInt32: [GlobalAtomicWaiter]] = [:]
+    private var asyncPendingByVM: [UInt32: [GlobalAtomicWaiter]] = [:]
+    private var asyncReadyByVM: [UInt32: [(waiterId: UInt64, outcome: String)]] = [:]
+
+    private init() {}
+
+    @inline(__always)
+    private static func deadlineNs(for timeoutMs: Double) -> UInt64? {
+        guard timeoutMs.isFinite else { return nil }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let clampedMs = min(max(timeoutMs, 0.0), 1e11)
+        let deltaNs = UInt64((clampedMs * 1_000_000.0).rounded(.up))
+        return now &+ deltaNs
+    }
+
+    private func expireAsyncWaitersLocked(at loc: AtomicWaitLocation, nowNs: UInt64) {
+        guard let list = queues[loc], !list.isEmpty else { return }
+        var kept: [GlobalAtomicWaiter] = []
+        kept.reserveCapacity(list.count)
+        for w in list {
+            if case .async(let wVmId, let wId) = w.kind, let dl = w.deadlineNs, nowNs >= dl {
+                w.aborted = true
+                asyncReadyByVM[wVmId, default: []].append((wId, "timed-out"))
+                if var pending = asyncPendingByVM[wVmId] {
+                    pending.removeAll { $0 === w }
+                    if pending.isEmpty { asyncPendingByVM.removeValue(forKey: wVmId) }
+                    else { asyncPendingByVM[wVmId] = pending }
+                }
+            } else {
+                kept.append(w)
+            }
+        }
+        if kept.isEmpty {
+            queues.removeValue(forKey: loc)
+        } else {
+            queues[loc] = kept
+        }
+    }
+
+    func waitSync(
+        vmId: UInt32,
+        loc: AtomicWaitLocation,
+        ptr: UnsafeMutableRawPointer,
+        isBigInt64: Bool,
+        expected64: Int64,
+        timeoutMs: Double
+    ) -> String {
+        lock.lock()
+        let current64: Int64 = isBigInt64
+            ? Int64(bitPattern: ch_atomic_load_u64(ptr))
+            : Int64(Int32(bitPattern: ch_atomic_load_u32(ptr)))
+        if current64 != expected64 {
+            lock.unlock()
+            return "not-equal"
+        }
+        if timeoutMs == 0.0 {
+            lock.unlock()
+            return "timed-out"
+        }
+
+        let dl = Self.deadlineNs(for: timeoutMs)
+        let cond = NSCondition()
+        let waiter = GlobalAtomicWaiter(loc: loc, kind: .sync(cond: cond, vmId: vmId), deadlineNs: dl)
+        queues[loc, default: []].append(waiter)
+        syncByVM[vmId, default: []].append(waiter)
+
+        // Acquire `cond` before releasing `lock` (consistent lock order: lock -> cond)
+        // so a concurrent `notify` cannot signal before we enter `cond.wait`.
+        cond.lock()
+        lock.unlock()
+
+        while !waiter.notified && !waiter.aborted {
+            if let dl {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= dl { break }
+                let remSec = Double(dl - now) / 1_000_000_000.0
+                _ = cond.wait(until: Date(timeIntervalSinceNow: remSec))
+            } else {
+                cond.wait()
+            }
+        }
+        let wokeEarly = waiter.notified
+        cond.unlock()
+        if wokeEarly {
+            return "ok"
+        }
+
+        // Re-check under `lock` in case `notify` won right as timeout fired.
+        lock.lock()
+        let notified = waiter.notified
+        if !notified {
+            if var list = queues[loc] {
+                list.removeAll { $0 === waiter }
+                if list.isEmpty { queues.removeValue(forKey: loc) }
+                else { queues[loc] = list }
+            }
+            if var list = syncByVM[vmId] {
+                list.removeAll { $0 === waiter }
+                if list.isEmpty { syncByVM.removeValue(forKey: vmId) }
+                else { syncByVM[vmId] = list }
+            }
+        }
+        lock.unlock()
+        return notified ? "ok" : "timed-out"
+    }
+
+    enum AsyncEnqueueResult {
+        case notEqual
+        case timedOut
+        case enqueued(waiterId: UInt64)
+    }
+
+    func registerAsync(
+        vmId: UInt32,
+        loc: AtomicWaitLocation,
+        ptr: UnsafeMutableRawPointer,
+        isBigInt64: Bool,
+        expected64: Int64,
+        timeoutMs: Double
+    ) -> AsyncEnqueueResult {
+        lock.lock()
+        defer { lock.unlock() }
+        let current64: Int64 = isBigInt64
+            ? Int64(bitPattern: ch_atomic_load_u64(ptr))
+            : Int64(Int32(bitPattern: ch_atomic_load_u32(ptr)))
+        if current64 != expected64 {
+            return .notEqual
+        }
+        if timeoutMs == 0.0 {
+            return .timedOut
+        }
+        let wid = nextWaiterId
+        nextWaiterId &+= 1
+        let dl = Self.deadlineNs(for: timeoutMs)
+        let waiter = GlobalAtomicWaiter(loc: loc, kind: .async(vmId: vmId, waiterId: wid), deadlineNs: dl)
+        queues[loc, default: []].append(waiter)
+        asyncPendingByVM[vmId, default: []].append(waiter)
+        return .enqueued(waiterId: wid)
+    }
+
+    func notify(
+        callingVmId: UInt32,
+        loc: AtomicWaitLocation,
+        maxWake: Int
+    ) -> (woken: Int, sameVmReady: [(waiterId: UInt64, outcome: String)]) {
+        lock.lock()
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        expireAsyncWaitersLocked(at: loc, nowNs: nowNs)
+
+        var woken = 0
+        if var list = queues[loc], !list.isEmpty, maxWake > 0 {
+            let takeCount = min(maxWake, list.count)
+            let toWake = Array(list.prefix(takeCount))
+            list.removeFirst(takeCount)
+            if list.isEmpty {
+                queues.removeValue(forKey: loc)
+            } else {
+                queues[loc] = list
+            }
+            for w in toWake {
+                switch w.kind {
+                case .sync(let cond, let wVmId):
+                    if var sList = syncByVM[wVmId] {
+                        sList.removeAll { $0 === w }
+                        if sList.isEmpty { syncByVM.removeValue(forKey: wVmId) }
+                        else { syncByVM[wVmId] = sList }
+                    }
+                    cond.lock()
+                    w.notified = true
+                    cond.signal()
+                    cond.unlock()
+                    woken += 1
+                case .async(let wVmId, let wId):
+                    if var aList = asyncPendingByVM[wVmId] {
+                        aList.removeAll { $0 === w }
+                        if aList.isEmpty { asyncPendingByVM.removeValue(forKey: wVmId) }
+                        else { asyncPendingByVM[wVmId] = aList }
+                    }
+                    w.notified = true
+                    asyncReadyByVM[wVmId, default: []].append((wId, "ok"))
+                    woken += 1
+                }
+            }
+        }
+        let sameVmReady = asyncReadyByVM.removeValue(forKey: callingVmId) ?? []
+        lock.unlock()
+        return (woken, sameVmReady)
+    }
+
+    func pollAsync(vmId: UInt32) -> (ready: [(waiterId: UInt64, outcome: String)], hasPending: Bool) {
+        lock.lock()
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if let pending = asyncPendingByVM[vmId], !pending.isEmpty {
+            var kept: [GlobalAtomicWaiter] = []
+            kept.reserveCapacity(pending.count)
+            for w in pending {
+                if case .async(_, let wId) = w.kind, let dl = w.deadlineNs, nowNs >= dl {
+                    w.aborted = true
+                    if var q = queues[w.loc] {
+                        q.removeAll { $0 === w }
+                        if q.isEmpty { queues.removeValue(forKey: w.loc) }
+                        else { queues[w.loc] = q }
+                    }
+                    asyncReadyByVM[vmId, default: []].append((wId, "timed-out"))
+                } else {
+                    kept.append(w)
+                }
+            }
+            if kept.isEmpty {
+                asyncPendingByVM.removeValue(forKey: vmId)
+            } else {
+                asyncPendingByVM[vmId] = kept
+            }
+        }
+        let ready = asyncReadyByVM.removeValue(forKey: vmId) ?? []
+        let hasPending = !(asyncPendingByVM[vmId]?.isEmpty ?? true)
+        lock.unlock()
+        return (ready, hasPending)
+    }
+
+    func hasPendingAsync(vmId: UInt32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !(asyncPendingByVM[vmId]?.isEmpty ?? true) || !(asyncReadyByVM[vmId]?.isEmpty ?? true)
+    }
+
+    func abortSyncWaiters(vmId: UInt32) {
+        lock.lock()
+        let list = syncByVM.removeValue(forKey: vmId) ?? []
+        for w in list {
+            if var q = queues[w.loc] {
+                q.removeAll { $0 === w }
+                if q.isEmpty { queues.removeValue(forKey: w.loc) }
+                else { queues[w.loc] = q }
+            }
+            if case .sync(let cond, _) = w.kind {
+                cond.lock()
+                w.aborted = true
+                cond.signal()
+                cond.unlock()
+            }
+        }
+        lock.unlock()
+    }
+
+    func cleanup(vmId: UInt32) {
+        lock.lock()
+        if let sList = syncByVM.removeValue(forKey: vmId) {
+            for w in sList {
+                if var q = queues[w.loc] {
+                    q.removeAll { $0 === w }
+                    if q.isEmpty { queues.removeValue(forKey: w.loc) }
+                    else { queues[w.loc] = q }
+                }
+                if case .sync(let cond, _) = w.kind {
+                    cond.lock()
+                    w.aborted = true
+                    cond.signal()
+                    cond.unlock()
+                }
+            }
+        }
+        if let aList = asyncPendingByVM.removeValue(forKey: vmId) {
+            for w in aList {
+                if var q = queues[w.loc] {
+                    q.removeAll { $0 === w }
+                    if q.isEmpty { queues.removeValue(forKey: w.loc) }
+                    else { queues[w.loc] = q }
+                }
+            }
+        }
+        asyncReadyByVM.removeValue(forKey: vmId)
+        lock.unlock()
+    }
 }
 
 extension JSVM {
+    /// Resolve any `Atomics.waitAsync` promises for this VM that were notified by another thread
+    /// or reached their timeout deadline. Returns the number of promises resolved.
+    @discardableResult
+    public func pollAtomicAsyncWaiters() throws -> Int {
+        let (ready, _) = GlobalAtomicWaiterRegistry.shared.pollAsync(vmId: vmId)
+        if ready.isEmpty { return 0 }
+        var resolvedCount = 0
+        for (wid, outcome) in ready {
+            if let resRoot = asyncAtomicResolvers.removeValue(forKey: wid) {
+                let s = try allocString(outcome)
+                let sIdx = pushTempRoot(s)
+                _ = try? call(getRoot(resRoot), thisVal: .undefined, args: [tempRoot(at: sIdx)])
+                popTempRoots(to: sIdx)
+                unpinRoot(resRoot)
+                resolvedCount += 1
+            }
+        }
+        return resolvedCount
+    }
+
+    /// True if this VM currently has any pending or ready `Atomics.waitAsync` waiters.
+    public var hasPendingAtomicAsyncWaiters: Bool {
+        !asyncAtomicResolvers.isEmpty || GlobalAtomicWaiterRegistry.shared.hasPendingAsync(vmId: vmId)
+    }
+
+    /// Unblock any synchronous `Atomics.wait` call currently sleeping on this VM (used during worker shutdown).
+    public func abortAtomicSyncWaiters() {
+        GlobalAtomicWaiterRegistry.shared.abortSyncWaiters(vmId: vmId)
+    }
+
+    /// Unblock any synchronous `Atomics.wait` call currently sleeping on the VM with `vmId`.
+    public static func abortAtomicSyncWaiters(forVmId vmId: UInt32) {
+        GlobalAtomicWaiterRegistry.shared.abortSyncWaiters(vmId: vmId)
+    }
+
+    func resolveSameVmAtomicReady(_ ready: [(waiterId: UInt64, outcome: String)]) throws {
+        for (wid, outcome) in ready {
+            if let resRoot = asyncAtomicResolvers.removeValue(forKey: wid) {
+                let s = try allocString(outcome)
+                let sIdx = pushTempRoot(s)
+                _ = try? call(getRoot(resRoot), thisVal: .undefined, args: [tempRoot(at: sIdx)])
+                popTempRoots(to: sIdx)
+                unpinRoot(resRoot)
+            }
+        }
+    }
     func installAtomicsBuiltin() throws {
         let atomicsPtr = try allocObjectCell(inlineCap: 16, proto: objectProto, oldGen: true)
         let atomicsVal = JSValue.object(atomicsPtr)
@@ -385,21 +733,16 @@ extension JSVM {
             guard let loc = resolveLiveElementPtr(vm, taVal: vm.tempRoot(at: mark), index: index, elemSize: info.elemSize) else {
                 throw VMError.jsException("TypeError: TypedArray buffer is out of bounds")
             }
-            let current64: Int64 = info.kind == CH_TA_BIGINT64
-                ? Int64(bitPattern: ch_atomic_load_u64(loc.ptr))
-                : Int64(Int32(bitPattern: ch_atomic_load_u32(loc.ptr)))
-            if current64 != expected64 {
-                return try vm.allocString("not-equal")
-            }
-            if timeoutMs == 0.0 {
-                return try vm.allocString("timed-out")
-            }
-            if timeoutMs.isFinite {
-                let sleepUs = useconds_t(min(timeoutMs * 1000.0, 250_000.0))
-                if sleepUs > 0 { usleep(sleepUs) }
-                return try vm.allocString("timed-out")
-            }
-            throw VMError.jsException("TypeError: Atomics.wait cannot block indefinitely on the main thread")
+            let waitLoc = AtomicWaitLocation(bufferAddr: loc.baseAddr, byteOffset: loc.byteOffset)
+            let outcome = GlobalAtomicWaiterRegistry.shared.waitSync(
+                vmId: vm.vmId,
+                loc: waitLoc,
+                ptr: loc.ptr,
+                isBigInt64: info.kind == CH_TA_BIGINT64,
+                expected64: expected64,
+                timeoutMs: timeoutMs
+            )
+            return try vm.allocString(outcome)
         }, name: "wait", length: 4)
         try defineBuiltin(tempRoot(at: aIdx), name: "wait", value: waitFn, attrs: .builtinMethod)
 
@@ -466,16 +809,42 @@ extension JSVM {
                 try vm.constructValue(vm.getOldIntrinsicRoot(promiseCtorRoot), args: buf)
             }
             let pIdx = vm.pushTempRoot(promise)
-            if let resRoot = capturedResolve {
-                vm.atomicWaiters.append(AtomicAsyncWaiter(
-                    bufferAddr: loc.baseAddr,
-                    byteOffset: loc.byteOffset,
-                    resolveRoot: resRoot
-                ))
+
+            // Re-resolve pointer after Promise allocation (GC may have moved TypedArray cell; backing data stays fixed)
+            guard let liveLoc = resolveLiveElementPtr(vm, taVal: vm.tempRoot(at: mark), index: index, elemSize: info.elemSize) else {
+                if let r = capturedResolve { vm.unpinRoot(r) }
+                throw VMError.jsException("TypeError: TypedArray buffer is out of bounds")
             }
-            try vm.defineOwnProperty(vm.tempRoot(at: resObjIdx), atomId: vm.internAtom("async"), value: .bool(true), attrs: .defaultData)
-            try vm.defineOwnProperty(vm.tempRoot(at: resObjIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: pIdx), attrs: .defaultData)
-            return vm.tempRoot(at: resObjIdx)
+            let waitLoc = AtomicWaitLocation(bufferAddr: liveLoc.baseAddr, byteOffset: liveLoc.byteOffset)
+            let enq = GlobalAtomicWaiterRegistry.shared.registerAsync(
+                vmId: vm.vmId,
+                loc: waitLoc,
+                ptr: liveLoc.ptr,
+                isBigInt64: info.kind == CH_TA_BIGINT64,
+                expected64: expected64,
+                timeoutMs: timeoutMs
+            )
+            switch enq {
+            case .notEqual:
+                if let r = capturedResolve { vm.unpinRoot(r) }
+                let s = try vm.allocString("not-equal")
+                try vm.defineOwnProperty(vm.tempRoot(at: resObjIdx), atomId: vm.internAtom("async"), value: .bool(false), attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: resObjIdx), atomId: vm.internAtom("value"), value: s, attrs: .defaultData)
+                return vm.tempRoot(at: resObjIdx)
+            case .timedOut:
+                if let r = capturedResolve { vm.unpinRoot(r) }
+                let s = try vm.allocString("timed-out")
+                try vm.defineOwnProperty(vm.tempRoot(at: resObjIdx), atomId: vm.internAtom("async"), value: .bool(false), attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: resObjIdx), atomId: vm.internAtom("value"), value: s, attrs: .defaultData)
+                return vm.tempRoot(at: resObjIdx)
+            case .enqueued(let wid):
+                if let resRoot = capturedResolve {
+                    vm.asyncAtomicResolvers[wid] = resRoot
+                }
+                try vm.defineOwnProperty(vm.tempRoot(at: resObjIdx), atomId: vm.internAtom("async"), value: .bool(true), attrs: .defaultData)
+                try vm.defineOwnProperty(vm.tempRoot(at: resObjIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: pIdx), attrs: .defaultData)
+                return vm.tempRoot(at: resObjIdx)
+            }
         }, name: "waitAsync", length: 4)
         try defineBuiltin(tempRoot(at: aIdx), name: "waitAsync", value: waitAsyncFn, attrs: .builtinMethod)
 
@@ -511,25 +880,14 @@ extension JSVM {
             guard let loc = resolveLiveElementPtr(vm, taVal: vm.tempRoot(at: mark), index: index, elemSize: info.elemSize) else {
                 return .number(0.0)
             }
-            var woken = 0
-            var toResolve: [HostRoot] = []
-            for i in 0..<vm.atomicWaiters.count {
-                if woken >= maxWake { break }
-                if !vm.atomicWaiters[i].notified
-                    && vm.atomicWaiters[i].bufferAddr == loc.baseAddr
-                    && vm.atomicWaiters[i].byteOffset == loc.byteOffset {
-                    vm.atomicWaiters[i].notified = true
-                    toResolve.append(vm.atomicWaiters[i].resolveRoot)
-                    woken += 1
-                }
-            }
-            vm.atomicWaiters.removeAll(where: { $0.notified })
-            for resRoot in toResolve {
-                let okStr = try vm.allocString("ok")
-                let okIdx = vm.pushTempRoot(okStr)
-                _ = try? vm.call(vm.getRoot(resRoot), thisVal: .undefined, args: [vm.tempRoot(at: okIdx)])
-                vm.popTempRoots(to: okIdx)
-                vm.unpinRoot(resRoot)
+            let waitLoc = AtomicWaitLocation(bufferAddr: loc.baseAddr, byteOffset: loc.byteOffset)
+            let (woken, sameVmReady) = GlobalAtomicWaiterRegistry.shared.notify(
+                callingVmId: vm.vmId,
+                loc: waitLoc,
+                maxWake: maxWake
+            )
+            if !sameVmReady.isEmpty {
+                try vm.resolveSameVmAtomicReady(sameVmReady)
             }
             return .number(Double(woken))
         }, name: "notify", length: 3)

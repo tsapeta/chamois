@@ -1456,7 +1456,7 @@ enum GeneratorLowering {
                 let resTmp = freshTemp()
                 emit(.expr(.assign(.identifier(iterVar), .assign, .call(.identifier("__ch_get_iter"), [itExpr]))))
                 emit(.expr(.assign(.identifier(nextVar), .assign, .member(.identifier(iterVar), "next"))))
-                emit(.expr(.assign(.identifier(stepVar), .assign, .call(.identifier("__ch_iter_step"), [.identifier(iterVar), .identifier(nextVar)]))))
+                emit(.expr(.assign(.identifier(stepVar), .assign, .call(.identifier("__ch_iter_step_arg"), [.identifier(iterVar), .identifier(nextVar), .undefined]))))
 
                 let checkState = newState()
                 let resumeState = newState()
@@ -1477,7 +1477,7 @@ enum GeneratorLowering {
                     elseBranch: nil
                 ))
                 emit(.expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(resumeState)))))
-                emit(.returnStmt(iterResult(value: .member(.identifier(stepVar), "value"), done: false)))
+                emit(.returnStmt(.identifier(stepVar)))
 
                 currentState = resumeState
                 emit(.ifStmt(
@@ -1523,7 +1523,7 @@ enum GeneratorLowering {
                     elseBranch: nil
                 ))
                 emit(.expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(resumeState)))))
-                emit(.returnStmt(iterResult(value: .member(.identifier(stepVar), "value"), done: false)))
+                emit(.returnStmt(.identifier(stepVar)))
 
                 currentState = retFinishState
                 emitGenReturn(.identifier(resTmp))
@@ -1915,6 +1915,12 @@ enum GeneratorLowering {
 
             case .member(let obj, let prop):
                 return .member(lowerExpr(obj), prop)
+
+            case .privateMember(let obj, let prop):
+                return .privateMember(lowerExpr(obj), prop)
+
+            case .privateIn(let pName, let rhs):
+                return .privateIn(pName, lowerExpr(rhs))
 
             case .index(let obj, let idx):
                 let oVal = lowerExpr(obj)

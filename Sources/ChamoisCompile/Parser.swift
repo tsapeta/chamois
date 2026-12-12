@@ -2879,7 +2879,8 @@ public struct Parser {
 
     private static func isYieldTerminator(_ kind: TokenKind) -> Bool {
         switch kind {
-        case .semicolon, .rParen, .rBracket, .rBrace, .comma, .colon, .eof, .question:
+        case .semicolon, .rParen, .rBracket, .rBrace, .comma, .colon, .eof, .question,
+             .templateMiddle, .templateTail:
             return true
         default:
             return false
@@ -3027,9 +3028,15 @@ public struct Parser {
         }
     }
 
+    private enum ExpMode {
+        case allow
+        case forbid
+        case stop
+    }
+
     private func isUnaryStart(_ tok: Token) -> Bool {
         switch tok.kind {
-        case .minus, .plus, .bang, .bitNot, .kwTypeof, .kwVoid, .kwDelete, .plusPlus, .minusMinus:
+        case .minus, .plus, .bang, .bitNot, .kwTypeof, .kwVoid, .kwDelete:
             return true
         case .lt where isTypeScript:
             return true
@@ -3048,9 +3055,9 @@ public struct Parser {
             let rhs = try parseBinaryExpr(minPrec: 6)
             expr = .privateIn(pName, rhs)
         } else if isUnaryStart(current) {
-            expr = try parseUnary(isUnaryOperand: false)
+            expr = try parseUnary(expMode: .allow)
         } else {
-            expr = try parsePostfixAndExp(disallowExp: false)
+            expr = try parsePostfixAndExp(expMode: .allow)
         }
         while true {
             if isTypeScript && minPrec <= 5 && current.line == previous.line && !current.escaped {
@@ -3078,7 +3085,7 @@ public struct Parser {
     }
 
     @inline(never)
-    private mutating func parseUnary(isUnaryOperand: Bool = false) throws -> Expr {
+    private mutating func parseUnary(expMode: ExpMode = .allow) throws -> Expr {
         try checkStack()
         let tok = current
         switch tok.kind {
@@ -3087,19 +3094,19 @@ public struct Parser {
             advance() // '<'
             try skipTSType(allowFunctionType: true, allowConditional: true)
             try tsExpectClosingAngle()
-            return try parseUnary(isUnaryOperand: isUnaryOperand)
-        case .minus: advance(); return .unary(.neg, try parseUnary(isUnaryOperand: true))
-        case .plus: advance(); return .unary(.pos, try parseUnary(isUnaryOperand: true))
-        case .bang: advance(); return .unary(.not, try parseUnary(isUnaryOperand: true))
-        case .bitNot: advance(); return .unary(.bitNot, try parseUnary(isUnaryOperand: true))
-        case .kwTypeof: advance(); return .unary(.typeOf, try parseUnary(isUnaryOperand: true))
-        case .kwVoid: advance(); return .unary(.voidOp, try parseUnary(isUnaryOperand: true))
+            return try parseUnary(expMode: expMode)
+        case .minus: advance(); return .unary(.neg, try parseUnary(expMode: .forbid))
+        case .plus: advance(); return .unary(.pos, try parseUnary(expMode: .forbid))
+        case .bang: advance(); return .unary(.not, try parseUnary(expMode: .forbid))
+        case .bitNot: advance(); return .unary(.bitNot, try parseUnary(expMode: .forbid))
+        case .kwTypeof: advance(); return .unary(.typeOf, try parseUnary(expMode: .forbid))
+        case .kwVoid: advance(); return .unary(.voidOp, try parseUnary(expMode: .forbid))
         case .identifier("await") where asyncDepth > 0 && !tok.escaped:
             advance()
-            return .awaitExpr(try parseUnary(isUnaryOperand: true))
+            return .awaitExpr(try parseUnary(expMode: .forbid))
         case .kwDelete:
             advance()
-            let inner = try parseUnary(isUnaryOperand: true)
+            let inner = try parseUnary(expMode: .forbid)
             if case .privateMember = inner {
                 throw CompileError.parseError("Private fields can not be deleted", tok.line, tok.col)
             }
@@ -3112,46 +3119,48 @@ public struct Parser {
                 }
             }
             return .unary(.deleteOp, inner)
-        case .plusPlus:
-            advance()
-            let targetStart = pos
-            let target = try parseUnary(isUnaryOperand: false)
-            try validateAssignmentTarget(target, isCompound: true, lhsStartPos: targetStart, lhsEndPos: pos, line: tok.line, col: tok.col)
-            return .update(isPrefix: true, isIncrement: true, target: target)
-        case .minusMinus:
-            advance()
-            let targetStart = pos
-            let target = try parseUnary(isUnaryOperand: false)
-            try validateAssignmentTarget(target, isCompound: true, lhsStartPos: targetStart, lhsEndPos: pos, line: tok.line, col: tok.col)
-            return .update(isPrefix: true, isIncrement: false, target: target)
         default:
-            return try parsePostfixAndExp(disallowExp: isUnaryOperand)
+            return try parsePostfixAndExp(expMode: expMode)
         }
     }
 
-    private mutating func parsePostfixAndExp(disallowExp: Bool) throws -> Expr {
-        let targetStart = pos
-        var expr = try parseCallOrMember(allowCall: true)
-        let targetEnd = pos
-        // [no LineTerminator here] before postfix ++ / --
-        if current.line == previous.line {
-            if current.kind == .plusPlus {
-                let opTok = advance()
-                try validateAssignmentTarget(expr, isCompound: true, lhsStartPos: targetStart, lhsEndPos: targetEnd, line: opTok.line, col: opTok.col)
-                expr = .update(isPrefix: false, isIncrement: true, target: expr)
-            } else if current.kind == .minusMinus {
-                let opTok = advance()
-                try validateAssignmentTarget(expr, isCompound: true, lhsStartPos: targetStart, lhsEndPos: targetEnd, line: opTok.line, col: opTok.col)
-                expr = .update(isPrefix: false, isIncrement: false, target: expr)
+    private mutating func parsePostfixAndExp(expMode: ExpMode) throws -> Expr {
+        var expr: Expr
+        if current.kind == .plusPlus || current.kind == .minusMinus {
+            let isInc = current.kind == .plusPlus
+            let opTok = advance()
+            let targetStart = pos
+            let target = try parseUnary(expMode: .stop)
+            try validateAssignmentTarget(target, isCompound: true, lhsStartPos: targetStart, lhsEndPos: pos, line: opTok.line, col: opTok.col)
+            expr = .update(isPrefix: true, isIncrement: isInc, target: target)
+        } else {
+            let targetStart = pos
+            expr = try parseCallOrMember(allowCall: true)
+            let targetEnd = pos
+            // [no LineTerminator here] before postfix ++ / --
+            if current.line == previous.line {
+                if current.kind == .plusPlus {
+                    let opTok = advance()
+                    try validateAssignmentTarget(expr, isCompound: true, lhsStartPos: targetStart, lhsEndPos: targetEnd, line: opTok.line, col: opTok.col)
+                    expr = .update(isPrefix: false, isIncrement: true, target: expr)
+                } else if current.kind == .minusMinus {
+                    let opTok = advance()
+                    try validateAssignmentTarget(expr, isCompound: true, lhsStartPos: targetStart, lhsEndPos: targetEnd, line: opTok.line, col: opTok.col)
+                    expr = .update(isPrefix: false, isIncrement: false, target: expr)
+                }
             }
         }
         if current.kind == .starStar {
-            if disallowExp {
+            switch expMode {
+            case .forbid:
                 throw CompileError.parseError("Unary operator used immediately before exponentiation expression", current.line, current.col)
+            case .stop:
+                return expr
+            case .allow:
+                advance()
+                let rhs = isUnaryStart(current) ? (try parseUnary(expMode: .allow)) : (try parsePostfixAndExp(expMode: .allow))
+                return .call(.identifier("__ch_pow"), [expr, rhs])
             }
-            advance()
-            let rhs = isUnaryStart(current) ? (try parseUnary(isUnaryOperand: false)) : (try parsePostfixAndExp(disallowExp: false))
-            return .call(.identifier("__ch_pow"), [expr, rhs])
         }
         return expr
     }

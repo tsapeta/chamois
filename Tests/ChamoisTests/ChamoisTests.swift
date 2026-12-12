@@ -11819,4 +11819,173 @@ struct ChamoisTests {
         #expect(svm.readString(aotStress.result) == expected)
         withExtendedLifetime(aotStress.library) {}
     }
+
+    @Test("console methods, performance.now, RegExp groups/UTF-16/v-mode, and language semantics (Interpreter + AOT UBSan + gcStress)")
+    func testPreLaunchErgonomicsAndLanguageFixes() throws {
+        let vm = JSVM()
+        var logs: [String] = []
+        var warns: [String] = []
+        var errs: [String] = []
+        vm.onConsoleLog = { logs.append($0) }
+        vm.onConsoleWarn = { warns.append($0) }
+        vm.onConsoleError = { errs.append($0) }
+
+        let perfRes = try vm.evaluate("""
+            console.log("l", 1);
+            console.info("i", 2);
+            console.debug("d", 3);
+            console.warn("w", 4);
+            console.error("e", 5);
+            const t0 = performance.now();
+            let acc = 0;
+            for (let i = 0; i < 1000; i++) acc += i;
+            const t1 = performance.now();
+            performance.timeOrigin > 1e12 && t0 >= 0 && t1 >= t0 && acc === 499500;
+            """)
+        #expect(perfRes == .bool(true))
+        #expect(logs == ["l 1", "i 2", "d 3"])
+        #expect(warns == ["w 4"])
+        #expect(errs == ["e 5"])
+
+        let src = """
+            (function() {
+                const out = [];
+
+                // 1. Duplicate named capture groups + backrefs across iterations
+                const m1 = /(?:(?:(?<x>a)|(?<x>b))\\k<x>){2}/.exec("aabb");
+                out.push([m1[0], String(m1[1]), m1[2], m1.groups.x].join(","));
+                const m2 = "aac".match(/(?:(?:(?<x>a)|(?<x>b)|c)\\k<x>){2}/);
+                out.push(m2 !== null && m2.groups.x === undefined ? "ok" : "bad");
+
+                // 2. Non-Unicode '.' matches single UTF-16 code unit (supplementary pair = 2 units)
+                const supp = "\\u{1D306}";
+                out.push(String(/^.$/.test(supp)) + "," + String(/^..$/.test(supp)) + "," + String(/^.$/s.test(supp)) + "," + String(/^..$/s.test(supp)));
+
+                // 3. Unicode property escapes on PUA (U+E000) & /v Emoji_Keycap_Sequence
+                out.push(String(/\\p{Private_Use}/u.test("\\uE000")) + "," + String(/\\p{Letter}/u.test("\\uE000")));
+                out.push(String(/^[\\p{Emoji_Keycap_Sequence}--\\q{0|2|4|9\\uFE0F\\u20E3}]+$/v.test("#\\uFE0F\\u20E3")));
+                out.push(String(/^[\\p{Emoji_Keycap_Sequence}&&\\q{0|2|4|9\\uFE0F\\u20E3}]+$/v.test("9\\uFE0F\\u20E3")));
+
+                // 4. Optional call this preservation (including parenthesized chains & super)
+                const obj = { _v: 42, get() { return this._v; } };
+                out.push([obj?.get(), (obj?.get)(), obj.get?.(), (obj.get)?.(), obj?.get?.(), (obj?.get)?.()].join(","));
+                class Base { who() { return this.tag; } }
+                class Sub extends Base {
+                    constructor() { super(); this.tag = "sub"; }
+                    callSuper() { return super.who?.(); }
+                }
+                out.push(new Sub().callSuper());
+
+                // 5. Prefix ++/-- precedence before ** and ** evaluation order
+                let base = 4;
+                const p1 = --base ** 2; // (--4) ** 2 === 9
+                const p2 = ++base ** 2; // (++3) ** 2 === 16
+                let trace = "";
+                try {
+                    ({ valueOf() { trace += "L"; return Symbol(); } }) ** ({ valueOf() { trace += "R"; return 2; } });
+                } catch (e) {
+                    trace += e.name;
+                }
+                out.push(p1 + "," + p2 + "," + trace);
+
+                // 6. yield in template literal + yield* verbatim forwarding & 1-arg next(undefined)
+                function* gTpl() { return `a${ yield }b`; }
+                const itT = gTpl();
+                const tStep1 = itT.next();
+                const tStep2 = itT.next("X");
+                let nextArgsLen = -1;
+                const customIter = {
+                    [Symbol.iterator]() {
+                        let i = 0;
+                        const items = [{ value: 11 }, { value: 99, done: true }];
+                        return {
+                            next() {
+                                if (i === 0) nextArgsLen = arguments.length;
+                                return items[i++];
+                            }
+                        };
+                    }
+                };
+                function* gStar() { return yield* customIter; }
+                const itS = gStar();
+                const s1 = itS.next(123);
+                const s2 = itS.next();
+                out.push([String(tStep1.value), tStep2.value, nextArgsLen, s1.value, String(s1.done), s2.value, s2.done].join(","));
+
+                // 7. #field in yield / await
+                class PrivBox {
+                    #x = 1;
+                    *genCheck(o) { return #x in (yield o); }
+                    async asyncCheck(p) { return #x in (await p); }
+                }
+                const pb = new PrivBox();
+                const gPriv = pb.genCheck(pb);
+                const gp1 = gPriv.next();
+                const gp2 = gPriv.next(pb);
+                out.push(String(gp1.value === pb) + "," + String(gp2.value));
+
+                return out.join(" | ");
+            })();
+            """
+
+        let expected = "aabb,undefined,b,b | ok | false,true,false,true | true,false | true | true | 42,42,42,42,42,42 | sub | 9,16,LTypeError | undefined,aXb,1,11,undefined,99,true | true,true"
+
+        let ivm = JSVM()
+        #expect(ivm.readString(try ivm.evaluate(src)) == expected)
+
+        let avm = JSVM()
+        let aot = try avm.evaluateAOT(src, ubsan: true)
+        #expect(avm.readString(aot.result) == expected)
+        withExtendedLifetime(aot.library) {}
+
+        let svm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        svm.heap.gcStress = true
+        #expect(svm.readString(try svm.evaluate(src)) == expected)
+    }
+
+    @Test("Cross-thread SharedArrayBuffer sharing and Atomics.wait / Atomics.notify")
+    func testMultiThreadedSharedArrayBufferAtomics() throws {
+        let mainVM = JSVM()
+        let sabVal = try mainVM.evaluate("const sab = new SharedArrayBuffer(16); sab;")
+        let box = try #require(mainVM.extractSharedBufferBox(sabVal))
+
+        let finished = DispatchGroup()
+        finished.enter()
+        let workerOutcome = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+        let thread = Thread {
+            defer { finished.leave() }
+            let workerVM = JSVM(nurseryBytes: 512 * 1024, oldSemiSpaceBytes: 4 * 1024 * 1024)
+            do {
+                let workerSab = try workerVM.wrapSharedBufferBox(box)
+                try workerVM.setGlobal("sharedBuf", workerSab)
+                let res = try workerVM.evaluate("""
+                    const view = new Int32Array(sharedBuf);
+                    Atomics.store(view, 1, 1); // signal ready
+                    const status = Atomics.wait(view, 0, 0, 5000);
+                    const val = Atomics.load(view, 2);
+                    status + ":" + val;
+                    """)
+                let str = workerVM.readString(res)
+                workerOutcome.withLock { $0 = str }
+            } catch {
+                workerOutcome.withLock { $0 = "error:\(error)" }
+            }
+        }
+        thread.start()
+
+        // Spin briefly until worker marks view[1] == 1, then publish payload in view[2] and wake view[0]
+        let woken = try mainVM.evaluate("""
+            const view = new Int32Array(sab);
+            while (Atomics.load(view, 1) !== 1) {}
+            Atomics.store(view, 2, 77);
+            let n = 0;
+            while (n === 0) { n = Atomics.notify(view, 0, 1); }
+            n;
+            """)
+        finished.wait()
+
+        #expect(woken == .number(1))
+        #expect(workerOutcome.withLock { $0 } == "ok:77")
+    }
 }

@@ -1191,23 +1191,34 @@ extension JSVM {
             let mark = vm.pushTempRoot(a)
             let bIdx = vm.pushTempRoot(b)
             defer { vm.popTempRoots(to: mark) }
+            // ECMA-262: ToNumeric(lhs) must complete (and throw on Symbol) before ToNumeric(rhs)
             var lv = vm.tempRoot(at: mark)
             if lv.isObject || lv.isClosure {
                 lv = try vm.toPrimitiveThrowing(lv, hint: .number)
                 vm.tempRoots[mark] = lv
+            }
+            let lIsBigInt = vm.isBigIntValue(lv)
+            var x = 0.0
+            if !lIsBigInt {
+                x = try vm.toNumberThrowing(lv)
+                vm.tempRoots[mark] = .number(x)
             }
             var rv = vm.tempRoot(at: bIdx)
             if rv.isObject || rv.isClosure {
                 rv = try vm.toPrimitiveThrowing(rv, hint: .number)
                 vm.tempRoots[bIdx] = rv
             }
+            let rIsBigInt = vm.isBigIntValue(rv)
+            var y = 0.0
+            if !rIsBigInt {
+                y = try vm.toNumberThrowing(rv)
+                vm.tempRoots[bIdx] = .number(y)
+            }
             lv = vm.tempRoot(at: mark)
             rv = vm.tempRoot(at: bIdx)
-            if vm.isBigIntValue(lv) || vm.isBigIntValue(rv) {
+            if lIsBigInt || rIsBigInt {
                 return try vm.bigIntPow(lv, rv)
             }
-            let x = try vm.toNumberThrowing(lv)
-            let y = try vm.toNumberThrowing(rv)
             if y == 0.0 { return .number(1.0) }
             if y.isNaN { return .nan }
             if fabs(x) == 1.0 && y.isInfinite { return .nan }

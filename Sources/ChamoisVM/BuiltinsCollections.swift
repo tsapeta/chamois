@@ -727,6 +727,10 @@ extension JSVM {
 
         let sabByteLengthGetter: NativeFunction = { vm, thisVal, _ in
             let (_, cell) = try requireSharedArrayBuffer(vm, thisVal, method: "get SharedArrayBuffer.prototype.byteLength")
+            if (cell.header.flags & UInt8(CH_FLAG_AB_RESIZABLE)) != 0,
+               let box = vm.heap.externalBufferBox(id: cell.externalId) {
+                return .number(Double(box.byteLength))
+            }
             return .number(Double(cell.header.extra))
         }
         try defineAccessor(on: sharedArrayBufferProto, name: "byteLength", getter: sabByteLengthGetter, setter: nil, getterValue: try registerNativeFunction(sabByteLengthGetter, name: "get byteLength", length: 0), attrs: [.configurable])

@@ -4574,15 +4574,90 @@ public final class JSCompiler {
         fb.nextReg = savedReg
     }
 
-    @inline(never)
-    private func emitOptionalChainExpr(base: Expr, ops: [OptionalOp], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
-        let curReg = try fb.allocReg()
-        let recvReg = try fb.allocReg()
+    private func emitOptionalChainWithReceiver(
+        base: Expr,
+        ops: [OptionalOp],
+        curReg: UInt8,
+        recvReg: UInt8,
+        fb: FuncBuilder
+    ) throws {
+        let chainScratch = fb.nextReg
         let nullReg = try fb.allocReg()
         let cmpReg = try fb.allocReg()
-        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: recvReg, b: 0)) // undefined
+        let stepScratch = fb.nextReg
         fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: nullReg, b: 1)) // null
-        try emitExpr(base, into: curReg, fb: fb)
+        switch base {
+        case .member(let o, let prop):
+            try emitExpr(o, into: recvReg, fb: fb)
+            fb.nextReg = stepScratch
+            if prop == "length" {
+                fb.emit(Insn.abc(CH_OP_GET_LENGTH, a: curReg, b: recvReg))
+            } else {
+                let atom = internAtom(prop)
+                let ic = fb.allocIC()
+                fb.emit(Insn.abc(CH_OP_GET_PROP, a: curReg, b: recvReg))
+                fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+            }
+        case .privateMember(let o, let pName):
+            let mKeyExpr = try resolvePrivateKey(pName)
+            try emitExpr(o, into: recvReg, fb: fb)
+            fb.nextReg = stepScratch
+            let callBase = try fb.allocContiguous(3)
+            try emitExpr(.identifier("__ch_priv_get"), into: callBase, fb: fb)
+            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: recvReg))
+            try emitExpr(mKeyExpr, into: callBase &+ 2, fb: fb)
+            fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: callBase, c: 2))
+            fb.nextReg = stepScratch
+        case .index(let o, let keyExpr):
+            try emitExpr(o, into: recvReg, fb: fb)
+            fb.nextReg = stepScratch
+            let keyReg = try fb.allocReg()
+            try emitExpr(keyExpr, into: keyReg, fb: fb)
+            fb.emit(Insn.abc(CH_OP_GET_ELEM, a: curReg, b: recvReg, c: keyReg))
+            fb.nextReg = stepScratch
+        case .superMember(let prop):
+            guard let homeObj = fb.homeObjectExpr else {
+                throw CompileError.codegenError("'super' property access used outside class/method")
+            }
+            try emitExpr(.this, into: recvReg, fb: fb)
+            fb.nextReg = stepScratch
+            let callBase = try fb.allocContiguous(4)
+            let callEnd = callBase &+ 4
+            fb.nextReg = callEnd
+            try emitExpr(.identifier("__ch_super_get"), into: callBase, fb: fb)
+            fb.nextReg = callEnd
+            try emitExpr(homeObj, into: callBase &+ 1, fb: fb)
+            fb.nextReg = callEnd
+            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: recvReg))
+            try emitExpr(.string(prop), into: callBase &+ 3, fb: fb)
+            fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: callBase, c: 3))
+            fb.nextReg = stepScratch
+        case .superIndex(let keyExpr):
+            guard let homeObj = fb.homeObjectExpr else {
+                throw CompileError.codegenError("'super' property access used outside class/method")
+            }
+            try emitExpr(.this, into: recvReg, fb: fb)
+            fb.nextReg = stepScratch
+            let callBase = try fb.allocContiguous(4)
+            let callEnd = callBase &+ 4
+            fb.nextReg = callEnd
+            try emitExpr(.identifier("__ch_super_get"), into: callBase, fb: fb)
+            fb.nextReg = callEnd
+            try emitExpr(homeObj, into: callBase &+ 1, fb: fb)
+            fb.nextReg = callEnd
+            fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: recvReg))
+            try emitExpr(keyExpr, into: callBase &+ 3, fb: fb)
+            fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: callBase, c: 3))
+            fb.nextReg = stepScratch
+        case .optionalChain(let innerBase, let innerOps):
+            try emitOptionalChainWithReceiver(base: innerBase, ops: innerOps, curReg: curReg, recvReg: recvReg, fb: fb)
+            fb.nextReg = stepScratch
+        default:
+            fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: recvReg, b: 0)) // undefined
+            try emitExpr(base, into: curReg, fb: fb)
+            fb.nextReg = stepScratch
+        }
+
         var shortJumps: [Int] = []
         for op in ops {
             let isOpt: Bool
@@ -4612,36 +4687,57 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: recvReg))
                 try emitExpr(mKeyExpr, into: callBase &+ 2, fb: fb)
                 fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: callBase, c: 2))
-                fb.nextReg = cmpReg &+ 1
+                fb.nextReg = stepScratch
             case .index(let keyExpr, _):
                 fb.emit(Insn.abc(CH_OP_MOVE, a: recvReg, b: curReg))
                 let keyReg = try fb.allocReg()
                 try emitExpr(keyExpr, into: keyReg, fb: fb)
                 fb.emit(Insn.abc(CH_OP_GET_ELEM, a: curReg, b: recvReg, c: keyReg))
-                fb.nextReg = cmpReg &+ 1
+                fb.nextReg = stepScratch
             case .call(let args, _):
-                let argsReg = try fb.allocReg()
-                try emitExpr(.array(args), into: argsReg, fb: fb)
-                let callBase = try fb.allocContiguous(3)
-                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase, b: curReg))
-                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: recvReg))
-                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: argsReg))
-                let applyAtom = internAtom("apply")
-                let icA = fb.allocIC()
-                fb.emit(Insn.abc(CH_OP_CALL_METHOD, a: curReg, b: callBase, c: 2))
-                fb.emit(Insn.propExt(atomId: applyAtom, icIdx: icA))
+                let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
+                if !hasSpread && args.count <= 200 {
+                    let callBase = try fb.allocContiguous(2 + args.count)
+                    let callEnd = callBase &+ UInt8(2 + args.count)
+                    fb.nextReg = callEnd
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: callBase, b: curReg))
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: recvReg))
+                    for (i, arg) in args.enumerated() {
+                        try emitExpr(arg, into: callBase &+ UInt8(2 + i), fb: fb)
+                        fb.nextReg = callEnd
+                    }
+                    fb.emit(Insn.abc(CH_OP_CALL_THIS, a: curReg, b: callBase, c: UInt8(args.count)))
+                } else {
+                    let argsReg = try fb.allocReg()
+                    try emitExpr(.array(args), into: argsReg, fb: fb)
+                    let callBase = try fb.allocContiguous(4)
+                    try emitExpr(.identifier("__ch_call_with_this"), into: callBase, fb: fb)
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: curReg))
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: recvReg))
+                    fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 3, b: argsReg))
+                    fb.emit(Insn.abc(CH_OP_CALL, a: curReg, b: callBase, c: 3))
+                }
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: recvReg, b: 0))
-                fb.nextReg = cmpReg &+ 1
+                fb.nextReg = stepScratch
             }
-        }
-        if dst != curReg {
-            fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: curReg))
         }
         let jmpDone = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
         let undefTarget = fb.code.count
         for j in shortJumps { fb.patchJump(at: j, target: undefTarget) }
-        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: dst, b: 0))
+        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: curReg, b: 0))
+        fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: recvReg, b: 0))
         fb.patchJump(at: jmpDone, target: fb.code.count)
+        fb.nextReg = chainScratch
+    }
+
+    @inline(never)
+    private func emitOptionalChainExpr(base: Expr, ops: [OptionalOp], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
+        let curReg = try fb.allocReg()
+        let recvReg = try fb.allocReg()
+        try emitOptionalChainWithReceiver(base: base, ops: ops, curReg: curReg, recvReg: recvReg, fb: fb)
+        if dst != curReg {
+            fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: curReg))
+        }
         fb.nextReg = savedReg
     }
 
@@ -4737,6 +4833,33 @@ public final class JSCompiler {
                 let icA = fb.allocIC()
                 fb.emit(Insn.abc(CH_OP_CALL_METHOD, a: dst, b: callBase, c: 2))
                 fb.emit(Insn.propExt(atomId: applyAtom, icIdx: icA))
+                fb.nextReg = savedReg
+            }
+        } else if case .optionalChain(let optBase, let optOps) = callee {
+            if !hasSpread && args.count <= 200 {
+                let callBase = try fb.allocContiguous(2 + args.count)
+                let callEnd = callBase &+ UInt8(2 + args.count)
+                fb.nextReg = callEnd
+                try emitOptionalChainWithReceiver(base: optBase, ops: optOps, curReg: callBase, recvReg: callBase &+ 1, fb: fb)
+                fb.nextReg = callEnd
+                for (i, arg) in args.enumerated() {
+                    try emitExpr(arg, into: callBase &+ UInt8(2 + i), fb: fb)
+                    fb.nextReg = callEnd
+                }
+                fb.emit(Insn.abc(CH_OP_CALL_THIS, a: dst, b: callBase, c: UInt8(args.count)))
+                fb.nextReg = savedReg
+            } else {
+                let fnReg = try fb.allocReg()
+                let recvReg = try fb.allocReg()
+                try emitOptionalChainWithReceiver(base: optBase, ops: optOps, curReg: fnReg, recvReg: recvReg, fb: fb)
+                let argsReg = try fb.allocReg()
+                try emitExpr(.array(args), into: argsReg, fb: fb)
+                let callBase = try fb.allocContiguous(4)
+                try emitExpr(.identifier("__ch_call_with_this"), into: callBase, fb: fb)
+                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 1, b: fnReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 2, b: recvReg))
+                fb.emit(Insn.abc(CH_OP_MOVE, a: callBase &+ 3, b: argsReg))
+                fb.emit(Insn.abc(CH_OP_CALL, a: dst, b: callBase, c: 3))
                 fb.nextReg = savedReg
             }
         } else if case .identifier("eval") = callee {

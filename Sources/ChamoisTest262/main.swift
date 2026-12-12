@@ -362,8 +362,343 @@ func installTest262EvalAndFunction(on vm: JSVM) throws {
     try vm.defineBuiltin(.object(vm.asyncGeneratorFunctionProto), name: "constructor", value: asyncGenFnCtor, attrs: .builtinMeta)
 }
 
+final class Test262TimerQueue {
+    private struct Entry {
+        let id: Int
+        let deadlineNs: UInt64
+        let fnRoot: HostRoot
+    }
+
+    private var nextId: Int = 1
+    private var entries: [Entry] = []
+
+    var hasPending: Bool { !entries.isEmpty }
+
+    func install(on vm: JSVM) throws {
+        let setTimeoutFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
+            guard let self, let cb = args.first, vm.isCallable(cb) else { return .number(0) }
+            let delayMs: Double
+            if args.count > 1 {
+                let d = (try? vm.toNumberThrowing(args[1])) ?? 0.0
+                delayMs = (d.isNaN || d <= 0.0) ? 0.0 : min(d, 30_000.0)
+            } else {
+                delayMs = 0.0
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let dl = now &+ UInt64((delayMs * 1_000_000.0).rounded(.up))
+            let id = self.nextId
+            self.nextId += 1
+            let root = vm.pinRoot(cb)
+            self.entries.append(Entry(id: id, deadlineNs: dl, fnRoot: root))
+            return .number(Double(id))
+        }, name: "setTimeout", length: 2)
+        try vm.defineBuiltin(.object(vm.globalObject), name: "setTimeout", value: setTimeoutFn, attrs: .builtinMethod)
+
+        let clearTimeoutFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
+            guard let self, let first = args.first else { return .undefined }
+            let id = Int((try? vm.toNumberThrowing(first)) ?? 0.0)
+            if let idx = self.entries.firstIndex(where: { $0.id == id }) {
+                let e = self.entries.remove(at: idx)
+                vm.unpinRoot(e.fnRoot)
+            }
+            return .undefined
+        }, name: "clearTimeout", length: 1)
+        try vm.defineBuiltin(.object(vm.globalObject), name: "clearTimeout", value: clearTimeoutFn, attrs: .builtinMethod)
+    }
+
+    @discardableResult
+    func fireDueTimers(on vm: JSVM) throws -> Int {
+        guard !entries.isEmpty else { return 0 }
+        let now = DispatchTime.now().uptimeNanoseconds
+        var due: [Entry] = []
+        var kept: [Entry] = []
+        for e in entries {
+            if now >= e.deadlineNs {
+                due.append(e)
+            } else {
+                kept.append(e)
+            }
+        }
+        if due.isEmpty { return 0 }
+        entries = kept
+        for e in due {
+            let fn = vm.getRoot(e.fnRoot)
+            vm.unpinRoot(e.fnRoot)
+            _ = try vm.call(fn, thisVal: .undefined, args: [])
+        }
+        return due.count
+    }
+
+    func clearAll(on vm: JSVM) {
+        for e in entries {
+            vm.unpinRoot(e.fnRoot)
+        }
+        entries.removeAll()
+    }
+}
+
+final class Test262AgentCoordinator: @unchecked Sendable {
+    private let cond = NSCondition()
+    private let group = DispatchGroup()
+    private var broadcastGen: Int = 0
+    private var broadcastBox: ExternalBufferBox? = nil
+    private var broadcastExtra: Double? = nil
+    private var reports: [String] = []
+    private var shuttingDown: Bool = false
+    private var activeWorkers: Int = 0
+    private var nextWorkerToken: Int = 1
+    private var abortCallbacks: [Int: @Sendable () -> Void] = [:]
+    let fuelLimit: Int64
+
+    init(fuelLimit: Int64) {
+        self.fuelLimit = fuelLimit
+    }
+
+    var isShuttingDown: Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        return shuttingDown
+    }
+
+    var hasActiveWorkers: Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        return activeWorkers > 0
+    }
+
+    func broadcast(box: ExternalBufferBox, extra: Double?) {
+        cond.lock()
+        broadcastBox = box
+        broadcastExtra = extra
+        broadcastGen += 1
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    func waitForBroadcast(lastGen: inout Int) -> (box: ExternalBufferBox, extra: Double?)? {
+        cond.lock()
+        defer { cond.unlock() }
+        while broadcastGen == lastGen && !shuttingDown {
+            cond.wait()
+        }
+        if shuttingDown { return nil }
+        lastGen = broadcastGen
+        guard let box = broadcastBox else { return nil }
+        return (box, broadcastExtra)
+    }
+
+    func postReport(_ text: String) {
+        cond.lock()
+        reports.append(text)
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    func popReport() -> String? {
+        cond.lock()
+        defer { cond.unlock() }
+        if reports.isEmpty { return nil }
+        return reports.removeFirst()
+    }
+
+    private func registerWorkerAbort(_ cb: @escaping @Sendable () -> Void) -> Int {
+        cond.lock()
+        defer { cond.unlock() }
+        let tok = nextWorkerToken
+        nextWorkerToken += 1
+        abortCallbacks[tok] = cb
+        return tok
+    }
+
+    private func workerDidFinish(token: Int?) {
+        cond.lock()
+        if let token { abortCallbacks.removeValue(forKey: token) }
+        activeWorkers -= 1
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    func shutdownAndJoin() {
+        cond.lock()
+        shuttingDown = true
+        let aborts = Array(abortCallbacks.values)
+        cond.broadcast()
+        cond.unlock()
+        for abort in aborts {
+            abort()
+        }
+        group.wait()
+    }
+
+    func startAgent(script: String) {
+        cond.lock()
+        if shuttingDown {
+            cond.unlock()
+            return
+        }
+        activeWorkers += 1
+        cond.unlock()
+        group.enter()
+
+        let coord = self
+        let thread = Thread {
+            var abortToken: Int? = nil
+            defer {
+                coord.workerDidFinish(token: abortToken)
+                coord.group.leave()
+            }
+            let workerVM = JSVM(nurseryBytes: 1 * 1024 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+            workerVM.setFuelBudget(coord.fuelLimit)
+            workerVM.canBlock = true
+            let workerTimers = Test262TimerQueue()
+            defer { workerTimers.clearAll(on: workerVM) }
+            let workerVmId = workerVM.vmId
+            abortToken = coord.registerWorkerAbort {
+                JSVM.abortAtomicSyncWaiters(forVmId: workerVmId)
+            }
+
+            var workerLeaving = false
+            var lastSeenGen = 0
+
+            do {
+                _ = try installTest262RealmGlobals(
+                    on: workerVM,
+                    agentCoordinator: coord,
+                    isWorker: true,
+                    onLeaving: { workerLeaving = true },
+                    onWaitBroadcast: { coord.waitForBroadcast(lastGen: &lastSeenGen) }
+                )
+                try workerTimers.install(on: workerVM)
+                let bc = try JSCompiler.compile(script, moduleName: "<agent>")
+                let loaded = try workerVM.loadModule(bc)
+                _ = try workerVM.run(loaded)
+                try workerVM.drainMicrotasks()
+
+                let deadline = DispatchTime.now().uptimeNanoseconds &+ 18_000_000_000
+                while !workerLeaving && !coord.isShuttingDown {
+                    _ = try workerTimers.fireDueTimers(on: workerVM)
+                    _ = try workerVM.pollAtomicAsyncWaiters()
+                    try workerVM.drainMicrotasks()
+                    if workerLeaving || coord.isShuttingDown { break }
+                    if !workerVM.hasPendingAtomicAsyncWaiters && !workerTimers.hasPending {
+                        break
+                    }
+                    if DispatchTime.now().uptimeNanoseconds >= deadline { break }
+                    usleep(1000)
+                }
+            } catch {
+                // Worker script errors do not crash the host runner
+            }
+        }
+        thread.stackSize = 4 * 1024 * 1024
+        thread.start()
+    }
+}
+
+func installTest262AgentObject(
+    on vm: JSVM,
+    obj262Root: HostRoot,
+    coordinator: Test262AgentCoordinator,
+    isWorker: Bool,
+    onLeaving: (() -> Void)?,
+    onWaitBroadcast: (() -> (box: ExternalBufferBox, extra: Double?)?)?
+) throws {
+    let agentPtr = try vm.allocObjectCell(inlineCap: 16, oldGen: true)
+    let agentRoot = vm.pinRoot(.object(agentPtr))
+    defer { vm.unpinRoot(agentRoot) }
+
+    let startFn = try vm.registerNativeFunction({ vm, _, args in
+        let script = args.isEmpty ? "" : (try vm.toJSString(args[0]))
+        coordinator.startAgent(script: script)
+        return .undefined
+    }, name: "start", length: 1)
+    try vm.defineBuiltin(vm.getRoot(agentRoot), name: "start", value: startFn, attrs: .builtinMethod)
+
+    let broadcastFn = try vm.registerNativeFunction({ vm, _, args in
+        guard let sabVal = args.first, let box = vm.extractSharedBufferBox(sabVal) else {
+            throw VMError.jsException("TypeError: $262.agent.broadcast requires a SharedArrayBuffer")
+        }
+        let extra: Double? = args.count > 1 ? (try? vm.toNumberThrowing(args[1])) : nil
+        coordinator.broadcast(box: box, extra: extra)
+        return .undefined
+    }, name: "broadcast", length: 2)
+    try vm.defineBuiltin(vm.getRoot(agentRoot), name: "broadcast", value: broadcastFn, attrs: .builtinMethod)
+
+    let getReportFn = try vm.registerNativeFunction({ vm, _, _ in
+        if let msg = coordinator.popReport() {
+            return try vm.allocString(msg)
+        }
+        return .null
+    }, name: "getReport", length: 0)
+    try vm.defineBuiltin(vm.getRoot(agentRoot), name: "getReport", value: getReportFn, attrs: .builtinMethod)
+
+    let reportFn = try vm.registerNativeFunction({ vm, _, args in
+        let msg = args.isEmpty ? "undefined" : (try vm.toJSString(args[0]))
+        coordinator.postReport(msg)
+        return .undefined
+    }, name: "report", length: 1)
+    try vm.defineBuiltin(vm.getRoot(agentRoot), name: "report", value: reportFn, attrs: .builtinMethod)
+
+    let sleepFn = try vm.registerNativeFunction({ vm, _, args in
+        let ms = args.isEmpty ? 0.0 : (try vm.toNumberThrowing(args[0]))
+        if ms.isFinite && ms > 0.0 {
+            let clamped = min(ms, 30_000.0)
+            let target = DispatchTime.now().uptimeNanoseconds &+ UInt64((clamped * 1_000_000.0).rounded(.up))
+            while DispatchTime.now().uptimeNanoseconds < target {
+                if coordinator.isShuttingDown { break }
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= target { break }
+                let remUs = (target - now) / 1000
+                let stepUs = useconds_t(min(max(remUs, 1), 10_000))
+                usleep(stepUs)
+            }
+        }
+        return .undefined
+    }, name: "sleep", length: 1)
+    try vm.defineBuiltin(vm.getRoot(agentRoot), name: "sleep", value: sleepFn, attrs: .builtinMethod)
+
+    let monotonicNowFn = try vm.registerNativeFunction({ _, _, _ in
+        let ns = DispatchTime.now().uptimeNanoseconds
+        return .number(Double(ns) / 1_000_000.0)
+    }, name: "monotonicNow", length: 0)
+    try vm.defineBuiltin(vm.getRoot(agentRoot), name: "monotonicNow", value: monotonicNowFn, attrs: .builtinMethod)
+
+    let leavingFn = try vm.registerNativeFunction({ _, _, _ in
+        onLeaving?()
+        return .undefined
+    }, name: "leaving", length: 0)
+    try vm.defineBuiltin(vm.getRoot(agentRoot), name: "leaving", value: leavingFn, attrs: .builtinMethod)
+
+    let receiveBroadcastFn = try vm.registerNativeFunction({ vm, _, args in
+        guard isWorker, let cb = args.first, vm.isCallable(cb), let waitFn = onWaitBroadcast else {
+            return .undefined
+        }
+        let cbRoot = vm.pinRoot(cb)
+        defer { vm.unpinRoot(cbRoot) }
+        guard let payload = waitFn() else { return .undefined }
+        let sabVal = try vm.wrapSharedBufferBox(payload.box)
+        let sabRoot = vm.pinRoot(sabVal)
+        defer { vm.unpinRoot(sabRoot) }
+        var callArgs: [JSValue] = [vm.getRoot(sabRoot)]
+        if let extra = payload.extra {
+            callArgs.append(.number(extra))
+        }
+        _ = try vm.call(vm.getRoot(cbRoot), thisVal: .undefined, args: callArgs)
+        return .undefined
+    }, name: "receiveBroadcast", length: 1)
+    try vm.defineBuiltin(vm.getRoot(agentRoot), name: "receiveBroadcast", value: receiveBroadcastFn, attrs: .builtinMethod)
+
+    try vm.defineBuiltin(vm.getRoot(obj262Root), name: "agent", value: vm.getRoot(agentRoot), attrs: .builtinMethod)
+}
+
 @discardableResult
-func installTest262RealmGlobals(on vm: JSVM) throws -> JSValue {
+func installTest262RealmGlobals(
+    on vm: JSVM,
+    agentCoordinator: Test262AgentCoordinator? = nil,
+    isWorker: Bool = false,
+    onLeaving: (() -> Void)? = nil,
+    onWaitBroadcast: (() -> (box: ExternalBufferBox, extra: Double?)?)? = nil
+) throws -> JSValue {
     try installTest262EvalAndFunction(on: vm)
 
     // Test262 `$262` host harness object
@@ -404,11 +739,22 @@ func installTest262RealmGlobals(on vm: JSVM) throws -> JSValue {
     let createRealmFn = try vm.registerNativeFunction({ vm, _, _ in
         let (newRealmId, _) = try vm.createRealm()
         return try vm.withRealm(newRealmId) {
-            try installTest262RealmGlobals(on: vm)
+            try installTest262RealmGlobals(on: vm, agentCoordinator: agentCoordinator)
         }
     }, name: "createRealm", length: 0)
     try vm.defineBuiltin(vm.getRoot(r262), name: "createRealm", value: createRealmFn, attrs: .builtinMethod)
     try vm.defineBuiltin(vm.getRoot(r262), name: "AbstractModuleSource", value: vm.abstractModuleSourceCtor, attrs: .builtinMethod)
+
+    if let agentCoordinator {
+        try installTest262AgentObject(
+            on: vm,
+            obj262Root: r262,
+            coordinator: agentCoordinator,
+            isWorker: isWorker,
+            onLeaving: onLeaving,
+            onWaitBroadcast: onWaitBroadcast
+        )
+    }
 
     try vm.defineBuiltin(.object(vm.globalObject), name: "$262", value: vm.getRoot(r262), attrs: .builtinMethod)
 
@@ -418,8 +764,13 @@ func installTest262RealmGlobals(on vm: JSVM) throws -> JSValue {
     return vm.getRoot(r262)
 }
 
-func installTest262HostHelpers(on vm: JSVM, asyncState: AsyncTestState, isAsync: Bool) throws {
-    _ = try installTest262RealmGlobals(on: vm)
+func installTest262HostHelpers(
+    on vm: JSVM,
+    asyncState: AsyncTestState,
+    isAsync: Bool,
+    agentCoordinator: Test262AgentCoordinator? = nil
+) throws {
+    _ = try installTest262RealmGlobals(on: vm, agentCoordinator: agentCoordinator)
 
     if isAsync {
         let doneFn = try vm.registerNativeFunction({ vm, _, args in
@@ -1050,6 +1401,12 @@ func runSingleTest(
     vm.setFuelBudget(fuelLimit)
     let asyncState = AsyncTestState()
     let moduleLoader = Test262ModuleLoader()
+    let agentCoordinator = Test262AgentCoordinator(fuelLimit: fuelLimit)
+    let mainTimers = Test262TimerQueue()
+    defer {
+        agentCoordinator.shutdownAndJoin()
+        mainTimers.clearAll(on: vm)
+    }
     vm.canBlock = !meta.flags.contains("CanBlockIsFalse")
     vm.onRealmCreated = { vm in
         try installTest262EvalAndFunction(on: vm)
@@ -1072,7 +1429,10 @@ func runSingleTest(
     }
 
     do {
-        try installTest262HostHelpers(on: vm, asyncState: asyncState, isAsync: isAsync)
+        try installTest262HostHelpers(on: vm, asyncState: asyncState, isAsync: isAsync, agentCoordinator: agentCoordinator)
+        if meta.includes.contains("atomicsHelper.js") {
+            try mainTimers.install(on: vm)
+        }
         if !meta.flags.contains("raw") {
             if let staMod = compiledHarness["sta.js"] {
                 let l = try vm.loadModule(staMod)
@@ -1127,6 +1487,20 @@ func runSingleTest(
             }
         }
         try vm.drainMicrotasks()
+        if isAsync && !asyncState.done && (agentCoordinator.hasActiveWorkers || vm.hasPendingAtomicAsyncWaiters || mainTimers.hasPending) {
+            let asyncDeadline = DispatchTime.now().uptimeNanoseconds &+ 20_000_000_000
+            while !asyncState.done {
+                _ = try mainTimers.fireDueTimers(on: vm)
+                _ = try vm.pollAtomicAsyncWaiters()
+                try vm.drainMicrotasks()
+                if asyncState.done { break }
+                if !agentCoordinator.hasActiveWorkers && !vm.hasPendingAtomicAsyncWaiters && !mainTimers.hasPending {
+                    break
+                }
+                if DispatchTime.now().uptimeNanoseconds >= asyncDeadline { break }
+                usleep(1000)
+            }
+        }
         try vm.drainFinalizerJobs()
         if let rejMsg = topModuleRejection {
             throw VMError.jsException(rejMsg)

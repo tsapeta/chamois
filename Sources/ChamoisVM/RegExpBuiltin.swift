@@ -938,6 +938,150 @@ extension JSVM {
             // rc == -1: bailout -> fall through to ICU
         }
 
+        // Native C RegExp path for:
+        //  (a) ASCII strings with named capture groups or /d indices (exact ECMA-262 capture clearing & duplicate names)
+        //  (b) Non-ASCII strings in non-Unicode mode (exact ECMA-262 16-bit UTF-16 code unit '.' semantics)
+        if let nativeRe = compiled.resolvedNativeRegex(),
+           (strIsAscii || (!flags.isUnicodeMode && ch_re_is_utf8_safe(nativeRe) != 0)) {
+            let numRanges = Int(ch_re_capture_count(nativeRe))
+            let utf16Units: [UInt16]? = strIsAscii ? nil : readStringUTF16(strCur)
+            let sLen: Int = strIsAscii ? (readStringBytesLocked(strCur)?.count ?? 0) : (utf16Units?.count ?? 0)
+            var startIdx = 0
+            if isGlobal || isSticky {
+                if liNum > Double(sLen) {
+                    if isFastShape, let rxPtr = tempRoot(at: mark).asPtr {
+                        try writePristineRegExpLastIndex(rxPtr, 0)
+                    } else {
+                        try setProperty(tempRoot(at: mark), atomId: lastIndexAtom, value: .number(0), strict: true)
+                    }
+                    return .null
+                }
+                startIdx = Int(liNum)
+            }
+            var nativeCaps = [Int32](repeating: -1, count: numRanges * 2)
+            let rc: Int32 = nativeCaps.withUnsafeMutableBufferPointer { cBuf in
+                if strIsAscii, let sBuf = readStringBytesLocked(tempRoot(at: strIdx)) {
+                    return ch_re_exec_ascii(
+                        nativeRe, sBuf.baseAddress, sLen, startIdx,
+                        isSticky ? 1 : 0, cBuf.baseAddress, Int32(numRanges * 2), 0
+                    )
+                } else if let units = utf16Units {
+                    return units.withUnsafeBufferPointer { uBuf in
+                        ch_re_exec_utf16(
+                            nativeRe, uBuf.baseAddress, sLen, startIdx,
+                            isSticky ? 1 : 0, cBuf.baseAddress, Int32(numRanges * 2), 0
+                        )
+                    }
+                }
+                return -1
+            }
+            if rc == 0 {
+                if isGlobal || isSticky {
+                    if isFastShape, let rxPtr = tempRoot(at: mark).asPtr {
+                        try writePristineRegExpLastIndex(rxPtr, 0)
+                    } else {
+                        try setProperty(tempRoot(at: mark), atomId: lastIndexAtom, value: .number(0), strict: true)
+                    }
+                }
+                return .null
+            }
+            if rc == 1 {
+                let matchStart = Int(nativeCaps[0])
+                let matchEnd = Int(nativeCaps[1])
+                if isGlobal || isSticky {
+                    if isFastShape, let rxPtr = tempRoot(at: mark).asPtr {
+                        try writePristineRegExpLastIndex(rxPtr, matchEnd)
+                    } else {
+                        try setProperty(tempRoot(at: mark), atomId: lastIndexAtom, value: .number(Double(matchEnd)), strict: true)
+                    }
+                }
+                let arr = try allocArray(capacity: max(numRanges, 1), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                let arrIdx = pushTempRoot(arr)
+                for i in 0..<numRanges {
+                    let cs = Int(nativeCaps[i * 2])
+                    let ce = Int(nativeCaps[i * 2 + 1])
+                    if cs < 0 || ce < cs {
+                        try arrayPush(arrayVal: tempRoot(at: arrIdx), element: .undefined)
+                    } else {
+                        let s = strIsAscii
+                            ? try allocAsciiSubstring(rootIdx: strIdx, start: cs, len: ce - cs)
+                            : try allocStringFromUTF16Slice(utf16Units!, start: cs, end: ce)
+                        try arrayPush(arrayVal: tempRoot(at: arrIdx), element: s)
+                    }
+                }
+                try defineOwnProperty(tempRoot(at: arrIdx), atomId: internAtom("index"), value: .number(Double(matchStart)), attrs: .defaultData)
+                try defineOwnProperty(tempRoot(at: arrIdx), atomId: internAtom("input"), value: tempRoot(at: strIdx), attrs: .defaultData)
+
+                if compiled.namedGroups.isEmpty {
+                    try defineOwnProperty(tempRoot(at: arrIdx), atomId: internAtom("groups"), value: .undefined, attrs: .defaultData)
+                } else {
+                    let gObj = try allocObjectCell(inlineCap: UInt16(min(max(compiled.namedGroups.count, 4), 64)), proto: .null)
+                    let gIdx = pushTempRoot(.object(gObj))
+                    for ng in compiled.namedGroups {
+                        var capturedVal: JSValue = .undefined
+                        for capIdx in ng.captureIndices where capIdx < numRanges {
+                            let cs = Int(nativeCaps[capIdx * 2])
+                            let ce = Int(nativeCaps[capIdx * 2 + 1])
+                            if cs >= 0 && ce >= cs {
+                                capturedVal = strIsAscii
+                                    ? try allocAsciiSubstring(rootIdx: strIdx, start: cs, len: ce - cs)
+                                    : try allocStringFromUTF16Slice(utf16Units!, start: cs, end: ce)
+                                break
+                            }
+                        }
+                        try defineOwnProperty(tempRoot(at: gIdx), atomId: internAtom(ng.name), value: capturedVal, attrs: .defaultData)
+                    }
+                    try defineOwnProperty(tempRoot(at: arrIdx), atomId: internAtom("groups"), value: tempRoot(at: gIdx), attrs: .defaultData)
+                }
+
+                if hasIndices {
+                    let indicesArr = try allocArray(capacity: max(numRanges, 1), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                    let indIdx = pushTempRoot(indicesArr)
+                    for i in 0..<numRanges {
+                        let cs = Int(nativeCaps[i * 2])
+                        let ce = Int(nativeCaps[i * 2 + 1])
+                        if cs < 0 || ce < cs {
+                            try arrayPush(arrayVal: tempRoot(at: indIdx), element: .undefined)
+                        } else {
+                            let pair = try allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_DOUBLE))
+                            let pIdx = pushTempRoot(pair)
+                            try arrayPush(arrayVal: tempRoot(at: pIdx), element: .number(Double(cs)))
+                            try arrayPush(arrayVal: tempRoot(at: pIdx), element: .number(Double(ce)))
+                            try arrayPush(arrayVal: tempRoot(at: indIdx), element: tempRoot(at: pIdx))
+                            popTempRoots(to: pIdx)
+                        }
+                    }
+                    if compiled.namedGroups.isEmpty {
+                        try defineOwnProperty(tempRoot(at: indIdx), atomId: internAtom("groups"), value: .undefined, attrs: .defaultData)
+                    } else {
+                        let igObj = try allocObjectCell(inlineCap: UInt16(min(max(compiled.namedGroups.count, 4), 64)), proto: .null)
+                        let igIdx = pushTempRoot(.object(igObj))
+                        for ng in compiled.namedGroups {
+                            var pairVal: JSValue = .undefined
+                            for capIdx in ng.captureIndices where capIdx < numRanges {
+                                let cs = Int(nativeCaps[capIdx * 2])
+                                let ce = Int(nativeCaps[capIdx * 2 + 1])
+                                if cs >= 0 && ce >= cs {
+                                    let pair = try allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_DOUBLE))
+                                    let pIdx = pushTempRoot(pair)
+                                    try arrayPush(arrayVal: tempRoot(at: pIdx), element: .number(Double(cs)))
+                                    try arrayPush(arrayVal: tempRoot(at: pIdx), element: .number(Double(ce)))
+                                    pairVal = tempRoot(at: pIdx)
+                                    popTempRoots(to: pIdx)
+                                    break
+                                }
+                            }
+                            try defineOwnProperty(tempRoot(at: igIdx), atomId: internAtom(ng.name), value: pairVal, attrs: .defaultData)
+                        }
+                        try defineOwnProperty(tempRoot(at: indIdx), atomId: internAtom("groups"), value: tempRoot(at: igIdx), attrs: .defaultData)
+                    }
+                    try defineOwnProperty(tempRoot(at: arrIdx), atomId: internAtom("indices"), value: tempRoot(at: indIdx), attrs: .defaultData)
+                }
+                return tempRoot(at: arrIdx)
+            }
+            // rc == -1: bailout -> fall through to ICU
+        }
+
         let asciiStr: String
         let nsStrOpt: NSString?
         let strLen: Int
@@ -1382,6 +1526,39 @@ extension JSVM {
                             }
                             return .bool(true)
                         }
+                    } else if !strIsAscii, !compiled.flags.isUnicodeMode,
+                              let nativeRe = compiled.resolvedNativeRegex(),
+                              ch_re_is_utf8_safe(nativeRe) != 0 {
+                        let units = vm.readStringUTF16(curStr)
+                        let sLen = units.count
+                        var startIdx = 0
+                        if isGlobal || isSticky {
+                            if liNum > Double(sLen) {
+                                try vm.writePristineRegExpLastIndex(rxPtr, 0)
+                                return .bool(false)
+                            }
+                            startIdx = Int(liNum)
+                        }
+                        var cap2: (Int32, Int32) = (-1, -1)
+                        let rc = units.withUnsafeBufferPointer { uBuf in
+                            withUnsafeMutablePointer(to: &cap2) { p in
+                                p.withMemoryRebound(to: Int32.self, capacity: 2) { cPtr in
+                                    ch_re_exec_utf16(nativeRe, uBuf.baseAddress, sLen, startIdx, isSticky ? 1 : 0, cPtr, 2, 0)
+                                }
+                            }
+                        }
+                        if rc == 0 {
+                            if isGlobal || isSticky {
+                                try vm.writePristineRegExpLastIndex(rxPtr, 0)
+                            }
+                            return .bool(false)
+                        }
+                        if rc == 1 {
+                            if isGlobal || isSticky {
+                                try vm.writePristineRegExpLastIndex(rxPtr, Int(cap2.1))
+                            }
+                            return .bool(true)
+                        }
                     }
                     let targetStr: String
                     let strLen: Int
@@ -1488,6 +1665,44 @@ extension JSVM {
                             let arrIdx = vm.pushTempRoot(outArr)
                             for (st, ln) in spans {
                                 let sub = try vm.allocAsciiSubstring(rootIdx: strIdx, start: st, len: ln)
+                                try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: sub)
+                            }
+                            return vm.tempRoot(at: arrIdx)
+                        }
+                    } else if !strIsAscii, !fullUnicode,
+                              let nativeRe = compiled.resolvedNativeRegex(),
+                              ch_re_is_utf8_safe(nativeRe) != 0 {
+                        let units = vm.readStringUTF16(curStr)
+                        let sLen = units.count
+                        var spans: [(Int, Int)] = []
+                        var searchPos = 0
+                        var bailed = false
+                        while searchPos <= sLen {
+                            if vm.statePtr.pointee.hasFuelLimit != 0 {
+                                vm.statePtr.pointee.fuelBudgetLeft -= 1
+                                if vm.statePtr.pointee.fuelBudgetLeft <= 0 { throw VMError.outOfFuel }
+                            }
+                            var cap2: (Int32, Int32) = (-1, -1)
+                            let rc = units.withUnsafeBufferPointer { uBuf in
+                                withUnsafeMutablePointer(to: &cap2) { p in
+                                    p.withMemoryRebound(to: Int32.self, capacity: 2) { cPtr in
+                                        ch_re_exec_utf16(nativeRe, uBuf.baseAddress, sLen, searchPos, isSticky ? 1 : 0, cPtr, 2, 0)
+                                    }
+                                }
+                            }
+                            if rc < 0 { bailed = true; break }
+                            if rc == 0 { break }
+                            let s0 = Int(cap2.0)
+                            let e0 = Int(cap2.1)
+                            spans.append((s0, e0))
+                            searchPos = (e0 == s0) ? (s0 + 1) : e0
+                        }
+                        if !bailed {
+                            if spans.isEmpty { return .null }
+                            let outArr = try vm.allocArray(capacity: spans.count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                            let arrIdx = vm.pushTempRoot(outArr)
+                            for (s0, e0) in spans {
+                                let sub = try vm.allocStringFromUTF16Slice(units, start: s0, end: e0)
                                 try vm.arrayPush(arrayVal: vm.tempRoot(at: arrIdx), element: sub)
                             }
                             return vm.tempRoot(at: arrIdx)

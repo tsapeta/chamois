@@ -117,7 +117,6 @@ public final class CompiledJSRegExp: @unchecked Sendable {
     @inline(never)
     private func compileNativeRegexSlow() -> OpaquePointer? {
         nativeRegexChecked = true
-        guard namedGroups.isEmpty else { return nil }
         let nr: OpaquePointer? = pattern.utf8.withContiguousStorageIfAvailable { buf in
             ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
         } ?? {
@@ -160,7 +159,7 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         self.totalCaptures = totalCaptures
         self.namedGroups = namedGroups
         self.cachedNativeRegex = nil
-        self.nativeRegexChecked = !namedGroups.isEmpty
+        self.nativeRegexChecked = false
     }
 }
 
@@ -1190,6 +1189,9 @@ public enum JSRegExpCompiler {
                     return (negated ? "P" : "p", false)
                 }
                 let propExpr = try parseUnicodePropertyEscape(negated: negated)
+                if propExpr == "__CH_EMOJI_KEYCAP__" {
+                    return ("(?:\(Self.emojiKeycapMulti.joined(separator: "|")))", false)
+                }
                 return (propExpr, false)
             default:
                 if isUnicode {
@@ -1204,6 +1206,10 @@ public enum JSRegExpCompiler {
                 return (Self.icuEscapeLiteralUnit(u), false)
             }
         }
+
+        private static let emojiKeycapMulti: [String] = ([
+            0x23, 0x2A, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39
+        ] as [UInt32]).map { "\(icuEscapeScalar($0))\(icuEscapeScalar(0xFE0F))\(icuEscapeScalar(0x20E3))" }
 
         private mutating func parseUnicodePropertyEscape(negated: Bool, inNegatedVClass: Bool = false) throws -> String {
             guard pos < units.count && units[pos] == 0x7B else {
@@ -1228,6 +1234,16 @@ public enum JSRegExpCompiler {
                 throw JSRegExpError.invalidPattern("Empty Unicode property escape")
             }
 
+            @inline(__always)
+            func adjustApplePUA(_ icuProp: String, shouldIncludePUA: Bool, isAnyOrAssigned: Bool = false) -> String {
+                if isAnyOrAssigned { return icuProp }
+                if shouldIncludePUA {
+                    return negated ? "[\(icuProp)--[\\uE000-\\uF8FF]]" : "[\(icuProp)\\uE000-\\uF8FF]"
+                } else {
+                    return negated ? "[\(icuProp)\\uE000-\\uF8FF]" : "[\(icuProp)--[\\uE000-\\uF8FF]]"
+                }
+            }
+
             let prefix = negated ? "\\P{" : "\\p{"
             if let eqIdx = raw.firstIndex(of: "=") {
                 let propName = String(raw[..<eqIdx])
@@ -1240,17 +1256,20 @@ public enum JSRegExpCompiler {
                     guard JSRegExpCompiler.generalCategoryValues.contains(propVal) else {
                         throw JSRegExpError.invalidPattern("Invalid General_Category value '\(propVal)'")
                     }
-                    return "\(prefix)gc=\(propVal)}"
+                    let incPUA = (propVal == "Private_Use" || propVal == "Co" || propVal == "Other" || propVal == "C")
+                    return adjustApplePUA("\(prefix)gc=\(propVal)}", shouldIncludePUA: incPUA)
                 case "Script", "sc":
                     guard Self.isValidScriptName(propVal) else {
                         throw JSRegExpError.invalidPattern("Invalid Script value '\(propVal)'")
                     }
-                    return "\(prefix)sc=\(propVal)}"
+                    let incPUA = (propVal == "Unknown" || propVal == "Zzzz")
+                    return adjustApplePUA("\(prefix)sc=\(propVal)}", shouldIncludePUA: incPUA)
                 case "Script_Extensions", "scx":
                     guard Self.isValidScriptName(propVal) else {
                         throw JSRegExpError.invalidPattern("Invalid Script_Extensions value '\(propVal)'")
                     }
-                    return "\(prefix)scx=\(propVal)}"
+                    let incPUA = (propVal == "Unknown" || propVal == "Zzzz")
+                    return adjustApplePUA("\(prefix)scx=\(propVal)}", shouldIncludePUA: incPUA)
                 default:
                     throw JSRegExpError.invalidPattern("Unsupported Unicode property name '\(propName)'")
                 }
@@ -1259,13 +1278,18 @@ public enum JSRegExpCompiler {
                     if !isVMode || negated || inNegatedVClass {
                         throw JSRegExpError.invalidPattern("Property of strings '\(raw)' not allowed here")
                     }
+                    if raw == "Emoji_Keycap_Sequence" {
+                        return "__CH_EMOJI_KEYCAP__"
+                    }
                     return "\\p{\(raw)}"
                 }
                 if JSRegExpCompiler.binaryProperties.contains(raw) {
-                    return "\(prefix)\(raw)}"
+                    let isAnyOrAssigned = (raw == "Any" || raw == "Assigned")
+                    return adjustApplePUA("\(prefix)\(raw)}", shouldIncludePUA: false, isAnyOrAssigned: isAnyOrAssigned)
                 }
                 if JSRegExpCompiler.generalCategoryValues.contains(raw) {
-                    return "\(prefix)gc=\(raw)}"
+                    let incPUA = (raw == "Private_Use" || raw == "Co" || raw == "Other" || raw == "C")
+                    return adjustApplePUA("\(prefix)gc=\(raw)}", shouldIncludePUA: incPUA)
                 }
                 throw JSRegExpError.invalidPattern("Invalid Unicode property '\(raw)'")
             }
@@ -1274,6 +1298,7 @@ public enum JSRegExpCompiler {
         private enum ClassItem {
             case single(UInt32, String)
             case set(String)
+            case stringSet(singles: [String], multi: [String])
         }
 
         private mutating func translateCharClass(ignoreCase: Bool) throws -> String {
@@ -1322,6 +1347,7 @@ public enum JSRegExpCompiler {
                         switch nextItem {
                         case .single(_, let s): out.append(s)
                         case .set(let s): out.append(s)
+                        case .stringSet(let singles, _): out.append(singles.joined())
                         }
                         prev = nil
                     }
@@ -1332,6 +1358,7 @@ public enum JSRegExpCompiler {
                 switch item {
                 case .single(_, let s): out.append(s)
                 case .set(let s): out.append(s)
+                case .stringSet(let singles, _): out.append(singles.joined())
                 }
                 prev = item
             }
@@ -1339,21 +1366,106 @@ public enum JSRegExpCompiler {
         }
 
         private mutating func translateVCharClassBody(negated: Bool, ignoreCase: Bool) throws -> String {
-            var out = negated ? "[^" : "["
+            var operands: [(singleExpr: String, multi: [String])] = []
             var prev: ClassItem? = nil
             var opMode: UInt16 = 0 // 0=union, 0x26='&&', 0x2D='--'
+
+            func appendOperand(_ singleExpr: String, multi: [String] = []) {
+                if opMode == 0 && !operands.isEmpty {
+                    let idx = operands.count - 1
+                    operands[idx].singleExpr.append(singleExpr)
+                    operands[idx].multi.append(contentsOf: multi)
+                } else {
+                    operands.append((singleExpr, multi))
+                }
+            }
 
             while pos < units.count {
                 let u = units[pos]
                 if u == 0x5D {
                     pos += 1
-                    out.append("]")
-                    return out
+                    if operands.isEmpty {
+                        return negated ? "[\\s\\S]" : "(?!)"
+                    }
+                    if opMode == 0x2D {
+                        // Difference A -- B -- C:
+                        // Multi-codepoint strings in B/C do NOT remove single codepoints from A.
+                        var singleResult = operands[0].singleExpr
+                        var multiResult = operands[0].multi
+                        for i in 1..<operands.count {
+                            let rhsSingle = operands[i].singleExpr
+                            if !singleResult.isEmpty && !rhsSingle.isEmpty {
+                                let lhsWrapped = singleResult.hasPrefix("[") ? singleResult : "[\(singleResult)]"
+                                let rhsWrapped = rhsSingle.hasPrefix("[") ? rhsSingle : "[\(rhsSingle)]"
+                                singleResult = "[\(lhsWrapped)--\(rhsWrapped)]"
+                            }
+                            if !operands[i].multi.isEmpty && !multiResult.isEmpty {
+                                let rhsSet = Set(operands[i].multi)
+                                multiResult.removeAll { rhsSet.contains($0) }
+                            }
+                        }
+                        let singleClass: String
+                        if singleResult.isEmpty {
+                            singleClass = ""
+                        } else if singleResult.hasPrefix("[") {
+                            singleClass = negated ? "[^\(singleResult)]" : singleResult
+                        } else {
+                            singleClass = negated ? "[^\(singleResult)]" : "[\(singleResult)]"
+                        }
+                        if multiResult.isEmpty {
+                            return singleClass.isEmpty ? "(?:(?!))" : singleClass
+                        }
+                        let sortedMulti = multiResult.sorted { $0.count > $1.count }
+                        var alts = sortedMulti
+                        if !singleClass.isEmpty { alts.append(singleClass) }
+                        return "(?:\(alts.joined(separator: "|")))"
+                    }
+                    if opMode == 0x26 {
+                        // Intersection A && B && C
+                        var parts: [String] = []
+                        var hasEmptySingle = false
+                        var multiResult: [String]? = operands[0].multi
+                        for i in 0..<operands.count {
+                            let s = operands[i].singleExpr
+                            if s.isEmpty {
+                                hasEmptySingle = true
+                            } else {
+                                parts.append(s.hasPrefix("[") ? s : "[\(s)]")
+                            }
+                            if i > 0 {
+                                let rhsSet = Set(operands[i].multi)
+                                multiResult = multiResult?.filter { rhsSet.contains($0) }
+                            }
+                        }
+                        let singleClass: String
+                        if hasEmptySingle {
+                            singleClass = negated ? "[\\s\\S]" : ""
+                        } else {
+                            singleClass = (negated ? "[^" : "[") + parts.joined(separator: "&&") + "]"
+                        }
+                        if let m = multiResult, !m.isEmpty {
+                            var alts = m.sorted { $0.count > $1.count }
+                            if !singleClass.isEmpty { alts.append(singleClass) }
+                            return "(?:\(alts.joined(separator: "|")))"
+                        }
+                        return singleClass.isEmpty ? "(?:(?!))" : singleClass
+                    }
+                    // Union (opMode == 0)
+                    let singleExpr = operands[0].singleExpr
+                    let multi = operands[0].multi
+                    if multi.isEmpty {
+                        return (negated ? "[^" : "[") + singleExpr + "]"
+                    }
+                    var alts = multi.sorted { $0.count > $1.count }
+                    if !singleExpr.isEmpty {
+                        alts.append("[\(singleExpr)]")
+                    }
+                    return "(?:\(alts.joined(separator: "|")))"
                 }
                 // Nested [...] in v-mode
                 if u == 0x5B {
                     let nested = try translateCharClass(ignoreCase: ignoreCase)
-                    out.append(nested)
+                    appendOperand(nested)
                     prev = .set(nested)
                     continue
                 }
@@ -1366,7 +1478,6 @@ public enum JSRegExpCompiler {
                         throw JSRegExpError.invalidPattern("Cannot mix && and -- in character class")
                     }
                     opMode = u
-                    out.append(u == 0x2D ? "--" : "&&")
                     pos += 2
                     prev = nil
                     if pos < units.count && units[pos] == 0x5D {
@@ -1387,8 +1498,9 @@ public enum JSRegExpCompiler {
                     if lo > hi {
                         throw JSRegExpError.invalidPattern("Range out of order in character class")
                     }
-                    out.append("-")
-                    out.append(hiStr)
+                    if !operands.isEmpty {
+                        operands[operands.count - 1].singleExpr.append("-\(hiStr)")
+                    }
                     prev = nil
                     continue
                 }
@@ -1402,8 +1514,12 @@ public enum JSRegExpCompiler {
                 }
                 let item = try parseVClassItem(ignoreCase: ignoreCase, inNegatedVClass: negated)
                 switch item {
-                case .single(_, let s): out.append(s)
-                case .set(let s): out.append(s)
+                case .single(_, let s):
+                    appendOperand(s)
+                case .set(let s):
+                    appendOperand(s)
+                case .stringSet(let singles, let multi):
+                    appendOperand(singles.joined(), multi: multi)
                 }
                 prev = item
             }
@@ -1553,6 +1669,9 @@ public enum JSRegExpCompiler {
                     return .single(UInt32(u), negated ? "P" : "p")
                 }
                 let propExpr = try parseUnicodePropertyEscape(negated: negated, inNegatedVClass: inNegatedVClass)
+                if propExpr == "__CH_EMOJI_KEYCAP__" {
+                    return .stringSet(singles: [], multi: Self.emojiKeycapMulti)
+                }
                 return .set(propExpr)
             case 0x71: // \q{...} in v-mode
                 if isVMode {
@@ -1564,30 +1683,47 @@ public enum JSRegExpCompiler {
                         throw JSRegExpError.invalidPattern("\\q{...} cannot be used inside negated character class")
                     }
                     pos += 1
-                    var items: [String] = []
-                    var cur = ""
+                    var singles: [String] = []
+                    var multi: [String] = []
+                    var curUnits: [String] = []
+                    var curRawScalars: [UInt32] = []
+                    func flushQItem() {
+                        if curRawScalars.count == 1 {
+                            singles.append(curUnits[0])
+                        } else {
+                            // Escape outside-class syntax for alternation
+                            let alt = curRawScalars.map { Self.icuEscapeScalar($0) }.joined()
+                            multi.append(alt)
+                        }
+                        curUnits.removeAll(keepingCapacity: true)
+                        curRawScalars.removeAll(keepingCapacity: true)
+                    }
                     while pos < units.count && units[pos] != 0x7D {
                         if units[pos] == 0x7C {
-                            items.append(cur)
-                            cur = ""
+                            flushQItem()
                             pos += 1
                         } else if units[pos] == 0x5C {
                             let item = try parseClassEscape(ignoreCase: ignoreCase, inNegatedVClass: false)
-                            if case .single(_, let s) = item { cur.append(s) }
-                            else { throw JSRegExpError.invalidPattern("Invalid escape inside \\q{...}") }
+                            if case .single(let cp, let s) = item {
+                                curUnits.append(s)
+                                curRawScalars.append(cp)
+                            } else {
+                                throw JSRegExpError.invalidPattern("Invalid escape inside \\q{...}")
+                            }
                         } else {
                             let item = parseClassLiteralChar()
-                            if case .single(_, let s) = item { cur.append(s) }
+                            if case .single(let cp, let s) = item {
+                                curUnits.append(s)
+                                curRawScalars.append(cp)
+                            }
                         }
                     }
                     guard pos < units.count && units[pos] == 0x7D else {
                         throw JSRegExpError.invalidPattern("Unterminated \\q{...}")
                     }
                     pos += 1
-                    items.append(cur)
-                    // ICU UnicodeSet supports multi-char strings via {abc} inside [...]
-                    let icuStrings = items.map { "{\($0)}" }.joined()
-                    return .set(icuStrings)
+                    flushQItem()
+                    return .stringSet(singles: singles, multi: multi)
                 }
                 if isUnicode {
                     throw JSRegExpError.invalidPattern("Invalid escape \\q in Unicode RegExp")

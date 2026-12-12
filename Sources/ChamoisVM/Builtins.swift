@@ -964,16 +964,50 @@ extension JSVM {
         }
         try defineBuiltin(.object(globalObject), name: "Math", value: mathObj, attrs: .builtinMethod)
 
-        // 4. console.log
-        let consolePtr = try allocObjectCell(inlineCap: 4, proto: objectProto, oldGen: true)
+        // 4. console (log, info, debug, warn, error) and performance.now()
+        let consolePtr = try allocObjectCell(inlineCap: 8, proto: objectProto, oldGen: true)
         let consoleObj = JSValue.object(consolePtr)
-        try setProperty(consoleObj, atomId: internAtom("log"), value: try registerNativeFunction { vm, _, args in
+        let consoleLogFn = try registerNativeFunction({ vm, _, args in
             let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
             vm.consoleOutput.append(line)
             vm.onConsoleLog?(line)
             return .undefined
-        })
+        }, name: "log", length: 0)
+        try setProperty(consoleObj, atomId: internAtom("log"), value: consoleLogFn)
+        try setProperty(consoleObj, atomId: internAtom("info"), value: try registerNativeFunction({ vm, _, args in
+            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
+            vm.consoleOutput.append(line)
+            vm.onConsoleLog?(line)
+            return .undefined
+        }, name: "info", length: 0))
+        try setProperty(consoleObj, atomId: internAtom("debug"), value: try registerNativeFunction({ vm, _, args in
+            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
+            vm.consoleOutput.append(line)
+            vm.onConsoleLog?(line)
+            return .undefined
+        }, name: "debug", length: 0))
+        try setProperty(consoleObj, atomId: internAtom("warn"), value: try registerNativeFunction({ vm, _, args in
+            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
+            vm.consoleOutput.append(line)
+            (vm.onConsoleWarn ?? vm.onConsoleLog)?(line)
+            return .undefined
+        }, name: "warn", length: 0))
+        try setProperty(consoleObj, atomId: internAtom("error"), value: try registerNativeFunction({ vm, _, args in
+            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
+            vm.consoleOutput.append(line)
+            (vm.onConsoleError ?? vm.onConsoleLog)?(line)
+            return .undefined
+        }, name: "error", length: 0))
         try setGlobal("console", consoleObj)
+
+        let perfPtr = try allocObjectCell(inlineCap: 4, proto: objectProto, oldGen: true)
+        let perfObj = JSValue.object(perfPtr)
+        try defineBuiltin(perfObj, name: "now", value: try registerNativeFunction({ vm, _, _ in
+            let elapsedNs = DispatchTime.now().uptimeNanoseconds &- vm.vmStartUptimeNs
+            return .number(Double(elapsedNs) / 1_000_000.0)
+        }, name: "now", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(perfObj, name: "timeOrigin", value: .number(vmTimeOriginMs), attrs: .builtinMethod)
+        try defineBuiltin(.object(globalObject), name: "performance", value: perfObj, attrs: .builtinMethod)
 
         // 5. ArrayBuffer, TypedArrays, DataView, Map, Set, WeakMap, WeakSet, Proxy
         try installCollectionsAndTypedArrays()

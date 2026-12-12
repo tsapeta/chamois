@@ -11,10 +11,11 @@ public protocol GCRootVisitor: AnyObject {
 }
 
 /// External byte buffer owned by an `ArrayBufferCell` (freed when GC sweeps the cell or detached).
-public final class ExternalBufferBox {
+public final class ExternalBufferBox: @unchecked Sendable {
     public var pointer: UnsafeMutablePointer<UInt8>?
     public var byteLength: Int
     public var maxByteLength: Int?
+    public let isShared: Bool
     private var capacity: Int
     /// Optional opaque owner (e.g. heap-allocated `std::shared_ptr<jsi::MutableBuffer>*`).
     public var externalOwner: UnsafeMutableRawPointer?
@@ -23,14 +24,16 @@ public final class ExternalBufferBox {
 
     public var isResizable: Bool { maxByteLength != nil }
 
-    public init(byteLength: Int, maxByteLength: Int? = nil) {
+    public init(byteLength: Int, maxByteLength: Int? = nil, isShared: Bool = false) {
         self.byteLength = byteLength
         self.maxByteLength = maxByteLength
-        self.capacity = byteLength
-        if byteLength > 0 {
+        self.isShared = isShared
+        let allocBytes = isShared ? (maxByteLength ?? byteLength) : byteLength
+        self.capacity = allocBytes
+        if allocBytes > 0 {
             // Use OS calloc so large buffers (e.g. 16 MB Uint8Array) use demand-zero VM pages
             // without a redundant eager zero-fill pass before TypedArray.prototype.fill!
-            let raw = calloc(1, byteLength)
+            let raw = calloc(1, allocBytes)
             self.pointer = raw?.assumingMemoryBound(to: UInt8.self)
         } else {
             self.pointer = nil
@@ -40,6 +43,7 @@ public final class ExternalBufferBox {
     public init(copying bytes: UnsafeBufferPointer<UInt8>, maxByteLength: Int? = nil) {
         self.byteLength = bytes.count
         self.maxByteLength = maxByteLength
+        self.isShared = false
         self.capacity = bytes.count
         if bytes.count > 0, let base = bytes.baseAddress, let raw = malloc(bytes.count) {
             memcpy(raw, base, bytes.count)
@@ -59,6 +63,7 @@ public final class ExternalBufferBox {
         self.pointer = externalPointer
         self.byteLength = byteLength
         self.maxByteLength = nil
+        self.isShared = false
         self.capacity = byteLength
         self.externalOwner = owner
         self.externalDealloc = dealloc
@@ -460,7 +465,11 @@ public final class HeapCage {
     public func detachExternalBuffer(id: UInt32) {
         if let box = externalBuffers.removeValue(forKey: id) {
             externalBytes = max(0, externalBytes - box.byteLength)
-            box.detach()
+            // SharedArrayBuffer boxes may be referenced concurrently by multiple VMs;
+            // ARC deinit frees the backing allocation once the final VM releases it.
+            if !box.isShared {
+                box.detach()
+            }
         }
     }
 
