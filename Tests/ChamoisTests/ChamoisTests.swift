@@ -267,6 +267,7 @@ struct ChamoisTests {
         // 2. Zero-copy PackedDouble slice read directly out of the heap cage (+ Swift 6 Span check!)
         let packedArr = try [10.0, 20.5, 30.25].toJSValue(in: vm)
         let directSum = vm.withReadView { view -> Double in
+            #if compiler(>=6.2)
             if #available(macOS 26, *) {
                 return view.withPackedDoubleSpan(of: packedArr) { span in
                     var acc = 0.0
@@ -274,6 +275,7 @@ struct ChamoisTests {
                     return acc
                 } ?? -1
             }
+            #endif
             guard let doubles = view.packedDoubles(of: packedArr) else { return -1 }
             return doubles.reduce(0, +)
         }

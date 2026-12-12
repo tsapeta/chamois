@@ -104,6 +104,7 @@ public struct JSReadView: ~Copyable {
         return UnsafeBufferPointer(start: dPtr, count: len)
     }
 
+    #if compiler(>=6.2)
     /// Compile-time non-escaping Swift `Span<Double>` view over a `PackedDouble` JS Array.
     @available(macOS 26, iOS 26, *)
     @inline(__always)
@@ -119,6 +120,7 @@ public struct JSReadView: ~Copyable {
         guard let buf = uint8Bytes(of: val) else { return nil }
         return try body(Span(_unsafeElements: buf))
     }
+    #endif
 
     /// O(1) shape-guarded inline slot read on an object.
     @inline(__always)
