@@ -33,7 +33,7 @@ public struct Parser {
             return cur
         }
     }
-    let tokens: [Token]
+    var tokens: [Token]
     let sourceText: String
     var pos: Int = 0
     var allowIn: Bool = true
@@ -50,6 +50,9 @@ public struct Parser {
     var allowSuperProp: Bool = false
     var inStrictMode: Bool = false
     var isModule: Bool = false
+    var isTypeScript: Bool = false
+    var tsBacktrackDepth: Int = 0
+    var tsTokenEdits: [(index: Int, original: Token)] = []
     var loopDepth: Int = 0
     var switchDepth: Int = 0
     var activeLabels: [(name: String, isLoop: Bool)] = []
@@ -71,7 +74,7 @@ public struct Parser {
     /// Created on the thread that runs the parse. Copies of the parser share it.
     let stackGuard: StackGuard
 
-    private func checkStack() throws {
+    func checkStack() throws {
         if stackGuard.isExhausted { throw CompileError.parseError(StackGuard.message, current.line, current.col) }
     }
 
@@ -81,14 +84,15 @@ public struct Parser {
         case object([(keyExpr: Expr, staticKey: String?, target: BindingPattern, defaultExpr: Expr?)], rest: String?)
     }
 
-    public init(_ tokens: [Token], isModule: Bool = false, source: String = "") {
-        self.init(tokens, isModule: isModule, source: source, stackGuard: StackGuard())
+    public init(_ tokens: [Token], isModule: Bool = false, isTypeScript: Bool = false, source: String = "") {
+        self.init(tokens, isModule: isModule, isTypeScript: isTypeScript, source: source, stackGuard: StackGuard())
     }
 
-    init(_ tokens: [Token], isModule: Bool = false, source: String = "", stackGuard: StackGuard) {
+    init(_ tokens: [Token], isModule: Bool = false, isTypeScript: Bool = false, source: String = "", stackGuard: StackGuard) {
         self.stackGuard = stackGuard
         self.tokens = tokens
         self.isModule = isModule
+        self.isTypeScript = isTypeScript
         self.sourceText = source
     }
 
@@ -799,6 +803,9 @@ public struct Parser {
 
     mutating func parseStatement(allowLexDecl: Bool = true, allowFuncDecl: Bool = true, allowUsingDecl: Bool = false) throws -> Stmt {
         try checkStack()
+        if isTypeScript, let tsStmt = try tryParseTSStatement(allowLexDecl: allowLexDecl) {
+            return tsStmt
+        }
         switch current.kind {
         case .lBrace:
             return .block(try parseBlock())
@@ -916,6 +923,9 @@ public struct Parser {
             }
             if name == "let" {
                 throw CompileError.parseError("let is disallowed as a lexically bound name", nameTok.line, nameTok.col)
+            }
+            if isTypeScript {
+                try skipOptionalTSTypeAnnotation()
             }
             if !match(.assign) {
                 throw CompileError.parseError("Missing initializer in using declaration", current.line, current.col)
@@ -1461,6 +1471,10 @@ public struct Parser {
         repeat {
             if current.kind == .lBracket || current.kind == .lBrace {
                 let pat = try parseBindingPattern(declKind: declKind)
+                if isTypeScript {
+                    _ = match(.bang)
+                    try skipOptionalTSTypeAnnotation()
+                }
                 try expect(.assign, "'=' after destructuring pattern")
                 let initExpr = try parseAssignment()
                 try ensureNoUncoveredInits()
@@ -1473,6 +1487,10 @@ public struct Parser {
                 }
                 if (declKind == .letKind || declKind == .constKind) && name == "let" {
                     throw CompileError.parseError("let is disallowed as a lexically bound name", nameTok.line, nameTok.col)
+                }
+                if isTypeScript {
+                    _ = match(.bang)
+                    try skipOptionalTSTypeAnnotation()
                 }
                 var initExpr: Expr? = nil
                 if match(.assign) {
@@ -1496,6 +1514,7 @@ public struct Parser {
         let boundNames: [String]
         let isSimple: Bool
         let hasDuplicates: Bool
+        let paramProps: [String]
     }
 
     private enum ParamItem {
@@ -1505,7 +1524,7 @@ public struct Parser {
         case restPattern(paramName: String, pat: BindingPattern)
     }
 
-    private mutating func parseParamList(disallowDuplicates: Bool = false) throws -> ParamListResult {
+    private mutating func parseParamList(disallowDuplicates: Bool = false, allowParamProps: Bool = false) throws -> ParamListResult {
         let openTok = try expect(.lParen, "'('")
         var items: [ParamItem] = []
         var formalLength: Int? = nil
@@ -1514,10 +1533,17 @@ public struct Parser {
         var seenNames: Set<String> = []
         var hasComplexParam = false
         var hasDuplicates = false
+        var paramProps: [String] = []
 
         if current.kind != .rParen {
             repeat {
                 if current.kind == .rParen { break } // trailing comma
+                // TypeScript fake `this: Type` parameter (stripped completely)
+                if isTypeScript && paramCount == 0 && items.isEmpty && current.kind == .kwThis {
+                    advance() // this
+                    try skipOptionalTSTypeAnnotation()
+                    continue
+                }
                 if match(.ellipsis) {
                     hasComplexParam = true
                     if formalLength == nil { formalLength = paramCount }
@@ -1529,6 +1555,9 @@ public struct Parser {
                             allBoundNames.append(n)
                             if !seenNames.insert(n).inserted { hasDuplicates = true }
                         }
+                        if isTypeScript {
+                            try skipOptionalTSTypeAnnotation()
+                        }
                         let rName = freshTemp("__ch_rest")
                         items.append(.restPattern(paramName: rName, pat: pat))
                     } else {
@@ -1536,6 +1565,9 @@ public struct Parser {
                         let rName = try expectIdent("rest parameter name")
                         if inStrictMode && (rName == "eval" || rName == "arguments") {
                             throw CompileError.parseError("Unexpected '\(rName)' in strict mode", rTok.line, rTok.col)
+                        }
+                        if isTypeScript {
+                            try skipOptionalTSTypeAnnotation()
                         }
                         allBoundNames.append(rName)
                         if !seenNames.insert(rName).inserted { hasDuplicates = true }
@@ -1558,6 +1590,10 @@ public struct Parser {
                         allBoundNames.append(n)
                         if !seenNames.insert(n).inserted { hasDuplicates = true }
                     }
+                    if isTypeScript {
+                        _ = match(.question)
+                        try skipOptionalTSTypeAnnotation()
+                    }
                     let pName = freshTemp("__ch_p")
                     var def: Expr? = nil
                     if match(.assign) {
@@ -1568,10 +1604,24 @@ public struct Parser {
                     paramCount += 1
                     items.append(.pattern(paramName: pName, pat: pat, defaultExpr: def))
                 } else {
+                    var isParamProp = false
+                    if isTypeScript && allowParamProps {
+                        while isTSParamPropertyModifier() {
+                            isParamProp = true
+                            advance()
+                        }
+                    }
                     let pTok = current
                     let pName = try expectIdent("parameter name")
                     if inStrictMode && (pName == "eval" || pName == "arguments") {
                         throw CompileError.parseError("Unexpected '\(pName)' in strict mode", pTok.line, pTok.col)
+                    }
+                    if isTypeScript {
+                        _ = match(.question)
+                        try skipOptionalTSTypeAnnotation()
+                    }
+                    if isParamProp {
+                        paramProps.append(pName)
                     }
                     allBoundNames.append(pName)
                     if !seenNames.insert(pName).inserted { hasDuplicates = true }
@@ -1631,7 +1681,8 @@ public struct Parser {
             preamble: preamble,
             boundNames: allBoundNames,
             isSimple: !hasComplexParam,
-            hasDuplicates: hasDuplicates
+            hasDuplicates: hasDuplicates,
+            paramProps: paramProps
         )
     }
 
@@ -1642,6 +1693,9 @@ public struct Parser {
         let name = try expectIdent("function name")
         if inStrictMode && (name == "eval" || name == "arguments") {
             throw CompileError.parseError("Unexpected '\(name)' in strict mode", nameTok.line, nameTok.col)
+        }
+        if isTypeScript {
+            try skipTSTypeParameters()
         }
         let prevAsync = asyncDepth
         let prevInAsyncParams = inAsyncParams
@@ -1677,6 +1731,14 @@ public struct Parser {
         nonArrowFunctionDepth += 1
         defer { nonArrowFunctionDepth -= 1 }
         let paramRes = try parseParamList()
+        if isTypeScript && match(.colon) {
+            try skipTSReturnType(allowFunctionType: true)
+        }
+        if isTypeScript && current.kind != .lBrace {
+            // Bodyless TypeScript function overload signature
+            try expectSemicolonOrASI()
+            return .block([])
+        }
         let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
         if bodyHasUSD && !paramRes.isSimple {
             throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", fnTok.line, fnTok.col)
@@ -1751,10 +1813,19 @@ public struct Parser {
             name = s
             advance()
         }
+        if isTypeScript {
+            try skipTSTypeParameters()
+        }
         var superClass: Expr? = nil
         if match(.kwExtends) {
             superClass = try parseCallOrMember(allowCall: true)
+            if isTypeScript && current.kind == .lt {
+                try skipTSTypeArguments()
+            }
             try ensureNoUncoveredInits()
+        }
+        if isTypeScript {
+            try skipTSImplementsClause()
         }
         try expect(.lBrace, "'{'")
         classDepth += 1
@@ -1785,9 +1856,22 @@ public struct Parser {
         while current.kind != .rBrace && current.kind != .eof {
             if match(.semicolon) { continue }
             var isStatic = false
+            var isTSAbstractMember = false
+            var isTSDeclareMember = false
             let elemTok = current
-            if case .identifier("static") = current.kind, !current.escaped,
-               peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace {
+            if isTypeScript {
+                while isTSClassMemberModifier() {
+                    if case .identifier(let mod) = current.kind {
+                        if mod == "static" { isStatic = true }
+                        else if mod == "abstract" { isTSAbstractMember = true }
+                        else if mod == "declare" { isTSDeclareMember = true }
+                    }
+                    advance()
+                }
+            }
+            if !isStatic, case .identifier("static") = current.kind, !current.escaped,
+               peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace &&
+               (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
                 isStatic = true
                 advance()
                 // Static initialization block: `static { ... }`
@@ -1836,17 +1920,29 @@ public struct Parser {
                 }
             }
 
+            // TypeScript class index signature: `[key: string]: Type;`
+            if isTypeScript && isTSClassIndexSignatureStart() {
+                advance() // '['
+                while current.kind != .rBracket && current.kind != .eof { advance() }
+                try expect(.rBracket, "']'")
+                try skipOptionalTSTypeAnnotation()
+                _ = match(.semicolon)
+                continue
+            }
+
             var memberKind: ClassMemberKind = .method
             var isMethodAsync = false
             var isMethodGen = false
             if case .identifier(let mod) = current.kind, !current.escaped, (mod == "get" || mod == "set"),
-               peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace && peek(1).kind != .star {
+               peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace && peek(1).kind != .star &&
+               (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
                 memberKind = (mod == "get") ? .getter : .setter
                 advance()
             } else {
                 if case .identifier("async") = current.kind, !current.escaped,
                    peek(1).line == current.line,
-                   peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace {
+                   peek(1).kind != .lParen && peek(1).kind != .assign && peek(1).kind != .semicolon && peek(1).kind != .rBrace &&
+                   (!isTypeScript || (peek(1).kind != .colon && peek(1).kind != .question && peek(1).kind != .bang && peek(1).kind != .lt)) {
                     isMethodAsync = true
                     advance()
                 }
@@ -1875,6 +1971,13 @@ public struct Parser {
                 staticName = try parsePropertyName()
             }
 
+            if isTypeScript {
+                _ = match(.question) || match(.bang)
+                if current.kind == .lt {
+                    try skipTSTypeParameters()
+                }
+            }
+
             if current.kind == .lParen {
                 let isCtor = !isStatic && !isPrivate && staticName == "constructor" && memberKind == .method && !isMethodAsync && !isMethodGen
                 let prevAsync = asyncDepth
@@ -1898,30 +2001,40 @@ public struct Parser {
                 switchDepth = 0
                 activeLabels = []
                 let paramRes: ParamListResult
-                let blockBody: [Stmt]
+                var blockBody: [Stmt] = []
+                var isOverloadOrAbstractSig = false
                 do {
-                    paramRes = try parseParamList(disallowDuplicates: true)
-                    if memberKind == .getter && (!paramRes.params.isEmpty || paramRes.restParam != nil) {
-                        throw CompileError.parseError("Getter must not have any formal parameters", keyTok.line, keyTok.col)
+                    paramRes = try parseParamList(disallowDuplicates: true, allowParamProps: isCtor)
+                    if isTypeScript && match(.colon) {
+                        try skipTSReturnType(allowFunctionType: true)
                     }
-                    if memberKind == .setter && (paramRes.params.count != 1 || paramRes.restParam != nil) {
-                        throw CompileError.parseError("Setter must have exactly one formal parameter", keyTok.line, keyTok.col)
+                    if isTypeScript && current.kind != .lBrace {
+                        // Bodyless method/constructor overload or abstract signature
+                        isOverloadOrAbstractSig = true
+                        try expectSemicolonOrASI()
+                    } else {
+                        if memberKind == .getter && (!paramRes.params.isEmpty || paramRes.restParam != nil) {
+                            throw CompileError.parseError("Getter must not have any formal parameters", keyTok.line, keyTok.col)
+                        }
+                        if memberKind == .setter && (paramRes.params.count != 1 || paramRes.restParam != nil) {
+                            throw CompileError.parseError("Setter must have exactly one formal parameter", keyTok.line, keyTok.col)
+                        }
+                        let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
+                        if bodyHasUSD && !paramRes.isSimple {
+                            throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", keyTok.line, keyTok.col)
+                        }
+                        inAsyncParams = false
+                        inGeneratorParams = false
+                        asyncDepth = isMethodAsync ? 1 : 0
+                        generatorDepth = isMethodGen ? 1 : 0
+                        functionDepth += 1
+                        defer { functionDepth -= 1 }
+                        blockBody = try parseBlock(
+                            extraLexNames: Set(paramRes.boundNames),
+                            checkExtraAgainstVar: false,
+                            isFunctionBody: true
+                        )
                     }
-                    let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
-                    if bodyHasUSD && !paramRes.isSimple {
-                        throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", keyTok.line, keyTok.col)
-                    }
-                    inAsyncParams = false
-                    inGeneratorParams = false
-                    asyncDepth = isMethodAsync ? 1 : 0
-                    generatorDepth = isMethodGen ? 1 : 0
-                    functionDepth += 1
-                    defer { functionDepth -= 1 }
-                    blockBody = try parseBlock(
-                        extraLexNames: Set(paramRes.boundNames),
-                        checkExtraAgainstVar: false,
-                        isFunctionBody: true
-                    )
                 } catch {
                     asyncDepth = prevAsync; inAsyncParams = prevInAsyncParams
                     generatorDepth = prevGen; inGeneratorParams = prevInGenParams
@@ -1933,6 +2046,13 @@ public struct Parser {
                 generatorDepth = prevGen; inGeneratorParams = prevInGenParams
                 inStaticBlock = prevStatic; allowSuperCall = prevSuperCall; allowSuperProp = prevSuperProp
                 loopDepth = prevLoop; switchDepth = prevSwitch; activeLabels = prevLabels
+
+                if isOverloadOrAbstractSig {
+                    continue
+                }
+                if isCtor && !paramRes.paramProps.isEmpty {
+                    blockBody = Self.injectConstructorParamProps(blockBody, paramProps: paramRes.paramProps, hasSuperClass: superClass != nil)
+                }
 
                 let body: [Stmt]
                 if isMethodGen {
@@ -1989,6 +2109,16 @@ public struct Parser {
                 }
             } else {
                 // Class field declaration: `x = expr;`, `#x = expr;`, `[k] = expr;`, or `x;`
+                if isTypeScript {
+                    try skipOptionalTSTypeAnnotation()
+                }
+                if isTypeScript && (isTSDeclareMember || isTSAbstractMember) && current.kind != .assign {
+                    let sawSemi = match(.semicolon)
+                    if !sawSemi && current.kind != .rBrace && current.kind != .eof && current.line == previous.line {
+                        throw CompileError.parseError("Unexpected token '\(current.kind)' after class field", current.line, current.col)
+                    }
+                    continue
+                }
                 if memberKind != .method || isMethodAsync || isMethodGen {
                     throw CompileError.parseError("Unexpected class field modifier", elemTok.line, elemTok.col)
                 }
@@ -2495,6 +2625,9 @@ public struct Parser {
                     catchExtraLex = [cName]
                     catchCheckVar = false
                 }
+                if isTypeScript {
+                    try skipOptionalTSTypeAnnotation()
+                }
                 try expect(.rParen, "')'")
             }
             catchBody = catchPreamble + (try parseBlock(extraLexNames: catchExtraLex, checkExtraAgainstVar: catchCheckVar))
@@ -2602,6 +2735,7 @@ public struct Parser {
 
     private mutating func tryParseArrowFunction() throws -> Expr? {
         let saved = pos
+        let savedTS: TSBacktrackState? = isTypeScript ? tsSave() : nil
         let startTok = current
         var isAsync = false
         if case .identifier("async") = current.kind, !current.escaped {
@@ -2610,6 +2744,7 @@ public struct Parser {
                 if nextTok.kind == .lParen || nextTok.kind == .kwUndefined || (!inStrictMode && nextTok.kind == .kwLet) {
                     return true
                 }
+                if isTypeScript && nextTok.kind == .lt { return true }
                 if case .identifier = nextTok.kind { return true }
                 return false
             }()
@@ -2618,56 +2753,76 @@ public struct Parser {
                 advance()
             }
         }
-        let singleParamName: String? = {
-            if case .identifier(let p) = current.kind, !isIllegalIdent(p, escaped: current.escaped) {
-                return p
+        var hadGenericArrowParams = false
+        if isTypeScript && current.kind == .lt {
+            if trySkipTSGenericArrowParams() {
+                hadGenericArrowParams = true
+            } else {
+                if let s = savedTS { tsRestore(s) } else { pos = saved }
+                return nil
             }
-            if current.kind == .kwUndefined { return "undefined" }
-            if !inStrictMode && current.kind == .kwLet { return "let" }
-            return nil
-        }()
-        if let p = singleParamName, peek(1).kind == .arrow, peek(1).line == current.line {
-            let pTok = current
-            if isAsync && p == "await" {
-                throw CompileError.parseError("Unexpected 'await' in async arrow parameter", pTok.line, pTok.col)
+        }
+        if !hadGenericArrowParams {
+            let singleParamName: String? = {
+                if case .identifier(let p) = current.kind, !isIllegalIdent(p, escaped: current.escaped) {
+                    return p
+                }
+                if current.kind == .kwUndefined { return "undefined" }
+                if !inStrictMode && current.kind == .kwLet { return "let" }
+                return nil
+            }()
+            if let p = singleParamName, peek(1).kind == .arrow, peek(1).line == current.line {
+                let pTok = current
+                if isAsync && p == "await" {
+                    throw CompileError.parseError("Unexpected 'await' in async arrow parameter", pTok.line, pTok.col)
+                }
+                if inStrictMode && (p == "eval" || p == "arguments") {
+                    throw CompileError.parseError("Unexpected '\(p)' in strict mode", pTok.line, pTok.col)
+                }
+                advance(); advance()
+                if let s = savedTS { tsCommit(s) }
+                let paramRes = ParamListResult(
+                    params: [p],
+                    formalLength: 1,
+                    restParam: nil,
+                    preamble: [],
+                    boundNames: [p],
+                    isSimple: true,
+                    hasDuplicates: false,
+                    paramProps: []
+                )
+                return try parseArrowBody(paramRes: paramRes, isAsync: isAsync, startTok: startTok)
             }
-            if inStrictMode && (p == "eval" || p == "arguments") {
-                throw CompileError.parseError("Unexpected '\(p)' in strict mode", pTok.line, pTok.col)
-            }
-            advance(); advance()
-            let paramRes = ParamListResult(
-                params: [p],
-                formalLength: 1,
-                restParam: nil,
-                preamble: [],
-                boundNames: [p],
-                isSimple: true,
-                hasDuplicates: false
-            )
-            return try parseArrowBody(paramRes: paramRes, isAsync: isAsync, startTok: startTok)
         }
         if current.kind == .lParen {
-            // Scan ahead cheaply to find matching ')' followed by '=>' on the same line
-            var depth = 0
-            var scan = pos
-            var isArrowHeader = false
-            while scan < tokens.count {
-                let k = tokens[scan].kind
-                if k == .lParen { depth += 1 }
-                else if k == .rParen {
-                    depth -= 1
-                    if depth == 0 {
-                        if scan + 1 < tokens.count && tokens[scan + 1].kind == .arrow && tokens[scan + 1].line == tokens[scan].line {
-                            isArrowHeader = true
+            let isArrowHeader: Bool
+            if isTypeScript {
+                isArrowHeader = tsIsArrowHeaderFromLParen()
+            } else {
+                // Scan ahead cheaply to find matching ')' followed by '=>' on the same line
+                var depth = 0
+                var scan = pos
+                var found = false
+                while scan < tokens.count {
+                    let k = tokens[scan].kind
+                    if k == .lParen { depth += 1 }
+                    else if k == .rParen {
+                        depth -= 1
+                        if depth == 0 {
+                            if scan + 1 < tokens.count && tokens[scan + 1].kind == .arrow && tokens[scan + 1].line == tokens[scan].line {
+                                found = true
+                            }
+                            break
                         }
+                    } else if k == .eof {
                         break
                     }
-                } else if k == .eof {
-                    break
+                    scan += 1
                 }
-                scan += 1
+                isArrowHeader = found
             }
             if isArrowHeader {
+                if let s = savedTS { tsCommit(s) }
                 let prevAsync = asyncDepth
                 let prevInAsyncParams = inAsyncParams
                 let prevGen = generatorDepth
@@ -2681,6 +2836,9 @@ public struct Parser {
                 let paramRes: ParamListResult
                 do {
                     paramRes = try parseParamList(disallowDuplicates: true)
+                    if isTypeScript && match(.colon) {
+                        try skipTSReturnType(allowFunctionType: false)
+                    }
                 } catch {
                     asyncDepth = prevAsync; inAsyncParams = prevInAsyncParams
                     generatorDepth = prevGen; inGeneratorParams = prevInGenParams
@@ -2692,7 +2850,7 @@ public struct Parser {
                 return try parseArrowBody(paramRes: paramRes, isAsync: isAsync, startTok: startTok)
             }
         }
-        pos = saved
+        if let s = savedTS { tsRestore(s) } else { pos = saved }
         return nil
     }
 
@@ -2849,6 +3007,8 @@ public struct Parser {
         switch tok.kind {
         case .minus, .plus, .bang, .bitNot, .kwTypeof, .kwVoid, .kwDelete, .plusPlus, .minusMinus:
             return true
+        case .lt where isTypeScript:
+            return true
         case .identifier("await") where asyncDepth > 0 && !tok.escaped:
             return true
         default:
@@ -2868,7 +3028,24 @@ public struct Parser {
         } else {
             expr = try parsePostfixAndExp(disallowExp: false)
         }
-        while let info = binaryOpInfo(current.kind), info.prec >= minPrec {
+        while true {
+            if isTypeScript && minPrec <= 5 && current.line == previous.line && !current.escaped {
+                if case .identifier("as") = current.kind {
+                    advance() // as
+                    if !match(.kwConst) {
+                        try skipTSType(allowFunctionType: true, allowConditional: true)
+                    }
+                    continue
+                }
+                if case .identifier("satisfies") = current.kind {
+                    advance() // satisfies
+                    try skipTSType(allowFunctionType: true, allowConditional: true)
+                    continue
+                }
+            }
+            guard let info = binaryOpInfo(current.kind), info.prec >= minPrec else {
+                break
+            }
             advance()
             let rhs = try parseBinaryExpr(minPrec: info.prec + 1)
             expr = .binary(info.op, expr, rhs)
@@ -2881,6 +3058,12 @@ public struct Parser {
         try checkStack()
         let tok = current
         switch tok.kind {
+        case .lt where isTypeScript:
+            // TypeScript angle-bracket type assertion: `<Type>expr`
+            advance() // '<'
+            try skipTSType(allowFunctionType: true, allowConditional: true)
+            try tsExpectClosingAngle()
+            return try parseUnary(isUnaryOperand: isUnaryOperand)
         case .minus: advance(); return .unary(.neg, try parseUnary(isUnaryOperand: true))
         case .plus: advance(); return .unary(.pos, try parseUnary(isUnaryOperand: true))
         case .bang: advance(); return .unary(.not, try parseUnary(isUnaryOperand: true))
@@ -3068,6 +3251,10 @@ public struct Parser {
                     coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                     try expect(.rBracket, "']'")
                     optOps!.append(.index(idx, isOptional: true))
+                } else if isTypeScript && allowCall && current.kind == .lt && trySkipTSTypeArguments(isValidFollower: { next, _ in next == .lParen }) {
+                    try expect(.lParen, "'('")
+                    let args = try parseCallArgs()
+                    optOps!.append(.call(args, isOptional: true))
                 } else if allowCall && match(.lParen) {
                     let args = try parseCallArgs()
                     optOps!.append(.call(args, isOptional: true))
@@ -3112,6 +3299,20 @@ public struct Parser {
                 } else {
                     expr = .index(expr, idx)
                 }
+            } else if isTypeScript && current.kind == .bang && current.line == previous.line {
+                // TypeScript postfix non-null assertion `expr!`
+                advance()
+            } else if isTypeScript && current.kind == .lt && trySkipTSTypeArguments(isValidFollower: { next, _ in
+                if allowCall {
+                    if next == .lParen { return true }
+                    if case .templateNoSub = next { return true }
+                    if case .templateHead = next { return true }
+                    return false
+                }
+                return next == .lParen
+            }) {
+                // Generic call/new/tagged-template type arguments consumed; continue postfix loop
+                continue
             } else if allowCall && match(.lParen) {
                 let args = try parseCallArgs()
                 if optOps != nil {
@@ -3483,6 +3684,12 @@ public struct Parser {
         if case .superCall = callee {
             throw CompileError.parseError("'new super()' is not valid", newTok.line, newTok.col)
         }
+        if isTypeScript && current.kind == .lt {
+            _ = trySkipTSTypeArguments { next, sameLine in
+                next == .lParen || next == .semicolon || next == .comma || next == .rParen ||
+                next == .rBracket || next == .rBrace || next == .eof || !sameLine
+            }
+        }
         var args: [Expr] = []
         if match(.lParen) {
             args = try parseCallArgs()
@@ -3553,7 +3760,13 @@ public struct Parser {
             inStrictMode = prevStrict; loopDepth = prevLoop; switchDepth = prevSwitch; activeLabels = prevLabels
             inStaticBlock = prevStatic; allowSuperCall = prevSuperCall; allowSuperProp = prevSuperProp
         }
+        if isTypeScript {
+            try skipTSTypeParameters()
+        }
         let paramRes = try parseParamList(disallowDuplicates: true)
+        if isTypeScript && match(.colon) {
+            try skipTSReturnType(allowFunctionType: true)
+        }
         if accessorKind == "get" && (!paramRes.params.isEmpty || paramRes.restParam != nil) {
             throw CompileError.parseError("Getter must not have any formal parameters", tok.line, tok.col)
         }
@@ -3706,7 +3919,7 @@ public struct Parser {
                     }
                     coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                     try expect(.rBracket, "']'")
-                    if current.kind == .lParen || isObjMethodAsync || isObjMethodGen {
+                    if current.kind == .lParen || isObjMethodAsync || isObjMethodGen || (isTypeScript && current.kind == .lt) {
                         let fnExpr = try parseObjectMethodExpr(name: nil, isAsync: isObjMethodAsync, isGen: isObjMethodGen, tok: keyTok)
                         richItems.append(.computedProp(keyExpr, fnExpr))
                     } else {
@@ -3719,7 +3932,7 @@ public struct Parser {
                 let keyTok = current
                 let key = try parsePropertyName()
                 let valExpr: Expr
-                if current.kind == .lParen || isObjMethodAsync || isObjMethodGen {
+                if current.kind == .lParen || isObjMethodAsync || isObjMethodGen || (isTypeScript && current.kind == .lt) {
                     valExpr = try parseObjectMethodExpr(name: key, isAsync: isObjMethodAsync, isGen: isObjMethodGen, tok: methodStartTok ?? keyTok)
                 } else if match(.colon) {
                     let rhs = try parseAssignment()
@@ -3793,6 +4006,9 @@ public struct Parser {
             name = "undefined"
             advance()
         }
+        if isTypeScript {
+            try skipTSTypeParameters()
+        }
         let prevAsync = asyncDepth
         let prevInAsyncParams = inAsyncParams
         let prevGen = generatorDepth
@@ -3827,6 +4043,9 @@ public struct Parser {
         nonArrowFunctionDepth += 1
         defer { nonArrowFunctionDepth -= 1 }
         let paramRes = try parseParamList()
+        if isTypeScript && match(.colon) {
+            try skipTSReturnType(allowFunctionType: true)
+        }
         let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
         if bodyHasUSD && !paramRes.isSimple {
             throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", fnTok.line, fnTok.col)

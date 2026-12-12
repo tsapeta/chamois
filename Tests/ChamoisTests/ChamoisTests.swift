@@ -11150,4 +11150,313 @@ struct ChamoisTests {
         #expect(asvm.readString(aotStress.result) == expected)
         withExtendedLifetime(aotStress.library) {}
     }
+
+    @Test("TypeScript syntax, enums, namespaces, parameter properties, generics, and assertions pass interpreter, AOT UBSan, and GC stress")
+    func typeScriptExecutionAOTAndGCStress() throws {
+        #expect(SourceLanguage.infer(fromPath: "app/index.ts") == .typeScript)
+        #expect(SourceLanguage.infer(fromPath: "mod.mts") == .typeScript)
+        #expect(SourceLanguage.infer(fromPath: "mod.cts") == .typeScript)
+        #expect(SourceLanguage.infer(fromPath: "app/index.js") == .javaScript)
+
+        // Plain JS mode must still reject TypeScript-only syntax
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("let x: number = 1;") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("interface Foo { x: number; }") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("enum E { A, B }") }
+        #expect(throws: Error.self) { _ = try JSCompiler.compile("const y = 1 as number;") }
+
+        let tsScript = """
+            // Ambient declarations, type aliases, interfaces, mapped/conditional/template types
+            declare const __ambientOnly: number;
+            declare function __ambientFn<T>(x: T): T;
+            declare namespace AmbientNS {
+                export interface Hidden { v: number }
+            }
+            type Prim = | string | number | boolean;
+            type Pair<A, B = A> = readonly [first: A, second?: B];
+            type DeepNested = Map<string, Array<Record<string, number>>>;
+            type EventName<T extends string> = `on${T}`;
+            type Conditional<T> = T extends { value: infer U } ? U : never;
+            type Mapped<T> = { readonly [K in keyof T]-?: T[K] };
+            type CtorType = abstract new <T>(x: T) => Box<T>;
+
+            interface Identifiable {
+                readonly id: number;
+                label?: string;
+                [key: string]: unknown;
+            }
+            interface BoxLike<T> extends Identifiable {
+                get(): T;
+            }
+
+            // Overloaded generic function + fake `this` parameter + type predicate + asserts
+            function combine(a: number, b: number): number;
+            function combine(a: string, b: string): string;
+            function combine(a: any, b: any): any {
+                return a + b;
+            }
+
+            function readVal(this: { v: number }, mult: number = 2): number {
+                return this.v * mult;
+            }
+            function readValReq(this: { v: number }, mult: number, extra?: number): number {
+                return this.v * mult + (extra ?? 0);
+            }
+
+            function isString(x: unknown): x is string {
+                return typeof x === "string";
+            }
+
+            function assertPositive(n: number): asserts n is number {
+                if (!(n > 0)) throw new Error("non-positive");
+            }
+
+            // Generic & typed arrow functions, parenthesized return type, ternary disambiguation
+            const id = <T, const U extends T = T>(x: T): T => x;
+            const addTyped = (a: number, b?: number): (number | string) => a + (b ?? 10);
+            const chooseFn = (flag: boolean): ((n: number) => number) =>
+                flag ? (n) => n * 2 : (n) => n + 1;
+            const ternaryVal = (true ? (5) : (n: number) => n + 1) as number;
+
+            // Abstract base class, implements, parameter properties, declare fields, index signatures, overloads
+            abstract class Base<T> {
+                [k: string]: any;
+                declare inheritedTag: string;
+                public readonly baseTag: string = "base";
+                abstract compute(x: T): number;
+                constructor(public readonly id: number, protected scale: number = 1) {}
+            }
+
+            class Box<T extends number> extends Base<T> implements BoxLike<T> {
+                declare baseTag: string; // must NOT overwrite Base's "base" with undefined!
+                private #secret: number = 7;
+                public static readonly kind: string = "Box";
+                public get: number = 99; // property literally named `get`
+                public async: boolean = true; // property literally named `async`
+                optionalNote?: string;
+                definiteVal!: number;
+
+                constructor(id: number, public readonly value: T, private bonus: number = 3) {
+                    super(id, 2);
+                    this.definiteVal = (value as number) + this.#secret;
+                }
+
+                override compute(x: T): number;
+                override compute(x: number): number {
+                    return (x + this.value) * this.scale + this.bonus + this.#secret;
+                }
+
+                wrap<U>(extra: U): [T, U] {
+                    return [this.value, extra];
+                }
+            }
+
+            // Numeric, string, heterogeneous, computed, merged, and const enums
+            enum Color { Red, Green = 5, Blue }
+            enum Color { White = 10 }
+            enum Dir { Up = "UP", Down = "DOWN" }
+            enum Flags { None = 0, Read = 1 << 0, Write = 1 << 1, ReadWrite = Read | Write, Next }
+            const enum ConstCode { Ok = 200, Created }
+
+            // Dotted namespace with private + exported members and import alias
+            namespace Geometry.Vec {
+                const factor: number = 2;
+                export interface Point { x: number; y: number }
+                export const origin: Point = { x: 0, y: 0 } satisfies Point;
+                export function normSq(p: Point): number {
+                    return (p.x * p.x + p.y * p.y) * factor;
+                }
+                export enum Axis { X, Y }
+                export class Pt {
+                    constructor(public x: number, public y: number) {}
+                }
+            }
+            import V = Geometry.Vec;
+
+            function run(): string {
+                const out: string[] = [];
+
+                // Variable annotations, definite assignment, destructuring, `>=` splitting (`Array<number>=`)
+                let nums: Array<number>=[1, 2, 3];
+                let matrix: Array<Array<number>> = [[10, 20]];
+                let defVar!: number;
+                defVar = 42;
+                const { a, b }: { a: number; b: string } = { a: 3, b: "ok" };
+                const [first, second]: [number, number] = [nums[0]!, matrix[0]![1]!];
+                out.push([defVar, a, b, first, second].join(","));
+
+                // Overloads, fake `this` parameter length, predicates, arrows, ternary
+                assertPositive(5);
+                out.push([
+                    combine(3, 4),
+                    combine("a", "b"),
+                    readVal.length,
+                    readValReq.length,
+                    readVal.call({ v: 6 }, 3),
+                    isString("hi"),
+                    isString(9),
+                    id<Array<number>>([8, 9])[1],
+                    addTyped(5),
+                    chooseFn(true)(4),
+                    chooseFn(false)(4),
+                    ternaryVal,
+                ].join(","));
+
+                // Classes, parameter properties (base & derived), `declare` field preservation, member names
+                const box = new Box<number>(11, 4);
+                out.push([
+                    box.id,
+                    box.value,
+                    box.baseTag,
+                    box.definiteVal,
+                    box.compute(6),
+                    box.wrap<string>("z").join(":"),
+                    Box.kind,
+                    box.get,
+                    box.async,
+                ].join(","));
+
+                // Enums & reverse mappings
+                out.push([
+                    Color.Red,
+                    Color.Green,
+                    Color.Blue,
+                    Color.White,
+                    Color[0],
+                    Color[6],
+                    Dir.Up,
+                    typeof (Dir as any)["UP"],
+                    Flags.ReadWrite,
+                    Flags.Next,
+                    Flags[3],
+                    ConstCode.Created,
+                ].join(","));
+
+                // Namespaces & import alias
+                const pt = new V.Pt(3, 4);
+                out.push([V.origin.x, V.normSq(pt), V.Axis.Y].join(","));
+
+                // Assertions (`as`, `as const`, `satisfies`, `<T>x`), non-null `!` + division vs regex,
+                // generic calls/new/tagged templates, and comparison `<` / `>` disambiguation
+                const maybeNum: number | null = 20;
+                const divAfterBang = maybeNum! / 4;
+                const regexAfterBang = !/xyz/.test("abc");
+                let counter: { n: number | null } = { n: 10 };
+                counter.n!++;
+                let assignable: number | null = 1;
+                assignable! = 9;
+                const angleCast = 1 + <number>(<unknown>5);
+                const asChain = ("7" as unknown as string).length;
+                const asConstArr = [1, 2] as const;
+                const optFn: (<T>(x: T) => T) | null = id;
+                const optCall = optFn?.<number>(33);
+                const m = new Map<string, Array<number>>();
+                m.set("k", [1, 2]);
+                const tag = <T>(s: TemplateStringsArray, v: T): string => s[0] + String(v);
+                const tagged = tag<number>`v=${77}`;
+                const cmpOk = (1 < 2 && 3 > 2) && ((1 < 2) > 0);
+                const objMethod = { dup<T>(x: T): [T, T] { return [x, x]; } };
+                out.push([
+                    divAfterBang,
+                    regexAfterBang,
+                    counter.n,
+                    assignable,
+                    angleCast,
+                    asChain,
+                    asConstArr.length,
+                    optCall,
+                    m.get("k")!.length,
+                    tagged,
+                    cmpOk,
+                    objMethod.dup<number>(5).join(":"),
+                ].join(","));
+
+                // Contextual TS keywords remain valid variable names + typed catch + typed for-loop
+                let sum: number = 0;
+                for (let i: number = 0; i < 4; i++) sum += i;
+                let caught: string = "";
+                try {
+                    throw new Error("boom");
+                } catch (e: unknown) {
+                    caught = (e as Error).message;
+                }
+                const type = 1, as = 2, satisfies = 3, declare = 4, abstract = 5, namespace = 6, readonly = 7, override = 8;
+                out.push([sum, caught, type + as + satisfies + declare + abstract + namespace + readonly + override].join(","));
+
+                return out.join(" | ");
+            }
+            run();
+            """
+
+        let expected = [
+            "42,3,ok,1,20",
+            "7,ab,0,2,18,true,false,9,15,8,5,5",
+            "11,4,base,11,30,4:z,Box,99,true",
+            "0,5,6,10,Red,Blue,UP,undefined,3,4,ReadWrite,201",
+            "0,50,1",
+            "5,true,11,9,6,1,2,33,2,v=77,true,5:5",
+            "6,boom,36",
+        ].joined(separator: " | ")
+
+        let ivm = JSVM()
+        #expect(ivm.readString(try ivm.evaluate(tsScript, language: .typeScript)) == expected)
+
+        let avm = JSVM()
+        let aot = try avm.evaluateAOT(tsScript, ubsan: true, language: .typeScript)
+        #expect(avm.readString(aot.result) == expected)
+        withExtendedLifetime(aot.library) {}
+
+        let svm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        svm.heap.gcStress = true
+        #expect(svm.readString(try svm.evaluate(tsScript, language: .typeScript)) == expected)
+    }
+
+    @Test("TypeScript ES modules strip type-only imports/exports and export enums, namespaces, and abstract classes")
+    func typeScriptESModulesTypeOnlyImportsAndExports() throws {
+        let modSrc = """
+            import type { OnlyType } from "./only-types.ts";
+            import type DefaultType from "./default-type.ts";
+            import type * as TypesNS from "./ns-types.ts";
+            import { type Stripped, keptValue, type AlsoStripped as AliasT } from "./mixed.ts";
+            import { type AllTypesOnly } from "./erased-spec.ts";
+            import "./side-effect.ts";
+
+            export type Alias = OnlyType | DefaultType | TypesNS.X;
+            export interface Widget { id: number }
+            export declare const ambient: number;
+            export type { Stripped };
+            export type { Foo } from "./reexport-types.ts";
+            export type * from "./reexport-star-types.ts";
+            export { type Alias, keptValue as exportedVal };
+            export { type OnlyReexportType } from "./erased-reexport.ts";
+            export { type SkipMe, liveExport } from "./mixed-reexport.ts";
+
+            export function helper(x: number): number;
+            export function helper(x: number): number { return x + 1; }
+            export abstract class Shape { constructor(public sides: number) {} }
+            export enum Status { Active = 1, Done }
+            export const enum Kind { A, B }
+            export namespace Util {
+                export const version: number = 2;
+            }
+            export default abstract class DefaultShape extends Shape {}
+            """
+
+        let compiled = try JSCompiler.compileModule(modSrc, moduleName: "widget.ts", language: .typeScript)
+
+        // Only `./mixed.ts`, `./side-effect.ts`, and `./mixed-reexport.ts` should remain requested
+        #expect(compiled.requestedModules.map(\.specifier) == ["./mixed.ts", "./side-effect.ts", "./mixed-reexport.ts"])
+        #expect(compiled.imports.count == 2)
+        #expect(compiled.imports[0].specifier == "./mixed.ts")
+        #expect(compiled.imports[0].bindings.map(\.localName) == ["keptValue"])
+        #expect(compiled.imports[1].specifier == "./side-effect.ts")
+        #expect(compiled.imports[1].bindings.isEmpty)
+
+        #expect(compiled.reexports.count == 1)
+        #expect(compiled.reexports[0].specifier == "./mixed-reexport.ts")
+        #expect(compiled.reexports[0].exportedName == "liveExport")
+        #expect(compiled.reexports[0].importedName == "liveExport")
+
+        let exportedNames = compiled.localExports.map(\.exportedName)
+        #expect(exportedNames == ["exportedVal", "helper", "Shape", "Status", "Kind", "Util", "default"])
+    }
 }

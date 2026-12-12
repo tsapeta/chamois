@@ -5,26 +5,31 @@
 @_exported import ChamoisAOT
 
 public extension JSVM {
-    /// Convenience helper: compile JS source to bytecode, load it, and run it in the interpreter.
+    /// Convenience helper: compile JS or TypeScript source to bytecode, load it, and run it in the interpreter.
     @discardableResult
-    func evaluate(_ source: String, moduleName: String = "<eval>") throws -> JSValue {
-        let bytecode = try JSCompiler.compile(source, moduleName: moduleName)
+    func evaluate(
+        _ source: String,
+        moduleName: String = "<eval>",
+        language: SourceLanguage = .javaScript
+    ) throws -> JSValue {
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
         return try withBoundary {
             let loaded = try loadModule(bytecode)
             return try run(loaded)
         }
     }
 
-    /// Convenience helper: compile JS -> bytecode -> C11 native AOT, load, register, and execute.
+    /// Convenience helper: compile JS or TypeScript -> bytecode -> C11 native AOT, load, register, and execute.
     /// Returns both the result and the loaded AOT library (keep alive while calling exported JS functions).
     @discardableResult
     func evaluateAOT(
         _ source: String,
         moduleName: String = "<aot>",
         compileMask: [Bool]? = nil,
-        ubsan: Bool = false
+        ubsan: Bool = false,
+        language: SourceLanguage = .javaScript
     ) throws -> (result: JSValue, library: CompiledAOTLibrary) {
-        let bytecode = try JSCompiler.compile(source, moduleName: moduleName)
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
         let lib = try ClangAOTDriver.compileAndLoad(
             bytecode,
             options: AOTEmitOptions(compileMask: compileMask),

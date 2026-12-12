@@ -136,7 +136,7 @@ extension Parser {
         return name
     }
 
-    private mutating func parseImportDecl() throws -> ESModuleImport {
+    private mutating func parseImportDecl() throws -> ESModuleImport? {
         advance() // 'import'
         // Side-effect import: `import "spec" [with {...}];`
         if case .string(let spec) = current.kind {
@@ -145,9 +145,26 @@ extension Parser {
             try expectSemicolonOrASI()
             return ESModuleImport(specifier: spec, phase: "eval", attributes: attrs, bindings: [])
         }
+        // TypeScript type-only import: `import type Foo from "..."`, `import type { A } from "..."`, `import type * as N from "..."`
+        var isTypeOnlyImport = false
+        if isTypeScript, case .identifier("type") = current.kind, !current.escaped {
+            let nxt = peek(1)
+            let isTypeKeyword: Bool = {
+                if nxt.kind == .lBrace || nxt.kind == .star { return true }
+                if case .identifier(let s) = nxt.kind, !nxt.escaped, s == "from" { return false }
+                if nxt.kind == .comma || nxt.kind == .assign { return false }
+                if case .identifier = nxt.kind { return true }
+                return false
+            }()
+            if isTypeKeyword {
+                isTypeOnlyImport = true
+                advance() // 'type'
+            }
+        }
         var phase = "eval"
         var bindings: [ESModuleImportBinding] = []
-        if case .identifier("defer") = current.kind, !current.escaped, peek(1).kind == .star {
+        var strippedTypeNamedBinding = false
+        if !isTypeOnlyImport, case .identifier("defer") = current.kind, !current.escaped, peek(1).kind == .star {
             phase = "defer"
             advance() // defer
             advance() // *
@@ -155,7 +172,7 @@ extension Parser {
             else { throw CompileError.parseError("Expected 'as' after 'import defer *'", current.line, current.col) }
             let local = try parseImportBindingIdent()
             bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
-        } else if case .identifier("source") = current.kind, !current.escaped,
+        } else if !isTypeOnlyImport, case .identifier("source") = current.kind, !current.escaped,
                   peek(1).kind != .comma,
                   !(peek(1).kind == .identifier("from") && !peek(1).escaped) {
             phase = "source"
@@ -168,7 +185,9 @@ extension Parser {
             let local = try parseImportBindingIdent()
             bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
         } else if current.kind == .lBrace {
-            bindings.append(contentsOf: try parseNamedImports())
+            let (named, hadType) = try parseNamedImports()
+            bindings.append(contentsOf: named)
+            strippedTypeNamedBinding = hadType
         } else {
             let defLocal = try parseImportBindingIdent()
             bindings.append(ESModuleImportBinding(localName: defLocal, importedName: "default"))
@@ -179,7 +198,9 @@ extension Parser {
                     let local = try parseImportBindingIdent()
                     bindings.append(ESModuleImportBinding(localName: local, importedName: nil))
                 } else if current.kind == .lBrace {
-                    bindings.append(contentsOf: try parseNamedImports())
+                    let (named, hadType) = try parseNamedImports()
+                    bindings.append(contentsOf: named)
+                    strippedTypeNamedBinding = hadType
                 } else {
                     throw CompileError.parseError("Expected '*' or '{' after default import comma", current.line, current.col)
                 }
@@ -193,13 +214,31 @@ extension Parser {
         advance()
         let attrs = try parseImportAttributes()
         try expectSemicolonOrASI()
+        if isTypeOnlyImport || (strippedTypeNamedBinding && bindings.isEmpty) {
+            return nil
+        }
         return ESModuleImport(specifier: spec, phase: phase, attributes: attrs, bindings: bindings)
     }
 
-    private mutating func parseNamedImports() throws -> [ESModuleImportBinding] {
+    private mutating func parseNamedImports() throws -> (bindings: [ESModuleImportBinding], hadTypeOnly: Bool) {
         try expect(.lBrace, "'{'")
         var out: [ESModuleImportBinding] = []
+        var hadTypeOnly = false
         while current.kind != .rBrace && current.kind != .eof {
+            // Inline TypeScript `import { type Foo, type Bar as Baz } from "..."`
+            var isSpecTypeOnly = false
+            if isTypeScript, case .identifier("type") = current.kind, !current.escaped {
+                let nxt = peek(1).kind
+                if nxt != .comma && nxt != .rBrace && !(nxt == .identifier("as") && !peek(1).escaped && peek(2).kind != .identifier("as")) {
+                    // Distinguish `{ type }` / `{ type as t }` from `{ type Foo }` / `{ type as as x }`
+                    let isAsAlias = (nxt == .identifier("as") && !peek(1).escaped && (peek(2).kind != .identifier("as") || peek(3).kind == .comma || peek(3).kind == .rBrace))
+                    if !isAsAlias {
+                        isSpecTypeOnly = true
+                        hadTypeOnly = true
+                        advance() // 'type'
+                    }
+                }
+            }
             let importedTok = current
             let imported: String
             let isStringName: Bool
@@ -225,11 +264,13 @@ extension Parser {
                 try validateStrictIdentifier(imported, isBinding: true, line: importedTok.line, col: importedTok.col)
                 local = imported
             }
-            out.append(ESModuleImportBinding(localName: local, importedName: imported))
+            if !isSpecTypeOnly {
+                out.append(ESModuleImportBinding(localName: local, importedName: imported))
+            }
             if !match(.comma) { break }
         }
         try expect(.rBrace, "'}'")
-        return out
+        return (out, hadTypeOnly)
     }
 
     private static func collectDeclBoundNames(_ stmt: Stmt, into out: inout [String]) {
@@ -270,24 +311,75 @@ extension Parser {
         }
 
         while current.kind != .eof {
+            // TypeScript `import Alias = Namespace.Member;`
+            if isTypeScript && isTSImportEqualsStart() {
+                stmts.append(try parseTSImportEqualsDecl())
+                continue
+            }
             // `import` declaration (distinguished from `import(...)` and `import.meta` / `import.defer(...)`)
             if case .identifier("import") = current.kind, !current.escaped,
                peek(1).kind != .lParen && peek(1).kind != .dot {
                 let impTok = current
-                let imp = try parseImportDecl()
-                for b in imp.bindings {
-                    if !importedNames.insert(b.localName).inserted {
-                        throw CompileError.parseError("Identifier '\(b.localName)' has already been declared", impTok.line, impTok.col)
+                if let imp = try parseImportDecl() {
+                    for b in imp.bindings {
+                        if !importedNames.insert(b.localName).inserted {
+                            throw CompileError.parseError("Identifier '\(b.localName)' has already been declared", impTok.line, impTok.col)
+                        }
                     }
+                    imports.append(imp)
+                    requestedModules.append(ESModuleRequest(specifier: imp.specifier, phase: imp.phase, attributes: imp.attributes))
                 }
-                imports.append(imp)
-                requestedModules.append(ESModuleRequest(specifier: imp.specifier, phase: imp.phase, attributes: imp.attributes))
                 continue
             }
 
             // `export` declaration
             if case .identifier("export") = current.kind, !current.escaped {
                 let expTok = advance() // 'export'
+                // TypeScript type-only exports: `export type { ... }`, `export type * from "..."`, `export type Alias = ...`, `export interface ...`, `export declare ...`
+                if isTypeScript {
+                    if isTSTypeAliasStart() {
+                        try skipTSTypeAliasDecl()
+                        continue
+                    }
+                    if isTSInterfaceStart() {
+                        try skipTSInterfaceDecl()
+                        continue
+                    }
+                    if isTSDeclareStart() {
+                        try skipTSDeclareDecl()
+                        continue
+                    }
+                    if case .identifier("type") = current.kind, !current.escaped,
+                       (peek(1).kind == .lBrace || peek(1).kind == .star) {
+                        advance() // 'type'
+                        if match(.star) {
+                            if case .identifier("as") = current.kind, !current.escaped {
+                                advance()
+                                _ = try parseModuleExportName()
+                            }
+                            if case .identifier("from") = current.kind, !current.escaped { advance() }
+                            else { throw CompileError.parseError("Expected 'from' in export type *", current.line, current.col) }
+                            guard case .string = current.kind else {
+                                throw CompileError.parseError("Expected module specifier string", current.line, current.col)
+                            }
+                            advance()
+                            _ = try parseImportAttributes()
+                            try expectSemicolonOrASI()
+                            continue
+                        }
+                        try skipTSBalancedBraces()
+                        if case .identifier("from") = current.kind, !current.escaped {
+                            advance()
+                            guard case .string = current.kind else {
+                                throw CompileError.parseError("Expected module specifier string", current.line, current.col)
+                            }
+                            advance()
+                            _ = try parseImportAttributes()
+                        }
+                        try expectSemicolonOrASI()
+                        continue
+                    }
+                }
                 if match(.star) {
                     var alias: String? = nil
                     if case .identifier("as") = current.kind, !current.escaped {
@@ -312,7 +404,20 @@ extension Parser {
                 if current.kind == .lBrace {
                     advance() // '{'
                     var items: [(local: String, exported: String, isStr: Bool, line: Int, col: Int)] = []
+                    var hadTypeOnlySpec = false
                     while current.kind != .rBrace && current.kind != .eof {
+                        var isSpecTypeOnly = false
+                        if isTypeScript, case .identifier("type") = current.kind, !current.escaped {
+                            let nxt = peek(1).kind
+                            if nxt != .comma && nxt != .rBrace {
+                                let isAsAlias = (nxt == .identifier("as") && !peek(1).escaped && (peek(2).kind != .identifier("as") || peek(3).kind == .comma || peek(3).kind == .rBrace))
+                                if !isAsAlias {
+                                    isSpecTypeOnly = true
+                                    hadTypeOnlySpec = true
+                                    advance() // 'type'
+                                }
+                            }
+                        }
                         let tok = current
                         let local: String
                         let isStr: Bool
@@ -331,7 +436,9 @@ extension Parser {
                         } else {
                             exported = local
                         }
-                        items.append((local, exported, isStr, tok.line, tok.col))
+                        if !isSpecTypeOnly {
+                            items.append((local, exported, isStr, tok.line, tok.col))
+                        }
                         if !match(.comma) { break }
                     }
                     try expect(.rBrace, "'}'")
@@ -343,11 +450,13 @@ extension Parser {
                         advance()
                         let attrs = try parseImportAttributes()
                         try expectSemicolonOrASI()
-                        for it in items {
-                            try registerExportName(it.exported, line: it.line, col: it.col)
-                            reexports.append(ESModuleReexport(specifier: spec, exportedName: it.exported, importedName: it.local, attributes: attrs))
+                        if !(hadTypeOnlySpec && items.isEmpty) {
+                            for it in items {
+                                try registerExportName(it.exported, line: it.line, col: it.col)
+                                reexports.append(ESModuleReexport(specifier: spec, exportedName: it.exported, importedName: it.local, attributes: attrs))
+                            }
+                            requestedModules.append(ESModuleRequest(specifier: spec, phase: "eval", attributes: attrs))
                         }
-                        requestedModules.append(ESModuleRequest(specifier: spec, phase: "eval", attributes: attrs))
                     } else {
                         try expectSemicolonOrASI()
                         for it in items {
@@ -361,6 +470,12 @@ extension Parser {
                     continue
                 }
                 if match(.kwDefault) {
+                    if isTypeScript && isTSInterfaceStart() {
+                        try skipTSInterfaceDecl()
+                        continue
+                    }
+                    let isAbstractDefaultCls = isTypeScript && isTSAbstractClassStart()
+                    if isAbstractDefaultCls { advance() } // abstract
                     try registerExportName("default", line: expTok.line, col: expTok.col)
                     let isAsyncFn = (current.kind == .identifier("async") && !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line)
                     if current.kind == .kwFunction || isAsyncFn {
@@ -374,9 +489,12 @@ extension Parser {
                         }()
                         if hasName {
                             let fnStmt = try parseFuncDecl(isAsync: isAsync)
-                            stmts.append(fnStmt)
                             if case .funcDecl(let fname, _, _, _, _, _, _, _) = fnStmt {
+                                stmts.append(fnStmt)
                                 localExports.append(ESModuleLocalExport(exportedName: "default", localName: fname))
+                            } else {
+                                // Bodyless TS overload signature on `export default function foo(...);`: undo default registration
+                                seenExportNames.remove("default")
                             }
                         } else {
                             let fnExpr = Self.inferName(try parseFuncExpr(isAsync: isAsync), name: "default")
@@ -411,24 +529,36 @@ extension Parser {
                     }
                     continue
                 }
-                // `export var / let / const / using / await using / function / async function / class`
+                // `export var / let / const / using / await using / function / async function / class / [TS: abstract class / enum / const enum / namespace]`
                 let declStmt: Stmt
-                switch current.kind {
-                case .kwVar, .kwLet, .kwConst:
-                    declStmt = try parseVarDecl(consumeSemi: true)
-                case .identifier("using") where isUsingDeclAhead():
-                    declStmt = try parseUsingDecl(isAwait: false, consumeSemi: true)
-                case .identifier("await") where isAwaitUsingDeclAhead():
-                    declStmt = try parseUsingDecl(isAwait: true, consumeSemi: true)
-                case .kwFunction:
-                    declStmt = try parseFuncDecl(isAsync: false)
-                case .identifier("async") where !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line:
-                    advance()
-                    declStmt = try parseFuncDecl(isAsync: true)
-                case .kwClass:
+                if isTypeScript && isTSAbstractClassStart() {
+                    advance() // abstract
                     declStmt = try parseClassDecl()
-                default:
-                    throw CompileError.parseError("Unexpected token after 'export': \(current.kind)", current.line, current.col)
+                } else if isTypeScript && isTSEnumStart() {
+                    let isConst = match(.kwConst)
+                    declStmt = try parseTSEnumDecl(isConst: isConst)
+                } else if isTypeScript && isTSNamespaceStart() {
+                    declStmt = try parseTSNamespaceDecl()
+                } else if isTypeScript && isTSImportEqualsStart() {
+                    declStmt = try parseTSImportEqualsDecl()
+                } else {
+                    switch current.kind {
+                    case .kwVar, .kwLet, .kwConst:
+                        declStmt = try parseVarDecl(consumeSemi: true)
+                    case .identifier("using") where isUsingDeclAhead():
+                        declStmt = try parseUsingDecl(isAwait: false, consumeSemi: true)
+                    case .identifier("await") where isAwaitUsingDeclAhead():
+                        declStmt = try parseUsingDecl(isAwait: true, consumeSemi: true)
+                    case .kwFunction:
+                        declStmt = try parseFuncDecl(isAsync: false)
+                    case .identifier("async") where !current.escaped && peek(1).kind == .kwFunction && peek(1).line == current.line:
+                        advance()
+                        declStmt = try parseFuncDecl(isAsync: true)
+                    case .kwClass:
+                        declStmt = try parseClassDecl()
+                    default:
+                        throw CompileError.parseError("Unexpected token after 'export': \(current.kind)", current.line, current.col)
+                    }
                 }
                 stmts.append(declStmt)
                 var bound: [String] = []
@@ -512,16 +642,28 @@ extension Parser {
 extension JSCompiler {
     /// Compile an ES Module source string into a `CompiledESModule`.
     /// Running the module's bytecode returns a JS executor function `(importsArr, registerExportFn, evalDepsFn) => resultOrPromise`.
-    public static func compileModule(_ source: String, moduleName: String = "<module>", forceAsync: Bool = false) throws -> CompiledESModule {
+    public static func compileModule(
+        _ source: String,
+        moduleName: String = "<module>",
+        forceAsync: Bool = false,
+        language: SourceLanguage = .javaScript
+    ) throws -> CompiledESModule {
         try CompileStack.run { stack in
-            try compileModule(source, moduleName: moduleName, forceAsync: forceAsync, stackGuard: stack)
+            try compileModule(source, moduleName: moduleName, forceAsync: forceAsync, language: language, stackGuard: stack)
         }
     }
 
-    private static func compileModule(_ source: String, moduleName: String, forceAsync: Bool, stackGuard: StackGuard) throws -> CompiledESModule {
-        var lexer = Lexer(source)
+    private static func compileModule(
+        _ source: String,
+        moduleName: String,
+        forceAsync: Bool,
+        language: SourceLanguage,
+        stackGuard: StackGuard
+    ) throws -> CompiledESModule {
+        let isTS = language == .typeScript
+        var lexer = Lexer(source, isTypeScript: isTS)
         let tokens = try lexer.tokenize()
-        var parser = Parser(tokens, isModule: true, stackGuard: stackGuard)
+        var parser = Parser(tokens, isModule: true, isTypeScript: isTS, source: source, stackGuard: stackGuard)
         let parsed = try parser.parseModule()
 
         // Map imported local identifier names -> (importIdx, importedName?)

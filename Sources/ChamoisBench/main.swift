@@ -121,8 +121,10 @@ do {
             oldMB = v
         }
         let src = try String(contentsOfFile: path, encoding: .utf8)
+        let forceTS = CommandLine.arguments.contains("--ts") || CommandLine.arguments.contains("--typescript")
+        let lang: SourceLanguage = forceTS ? .typeScript : .infer(fromPath: path)
         let tCompile0 = DispatchTime.now().uptimeNanoseconds
-        let bc = try JSCompiler.compile(src, moduleName: (path as NSString).lastPathComponent)
+        let bc = try JSCompiler.compile(src, moduleName: (path as NSString).lastPathComponent, language: lang)
         let compileMs = Double(DispatchTime.now().uptimeNanoseconds - tCompile0) / 1_000_000.0
         let vm = JSVM(nurseryBytes: nurseryMB * 1024 * 1024, oldSemiSpaceBytes: oldMB * 1024 * 1024)
         try vm.setGlobal("print", try vm.registerNativeFunction({ vm, _, args in

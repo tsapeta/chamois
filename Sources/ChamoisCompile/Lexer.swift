@@ -199,12 +199,14 @@ public enum CompileError: Error, CustomStringConvertible, Equatable {
 
 public struct Lexer {
     private let bytes: [UInt8]
+    private let isTypeScript: Bool
     private var idx: Int = 0
     private var line: Int = 1
     private var col: Int = 1
 
-    public init(_ source: String) {
+    public init(_ source: String, isTypeScript: Bool = false) {
         self.bytes = Array(source.utf8)
+        self.isTypeScript = isTypeScript
     }
 
     private var isEOF: Bool { idx >= bytes.count }
@@ -444,7 +446,7 @@ public struct Lexer {
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .starAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .star, line: startLine, col: startCol)) }
             case 47: // '/' or regex literal
-                if !Self.canFollowWithDivision(tokens) {
+                if !Self.canFollowWithDivision(tokens, upTo: tokens.count - 1, isTypeScript: isTypeScript) {
                     let (pat, flags) = try readRegexLiteral(startLine: startLine, startCol: startCol)
                     tokens.append(Token(kind: .regex(pat, flags), line: startLine, col: startCol))
                 } else if peek() == 61 {
@@ -849,13 +851,14 @@ public struct Lexer {
         return scalar
     }
 
-    private static func canFollowWithDivision(_ tokens: [Token]) -> Bool {
-        guard let last = tokens.last else { return false }
+    private static func canFollowWithDivision(_ tokens: [Token], upTo lastIdx: Int, isTypeScript: Bool) -> Bool {
+        guard lastIdx >= 0 && lastIdx < tokens.count else { return false }
+        let last = tokens[lastIdx]
         switch last.kind {
         case .identifier(let name):
             // `await /re/` and `yield /re/` start a regex literal when not a property name (after `.`)
             if !last.escaped && (name == "await" || name == "yield") {
-                if tokens.count < 2 || tokens[tokens.count - 2].kind != .dot {
+                if lastIdx < 1 || tokens[lastIdx - 1].kind != .dot {
                     return false
                 }
             }
@@ -865,10 +868,14 @@ public struct Lexer {
              .kwTrue, .kwFalse, .kwNull, .kwUndefined, .kwThis,
              .rBracket, .plusPlus, .minusMinus:
             return true
+        case .bang where isTypeScript:
+            // Postfix non-null assertion `x! / 2` divides; prefix `!/re/` starts a regex literal.
+            guard lastIdx > 0 && tokens[lastIdx - 1].line == last.line else { return false }
+            return canFollowWithDivision(tokens, upTo: lastIdx - 1, isTypeScript: true)
         case .rBrace:
             // If matching '{' started an object literal / expression, '/' is division, not a regex
             var depth = 0
-            var i = tokens.count - 1
+            var i = lastIdx
             while i >= 0 {
                 if tokens[i].kind == .rBrace { depth += 1 }
                 else if tokens[i].kind == .lBrace {
@@ -899,7 +906,7 @@ public struct Lexer {
         case .rParen:
             // If matching '(' was preceded by `if`, `while`, `for`, or `with`, then `/` starts a regex
             var depth = 0
-            var i = tokens.count - 1
+            var i = lastIdx
             while i >= 0 {
                 if tokens[i].kind == .rParen { depth += 1 }
                 else if tokens[i].kind == .lParen {

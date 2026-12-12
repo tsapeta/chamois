@@ -89,11 +89,16 @@ public final class JSCompiler {
         self.stackGuard = stackGuard
     }
 
-    public static func compile(_ source: String, moduleName: String = "<main>") throws -> BytecodeModule {
+    public static func compile(
+        _ source: String,
+        moduleName: String = "<main>",
+        language: SourceLanguage = .javaScript
+    ) throws -> BytecodeModule {
         try CompileStack.run { stack in
-            var lexer = Lexer(source)
+            let isTS = language == .typeScript
+            var lexer = Lexer(source, isTypeScript: isTS)
             let tokens = try lexer.tokenize()
-            var parser = Parser(tokens, source: source, stackGuard: stack)
+            var parser = Parser(tokens, isTypeScript: isTS, source: source, stackGuard: stack)
             let stmts = try parser.parseProgram()
             let compiler = JSCompiler(stackGuard: stack)
             return try compiler.compileProgram(stmts, moduleName: moduleName)
@@ -103,12 +108,14 @@ public final class JSCompiler {
     public static func compileEval(
         _ source: String,
         moduleName: String = "<eval>",
-        context: EvalCompileContext = EvalCompileContext()
+        context: EvalCompileContext = EvalCompileContext(),
+        language: SourceLanguage = .javaScript
     ) throws -> BytecodeModule {
         try CompileStack.run { stack in
-            var lexer = Lexer(source)
+            let isTS = language == .typeScript
+            var lexer = Lexer(source, isTypeScript: isTS)
             let tokens = try lexer.tokenize()
-            var parser = Parser(tokens, source: source, stackGuard: stack)
+            var parser = Parser(tokens, isTypeScript: isTS, source: source, stackGuard: stack)
             let parseCtx = EvalParseContext(
                 isStrict: context.isStrictCaller,
                 allowSuperProp: context.allowSuperProp,
