@@ -32,7 +32,7 @@ Options:
   -h, --help             Show this help message
 """
 
-private func writeStderr(_ message: String) {
+func writeStderr(_ message: String) {
     FileHandle.standardError.write(Data(message.utf8))
 }
 
@@ -41,7 +41,7 @@ private func fail(_ message: String) -> Never {
     exit(1)
 }
 
-private struct CLIOptions {
+struct CLIOptions {
     var aot = false
     var languageOverride: SourceLanguage?
     var forceModule = false
@@ -53,7 +53,7 @@ private struct CLIOptions {
     var outputPath: String?
 }
 
-private func makeVM(options: CLIOptions) throws -> JSVM {
+func makeVM(options: CLIOptions) throws -> JSVM {
     let vm = JSVM(
         nurseryBytes: max(1, options.nurseryMB) * 1024 * 1024,
         oldSemiSpaceBytes: max(2, options.oldMB) * 1024 * 1024
@@ -83,13 +83,13 @@ private func makeVM(options: CLIOptions) throws -> JSVM {
     return vm
 }
 
-private func parseLanguage(path: String?, override: SourceLanguage?) -> SourceLanguage {
+func parseLanguage(path: String?, override: SourceLanguage?) -> SourceLanguage {
     if let override { return override }
     if let path { return SourceLanguage.infer(fromPath: path) }
     return .javaScript
 }
 
-private func looksLikeESModule(path: String, source: String) -> Bool {
+func looksLikeESModule(path: String, source: String) -> Bool {
     let lower = path.lowercased()
     if lower.hasSuffix(".mjs") || lower.hasSuffix(".mts") { return true }
     for rawLine in source.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -106,7 +106,7 @@ private func looksLikeESModule(path: String, source: String) -> Bool {
     return false
 }
 
-private final class CLIModuleLoader {
+final class CLIModuleLoader {
     final class ModuleState {
         let path: String
         let cacheKey: String
@@ -137,7 +137,7 @@ private final class CLIModuleLoader {
         case namespace(cacheKey: String)
     }
 
-    private let options: CLIOptions
+    var options: CLIOptions
     private var states: [String: ModuleState] = [:]
     var keptAOTLibraries: [CompiledAOTLibrary] = []
 
@@ -565,66 +565,8 @@ private func runEmitC(inputPath: String, options: CLIOptions) throws {
 }
 
 private func runREPL(options: CLIOptions) throws {
-    let vm = try makeVM(options: options)
-    var tsMode = options.languageOverride == .typeScript
-    let interactive = isatty(STDIN_FILENO) != 0
-
-    if interactive {
-        let langLabel = tsMode ? "TypeScript" : "JavaScript"
-        print("Chamois REPL (\(langLabel) mode). Type .help for commands, .exit to quit.")
-    }
-
-    var lineNumber = 0
-    while true {
-        if interactive {
-            fputs(tsMode ? "ts> " : "> ", stdout)
-            fflush(stdout)
-        }
-        guard let line = readLine() else {
-            if interactive { print("") }
-            break
-        }
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { continue }
-
-        switch trimmed {
-        case ".exit", ".quit":
-            return
-        case ".help":
-            print("""
-            REPL commands:
-              .ts     Toggle TypeScript mode (currently \(tsMode ? "on" : "off"))
-              .gc     Run a full garbage collection cycle
-              .help   Show this help message
-              .exit   Exit the REPL
-            """)
-            continue
-        case ".ts":
-            tsMode.toggle()
-            print("TypeScript mode: \(tsMode ? "on" : "off")")
-            continue
-        case ".gc":
-            try vm.collectMajorGC()
-            print("GC complete.")
-            continue
-        default:
-            break
-        }
-
-        lineNumber += 1
-        do {
-            let result = try runSource(
-                line,
-                moduleName: "<repl:\(lineNumber)>",
-                language: tsMode ? .typeScript : .javaScript,
-                options: options,
-                vm: vm
-            )
-            print(vm.toDisplayString(result))
-        } catch {
-            writeStderr("\(error)\n")
-        }
-    }
+    let session = try REPLSession(options: options)
+    try session.run()
 }
 
 private enum Command {

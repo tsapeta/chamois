@@ -11988,4 +11988,32 @@ struct ChamoisTests {
         #expect(woken == .number(1))
         #expect(workerOutcome.withLock { $0 } == "ok:77")
     }
+
+    @Test("REPL inspection helpers: globalLexicalNames, getGlobalLexical, and inspectPromiseState")
+    func testREPLHostHelpers() throws {
+        let vm = JSVM()
+        _ = try vm.evaluate("const alpha = 42; let beta = 'hi'; var gamma = 99;")
+        let lexNames = vm.globalLexicalNames()
+        #expect(lexNames.contains("alpha"))
+        #expect(lexNames.contains("beta"))
+        #expect(!lexNames.contains("gamma"))
+        #expect(vm.getGlobalLexical("alpha") == .number(42))
+        #expect(vm.readString(vm.getGlobalLexical("beta") ?? .undefined) == "hi")
+        #expect(vm.getGlobalLexical("gamma") == nil)
+
+        let pPending = try vm.evaluate("new Promise(() => {})")
+        let pFulfilled = try vm.evaluate("Promise.resolve(123)")
+        let pRejected = try vm.evaluate("const r = Promise.reject('err'); r.catch(() => {}); r;")
+        let nonPromise = try vm.evaluate("({ a: 1 })")
+
+        let sPending = try #require(vm.inspectPromiseState(pPending))
+        #expect(sPending.state == 0)
+        let sFulfilled = try #require(vm.inspectPromiseState(pFulfilled))
+        #expect(sFulfilled.state == 1)
+        #expect(sFulfilled.value == .number(123))
+        let sRejected = try #require(vm.inspectPromiseState(pRejected))
+        #expect(sRejected.state == 2)
+        #expect(vm.readString(sRejected.value) == "err")
+        #expect(vm.inspectPromiseState(nonPromise) == nil)
+    }
 }

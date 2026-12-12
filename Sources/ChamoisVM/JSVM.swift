@@ -8094,6 +8094,55 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
+    /// Return the names of all initialized script-level `let`/`const`/`class` bindings in `globalLexEnv`.
+    public func globalLexicalNames() -> [String] {
+        withBoundary {
+            syncFromC()
+            guard !globalLexEnv.isNull else { return [] }
+            let obj = heap.rawPtr(globalLexEnv).load(as: ChObjectCell.self)
+            let shapeId = obj.header.extra
+            var names: [String] = []
+            for (atomId, _) in shapes.orderedEntries(of: shapeId) {
+                if atomTable.isSpecialPrefixAtom(atomId) || atomTable.isCompilerHelperAtom(atomId) { continue }
+                let val = getProperty(.object(globalLexEnv), atomId: atomId)
+                if !val.isEmpty {
+                    names.append(atomTable.name(for: atomId))
+                }
+            }
+            return names
+        }
+    }
+
+    /// Read an initialized script-level `let`/`const`/`class` binding from `globalLexEnv`.
+    public func getGlobalLexical(_ name: String) -> JSValue? {
+        withBoundary {
+            syncFromC()
+            guard !globalLexEnv.isNull else { return nil }
+            let atomId = internAtom(name)
+            let obj = heap.rawPtr(globalLexEnv).load(as: ChObjectCell.self)
+            guard shapes.lookupSlot(shapeId: obj.header.extra, atomId: atomId) != nil else { return nil }
+            let val = getProperty(.object(globalLexEnv), atomId: atomId)
+            return val.isEmpty ? nil : val
+        }
+    }
+
+    /// Inspect a `Promise`'s internal state (`0` = pending, `1` = fulfilled, `2` = rejected) and result value.
+    public func inspectPromiseState(_ val: JSValue) -> (state: Int, value: JSValue)? {
+        withBoundary {
+            syncFromC()
+            guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
+            let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+            guard UInt32(hdr.kind) == CH_CELL_OBJECT else { return nil }
+            let stateAtom = internAtom(JSVM.promiseStateAtomName)
+            guard shapes.lookupSlot(shapeId: hdr.extra, atomId: stateAtom) != nil else { return nil }
+            let stateVal = getProperty(val, atomId: stateAtom)
+            guard let stateNum = stateVal.asNumber else { return nil }
+            let resultAtom = internAtom(JSVM.promiseResultAtomName)
+            let resultVal = getProperty(val, atomId: resultAtom)
+            return (Int(stateNum), resultVal)
+        }
+    }
+
     func recordGlobalLexPIC(ic: UnsafeMutablePointer<ChPic4>, atomId: UInt32) {
         guard !globalLexEnv.isNull else { return }
         let obj = heap.rawPtr(globalLexEnv).load(as: ChObjectCell.self)

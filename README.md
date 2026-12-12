@@ -37,7 +37,7 @@ swift run -c release chamois run --module app.ts
 swift run -c release chamois compile app.ts -o app.chbc
 swift run -c release chamois app.chbc
 
-# Inspect generated C11 AOT code or start an interactive REPL
+# Inspect generated C11 AOT code or start the interactive REPL (history, Tab completion, multi-line, top-level await, .aot, .c)
 swift run -c release chamois emit-c script.ts
 swift run -c release chamois repl --ts
 ```
