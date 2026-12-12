@@ -71,15 +71,18 @@ func runAppSeamSuite() throws {
     print("| :---------------------------------------------------------- | ------------------: |")
 
     let msgCount = 1000
-    let messages: [TimelineMessage] = (0..<msgCount).map { i in
-        TimelineMessage(
+    var messages: [TimelineMessage] = []
+    messages.reserveCapacity(msgCount)
+    for i in 0..<msgCount {
+        let pinnedVal: Int32 = (i % 50 == 0) ? 1 : 0
+        messages.append(TimelineMessage(
             id: Int32(i),
             authorId: Int32(i & 31),
             likes: Int32((i * 7) & 63),
             replies: Int32((i * 3) & 15),
-            pinned: (i % 50 == 0) ? 1 : 0,
+            pinned: pinnedVal,
             text: "Message #\(i) in #engineering: shipping zero-copy Swift-to-JS bridge with C11 AOT!"
-        )
+        ))
     }
     let expectedScore: Double = messages.reduce(0.0) { acc, m in
         acc + Double(m.likes * 3 + m.replies * 5 + m.pinned * 100)
