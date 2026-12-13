@@ -7988,6 +7988,8 @@ static inline uint32_t ch_aot_ready_closure_fn(const ChVmState *vm, uint64_t tar
     return fnId;
 }
 
+static int32_t ch_aot_construct_closure(ChVmState *vm, ChCallFrame *fp, uint64_t target, uint64_t newTarget, const uint64_t *args, uint32_t argc, uint64_t *outRet);
+
 static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
     if (ch_is_closure(callee) && fp != NULL && vm->hasFuelLimit == 0 &&
         vm->hostCallDepth < vm->hostCallDepthMax && vm->aotDepth < CH_AOT_MAX_DEPTH) {
@@ -8082,6 +8084,29 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
                                 }
                             }
                         }
+                    } else if ((hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS || hdr.aux == CH_NATIVE_FAST_REFLECT_CONSTRUCT) &&
+                               fp != NULL && vm->hasFuelLimit == 0 && vm->gcStress == 0 &&
+                               vm->hostCallDepth < vm->hostCallDepthMax && argc >= 2u) {
+                        const int direct = (hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS);
+                        if (direct || ch_is_object(args[1])) {
+                            const uint64_t target = args[0];
+                            const uint64_t newTarget = direct ? args[1] : (argc >= 3u ? args[2] : target);
+                            if (direct) {
+                                const int32_t st = ch_aot_construct_closure(vm, fp, target, newTarget, argc > 2u ? &args[2] : NULL, argc - 2u, outRet);
+                                if (st != CH_DISPATCH_FALLBACK) return st;
+                            } else {
+                                uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+                                if (fp + 1 < vm->frameEnd && base < vm->regEnd) {
+                                    const size_t room = (size_t)(vm->regEnd - base);
+                                    const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
+                                    uint32_t n = 0;
+                                    if (ch_interp_list_elems(vm, args[1], base, cap, &n)) {
+                                        const int32_t st = ch_aot_construct_closure(vm, fp, target, newTarget, base, n, outRet);
+                                        if (st != CH_DISPATCH_FALLBACK) return st;
+                                    }
+                                }
+                            }
+                        }
                     } else if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, outRet)) {
                         return CH_DISPATCH_OK;
                     }
@@ -8101,74 +8126,101 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
     return vm->ops.callNative(vm, callee, thisVal, args, argc, outRet);
 }
 
-static int32_t chamois_aot_construct_c(ChVmState *vm, ChCallFrame *fp, uint64_t callee, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
-    if (fp != NULL && ch_is_closure(callee) && vm->hasFuelLimit == 0 && vm->gcStress == 0 &&
-        vm->aotDepth < CH_AOT_MAX_DEPTH && vm->hostCallDepth < vm->hostCallDepthMax) {
-        const uint32_t clOff = ch_as_ptr(callee);
-        if (clOff != 0) {
-            uint8_t *cage = vm->cageBase;
-            ChClosureCell cl;
-            memcpy(&cl, cage + clOff, sizeof(cl));
-            if ((cl.header.flags & CH_FLAG_NON_CTOR) == 0 && cl.env != 0 &&
-                (cl.header.extra & CH_UNMAT_FN_BIT) == 0 && cl.header.extra < vm->numFuncs) {
-                const uint32_t calleeFnId = cl.header.extra;
-                const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
-                if (cfm->pad1 == (uint16_t)vm->padFast && (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) == 0) {
-                    const uint32_t calleeRegs = cfm->numRegs;
-                    const uint32_t extra = argc > calleeRegs ? argc : 0u;
-                    ChCallFrame *nxt = fp + 1;
-                    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
-                    uint64_t *newRegs = base + extra;
-                    if (nxt < vm->frameEnd && newRegs + calleeRegs <= vm->regEnd) {
-                        const uint32_t cap = ch_ctor_inline_cap(cfm);
-                        const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
-                        const uint32_t objOff = vm->nurseryPtr;
-                        if (objOff + objSize <= vm->nurseryEnd) {
-                            vm->nurseryPtr = objOff + objSize;
-                            ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, cl.env };
-                            memcpy(cage + objOff, &oc, sizeof(oc));
-                            ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), cap);
-                            for (uint32_t i = 0; i < extra; i++) base[i] = args[i];
-                            const uint32_t copyCount = argc < calleeRegs ? argc : calleeRegs;
-                            for (uint32_t i = 0; i < copyCount; i++) newRegs[i] = args[i];
-                            ch_fill_undefined_regs(newRegs + copyCount, calleeRegs - copyCount);
-                            nxt->savedIp = NULL;
-                            nxt->savedRegs = NULL;
-                            nxt->savedIcs = NULL;
-                            nxt->savedFm = NULL;
-                            nxt->regs = newRegs;
-                            nxt->argPtr = extra != 0 ? base : (args != NULL ? args : newRegs);
-                            nxt->fnId = calleeFnId;
-                            nxt->closure = clOff;
-                            nxt->thisVal = CH_PTAG_OBJECT | (uint64_t)objOff;
-                            nxt->newTarget = callee;
-                            nxt->argc = (uint16_t)argc;
-                            nxt->dstReg = 0;
-                            nxt->tryDepth = 0;
-                            vm->fp = nxt;
-                            uint64_t ret = CH_ETAG_UNDEFINED;
-                            int32_t st;
-                            const ChAotFn aotFn = cfm->aotFn;
-                            if (aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH) {
-                                vm->aotDepth++;
-                                st = aotFn(vm, nxt, &ret);
-                                vm->aotDepth--;
-                            } else {
-                                vm->hostCallDepth++;
-                                st = chamois_dispatch_run(vm, nxt, &ret);
-                                vm->hostCallDepth--;
-                            }
-                            const uint64_t instVal = nxt->thisVal;
-                            vm->fp = fp;
-                            if (st != CH_DISPATCH_OK) return st;
-                            *outRet = (ch_is_object(ret) || ch_is_closure(ret)) ? ret : instVal;
-                            return CH_DISPATCH_OK;
-                        }
-                    }
-                }
-            }
-        }
+static int32_t ch_aot_construct_closure(ChVmState *vm, ChCallFrame *fp, uint64_t target, uint64_t newTarget, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
+    if (fp == NULL || !ch_is_closure(target) || !ch_is_closure(newTarget) ||
+        vm->hasFuelLimit != 0 || vm->gcStress != 0 || vm->hostCallDepth >= vm->hostCallDepthMax) {
+        return CH_DISPATCH_FALLBACK;
     }
+    const uint32_t clOff = ch_as_ptr(target);
+    const uint32_t ntOff = ch_as_ptr(newTarget);
+    if (clOff == 0 || ntOff == 0) return CH_DISPATCH_FALLBACK;
+    uint8_t *cage = vm->cageBase;
+    ChClosureCell cl, nt;
+    memcpy(&cl, cage + clOff, sizeof(cl));
+    memcpy(&nt, cage + ntOff, sizeof(nt));
+    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || (nt.header.flags & CH_FLAG_NON_CTOR) != 0) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    if ((cl.header.extra & CH_UNMAT_FN_BIT) != 0 || cl.header.extra >= vm->numFuncs) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t calleeFnId = cl.header.extra;
+    const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+    if (cfm->pad1 != (uint16_t)vm->padFast) return CH_DISPATCH_FALLBACK;
+    const int derived = (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0;
+    if (!derived && nt.env == 0) return CH_DISPATCH_FALLBACK;
+
+    const uint32_t calleeRegs = cfm->numRegs;
+    const uint32_t extra = argc > calleeRegs ? argc : 0u;
+    ChCallFrame *nxt = fp + 1;
+    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+    uint64_t *newRegs = base + extra;
+    if (nxt >= vm->frameEnd || newRegs + calleeRegs > vm->regEnd) return CH_DISPATCH_FALLBACK;
+
+    uint64_t thisObj = CH_ETAG_UNDEFINED;
+    if (!derived) {
+        const uint32_t ntDenseId = ch_resolve_dense_fn_id(vm, nt.header.extra);
+        const uint32_t cap = ntDenseId != UINT32_MAX ? ch_ctor_inline_cap(&vm->funcs[ntDenseId]) : CH_CTOR_INLINE_DEFAULT;
+        const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
+        const uint32_t objOff = vm->nurseryPtr;
+        if (objOff + objSize > vm->nurseryEnd || objOff + objSize < objOff) return CH_DISPATCH_FALLBACK;
+        vm->nurseryPtr = objOff + objSize;
+        ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, nt.env };
+        memcpy(cage + objOff, &oc, sizeof(oc));
+        ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), cap);
+        thisObj = CH_PTAG_OBJECT | (uint64_t)objOff;
+    }
+
+    if (extra > 0 && args != base) {
+        for (uint32_t i = 0; i < extra; i++) base[i] = args[i];
+    }
+    const uint32_t copyCount = argc < calleeRegs ? argc : calleeRegs;
+    if (copyCount > 0 && args != newRegs) {
+        for (uint32_t i = 0; i < copyCount; i++) newRegs[i] = args[i];
+    }
+    ch_fill_undefined_regs(newRegs + copyCount, calleeRegs - copyCount);
+    nxt->savedIp = NULL;
+    nxt->savedRegs = NULL;
+    nxt->savedIcs = NULL;
+    nxt->savedFm = NULL;
+    nxt->regs = newRegs;
+    nxt->argPtr = extra != 0 ? base : newRegs;
+    nxt->fnId = calleeFnId;
+    nxt->closure = clOff;
+    nxt->thisVal = thisObj;
+    nxt->newTarget = newTarget;
+    nxt->argc = (uint16_t)argc;
+    nxt->dstReg = 0;
+    nxt->tryDepth = 0;
+    vm->fp = nxt;
+    vm->hostCallDepth++;
+    uint64_t ret = CH_ETAG_UNDEFINED;
+    int32_t st;
+    const ChAotFn aotFn = cfm->aotFn;
+    if (aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH) {
+        vm->aotDepth++;
+        st = aotFn(vm, nxt, &ret);
+        vm->aotDepth--;
+    } else {
+        st = chamois_dispatch_run(vm, nxt, &ret);
+    }
+    vm->hostCallDepth--;
+    const uint64_t instVal = nxt->thisVal;
+    vm->fp = fp;
+    if (st != CH_DISPATCH_OK) return st;
+    if (!ch_is_object(ret) && !ch_is_closure(ret)) {
+        if (__builtin_expect(!ch_is_object(instVal), 0)) {
+            return vm->ops.derivedCtorReturn(vm, ret);
+        }
+        ret = instVal;
+    }
+    *outRet = ret;
+    return CH_DISPATCH_OK;
+}
+
+static int32_t chamois_aot_construct_c(ChVmState *vm, ChCallFrame *fp, uint64_t callee, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
+    const int32_t st = ch_aot_construct_closure(vm, fp, callee, callee, args, argc, outRet);
+    if (st != CH_DISPATCH_FALLBACK) return st;
     return vm->ops.construct(vm, callee, args, argc, outRet);
 }
 

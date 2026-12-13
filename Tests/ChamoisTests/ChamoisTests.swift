@@ -13480,4 +13480,138 @@ struct ChamoisTests {
         _ = stressLib
         #expect(stressVm.readString(stressVal) == interpStr)
     }
+
+    @Test("Array for-in cache, closure own-props mega cache, megamorphic AOT GET_PROP, and AOT derived class super() match interpreter, UBSan, and GC stress")
+    func arrayForInClosureMegaAndDerivedCtorAOT() throws {
+        let script = #"""
+            var out = [];
+
+            // 1. Dense array for-in cache + holes + expando + prototype mutation + non-enumerable index
+            function keysOf(a) {
+                var ks = [];
+                for (var k in a) ks.push(k);
+                return ks.join(",");
+            }
+            var a1 = [10, 20, 30];
+            var a2 = [1.5, 2.5, 3.5]; // PACKED_DOUBLE
+            out.push(keysOf(a1), keysOf(a1), keysOf(a2), keysOf([]));
+            var holey = [1, 2, 3];
+            delete holey[1];
+            out.push(keysOf(holey));
+            var expArr = [7, 8];
+            expArr.extra = 99;
+            out.push(keysOf(expArr));
+            var nonEnum = [4, 5, 6];
+            Object.defineProperty(nonEnum, 1, { enumerable: false });
+            out.push(keysOf(nonEnum));
+            Array.prototype.__forInTest = 1;
+            out.push(keysOf(a1));
+            delete Array.prototype.__forInTest;
+            out.push(keysOf(a1));
+
+            // 2. Megamorphic GET_PROP & CALL_METHOD across 8 subclasses + getter on one subclass
+            class Base {
+                constructor(x) { this.x = x; }
+                tag() { return "B:" + this.x; }
+            }
+            class S1 extends Base { constructor(x) { super(x); this.p1 = 1; } tag() { return "S1:" + this.x; } }
+            class S2 extends Base { constructor(x) { super(x); this.p2 = 2; } tag() { return "S2:" + this.x; } }
+            class S3 extends Base { constructor(x) { super(x); this.p3 = 3; } tag() { return "S3:" + this.x; } }
+            class S4 extends Base { constructor(x) { super(x); this.p4 = 4; } tag() { return "S4:" + this.x; } }
+            class S5 extends Base { constructor(x) { super(x); this.p5 = 5; } tag() { return "S5:" + this.x; } }
+            class S6 extends Base { constructor(x) { super(x); this.p6 = 6; } tag() { return "S6:" + this.x; } }
+            class S7 extends Base {
+                constructor(x) { super(x); this.p7 = 7; }
+                get extra() { return this.x * 10; }
+                tag() { return "S7:" + this.x; }
+            }
+            var objs = [new S1(1), new S2(2), new S3(3), new S4(4), new S5(5), new S6(6), new S7(7), { x: 8, tag() { return "O:8"; } }];
+            var xSum = 0;
+            var tags = [];
+            for (var r = 0; r < 3; r++) {
+                for (var i = 0; i < objs.length; i++) {
+                    xSum += objs[i].x;
+                    if (r === 2) tags.push(objs[i].tag());
+                }
+            }
+            out.push(xSum, tags.join(","), objs[6].extra);
+
+            // 3. Closure own properties megamorphic cache (6 constructors with distinct prop shapes) + mutation/delete
+            function makeCtor(n) {
+                function F() {}
+                F["k" + n] = n;
+                F.scale = function(v) { return v * n; };
+                return F;
+            }
+            var ctors = [makeCtor(1), makeCtor(2), makeCtor(3), makeCtor(4), makeCtor(5), makeCtor(6)];
+            var cSum = 0;
+            for (var r = 0; r < 3; r++) {
+                for (var i = 0; i < ctors.length; i++) {
+                    cSum += ctors[i].scale(2);
+                }
+            }
+            Object.defineProperty(ctors[2], "scale", { get() { return function(v) { return v + 100; }; } });
+            out.push(cSum, ctors[2].scale(5));
+
+            // 4. Derived constructor edge cases: Reflect.construct, object return override, primitive return TypeError, missing super ReferenceError
+            class Deep extends S7 {
+                constructor(x, y) {
+                    super(x);
+                    this.y = y;
+                }
+            }
+            var d = new Deep(3, 4);
+            var rd = Reflect.construct(Deep, [5, 6], Deep);
+            out.push(d instanceof Deep, d instanceof Base, d.x + d.y + d.p7, rd.x + rd.y);
+
+            class OverrideDerived extends Base {
+                constructor(flag) {
+                    super(1);
+                    if (flag) return { overridden: 42 };
+                    return undefined;
+                }
+            }
+            out.push((new OverrideDerived(true)).overridden, (new OverrideDerived(false)).x);
+
+            class BadPrimDerived extends Base {
+                constructor() { super(1); return 99; }
+            }
+            class NoSuperDerived extends Base {
+                constructor() {}
+            }
+            var err1 = "", err2 = "";
+            try { new BadPrimDerived(); } catch (e) { err1 = e.name; }
+            try { new NoSuperDerived(); } catch (e) { err2 = e.name; }
+            out.push(err1, err2);
+
+            // 5. AOT integer mod fast path & IEEE-754 edge cases (-0.0, negatives, fractions, 0, NaN)
+            function modCase(a, b) { return a % b; }
+            out.push(
+                modCase(1000007, 10000),
+                Object.is(modCase(-0, 5), -0),
+                modCase(-7, 3),
+                modCase(5.5, 2),
+                Number.isNaN(modCase(5, 0)),
+                Number.isNaN(modCase(Infinity, 2))
+            );
+
+            out.join("|")
+            """#
+
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script, moduleName: "mega_forin_derived_interp")
+        let interpStr = try #require(interpVm.readString(interpVal))
+        #expect(interpStr == "0,1,2|0,1,2|0,1,2||0,2|0,1,extra|0,2|0,1,2,__forInTest|0,1,2|108|S1:1,S2:2,S3:3,S4:4,S5:5,S6:6,S7:7,O:8|70|126|105|true|true|14|11|42|1|TypeError|ReferenceError|7|true|-1|1.5|true|true")
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "mega_forin_derived_aot", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == interpStr)
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "mega_forin_derived_stress", ubsan: true)
+        _ = stressLib
+        #expect(stressVm.readString(stressVal) == interpStr)
+    }
 }

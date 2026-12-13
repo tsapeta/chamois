@@ -5047,16 +5047,50 @@ public final class JSVM: GCRootVisitor {
     func recordForInCache(target: JSValue, keys: JSValue, fromProto: Bool) {
         guard !fromProto, target.isObject, keys.isObject, let ptr = target.asPtr, !ptr.isNull,
               let keysPtr = keys.asPtr, !keysPtr.isNull else { return }
-        let obj = heap.rawPtr(ptr).load(as: ChObjectCell.self)
-        guard UInt32(obj.header.kind) == CH_CELL_OBJECT,
-              (obj.header.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
-              !isAnyRealmGlobalObject(ptr) else { return }
+        let targetRaw = heap.rawPtr(ptr)
+        let hdr = targetRaw.load(as: ChCellHeader.self)
+        let keyShape: UInt32
+        let firstProto: UInt32
+        if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            guard (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
+                  (hdr.extra & CH_FOR_IN_ARRAY_LEN_BIT) == 0,
+                  !isAnyRealmGlobalObject(ptr) else { return }
+            let obj = targetRaw.load(as: ChObjectCell.self)
+            keyShape = obj.header.extra
+            firstProto = obj.proto
+        } else if UInt32(hdr.kind) == CH_CELL_ARRAY {
+            guard (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 else { return }
+            let ac = targetRaw.load(as: ChArrayCell.self)
+            let len = ac.header.extra
+            guard len <= CH_FOR_IN_ARRAY_MAX_LEN else { return }
+            if len > 0 {
+                guard ac.storage != 0 else { return }
+                let stRaw = heap.rawPtr(HeapPtr32(unchecked: ac.storage))
+                if UInt32(ac.header.aux) == CH_ELEM_PACKED_DOUBLE {
+                    let da = stRaw.load(as: ChDoubleArrayCell.self)
+                    guard da.len >= len else { return }
+                } else if UInt32(ac.header.aux) == CH_ELEM_PACKED_SV {
+                    let sa = stRaw.load(as: ChSmallValueArrayCell.self)
+                    guard sa.len >= len else { return }
+                    let slots = stRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                    for i in 0..<Int(len) {
+                        if slots[i] == CH_SV_EMPTY { return }
+                    }
+                } else {
+                    return
+                }
+            }
+            keyShape = CH_FOR_IN_ARRAY_LEN_BIT | len
+            firstProto = ac.proto
+        } else {
+            return
+        }
         var entry = ChForInCacheEntry()
-        entry.shape = obj.header.extra
+        entry.shape = keyShape
         entry.keys = keysPtr.raw
         var protos: [UInt32] = []
         var protoShapes: [UInt32] = []
-        var cur = obj.proto
+        var cur = firstProto
         while cur != 0 {
             guard protos.count < Int(CH_FOR_IN_MAX_DEPTH) else { return }
             let p = heap.rawPtr(HeapPtr32(unchecked: cur)).load(as: ChObjectCell.self)
@@ -5078,7 +5112,7 @@ public final class JSVM: GCRootVisitor {
         withUnsafeMutableBytes(of: &entry.protoShapes) { raw in
             for (i, s) in protoShapes.enumerated() { raw.storeBytes(of: s, toByteOffset: i * 4, as: UInt32.self) }
         }
-        let idx = Int(((entry.shape &* 31) ^ (obj.proto >> 3)) & (CH_FOR_IN_CACHE_SIZE - 1))
+        let idx = Int(((entry.shape &* 31) ^ (firstProto >> 3)) & (CH_FOR_IN_CACHE_SIZE - 1))
         withUnsafeMutablePointer(to: &statePtr.pointee.forInCache) { tuplePtr in
             tuplePtr.withMemoryRebound(to: ChForInCacheEntry.self, capacity: Int(CH_FOR_IN_CACHE_SIZE)) { buf in
                 buf[idx] = entry
@@ -5645,8 +5679,21 @@ public final class JSVM: GCRootVisitor {
                 let pRaw = heap.rawPtr(pPtr)
                 let pHdr = pRaw.load(as: ChCellHeader.self)
                 if shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId) != nil {
-                    if let ic, JSVM.closurePICAllowed(propName) {
-                        recordClosurePIC(ic: ic, holder: pPtr, atomId: atomId, kind: CH_PIC_FN_OWN_INLINE)
+                    if JSVM.closurePICAllowed(propName) {
+                        if let ic {
+                            recordClosurePIC(ic: ic, holder: pPtr, atomId: atomId, kind: CH_PIC_FN_OWN_INLINE)
+                        }
+                        if let (pShape, slot) = protoDataSlot(holder: pPtr, atomId: atomId) {
+                            let isInline = slot < UInt32(pHdr.aux)
+                            recordMegaGet(
+                                shapeId: pShape | CH_MEGA_NFN_PROPS_BIT,
+                                atomId: atomId,
+                                kind: isInline ? CH_PIC_OWN_INLINE : CH_PIC_OWN_OVERFLOW,
+                                slot: isInline ? slot : (slot - UInt32(pHdr.aux)),
+                                aux: 0,
+                                holderShape: 0
+                            )
+                        }
                     }
                     return try lookupProtoProperty(receiver: objVal, proto: pPtr, atomId: atomId, receiverShape: nil, ic: nil)
                 }

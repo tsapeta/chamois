@@ -779,14 +779,16 @@ public enum AOTEmitter {
                     exprFast = "fmod(ch_u64_to_f64(r\(b)), ch_u64_to_f64(r\(c)))"
                     exprSlow = "fmod(_l, _r)"
                 }
-                let boxFn = isMod ? "ch_f64_to_u64" : "ch_box_arith_result"
+                let fastStmt = isMod
+                    ? "ch_aot_mod_num(r\(b), r\(c))"
+                    : "ch_box_arith_result(\(exprFast))"
                 if kn.contains(b) && kn.contains(c) {
-                    out += "    r\(a) = \(boxFn)(\(exprFast));\n"
+                    out += "    r\(a) = \(fastStmt);\n"
                 } else {
                     let numCond = kn.contains(b) ? "ch_is_number(r\(c))" : (kn.contains(c) ? "ch_is_number(r\(b))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
                     let biCond = kn.contains(b) ? "ch_may_be_bigint(r\(c))" : (kn.contains(c) ? "ch_may_be_bigint(r\(b))" : "ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c))")
                     out += "    if (__builtin_expect(\(numCond), 1)) {\n"
-                    out += "        r\(a) = \(boxFn)(\(exprFast));\n"
+                    out += "        r\(a) = \(fastStmt);\n"
                     out += "    } else if (__builtin_expect(\(biCond), 0)) {\n"
                     emitSpillMask(spillMask)
                     out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
@@ -1030,7 +1032,7 @@ public enum AOTEmitter {
                 out += "    {\n"
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        uint32_t _accFn = 0;\n"
-                out += "        int _hit = ch_aot_get_prop(vm, cage, vm->picEpoch, r\(b), &ics[\(icIdx)], &_out, &_accFn);\n"
+                out += "        int _hit = ch_aot_get_prop_mega(vm, fp, cage, vm->picEpoch, r\(b), \(atomId)u, &ics[\(icIdx)], &_out, &_accFn);\n"
                 out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
                 emitSpillMask(spillMask, "            ")
                 out += "            int32_t _st = (_hit == 3)\n"
@@ -1864,7 +1866,7 @@ public enum AOTEmitter {
             out += "        uint64_t _thisVal = r\(calleeReg);\n"
             out += "        uint64_t _callee = CH_ETAG_UNDEFINED;\n"
             out += "        uint32_t _accFn = 0;\n"
-            out += "        int _hit = ch_aot_get_method(vm, cage, vm->picEpoch, _thisVal, &ics[\(ic)], &_callee, &_accFn);\n"
+            out += "        int _hit = ch_aot_get_method_mega(vm, fp, cage, vm->picEpoch, _thisVal, \(atomId)u, &ics[\(ic)], &_callee, &_accFn);\n"
             out += "        if (__builtin_expect(_hit != 1, 0)) {\n"
             out += spillCode(mask: spillMask, useScalarRegs: useScalarRegs, indent: "            ")
             out += "            int32_t _st0 = (_hit == 3)\n"
