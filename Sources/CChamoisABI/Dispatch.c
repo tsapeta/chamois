@@ -797,15 +797,16 @@ static inline int ch_interp_same_value_zero(const uint8_t *cage, uint64_t v, uin
     return v == search;
 }
 
-/* Object.defineProperty(o, key, desc) (CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY) when it adds a new
- * data property, as the Swift path did before for the same shapes (see JSVM.noteDefineProperty):
- * `o` is a plain extensible object (not a global object) whose shape has a byValDefine entry for
- * the string key, and `desc` is an object with a dataDescShapes shape and the clean
- * Object.prototype as its prototype. Its `enumerable`, `configurable`, and `writable` fields are
- * true or false (a missing field is false), and they must give the attributes of the entry. The
- * value comes from desc's slot as is (undefined when desc has no `value`). Returns 1 with *out = o,
- * else 0 (nothing changed). No allocation. */
-static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, uint32_t argc, uint64_t *out) {
+/* Object.defineProperty / Reflect.defineProperty (CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY,
+ * CH_NATIVE_FAST_REFLECT_DEFINE_PROPERTY) when adding a new data property, as the Swift path did
+ * before for the same shapes (see JSVM.noteDefineProperty):
+ * `o` is a plain extensible object (not a global object) whose shape has a byValDefine or
+ * longDefineCache entry for the string key, and `desc` is an object with a dataDescShapes shape
+ * and the clean Object.prototype as its prototype. Its `enumerable`, `configurable`, and
+ * `writable` fields are true or false (a missing field is false), and they must give the
+ * attributes of the entry. The value comes from desc's slot as is (undefined when desc has no
+ * `value`). Returns 1 with *out = (isReflect ? true : o), else 0 (nothing changed). No allocation. */
+static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, uint32_t argc, uint64_t *out, int isReflect) {
     if (argc < 3 || !ch_is_object(args[0]) || !ch_is_string(args[1]) || !ch_is_object(args[2]) ||
         vm->byValDefine == NULL || vm->objectProto == 0) {
         return 0;
@@ -856,18 +857,250 @@ static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, u
     /* A read-only property on an old-generation object can be on the prototype chain of an
      * add-property cache entry (CH_PIC_ADD_INLINE_PROTO): Swift defines it and changes picEpoch. */
     if ((attrs & CH_PROP_WRITABLE) == 0 && (hdr.flags & CH_FLAG_OLD_GEN) != 0) return 0;
+    uint32_t targetSlot = 0;
+    uint32_t targetShape = 0;
     uint64_t lo, hi;
     uint32_t len, cIdx;
-    if (!ch_byval_pack_key(cage, args[1], &lo, &hi, &len, &cIdx, hdr.extra)) return 0;
-    const ChByValEntry *e = ch_byval_find(vm->byValDefine, cIdx, hdr.extra, lo, hi, len, vm->picEpoch);
-    if (e == NULL || (e->kindEpoch & 0xffu) != CH_PIC_ADD_INLINE || e->slot >= hdr.aux || e->pad != attrs) {
-        return 0;
+    if (ch_byval_pack_key(cage, args[1], &lo, &hi, &len, &cIdx, hdr.extra)) {
+        const ChByValEntry *e = ch_byval_find(vm->byValDefine, cIdx, hdr.extra, lo, hi, len, vm->picEpoch);
+        if (e == NULL || (e->kindEpoch & 0xffu) != CH_PIC_ADD_INLINE || e->slot >= hdr.aux || e->pad != attrs) {
+            return 0;
+        }
+        targetSlot = e->slot;
+        targetShape = e->aux;
+    } else {
+        const uint32_t kOff = ch_as_ptr(args[1]);
+        if (kOff == 0) return 0;
+        ChCellHeader kh;
+        memcpy(&kh, cage + kOff, sizeof(kh));
+        const uint32_t kLen = kh.extra;
+        if (kLen == 0 || kLen > CH_LONG_DEFINE_MAX_LEN) return 0;
+        const uint8_t *kBytes = NULL;
+        if (kh.kind == CH_CELL_STRING_INLINE) {
+            kBytes = cage + kOff + sizeof(ChStringInlineCell);
+        } else if (kh.kind == CH_CELL_STRING_EXT) {
+            ChStringExternalCell ext;
+            memcpy(&ext, cage + kOff, sizeof(ext));
+            kBytes = ext.ptr;
+        } else {
+            return 0;
+        }
+        if (kBytes == NULL) return 0;
+        const uint32_t lIdx = ch_long_define_hash(hdr.extra, kBytes, kLen);
+        const ChLongDefineEntry *le = &vm->longDefineCache[lIdx];
+        if (le->keyLen != kLen || le->shapeId != hdr.extra || le->attrs != attrs ||
+            le->epoch != vm->picEpoch || le->slot >= hdr.aux ||
+            memcmp(le->key, kBytes, kLen) != 0) {
+            return 0;
+        }
+        targetSlot = le->slot;
+        targetShape = le->toShape;
     }
-    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &valueSv, 4);
-    hdr.extra = e->aux;
+    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)targetSlot * 4u, &valueSv, 4);
+    hdr.extra = targetShape;
     memcpy(cage + off, &hdr, sizeof(hdr));
     ch_check_write_barrier(vm, off, valueSv);
-    *out = args[0];
+    *out = isReflect ? CH_ETAG_TRUE : args[0];
+    return 1;
+}
+
+static inline int ch_parse_ascii_digits(const uint8_t *p, uint32_t len, uint32_t idx, uint32_t count, int64_t *outVal) {
+    if (idx + count > len) return 0;
+    int64_t v = 0;
+    for (uint32_t k = 0; k < count; k++) {
+        uint8_t b = p[idx + k];
+        if (b < '0' || b > '9') return 0;
+        v = v * 10 + (int64_t)(b - '0');
+    }
+    *outVal = v;
+    return 1;
+}
+
+static inline int64_t ch_days_from_civil(int64_t y0, int64_t m0, int64_t d) {
+    int64_t y = y0 - (m0 <= 2 ? 1 : 0);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m0 + (m0 > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/* Fast ISO-8601 UTC / explicit-timezone parser matching BuiltinsExtra.parseISODateCString.
+ * Returns 1 with *outMs set for valid UTC/offset ISO strings, else 0 (take Swift fallback). */
+static int ch_interp_date_parse_iso(const uint8_t *cage, uint64_t arg0, uint64_t *out) {
+    if (!ch_is_string(arg0)) return 0;
+    uint32_t off = ch_as_ptr(arg0);
+    if (off == 0) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if ((hdr.flags & CH_FLAG_ASCII) == 0) return 0;
+    const uint8_t *p = NULL;
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        p = cage + off + sizeof(ChStringInlineCell);
+    } else if (hdr.kind == CH_CELL_STRING_EXT) {
+        ChStringExternalCell ext;
+        memcpy(&ext, cage + off, sizeof(ext));
+        p = ext.ptr;
+    } else {
+        return 0;
+    }
+    if (p == NULL) return 0;
+    uint32_t len = hdr.extra;
+    while (len > 0 && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) { p++; len--; }
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\n' || p[len - 1] == '\r')) { len--; }
+    if (len < 4u) return 0;
+    uint32_t idx = 0;
+    int64_t year = 0;
+    if (p[0] == '+' || p[0] == '-') {
+        int neg = (p[0] == '-');
+        int64_t y6 = 0;
+        if (!ch_parse_ascii_digits(p, len, 1u, 6u, &y6)) return 0;
+        if (neg && y6 == 0) return 0;
+        year = neg ? -y6 : y6;
+        idx = 7u;
+    } else {
+        if (!ch_parse_ascii_digits(p, len, 0u, 4u, &year)) return 0;
+        idx = 4u;
+    }
+    int64_t month = 1;
+    int64_t day = 1;
+    if (idx < len && p[idx] == '-') {
+        if (!ch_parse_ascii_digits(p, len, idx + 1u, 2u, &month) || month < 1 || month > 12) return 0;
+        idx += 3u;
+        if (idx < len && p[idx] == '-') {
+            if (!ch_parse_ascii_digits(p, len, idx + 1u, 2u, &day) || day < 1 || day > 31) return 0;
+            idx += 3u;
+        }
+    }
+    if (idx == len) {
+        double ms = (double)ch_days_from_civil(year, month, day) * 86400000.0;
+        if (!isfinite(ms) || fabs(ms) > 8.64e15) {
+            *out = CH_CANONICAL_NAN_BITS;
+        } else {
+            double tr = trunc(ms);
+            *out = ch_f64_to_u64(tr == 0.0 ? 0.0 : tr);
+        }
+        return 1;
+    }
+    if (p[idx] != 'T' && p[idx] != 't') return 0;
+    idx += 1u;
+    int64_t hh = 0, mm = 0;
+    if (!ch_parse_ascii_digits(p, len, idx, 2u, &hh) || idx + 2u >= len || p[idx + 2u] != ':' ||
+        !ch_parse_ascii_digits(p, len, idx + 3u, 2u, &mm) || hh > 24 || mm > 59) {
+        return 0;
+    }
+    idx += 5u;
+    int64_t ss = 0, msPart = 0;
+    if (idx < len && p[idx] == ':') {
+        if (!ch_parse_ascii_digits(p, len, idx + 1u, 2u, &ss) || ss > 59) return 0;
+        idx += 3u;
+        if (idx < len && p[idx] == '.') {
+            idx += 1u;
+            int64_t frac = 0;
+            uint32_t digits = 0;
+            while (idx < len && p[idx] >= '0' && p[idx] <= '9') {
+                if (digits < 3u) {
+                    frac = frac * 10 + (int64_t)(p[idx] - '0');
+                    digits++;
+                }
+                idx++;
+            }
+            if (digits == 0) return 0;
+            while (digits < 3u) { frac *= 10; digits++; }
+            msPart = frac;
+        }
+    }
+    if (hh == 24 && (mm != 0 || ss != 0 || msPart != 0)) return 0;
+    if (idx >= len) return 0; /* Local time without timezone: let Swift resolve local TZ */
+    int64_t tzOffsetMs = 0;
+    if (p[idx] == 'Z' || p[idx] == 'z') {
+        idx += 1u;
+    } else if (p[idx] == '+' || p[idx] == '-') {
+        int64_t sign = (p[idx] == '-') ? -1 : 1;
+        idx += 1u;
+        int64_t tzh = 0, tzm = 0;
+        if (!ch_parse_ascii_digits(p, len, idx, 2u, &tzh) || tzh > 23) return 0;
+        idx += 2u;
+        if (idx < len && p[idx] == ':') idx += 1u;
+        if (!ch_parse_ascii_digits(p, len, idx, 2u, &tzm) || tzm > 59) return 0;
+        idx += 2u;
+        tzOffsetMs = sign * (tzh * 60 + tzm) * 60000;
+    } else {
+        return 0;
+    }
+    if (idx != len) return 0;
+    int64_t days = ch_days_from_civil(year, month, day);
+    double utcMs = (double)days * 86400000.0 + (double)((hh * 3600 + mm * 60 + ss) * 1000 + msPart - tzOffsetMs);
+    if (!isfinite(utcMs) || fabs(utcMs) > 8.64e15) {
+        *out = CH_CANONICAL_NAN_BITS;
+    } else {
+        double tr = trunc(utcMs);
+        *out = ch_f64_to_u64(tr == 0.0 ? 0.0 : tr);
+    }
+    return 1;
+}
+
+/* Fast BigInt(str) for ASCII decimal strings fitting in <= 18 decimal digits (1 uint64_t limb). */
+static int ch_interp_bigint_from_str(ChVmState *vm, uint64_t arg0, uint64_t *out) {
+    if (vm->gcStress != 0 || !ch_is_string(arg0)) return 0;
+    uint32_t off = ch_as_ptr(arg0);
+    if (off == 0) return 0;
+    uint8_t *cage = vm->cageBase;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if ((hdr.flags & CH_FLAG_ASCII) == 0) return 0;
+    const uint8_t *p = NULL;
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        p = cage + off + sizeof(ChStringInlineCell);
+    } else if (hdr.kind == CH_CELL_STRING_EXT) {
+        ChStringExternalCell ext;
+        memcpy(&ext, cage + off, sizeof(ext));
+        p = ext.ptr;
+    } else {
+        return 0;
+    }
+    if (p == NULL) return 0;
+    uint32_t len = hdr.extra;
+    while (len > 0 && (*p == ' ' || (*p >= 0x09 && *p <= 0x0D))) { p++; len--; }
+    while (len > 0 && (p[len - 1] == ' ' || (p[len - 1] >= 0x09 && p[len - 1] <= 0x0D))) { len--; }
+    int neg = 0;
+    uint64_t mag = 0;
+    if (len > 0) {
+        uint32_t idx = 0;
+        if (p[0] == '-' || p[0] == '+') {
+            neg = (p[0] == '-');
+            idx = 1u;
+            if (idx >= len) return 0;
+        }
+        if (p[idx] < '0' || p[idx] > '9') return 0;
+        /* Skip leading zeros; reject hex/bin/oct prefixes so Swift parses them. */
+        if (p[idx] == '0' && idx + 1u < len && (p[idx + 1u] < '0' || p[idx + 1u] > '9')) {
+            return 0;
+        }
+        while (idx < len && p[idx] == '0') idx++;
+        uint32_t sigDigits = len - idx;
+        if (sigDigits > 18u) return 0;
+        for (; idx < len; idx++) {
+            uint8_t b = p[idx];
+            if (b < '0' || b > '9') return 0;
+            mag = mag * 10u + (uint64_t)(b - '0');
+        }
+    }
+    uint32_t limbs = (mag == 0) ? 0u : 1u;
+    uint32_t totalBytes = (uint32_t)(sizeof(ChBigIntCell) + (size_t)limbs * sizeof(uint64_t));
+    uint32_t ptr = vm->nurseryPtr;
+    if ((uint64_t)ptr + totalBytes > vm->nurseryEnd) return 0;
+    vm->nurseryPtr = ptr + totalBytes;
+    ChBigIntCell cell;
+    cell.header.kind = CH_CELL_BIGINT;
+    cell.header.flags = 0;
+    cell.header.aux = (neg && limbs > 0) ? 1u : 0u;
+    cell.header.extra = limbs;
+    memcpy(cage + ptr, &cell, sizeof(cell));
+    if (limbs > 0) {
+        memcpy(cage + ptr + sizeof(ChBigIntCell), &mag, sizeof(mag));
+    }
+    *out = CH_PTAG_CELL | (uint64_t)ptr;
     return 1;
 }
 
@@ -1481,7 +1714,27 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         return 1;
     }
     case CH_NATIVE_FAST_OBJECT_DEFINE_PROPERTY:
-        return ch_interp_define_data_property(vm, args, argc, out);
+        return ch_interp_define_data_property(vm, args, argc, out, 0);
+    case CH_NATIVE_FAST_REFLECT_DEFINE_PROPERTY:
+        return ch_interp_define_data_property(vm, args, argc, out, 1);
+    case CH_NATIVE_FAST_DATE_GET_TIME: {
+        if (!ch_is_object(thisVal) || vm->dateShapeId == 0) return 0;
+        const uint32_t off = ch_as_ptr(thisVal);
+        if (off == 0) return 0;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        if (hdr.kind != CH_CELL_OBJECT || hdr.extra != vm->dateShapeId || hdr.aux < 1u) return 0;
+        uint32_t sv = 0;
+        memcpy(&sv, cage + off + sizeof(ChObjectCell), 4);
+        uint64_t val = ch_unpack_sv(cage, sv);
+        if (!ch_is_number(val)) return 0;
+        *out = val;
+        return 1;
+    }
+    case CH_NATIVE_FAST_DATE_PARSE:
+        return argc >= 1u && ch_interp_date_parse_iso(cage, args[0], out);
+    case CH_NATIVE_FAST_BIGINT_CTOR:
+        return argc >= 1u && ch_interp_bigint_from_str(vm, args[0], out);
     case CH_NATIVE_FAST_SYMBOL_FOR: {
         if (argc < 1u || !ch_is_string(args[0])) return 0;
         uint64_t lo, hi;
@@ -7028,6 +7281,21 @@ int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, 
     if (__builtin_expect(vm->hostCallFastEnabled == 0 || vm->hasFuelLimit != 0, 0)) {
         return CH_DISPATCH_FALLBACK;
     }
+    if (ch_is_object(callee)) {
+        uint32_t off = ch_as_ptr(callee);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_NATIVE_FN &&
+                (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0 &&
+                hdr.aux != CH_NATIVE_FAST_NONE) {
+                if (ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, outRet)) {
+                    return CH_DISPATCH_OK;
+                }
+            }
+        }
+        return CH_DISPATCH_FALLBACK;
+    }
     if (__builtin_expect(!ch_is_closure(callee), 0)) {
         return CH_DISPATCH_FALLBACK;
     }
@@ -7043,34 +7311,37 @@ int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, 
         return CH_DISPATCH_FALLBACK;
     }
     const ChFuncMeta *fm = &vm->funcs[fnId];
-    uint32_t numRegs = fm->numRegs;
-    if (__builtin_expect(argc > numRegs, 0)) {
-        return CH_DISPATCH_FALLBACK;
-    }
+    const uint32_t numRegs = fm->numRegs;
+    const uint32_t extra = argc > numRegs ? argc : 0u;
 
     ChCallFrame *prevFp = vm->fp;
     ChCallFrame *frame;
-    uint64_t *regs;
+    uint64_t *base;
     if (prevFp != NULL) {
         frame = prevFp + 1;
-        regs = prevFp->regs + vm->funcs[prevFp->fnId].numRegs;
+        base = prevFp->regs + vm->funcs[prevFp->fnId].numRegs;
     } else {
         frame = vm->frames;
-        regs = vm->regStack;
+        base = vm->regStack;
     }
-    if (__builtin_expect(frame >= vm->frameEnd || regs + numRegs > vm->regEnd, 0)) {
+    if (__builtin_expect(frame >= vm->frameEnd || base + extra + numRegs > vm->regEnd, 0)) {
         return CH_DISPATCH_FALLBACK;
     }
 
-    for (uint32_t i = 0; i < argc; i++) {
+    uint64_t *regs = base + extra;
+    for (uint32_t i = 0; i < extra; i++) {
+        base[i] = args[i];
+    }
+    const uint32_t copy = argc < numRegs ? argc : numRegs;
+    for (uint32_t i = 0; i < copy; i++) {
         regs[i] = args[i];
     }
-    ch_fill_undefined_regs(regs + argc, numRegs - argc);
+    ch_fill_undefined_regs(regs + copy, numRegs - copy);
     frame->savedIp = NULL;
     frame->savedRegs = NULL;
     frame->savedIcs = NULL;
     frame->regs = regs;
-    frame->argPtr = regs;
+    frame->argPtr = extra != 0 ? base : regs;
     frame->fnId = fnId;
     frame->closure = clOff;
     frame->thisVal = thisVal;

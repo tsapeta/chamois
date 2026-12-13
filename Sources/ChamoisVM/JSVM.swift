@@ -401,6 +401,8 @@ public final class JSVM: GCRootVisitor {
     public var shadowRealmProto: HeapPtr32 = .null
     public var errorProto: HeapPtr32 = .null
     public var dateProto: HeapPtr32 = .null
+    var defaultDateCtor: JSValue = .undefined
+    var dateShapeId: UInt32 = 0
     public var regexpProto: HeapPtr32 = .null
     public var iteratorProto: HeapPtr32 = .null
     public var arrayIterProto: HeapPtr32 = .null
@@ -1315,6 +1317,9 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.arrayProto = arrayProto.raw
         statePtr.pointee.functionProto = functionProto.raw
         statePtr.pointee.stringProto = stringProto.raw
+        statePtr.pointee.dateProto = dateProto.raw
+        statePtr.pointee.dateShapeId = dateShapeId
+        statePtr.pointee.dateCtor = defaultDateCtor.raw
         statePtr.pointee.argsCalleeAccessor = argumentsCalleeAccessor.raw
         statePtr.pointee.argsValuesFn = arrayValuesFn.raw
         statePtr.pointee.arrayIterProto = arrayIterProto.raw
@@ -1642,7 +1647,7 @@ public final class JSVM: GCRootVisitor {
             withoutActuallyEscaping(visitValue) { escapingVisit in
                 var cb = escapingVisit
                 withUnsafeMutablePointer(to: &cb) { ctxPtr in
-                    visitHandles(pool, ctxPtr) { ctx, slotPtr in
+                    visitHandles(pool, ctxPtr, isMajor ? 1 : 0) { ctx, slotPtr in
                         guard let ctx, let slotPtr else { return }
                         let fn = ctx.assumingMemoryBound(to: ((inout JSValue) -> Void).self).pointee
                         var v = JSValue(raw: slotPtr.pointee)
@@ -1807,6 +1812,7 @@ public final class JSVM: GCRootVisitor {
         visitValue(&defaultSetValuesFn)
         visitValue(&defaultSetIterNextFn)
         visitValue(&defaultRegExpCtor)
+        visitValue(&defaultDateCtor)
         for key in regExpFlagsStrings.keys {
             if var v = regExpFlagsStrings[key] {
                 visitValue(&v)
@@ -8052,13 +8058,16 @@ public final class JSVM: GCRootVisitor {
         guard shapes.existingAdd(from: oldShape, atomId: atomId, inlineCap: hdr.aux, attrs: attrs) == newShape,
               let slot = shapes.lookupSlot(shapeId: newShape, atomId: atomId), slot < hdr.aux else { return }
         var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
-        guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, oldShape) != 0 else { return }
-        let ke = (statePtr.pointee.picEpoch << 8) | (CH_PIC_ADD_INLINE & 0xff)
-        var entry = ChByValEntry(
-            keyLo: lo, keyHi: hi, shapeId: oldShape, aux: newShape, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
-            pad: UInt32(attrs.rawValue)
-        )
-        ch_byval_store(byValDefineBuf, cIdx, &entry)
+        if ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, oldShape) != 0 {
+            let ke = (statePtr.pointee.picEpoch << 8) | (CH_PIC_ADD_INLINE & 0xff)
+            var entry = ChByValEntry(
+                keyLo: lo, keyHi: hi, shapeId: oldShape, aux: newShape, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
+                pad: UInt32(attrs.rawValue)
+            )
+            ch_byval_store(byValDefineBuf, cIdx, &entry)
+        } else {
+            ch_long_define_store(statePtr, oldShape, newShape, UInt32(slot), UInt32(attrs.rawValue), statePtr.pointee.picEpoch, key.raw)
+        }
 
         guard desc.isObject, let dp = desc.asPtr, !dp.isNull, descriptorFieldsFast(desc) != nil else { return }
         let dc = heap.rawPtr(dp).load(as: ChObjectCell.self)
@@ -10233,6 +10242,7 @@ public final class JSVM: GCRootVisitor {
             if (hdr0.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0 {
                 let fnId = unshareBoundFunctionId(tempRoot(at: mark).asPtr!)
                 setNativeFnCustomProto(fnId, tempRoot(at: protoIdx))
+                statePtr.pointee.hasUserNativeProto = 1
             }
         default:
             break

@@ -1095,14 +1095,27 @@ extension JSVM {
             let descIdx = vm.pushTempRoot(descArg)
             defer { vm.popTempRoots(to: mark) }
             let keyStr = try vm.toPropertyKey(keyArg)
+            let keyIdx = vm.pushTempRoot(keyArg)
+            let t0 = vm.tempRoot(at: mark)
+            let oldShape: UInt32? = t0.isObject ? t0.asPtr.map { vm.heap.rawPtr($0).load(as: ChCellHeader.self).extra } : nil
             let ok = try vm.definePropertyWithDescriptor(
                 target: vm.tempRoot(at: mark),
                 key: keyStr,
                 desc: vm.tempRoot(at: descIdx),
                 throwOnReject: false
             )
+            if ok, let oldShape {
+                vm.noteDefineProperty(
+                    target: vm.tempRoot(at: mark),
+                    key: vm.tempRoot(at: keyIdx),
+                    keyName: keyStr,
+                    oldShape: oldShape,
+                    desc: vm.tempRoot(at: descIdx)
+                )
+            }
             return .bool(ok)
         }, name: "defineProperty", length: 3), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(reflectObj, atomId: internAtom("defineProperty")), CH_NATIVE_FAST_REFLECT_DEFINE_PROPERTY)
 
         try defineBuiltin(reflectObj, name: "deleteProperty", value: try registerNativeFunction({ vm, _, args in
             let target = args.count > 0 ? args[0] : .undefined
@@ -2871,6 +2884,8 @@ extension JSVM {
         let dateProtoVal = JSValue.object(dateProto)
         let dateValAtom = internAtom(JSVM.dateValueAtomName)
         let (dateShapeId, datePrimSlot) = shapes.transitionAdd(from: shapes.rootShapeId, atomId: dateValAtom, inlineCap: ShapeTable.allInline, attrs: [.writable], unique: true)
+        self.dateShapeId = dateShapeId
+        self.statePtr.pointee.dateShapeId = dateShapeId
 
         @inline(__always)
         func timeClip(_ t: Double) -> Double {
@@ -3406,16 +3421,24 @@ extension JSVM {
             let s = try vm.toJSString(a0)
             return .number(parseJSDateString(s))
         }, name: "parse", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(dateCtor, atomId: internAtom("parse")), CH_NATIVE_FAST_DATE_PARSE)
+        self.defaultDateCtor = dateCtor
+        self.statePtr.pointee.dateCtor = dateCtor.raw
+        self.statePtr.pointee.dateProto = dateProto.raw
 
         try defineBuiltin(dateProtoVal, name: "constructor", value: dateCtor, attrs: .builtinMethod)
 
         // Getters (UTC & Local)
-        try defineBuiltin(dateProtoVal, name: "getTime", value: try registerNativeFunction({ vm, thisVal, _ in
+        let dateGetTimeFn = try registerNativeFunction({ vm, thisVal, _ in
             .number(try unwrapDateMs(vm, thisVal))
-        }, name: "getTime", length: 0), attrs: .builtinMethod)
-        try defineBuiltin(dateProtoVal, name: "valueOf", value: try registerNativeFunction({ vm, thisVal, _ in
+        }, name: "getTime", length: 0)
+        setNativeFastKind(dateGetTimeFn, CH_NATIVE_FAST_DATE_GET_TIME)
+        try defineBuiltin(dateProtoVal, name: "getTime", value: dateGetTimeFn, attrs: .builtinMethod)
+        let dateValueOfFn = try registerNativeFunction({ vm, thisVal, _ in
             .number(try unwrapDateMs(vm, thisVal))
-        }, name: "valueOf", length: 0), attrs: .builtinMethod)
+        }, name: "valueOf", length: 0)
+        setNativeFastKind(dateValueOfFn, CH_NATIVE_FAST_DATE_GET_TIME)
+        try defineBuiltin(dateProtoVal, name: "valueOf", value: dateValueOfFn, attrs: .builtinMethod)
 
         func addDateGetter(_ name: String, isUTC: Bool, extract: @escaping (Int64, Int64) -> Int64) throws {
             try defineBuiltin(dateProtoVal, name: name, value: try registerNativeFunction({ vm, thisVal, _ in

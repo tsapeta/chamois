@@ -352,6 +352,154 @@ TEST_P(JSITest, ChamoisHandlesInCheckedThreadModes) {
   }
 }
 
+TEST_P(JSITest, ChamoisFastPathParityAndGC) {
+  // 1. Date constructor, instanceOf, getTime, and Date.parse fast paths
+  Function dateCtor = rt.global().getPropertyAsFunction(rt, "Date");
+  Function dateGetTime =
+      dateCtor.getPropertyAsObject(rt, "prototype").getPropertyAsFunction(rt, "getTime");
+  Function dateParse = dateCtor.getPropertyAsFunction(rt, "parse");
+
+  Object d1 = dateCtor.callAsConstructor(rt, 1700000000123.0).getObject(rt);
+  EXPECT_TRUE(d1.instanceOf(rt, dateCtor));
+  EXPECT_EQ(dateGetTime.callWithThis(rt, d1).getNumber(), 1700000000123.0);
+
+  Object dNan = dateCtor.callAsConstructor(rt, 9e15).getObject(rt);
+  EXPECT_TRUE(dNan.instanceOf(rt, dateCtor));
+  EXPECT_TRUE(std::isnan(dateGetTime.callWithThis(rt, dNan).getNumber()));
+
+  Object plain(rt);
+  EXPECT_FALSE(plain.instanceOf(rt, dateCtor));
+
+  EXPECT_EQ(
+      dateParse.call(rt, String::createFromUtf8(rt, "2025-01-15T12:30:45.678Z")).getNumber(),
+      1736944245678.0);
+  EXPECT_EQ(
+      dateParse.call(rt, String::createFromUtf8(rt, "2025-01-15T14:30:45.678+02:00")).getNumber(),
+      1736944245678.0);
+  EXPECT_EQ(
+      dateParse.call(rt, String::createFromUtf8(rt, "1970-01-01")).getNumber(),
+      0.0);
+  EXPECT_TRUE(std::isnan(
+      dateParse.call(rt, String::createFromUtf8(rt, "not-a-date")).getNumber()));
+
+  // 2. BigInt(str) fast path + slow path parity
+  Function bigIntCtor = rt.global().getPropertyAsFunction(rt, "BigInt");
+  EXPECT_EQ(bigIntCtor.call(rt, String::createFromAscii(rt, "42")).getBigInt(rt).asInt64(rt), 42);
+  EXPECT_EQ(bigIntCtor.call(rt, String::createFromAscii(rt, " -98765432101234567 ")).getBigInt(rt).asInt64(rt), -98765432101234567LL);
+  EXPECT_EQ(bigIntCtor.call(rt, String::createFromAscii(rt, "-0")).getBigInt(rt).asInt64(rt), 0);
+  EXPECT_EQ(bigIntCtor.call(rt, String::createFromAscii(rt, "   ")).getBigInt(rt).asInt64(rt), 0);
+  EXPECT_EQ(bigIntCtor.call(rt, String::createFromAscii(rt, "0xff")).getBigInt(rt).asInt64(rt), 255);
+  EXPECT_THROW(bigIntCtor.call(rt, String::createFromAscii(rt, "12x")), JSError);
+
+  // 3. Inline small Uint8Array across minor + major GC and ArrayBuffer.prototype.transfer
+  Uint8Array ta(rt, 16);
+  {
+    ArrayBuffer ab = ta.buffer(rt);
+    uint8_t* ptr = ab.data(rt);
+    for (int i = 0; i < 16; ++i) ptr[i] = static_cast<uint8_t>(i * 7 + 3);
+  }
+  // Force nursery pressure + major GC so the inline ArrayBuffer relocates and fixes up `data`.
+  for (int i = 0; i < 2000; ++i) {
+    Object tmp(rt);
+    tmp.setProperty(rt, "v", i);
+  }
+  rt.instrumentation().collectGarbage("inline-ab-major");
+  {
+    ArrayBuffer ab = ta.buffer(rt);
+    EXPECT_EQ(ab.size(rt), 16u);
+    const uint8_t* ptr = ab.data(rt);
+    for (int i = 0; i < 16; ++i) {
+      EXPECT_EQ(ptr[i], static_cast<uint8_t>(i * 7 + 3));
+    }
+  }
+  rt.global().setProperty(rt, "__ch_inline_ta", ta);
+  EXPECT_EQ(
+      eval("var b2 = __ch_inline_ta.buffer.transfer(); __ch_inline_ta.byteLength * 1000 + new Uint8Array(b2)[5]").getNumber(),
+      38.0);
+  rt.instrumentation().collectGarbage("inline-ab-post-detach");
+
+  // 4. Array push (in-place nursery growth + PACKED_DOUBLE upgrade + mixed push fallback)
+  {
+    Array dblArr(rt, 0);
+    std::vector<Value> chunk;
+    chunk.reserve(64);
+    for (int base = 0; base < 1000; base += 64) {
+      chunk.clear();
+      int n = std::min(64, 1000 - base);
+      for (int j = 0; j < n; ++j) chunk.emplace_back(static_cast<double>(base + j) + 0.5);
+      rt.push(dblArr, chunk.data(), chunk.size());
+    }
+    EXPECT_EQ(dblArr.size(rt), 1000u);
+    EXPECT_EQ(dblArr.getValueAtIndex(rt, 0).getNumber(), 0.5);
+    EXPECT_EQ(dblArr.getValueAtIndex(rt, 999).getNumber(), 999.5);
+    Value extraBool(true);
+    rt.push(dblArr, &extraBool, 1);
+    EXPECT_EQ(dblArr.size(rt), 1001u);
+    EXPECT_TRUE(dblArr.getValueAtIndex(rt, 1000).getBool());
+  }
+
+  // 5. Reflect.defineProperty with >16-byte key (longDefineCache)
+  Function reflectDefine = rt.global()
+                               .getPropertyAsObject(rt, "Reflect")
+                               .getPropertyAsFunction(rt, "defineProperty");
+  for (int i = 0; i < 10; ++i) {
+    Object o(rt);
+    Object desc(rt);
+    desc.setProperty(rt, "configurable", false);
+    desc.setProperty(rt, "enumerable", false);
+    desc.setProperty(rt, "writable", true);
+    desc.setProperty(rt, "value", i);
+    Value ok = reflectDefine.call(
+        rt, o, String::createFromAscii(rt, "__expo_shared_object_id__"), desc);
+    EXPECT_TRUE(ok.getBool());
+    EXPECT_EQ(o.getProperty(rt, "__expo_shared_object_id__").getNumber(), static_cast<double>(i));
+  }
+
+  // 6. getStringData UTF-16 decoding for Polish, emoji, CJK, and >2048-byte non-ASCII
+  auto checkUtf16RoundTrip = [&](const char* jsExpr, size_t expectedUnits) {
+    String s = eval(jsExpr).getString(rt);
+    std::u16string collected;
+    rt.getStringData(s, &collected, [](void* ctx, bool ascii, const void* data, size_t num) {
+      auto* out = static_cast<std::u16string*>(ctx);
+      if (ascii) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < num; ++i) out->push_back(static_cast<char16_t>(p[i]));
+      } else {
+        const auto* p = static_cast<const char16_t*>(data);
+        out->append(p, num);
+      }
+    });
+    EXPECT_EQ(collected.size(), expectedUnits);
+    EXPECT_EQ(collected, s.utf16(rt));
+  };
+  checkUtf16RoundTrip("'za\\u017c\\u00f3\\u0142\\u0107 g\\u0119\\u015bl\\u0105 ja\\u017a\\u0144 '.repeat(16).slice(0, 256)", 256);
+  checkUtf16RoundTrip("'\\u{1F389}'.repeat(128)", 256);
+  checkUtf16RoundTrip("'\\u4e2d\\u6587abc'.repeat(600)", 3000);
+
+  // 7. Young-handle minor-GC root tracking with many old-gen handles
+  {
+    std::vector<Object> kept;
+    kept.reserve(2500);
+    for (int i = 0; i < 2000; ++i) {
+      Object o(rt);
+      o.setProperty(rt, "k", i);
+      kept.push_back(std::move(o));
+    }
+    // Trigger minor GCs while `kept` holds old-gen handles and new nursery handles arrive.
+    for (int i = 2000; i < 2500; ++i) {
+      Object o(rt);
+      o.setProperty(rt, "k", i);
+      kept.push_back(std::move(o));
+      for (int g = 0; g < 20; ++g) {
+        String::createFromAscii(rt, "nursery_churn_padding_string_0123456789");
+      }
+    }
+    for (int i = 0; i < 2500; ++i) {
+      EXPECT_EQ(kept[i].getProperty(rt, "k").getNumber(), static_cast<double>(i));
+    }
+  }
+}
+
 namespace facebook::jsi {
 
 std::vector<RuntimeFactory> runtimeGenerators() {

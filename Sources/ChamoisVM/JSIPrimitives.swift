@@ -1177,6 +1177,7 @@ extension JSVM {
         }, name: "toString", length: 0), attrs: .builtinMethod)
 
         try defineBuiltin(.object(globalObject), name: "BigInt", value: bigIntCtor, attrs: .builtinMethod)
+        setNativeFastKind(bigIntCtor, CH_NATIVE_FAST_BIGINT_CTOR)
 
         // Compiler runtime helpers for BigInt literals and `**`
         try setGlobal("__ch_bigint", try registerNativeFunction { vm, _, args in

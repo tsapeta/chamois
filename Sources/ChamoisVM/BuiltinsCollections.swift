@@ -3156,11 +3156,20 @@ extension JSVM {
         let symIterAtom = internAtom(JSVM.symIterator)
 
         func allocFreshSet(_ vm: JSVM) throws -> (obj: JSValue, id: UInt32, backing: JSSetBacking) {
+            let id = vm.nextCollectionId
+            vm.nextCollectionId &+= 1
+            if id <= 0x0FFF_FFFF {
+                let objPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.setProto)
+                let rawObj = vm.heap.rawPtr(objPtr)
+                rawObj.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = collectionShapeId
+                rawObj.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[0] = (id << 3) | CH_STAG_SMI
+                let backing = JSSetBacking(ownerPtr: objPtr)
+                vm.setBackings[id] = backing
+                return (.object(objPtr), id, backing)
+            }
             let objPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.setProto)
             let objIdx = vm.pushTempRoot(.object(objPtr))
             defer { vm.popTempRoots(to: objIdx) }
-            let id = vm.nextCollectionId
-            vm.nextCollectionId &+= 1
             vm.syncFromC()
             let idSv = try vm.heap.packSmallValue(.number(Double(id)), roots: vm)
             let curObjPtr = vm.tempRoot(at: objIdx).asPtr!
@@ -3250,6 +3259,8 @@ extension JSVM {
 
         // Set
         var defaultSetAddFnId: UInt32 = UInt32.max
+        var pristineSetProtoShape: UInt32 = 0
+        var pristineSetProtoAddSlot: UInt32 = UInt32.max
         let setCtor = try registerNativeFunction({ _, _, _ in
             throw VMError.jsException("TypeError: Constructor Set requires 'new'")
         }, name: "Set", length: 0, isConstructor: true, constructor: { vm, _, args in
@@ -3263,43 +3274,130 @@ extension JSVM {
                 // Fast path: plain JS array with unmodified Set.prototype.add & Array.prototype[Symbol.iterator]
                 if vm.isArrayValue(iterVal), let arrPtr = iterVal.asPtr, !arrPtr.isNull {
                     let hdr = vm.heap.rawPtr(arrPtr).load(as: ChCellHeader.self)
-                    let addFn = vm.getProperty(.object(vm.setProto), atomId: addAtom)
-                    var isDefaultAdd = false
-                    if addFn.isObject, let ap = addFn.asPtr, !ap.isNull {
-                        let aHdr = vm.heap.rawPtr(ap).load(as: ChCellHeader.self)
-                        isDefaultAdd = (UInt32(aHdr.kind) == CH_CELL_NATIVE_FN && aHdr.extra == defaultSetAddFnId)
-                    }
-                    let arrIter = vm.getProperty(iterVal, atomId: symIterAtom)
-                    if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 && isDefaultAdd && vm.usesIntrinsicArrayIteration(arrIter) {
-                        let ac = vm.heap.rawPtr(arrPtr).load(as: ChArrayCell.self)
-                        let len = Int(hdr.extra)
-                        if ac.storage != 0 {
-                            backing.entries.reserveCapacity(len)
-                            let stRaw = vm.heap.rawPtr(HeapPtr32(unchecked: ac.storage))
-                            if hdr.aux == UInt16(CH_ELEM_PACKED_DOUBLE) {
-                                let da = stRaw.load(as: ChDoubleArrayCell.self)
-                                let n = min(len, Int(da.len))
-                                let elems = stRaw.advanced(by: MemoryLayout<ChDoubleArrayCell>.stride).assumingMemoryBound(to: Double.self)
-                                for i in 0..<n {
-                                    setAddFast(vm, backing: backing, rawVal: .number(elems[i]))
-                                }
-                                for _ in n..<len {
-                                    setAddFast(vm, backing: backing, rawVal: .undefined)
-                                }
-                            } else {
-                                let sa = stRaw.load(as: ChSmallValueArrayCell.self)
-                                let n = min(len, Int(sa.len))
-                                let elems = stRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                                for i in 0..<n {
-                                    let sv = elems[i]
-                                    let el: JSValue = (sv == CH_SV_EMPTY) ? .undefined : vm.heap.unpackSmallValue(SmallValue(raw: sv))
-                                    setAddFast(vm, backing: backing, rawVal: el)
-                                }
-                                for _ in n..<len {
-                                    setAddFast(vm, backing: backing, rawVal: .undefined)
+                    if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 {
+                        var isDefaultAdd = false
+                        let spRaw = vm.heap.rawPtr(vm.setProto)
+                        let spHdr = spRaw.load(as: ChCellHeader.self)
+                        if pristineSetProtoShape != 0 && spHdr.extra == pristineSetProtoShape && pristineSetProtoAddSlot < UInt32(spHdr.aux) {
+                            let addSv = spRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[Int(pristineSetProtoAddSlot)]
+                            if (addSv & CH_STAG_MASK) == CH_STAG_OBJECT {
+                                let aOff = addSv & ~7
+                                if aOff != 0 {
+                                    let aHdr = vm.heap.rawPtr(HeapPtr32(unchecked: aOff)).load(as: ChCellHeader.self)
+                                    isDefaultAdd = (UInt32(aHdr.kind) == CH_CELL_NATIVE_FN && aHdr.extra == defaultSetAddFnId)
                                 }
                             }
-                            return vm.tempRoot(at: objIdx)
+                        } else {
+                            let addFn = vm.getProperty(.object(vm.setProto), atomId: addAtom)
+                            if addFn.isObject, let ap = addFn.asPtr, !ap.isNull {
+                                let aHdr = vm.heap.rawPtr(ap).load(as: ChCellHeader.self)
+                                isDefaultAdd = (UInt32(aHdr.kind) == CH_CELL_NATIVE_FN && aHdr.extra == defaultSetAddFnId)
+                            }
+                        }
+                        if isDefaultAdd {
+                            let ac = vm.heap.rawPtr(arrPtr).load(as: ChArrayCell.self)
+                            var isDefaultArrIter = false
+                            let pArrShape = vm.statePtr.pointee.pristineArrayProtoShape
+                            let pIterSlot = vm.statePtr.pointee.pristineArrayProtoIterSlot
+                            if ac.proto == vm.arrayProto.raw && pArrShape != 0 && pIterSlot != UInt32.max {
+                                let apRaw = vm.heap.rawPtr(vm.arrayProto)
+                                let apCell = apRaw.load(as: ChObjectCell.self)
+                                if apCell.header.extra == pArrShape {
+                                    var iterSv: UInt32 = CH_SV_EMPTY
+                                    if pIterSlot < UInt32(apCell.header.aux) {
+                                        iterSv = apRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[Int(pIterSlot)]
+                                    } else if apCell.overflow != 0 {
+                                        let ovIdx = Int(pIterSlot - UInt32(apCell.header.aux))
+                                        let ovRaw = vm.heap.rawPtr(HeapPtr32(unchecked: apCell.overflow))
+                                        let ovSa = ovRaw.load(as: ChSmallValueArrayCell.self)
+                                        if ovIdx < Int(ovSa.len) {
+                                            iterSv = ovRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)[ovIdx]
+                                        }
+                                    }
+                                    if iterSv != CH_SV_EMPTY {
+                                        isDefaultArrIter = vm.usesIntrinsicArrayIteration(vm.heap.unpackSmallValue(SmallValue(raw: iterSv)))
+                                    }
+                                } else {
+                                    isDefaultArrIter = vm.usesIntrinsicArrayIteration(vm.getProperty(iterVal, atomId: symIterAtom))
+                                }
+                            } else {
+                                isDefaultArrIter = vm.usesIntrinsicArrayIteration(vm.getProperty(iterVal, atomId: symIterAtom))
+                            }
+                            if isDefaultArrIter && ac.storage != 0 {
+                                let len = Int(hdr.extra)
+                                if len > 0 {
+                                    backing.entries.reserveCapacity(len)
+                                    var slotCap = 8
+                                    while slotCap < (len + 1) * 2 { slotCap <<= 1 }
+                                    JSCollTables.resetSlots(backing.table, count: slotCap)
+                                }
+                                let stRaw = vm.heap.rawPtr(HeapPtr32(unchecked: ac.storage))
+                                if hdr.aux == UInt16(CH_ELEM_PACKED_DOUBLE) {
+                                    let da = stRaw.load(as: ChDoubleArrayCell.self)
+                                    let n = min(len, Int(da.len))
+                                    let elems = stRaw.advanced(by: MemoryLayout<ChDoubleArrayCell>.stride).assumingMemoryBound(to: Double.self)
+                                    for i in 0..<n {
+                                        setAddFast(vm, backing: backing, rawVal: .number(elems[i]))
+                                    }
+                                    for _ in n..<len {
+                                        setAddFast(vm, backing: backing, rawVal: .undefined)
+                                    }
+                                } else {
+                                    let sa = stRaw.load(as: ChSmallValueArrayCell.self)
+                                    let n = min(len, Int(sa.len))
+                                    let elems = stRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                                    // Direct insert fast path for brand-new empty Set backing when all elements are SMIs.
+                                    if n == len && n > 0, let slots = backing.table.pointee.slots, let ents = backing.table.pointee.entries {
+                                        let mask = Int(backing.table.pointee.slotCount) - 1
+                                        var writePos = 0
+                                        var idx = 0
+                                        while idx < n {
+                                            let sv = elems[idx]
+                                            if (sv & CH_STAG_MASK) != CH_STAG_SMI { break }
+                                            let d = Double(Int32(bitPattern: sv) >> 3)
+                                            let rawBits = JSValue.number(d).raw
+                                            let h = JSVM.collectionMix(rawBits)
+                                            var si = Int(h) & mask
+                                            var found = false
+                                            while true {
+                                                let s = slots[si]
+                                                if s == CH_COLL_EMPTY_SLOT { break }
+                                                let p = Int(s - 1)
+                                                if ents[p].key == rawBits {
+                                                    found = true
+                                                    break
+                                                }
+                                                si = (si + 1) & mask
+                                            }
+                                            if !found {
+                                                ents[writePos] = ChCollEntry(key: rawBits, value: JSValue.undefined.raw, hash: h, alive: 1, byAddress: 0, pad: 0)
+                                                slots[si] = UInt32(writePos + 1)
+                                                writePos += 1
+                                            }
+                                            idx += 1
+                                        }
+                                        backing.table.pointee.count = UInt32(writePos)
+                                        backing.table.pointee.liveCount = UInt32(writePos)
+                                        backing.table.pointee.used = UInt32(writePos)
+                                        while idx < n {
+                                            let sv = elems[idx]
+                                            let el: JSValue = (sv == CH_SV_EMPTY) ? .undefined : vm.heap.unpackSmallValue(SmallValue(raw: sv))
+                                            setAddFast(vm, backing: backing, rawVal: el)
+                                            idx += 1
+                                        }
+                                    } else {
+                                        for i in 0..<n {
+                                            let sv = elems[i]
+                                            let el: JSValue = (sv == CH_SV_EMPTY) ? .undefined : vm.heap.unpackSmallValue(SmallValue(raw: sv))
+                                            setAddFast(vm, backing: backing, rawVal: el)
+                                        }
+                                        for _ in n..<len {
+                                            setAddFast(vm, backing: backing, rawVal: .undefined)
+                                        }
+                                    }
+                                }
+                                return vm.tempRoot(at: objIdx)
+                            }
                         }
                     }
                 }
@@ -3618,6 +3716,11 @@ extension JSVM {
         }, name: "isDisjointFrom", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(.object(globalObject), name: "Set", value: setCtor, attrs: .builtinMethod)
+        let spHdrFinal = heap.rawPtr(setProto).load(as: ChCellHeader.self)
+        pristineSetProtoShape = spHdrFinal.extra
+        if let s = shapes.lookupSlot(shapeId: pristineSetProtoShape, atomId: addAtom) {
+            pristineSetProtoAddSlot = UInt32(s)
+        }
     }
 
     // MARK: - WeakMap & WeakSet (Ephemeron GC-Safe)

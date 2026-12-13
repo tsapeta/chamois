@@ -122,6 +122,7 @@ struct JSRealmState {
     var argumentsCalleeAccessor: HeapPtr32 = .null
     var defaultSetIterNextFn: JSValue = .undefined
     var defaultRegExpCtor: JSValue = .undefined
+    var defaultDateCtor: JSValue = .undefined
     var defaultSetIterProtoShape: UInt32 = 0
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
@@ -192,6 +193,7 @@ struct JSRealmState {
         }
         visitValue(&defaultSetIterNextFn)
         visitValue(&defaultRegExpCtor)
+        visitValue(&defaultDateCtor)
         for key in errorCtors.keys {
             if var v = errorCtors[key] {
                 visitValue(&v)
@@ -328,6 +330,7 @@ extension JSVM {
         r.argumentsCalleeAccessor = argumentsCalleeAccessor
         r.defaultSetIterNextFn = defaultSetIterNextFn
         r.defaultRegExpCtor = defaultRegExpCtor
+        r.defaultDateCtor = defaultDateCtor
         r.defaultSetIterProtoShape = defaultSetIterProtoShape
         r.errorCtors = errorCtors
         r.errorProtos = errorProtos
@@ -402,6 +405,7 @@ extension JSVM {
         argumentsCalleeAccessor = r.argumentsCalleeAccessor
         defaultSetIterNextFn = r.defaultSetIterNextFn
         defaultRegExpCtor = r.defaultRegExpCtor
+        defaultDateCtor = r.defaultDateCtor
         defaultSetIterProtoShape = r.defaultSetIterProtoShape
         errorCtors = r.errorCtors
         errorProtos = r.errorProtos
@@ -410,6 +414,8 @@ extension JSVM {
         statePtr.pointee.arrayProto = arrayProto.raw
         statePtr.pointee.functionProto = functionProto.raw
         statePtr.pointee.stringProto = stringProto.raw
+        statePtr.pointee.dateProto = dateProto.raw
+        statePtr.pointee.dateCtor = defaultDateCtor.raw
         statePtr.pointee.arrayIterProto = arrayIterProto.raw
         statePtr.pointee.padFast = activeRealmId + 1
         statePtr.pointee.picEpoch &+= 1

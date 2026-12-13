@@ -577,6 +577,10 @@ public final class HeapCage {
         case CH_CELL_UPVAL_CELL:
             return align8(MemoryLayout<ChUpvalCell>.stride)
         case CH_CELL_ARRAY_BUFFER:
+            if (hdr.aux & UInt16(CH_AB_AUX_INLINE)) != 0 {
+                let ab = ptr.load(as: ChArrayBufferCell.self)
+                return align8(MemoryLayout<ChArrayBufferCell>.stride + Int(ab.pad))
+            }
             return align8(MemoryLayout<ChArrayBufferCell>.stride)
         case CH_CELL_TYPED_ARRAY:
             return align8(MemoryLayout<ChTypedArrayCell>.stride)
@@ -753,6 +757,12 @@ public final class HeapCage {
             memcpy(dstRaw, srcRaw, Int(size))
             let dstHdr = dstRaw.assumingMemoryBound(to: ChCellHeader.self)
             dstHdr.pointee.flags = (dstHdr.pointee.flags & ~UInt8(CH_FLAG_REMEMBERED | CH_FLAG_FORWARDED)) | UInt8(CH_FLAG_OLD_GEN)
+            if UInt32(dstHdr.pointee.kind) == CH_CELL_ARRAY_BUFFER &&
+               (dstHdr.pointee.aux & UInt16(CH_AB_AUX_INLINE)) != 0 &&
+               (dstHdr.pointee.flags & UInt8(CH_FLAG_DETACHED)) == 0 {
+                dstRaw.assumingMemoryBound(to: ChArrayBufferCell.self).pointee.data =
+                    dstRaw.advanced(by: MemoryLayout<ChArrayBufferCell>.stride).assumingMemoryBound(to: UInt8.self)
+            }
 
             let fwdHdr = srcRaw.assumingMemoryBound(to: ChCellHeader.self)
             fwdHdr.pointee.flags |= UInt8(CH_FLAG_FORWARDED)
@@ -912,6 +922,12 @@ public final class HeapCage {
             memcpy(dstRaw, srcRaw, Int(size))
             let dstHdr = dstRaw.assumingMemoryBound(to: ChCellHeader.self)
             dstHdr.pointee.flags = (dstHdr.pointee.flags & ~UInt8(CH_FLAG_REMEMBERED | CH_FLAG_FORWARDED)) | UInt8(CH_FLAG_OLD_GEN)
+            if UInt32(dstHdr.pointee.kind) == CH_CELL_ARRAY_BUFFER &&
+               (dstHdr.pointee.aux & UInt16(CH_AB_AUX_INLINE)) != 0 &&
+               (dstHdr.pointee.flags & UInt8(CH_FLAG_DETACHED)) == 0 {
+                dstRaw.assumingMemoryBound(to: ChArrayBufferCell.self).pointee.data =
+                    dstRaw.advanced(by: MemoryLayout<ChArrayBufferCell>.stride).assumingMemoryBound(to: UInt8.self)
+            }
 
             let fwdHdr = srcRaw.assumingMemoryBound(to: ChCellHeader.self)
             fwdHdr.pointee.flags |= UInt8(CH_FLAG_FORWARDED)

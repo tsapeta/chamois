@@ -19,54 +19,110 @@
 #include <utility>
 #include <vector>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace chamois::jsi {
 
 namespace fjsi = facebook::jsi;
 
 namespace {
 
-constexpr uint32_t kHandleChunkSize = 1024;
+constexpr uint32_t kHandleChunkSize = 256;
 constexpr uint32_t kMaxJsErrorDepth = 4;
 
+inline bool isHeapPtrRaw(uint64_t v) noexcept {
+  uint64_t ptag = v & CH_PTAG_MASK;
+  return ptag == CH_PTAG_OBJECT || ptag == CH_PTAG_STRING ||
+      ptag == CH_PTAG_CLOSURE || ptag == CH_PTAG_CELL;
+}
+
 // Decode WTF-8 bytes into UTF-16 code units (preserving lone surrogates).
-inline std::u16string decodeWtf8ToUtf16(const uint8_t* data, size_t len) {
-  std::u16string out;
-  out.reserve(len);
+// Output buffer must have room for at least `len` char16_t elements.
+inline size_t decodeWtf8ToUtf16Buf(
+    const uint8_t* data,
+    size_t len,
+    char16_t* out) noexcept {
+  size_t outLen = 0;
   size_t i = 0;
   while (i < len) {
     uint8_t b0 = data[i];
     if (b0 < 0x80) {
-      out.push_back(static_cast<char16_t>(b0));
+#if defined(__aarch64__)
+      if (i + 16 <= len) {
+        uint8x16_t v = vld1q_u8(data + i);
+        if (vmaxvq_u8(v) < 0x80) {
+          do {
+            uint16x8_t lo = vmovl_u8(vget_low_u8(v));
+            uint16x8_t hi = vmovl_high_u8(v);
+            vst1q_u16(reinterpret_cast<uint16_t*>(out + outLen), lo);
+            vst1q_u16(reinterpret_cast<uint16_t*>(out + outLen + 8), hi);
+            i += 16;
+            outLen += 16;
+            if (i + 16 > len) {
+              break;
+            }
+            v = vld1q_u8(data + i);
+          } while (vmaxvq_u8(v) < 0x80);
+          continue;
+        }
+      }
+#endif
+      out[outLen++] = static_cast<char16_t>(b0);
       i += 1;
     } else if ((b0 & 0xE0) == 0xC0 && i + 1 < len) {
       uint32_t cp = (static_cast<uint32_t>(b0 & 0x1F) << 6) |
           static_cast<uint32_t>(data[i + 1] & 0x3F);
-      out.push_back(static_cast<char16_t>(cp));
+      out[outLen++] = static_cast<char16_t>(cp);
       i += 2;
     } else if ((b0 & 0xF0) == 0xE0 && i + 2 < len) {
-      uint32_t cp = (static_cast<uint32_t>(b0 & 0x0F) << 12) |
-          (static_cast<uint32_t>(data[i + 1] & 0x3F) << 6) |
-          static_cast<uint32_t>(data[i + 2] & 0x3F);
-      out.push_back(static_cast<char16_t>(cp));
-      i += 3;
+      do {
+        uint32_t cp = (static_cast<uint32_t>(b0 & 0x0F) << 12) |
+            (static_cast<uint32_t>(data[i + 1] & 0x3F) << 6) |
+            static_cast<uint32_t>(data[i + 2] & 0x3F);
+        out[outLen++] = static_cast<char16_t>(cp);
+        i += 3;
+        if (i + 2 >= len) {
+          break;
+        }
+        b0 = data[i];
+      } while ((b0 & 0xF0) == 0xE0);
     } else if ((b0 & 0xF8) == 0xF0 && i + 3 < len) {
-      uint32_t cp = (static_cast<uint32_t>(b0 & 0x07) << 18) |
-          (static_cast<uint32_t>(data[i + 1] & 0x3F) << 12) |
-          (static_cast<uint32_t>(data[i + 2] & 0x3F) << 6) |
-          static_cast<uint32_t>(data[i + 3] & 0x3F);
-      if (cp >= 0x10000 && cp <= 0x10FFFF) {
-        uint32_t v = cp - 0x10000;
-        out.push_back(static_cast<char16_t>(0xD800 + (v >> 10)));
-        out.push_back(static_cast<char16_t>(0xDC00 + (v & 0x3FF)));
-      } else {
-        out.push_back(static_cast<char16_t>(0xFFFD));
-      }
-      i += 4;
+      do {
+        uint32_t cp = (static_cast<uint32_t>(b0 & 0x07) << 18) |
+            (static_cast<uint32_t>(data[i + 1] & 0x3F) << 12) |
+            (static_cast<uint32_t>(data[i + 2] & 0x3F) << 6) |
+            static_cast<uint32_t>(data[i + 3] & 0x3F);
+        if (cp >= 0x10000 && cp <= 0x10FFFF) {
+          uint32_t v = cp - 0x10000;
+          out[outLen++] = static_cast<char16_t>(0xD800 + (v >> 10));
+          out[outLen++] = static_cast<char16_t>(0xDC00 + (v & 0x3FF));
+        } else {
+          out[outLen++] = static_cast<char16_t>(0xFFFD);
+        }
+        i += 4;
+        if (i + 3 >= len) {
+          break;
+        }
+        b0 = data[i];
+      } while ((b0 & 0xF8) == 0xF0);
     } else {
-      out.push_back(static_cast<char16_t>(0xFFFD));
+      out[outLen++] = static_cast<char16_t>(0xFFFD);
       i += 1;
     }
   }
+  return outLen;
+}
+
+inline std::u16string decodeWtf8ToUtf16(const uint8_t* data, size_t len) {
+  std::u16string out;
+  if (len == 0) {
+    return out;
+  }
+  out.resize(len);
+  size_t outLen = decodeWtf8ToUtf16Buf(data, len, out.data());
+  out.resize(outLen);
   return out;
 }
 
@@ -144,6 +200,7 @@ struct ChJsiHandle final : fjsi::Runtime::PointerValue {
   uint64_t raw = CH_ETAG_UNDEFINED;
   std::atomic<uint32_t> refCount{0};
   HandleKind kind = HandleKind::Free;
+  uint16_t chunkIdx = 0;
   // The next slot on ChJsiHandlePool::released_ or ChJsiHandlePool::free_ while this slot is on
   // one of those lists.
   ChJsiHandle* nextFree = nullptr;
@@ -161,8 +218,15 @@ struct ChJsiHandle final : fjsi::Runtime::PointerValue {
 // counts down `liveSlots_` and deletes the pool after the last slot.
 class ChJsiHandlePool {
  public:
-  ChJsiHandlePool(const ChJsiBridgeOps* ops, void* swiftVm, bool lockedAlloc) noexcept
-      : ops_(ops), swiftVm_(swiftVm), lockedAlloc_(lockedAlloc) {
+  ChJsiHandlePool(
+      const ChJsiBridgeOps* ops,
+      void* swiftVm,
+      bool lockedAlloc,
+      uint32_t nurseryEnd) noexcept
+      : ops_(ops),
+        swiftVm_(swiftVm),
+        lockedAlloc_(lockedAlloc),
+        nurseryEnd_(nurseryEnd) {
     lock_ = OS_UNFAIR_LOCK_INIT;
   }
 
@@ -231,15 +295,53 @@ class ChJsiHandlePool {
   static void visitCallback(
       void* poolPtr,
       void* ctx,
+      uint8_t isMajor,
       ChJsiRootSlotVisitFn visitSlot) noexcept {
     auto* self = static_cast<ChJsiHandlePool*>(poolPtr);
     os_unfair_lock_lock(&self->lock_);
-    for (auto& chunk : self->chunks_) {
-      for (uint32_t i = 0; i < kHandleChunkSize; ++i) {
-        ChJsiHandle& h = (*chunk)[i];
-        if (h.kind == HandleKind::Value &&
-            h.refCount.load(std::memory_order_acquire) > 0) {
-          visitSlot(ctx, &h.raw);
+    if (!isMajor) {
+      const uint32_t nurseryEnd = self->nurseryEnd_;
+      for (uint32_t cIdx : self->youngChunks_) {
+        self->chunkHasYoung_[cIdx] = 0;
+        Chunk& chunk = *self->chunks_[cIdx];
+        for (uint32_t i = 0; i < kHandleChunkSize; ++i) {
+          ChJsiHandle& h = chunk[i];
+          if (h.kind == HandleKind::Value &&
+              h.refCount.load(std::memory_order_acquire) > 0 &&
+              isHeapPtrRaw(h.raw) && ch_as_ptr(h.raw) < nurseryEnd) {
+            visitSlot(ctx, &h.raw);
+          }
+        }
+      }
+      self->youngChunks_.clear();
+      if (self->overflowChunksHaveYoung_) {
+        self->overflowChunksHaveYoung_ = false;
+        for (size_t cIdx = 65535; cIdx < self->chunks_.size(); ++cIdx) {
+          Chunk& chunk = *self->chunks_[cIdx];
+          for (uint32_t i = 0; i < kHandleChunkSize; ++i) {
+            ChJsiHandle& h = chunk[i];
+            if (h.kind == HandleKind::Value &&
+                h.refCount.load(std::memory_order_acquire) > 0 &&
+                isHeapPtrRaw(h.raw) && ch_as_ptr(h.raw) < nurseryEnd) {
+              visitSlot(ctx, &h.raw);
+            }
+          }
+        }
+      }
+    } else {
+      for (uint32_t cIdx : self->youngChunks_) {
+        self->chunkHasYoung_[cIdx] = 0;
+      }
+      self->youngChunks_.clear();
+      self->overflowChunksHaveYoung_ = false;
+      for (auto& chunk : self->chunks_) {
+        for (uint32_t i = 0; i < kHandleChunkSize; ++i) {
+          ChJsiHandle& h = (*chunk)[i];
+          if (h.kind == HandleKind::Value &&
+              h.refCount.load(std::memory_order_acquire) > 0 &&
+              isHeapPtrRaw(h.raw)) {
+            visitSlot(ctx, &h.raw);
+          }
         }
       }
     }
@@ -306,21 +408,31 @@ class ChJsiHandlePool {
     }
     if (free_ == nullptr) {
       auto chunk = std::make_unique<Chunk>();
+      uint32_t newChunkIndex = static_cast<uint32_t>(chunks_.size());
+      uint16_t encodedChunkIdx =
+          newChunkIndex < 65535u ? static_cast<uint16_t>(newChunkIndex) : 65535u;
       for (uint32_t i = kHandleChunkSize; i > 0; --i) {
         ChJsiHandle& slot = (*chunk)[i - 1];
         slot.pool = this;
         slot.raw = CH_ETAG_UNDEFINED;
         slot.refCount.store(0, std::memory_order_relaxed);
         slot.kind = HandleKind::Free;
+        slot.chunkIdx = encodedChunkIdx;
         slot.nextFree = free_;
         free_ = &slot;
       }
       // visitCallback reads chunks_ under lock_.
       if (lockedAlloc_) {
         chunks_.push_back(std::move(chunk));
+        if (newChunkIndex < 65535u) {
+          chunkHasYoung_.push_back(0);
+        }
       } else {
         os_unfair_lock_lock(&lock_);
         chunks_.push_back(std::move(chunk));
+        if (newChunkIndex < 65535u) {
+          chunkHasYoung_.push_back(0);
+        }
         os_unfair_lock_unlock(&lock_);
       }
     }
@@ -335,7 +447,23 @@ class ChJsiHandlePool {
     }
     slot->raw = rawVal;
     slot->kind = kind;
-    slot->refCount.store(1, std::memory_order_release);
+    if (kind == HandleKind::Value && ch_as_ptr(rawVal) < nurseryEnd_ &&
+        isHeapPtrRaw(rawVal)) {
+      uint16_t cIdx = slot->chunkIdx;
+      if (__builtin_expect(cIdx < 65535u, 1)) {
+        if (__builtin_expect(chunkHasYoung_[cIdx] == 0, 0)) {
+          chunkHasYoung_[cIdx] = 1;
+          youngChunks_.push_back(cIdx);
+        }
+      } else {
+        overflowChunksHaveYoung_ = true;
+      }
+    }
+    slot->refCount.store(
+        1,
+        (kind == HandleKind::Value || lockedAlloc_)
+            ? std::memory_order_release
+            : std::memory_order_relaxed);
     if (lockedAlloc_) {
       os_unfair_lock_unlock(&lock_);
     }
@@ -348,18 +476,24 @@ class ChJsiHandlePool {
   const ChJsiBridgeOps* ops_;
   void* swiftVm_;
   const bool lockedAlloc_;
+  const uint32_t nurseryEnd_;
   std::atomic<bool> shuttingDown_{false};
   bool runtimeDestroyed_ = false;
+  bool overflowChunksHaveYoung_ = false;
   uint32_t liveSlots_ = 0;
   os_unfair_lock lock_;
   std::atomic<ChJsiHandle*> released_{nullptr};
   // Slots ready for allocation: new ones (kind Free) and released ones (kind not Free).
   ChJsiHandle* free_ = nullptr;
   std::vector<std::unique_ptr<Chunk>> chunks_;
+  // Per-chunk dirty flag + list of chunks that received a nursery Value handle since the last GC.
+  std::vector<uint8_t> chunkHasYoung_;
+  std::vector<uint32_t> youngChunks_;
 };
 
 void ChJsiHandle::invalidate() noexcept {
-  if (refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+  if (refCount.fetch_sub(1, std::memory_order_release) == 1) {
+    std::atomic_thread_fence(std::memory_order_acquire);
     pool->release(this);
   }
 }
@@ -485,7 +619,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     chamois_jsi_get_bridge_ops(&ops_);
     swiftVm_ = ops_.vmCreate(&config);
     vmState_ = ops_.vmGetState(swiftVm_);
-    pool_ = new ChJsiHandlePool(&ops_, swiftVm_, threadSafetyMode_ != 0);
+    pool_ = new ChJsiHandlePool(
+        &ops_, swiftVm_, threadSafetyMode_ != 0, vmState_->nurseryEnd);
     instrumentation_ = std::make_unique<ChamoisInstrumentation>(&ops_, swiftVm_);
 
     vmState_->jsiHandlePool = pool_;
@@ -1040,13 +1175,14 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     }
     if (isAscii) {
       cb(ctx, true, ptr, len);
-    } else if (len <= 512) {
-      char16_t stackBuf[512];
+    } else if (len <= 1024) {
+      char16_t stackBuf[1024];
       size_t outLen = decodeWtf8ToUtf16Buf(ptr, len, stackBuf);
       cb(ctx, false, stackBuf, outLen);
     } else {
-      std::u16string u16 = decodeWtf8ToUtf16(ptr, len);
-      cb(ctx, false, u16.data(), u16.size());
+      std::unique_ptr<char16_t[]> heapBuf(new char16_t[len]);
+      size_t outLen = decodeWtf8ToUtf16Buf(ptr, len, heapBuf.get());
+      cb(ctx, false, heapBuf.get(), outLen);
     }
   }
 
@@ -1271,6 +1407,51 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   fjsi::Value getProperty(
       const fjsi::Object& obj,
       const fjsi::String& name) override {
+    if (canUseInlineFastPath()) {
+      const uint8_t* ptr = nullptr;
+      size_t len = 0;
+      bool isAscii = false;
+      uint64_t objRaw = rawOf(obj);
+      if (ch_is_object(objRaw) &&
+          readStringSpan(vmState_->cageBase, rawOf(name), ptr, len, isAscii) &&
+          isAscii && len <= kUtf8AtomMaxLen &&
+          (len == 0 || ptr[0] < '0' || ptr[0] > '9')) {
+        uint32_t off = ch_as_ptr(objRaw);
+        const uint8_t* cage = vmState_->cageBase;
+        ChObjectCell oc;
+        std::memcpy(&oc, cage + off, sizeof(oc));
+        if (oc.header.kind == CH_CELL_OBJECT) {
+          uint32_t atom = internAtomUtf8Fast(ptr, len);
+          if (const PropGetCacheEntry* ce = lookupPropGet(oc.header.extra, atom)) {
+            uint32_t sv = CH_SV_EMPTY;
+            if (ce->slot < oc.header.aux) {
+              std::memcpy(
+                  &sv,
+                  cage + off + sizeof(ChObjectCell) +
+                      static_cast<size_t>(ce->slot) * 4u,
+                  4);
+            } else if (oc.overflow != 0) {
+              uint32_t ovIdx = static_cast<uint32_t>(ce->slot - oc.header.aux);
+              ChSmallValueArrayCell sa;
+              std::memcpy(&sa, cage + oc.overflow, sizeof(sa));
+              if (ovIdx < sa.len) {
+                std::memcpy(
+                    &sv,
+                    cage + oc.overflow + sizeof(ChSmallValueArrayCell) +
+                        static_cast<size_t>(ovIdx) * 4u,
+                    4);
+              }
+            }
+            if (sv != CH_SV_EMPTY) {
+              uint64_t valRaw = ch_unpack_sv(cage, sv);
+              if (!isAccessorRaw(cage, valRaw)) {
+                return valueFromRaw(valRaw);
+              }
+            }
+          }
+        }
+      }
+    }
     uint64_t outRaw = CH_ETAG_UNDEFINED;
     checkStatus(ops_.getPropVal(swiftVm_, rawOf(obj), rawOf(name), &outRaw));
     return valueFromRaw(outRaw);
@@ -1749,7 +1930,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   // MARK: Arrays, ArrayBuffers, TypedArrays
 
   fjsi::Array createArray(size_t length) override {
-    if (canUseInlineFastPath() && length <= 128) {
+    if (canUseInlineFastPath() && length <= 1024) {
       uint32_t cap = (length == 0) ? 16u : static_cast<uint32_t>(length);
       uint32_t stSz =
           static_cast<uint32_t>((sizeof(ChSmallValueArrayCell) +
@@ -1757,29 +1938,34 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
                                 ~size_t{7});
       uint32_t arrSz = static_cast<uint32_t>(sizeof(ChArrayCell));
       uint32_t ptr = vmState_->nurseryPtr;
-      if (static_cast<uint64_t>(ptr) + stSz + arrSz <= vmState_->nurseryEnd) {
-        vmState_->nurseryPtr = ptr + stSz + arrSz;
-        uint32_t stOff = ptr;
-        uint32_t arrOff = ptr + stSz;
+      if (static_cast<uint64_t>(ptr) + arrSz + stSz <= vmState_->nurseryEnd) {
+        vmState_->nurseryPtr = ptr + arrSz + stSz;
+        // Place ChSmallValueArrayCell last so sequential push() calls can grow it in-place.
+        uint32_t arrOff = ptr;
+        uint32_t stOff = ptr + arrSz;
         uint8_t* cage = vmState_->cageBase;
 
-        ChSmallValueArrayCell sa = {
-            {CH_CELL_SV_ARRAY, 0, 0, cap}, static_cast<uint32_t>(length), 0};
-        std::memcpy(cage + stOff, &sa, sizeof(sa));
-        if (length > 0) {
-          uint32_t undefSv = CH_SV_UNDEFINED;
-          for (size_t i = 0; i < length; ++i) {
-            std::memcpy(
-                cage + stOff + sizeof(ChSmallValueArrayCell) + i * 4u,
-                &undefSv,
-                4);
-          }
-        }
         ChArrayCell ac = {
             {CH_CELL_ARRAY, 0, CH_ELEM_PACKED_SV, static_cast<uint32_t>(length)},
             stOff,
             vmState_->arrayProto};
         std::memcpy(cage + arrOff, &ac, sizeof(ac));
+        ChSmallValueArrayCell sa = {
+            {CH_CELL_SV_ARRAY, 0, 0, cap}, static_cast<uint32_t>(length), 0};
+        std::memcpy(cage + stOff, &sa, sizeof(sa));
+        if (length > 0) {
+          uint64_t undef2 =
+              (static_cast<uint64_t>(CH_SV_UNDEFINED) << 32) | CH_SV_UNDEFINED;
+          uint8_t* dst = cage + stOff + sizeof(ChSmallValueArrayCell);
+          size_t i = 0;
+          for (; i + 2 <= length; i += 2) {
+            std::memcpy(dst + i * 4u, &undef2, 8);
+          }
+          if (i < length) {
+            uint32_t undefSv = CH_SV_UNDEFINED;
+            std::memcpy(dst + i * 4u, &undefSv, 4);
+          }
+        }
         return make<fjsi::Array>(
             pool_->allocValue(CH_PTAG_OBJECT | static_cast<uint64_t>(arrOff)));
       }
@@ -1921,115 +2107,270 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       const fjsi::Value* elements,
       size_t count) override {
     uint64_t arrRaw = rawOf(arr);
-    if (canUseInlineFastPath() && count > 0 && count <= 128 &&
+    if (canUseInlineFastPath() && count > 0 && count <= 512 &&
         ch_is_object(arrRaw)) {
       uint32_t arrOff = ch_as_ptr(arrRaw);
       uint8_t* cage = vmState_->cageBase;
       ChArrayCell ac;
       std::memcpy(&ac, cage + arrOff, sizeof(ac));
       if (ac.header.kind == CH_CELL_ARRAY &&
-          (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0 &&
-          ac.header.aux == CH_ELEM_PACKED_SV && ac.storage != 0) {
+          (ac.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN)) == 0 &&
+          ac.storage != 0) {
         uint32_t curLen = ac.header.extra;
         uint64_t newLen64 = static_cast<uint64_t>(curLen) + count;
         if (newLen64 <= 65536u) {
           uint32_t newLen = static_cast<uint32_t>(newLen64);
           uint32_t stOff = ac.storage;
-          ChSmallValueArrayCell sa;
-          std::memcpy(&sa, cage + stOff, sizeof(sa));
-          if (sa.header.kind == CH_CELL_SV_ARRAY && sa.len == curLen) {
-            uint32_t savedNursery = vmState_->nurseryPtr;
-            bool needGrow = newLen > sa.header.extra;
-            bool ok = true;
-            uint32_t dstStOff = stOff;
-            uint8_t dstStFlags = sa.header.flags;
 
-            if (needGrow) {
-              uint32_t newCap = sa.header.extra * 2u;
-              if (newCap < newLen) {
-                newCap = newLen;
-              }
-              if (newCap < 16u) {
-                newCap = 16u;
-              }
-              uint32_t stSz =
-                  static_cast<uint32_t>((sizeof(ChSmallValueArrayCell) +
-                                         static_cast<size_t>(newCap) * 4u + 7u) &
-                                        ~size_t{7});
-              if (static_cast<uint64_t>(vmState_->nurseryPtr) + stSz <=
-                  vmState_->nurseryEnd) {
-                dstStOff = vmState_->nurseryPtr;
-                vmState_->nurseryPtr = dstStOff + stSz;
-                dstStFlags = 0;
-                ChSmallValueArrayCell newSa = {
-                    {CH_CELL_SV_ARRAY, 0, 0, newCap}, curLen, 0};
-                std::memcpy(cage + dstStOff, &newSa, sizeof(newSa));
-                if (curLen > 0) {
-                  std::memcpy(
-                      cage + dstStOff + sizeof(ChSmallValueArrayCell),
-                      cage + stOff + sizeof(ChSmallValueArrayCell),
-                      static_cast<size_t>(curLen) * 4u);
-                }
-              } else {
-                ok = false;
-              }
-            }
-
-            if (ok) {
-              uint32_t packed[128];
-              uint32_t nurseryPtrSv = 0;
-              for (size_t i = 0; i < count; ++i) {
-                uint32_t sv = 0;
-                if (!ch_try_pack_sv_fast(
-                        vmState_, rawFromValue(elements[i]), &sv)) {
-                  ok = false;
+          // Upgrade an empty PACKED_SV array to PACKED_DOUBLE when pushing floating-point doubles,
+          // avoiding per-element CH_CELL_BOXED_DOUBLE allocations.
+          if (ac.header.aux == CH_ELEM_PACKED_SV && curLen == 0 &&
+              elements[0].isNumber()) {
+            double d0 = elements[0].getNumber();
+            int32_t i0 = static_cast<int32_t>(d0);
+            bool isSmi0 = (d0 >= -268435456.0 && d0 <= 268435455.0 &&
+                           static_cast<double>(i0) == d0 &&
+                           !(d0 == 0.0 && std::signbit(d0)));
+            if (!isSmi0) {
+              bool allNumbers = true;
+              for (size_t i = 1; i < count; ++i) {
+                if (!elements[i].isNumber()) {
+                  allNumbers = false;
                   break;
                 }
-                packed[i] = sv;
-                if (nurseryPtrSv == 0 && ch_sv_is_ptr(sv)) {
-                  uint32_t p = sv & ~7u;
-                  if (p != 0 && p < vmState_->nurseryEnd) {
-                    nurseryPtrSv = sv;
-                  }
-                }
               }
-              if (ok) {
-                std::memcpy(
-                    cage + dstStOff + sizeof(ChSmallValueArrayCell) +
-                        static_cast<size_t>(curLen) * 4u,
-                    packed,
-                    count * 4u);
-                std::memcpy(
-                    cage + dstStOff + offsetof(ChSmallValueArrayCell, len),
-                    &newLen,
-                    4);
-                ac.header.extra = newLen;
-                if (needGrow) {
-                  ac.storage = dstStOff;
+              if (allNumbers) {
+                uint32_t newCap = newLen < 16u ? 16u : newLen;
+                uint32_t daSz = static_cast<uint32_t>(
+                    (sizeof(ChDoubleArrayCell) +
+                     static_cast<size_t>(newCap) * 8u + 7u) &
+                    ~size_t{7});
+                uint32_t ptr = vmState_->nurseryPtr;
+                if (static_cast<uint64_t>(ptr) + daSz <= vmState_->nurseryEnd) {
+                  vmState_->nurseryPtr = ptr + daSz;
+                  ChDoubleArrayCell newDa = {
+                      {CH_CELL_DOUBLE_ARRAY, 0, 0, newCap}, newLen, 0};
+                  std::memcpy(cage + ptr, &newDa, sizeof(newDa));
+                  uint8_t* dst = cage + ptr + sizeof(ChDoubleArrayCell);
+                  for (size_t i = 0; i < count; ++i) {
+                    double dv = elements[i].getNumber();
+                    std::memcpy(dst + i * 8u, &dv, 8);
+                  }
+                  ac.header.aux = CH_ELEM_PACKED_DOUBLE;
+                  ac.header.extra = newLen;
+                  ac.storage = ptr;
                   std::memcpy(cage + arrOff, &ac, sizeof(ac));
                   if ((ac.header.flags &
                        (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) ==
                       CH_FLAG_OLD_GEN) {
                     vmState_->ops.writeBarrier(
-                        vmState_, arrOff, dstStOff | CH_STAG_OBJECT);
+                        vmState_, arrOff, ptr | CH_STAG_OBJECT);
                   }
-                } else {
-                  std::memcpy(
-                      cage + arrOff + offsetof(ChCellHeader, extra),
-                      &newLen,
-                      4);
-                  if (nurseryPtrSv != 0 &&
-                      (dstStFlags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) ==
-                          CH_FLAG_OLD_GEN) {
-                    vmState_->ops.writeBarrier(
-                        vmState_, dstStOff, nurseryPtrSv);
-                  }
+                  return static_cast<size_t>(newLen);
                 }
-                return static_cast<size_t>(newLen);
               }
             }
-            // Roll back speculative nursery bumps on exhaustion and take slow path
-            vmState_->nurseryPtr = savedNursery;
+          }
+
+          if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+            ChDoubleArrayCell da;
+            std::memcpy(&da, cage + stOff, sizeof(da));
+            if (da.header.kind == CH_CELL_DOUBLE_ARRAY && da.len == curLen) {
+              bool allNumbers = true;
+              for (size_t i = 0; i < count; ++i) {
+                if (!elements[i].isNumber()) {
+                  allNumbers = false;
+                  break;
+                }
+              }
+              if (allNumbers) {
+                bool needGrow = newLen > da.header.extra;
+                uint32_t dstStOff = stOff;
+                bool ok = true;
+                bool grewInPlace = false;
+                if (needGrow) {
+                  uint32_t newCap = da.header.extra * 2u;
+                  if (newCap < newLen) newCap = newLen;
+                  if (newCap < 16u) newCap = 16u;
+                  uint32_t oldSz = static_cast<uint32_t>(
+                      (sizeof(ChDoubleArrayCell) +
+                       static_cast<size_t>(da.header.extra) * 8u + 7u) &
+                      ~size_t{7});
+                  uint32_t newSz = static_cast<uint32_t>(
+                      (sizeof(ChDoubleArrayCell) +
+                       static_cast<size_t>(newCap) * 8u + 7u) &
+                      ~size_t{7});
+                  if ((da.header.flags & CH_FLAG_OLD_GEN) == 0 &&
+                      stOff + oldSz == vmState_->nurseryPtr &&
+                      static_cast<uint64_t>(stOff) + newSz <=
+                          vmState_->nurseryEnd) {
+                    vmState_->nurseryPtr = stOff + newSz;
+                    da.header.extra = newCap;
+                    std::memcpy(
+                        cage + stOff + offsetof(ChCellHeader, extra),
+                        &newCap,
+                        4);
+                    grewInPlace = true;
+                  } else if (
+                      static_cast<uint64_t>(vmState_->nurseryPtr) + newSz <=
+                      vmState_->nurseryEnd) {
+                    dstStOff = vmState_->nurseryPtr;
+                    vmState_->nurseryPtr = dstStOff + newSz;
+                    ChDoubleArrayCell newDa = {
+                        {CH_CELL_DOUBLE_ARRAY, 0, 0, newCap}, newLen, 0};
+                    std::memcpy(cage + dstStOff, &newDa, sizeof(newDa));
+                    if (curLen > 0) {
+                      std::memcpy(
+                          cage + dstStOff + sizeof(ChDoubleArrayCell),
+                          cage + stOff + sizeof(ChDoubleArrayCell),
+                          static_cast<size_t>(curLen) * 8u);
+                    }
+                  } else {
+                    ok = false;
+                  }
+                }
+                if (ok) {
+                  uint8_t* dst = cage + dstStOff + sizeof(ChDoubleArrayCell) +
+                      static_cast<size_t>(curLen) * 8u;
+                  for (size_t i = 0; i < count; ++i) {
+                    double dv = elements[i].getNumber();
+                    std::memcpy(dst + i * 8u, &dv, 8);
+                  }
+                  std::memcpy(
+                      cage + dstStOff + offsetof(ChDoubleArrayCell, len),
+                      &newLen,
+                      4);
+                  ac.header.extra = newLen;
+                  if (needGrow && !grewInPlace) {
+                    ac.storage = dstStOff;
+                    std::memcpy(cage + arrOff, &ac, sizeof(ac));
+                    if ((ac.header.flags &
+                         (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) ==
+                        CH_FLAG_OLD_GEN) {
+                      vmState_->ops.writeBarrier(
+                          vmState_, arrOff, dstStOff | CH_STAG_OBJECT);
+                    }
+                  } else {
+                    std::memcpy(
+                        cage + arrOff + offsetof(ChCellHeader, extra),
+                        &newLen,
+                        4);
+                  }
+                  return static_cast<size_t>(newLen);
+                }
+              }
+            }
+          } else if (ac.header.aux == CH_ELEM_PACKED_SV) {
+            ChSmallValueArrayCell sa;
+            std::memcpy(&sa, cage + stOff, sizeof(sa));
+            if (sa.header.kind == CH_CELL_SV_ARRAY && sa.len == curLen) {
+              uint32_t savedNursery = vmState_->nurseryPtr;
+              uint32_t oldCap = sa.header.extra;
+              bool needGrow = newLen > oldCap;
+              bool ok = true;
+              bool grewInPlace = false;
+              uint32_t dstStOff = stOff;
+              uint8_t dstStFlags = sa.header.flags;
+
+              if (needGrow) {
+                uint32_t newCap = oldCap * 2u;
+                if (newCap < newLen) newCap = newLen;
+                if (newCap < 16u) newCap = 16u;
+                uint32_t oldStSz = static_cast<uint32_t>(
+                    (sizeof(ChSmallValueArrayCell) +
+                     static_cast<size_t>(oldCap) * 4u + 7u) &
+                    ~size_t{7});
+                uint32_t newStSz = static_cast<uint32_t>(
+                    (sizeof(ChSmallValueArrayCell) +
+                     static_cast<size_t>(newCap) * 4u + 7u) &
+                    ~size_t{7});
+                if ((sa.header.flags & CH_FLAG_OLD_GEN) == 0 &&
+                    stOff + oldStSz == vmState_->nurseryPtr &&
+                    static_cast<uint64_t>(stOff) + newStSz <=
+                        vmState_->nurseryEnd) {
+                  vmState_->nurseryPtr = stOff + newStSz;
+                  grewInPlace = true;
+                  std::memcpy(
+                      cage + stOff + offsetof(ChCellHeader, extra),
+                      &newCap,
+                      4);
+                } else if (
+                    static_cast<uint64_t>(vmState_->nurseryPtr) + newStSz <=
+                    vmState_->nurseryEnd) {
+                  dstStOff = vmState_->nurseryPtr;
+                  vmState_->nurseryPtr = dstStOff + newStSz;
+                  dstStFlags = 0;
+                  ChSmallValueArrayCell newSa = {
+                      {CH_CELL_SV_ARRAY, 0, 0, newCap}, curLen, 0};
+                  std::memcpy(cage + dstStOff, &newSa, sizeof(newSa));
+                  if (curLen > 0) {
+                    std::memcpy(
+                        cage + dstStOff + sizeof(ChSmallValueArrayCell),
+                        cage + stOff + sizeof(ChSmallValueArrayCell),
+                        static_cast<size_t>(curLen) * 4u);
+                  }
+                } else {
+                  ok = false;
+                }
+              }
+
+              if (ok) {
+                uint8_t* dstSlots = cage + dstStOff +
+                    sizeof(ChSmallValueArrayCell) +
+                    static_cast<size_t>(curLen) * 4u;
+                uint32_t nurseryPtrSv = 0;
+                const bool needWbCheck =
+                    (dstStFlags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) ==
+                    CH_FLAG_OLD_GEN;
+                for (size_t i = 0; i < count; ++i) {
+                  uint32_t sv = 0;
+                  if (!tryPackJsiValueToSv(elements[i], sv)) {
+                    ok = false;
+                    break;
+                  }
+                  std::memcpy(dstSlots + i * 4u, &sv, 4);
+                  if (needWbCheck && nurseryPtrSv == 0 && ch_sv_is_ptr(sv)) {
+                    uint32_t p = sv & ~7u;
+                    if (p != 0 && p < vmState_->nurseryEnd) {
+                      nurseryPtrSv = sv;
+                    }
+                  }
+                }
+                if (ok) {
+                  std::memcpy(
+                      cage + dstStOff + offsetof(ChSmallValueArrayCell, len),
+                      &newLen,
+                      4);
+                  ac.header.extra = newLen;
+                  if (needGrow && !grewInPlace) {
+                    ac.storage = dstStOff;
+                    std::memcpy(cage + arrOff, &ac, sizeof(ac));
+                    if ((ac.header.flags &
+                         (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) ==
+                        CH_FLAG_OLD_GEN) {
+                      vmState_->ops.writeBarrier(
+                          vmState_, arrOff, dstStOff | CH_STAG_OBJECT);
+                    }
+                  } else {
+                    std::memcpy(
+                        cage + arrOff + offsetof(ChCellHeader, extra),
+                        &newLen,
+                        4);
+                    if (nurseryPtrSv != 0) {
+                      vmState_->ops.writeBarrier(
+                          vmState_, dstStOff, nurseryPtrSv);
+                    }
+                  }
+                  return static_cast<size_t>(newLen);
+                }
+              }
+              // Roll back speculative nursery bumps & in-place cap change on exhaustion
+              if (grewInPlace) {
+                std::memcpy(
+                    cage + stOff + offsetof(ChCellHeader, extra), &oldCap, 4);
+              }
+              vmState_->nurseryPtr = savedNursery;
+            }
           }
         }
       }
@@ -2135,9 +2476,44 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   fjsi::Uint8Array createUint8Array(size_t length) override {
+    if (canUseInlineFastPath() && length <= 256) {
+      uint32_t abSz = static_cast<uint32_t>(
+          (sizeof(ChArrayBufferCell) + length + 7u) & ~size_t{7});
+      uint32_t taSz = static_cast<uint32_t>(sizeof(ChTypedArrayCell));
+      uint32_t ptr = vmState_->nurseryPtr;
+      if (static_cast<uint64_t>(ptr) + abSz + taSz <= vmState_->nurseryEnd) {
+        vmState_->nurseryPtr = ptr + abSz + taSz;
+        uint32_t abOff = ptr;
+        uint32_t taOff = ptr + abSz;
+        uint8_t* cage = vmState_->cageBase;
+        uint8_t* inlineData = cage + abOff + sizeof(ChArrayBufferCell);
+        if (length > 0) {
+          std::memset(inlineData, 0, length);
+        }
+        ChArrayBufferCell ab;
+        ab.header.kind = CH_CELL_ARRAY_BUFFER;
+        ab.header.flags = 0;
+        ab.header.aux = static_cast<uint16_t>(CH_AB_AUX_INLINE);
+        ab.header.extra = static_cast<uint32_t>(length);
+        ab.externalId = 0;
+        ab.pad = static_cast<uint32_t>(length);
+        ab.data = inlineData;
+        std::memcpy(cage + abOff, &ab, sizeof(ab));
+        ChTypedArrayCell ta;
+        ta.header.kind = CH_CELL_TYPED_ARRAY;
+        ta.header.flags = 0;
+        ta.header.aux = static_cast<uint16_t>(CH_TA_UINT8);
+        ta.header.extra = static_cast<uint32_t>(length);
+        ta.buffer = abOff;
+        ta.byteOffset = 0;
+        std::memcpy(cage + taOff, &ta, sizeof(ta));
+        return make<fjsi::Uint8Array>(
+            pool_->allocValue(CH_PTAG_OBJECT | static_cast<uint64_t>(taOff)));
+      }
+    }
     uint64_t outTa = CH_ETAG_UNDEFINED;
     checkStatus(ops_.allocUint8Array(swiftVm_, length, &outTa));
-    return make<fjsi::Object>(pool_->allocValue(outTa)).getUint8Array(*this);
+    return make<fjsi::Uint8Array>(pool_->allocValue(outTa));
   }
 
   fjsi::Uint8Array createUint8Array(
@@ -2147,7 +2523,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     uint64_t outTa = CH_ETAG_UNDEFINED;
     checkStatus(ops_.allocUint8ArrayFromBuffer(
         swiftVm_, rawOf(buffer), offset, length, &outTa));
-    return make<fjsi::Object>(pool_->allocValue(outTa)).getUint8Array(*this);
+    return make<fjsi::Uint8Array>(pool_->allocValue(outTa));
   }
 
   // MARK: Functions & HostFunction
@@ -2214,6 +2590,44 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       const fjsi::Function& fn,
       const fjsi::Value* args,
       size_t count) override {
+    const uint64_t fnRaw = rawOf(fn);
+    if (canUseInlineFastPath() && count == 1 && args[0].isNumber() &&
+        fnRaw == vmState_->dateCtor && vmState_->dateShapeId != 0 &&
+        vmState_->dateProto != 0) {
+      double t = args[0].getNumber();
+      uint64_t msBits;
+      if (!std::isfinite(t) || std::fabs(t) > 8.64e15) {
+        msBits = CH_CANONICAL_NAN_BITS;
+      } else {
+        double tr = std::trunc(t);
+        msBits = ch_f64_to_u64(tr == 0.0 ? 0.0 : tr);
+      }
+      uint32_t savedNursery = vmState_->nurseryPtr;
+      uint32_t sv = 0;
+      if (ch_try_pack_sv_fast(vmState_, msBits, &sv)) {
+        constexpr uint32_t kDateInlineCap = 4u;
+        constexpr uint32_t kDateCellSz =
+            static_cast<uint32_t>(sizeof(ChObjectCell) + kDateInlineCap * 4u);
+        uint32_t objOff = vmState_->nurseryPtr;
+        if (static_cast<uint64_t>(objOff) + kDateCellSz <=
+            vmState_->nurseryEnd) {
+          vmState_->nurseryPtr = objOff + kDateCellSz;
+          uint8_t* dst = vmState_->cageBase + objOff;
+          ChObjectCell cell = {
+              {CH_CELL_OBJECT, 0, static_cast<uint16_t>(kDateInlineCap),
+               vmState_->dateShapeId},
+              0,
+              vmState_->dateProto};
+          std::memcpy(dst, &cell, sizeof(cell));
+          uint32_t slots[4] = {
+              sv, CH_SV_UNDEFINED, CH_SV_UNDEFINED, CH_SV_UNDEFINED};
+          std::memcpy(dst + sizeof(ChObjectCell), slots, sizeof(slots));
+          return fjsi::Value(make<fjsi::Object>(
+              pool_->allocValue(CH_PTAG_OBJECT | static_cast<uint64_t>(objOff))));
+        }
+      }
+      vmState_->nurseryPtr = savedNursery;
+    }
     uint64_t stackArgs[8];
     std::vector<uint64_t> heapArgs;
     const uint64_t* argPtr = nullptr;
@@ -2231,7 +2645,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     }
     uint64_t outRaw = CH_ETAG_UNDEFINED;
     checkStatus(
-        ops_.callAsConstructor(swiftVm_, rawOf(fn), argPtr, count, &outRaw));
+        ops_.callAsConstructor(swiftVm_, fnRaw, argPtr, count, &outRaw));
     return valueFromRaw(outRaw);
   }
 
@@ -2268,8 +2682,16 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   bool instanceOf(const fjsi::Object& o, const fjsi::Function& f) override {
+    uint64_t oRaw = rawOf(o);
+    uint64_t fRaw = rawOf(f);
+    if (canUseInlineFastPath()) {
+      int res = ch_instanceof_fast(vmState_, vmState_->cageBase, oRaw, fRaw);
+      if (res >= 0) {
+        return res != 0;
+      }
+    }
     uint8_t out = 0;
-    checkStatus(ops_.instanceOf(swiftVm_, rawOf(o), rawOf(f), &out));
+    checkStatus(ops_.instanceOf(swiftVm_, oRaw, fRaw, &out));
     return out != 0;
   }
 
@@ -2316,6 +2738,52 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   static inline uint32_t atomOf(const fjsi::PropNameID& p) noexcept {
     return static_cast<uint32_t>(
         static_cast<const ChJsiHandle*>(getPointerValue(p))->raw);
+  }
+
+  inline bool tryPackJsiValueToSv(const fjsi::Value& v, uint32_t& outSv) noexcept {
+    if (v.isNumber()) {
+      double d = v.getNumber();
+      if (__builtin_expect(d >= -268435456.0 && d <= 268435455.0, 1)) {
+        int32_t i = static_cast<int32_t>(d);
+        if (__builtin_expect(
+                static_cast<double>(i) == d && !(d == 0.0 && std::signbit(d)),
+                1)) {
+          outSv = (static_cast<uint32_t>(i) << 3) | CH_STAG_SMI;
+          return true;
+        }
+      }
+      uint32_t off = vmState_->nurseryPtr;
+      uint32_t next = off + 16u;
+      if (next <= vmState_->nurseryEnd) {
+        vmState_->nurseryPtr = next;
+        ChCellHeader hdr = {CH_CELL_BOXED_DOUBLE, 0, 0, 0};
+        std::memcpy(vmState_->cageBase + off, &hdr, sizeof(hdr));
+        uint64_t bits = ch_f64_to_u64(d);
+        std::memcpy(vmState_->cageBase + off + 8u, &bits, sizeof(bits));
+        outSv = off | CH_STAG_BOXED_DOUBLE;
+        return true;
+      }
+      return false;
+    }
+    if (v.isBool()) {
+      outSv = v.getBool() ? CH_SV_TRUE : CH_SV_FALSE;
+      return true;
+    }
+    if (v.isUndefined()) {
+      outSv = CH_SV_UNDEFINED;
+      return true;
+    }
+    if (v.isNull()) {
+      outSv = CH_SV_NULL;
+      return true;
+    }
+    const auto* pv = getPointerValue(v);
+    if (!pv) {
+      outSv = CH_SV_UNDEFINED;
+      return true;
+    }
+    uint64_t raw = static_cast<const ChJsiHandle*>(pv)->raw;
+    return ch_try_pack_sv_fast(vmState_, raw, &outSv) != 0;
   }
 
   uint64_t rawFromValue(const fjsi::Value& v) const noexcept {
@@ -2468,10 +2936,18 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   uint32_t internAtomUtf8Fast(const uint8_t* bytes, size_t len) {
     if (canUseInlineFastPath() && len <= kUtf8AtomMaxLen) {
-      Utf8AtomCacheEntry& entry = utf8AtomCache_[hashBytes(bytes, len)];
-      if (entry.valid && entry.len == len &&
-          (len == 0 || std::memcmp(entry.key, bytes, len) == 0)) {
-        return entry.atomId;
+      size_t idx = (len == 1)
+          ? (static_cast<size_t>(bytes[0]) & (kUtf8AtomCacheSize - 1u))
+          : hashBytes(bytes, len);
+      Utf8AtomCacheEntry& entry = utf8AtomCache_[idx];
+      if (entry.valid && entry.len == len) {
+        if (len == 1) {
+          if (entry.key[0] == bytes[0]) {
+            return entry.atomId;
+          }
+        } else if (len == 0 || std::memcmp(entry.key, bytes, len) == 0) {
+          return entry.atomId;
+        }
       }
       uint32_t atom = ops_.internAtomUtf8(swiftVm_, bytes, len);
       entry.atomId = atom;
@@ -2483,49 +2959,6 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       return atom;
     }
     return ops_.internAtomUtf8(swiftVm_, bytes, len);
-  }
-
-  static inline size_t decodeWtf8ToUtf16Buf(
-      const uint8_t* data,
-      size_t len,
-      char16_t* out) noexcept {
-    size_t outLen = 0;
-    size_t i = 0;
-    while (i < len) {
-      uint8_t b0 = data[i];
-      if (b0 < 0x80) {
-        out[outLen++] = static_cast<char16_t>(b0);
-        i += 1;
-      } else if ((b0 & 0xE0) == 0xC0 && i + 1 < len) {
-        uint32_t cp = (static_cast<uint32_t>(b0 & 0x1F) << 6) |
-            static_cast<uint32_t>(data[i + 1] & 0x3F);
-        out[outLen++] = static_cast<char16_t>(cp);
-        i += 2;
-      } else if ((b0 & 0xF0) == 0xE0 && i + 2 < len) {
-        uint32_t cp = (static_cast<uint32_t>(b0 & 0x0F) << 12) |
-            (static_cast<uint32_t>(data[i + 1] & 0x3F) << 6) |
-            static_cast<uint32_t>(data[i + 2] & 0x3F);
-        out[outLen++] = static_cast<char16_t>(cp);
-        i += 3;
-      } else if ((b0 & 0xF8) == 0xF0 && i + 3 < len) {
-        uint32_t cp = (static_cast<uint32_t>(b0 & 0x07) << 18) |
-            (static_cast<uint32_t>(data[i + 1] & 0x3F) << 12) |
-            (static_cast<uint32_t>(data[i + 2] & 0x3F) << 6) |
-            static_cast<uint32_t>(data[i + 3] & 0x3F);
-        if (cp >= 0x10000 && cp <= 0x10FFFF) {
-          uint32_t v = cp - 0x10000;
-          out[outLen++] = static_cast<char16_t>(0xD800 + (v >> 10));
-          out[outLen++] = static_cast<char16_t>(0xDC00 + (v & 0x3FF));
-        } else {
-          out[outLen++] = static_cast<char16_t>(0xFFFD);
-        }
-        i += 4;
-      } else {
-        out[outLen++] = static_cast<char16_t>(0xFFFD);
-        i += 1;
-      }
-    }
-    return outLen;
   }
 
   struct AtomCacheEntry {

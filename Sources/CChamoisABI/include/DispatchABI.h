@@ -289,6 +289,10 @@ typedef struct {
 /* ChArrayBufferCell.header.aux flags */
 #define CH_AB_AUX_SHARED       1u
 #define CH_AB_AUX_IMMUTABLE    2u
+/* Inline cage-allocated backing bytes stored immediately after ChArrayBufferCell.
+ * When set, externalId == 0, pad holds the immutable allocated byte capacity (<= 256),
+ * header.extra holds the live byteLength (0 when detached), and GC updates `data` on move. */
+#define CH_AB_AUX_INLINE       4u
 
 /* header.extra = byteLen; flags may include CH_FLAG_DETACHED */
 typedef struct {
@@ -446,6 +450,28 @@ typedef struct {
 #define CH_NATIVE_FAST_GEN_NEXT          63u
 /* Compiler __ch_to_prop_key helper for string, symbol, and canonical array-index number keys. */
 #define CH_NATIVE_FAST_TO_PROP_KEY       64u
+/* Date.prototype.getTime / valueOf on plain Date instances (slot 0 of dateShapeId). */
+#define CH_NATIVE_FAST_DATE_GET_TIME     65u
+/* Date.parse on UTC / offset ISO-8601 date strings. */
+#define CH_NATIVE_FAST_DATE_PARSE        66u
+/* BigInt(str) for ASCII decimal strings fitting in uint64_t. */
+#define CH_NATIVE_FAST_BIGINT_CTOR       67u
+/* Reflect.defineProperty on plain objects (same fast path as Object.defineProperty, returns true). */
+#define CH_NATIVE_FAST_REFLECT_DEFINE_PROPERTY 68u
+
+/* Direct-mapped cache for Object.defineProperty / Reflect.defineProperty keys of 17..32 bytes
+ * (keys <= 16 bytes use byValDefine). Value-copied bytes, zero GC pointers. */
+#define CH_LONG_DEFINE_CACHE_SIZE 16u
+#define CH_LONG_DEFINE_MAX_LEN    32u
+typedef struct {
+    uint8_t key[CH_LONG_DEFINE_MAX_LEN];
+    uint32_t keyLen;
+    uint32_t shapeId;
+    uint32_t toShape;
+    uint32_t slot;
+    uint32_t attrs;
+    uint32_t epoch;
+} ChLongDefineEntry;
 
 /* A Symbol.for cache entry: a string key of at most 16 bytes in ch_byval_pack_key form, and its
  * registered symbol (a raw JSValue; 0 = an empty entry). The symbol is a heap pointer, so every GC
@@ -1110,7 +1136,7 @@ typedef struct ChRootBlock {
 } ChRootBlock;
 
 typedef void (*ChJsiRootSlotVisitFn)(void *ctx, uint64_t *valSlot);
-typedef void (*ChJsiVisitHandlesFn)(void *pool, void *ctx, ChJsiRootSlotVisitFn visit);
+typedef void (*ChJsiVisitHandlesFn)(void *pool, void *ctx, uint8_t isMajor, ChJsiRootSlotVisitFn visit);
 
 struct ChVmState {
     uint8_t *cageBase;
@@ -1296,7 +1322,63 @@ struct ChVmState {
     uint32_t genPad;
     /* Pre-interned old-gen "done" string for generator fallback done-property reads (traced by visitRoots) */
     uint64_t doneStr;
+    /* Active realm Date fast-path state (synced by JSVM.syncToC; dateCtor traced by visitRoots) */
+    uint32_t dateProto;
+    uint32_t dateShapeId;
+    uint64_t dateCtor;
+    /* 1 once user JS mutates a CH_CELL_NATIVE_FN's [[Prototype]] via setPrototypeOf. */
+    uint32_t hasUserNativeProto;
+    uint32_t longDefinePad;
+    ChLongDefineEntry longDefineCache[CH_LONG_DEFINE_CACHE_SIZE];
 };
+
+static inline uint32_t ch_long_define_hash(uint32_t shapeId, const uint8_t *bytes, uint32_t len) {
+    uint32_t h = 2166136261u ^ shapeId ^ (len * 16777619u);
+    for (uint32_t i = 0; i < len; i++) {
+        h ^= bytes[i];
+        h *= 16777619u;
+    }
+    return (h ^ (h >> 8)) & (CH_LONG_DEFINE_CACHE_SIZE - 1u);
+}
+
+static inline void ch_long_define_store(
+    ChVmState *vm,
+    uint32_t oldShape,
+    uint32_t newShape,
+    uint32_t slot,
+    uint32_t attrs,
+    uint32_t epoch,
+    uint64_t keyVal
+) {
+    if ((keyVal & CH_PTAG_MASK) != CH_PTAG_STRING) return;
+    uint32_t off = (uint32_t)keyVal;
+    if (off == 0) return;
+    const uint8_t *cage = vm->cageBase;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    uint32_t len = hdr.extra;
+    if (len == 0 || len > CH_LONG_DEFINE_MAX_LEN) return;
+    const uint8_t *bytes = NULL;
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        bytes = cage + off + sizeof(ChStringInlineCell);
+    } else if (hdr.kind == CH_CELL_STRING_EXT) {
+        ChStringExternalCell ext;
+        memcpy(&ext, cage + off, sizeof(ext));
+        bytes = ext.ptr;
+    } else {
+        return;
+    }
+    if (bytes == NULL) return;
+    uint32_t idx = ch_long_define_hash(oldShape, bytes, len);
+    ChLongDefineEntry *e = &vm->longDefineCache[idx];
+    memcpy(e->key, bytes, len);
+    e->keyLen = len;
+    e->shapeId = oldShape;
+    e->toShape = newShape;
+    e->slot = slot;
+    e->attrs = attrs;
+    e->epoch = epoch;
+}
 
 
 /* The cached for-in key array of objVal, if forInCache has a valid entry for it. Used by the
@@ -4013,13 +4095,32 @@ static inline int ch_default_has_instance_abi(const ChVmState *vm, const uint8_t
 }
 
 /* Shared OrdinaryHasInstance fast path for `lhs instanceof rhs` (no allocations, no GC).
+ * Handles both JS constructor closures and native constructors (e.g. Date, Set, Array, Error).
  * Returns 1 (true), 0 (false), or -1 (needs slow path). */
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_instanceof_fast(const ChVmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs) {
-    if (!ch_is_closure(rhs)) return -1;
-    ChClosureCell cl;
-    memcpy(&cl, cage + ch_as_ptr(rhs), sizeof(cl));
-    if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.env == 0) return -1;
-    if (cl.pad != 0 && !ch_default_has_instance_abi(vm, cage, &cl)) return -1;
+    uint32_t targetProto = 0;
+    if (ch_is_closure(rhs)) {
+        ChClosureCell cl;
+        memcpy(&cl, cage + ch_as_ptr(rhs), sizeof(cl));
+        if ((cl.header.flags & CH_FLAG_NON_CTOR) != 0 || cl.env == 0) return -1;
+        if (cl.pad != 0 && !ch_default_has_instance_abi(vm, cage, &cl)) return -1;
+        targetProto = cl.env;
+    } else if (ch_is_object(rhs)) {
+        if (vm->hasInstanceDefined != 0 || vm->hasUserNativeProto != 0) return -1;
+        uint32_t rhsOff = ch_as_ptr(rhs);
+        if (rhsOff == 0) return -1;
+        ChNativeFnCell nf;
+        memcpy(&nf, cage + rhsOff, sizeof(nf));
+        if (nf.header.kind != CH_CELL_NATIVE_FN ||
+            (nf.header.flags & CH_FLAG_JSI_HOST_FN) != 0 ||
+            nf.header.aux == CH_NATIVE_FAST_BOUND ||
+            nf.proto == 0) {
+            return -1;
+        }
+        targetProto = nf.proto;
+    } else {
+        return -1;
+    }
     if (!ch_is_object(lhs)) {
         return ch_is_closure(lhs) ? -1 : 0;
     }
@@ -4035,7 +4136,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_instanceof_fast(const ChVmS
         } else {
             return -1;
         }
-        if (proto == cl.env) return 1;
+        if (proto == targetProto) return 1;
         cur = proto;
     }
     return cur == 0 ? 0 : -1;

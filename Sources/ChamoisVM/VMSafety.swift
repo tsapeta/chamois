@@ -769,6 +769,27 @@ public extension JSVM {
             guard (srcCell0.header.flags & UInt8(CH_FLAG_DETACHED)) == 0 else {
                 throw VMError.foreignValue("Cannot transfer an already-detached ArrayBuffer")
             }
+            if (srcCell0.header.aux & UInt16(CH_AB_AUX_INLINE)) != 0 {
+                let byteLen = Int(srcCell0.header.extra)
+                let srcMark = source.tempRoots.count
+                let srcIdx = source.pushTempRoot(bufferVal)
+                defer { source.popTempRoots(to: srcMark) }
+                let copyBytes: [UInt8]
+                if byteLen > 0, let sp = srcCell0.data {
+                    copyBytes = Array(UnsafeBufferPointer(start: sp, count: byteLen))
+                } else {
+                    copyBytes = []
+                }
+                let dstVal = try copyBytes.withUnsafeBufferPointer { buf in
+                    try allocArrayBuffer(copying: buf)
+                }
+                let movedSrcPtr = source.tempRoot(at: srcIdx).asPtr!
+                let movedSrcCell = source.heap.rawPtr(movedSrcPtr).assumingMemoryBound(to: ChArrayBufferCell.self)
+                movedSrcCell.pointee.header.flags |= UInt8(CH_FLAG_DETACHED)
+                movedSrcCell.pointee.header.extra = 0
+                movedSrcCell.pointee.data = nil
+                return dstVal
+            }
             let extId = srcCell0.externalId
             guard extId != 0, let box = source.heap.externalBufferBox(id: extId) else {
                 throw VMError.foreignValue("Borrowed non-owning ArrayBuffers cannot be transferred across runtimes")
