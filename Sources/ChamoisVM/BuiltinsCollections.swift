@@ -2139,8 +2139,10 @@ extension JSVM {
             return try vm.allocString(parts.joined(separator: sep))
         }, name: "join", length: 1), attrs: .builtinMethod)
 
-        try defineBuiltin(taProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineBuiltin(taProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, args in
             let mark = vm.pushTempRoot(thisVal)
+            let locIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
+            let optIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
             let (_, kind, len) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.toLocaleString")
             var parts: [String] = []
@@ -2152,7 +2154,10 @@ extension JSVM {
                 } else {
                     let eIdx = vm.pushTempRoot(el)
                     let fn = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("toLocaleString"))
-                    let res = try vm.call(fn, thisVal: vm.tempRoot(at: eIdx), args: [])
+                    var callArgs: [JSValue] = []
+                    if locIdx >= 0 { callArgs.append(vm.tempRoot(at: locIdx)) }
+                    if optIdx >= 0 { callArgs.append(vm.tempRoot(at: optIdx)) }
+                    let res = try vm.call(fn, thisVal: vm.tempRoot(at: eIdx), args: callArgs)
                     parts.append(try vm.toJSString(res))
                     vm.popTempRoots(to: eIdx)
                 }

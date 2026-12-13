@@ -13,6 +13,7 @@
  * (see DispatchABI.h). Only this translation unit sets it, so AOT codegen is unaffected. */
 #define CH_INTERP_FORCE_INLINE 1
 #include "include/DispatchABI.h"
+#include <time.h>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -20,6 +21,58 @@
 #if defined(__ARM_FEATURE_JCVT)
 #include <arm_acle.h>
 #endif
+
+static __attribute__((noinline)) int32_t ch_handle_debug_event(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    const uint32_t *ip,
+    uint32_t eventKind
+) {
+    const uint32_t flags = vm->debugFlags;
+    const uint32_t fnId = fp->fnId;
+    const ChFuncMeta *fm = &vm->funcs[fnId];
+    const uint32_t pc = (fm->code != NULL && ip >= fm->code) ? (uint32_t)(ip - fm->code) : 0u;
+
+    if ((flags & CH_DEBUG_FLAG_PROFILE) != 0u) {
+        if (eventKind == CH_DEBUG_EVENT_CALL) {
+            if (vm->profileCallCounts != NULL && fnId < vm->profileFuncCap) {
+                vm->profileCallCounts[fnId]++;
+            }
+        } else if (eventKind == CH_DEBUG_EVENT_LOOP) {
+            if (vm->profileBackEdges != NULL && fnId < vm->profileFuncCap) {
+                vm->profileBackEdges[fnId]++;
+            }
+        }
+        vm->profileTickAccum++;
+        uint32_t stride = vm->profileTickStride;
+        if (stride == 0u) stride = 256u;
+        if ((vm->profileTickAccum & (uint64_t)(stride - 1u)) == 0u && vm->debugHook != NULL) {
+            uint64_t now = 0u;
+#if defined(__APPLE__)
+            now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            now = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+            if (now >= vm->profileLastSampleNs + vm->profileIntervalNs) {
+                vm->profileLastSampleNs = now;
+                vm->fp = fp;
+                vm->curIp = ip;
+                int32_t st = vm->debugHook(vm, fp, CH_DEBUG_EVENT_SAMPLE, pc);
+                if (st != CH_DISPATCH_OK) return st;
+            }
+        }
+    }
+
+    if ((flags & CH_DEBUG_FLAG_DEBUGGER) != 0u && vm->debugHook != NULL) {
+        vm->fp = fp;
+        vm->curIp = ip;
+        return vm->debugHook(vm, fp, eventKind, pc);
+    }
+
+    return CH_DISPATCH_OK;
+}
 
 /* ---- Interpreter-only fast-path helpers (AOT code does not use them) ---- */
 
@@ -4716,6 +4769,15 @@ L_jmp: {
             }
         }
         ip += off;
+        if (__builtin_expect(vm->debugFlags != 0u, 0)) {
+            const ptrdiff_t dbgPc = ip - fm->code;
+            ch_sync_before_slow(vm, fp, ip);
+            HANDLE_STATUS(ch_handle_debug_event(vm, fp, ip, CH_DEBUG_EVENT_LOOP));
+            cage = vm->cageBase;
+            fm = &vm->funcs[fp->fnId];
+            ics = fm->ics;
+            ip = fm->code + dbgPc;
+        }
         if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0)) {
             const ptrdiff_t targetPc = ip - fm->code;
             ch_sync_before_slow(vm, fp, ip);
@@ -4746,6 +4808,15 @@ L_jmp_false: {
                 }
             }
             ip += off;
+            if (__builtin_expect(vm->debugFlags != 0u, 0)) {
+                const ptrdiff_t dbgPc = ip - fm->code;
+                ch_sync_before_slow(vm, fp, ip);
+                HANDLE_STATUS(ch_handle_debug_event(vm, fp, ip, CH_DEBUG_EVENT_LOOP));
+                cage = vm->cageBase;
+                fm = &vm->funcs[fp->fnId];
+                ics = fm->ics;
+                ip = fm->code + dbgPc;
+            }
             if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0)) {
                 const ptrdiff_t targetPc = ip - fm->code;
                 ch_sync_before_slow(vm, fp, ip);
@@ -4776,6 +4847,15 @@ L_jmp_true: {
                 }
             }
             ip += off;
+            if (__builtin_expect(vm->debugFlags != 0u, 0)) {
+                const ptrdiff_t dbgPc = ip - fm->code;
+                ch_sync_before_slow(vm, fp, ip);
+                HANDLE_STATUS(ch_handle_debug_event(vm, fp, ip, CH_DEBUG_EVENT_LOOP));
+                cage = vm->cageBase;
+                fm = &vm->funcs[fp->fnId];
+                ics = fm->ics;
+                ip = fm->code + dbgPc;
+            }
             if (__builtin_expect((fm->pad0 & CH_FUNC_FLAG_COLD) != 0, 0)) {
                 const ptrdiff_t targetPc = ip - fm->code;
                 ch_sync_before_slow(vm, fp, ip);
@@ -5479,6 +5559,12 @@ L_do_call: {
             }
             vm->fp = nxt;
             vm->curIp = ip;
+            if (__builtin_expect(vm->debugFlags != 0u, 0)) {
+                HANDLE_STATUS(ch_handle_debug_event(vm, nxt, cfm->code, CH_DEBUG_EVENT_CALL));
+                cage = vm->cageBase;
+                fm = &vm->funcs[fp->fnId];
+                cfm = &vm->funcs[calleeFnId];
+            }
             vm->aotDepth++;
             uint64_t aotRet = CH_ETAG_UNDEFINED;
             int32_t st = cfm->aotFn(vm, nxt, &aotRet);
@@ -5495,6 +5581,14 @@ L_do_call: {
         ip = cfm->code;
         regs = newRegs;
         ics = cfm->ics;
+        if (__builtin_expect(vm->debugFlags != 0u, 0)) {
+            ch_sync_before_slow(vm, fp, ip);
+            HANDLE_STATUS(ch_handle_debug_event(vm, fp, ip, CH_DEBUG_EVENT_CALL));
+            cage = vm->cageBase;
+            fm = &vm->funcs[fp->fnId];
+            ics = fm->ics;
+            ip = fm->code;
+        }
         DISPATCH();
     }
 
@@ -5906,7 +6000,7 @@ LABEL: { \
         regs[A_OF(w)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
         if (cond == (JUMP_WHEN)) { \
             const int16_t off = SBX_OF(ip[0]); \
-            if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) { \
+            if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) { \
                 DISPATCH(); \
             } \
             ip += off; \
@@ -5950,7 +6044,7 @@ LABEL: { \
     regs[A_OF(w)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
     if (cond == (JUMP_WHEN)) { \
         const int16_t off = SBX_OF(ip[0]); \
-        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) { \
+        if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) { \
             DISPATCH(); \
         } \
         ip += off; \
@@ -5973,7 +6067,7 @@ LABEL: { \
     regs[A_OF(w)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
     if (cond == (JUMP_WHEN)) { \
         const int16_t off = SBX_OF(ip[0]); \
-        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) { \
+        if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) { \
             DISPATCH(); \
         } \
         ip += off; \
@@ -6002,7 +6096,7 @@ L_x_ki_strict_eq_jt:
         regs[A_OF(w2)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE;
         if (cond) {
             const int16_t off = SBX_OF(ip[1]);
-            if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
+            if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) {
                 ip++;
                 DISPATCH();
             }
@@ -6094,7 +6188,7 @@ L_x_imm_strict_jmp: {
     regs[A_OF(w2)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE;
     if (cond == (OP_OF(w3) == CH_OP_JMP_TRUE)) {
         const int16_t off = SBX_OF(w3);
-        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
+        if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) {
             ip++;
             DISPATCH();
         }
@@ -6116,7 +6210,7 @@ L_x_imm_nullish_jmp: {
     regs[A_OF(w2)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE;
     if (cond == (OP_OF(w3) == CH_OP_JMP_TRUE)) {
         const int16_t off = SBX_OF(w3);
-        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
+        if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) {
             ip++;
             DISPATCH();
         }
@@ -6186,7 +6280,7 @@ L_x_inc_jmp: {
         if (__builtin_expect(ch_is_number(v), 1)) {
             regs[a] = ch_f64_to_u64_nonan(ch_u64_to_f64(v) + 1.0);
             const int16_t off = SBX_OF(w);
-            if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
+            if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) {
                 DISPATCH();
             }
             ip += 1 + off;
@@ -6298,7 +6392,7 @@ LABEL: { \
             regs[A_OF(w2)] = cond ? CH_ETAG_TRUE : CH_ETAG_FALSE; \
             if (!cond) { \
                 const int16_t off = SBX_OF(ip[1]); \
-                if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) { \
+                if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) { \
                     ip++; \
                     DISPATCH(); \
                 } \
@@ -6465,7 +6559,7 @@ L_x_typeof_is: {
     const uint32_t w4 = ip[2];
     if ((OP_OF(w4) == CH_OP_JMP_TRUE) == cond) {
         const int16_t off = SBX_OF(w4);
-        if (__builtin_expect(off < 0 && vm->hasFuelLimit, 0)) {
+        if (__builtin_expect(off < 0 && (vm->hasFuelLimit | vm->debugFlags), 0)) {
             /* Let the canonical jump charge the fuel. */
             ip += 2;
             DISPATCH();
@@ -6591,7 +6685,7 @@ LABEL: { \
         const uint64_t iv = regs[ia]; \
         if (__builtin_expect(!ch_is_number(iv), 0)) goto L_inc_reg; \
         regs[ia] = ch_f64_to_u64_nonan(ch_u64_to_f64(iv) + 1.0); \
-        if (__builtin_expect(vm->hasFuelLimit != 0, 0)) DISPATCH(); \
+        if (__builtin_expect((vm->hasFuelLimit | vm->debugFlags) != 0u, 0)) DISPATCH(); \
         const uint32_t *hp = ip + 1 + SBX_OF(w);
 
 /* The compare is hp[CW] and its JMP_FALSE is hp[CW + 1]. RHS_KNOWN is 1 when the compare's right

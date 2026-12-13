@@ -66,7 +66,10 @@ var targets: [Target] = [
     .executableTarget(
         name: "ChamoisCLI",
         dependencies: ["Chamois"],
-        swiftSettings: runtimeSwiftSettings
+        swiftSettings: runtimeSwiftSettings,
+        linkerSettings: [
+            .unsafeFlags(["-Xlinker", "-headerpad", "-Xlinker", "0x400"]),
+        ]
     ),
     .executableTarget(
         name: "ChamoisBench",

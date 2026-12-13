@@ -12144,4 +12144,165 @@ struct ChamoisTests {
         )
         #expect(fallbackResolved == "/nonexistent/repo/Sources/CChamoisABI/include")
     }
+
+    @Test("Intl built-ins (Locale, NumberFormat, DateTimeFormat, Collator, PluralRules, Segmenter, ListFormat, RelativeTimeFormat, DisplayNames) pass interpreter, AOT UBSan, and gcStress")
+    func testIntlBuiltins() throws {
+        let source = """
+            (function() {
+                const canon = Intl.getCanonicalLocales(["EN-us", "pl-pl", "en-US"]);
+                if (canon.length !== 2 || canon[0] !== "en-US" || canon[1] !== "pl-PL") return "canon:" + canon.join(",");
+
+                const tz = Intl.supportedValuesOf("timeZone");
+                if (!tz.includes("UTC") || !tz.includes("Europe/Warsaw")) return "tz";
+
+                const loc = new Intl.Locale("pl-PL", { hourCycle: "h23", firstDayOfWeek: "mon" });
+                if (loc.language !== "pl" || loc.region !== "PL" || loc.hourCycle !== "h23") return "loc";
+                if (loc.maximize().script !== "Latn") return "loc-max";
+                if (loc.getTextInfo().direction !== "ltr") return "loc-dir";
+                if (loc.getWeekInfo().firstDay !== 1) return "loc-week";
+
+                const nf = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+                const detachedFormat = nf.format;
+                if (nf.format !== detachedFormat) return "nf-bound";
+                if (detachedFormat(1234.5) !== "$1,234.50") return "nf:" + detachedFormat(1234.5);
+                if (detachedFormat(-Infinity) !== "-$∞" && detachedFormat(-Infinity) !== "-$\u{221E}") return "nf-inf:" + detachedFormat(-Infinity);
+                const nfParts = nf.formatToParts(42.5);
+                if (!nfParts.some(p => p.type === "currency" && p.value === "$")) return "nf-parts";
+
+                const dtf = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric", month: "2-digit", day: "2-digit" });
+                const d = new Date(Date.UTC(2026, 0, 15, 12, 30, 0));
+                const dStr = dtf.format(d);
+                if (!dStr.includes("2026") || !dStr.includes("15")) return "dtf:" + dStr;
+                const dParts = dtf.formatToParts(d);
+                if (!dParts.some(p => p.type === "year" && p.value === "2026")) return "dtf-parts";
+
+                const col = new Intl.Collator("en-US", { sensitivity: "base", numeric: true });
+                if (col.compare("café", "CAFE") !== 0) return "col-base";
+                if (!(col.compare("item2", "item10") < 0)) return "col-num";
+
+                const prEn = new Intl.PluralRules("en-US", { type: "ordinal" });
+                if (prEn.select(1) !== "one" || prEn.select(2) !== "two" || prEn.select(3) !== "few" || prEn.select(4) !== "other") return "pr-ord";
+                const prPl = new Intl.PluralRules("pl-PL");
+                if (prPl.select(1) !== "one" || prPl.select(2) !== "few" || prPl.select(5) !== "many") return "pr-pl";
+
+                const seg = new Intl.Segmenter("en", { granularity: "word" });
+                const words = Array.from(seg.segment("Hello, world! 👋")).filter(s => s.isWordLike).map(s => s.segment);
+                if (words.join("|") !== "Hello|world") return "seg-word:" + words.join("|");
+                const gSeg = new Intl.Segmenter("en", { granularity: "grapheme" });
+                const gs = gSeg.segment("a👨‍👩‍👧‍👦b");
+                if (Array.from(gs).length !== 3) return "seg-grapheme:" + Array.from(gs).length;
+                if (gs.containing(1).index !== 1) return "seg-containing";
+
+                const lf = new Intl.ListFormat("en-US", { style: "long", type: "conjunction" });
+                if (lf.format(["a", "b", "c"]) !== "a, b, and c") return "lf:" + lf.format(["a", "b", "c"]);
+
+                const rtf = new Intl.RelativeTimeFormat("en-US", { numeric: "auto" });
+                if (rtf.format(-1, "day").toLowerCase() !== "yesterday") return "rtf:" + rtf.format(-1, "day");
+
+                const dn = new Intl.DisplayNames(["en-US"], { type: "region" });
+                if (dn.of("PL") !== "Poland") return "dn:" + dn.of("PL");
+
+                if ((1234567n).toLocaleString("en-US") !== "1,234,567") return "bi-loc";
+                if ((9876.5).toLocaleString("en-US") !== "9,876.5") return "num-loc";
+                if ("I".toLocaleLowerCase("tr") !== "ı") return "tr-lower:" + "I".toLocaleLowerCase("tr");
+                if ("a".localeCompare("b", "en-US") >= 0) return "str-cmp";
+
+                return "ok";
+            })();
+            """
+
+        // 1. Interpreter
+        let vm = JSVM()
+        let interpRes = try vm.evaluate(source)
+        #expect(vm.readString(interpRes) == "ok")
+
+        // 2. AOT + UBSan
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(source, ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotRes) == "ok")
+
+        // 3. gcStress = true
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(source)
+        #expect(stressVm.readString(stressRes) == "ok")
+    }
+
+    @Test("CPU Profiler emits valid .cpuprofile JSON, ranks hot functions, builds PGO AOT masks, and supports live debug hooks")
+    func testCPUProfilerAndDebugHooks() throws {
+        let source = """
+            function coldHelper(x) {
+                return x + 1;
+            }
+            function hotLoop(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += (i * 3) & 255;
+                }
+                return s;
+            }
+            function runWork() {
+                let acc = coldHelper(10);
+                for (let k = 0; k < 4; k++) {
+                    acc += hotLoop(20000);
+                }
+                return acc;
+            }
+            runWork();
+            """
+
+        let vm = JSVM()
+        vm.startCPUProfile(samplingIntervalUs: 100)
+        let interpVal = try vm.evaluate(source, moduleName: "bench.js")
+        let report = vm.stopCPUProfile()
+
+        // Verify valid V8 .cpuprofile JSON structure
+        let jsonData = try report.profile.toJSONData()
+        let parsed = try #require(try JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+        let nodes = try #require(parsed["nodes"] as? [[String: Any]])
+        let samples = try #require(parsed["samples"] as? [Int])
+        let deltas = try #require(parsed["timeDeltas"] as? [Int])
+        #expect(!nodes.isEmpty)
+        #expect(!samples.isEmpty)
+        #expect(samples.count == deltas.count)
+        #expect(report.durationNs > 0)
+
+        // Verify hotLoop is ranked and recommended for PGO AOT
+        let hotEntry = try #require(report.hotFunctions.first { $0.functionName == "hotLoop" })
+        #expect(hotEntry.calls == 4)
+        #expect(hotEntry.loopBackEdges >= 80_000)
+        #expect(hotEntry.aotRecommended)
+
+        // Verify PGO-guided selective AOT mask matches interpreter under UBSan
+        let bc = try JSCompiler.compile(source, moduleName: "bench.js")
+        let pgoMask = report.buildPGOCompileMask(for: bc, sourceURL: "bench.js")
+        #expect(pgoMask.contains(true))
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(source, moduleName: "bench.js", compileMask: pgoMask, ubsan: true)
+        _ = aotLib
+        #expect(aotVal == interpVal)
+
+        // Verify live debugger hook + captureCallFrames under gcStress
+        let dbgVm = JSVM()
+        dbgVm.heap.gcStress = true
+        var observedHotLoopCall = false
+        var maxStackDepth = 0
+        dbgVm.onDebugEvent = { vm, kind, _, _ in
+            if kind == .call {
+                let frames = vm.captureCallFrames()
+                maxStackDepth = max(maxStackDepth, frames.count)
+                if frames.first?.functionName == "hotLoop" {
+                    observedHotLoopCall = true
+                }
+            }
+            return true
+        }
+        dbgVm.setDebuggerEnabled(true)
+        let dbgRes = try dbgVm.evaluate("function hotLoop(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; } hotLoop(50);")
+        dbgVm.setDebuggerEnabled(false)
+        #expect(dbgRes == .number(1225))
+        #expect(observedHotLoopCall)
+        #expect(maxStackDepth >= 2)
+    }
 }

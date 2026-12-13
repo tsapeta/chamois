@@ -4468,6 +4468,7 @@ extension JSVM {
 
         // 17. ES2025 Explicit Resource Management, with-env, dynamic import, URI, WeakRef & FinalizationRegistry
         try installES2025AndRuntimeBuiltins()
+        try installIntlBuiltins()
 
         // 18. Register constructor -> intrinsic prototype mapping for cross-realm GetPrototypeFromConstructor
         registerActiveRealmCtorProtoKinds()

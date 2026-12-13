@@ -97,6 +97,17 @@ struct JSRealmState {
     var disposableStackProto: HeapPtr32 = .null
     var asyncDisposableStackProto: HeapPtr32 = .null
     var shadowRealmProto: HeapPtr32 = .null
+    var intlLocaleProto: HeapPtr32 = .null
+    var intlNumberFormatProto: HeapPtr32 = .null
+    var intlDateTimeFormatProto: HeapPtr32 = .null
+    var intlCollatorProto: HeapPtr32 = .null
+    var intlPluralRulesProto: HeapPtr32 = .null
+    var intlSegmenterProto: HeapPtr32 = .null
+    var intlSegmentsProto: HeapPtr32 = .null
+    var intlSegmentIterProto: HeapPtr32 = .null
+    var intlListFormatProto: HeapPtr32 = .null
+    var intlRelativeTimeFormatProto: HeapPtr32 = .null
+    var intlDisplayNamesProto: HeapPtr32 = .null
     var errorProto: HeapPtr32 = .null
     var dateProto: HeapPtr32 = .null
     var regexpProto: HeapPtr32 = .null
@@ -166,6 +177,17 @@ struct JSRealmState {
         visitPtr(&disposableStackProto)
         visitPtr(&asyncDisposableStackProto)
         visitPtr(&shadowRealmProto)
+        visitPtr(&intlLocaleProto)
+        visitPtr(&intlNumberFormatProto)
+        visitPtr(&intlDateTimeFormatProto)
+        visitPtr(&intlCollatorProto)
+        visitPtr(&intlPluralRulesProto)
+        visitPtr(&intlSegmenterProto)
+        visitPtr(&intlSegmentsProto)
+        visitPtr(&intlSegmentIterProto)
+        visitPtr(&intlListFormatProto)
+        visitPtr(&intlRelativeTimeFormatProto)
+        visitPtr(&intlDisplayNamesProto)
         visitPtr(&errorProto)
         visitPtr(&dateProto)
         visitPtr(&regexpProto)
@@ -305,6 +327,17 @@ extension JSVM {
         r.disposableStackProto = disposableStackProto
         r.asyncDisposableStackProto = asyncDisposableStackProto
         r.shadowRealmProto = shadowRealmProto
+        r.intlLocaleProto = intlLocaleProto
+        r.intlNumberFormatProto = intlNumberFormatProto
+        r.intlDateTimeFormatProto = intlDateTimeFormatProto
+        r.intlCollatorProto = intlCollatorProto
+        r.intlPluralRulesProto = intlPluralRulesProto
+        r.intlSegmenterProto = intlSegmenterProto
+        r.intlSegmentsProto = intlSegmentsProto
+        r.intlSegmentIterProto = intlSegmentIterProto
+        r.intlListFormatProto = intlListFormatProto
+        r.intlRelativeTimeFormatProto = intlRelativeTimeFormatProto
+        r.intlDisplayNamesProto = intlDisplayNamesProto
         r.errorProto = errorProto
         r.dateProto = dateProto
         r.regexpProto = regexpProto
@@ -380,6 +413,17 @@ extension JSVM {
         disposableStackProto = r.disposableStackProto
         asyncDisposableStackProto = r.asyncDisposableStackProto
         shadowRealmProto = r.shadowRealmProto
+        intlLocaleProto = r.intlLocaleProto
+        intlNumberFormatProto = r.intlNumberFormatProto
+        intlDateTimeFormatProto = r.intlDateTimeFormatProto
+        intlCollatorProto = r.intlCollatorProto
+        intlPluralRulesProto = r.intlPluralRulesProto
+        intlSegmenterProto = r.intlSegmenterProto
+        intlSegmentsProto = r.intlSegmentsProto
+        intlSegmentIterProto = r.intlSegmentIterProto
+        intlListFormatProto = r.intlListFormatProto
+        intlRelativeTimeFormatProto = r.intlRelativeTimeFormatProto
+        intlDisplayNamesProto = r.intlDisplayNamesProto
         errorProto = r.errorProto
         dateProto = r.dateProto
         regexpProto = r.regexpProto
@@ -555,6 +599,17 @@ extension JSVM {
                 self.disposableStackProto = .null
                 self.asyncDisposableStackProto = .null
                 self.shadowRealmProto = .null
+                self.intlLocaleProto = .null
+                self.intlNumberFormatProto = .null
+                self.intlDateTimeFormatProto = .null
+                self.intlCollatorProto = .null
+                self.intlPluralRulesProto = .null
+                self.intlSegmenterProto = .null
+                self.intlSegmentsProto = .null
+                self.intlSegmentIterProto = .null
+                self.intlListFormatProto = .null
+                self.intlRelativeTimeFormatProto = .null
+                self.intlDisplayNamesProto = .null
                 self.mapIterProto = .null
                 self.setIterProto = .null
 

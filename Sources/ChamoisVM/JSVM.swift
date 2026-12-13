@@ -264,7 +264,7 @@ public final class JSVM: GCRootVisitor {
     private let regStack: UnsafeMutablePointer<UInt64>
     private let regCapacity: Int
     private let regStackMmapBytes: Int
-    private let frameStack: UnsafeMutablePointer<ChCallFrame>
+    let frameStack: UnsafeMutablePointer<ChCallFrame>
     private let frameCapacity: Int
     private let frameStackMmapBytes: Int
 
@@ -399,6 +399,17 @@ public final class JSVM: GCRootVisitor {
     public var disposableStackProto: HeapPtr32 = .null
     public var asyncDisposableStackProto: HeapPtr32 = .null
     public var shadowRealmProto: HeapPtr32 = .null
+    var intlLocaleProto: HeapPtr32 = .null
+    var intlNumberFormatProto: HeapPtr32 = .null
+    var intlDateTimeFormatProto: HeapPtr32 = .null
+    var intlCollatorProto: HeapPtr32 = .null
+    var intlPluralRulesProto: HeapPtr32 = .null
+    var intlSegmenterProto: HeapPtr32 = .null
+    var intlSegmentsProto: HeapPtr32 = .null
+    var intlSegmentIterProto: HeapPtr32 = .null
+    var intlListFormatProto: HeapPtr32 = .null
+    var intlRelativeTimeFormatProto: HeapPtr32 = .null
+    var intlDisplayNamesProto: HeapPtr32 = .null
     public var errorProto: HeapPtr32 = .null
     public var dateProto: HeapPtr32 = .null
     var defaultDateCtor: JSValue = .undefined
@@ -597,6 +608,10 @@ public final class JSVM: GCRootVisitor {
     public var onRealmCreated: ((JSVM) throws -> Void)? = nil
     public var canBlock: Bool = true
     var asyncAtomicResolvers: [UInt64: HostRoot] = [:]
+    var intlBackings: [UInt32: JSIntlBacking] = [:]
+    var nextIntlBackingId: UInt32 = 1
+    var activeProfiler: VMProfilerSession? = nil
+    public var onDebugEvent: ((JSVM, DebugEventKind, UInt32, UInt32) -> Bool)? = nil
     // Active JSRecord slot-write tracking so writeInlineSlot stays sound if a slot allocation triggers GC.
     @_spi(ChamoisSeam) public var activeRecordRoot: HostRoot? = nil
     @_spi(ChamoisSeam) public var activeRecordContainerOff: UInt32 = 0
@@ -980,6 +995,8 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.fuelBudgetLeft = 0
         self.statePtr.pointee.fuelSpent = 0
         self.statePtr.pointee.hasFuelLimit = 0
+        self.statePtr.pointee.debugFlags = 0
+        self.statePtr.pointee.debugHook = chamoisDebugHookTrampoline
         self.statePtr.pointee.exception = CH_ETAG_UNDEFINED
         self.statePtr.pointee.funcs = funcMetaPtr
         self.statePtr.pointee.numFuncs = 0
@@ -1780,6 +1797,17 @@ public final class JSVM: GCRootVisitor {
         visitPtr(&disposableStackProto)
         visitPtr(&asyncDisposableStackProto)
         visitPtr(&shadowRealmProto)
+        visitPtr(&intlLocaleProto)
+        visitPtr(&intlNumberFormatProto)
+        visitPtr(&intlDateTimeFormatProto)
+        visitPtr(&intlCollatorProto)
+        visitPtr(&intlPluralRulesProto)
+        visitPtr(&intlSegmenterProto)
+        visitPtr(&intlSegmentsProto)
+        visitPtr(&intlSegmentIterProto)
+        visitPtr(&intlListFormatProto)
+        visitPtr(&intlRelativeTimeFormatProto)
+        visitPtr(&intlDisplayNamesProto)
         visitPtr(&errorProto)
         visitPtr(&dateProto)
         visitPtr(&regexpProto)
@@ -1986,6 +2014,7 @@ public final class JSVM: GCRootVisitor {
             funcMetaMmapBytes = newMmapBytes
             statePtr.pointee.funcs = funcMetaPtr
         }
+        syncProfilerCapacityIfNeeded()
     }
 
     private func ensureMappedSlotsCapacity(_ needed: Int) {

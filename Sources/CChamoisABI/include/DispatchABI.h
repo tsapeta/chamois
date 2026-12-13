@@ -1138,6 +1138,15 @@ typedef struct ChRootBlock {
 typedef void (*ChJsiRootSlotVisitFn)(void *ctx, uint64_t *valSlot);
 typedef void (*ChJsiVisitHandlesFn)(void *pool, void *ctx, uint8_t isMajor, ChJsiRootSlotVisitFn visit);
 
+/* Debug & CPU profiler flags in ChVmState.debugFlags (0 when off -> zero hot-path overhead) */
+#define CH_DEBUG_FLAG_PROFILE   1u
+#define CH_DEBUG_FLAG_DEBUGGER  2u
+
+#define CH_DEBUG_EVENT_SAMPLE   1u
+#define CH_DEBUG_EVENT_CALL     2u
+#define CH_DEBUG_EVENT_LOOP     3u
+#define CH_DEBUG_EVENT_DEBUGGER 4u
+
 struct ChVmState {
     uint8_t *cageBase;
     uint32_t nurseryPtr;
@@ -1330,6 +1339,17 @@ struct ChVmState {
     uint32_t hasUserNativeProto;
     uint32_t longDefinePad;
     ChLongDefineEntry longDefineCache[CH_LONG_DEFINE_CACHE_SIZE];
+    /* Optional CPU profiler & CDP debugger hooks (0 / NULL when disabled) */
+    uint32_t debugFlags;
+    uint32_t profileTickStride;
+    uint64_t profileTickAccum;
+    uint64_t profileLastSampleNs;
+    uint64_t profileIntervalNs;
+    uint64_t *profileCallCounts;
+    uint64_t *profileBackEdges;
+    uint32_t profileFuncCap;
+    uint32_t debugPad;
+    int32_t (*debugHook)(ChVmState *vm, ChCallFrame *fp, uint32_t eventKind, uint32_t pc);
 };
 
 static inline uint32_t ch_long_define_hash(uint32_t shapeId, const uint8_t *bytes, uint32_t len) {

@@ -2285,9 +2285,11 @@ extension JSVM {
             return vm.tempRoot(at: outIdx)
         }, name: "with", length: 2), attrs: .builtinMethod)
 
-        try defineBuiltin(arrProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineBuiltin(arrProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
+            let locIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
+            let optIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
             let len = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mark))
             var parts: [String] = []
@@ -2299,7 +2301,10 @@ extension JSVM {
                 } else {
                     let eIdx = vm.pushTempRoot(elem)
                     let fn = try vm.getPropertyThrowing(vm.tempRoot(at: eIdx), atomId: vm.internAtom("toLocaleString"))
-                    let res = try vm.call(fn, thisVal: vm.tempRoot(at: eIdx), args: [])
+                    var callArgs: [JSValue] = []
+                    if locIdx >= 0 { callArgs.append(vm.tempRoot(at: locIdx)) }
+                    if optIdx >= 0 { callArgs.append(vm.tempRoot(at: optIdx)) }
+                    let res = try vm.call(fn, thisVal: vm.tempRoot(at: eIdx), args: callArgs)
                     parts.append(try vm.toJSString(res))
                     vm.popTempRoots(to: eIdx)
                 }
@@ -2716,26 +2721,45 @@ extension JSVM {
             return try vm.allocStringFromUTF16Slice(units, start: start, end: start + count)
         }, name: "substr", length: 2), attrs: .builtinMethod)
 
-        try defineBuiltin(strProtoVal, name: "toLocaleLowerCase", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineBuiltin(strProtoVal, name: "toLocaleLowerCase", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.toLocaleLowerCase called on null or undefined") }
-            return try vm.allocString(JSVM.jsToLowerCase(try vm.toJSString(thisVal)))
+            let mark = vm.tempRoots.count
+            let locIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
+            defer { vm.popTempRoots(to: mark) }
+            let s = try vm.toJSString(thisVal)
+            if locIdx < 0 || vm.tempRoot(at: locIdx).isUndefined {
+                return try vm.allocString(JSVM.jsToLowerCase(s))
+            }
+            let out = try vm.intlToLocaleCase(s, localesVal: vm.tempRoot(at: locIdx), upper: false)
+            return try vm.allocString(out)
         }, name: "toLocaleLowerCase", length: 0), attrs: .builtinMethod)
 
-        try defineBuiltin(strProtoVal, name: "toLocaleUpperCase", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineBuiltin(strProtoVal, name: "toLocaleUpperCase", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.toLocaleUpperCase called on null or undefined") }
-            return try vm.allocString(try vm.toJSString(thisVal).uppercased())
+            let mark = vm.tempRoots.count
+            let locIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
+            defer { vm.popTempRoots(to: mark) }
+            let s = try vm.toJSString(thisVal)
+            if locIdx < 0 || vm.tempRoot(at: locIdx).isUndefined {
+                return try vm.allocString(s.uppercased())
+            }
+            let out = try vm.intlToLocaleCase(s, localesVal: vm.tempRoot(at: locIdx), upper: true)
+            return try vm.allocString(out)
         }, name: "toLocaleUpperCase", length: 0), attrs: .builtinMethod)
 
         try defineBuiltin(strProtoVal, name: "localeCompare", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.localeCompare called on null or undefined") }
             let mark = vm.tempRoots.count
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
+            let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
+            let a2 = args.count > 2 ? vm.pushTempRoot(args[2]) : -1
             defer { vm.popTempRoots(to: mark) }
-            let a = try vm.toJSString(thisVal).precomposedStringWithCanonicalMapping
-            let b = (a0 >= 0 ? try vm.toJSString(vm.tempRoot(at: a0)) : "undefined").precomposedStringWithCanonicalMapping
-            if a == b { return .number(0) }
-            let ord = a.localizedCompare(b)
-            return .number(ord == .orderedAscending ? -1 : (ord == .orderedDescending ? 1 : 0))
+            let a = try vm.toJSString(thisVal)
+            let b = a0 >= 0 ? try vm.toJSString(vm.tempRoot(at: a0)) : "undefined"
+            let locVal = a1 >= 0 ? vm.tempRoot(at: a1) : .undefined
+            let optVal = a2 >= 0 ? vm.tempRoot(at: a2) : .undefined
+            let cmp = try vm.intlCompareStrings(a, b, localesVal: locVal, optionsVal: optVal)
+            return .number(cmp)
         }, name: "localeCompare", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(strProtoVal, name: "isWellFormed", value: try registerNativeFunction({ vm, thisVal, _ in
@@ -2872,9 +2896,12 @@ extension JSVM {
             return try vm.allocString("\(sign)0." + String(repeating: "0", count: -exp - 1) + dStr)
         }, name: "toPrecision", length: 1), attrs: .builtinMethod)
 
-        try defineBuiltin(numProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineBuiltin(numProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, args in
             let n = try unwrapNum(vm, thisVal, "toLocaleString")
-            return try vm.allocString(vm.toDisplayString(.number(n)))
+            let locVal = args.count > 0 ? args[0] : .undefined
+            let optVal = args.count > 1 ? args[1] : .undefined
+            let str = try vm.intlFormatNumber(.number(n), localesVal: locVal, optionsVal: optVal)
+            return try vm.allocString(str)
         }, name: "toLocaleString", length: 0), attrs: .builtinMethod)
     }
 
@@ -3634,20 +3661,23 @@ extension JSVM {
         }, name: "toUTCString", length: 0)
         try defineBuiltin(dateProtoVal, name: "toUTCString", value: toUTCStringFn, attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: "toGMTString", value: toUTCStringFn, attrs: .builtinMethod)
-        try defineBuiltin(dateProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineBuiltin(dateProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, args in
             let ms = try unwrapDateMs(vm, thisVal)
-            return try vm.allocString(formatToString(ms))
+            let locVal = args.count > 0 ? args[0] : .undefined
+            let optVal = args.count > 1 ? args[1] : .undefined
+            return try vm.allocString(try vm.intlFormatDate(ms: ms, localesVal: locVal, optionsVal: optVal, required: "any", defaults: "all"))
         }, name: "toLocaleString", length: 0), attrs: .builtinMethod)
-        try defineBuiltin(dateProtoVal, name: "toLocaleDateString", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineBuiltin(dateProtoVal, name: "toLocaleDateString", value: try registerNativeFunction({ vm, thisVal, args in
             let ms = try unwrapDateMs(vm, thisVal)
-            guard ms.isFinite else { return try vm.allocString("Invalid Date") }
-            return try vm.allocString(formatDateString(localTime(ms)))
+            let locVal = args.count > 0 ? args[0] : .undefined
+            let optVal = args.count > 1 ? args[1] : .undefined
+            return try vm.allocString(try vm.intlFormatDate(ms: ms, localesVal: locVal, optionsVal: optVal, required: "date", defaults: "date"))
         }, name: "toLocaleDateString", length: 0), attrs: .builtinMethod)
-        try defineBuiltin(dateProtoVal, name: "toLocaleTimeString", value: try registerNativeFunction({ vm, thisVal, _ in
+        try defineBuiltin(dateProtoVal, name: "toLocaleTimeString", value: try registerNativeFunction({ vm, thisVal, args in
             let ms = try unwrapDateMs(vm, thisVal)
-            guard ms.isFinite else { return try vm.allocString("Invalid Date") }
-            let off = localOffsetMs(utcMs: ms)
-            return try vm.allocString(formatTimeString(ms + off, offsetMs: off))
+            let locVal = args.count > 0 ? args[0] : .undefined
+            let optVal = args.count > 1 ? args[1] : .undefined
+            return try vm.allocString(try vm.intlFormatDate(ms: ms, localesVal: locVal, optionsVal: optVal, required: "time", defaults: "time"))
         }, name: "toLocaleTimeString", length: 0), attrs: .builtinMethod)
         try defineBuiltin(dateProtoVal, name: JSVM.symToPrimitive, value: try registerNativeFunction({ vm, thisVal, args in
             guard thisVal.isObject || thisVal.isClosure else {

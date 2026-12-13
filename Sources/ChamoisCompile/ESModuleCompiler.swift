@@ -1,37 +1,67 @@
 import ChamoisCore
 import Foundation
 
-public struct ESModuleImportBinding: Sendable {
+public struct ESModuleImportBinding: Sendable, Codable {
     public let localName: String
     /// `nil` for namespace import (`* as ns`), `"default"` for default import, else named export.
     public let importedName: String?
+
+    public init(localName: String, importedName: String?) {
+        self.localName = localName
+        self.importedName = importedName
+    }
 }
 
-public struct ESModuleImport: Sendable {
+public struct ESModuleImport: Sendable, Codable {
     public let specifier: String
     public let phase: String // "eval" or "defer"
     public let attributes: [String: String]
     public let bindings: [ESModuleImportBinding]
+
+    public init(specifier: String, phase: String, attributes: [String: String], bindings: [ESModuleImportBinding]) {
+        self.specifier = specifier
+        self.phase = phase
+        self.attributes = attributes
+        self.bindings = bindings
+    }
 }
 
-public struct ESModuleReexport: Sendable {
+public struct ESModuleReexport: Sendable, Codable {
     public let specifier: String
     /// `nil` for `export * from "..."`.
     public let exportedName: String?
     /// `nil` for `export * from "..."` or `export * as ns from "..."`.
     public let importedName: String?
     public let attributes: [String: String]
+
+    public init(specifier: String, exportedName: String?, importedName: String?, attributes: [String: String]) {
+        self.specifier = specifier
+        self.exportedName = exportedName
+        self.importedName = importedName
+        self.attributes = attributes
+    }
 }
 
-public struct ESModuleLocalExport: Sendable {
+public struct ESModuleLocalExport: Sendable, Codable {
     public let exportedName: String
     public let localName: String
+
+    public init(exportedName: String, localName: String) {
+        self.exportedName = exportedName
+        self.localName = localName
+    }
 }
 
-public struct ESModuleRequest: Sendable {
+public struct ESModuleRequest: Sendable, Codable {
     public let specifier: String
     public let phase: String // "eval" or "defer"
     public let attributes: [String: String]
+
+    public init(specifier: String, phase: String, attributes: [String: String]) {
+        self.specifier = specifier
+        self.phase = phase
+        self.attributes = attributes
+    }
 }
 
 public struct CompiledESModule: Sendable {
@@ -41,6 +71,22 @@ public struct CompiledESModule: Sendable {
     public let reexports: [ESModuleReexport]
     public let requestedModules: [ESModuleRequest]
     public let hasTopLevelAwait: Bool
+
+    public init(
+        bytecode: BytecodeModule,
+        imports: [ESModuleImport],
+        localExports: [ESModuleLocalExport],
+        reexports: [ESModuleReexport],
+        requestedModules: [ESModuleRequest],
+        hasTopLevelAwait: Bool
+    ) {
+        self.bytecode = bytecode
+        self.imports = imports
+        self.localExports = localExports
+        self.reexports = reexports
+        self.requestedModules = requestedModules
+        self.hasTopLevelAwait = hasTopLevelAwait
+    }
 }
 
 public struct ParsedESModule: Sendable {

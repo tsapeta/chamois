@@ -29,17 +29,27 @@ public final class CompiledAOTLibrary: @unchecked Sendable {
     public let dylibURL: URL
     private let dlHandle: UnsafeMutableRawPointer
     public let modulePointer: UnsafePointer<ChAotModule>
+    private let deleteParentOnDeinit: Bool
 
-    init(cSource: String, dylibURL: URL, dlHandle: UnsafeMutableRawPointer, modulePointer: UnsafePointer<ChAotModule>) {
+    init(
+        cSource: String,
+        dylibURL: URL,
+        dlHandle: UnsafeMutableRawPointer,
+        modulePointer: UnsafePointer<ChAotModule>,
+        deleteParentOnDeinit: Bool = true
+    ) {
         self.cSource = cSource
         self.dylibURL = dylibURL
         self.dlHandle = dlHandle
         self.modulePointer = modulePointer
+        self.deleteParentOnDeinit = deleteParentOnDeinit
     }
 
     deinit {
         dlclose(dlHandle)
-        try? FileManager.default.removeItem(at: dylibURL.deletingLastPathComponent())
+        if deleteParentOnDeinit {
+            try? FileManager.default.removeItem(at: dylibURL.deletingLastPathComponent())
+        }
     }
 }
 
@@ -178,6 +188,94 @@ public enum ClangAOTDriver {
             dylibURL: dylibURL,
             dlHandle: handle,
             modulePointer: modPtr
+        )
+    }
+
+    /// Emit C11 and compile a standalone ad-hoc signed `.dylib` to `outputDylibURL` without loading it.
+    @discardableResult
+    public static func compileDylib(
+        _ module: BytecodeModule,
+        outputDylibURL: URL,
+        options: AOTEmitOptions = AOTEmitOptions(),
+        includePath: String = defaultABIIncludePath,
+        ubsan: Bool = false
+    ) throws -> String {
+        let cSource = try AOTEmitter.emitCModule(module, options: options)
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chamois-aot-build-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let cURL = tmpDir.appendingPathComponent("\(options.symbolPrefix).c")
+        try cSource.write(to: cURL, atomically: true, encoding: .utf8)
+
+        var args = [
+            "-std=gnu11",
+            "-O3",
+            "-ffp-contract=off",
+            "-fno-fast-math",
+            "-shared",
+            "-fPIC",
+            "-I", includePath,
+            cURL.path,
+            "-o", outputDylibURL.path,
+            "-lm",
+        ]
+        if ubsan {
+            args.insert(contentsOf: ["-fsanitize=undefined", "-fno-sanitize-recover=all"], at: 2)
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        proc.arguments = args
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        if proc.terminationStatus != 0 {
+            let msg = String(decoding: errData, as: UTF8.self)
+            throw AOTDriverError.clangFailed(proc.terminationStatus, msg)
+        }
+
+        // Ad-hoc sign so the embedded dylib loads cleanly on Apple Silicon macOS.
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--sign", "-", outputDylibURL.path]
+        sign.standardError = Pipe()
+        sign.standardOutput = Pipe()
+        try? sign.run()
+        sign.waitUntilExit()
+
+        return cSource
+    }
+
+    /// Load a previously compiled AOT `.dylib` from disk.
+    public static func loadDylib(
+        at dylibURL: URL,
+        symbolPrefix: String,
+        cSource: String = "",
+        deleteParentOnDeinit: Bool = false
+    ) throws -> CompiledAOTLibrary {
+        guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
+            let err = dlerror().map { String(cString: $0) } ?? "unknown"
+            throw AOTDriverError.dlopenFailed(err)
+        }
+
+        let symName = "\(symbolPrefix)_module"
+        guard let sym = dlsym(handle, symName) else {
+            dlclose(handle)
+            throw AOTDriverError.symbolNotFound(symName)
+        }
+
+        let modPtr = UnsafePointer<ChAotModule>(sym.assumingMemoryBound(to: ChAotModule.self))
+        return CompiledAOTLibrary(
+            cSource: cSource,
+            dylibURL: dylibURL,
+            dlHandle: handle,
+            modulePointer: modPtr,
+            deleteParentOnDeinit: deleteParentOnDeinit
         )
     }
 

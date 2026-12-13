@@ -14,7 +14,7 @@ public extension JSVM {
     ) throws -> JSValue {
         let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
         return try withBoundary {
-            let loaded = try loadModule(bytecode)
+            let loaded = try loadModule(bytecode, sourceURL: moduleName)
             return try run(loaded)
         }
     }
@@ -36,7 +36,7 @@ public extension JSVM {
             ubsan: ubsan
         )
         let res = try withBoundary {
-            let loaded = try loadModule(bytecode)
+            let loaded = try loadModule(bytecode, sourceURL: moduleName)
             try registerAOTModule(lib.modulePointer, for: loaded)
             return try run(loaded)
         }

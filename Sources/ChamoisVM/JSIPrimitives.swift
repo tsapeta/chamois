@@ -1175,6 +1175,28 @@ extension JSVM {
             }
             return try vm.allocString(vm.bigIntToString(vm.tempRoot(at: mark), radix: radix))
         }, name: "toString", length: 0), attrs: .builtinMethod)
+        try defineBuiltin(biProtoVal, name: "toLocaleString", value: try registerNativeFunction({ vm, thisVal, args in
+            let bi: JSValue
+            if vm.isBigIntValue(thisVal) {
+                bi = thisVal
+            } else if thisVal.isObject && vm.hasOwnProperty(thisVal, key: JSVM.symPrim) {
+                let pv = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.symPrim))
+                guard vm.isBigIntValue(pv) else {
+                    throw VMError.jsException("TypeError: BigInt.prototype.toLocaleString requires a BigInt")
+                }
+                bi = pv
+            } else {
+                throw VMError.jsException("TypeError: BigInt.prototype.toLocaleString requires a BigInt")
+            }
+            let mark = vm.pushTempRoot(bi)
+            let locIdx = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
+            let optIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
+            defer { vm.popTempRoots(to: mark) }
+            let locVal = locIdx >= 0 ? vm.tempRoot(at: locIdx) : .undefined
+            let optVal = optIdx >= 0 ? vm.tempRoot(at: optIdx) : .undefined
+            let formatted = try vm.intlFormatNumber(vm.tempRoot(at: mark), localesVal: locVal, optionsVal: optVal)
+            return try vm.allocString(formatted)
+        }, name: "toLocaleString", length: 0), attrs: .builtinMethod)
 
         try defineBuiltin(.object(globalObject), name: "BigInt", value: bigIntCtor, attrs: .builtinMethod)
         setNativeFastKind(bigIntCtor, CH_NATIVE_FAST_BIGINT_CTOR)
