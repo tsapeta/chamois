@@ -10,6 +10,14 @@
   <strong>Zero-JIT, Swift-native JavaScript &amp; TypeScript engine with ahead-of-time bytecode, selective GNU C11 native compilation, and zero-copy Swift 6 interop.</strong>
 </p>
 
+<p align="center">
+  <a href="https://github.com/tsapeta/chamois/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/tsapeta/chamois/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6.0%2B-F05138?logo=swift&logoColor=white">
+  <img alt="Platforms" src="https://img.shields.io/badge/macOS%2014%2B%20%7C%20iOS%2017%2B-333333">
+  <img alt="Test262" src="https://img.shields.io/badge/Test262-99.4%25-2ea043">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue"></a>
+</p>
+
 Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built for Swift 6 (macOS 14+ / iOS 17+), React Native, and Expo Modules v2 macro ergonomics.
 
 ## Why Chamois?
@@ -26,19 +34,20 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built for Swift 6 
 ### CLI (`chamois` & `chamoisc`)
 
 ```bash
-# Evaluate TypeScript or JavaScript directly (interpreter or native C11 AOT)
-swift run -c release chamois -p "const xs: number[] = [1, 2, 3]; xs.reduce((a, b) => a + b, 0)" --ts
-swift run -c release chamois run --aot script.ts
+# Run the included TypeScript AOT and multi-file ES module examples
+swift run -c release chamois examples/typed_aot.ts
+swift run -c release chamois examples/typed_aot.ts --aot
+swift run -c release chamois examples/esm/main.ts
 
-# Run multi-file local ES modules (.mjs/.mts or top-level import/export auto-detected)
-swift run -c release chamois run --module app.ts
+# Evaluate inline TypeScript or JavaScript directly
+swift run -c release chamois -p "const xs: number[] = [1, 2, 3]; xs.reduce((a, b) => a + b, 0)" --ts
 
 # Precompile JS/TS to zero-copy mmap .chbc v2 bytecode and run it
-swift run -c release chamois compile app.ts -o app.chbc
+swift run -c release chamois compile examples/typed_aot.ts -o app.chbc
 swift run -c release chamois app.chbc
 
 # Inspect generated C11 AOT code or start the interactive REPL (history, Tab completion, multi-line, top-level await, .aot, .c)
-swift run -c release chamois emit-c script.ts
+swift run -c release chamois emit-c examples/typed_aot.ts
 swift run -c release chamois repl --ts
 ```
 
@@ -105,7 +114,7 @@ let checksum = try frame.withUnsafeMutableBufferPointer { buf in
 
 ## Architecture
 
-- **`CChamoisABI`** (`DispatchABI.h`, `ChamoisSync.h`, `ChamoisRegExp.h`, `Dispatch.c`, `JSON.c`, `RegExp.c`, `Sync.c`): Single source of truth for the binary ABI shared verbatim across Swift, the handwritten C bytecode interpreter (`preserve_none` + `musttail` tail-call dispatch on Clang arm64/x86_64 with computed-goto fallback, `preserve_most` slow-path trampolines), native C11 NEON `JSON.parse`/`JSON.stringify`, a native C backtracking/DFA RegExp engine with lazy compilation, allocation-free re-entrant `os_unfair_lock` concurrency primitives, and emitted C11 native AOT modules.
+- **`CChamoisABI`** (`DispatchABI.h`, `ChamoisSync.h`, `RegExpABI.h`, `Dispatch.c`, `JSON.c`, `RegExp.c`, `Sync.c`): Single source of truth for the binary ABI shared verbatim across Swift, the handwritten C bytecode interpreter (`preserve_none` + `musttail` tail-call dispatch on Clang arm64/x86_64 with computed-goto fallback, `preserve_most` slow-path trampolines), native C11 NEON `JSON.parse`/`JSON.stringify`, a native C backtracking/DFA RegExp engine with lazy compilation, allocation-free re-entrant `os_unfair_lock` concurrency primitives, and emitted C11 native AOT modules.
 - **`ChamoisCore`** (`JSValue`, `HeapCage`, `Bytecode`, `BytecodeFile`, `JSRegExp`):
   - 64-bit NaN-boxed `JSValue` registers (`BitwiseCopyable`) and 32-bit `SmallValue` heap slots (compressed 8-byte aligned `HeapPtr32` + 29-bit SMIs + immediates).
   - Contiguous 32-bit offset heap cage with a stop-the-world generational copying GC (bump-allocated nursery, semi-space old gen, write barriers, `HostArena` string copy-on-promotion, and deterministic ARC finalization for swept host objects and `ArrayBuffer`s).

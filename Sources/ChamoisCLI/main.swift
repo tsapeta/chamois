@@ -6,8 +6,10 @@ import Darwin
 import Glibc
 #endif
 
+let chamoisVersion = "0.1.0"
+
 private let usageText = """
-Chamois - Zero-JIT Swift-native JavaScript & TypeScript engine
+Chamois \(chamoisVersion) - Zero-JIT Swift-native JavaScript & TypeScript engine
 
 Usage:
   chamois [options] <file.js|ts|chbc>       Run a JS, TypeScript, or .chbc file
@@ -29,6 +31,7 @@ Options:
   --nursery-mb <n>       Nursery size in MiB (default: 2)
   --old-mb <n>           Initial old-gen semi-space size in MiB (default: 6)
   --module-name <name>   Module name metadata for compile / eval
+  -v, --version          Show version number
   -h, --help             Show this help message
 """
 
@@ -597,6 +600,9 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
         switch arg {
         case "-h", "--help":
             print(usageText)
+            exit(0)
+        case "-v", "--version":
+            print("chamois \(chamoisVersion)")
             exit(0)
         case "--aot":
             options.aot = true
