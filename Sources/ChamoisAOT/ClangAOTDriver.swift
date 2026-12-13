@@ -3,6 +3,9 @@ import ChamoisCore
 import ChamoisVM
 import Darwin
 import Foundation
+#if canImport(MachO)
+import MachO
+#endif
 
 public enum AOTDriverError: Error, CustomStringConvertible {
     case clangFailed(Int32, String)
@@ -42,14 +45,73 @@ public final class CompiledAOTLibrary: @unchecked Sendable {
 
 /// Build-time Clang AOT compiler driver (`-O3 -ffp-contract=off -fno-fast-math`).
 public enum ClangAOTDriver {
-    /// Locate `Sources/CChamoisABI/include` relative to this source file so `DispatchABI.h` is always found.
-    public static var defaultABIIncludePath: String {
-        let thisFile = URL(fileURLWithPath: #filePath)
-        return thisFile
+    /// Resolve the actual path to the current executable, following symlinks.
+    private static func resolvedExecutableURL() -> URL? {
+        #if canImport(MachO)
+        var size: UInt32 = 0
+        _ = _NSGetExecutablePath(nil, &size)
+        if size > 0 {
+            var buf = [CChar](repeating: 0, count: Int(size))
+            if _NSGetExecutablePath(&buf, &size) == 0 {
+                let rawPath = buf.withUnsafeBufferPointer { ptr -> String in
+                    guard let base = ptr.baseAddress else { return "" }
+                    return String(cString: base)
+                }
+                if !rawPath.isEmpty {
+                    return URL(fileURLWithPath: rawPath).resolvingSymlinksInPath()
+                }
+            }
+        }
+        #endif
+        if let bundleExe = Bundle.main.executableURL {
+            return bundleExe.resolvingSymlinksInPath()
+        }
+        if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
+            return URL(fileURLWithPath: arg0).resolvingSymlinksInPath()
+        }
+        return nil
+    }
+
+    /// Locate the directory containing `DispatchABI.h` for C11 AOT compilation.
+    /// Resolution order:
+    /// 1. `CHAMOIS_ABI_INCLUDE` environment variable (explicit override)
+    /// 2. Directories relative to the resolved executable path (covers npm, Homebrew, and tarballs):
+    ///    `<exeDir>/../include`, `<exeDir>/include`, and `<exeDir>/../share/chamois/include`
+    /// 3. Compile-time source tree (`Sources/CChamoisABI/include`, covers `swift run` / `swift test`)
+    public static func resolveABIIncludePath(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        executableURL: URL? = nil,
+        sourceFilePath: String = #filePath
+    ) -> String {
+        if let envPath = environment["CHAMOIS_ABI_INCLUDE"], !envPath.isEmpty {
+            return envPath
+        }
+
+        let fm = FileManager.default
+        let resolvedExe = executableURL?.resolvingSymlinksInPath() ?? resolvedExecutableURL()
+        if let exeDir = resolvedExe?.deletingLastPathComponent() {
+            let candidates = [
+                exeDir.deletingLastPathComponent().appendingPathComponent("include", isDirectory: true),
+                exeDir.appendingPathComponent("include", isDirectory: true),
+                exeDir.deletingLastPathComponent().appendingPathComponent("share/chamois/include", isDirectory: true),
+            ]
+            for dir in candidates {
+                if fm.fileExists(atPath: dir.appendingPathComponent("DispatchABI.h").path) {
+                    return dir.path
+                }
+            }
+        }
+
+        return URL(fileURLWithPath: sourceFilePath)
             .deletingLastPathComponent() // ChamoisAOT
             .deletingLastPathComponent() // Sources
-            .appendingPathComponent("CChamoisABI/include")
+            .appendingPathComponent("CChamoisABI/include", isDirectory: true)
             .path
+    }
+
+    /// Locate the directory containing `DispatchABI.h` for C11 AOT compilation.
+    public static var defaultABIIncludePath: String {
+        resolveABIIncludePath()
     }
 
     /// Compile a `BytecodeModule` to C11, build a native shared library with Clang `-O3`,

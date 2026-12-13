@@ -12059,4 +12059,89 @@ struct ChamoisTests {
         #expect(vm.readString(sRejected.value) == "err")
         #expect(vm.inspectPromiseState(nonPromise) == nil)
     }
+
+    @Test("ClangAOTDriver resolves DispatchABI.h from env, standalone binary layouts, symlinks, and source fallback")
+    func testAOTABIIncludeResolution() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("chamois-abi-res-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let fakeSource = "/nonexistent/repo/Sources/ChamoisAOT/ClangAOTDriver.swift"
+
+        // 1. Explicit env override takes precedence
+        let envResolved = ClangAOTDriver.resolveABIIncludePath(
+            environment: ["CHAMOIS_ABI_INCLUDE": "/custom/abi/include"],
+            executableURL: root.appendingPathComponent("bin/chamois"),
+            sourceFilePath: fakeSource
+        )
+        #expect(envResolved == "/custom/abi/include")
+
+        // 2. Packaged <exeDir>/../include (npm / release tarball / Homebrew), accessed via symlink
+        let npmPkg = root.appendingPathComponent("npm-pkg", isDirectory: true)
+        let npmBinDir = npmPkg.appendingPathComponent("bin", isDirectory: true)
+        let npmIncDir = npmPkg.appendingPathComponent("include", isDirectory: true)
+        try fm.createDirectory(at: npmBinDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: npmIncDir, withIntermediateDirectories: true)
+        let npmBin = npmBinDir.appendingPathComponent("chamois")
+        try Data().write(to: npmBin)
+        try Data().write(to: npmIncDir.appendingPathComponent("DispatchABI.h"))
+
+        let symlinkDir = root.appendingPathComponent("symlinks", isDirectory: true)
+        try fm.createDirectory(at: symlinkDir, withIntermediateDirectories: true)
+        let symlinkBin = symlinkDir.appendingPathComponent("chamois")
+        try fm.createSymbolicLink(at: symlinkBin, withDestinationURL: npmBin)
+
+        let npmResolved = ClangAOTDriver.resolveABIIncludePath(
+            environment: [:],
+            executableURL: symlinkBin,
+            sourceFilePath: fakeSource
+        )
+        #expect(npmResolved == npmIncDir.resolvingSymlinksInPath().path)
+
+        // 3. Flat bundle <exeDir>/include
+        let flatDir = root.appendingPathComponent("flat", isDirectory: true)
+        let flatIncDir = flatDir.appendingPathComponent("include", isDirectory: true)
+        try fm.createDirectory(at: flatIncDir, withIntermediateDirectories: true)
+        let flatBin = flatDir.appendingPathComponent("chamois")
+        try Data().write(to: flatBin)
+        try Data().write(to: flatIncDir.appendingPathComponent("DispatchABI.h"))
+
+        let flatResolved = ClangAOTDriver.resolveABIIncludePath(
+            environment: [:],
+            executableURL: flatBin,
+            sourceFilePath: fakeSource
+        )
+        #expect(flatResolved == flatIncDir.resolvingSymlinksInPath().path)
+
+        // 4. Share layout <exeDir>/../share/chamois/include
+        let shareRoot = root.appendingPathComponent("prefix", isDirectory: true)
+        let shareBinDir = shareRoot.appendingPathComponent("bin", isDirectory: true)
+        let shareIncDir = shareRoot.appendingPathComponent("share/chamois/include", isDirectory: true)
+        try fm.createDirectory(at: shareBinDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: shareIncDir, withIntermediateDirectories: true)
+        let shareBin = shareBinDir.appendingPathComponent("chamois")
+        try Data().write(to: shareBin)
+        try Data().write(to: shareIncDir.appendingPathComponent("DispatchABI.h"))
+
+        let shareResolved = ClangAOTDriver.resolveABIIncludePath(
+            environment: [:],
+            executableURL: shareBin,
+            sourceFilePath: fakeSource
+        )
+        #expect(shareResolved == shareIncDir.resolvingSymlinksInPath().path)
+
+        // 5. Fallback to compile-time source path when no packaged headers exist
+        let bareDir = root.appendingPathComponent("bare", isDirectory: true)
+        try fm.createDirectory(at: bareDir, withIntermediateDirectories: true)
+        let bareBin = bareDir.appendingPathComponent("chamois")
+        try Data().write(to: bareBin)
+
+        let fallbackResolved = ClangAOTDriver.resolveABIIncludePath(
+            environment: [:],
+            executableURL: bareBin,
+            sourceFilePath: fakeSource
+        )
+        #expect(fallbackResolved == "/nonexistent/repo/Sources/CChamoisABI/include")
+    }
 }

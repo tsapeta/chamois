@@ -31,7 +31,20 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built for Swift 6 
 
 ## Quick Start
 
-### CLI (`chamois` & `chamoisc`)
+### npm (`chamois` & `chamoisc`, Apple Silicon macOS 14+)
+
+```bash
+# Run immediately with npx (no build required)
+npx chamois                                          # interactive REPL
+npx chamois -p "const xs: number[] = [1, 2, 3]; xs.reduce((a, b) => a + b, 0)" --ts
+npx chamois run --aot examples/typed_aot.ts          # C11 native AOT (requires Xcode CLT clang)
+npx chamois compile examples/typed_aot.ts -o app.chbc && npx chamois app.chbc
+
+# Or install globally
+npm install -g chamois
+```
+
+### Building the CLI from Source (`chamois` & `chamoisc`)
 
 ```bash
 # Run the included TypeScript AOT and multi-file ES module examples

@@ -1,0 +1,32 @@
+{
+  "name": "chamois-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Apple Silicon (macOS arm64) binary for Chamois",
+  "license": "MIT",
+  "author": "Tomasz Sapeta",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tsapeta/chamois.git",
+    "directory": "npm/chamois-darwin-arm64"
+  },
+  "homepage": "https://github.com/tsapeta/chamois#readme",
+  "bugs": {
+    "url": "https://github.com/tsapeta/chamois/issues"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "preferUnplugged": true,
+  "files": [
+    "bin/chamois",
+    "include/*.h",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

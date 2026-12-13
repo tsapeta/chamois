@@ -9,3 +9,7 @@ DerivedData/
 *.xcworkspace
 *.dylib
 *.o
+dist/
+npm/chamois-darwin-arm64/bin/chamois
+npm/chamois-darwin-arm64/include/*.h
+npm/*.tgz

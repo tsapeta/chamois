@@ -1,0 +1,55 @@
+{
+  "name": "chamois",
+  "version": "0.1.0",
+  "description": "Zero-JIT, Swift-native JavaScript & TypeScript engine with C11 native AOT compilation",
+  "license": "MIT",
+  "author": "Tomasz Sapeta",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tsapeta/chamois.git",
+    "directory": "npm/chamois"
+  },
+  "homepage": "https://github.com/tsapeta/chamois#readme",
+  "bugs": {
+    "url": "https://github.com/tsapeta/chamois/issues"
+  },
+  "keywords": [
+    "javascript",
+    "typescript",
+    "runtime",
+    "engine",
+    "vm",
+    "aot",
+    "bytecode",
+    "swift",
+    "macos",
+    "ios",
+    "react-native",
+    "jsi",
+    "no-jit",
+    "chamois"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "index.js",
+  "types": "index.d.ts",
+  "bin": {
+    "chamois": "bin/chamois.js",
+    "chamoisc": "bin/chamoisc.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "index.js",
+    "index.d.ts",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "optionalDependencies": {
+    "chamois-darwin-arm64": "0.1.0"
+  }
+}
