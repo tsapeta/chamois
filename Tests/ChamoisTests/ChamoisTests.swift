@@ -12894,7 +12894,26 @@ struct ChamoisTests {
             var c1 = am3(a1, 0, 0x7654321, w1, 0, 5, 16);
             // Aliased: src === dst
             var c2 = am3(w1, 0, 0x1234567, w1, 0, 3, 16);
-            out.push(c1, c2, w1[0], w1[7], w1[15]);
+            // Negative `x` with zero limb exercises -0.0 guards on interval-proven int64 multiplies
+            var aNeg = [0, 1, 0, 16384, -16384, 0, 42, 0];
+            var wNeg = [0, 0, 0, 0, 0, 0, 0, 0];
+            var c3 = am3(aNeg, 0, -16384, wNeg, 0, 0, 8);
+            // Pre-loop BigInt operand throws TypeError cleanly (must never enter int64 fast loop)
+            var bigIntThrew = false;
+            try { am3(a1, 0, 1n, w1, 0, 0, 4); } catch (e) { bigIntThrew = (e instanceof TypeError); }
+            // Shift sign-wrap and negative mask inside PACKED_SV int64 loop must match IEEE-754 ToInt32
+            function shiftWrap(arr, n) {
+                var acc = 0;
+                for (var i = 0; i < n; i++) {
+                    var v = arr[i];
+                    var s1 = (v << 14) + ((v & -1) >> 2);
+                    var s2 = (v >>> 1) & 0x7fff;
+                    acc = (acc + s1 + s2) & 0x3fffffff;
+                }
+                return acc;
+            }
+            var swArr = [0, 1, -1, 131071, 131072, -131072, 268435455, -268435456];
+            out.push(c1, c2, c3, bigIntThrew, w1[0], w1[7], w1[15], wNeg[0], wNeg[4], shiftWrap(swArr, swArr.length));
 
             // 3. Mid-loop bailout: out-of-bounds growth, hole write, non-SMI write, boxed double read
             function copyWrite(src, dst, n) {
@@ -13172,13 +13191,35 @@ struct ChamoisTests {
             for (var j = 0; j < 200; j++) trash.push({ a: j, b: j + 0.5, c: "s" + j });
             out.push(readScale(w2), callCompute(w2, 2), readMissing(w1));
 
+            // Megamorphic shapeId=0 prototype lookup (8 distinct prototypes sharing one constructor)
+            function makeClass(tag) {
+                var C = function() { return this.initialize.apply(this, arguments); };
+                C.prototype = {
+                    initialize: function(v) { this.val = v + tag; }
+                };
+                return C;
+            }
+            var classes = [];
+            for (var c = 0; c < 8; c++) classes.push(makeClass(c * 10));
+            var megaSum = 0;
+            for (var r = 0; r < 6; r++) {
+                for (var c = 0; c < 8; c++) {
+                    var inst = new classes[c](r);
+                    megaSum += inst.val;
+                }
+            }
+            // Mutate one prototype's initialize after warming megaGetCache
+            classes[3].prototype.initialize = function(v) { this.val = v + 1000; };
+            var afterMut = new classes[3](5);
+            out.push(megaSum, afterMut.val);
+
             out.join("|")
             """#
 
         let interpVm = JSVM()
         let interpVal = try interpVm.evaluate(script, moduleName: "nursery_proto_pic_interp")
         let interpStr = try #require(interpVm.readString(interpVal))
-        #expect(interpStr == "124|10|46|77|77|first|second|fromSetter|3:third|true|99|106|99|107|77")
+        #expect(interpStr == "124|10|46|77|77|first|second|fromSetter|3:third|true|99|106|99|107|77|1800|1005")
 
         let stressVm = JSVM()
         stressVm.heap.gcStress = true
@@ -13329,5 +13370,114 @@ struct ChamoisTests {
         _ = aotLib
         let aotStr = try #require(aotVm.readString(aotVal))
         #expect(aotStr == interpStr)
+    }
+
+    @Test("AOT deep recursion beyond CH_AOT_MAX_DEPTH spills cleanly to interpreter")
+    func aotDeepRecursionSpillToInterpreter() throws {
+        let script = #"""
+            var out = [];
+
+            // Direct recursion deeper than CH_AOT_MAX_DEPTH (256)
+            function sumDown(n) {
+                if (n <= 0) return 0;
+                return n + sumDown(n - 1);
+            }
+            out.push(sumDown(500));
+
+            // Mutual recursion across AOT -> interpreter spill boundary
+            function ping(n) { return n <= 0 ? 1 : pong(n - 1) + 1; }
+            function pong(n) { return n <= 0 ? 0 : ping(n - 1) + 2; }
+            out.push(ping(400));
+
+            // Class method DFS (like Havlak) recursing > 350 frames deep
+            class Walker {
+                constructor() { this.visits = 0; }
+                walk(depth) {
+                    this.visits += 1;
+                    if (depth <= 0) return 1;
+                    return this.walk(depth - 1) + (depth & 3);
+                }
+            }
+            var w = new Walker();
+            out.push(w.walk(420), w.visits);
+
+            // Exception thrown past the spill boundary unwinds cleanly through both tiers
+            function throwDeep(n) {
+                if (n <= 0) throw new Error("deep-boom");
+                return throwDeep(n - 1) + 1;
+            }
+            var caught = "";
+            try { throwDeep(350); } catch (e) { caught = e.message; }
+            out.push(caught);
+
+            out.join("|")
+            """#
+
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script, moduleName: "aot_deep_rec_interp")
+        let interpStr = try #require(interpVm.readString(interpVal))
+        #expect(interpStr == "125250|601|631|421|deep-boom")
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "aot_deep_rec_aot", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == interpStr)
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "aot_deep_rec_stress", ubsan: true)
+        _ = stressLib
+        #expect(stressVm.readString(stressVal) == interpStr)
+    }
+
+    @Test("String.prototype.substring, slice, and indexOf ASCII fast paths and edge cases")
+    func asciiStringSliceSubstringIndexOfFastPath() throws {
+        let script = #"""
+            var out = [];
+            var s = "0123456789abcdef";
+
+            // 1-char and multi-char substring (including swapped, NaN, infinities, omitted)
+            out.push(s.substring(0, 1), s.substring(15, 16), s.substring(4, 9), s.substring(9, 4));
+            out.push(s.substring(-5, 3), s.substring(NaN, 2.9), s.substring(12), s.substring());
+            out.push(s.substring(5, 5), s.substring(100, 200), s.substring(-Infinity, Infinity));
+
+            // slice including negative indices, -0.5 truncation to 0, infinities, out-of-range
+            out.push(s.slice(0, 1), s.slice(-1), s.slice(-4, -1), s.slice(-0.5, 2));
+            out.push(s.slice(2, -0.5), s.slice(-Infinity, 3), s.slice(12, Infinity), s.slice(5, 3));
+            out.push(s.slice(NaN, 3.8), s.slice(0, 16), s.slice(100));
+
+            // indexOf including pos clamping, empty needle, not found, NaN, negatives
+            out.push(s.indexOf("456"), s.indexOf("456", 4), s.indexOf("456", 5));
+            out.push(s.indexOf("", 0), s.indexOf("", 999), s.indexOf("", -5), s.indexOf("z"));
+            out.push(s.indexOf("f", 15), s.indexOf("f", 16), s.indexOf("01", NaN));
+
+            // Fallback paths: non-ASCII UTF-16, custom valueOf (allocating inside coercion), boxed String
+            var u = "a\u00e9\u2603b";
+            out.push(u.substring(1, 3), u.slice(-2), u.indexOf("\u2603"));
+            var box = new String("hello world");
+            out.push(box.substring(0, 5), box.slice(-5), box.indexOf("world"));
+            var log = [];
+            var a = { valueOf: function() { log.push("a"); return 2; } };
+            var b = { valueOf: function() { log.push("b"); return 6; } };
+            out.push(s.substring(a, b), s.slice(a, b), log.join(","));
+
+            out.join("|")
+            """#
+
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script, moduleName: "str_slice_interp")
+        let interpStr = try #require(interpVm.readString(interpVal))
+        #expect(interpStr == "0|f|45678|45678|012|01|cdef|0123456789abcdef|||0123456789abcdef|0|f|cde|01||012|cdef||012|0123456789abcdef||4|4|-1|0|16|0|-1|15|-1|0|\u{00e9}\u{2603}|\u{2603}b|2|hello|world|6|2345|2345|a,b,a,b")
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "str_slice_aot", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == interpStr)
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "str_slice_stress", ubsan: true)
+        _ = stressLib
+        #expect(stressVm.readString(stressVal) == interpStr)
     }
 }

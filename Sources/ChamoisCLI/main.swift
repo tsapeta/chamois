@@ -30,8 +30,8 @@ Options:
   -o, --output <path>    Output path for `compile` or `build`
   -p, --print            Print the completion value of evaluated code
   --fuel <n>             Abort execution after <n> fuel ticks
-  --nursery-mb <n>       Nursery size in MiB (default: 2)
-  --old-mb <n>           Initial old-gen semi-space size in MiB (default: 6)
+  --nursery-mb <n>       Nursery size in MiB (default: 16)
+  --old-mb <n>           Max old-gen semi-space size in MiB (default: 128)
   --module-name <name>   Module name metadata for compile / eval
   --stub <path>          Custom chamois binary stub for `build`
   --profile              Enable CPU profiler and print hot functions + PGO AOT recommendations
@@ -57,8 +57,8 @@ struct CLIOptions {
     var forceModule = false
     var printResult = false
     var fuel: Int64?
-    var nurseryMB = 2
-    var oldMB = 6
+    var nurseryMB = 16
+    var oldMB = 128
     var moduleName: String?
     var outputPath: String?
     var stubPath: String?

@@ -22,7 +22,7 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built for Swift 6 
 
 ## Why Chamois?
 
-- **#1 JIT-less VM on V8 Benchmark Suite v7:** Scores **14,829** in C11 AOT (+54.3% over Ibex AOT, +80.7% over Static Hermes, 2.32x Hermes) and **8,381** in the pure bytecode interpreter (faster than Static Hermes `-O`, 1.12x Ibex Interpreter, 1.31x Hermes, 1.35x V8 JIT-less) on Apple M5 Pro. Also ranks #1 across all 16 `expo/ibex3` workloads and 6 realistic application benchmarks against Bun (JSC FTL), Node.js (V8), Static Hermes, and Hermes, with no JIT entitlements required on iOS.
+- **#1 JIT-less VM on V8 Benchmark Suite v7:** Scores **15,722** in C11 AOT (+63.6% over Ibex AOT, +91.6% over Static Hermes, 2.46x Hermes, sweeping all 8/8 suites against every JIT-less engine) and **8,417** in the pure bytecode interpreter (1.03x Static Hermes `-O`, 1.12x Ibex Interpreter, 1.32x Hermes, 1.35x V8 JIT-less) on Apple M5 Pro. Also ranks #1 across all 16 `expo/ibex3` workloads and 6 realistic application benchmarks against Bun (JSC FTL), Node.js (V8), Static Hermes, and Hermes, with no JIT entitlements required on iOS.
 - **Direct TypeScript + type-guided AOT:** Parses and executes TypeScript directly (type annotations, interfaces, type aliases, enums, namespaces, parameter properties, `as`, `satisfies`), and uses `: number` and `TypedArray` annotations in C11 AOT to emit unboxed `double`/`int32_t` helpers and hoisted SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT).
 - **Standalone native executables (~5.5 MiB):** `chamois build app.ts -o myapp [--aot]` bundles single JS/TS files, precompiled `.chbc`, or multi-file ES module graphs (with optional precompiled C11 AOT `.dylib` payloads) into a stripped, ad-hoc signed arm64 Mach-O executable with zero external runtime dependencies.
 - **Zero-bloat `Intl` backed by Apple `Foundation`:** Implements ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`, `getCanonicalLocales`, `supportedValuesOf`) and `toLocale*`/`localeCompare` prototype hooks using 100% public App Store-safe `Foundation` APIs with zero bundled ICU tables (**941 / 1,221** Test262 `intl402` passing, **81.2%** excluding `Temporal`).
@@ -201,9 +201,9 @@ Standard 8-suite `v8-v7` composite score across JIT-less engines on Apple M5 Pro
 
 | Engine | Score | Richards | DeltaBlue | Crypto | RayTrace | EarleyBoyer | RegExp | Splay | NavierStokes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Chamois C11 AOT** | **14,829** | 7,149 | 8,238 | 17,123 | 14,446 | 22,419 | 7,501 | 25,075 | 38,063 |
+| **Chamois C11 AOT** | **15,722** | 7,046 | 8,146 | 24,484 | 17,559 | 21,976 | 7,389 | 24,667 | 37,766 |
 | Ibex AOT | 9,610 | 5,588 | 6,321 | 8,108 | 11,004 | 20,809 | 6,442 | 19,925 | 8,643 |
-| **Chamois Interpreter** | **8,381** | 4,092 | 5,799 | 5,312 | 10,077 | 19,176 | 7,682 | 18,531 | 7,018 |
+| **Chamois Interpreter** | **8,417** | 3,957 | 5,732 | 5,232 | 11,129 | 18,798 | 7,470 | 19,028 | 7,136 |
 | Static Hermes (`-O`) | 8,207 | 5,532 | 5,296 | 8,394 | 14,623 | 17,684 | 2,338 | 13,642 | 10,148 |
 | Ibex Interpreter | 7,516 | 4,236 | 5,190 | 4,043 | 10,276 | 15,107 | 6,546 | 19,338 | 5,831 |
 | Hermes | 6,385 | 3,287 | 3,749 | 5,645 | 11,384 | 13,703 | 2,375 | 12,260 | 8,738 |

@@ -1869,6 +1869,24 @@ extension JSVM {
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
+            let curThis = vm.tempRoot(at: mark)
+            if curThis.isString, let ptr = curThis.asPtr, !ptr.isNull {
+                let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if (hdr.flags & UInt8(CH_FLAG_ASCII)) != 0 {
+                    let n = Int(hdr.extra)
+                    let startD = a0 >= 0 && !vm.tempRoot(at: a0).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
+                    let endD = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double(n)
+                    let start = resolveRelativeIndex(startD, length: n)
+                    let end = resolveRelativeIndex(endD, length: n)
+                    if start >= end { return try vm.allocString("") }
+                    if start == 0 && end == n { return vm.tempRoot(at: mark) }
+                    if let buf = vm.readStringBytes(vm.tempRoot(at: mark)) {
+                        if end - start == 1, let cached = vm.asciiCharString(buf[start]) { return cached }
+                        let slice = Array(buf[start..<end])
+                        return try slice.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
+                    }
+                }
+            }
             let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
             let n = units.count
             let startD = a0 >= 0 && !vm.tempRoot(at: a0).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
@@ -1878,12 +1896,32 @@ extension JSVM {
             if start >= end { return try vm.allocString("") }
             return try vm.allocStringFromUTF16Slice(units, start: start, end: end)
         }, name: "slice", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("slice")), CH_NATIVE_FAST_STR_SLICE)
         try defineBuiltin(strProtoVal, name: "substring", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.substring called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
             let a1 = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
             defer { vm.popTempRoots(to: mark) }
+            let curThis = vm.tempRoot(at: mark)
+            if curThis.isString, let ptr = curThis.asPtr, !ptr.isNull {
+                let hdr = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                if (hdr.flags & UInt8(CH_FLAG_ASCII)) != 0 {
+                    let n = Int(hdr.extra)
+                    let startD = a0 >= 0 && !vm.tempRoot(at: a0).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
+                    let endD = a1 >= 0 && !vm.tempRoot(at: a1).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a1)) : Double(n)
+                    var start = clampIndex(startD, limit: n)
+                    var end = clampIndex(endD, limit: n)
+                    if start > end { swap(&start, &end) }
+                    if start == end { return try vm.allocString("") }
+                    if start == 0 && end == n { return vm.tempRoot(at: mark) }
+                    if let buf = vm.readStringBytes(vm.tempRoot(at: mark)) {
+                        if end - start == 1, let cached = vm.asciiCharString(buf[start]) { return cached }
+                        let slice = Array(buf[start..<end])
+                        return try slice.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
+                    }
+                }
+            }
             let units = try vm.toJSStringUTF16(vm.tempRoot(at: mark))
             let n = units.count
             let startD = a0 >= 0 && !vm.tempRoot(at: a0).isUndefined ? try vm.toNumberThrowing(vm.tempRoot(at: a0)) : 0.0
@@ -1894,6 +1932,7 @@ extension JSVM {
             if start == end { return try vm.allocString("") }
             return try vm.allocStringFromUTF16Slice(units, start: start, end: end)
         }, name: "substring", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("substring")), CH_NATIVE_FAST_STR_SUBSTRING)
         try defineBuiltin(strProtoVal, name: "indexOf", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.indexOf called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
@@ -1917,6 +1956,7 @@ extension JSVM {
             }
             return .number(-1)
         }, name: "indexOf", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("indexOf")), CH_NATIVE_FAST_STR_INDEX_OF)
         try defineBuiltin(strProtoVal, name: "lastIndexOf", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.lastIndexOf called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)

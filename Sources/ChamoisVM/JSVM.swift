@@ -2956,7 +2956,7 @@ public final class JSVM: GCRootVisitor {
 
         var retRaw: UInt64 = CH_ETAG_UNDEFINED
         let status: Int32
-        if let aotFn = fm.aotFn {
+        if let aotFn = fm.aotFn, statePtr.pointee.aotDepth < CH_AOT_MAX_DEPTH {
             statePtr.pointee.aotDepth &+= 1
             status = aotFn(statePtr, frame, &retRaw)
             statePtr.pointee.aotDepth &-= 1
@@ -8484,7 +8484,8 @@ public final class JSVM: GCRootVisitor {
         if aux != 0 && (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_DEEP_INLINE || kind == CH_PIC_PROTO_OVERFLOW || kind == CH_PIC_PROTO_SLOT_ACCESSOR) {
             markProtoChainInPIC(aux)
         }
-        let idx = Int((((shapeId &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_GET_MASK)
+        let hashKey = (shapeId == 0 && aux != 0) ? aux : shapeId
+        let idx = Int((((hashKey &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_GET_MASK)
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
         megaGetCacheBuf[idx] = ChMegaGetEntry(
             shapeId: shapeId, atomId: atomId, aux: aux, slot: slot, kindEpoch: ke, holderShape: holderShape

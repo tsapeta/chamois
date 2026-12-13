@@ -1580,7 +1580,79 @@ static int ch_interp_string_split(ChVmState *vm, uint64_t thisVal, const uint64_
     return 1;
 }
 
-/* ASCII fast path for String.prototype.startsWith / endsWith / includes. */
+/* ASCII fast path for String.prototype.substring (isSubstring = 1) / slice (isSubstring = 0). */
+static inline uint32_t ch_resolve_rel_index(double d, uint32_t len) {
+    if (isnan(d)) return 0u;
+    if (isinf(d)) return d < 0.0 ? 0u : len;
+    const double t = trunc(d);
+    if (t < 0.0) {
+        const double r = (double)len + t;
+        return r <= 0.0 ? 0u : (uint32_t)r;
+    }
+    return t >= (double)len ? len : (uint32_t)t;
+}
+
+static __attribute__((noinline)) int ch_interp_string_slice_ascii(ChVmState *vm, int isSubstring, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    uint8_t *cage = vm->cageBase;
+    const uint8_t *src;
+    uint32_t len;
+    if (!ch_interp_ascii_bytes(cage, thisVal, &src, &len)) return 0;
+    if (argc >= 1u && args[0] != CH_ETAG_UNDEFINED && !ch_is_number(args[0])) return 0;
+    if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED && !ch_is_number(args[1])) return 0;
+    uint32_t s, e;
+    if (isSubstring) {
+        s = 0u;
+        if (argc >= 1u && args[0] != CH_ETAG_UNDEFINED) {
+            const double d = ch_u64_to_f64(args[0]);
+            if (!isnan(d) && d > 0.0) {
+                s = (d >= (double)len) ? len : (uint32_t)trunc(d);
+            }
+        }
+        e = len;
+        if (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) {
+            const double d = ch_u64_to_f64(args[1]);
+            if (isnan(d) || d <= 0.0) {
+                e = 0u;
+            } else if (d < (double)len) {
+                e = (uint32_t)trunc(d);
+            }
+        }
+        if (s > e) {
+            uint32_t tmp = s; s = e; e = tmp;
+        }
+    } else {
+        s = (argc >= 1u && args[0] != CH_ETAG_UNDEFINED) ? ch_resolve_rel_index(ch_u64_to_f64(args[0]), len) : 0u;
+        e = (argc >= 2u && args[1] != CH_ETAG_UNDEFINED) ? ch_resolve_rel_index(ch_u64_to_f64(args[1]), len) : len;
+        if (s >= e) e = s;
+    }
+    const uint32_t sliceLen = e - s;
+    if (sliceLen == len && s == 0u) {
+        *out = thisVal;
+        return 1;
+    }
+    if (sliceLen == 1u) {
+        const uint8_t c = src[s];
+        if (c < 128u && vm->asciiCharStrings != NULL) {
+            const uint64_t cached = vm->asciiCharStrings[c];
+            if (cached != 0) {
+                *out = cached;
+                return 1;
+            }
+        }
+    }
+    if (vm->gcStress != 0 || sliceLen > 4096u) return 0;
+    const uint32_t sz = (uint32_t)(((sizeof(ChStringInlineCell) + (size_t)sliceLen) + 7u) & ~(size_t)7u);
+    const uint32_t off = vm->nurseryPtr;
+    if (off + sz > vm->nurseryEnd || off + sz < off) return 0;
+    vm->nurseryPtr = off + sz;
+    ChStringInlineCell hdr = { { CH_CELL_STRING_INLINE, CH_FLAG_ASCII, 0, sliceLen }, 0, 0 };
+    memcpy(cage + off, &hdr, sizeof(hdr));
+    if (sliceLen != 0u) memcpy(cage + off + sizeof(ChStringInlineCell), src + s, sliceLen);
+    *out = CH_PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
+/* ASCII fast path for String.prototype.startsWith / endsWith / includes / indexOf. */
 static __attribute__((noinline)) int ch_interp_string_match_ascii(const uint8_t *cage, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     if (argc < 1u || !ch_is_string(thisVal) || !ch_is_string(args[0])) return 0;
     const uint32_t off = ch_as_ptr(thisVal);
@@ -1643,13 +1715,14 @@ static __attribute__((noinline)) int ch_interp_string_match_ascii(const uint8_t 
         *out = (slen == 0u || memcmp(bytes + pos, sbytes, slen) == 0) ? CH_ETAG_TRUE : CH_ETAG_FALSE;
         return 1;
     }
-    /* CH_NATIVE_FAST_STR_INCLUDES */
+    /* CH_NATIVE_FAST_STR_INCLUDES / CH_NATIVE_FAST_STR_INDEX_OF */
+    const int isIndexOf = (kind == CH_NATIVE_FAST_STR_INDEX_OF);
     if (slen == 0u) {
-        *out = CH_ETAG_TRUE;
+        *out = isIndexOf ? ch_f64_to_u64_nonan((double)pos) : CH_ETAG_TRUE;
         return 1;
     }
     if (slen > len || pos > len - slen) {
-        *out = CH_ETAG_FALSE;
+        *out = isIndexOf ? ch_f64_to_u64_nonan(-1.0) : CH_ETAG_FALSE;
         return 1;
     }
     const uint8_t first = sbytes[0];
@@ -1658,16 +1731,16 @@ static __attribute__((noinline)) int ch_interp_string_match_ascii(const uint8_t 
     while (cur < end) {
         const uint8_t *found = (const uint8_t *)memchr(cur, first, (size_t)(end - cur));
         if (found == NULL) {
-            *out = CH_ETAG_FALSE;
+            *out = isIndexOf ? ch_f64_to_u64_nonan(-1.0) : CH_ETAG_FALSE;
             return 1;
         }
         if (slen == 1u || memcmp(found + 1u, sbytes + 1u, slen - 1u) == 0) {
-            *out = CH_ETAG_TRUE;
+            *out = isIndexOf ? ch_f64_to_u64_nonan((double)(found - bytes)) : CH_ETAG_TRUE;
             return 1;
         }
         cur = found + 1u;
     }
-    *out = CH_ETAG_FALSE;
+    *out = isIndexOf ? ch_f64_to_u64_nonan(-1.0) : CH_ETAG_FALSE;
     return 1;
 }
 
@@ -1825,7 +1898,11 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     case CH_NATIVE_FAST_STR_STARTS_WITH:
     case CH_NATIVE_FAST_STR_ENDS_WITH:
     case CH_NATIVE_FAST_STR_INCLUDES:
+    case CH_NATIVE_FAST_STR_INDEX_OF:
         return ch_interp_string_match_ascii(cage, kind, thisVal, args, argc, out);
+    case CH_NATIVE_FAST_STR_SUBSTRING:
+    case CH_NATIVE_FAST_STR_SLICE:
+        return ch_interp_string_slice_ascii(vm, kind == CH_NATIVE_FAST_STR_SUBSTRING, thisVal, args, argc, out);
     case CH_NATIVE_FAST_HAS_OWN_PROPERTY:
         return argc >= 1 && ch_ownkey_has_own(vm, thisVal, args[0], out);
     case CH_NATIVE_FAST_OBJECT_HAS_OWN:
@@ -2430,7 +2507,7 @@ static int32_t ch_interp_call_closure_nested(ChVmState *vm, uint32_t clOff, uint
     vm->hostCallDepth++;
     uint64_t ret = CH_ETAG_UNDEFINED;
     int32_t st;
-    if (aotFn != NULL) {
+    if (aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH) {
         vm->aotDepth++;
         st = aotFn(vm, frame, &ret);
         vm->aotDepth--;
@@ -2734,7 +2811,7 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
     uint64_t res = CH_ETAG_UNDEFINED;
     int32_t st;
     const ChAotFn aotFn = cfm->aotFn;
-    if (aotFn != NULL) {
+    if (aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH) {
         vm->aotDepth++;
         st = aotFn(vm, frame, &res);
         vm->aotDepth--;
@@ -5796,11 +5873,7 @@ L_do_call: {
         ch_frame_store_ids(nxt, calleeFnId, clOff);
         ch_frame_store_argc_dst(nxt, argc, dst);
 
-        if (cfm->aotFn != NULL) {
-            if (vm->aotDepth >= CH_AOT_MAX_DEPTH) {
-                vm->exception = CH_ETAG_UNDEFINED;
-                goto L_unwind_throw;
-            }
+        if (cfm->aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH) {
             vm->fp = nxt;
             vm->curIp = ip;
             if (__builtin_expect(vm->debugFlags != 0u, 0)) {
@@ -7885,7 +7958,7 @@ int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, 
     uint64_t ret = CH_ETAG_UNDEFINED;
     int32_t st;
     ChAotFn aotFn = fm->aotFn;
-    if (aotFn != NULL) {
+    if (aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH) {
         vm->aotDepth++;
         st = aotFn(vm, frame, &ret);
         vm->aotDepth--;
@@ -8076,7 +8149,7 @@ static int32_t chamois_aot_construct_c(ChVmState *vm, ChCallFrame *fp, uint64_t 
                             uint64_t ret = CH_ETAG_UNDEFINED;
                             int32_t st;
                             const ChAotFn aotFn = cfm->aotFn;
-                            if (aotFn != NULL) {
+                            if (aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH) {
                                 vm->aotDepth++;
                                 st = aotFn(vm, nxt, &ret);
                                 vm->aotDepth--;

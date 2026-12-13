@@ -1511,12 +1511,7 @@ static CH_NOINLINE int32_t ch_tc_do_call_cold_impl(
         ch_frame_store_ids(nxt, calleeFnId, clOff);
         ch_frame_store_argc_dst(nxt, argc, dst);
 
-        if (cfm->aotFn != NULL) {
-            if (vm->aotDepth >= CH_AOT_MAX_DEPTH) {
-                vm->fp = fp;
-                vm->exception = CH_ETAG_UNDEFINED;
-                return CH_DISPATCH_THROW;
-            }
+        if (cfm->aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH) {
             vm->fp = nxt;
             vm->curIp = ip;
             if (__builtin_expect(vm->debugFlags != 0u, 0)) {

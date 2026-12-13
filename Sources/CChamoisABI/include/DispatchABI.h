@@ -460,6 +460,10 @@ typedef struct {
 #define CH_NATIVE_FAST_BIGINT_CTOR       67u
 /* Reflect.defineProperty on plain objects (same fast path as Object.defineProperty, returns true). */
 #define CH_NATIVE_FAST_REFLECT_DEFINE_PROPERTY 68u
+/* String.prototype.substring / slice / indexOf on ASCII string receivers. */
+#define CH_NATIVE_FAST_STR_SUBSTRING     69u
+#define CH_NATIVE_FAST_STR_SLICE         70u
+#define CH_NATIVE_FAST_STR_INDEX_OF      71u
 
 /* Direct-mapped cache for Object.defineProperty / Reflect.defineProperty keys of 17..32 bytes
  * (keys <= 16 bytes use byValDefine). Value-copied bytes, zero GC pointers. */
@@ -2715,7 +2719,11 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
         memcpy(&hdr, cage + off, sizeof(hdr));
         if (hdr.kind == CH_CELL_OBJECT) {
             if ((hdr.flags & CH_FLAG_ARGUMENTS) != 0) return 0;
-            const ChMegaGetEntry *e = &vm->megaGetCache[CH_MEGA_GET_INDEX(hdr.extra, globalAtom)];
+            uint32_t megaShapeKey = hdr.extra;
+            if (__builtin_expect(megaShapeKey == 0, 0)) {
+                memcpy(&megaShapeKey, cage + off + offsetof(ChObjectCell, proto), 4);
+            }
+            const ChMegaGetEntry *e = &vm->megaGetCache[CH_MEGA_GET_INDEX(megaShapeKey, globalAtom)];
             const uint32_t ke = e->kindEpoch;
             if (e->shapeId != hdr.extra || e->atomId != globalAtom || (ke >> 8) != vm->picEpoch) return 0;
             const uint32_t kind = ke & 0xffu;
