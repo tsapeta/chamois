@@ -704,6 +704,9 @@ public final class JSVM: GCRootVisitor {
     /// `defineOwnProperty`, and `deleteProperty` skip full-VM `picEpoch` bumps on plain objects
     /// (such as ES module `exports`) that are never used as prototypes.
     private var picPrototypeHolders: Set<UInt32> = []
+    /// True whenever `picPrototypeHolders` includes at least one nursery object (requires bumping
+    /// `picEpoch` on minor GC because cached prototype offsets relocate on minor scavenge).
+    private var hasNurseryProtoInPIC = false
     /// The atom of `JSVM.symPrim`, the internal property of primitive wrapper objects.
     var symPrimAtom: UInt32 = 0
     var externalMemoryPressureBytes: Int = 0
@@ -1353,10 +1356,13 @@ public final class JSVM: GCRootVisitor {
         if !picPrototypeHolders.isEmpty {
             picPrototypeHolders.removeAll(keepingCapacity: true)
         }
+        hasNurseryProtoInPIC = false
     }
 
-    /// Marks every old-generation `CH_CELL_OBJECT` on the prototype chain starting at `protoOff`
-    /// as referenced by a live prototype-dependent PIC/cache entry for the current `picEpoch`.
+    /// Marks every `CH_CELL_OBJECT` (nursery or old-gen) on the prototype chain starting at
+    /// `protoOff` as referenced by a live prototype-dependent PIC/cache entry for the current
+    /// `picEpoch`. Sets `CH_FLAG_PROTO_HOLDER` so C add-inline fast paths bail to Swift, and sets
+    /// `hasNurseryProtoInPIC` if any holder is in the nursery so minor GC bumps `picEpoch`.
     @inline(__always)
     private func markProtoChainInPIC(_ protoOff: UInt32) {
         var cur = protoOff
@@ -1366,8 +1372,10 @@ public final class JSVM: GCRootVisitor {
             let raw = heap.rawPtr(HeapPtr32(unchecked: cur))
             let hdr = raw.load(as: ChCellHeader.self)
             guard UInt32(hdr.kind) == CH_CELL_OBJECT else { return }
-            if (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 {
-                picPrototypeHolders.insert(cur)
+            raw.assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_PROTO_HOLDER)
+            picPrototypeHolders.insert(cur)
+            if (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) == 0 {
+                hasNurseryProtoInPIC = true
             }
             cur = raw.load(as: ChObjectCell.self).proto
             steps += 1
@@ -1390,7 +1398,7 @@ public final class JSVM: GCRootVisitor {
         if let shapeBefore, target.isObject, let p = target.asPtr, !p.isNull {
             let h = heap.rawPtr(p).load(as: ChCellHeader.self)
             if UInt32(h.kind) == CH_CELL_OBJECT && h.extra != shapeBefore {
-                if (h.flags & UInt8(CH_FLAG_OLD_GEN)) == 0 || !picPrototypeHolders.contains(p.raw) {
+                if !picPrototypeHolders.contains(p.raw) {
                     return
                 }
             }
@@ -1572,7 +1580,7 @@ public final class JSVM: GCRootVisitor {
     public func visitRootsFast(ctx: UnsafeMutablePointer<ChGcCtx>) {
         let isMajor = ctx.pointee.isMajor != 0
         clearForInCache()
-        if isMajor { invalidatePICs() }
+        if isMajor || hasNurseryProtoInPIC { invalidatePICs() }
         clearObjectKeysCache()
         clearSymbolForCache()
 
@@ -1622,8 +1630,8 @@ public final class JSVM: GCRootVisitor {
         // The for-in, Object.keys, and Symbol.for caches hold raw offsets; a GC drops them instead of
         // updating them.
         clearForInCache()
-        // PIC entries hold old-generation offsets (prototypes and holders), which a major GC moves.
-        if isMajor { invalidatePICs() }
+        // PIC entries hold prototype/holder offsets; invalidate on major GC (or minor GC if any nursery prototype was cached).
+        if isMajor || hasNurseryProtoInPIC { invalidatePICs() }
         clearObjectKeysCache()
         clearSymbolForCache()
         // 1. Active call frames & live register stack (can always hold nursery pointers)
@@ -2080,6 +2088,15 @@ public final class JSVM: GCRootVisitor {
             funcMetaCap = newCap
             funcMetaMmapBytes = newMmapBytes
             statePtr.pointee.funcs = funcMetaPtr
+            if let topFp = statePtr.pointee.fp, topFp > frameStack {
+                var cur = frameStack.advanced(by: 1)
+                while cur <= topFp {
+                    if cur.pointee.savedFm != nil {
+                        cur.pointee.savedFm = funcMetaPtr.advanced(by: Int(cur.advanced(by: -1).pointee.fnId))
+                    }
+                    cur = cur.advanced(by: 1)
+                }
+            }
         }
         syncProfilerCapacityIfNeeded()
     }
@@ -2198,8 +2215,10 @@ public final class JSVM: GCRootVisitor {
         for fn in module.functions {
             constOffsets.append(constAt)
             if !fn.consts.isEmpty {
-                _ = UnsafeMutableBufferPointer(start: constBuf.baseAddress! + constAt, count: fn.consts.count)
-                    .initialize(fromContentsOf: fn.consts)
+                let dst = constBuf.baseAddress! + constAt
+                for (j, d) in fn.consts.enumerated() {
+                    dst[j] = d.isNaN ? Double(bitPattern: CH_CANONICAL_NAN_BITS) : d
+                }
                 constAt += fn.consts.count
             }
         }
@@ -2523,6 +2542,15 @@ public final class JSVM: GCRootVisitor {
             let rawCode = img.codePointer(for: d)
             var endsWithTerm = true
             if isUnprepared {
+                let constLen = Int(d.constLen)
+                if constLen > 0 {
+                    let cPtr = img.constPointer(for: d)
+                    for ci in 0..<constLen {
+                        if cPtr[ci].bitPattern >= CH_FIRST_TAG_BITS {
+                            throw VMError.runtimeError("Corrupted bytecode: non-canonical NaN constant in function \(localId)")
+                        }
+                    }
+                }
                 endsWithTerm = try verifyAndInternAtomsLocked(
                     mod: mod,
                     localId: localId,
@@ -4635,8 +4663,7 @@ public final class JSVM: GCRootVisitor {
         if pristineRegExpProtoShape != 0 && ptr == regexpProto {
             regExpProtoAccessorsMutated = true
         }
-        let finalFlags = raw.load(as: ChCellHeader.self).flags
-        if targetShape == oldShape || ((finalFlags & UInt8(CH_FLAG_OLD_GEN)) != 0 && picPrototypeHolders.contains(ptr.raw)) {
+        if targetShape == oldShape || (!picPrototypeHolders.isEmpty && picPrototypeHolders.contains(ptr.raw)) {
             invalidatePICs()
         }
         syncToC()
@@ -6288,21 +6315,16 @@ public final class JSVM: GCRootVisitor {
         }()
         var cur = proto
         var steps = 0
-        // Every object before `cur` on the chain is in the old generation (see
-        // invalidatePICsAfterAccessorDefine); the last object visited is `prevOld`.
-        var interOld = true
-        var prevOld = true
-        var interPlainOld = true
-        var prevPlainOld = true
+        // Every object before `cur` on the chain is a plain CH_CELL_OBJECT (see
+        // markProtoChainInPIC / CH_FLAG_PROTO_HOLDER); `prevPlain` tracks the previous node.
+        var interPlain = true
+        var prevPlain = true
         while !cur.isNull && steps < 512 {
             steps += 1
             let raw = heap.rawPtr(cur)
             let hdr = raw.load(as: ChCellHeader.self)
-            if !prevOld { interOld = false }
-            prevOld = (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
-            if !prevPlainOld { interPlainOld = false }
-            prevPlainOld = UInt32(hdr.kind) == CH_CELL_OBJECT
-                && (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
+            if !prevPlain { interPlain = false }
+            prevPlain = UInt32(hdr.kind) == CH_CELL_OBJECT
                 && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0
             if UInt32(hdr.kind) == CH_CELL_JSI_HOST_OBJ {
                 return try jsiHostObjectGet(.object(cur), atomId: atomId)
@@ -6486,8 +6508,7 @@ public final class JSVM: GCRootVisitor {
                 if slot < hdr.aux {
                     let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
                     let val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
-                    let isOld = (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
-                    let canCacheProto = isOld && interOld && (!isPlainObjReceiver || steps == 1)
+                    let canCacheProto = interPlain && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 && (!isPlainObjReceiver || steps == 1)
                     if canCacheProto && receiverShape != nil {
                         markProtoChainInPIC(proto.raw)
                     }
@@ -6517,7 +6538,7 @@ public final class JSVM: GCRootVisitor {
                         if let ic {
                             recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_INLINE, slot: UInt32(slot), aux: cur.raw)
                         }
-                    } else if let rShape = receiverShape, isPlainObjReceiver, isOld && interPlainOld && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 && steps >= 2 && steps <= 15 && slot < 65535 {
+                    } else if let rShape = receiverShape, isPlainObjReceiver, interPlain && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 && steps >= 2 && steps <= 15 && slot < 65535 {
                         markProtoChainInPIC(proto.raw)
                         let packedSlot = (UInt32(steps - 1) << 16) | UInt32(slot)
                         if let rp = receiver.asPtr, !rp.isNull,
@@ -6537,8 +6558,7 @@ public final class JSVM: GCRootVisitor {
                         let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
                         let val = heap.unpackSmallValue(SmallValue(raw: slots[ovfIdx]))
                         if let acc = asAccessorCell(val) {
-                            let isOld = (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
-                            let canCacheProto = isOld && interOld && (!isPlainObjReceiver || steps == 1)
+                            let canCacheProto = interPlain && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 && (!isPlainObjReceiver || steps == 1)
                             if canCacheProto && receiverShape != nil {
                                 markProtoChainInPIC(proto.raw)
                             }
@@ -6550,8 +6570,7 @@ public final class JSVM: GCRootVisitor {
                                 protoGuard: isPlainObjReceiver ? proto.raw : 0
                             )
                         }
-                        let isOld = (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
-                        if let rShape = receiverShape, isPlainObjReceiver, isOld && interPlainOld && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 && steps >= 1 && steps <= 15 && ovfIdx < 65535 {
+                        if let rShape = receiverShape, isPlainObjReceiver, interPlain && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 && steps >= 1 && steps <= 15 && ovfIdx < 65535 {
                             markProtoChainInPIC(proto.raw)
                             let packedSlot = (UInt32(steps - 1) << 16) | UInt32(ovfIdx)
                             if let rp = receiver.asPtr, !rp.isNull,
@@ -7196,7 +7215,7 @@ public final class JSVM: GCRootVisitor {
             slots[Int(slot)] = sv.raw
             if isNewProp {
                 raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = targetShape
-                if (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 && picPrototypeHolders.contains(ptr.raw) {
+                if !picPrototypeHolders.isEmpty && picPrototypeHolders.contains(ptr.raw) {
                     invalidatePICs()
                 } else if !isArgsObj, !isAnyRealmArrayProto(ptr), slot < 256, targetShape < (1 << 24),
                           let protoGuard = addCacheProtoGuard(proto: raw.load(as: ChObjectCell.self).proto, atomId: atomId) {
@@ -7273,7 +7292,7 @@ public final class JSVM: GCRootVisitor {
             if isNewProp {
                 raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = targetShape
                 noteConstructorOverflow(tempRoot(at: objIdx), slot: slot)
-                if (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 && picPrototypeHolders.contains(ptr.raw) {
+                if !picPrototypeHolders.isEmpty && picPrototypeHolders.contains(ptr.raw) {
                     invalidatePICs()
                 }
             } else if !isArgsObj, !isAnyRealmArrayProto(ptr) {
@@ -7628,7 +7647,7 @@ public final class JSVM: GCRootVisitor {
             // (e.g. CH_PIC_ADD_INLINE_PROTO) requires invalidating PICs. Own-property write PICs
             // check `hdr.extra == oldShape` and miss automatically because `targetShape != oldShape`.
             if (!existed || (!attrs.contains(.writable) && newIsAccessor != true)) &&
-               (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 && picPrototypeHolders.contains(ptr.raw) {
+               !picPrototypeHolders.isEmpty && picPrototypeHolders.contains(ptr.raw) {
                 invalidatePICs()
             } else if !existed, slot < hdr.aux, attrs == .defaultData, newIsAccessor != true {
                 if (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 && !isAnyRealmArrayProto(ptr) {
@@ -8263,7 +8282,7 @@ public final class JSVM: GCRootVisitor {
             let raw = heap.rawPtr(HeapPtr32(unchecked: cur))
             let obj = raw.load(as: ChObjectCell.self)
             let flags = obj.header.flags
-            guard UInt32(obj.header.kind) == CH_CELL_OBJECT, (flags & UInt8(CH_FLAG_OLD_GEN)) != 0,
+            guard UInt32(obj.header.kind) == CH_CELL_OBJECT,
                   (flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 else { return nil }
             if let slot = shapes.lookupSlot(shapeId: obj.header.extra, atomId: atomId) {
                 guard (flags & UInt8(CH_FLAG_FROZEN)) == 0,
@@ -8494,7 +8513,6 @@ public final class JSVM: GCRootVisitor {
         while cur != 0 && hops < 16 {
             let p = heap.rawPtr(HeapPtr32(unchecked: cur)).load(as: ChObjectCell.self)
             guard UInt32(p.header.kind) == CH_CELL_OBJECT,
-                  (p.header.flags & UInt8(CH_FLAG_OLD_GEN)) != 0,
                   (p.header.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0,
                   shapes.lookupSlot(shapeId: p.header.extra, atomId: atomId) == nil else { return false }
             if hops == 0 { firstShape = p.header.extra }
@@ -9405,9 +9423,9 @@ public final class JSVM: GCRootVisitor {
             if newShape != hdr.extra {
                 raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = newShape
                 // CH_PIC_PROTO_INLINE and CH_PIC_PROTO_ACCESSOR entries guard only the receiver's
-                // shape and prototype offset, not the holder's shape, and Swift records them only
-                // for old-generation holders in `picPrototypeHolders`.
-                if (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 && picPrototypeHolders.contains(ptr.raw) {
+                // shape and prototype offset, not the holder's shape; Swift tracks every cached
+                // prototype holder in `picPrototypeHolders`.
+                if !picPrototypeHolders.isEmpty && picPrototypeHolders.contains(ptr.raw) {
                     invalidatePICs()
                 }
             }

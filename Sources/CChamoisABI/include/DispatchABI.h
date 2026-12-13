@@ -151,6 +151,7 @@ extern "C" {
 
 /* CellHeader flags (uint8_t) */
 #define CH_FLAG_MARKED         0x01u
+#define CH_FLAG_PROTO_HOLDER   0x01u /* on CH_CELL_OBJECT only: object is on a cached prototype chain */
 #define CH_FLAG_FORWARDED      0x02u
 #define CH_FLAG_REMEMBERED     0x04u
 #define CH_FLAG_OLD_GEN        0x08u
@@ -1063,6 +1064,7 @@ struct ChCallFrame {
     const uint32_t *savedIp;
     uint64_t *savedRegs;
     ChPic4 *savedIcs;
+    ChFuncMeta *savedFm;
     uint64_t *regs;
     const uint64_t *argPtr;
     uint32_t fnId;
@@ -1169,6 +1171,7 @@ struct ChVmState {
     ChCallFrame *frames;
     ChCallFrame *fp;
     ChCallFrame *entryFp;
+    uint64_t *dispatchOutRet;
     ChCallFrame *frameEnd;
     uint64_t *regStack;
     uint64_t *regEnd;
@@ -2213,7 +2216,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_set_prop_poly(ChVmState
                         newShape = CH_PIC_ADD_PROTO_SHAPE(slot);
                         slot = CH_PIC_ADD_PROTO_SLOT(slot);
                     }
-                    if (slot >= hdr.aux || (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN))) continue;
+                    if (slot >= hdr.aux || (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER))) continue;
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
@@ -2480,7 +2483,7 @@ CH_HOT_INLINE int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
                     newShape = CH_PIC_ADD_PROTO_SHAPE(slot);
                     slot = CH_PIC_ADD_PROTO_SLOT(slot);
                 }
-                if (__builtin_expect(e0->shapeId == hdr.extra && addHit && slot < hdr.aux && !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)), 1)) {
+                if (__builtin_expect(e0->shapeId == hdr.extra && addHit && slot < hdr.aux && !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)), 1)) {
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
@@ -2969,7 +2972,7 @@ static inline int ch_mega_set_fast(ChVmState *vm, uint64_t objVal, uint32_t glob
         memcpy(cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)e->slot * 4u, &sv, 4);
         ch_check_write_barrier(vm, ovfOff, sv);
     } else if (kind == CH_PIC_ADD_INLINE) {
-        if (!isDefine || e->slot >= hdr.aux || (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)) != 0) return 0;
+        if (!isDefine || e->slot >= hdr.aux || (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) != 0) return 0;
         uint32_t sv;
         if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
         memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
@@ -2977,7 +2980,7 @@ static inline int ch_mega_set_fast(ChVmState *vm, uint64_t objVal, uint32_t glob
         memcpy(cage + off, &hdr, sizeof(hdr));
         ch_check_write_barrier(vm, off, sv);
     } else if (kind == CH_PIC_ADD_INLINE_PROTO) {
-        if ((hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)) != 0) return 0;
+        if ((hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) != 0) return 0;
         uint32_t objProto;
         memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
         if (objProto != e->aux) return 0;
@@ -3645,7 +3648,7 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
                             ch_check_write_barrier(vm, ovfOff, sv);
                             return 1;
                         }
-                    } else if (kind == CH_PIC_ADD_INLINE && e->slot < hdr.aux && !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN))) {
+                    } else if (kind == CH_PIC_ADD_INLINE && e->slot < hdr.aux && !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER))) {
                         uint32_t objProto;
                         memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
                         if (objProto != e->pad) return 0;
@@ -4570,7 +4573,7 @@ static inline __attribute__((always_inline)) int ch_aot_set_prop(
                     uint32_t objProto;
                     memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
                     uint32_t slot = CH_PIC_ADD_PROTO_SLOT(e->slot);
-                    if (__builtin_expect(objProto == e->aux && slot < hdr.aux && !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)) && ch_aot_pack_sv_fast(vm, val, &sv), 1)) {
+                    if (__builtin_expect(objProto == e->aux && slot < hdr.aux && !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) && ch_aot_pack_sv_fast(vm, val, &sv), 1)) {
                         memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
                         uint32_t newSh = CH_PIC_ADD_PROTO_SHAPE(e->slot);
                         memcpy(cage + off + offsetof(ChCellHeader, extra), &newSh, 4);
@@ -4578,7 +4581,7 @@ static inline __attribute__((always_inline)) int ch_aot_set_prop(
                     }
                 } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE) &&
                            e->slot < hdr.aux &&
-                           !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN)) &&
+                           !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) &&
                            ch_aot_pack_sv_noalloc(val, &sv)) {
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
                     uint32_t newSh = e->aux;

@@ -13111,4 +13111,223 @@ struct ChamoisTests {
         let stressStr = try #require(stressVm.readString(stressVal))
         #expect(stressStr == interpStr)
     }
+
+    @Test("Nursery prototype PICs invalidate on mutation, accessor shadowing, delete, and GC relocation")
+    func nurseryPrototypePICInvalidationAndGCStress() throws {
+        let script = #"""
+            var out = [];
+
+            // Fresh constructor whose prototype stays in the nursery during warm-up.
+            function Widget(x) { this.x = x; }
+            Widget.prototype.scale = 2;
+            Widget.prototype.compute = function(k) { return this.x * this.scale + k; };
+
+            function readScale(o) { return o.scale; }
+            function callCompute(o, k) { return o.compute(k); }
+            function readMissing(o) { return o.missing; }
+            function setTag(o, v) { o.tag = v; return o.tag; }
+
+            var w1 = new Widget(3);
+            var w2 = new Widget(5);
+            var sum = 0;
+            for (var i = 0; i < 8; i++) {
+                sum += readScale(w1) + callCompute(w2, i);
+                if (readMissing(w1) !== undefined) throw new Error("expected undefined");
+            }
+            out.push(sum);
+
+            // Mutate nursery prototype data property and method
+            Widget.prototype.scale = 10;
+            Widget.prototype.compute = function(k) { return this.x * this.scale - k; };
+            out.push(readScale(w1), callCompute(w2, 4));
+
+            // Add previously absent property to nursery prototype (must invalidate absentCache)
+            Widget.prototype.missing = 77;
+            out.push(readMissing(w1), readMissing(w2));
+
+            // Warm ADD_INLINE_PROTO on fresh instances, then install a setter on nursery prototype
+            var a1 = new Widget(1);
+            var a2 = new Widget(2);
+            out.push(setTag(a1, "first"), setTag(a2, "second"));
+            var setterHits = [];
+            Object.defineProperty(Widget.prototype, "tag", {
+                set: function(v) { setterHits.push(this.x + ":" + v); },
+                get: function() { return "fromSetter"; },
+                configurable: true
+            });
+            var a3 = new Widget(3);
+            out.push(setTag(a3, "third"), setterHits.join(","));
+
+            // Delete property on nursery prototype
+            delete Widget.prototype.scale;
+            out.push(readScale(w1) === undefined);
+
+            // Mutate prototype via Object.setPrototypeOf
+            var altProto = { scale: 99, compute: function(k) { return this.x + k + 100; } };
+            Object.setPrototypeOf(w2, altProto);
+            out.push(readScale(w2), callCompute(w2, 1));
+
+            // Force nursery pressure & GC relocation after warming nursery-proto PICs
+            var trash = [];
+            for (var j = 0; j < 200; j++) trash.push({ a: j, b: j + 0.5, c: "s" + j });
+            out.push(readScale(w2), callCompute(w2, 2), readMissing(w1));
+
+            out.join("|")
+            """#
+
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script, moduleName: "nursery_proto_pic_interp")
+        let interpStr = try #require(interpVm.readString(interpVal))
+        #expect(interpStr == "124|10|46|77|77|first|second|fromSetter|3:third|true|99|106|99|107|77")
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        let stressVal = try stressVm.evaluate(script, moduleName: "nursery_proto_pic_stress")
+        let stressStr = try #require(stressVm.readString(stressVal))
+        #expect(stressStr == interpStr)
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "nursery_proto_pic_aot", ubsan: true)
+        _ = aotLib
+        let aotStr = try #require(aotVm.readString(aotVal))
+        #expect(aotStr == interpStr)
+    }
+
+    @Test("Tail-call interpreter superinstructions, boxed-double stores, constructors, and savedFm reallocation")
+    func interpreterSuperinstructionsAndTailDispatchParity() throws {
+        let script = #"""
+            var out = [];
+
+            // 1. DEC_KI_GE_JF / DEC_KI_GT_JF / JMP_DEC_LOOP_GE / JMP_DEC_LOOP_GT
+            function decGe(n) {
+                var s = 0;
+                while (--n >= 0) s += n;
+                return s;
+            }
+            function decGt(n) {
+                var s = 0;
+                while (--n > 0) s += n;
+                return s;
+            }
+            out.push(decGe(10), decGt(10), decGe(0), decGt(1), decGe("4"));
+
+            // 2. KI_GET_ELEM, INC_GET_ELEM, POSTINC_GET_ELEM on PACKED_SV and PACKED_DOUBLE arrays
+            function sumPostInc(a) {
+                var i = 0, s = 0, n = a.length;
+                while (i < n) s += a[i++];
+                return s;
+            }
+            function sumPreInc(a) {
+                var i = -1, s = 0, n = a.length - 1;
+                while (i < n) s += a[++i];
+                return s;
+            }
+            function readConstIdx(a) { return a[0] + a[2] + a[4]; }
+            var svArr = [1, 2, 3, 4, 5];
+            var dblArr = [1.5, 2.25, 3.5, 4.75, 5.5];
+            out.push(sumPostInc(svArr), sumPreInc(svArr), readConstIdx(svArr));
+            out.push(Math.round(sumPostInc(dblArr) * 100), Math.round(sumPreInc(dblArr) * 100), Math.round(readConstIdx(dblArr) * 100));
+
+            // 3. THIS_GET_PROP / THIS_SET_PROP / THIS_CALL_METHOD + non-object `this` fallback + boxed-double stores
+            function Vec(x, y, z) {
+                this.x = x;
+                this.y = y;
+                this.z = z;
+            }
+            Vec.prototype.normSq = function() {
+                return this.x * this.x + this.y * this.y + this.z * this.z;
+            };
+            Vec.prototype.shift = function(dx, dy, dz) {
+                var nx = this.x + dx;
+                var ny = this.y + dy;
+                var nz = this.z + dz;
+                this.x = nx;
+                this.y = ny;
+                this.z = nz;
+                return this.normSq();
+            };
+            var v = new Vec(1.5, -2.5, 3.25);
+            out.push(Math.round(v.normSq() * 1000), Math.round(v.shift(0.5, 1.5, -0.25) * 1000));
+
+            // Sloppy and strict `this` fallback with primitive / null / undefined receivers
+            function sloppyThisLen() { return this.length; }
+            function strictThisProp() { "use strict"; return this === undefined ? "undef" : this.x; }
+            out.push(sloppyThisLen.call("hello"), strictThisProp.call(undefined), strictThisProp.call(v));
+
+            // 4. Construct fast path + custom object return + derived class constructor
+            function OverrideCtor(flag) {
+                this.a = 1.25;
+                if (flag) return { a: 9.75 };
+            }
+            class Base {
+                constructor(a) { this.a = a; }
+            }
+            class Derived extends Base {
+                constructor(a, b) {
+                    super(a);
+                    this.b = b;
+                }
+            }
+            out.push((new OverrideCtor(false)).a, (new OverrideCtor(true)).a);
+            var d = new Derived(2.5, 3.5);
+            out.push(d.a + d.b);
+
+            // 5. savedFm and fm survival across vm->funcs reallocation while deep JS frames are active
+            //    (both from a direct call AND from inside a property getter + valueOf slow path).
+            function deepRealloc(depth) {
+                if (depth === 0) {
+                    var a = growFuncTable(150);
+                    var tricky = {
+                        get p() { return growFuncTable(150); },
+                        valueOf: function() { return growFuncTable(150); }
+                    };
+                    return a + tricky.p + (tricky + 1);
+                }
+                return deepRealloc(depth - 1) + depth;
+            }
+            out.push(deepRealloc(5));
+
+            out.join("|")
+            """#
+
+        func installGrowHelper(_ vm: JSVM) throws {
+            let fn = try vm.registerNativeFunction({ innerVm, _, args in
+                let count = Int(args.first?.asNumber ?? 0)
+                var src = ""
+                for k in 0..<count {
+                    src += "function __grow_\(k)(x) { return x + \(k); }\n"
+                }
+                src += "__grow_0(10)"
+                return try innerVm.evaluate(src, moduleName: "grow_funcs")
+            }, name: "growFuncTable", length: 1)
+            try vm.setGlobal("growFuncTable", fn)
+        }
+
+        let interpVm = JSVM()
+        try installGrowHelper(interpVm)
+        let interpVal = try interpVm.evaluate(script, moduleName: "tail_dispatch_parity_interp")
+        let interpStr = try #require(interpVm.readString(interpVal))
+        #expect(interpStr == "45|45|0|0|6|15|15|9|1750|1750|1050|19063|14000|5|undef|2|1.25|9.75|6|46")
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        try installGrowHelper(stressVm)
+        let stressVal = try stressVm.evaluate(script, moduleName: "tail_dispatch_parity_stress")
+        let stressStr = try #require(stressVm.readString(stressVal))
+        #expect(stressStr == interpStr)
+
+        let fuelVm = JSVM()
+        fuelVm.setFuelBudget(10_000_000)
+        try installGrowHelper(fuelVm)
+        let fuelVal = try fuelVm.evaluate(script, moduleName: "tail_dispatch_parity_fuel")
+        let fuelStr = try #require(fuelVm.readString(fuelVal))
+        #expect(fuelStr == interpStr)
+
+        let aotVm = JSVM()
+        try installGrowHelper(aotVm)
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "tail_dispatch_parity_aot", ubsan: true)
+        _ = aotLib
+        let aotStr = try #require(aotVm.readString(aotVal))
+        #expect(aotStr == interpStr)
+    }
 }

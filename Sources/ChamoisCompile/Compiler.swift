@@ -3581,8 +3581,15 @@ public final class JSCompiler {
             return tr
         }
         if allowDirectLocal, case .identifier(let name) = expr,
-           !fb.needsWithLookup(name),
+           !fb.needsWithLookup(name), !fb.needsEvarLookup(name),
            let local = fb.lookupLocal(name), !local.isBoxed, !local.isUninitialized {
+            return local.reg
+        }
+        if allowDirectLocal, case .update(true, let isIncrement, .identifier(let name)) = expr,
+           !fb.needsWithLookup(name), !fb.needsEvarLookup(name),
+           !(fb.isStrict && (name == "eval" || name == "arguments")),
+           let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized {
+            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: local.reg))
             return local.reg
         }
         let r = try fb.allocReg()
@@ -3874,7 +3881,13 @@ public final class JSCompiler {
             try emitExpr(.call(.identifier("__ch_priv_in"), [obj, mKeyExpr]), into: dst, fb: fb)
 
         case .index(let obj, let idx):
-            let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: Self.isSideEffectFree(idx))
+            let objAllowDirect: Bool
+            if case .identifier(let objName) = obj {
+                objAllowDirect = Self.isSideEffectFree(idx) || !Self.mayAssignLocal(objName, in: idx)
+            } else {
+                objAllowDirect = Self.isSideEffectFree(idx)
+            }
+            let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: objAllowDirect)
             let idxReg = try emitExprRead(idx, fb: fb, allowDirectLocal: true)
             fb.emit(Insn.abc(CH_OP_GET_ELEM, a: dst, b: objReg, c: idxReg))
             fb.nextReg = savedReg
@@ -5174,15 +5187,37 @@ public final class JSCompiler {
         if op == .assign {
             switch target {
             case .member(let obj, let prop):
-                let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: Self.isSideEffectFree(rhs))
+                let objAllowDirect: Bool
+                if case .identifier(let objName) = obj,
+                   let local = fb.lookupLocal(objName), local.reg != valReg {
+                    objAllowDirect = Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(objName, in: rhs)
+                } else {
+                    objAllowDirect = Self.isSideEffectFree(rhs)
+                }
+                let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: objAllowDirect)
                 try emitExpr(rhs, into: valReg, fb: fb)
                 let atom = internAtom(prop)
                 let ic = fb.allocIC()
                 fb.emit(Insn.abc(CH_OP_SET_PROP, a: objReg, b: valReg))
                 fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
             case .index(let obj, let idx):
-                let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: Self.isSideEffectFree(idx) && Self.isSideEffectFree(rhs))
-                let idxReg = try emitExprRead(idx, fb: fb, allowDirectLocal: Self.isSideEffectFree(rhs))
+                let objAllowDirect: Bool
+                if case .identifier(let objName) = obj,
+                   let local = fb.lookupLocal(objName), local.reg != valReg {
+                    objAllowDirect = (Self.isSideEffectFree(idx) || !Self.mayAssignLocal(objName, in: idx)) &&
+                                     (Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(objName, in: rhs))
+                } else {
+                    objAllowDirect = Self.isSideEffectFree(idx) && Self.isSideEffectFree(rhs)
+                }
+                let idxAllowDirect: Bool
+                if case .identifier(let idxName) = idx,
+                   let local = fb.lookupLocal(idxName), local.reg != valReg {
+                    idxAllowDirect = Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(idxName, in: rhs)
+                } else {
+                    idxAllowDirect = Self.isSideEffectFree(rhs)
+                }
+                let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: objAllowDirect)
+                let idxReg = try emitExprRead(idx, fb: fb, allowDirectLocal: idxAllowDirect)
                 try emitExpr(rhs, into: valReg, fb: fb)
                 fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: idxReg, c: valReg))
             case .privateMember(let obj, let pName):
@@ -5444,15 +5479,16 @@ public final class JSCompiler {
         if case .identifier(let name) = target, fb.isStrict && (name == "eval" || name == "arguments") {
             throw CompileError.codegenError("SyntaxError: Assignment to eval or arguments is not allowed in strict mode")
         }
-        // Fast path for `i++` / `++i` on unboxed non-const local register
+        // Fast path for `i++` / `++i` / `--i` (and unused `i--`) on unboxed non-const local register
         if case .identifier(let name) = target,
-           !fb.needsWithLookup(name),
-           let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized, isIncrement {
-            if !isPrefix && dst != local.reg {
+           !fb.needsWithLookup(name), !fb.needsEvarLookup(name),
+           let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized,
+           (isIncrement || isPrefix || resultUnused) {
+            if !isPrefix && !resultUnused && dst != local.reg {
                 fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
             }
-            fb.emit(Insn.abc(CH_OP_INC_REG, a: local.reg))
-            if isPrefix && dst != local.reg {
+            fb.emit(Insn.abc(isIncrement ? CH_OP_INC_REG : CH_OP_DEC_REG, a: local.reg))
+            if isPrefix && !resultUnused && dst != local.reg {
                 fb.emit(Insn.abc(CH_OP_MOVE, a: dst, b: local.reg))
             }
             return

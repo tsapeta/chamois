@@ -4,13 +4,13 @@ Guidance for coding agents working in the **Chamois** repository.
 
 ## Overview
 
-Chamois is a zero-JIT, Swift-native JavaScript engine (Swift 6.0, macOS 14+ / iOS 17+) with ahead-of-time (AOT) bytecode, a handwritten C computed-goto interpreter, selective GNU C11 native AOT compilation, and a zero-copy Swift <-> JS seam.
+Chamois is a zero-JIT, Swift-native JavaScript engine (Swift 6.0, macOS 14+ / iOS 17+) with ahead-of-time (AOT) bytecode, a handwritten C `preserve_none` tail-call / computed-goto interpreter, selective GNU C11 native AOT compilation, and a zero-copy Swift <-> JS seam.
 
 ## Repository Layout
 
 - `Sources/CChamoisABI/` (compiled with `-O3 -ffp-contract=off -fno-fast-math`):
   - `include/DispatchABI.h`: Single source of truth for the binary ABI shared verbatim across Swift, the C interpreter, and generated C11 AOT modules (`JSValue` NaN-boxing, 32-bit `SmallValue`, 8-byte-aligned cage cell layouts, `ChPic4`, `ChByValEntry`, `ChVmState`, `ChSlowOps`, inline fast paths).
-  - `Dispatch.c`: Tail-call / computed-goto bytecode interpreter (`chamois_dispatch_run`).
+  - `Dispatch.c` + `DispatchTail.h`: 32-byte-aligned `preserve_none` + `musttail` tail-call bytecode interpreter on Clang arm64/x86_64 with computed-goto fallback (`-DCH_HAVE_TAIL_DISPATCH=0`) and superinstruction fusion (`chamois_dispatch_run`, `chamois_interp_fuse`).
   - `GC.c`: Native C11 generational copying GC (`ch_gc_scavenge_minor`, `ch_gc_scavenge_major`, root scanning, Cheney loop, weak-set/expando updates).
   - `JSON.c`: Native C11 `JSON.parse` and `JSON.stringify` (ARM64 NEON string scanning/escaping, depth-separated next-key predictor, shape transition cache, pre-quoted key cache, 2-digit integer formatter).
   - `RegExp.c`: Native C backtracking/DFA RegExp engine (DFA leftmost-start accelerator, ARM64 NEON 2-byte literal search and `vqtbl1q_u8` 128-bit ASCII char-class scanning).

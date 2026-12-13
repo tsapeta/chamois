@@ -1599,7 +1599,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
           }
 
           // 2. Shape-transition inline add hit (plain extensible object with null or unmodified Object.prototype)
-          if ((beforeFlags & CH_FLAG_NON_EXTENSIBLE) == 0 &&
+          if ((beforeFlags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) == 0 &&
               (beforeProto == 0 || beforeProto == vmState_->objectProto)) {
             if (const PropTransCacheEntry* te = lookupPropTrans(
                     beforeShape, atom, beforeEpoch, beforeObjProtoShape)) {

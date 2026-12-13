@@ -742,7 +742,7 @@ extension BytecodeModule {
                 if !fn.consts.isEmpty {
                     let baseConstOff = constSecOff + Int(curConst) * 8
                     for (j, d) in fn.consts.enumerated() {
-                        putU64(baseConstOff + j * 8, d.bitPattern)
+                        putU64(baseConstOff + j * 8, d.isNaN ? CH_CANONICAL_NAN_BITS : d.bitPattern)
                     }
                     curConst &+= UInt32(fn.consts.count)
                 }
