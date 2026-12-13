@@ -13759,4 +13759,266 @@ struct ChamoisTests {
         _ = stressLib
         #expect(stressVm.readString(stressVal) == expected)
     }
+
+    @Test("Wave 2: owned boxed-double mutation, globalLexEnv, megamorphic PIC sentinel, AOT Math/Map/Set, C Array.join/push/includes pass interpreter, AOT UBSan, and gcStress")
+    func testWave2FastPathsConformance() throws {
+        let script = #"""
+            // 25 top-level let bindings to exercise globalLexEnv inlineCap 64 + ch_aot_set_global
+            let gl01 = 1, gl02 = 2, gl03 = 3, gl04 = 4, gl05 = 5;
+            let gl06 = 6, gl07 = 7, gl08 = 8, gl09 = 9, gl10 = 10;
+            let gl11 = 11, gl12 = 12, gl13 = 13, gl14 = 14, gl15 = 15;
+            let gl16 = 16, gl17 = 17, gl18 = 18, gl19 = 19, gl20 = 0.5;
+            let gl21 = 21, gl22 = 22, gl23 = 23, gl24 = 300000000, gl25 = 1.25;
+
+            var out = [];
+
+            // 1. Owned ChBoxedDoubleCell in-place mutation + unsharing soundness across inline, overflow, and GC
+            function Body(x, y) {
+                this.x = x; this.y = y;
+                this.p3 = 0; this.p4 = 0; this.p5 = 0; this.p6 = 0;
+                this.p7 = 0; this.p8 = 0; this.p9 = 0; this.p10 = 0.5;
+            }
+            function runOwnedDoubles() {
+                var b = new Body(1.5, -2.5);
+                for (var i = 0; i < 400; i++) {
+                    b.x += 0.25;
+                    b.y -= 0.125;
+                    b.p10 += 0.5;
+                    if (i === 200) {
+                        var tmp = [];
+                        for (var j = 0; j < 200; j++) tmp.push({ a: j, b: "s" + j });
+                    }
+                }
+                var snapAssign = Object.assign({}, b);
+                var snapSpread = { ...b };
+                var descObj = { value: 3.75, writable: true, enumerable: true, configurable: true };
+                var defTarget = {};
+                Object.defineProperty(defTarget, "v", descObj);
+                descObj.value = 99.5;
+                var arrSnap = [b.x].concat([b.p10]);
+                var iterCopy = 0;
+                for (var iv of arrSnap) iterCopy += iv;
+                b.x = 999.5;
+                b.p10 = -888.5;
+                var frz = { d: 4.5 };
+                frz.d = 5.5;
+                Object.freeze(frz);
+                frz.d = 6.5;
+                var tr = { v: 1 };
+                tr.v = 1.5; tr.v = 2.5; tr.v = 7; tr.v = -0.0;
+                var negZeroOk = Object.is(tr.v, -0);
+                tr.v = NaN;
+                var nanOk = Number.isNaN(tr.v);
+                out.push(
+                    snapAssign.x, snapAssign.y, snapAssign.p10,
+                    snapSpread.x, defTarget.v, descObj.value,
+                    iterCopy, b.x, frz.d, negZeroOk, nanOk
+                );
+            }
+
+            // 2. Top-level lexical globals > 16 (inlineCap 64 + ch_aot_set_global owned double)
+            function runGlobals() {
+                for (var i = 0; i < 200; i++) {
+                    gl20 += 0.5;
+                    gl24 += 1000000;
+                    gl25 += 0.25;
+                }
+                out.push(gl01 + gl19, gl20, gl24, gl25);
+            }
+
+            // 3. Megamorphic PIC sentinel (7 shapes) + picEpoch invalidation on prototype change
+            function runMegaPic() {
+                var protoBase = { tag: 100 };
+                function makeMega(k) {
+                    var o = Object.create(protoBase);
+                    if (k === 0) { o.a = 1; o.x = 10; }
+                    else if (k === 1) { o.b = 1; o.x = 20; }
+                    else if (k === 2) { o.c = 1; o.x = 30; }
+                    else if (k === 3) { o.d = 1; o.x = 40; }
+                    else if (k === 4) { o.e = 1; o.x = 50; }
+                    else if (k === 5) { o.f = 1; o.x = 60; }
+                    else { o.g = 1; o.x = 70; }
+                    return o;
+                }
+                var megaArr = [];
+                for (var i = 0; i < 7; i++) megaArr.push(makeMega(i));
+                function readMega(list) {
+                    var s = 0;
+                    for (var r = 0; r < 10; r++) {
+                        for (var i = 0; i < list.length; i++) s += list[i].x + list[i].tag;
+                    }
+                    return s;
+                }
+                var megaBefore = readMega(megaArr);
+                protoBase.tag = 200;
+                var megaAfter = readMega(megaArr);
+                out.push(megaBefore, megaAfter);
+            }
+
+            // 4. Zero-spill AOT Math.* (sqrt, abs, floor, ceil, trunc, round, min, max) + edge cases + monkey-patch
+            function mathChecks(x, y) {
+                return [
+                    Math.sqrt(x), Math.abs(y), Math.floor(y), Math.ceil(y),
+                    Math.trunc(y), Math.round(-0.5), Math.min(-0, 0), Math.max(-0, 0),
+                    Math.sqrt(-1), Math.min(1, NaN), Math.sqrt("9"), Math.abs("-4.5")
+                ];
+            }
+            function runMath() {
+                var mc = mathChecks(16, -3.25);
+                var origSqrt = Math.sqrt;
+                Math.sqrt = function(v) { return v + 1000; };
+                var patchedSqrt = mathChecks(5, 1)[0];
+                Math.sqrt = origSqrt;
+                out.push(
+                    mc[0], mc[1], mc[2], mc[3], mc[4],
+                    Object.is(mc[5], -0), Object.is(mc[6], -0), Object.is(mc[7], 0),
+                    Number.isNaN(mc[8]), Number.isNaN(mc[9]), mc[10], mc[11],
+                    patchedSqrt
+                );
+            }
+
+            // 5. Zero-spill AOT Map/Set (objects, strings, empty string, -0/NaN, BigInt fallback, growth, GC)
+            function runColl() {
+                var m = new Map();
+                var s = new Set();
+                var kObjs = [];
+                for (var i = 0; i < 40; i++) {
+                    var ko = { i: i };
+                    kObjs.push(ko);
+                    m.set(ko, i * 2);
+                    s.add(ko);
+                    m.set("key_" + i, i + 100);
+                    s.add("key_" + i);
+                }
+                m.set("", 11);
+                m.set(-0, 22);
+                m.set(NaN, 33);
+                m.set(1n, 44);
+                m.set(null, 55);
+                m.set(undefined, 66);
+                s.add("");
+                s.add(-0);
+                s.add(NaN);
+                s.add(1n);
+                var gcJunk = [];
+                for (var i = 0; i < 200; i++) gcJunk.push({ z: i, s: "junk_" + i });
+                var mSum = 0, sCnt = 0;
+                for (var i = 0; i < 40; i++) {
+                    mSum += m.get(kObjs[i]) + m.get("key_" + i);
+                    if (m.has(kObjs[i]) && s.has(kObjs[i]) && s.has("key_" + i)) sCnt++;
+                }
+                m.set(kObjs[0], 777);
+                out.push(
+                    mSum, sCnt, m.get(kObjs[0]), m.get(""), m.get(0), m.get(NaN),
+                    m.get(1n), m.get(null), m.get(undefined),
+                    s.has(""), s.has(0), s.has(NaN), s.has(1n), m.has("missing"), s.has("missing")
+                );
+            }
+
+            // 6. Fast C Array.prototype.join
+            function runJoin() {
+                var jEmpty = [].join(",");
+                var jOneStr = ["hello"].join("-");
+                var jOneUni = ["🎉"].join("-");
+                var jOneNull = [null].join("-");
+                var jMixed = ["a", 0, -42, 268435455, -268435456, true, false, null, undefined, "z"].join("|");
+                var jEmptySep = ["<div>", 123, "</div>"].join("");
+                var jDblInt = [1000000, -2147483648, -0];
+                jDblInt[0] = 1000000.0;
+                var jDblIntStr = jDblInt.join(",");
+                var jDblFlt = [1.5, 2.5].join(",");
+                var jNonAscii = ["a", "β"].join("-");
+                var jHole = [1, , 3];
+                Array.prototype[1] = "H";
+                var jHoleStr = jHole.join(":");
+                delete Array.prototype[1];
+                var sepThrew = "";
+                try { [].join({ toString() { throw new RangeError("sep"); } }); } catch (e) { sepThrew = e.name + ":" + e.message; }
+                out.push(jEmpty, jOneStr, jOneUni, jOneNull, jMixed, jEmptySep, jDblIntStr, jDblFlt, jNonAscii, jHoleStr, sepThrew);
+            }
+
+            // 7. Fast C multi-arg Array.prototype.push (+ spread) and specialized Array.prototype.includes
+            function runPushIncludes() {
+                var pa = [];
+                var p0 = pa.push();
+                var p1 = pa.push("a");
+                var p2 = pa.push("b", "c", "d", 10, 20.5);
+                var spreadSrc = [];
+                for (var i = 0; i < 24; i++) spreadSrc.push(i);
+                var p3 = pa.push(...spreadSrc);
+                var pd = [1.5, 2.5];
+                var pdLen = pd.push(3.5, 4.5, 5.5, 6.5, 7.5);
+                var frzArr = Object.freeze([1, 2]);
+                var frzPushErr = "";
+                try { (function() { "use strict"; frzArr.push(3, 4); })(); } catch (e) { frzPushErr = e.name; }
+
+                var incObj = { k: 1 };
+                var incFn = function() {};
+                var incArr = [incObj, incFn, "alpha", "", 0, NaN, 1234567890.5, null, false, true];
+                var incDbl = [1.5, -0, NaN, 4.5];
+                var incHole = [1, , 3];
+                Array.prototype[1] = 88;
+                var incHoleHit = incHole.includes(88);
+                delete Array.prototype[1];
+                out.push(
+                    p0, p1, p2, p3, pa[5], pa[pa.length - 1], pdLen, pd[6], frzPushErr,
+                    incArr.includes(incObj), incArr.includes({ k: 1 }), incArr.includes(incFn),
+                    incArr.includes("al" + "pha"), incArr.includes("beta"), incArr.includes(""),
+                    incArr.includes(-0), incArr.includes(NaN), incArr.includes(1234567890.5),
+                    incArr.includes(null), incArr.includes(undefined), incArr.includes(false), incArr.includes(true),
+                    incDbl.includes(0), incDbl.includes(NaN), incDbl.includes(4.5), incDbl.includes(9.5),
+                    incHoleHit
+                );
+            }
+
+            runOwnedDoubles();
+            runGlobals();
+            runMegaPic();
+            runMath();
+            runColl();
+            runJoin();
+            runPushIncludes();
+            out.join(";")
+            """#
+
+        let expected = [
+            // 1. owned boxed doubles
+            "101.5", "-52.5", "200.5", "101.5", "3.75", "99.5", "302", "999.5", "5.5", "true", "true",
+            // 2. globals
+            "20", "100.5", "500000000", "51.25",
+            // 3. megamorphic PIC sentinel + epoch invalidation
+            "9800", "16800",
+            // 4. Math.*
+            "4", "3.25", "-4", "-3", "-3", "true", "true", "true", "true", "true", "3", "4.5", "1005",
+            // 5. Map/Set
+            "6340", "40", "777", "11", "22", "33", "44", "55", "66",
+            "true", "true", "true", "true", "false", "false",
+            // 6. Array.join
+            "", "hello", "🎉", "", "a|0|-42|268435455|-268435456|true|false|||z",
+            "<div>123</div>", "1000000,-2147483648,0", "1.5,2.5", "a-β", "1:H:3", "RangeError:sep",
+            // 7. Array.push + includes
+            "0", "1", "6", "30", "20.5", "23", "7", "7.5", "TypeError",
+            "true", "false", "true", "true", "false", "true",
+            "true", "true", "true", "true", "false", "true", "true",
+            "true", "true", "true", "false", "true",
+        ].joined(separator: ";")
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script, moduleName: "wave2_fast_paths_interp")
+        #expect(interpVm.readString(interpVal) == expected)
+
+        // 2. Full C11 AOT with Clang UBSan + small nursery (triggers minor + major GC)
+        let aotVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "wave2_fast_paths_aot", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == expected)
+
+        // 3. Full C11 AOT with Clang UBSan + gcStress = true
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "wave2_fast_paths_stress", ubsan: true)
+        _ = stressLib
+        #expect(stressVm.readString(stressVal) == expected)
+    }
 }

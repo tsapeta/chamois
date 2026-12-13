@@ -1141,6 +1141,7 @@ extension JSVM {
             return .number(Double(len))
         }, name: "push", length: 1)
         try defineBuiltin(arrProtoVal, name: "push", value: arrayPushFn, attrs: .builtinMethod)
+        setNativeFastKind(arrayPushFn, CH_NATIVE_FAST_ARRAY_PUSH)
         if statePtr.pointee.arrayPushNativeId == 0, let p = arrayPushFn.asPtr, !p.isNull {
             statePtr.pointee.arrayPushNativeId = heap.rawPtr(p).load(as: ChCellHeader.self).extra
         }
@@ -1455,6 +1456,7 @@ extension JSVM {
             }
             return try vm.allocString(parts.joined(separator: sepStr))
         }, name: "join", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("join")), CH_NATIVE_FAST_ARRAY_JOIN)
         let arrToStringFn = try registerNativeFunction({ vm, thisVal, _ in
             let obj = try vm.toObjectThrowing(thisVal)
             let mark = vm.pushTempRoot(obj)
@@ -3552,7 +3554,7 @@ extension JSVM {
             // All checks passed! Now instantiate bindings atomically.
             if !lexNames.isEmpty {
                 if vm.globalLexEnv.isNull {
-                    vm.globalLexEnv = try vm.allocObjectCell(inlineCap: 16, proto: .null, oldGen: true)
+                    vm.globalLexEnv = try vm.allocObjectCell(inlineCap: 64, proto: .null, oldGen: true)
                 }
                 for name in lexNames {
                     let atom = vm.internAtom(name)
@@ -3622,7 +3624,7 @@ extension JSVM {
             let valIdx = vm.pushTempRoot(args[1])
             defer { vm.popTempRoots(to: valIdx) }
             if vm.globalLexEnv.isNull {
-                vm.globalLexEnv = try vm.allocObjectCell(inlineCap: 16, proto: .null, oldGen: true)
+                vm.globalLexEnv = try vm.allocObjectCell(inlineCap: 64, proto: .null, oldGen: true)
             }
             let atom = vm.internAtom(name)
             vm.globalLexAtoms.insert(atom)

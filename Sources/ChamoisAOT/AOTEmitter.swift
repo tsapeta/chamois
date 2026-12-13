@@ -1215,14 +1215,10 @@ public enum AOTEmitter {
                 out += "    {\n"
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        if (__builtin_expect(!ch_aot_get_global(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out), 0)) {\n"
-                out += "            uint32_t _accFn = 0;\n"
-                out += "            uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
-                out += "            if (ch_aot_get_prop(vm, cage, vm->picEpoch, _gObj, &ics[\(icIdx)], &_out, &_accFn) != 1) {\n"
-                emitSpillMask(spillMask, "                ")
-                out += "                int32_t _st = ch_slow_get_global(vm, \(atomId)u, &ics[\(icIdx)], &_out);\n"
-                emitReloadMask(reloadEndMask, "                ")
-                emitCheckStatus("_st", indent: "                ")
-                out += "            }\n"
+                emitSpillMask(spillMask, "            ")
+                out += "            int32_t _st = ch_slow_get_global(vm, \(atomId)u, &ics[\(icIdx)], &_out);\n"
+                emitReloadMask(reloadEndMask, "            ")
+                emitCheckStatus("_st", indent: "            ")
                 out += "        }\n"
                 out += "        r\(a) = _out;\n"
                 out += "    }\n"
@@ -1232,15 +1228,11 @@ public enum AOTEmitter {
                 let ext = fn.code[pc]
                 let atomId = ext & 0xffff
                 let icIdx = ext >> 16
-                out += "    if (__builtin_expect(!ch_pic_set_global_fast(vm, vm->picEpoch, r\(a), &ics[\(icIdx)]), 0)) {\n"
-                out += "        uint32_t _accFn = 0;\n"
-                out += "        uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
-                out += "        if (ch_aot_set_prop(vm, vm->picEpoch, _gObj, r\(a), &ics[\(icIdx)], &_accFn) != 1) {\n"
-                emitSpillMask(spillMask, "            ")
-                out += "            int32_t _st = ch_slow_set_global(vm, \(atomId)u, r\(a), &ics[\(icIdx)]);\n"
-                emitReloadMask(reloadEndMask, "            ")
-                emitCheckStatus("_st", indent: "            ")
-                out += "        }\n"
+                out += "    if (__builtin_expect(!ch_aot_set_global(vm, vm->picEpoch, r\(a), &ics[\(icIdx)]), 0)) {\n"
+                emitSpillMask(spillMask, "        ")
+                out += "        int32_t _st = ch_slow_set_global(vm, \(atomId)u, r\(a), &ics[\(icIdx)]);\n"
+                emitReloadMask(reloadEndMask, "        ")
+                emitCheckStatus("_st", indent: "        ")
                 out += "    }\n"
 
             case UInt32(CH_OP_CALL.rawValue):
@@ -1935,7 +1927,41 @@ public enum AOTEmitter {
         for spec in matchingLeaves {
             usedInlineLeafIds.insert(spec.fnId)
         }
-        let emitArrayPushFast = (argc == 1 && methodAtom != nil)
+        let methodName: String? = {
+            guard let atomId = methodAtom, let mod = module, Int(atomId) < mod.atoms.count else { return nil }
+            return mod.atoms[Int(atomId)]
+        }()
+        let emitArrayPushFast = (argc == 1 && methodName == "push")
+        let emitMath1Fast: (kind: String, cFn: String)? = {
+            guard argc == 1, let name = methodName else { return nil }
+            switch name {
+            case "sqrt":  return ("CH_NATIVE_FAST_MATH_SQRT", "sqrt")
+            case "abs":   return ("CH_NATIVE_FAST_MATH_ABS", "fabs")
+            case "floor": return ("CH_NATIVE_FAST_MATH_FLOOR", "floor")
+            case "ceil":  return ("CH_NATIVE_FAST_MATH_CEIL", "ceil")
+            case "trunc": return ("CH_NATIVE_FAST_MATH_TRUNC", "trunc")
+            case "round": return ("CH_NATIVE_FAST_MATH_ROUND", "ch_js_math_round")
+            default:      return nil
+            }
+        }()
+        let emitMath2Fast: (kind: String, cFn: String)? = {
+            guard argc == 2, let name = methodName else { return nil }
+            switch name {
+            case "min": return ("CH_NATIVE_FAST_MATH_MIN", "ch_js_math_min2")
+            case "max": return ("CH_NATIVE_FAST_MATH_MAX", "ch_js_math_max2")
+            default:    return nil
+            }
+        }()
+        let emitCollFast: String? = {
+            guard let name = methodName else { return nil }
+            switch (name, argc) {
+            case ("get", 1): return "ch_aot_coll_get_fast"
+            case ("has", 1): return "ch_aot_coll_has_fast"
+            case ("set", 2): return "ch_aot_coll_set_fast"
+            case ("add", 1): return "ch_aot_coll_add_fast"
+            default:         return nil
+            }
+        }()
         if !matchingUnboxed.isEmpty {
             var argNumChecks = ["!vm->hasFuelLimit", "ch_is_closure(_callee)"]
             for i in 0..<argc where !knownNums.contains(argBase + i) {
@@ -1998,6 +2024,31 @@ public enum AOTEmitter {
             out += "            uint64_t _pushRet = CH_ETAG_UNDEFINED;\n"
             out += "            if (ch_try_array_push_1_fast(vm, cage, _callee, _thisVal, r\(argBase), &_pushRet)) {\n"
             out += "                r\(dst) = _pushRet; goto L_call_done_\(callPc);\n"
+            out += "            }\n"
+            out += "        }\n"
+        }
+        if let m1 = emitMath1Fast {
+            let numCond = knownNums.contains(argBase) ? "" : " && ch_is_number(r\(argBase))"
+            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, \(m1.kind))\(numCond), 1)) {\n"
+            out += "            r\(dst) = ch_f64_to_u64(\(m1.cFn)(ch_u64_to_f64(r\(argBase))));\n"
+            out += "            goto L_call_done_\(callPc);\n"
+            out += "        }\n"
+        }
+        if let m2 = emitMath2Fast {
+            var cond = "ch_is_native_fast_kind(cage, _callee, \(m2.kind))"
+            if !knownNums.contains(argBase) { cond += " && ch_is_number(r\(argBase))" }
+            if !knownNums.contains(argBase + 1) { cond += " && ch_is_number(r\(argBase + 1))" }
+            out += "        if (__builtin_expect(\(cond), 1)) {\n"
+            out += "            r\(dst) = ch_f64_to_u64(\(m2.cFn)(ch_u64_to_f64(r\(argBase)), ch_u64_to_f64(r\(argBase + 1))));\n"
+            out += "            goto L_call_done_\(callPc);\n"
+            out += "        }\n"
+        }
+        if let collFn = emitCollFast {
+            let collArgs = argc == 2 ? "r\(argBase), r\(argBase + 1)" : "r\(argBase)"
+            out += "        if (__builtin_expect(ch_is_object(_callee), 1)) {\n"
+            out += "            uint64_t _collRet = CH_ETAG_UNDEFINED;\n"
+            out += "            if (__builtin_expect(\(collFn)(vm, cage, _callee, _thisVal, \(collArgs), &_collRet), 1)) {\n"
+            out += "                r\(dst) = _collRet; goto L_call_done_\(callPc);\n"
             out += "            }\n"
             out += "        }\n"
         }
@@ -2070,7 +2121,7 @@ public enum AOTEmitter {
         out += reloadCode(mask: reloadEndMask, useScalarRegs: useScalarRegs, indent: "        ")
         out += checkStatusCode("_st", indent: "        ")
         out += "        r\(dst) = _ret;\n"
-        if !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast {
+        if !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil {
             out += "    L_call_done_\(callPc): ;\n"
         }
         out += "    }\n"
