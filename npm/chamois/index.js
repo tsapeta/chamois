@@ -36,10 +36,29 @@ function compile(inputPath, outputPath, options = {}) {
   });
 }
 
+function build(inputPath, outputPath, options = {}) {
+  const args = ["build", inputPath, "-o", outputPath];
+  if (options.aot) {
+    args.push("--aot");
+  }
+  if (options.typescript) {
+    args.push("--ts");
+  }
+  if (options.stub) {
+    args.push("--stub", options.stub);
+  }
+  return execFileSync(resolveBinaryPath(), args, {
+    encoding: "utf8",
+    cwd: options.cwd,
+    env: options.env,
+  });
+}
+
 module.exports = {
   version,
   binPath,
   includePath,
   exec,
   compile,
+  build,
 };

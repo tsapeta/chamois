@@ -211,8 +211,20 @@ TS
 
     ./node_modules/.bin/chamois emit-c app.ts | grep -q '#include "DispatchABI.h"'
 
+    INTL_OUT="$(./node_modules/.bin/chamois -p 'new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(1234.5)')"
+    [[ "$INTL_OUT" == '$1,234.50' ]] || { echo "Unexpected Intl output: $INTL_OUT" >&2; exit 1; }
+
+    ./node_modules/.bin/chamois --profile-out app.cpuprofile -e 'function work(n){let s=0;for(let i=0;i<n;i++)s+=i;return s;} work(50000);'
+    [[ -s app.cpuprofile ]] || { echo "Expected non-empty app.cpuprofile" >&2; exit 1; }
+
+    ./node_modules/.bin/chamois build app.ts -o ./app-bin
+    codesign --verify --strict ./app-bin
+    BIN_OUT="$(./app-bin)"
+    [[ "$BIN_OUT" == "49" ]] || { echo "Unexpected standalone binary output: $BIN_OUT" >&2; exit 1; }
+
     node - <<'NODE'
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const chamois = require("chamois");
@@ -223,6 +235,11 @@ assert.ok(inc && fs.existsSync(path.join(inc, "DispatchABI.h")), "includePath sh
 assert.equal(chamois.exec(["-p", "6 * 7"]).trim(), "42");
 chamois.compile("app.ts", "app3.chbc", { typescript: true });
 assert.equal(chamois.exec(["app3.chbc"]).trim(), "49");
+chamois.build("app.ts", "app-bin-api", { typescript: true });
+assert.equal(execFileSync("./app-bin-api", [], { encoding: "utf8" }).trim(), "49");
+const prof = JSON.parse(fs.readFileSync("app.cpuprofile", "utf8"));
+assert.ok(Array.isArray(prof.nodes) && prof.nodes.length >= 2, "cpuprofile should have nodes");
+assert.equal(prof.samples.length, prof.timeDeltas.length, "samples and timeDeltas should match");
 NODE
   )
 

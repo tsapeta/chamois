@@ -517,6 +517,26 @@ enum MachOBundleInjector {
 // MARK: - Standalone Bundle Builder (`chamois build`)
 
 enum StandaloneBuilder {
+    private static func extractDynamicImportSpecifiers(from source: String) -> [String] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?<![.\w$])import\s*\(\s*(['"])([^'"\n\r]+)\1"#,
+            options: []
+        ) else {
+            return []
+        }
+        let ns = source as NSString
+        let matches = regex.matches(in: source, range: NSRange(location: 0, length: ns.length))
+        var out: [String] = []
+        out.reserveCapacity(matches.count)
+        for m in matches where m.numberOfRanges >= 3 {
+            let r = m.range(at: 2)
+            if r.location != NSNotFound {
+                out.append(ns.substring(with: r))
+            }
+        }
+        return out
+    }
+
     private static func appendAligned(_ data: inout Data, bytes: Data) -> (offset: Int, length: Int) {
         let rem = data.count & 7
         if rem != 0 {
@@ -670,6 +690,15 @@ enum StandaloneBuilder {
                     let depPath = resolver.resolvePath(referrer: path, specifier: req.specifier)
                     let depIsJSON = req.attributes["type"] == "json" || depPath.lowercased().hasSuffix(".json")
                     try visit(path: depPath, isJSON: depIsJSON)
+                }
+
+                // Also discover static string-literal dynamic `import("...")` / `import('...')` targets.
+                for dynSpec in Self.extractDynamicImportSpecifiers(from: src) {
+                    let depPath = resolver.resolvePath(referrer: path, specifier: dynSpec)
+                    if FileManager.default.fileExists(atPath: depPath) {
+                        let depIsJSON = depPath.lowercased().hasSuffix(".json")
+                        try visit(path: depPath, isJSON: depIsJSON)
+                    }
                 }
             }
 

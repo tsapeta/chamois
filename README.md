@@ -24,6 +24,9 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built for Swift 6 
 
 - **#1 JIT-less VM on V8 Benchmark Suite v7:** Scores **10,750** in C11 AOT (+11.9% over Ibex AOT, +31.0% over Static Hermes, +68.4% over Hermes) and **7,531** in the pure bytecode interpreter on Apple M5 Pro. Also ranks #1 across all 16 `expo/ibex3` workloads and 6 realistic application benchmarks against Bun (JSC FTL), Node.js (V8), Static Hermes, and Hermes, with no JIT entitlements required on iOS.
 - **Direct TypeScript + type-guided AOT:** Parses and executes TypeScript directly (type annotations, interfaces, type aliases, enums, namespaces, parameter properties, `as`, `satisfies`), and uses `: number` and `TypedArray` annotations in C11 AOT to emit unboxed `double`/`int32_t` helpers and hoisted SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT).
+- **Standalone native executables (~5.5 MiB):** `chamois build app.ts -o myapp [--aot]` bundles single JS/TS files, precompiled `.chbc`, or multi-file ES module graphs (with optional precompiled C11 AOT `.dylib` payloads) into a stripped, ad-hoc signed arm64 Mach-O executable with zero external runtime dependencies.
+- **Zero-bloat `Intl` backed by Apple `Foundation`:** Implements ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`, `getCanonicalLocales`, `supportedValuesOf`) and `toLocale*`/`localeCompare` prototype hooks using 100% public App Store-safe `Foundation` APIs with zero bundled ICU tables (**941 / 1,221** Test262 `intl402` passing, **81.2%** excluding `Temporal`).
+- **CPU Profiler + Chrome DevTools (CDP) Inspector:** Zero-overhead-when-disabled C/Swift profiling (`--profile`, `--profile-out app.cpuprofile`) that exports standard V8 `.cpuprofile` flamegraphs and PGO selective AOT masks (`buildPGOCompileMask`), plus a zero-dependency WebSocket CDP server (`--inspect`, `--inspect-brk`) supporting `Runtime`, `Debugger`, `Profiler`, and `HeapProfiler`.
 - **Zero-copy Swift 6 <-> JS seam:** Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, and raw binary buffers (`JSReadView` / `DetachedBufferScope` using Swift 6 `~Copyable` lifetime enforcement) with no JSON serialization. Direct `@convention(c)` Swift property reads run in 9 ns (4 ns writes), and passing a 1 MiB Swift buffer into AOT JS takes 9,190 ns.
 - **Real React Native & Expo JSI integration:** Enable `ChamoisJSI` (`CHAMOIS_ENABLE_JSI=1`) for a C++ `facebook::jsi::Runtime` adapter with zero-copy `mmap` `.chbc` v2 bytecode loading and a 108-test JSI compliance suite. On a physical iPhone 16 Pro running the Release `BareExpo` app, Chamois uses **11.6% less memory at first content** (`35,358,512 B` vs `39,995,184 B`) and **7.0% less settled memory** (`88,737,752 B` vs `95,389,656 B`) than Hermes, with a `145,700,000 ns` median cold startup (`136,100,000 ns` for Hermes).
 - **99.4% Test262 conformance:** **42,843 / 43,103** passing across 91 `built-ins/*` and `language/*` suites (85 suites at 100.0%, including 61 of 63 `built-ins/*` suites at 100.0%, zero skips, runs in 10.4 s), backed by a native C RegExp engine and covering ES2025/ES2026 features including `Iterator` helpers, `Uint8Array` Base64/Hex, `Float16`, `DisposableStack`, `ShadowRealm`, `WeakRef`/`FinalizationRegistry`, `Proxy`, `BigInt`, multi-threaded `SharedArrayBuffer`/`Atomics`, and ES modules.
@@ -39,6 +42,9 @@ npx chamois                                          # interactive REPL
 npx chamois -p "const xs: number[] = [1, 2, 3]; xs.reduce((a, b) => a + b, 0)" --ts
 npx chamois run --aot examples/typed_aot.ts          # C11 native AOT (requires Xcode CLT clang)
 npx chamois compile examples/typed_aot.ts -o app.chbc && npx chamois app.chbc
+npx chamois build examples/typed_aot.ts -o ./myapp --aot  # ~5.5 MiB standalone macOS binary
+npx chamois --profile --profile-out app.cpuprofile examples/typed_aot.ts
+npx chamois --inspect-brk=127.0.0.1:9229 examples/typed_aot.ts
 
 # Or install globally
 npm install -g chamois
@@ -58,6 +64,14 @@ swift run -c release chamois -p "const xs: number[] = [1, 2, 3]; xs.reduce((a, b
 # Precompile JS/TS to zero-copy mmap .chbc v2 bytecode and run it
 swift run -c release chamois compile examples/typed_aot.ts -o app.chbc
 swift run -c release chamois app.chbc
+
+# Compile a script or multi-file ES module graph into a ~5.5 MiB standalone executable
+swift run -c release chamois build examples/typed_aot.ts -o ./myapp --aot
+swift run -c release chamois build examples/esm/main.ts -o ./esm-app
+
+# Profile hot functions (V8 .cpuprofile + PGO AOT summary) or attach Chrome DevTools via CDP
+swift run -c release chamois --profile --profile-out app.cpuprofile examples/typed_aot.ts
+swift run -c release chamois --inspect-brk=127.0.0.1:9229 examples/typed_aot.ts
 
 # Inspect generated C11 AOT code or start the interactive REPL (history, Tab completion, multi-line, top-level await, .aot, .c)
 swift run -c release chamois emit-c examples/typed_aot.ts
@@ -132,8 +146,8 @@ let checksum = try frame.withUnsafeMutableBufferPointer { buf in
   - 64-bit NaN-boxed `JSValue` registers (`BitwiseCopyable`) and 32-bit `SmallValue` heap slots (compressed 8-byte aligned `HeapPtr32` + 29-bit SMIs + immediates).
   - Contiguous 32-bit offset heap cage with a stop-the-world generational copying GC (bump-allocated nursery, semi-space old gen, write barriers, `HostArena` string copy-on-promotion, and deterministic ARC finalization for swept host objects and `ArrayBuffer`s).
   - Register bytecode ISA, verifier, `.chbc` v2 zero-copy `mmap` bytecode loader (`MappedBytecodeImage`), and ECMA-262 RegExp flag/pattern validator.
-- **`ChamoisVM`** (`ShapeTable`, `JSVM`, `VMSafety`, `SlowPaths`, `Builtins`, `BuiltinsExtra`, `BuiltinsCollections`, `BuiltinsES2025`, `BuiltinsAtomics`, `BuiltinsShadowRealm`, `RealmSupport`, `RegExpBuiltin`, `Uint8ArrayBase64Hex`, `IteratorHelpers`, `JSONBuiltin`, `JSIPrimitives`):
-  - Hidden-class shapes, 4-entry polymorphic inline caches (`ChPic4`) for own properties, multi-hop/overflow/absent prototype chains, primitives, closures, and globals; `PackedDouble` arrays; resizable/immutable `ArrayBuffer` and `SharedArrayBuffer`; `Atomics` (seq-cst C11 atomics, `wait`/`waitAsync`/`notify`, `pause`); all 11 `TypedArray`s (`Int8Array` through `BigUint64Array`); ES2025 `Uint8Array` Base64/Hex; `DataView` (including ES2025 `Float16`); `BigInt`; `Symbol`; `Map`/`Set`/`WeakMap`/`WeakSet` (including Symbol weak keys and `getOrInsert`/`getOrInsertComputed`); `WeakRef`/`FinalizationRegistry`; `Proxy`/`Reflect`; `Promise` + microtask queue (`allKeyed`/`allSettledKeyed`); `RegExp` (named capture groups, `/d` indices, `/v` unicodeSets, `RegExp.escape`); lossless WTF-8 `String`; `Error.isError`/`cause`/`Error.prototype.stack` accessor; `SuppressedError`; `DisposableStack`/`AsyncDisposableStack`; ES2025/ES2026 `Iterator` helpers; multi-realm execution and `ShadowRealm`; `AbstractModuleSource`; ES modules + dynamic `import()`; generators (`function*`); `async`/`await`; async iteration (`for await`, `async function*`, `Array.fromAsync`); deterministic fuel budgets; flat generational `HostRoot` table (zero weak side tables); opt-in concurrency and cross-runtime safeguards (`JSVMConfiguration`); and transparent mixed-mode AOT + interpreter execution.
+- **`ChamoisVM`** (`ShapeTable`, `JSVM`, `VMSafety`, `SlowPaths`, `Builtins`, `BuiltinsExtra`, `BuiltinsCollections`, `BuiltinsES2025`, `BuiltinsAtomics`, `BuiltinsShadowRealm`, `BuiltinsIntl`, `Profiler`, `RealmSupport`, `RegExpBuiltin`, `Uint8ArrayBase64Hex`, `IteratorHelpers`, `JSONBuiltin`, `JSIPrimitives`):
+  - Hidden-class shapes, 4-entry polymorphic inline caches (`ChPic4`) for own properties, multi-hop/overflow/absent prototype chains, primitives, closures, and globals; `PackedDouble` arrays; resizable/immutable `ArrayBuffer` and `SharedArrayBuffer`; `Atomics` (seq-cst C11 atomics, `wait`/`waitAsync`/`notify`, `pause`); all 11 `TypedArray`s (`Int8Array` through `BigUint64Array`); ES2025 `Uint8Array` Base64/Hex; `DataView` (including ES2025 `Float16`); `BigInt`; `Symbol`; `Map`/`Set`/`WeakMap`/`WeakSet` (including Symbol weak keys and `getOrInsert`/`getOrInsertComputed`); `WeakRef`/`FinalizationRegistry`; `Proxy`/`Reflect`; `Promise` + microtask queue (`allKeyed`/`allSettledKeyed`); `RegExp` (named capture groups, `/d` indices, `/v` unicodeSets, `RegExp.escape`); lossless WTF-8 `String`; Foundation-backed ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`); `Error.isError`/`cause`/`Error.prototype.stack` accessor; `SuppressedError`; `DisposableStack`/`AsyncDisposableStack`; ES2025/ES2026 `Iterator` helpers; multi-realm execution and `ShadowRealm`; `AbstractModuleSource`; ES modules + dynamic `import()`; generators (`function*`); `async`/`await`; async iteration (`for await`, `async function*`, `Array.fromAsync`); deterministic fuel budgets; zero-overhead-when-disabled CPU profiling (`.cpuprofile` + PGO selective AOT masks) and live debugger hooks; flat generational `HostRoot` table (zero weak side tables); opt-in concurrency and cross-runtime safeguards (`JSVMConfiguration`); and transparent mixed-mode AOT + interpreter execution.
 - **`ChamoisJSI`** (opt-in via `CHAMOIS_ENABLE_JSI=1`, `CHAMOIS_RN_JSI_PATH=/path/to/ReactCommon/jsi`):
   - Optional C++ `facebook::jsi::Runtime` adapter (`ChamoisJSIRuntime`) and `ChamoisJSIBridge` C ABI for React Native and Expo Modules v2, with 2-way set-associative property lookup/transition caches, zero-copy `mmap` `.chbc` v2 bundle loading, zero-copy `ArrayBuffer` interop, and a 108-test `chamois-jsi-tests` suite.
 - **`ChamoisSeam`** (`JSSeam`, `JSClass`, `JSModule`):
@@ -142,7 +156,7 @@ let checksum = try frame.withUnsafeMutableBufferPointer { buf in
   - Swift 6 non-copyable (`~Copyable`) zero-copy seam types: `JSReadView` (with `@available(macOS 26, iOS 26, *)` `Span<Double>` / `Span<UInt8>` views), `RootScope`, `DetachedBufferScope` (including zero-copy `borrowUint8Array` with automatic detachment on scope exit), `VMLockToken`, typed `JSModuleBuilder` thunks, and `@dynamicMemberLookup` / `@dynamicCallable` `JSHandle`.
 - **`ChamoisCompile`**: Zero-dependency pure-Swift JS & TypeScript lexer, recursive-descent parser (`TypeScriptParser`), lexical upvalue resolver (unboxed direct upvalues for read-only captures, boxed `ChUpvalCell` only for mutated captures), type-hint capture, and register bytecode compiler.
 - **`ChamoisAOT`** (`AOTEmitter`, `AllocLoopOpt`, `LoopOpt`, `FastLeaf`, `UnboxedNum`, `TypedArrayLoopOpt`, `ClangAOTDriver`): Bytecode -> GNU C11 emitter (strict-aliasing clean via `memcpy`, `__restrict` pointers, `-ffp-contract=off -fno-fast-math`, inline C nursery allocators, liveness-filtered spills, `KnownNum` branchless numeric dataflow, shared interpreter PICs + devirtualized calls, allocating-loop versioning with LICM and scalar promotion, speculative `always_inline` leaf inlining with nursery rollback, TypeScript Level 2 unboxed `: number` multi-function C helpers and hoisted SIMD `TypedArray` compute loops, and transparent mixed-mode AOT/interpreter calls) + Clang driver.
-- **`ChamoisCLI` & `ChamoisCompilerCLI`**: User-facing `chamois` runner/REPL/compiler/C-emitter CLI and lightweight `chamoisc` build-time `.chbc` bundler compiler.
+- **`ChamoisCLI` & `ChamoisCompilerCLI`**: User-facing `chamois` runner/REPL/compiler/standalone-binary builder (`StandaloneBuilder` Mach-O `__CHAMOIS,__bundle` injector)/CPU profiler/Chrome DevTools CDP server (`CDPInspector`) and lightweight `chamoisc` build-time `.chbc` bundler compiler.
 
 ## Thread Safety & Cross-Runtime Value Passing
 
@@ -403,6 +417,30 @@ Measured in `-c release` against pinned `tc39/test262` commit `44cb9212` across 
 | **Language Subtotal** | **23,619** | **213** | **0** | **99.1%** |
 
 *(Remaining failures across the 91 suites are concentrated in variable-length lookbehind and emoji string-property RegExp edge cases (39), Stage 3 `Date.prototype.toTemporalInstant` (8), Stage 3 `@decorator` syntax, proper tail calls (TCO), and cyclic/deferred ES module edge cases.)*
+
+#### ECMA-402 `intl402` Suites (16 suites, Foundation-backed, zero bundled ICU tables)
+
+Measured in `-c release` across all 16 `intl402/*` suites (completes in 828 ms): **941 / 1,221 (77.1%)** overall, or **941 / 1,159 (81.2%)** excluding 62 tests that require Stage 3 `Temporal`.
+
+| Suite | Pass | Fail | Skip | Pass Rate |
+| :---- | ---: | ---: | ---: | --------: |
+| `intl402/String` | 19 | 0 | 0 | 100.0% |
+| `intl402/Date` | 12 | 0 | 0 | 100.0% |
+| `intl402/Number` | 7 | 0 | 0 | 100.0% |
+| `intl402/TypedArray` | 1 | 0 | 0 | 100.0% |
+| `intl402/Segmenter` | 74 | 5 | 0 | 93.7% |
+| `intl402/Collator` | 60 | 5 | 0 | 92.3% |
+| `intl402/DisplayNames` | 52 | 5 | 0 | 91.2% |
+| `intl402/ListFormat` | 72 | 9 | 0 | 88.9% |
+| `intl402/BigInt` | 9 | 2 | 0 | 81.8% |
+| `intl402/Locale` | 155 | 36 | 0 | 81.2% |
+| `intl402/RelativeTimeFormat` | 65 | 15 | 0 | 81.2% |
+| `intl402/PluralRules` | 43 | 10 | 0 | 81.1% |
+| `intl402/Intl` | 51 | 15 | 0 | 77.3% |
+| `intl402/NumberFormat` | 176 | 75 | 0 | 70.1% |
+| `intl402/DateTimeFormat` | 144 | 102 | 0 | 58.5% |
+| `intl402/Array` | 1 | 1 | 0 | 50.0% |
+| **ECMA-402 Subtotal** | **941** | **280** | **0** | **77.1%** |
 
 ## License
 

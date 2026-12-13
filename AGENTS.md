@@ -21,7 +21,13 @@ Chamois is a zero-JIT, Swift-native JavaScript engine (Swift 6.0, macOS 14+ / iO
   - `ShapeTable.swift`: Hidden-class shape tree and slot maps.
   - `SlowPaths.swift`: C-to-Swift slow-path callbacks (`ChSlowOps`).
   - `Builtins.swift`: Built-in JS globals (`Math`, `console`, `Array`, `ArrayBuffer`, `Uint8Array`, `Int32Array`, `Float64Array`, `String.prototype`, `Object`).
+  - `BuiltinsIntl.swift`: Zero-bloat ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`) backed by public Apple `Foundation` APIs.
+  - `Profiler.swift`: Sampling CPU profiler (V8 `.cpuprofile` JSON, PGO selective AOT `buildPGOCompileMask`) and live debugger call-frame hooks.
   - `JSONBuiltin.swift`: Swift host bridge for `JSON.c`, plus optional `reviver` and `replacer` support.
+- `Sources/ChamoisCLI/`:
+  - `main.swift`: User-facing `chamois` CLI runner, REPL, bytecode compiler, profiler flags (`--profile`, `--profile-out`), and CDP inspector flags (`--inspect`, `--inspect-brk`).
+  - `StandaloneBuilder.swift`: `chamois build` standalone arm64 Mach-O executable bundler (`__CHAMOIS,__bundle` segment injector, single script, multi-file ESM, and embedded `--aot` dylibs).
+  - `CDPInspector.swift`: Zero-dependency POSIX + `CryptoKit` HTTP/WebSocket Chrome DevTools Protocol server (`Runtime`, `Debugger`, `Profiler`, `HeapProfiler`).
 - `Sources/ChamoisSeam/`:
   - `JSSeam.swift`: Swift 6 `~Copyable` zero-copy types (`JSReadView` with `@available(macOS 26, iOS 26, *)` `Span` views, `RootScope`, `DetachedBufferScope`), pre-shaped `JSRecord`, `@dynamicMemberLookup`/`@dynamicCallable` `JSHandle`.
   - `JSClass.swift`: Unified Swift class -> JS prototype chain, `instanceof`, JS `extends`, KeyPath and direct `@convention(c)` fast C-ABI properties (`CH_PIC_FAST_ACCESSOR`), weak identity map, lazy expandos.

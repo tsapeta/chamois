@@ -613,6 +613,34 @@ final class CLIModuleLoader {
     }
 }
 
+private func drainModulePromiseAndMicrotasks(vm: JSVM, result: JSValue) throws -> JSValue {
+    var rejectionMessage: String?
+    let resPin = vm.pinRoot(result)
+    defer { vm.unpinRoot(resPin) }
+    if result.isObject,
+       let thenFn = try? vm.getPropertyThrowing(vm.getRoot(resPin), atomId: vm.internAtom("then")),
+       vm.isCallable(thenFn)
+    {
+        let thenPin = vm.pinRoot(thenFn)
+        let onReject = try vm.registerNativeFunction({ vm, _, args in
+            let arg = args.first ?? .undefined
+            rejectionMessage = (try? vm.toJSString(arg)) ?? "Unhandled Promise rejection"
+            return .undefined
+        }, name: "", length: 1)
+        let rejPin = vm.pinRoot(onReject)
+        defer {
+            vm.unpinRoot(thenPin)
+            vm.unpinRoot(rejPin)
+        }
+        _ = try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(resPin), args: [.undefined, vm.getRoot(rejPin)])
+    }
+    _ = try vm.drainMicrotasks()
+    if let rej = rejectionMessage {
+        throw VMError.jsException(rej)
+    }
+    return vm.getRoot(resPin)
+}
+
 private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
     var options = CLIOptions()
     options.aot = bundle.hasAOT
@@ -633,8 +661,7 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
     if bundle.isESModule {
         _ = try vm.withBoundary {
             let res = try loader.loadAndEvaluate(vm: vm, path: entryPath)
-            _ = try vm.drainMicrotasks()
-            return res
+            return try drainModulePromiseAndMicrotasks(vm: vm, result: res)
         }
         withExtendedLifetime(loader.keptAOTLibraries) {}
         return
@@ -793,8 +820,7 @@ private func runFile(path: String, options: CLIOptions) throws {
         if options.forceModule || looksLikeESModule(path: path, source: source) {
             result = try vm.withBoundary {
                 let res = try loader.loadAndEvaluate(vm: vm, path: path)
-                _ = try vm.drainMicrotasks()
-                return res
+                return try drainModulePromiseAndMicrotasks(vm: vm, result: res)
             }
             withExtendedLifetime(loader.keptAOTLibraries) {}
         } else {

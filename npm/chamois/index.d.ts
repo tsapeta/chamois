@@ -31,3 +31,23 @@ export declare function compile(
   outputPath: string,
   options?: CompileOptions
 ): string;
+
+export interface BuildOptions {
+  /** Precompile hot functions to native C11 AOT and embed the `.dylib` inside the standalone binary. */
+  aot?: boolean;
+  /** Force TypeScript parsing (auto-detected for `.ts`/`.mts`/`.cts`). */
+  typescript?: boolean;
+  /** Override the `chamois` executable stub used as the standalone binary base. */
+  stub?: string;
+  /** Working directory for the builder process. */
+  cwd?: string;
+  /** Environment variables for the builder process. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Compiles a JS/TS script, `.chbc`, or multi-file ES module graph into a standalone arm64 macOS executable. */
+export declare function build(
+  inputPath: string,
+  outputPath: string,
+  options?: BuildOptions
+): string;

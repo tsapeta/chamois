@@ -12211,19 +12211,30 @@ struct ChamoisTests {
             })();
             """
 
+        let installEvalHandler: (JSVM) -> Void = { targetVm in
+            targetVm.evalSourceHandler = { vm, src in
+                let mod = try JSCompiler.compileEval(src, moduleName: "<ShadowRealm>", context: EvalCompileContext(isDirect: false, isGlobalVarEnv: true))
+                let loaded = try vm.loadModule(mod)
+                return try vm.runEval(loaded, thisVal: .object(vm.globalObject), envObj: .undefined)
+            }
+        }
+
         // 1. Interpreter
         let vm = JSVM()
+        installEvalHandler(vm)
         let interpRes = try vm.evaluate(source)
         #expect(vm.readString(interpRes) == "ok")
 
         // 2. AOT + UBSan
         let aotVm = JSVM()
+        installEvalHandler(aotVm)
         let (aotRes, aotLib) = try aotVm.evaluateAOT(source, ubsan: true)
         _ = aotLib
         #expect(aotVm.readString(aotRes) == "ok")
 
         // 3. gcStress = true
         let stressVm = JSVM()
+        installEvalHandler(stressVm)
         stressVm.heap.gcStress = true
         let stressRes = try stressVm.evaluate(source)
         #expect(stressVm.readString(stressRes) == "ok")
@@ -12304,5 +12315,525 @@ struct ChamoisTests {
         #expect(dbgRes == .number(1225))
         #expect(observedHotLoopCall)
         #expect(maxStackDepth >= 2)
+    }
+
+    @Test("Intl extended APIs (resolvedOptions, formatRangeToParts, Locale info, Date/Array/TypedArray toLocale*, ShadowRealm) pass interpreter, AOT UBSan, and gcStress")
+    func testIntlExtendedAndShadowRealm() throws {
+        let source = """
+            (function() {
+                // 1. Intl.Locale ES2025 Locale Info methods + minimize/maximize
+                const loc = new Intl.Locale("en-Latn-US-u-ca-gregory-hc-h12-nu-latn");
+                if (loc.minimize().baseName !== "en") return "loc-min:" + loc.minimize().baseName;
+                if (loc.getCalendars()[0] !== "gregory") return "loc-cals";
+                if (!Array.isArray(loc.getCollations()) || loc.getCollations().length === 0) return "loc-cols";
+                if (loc.getHourCycles()[0] !== "h12") return "loc-hc";
+                if (loc.getNumberingSystems()[0] !== "latn") return "loc-nu";
+                const tzs = loc.getTimeZones();
+                if (!Array.isArray(tzs) || tzs.length === 0) return "loc-tz";
+                const arLoc = new Intl.Locale("ar-EG");
+                if (arLoc.getTextInfo().direction !== "rtl") return "loc-rtl";
+                const wi = loc.getWeekInfo();
+                if (wi.firstDay !== 7 || !Array.isArray(wi.weekend)) return "loc-wi";
+
+                // 2. resolvedOptions() across all 8 formatters
+                const nf = new Intl.NumberFormat("en-US", { style: "currency", currency: "EUR", minimumFractionDigits: 2 });
+                const nfOpt = nf.resolvedOptions();
+                if (nfOpt.locale !== "en-US" || nfOpt.style !== "currency" || nfOpt.currency !== "EUR" || nfOpt.minimumFractionDigits !== 2) return "nf-opt";
+                const nfRange = nf.formatRange(10, 20);
+                if (!nfRange.includes("10") || !nfRange.includes("20")) return "nf-range:" + nfRange;
+                const nfRangeParts = nf.formatRangeToParts(10, 20);
+                if (!nfRangeParts.some(p => p.source === "startRange") || !nfRangeParts.some(p => p.source === "endRange")) return "nf-range-parts";
+
+                const dtf = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric", month: "short", day: "numeric" });
+                const dtfOpt = dtf.resolvedOptions();
+                if (dtfOpt.timeZone !== "UTC" || dtfOpt.year !== "numeric" || dtfOpt.month !== "short") return "dtf-opt";
+                const d1 = Date.UTC(2026, 0, 10, 12, 0, 0);
+                const d2 = Date.UTC(2026, 0, 20, 12, 0, 0);
+                const dRange = dtf.formatRange(d1, d2);
+                if (!dRange.includes("10") || !dRange.includes("20")) return "dtf-range:" + dRange;
+                const dRangeParts = dtf.formatRangeToParts(d1, d2);
+                if (!dRangeParts.some(p => p.source === "startRange") || !dRangeParts.some(p => p.source === "endRange")) return "dtf-range-parts";
+
+                const col = new Intl.Collator("en-US", { usage: "search", sensitivity: "accent", numeric: true });
+                const colOpt = col.resolvedOptions();
+                if (colOpt.usage !== "search" || colOpt.sensitivity !== "accent" || colOpt.numeric !== true) return "col-opt";
+
+                const pr = new Intl.PluralRules("en-US", { type: "ordinal" });
+                const prOpt = pr.resolvedOptions();
+                if (prOpt.type !== "ordinal" || !prOpt.pluralCategories.includes("one")) return "pr-opt";
+
+                const seg = new Intl.Segmenter("en-US", { granularity: "word" });
+                const segOpt = seg.resolvedOptions();
+                if (segOpt.granularity !== "word") return "seg-opt";
+
+                const lf = new Intl.ListFormat("en-US", { type: "disjunction", style: "short" });
+                const lfOpt = lf.resolvedOptions();
+                if (lfOpt.type !== "disjunction" || lfOpt.style !== "short") return "lf-opt";
+                const lfParts = lf.formatToParts(["x", "y"]);
+                if (!lfParts.some(p => p.type === "element" && p.value === "x")) return "lf-parts";
+
+                const rtf = new Intl.RelativeTimeFormat("en-US", { style: "short", numeric: "always" });
+                const rtfOpt = rtf.resolvedOptions();
+                if (rtfOpt.style !== "short" || rtfOpt.numeric !== "always") return "rtf-opt";
+                const rtfParts = rtf.formatToParts(3, "day");
+                if (!rtfParts.some(p => p.type === "integer" && p.value === "3" && p.unit === "day")) return "rtf-parts";
+
+                const dn = new Intl.DisplayNames(["en-US"], { type: "currency", style: "long", fallback: "none" });
+                const dnOpt = dn.resolvedOptions();
+                if (dnOpt.type !== "currency" || dnOpt.style !== "long" || dnOpt.fallback !== "none") return "dn-opt";
+                if (dn.of("USD") !== "US Dollar") return "dn-usd:" + dn.of("USD");
+
+                // 3. supportedLocalesOf across constructors
+                for (const Ctor of [Intl.NumberFormat, Intl.DateTimeFormat, Intl.Collator, Intl.PluralRules, Intl.Segmenter, Intl.ListFormat, Intl.RelativeTimeFormat, Intl.DisplayNames]) {
+                    const sup = Ctor.supportedLocalesOf(["en-US", "pl-PL"]);
+                    if (sup.length < 1 || sup[0] !== "en-US") return "sup:" + Ctor.name;
+                }
+
+                // 4. Prototype locale hooks (Date, Array, TypedArray, String)
+                const dt = new Date(Date.UTC(2026, 5, 15, 14, 30, 0));
+                if (!dt.toLocaleDateString("en-US", { timeZone: "UTC", year: "numeric" }).includes("2026")) return "date-loc-d";
+                if (!dt.toLocaleTimeString("en-US", { timeZone: "UTC", hour: "2-digit", minute: "2-digit", hour12: false }).includes("30")) return "date-loc-t";
+                if ([1000, 2000].toLocaleString("en-US") !== "1,000,2,000") return "arr-loc:" + [1000, 2000].toLocaleString("en-US");
+                const f64 = new Float64Array([1500.5, 2500.5]);
+                if (f64.toLocaleString("en-US") !== "1,500.5,2,500.5") return "ta-loc:" + f64.toLocaleString("en-US");
+                if ("i".toLocaleUpperCase("tr") !== "İ") return "tr-upper:" + "i".toLocaleUpperCase("tr");
+
+                // 5. ShadowRealm isolation with Intl
+                const realm = new ShadowRealm();
+                const realmOut = realm.evaluate('new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(99.5)');
+                if (realmOut !== "$99.50") return "realm:" + realmOut;
+
+                return "ok";
+            })();
+            """
+
+        let installEvalHandler: (JSVM) -> Void = { targetVm in
+            targetVm.evalSourceHandler = { vm, src in
+                let mod = try JSCompiler.compileEval(src, moduleName: "<ShadowRealm>", context: EvalCompileContext(isDirect: false, isGlobalVarEnv: true))
+                let loaded = try vm.loadModule(mod)
+                return try vm.runEval(loaded, thisVal: .object(vm.globalObject), envObj: .undefined)
+            }
+        }
+
+        // 1. Interpreter
+        let vm = JSVM()
+        installEvalHandler(vm)
+        let interpRes = try vm.evaluate(source)
+        #expect(vm.readString(interpRes) == "ok")
+
+        // 2. AOT + UBSan
+        let aotVm = JSVM()
+        installEvalHandler(aotVm)
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(source, ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotRes) == "ok")
+
+        // 3. gcStress = true
+        let stressVm = JSVM()
+        installEvalHandler(stressVm)
+        stressVm.heap.gcStress = true
+        let stressRes = try stressVm.evaluate(source)
+        #expect(stressVm.readString(stressRes) == "ok")
+    }
+
+    private static func repoRootURL() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private static func builtChamoisCLIURL() -> URL? {
+        let fm = FileManager.default
+        if let xctestDir = Bundle.allBundles
+            .first(where: { $0.bundlePath.hasSuffix(".xctest") })?
+            .bundleURL.deletingLastPathComponent()
+        {
+            let sibling = xctestDir.appendingPathComponent("chamois")
+            if fm.isExecutableFile(atPath: sibling.path) {
+                return sibling
+            }
+        }
+        let root = repoRootURL()
+        let candidates = [
+            root.appendingPathComponent(".build/out/Products/Debug/chamois"),
+            root.appendingPathComponent(".build/debug/chamois"),
+            root.appendingPathComponent(".build/out/Products/Release/chamois"),
+            root.appendingPathComponent(".build/release/chamois"),
+        ]
+        return candidates.first { fm.isExecutableFile(atPath: $0.path) }
+    }
+
+    private static func runCLI(
+        _ executable: URL,
+        arguments: [String],
+        cwd: URL? = nil,
+        envOverrides: [String: String] = [:]
+    ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        let proc = Process()
+        proc.executableURL = executable
+        proc.arguments = arguments
+        if let cwd {
+            proc.currentDirectoryURL = cwd
+        }
+        var env = ProcessInfo.processInfo.environment
+        for (k, v) in envOverrides {
+            env[k] = v
+        }
+        proc.environment = env
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        try proc.run()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+
+        return (
+            proc.terminationStatus,
+            String(decoding: outData, as: UTF8.self),
+            String(decoding: errData, as: UTF8.self)
+        )
+    }
+
+    @Test("chamois build produces signed standalone arm64 executables for TS bytecode, --aot, Intl, and multi-file ESM")
+    func testStandaloneBinaryBuilderE2E() throws {
+        let chamoisBin = try #require(Self.builtChamoisCLIURL())
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chamois-standalone-e2e-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let abiInclude = Self.repoRootURL().appendingPathComponent("Sources/CChamoisABI/include").path
+
+        // 1. Single-file TS + Intl + Chamois.args + process.argv (bytecode standalone)
+        let singleSrc = tmp.appendingPathComponent("intl_cli.ts")
+        let singleOut = tmp.appendingPathComponent("intl_cli_bin")
+        try """
+        const nf = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+        const lf = new Intl.ListFormat("en-US", { style: "long", type: "conjunction" });
+        console.log(
+            Chamois.isStandalone,
+            nf.format(1234.5),
+            lf.format(Chamois.args),
+            process.argv.slice(2).join("+")
+        );
+        """.write(to: singleSrc, atomically: true, encoding: .utf8)
+
+        let build1 = try Self.runCLI(chamoisBin, arguments: ["build", singleSrc.path, "-o", singleOut.path], cwd: tmp)
+        #expect(build1.exitCode == 0, "stderr: \(build1.stderr)")
+
+        let cs1 = try Self.runCLI(URL(fileURLWithPath: "/usr/bin/codesign"), arguments: ["--verify", "--strict", singleOut.path])
+        #expect(cs1.exitCode == 0, "codesign verify failed: \(cs1.stderr)")
+
+        let run1 = try Self.runCLI(singleOut, arguments: ["alpha", "beta", "gamma"], cwd: tmp)
+        #expect(run1.exitCode == 0, "stderr: \(run1.stderr)")
+        #expect(run1.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true $1,234.50 alpha, beta, and gamma alpha+beta+gamma")
+
+        // 2. Single-file TS with --aot embedded native dylib (runs from isolated dir without repo headers)
+        let aotSrc = tmp.appendingPathComponent("aot_cli.ts")
+        let aotOut = tmp.appendingPathComponent("aot_cli_bin")
+        try """
+        function sumSq(n: number): number {
+            let acc = 0;
+            for (let i = 1; i <= n; i++) acc += i * i;
+            return acc;
+        }
+        const n = Number(Chamois.args[0] || "10");
+        console.log("aot:" + sumSq(n));
+        """.write(to: aotSrc, atomically: true, encoding: .utf8)
+
+        let build2 = try Self.runCLI(
+            chamoisBin,
+            arguments: ["build", aotSrc.path, "-o", aotOut.path, "--aot"],
+            cwd: tmp,
+            envOverrides: ["CHAMOIS_ABI_INCLUDE_DIR": abiInclude]
+        )
+        #expect(build2.exitCode == 0, "stderr: \(build2.stderr)")
+
+        let cs2 = try Self.runCLI(URL(fileURLWithPath: "/usr/bin/codesign"), arguments: ["--verify", "--strict", aotOut.path])
+        #expect(cs2.exitCode == 0, "codesign verify failed: \(cs2.stderr)")
+
+        let run2 = try Self.runCLI(aotOut, arguments: ["20"], cwd: tmp)
+        #expect(run2.exitCode == 0, "stderr: \(run2.stderr)")
+        #expect(run2.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "aot:2870")
+
+        // 3. Multi-file ES module graph (static import + JSON import + dynamic import() + top-level await)
+        let esmDir = tmp.appendingPathComponent("esm", isDirectory: true)
+        try fm.createDirectory(at: esmDir, withIntermediateDirectories: true)
+        try """
+        export function double(x: number): number { return x * 2; }
+        """.write(to: esmDir.appendingPathComponent("math.ts"), atomically: true, encoding: .utf8)
+        try """
+        export const bonus: number = 7;
+        """.write(to: esmDir.appendingPathComponent("lazy.ts"), atomically: true, encoding: .utf8)
+        try """
+        { "base": 15 }
+        """.write(to: esmDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        let esmMain = esmDir.appendingPathComponent("main.ts")
+        try """
+        import { double } from "./math.ts";
+        import cfg from "./config.json";
+        const lazy = await import("./lazy.ts");
+        console.log("esm:" + (double(cfg.base) + lazy.bonus));
+        """.write(to: esmMain, atomically: true, encoding: .utf8)
+
+        let esmOut = tmp.appendingPathComponent("esm_cli_bin")
+        let build3 = try Self.runCLI(chamoisBin, arguments: ["build", esmMain.path, "-o", esmOut.path], cwd: tmp)
+        #expect(build3.exitCode == 0, "stderr: \(build3.stderr)")
+
+        // Remove source files before executing to prove zero external source dependency
+        try fm.removeItem(at: esmDir)
+        let run3 = try Self.runCLI(esmOut, arguments: [], cwd: tmp)
+        #expect(run3.exitCode == 0, "stderr: \(run3.stderr)")
+        #expect(run3.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "esm:37")
+    }
+
+    @Test("chamois --profile and --profile-out emit valid V8 .cpuprofile JSON and hot-function summary")
+    func testCLIProfileFlagAndCPUProfileOutput() throws {
+        let chamoisBin = try #require(Self.builtChamoisCLIURL())
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chamois-prof-e2e-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let profFile = tmp.appendingPathComponent("out.cpuprofile")
+        let script = """
+        function hotKernel(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += (i * 7) & 1023;
+            return s;
+        }
+        console.log(hotKernel(50000));
+        """
+
+        let res = try Self.runCLI(
+            chamoisBin,
+            arguments: ["--profile", "--profile-out", profFile.path, "-e", script],
+            cwd: tmp
+        )
+        #expect(res.exitCode == 0, "stderr: \(res.stderr)")
+        #expect(res.stderr.contains("Chamois CPU Profile Summary"))
+        #expect(res.stderr.contains("hotKernel"))
+        #expect(res.stderr.contains("HOT AOT"))
+
+        let data = try Data(contentsOf: profFile)
+        let obj = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let nodes = try #require(obj["nodes"] as? [[String: Any]])
+        let samples = try #require(obj["samples"] as? [Int])
+        let deltas = try #require(obj["timeDeltas"] as? [Int])
+        #expect(nodes.count >= 2)
+        #expect(!samples.isEmpty)
+        #expect(samples.count == deltas.count)
+        let fnNames = nodes.compactMap { ($0["callFrame"] as? [String: Any])?["functionName"] as? String }
+        #expect(fnNames.contains("hotKernel"))
+    }
+
+    @Test("chamois --inspect-brk serves HTTP /json endpoints and live CDP WebSocket sessions (Runtime, Debugger, Profiler, HeapProfiler)")
+    func testCDPInspectorE2E() async throws {
+        let chamoisBin = try #require(Self.builtChamoisCLIURL())
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chamois-cdp-e2e-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let scriptURL = tmp.appendingPathComponent("target.js")
+        try """
+        function inner(x) {
+            return x * 2 + 1;
+        }
+        function outer(n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) acc += inner(i);
+            return acc;
+        }
+        globalThis.cdpFinal = outer(200);
+        """.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let proc = Process()
+        proc.executableURL = chamoisBin
+        proc.arguments = ["--inspect-brk=127.0.0.1:0", scriptURL.path]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        // Drain stdout/stderr asynchronously and capture the announced ws:// URL
+        final class StderrCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            private var text = ""
+            func append(_ data: Data) {
+                guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+                lock.lock()
+                text += chunk
+                lock.unlock()
+            }
+            func webSocketURLString() -> String? {
+                lock.lock()
+                defer { lock.unlock() }
+                for line in text.split(separator: "\n") {
+                    if let range = line.range(of: "Debugger listening on ") {
+                        return String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+                return nil
+            }
+            func snapshot() -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                return text
+            }
+        }
+        let errCapture = StderrCapture()
+        outPipe.fileHandleForReading.readabilityHandler = { fh in _ = fh.availableData }
+        errPipe.fileHandleForReading.readabilityHandler = { fh in errCapture.append(fh.availableData) }
+
+        try proc.run()
+        defer {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            if proc.isRunning {
+                proc.terminate()
+                proc.waitUntilExit()
+            }
+        }
+
+        // Wait up to 5s for the ephemeral port announcement
+        var announcedWS: String?
+        for _ in 0..<100 {
+            if let urlStr = errCapture.webSocketURLString() {
+                announcedWS = urlStr
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let wsURLStr = try #require(announcedWS, "Inspector did not announce URL. stderr: \(errCapture.snapshot())")
+        let wsURL = try #require(URL(string: wsURLStr))
+        let port = try #require(wsURL.port)
+
+        // 1. Verify HTTP /json/version and /json/list
+        let (verData, verResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/json/version")!)
+        #expect((verResp as? HTTPURLResponse)?.statusCode == 200)
+        let verJSON = try #require(try JSONSerialization.jsonObject(with: verData) as? [String: Any])
+        #expect((verJSON["Browser"] as? String)?.hasPrefix("Chamois/") == true)
+
+        let (listData, listResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/json/list")!)
+        #expect((listResp as? HTTPURLResponse)?.statusCode == 200)
+        let listJSON = try #require(try JSONSerialization.jsonObject(with: listData) as? [[String: Any]])
+        #expect(listJSON.first?["webSocketDebuggerUrl"] as? String == wsURLStr)
+
+        // 2. Connect over RFC 6455 WebSocket using Foundation URLSessionWebSocketTask
+        let ws = URLSession.shared.webSocketTask(with: wsURL)
+        ws.resume()
+        defer { ws.cancel(with: .normalClosure, reason: nil) }
+
+        var nextId = 1
+        var bufferedEvents: [[String: Any]] = []
+
+        func receiveMessage() async throws -> [String: Any] {
+            let msg = try await ws.receive()
+            let text: String
+            switch msg {
+            case .string(let s): text = s
+            case .data(let d): text = String(decoding: d, as: UTF8.self)
+            @unknown default: throw VMError.jsException("Unexpected WebSocket message")
+            }
+            guard let json = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+                throw VMError.jsException("Invalid CDP JSON: \(text)")
+            }
+            return json
+        }
+
+        func sendCDP(_ method: String, params: [String: Any] = [:]) async throws -> [String: Any] {
+            let id = nextId
+            nextId += 1
+            let payload: [String: Any] = ["id": id, "method": method, "params": params]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            try await ws.send(.string(String(decoding: data, as: UTF8.self)))
+            while true {
+                let incoming = try await receiveMessage()
+                if let respId = incoming["id"] as? Int, respId == id {
+                    return incoming
+                }
+                bufferedEvents.append(incoming)
+            }
+        }
+
+        func nextEvent(named method: String) async throws -> [String: Any] {
+            if let idx = bufferedEvents.firstIndex(where: { ($0["method"] as? String) == method }) {
+                return bufferedEvents.remove(at: idx)
+            }
+            while true {
+                let incoming = try await receiveMessage()
+                if (incoming["method"] as? String) == method {
+                    return incoming
+                }
+                bufferedEvents.append(incoming)
+            }
+        }
+
+        _ = try await sendCDP("Runtime.enable")
+        _ = try await sendCDP("Debugger.enable")
+        _ = try await sendCDP("Profiler.enable")
+        _ = try await sendCDP("Profiler.setSamplingInterval", params: ["interval": 250])
+        _ = try await sendCDP("Profiler.start")
+        _ = try await sendCDP("HeapProfiler.enable")
+
+        let scriptEv = try await nextEvent(named: "Debugger.scriptParsed")
+        let scriptId = try #require((scriptEv["params"] as? [String: Any])?["scriptId"] as? String)
+        let paused0 = try await nextEvent(named: "Debugger.paused")
+        #expect(((paused0["params"] as? [String: Any])?["reason"] as? String) == "Break on start")
+
+        let srcResp = try await sendCDP("Debugger.getScriptSource", params: ["scriptId": scriptId])
+        let srcText = try #require((srcResp["result"] as? [String: Any])?["scriptSource"] as? String)
+        #expect(srcText.contains("function inner"))
+
+        // Evaluate primitive and inspect object properties while paused
+        let evalObj = try await sendCDP("Runtime.evaluate", params: ["expression": "({ answer: 42, engine: 'chamois' })"])
+        let objRemote = try #require((evalObj["result"] as? [String: Any])?["result"] as? [String: Any])
+        let objectId = try #require(objRemote["objectId"] as? String)
+        let propsResp = try await sendCDP("Runtime.getProperties", params: ["objectId": objectId])
+        let propsArr = try #require((propsResp["result"] as? [String: Any])?["result"] as? [[String: Any]])
+        let propNames = propsArr.compactMap { $0["name"] as? String }
+        #expect(propNames.contains("answer"))
+        #expect(propNames.contains("engine"))
+
+        let heapResp = try await sendCDP("Runtime.getHeapUsage")
+        #expect((((heapResp["result"] as? [String: Any])?["usedSize"] as? Int) ?? 0) > 0)
+        _ = try await sendCDP("HeapProfiler.collectGarbage")
+
+        // Step into outer(), step into inner(), step out back to outer(), then resume to completion
+        _ = try await sendCDP("Debugger.stepInto")
+        let paused1 = try await nextEvent(named: "Debugger.paused")
+        let frames1 = try #require((paused1["params"] as? [String: Any])?["callFrames"] as? [[String: Any]])
+        #expect((frames1.first?["functionName"] as? String) == "outer")
+
+        _ = try await sendCDP("Debugger.stepInto")
+        let paused2 = try await nextEvent(named: "Debugger.paused")
+        let frames2 = try #require((paused2["params"] as? [String: Any])?["callFrames"] as? [[String: Any]])
+        #expect(frames2.prefix(2).compactMap { $0["functionName"] as? String } == ["inner", "outer"])
+
+        _ = try await sendCDP("Debugger.stepOut")
+        let paused3 = try await nextEvent(named: "Debugger.paused")
+        let frames3 = try #require((paused3["params"] as? [String: Any])?["callFrames"] as? [[String: Any]])
+        #expect((frames3.first?["functionName"] as? String) == "outer")
+
+        _ = try await sendCDP("Debugger.resume")
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let profResp = try await sendCDP("Profiler.stop")
+        let prof = try #require((profResp["result"] as? [String: Any])?["profile"] as? [String: Any])
+        let profNodes = try #require(prof["nodes"] as? [[String: Any]])
+        let profSamples = try #require(prof["samples"] as? [Int])
+        #expect(profNodes.count >= 2)
+        #expect(!profSamples.isEmpty)
+
+        // Verify computed global after script completed
+        let finalResp = try await sendCDP("Runtime.evaluate", params: ["expression": "globalThis.cdpFinal"])
+        let finalVal = try #require(((finalResp["result"] as? [String: Any])?["result"] as? [String: Any])?["value"] as? Int)
+        #expect(finalVal == 40_000)
     }
 }
