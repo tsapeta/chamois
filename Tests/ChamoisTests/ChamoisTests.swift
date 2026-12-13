@@ -11818,6 +11818,49 @@ struct ChamoisTests {
         let aotStress = try svm.evaluateAOT(tsSource, ubsan: false, language: .typeScript)
         #expect(svm.readString(aotStress.result) == expected)
         withExtendedLifetime(aotStress.library) {}
+
+        // AOT with fuel budget + ternary RHS writes (`MOVE rTmp, rDst` array-ref aliasing & DAG idx intersection)
+        // and >40-register shader liveness: fast hoisted kernel charges exact iterations when budget suffices,
+        // and falls back cleanly to VMError.outOfFuel when budget is exhausted mid-loop.
+        let fuelSrc = """
+            function fill(dst: Uint8Array, k: number): number {
+                const n: number = dst.length;
+                for (let i = 0; i < n; i += 4) {
+                    const r = (i + k) & 511;
+                    const g = (i * 3 - k) & 511;
+                    const b = ((i >> 2) ^ k) & 511;
+                    dst[i] = r > 255 ? 255 : (r < 0 ? 0 : r);
+                    dst[i + 1] = g > 255 ? 255 : (g < 0 ? 0 : g);
+                    dst[i + 2] = b > 255 ? 255 : (b < 0 ? 0 : b);
+                    dst[i + 3] = 255;
+                }
+                return dst[n - 4] + dst[n - 3] + dst[n - 2];
+            }
+            const buf = new Uint8Array(4096);
+            fill(buf, 7);
+            """
+        let fuelBC = try JSCompiler.compile(fuelSrc, moduleName: "ts_l2_fuel.ts", language: .typeScript)
+        let fuelC = try AOTEmitter.emitCModule(fuelBC)
+        #expect(fuelC.contains("Specialized hoisted TypedArray kernel"))
+        let fvmOk = JSVM()
+        fvmOk.setFuelBudget(100_000)
+        let fuelOk = try fvmOk.evaluateAOT(fuelSrc, ubsan: true, language: .typeScript)
+        let fvmRef = JSVM()
+        let fuelRef = try fvmRef.evaluate(fuelSrc, language: .typeScript)
+        #expect(fuelOk.result == fuelRef)
+        #expect(fvmOk.fuelSpent >= 1024)
+        withExtendedLifetime(fuelOk.library) {}
+
+        let fvmLow = JSVM()
+        fvmLow.setFuelBudget(100)
+        var hitOutOfFuel = false
+        do {
+            let low = try fvmLow.evaluateAOT(fuelSrc, ubsan: true, language: .typeScript)
+            withExtendedLifetime(low.library) {}
+        } catch let err as VMError {
+            if case .outOfFuel = err { hitOutOfFuel = true }
+        }
+        #expect(hitOutOfFuel)
     }
 
     @Test("console methods, performance.now, RegExp groups/UTF-16/v-mode, and language semantics (Interpreter + AOT UBSan + gcStress)")

@@ -397,7 +397,8 @@ public enum AOTEmitter {
 
         // Detect counted hot loops for unboxed/vectorized/hoisted C11 emission
         let decodedInsts = decodeInstructions(fn.code)
-        let liveness = useScalarRegs
+        let hasTAHints = fn.paramTypeHints.contains { $0.typedArrayKind != nil }
+        let liveness = (useScalarRegs || (hasTAHints && nregs <= 256 && fn.code.count <= 2000))
             ? computeLiveness(insts: decodedInsts, nregs: nregs, numParams: Int(fn.numParams), catchPcs: catchPcs)
             : nil
         let knownNums = computeKnownNums(

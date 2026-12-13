@@ -70,6 +70,7 @@ struct TypedArrayKernelSpec {
     let arrays: [TypedArraySlot]
     let coreBody: [DecodedInst]
     let accessAtPc: [Int: (slotIdx: Int, idxExpr: TAIndexExpr)]
+    let arrayMovePcs: Set<Int>
     let continueLabelPc: Int? // original PC of counter update if any internal jump targets it
     let bodyLabelPcs: Set<Int>
     let counterReadNumerically: Bool
@@ -83,6 +84,7 @@ enum TypedArrayLoopOpt {
         case top
         case num
         case bool
+        case arrayRef
         case bottom
 
         static func meet(_ a: BodyValKind, _ b: BodyValKind) -> BodyValKind {
@@ -304,28 +306,53 @@ enum TypedArrayLoopOpt {
             limitArrSlotIdx = ensureArraySlot(reg: lr, read: false, write: false, forLength: true)
         }
 
-        // Pass 1: track symbolic index expressions & validate opcodes
+        // Pass 1: track symbolic index expressions & validate opcodes using forward DAG intersection
+        // so index temporaries computed before a ternary/if RHS survive merge points when unmodified
+        // along all branches, while differently-modified registers safely drop to unknown.
+        let nBody = coreBody.count
         var accessAtPc: [Int: (slotIdx: Int, idxExpr: TAIndexExpr)] = [:]
-        var constInts: [Int: Int] = [:]
-        var idxExprs: [Int: TAIndexExpr] = [counterReg: .affine(scale: 1, offset: 0)]
+        var arrayMovePcs = Set<Int>()
+        var constIn = Array(repeating: [Int: Int](), count: nBody)
+        var idxIn = Array(repeating: [Int: TAIndexExpr](), count: nBody)
+        var arrAliasIn = Array(repeating: [Int: Int](), count: nBody)
+        var hasStateIn = Array(repeating: false, count: nBody)
+        idxIn[0] = [counterReg: .affine(scale: 1, offset: 0)]
+        for r in regTAHints.keys { arrAliasIn[0][r] = r }
+        hasStateIn[0] = true
         var writtenRegs = Set<Int>()
         var allTouchedRegs = Set<Int>([counterReg])
         var counterReadNumerically = false
         var sawElemAccess = false
 
-        for ins in coreBody {
-            if bodyLabelPcs.contains(ins.pc) {
-                constInts.removeAll()
-                idxExprs = [counterReg: .affine(scale: 1, offset: 0)]
+        func mergeIntoSucc(_ s: Int, consts cOut: [Int: Int], idxs iOut: [Int: TAIndexExpr], aliases aOut: [Int: Int]) {
+            if !hasStateIn[s] {
+                constIn[s] = cOut
+                idxIn[s] = iOut
+                arrAliasIn[s] = aOut
+                hasStateIn[s] = true
+            } else {
+                constIn[s] = constIn[s].filter { cOut[$0.key] == $0.value }
+                idxIn[s] = idxIn[s].filter { iOut[$0.key] == $0.value }
+                arrAliasIn[s] = arrAliasIn[s].filter { aOut[$0.key] == $0.value }
             }
+        }
+
+        for (bodyIdx, ins) in coreBody.enumerated() {
+            var constInts = hasStateIn[bodyIdx] ? constIn[bodyIdx] : [:]
+            var idxExprs = hasStateIn[bodyIdx] ? idxIn[bodyIdx] : [counterReg: .affine(scale: 1, offset: 0)]
+            var arrAlias = hasStateIn[bodyIdx] ? arrAliasIn[bodyIdx] : [:]
+            idxExprs[counterReg] = .affine(scale: 1, offset: 0)
             // Counter must never be overwritten inside coreBody
             switch ins.op {
             case UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue),
                  UInt32(CH_OP_JMP_TRUE.rawValue), UInt32(CH_OP_SET_ELEM.rawValue),
                  UInt32(CH_OP_NOP.rawValue):
                 break
+            case UInt32(CH_OP_MOVE.rawValue):
+                if ins.a == counterReg { return nil }
             default:
                 if ins.a == counterReg { return nil }
+                arrAlias.removeValue(forKey: ins.a)
             }
 
             switch ins.op {
@@ -349,11 +376,19 @@ enum TypedArrayLoopOpt {
                 idxExprs.removeValue(forKey: ins.a)
             case UInt32(CH_OP_MOVE.rawValue):
                 writtenRegs.insert(ins.a)
-                allTouchedRegs.insert(ins.a)
-                allTouchedRegs.insert(ins.b)
-                if let ci = constInts[ins.b] { constInts[ins.a] = ci } else { constInts.removeValue(forKey: ins.a) }
-                if let ie = idxExprs[ins.b] { idxExprs[ins.a] = ie } else { idxExprs.removeValue(forKey: ins.a) }
-                if ins.b == counterReg { counterReadNumerically = true }
+                if let canon = arrAlias[ins.b] {
+                    arrAlias[ins.a] = canon
+                    arrayMovePcs.insert(ins.pc)
+                    constInts.removeValue(forKey: ins.a)
+                    idxExprs.removeValue(forKey: ins.a)
+                } else {
+                    arrAlias.removeValue(forKey: ins.a)
+                    allTouchedRegs.insert(ins.a)
+                    allTouchedRegs.insert(ins.b)
+                    if let ci = constInts[ins.b] { constInts[ins.a] = ci } else { constInts.removeValue(forKey: ins.a) }
+                    if let ie = idxExprs[ins.b] { idxExprs[ins.a] = ie } else { idxExprs.removeValue(forKey: ins.a) }
+                    if ins.b == counterReg { counterReadNumerically = true }
+                }
             case UInt32(CH_OP_ADD.rawValue):
                 writtenRegs.insert(ins.a)
                 allTouchedRegs.insert(ins.a); allTouchedRegs.insert(ins.b); allTouchedRegs.insert(ins.c)
@@ -434,8 +469,9 @@ enum TypedArrayLoopOpt {
                 allTouchedRegs.insert(ins.a)
                 if ins.a == counterReg { counterReadNumerically = true }
             case UInt32(CH_OP_GET_ELEM.rawValue):
+                let canonObj = arrAlias[ins.b] ?? ins.b
                 guard let idxE = idxExprs[ins.c],
-                      let slot = ensureArraySlot(reg: ins.b, read: true, write: false, forLength: false) else {
+                      let slot = ensureArraySlot(reg: canonObj, read: true, write: false, forLength: false) else {
                     return nil
                 }
                 arrays[slot].accesses.append(idxE)
@@ -446,8 +482,9 @@ enum TypedArrayLoopOpt {
                 idxExprs.removeValue(forKey: ins.a)
                 sawElemAccess = true
             case UInt32(CH_OP_SET_ELEM.rawValue):
+                let canonObj = arrAlias[ins.a] ?? ins.a
                 guard let idxE = idxExprs[ins.b],
-                      let slot = ensureArraySlot(reg: ins.a, read: false, write: true, forLength: false) else {
+                      let slot = ensureArraySlot(reg: canonObj, read: false, write: true, forLength: false) else {
                     return nil
                 }
                 arrays[slot].accesses.append(idxE)
@@ -457,6 +494,28 @@ enum TypedArrayLoopOpt {
                 sawElemAccess = true
             default:
                 return nil
+            }
+
+            if hasStateIn[bodyIdx] {
+                switch ins.op {
+                case UInt32(CH_OP_JMP.rawValue):
+                    let targetPc = ins.pc + ins.len + ins.sbx
+                    if let t = pcToCoreIdx[targetPc] {
+                        mergeIntoSucc(t, consts: constInts, idxs: idxExprs, aliases: arrAlias)
+                    }
+                case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                    if bodyIdx + 1 < nBody {
+                        mergeIntoSucc(bodyIdx + 1, consts: constInts, idxs: idxExprs, aliases: arrAlias)
+                    }
+                    let targetPc = ins.pc + ins.len + ins.sbx
+                    if let t = pcToCoreIdx[targetPc] {
+                        mergeIntoSucc(t, consts: constInts, idxs: idxExprs, aliases: arrAlias)
+                    }
+                default:
+                    if bodyIdx + 1 < nBody {
+                        mergeIntoSucc(bodyIdx + 1, consts: constInts, idxs: idxExprs, aliases: arrAlias)
+                    }
+                }
             }
         }
 
@@ -483,7 +542,6 @@ enum TypedArrayLoopOpt {
         // Exact backward DAG liveness over `coreBody` (2 passes capture cross-iteration live-in values
         // like accumulators as well as conditionally-written live-out values, without over-requiring
         // body-local temporaries defined on all branches before use).
-        let nBody = coreBody.count
         var bSuccs = Array(repeating: [Int](), count: nBody)
         var bUses = Array(repeating: Set<Int>(), count: nBody)
         var bDefs = Array(repeating: Set<Int>(), count: nBody)
@@ -503,7 +561,13 @@ enum TypedArrayLoopOpt {
             case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue):
                 bDefs[i].insert(ins.a)
                 if i + 1 < nBody { bSuccs[i].append(i + 1) }
-            case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue),
+            case UInt32(CH_OP_MOVE.rawValue):
+                if !arrayMovePcs.contains(ins.pc) {
+                    bUses[i].insert(ins.b)
+                }
+                bDefs[i].insert(ins.a)
+                if i + 1 < nBody { bSuccs[i].append(i + 1) }
+            case UInt32(CH_OP_NEG.rawValue),
                  UInt32(CH_OP_BIT_NOT.rawValue), UInt32(CH_OP_NOT.rawValue):
                 bUses[i].insert(ins.b)
                 bDefs[i].insert(ins.a)
@@ -552,8 +616,11 @@ enum TypedArrayLoopOpt {
         let pass1LiveIn = computeDagLiveIn(exitLive: liveOutWritten)
         let exactBodyLiveIn = computeDagLiveIn(exitLive: liveOutWritten.union(pass1LiveIn))
 
-        // Check numeric vs bool safety over one iteration (treating pre-loop scalar inputs as `.num`)
+        // Check numeric vs bool vs arrayRef safety over one iteration (treating pre-loop scalar inputs as `.num`)
         var entryKind: [Int: BodyValKind] = [counterReg: .num]
+        for r in arrayRegSet {
+            entryKind[r] = .arrayRef
+        }
         for r in exactBodyLiveIn where !arrayRegSet.contains(r) {
             entryKind[r] = .num
         }
@@ -570,11 +637,18 @@ enum TypedArrayLoopOpt {
             switch ins.op {
             case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue):
                 break
-            case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue),
-                 UInt32(CH_OP_GET_ELEM.rawValue):
+            case UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue):
+                nxt[ins.a] = .num
+            case UInt32(CH_OP_GET_ELEM.rawValue):
+                guard cur[ins.b] == .arrayRef else { return nil }
                 nxt[ins.a] = .num
             case UInt32(CH_OP_MOVE.rawValue):
                 guard let kb = cur[ins.b], kb != .bottom else { return nil }
+                if kb == .arrayRef {
+                    guard arrayMovePcs.contains(ins.pc) else { return nil }
+                } else {
+                    guard !arrayMovePcs.contains(ins.pc) else { return nil }
+                }
                 nxt[ins.a] = kb
             case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
                  UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
@@ -602,7 +676,7 @@ enum TypedArrayLoopOpt {
             case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
                 guard cur[ins.a] == .num || cur[ins.a] == .bool else { return nil }
             case UInt32(CH_OP_SET_ELEM.rawValue):
-                guard cur[ins.c] == .num else { return nil }
+                guard cur[ins.a] == .arrayRef && cur[ins.c] == .num else { return nil }
             default:
                 return nil
             }
@@ -659,6 +733,7 @@ enum TypedArrayLoopOpt {
             arrays: arrays,
             coreBody: coreBody,
             accessAtPc: accessAtPc,
+            arrayMovePcs: arrayMovePcs,
             continueLabelPc: hasContinueJump ? updateStartPc : nil,
             bodyLabelPcs: bodyLabelPcs,
             counterReadNumerically: counterReadNumerically,
@@ -759,7 +834,7 @@ enum TypedArrayLoopOpt {
 
     static func emitKernel(_ spec: TypedArrayKernelSpec, fnConsts: [Double], into out: inout String) {
         let topPc = spec.loopTopPc
-        var numChecks = ["!vm->hasFuelLimit", "ch_is_number(r\(spec.counterReg))"]
+        var numChecks = ["ch_is_number(r\(spec.counterReg))"]
         for r in spec.liveInScalarRegs {
             numChecks.append("ch_is_number(r\(r))")
         }
@@ -819,7 +894,10 @@ enum TypedArrayLoopOpt {
         out += "            if (__builtin_expect(_di >= 0.0 && _dn >= _di && _dn <= 2147483647.0 && (double)(uint32_t)_di == _di && (double)(uint32_t)_dn == _dn, 1)) {\n"
         out += "                uint32_t _start = (uint32_t)_di, _end = (uint32_t)_dn;\n"
         out += "                int _boundsOk = 1;\n"
+        out += "                uint64_t _takIters = 0ULL;\n"
         out += "                if (_start < _end) {\n"
+        out += "                    _takIters = ((uint64_t)(_end - 1u - _start) / \(spec.step)ULL) + 1ULL;\n"
+        out += "                    if (__builtin_expect(vm->hasFuelLimit && _takIters >= (vm->fuelBudgetLeft > 0 ? (uint64_t)vm->fuelBudgetLeft : 0ULL), 0)) _boundsOk = 0;\n"
         let lastExpr: String
         if spec.step == 1 {
             lastExpr = "(_end - 1u)"
@@ -846,6 +924,10 @@ enum TypedArrayLoopOpt {
         out += "                }\n"
         out += "                if (__builtin_expect(_boundsOk, 1)) {\n"
         out += "                    if (_start < _end) {\n"
+        out += "                        if (__builtin_expect(vm->hasFuelLimit, 0)) {\n"
+        out += "                            vm->fuelSpent += _takIters;\n"
+        out += "                            vm->fuelBudgetLeft -= (int64_t)_takIters;\n"
+        out += "                        }\n"
         // Declare typed __restrict pointers so Clang auto-vectorizes on ARM64 NEON
         for (idx, arr) in spec.arrays.enumerated() {
             let ct = cElemType(for: arr.taKind)
@@ -907,7 +989,7 @@ enum TypedArrayLoopOpt {
                 case UInt32(CH_OP_LOAD_INT.rawValue):
                     out += "                            _k\(ins.a) = (int32_t)\(ins.sbx);\n"
                 case UInt32(CH_OP_MOVE.rawValue):
-                    if ins.a != ins.b { out += "                            _k\(ins.a) = _k\(ins.b);\n" }
+                    if !spec.arrayMovePcs.contains(ins.pc) && ins.a != ins.b { out += "                            _k\(ins.a) = _k\(ins.b);\n" }
                 case UInt32(CH_OP_BIT_NOT.rawValue):
                     out += "                            _k\(ins.a) = ~_k\(ins.b);\n"
                 case UInt32(CH_OP_BIT_AND.rawValue):
@@ -963,7 +1045,7 @@ enum TypedArrayLoopOpt {
             case UInt32(CH_OP_LOAD_INT.rawValue):
                 out += "                            _d\(ins.a) = (double)\(ins.sbx);\n"
             case UInt32(CH_OP_MOVE.rawValue):
-                if ins.a != ins.b {
+                if !spec.arrayMovePcs.contains(ins.pc) && ins.a != ins.b {
                     out += "                            _d\(ins.a) = _d\(ins.b);\n"
                 }
             case UInt32(CH_OP_ADD.rawValue):
