@@ -257,7 +257,7 @@ extension JSVM {
                         }
                     }
                 }
-                if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[ptr.raw] {
+                if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(ptr) {
                     if hasOwnProperty(expVal, key: String(index)) { return true }
                 }
                 let protoOff = raw.load(as: ChArrayCell.self).proto
@@ -304,7 +304,7 @@ extension JSVM {
                             }
                         }
                     }
-                    if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr {
+                    if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(ptr), let expPtr = expVal.asPtr {
                         let expHdr = heap.rawPtr(expPtr).load(as: ChCellHeader.self)
                         for (atomId, _) in shapes.orderedEntries(of: expHdr.extra, enumerableOnly: false) {
                             let ks = atomName(atomId)
@@ -4723,7 +4723,7 @@ extension JSVM {
             var expandoIndexSet: Set<UInt32> = []
             var expandoOthers: [String] = []
             if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0,
-               let expVal = arrayExpandos[ptr.raw],
+               let expVal = readArrayExpando(ptr),
                let expPtr = expVal.asPtr, !expPtr.isNull {
                 let expShape = heap.rawPtr(expPtr).load(as: ChCellHeader.self).extra
                 let allExp = shapes.orderedEntries(of: expShape, enumerableOnly: false)
@@ -4909,7 +4909,8 @@ extension JSVM {
                 try pushSymbolsFromObject(HeapPtr32(unchecked: hostId))
             }
         } else if kind == CH_CELL_ARRAY || kind == CH_CELL_TYPED_ARRAY || kind == CH_CELL_ARRAY_BUFFER || kind == CH_CELL_DATA_VIEW {
-            if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr, !expPtr.isNull {
+            let expVal: JSValue? = (kind == CH_CELL_ARRAY) ? readArrayExpando(ptr) : (arrayExpandos.isEmpty ? nil : arrayExpandos[ptr.raw])
+            if let expVal, let expPtr = expVal.asPtr, !expPtr.isNull {
                 try pushSymbolsFromObject(expPtr)
             }
         } else if kind == CH_CELL_JSI_HOST_OBJ {

@@ -4076,6 +4076,7 @@ extension JSVM {
                                         oldLen * 4
                                     )
                                 }
+                                transferArrayStorageExpando(from: oldSt.raw, to: newSt.raw)
                                 arrCell.pointee.storage = newSt.raw
                                 heap.writeBarrier(container: arrPtr.raw, stored: .object(newSt))
                                 stPtr = newSt

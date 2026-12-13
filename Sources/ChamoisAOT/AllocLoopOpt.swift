@@ -63,7 +63,7 @@ enum AllocLoopOpt {
         var pcToIdx: [Int: Int] = [:]
         for (i, ins) in insts.enumerated() { pcToIdx[ins.pc] = i }
         let liveInByPc = computeLiveness(insts: insts, pcToIdx: pcToIdx, nregs: nregs)
-        let readOnlyLeaves = inlineLeaves.filter { !$0.allocates }
+        let readOnlyLeaves = inlineLeaves.filter { !$0.allocates && !$0.mutatesExisting }
 
         // Precompute all jump targets across the function so we reject external jumps into a loop interior.
         var externalTargetsFor: [(fromPc: Int, toPc: Int)] = []

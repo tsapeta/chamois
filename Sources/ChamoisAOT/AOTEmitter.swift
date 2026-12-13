@@ -52,10 +52,11 @@ public enum AOTEmitter {
             }
         }
 
-        // Analyze numeric fast-leaf functions, speculative inline leaves, and sunk object-mapper loops
+        // Analyze numeric fast-leaf functions, speculative inline leaves, inline constructors, and sunk object-mapper loops
         var leafSpecs: [Int: NumericLeafSpec] = [:]
         var inlineLeaves: [InlineLeafSpec] = []
         var inlineLeavesById: [Int: InlineLeafSpec] = [:]
+        var ctorLeavesById: [Int: InlineCtorLeafSpec] = [:]
         var sunkObjLoops: [SunkObjLoopSpec] = []
         for id in 0..<nf where compiled[id] {
             if let spec = FastLeaf.analyze(fn: module.functions[id], fnId: id, atoms: module.atoms) {
@@ -63,10 +64,15 @@ public enum AOTEmitter {
             }
             if id != Int(module.entryFunctionId) {
                 if let inl = FastLeaf.analyzeInlineLeaf(fn: module.functions[id], fnId: id) {
-                    inlineLeaves.append(inl)
+                    if !inl.mutatesExisting {
+                        inlineLeaves.append(inl)
+                    }
                     inlineLeavesById[id] = inl
                 } else if let sl = FastLeaf.analyzeSunkObjLoop(fn: module.functions[id], fnId: id, strings: module.strings) {
                     sunkObjLoops.append(sl)
+                }
+                if let ctorInl = FastLeaf.analyzeConstructorLeaf(fn: module.functions[id], fnId: id) {
+                    ctorLeavesById[id] = ctorInl
                 }
             }
         }
@@ -98,8 +104,9 @@ public enum AOTEmitter {
         out += "\n"
 
         // Emit each compiled function into a buffer so we know exactly which targeted
-        // inline-leaf helpers are referenced before emitting their definitions.
+        // inline-leaf and inline-constructor helpers are referenced before emitting their definitions.
         var usedInlineLeafIds: Set<Int> = Set(activeInlineLeaves.map { $0.fnId })
+        var usedCtorLeafIds: Set<Int> = []
         var funcsOut = ""
         funcsOut.reserveCapacity(max(nf * 2048, 8192))
         for id in 0..<nf where compiled[id] {
@@ -114,15 +121,17 @@ public enum AOTEmitter {
                 unboxedSpecs: unboxedSpecs,
                 inlineLeaves: activeInlineLeaves,
                 inlineLeavesById: inlineLeavesById,
+                ctorLeavesById: ctorLeavesById,
                 calleeHints: calleeHints,
                 sunkLoops: activeSunkLoops,
                 usedInlineLeafIds: &usedInlineLeafIds,
+                usedCtorLeafIds: &usedCtorLeafIds,
                 into: &funcsOut
             )
         }
 
         // Emit fast-leaf C helpers, TypeScript unboxed numeric helpers, referenced always_inline
-        // leaf helpers, and sunk object-mapper helpers
+        // leaf/constructor helpers, and sunk object-mapper helpers
         for id in 0..<nf where compiled[id] {
             if let spec = leafSpecs[id] {
                 FastLeaf.emitHelper(spec, prefix: prefix, into: &out)
@@ -138,6 +147,11 @@ public enum AOTEmitter {
                 if activeInlineIds.contains(id) {
                     FastLeaf.emitSunkInlineLeafHelper(inl, strings: module.strings, prefix: prefix, into: &out)
                 }
+            }
+        }
+        for id in usedCtorLeafIds.sorted() {
+            if let ctorInl = ctorLeavesById[id] {
+                FastLeaf.emitConstructorLeafHelper(ctorInl, strings: module.strings, prefix: prefix, into: &out)
             }
         }
         for sl in activeSunkLoops {
@@ -202,10 +216,10 @@ public enum AOTEmitter {
         var propMap: [String: [Int]] = [:]
         let nf = module.functions.count
 
-        func record(_ map: inout [String: [Int]], name: String, fnId: Int) {
+        func record(_ map: inout [String: [Int]], name: String, fnId: Int, limit: Int) {
             guard !name.isEmpty else { return }
             if var list = map[name] {
-                if list.count <= 2 && !list.contains(fnId) {
+                if list.count <= limit && !list.contains(fnId) {
                     list.append(fnId)
                     map[name] = list
                 }
@@ -217,7 +231,7 @@ public enum AOTEmitter {
         for id in 0..<nf {
             let fn = module.functions[id]
             if compiled[id] && !fn.name.isEmpty {
-                record(&globalMap, name: fn.name, fnId: id)
+                record(&globalMap, name: fn.name, fnId: id, limit: 4)
             }
             let insts = decodeInstructions(fn.code)
             var labels: Set<Int> = []
@@ -249,12 +263,12 @@ public enum AOTEmitter {
                 case UInt32(CH_OP_SET_GLOBAL.rawValue):
                     let atomIdx = Int(ins.extAtom)
                     if let tid = clRegToFnId[ins.a], atomIdx < module.atoms.count {
-                        record(&globalMap, name: module.atoms[atomIdx], fnId: tid)
+                        record(&globalMap, name: module.atoms[atomIdx], fnId: tid, limit: 4)
                     }
                 case UInt32(CH_OP_SET_PROP.rawValue):
                     let atomIdx = Int(ins.extAtom)
                     if let tid = clRegToFnId[ins.b], atomIdx < module.atoms.count {
-                        record(&propMap, name: module.atoms[atomIdx], fnId: tid)
+                        record(&propMap, name: module.atoms[atomIdx], fnId: tid, limit: 8)
                     }
                 case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
                      UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
@@ -270,8 +284,8 @@ public enum AOTEmitter {
             }
         }
 
-        let filteredGlobals = globalMap.filter { $0.value.count >= 1 && $0.value.count <= 2 }
-        let filteredProps = propMap.filter { $0.value.count >= 1 && $0.value.count <= 2 }
+        let filteredGlobals = globalMap.filter { $0.value.count >= 1 && $0.value.count <= 4 }
+        let filteredProps = propMap.filter { $0.value.count >= 1 && $0.value.count <= 8 }
         return StaticCalleeHints(globalCandidates: filteredGlobals, propCandidates: filteredProps)
     }
 
@@ -286,9 +300,11 @@ public enum AOTEmitter {
         unboxedSpecs: [Int: UnboxedNumSpec],
         inlineLeaves: [InlineLeafSpec],
         inlineLeavesById: [Int: InlineLeafSpec],
+        ctorLeavesById: [Int: InlineCtorLeafSpec],
         calleeHints: StaticCalleeHints,
         sunkLoops: [SunkObjLoopSpec],
         usedInlineLeafIds: inout Set<Int>,
+        usedCtorLeafIds: inout Set<Int>,
         into out: inout String
     ) {
         let nregs = Int(fn.numRegs)
@@ -398,7 +414,8 @@ public enum AOTEmitter {
         // Detect counted hot loops for unboxed/vectorized/hoisted C11 emission
         let decodedInsts = decodeInstructions(fn.code)
         let hasTAHints = fn.paramTypeHints.contains { $0.typedArrayKind != nil }
-        let liveness = (useScalarRegs || (hasTAHints && nregs <= 256 && fn.code.count <= 2000))
+        let hasBackJump = Self.functionHasBackwardJump(fn)
+        let liveness = (useScalarRegs || ((hasTAHints || hasBackJump) && nregs <= 256 && fn.code.count <= 2000))
             ? computeLiveness(insts: decodedInsts, nregs: nregs, numParams: Int(fn.numParams), catchPcs: catchPcs)
             : nil
         let knownNums = computeKnownNums(
@@ -440,6 +457,21 @@ public enum AOTEmitter {
                 labelPcs: &labelPcs
             )
             : [:]
+        // Detect untyped JS array inner loops for PACKED_DOUBLE / PACKED_SV fast loop versioning
+        let arrayLoops: [Int: ArrayLoopSpec] = if let lv = liveness, hasBackJump {
+            ArrayLoopOpt.detectLoops(
+                insts: decodedInsts,
+                consts: fn.consts,
+                nregs: nregs,
+                existingLoopPcs: Set(specializedLoops.keys).union(allocLoops.keys),
+                catchPcs: catchPcs,
+                liveness: lv,
+                pcToInstIdx: pcToInstIdx,
+                labelPcs: &labelPcs
+            )
+        } else {
+            [:]
+        }
 
         // Detect sunk-result + lazy-arg callsites (zero wrapper allocation, skip dead path concat)
         let sunkCallSites: [Int: SunkCallSite] = (useScalarRegs && (inlineLeaves.contains { $0.supportsSunkFastPath } || !sunkLoops.isEmpty))
@@ -588,6 +620,8 @@ public enum AOTEmitter {
                 LoopOpt.emitSpecializedLoop(loop, curFnId: fnId, prefix: prefix, fnConsts: fn.consts, into: &out)
             } else if let aloop = allocLoops[pc] {
                 AllocLoopOpt.emitFastLoop(aloop, curFnId: fnId, nregs: nregs, prefix: prefix, into: &out)
+            } else if let arrLoop = arrayLoops[pc] {
+                ArrayLoopOpt.emitFastLoop(arrLoop, consts: fn.consts, into: &out)
             }
             if let fused = fusedLiterals[pc] {
                 emitFusedLiteral(fused, curFnId: fnId, into: &out)
@@ -1208,10 +1242,10 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_CALL.rawValue):
-                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: false, nregs: nregs, useScalarRegs: useScalarRegs, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
+                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: false, nregs: nregs, useScalarRegs: useScalarRegs, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CALL_THIS.rawValue):
-                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: true, nregs: nregs, useScalarRegs: useScalarRegs, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
+                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: true, nregs: nregs, useScalarRegs: useScalarRegs, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CALL_METHOD.rawValue):
                 let callPc = pc
@@ -1219,10 +1253,10 @@ public enum AOTEmitter {
                 let ext = fn.code[pc]
                 let atomId = ext & 0xffff
                 let icIdx = ext >> 16
-                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: atomId, icIdx: icIdx, hasExplicitThis: false, nregs: nregs, useScalarRegs: useScalarRegs, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: callPc, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[callPc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
+                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: atomId, icIdx: icIdx, hasExplicitThis: false, nregs: nregs, useScalarRegs: useScalarRegs, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: callPc, module: module, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[callPc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CONSTRUCT.rawValue):
-                emitConstruct(dst: a, calleeReg: b, argc: c, nregs: nregs, useScalarRegs: useScalarRegs, spillMask: spillMask, reloadEndMask: reloadEndMask, curFnId: fnId, prefix: prefix, directCandidates: callCandidatesAtPc[pc] ?? [], into: &out)
+                emitConstruct(dst: a, calleeReg: b, argc: c, nregs: nregs, useScalarRegs: useScalarRegs, spillMask: spillMask, reloadEndMask: reloadEndMask, curFnId: fnId, ctorPc: pc, module: module, prefix: prefix, ctorLeavesById: ctorLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], usedCtorLeafIds: &usedCtorLeafIds, into: &out)
 
             case UInt32(CH_OP_TYPEOF.rawValue):
                 out += "    r\(a) = ch_typeof_fast(vm, cage, r\(b));\n"
@@ -1814,6 +1848,7 @@ public enum AOTEmitter {
         reloadEndMask: RegSet,
         curFnId: Int,
         callPc: Int,
+        module: BytecodeModule? = nil,
         prefix: String,
         unboxedSpecs: [Int: UnboxedNumSpec] = [:],
         inlineLeaves: [InlineLeafSpec],
@@ -1867,16 +1902,34 @@ public enum AOTEmitter {
         }
 
         // Speculative zero-frame, zero-spill inline fast-leaf dispatch (global small-module list +
-        // O(1) targeted static-hint candidates in multi-function bundles).
+        // arity-filtered targeted static-hint candidates in multi-function bundles).
         let unboxedIds = Set(matchingUnboxed.map { $0.fnId })
         var matchingLeaves = inlineLeaves.filter { $0.numParams == argc && !unboxedIds.contains($0.fnId) }
+        let isPolyHint = directCandidates.count > 1
         for cid in directCandidates {
-            if let spec = inlineLeavesById[cid], spec.numParams == argc,
+            guard matchingLeaves.count < 3 else { break }
+            if let spec = inlineLeavesById[cid],
+               (spec.numParams == argc || (!isPolyHint && argc <= spec.numParams)),
+               (!isPolyHint || spec.insts.count <= 16),
                !unboxedIds.contains(cid),
                !matchingLeaves.contains(where: { $0.fnId == cid }) {
                 matchingLeaves.append(spec)
             }
         }
+        // Arity-filtered direct devirtualization candidates (excluding already-inlined leaves to avoid duplicate codegen).
+        let matchingLeafIds = Set(matchingLeaves.map { $0.fnId })
+        let arityFilteredDirect: [Int] = {
+            guard let mod = module else { return Array(directCandidates.prefix(2)) }
+            let exact = directCandidates.filter { cid in
+                cid < mod.functions.count && Int(mod.functions[cid].numParams) == argc && !matchingLeafIds.contains(cid)
+            }
+            let pool = exact.isEmpty
+                ? (directCandidates.count <= 2 ? directCandidates.filter { !matchingLeafIds.contains($0) } : [])
+                : exact
+            let allSmall = pool.allSatisfy { $0 < mod.functions.count && mod.functions[$0].code.count <= 50 }
+            let limit = allSmall ? 4 : 2
+            return pool.count <= limit ? pool : []
+        }()
         for spec in matchingLeaves {
             usedInlineLeafIds.insert(spec.fnId)
         }
@@ -1918,20 +1971,24 @@ public enum AOTEmitter {
             out += "        }\n"
         }
         if !matchingLeaves.isEmpty {
-            out += "        if (__builtin_expect(ch_is_closure(_callee), 1)) {\n"
+            out += "        if (__builtin_expect(ch_is_closure(_callee) && vm->debugFlags == 0, 1)) {\n"
             out += "            uint32_t _clOff = ch_as_ptr(_callee);\n"
             out += "            ChCellHeader _hdr; memcpy(&_hdr, cage + _clOff, sizeof(_hdr));\n"
-            out += "            uint32_t _baseFn = fp->fnId - \(curFnId)u;\n"
-            out += "            uint32_t _localId = _hdr.extra - _baseFn;\n"
-            out += "            uint64_t _inlRet = CH_ETAG_UNDEFINED;\n"
+            out += "            if (__builtin_expect((_hdr.flags & CH_FLAG_CLASS_CTOR) == 0 && (_hdr.extra & CH_UNMAT_FN_BIT) == 0 && _hdr.extra < vm->numFuncs, 1)) {\n"
+            out += "                uint32_t _baseFn = fp->fnId - \(curFnId)u;\n"
+            out += "                uint32_t _localId = _hdr.extra - _baseFn;\n"
+            out += "                uint64_t _inlRet = CH_ETAG_UNDEFINED;\n"
             for spec in matchingLeaves {
                 var argStr = "vm, cage, &vm->funcs[_hdr.extra], _clOff, _thisVal"
-                for i in 0..<argc { argStr += ", r\(argBase + i)" }
+                for i in 0..<spec.numParams {
+                    argStr += i < argc ? ", r\(argBase + i)" : ", CH_ETAG_UNDEFINED"
+                }
                 argStr += ", &_inlRet"
-                out += "            if (_localId == \(spec.fnId)u) {\n"
-                out += "                if (__builtin_expect(\(prefix)_inl_\(spec.fnId)(\(argStr)), 1)) { r\(dst) = _inlRet; goto L_call_done_\(callPc); }\n"
-                out += "            }\n"
+                out += "                if (_localId == \(spec.fnId)u) {\n"
+                out += "                    if (__builtin_expect(\(prefix)_inl_\(spec.fnId)(\(argStr)), 1)) { r\(dst) = _inlRet; goto L_call_done_\(callPc); }\n"
+                out += "                }\n"
             }
+            out += "            }\n"
             out += "        }\n"
         }
         if emitArrayPushFast {
@@ -1972,9 +2029,9 @@ public enum AOTEmitter {
         out += "            _nxt->argc = \(argc)u;\n"
         out += "            _nxt->tryDepth = 0;\n"
         out += "            vm->fp = _nxt;\n"
-        if !directCandidates.isEmpty {
+        if !arityFilteredDirect.isEmpty {
             out += "            uint32_t _baseFn = fp->fnId - \(curFnId)u;\n"
-            for (ci, cid) in directCandidates.enumerated() {
+            for (ci, cid) in arityFilteredDirect.enumerated() {
                 let kw = ci == 0 ? "if (__builtin_expect(_calleeFnId == _baseFn + \(cid)u, 1))" : "else if (_calleeFnId == _baseFn + \(cid)u)"
                 out += "            \(kw) {\n"
                 out += "                vm->aotDepth++;\n"
@@ -2016,16 +2073,64 @@ public enum AOTEmitter {
         spillMask: RegSet,
         reloadEndMask: RegSet,
         curFnId: Int,
+        ctorPc: Int,
+        module: BytecodeModule,
         prefix: String,
+        ctorLeavesById: [Int: InlineCtorLeafSpec],
         directCandidates: [Int],
+        usedCtorLeafIds: inout Set<Int>,
         into out: inout String
     ) {
+        var matchingCtorLeaves: [InlineCtorLeafSpec] = []
+        if directCandidates.count == 1,
+           let cid = directCandidates.first,
+           let spec = ctorLeavesById[cid],
+           argc <= spec.numParams,
+           spec.insts.count <= 20 {
+            matchingCtorLeaves.append(spec)
+        }
+        for spec in matchingCtorLeaves {
+            usedCtorLeafIds.insert(spec.fnId)
+        }
+        let matchingCtorIds = Set(matchingCtorLeaves.map { $0.fnId })
+        let devirtCtors: [Int] = {
+            let exact = directCandidates.filter { $0 < module.functions.count && Int(module.functions[$0].numParams) == argc && !matchingCtorIds.contains($0) }
+            let pool = exact.isEmpty ? (directCandidates.count <= 2 ? directCandidates.filter { !matchingCtorIds.contains($0) } : []) : exact
+            return pool.count <= 2 ? pool : []
+        }()
         let argExpr = argc > 0 ? "&fregs[\(calleeReg + 1)]" : "NULL"
         out += "    {\n"
+        out += "        uint64_t _ctor = r\(calleeReg);\n"
+        if !matchingCtorLeaves.isEmpty {
+            out += "        if (__builtin_expect(ch_is_closure(_ctor) && vm->hasFuelLimit == 0 && vm->gcStress == 0 && vm->debugFlags == 0, 1)) {\n"
+            out += "            uint32_t _clOff = ch_as_ptr(_ctor);\n"
+            out += "            if (__builtin_expect(_clOff != 0, 1)) {\n"
+            out += "                ChClosureCell _cl; memcpy(&_cl, cage + _clOff, sizeof(_cl));\n"
+            out += "                if (__builtin_expect((_cl.header.flags & CH_FLAG_NON_CTOR) == 0 && _cl.env != 0 && (_cl.header.extra & CH_UNMAT_FN_BIT) == 0 && _cl.header.extra < vm->numFuncs, 1)) {\n"
+            out += "                    uint32_t _calleeFnId = _cl.header.extra;\n"
+            out += "                    const ChFuncMeta *_cfm = &vm->funcs[_calleeFnId];\n"
+            out += "                    if (__builtin_expect(_cfm->pad1 == (uint16_t)vm->padFast && (_cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) == 0, 1)) {\n"
+            out += "                        uint32_t _baseFn = fp->fnId - \(curFnId)u;\n"
+            out += "                        uint32_t _localId = _calleeFnId - _baseFn;\n"
+            out += "                        uint64_t _inlRet = CH_ETAG_UNDEFINED;\n"
+            for spec in matchingCtorLeaves {
+                var argStr = "vm, cage, _cfm, _clOff, _cl.env"
+                for i in 0..<spec.numParams {
+                    argStr += i < argc ? ", r\(calleeReg + 1 + i)" : ", CH_ETAG_UNDEFINED"
+                }
+                argStr += ", &_inlRet"
+                out += "                        if (_localId == \(spec.fnId)u) {\n"
+                out += "                            if (__builtin_expect(\(prefix)_inlctor_\(spec.fnId)(\(argStr)), 1)) { r\(dst) = _inlRet; goto L_ctor_done_\(ctorPc); }\n"
+                out += "                        }\n"
+            }
+            out += "                    }\n"
+            out += "                }\n"
+            out += "            }\n"
+            out += "        }\n"
+        }
         out += spillCode(mask: spillMask, useScalarRegs: useScalarRegs, indent: "        ")
         out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
         out += "        int32_t _st = CH_DISPATCH_OK;\n"
-        out += "        uint64_t _ctor = r\(calleeReg);\n"
         out += "        int _fast = 0;\n"
         out += "        if (__builtin_expect(ch_is_closure(_ctor) && vm->hasFuelLimit == 0 && vm->gcStress == 0 && vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {\n"
         out += "            uint32_t _clOff = ch_as_ptr(_ctor);\n"
@@ -2070,9 +2175,9 @@ public enum AOTEmitter {
         out += "                            _nxt->tryDepth = 0;\n"
         out += "                            vm->fp = _nxt;\n"
         out += "                            uint64_t _ret = CH_ETAG_UNDEFINED;\n"
-        if !directCandidates.isEmpty {
+        if !devirtCtors.isEmpty {
             out += "                            uint32_t _baseFn = fp->fnId - \(curFnId)u;\n"
-            for (ci, cid) in directCandidates.enumerated() {
+            for (ci, cid) in devirtCtors.enumerated() {
                 let kw = ci == 0 ? "if (__builtin_expect(_calleeFnId == _baseFn + \(cid)u, 1))" : "else if (_calleeFnId == _baseFn + \(cid)u)"
                 out += "                            \(kw) {\n"
                 out += "                                vm->aotDepth++;\n"
@@ -2106,6 +2211,9 @@ public enum AOTEmitter {
         out += reloadCode(mask: reloadEndMask, useScalarRegs: useScalarRegs, indent: "        ")
         out += checkStatusCode("_st", indent: "        ")
         out += "        r\(dst) = _out;\n"
+        if !matchingCtorLeaves.isEmpty {
+            out += "    L_ctor_done_\(ctorPc): ;\n"
+        }
         out += "    }\n"
     }
 

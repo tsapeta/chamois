@@ -10,8 +10,10 @@ Chamois is a zero-JIT, Swift-native JavaScript engine (Swift 6.0, macOS 14+ / iO
 
 - `Sources/CChamoisABI/` (compiled with `-O3 -ffp-contract=off -fno-fast-math`):
   - `include/DispatchABI.h`: Single source of truth for the binary ABI shared verbatim across Swift, the C interpreter, and generated C11 AOT modules (`JSValue` NaN-boxing, 32-bit `SmallValue`, 8-byte-aligned cage cell layouts, `ChPic4`, `ChByValEntry`, `ChVmState`, `ChSlowOps`, inline fast paths).
-  - `Dispatch.c`: Computed-goto bytecode interpreter (`chamois_dispatch_run`).
+  - `Dispatch.c`: Tail-call / computed-goto bytecode interpreter (`chamois_dispatch_run`).
+  - `GC.c`: Native C11 generational copying GC (`ch_gc_scavenge_minor`, `ch_gc_scavenge_major`, root scanning, Cheney loop, weak-set/expando updates).
   - `JSON.c`: Native C11 `JSON.parse` and `JSON.stringify` (ARM64 NEON string scanning/escaping, depth-separated next-key predictor, shape transition cache, pre-quoted key cache, 2-digit integer formatter).
+  - `RegExp.c`: Native C backtracking/DFA RegExp engine (DFA leftmost-start accelerator, ARM64 NEON 2-byte literal search and `vqtbl1q_u8` 128-bit ASCII char-class scanning).
 - `Sources/ChamoisCore/`:
   - `JSValue.swift`: 64-bit NaN-boxed `JSValue`, 32-bit `SmallValue`, `HeapPtr32`, `fnv1a32`.
   - `HeapCage.swift`: Contiguous 32-bit offset heap cage with stop-the-world generational copying GC (bump-allocated nursery, semi-space old gen, write barriers, `HostStringArena` copy-on-promotion, deterministic finalization for `HostObject` and `ArrayBuffer`).
@@ -36,8 +38,11 @@ Chamois is a zero-JIT, Swift-native JavaScript engine (Swift 6.0, macOS 14+ / iO
   - `Lexer.swift`, `Parser.swift`, `AST.swift`, `Compiler.swift`: Pure-Swift JS frontend and bytecode emitter (read-only upvalues are unboxed; mutated upvalues use `ChUpvalCell`).
 - `Sources/ChamoisAOT/`:
   - `AOTEmitter.swift`: Bytecode -> GNU C11 code generator (includes `DispatchABI.h` directly).
+  - `AllocLoopOpt.swift`: Allocating-loop versioning with LICM and scalar promotion.
+  - `ArrayLoopOpt.swift`: Untyped JS array loop versioning (`PACKED_DOUBLE` flat `double *` and `PACKED_SV` exact `int64_t`/`double` loops with exact mid-loop bailout).
   - `LoopOpt.swift`: Counted-loop detection, `int64_t` specialization, chunked NEON `Uint8Array` summation, hoisted leaf-call loops.
-  - `FastLeaf.swift`: Speculative `always_inline` leaf analysis (including nursery-allocating leaves with watermark rollback) and deduplicated SMI `FusedPropLeaf` dispatch.
+  - `FastLeaf.swift`: Speculative `always_inline` value, terminal-`SET_PROP` mutating, and constructor leaf analysis (with nursery watermark rollback) and deduplicated SMI `FusedPropLeaf` dispatch.
+  - `UnboxedNum.swift` / `TypedArrayLoopOpt.swift`: TypeScript Level 2 unboxed `: number` multi-function helpers and SIMD-friendly `TypedArray` compute loops.
   - `ClangAOTDriver.swift`: Invokes Clang to compile emitted C11 to a `.dylib` and loads `ChAotModule` (supports `ubsan: true` in tests).
 - `Sources/Chamois/Chamois.swift`: Umbrella re-export module.
 - `Sources/ChamoisBench/`:
@@ -86,7 +91,8 @@ swift run -c release chamois-bench --ibex3 --dump j1-1shape
 - `ChamoisAOT` emits `#include "DispatchABI.h"` directly from `Sources/CChamoisABI/include`. After editing `ChVmState` or any cell struct, always rebuild both `CChamoisABI` and `ChamoisTests` so Swift, `Dispatch.c`, `JSON.c`, and AOT modules stay layout-identical.
 
 ### 2. Moving Copying GC & Rooting Discipline
-- Chamois uses a stop-the-world generational copying GC (`HeapCage.swift`). Any allocation (`heap.alloc`, `allocString`, `allocObjectCell`, `packSmallValue`, C slow-path callbacks) can trigger minor or major GC and **relocate every cell in the nursery or old from-space**.
+- Chamois uses a stop-the-world generational copying GC (`GC.c` + `HeapCage.swift`). Any allocation (`heap.alloc`, `allocString`, `allocObjectCell`, `packSmallValue`, C slow-path callbacks) can trigger minor or major GC and **relocate every cell in the nursery or old from-space**.
+- `CH_CELL_ARRAY` cells (`ChSmallValueArrayCell` / `ChDoubleArrayCell`) store an optional inline expando `ChObjectCell` offset in their `pad` field (offset 12), which is traced directly by `GC.c`; always initialize `pad = 0` on fresh array cells and call `ch_check_write_barrier` when attaching a nursery expando to an old-gen array.
 - **In Swift (`JSVM`, `Builtins`, `JSSeam`, `JSONBuiltin`):**
   - Pin any live `JSValue` across an allocating call using `pushTempRoot` / `tempRoot(at:)` / `popTempRoots(to:)` (or `RootScope` / `pinRoot`). Never hold a raw `HeapPtr32` or `UnsafeMutableRawPointer` into the cage across an allocation.
   - Keep `statePtr.pointee.nurseryPtr` and `heap.nurseryPtr` synchronized: call `syncFromC()` before Swift allocations/GC and `syncToC()` before returning to C. Inside native C helpers invoked via `SlowPaths.callNative` (which calls `syncFromC()` on entry and `syncToC()` on exit), call `syncToC()` before entering C and `syncFromC()` right after C returns if C bumped `vm->nurseryPtr`.

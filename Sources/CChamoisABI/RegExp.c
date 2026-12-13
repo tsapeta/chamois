@@ -22,8 +22,8 @@
 #define CH_RE_INF UINT32_MAX
 #define CH_RE_MAX_LOOPS 16
 #define CH_RE_MAX_LOOKAHEAD_DEPTH 8
-#define CH_RE_DFA_MAX_NFA 64
-#define CH_RE_DFA_MAX_STATES 64
+#define CH_RE_DFA_MAX_NFA 128
+#define CH_RE_DFA_MAX_STATES 255
 #define CH_RE_DFA_DEAD 0xFFu
 #define CH_RE_DEFAULT_MAX_STEPS 250000
 
@@ -76,6 +76,65 @@ static inline void mask_set(uint64_t m[2], uint8_t c) {
 static inline int mask_test(const uint64_t m[2], uint8_t c) {
     if (c >= 128) return 0;
     return (int)((m[c >> 6] >> (c & 63u)) & 1u);
+}
+
+/* Find the first byte offset >= pos in s[0..len) whose ASCII byte is in bitmask m[2],
+ * or return len if none matches. Uses 5-instruction ARM64 NEON 128-bit lookup (16 bytes/iter). */
+static inline size_t ch_re_find_mask(const uint64_t m[2], const uint8_t *s, size_t len, size_t pos) {
+#if defined(__aarch64__)
+    if (len - pos >= 16u) {
+        uint8_t mb[16];
+        memcpy(mb, m, 16u);
+        uint8x16_t v_mask = vld1q_u8(mb);
+        static const uint8_t bitlut_arr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0};
+        uint8x16_t v_bitlut = vld1q_u8(bitlut_arr);
+        uint8x16_t v_7 = vdupq_n_u8(7u);
+        while (pos + 16u <= len) {
+            uint8x16_t chunk = vld1q_u8(s + pos);
+            uint8x16_t mbyte = vqtbl1q_u8(v_mask, vshrq_n_u8(chunk, 3));
+            uint8x16_t bit = vqtbl1q_u8(v_bitlut, vandq_u8(chunk, v_7));
+            uint8x16_t hit = vtstq_u8(mbyte, bit);
+            if (vmaxvq_u8(hit) != 0) {
+                uint64_t lo64 = vgetq_lane_u64(vreinterpretq_u64_u8(hit), 0);
+                if (lo64 != 0) return pos + (size_t)(__builtin_ctzll(lo64) >> 3);
+                uint64_t hi64 = vgetq_lane_u64(vreinterpretq_u64_u8(hit), 1);
+                return pos + 8u + (size_t)(__builtin_ctzll(hi64) >> 3);
+            }
+            pos += 16u;
+        }
+    }
+#endif
+    while (pos < len && !mask_test(m, s[pos])) pos++;
+    return pos;
+}
+
+/* Advance pos while s[pos] is in bitmask m[2] (up to limit), 16 bytes at a time on ARM64 NEON. */
+static inline size_t ch_re_skip_mask(const uint64_t m[2], const uint8_t *s, size_t limit, size_t pos) {
+#if defined(__aarch64__)
+    if (limit - pos >= 16u) {
+        uint8_t mb[16];
+        memcpy(mb, m, 16u);
+        uint8x16_t v_mask = vld1q_u8(mb);
+        static const uint8_t bitlut_arr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0};
+        uint8x16_t v_bitlut = vld1q_u8(bitlut_arr);
+        uint8x16_t v_7 = vdupq_n_u8(7u);
+        while (pos + 16u <= limit) {
+            uint8x16_t chunk = vld1q_u8(s + pos);
+            uint8x16_t mbyte = vqtbl1q_u8(v_mask, vshrq_n_u8(chunk, 3));
+            uint8x16_t bit = vqtbl1q_u8(v_bitlut, vandq_u8(chunk, v_7));
+            uint8x16_t miss = vmvnq_u8(vtstq_u8(mbyte, bit));
+            if (vmaxvq_u8(miss) != 0) {
+                uint64_t lo64 = vgetq_lane_u64(vreinterpretq_u64_u8(miss), 0);
+                if (lo64 != 0) return pos + (size_t)(__builtin_ctzll(lo64) >> 3);
+                uint64_t hi64 = vgetq_lane_u64(vreinterpretq_u64_u8(miss), 1);
+                return pos + 8u + (size_t)(__builtin_ctzll(hi64) >> 3);
+            }
+            pos += 16u;
+        }
+    }
+#endif
+    while (pos < limit && mask_test(m, s[pos])) pos++;
+    return pos;
 }
 
 static inline void mask_or(uint64_t dst[2], const uint64_t src[2]) {
@@ -1070,15 +1129,49 @@ static void ast_extract_req_lit(
  * ============================================================================ */
 
 typedef struct {
-    uint64_t accept;
-    uint64_t accept_eof;
+    uint64_t accept[4];
+    uint64_t accept_eof[4];
     uint64_t first_mask[2];
     uint8_t num_states;
     uint8_t anchored_start;
     uint8_t exact_end;
-    uint8_t pad_[5];
+    uint8_t has_non_empty_accept;
+    uint8_t pad_[4];
     uint8_t trans[][128];
 } ChRegexDfa;
+
+static inline int dfa_bit_test(const uint64_t bits[4], uint8_t s) {
+    return (int)((bits[s >> 6] >> (s & 63u)) & 1u);
+}
+
+static inline void dfa_bit_set(uint64_t bits[4], uint8_t s) {
+    bits[s >> 6] |= ((uint64_t)1u << (s & 63u));
+}
+
+typedef struct {
+    uint64_t lo;
+    uint64_t hi;
+} DfaSet;
+
+static inline DfaSet dfa_set_bit(int32_t bit) {
+    DfaSet r = {0, 0};
+    if (bit < 64) r.lo = (uint64_t)1u << (unsigned)bit;
+    else r.hi = (uint64_t)1u << (unsigned)(bit - 64);
+    return r;
+}
+
+static inline int dfa_set_has(DfaSet s, int32_t bit) {
+    if (bit < 64) return (int)((s.lo >> (unsigned)bit) & 1u);
+    return (int)((s.hi >> (unsigned)(bit - 64)) & 1u);
+}
+
+static inline int dfa_set_eq(DfaSet a, DfaSet b) {
+    return a.lo == b.lo && a.hi == b.hi;
+}
+
+static inline int dfa_set_empty(DfaSet s) {
+    return (s.lo | s.hi) == 0;
+}
 
 typedef enum {
     NFA_MATCH = 0,
@@ -1194,7 +1287,7 @@ static int32_t dfa_lower(DfaBuilder *b, const ReParser *p, int32_t id, int32_t n
         return cur;
     }
     case NODE_QUANT: {
-        if (!n->greedy || n->min_rep > 4 || (n->max_rep != CH_RE_INF && n->max_rep > 8)) {
+        if (!n->greedy || n->min_rep > 8 || (n->max_rep != CH_RE_INF && n->max_rep > 16)) {
             b->ok = 0;
             return -1;
         }
@@ -1227,21 +1320,36 @@ static int32_t dfa_lower(DfaBuilder *b, const ReParser *p, int32_t id, int32_t n
     return -1;
 }
 
-static uint64_t dfa_eps_closure(const DfaBuilder *b, uint64_t set, int at_eof) {
-    uint64_t visited = set;
-    uint64_t stack = set;
-    while (stack) {
-        int bit = __builtin_ctzll(stack);
-        stack &= stack - 1u;
+static DfaSet dfa_eps_closure(const DfaBuilder *b, DfaSet set, int at_eof) {
+    DfaSet visited = set;
+    DfaSet stack = set;
+    while (stack.lo | stack.hi) {
+        int bit;
+        if (stack.lo) {
+            bit = __builtin_ctzll(stack.lo);
+            stack.lo &= stack.lo - 1u;
+        } else {
+            bit = 64 + __builtin_ctzll(stack.hi);
+            stack.hi &= stack.hi - 1u;
+        }
         const NfaNode *nd = &b->nodes[bit];
         if (nd->kind == NFA_EPS || (nd->kind == NFA_END_ANCHOR && at_eof)) {
-            uint64_t nb = (uint64_t)1u << (unsigned)nd->out1;
-            if (!(visited & nb)) { visited |= nb; stack |= nb; }
+            DfaSet nb = dfa_set_bit(nd->out1);
+            if (((visited.lo & nb.lo) | (visited.hi & nb.hi)) == 0) {
+                visited.lo |= nb.lo; visited.hi |= nb.hi;
+                stack.lo |= nb.lo; stack.hi |= nb.hi;
+            }
         } else if (nd->kind == NFA_EPS2) {
-            uint64_t nb1 = (uint64_t)1u << (unsigned)nd->out1;
-            uint64_t nb2 = (uint64_t)1u << (unsigned)nd->out2;
-            if (!(visited & nb1)) { visited |= nb1; stack |= nb1; }
-            if (!(visited & nb2)) { visited |= nb2; stack |= nb2; }
+            DfaSet nb1 = dfa_set_bit(nd->out1);
+            if (((visited.lo & nb1.lo) | (visited.hi & nb1.hi)) == 0) {
+                visited.lo |= nb1.lo; visited.hi |= nb1.hi;
+                stack.lo |= nb1.lo; stack.hi |= nb1.hi;
+            }
+            DfaSet nb2 = dfa_set_bit(nd->out2);
+            if (((visited.lo & nb2.lo) | (visited.hi & nb2.hi)) == 0) {
+                visited.lo |= nb2.lo; visited.hi |= nb2.hi;
+                stack.lo |= nb2.lo; stack.hi |= nb2.hi;
+            }
         }
     }
     return visited;
@@ -1257,47 +1365,57 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
     if (!b.ok || start_node < 0) return NULL;
     if (b.has_bol && !ast_starts_with_bol(p, root)) return NULL;
 
-    uint8_t trans_buf[CH_RE_DFA_MAX_STATES][128];
-    uint64_t accept = 0;
-    uint64_t accept_eof = 0;
+    uint8_t (*trans_buf)[128] = (uint8_t (*)[128])malloc((size_t)CH_RE_DFA_MAX_STATES * 128u);
+    if (!trans_buf) return NULL;
+    uint64_t accept[4] = {0, 0, 0, 0};
+    uint64_t accept_eof[4] = {0, 0, 0, 0};
 
-    uint64_t states[CH_RE_DFA_MAX_STATES];
-    uint64_t start_set = dfa_eps_closure(&b, (uint64_t)1u << (unsigned)start_node, 0);
+    DfaSet states[CH_RE_DFA_MAX_STATES];
+    DfaSet start_set = dfa_eps_closure(&b, dfa_set_bit(start_node), 0);
     states[0] = start_set;
-    uint8_t num_states = 1;
+    uint32_t num_states = 1;
 
-    uint64_t match_bit = (uint64_t)1u << (unsigned)match_node;
-
-    for (uint8_t s = 0; s < num_states; s++) {
-        uint64_t cur = states[s];
-        if (cur & match_bit) accept |= ((uint64_t)1u << s);
-        uint64_t eof_cl = dfa_eps_closure(&b, cur, 1);
-        if (eof_cl & match_bit) accept_eof |= ((uint64_t)1u << s);
+    for (uint32_t s = 0; s < num_states; s++) {
+        DfaSet cur = states[s];
+        if (dfa_set_has(cur, match_node)) dfa_bit_set(accept, (uint8_t)s);
+        DfaSet eof_cl = dfa_eps_closure(&b, cur, 1);
+        if (dfa_set_has(eof_cl, match_node)) dfa_bit_set(accept_eof, (uint8_t)s);
 
         for (uint8_t ch = 0; ch < 128; ch++) {
-            uint64_t next_raw = 0;
-            uint64_t tmp = cur;
-            while (tmp) {
-                int bit = __builtin_ctzll(tmp);
-                tmp &= tmp - 1u;
+            DfaSet next_raw = {0, 0};
+            uint64_t tlo = cur.lo;
+            while (tlo) {
+                int bit = __builtin_ctzll(tlo);
+                tlo &= tlo - 1u;
                 if (b.nodes[bit].kind == NFA_MASK && mask_test(b.nodes[bit].mask, ch)) {
-                    next_raw |= (uint64_t)1u << (unsigned)b.nodes[bit].out1;
+                    DfaSet nb = dfa_set_bit(b.nodes[bit].out1);
+                    next_raw.lo |= nb.lo; next_raw.hi |= nb.hi;
                 }
             }
-            if (!next_raw) {
+            uint64_t thi = cur.hi;
+            while (thi) {
+                int bit = 64 + __builtin_ctzll(thi);
+                thi &= thi - 1u;
+                if (b.nodes[bit].kind == NFA_MASK && mask_test(b.nodes[bit].mask, ch)) {
+                    DfaSet nb = dfa_set_bit(b.nodes[bit].out1);
+                    next_raw.lo |= nb.lo; next_raw.hi |= nb.hi;
+                }
+            }
+            if (dfa_set_empty(next_raw)) {
                 trans_buf[s][ch] = CH_RE_DFA_DEAD;
                 continue;
             }
-            uint64_t next_set = dfa_eps_closure(&b, next_raw, 0);
+            DfaSet next_set = dfa_eps_closure(&b, next_raw, 0);
             uint8_t found = CH_RE_DFA_DEAD;
-            for (uint8_t k = 0; k < num_states; k++) {
-                if (states[k] == next_set) { found = k; break; }
+            for (uint32_t k = 0; k < num_states; k++) {
+                if (dfa_set_eq(states[k], next_set)) { found = (uint8_t)k; break; }
             }
             if (found == CH_RE_DFA_DEAD) {
                 if (num_states >= CH_RE_DFA_MAX_STATES) {
+                    free(trans_buf);
                     return NULL;
                 }
-                found = num_states;
+                found = (uint8_t)num_states;
                 states[num_states++] = next_set;
             }
             trans_buf[s][ch] = found;
@@ -1305,11 +1423,16 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
     }
 
     ChRegexDfa *dfa = (ChRegexDfa *)malloc(sizeof(ChRegexDfa) + (size_t)num_states * 128u);
-    if (!dfa) return NULL;
-    dfa->accept = accept;
-    dfa->accept_eof = accept_eof;
-    dfa->num_states = num_states;
+    if (!dfa) {
+        free(trans_buf);
+        return NULL;
+    }
+    memcpy(dfa->accept, accept, sizeof(accept));
+    memcpy(dfa->accept_eof, accept_eof, sizeof(accept_eof));
+    dfa->num_states = (uint8_t)num_states;
     dfa->anchored_start = b.has_bol ? 1u : 0u;
+    int any_accept = ((accept[0] | accept[1] | accept[2] | accept[3]) != 0);
+    dfa->has_non_empty_accept = any_accept ? 1u : 0u;
     memset(dfa->pad_, 0, sizeof(dfa->pad_));
     mask_clear(dfa->first_mask);
     for (uint8_t ch = 0; ch < 128; ch++) {
@@ -1318,24 +1441,25 @@ static ChRegexDfa *dfa_build(const ReParser *p, int32_t root) {
 
     /* exact_end is provably true if there is no alternation (pure greedy chain),
      * OR every accepting state has no non-dead outgoing transitions (prefix-free),
-     * OR acceptance only occurs at EOF (accept == 0). */
+     * OR acceptance only occurs at EOF (any_accept == 0). */
     int prefix_free = 1;
-    for (uint8_t s = 0; s < num_states && prefix_free; s++) {
-        if ((accept >> s) & 1u) {
+    for (uint32_t s = 0; s < num_states && prefix_free; s++) {
+        if (dfa_bit_test(accept, (uint8_t)s)) {
             for (uint8_t ch = 0; ch < 128; ch++) {
                 if (trans_buf[s][ch] != CH_RE_DFA_DEAD) { prefix_free = 0; break; }
             }
         }
     }
-    dfa->exact_end = (!b.has_alt || accept == 0 || prefix_free) ? 1u : 0u;
+    dfa->exact_end = (!b.has_alt || !any_accept || prefix_free) ? 1u : 0u;
     memcpy(dfa->trans, trans_buf, (size_t)num_states * 128u);
+    free(trans_buf);
     return dfa;
 }
 
 /* Run DFA starting at exact offset pos. Returns match end (>= pos) or -1. */
 static inline int32_t dfa_match_at(const ChRegexDfa *dfa, const uint8_t *s, size_t len, size_t pos) {
     uint8_t st = 0;
-    int32_t last_acc = (dfa->accept & 1u) ? (int32_t)pos : -1;
+    int32_t last_acc = dfa_bit_test(dfa->accept, 0) ? (int32_t)pos : -1;
     size_t i = pos;
     while (i < len) {
         uint8_t c = s[i];
@@ -1343,9 +1467,9 @@ static inline int32_t dfa_match_at(const ChRegexDfa *dfa, const uint8_t *s, size
         st = dfa->trans[st][c];
         if (st == CH_RE_DFA_DEAD) return last_acc;
         i++;
-        if ((dfa->accept >> st) & 1u) last_acc = (int32_t)i;
+        if (dfa_bit_test(dfa->accept, st)) last_acc = (int32_t)i;
     }
-    if ((dfa->accept_eof >> st) & 1u) last_acc = (int32_t)len;
+    if (dfa_bit_test(dfa->accept_eof, st)) last_acc = (int32_t)len;
     return last_acc;
 }
 
@@ -1380,8 +1504,8 @@ static int32_t dfa_search(
         }
         return 0;
     }
-    int can_empty_start = ((dfa->accept & 1u) != 0);
-    int can_eof_start = ((dfa->accept_eof & 1u) != 0);
+    int can_empty_start = dfa_bit_test(dfa->accept, 0);
+    int can_eof_start = dfa_bit_test(dfa->accept_eof, 0);
     int single = (!can_empty_start && !can_eof_start) ? mask_single_byte(dfa->first_mask) : -1;
     size_t pos = start_pos;
     while (pos <= len) {
@@ -1391,7 +1515,7 @@ static int32_t dfa_search(
             if (!hit) return 0;
             pos = (size_t)(hit - s);
         } else if (!can_empty_start && !can_eof_start) {
-            while (pos < len && !mask_test(dfa->first_mask, s[pos])) pos++;
+            pos = ch_re_find_mask(dfa->first_mask, s, len, pos);
             if (pos >= len) return 0;
         }
         int32_t end = dfa_match_at(dfa, s, len, pos);
@@ -1930,63 +2054,136 @@ static inline const uint8_t *ch_re_find_lit(
     if (!icase) {
         uint8_t b0 = needle[0];
         if (nlen == 1) return (const uint8_t *)memchr(hay, b0, hay_len);
-        const uint8_t *p = hay;
-        const uint8_t *end = hay + limit + 1;
+        size_t i = 0;
+#if defined(__aarch64__)
+        if (limit + 1u >= 16u) {
+            uint8_t bL = needle[nlen - 1u];
+            uint8x16_t v_first = vdupq_n_u8(b0);
+            uint8x16_t v_last = vdupq_n_u8(bL);
+            size_t last_off = nlen - 1u;
+            while (i + 16u <= limit + 1u) {
+                uint8x16_t c0 = vld1q_u8(hay + i);
+                uint8x16_t cL = vld1q_u8(hay + i + last_off);
+                uint8x16_t eq = vandq_u8(vceqq_u8(c0, v_first), vceqq_u8(cL, v_last));
+                if (vmaxvq_u8(eq) != 0) {
+                    uint64_t lo64 = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 0);
+                    while (lo64 != 0) {
+                        unsigned bit = (unsigned)__builtin_ctzll(lo64);
+                        size_t idx = i + (size_t)(bit >> 3);
+                        if (nlen == 2u || memcmp(hay + idx + 1u, needle + 1u, nlen - 2u) == 0) {
+                            return hay + idx;
+                        }
+                        lo64 &= ~((uint64_t)0xFFu << bit);
+                    }
+                    uint64_t hi64 = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 1);
+                    while (hi64 != 0) {
+                        unsigned bit = (unsigned)__builtin_ctzll(hi64);
+                        size_t idx = i + 8u + (size_t)(bit >> 3);
+                        if (nlen == 2u || memcmp(hay + idx + 1u, needle + 1u, nlen - 2u) == 0) {
+                            return hay + idx;
+                        }
+                        hi64 &= ~((uint64_t)0xFFu << bit);
+                    }
+                }
+                i += 16u;
+            }
+        }
+#endif
+        const uint8_t *p = hay + i;
+        const uint8_t *end = hay + limit + 1u;
         while (p < end) {
             const uint8_t *hit = (const uint8_t *)memchr(p, b0, (size_t)(end - p));
             if (!hit) return NULL;
-            if (memcmp(hit + 1, needle + 1, nlen - 1) == 0) return hit;
-            p = hit + 1;
+            if (memcmp(hit + 1u, needle + 1u, nlen - 1u) == 0) return hit;
+            p = hit + 1u;
         }
         return NULL;
     } else {
         uint8_t lo = needle[0];
         uint8_t hi = (lo >= 'a' && lo <= 'z') ? (uint8_t)(lo - 32) : lo;
+        size_t i = 0;
+#if defined(__aarch64__)
+        if (nlen >= 2u && limit + 1u >= 16u) {
+            uint8_t loL = needle[nlen - 1u];
+            int first_alpha = (lo >= 'a' && lo <= 'z');
+            int last_alpha = (loL >= 'a' && loL <= 'z');
+            uint8x16_t v_mask20 = vdupq_n_u8(0x20u);
+            uint8x16_t v_first = vdupq_n_u8(lo);
+            uint8x16_t v_last = vdupq_n_u8(loL);
+            size_t last_off = nlen - 1u;
+            while (i + 16u <= limit + 1u) {
+                uint8x16_t c0 = vld1q_u8(hay + i);
+                uint8x16_t cL = vld1q_u8(hay + i + last_off);
+                uint8x16_t eq0 = vceqq_u8(first_alpha ? vorrq_u8(c0, v_mask20) : c0, v_first);
+                uint8x16_t eqL = vceqq_u8(last_alpha ? vorrq_u8(cL, v_mask20) : cL, v_last);
+                uint8x16_t eq = vandq_u8(eq0, eqL);
+                if (vmaxvq_u8(eq) != 0) {
+                    uint64_t lo64 = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 0);
+                    while (lo64 != 0) {
+                        unsigned bit = (unsigned)__builtin_ctzll(lo64);
+                        size_t idx = i + (size_t)(bit >> 3);
+                        if (nlen == 2u || ch_re_memeq_icase(hay + idx + 1u, needle + 1u, nlen - 2u)) {
+                            return hay + idx;
+                        }
+                        lo64 &= ~((uint64_t)0xFFu << bit);
+                    }
+                    uint64_t hi64 = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 1);
+                    while (hi64 != 0) {
+                        unsigned bit = (unsigned)__builtin_ctzll(hi64);
+                        size_t idx = i + 8u + (size_t)(bit >> 3);
+                        if (nlen == 2u || ch_re_memeq_icase(hay + idx + 1u, needle + 1u, nlen - 2u)) {
+                            return hay + idx;
+                        }
+                        hi64 &= ~((uint64_t)0xFFu << bit);
+                    }
+                }
+                i += 16u;
+            }
+        } else if (lo != hi && limit + 1u >= 16u) {
+            uint8x16_t v_mask20 = vdupq_n_u8(0x20u);
+            uint8x16_t v_lo = vdupq_n_u8(lo);
+            while (i + 16u <= limit + 1u) {
+                uint8x16_t chunk = vld1q_u8(hay + i);
+                uint8x16_t eq = vceqq_u8(vorrq_u8(chunk, v_mask20), v_lo);
+                if (vmaxvq_u8(eq) != 0) {
+                    uint64_t lo64 = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 0);
+                    while (lo64 != 0) {
+                        unsigned bit = (unsigned)__builtin_ctzll(lo64);
+                        size_t idx = i + (size_t)(bit >> 3);
+                        if (nlen == 1u || ch_re_memeq_icase(hay + idx + 1u, needle + 1u, nlen - 1u)) {
+                            return hay + idx;
+                        }
+                        lo64 &= ~((uint64_t)0xFFu << bit);
+                    }
+                    uint64_t hi64 = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 1);
+                    while (hi64 != 0) {
+                        unsigned bit = (unsigned)__builtin_ctzll(hi64);
+                        size_t idx = i + 8u + (size_t)(bit >> 3);
+                        if (nlen == 1u || ch_re_memeq_icase(hay + idx + 1u, needle + 1u, nlen - 1u)) {
+                            return hay + idx;
+                        }
+                        hi64 &= ~((uint64_t)0xFFu << bit);
+                    }
+                }
+                i += 16u;
+            }
+        }
+#endif
         if (lo == hi) {
-            if (nlen == 1) return (const uint8_t *)memchr(hay, lo, hay_len);
-            const uint8_t *p = hay;
-            const uint8_t *end = hay + limit + 1;
+            if (nlen == 1u) return (const uint8_t *)memchr(hay + i, lo, hay_len - i);
+            const uint8_t *p = hay + i;
+            const uint8_t *end = hay + limit + 1u;
             while (p < end) {
                 const uint8_t *hit = (const uint8_t *)memchr(p, lo, (size_t)(end - p));
                 if (!hit) return NULL;
-                if (ch_re_memeq_icase(hit + 1, needle + 1, nlen - 1)) return hit;
-                p = hit + 1;
+                if (ch_re_memeq_icase(hit + 1u, needle + 1u, nlen - 1u)) return hit;
+                p = hit + 1u;
             }
             return NULL;
         }
-        size_t i = 0;
-#if defined(__aarch64__)
-        uint8x16_t v_mask20 = vdupq_n_u8(0x20u);
-        uint8x16_t v_lo = vdupq_n_u8(lo);
-        while (i + 16 <= limit + 1) {
-            uint8x16_t chunk = vld1q_u8(hay + i);
-            uint8x16_t eq = vceqq_u8(vorrq_u8(chunk, v_mask20), v_lo);
-            if (vmaxvq_u8(eq) != 0) {
-                uint64_t lo64 = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 0);
-                uint64_t hi64 = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 1);
-                while (lo64 != 0) {
-                    unsigned bit = (unsigned)__builtin_ctzll(lo64);
-                    size_t idx = i + (size_t)(bit >> 3);
-                    if (nlen == 1 || ch_re_memeq_icase(hay + idx + 1, needle + 1, nlen - 1)) {
-                        return hay + idx;
-                    }
-                    lo64 &= ~((uint64_t)0xFFu << bit);
-                }
-                while (hi64 != 0) {
-                    unsigned bit = (unsigned)__builtin_ctzll(hi64);
-                    size_t idx = i + 8u + (size_t)(bit >> 3);
-                    if (nlen == 1 || ch_re_memeq_icase(hay + idx + 1, needle + 1, nlen - 1)) {
-                        return hay + idx;
-                    }
-                    hi64 &= ~((uint64_t)0xFFu << bit);
-                }
-            }
-            i += 16;
-        }
-#endif
         for (; i <= limit; i++) {
             uint8_t c = hay[i];
-            if ((c == lo || c == hi) && (nlen == 1 || ch_re_memeq_icase(hay + i + 1, needle + 1, nlen - 1))) {
+            if ((c == lo || c == hi) && (nlen == 1u || ch_re_memeq_icase(hay + i + 1u, needle + 1u, nlen - 1u))) {
                 return hay + i;
             }
         }
@@ -2089,10 +2286,9 @@ static int32_t ch_re_exec_fast_tier0(
         uint32_t minr = re->fast_class_min;
         uint32_t maxr = re->fast_class_max;
         if (sticky) {
-            size_t p = start_pos;
-            uint32_t cnt = 0;
-            while (p < len && cnt < maxr && mask_test(m, s[p])) { p++; cnt++; }
-            if (cnt >= minr) {
+            size_t lim = (maxr == CH_RE_INF || (size_t)maxr > len - start_pos) ? len : (start_pos + (size_t)maxr);
+            size_t p = ch_re_skip_mask(m, s, lim, start_pos);
+            if ((uint32_t)(p - start_pos) >= minr) {
                 *out_start = (int32_t)start_pos;
                 *out_end = (int32_t)p;
                 return 1;
@@ -2101,11 +2297,11 @@ static int32_t ch_re_exec_fast_tier0(
         }
         size_t pos = start_pos;
         while (pos < len) {
-            if (!mask_test(m, s[pos])) { pos++; continue; }
-            size_t p = pos + 1;
-            uint32_t cnt = 1;
-            while (p < len && cnt < maxr && mask_test(m, s[p])) { p++; cnt++; }
-            if (cnt >= minr) {
+            pos = ch_re_find_mask(m, s, len, pos);
+            if (pos >= len) return 0;
+            size_t lim = (maxr == CH_RE_INF || (size_t)maxr > len - pos) ? len : (pos + (size_t)maxr);
+            size_t p = ch_re_skip_mask(m, s, lim, pos + 1u);
+            if ((uint32_t)(p - pos) >= minr) {
                 *out_start = (int32_t)pos;
                 *out_end = (int32_t)p;
                 return 1;
@@ -2427,7 +2623,7 @@ static int32_t vm_run(
             uint32_t minr = ins.b, maxr = ins.c;
             uint32_t start = pos;
             uint32_t lim = (maxr == CH_RE_INF || maxr > ulen - pos) ? ulen : (pos + maxr);
-            while (pos < lim && mask_test(m, s[pos])) pos++;
+            pos = (uint32_t)ch_re_skip_mask(m, s, (size_t)lim, (size_t)pos);
             if (pos - start < minr) goto backtrack;
             if (pos > start + minr) {
                 ChReBt e;
@@ -2746,19 +2942,34 @@ int32_t ch_re_exec_ascii(
         return r;
     }
 
-    /* Tier 1 DFA fast path (exact end & no inner capture groups) */
-    if (re->dfa && re->dfa->exact_end && re->num_captures == 1) {
-        int32_t ms = 0, me = 0;
-        int32_t r = dfa_search(re->dfa, input, input_len, start_pos, sticky, &ms, &me);
-        if (r == 1 && out_caps && out_caps_len >= 2) {
-            out_caps[0] = ms;
-            out_caps[1] = me;
+    /* Tier 1 DFA fast path:
+     *   - exact_end && num_captures == 1: pure O(N) DFA match directly.
+     *   - otherwise (captures > 1 or alternation with overlapping prefixes): use DFA to find
+     *     the exact leftmost match start in O(N), then run Tier 2 VM once at that exact start! */
+    size_t dfa_exact_start = 0;
+    int has_dfa_start = 0;
+    if (re->dfa) {
+        if (re->dfa->exact_end && re->num_captures == 1) {
+            int32_t ms = 0, me = 0;
+            int32_t r = dfa_search(re->dfa, input, input_len, start_pos, sticky, &ms, &me);
+            if (r == 1 && out_caps && out_caps_len >= 2) {
+                out_caps[0] = ms;
+                out_caps[1] = me;
+            }
+            return r;
+        } else if (!sticky) {
+            int32_t ms = 0;
+            int32_t r = dfa_search(re->dfa, input, input_len, start_pos, 0, &ms, NULL);
+            if (r == 0) return 0;
+            if (r == 1) {
+                dfa_exact_start = (size_t)ms;
+                has_dfa_start = 1;
+            }
         }
-        return r;
     }
 
     /* Quick pre-check: required literal must exist somewhere in remaining slice */
-    if (re->req_lit_len >= 2 && !re->req_is_prefix && !sticky) {
+    if (!has_dfa_start && re->req_lit_len >= 2 && !re->req_is_prefix && !sticky) {
         if (!ch_re_find_lit(input + start_pos, input_len - start_pos, re->req_lit, re->req_lit_len, re->req_lit_icase)) {
             return 0;
         }
@@ -2769,7 +2980,10 @@ int32_t ch_re_exec_ascii(
     vm_init(&vm, re->num_captures, max_steps);
     int32_t result = 0;
 
-    if (re->anchored_start) {
+    if (has_dfa_start) {
+        for (int32_t k = 0; k < re->num_captures * 2; k++) vm.caps[k] = -1;
+        result = vm_run(re, &vm, input, input_len, 0, (uint32_t)dfa_exact_start, 0);
+    } else if (re->anchored_start) {
         if (start_pos == 0) {
             result = vm_run(re, &vm, input, input_len, 0, 0, 0);
         }
@@ -2814,7 +3028,7 @@ int32_t ch_re_exec_ascii(
                 if (!hit) break;
                 pos = (size_t)(hit - input);
             } else if (re->has_first_mask) {
-                while (pos < input_len && !mask_test(re->first_mask, input[pos])) pos++;
+                pos = ch_re_find_mask(re->first_mask, input, input_len, pos);
                 if (pos >= input_len) break;
             }
 

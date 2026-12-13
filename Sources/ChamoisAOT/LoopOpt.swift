@@ -159,7 +159,7 @@ enum LoopOpt {
         var pcToIdx: [Int: Int] = [:]
         for (i, inst) in insts.enumerated() { pcToIdx[inst.pc] = i }
 
-        let readOnlyLeaves = inlineLeaves.filter { !$0.allocates }
+        let readOnlyLeaves = inlineLeaves.filter { !$0.allocates && !$0.mutatesExisting }
         let unboxedList = unboxedSpecs.keys.sorted().compactMap { unboxedSpecs[$0] }
         let regTAHints = TypedArrayLoopOpt.collectTypedArrayHints(insts: insts, paramTypeHints: paramTypeHints)
 

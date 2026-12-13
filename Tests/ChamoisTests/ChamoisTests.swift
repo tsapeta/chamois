@@ -12836,4 +12836,279 @@ struct ChamoisTests {
         let finalVal = try #require(((finalResp["result"] as? [String: Any])?["result"] as? [String: Any])?["value"] as? Int)
         #expect(finalVal == 40_000)
     }
+
+    @Test("Untyped JS array loop versioning (PACKED_DOUBLE & PACKED_SV int64) and automatic PACKED_DOUBLE promotion under UBSan + gcStress")
+    func arrayLoopVersioningAndPackedDoublePromotion() throws {
+        let script = #"""
+            var out = [];
+
+            // 1. Automatic PACKED_SV -> PACKED_DOUBLE promotion on new Array(n) filled with 0 then floats,
+            //    plus boxed closure upvalues (`width`, `rowSize`) in a stencil loop.
+            function runStencil(w, h) {
+                var width = w;
+                var height = h;
+                var rowSize = width + 2;
+                var size = rowSize * (height + 2);
+                var x = new Array(size);
+                var x0 = new Array(size);
+                for (var k = 0; k < size; k++) { x[k] = 0; x0[k] = 0; }
+                x0[1 + rowSize] = 10.5;
+                x0[2 + 2 * rowSize] = -3.25;
+                function relax(a, c) {
+                    var invC = 1 / c;
+                    for (var j = 1; j <= height; j++) {
+                        var lastRow = (j - 1) * rowSize;
+                        var currentRow = j * rowSize;
+                        var nextRow = (j + 1) * rowSize;
+                        var lastX = x[currentRow];
+                        ++currentRow;
+                        for (var i = 1; i <= width; i++) {
+                            lastX = x[currentRow] = (x0[currentRow] + a * (lastX + x[++currentRow] + x[++lastRow] + x[++nextRow])) * invC;
+                        }
+                    }
+                }
+                relax(1, 4);
+                relax(1, 4);
+                var sum = 0;
+                for (var k = 0; k < size; k++) sum += x[k];
+                return Math.round(sum * 10000);
+            }
+            out.push(runStencil(8, 8));
+
+            // 2. PACKED_SV int64 bitwise multiply-accumulate (am3 pattern), including aliased arrays (a === w)
+            function am3(src, i, x, dst, j, c, n) {
+                var xl = x & 0x3fff, xh = x >> 14;
+                while (--n >= 0) {
+                    var l = src[i] & 0x3fff;
+                    var h = src[i++] >> 14;
+                    var m = xh * l + h * xl;
+                    l = xl * l + ((m & 0x3fff) << 14) + dst[j] + c;
+                    c = (l >> 28) + (m >> 14) + xh * h;
+                    dst[j++] = l & 0xfffffff;
+                }
+                return c;
+            }
+            var a1 = new Array();
+            var w1 = new Array();
+            for (var k = 0; k < 16; k++) { a1[k] = (k * 1234567 + 17) & 0xfffffff; w1[k] = (k * 99991) & 0xfffffff; }
+            var c1 = am3(a1, 0, 0x7654321, w1, 0, 5, 16);
+            // Aliased: src === dst
+            var c2 = am3(w1, 0, 0x1234567, w1, 0, 3, 16);
+            out.push(c1, c2, w1[0], w1[7], w1[15]);
+
+            // 3. Mid-loop bailout: out-of-bounds growth, hole write, non-SMI write, boxed double read
+            function copyWrite(src, dst, n) {
+                var s = 0;
+                for (var i = 0; i < n; i++) {
+                    dst[i] = src[i] + 1;
+                    s += dst[i];
+                }
+                return s;
+            }
+            var sArr = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+            var dSmall = [0, 0, 0];
+            out.push(copyWrite(sArr, dSmall, 10), dSmall.length, dSmall[9]);
+            var dHoley = new Array(10);
+            for (var k = 0; k < 10; k++) if (k !== 5) dHoley[k] = 0;
+            out.push(copyWrite(sArr, dHoley, 10), dHoley[5]);
+            // Non-SMI value in PACKED_SV write (triggers bailout from int64 SMI store)
+            var dBig = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            var sBig = [1, 2, 3, 4, 300000000, 6, 7, 8, 9, 10];
+            out.push(copyWrite(sBig, dBig, 10), dBig[4]);
+
+            // 4. int64 overflow (> 2^52) and negative-zero product (-0.0) exact bailout
+            function mulLoop(arr, mult, n) {
+                var acc = 0;
+                for (var i = 0; i < n; i++) {
+                    var p = arr[i] * mult;
+                    acc = p;
+                }
+                return Object.is(acc, -0) ? "neg0" : String(acc);
+            }
+            var nz = [1, 2, 3, 0];
+            out.push(mulLoop(nz, -5, 4));
+            var bigArr = [10000000, 20000000, 100000000];
+            out.push(mulLoop(bigArr, 100000000, 3));
+
+            // 5. -0.0 preservation & downgrade non-oscillation on promoted PACKED_DOUBLE array
+            var pArr = new Array(12);
+            for (var k = 0; k < 12; k++) pArr[k] = 0;
+            pArr[3] = -0.0;
+            pArr[4] = 2.5;
+            out.push(Object.is(pArr[3], -0), pArr[4]);
+            pArr[5] = "mix";
+            pArr[6] = 3.25;
+            out.push(pArr[5], pArr[6], Object.is(pArr[3], -0));
+
+            // 6. Push promotion from empty []
+            var pushed = [];
+            for (var k = 0; k < 16; k++) pushed.push(k + 0.25);
+            out.push(pushed.length, pushed[0], pushed[15]);
+
+            // 7. TDZ boxed upvalue inside 0-iteration loop must NOT throw
+            function tdzZeroIter() {
+                var arr = [1, 2, 3, 4];
+                function inner(n) {
+                    var sum = 0;
+                    for (var i = 0; i < n; i++) {
+                        sum += arr[i] + later;
+                    }
+                    return sum;
+                }
+                var r0 = inner(0);
+                var threw = false;
+                try { inner(2); } catch (e) { threw = (e instanceof ReferenceError); }
+                let later = 10;
+                var r2 = inner(4);
+                return r0 + ":" + threw + ":" + r2;
+            }
+            out.push(tdzZeroIter());
+
+            out.join("|")
+            """#
+
+        // Verify ArrayLoopOpt actually emitted versioned loops in the AOT C module
+        let bc = try JSCompiler.compile(script, moduleName: "array_loop_opt")
+        let cSrc = try AOTEmitter.emitCModule(bc)
+        #expect(cSrc.contains("Untyped JS ArrayLoopOpt"))
+
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script, moduleName: "array_loop_opt_interp")
+        let interpStr = try #require(interpVm.readString(interpVal))
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "array_loop_opt_ubsan", ubsan: true)
+        _ = aotLib
+        let aotStr = try #require(aotVm.readString(aotVal))
+        #expect(aotStr == interpStr)
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "array_loop_opt_stress", ubsan: true)
+        _ = stressLib
+        let stressStr = try #require(stressVm.readString(stressVal))
+        #expect(stressStr == interpStr)
+    }
+
+    @Test("AOT terminal-SET_PROP mutating leaves, inline constructor leaves, and overflow prototype PICs under UBSan + gcStress")
+    func aotInlineMutatingLeavesAndConstructors() throws {
+        let script = #"""
+            var out = [];
+
+            // 1. Small constructor leaf (including optional args, if/else, float fields, and explicit object return)
+            function Pair(car, cdr) {
+                this.car = car;
+                this.cdr = cdr;
+            }
+            function Vec3(x, y, z) {
+                this.x = x ? x : 0.0;
+                this.y = y ? y : 0.0;
+                this.z = z ? z : 0.0;
+            }
+            // Add > 10 methods so prototype methods spill into CH_PIC_PROTO_OVERFLOW
+            Vec3.prototype.m0 = function() { return 0; };
+            Vec3.prototype.m1 = function() { return 1; };
+            Vec3.prototype.m2 = function() { return 2; };
+            Vec3.prototype.m3 = function() { return 3; };
+            Vec3.prototype.m4 = function() { return 4; };
+            Vec3.prototype.m5 = function() { return 5; };
+            Vec3.prototype.m6 = function() { return 6; };
+            Vec3.prototype.m7 = function() { return 7; };
+            Vec3.prototype.m8 = function() { return 8; };
+            Vec3.prototype.dot = function(w) { return this.x * w.x + this.y * w.y + this.z * w.z; };
+            Vec3.prototype.setFlag = function(v) { this.flag = v; };
+
+            function BoxReturn(v) {
+                this.inner = v;
+                if (v < 0) return { override: -v };
+            }
+
+            // 2. Terminal-SET_PROP mutating leaves (state bitmasks + conditional setter)
+            function Task(state) {
+                this.state = state;
+            }
+            Task.prototype.markHeld = function() { this.state = this.state | 4; };
+            Task.prototype.markNotHeld = function() { this.state = this.state & ~4; };
+            Task.prototype.isHeld = function() { return (this.state & 4) !== 0; };
+            Task.prototype.setMode = function(hi) { if (hi) this.state = 99; else this.state = 11; };
+
+            // 3. Polymorphic 3-way leaf method (`check`) with same arity
+            function A(v) { this.v = v; }
+            A.prototype.check = function() { return this.v > 0; };
+            function B(v) { this.v = v; }
+            B.prototype.check = function() { return this.v === 2; };
+            function C(v) { this.v = v; }
+            C.prototype.check = function() { return this.v < 0; };
+
+            var head = null;
+            for (var i = 0; i < 40; i++) {
+                head = new Pair(i, head);
+            }
+            var pSum = 0;
+            for (var cur = head; cur !== null; cur = cur.cdr) pSum += cur.car;
+            out.push(pSum, (new Pair(7)).cdr === undefined);
+
+            var v1 = new Vec3(1.25, -2.5, 3.75);
+            var v2 = new Vec3(0.5, 4.0, -1.5);
+            var dotSum = 0;
+            for (var i = 0; i < 20; i++) dotSum += v1.dot(v2);
+            v1.setFlag(42);
+            out.push(Math.round(dotSum * 1000), v1.flag);
+
+            var bPos = new BoxReturn(5);
+            var bNeg = new BoxReturn(-9);
+            out.push(bPos.inner, bNeg.override, bNeg.inner === undefined);
+
+            var t = new Task(1);
+            for (var i = 0; i < 10; i++) {
+                t.markHeld();
+                if (!t.isHeld()) throw new Error("expected held");
+                t.markNotHeld();
+                if (t.isHeld()) throw new Error("expected not held");
+            }
+            t.setMode(true);
+            var m1 = t.state;
+            t.setMode(false);
+            out.push(m1, t.state);
+
+            // Bailout on frozen object (non-strict ignores write, strict throws)
+            var frozen = Object.freeze(new Task(7));
+            frozen.markHeld();
+            out.push(frozen.state);
+
+            // Polymorphic 3-way leaf check
+            var items = [new A(1), new B(2), new C(-1), new A(-1), new B(1), new C(1)];
+            var trues = 0;
+            for (var r = 0; r < 10; r++) {
+                for (var k = 0; k < items.length; k++) {
+                    if (items[k].check()) trues++;
+                }
+            }
+            out.push(trues);
+
+            out.join("|")
+            """#
+
+        let bc = try JSCompiler.compile(script, moduleName: "aot_inl_ctor_mut")
+        let cSrc = try AOTEmitter.emitCModule(bc)
+        #expect(cSrc.contains("_inlctor_"))
+        #expect(cSrc.contains("_inl_"))
+
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script, moduleName: "aot_inl_ctor_mut_interp")
+        let interpStr = try #require(interpVm.readString(interpVal))
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "aot_inl_ctor_mut_ubsan", ubsan: true)
+        _ = aotLib
+        let aotStr = try #require(aotVm.readString(aotVal))
+        #expect(aotStr == interpStr)
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "aot_inl_ctor_mut_stress", ubsan: true)
+        _ = stressLib
+        let stressStr = try #require(stressVm.readString(stressVal))
+        #expect(stressStr == interpStr)
+    }
 }

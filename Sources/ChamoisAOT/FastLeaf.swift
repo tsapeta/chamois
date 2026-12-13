@@ -40,6 +40,9 @@ struct InlineLeafSpec {
     let numRegs: Int
     let insts: [DecodedInst]
     let allocates: Bool
+    /// True if this leaf performs a single terminal `SET_PROP` on an existing object (`this` or arg)
+    /// after which all remaining reachable instructions are strictly infallible (`NOP`/`LOAD_*`/`MOVE`/`JMP`/`RET`).
+    let mutatesExisting: Bool
     /// Sunk 2-property object returns eligible for allocation-free return unpacking.
     let sunkReturns: [SunkObjReturn]
     /// Parameter indices (`0..<numParams`) that may be read on paths reaching a truthy sunk return.
@@ -47,6 +50,16 @@ struct InlineLeafSpec {
     /// True if every allocation in the function belongs exclusively to a sunk/cold object return
     /// so `_inlsunk_<fnId>` is 100% allocation-free and side-effect-free.
     let supportsSunkFastPath: Bool
+}
+
+/// Small constructor function whose only mutations are `SET_PROP` on freshly-allocated `this`
+/// (or freshly-allocated local objects), enabling zero-frame, zero-spill `always_inline`
+/// construction with watermark nursery rollback on any guard miss.
+struct InlineCtorLeafSpec {
+    let fnId: Int
+    let numParams: Int
+    let numRegs: Int
+    let insts: [DecodedInst]
 }
 
 /// Speculative zero-wrapper, nursery-rollback C helper for dynamic object-mapping / schema-validator
@@ -501,7 +514,9 @@ enum FastLeaf {
         guard !insts.isEmpty && insts.count <= 48 else { return nil }
 
         var jumpTargets: Set<Int> = []
-        for ins in insts {
+        var pcToIdx: [Int: Int] = [:]
+        for (idx, ins) in insts.enumerated() {
+            pcToIdx[ins.pc] = idx
             if ins.op == UInt32(CH_OP_JMP.rawValue) ||
                ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
                ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) {
@@ -510,10 +525,37 @@ enum FastLeaf {
             }
         }
 
+        // Helper: verify every instruction reachable from `startIdx` is strictly infallible and side-effect-free
+        // so a terminal `SET_PROP` on an existing object commits atomically with zero rollback needed.
+        func tailIsStrictlyInfallible(from startIdx: Int) -> Bool {
+            var visited = Set<Int>()
+            var stack = [startIdx]
+            while let cur = stack.popLast() {
+                if cur >= insts.count { continue }
+                if !visited.insert(cur).inserted { continue }
+                let ci = insts[cur]
+                switch ci.op {
+                case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
+                     UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue),
+                     UInt32(CH_OP_MOVE.rawValue):
+                    stack.append(cur + 1)
+                case UInt32(CH_OP_JMP.rawValue):
+                    guard let tIdx = pcToIdx[ci.pc + ci.len + ci.sbx] else { return false }
+                    stack.append(tIdx)
+                case UInt32(CH_OP_RET.rawValue):
+                    break
+                default:
+                    return false
+                }
+            }
+            return true
+        }
+
         var allocates = false
+        var mutatesExisting = false
         var freshObjRegs: Set<Int> = []
 
-        for ins in insts {
+        for (idx, ins) in insts.enumerated() {
             if jumpTargets.contains(ins.pc) {
                 freshObjRegs.removeAll()
             }
@@ -524,12 +566,19 @@ enum FastLeaf {
             case UInt32(CH_OP_MOVE.rawValue):
                 if freshObjRegs.contains(ins.b) { freshObjRegs.insert(ins.a) } else { freshObjRegs.remove(ins.a) }
             case UInt32(CH_OP_NEW_OBJECT.rawValue):
+                guard !mutatesExisting else { return nil }
                 allocates = true
                 freshObjRegs.insert(ins.a)
             case UInt32(CH_OP_SET_PROP.rawValue):
-                // Only allow mutating freshly-allocated local objects so nursery rollback is 100% side-effect-free!
-                guard freshObjRegs.contains(ins.a) else { return nil }
-                allocates = true
+                if freshObjRegs.contains(ins.a) {
+                    guard !mutatesExisting else { return nil }
+                    allocates = true
+                } else {
+                    // Allow a single terminal `SET_PROP` on an existing object (`this` / param)
+                    // when no prior allocation happened and the remainder to `RET` is strictly infallible.
+                    guard !allocates, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
+                    mutatesExisting = true
+                }
             case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
                  UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
                  UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_TYPEOF.rawValue),
@@ -689,9 +738,97 @@ enum FastLeaf {
             numRegs: Int(fn.numRegs),
             insts: insts,
             allocates: allocates,
+            mutatesExisting: mutatesExisting,
             sunkReturns: sunkReturns,
             sunkUsedParams: sunkUsedParams,
-            supportsSunkFastPath: allAllocsCovered
+            supportsSunkFastPath: !mutatesExisting && allAllocsCovered
+        )
+    }
+
+    static func analyzeConstructorLeaf(fn: FunctionBytecode, fnId: Int) -> InlineCtorLeafSpec? {
+        guard !fn.isDerivedConstructor, !fn.hasNonSimpleParams, fn.generatorKind == 0 else { return nil }
+        guard fn.numParams <= 6 && fn.numRegs <= 20 else { return nil }
+        let insts = decodeInstructions(fn.code)
+        guard !insts.isEmpty && insts.count <= 24 else { return nil }
+
+        var jumpTargets: Set<Int> = []
+        var writeCount: [Int: Int] = [:]
+        var loadThisRegs: Set<Int> = []
+        for ins in insts {
+            if ins.op == UInt32(CH_OP_JMP.rawValue) ||
+               ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+               ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) {
+                guard ins.sbx >= 0 else { return nil }
+                jumpTargets.insert(ins.pc + ins.len + ins.sbx)
+            }
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_RET.rawValue),
+                 UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue),
+                 UInt32(CH_OP_JMP_TRUE.rawValue), UInt32(CH_OP_SET_PROP.rawValue):
+                break
+            case UInt32(CH_OP_LOAD_THIS.rawValue):
+                writeCount[ins.a, default: 0] += 1
+                if ins.b == 0 || ins.b == 1 { loadThisRegs.insert(ins.a) }
+            default:
+                writeCount[ins.a, default: 0] += 1
+            }
+        }
+        // Any register assigned solely by `LOAD_THIS` (compiler cached `this`) stays fresh across jumps.
+        let persistentThisRegs = loadThisRegs.filter { writeCount[$0] == 1 }
+
+        var freshObjRegs: Set<Int> = []
+        var sawSetProp = false
+        for ins in insts {
+            if jumpTargets.contains(ins.pc) {
+                freshObjRegs = freshObjRegs.intersection(persistentThisRegs)
+            }
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_RET.rawValue),
+                 UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                break
+            case UInt32(CH_OP_LOAD_THIS.rawValue):
+                if ins.b == 0 || ins.b == 1 {
+                    freshObjRegs.insert(ins.a)
+                } else {
+                    freshObjRegs.remove(ins.a)
+                }
+            case UInt32(CH_OP_MOVE.rawValue):
+                if freshObjRegs.contains(ins.b) { freshObjRegs.insert(ins.a) } else { freshObjRegs.remove(ins.a) }
+            case UInt32(CH_OP_NEW_OBJECT.rawValue):
+                freshObjRegs.insert(ins.a)
+            case UInt32(CH_OP_SET_PROP.rawValue):
+                guard freshObjRegs.contains(ins.a) else { return nil }
+                sawSetProp = true
+            case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
+                 UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
+                 UInt32(CH_OP_TYPEOF.rawValue),
+                 UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+                 UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
+                 UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_NEG.rawValue),
+                 UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
+                 UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
+                 UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue),
+                 UInt32(CH_OP_USHR.rawValue), UInt32(CH_OP_LT.rawValue),
+                 UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue),
+                 UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
+                 UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue),
+                 UInt32(CH_OP_STRICT_NEQ.rawValue), UInt32(CH_OP_GET_PROP.rawValue),
+                 UInt32(CH_OP_GET_ELEM.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue),
+                 UInt32(CH_OP_INSTANCEOF.rawValue),
+                 UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
+                 UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_INC_REG.rawValue),
+                 UInt32(CH_OP_DEC_REG.rawValue), UInt32(CH_OP_BIT_NOT.rawValue):
+                freshObjRegs.remove(ins.a)
+            default:
+                return nil
+            }
+        }
+        guard sawSetProp else { return nil }
+        return InlineCtorLeafSpec(
+            fnId: fnId,
+            numParams: Int(fn.numParams),
+            numRegs: Int(fn.numRegs),
+            insts: insts
         )
     }
 
@@ -742,9 +879,13 @@ enum FastLeaf {
         for p in 0..<spec.numParams { params += ", uint64_t a\(p)" }
         params += ", uint64_t *outRet"
         let bail = spec.allocates ? "{ vm->nurseryPtr = _savedNursery; return 0; }" : "return 0;"
-        out += "static __attribute__((always_inline)) inline int \(prefix)_inl_\(spec.fnId)(\(params)) {\n"
+        let inlineAttr = spec.insts.count <= 14 ? "static __attribute__((always_inline)) inline" : "static inline"
+        out += "\(inlineAttr) int \(prefix)_inl_\(spec.fnId)(\(params)) {\n"
         out += "    const ChPic4 *ics = fm->ics;\n"
         out += "    const double *consts = fm->consts;\n"
+        if spec.mutatesExisting {
+            out += "    if (__builtin_expect(vm->gcStress != 0, 0)) return 0;\n"
+        }
         if spec.allocates {
             out += "    uint32_t _savedNursery = vm->nurseryPtr;\n"
         }
@@ -970,7 +1111,7 @@ enum FastLeaf {
                 out += "      r\(a) = _io ? CH_ETAG_TRUE : CH_ETAG_FALSE; }\n"
             case UInt32(CH_OP_SET_PROP.rawValue):
                 out += "    { uint32_t _ac = 0;\n"
-                out += "      if (__builtin_expect(ch_pic_set_prop_fast(vm, vm->picEpoch, r\(a), r\(b), &ics[\(ins.extIC)], &_ac) != 1, 0)) \(bail) }\n"
+                out += "      if (__builtin_expect(ch_aot_set_prop(vm, vm->picEpoch, r\(a), r\(b), &ics[\(ins.extIC)], &_ac) != 1, 0)) \(bail) }\n"
             case UInt32(CH_OP_GET_UPVAL.rawValue):
                 if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
                     out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_aot_unpack_sv(cage, _sv); }\n"
@@ -1005,6 +1146,197 @@ enum FastLeaf {
             idx += 1
         }
         out += "    *outRet = CH_ETAG_UNDEFINED; return 1;\n"
+        out += "}\n\n"
+    }
+
+    static func emitConstructorLeafHelper(_ spec: InlineCtorLeafSpec, strings: [String], prefix: String, into out: inout String) {
+        var params = "ChVmState * __restrict vm, uint8_t * __restrict cage, const ChFuncMeta * __restrict fm, uint32_t clOff, uint32_t protoOff"
+        for p in 0..<spec.numParams { params += ", uint64_t a\(p)" }
+        params += ", uint64_t *outRet"
+        let bail = "{ vm->nurseryPtr = _savedNursery; return 0; }"
+        let inlineAttr = spec.insts.count <= 12 ? "static __attribute__((always_inline)) inline" : "static inline"
+        out += "\(inlineAttr) int \(prefix)_inlctor_\(spec.fnId)(\(params)) {\n"
+        out += "    if (__builtin_expect(vm->gcStress != 0, 0)) return 0;\n"
+        out += "    uint32_t _savedNursery = vm->nurseryPtr;\n"
+        out += "    uint32_t _cap = ch_ctor_inline_cap(fm);\n"
+        out += "    uint32_t _objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)_cap * 4u + 7u) & ~7u);\n"
+        out += "    if (__builtin_expect(_savedNursery + _objSize > vm->nurseryEnd, 0)) return 0;\n"
+        out += "    vm->nurseryPtr = _savedNursery + _objSize;\n"
+        out += "    ChObjectCell _oc = { { CH_CELL_OBJECT, 0, (uint16_t)_cap, 0 }, 0, protoOff };\n"
+        out += "    memcpy(cage + _savedNursery, &_oc, sizeof(_oc));\n"
+        out += "    ch_fill_undefined_slots(cage + _savedNursery + sizeof(ChObjectCell), _cap);\n"
+        out += "    uint64_t thisVal = CH_PTAG_OBJECT | (uint64_t)_savedNursery;\n"
+        out += "    const ChPic4 *ics = fm->ics;\n"
+        out += "    const double *consts = fm->consts;\n"
+        out += "    (void)ics; (void)consts; (void)clOff;\n"
+        for r in 0..<spec.numRegs {
+            if r < spec.numParams {
+                out += "    uint64_t r\(r) = a\(r);\n"
+            } else {
+                out += "    uint64_t r\(r) = CH_ETAG_UNDEFINED;\n"
+            }
+        }
+        var labelPcs: Set<Int> = []
+        var pcToIdx: [Int: Int] = [:]
+        for (i, ins) in spec.insts.enumerated() {
+            pcToIdx[ins.pc] = i
+            if ins.op == UInt32(CH_OP_JMP.rawValue) ||
+               ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+               ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) {
+                labelPcs.insert(ins.pc + ins.len + ins.sbx)
+            }
+        }
+        let liveAtPc = AllocLoopOpt.computeLiveness(insts: spec.insts, pcToIdx: pcToIdx, nregs: spec.numRegs)
+        var idx = 0
+        while idx < spec.insts.count {
+            let ins = spec.insts[idx]
+            if labelPcs.contains(ins.pc) { out += "L_fc_\(ins.pc):\n" }
+            let a = ins.a, b = ins.b, c = ins.c
+            if let folded = tryFoldTypeof(insts: spec.insts, idx: idx, labelPcs: labelPcs, liveAtPc: liveAtPc, strings: strings) {
+                out += folded
+                idx += 3
+                continue
+            }
+            switch ins.op {
+            case UInt32(CH_OP_NOP.rawValue): break
+            case UInt32(CH_OP_LOAD_CONST.rawValue):
+                out += "    r\(a) = ch_f64_to_u64(consts[\(ins.bx)]);\n"
+            case UInt32(CH_OP_LOAD_INT.rawValue):
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)\(ins.sbx));\n"
+            case UInt32(CH_OP_LOAD_IMM.rawValue):
+                let tag = b == 1 ? "CH_ETAG_NULL" : (b == 2 ? "CH_ETAG_FALSE" : (b == 3 ? "CH_ETAG_TRUE" : (b == 4 ? "CH_ETAG_EMPTY" : "CH_ETAG_UNDEFINED")))
+                out += "    r\(a) = \(tag);\n"
+            case UInt32(CH_OP_LOAD_STR.rawValue):
+                out += "    if (__builtin_expect(fm->strPool == NULL || \(ins.bx)u >= fm->numStrings || fm->strPool[\(ins.bx)] == 0u, 0)) \(bail)\n"
+                out += "    r\(a) = fm->strPool[\(ins.bx)];\n"
+            case UInt32(CH_OP_TYPEOF.rawValue):
+                out += "    r\(a) = ch_typeof_fast(vm, cage, r\(b));\n"
+            case UInt32(CH_OP_MOVE.rawValue):
+                if a != b { out += "    r\(a) = r\(b);\n" }
+            case UInt32(CH_OP_LOAD_THIS.rawValue):
+                if b == 2 || b == 3 {
+                    out += "    r\(a) = CH_PTAG_CLOSURE | (uint64_t)clOff;\n"
+                } else {
+                    out += "    r\(a) = thisVal;\n"
+                }
+            case UInt32(CH_OP_ADD.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
+            case UInt32(CH_OP_SUB.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) - ch_u64_to_f64(r\(c)));\n"
+            case UInt32(CH_OP_MUL.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) * ch_u64_to_f64(r\(c)));\n"
+            case UInt32(CH_OP_DIV.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64(ch_u64_to_f64(r\(b)) / ch_u64_to_f64(r\(c)));\n"
+            case UInt32(CH_OP_MOD.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64(fmod(ch_u64_to_f64(r\(b)), ch_u64_to_f64(r\(c))));\n"
+            case UInt32(CH_OP_NEG.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64(-ch_u64_to_f64(r\(b)));\n"
+            case UInt32(CH_OP_NOT.rawValue):
+                out += "    r\(a) = ch_inline_truthy(vm, r\(b)) ? CH_ETAG_FALSE : CH_ETAG_TRUE;\n"
+            case UInt32(CH_OP_BIT_AND.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) & ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
+            case UInt32(CH_OP_BIT_OR.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) | ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
+            case UInt32(CH_OP_BIT_XOR.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) ^ ch_f64_to_i32(ch_u64_to_f64(r\(c)))));\n"
+            case UInt32(CH_OP_SHL.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(int32_t)((uint32_t)ch_f64_to_i32(ch_u64_to_f64(r\(b))) << (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
+            case UInt32(CH_OP_SHR.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_i32(ch_u64_to_f64(r\(b))) >> (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
+            case UInt32(CH_OP_USHR.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(ch_f64_to_u32(ch_u64_to_f64(r\(b))) >> (ch_f64_to_u32(ch_u64_to_f64(r\(c))) & 31u)));\n"
+            case UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue):
+                let opStr = ins.op == UInt32(CH_OP_LT.rawValue) ? "<" : (ins.op == UInt32(CH_OP_LE.rawValue) ? "<=" : (ins.op == UInt32(CH_OP_GT.rawValue) ? ">" : ">="))
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)) || !ch_is_number(r\(c)), 0)) \(bail)\n"
+                out += "    r\(a) = (ch_u64_to_f64(r\(b)) \(opStr) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+            case UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue):
+                let inv = ins.op == UInt32(CH_OP_NEQ.rawValue)
+                let tVal = inv ? "CH_ETAG_FALSE" : "CH_ETAG_TRUE"
+                let fVal = inv ? "CH_ETAG_TRUE" : "CH_ETAG_FALSE"
+                out += "    if (ch_is_number(r\(b)) && ch_is_number(r\(c))) { r\(a) = (ch_u64_to_f64(r\(b)) \(inv ? "!=" : "==") ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE; }\n"
+                out += "    else { int _eq = ch_loose_eq_fast(cage, r\(b), r\(c)); if (__builtin_expect(_eq < 0, 0)) \(bail) r\(a) = _eq ? \(tVal) : \(fVal); }\n"
+            case UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue):
+                let inv = ins.op == UInt32(CH_OP_STRICT_NEQ.rawValue)
+                let tVal = inv ? "CH_ETAG_FALSE" : "CH_ETAG_TRUE"
+                let fVal = inv ? "CH_ETAG_TRUE" : "CH_ETAG_FALSE"
+                out += "    if (ch_is_number(r\(b)) && ch_is_number(r\(c))) { r\(a) = (ch_u64_to_f64(r\(b)) \(inv ? "!=" : "==") ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE; }\n"
+                out += "    else if (r\(b) == r\(c)) { r\(a) = \(tVal); }\n"
+                out += "    else if (ch_is_string(r\(b)) && ch_is_string(r\(c))) { r\(a) = ch_str_eq_fast(cage, r\(b), r\(c)) ? \(tVal) : \(fVal); }\n"
+                out += "    else if (ch_is_cell(r\(b)) && ch_is_cell(r\(c))) { r\(a) = ch_bigint_eq_fast(cage, r\(b), r\(c)) ? \(tVal) : \(fVal); }\n"
+                out += "    else { r\(a) = \(fVal); }\n"
+            case UInt32(CH_OP_JMP.rawValue):
+                out += "    goto L_fc_\(ins.pc + ins.len + ins.sbx);\n"
+            case UInt32(CH_OP_JMP_FALSE.rawValue):
+                out += "    if (r\(a) == CH_ETAG_FALSE || (r\(a) != CH_ETAG_TRUE && !ch_inline_truthy(vm, r\(a)))) goto L_fc_\(ins.pc + ins.len + ins.sbx);\n"
+            case UInt32(CH_OP_JMP_TRUE.rawValue):
+                out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_inline_truthy(vm, r\(a)))) goto L_fc_\(ins.pc + ins.len + ins.sbx);\n"
+            case UInt32(CH_OP_NEW_OBJECT.rawValue):
+                out += "    { uint64_t _no = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_object_fast(vm, \(b)u, &_no), 0)) \(bail) r\(a) = _no; }\n"
+            case UInt32(CH_OP_GET_PROP.rawValue):
+                out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
+                out += "      if (__builtin_expect(ch_aot_get_prop(vm, cage, vm->picEpoch, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) \(bail)\n"
+                out += "      r\(a) = _p; }\n"
+            case UInt32(CH_OP_GET_ELEM.rawValue):
+                out += "    { uint64_t _ev = CH_ETAG_UNDEFINED;\n"
+                out += "      if (__builtin_expect(!ch_aot_get_elem(vm, cage, r\(b), r\(c), &_ev), 0)) \(bail)\n"
+                out += "      r\(a) = _ev; }\n"
+            case UInt32(CH_OP_GET_GLOBAL.rawValue):
+                out += "    { uint64_t _gv = CH_ETAG_UNDEFINED;\n"
+                out += "      if (__builtin_expect(!ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(ins.extIC)], &_gv), 0)) \(bail)\n"
+                out += "      r\(a) = _gv; }\n"
+            case UInt32(CH_OP_INSTANCEOF.rawValue):
+                out += "    { int _io = ch_instanceof_fast(vm, cage, r\(b), r\(c));\n"
+                out += "      if (__builtin_expect(_io < 0, 0)) \(bail)\n"
+                out += "      r\(a) = _io ? CH_ETAG_TRUE : CH_ETAG_FALSE; }\n"
+            case UInt32(CH_OP_SET_PROP.rawValue):
+                out += "    { uint32_t _ac = 0;\n"
+                out += "      if (__builtin_expect(ch_aot_set_prop(vm, vm->picEpoch, r\(a), r\(b), &ics[\(ins.extIC)], &_ac) != 1, 0)) \(bail) }\n"
+            case UInt32(CH_OP_GET_UPVAL.rawValue):
+                if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
+                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_aot_unpack_sv(cage, _sv); }\n"
+                } else {
+                    out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = ch_aot_unpack_sv(cage, _sv); }\n"
+                }
+            case UInt32(CH_OP_LOAD_CELL.rawValue):
+                out += "    { uint32_t _sv; memcpy(&_sv, cage + ch_as_ptr(r\(b)) + offsetof(ChUpvalCell, slot), 4); if (__builtin_expect(_sv == CH_SV_EMPTY, 0)) \(bail) r\(a) = ch_aot_unpack_sv(cage, _sv); }\n"
+            case UInt32(CH_OP_GET_LENGTH.rawValue):
+                out += "    if (ch_is_object(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
+                out += "        uint32_t _lo = ch_as_ptr(r\(b));\n"
+                out += "        ChCellHeader _h; memcpy(&_h, cage + _lo, sizeof(_h));\n"
+                out += "        if (_h.kind == CH_CELL_ARRAY) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else if (_h.kind == CH_CELL_TYPED_ARRAY && (_h.flags & CH_FLAG_TA_HAS_PROPS) == 0) { r\(a) = ch_f64_to_u64_nonan((double)ch_typed_array_live_len(cage, _lo)); } else \(bail)\n"
+                out += "    } else if (ch_is_string(r\(b)) && ch_as_ptr(r\(b)) != 0) {\n"
+                out += "        ChCellHeader _h; memcpy(&_h, cage + ch_as_ptr(r\(b)), sizeof(_h));\n"
+                out += "        if (_h.flags & CH_FLAG_ASCII) { r\(a) = ch_f64_to_u64_nonan((double)_h.extra); } else \(bail)\n"
+                out += "    } else \(bail)\n"
+            case UInt32(CH_OP_INC_REG.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(a)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(a)) + 1.0);\n"
+            case UInt32(CH_OP_DEC_REG.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(a)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(a)) - 1.0);\n"
+            case UInt32(CH_OP_BIT_NOT.rawValue):
+                out += "    if (__builtin_expect(!ch_is_number(r\(b)), 0)) \(bail)\n"
+                out += "    r\(a) = ch_f64_to_u64_nonan((double)(~ch_f64_to_i32(ch_u64_to_f64(r\(b)))));\n"
+            case UInt32(CH_OP_RET.rawValue):
+                out += "    *outRet = (ch_is_object(r\(a)) || ch_is_closure(r\(a))) ? r\(a) : thisVal; return 1;\n"
+            default:
+                out += "    \(bail)\n"
+            }
+            idx += 1
+        }
+        out += "    *outRet = thisVal; return 1;\n"
         out += "}\n\n"
     }
 

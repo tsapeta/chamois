@@ -608,8 +608,7 @@ extension JSVM {
             curSlots[2] = CH_SV_UNDEFINED
             heap.writeBarrier(container: curExp.raw, stored: indexSv)
             heap.writeBarrier(container: curExp.raw, stored: strSv)
-            heap.rawPtr(curArr).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_ARRAY_HAS_PROPS)
-            arrayExpandos[curArr.raw] = .object(curExp)
+            attachArrayExpando(arrPtr: curArr, expPtr: curExp)
             syncToC()
             return .object(curArr)
         }

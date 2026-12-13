@@ -1569,6 +1569,55 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
+    public func visitRootsFast(ctx: UnsafeMutablePointer<ChGcCtx>) {
+        let isMajor = ctx.pointee.isMajor != 0
+        clearForInCache()
+        if isMajor { invalidatePICs() }
+        clearObjectKeysCache()
+        clearSymbolForCache()
+
+        // 1. Active call frames & live register stack (100% in C, zero closure calls)
+        if let topFp = statePtr.pointee.fp {
+            ch_gc_evacuate_frames(ctx, frameStack, topFp, funcMetaPtr)
+        }
+
+        // 2. Exception register, tempRoots, cTempRoots, cRootChain, and JSI handles in C
+        statePtr.pointee.exception = ch_gc_evacuate_val(ctx, statePtr.pointee.exception)
+
+        if tempRoots.count > 0 {
+            tempRoots.buf.withMemoryRebound(to: UInt64.self, capacity: tempRoots.count) { ptr in
+                ch_gc_evacuate_val_slice(ctx, ptr, UInt32(tempRoots.count))
+            }
+        }
+        if let cRoots = statePtr.pointee.cTempRoots {
+            let cCount = statePtr.pointee.cTempRootCount
+            if cCount > 0 {
+                ch_gc_evacuate_val_slice(ctx, cRoots, cCount)
+            }
+        }
+        var block = statePtr.pointee.cRootChain
+        while let b = block {
+            if let vals = b.pointee.vals, b.pointee.count > 0 {
+                ch_gc_evacuate_val_slice(ctx, vals, b.pointee.count)
+            }
+            block = b.pointee.prev
+        }
+        if let visitHandles = statePtr.pointee.visitJsiHandles, let pool = statePtr.pointee.jsiHandlePool {
+            visitHandles(pool, ctx, isMajor ? 1 : 0) { rawCtx, slotPtr in
+                guard let rawCtx, let slotPtr else { return }
+                let gcCtx = rawCtx.assumingMemoryBound(to: ChGcCtx.self)
+                slotPtr.pointee = ch_gc_evacuate_val(gcCtx, slotPtr.pointee)
+            }
+        }
+
+        visitRemainingRoots(
+            isMajor: isMajor,
+            ctx: ctx,
+            { v in v = JSValue(raw: ch_gc_evacuate_val(ctx, v.raw)) },
+            { p in if !p.isNull { p = HeapPtr32(unchecked: ch_gc_evacuate_ptr(ctx, p.raw)) } }
+        )
+    }
+
     public func visitRoots(isMajor: Bool, _ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void) {
         // The for-in, Object.keys, and Symbol.for caches hold raw offsets; a GC drops them instead of
         // updating them.
@@ -1622,22 +1671,6 @@ public final class JSVM: GCRootVisitor {
         visitValue(&exc)
         statePtr.pointee.exception = exc.raw
 
-        if activeHostRootCount > 0 {
-            for i in 0..<hostRootSlots.count {
-                if hostRootSlots[i].occupied {
-                    visitValue(&hostRootSlots[i].value)
-                }
-            }
-        }
-        if !isMajor && !nurseryAccessorKeys.isEmpty {
-            for key in nurseryAccessorKeys {
-                if var v = accessorJSValues[key] {
-                    visitValue(&v)
-                    accessorJSValues[key] = v
-                }
-            }
-            nurseryAccessorKeys.removeAll(keepingCapacity: true)
-        }
         for i in 0..<tempRoots.count {
             visitValue(&tempRoots.buf[i])
         }
@@ -1673,6 +1706,32 @@ public final class JSVM: GCRootVisitor {
                     }
                 }
             }
+        }
+
+        visitRemainingRoots(isMajor: isMajor, ctx: nil, visitValue, visitPtr)
+    }
+
+    private func visitRemainingRoots(
+        isMajor: Bool,
+        ctx: UnsafeMutablePointer<ChGcCtx>?,
+        _ visitValue: (inout JSValue) -> Void,
+        _ visitPtr: (inout HeapPtr32) -> Void
+    ) {
+        if activeHostRootCount > 0 {
+            for i in 0..<hostRootSlots.count {
+                if hostRootSlots[i].occupied {
+                    visitValue(&hostRootSlots[i].value)
+                }
+            }
+        }
+        if !isMajor && !nurseryAccessorKeys.isEmpty {
+            for key in nurseryAccessorKeys {
+                if var v = accessorJSValues[key] {
+                    visitValue(&v)
+                    accessorJSValues[key] = v
+                }
+            }
+            nurseryAccessorKeys.removeAll(keepingCapacity: true)
         }
         if microtaskHead < microtaskQueue.count {
             for i in microtaskHead..<microtaskQueue.count {
@@ -1902,13 +1961,21 @@ public final class JSVM: GCRootVisitor {
         }
 
         // 4. Module string caches (always allocated in oldGen; only scan materialized range)
-        for mod in loadedModules where mod.minMaterializedStr <= mod.maxMaterializedStr {
-            for i in mod.minMaterializedStr...mod.maxMaterializedStr {
-                let raw = mod.strPoolBuf[i]
-                if raw != 0 {
-                    var s = JSValue(raw: raw)
-                    visitValue(&s)
-                    mod.strPoolBuf[i] = s.raw
+        if let ctx {
+            for mod in loadedModules where mod.minMaterializedStr <= mod.maxMaterializedStr {
+                let start = mod.minMaterializedStr
+                let count = mod.maxMaterializedStr - start + 1
+                ch_gc_evacuate_val_slice(ctx, mod.strPoolBuf.advanced(by: start), UInt32(count))
+            }
+        } else {
+            for mod in loadedModules where mod.minMaterializedStr <= mod.maxMaterializedStr {
+                for i in mod.minMaterializedStr...mod.maxMaterializedStr {
+                    let raw = mod.strPoolBuf[i]
+                    if raw != 0 {
+                        var s = JSValue(raw: raw)
+                        visitValue(&s)
+                        mod.strPoolBuf[i] = s.raw
+                    }
                 }
             }
         }
@@ -3451,7 +3518,9 @@ public final class JSVM: GCRootVisitor {
             arrPtr = tempRoot(at: arrIdx).asPtr!
             arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
             let finalSt = tempRoot(at: newStIdx).asPtr!
+            transferArrayStorageExpando(from: arrCell.pointee.storage, to: finalSt.raw)
             arrCell.pointee.header.aux = UInt16(CH_ELEM_PACKED_SV)
+            arrCell.pointee.header.flags |= UInt8(CH_FLAG_ARRAY_NO_DOUBLE_PROMO)
             arrCell.pointee.storage = finalSt.raw
             heap.writeBarrier(container: arrPtr.raw, stored: .object(finalSt))
             kind = UInt16(CH_ELEM_PACKED_SV)
@@ -3484,6 +3553,7 @@ public final class JSVM: GCRootVisitor {
                         oldLen * 8
                     )
                 }
+                transferArrayStorageExpando(from: stPtr.raw, to: newSt.raw)
                 arrCell.pointee.storage = newSt.raw
                 heap.writeBarrier(container: arrPtr.raw, stored: .object(newSt))
                 stPtr = newSt
@@ -3495,6 +3565,14 @@ public final class JSVM: GCRootVisitor {
             da.pointee.len = UInt32(len + 1)
             arrCell.pointee.header.extra = UInt32(len + 1)
         } else {
+            if ch_is_non_smi_double(tempRoot(at: elemIdx).raw) != 0,
+               let newNum = tempRoot(at: elemIdx).asNumber,
+               try tryPromotePackedSVToDouble(arrIdx: arrIdx, newNum: newNum, writeIndex: len, newLength: len + 1) {
+                syncToC()
+                return
+            }
+            arrPtr = tempRoot(at: arrIdx).asPtr!
+            arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
             var stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
             var sa = heap.rawPtr(stPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
             let cap = Int(sa.pointee.header.extra)
@@ -3526,6 +3604,7 @@ public final class JSVM: GCRootVisitor {
                     let dstSlots = dstBase.assumingMemoryBound(to: UInt32.self)
                     for i in oldLen..<len { dstSlots[i] = CH_SV_EMPTY }
                 }
+                transferArrayStorageExpando(from: stPtr.raw, to: newSt.raw)
                 arrCell.pointee.storage = newSt.raw
                 heap.writeBarrier(container: arrPtr.raw, stored: .object(newSt))
                 stPtr = newSt
@@ -3623,12 +3702,22 @@ public final class JSVM: GCRootVisitor {
             arrPtr = tempRoot(at: arrIdx).asPtr!
             arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
             let finalSt = tempRoot(at: newStIdx).asPtr!
+            transferArrayStorageExpando(from: arrCell.pointee.storage, to: finalSt.raw)
             arrCell.pointee.header.aux = UInt16(CH_ELEM_PACKED_SV)
+            arrCell.pointee.header.flags |= UInt8(CH_FLAG_ARRAY_NO_DOUBLE_PROMO)
             arrCell.pointee.storage = finalSt.raw
             heap.writeBarrier(container: arrPtr.raw, stored: .object(finalSt))
             kind = UInt16(CH_ELEM_PACKED_SV)
         }
         if kind == UInt16(CH_ELEM_PACKED_SV) {
+            if ch_is_non_smi_double(tempRoot(at: valIdx).raw) != 0,
+               let newNum = tempRoot(at: valIdx).asNumber,
+               try tryPromotePackedSVToDouble(arrIdx: arrIdx, newNum: newNum, writeIndex: index, newLength: curLen) {
+                syncToC()
+                return
+            }
+            arrPtr = tempRoot(at: arrIdx).asPtr!
+            arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
             var stPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
             var sa = heap.rawPtr(stPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
             let cap = Int(sa.pointee.header.extra)
@@ -3657,6 +3746,7 @@ public final class JSVM: GCRootVisitor {
                     let dstSlots = dstBase.assumingMemoryBound(to: UInt32.self)
                     for i in oldStLen..<targetStLen { dstSlots[i] = CH_SV_EMPTY }
                 }
+                transferArrayStorageExpando(from: stPtr.raw, to: newSt.raw)
                 arrCell.pointee.storage = newSt.raw
                 heap.writeBarrier(container: arrPtr.raw, stored: .object(newSt))
                 stPtr = newSt
@@ -3675,6 +3765,97 @@ public final class JSVM: GCRootVisitor {
             heap.writeBarrier(container: stPtr.raw, stored: sv)
         }
         syncToC()
+    }
+
+    /// Promotes a dense numeric `CH_ELEM_PACKED_SV` array to flat `CH_ELEM_PACKED_DOUBLE` storage
+    /// on the first non-SMI double store so subsequent reads/writes avoid boxed-double allocations
+    /// and write barriers, and sets `CH_FLAG_ARRAY_NO_DOUBLE_PROMO` on non-promotable arrays so
+    /// the check runs at most once per array.
+    private func tryPromotePackedSVToDouble(
+        arrIdx: Int,
+        newNum: Double,
+        writeIndex: Int,
+        newLength: Int
+    ) throws -> Bool {
+        var arrPtr = tempRoot(at: arrIdx).asPtr!
+        var arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+        guard arrCell.pointee.header.aux == UInt16(CH_ELEM_PACKED_SV),
+              (arrCell.pointee.header.flags & UInt8(CH_FLAG_ARRAY_NO_DOUBLE_PROMO | CH_FLAG_FROZEN | CH_FLAG_ARRAY_HAS_PROPS)) == 0,
+              arrCell.pointee.storage != 0 else {
+            return false
+        }
+        let curLen = Int(arrCell.pointee.header.extra)
+        let stPtr0 = HeapPtr32(unchecked: arrCell.pointee.storage)
+        let stLen0 = Int(heap.rawPtr(stPtr0).load(as: ChSmallValueArrayCell.self).len)
+        guard stLen0 == curLen else {
+            if curLen >= 8 {
+                arrCell.pointee.header.flags |= UInt8(CH_FLAG_ARRAY_NO_DOUBLE_PROMO)
+            }
+            return false
+        }
+        let isPush = (writeIndex == curLen && newLength == curLen + 1)
+        if isPush {
+            guard curLen == 0 || curLen >= 8 else { return false }
+        } else {
+            guard curLen >= 8 && writeIndex < curLen && newLength == curLen else { return false }
+        }
+        let slots0 = heap.rawPtr(stPtr0).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+        let wasHole = !isPush && (slots0[writeIndex] == CH_SV_EMPTY)
+        var allNumeric = true
+        var sawNonNumeric = false
+        for i in 0..<curLen where i != writeIndex {
+            let s = slots0[i]
+            let tag = s & CH_STAG_MASK
+            if tag != CH_STAG_SMI && tag != CH_STAG_BOXED_DOUBLE {
+                allNumeric = false
+                if s != CH_SV_EMPTY { sawNonNumeric = true }
+                break
+            }
+        }
+        if !allNumeric {
+            if sawNonNumeric || !wasHole {
+                arrCell.pointee.header.flags |= UInt8(CH_FLAG_ARRAY_NO_DOUBLE_PROMO)
+            }
+            return false
+        }
+        let newCap = isPush ? max(curLen * 2, max(newLength, 8)) : max(curLen, 8)
+        let newSt = try heap.alloc(bytes: MemoryLayout<ChDoubleArrayCell>.stride + newCap * 8, roots: self)
+        arrPtr = tempRoot(at: arrIdx).asPtr!
+        arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+        let oldStPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+        let oldSlots = heap.rawPtr(oldStPtr).advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+        let newDa = heap.rawPtr(newSt).assumingMemoryBound(to: ChDoubleArrayCell.self)
+        newDa.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_DOUBLE_ARRAY),
+            flags: !heap.isInNursery(newSt.raw) ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: 0,
+            extra: UInt32(newCap)
+        )
+        newDa.pointee.len = UInt32(newLength)
+        newDa.pointee.pad = 0
+        let dstDoubles = heap.rawPtr(newSt).advanced(by: MemoryLayout<ChDoubleArrayCell>.stride).assumingMemoryBound(to: Double.self)
+        for i in 0..<curLen {
+            if i == writeIndex {
+                dstDoubles[i] = newNum
+            } else {
+                let s = oldSlots[i]
+                if (s & CH_STAG_MASK) == CH_STAG_SMI {
+                    dstDoubles[i] = Double(Int32(bitPattern: s) >> 3)
+                } else {
+                    let bdPtr = HeapPtr32(unchecked: s & ~CH_STAG_MASK)
+                    dstDoubles[i] = heap.rawPtr(bdPtr).load(as: ChBoxedDoubleCell.self).value
+                }
+            }
+        }
+        if isPush {
+            dstDoubles[writeIndex] = newNum
+        }
+        transferArrayStorageExpando(from: oldStPtr.raw, to: newSt.raw)
+        arrCell.pointee.header.aux = UInt16(CH_ELEM_PACKED_DOUBLE)
+        arrCell.pointee.header.extra = UInt32(newLength)
+        arrCell.pointee.storage = newSt.raw
+        heap.writeBarrier(container: arrPtr.raw, stored: .object(newSt))
+        return true
     }
 
     public func allocArrayBuffer(byteLength: Int, maxByteLength: Int? = nil, isShared: Bool = false, isImmutable: Bool = false) throws -> JSValue {
@@ -4200,7 +4381,11 @@ public final class JSVM: GCRootVisitor {
             guard nf.hostId != 0 else { return nil }
             return lookupOwnAccessor(HeapPtr32(unchecked: nf.hostId), atomId: atomId)
         }
-        if UInt32(hdr.kind) == CH_CELL_ARRAY || UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY ||
+        if UInt32(hdr.kind) == CH_CELL_ARRAY {
+            guard let expVal = readArrayExpando(ptr), let expPtr = expVal.asPtr else { return nil }
+            return lookupOwnAccessor(expPtr, atomId: atomId)
+        }
+        if UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY ||
            UInt32(hdr.kind) == CH_CELL_ARRAY_BUFFER || UInt32(hdr.kind) == CH_CELL_DATA_VIEW {
             guard !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr else { return nil }
             return lookupOwnAccessor(expPtr, atomId: atomId)
@@ -5680,7 +5865,7 @@ public final class JSVM: GCRootVisitor {
             if propName == "length" {
                 return .number(Double(hdr.extra))
             }
-            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr {
+            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(ptr), let expPtr = expVal.asPtr {
                 let expRaw = heap.rawPtr(expPtr)
                 let expHdr = expRaw.load(as: ChCellHeader.self)
                 if let slot = shapes.lookupSlot(shapeId: expHdr.extra, atomId: atomId) {
@@ -5977,7 +6162,7 @@ public final class JSVM: GCRootVisitor {
                 pCur = pRaw.load(as: ChObjectCell.self).proto
             } else if pKind == CH_CELL_ARRAY {
                 if (pHdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0,
-                   let expVal = arrayExpandos[pPtr.raw], let expPtr = expVal.asPtr {
+                   let expVal = readArrayExpando(pPtr), let expPtr = expVal.asPtr {
                     let eHdr = heap.rawPtr(expPtr).load(as: ChCellHeader.self)
                     if shapes.lookupSlot(shapeId: eHdr.extra, atomId: atomId) != nil {
                         if let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
@@ -6018,7 +6203,7 @@ public final class JSVM: GCRootVisitor {
             let hdr = raw.load(as: ChCellHeader.self)
             if (hdr.flags & UInt8(CH_FLAG_OLD_GEN)) == 0 { allOld = false }
             if UInt32(hdr.kind) == CH_CELL_ARRAY {
-                if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[cur.raw], let expPtr = expVal.asPtr {
+                if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(cur), let expPtr = expVal.asPtr {
                     let eRaw = heap.rawPtr(expPtr)
                     let eHdr = eRaw.load(as: ChCellHeader.self)
                     if let slot = shapes.lookupSlot(shapeId: eHdr.extra, atomId: atomId) {
@@ -6221,7 +6406,7 @@ public final class JSVM: GCRootVisitor {
                 if propName == "length" {
                     return .number(Double(hdr.extra))
                 }
-                if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[cur.raw], let expPtr = expVal.asPtr {
+                if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(cur), let expPtr = expVal.asPtr {
                     let eRaw = heap.rawPtr(expPtr)
                     let eHdr = eRaw.load(as: ChCellHeader.self)
                     if shapes.lookupSlot(shapeId: eHdr.extra, atomId: atomId) != nil {
@@ -6683,7 +6868,7 @@ public final class JSVM: GCRootVisitor {
                 return
             }
             var hadOwnInExpando = false
-            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr {
+            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(ptr), let expPtr = expVal.asPtr {
                 if let acc = lookupOwnAccessor(expPtr, atomId: atomId) {
                     if accessorHasSetter(acc) {
                         try invokeAccessorSetter(acc, receiver: tempRoot(at: objIdx), value: tempRoot(at: valIdx))
@@ -7122,18 +7307,56 @@ public final class JSVM: GCRootVisitor {
         syncToC()
     }
 
+    @inline(__always)
+    func readArrayExpando(_ arrPtr: HeapPtr32) -> JSValue? {
+        let ac = heap.rawPtr(arrPtr).load(as: ChArrayCell.self)
+        guard (ac.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0 else { return nil }
+        if ac.storage != 0 {
+            let pad = heap.rawPtr(HeapPtr32(unchecked: ac.storage)).advanced(by: 12).load(as: UInt32.self)
+            if pad != 0 {
+                return .object(HeapPtr32(unchecked: pad))
+            }
+        }
+        if !arrayExpandos.isEmpty, let expVal = arrayExpandos[arrPtr.raw] {
+            return expVal
+        }
+        return nil
+    }
+
+    @inline(__always)
+    func attachArrayExpando(arrPtr: HeapPtr32, expPtr: HeapPtr32) {
+        let acPtr = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+        acPtr.pointee.header.flags |= UInt8(CH_FLAG_ARRAY_HAS_PROPS)
+        let stOff = acPtr.pointee.storage
+        if stOff != 0 {
+            heap.rawPtr(HeapPtr32(unchecked: stOff)).advanced(by: 12).storeBytes(of: expPtr.raw, as: UInt32.self)
+            heap.writeBarrier(container: stOff, stored: .object(expPtr))
+        } else {
+            arrayExpandos[arrPtr.raw] = .object(expPtr)
+        }
+    }
+
+    @inline(__always)
+    func transferArrayStorageExpando(from oldStOff: UInt32, to newStOff: UInt32) {
+        guard oldStOff != 0, newStOff != 0 else { return }
+        let expOff = heap.rawPtr(HeapPtr32(unchecked: oldStOff)).advanced(by: 12).load(as: UInt32.self)
+        if expOff != 0 {
+            heap.rawPtr(HeapPtr32(unchecked: newStOff)).advanced(by: 12).storeBytes(of: expOff, as: UInt32.self)
+            heap.writeBarrier(container: newStOff, stored: .object(HeapPtr32(unchecked: expOff)))
+        }
+    }
+
     /// Define or reconfigure an own data property with explicit ECMAScript descriptor attributes.
     func ensureArrayExpando(_ arrVal: JSValue) throws -> HeapPtr32 {
         let mark = pushTempRoot(arrVal)
         defer { popTempRoots(to: mark) }
         let ptr0 = tempRoot(at: mark).asPtr!
-        if let existing = arrayExpandos[ptr0.raw], let expPtr = existing.asPtr, !expPtr.isNull {
+        if let existing = readArrayExpando(ptr0), let expPtr = existing.asPtr, !expPtr.isNull {
             return expPtr
         }
         let expPtr = try allocObjectCell(inlineCap: 4, proto: .null)
         let movedArrPtr = tempRoot(at: mark).asPtr!
-        heap.rawPtr(movedArrPtr).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_ARRAY_HAS_PROPS)
-        arrayExpandos[movedArrPtr.raw] = .object(expPtr)
+        attachArrayExpando(arrPtr: movedArrPtr, expPtr: expPtr)
         return expPtr
     }
 
@@ -7248,7 +7471,7 @@ public final class JSVM: GCRootVisitor {
                 if let curPtr = curArr.asPtr, !curPtr.isNull {
                     let curHdr = heap.rawPtr(curPtr).load(as: ChCellHeader.self)
                     let alreadyInExpando = (curHdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0
-                        && arrayExpandos[curPtr.raw].flatMap({ getOwnPropertyAttrs($0, key: propName) }) != nil
+                        && readArrayExpando(curPtr).flatMap({ getOwnPropertyAttrs($0, key: propName) }) != nil
                     if !alreadyInExpando && idx < Int(curHdr.extra) {
                         if let existingDesc = try getOwnPropertyDescriptorInfo(curArr, key: propName),
                            case .data(let existingVal, _) = existingDesc {
@@ -7727,13 +7950,13 @@ public final class JSVM: GCRootVisitor {
                 if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
                     return .data(value: .number(Double(hdr.extra)), attrs: [])
                 }
-                if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[ptr.raw],
+                if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(ptr),
                    let lenAttrs = getOwnPropertyAttrs(expVal, key: "length") {
                     return .data(value: .number(Double(hdr.extra)), attrs: lenAttrs)
                 }
                 return .data(value: .number(Double(hdr.extra)), attrs: [.writable])
             }
-            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[ptr.raw] {
+            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(ptr) {
                 if let info = try getOwnPropertyDescriptorInfo(expVal, key: key) { return info }
             }
             let elemAttrs: PropAttrs = (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 ? [.enumerable] : .defaultData
@@ -7859,13 +8082,13 @@ public final class JSVM: GCRootVisitor {
             return shapes.attrs(of: hdr.extra, atomId: atom)
         case CH_CELL_ARRAY:
             if key == "length" {
-                if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[ptr.raw],
+                if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(ptr),
                    let lenAttrs = getOwnPropertyAttrs(expVal, key: "length") {
                     return lenAttrs
                 }
                 return [.writable]
             }
-            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[ptr.raw] {
+            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(ptr) {
                 if let a = getOwnPropertyAttrs(expVal, key: key) { return a }
             }
             if let idx = Int(key), idx >= 0, idx < Int(hdr.extra), String(idx) == key {
@@ -9200,7 +9423,7 @@ public final class JSVM: GCRootVisitor {
             }
             let arrIdx = pushTempRoot(objVal)
             defer { popTempRoots(to: arrIdx) }
-            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[ptr.raw] {
+            if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(ptr) {
                 if getOwnPropertyAttrs(expVal, key: key) != nil {
                     let deleted = try deletePropertyLocked(expVal, atomId: atomId)
                     if !deleted { return false }
@@ -9252,7 +9475,9 @@ public final class JSVM: GCRootVisitor {
                                 let finalArr = tempRoot(at: arrIdx).asPtr!
                                 let finalSt = tempRoot(at: newStIdx).asPtr!
                                 let finalCell = heap.rawPtr(finalArr).assumingMemoryBound(to: ChArrayCell.self)
+                                transferArrayStorageExpando(from: finalCell.pointee.storage, to: finalSt.raw)
                                 finalCell.pointee.header.aux = UInt16(CH_ELEM_PACKED_SV)
+                                finalCell.pointee.header.flags |= UInt8(CH_FLAG_ARRAY_NO_DOUBLE_PROMO)
                                 finalCell.pointee.storage = finalSt.raw
                                 heap.writeBarrier(container: finalArr.raw, stored: .object(finalSt))
                                 syncToC()
@@ -9568,7 +9793,7 @@ public final class JSVM: GCRootVisitor {
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 { return false }
         if (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0,
-           let expVal = arrayExpandos[ptr.raw],
+           let expVal = readArrayExpando(ptr),
            let a = getOwnPropertyAttrs(expVal, key: "length") {
             return a.contains(.writable)
         }
@@ -9658,7 +9883,7 @@ public final class JSVM: GCRootVisitor {
         // Shrinking: delete elements >= newLen in descending order, stopping at the first non-configurable one
         let curHdr = heap.rawPtr(curPtr).load(as: ChCellHeader.self)
         var nonConfigStopIdx: UInt32? = nil
-        if (curHdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = arrayExpandos[curPtr.raw], let expPtr = expVal.asPtr {
+        if (curHdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0, let expVal = readArrayExpando(curPtr), let expPtr = expVal.asPtr {
             let expHdr = heap.rawPtr(expPtr).load(as: ChCellHeader.self)
             var highIndices: [(UInt32, UInt32)] = []
             for (atomId, _) in shapes.orderedEntries(of: expHdr.extra, enumerableOnly: false) {
@@ -9672,7 +9897,7 @@ public final class JSVM: GCRootVisitor {
             }
             highIndices.sort { $0.0 > $1.0 }
             for (idx32, atomId) in highIndices {
-                let curExp = arrayExpandos[tempRoot(at: arrIdx).asPtr!.raw]!
+                guard let curExp = readArrayExpando(tempRoot(at: arrIdx).asPtr!) else { break }
                 let deleted = try deletePropertyLocked(curExp, atomId: atomId)
                 if !deleted {
                     nonConfigStopIdx = idx32
@@ -9921,7 +10146,7 @@ public final class JSVM: GCRootVisitor {
         }
         if UInt32(hdr.kind) == CH_CELL_ARRAY {
             let ac = heap.rawPtr(ptr).load(as: ChArrayCell.self)
-            let expVal = (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0 ? arrayExpandos[ptr.raw] : nil
+            let expVal = readArrayExpando(ptr)
             if let expVal, let ep = expVal.asPtr {
                 let eHdr = heap.rawPtr(ep).load(as: ChCellHeader.self)
                 for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) {
@@ -10022,7 +10247,7 @@ public final class JSVM: GCRootVisitor {
         if UInt32(hdr.kind) == CH_CELL_ARRAY {
             if isArrayLengthWritable(ptr) { return false }
             let ac = heap.rawPtr(ptr).load(as: ChArrayCell.self)
-            let expVal = (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) != 0 ? arrayExpandos[ptr.raw] : nil
+            let expVal = readArrayExpando(ptr)
             if let expVal, let ep = expVal.asPtr {
                 let eHdr = heap.rawPtr(ep).load(as: ChCellHeader.self)
                 for (atomId, _) in shapes.orderedEntries(of: eHdr.extra, enumerableOnly: false) {
