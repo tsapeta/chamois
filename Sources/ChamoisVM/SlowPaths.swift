@@ -243,11 +243,10 @@ extension JSVM {
             vm.hasPendingJSException = false
             do {
                 if isDefine {
-                    try vm.defineOwnProperty(
+                    try vm.defineFieldProperty(
                         JSValue(raw: objRaw),
                         atomId: atomId,
                         value: JSValue(raw: valRaw),
-                        attrs: .defaultData,
                         ic: ic
                     )
                 } else {

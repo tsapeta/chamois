@@ -1360,6 +1360,11 @@ struct ChVmState {
     uint32_t profileFuncCap;
     uint32_t debugPad;
     int32_t (*debugHook)(ChVmState *vm, ChCallFrame *fp, uint32_t eventKind, uint32_t pc);
+    /* GC nursery lower bound and collection counters (synced by JSVM.syncToC for C Map/Set fast paths) */
+    uint32_t nurseryStart;
+    uint32_t minorGCs;
+    uint32_t majorGCs;
+    uint32_t gcCountsPad;
 };
 
 static inline uint32_t ch_long_define_hash(uint32_t shapeId, const uint8_t *bytes, uint32_t len) {
@@ -2550,6 +2555,17 @@ static inline int ch_pic_get_global_fast(const uint8_t *cage, uint32_t epoch, ui
     uint32_t ke = e0->kindEpoch;
     if (__builtin_expect((ke >> 8) != epoch, 0)) return 0;
     uint32_t kind = ke & 0xFFu;
+    if (kind == CH_PIC_OWN_OVERFLOW) {
+        ChObjectCell obj;
+        memcpy(&obj, cage + globalOff, sizeof(obj));
+        if (__builtin_expect(e0->shapeId == obj.header.extra && obj.overflow != 0, 1)) {
+            uint32_t sv;
+            memcpy(&sv, cage + obj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)e0->slot * 4u, 4);
+            *outVal = ch_unpack_sv(cage, sv);
+            return 1;
+        }
+        return 0;
+    }
     if (kind == CH_PIC_OWN_INLINE) {
         uint32_t shapeId;
         memcpy(&shapeId, cage + globalOff + offsetof(ChCellHeader, extra), 4);
@@ -2582,17 +2598,6 @@ static inline int ch_pic_get_global_fast(const uint8_t *cage, uint32_t epoch, ui
             uint32_t sv;
             memcpy(&sv, cage + obj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)e0->slot * 4u, 4);
             if (__builtin_expect(sv == CH_SV_EMPTY, 0)) return 0;
-            *outVal = ch_unpack_sv(cage, sv);
-            return 1;
-        }
-        return 0;
-    }
-    if (kind == CH_PIC_OWN_OVERFLOW) {
-        ChObjectCell obj;
-        memcpy(&obj, cage + globalOff, sizeof(obj));
-        if (__builtin_expect(e0->shapeId == obj.header.extra && obj.overflow != 0, 1)) {
-            uint32_t sv;
-            memcpy(&sv, cage + obj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)e0->slot * 4u, 4);
             *outVal = ch_unpack_sv(cage, sv);
             return 1;
         }
@@ -2745,6 +2750,35 @@ static inline int ch_mega_read_obj_slot(const uint8_t *cage, uint32_t objOff, ui
     }
     *outVal = ch_unpack_sv(cage, sv);
     return 1;
+}
+
+static inline void ch_mega_backfill_pic(ChPic4 *ic, uint32_t epoch, uint32_t shapeId, uint32_t ke, uint32_t slot, uint32_t aux) {
+    if (ic == NULL || ((ic->entries[3].kindEpoch & 0xffu) != CH_PIC_EMPTY && (ic->entries[3].kindEpoch >> 8) == epoch)) {
+        return;
+    }
+    if ((ic->entries[0].kindEpoch >> 8) != epoch) {
+        ic->entries[0].shapeId = shapeId;
+        ic->entries[0].aux = aux;
+        ic->entries[0].slot = slot;
+        ic->entries[0].kindEpoch = ke;
+        ic->entries[1].kindEpoch = 0u;
+        ic->entries[2].kindEpoch = 0u;
+        ic->entries[3].kindEpoch = 0u;
+    } else {
+        for (int pi = 0; pi < 4; pi++) {
+            uint32_t pke = ic->entries[pi].kindEpoch;
+            if ((pke & 0xffu) == CH_PIC_EMPTY || (pke >> 8) != epoch) {
+                ic->entries[pi].shapeId = shapeId;
+                ic->entries[pi].aux = aux;
+                ic->entries[pi].slot = slot;
+                ic->entries[pi].kindEpoch = ke;
+                break;
+            }
+            if (ic->entries[pi].shapeId == shapeId && pke == ke && ic->entries[pi].aux == aux) {
+                break;
+            }
+        }
+    }
 }
 
 /* Shared megamorphic / Cold-tier / Symbol property read cache keyed by (shapeId, globalAtom).
@@ -2920,6 +2954,7 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
                 uint32_t sv;
                 memcpy(&sv, cage + propsOff + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
                 *outVal = ch_unpack_sv(cage, sv);
+                ch_mega_backfill_pic(ic, vm->picEpoch, ph.extra, (vm->picEpoch << 8) | CH_PIC_FN_OWN_INLINE, e->slot, propsOff);
                 return 1;
             }
             if (kind == CH_PIC_OWN_OVERFLOW) {
@@ -2929,6 +2964,7 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
                 uint32_t sv;
                 memcpy(&sv, cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)e->slot * 4u, 4);
                 *outVal = ch_unpack_sv(cage, sv);
+                ch_mega_backfill_pic(ic, vm->picEpoch, ph.extra, (vm->picEpoch << 8) | CH_PIC_FN_OWN_INLINE, (uint32_t)ph.aux + e->slot, propsOff);
                 return 1;
             }
             return 0;
@@ -2976,6 +3012,7 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
                 uint32_t sv;
                 memcpy(&sv, cage + cl.pad + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
                 *outVal = ch_unpack_sv(cage, sv);
+                ch_mega_backfill_pic(ic, vm->picEpoch, ph.extra, (vm->picEpoch << 8) | CH_PIC_FN_OWN_INLINE, e->slot, cl.pad);
                 return 1;
             }
             if (kind == CH_PIC_OWN_OVERFLOW) {
@@ -2985,6 +3022,7 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
                 uint32_t sv;
                 memcpy(&sv, cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)e->slot * 4u, 4);
                 *outVal = ch_unpack_sv(cage, sv);
+                ch_mega_backfill_pic(ic, vm->picEpoch, ph.extra, (vm->picEpoch << 8) | CH_PIC_FN_OWN_INLINE, (uint32_t)ph.aux + e->slot, cl.pad);
                 return 1;
             }
             return 0;
@@ -3447,6 +3485,32 @@ static inline int ch_ownkey_has_property(const ChVmState *vm, uint64_t keyVal, u
     return 0;
 }
 
+static inline __attribute__((always_inline)) int ch_get_array_elem_idx(const uint8_t *cage, uint32_t off, ChCellHeader hdr, uint32_t idx, uint64_t *outVal) {
+    if ((hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
+    if (idx >= hdr.extra) return 0;
+    uint32_t stOff;
+    memcpy(&stOff, cage + off + offsetof(ChArrayCell, storage), 4);
+    if (stOff == 0) return 0;
+    if (hdr.aux == CH_ELEM_PACKED_DOUBLE) {
+        uint32_t dlen;
+        memcpy(&dlen, cage + stOff + offsetof(ChDoubleArrayCell, len), 4);
+        if (idx >= dlen) return 0;
+        double d;
+        memcpy(&d, cage + stOff + sizeof(ChDoubleArrayCell) + (size_t)idx * 8u, 8);
+        *outVal = ch_f64_to_u64(d);
+        return 1;
+    } else {
+        uint32_t slen;
+        memcpy(&slen, cage + stOff + offsetof(ChSmallValueArrayCell, len), 4);
+        if (idx >= slen) return 0;
+        uint32_t sv;
+        memcpy(&sv, cage + stOff + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
+        if (sv == CH_SV_EMPTY) return 0;
+        *outVal = ch_unpack_sv(cage, sv);
+        return 1;
+    }
+}
+
 /* Inline fast-path indexed element read for Arrays, TypedArrays, ASCII strings, arguments, and ByVal Objects */
 static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint64_t keyVal, uint64_t *outVal) {
     if (!ch_is_object(objVal)) {
@@ -3462,29 +3526,7 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
         if (hdr.kind == CH_CELL_ARRAY) {
-            if ((hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0) return 0;
-            if (idx >= hdr.extra) return 0;
-            uint32_t stOff;
-            memcpy(&stOff, cage + off + offsetof(ChArrayCell, storage), 4);
-            if (stOff == 0) return 0;
-            if (hdr.aux == CH_ELEM_PACKED_DOUBLE) {
-                uint32_t dlen;
-                memcpy(&dlen, cage + stOff + offsetof(ChDoubleArrayCell, len), 4);
-                if (idx >= dlen) return 0;
-                double d;
-                memcpy(&d, cage + stOff + sizeof(ChDoubleArrayCell) + (size_t)idx * 8u, 8);
-                *outVal = ch_f64_to_u64(d);
-                return 1;
-            } else {
-                uint32_t slen;
-                memcpy(&slen, cage + stOff + offsetof(ChSmallValueArrayCell, len), 4);
-                if (idx >= slen) return 0;
-                uint32_t sv;
-                memcpy(&sv, cage + stOff + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, 4);
-                if (sv == CH_SV_EMPTY) return 0;
-                *outVal = ch_unpack_sv(cage, sv);
-                return 1;
-            }
+            return ch_get_array_elem_idx(cage, off, hdr, idx, outVal);
         } else if (hdr.kind == CH_CELL_TYPED_ARRAY) {
             uint32_t liveLen = ch_typed_array_live_len(cage, off);
             if (idx >= liveLen) {
@@ -3557,10 +3599,38 @@ static inline int ch_get_elem_fast(const ChVmState *vm, const uint8_t *cage, uin
         }
         return 0;
     }
-    if (ch_is_string(keyVal) && vm->byValGet != NULL) {
+    if (ch_is_string(keyVal)) {
         ChCellHeader hdr;
         memcpy(&hdr, cage + off, sizeof(hdr));
-        if (hdr.kind == CH_CELL_OBJECT && !(hdr.flags & CH_FLAG_ARGUMENTS)) {
+        if (hdr.kind == CH_CELL_ARRAY && (hdr.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0) {
+            uint32_t kOff = ch_as_ptr(keyVal);
+            if (kOff != 0) {
+                ChCellHeader kh;
+                memcpy(&kh, cage + kOff, sizeof(kh));
+                if (kh.kind == CH_CELL_STRING_INLINE && (kh.flags & CH_FLAG_ASCII) != 0 && kh.extra >= 1u && kh.extra <= 10u) {
+                    const uint8_t *kb = cage + kOff + sizeof(ChStringInlineCell);
+                    if (kh.extra == 1u) {
+                        uint8_t d0 = kb[0];
+                        if (d0 >= '0' && d0 <= '9') {
+                            return ch_get_array_elem_idx(cage, off, hdr, (uint32_t)(d0 - '0'), outVal);
+                        }
+                    } else if (kb[0] >= '1' && kb[0] <= '9') {
+                        uint64_t acc = (uint64_t)(kb[0] - '0');
+                        int ok = 1;
+                        for (uint32_t j = 1u; j < kh.extra; j++) {
+                            uint8_t dj = kb[j];
+                            if (dj < '0' || dj > '9') { ok = 0; break; }
+                            acc = acc * 10u + (uint64_t)(dj - '0');
+                        }
+                        if (ok && acc < 2147483647u) {
+                            return ch_get_array_elem_idx(cage, off, hdr, (uint32_t)acc, outVal);
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        if (vm->byValGet != NULL && hdr.kind == CH_CELL_OBJECT && !(hdr.flags & CH_FLAG_ARGUMENTS)) {
             uint32_t shapeId = hdr.extra;
             uint64_t lo, hi; uint32_t len, cIdx;
             if (ch_byval_pack_key(cage, keyVal, &lo, &hi, &len, &cIdx, shapeId)) {
@@ -4535,6 +4605,111 @@ static inline __attribute__((always_inline)) int ch_aot_pack_sv_fast(ChVmState *
     return 0;
 }
 
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_global_cold(
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint32_t globalOff,
+    uint32_t globalLexOff,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    return ch_pic_get_global_fast(cage, epoch, globalOff, globalLexOff, ic, outVal);
+}
+
+static inline __attribute__((always_inline)) int ch_aot_get_global(
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint32_t globalOff,
+    uint32_t globalLexOff,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    const ChPicEntry *e0 = &ic->entries[0];
+    uint32_t ke = e0->kindEpoch;
+    uint32_t sv;
+    if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_OWN_OVERFLOW), 1)) {
+        ChObjectCell obj;
+        memcpy(&obj, cage + globalOff, sizeof(obj));
+        if (__builtin_expect(e0->shapeId == obj.header.extra && obj.overflow != 0, 1)) {
+            memcpy(&sv, cage + obj.overflow + sizeof(ChSmallValueArrayCell) + (size_t)e0->slot * 4u, 4);
+            goto unpack;
+        }
+        return 0;
+    }
+    if (ke == ((epoch << 8) | CH_PIC_OWN_INLINE)) {
+        uint32_t shapeId;
+        memcpy(&shapeId, cage + globalOff + offsetof(ChCellHeader, extra), 4);
+        if (__builtin_expect(e0->shapeId == shapeId, 1)) {
+            memcpy(&sv, cage + globalOff + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+            goto unpack;
+        }
+        return 0;
+    }
+    if (ke == ((epoch << 8) | CH_PIC_GLOBAL_LEX_INLINE) && globalLexOff != 0) {
+        uint32_t shapeId;
+        memcpy(&shapeId, cage + globalLexOff + offsetof(ChCellHeader, extra), 4);
+        if (__builtin_expect(e0->shapeId == shapeId, 1)) {
+            memcpy(&sv, cage + globalLexOff + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+            if (__builtin_expect(sv != CH_SV_EMPTY, 1)) goto unpack;
+        }
+        return 0;
+    }
+    return ch_aot_get_global_cold(cage, epoch, globalOff, globalLexOff, ic, outVal);
+unpack:
+    *outVal = ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE)
+        ? (CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u))
+        : ch_aot_unpack_sv(cage, sv);
+    return 1;
+}
+
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_fn_own_fast(
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    uint32_t off = ch_as_ptr(objVal);
+    const ChPicEntry *e0 = &ic->entries[0];
+    if (__builtin_expect(off != 0 && e0->kindEpoch == ((epoch << 8) | CH_PIC_FN_OWN_INLINE), 1)) {
+        uint32_t holder;
+        memcpy(&holder, cage + off + offsetof(ChClosureCell, pad), 4);
+        if (__builtin_expect(holder != 0, 1)) {
+            ChObjectCell ho;
+            memcpy(&ho, cage + holder, sizeof(ho));
+            if (__builtin_expect(ho.header.kind == CH_CELL_OBJECT && ho.header.extra == e0->shapeId, 1)) {
+                uint32_t slot = e0->slot;
+                uint32_t sv;
+                if (slot < ho.header.aux) {
+                    memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+                } else if (__builtin_expect(ho.overflow != 0, 1)) {
+                    uint32_t oi = slot - ho.header.aux;
+                    uint32_t olen;
+                    memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+                    if (__builtin_expect(oi >= olen, 0)) return 0;
+                    memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+                } else {
+                    return 0;
+                }
+                if (__builtin_expect(sv != CH_SV_EMPTY, 1)) {
+                    if ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE) {
+                        *outVal = CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u);
+                        return 1;
+                    }
+                    if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0) {
+                        ChCellHeader vh;
+                        memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+                        if (vh.kind == CH_CELL_ACCESSOR) return 0;
+                    }
+                    *outVal = ch_aot_unpack_sv(cage, sv);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_prop_cold(
     const ChVmState *vm,
     const uint8_t *cage,
@@ -4544,6 +4719,10 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_prop_cold(
     uint64_t *outVal,
     uint32_t *outAccFnId
 ) {
+    if (ch_is_closure(objVal)) {
+        if (ch_aot_get_fn_own_fast(cage, epoch, objVal, ic, outVal)) return 1;
+        return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
+    }
     int hit = ch_pic_get_prop_poly(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
     if (hit != 0) return hit;
     return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
@@ -4725,7 +4904,7 @@ static inline __attribute__((always_inline)) int ch_aot_set_prop(
                 } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE) &&
                            e->slot < hdr.aux &&
                            !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) &&
-                           ch_aot_pack_sv_noalloc(val, &sv)) {
+                           ch_aot_pack_sv_fast(vm, val, &sv)) {
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
                     uint32_t newSh = e->aux;
                     memcpy(cage + off + offsetof(ChCellHeader, extra), &newSh, 4);
@@ -4747,6 +4926,10 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_method_cold(
     uint64_t *outVal,
     uint32_t *outAccFnId
 ) {
+    if (ch_is_closure(objVal)) {
+        if (ch_aot_get_fn_own_fast(cage, epoch, objVal, ic, outVal)) return 1;
+        return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
+    }
     int hit = ch_pic_get_method_fast(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
     if (hit != 0) return hit;
     return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);

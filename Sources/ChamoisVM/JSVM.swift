@@ -1329,8 +1329,11 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     public func syncToC() {
         statePtr.pointee.cageBase = heap.base.assumingMemoryBound(to: UInt8.self)
+        statePtr.pointee.nurseryStart = heap.nurseryStart
         statePtr.pointee.nurseryPtr = heap.nurseryPtr
         statePtr.pointee.nurseryEnd = heap.nurseryEnd
+        statePtr.pointee.minorGCs = UInt32(truncatingIfNeeded: heap.minorGCs)
+        statePtr.pointee.majorGCs = UInt32(truncatingIfNeeded: heap.majorGCs)
         statePtr.pointee.globalObj = globalObject.raw
         statePtr.pointee.globalLexEnv = globalLexEnv.raw
         statePtr.pointee.objectProto = objectProto.raw
@@ -7455,6 +7458,71 @@ public final class JSVM: GCRootVisitor {
         }
         arrayExpandos[movedPtr.raw] = .object(expPtr)
         return expPtr
+    }
+
+    /// ES2022 `CreateDataPropertyOrThrow` / class-field `DefineField` used by `CH_OP_SET_PROP` with `c != 0`.
+    /// Checks Proxy `defineProperty` trap, non-extensible targets, class constructor `prototype`, and
+    /// non-configurable existing properties before calling `defineOwnProperty` with `.defaultData` and PIC.
+    func defineFieldProperty(
+        _ objVal: JSValue,
+        atomId: UInt32,
+        value: JSValue,
+        ic: UnsafeMutablePointer<ChPic4>? = nil
+    ) throws {
+        try withBoundary {
+            if validateForeignValues {
+                try validateValue(objVal)
+                try validateValue(value)
+            }
+            if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
+                let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+                let kind = UInt32(hdr.kind)
+                if kind == CH_CELL_OBJECT {
+                    if let (_, existingAttrs) = shapes.lookupSlotAndAttrs(shapeId: hdr.extra, atomId: atomId) {
+                        if !existingAttrs.contains(.configurable) {
+                            throw VMError.jsException("TypeError: Cannot redefine property: \(atomName(atomId))")
+                        }
+                    } else if (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE)) != 0 {
+                        throw VMError.jsException("TypeError: Cannot define property '\(atomName(atomId))', object is not extensible")
+                    }
+                    try defineOwnPropertyLocked(objVal, atomId: atomId, value: value, attrs: .defaultData, ic: ic)
+                    return
+                }
+                if kind == CH_CELL_PROXY {
+                    let mark = pushTempRoot(objVal)
+                    let valIdx = pushTempRoot(value)
+                    defer { popTempRoots(to: mark) }
+                    let ks = atomName(atomId)
+                    let dPtr = try allocObjectCell(inlineCap: 4, proto: objectProto)
+                    let dIdx = pushTempRoot(.object(dPtr))
+                    try defineOwnPropertyLocked(tempRoot(at: dIdx), atomId: internAtom("value"), value: tempRoot(at: valIdx), attrs: .defaultData)
+                    try defineOwnPropertyLocked(tempRoot(at: dIdx), atomId: internAtom("writable"), value: .bool(true), attrs: .defaultData)
+                    try defineOwnPropertyLocked(tempRoot(at: dIdx), atomId: internAtom("enumerable"), value: .bool(true), attrs: .defaultData)
+                    try defineOwnPropertyLocked(tempRoot(at: dIdx), atomId: internAtom("configurable"), value: .bool(true), attrs: .defaultData)
+                    _ = try proxyDefineProperty(proxy: tempRoot(at: mark), key: ks, desc: tempRoot(at: dIdx), throwOnReject: true)
+                    return
+                }
+            }
+            let mark = pushTempRoot(objVal)
+            let valIdx = pushTempRoot(value)
+            defer { popTempRoots(to: mark) }
+            let ks = atomName(atomId)
+            let obj = tempRoot(at: mark)
+            if ks == "prototype", obj.isClosure, let ptr = obj.asPtr, !ptr.isNull {
+                let flags = heap.rawPtr(ptr).load(as: ChCellHeader.self).flags
+                if (flags & UInt8(CH_FLAG_CLASS_CTOR)) != 0 {
+                    throw VMError.jsException("TypeError: Cannot redefine property: prototype")
+                }
+            }
+            if let existingAttrs = getOwnPropertyAttrs(obj, key: ks) {
+                if !existingAttrs.contains(.configurable) {
+                    throw VMError.jsException("TypeError: Cannot redefine property: \(ks)")
+                }
+            } else if !isObjectExtensible(obj) {
+                throw VMError.jsException("TypeError: Cannot define property '\(ks)', object is not extensible")
+            }
+            try defineOwnPropertyLocked(tempRoot(at: mark), atomId: atomId, value: tempRoot(at: valIdx), attrs: .defaultData, ic: ic)
+        }
     }
 
     public func defineOwnProperty(

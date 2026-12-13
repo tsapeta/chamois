@@ -1214,7 +1214,7 @@ public enum AOTEmitter {
                 let icIdx = ext >> 16
                 out += "    {\n"
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
-                out += "        if (__builtin_expect(!ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out), 0)) {\n"
+                out += "        if (__builtin_expect(!ch_aot_get_global(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &_out), 0)) {\n"
                 out += "            uint32_t _accFn = 0;\n"
                 out += "            uint64_t _gObj = CH_PTAG_OBJECT | (uint64_t)vm->globalObj;\n"
                 out += "            if (ch_aot_get_prop(vm, cage, vm->picEpoch, _gObj, &ics[\(icIdx)], &_out, &_accFn) != 1) {\n"

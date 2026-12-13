@@ -2232,6 +2232,19 @@ public final class JSCompiler {
             fb.nextReg = savedReg
             return
         }
+        if fb.inClassFieldScope && !fb.isDirectEval,
+           case .call(.identifier("__ch_def_field"), let args) = e,
+           args.count == 3,
+           case .string(let propName) = args[1] {
+            let objReg = try emitExprRead(args[0], fb: fb, allowDirectLocal: true)
+            let valReg = try emitExprRead(args[2], fb: fb, allowDirectLocal: true)
+            let atom = internAtom(propName)
+            let ic = fb.allocIC()
+            fb.emit(Insn.abc(CH_OP_SET_PROP, a: objReg, b: valReg, c: 1))
+            fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+            fb.nextReg = savedReg
+            return
+        }
         if case .update(_, let isInc, .identifier(let name)) = e,
            !fb.needsWithLookup(name), !fb.needsEvarLookup(name),
            let local = fb.lookupLocal(name), !local.isBoxed, !local.isConst, !local.isUninitialized,

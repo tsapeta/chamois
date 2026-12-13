@@ -13,6 +13,7 @@
  * (see DispatchABI.h). Only this translation unit sets it, so AOT codegen is unaffected. */
 #define CH_INTERP_FORCE_INLINE 1
 #include "include/DispatchABI.h"
+#include <stdlib.h>
 #include <time.h>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -1447,15 +1448,108 @@ static int64_t ch_interp_coll_find(const uint8_t *cage, const ChCollTable *t, ui
     }
 }
 
-/* JSVM.mapAppend / setAdd for a key that is not in the table and not hashed by address, when the
- * entries and the index have room (Swift grows them). */
-static int ch_interp_coll_append(ChCollTable *t, uint64_t key, uint32_t hash, uint64_t val) {
-    if (t->count >= t->cap || t->slotCount == 0 || (t->used + 1u) * 2u > t->slotCount) return 0;
+/* JSVM.collectionIndexRebuild: rebuilds the open-addressing hash index from live entries with
+ * fresh address hashes. Owns slots via C calloc/free, matching JSCollTables in CollectionIndex.swift. */
+static int ch_interp_coll_rebuild(const ChVmState *vm, ChCollTable *t) {
+    const uint64_t need = ((uint64_t)t->liveCount + 1u) * 2u;
+    if (need > (1u << 30)) return 0;
+    uint32_t cap = 8u;
+    while ((uint64_t)cap < need) cap <<= 1;
+    uint32_t *newSlots = (uint32_t *)calloc((size_t)cap, sizeof(uint32_t));
+    if (newSlots == NULL) return 0;
+    free(t->slots);
+    t->slots = newSlots;
+    t->slotCount = cap;
+    const uint32_t mask = cap - 1u;
+    uint32_t addressKeys = 0u;
+    uint32_t young = 0u;
+    const uint32_t n = t->count;
+    ChCollEntry *ents = t->entries;
+    for (uint32_t pos = 0; pos < n; pos++) {
+        if (ents[pos].alive == 0) continue;
+        uint32_t h = ents[pos].hash;
+        if (ents[pos].byAddress != 0) {
+            const uint64_t k = ents[pos].key;
+            h = ch_coll_mix(k);
+            ents[pos].hash = h;
+            addressKeys++;
+            const uint32_t off = (uint32_t)k;
+            if (off >= vm->nurseryStart && off < vm->nurseryEnd) young = 1u;
+        }
+        uint32_t i = h & mask;
+        while (newSlots[i] != CH_COLL_EMPTY_SLOT) i = (i + 1u) & mask;
+        newSlots[i] = pos + 1u;
+    }
+    t->used = t->liveCount;
+    t->addressKeys = addressKeys;
+    t->youngAddressKeys = young;
+    t->minorGCs = vm->minorGCs;
+    t->majorGCs = vm->majorGCs;
+    t->validEpoch = vm->gcEpoch;
+    return 1;
+}
+
+/* JSVM.collectionIndexRefresh: ensures address hashes are current for vm->gcEpoch. */
+static inline int ch_interp_coll_refresh(const ChVmState *vm, ChCollTable *t) {
+    if (t->addressKeys == 0u || t->validEpoch == vm->gcEpoch) return 1;
+    if (t->majorGCs != vm->majorGCs || (t->youngAddressKeys != 0u && t->minorGCs != vm->minorGCs)) {
+        return ch_interp_coll_rebuild(vm, t);
+    }
+    t->minorGCs = vm->minorGCs;
+    t->validEpoch = vm->gcEpoch;
+    return 1;
+}
+
+/* JSVM.mapAppend / setAdd for any key (including address-hashed keys) not already in the table,
+ * growing entries via realloc and rebuilding slots in C when needed. Never allocates in the GC cage. */
+static int ch_interp_coll_append(const ChVmState *vm, ChCollTable *t, uint64_t key, uint32_t hash, int byAddress, uint64_t val) {
+    if (t->count >= t->cap) {
+        if (t->count >= (1u << 30) || t->cap >= (1u << 30)) return 0;
+        uint32_t newCap = t->cap * 2u;
+        if (newCap < 8u) newCap = 8u;
+        if (newCap <= t->count) newCap = t->count + 1u;
+        ChCollEntry *p = (ChCollEntry *)realloc(t->entries, (size_t)newCap * sizeof(ChCollEntry));
+        if (p == NULL) return 0;
+        t->entries = p;
+        t->cap = newCap;
+    }
     const uint32_t pos = t->count;
-    const ChCollEntry e = { key, val, hash, 1u, 0u, 0u };
+    const ChCollEntry e = { key, val, hash, 1u, (uint8_t)(byAddress ? 1u : 0u), 0u };
     t->entries[pos] = e;
     t->count = pos + 1u;
     t->liveCount++;
+    const uint32_t prevAddrKeys = t->addressKeys;
+    const uint32_t prevYoung = t->youngAddressKeys;
+    const uint32_t prevMinor = t->minorGCs;
+    const uint32_t prevMajor = t->majorGCs;
+    const uint32_t prevEpoch = t->validEpoch;
+    if (byAddress) {
+        if (t->addressKeys == 0u) {
+            t->minorGCs = vm->minorGCs;
+            t->majorGCs = vm->majorGCs;
+            t->youngAddressKeys = 0u;
+            t->validEpoch = vm->gcEpoch;
+        }
+        t->addressKeys++;
+        const uint32_t off = (uint32_t)key;
+        if (off >= vm->nurseryStart && off < vm->nurseryEnd) {
+            if (t->youngAddressKeys == 0u) t->minorGCs = vm->minorGCs;
+            t->youngAddressKeys = 1u;
+        }
+    }
+    if (t->slotCount == 0u || ((uint64_t)t->used + 1u) * 2u > (uint64_t)t->slotCount) {
+        if (!ch_interp_coll_rebuild(vm, t)) {
+            t->count = pos;
+            t->liveCount--;
+            t->addressKeys = prevAddrKeys;
+            t->youngAddressKeys = prevYoung;
+            t->minorGCs = prevMinor;
+            t->majorGCs = prevMajor;
+            t->validEpoch = prevEpoch;
+            return 0;
+        }
+        return 1;
+    }
     const uint32_t mask = t->slotCount - 1u;
     uint32_t i = hash & mask;
     for (;;) {
@@ -1473,8 +1567,8 @@ static int ch_interp_coll_append(ChCollTable *t, uint64_t key, uint32_t hash, ui
 
 /* Map.prototype.get / has / set and Set.prototype.has / add (CH_NATIVE_FAST_MAP_* / SET_*) on a
  * receiver from ch_interp_coll_table. They give the results of the Swift builtins and change the
- * table as they do. An address key (an object, function, or symbol) needs current address hashes;
- * a new address key, a full table, and BigInt keys take the Swift path. Nothing allocates. */
+ * table as they do, including address-hashed keys, entry growth, and post-GC index rebuilds.
+ * Only BigInt keys or C heap OOM fall back to Swift. Never allocates in the GC cage. */
 static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint32_t isSet = (kind == CH_NATIVE_FAST_SET_HAS || kind == CH_NATIVE_FAST_SET_ADD) ? 1u : 0u;
     ChCollTable *t = ch_interp_coll_table(vm, thisVal, isSet);
@@ -1484,7 +1578,7 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
     uint32_t hash;
     int byAddress;
     if (!ch_interp_coll_key(cage, argc > 0 ? args[0] : CH_ETAG_UNDEFINED, &key, &hash, &byAddress)) return 0;
-    if (byAddress && t->addressKeys != 0 && t->validEpoch != vm->gcEpoch) return 0;
+    if (byAddress && !ch_interp_coll_refresh(vm, t)) return 0;
     const int64_t pos = ch_interp_coll_find(cage, t, key, hash);
     switch (kind) {
     case CH_NATIVE_FAST_MAP_GET:
@@ -1498,14 +1592,14 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
         const uint64_t val = argc > 1 ? args[1] : CH_ETAG_UNDEFINED;
         if (pos >= 0) {
             t->entries[pos].value = val;
-        } else if (byAddress || !ch_interp_coll_append(t, key, hash, val)) {
+        } else if (!ch_interp_coll_append(vm, t, key, hash, byAddress, val)) {
             return 0;
         }
         *out = thisVal;
         return 1;
     }
     case CH_NATIVE_FAST_SET_ADD:
-        if (pos < 0 && (byAddress || !ch_interp_coll_append(t, key, hash, CH_ETAG_UNDEFINED))) return 0;
+        if (pos < 0 && !ch_interp_coll_append(vm, t, key, hash, byAddress, CH_ETAG_UNDEFINED)) return 0;
         *out = thisVal;
         return 1;
     default:

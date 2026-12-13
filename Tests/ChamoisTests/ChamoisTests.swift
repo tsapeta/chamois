@@ -13614,4 +13614,149 @@ struct ChamoisTests {
         _ = stressLib
         #expect(stressVm.readString(stressVal) == interpStr)
     }
+
+    @Test("Class field PIC define, C Map/Set object keys across GC, closure static method PIC backfill, and numeric ASCII array element reads pass interpreter, AOT UBSan, and gcStress")
+    func testClassFieldPicMapObjectKeysAndClosureMethodPic() throws {
+        let script = #"""
+            var out = [];
+
+            // 1. ES6 class fields compiled to CH_OP_SET_PROP (c=1): plain + float fields, prototype setter bypass,
+            //    Proxy defineProperty trap, non-extensible and non-configurable rejections, static field prototype guard.
+            class Node {
+                parent = null;
+                child = null;
+                sibling = null;
+                weight = 1.5;
+                constructor(tag, value) {
+                    this.tag = tag;
+                    this.value = value;
+                }
+            }
+            var nodeSum = 0;
+            for (var i = 0; i < 40; i++) {
+                var nd = new Node("n" + i, i);
+                nodeSum += nd.value + nd.weight + (nd.parent === null ? 1 : 0);
+            }
+            out.push(nodeSum);
+
+            var setterHits = 0;
+            class BaseWithSetter {
+                set x(v) { setterHits++; }
+            }
+            class SubWithField extends BaseWithSetter {
+                x = 77;
+                y = 2.25;
+            }
+            var sf1 = new SubWithField();
+            var sf2 = new SubWithField();
+            out.push(sf1.x, sf2.y, setterHits);
+
+            class ReturnArgBase { constructor(o) { return o; } }
+            var proxyDefs = [];
+            class ProxyFieldSub extends ReturnArgBase {
+                alpha = 123;
+            }
+            var px = new Proxy({}, {
+                defineProperty(target, key, desc) {
+                    proxyDefs.push(key + ":" + desc.value + ":" + desc.writable + ":" + desc.enumerable + ":" + desc.configurable);
+                    return Reflect.defineProperty(target, key, desc);
+                }
+            });
+            var pxInst = new ProxyFieldSub(px);
+            out.push(pxInst.alpha, proxyDefs.join(","));
+
+            class NonExtSub extends ReturnArgBase { fresh = 1; }
+            var nonExtErr = "";
+            try { new NonExtSub(Object.preventExtensions({})); } catch (e) { nonExtErr = e.name; }
+            out.push(nonExtErr);
+
+            class NonCfgSub extends ReturnArgBase { locked = 9; }
+            var nonCfgObj = {};
+            Object.defineProperty(nonCfgObj, "locked", { value: 1, writable: true, enumerable: true, configurable: false });
+            var nonCfgErr = "";
+            try { new NonCfgSub(nonCfgObj); } catch (e) { nonCfgErr = e.name; }
+            out.push(nonCfgErr, nonCfgObj.locked);
+
+            // 2. C Map/Set object, closure, and symbol keys across table growth and nursery/old-gen GC moves
+            var objs = [];
+            for (var i = 0; i < 64; i++) objs.push({ id: i });
+            var fnKey = function() { return 1; };
+            var symKey = Symbol("k");
+            var m = new Map();
+            var s = new Set();
+            for (var i = 0; i < objs.length; i++) {
+                m.set(objs[i], i * 3);
+                s.add(objs[i]);
+            }
+            m.set(fnKey, 999);
+            m.set(symKey, 777);
+            s.add(fnKey);
+            s.add(symKey);
+            // Allocate churn to exercise nursery promotion / minor GC between set and get
+            var churn = [];
+            for (var i = 0; i < 128; i++) churn.push({ a: i, b: i + 1, c: "s" + i });
+            var mapSum = 0;
+            var setHits = 0;
+            for (var i = 0; i < objs.length; i++) {
+                mapSum += m.get(objs[i]);
+                if (s.has(objs[i])) setHits++;
+            }
+            // Overwrite existing object key and insert a fresh nursery object key after GC churn
+            m.set(objs[0], 500);
+            var lateObj = { id: 999 };
+            m.set(lateObj, 42);
+            s.add(lateObj);
+            out.push(mapSum, setHits, m.get(objs[0]), m.get(fnKey), m.get(symKey), m.get(lateObj), s.has(lateObj), m.size, s.size);
+
+            // 3. Closure static methods/properties (inline + overflow slots) and megaGetCache PIC backfill across sites
+            function Vec(x, y) { this.x = x; this.y = y; }
+            Vec.p1 = 1; Vec.p2 = 2; Vec.p3 = 3; Vec.p4 = 4;
+            Vec.add = function(a, b) { return new Vec(a.x + b.x, a.y + b.y); };
+            Vec.scale = function(k, v) { return new Vec(k * v.x, k * v.y); };
+            Vec.zero = new Vec(0, 0);
+            function siteA(v) { return Vec.add(Vec.scale(2, v), Vec.zero); }
+            function siteB(v) { return Vec.add(Vec.scale(3, v), Vec.zero); }
+            var va = siteA(new Vec(3, 4));
+            var vb = siteB(new Vec(3, 4));
+            var vc = siteB(va);
+            out.push(va.x + va.y, vb.x + vb.y, vc.x + vc.y);
+
+            // 4. Canonical numeric ASCII string array indexing (`for (var k in arr) arr[k]`) and edge cases
+            var denseArr = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+            var forInSum = 0;
+            for (var k in denseArr) {
+                forInSum += denseArr[k];
+            }
+            var dblArr = [1.5, 2.5, 3.5];
+            var dblSum = 0;
+            for (var k in dblArr) {
+                dblSum += dblArr[k];
+            }
+            // Non-canonical numeric strings ("01", "-1") and holes must not misread backing slots
+            var sparse = [5, , 15];
+            Array.prototype[1] = 88;
+            var holeRead = sparse["1"];
+            delete Array.prototype[1];
+            out.push(forInSum, dblSum, denseArr["0"], denseArr["11"], denseArr["01"] === undefined, denseArr["-1"] === undefined, holeRead);
+
+            out.join("|")
+            """#
+
+        let expected = "880|77|2.25|0|123|alpha:123:true:true:true|TypeError|TypeError|1|6048|64|500|999|777|42|true|67|67|14|21|42|780|7.5|10|120|true|true|88"
+
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script, moduleName: "class_field_map_closure_interp")
+        #expect(interpVm.readString(interpVal) == expected)
+
+        let aotVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "class_field_map_closure_aot", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == expected)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "class_field_map_closure_stress", ubsan: true)
+        _ = stressLib
+        #expect(stressVm.readString(stressVal) == expected)
+    }
 }
