@@ -50,6 +50,9 @@ struct InlineLeafSpec {
     /// True if every allocation in the function belongs exclusively to a sunk/cold object return
     /// so `_inlsunk_<fnId>` is 100% allocation-free and side-effect-free.
     let supportsSunkFastPath: Bool
+    /// True if one or more cold branches contain unsupported opcodes that bail out (`return 0;`)
+    /// with zero prior side effects (e.g. `function invariant(cond, msg) { if (!cond) throw ... }`).
+    let hasColdBailout: Bool
 }
 
 /// Small constructor function whose only mutations are `SET_PROP` on freshly-allocated `this`
@@ -554,6 +557,7 @@ enum FastLeaf {
         var allocates = false
         var mutatesExisting = false
         var freshObjRegs: Set<Int> = []
+        var bailoutIndices: Set<Int> = []
 
         for (idx, ins) in insts.enumerated() {
             if jumpTargets.contains(ins.pc) {
@@ -575,10 +579,15 @@ enum FastLeaf {
                     allocates = true
                 } else {
                     // Allow a single terminal `SET_PROP` on an existing object (`this` / param)
-                    // when no prior allocation happened and the remainder to `RET` is strictly infallible.
-                    guard !allocates, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
+                    // when no prior allocation or cold bailout happened and the remainder to `RET` is strictly infallible.
+                    guard !allocates, bailoutIndices.isEmpty, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
                     mutatesExisting = true
                 }
+            case UInt32(CH_OP_SET_GLOBAL.rawValue):
+                // Allow a single terminal `SET_GLOBAL` (e.g. `function sum(o) { res += o.x + o.y; }`)
+                // when no prior allocation or cold bailout happened and the remainder to `RET` is strictly infallible.
+                guard !allocates, !mutatesExisting, bailoutIndices.isEmpty, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
+                mutatesExisting = true
             case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
                  UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
                  UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_TYPEOF.rawValue),
@@ -600,8 +609,35 @@ enum FastLeaf {
                  UInt32(CH_OP_DEC_REG.rawValue), UInt32(CH_OP_BIT_NOT.rawValue):
                 freshObjRegs.remove(ins.a)
             default:
-                return nil
+                // Cold-branch bailout: only allowed when no existing object or global can have been mutated.
+                guard !mutatesExisting else { return nil }
+                bailoutIndices.insert(idx)
+                freshObjRegs.removeAll()
             }
+        }
+        let hasColdBailout = !bailoutIndices.isEmpty
+        if hasColdBailout {
+            // Verify there is at least one path from entry (idx 0) to a RET that never executes a bailout.
+            var visited = Set<Int>()
+            var stack = [0]
+            var hasFastRet = false
+            while let cur = stack.popLast() {
+                if cur >= insts.count || bailoutIndices.contains(cur) { continue }
+                if !visited.insert(cur).inserted { continue }
+                let ci = insts[cur]
+                switch ci.op {
+                case UInt32(CH_OP_RET.rawValue):
+                    hasFastRet = true
+                case UInt32(CH_OP_JMP.rawValue):
+                    if let tIdx = pcToIdx[ci.pc + ci.len + ci.sbx] { stack.append(tIdx) }
+                case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue):
+                    stack.append(cur + 1)
+                    if let tIdx = pcToIdx[ci.pc + ci.len + ci.sbx] { stack.append(tIdx) }
+                default:
+                    stack.append(cur + 1)
+                }
+            }
+            guard hasFastRet else { return nil }
         }
         // Detect 2-property sunk object returns: NEW_OBJECT rObj -> (val + SET_PROP) x2 -> RET rObj
         var sunkReturns: [SunkObjReturn] = []
@@ -739,9 +775,10 @@ enum FastLeaf {
             insts: insts,
             allocates: allocates,
             mutatesExisting: mutatesExisting,
-            sunkReturns: sunkReturns,
+            sunkReturns: hasColdBailout ? [] : sunkReturns,
             sunkUsedParams: sunkUsedParams,
-            supportsSunkFastPath: !mutatesExisting && allAllocsCovered
+            supportsSunkFastPath: !mutatesExisting && !hasColdBailout && allAllocsCovered,
+            hasColdBailout: hasColdBailout
         )
     }
 
@@ -749,7 +786,7 @@ enum FastLeaf {
         guard !fn.isDerivedConstructor, !fn.hasNonSimpleParams, fn.generatorKind == 0 else { return nil }
         guard fn.numParams <= 6 && fn.numRegs <= 20 else { return nil }
         let insts = decodeInstructions(fn.code)
-        guard !insts.isEmpty && insts.count <= 24 else { return nil }
+        guard !insts.isEmpty && insts.count <= 32 else { return nil }
 
         var jumpTargets: Set<Int> = []
         var writeCount: [Int: Int] = [:]
@@ -796,6 +833,8 @@ enum FastLeaf {
                 if freshObjRegs.contains(ins.b) { freshObjRegs.insert(ins.a) } else { freshObjRegs.remove(ins.a) }
             case UInt32(CH_OP_NEW_OBJECT.rawValue):
                 freshObjRegs.insert(ins.a)
+            case UInt32(CH_OP_NEW_ARRAY.rawValue):
+                freshObjRegs.remove(ins.a)
             case UInt32(CH_OP_SET_PROP.rawValue):
                 guard freshObjRegs.contains(ins.a) else { return nil }
                 sawSetProp = true
@@ -1093,6 +1132,8 @@ enum FastLeaf {
                 out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_inline_truthy(vm, r\(a)))) goto L_fl_\(ins.pc + ins.len + ins.sbx);\n"
             case UInt32(CH_OP_NEW_OBJECT.rawValue):
                 out += "    { uint64_t _no = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_object_fast(vm, \(b)u, &_no), 0)) \(bail) r\(a) = _no; }\n"
+            case UInt32(CH_OP_NEW_ARRAY.rawValue):
+                out += "    { uint64_t _na = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_array_fast(vm, \(b)u, \(c)u, &_na), 0)) \(bail) r\(a) = _na; }\n"
             case UInt32(CH_OP_GET_PROP.rawValue):
                 out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
                 out += "      if (__builtin_expect(ch_aot_get_prop(vm, cage, vm->picEpoch, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) \(bail)\n"
@@ -1112,6 +1153,8 @@ enum FastLeaf {
             case UInt32(CH_OP_SET_PROP.rawValue):
                 out += "    { uint32_t _ac = 0;\n"
                 out += "      if (__builtin_expect(ch_aot_set_prop(vm, vm->picEpoch, r\(a), r\(b), &ics[\(ins.extIC)], &_ac) != 1, 0)) \(bail) }\n"
+            case UInt32(CH_OP_SET_GLOBAL.rawValue):
+                out += "    if (__builtin_expect(!ch_aot_set_global(vm, vm->picEpoch, r\(a), &ics[\(ins.extIC)]), 0)) \(bail)\n"
             case UInt32(CH_OP_GET_UPVAL.rawValue):
                 if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
                     out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_aot_unpack_sv(cage, _sv); }\n"
@@ -1284,6 +1327,8 @@ enum FastLeaf {
                 out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_inline_truthy(vm, r\(a)))) goto L_fc_\(ins.pc + ins.len + ins.sbx);\n"
             case UInt32(CH_OP_NEW_OBJECT.rawValue):
                 out += "    { uint64_t _no = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_object_fast(vm, \(b)u, &_no), 0)) \(bail) r\(a) = _no; }\n"
+            case UInt32(CH_OP_NEW_ARRAY.rawValue):
+                out += "    { uint64_t _na = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_array_fast(vm, \(b)u, \(c)u, &_na), 0)) \(bail) r\(a) = _na; }\n"
             case UInt32(CH_OP_GET_PROP.rawValue):
                 out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
                 out += "      if (__builtin_expect(ch_aot_get_prop(vm, cage, vm->picEpoch, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) \(bail)\n"
@@ -1303,6 +1348,8 @@ enum FastLeaf {
             case UInt32(CH_OP_SET_PROP.rawValue):
                 out += "    { uint32_t _ac = 0;\n"
                 out += "      if (__builtin_expect(ch_aot_set_prop(vm, vm->picEpoch, r\(a), r\(b), &ics[\(ins.extIC)], &_ac) != 1, 0)) \(bail) }\n"
+            case UInt32(CH_OP_SET_GLOBAL.rawValue):
+                out += "    if (__builtin_expect(!ch_aot_set_global(vm, vm->picEpoch, r\(a), &ics[\(ins.extIC)]), 0)) \(bail)\n"
             case UInt32(CH_OP_GET_UPVAL.rawValue):
                 if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
                     out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_aot_unpack_sv(cage, _sv); }\n"

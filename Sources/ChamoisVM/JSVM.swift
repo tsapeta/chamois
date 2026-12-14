@@ -1108,8 +1108,8 @@ public final class JSVM: GCRootVisitor {
         // Allocate root prototypes and global object
         do {
             self.objectProto = try allocObjectCell(inlineCap: 12, proto: .null, oldGen: true)
-            self.arrayProto = try allocObjectCell(inlineCap: 24, proto: self.objectProto, oldGen: true)
-            self.stringProto = try allocObjectCell(inlineCap: 24, proto: self.objectProto, oldGen: true)
+            self.arrayProto = try allocObjectCell(inlineCap: 64, proto: self.objectProto, oldGen: true)
+            self.stringProto = try allocObjectCell(inlineCap: 64, proto: self.objectProto, oldGen: true)
             self.arrayBufferProto = try allocObjectCell(inlineCap: 16, proto: self.objectProto, oldGen: true)
             self.sharedArrayBufferProto = try allocObjectCell(inlineCap: 12, proto: self.objectProto, oldGen: true)
             self.typedArrayProto = try allocObjectCell(inlineCap: 40, proto: self.objectProto, oldGen: true)
@@ -5020,6 +5020,38 @@ public final class JSVM: GCRootVisitor {
             }
         }
         return tempRoot(at: mark)
+    }
+
+    /// Populates both `assignShapes` and `objectKeysCache` for a plain object shape so subsequent
+    /// `Object.entries` calls run 100% in C without crossing into Swift.
+    func recordPlainObjectEntriesShape(target: JSValue, shapeId: UInt32) throws {
+        guard shapeId != 0 else { return }
+        noteAssignSource(target)
+        guard let count = assignShapeCounts[shapeId], count > 0, count <= 64 else { return }
+        let idx = Int((shapeId &* 2654435761) >> 26) & Int(CH_ASSIGN_SHAPE_CACHE_SIZE - 1)
+        let alreadyCached = withUnsafeMutablePointer(to: &statePtr.pointee.objectKeysCache) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: ChObjectKeysCacheEntry.self, capacity: Int(CH_ASSIGN_SHAPE_CACHE_SIZE)) { buf in
+                buf[idx].keys != 0 && buf[idx].shape == shapeId
+            }
+        }
+        if alreadyCached { return }
+        let entries = shapes.orderedEntries(of: shapeId)
+        guard entries.count == Int(count) else { return }
+        let copy = try allocArray(capacity: max(entries.count, 1), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+        let copyIdx = pushTempRoot(copy)
+        defer { popTempRoots(to: copyIdx) }
+        for entry in entries {
+            let kStr = try allocStringFromAtom(entry.atomId)
+            try arrayPush(arrayVal: tempRoot(at: copyIdx), element: kStr)
+        }
+        guard let copyPtr = tempRoot(at: copyIdx).asPtr else { return }
+        let cHdr = heap.rawPtr(copyPtr).load(as: ChCellHeader.self)
+        guard cHdr.aux == UInt16(CH_ELEM_PACKED_SV), cHdr.extra == count else { return }
+        withUnsafeMutablePointer(to: &statePtr.pointee.objectKeysCache) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: ChObjectKeysCacheEntry.self, capacity: Int(CH_ASSIGN_SHAPE_CACHE_SIZE)) { buf in
+                buf[idx] = ChObjectKeysCacheEntry(shape: shapeId, keys: copyPtr.raw)
+            }
+        }
     }
 
     func clearObjectKeysCache() {

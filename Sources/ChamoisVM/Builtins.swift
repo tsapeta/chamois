@@ -2882,6 +2882,7 @@ extension JSVM {
                             try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: vm.tempRoot(at: pairIdx))
                             vm.popTempRoots(to: valIdx)
                         }
+                        try vm.recordPlainObjectEntriesShape(target: vm.tempRoot(at: mark), shapeId: shape0)
                         return vm.tempRoot(at: outIdx)
                     }
                 }
@@ -2915,6 +2916,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         }, name: "entries", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("entries")), CH_NATIVE_FAST_OBJECT_ENTRIES)
         try defineBuiltin(objCtor, name: "getOwnPropertyNames", value: try registerNativeFunction({ vm, _, args in
             guard let arg = args.first, !arg.isUndefined && !arg.isNull else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")

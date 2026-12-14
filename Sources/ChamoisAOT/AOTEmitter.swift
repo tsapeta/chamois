@@ -64,7 +64,7 @@ public enum AOTEmitter {
             }
             if id != Int(module.entryFunctionId) {
                 if let inl = FastLeaf.analyzeInlineLeaf(fn: module.functions[id], fnId: id) {
-                    if !inl.mutatesExisting {
+                    if !inl.mutatesExisting && !inl.hasColdBailout {
                         inlineLeaves.append(inl)
                     }
                     inlineLeavesById[id] = inl
@@ -209,11 +209,14 @@ public enum AOTEmitter {
     private struct StaticCalleeHints {
         let globalCandidates: [String: [Int]]
         let propCandidates: [String: [Int]]
+        /// Maps `enclosingFnId -> upvalIdx -> [candidateCalleeFnId]` for IIFE / closure-captured functions and classes.
+        let upvalCandidates: [Int: [Int: [Int]]]
     }
 
     private static func analyzeStaticCalleeHints(module: BytecodeModule, compiled: [Bool]) -> StaticCalleeHints {
         var globalMap: [String: [Int]] = [:]
         var propMap: [String: [Int]] = [:]
+        var upvalMap: [Int: [Int: [Int]]] = [:]
         let nf = module.functions.count
 
         func record(_ map: inout [String: [Int]], name: String, fnId: Int, limit: Int) {
@@ -228,65 +231,143 @@ public enum AOTEmitter {
             }
         }
 
-        for id in 0..<nf {
-            let fn = module.functions[id]
-            if compiled[id] && !fn.name.isEmpty {
-                record(&globalMap, name: fn.name, fnId: id, limit: 4)
+        func recordUpval(_ childFn: Int, _ uvIdx: Int, _ targetFn: Int) {
+            var byUv = upvalMap[childFn] ?? [:]
+            var list = byUv[uvIdx] ?? []
+            if list.count <= 4 && !list.contains(targetFn) {
+                list.append(targetFn)
+                byUv[uvIdx] = list
+                upvalMap[childFn] = byUv
             }
-            let insts = decodeInstructions(fn.code)
-            var labels: Set<Int> = []
-            for ins in insts {
-                if ins.op == UInt32(CH_OP_JMP.rawValue) ||
-                   ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
-                   ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) ||
-                   ins.op == UInt32(CH_OP_ENTER_TRY.rawValue) {
-                    labels.insert(ins.pc + 1 + ins.sbx)
+        }
+
+        // Run 2 passes so closure/class bindings propagate across nested IIFE -> function -> arrow scopes.
+        for pass in 0..<2 {
+            for id in 0..<nf {
+                let fn = module.functions[id]
+                if pass == 0 && compiled[id] && !fn.name.isEmpty {
+                    record(&globalMap, name: fn.name, fnId: id, limit: 4)
                 }
-            }
-            var clRegToFnId: [Int: Int] = [:]
-            for ins in insts {
-                if labels.contains(ins.pc) { clRegToFnId.removeAll() }
-                switch ins.op {
-                case UInt32(CH_OP_NEW_CLOSURE.rawValue):
-                    let tid = Int(fn.closureBase) + ins.bx
-                    if tid < nf && compiled[tid] {
-                        clRegToFnId[ins.a] = tid
-                    } else {
-                        clRegToFnId.removeValue(forKey: ins.a)
+                let insts = decodeInstructions(fn.code)
+                var labels: Set<Int> = []
+                for ins in insts {
+                    if ins.op == UInt32(CH_OP_JMP.rawValue) ||
+                       ins.op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+                       ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) ||
+                       ins.op == UInt32(CH_OP_ENTER_TRY.rawValue) {
+                        labels.insert(ins.pc + 1 + ins.sbx)
                     }
-                case UInt32(CH_OP_MOVE.rawValue):
-                    if let tid = clRegToFnId[ins.b] {
-                        clRegToFnId[ins.a] = tid
-                    } else {
-                        clRegToFnId.removeValue(forKey: ins.a)
+                }
+                var clRegToFnIds: [Int: [Int]] = [:]
+                var cellIdAtReg: [Int: Int] = [:]
+                var cellFnIds: [Int: [Int]] = [:]
+                var upvalCellLinks: [(childFn: Int, uvIdx: Int, cellId: Int)] = []
+
+                for ins in insts {
+                    if labels.contains(ins.pc) {
+                        clRegToFnIds.removeAll()
                     }
-                case UInt32(CH_OP_SET_GLOBAL.rawValue):
-                    let atomIdx = Int(ins.extAtom)
-                    if let tid = clRegToFnId[ins.a], atomIdx < module.atoms.count {
-                        record(&globalMap, name: module.atoms[atomIdx], fnId: tid, limit: 4)
+                    switch ins.op {
+                    case UInt32(CH_OP_NEW_CLOSURE.rawValue):
+                        let tid = Int(fn.closureBase) + ins.bx
+                        if tid < nf && compiled[tid] {
+                            clRegToFnIds[ins.a] = [tid]
+                        } else {
+                            clRegToFnIds.removeValue(forKey: ins.a)
+                        }
+                        cellIdAtReg.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_GET_UPVAL.rawValue):
+                        if let cands = upvalMap[id]?[ins.b] {
+                            clRegToFnIds[ins.a] = cands
+                        } else {
+                            clRegToFnIds.removeValue(forKey: ins.a)
+                        }
+                        cellIdAtReg.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_LOAD_CELL.rawValue):
+                        if let cands = clRegToFnIds[ins.b] {
+                            clRegToFnIds[ins.a] = cands
+                        } else {
+                            clRegToFnIds.removeValue(forKey: ins.a)
+                        }
+                        cellIdAtReg.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_NEW_CELL.rawValue):
+                        let cid = ins.pc
+                        cellIdAtReg[ins.a] = cid
+                        if let cands = clRegToFnIds[ins.b] {
+                            for t in cands {
+                                var list = cellFnIds[cid] ?? []
+                                if list.count <= 4 && !list.contains(t) { list.append(t); cellFnIds[cid] = list }
+                            }
+                        }
+                        clRegToFnIds.removeValue(forKey: ins.a)
+                    case UInt32(CH_OP_STORE_CELL.rawValue):
+                        if let cid = cellIdAtReg[ins.a], let cands = clRegToFnIds[ins.b] {
+                            for t in cands {
+                                var list = cellFnIds[cid] ?? []
+                                if list.count <= 4 && !list.contains(t) { list.append(t); cellFnIds[cid] = list }
+                            }
+                        }
+                    case UInt32(CH_OP_SET_CL_UPVAL.rawValue):
+                        if let childCands = clRegToFnIds[ins.a], childCands.count == 1, let childFn = childCands.first {
+                            if let valCands = clRegToFnIds[ins.c] {
+                                for t in valCands { recordUpval(childFn, ins.b, t) }
+                            } else if let cid = cellIdAtReg[ins.c] {
+                                upvalCellLinks.append((childFn: childFn, uvIdx: ins.b, cellId: cid))
+                            }
+                        }
+                    case UInt32(CH_OP_MOVE.rawValue):
+                        if let cands = clRegToFnIds[ins.b] {
+                            clRegToFnIds[ins.a] = cands
+                        } else {
+                            clRegToFnIds.removeValue(forKey: ins.a)
+                        }
+                        if let cid = cellIdAtReg[ins.b] {
+                            cellIdAtReg[ins.a] = cid
+                        } else {
+                            cellIdAtReg.removeValue(forKey: ins.a)
+                        }
+                    case UInt32(CH_OP_SET_GLOBAL.rawValue):
+                        if pass == 0 {
+                            let atomIdx = Int(ins.extAtom)
+                            if let cands = clRegToFnIds[ins.a], cands.count == 1, let tid = cands.first, atomIdx < module.atoms.count {
+                                record(&globalMap, name: module.atoms[atomIdx], fnId: tid, limit: 4)
+                            }
+                        }
+                    case UInt32(CH_OP_SET_PROP.rawValue):
+                        if pass == 0 {
+                            let atomIdx = Int(ins.extAtom)
+                            if let cands = clRegToFnIds[ins.b], cands.count == 1, let tid = cands.first, atomIdx < module.atoms.count {
+                                record(&propMap, name: module.atoms[atomIdx], fnId: tid, limit: 8)
+                            }
+                        }
+                    case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
+                         UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
+                         UInt32(CH_OP_ENTER_TRY.rawValue), UInt32(CH_OP_LEAVE_TRY.rawValue),
+                         UInt32(CH_OP_SET_ELEM.rawValue), UInt32(CH_OP_ARRAY_PUSH.rawValue),
+                         UInt32(CH_OP_SET_PROTO.rawValue), UInt32(CH_OP_RET.rawValue),
+                         UInt32(CH_OP_THROW.rawValue):
+                        break
+                    default:
+                        clRegToFnIds.removeValue(forKey: ins.a)
+                        cellIdAtReg.removeValue(forKey: ins.a)
                     }
-                case UInt32(CH_OP_SET_PROP.rawValue):
-                    let atomIdx = Int(ins.extAtom)
-                    if let tid = clRegToFnId[ins.b], atomIdx < module.atoms.count {
-                        record(&propMap, name: module.atoms[atomIdx], fnId: tid, limit: 8)
+                }
+                for link in upvalCellLinks {
+                    if let cands = cellFnIds[link.cellId] {
+                        for t in cands { recordUpval(link.childFn, link.uvIdx, t) }
                     }
-                case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
-                     UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
-                     UInt32(CH_OP_ENTER_TRY.rawValue), UInt32(CH_OP_LEAVE_TRY.rawValue),
-                     UInt32(CH_OP_SET_ELEM.rawValue), UInt32(CH_OP_ARRAY_PUSH.rawValue),
-                     UInt32(CH_OP_SET_CL_UPVAL.rawValue), UInt32(CH_OP_STORE_CELL.rawValue),
-                     UInt32(CH_OP_SET_PROTO.rawValue), UInt32(CH_OP_RET.rawValue),
-                     UInt32(CH_OP_THROW.rawValue):
-                    break
-                default:
-                    clRegToFnId.removeValue(forKey: ins.a)
                 }
             }
         }
 
         let filteredGlobals = globalMap.filter { $0.value.count >= 1 && $0.value.count <= 4 }
         let filteredProps = propMap.filter { $0.value.count >= 1 && $0.value.count <= 8 }
-        return StaticCalleeHints(globalCandidates: filteredGlobals, propCandidates: filteredProps)
+        var filteredUpvals: [Int: [Int: [Int]]] = [:]
+        for (fid, byUv) in upvalMap {
+            let clean = byUv.filter { $0.value.count >= 1 && $0.value.count <= 4 }
+            if !clean.isEmpty { filteredUpvals[fid] = clean }
+        }
+        return StaticCalleeHints(globalCandidates: filteredGlobals, propCandidates: filteredProps, upvalCandidates: filteredUpvals)
     }
 
     private static func emitFunction(
@@ -512,6 +593,18 @@ public enum AOTEmitter {
                 let tid = Int(fn.closureBase) + ins.bx
                 if tid < compiled.count && compiled[tid] {
                     regCalleeHint[ins.a] = [tid]
+                } else {
+                    regCalleeHint.removeValue(forKey: ins.a)
+                }
+            case UInt32(CH_OP_GET_UPVAL.rawValue):
+                if let cands = calleeHints.upvalCandidates[fnId]?[ins.b] {
+                    regCalleeHint[ins.a] = cands
+                } else {
+                    regCalleeHint.removeValue(forKey: ins.a)
+                }
+            case UInt32(CH_OP_LOAD_CELL.rawValue):
+                if let cands = regCalleeHint[ins.b] {
+                    regCalleeHint[ins.a] = cands
                 } else {
                     regCalleeHint.removeValue(forKey: ins.a)
                 }
@@ -1163,7 +1256,11 @@ public enum AOTEmitter {
                 out += "    {\n"
                 out += "        uint32_t _sv;\n"
                 out += "        memcpy(&_sv, cage + fp->closure + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4);\n"
-                out += "        r\(a) = ch_aot_unpack_sv(cage, _sv);\n"
+                if pc + 1 < fn.code.count && (fn.code[pc + 1] & 0xff) == UInt32(CH_OP_LOAD_CELL.rawValue) {
+                    out += "        r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_aot_unpack_sv(cage, _sv);\n"
+                } else {
+                    out += "        r\(a) = ch_aot_unpack_sv(cage, _sv);\n"
+                }
                 out += "    }\n"
 
             case UInt32(CH_OP_NEW_CELL.rawValue):
@@ -2149,7 +2246,7 @@ public enum AOTEmitter {
            let cid = directCandidates.first,
            let spec = ctorLeavesById[cid],
            argc <= spec.numParams,
-           spec.insts.count <= 20 {
+           spec.insts.count <= 32 {
             matchingCtorLeaves.append(spec)
         }
         for spec in matchingCtorLeaves {

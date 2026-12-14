@@ -923,6 +923,31 @@ extension JSVM {
             }
         }
 
+        ops.flatMapAppend = { state, outArrRaw, mappedRaw in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            let outIdx = vm.pushTempRoot(JSValue(raw: outArrRaw))
+            let mIdx = vm.pushTempRoot(JSValue(raw: mappedRaw))
+            defer { vm.popTempRoots(to: outIdx) }
+            do {
+                if try vm.isArrayThrowing(vm.tempRoot(at: mIdx)) {
+                    let mLen = try vm.getArrayLikeLengthThrowing(vm.tempRoot(at: mIdx))
+                    for j in 0..<mLen {
+                        if !(try vm.hasIndexedElement(vm.tempRoot(at: mIdx), index: Int64(j))) { continue }
+                        let sub = try vm.getIndexedElementThrowing(vm.tempRoot(at: mIdx), index: Int64(j))
+                        try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: sub)
+                    }
+                } else {
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: vm.tempRoot(at: mIdx))
+                }
+                vm.syncToC()
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
+        }
+
         return ops
     }
 }

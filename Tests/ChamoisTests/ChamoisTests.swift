@@ -14021,4 +14021,194 @@ struct ChamoisTests {
         _ = stressLib
         #expect(stressVm.readString(stressVal) == expected)
     }
+
+    @Test("Wave 3: inline megaGetCache, cold-bailout & SET_GLOBAL FastLeaf, upvalue hints, C Object.entries, C Array.flatMap, and boxed-first stores pass interpreter, AOT UBSan, and gcStress")
+    func testWave3FastPathsConformance() throws {
+        let script = #"""
+            let w3Res = 0;
+            function w3Sum(o) {
+                w3Res += o.x + o.y;
+            }
+
+            // 1. Inline CH_PIC_MEGA_SENTINEL (own props + proto methods) + terminal SET_GLOBAL FastLeaf
+            function runMegaAndSumLeaf() {
+                class Base {
+                    x; y;
+                    constructor(a, b) { this.x = a; this.y = b; }
+                    compute() { return this.x * 2 + this.y; }
+                }
+                class S1 extends Base { p1 = 1; compute() { return this.x + 1; } }
+                class S2 extends Base { p2 = 2; compute() { return this.x + 2; } }
+                class S3 extends Base { p3 = 3; compute() { return this.x + 3; } }
+                class S4 extends Base { p4 = 4; compute() { return this.x + 4; } }
+                class S5 extends Base { p5 = 5; compute() { return this.x + 5; } }
+                class S6 extends Base { p6 = 6; compute() { return this.x + 6; } }
+                const arr = [new S1(10, 1), new S2(20, 2), new S3(30, 3), new S4(40, 4), new S5(50, 5), new S6(60, 6)];
+                let mSum = 0;
+                for (let r = 0; r < 15; r++) {
+                    for (let i = 0; i < arr.length; i++) {
+                        w3Sum(arr[i]);
+                        mSum += arr[i].compute();
+                    }
+                }
+                // Mutate prototype method -> bumps picEpoch -> invalidates megamorphic method sentinel
+                S6.prototype.compute = function() { return this.x + 100; };
+                const afterMut = arr[5].compute();
+                return w3Res + ":" + mSum + ":" + afterMut;
+            }
+
+            // 2. IIFE upvalue callee hints + cold-branch bailout FastLeaf (`invariant`) + NEW_ARRAY ctor leaves
+            const runIIFE = (function() {
+                let idCounter = 1;
+                function invariant(cond, msg) {
+                    if (!cond) {
+                        throw new RangeError(msg);
+                    }
+                }
+                function slowPath(x) { return x * 100; }
+                function allocThenMaybeBail(x) {
+                    const box = { v: x + 1 };
+                    if (x > 0) return box;
+                    return slowPath(x);
+                }
+                class Ctx {
+                    constructor(k) { this.key = k; this.counter = 0; }
+                }
+                class Node {
+                    constructor(key, id, ch) {
+                        this.key = key;
+                        this.id = id;
+                        this.children = ch || [];
+                    }
+                }
+                function makeNode(parent, ch) {
+                    invariant(parent !== null, "bad parent");
+                    const ctx = new Ctx(parent.key + "_" + parent.counter++);
+                    return new Node(ctx.key, idCounter++, ch);
+                }
+                return function() {
+                    const root = new Ctx("r");
+                    let totalId = 0, emptyCh = 0;
+                    for (let i = 0; i < 40; i++) {
+                        const n = makeNode(root, i % 2 === 0 ? null : [i]);
+                        totalId += n.id;
+                        if (n.children.length === 0) emptyCh++;
+                    }
+                    let invErr = "";
+                    try { invariant(false, "boom"); } catch (e) { invErr = e.name + ":" + e.message; }
+                    const b1 = allocThenMaybeBail(5);
+                    const b2 = allocThenMaybeBail(-3);
+                    return totalId + ":" + emptyCh + ":" + invErr + ":" + b1.v + ":" + b2;
+                };
+            })();
+
+            // 3. Fast C Object.entries (empty, inline, overflow, boxed-double unsharing, getter, non-enum, deleted, index order)
+            function runObjectEntries() {
+                const emptyLen = Object.entries({}).length;
+                const p1 = { a: "hi", b: 1.5, c: true, d: null };
+                // Warm cache + hit C fast path
+                let last = null;
+                for (let i = 0; i < 10; i++) last = Object.entries(p1);
+                // Mutate owned boxed double after Object.entries; snapshot must NOT change!
+                p1.b = 999.5;
+                const snapB = last[1][1];
+                // Overflow object (6 props)
+                const ov = { k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6 };
+                let ovE = null;
+                for (let i = 0; i < 5; i++) ovE = Object.entries(ov);
+                // Getter, non-enumerable, deleted, index-key ordering fallbacks
+                const gObj = { a: 1, get b() { return 42; } };
+                const neObj = { a: 1 };
+                Object.defineProperty(neObj, "hidden", { value: 9, enumerable: false });
+                const delObj = { a: 1, b: 2, c: 3 };
+                delete delObj.b;
+                const idxObj = { z: 1, "2": 2, a: 3, "0": 4 };
+                return [
+                    emptyLen, last[0].join("="), snapB, p1.b, ovE.length, ovE[5].join("="),
+                    Object.entries(gObj).map(e => e.join("=")).join(","),
+                    Object.entries(neObj).map(e => e.join("=")).join(","),
+                    Object.entries(delObj).map(e => e.join("=")).join(","),
+                    Object.entries(idxObj).map(e => e.join("=")).join(",")
+                ].join("|");
+            }
+
+            // 4. Fast C Array.prototype.flatMap (empty, nested dense, scalar, PACKED_DOUBLE, holes, Proxy, revoked Proxy, species)
+            function runFlatMap() {
+                const fEmpty = [].flatMap(x => [x]);
+                const fNested = [1, 2, 3].flatMap(x => x === 2 ? [] : [x, x * 10]);
+                const fScalar = [1, 2, 3].flatMap(x => x + 100);
+                const fDbl = [1, 2].flatMap(x => [x + 0.5, x + 0.25]);
+                const fHoles = [1, , 3].flatMap(x => [x, , x + 1]);
+                const fProxy = [1, 2].flatMap(x => new Proxy([x, x + 10], {}));
+                const rev = Proxy.revocable([1], {});
+                rev.revoke();
+                let revErr = "";
+                try { [1].flatMap(() => rev.proxy); } catch (e) { revErr = e.name; }
+                const fThis = [2, 3].flatMap(function(x) { return [x * this.k]; }, { k: 5 });
+                class SubArr extends Array {}
+                const fSub = new SubArr(1, 2).flatMap(x => [x, x + 1]);
+                return [
+                    fEmpty.length, fNested.join(","), fScalar.join(","), fDbl.join(","),
+                    fHoles.join(","), fProxy.join(","), revErr, fThis.join(","),
+                    (fSub instanceof SubArr), fSub.join(",")
+                ].join("|");
+            }
+
+            // 5. Boxed-double-first transitions & array method PIC + monkey-patch
+            function runBoxedTransitionsAndArrProto() {
+                const o = { v: 1.5, s: "ok", f: function() { return 7; }, u: undefined };
+                o.v = 2.5;
+                o.v = 4;      // integer into owned boxed double
+                o.v = -0.0;
+                const negZ = Object.is(o.v, -0);
+                o.v = NaN;
+                const isN = Number.isNaN(o.v);
+                o.v = "str";  // non-number overwrites boxed double slot
+                const asStr = o.v;
+                o.v = 3.25;   // back to owned boxed double
+                const a = [1, 2, 3];
+                const origPush = Array.prototype.push;
+                let patchSum = 0;
+                for (let i = 0; i < 4; i++) patchSum += a.push(i + 10);
+                Array.prototype.push = function(x) { return x + 900; };
+                const patched = a.push(5);
+                Array.prototype.push = origPush;
+                return [negZ, isN, asStr, o.v, o.s, o.f(), o.u === undefined, patchSum, patched].join("|");
+            }
+
+            [
+                runMegaAndSumLeaf(),
+                runIIFE(),
+                runObjectEntries(),
+                runFlatMap(),
+                runBoxedTransitionsAndArrProto()
+            ].join(";;")
+            """#
+
+        let expected = [
+            "3465:3465:160",
+            "820:20:RangeError:boom:6:-300",
+            "0|a=hi|1.5|999.5|6|k6=6|a=1,b=42|a=1|a=1,c=3|0=4,2=2,z=1,a=3",
+            "0|1,10,3,30|101,102,103|1.5,1.25,2.5,2.25|1,2,3,4|1,11,2,12|TypeError|10,15|true|1,2,2,3",
+            "true|true|str|3.25|ok|7|true|22|905",
+        ].joined(separator: ";;")
+
+        // 1. Interpreter
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script, moduleName: "wave3_fast_paths_interp")
+        #expect(interpVm.readString(interpVal) == expected)
+
+        // 2. Full C11 AOT with Clang UBSan + small nursery
+        let aotVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "wave3_fast_paths_aot", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == expected)
+
+        // 3. Full C11 AOT with Clang UBSan + gcStress = true
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "wave3_fast_paths_stress", ubsan: true)
+        _ = stressLib
+        #expect(stressVm.readString(stressVal) == expected)
+    }
 }

@@ -1761,6 +1761,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         }, name: "flatMap", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("flatMap")), CH_NATIVE_FAST_ARRAY_FLAT_MAP)
 
         try defineBuiltin(arrProtoVal, name: "fill", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
