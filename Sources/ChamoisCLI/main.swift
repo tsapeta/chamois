@@ -6,7 +6,7 @@ import Darwin
 import Glibc
 #endif
 
-let chamoisVersion = "0.1.0"
+let chamoisVersion = "0.2.0"
 
 private let usageText = """
 Chamois \(chamoisVersion) - Zero-JIT Swift-native JavaScript & TypeScript engine

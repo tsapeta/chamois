@@ -1,6 +1,6 @@
 {
   "name": "chamois",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-JIT, Swift-native JavaScript & TypeScript engine with C11 native AOT compilation",
   "license": "MIT",
   "author": "Tomasz Sapeta",
@@ -50,6 +50,6 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "chamois-darwin-arm64": "0.1.0"
+    "chamois-darwin-arm64": "0.2.0"
   }
 }
