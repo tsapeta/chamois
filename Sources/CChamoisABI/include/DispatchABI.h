@@ -32,7 +32,7 @@ extern "C" {
  * computed-goto loop (its inliner otherwise gives up on the very large dispatch function).
  * Every other translation unit, including emitted AOT C11, keeps plain `static inline`,
  * so AOT code generation is unchanged. */
-#if defined(CH_INTERP_FORCE_INLINE) || (defined(CH_AOT_MODULE) && !defined(CH_AOT_UBSAN_OUTLINE))
+#if defined(CH_INTERP_FORCE_INLINE) || (defined(CH_AOT_MODULE) && !defined(CH_AOT_UBSAN_OUTLINE) && !defined(CH_AOT_SIZE_MODE))
 #define CH_HOT_INLINE static inline __attribute__((always_inline))
 #else
 #define CH_HOT_INLINE static inline
@@ -58,6 +58,8 @@ extern "C" {
  * large multi-thousand-line AOT test modules. */
 #if defined(CH_AOT_UBSAN_OUTLINE)
 #define CH_AOT_INLINE static CH_NOINLINE CH_UNUSED
+#elif defined(CH_AOT_SIZE_MODE)
+#define CH_AOT_INLINE static inline
 #elif defined(__GNUC__) || defined(__clang__)
 #define CH_AOT_INLINE static inline __attribute__((always_inline))
 #else
@@ -1585,6 +1587,14 @@ typedef struct {
     uint64_t moduleHash;
     const ChAotFn *functions;
 } ChAotModule;
+
+/* Process-wide registry for statically linked AOT modules (zero-dlopen iOS / embedded AOT).
+ * Emitted C11 static modules with CH_AOT_STATIC_REGISTER automatically register their
+ * ChAotModule descriptor at process startup via __attribute__((constructor)). */
+void chamois_register_static_aot_module(const ChAotModule *mod);
+void chamois_unregister_static_aot_module(const ChAotModule *mod);
+const ChAotModule *chamois_find_static_aot_module(uint64_t moduleHash, uint32_t numFunctions);
+uint32_t chamois_static_aot_module_count(void);
 
 /* C interpreter entry point (tail-call threaded on Clang arm64/x86_64, computed-goto fallback) */
 int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet);

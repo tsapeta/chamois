@@ -26,13 +26,14 @@ public extension JSVM {
         _ source: String,
         moduleName: String = "<aot>",
         compileMask: [Bool]? = nil,
+        sizeMode: Bool = false,
         ubsan: Bool = false,
         language: SourceLanguage = .javaScript
     ) throws -> (result: JSValue, library: CompiledAOTLibrary) {
         let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
         let lib = try ClangAOTDriver.compileAndLoad(
             bytecode,
-            options: AOTEmitOptions(compileMask: compileMask),
+            options: AOTEmitOptions(compileMask: compileMask, sizeMode: sizeMode),
             ubsan: ubsan
         )
         let res = try withBoundary {

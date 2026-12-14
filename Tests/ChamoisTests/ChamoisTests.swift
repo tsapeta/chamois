@@ -14936,4 +14936,227 @@ struct ChamoisTests {
             #expect(stdout == "chamois.dev:ok:true")
         }
     }
+
+    @Test("Static AOT registry (zero-dlopen auto-attach, iOS arm64 archive), PGO selective AOT from .cpuprofile, and --aot-size mode work end-to-end")
+    func testStaticAOTRegistryPGOAndSizeMode() throws {
+        let script = """
+            function hotSum(n) {
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    acc += (i * 3) ^ (i >>> 1);
+                }
+                return acc;
+            }
+            function coldHelperA(x) { return { a: x + 1, b: x + 2, c: x + 3 }; }
+            function coldHelperB(x) { return coldHelperA(x).a + coldHelperA(x).b + coldHelperA(x).c; }
+            function coldNeverCalled(arr) {
+                let s = 0;
+                for (let i = 0; i < arr.length; i++) s += arr[i].x + arr[i].y;
+                return s;
+            }
+            hotSum(40000) + coldHelperB(5);
+            """
+
+        let bytecode = try JSCompiler.compile(script, moduleName: "pgo_demo.js")
+
+        // 1. Record CPU profile in interpreter and round-trip .cpuprofile JSON -> PGO compileMask
+        let profVm = JSVM()
+        profVm.startCPUProfile(samplingIntervalUs: 50)
+        let loadedProf = try profVm.loadModule(bytecode, sourceURL: "pgo_demo.js")
+        let expectedVal = try profVm.run(loadedProf)
+        let report = profVm.stopCPUProfile()
+        let jsonData = try report.profile.toJSONData()
+        let reloadedProfile = try CPUProfile.fromJSONData(jsonData)
+        let pgoMask = reloadedProfile.buildPGOCompileMask(for: bytecode, sourceURL: "pgo_demo.js")
+        #expect(pgoMask.count == bytecode.functions.count)
+        let hotIdx = bytecode.functions.firstIndex(where: { $0.name == "hotSum" })!
+        let coldNeverIdx = bytecode.functions.firstIndex(where: { $0.name == "coldNeverCalled" })!
+        #expect(pgoMask[hotIdx])
+        #expect(!pgoMask[coldNeverIdx])
+        let selectedCount = pgoMask.filter { $0 }.count
+        #expect(selectedCount >= 1 && selectedCount < bytecode.functions.count)
+
+        // 2. Mixed-mode PGO selective AOT + UBSan + gcStress parity
+        let pgoLib = try ClangAOTDriver.compileAndLoad(
+            bytecode,
+            options: AOTEmitOptions(symbolPrefix: "pgo_demo", compileMask: pgoMask),
+            ubsan: true
+        )
+        let pgoVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        pgoVm.heap.gcStress = true
+        let pgoLoaded = try pgoVm.loadModule(bytecode, sourceURL: "pgo_demo.js")
+        try pgoVm.registerAOTModule(pgoLib.modulePointer, for: pgoLoaded)
+        #expect(pgoVm.aotFunctionCount(for: pgoLoaded) == selectedCount)
+        let pgoRes = try withExtendedLifetime(pgoLib) { try pgoVm.run(pgoLoaded) }
+        #expect(pgoRes.asNumber == expectedVal.asNumber)
+
+        // 3. Process-wide static AOT registry: autoAttachStaticAOT on loadModule & loadMappedModule
+        JSVM.registerStaticAOTModule(pgoLib.modulePointer)
+        defer { JSVM.unregisterStaticAOTModule(pgoLib.modulePointer) }
+        #expect(JSVM.findStaticAOTModule(contentHash: bytecode.contentHash, functionCount: bytecode.functions.count) != nil)
+
+        // Auto-attach on loadModule (default autoAttachStaticAOT == true)
+        let autoVm = JSVM()
+        let autoLoaded = try autoVm.loadModule(bytecode, sourceURL: "pgo_demo.js")
+        #expect(autoVm.aotFunctionCount(for: autoLoaded) == selectedCount)
+        #expect(try autoVm.run(autoLoaded).asNumber == expectedVal.asNumber)
+
+        // Auto-attach on zero-copy mmap loadMappedModule (.chbc v2)
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("chamois-static-aot-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+        let chbcURL = tmpDir.appendingPathComponent("pgo_demo.chbc")
+        try Data(bytecode.serialized()).write(to: chbcURL)
+        let mappedImg = try MappedBytecodeImage(contentsOfFile: chbcURL.path)
+        let mappedVm = JSVM()
+        let mappedLoaded = try mappedVm.loadMappedModule(mappedImg, sourceURL: "pgo_demo.js")
+        #expect(mappedVm.aotFunctionCount(for: mappedLoaded) == selectedCount)
+        #expect(try mappedVm.run(mappedLoaded).asNumber == expectedVal.asNumber)
+        withExtendedLifetime(mappedImg) {}
+
+        // Disabled autoAttachStaticAOT stays purely interpreted until manually attached
+        let manualVm = JSVM(configuration: JSVMConfiguration(autoAttachStaticAOT: false))
+        let manualLoaded = try manualVm.loadModule(bytecode, sourceURL: "pgo_demo.js")
+        #expect(manualVm.aotFunctionCount(for: manualLoaded) == 0)
+        #expect(try manualVm.attachStaticAOTIfAvailable(for: manualLoaded))
+        #expect(manualVm.aotFunctionCount(for: manualLoaded) == selectedCount)
+        #expect(try manualVm.run(manualLoaded).asNumber == expectedVal.asNumber)
+
+        // 4. --aot-size (`sizeMode: true`) emits CH_AOT_SIZE_MODE, shrinks .dylib, and matches interpreter
+        let fullDylib = tmpDir.appendingPathComponent("full.dylib")
+        let sizeDylib = tmpDir.appendingPathComponent("size.dylib")
+        _ = try ClangAOTDriver.compileDylib(
+            bytecode,
+            outputDylibURL: fullDylib,
+            options: AOTEmitOptions(symbolPrefix: "sz_full", sizeMode: false)
+        )
+        let sizeC = try ClangAOTDriver.compileDylib(
+            bytecode,
+            outputDylibURL: sizeDylib,
+            options: AOTEmitOptions(symbolPrefix: "sz_small", sizeMode: true)
+        )
+        #expect(sizeC.contains("#define CH_AOT_SIZE_MODE 1"))
+        let fullBytes = (try fm.attributesOfItem(atPath: fullDylib.path)[.size] as? NSNumber)?.intValue ?? 0
+        let sizeBytes = (try fm.attributesOfItem(atPath: sizeDylib.path)[.size] as? NSNumber)?.intValue ?? 0
+        #expect(sizeBytes > 0 && sizeBytes < fullBytes)
+
+        let (sizeVal, sizeLib) = try JSVM().evaluateAOT(script, sizeMode: true)
+        withExtendedLifetime(sizeLib) {}
+        #expect(sizeVal.asNumber == expectedVal.asNumber)
+
+        // 5. Static archive compilation for host + iOS arm64 (when iPhoneOS SDK is installed)
+        let hostArchive = tmpDir.appendingPathComponent("libhost_demo.a")
+        let hostC = try ClangAOTDriver.compileStaticArchive(
+            bytecode,
+            outputArchiveURL: hostArchive,
+            options: AOTEmitOptions(symbolPrefix: "host_demo", compileMask: pgoMask, sizeMode: true, autoRegisterStatic: true),
+            target: .host
+        )
+        #expect(hostC.contains("chamois_register_static_aot_module(&host_demo_module)"))
+        #expect(fm.fileExists(atPath: hostArchive.path))
+        #expect(fm.fileExists(atPath: tmpDir.appendingPathComponent("libhost_demo.h").path))
+
+        // Verify iOS arm64 cross-compilation when Xcode iPhoneOS SDK is present
+        let sdkCheck = Process()
+        sdkCheck.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        sdkCheck.arguments = ["--sdk", "iphoneos", "--show-sdk-path"]
+        sdkCheck.standardOutput = Pipe()
+        sdkCheck.standardError = Pipe()
+        try? sdkCheck.run()
+        sdkCheck.waitUntilExit()
+        if sdkCheck.terminationStatus == 0 {
+            let iosArchive = tmpDir.appendingPathComponent("libios_demo.a")
+            _ = try ClangAOTDriver.compileStaticArchive(
+                bytecode,
+                outputArchiveURL: iosArchive,
+                options: AOTEmitOptions(symbolPrefix: "ios_demo", compileMask: pgoMask, sizeMode: true, autoRegisterStatic: true),
+                target: .iOSArm64
+            )
+            #expect(fm.fileExists(atPath: iosArchive.path))
+            let nmProc = Process()
+            nmProc.executableURL = URL(fileURLWithPath: "/usr/bin/nm")
+            nmProc.arguments = ["-gU", iosArchive.path]
+            let nmPipe = Pipe()
+            nmProc.standardOutput = nmPipe
+            nmProc.standardError = Pipe()
+            try nmProc.run()
+            let nmOut = String(decoding: nmPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            nmProc.waitUntilExit()
+            #expect(nmProc.terminationStatus == 0)
+            #expect(nmOut.contains("_ios_demo_module"))
+        }
+
+        // 6. End-to-end CLI: --profile-out -> compile-aot --pgo --aot-size --emit-chbc & build --aot --pgo --aot-size
+        if let chamoisBin = Self.builtChamoisCLIURL() {
+            func runCLI(_ args: [String]) throws -> (Int32, String, String) {
+                let proc = Process()
+                proc.executableURL = chamoisBin
+                proc.arguments = args
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+                try proc.run()
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                return (
+                    proc.terminationStatus,
+                    String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
+                    String(decoding: errData, as: UTF8.self)
+                )
+            }
+
+            let srcURL = tmpDir.appendingPathComponent("app.js")
+            try """
+            function hotSum(n) {
+                let acc = 0;
+                for (let i = 0; i < n; i++) acc += (i * 3) ^ (i >>> 1);
+                return acc;
+            }
+            function unusedCold(x) { return x * x + 1; }
+            console.log(hotSum(40000));
+            """.write(to: srcURL, atomically: true, encoding: .utf8)
+
+            let profURL = tmpDir.appendingPathComponent("app.cpuprofile")
+            let (stProf, outProf, errProf) = try runCLI(["--profile-out", profURL.path, srcURL.path])
+            #expect(stProf == 0, "profile run failed: \(errProf)")
+            #expect(fm.fileExists(atPath: profURL.path))
+
+            let staticArchiveURL = tmpDir.appendingPathComponent("libapp_aot.a")
+            let (stAot, outAot, errAot) = try runCLI([
+                "compile-aot", srcURL.path,
+                "-o", staticArchiveURL.path,
+                "--pgo", profURL.path,
+                "--aot-size",
+                "--emit-chbc",
+                "--symbol-prefix", "my_app"
+            ])
+            #expect(stAot == 0, "compile-aot failed: \(errAot)")
+            #expect(outAot.contains("my_app_module"))
+            #expect(fm.fileExists(atPath: staticArchiveURL.path))
+            #expect(fm.fileExists(atPath: tmpDir.appendingPathComponent("libapp_aot.h").path))
+            #expect(fm.fileExists(atPath: tmpDir.appendingPathComponent("libapp_aot.chbc").path))
+
+            let builtBinURL = tmpDir.appendingPathComponent("app_pgo_bin")
+            let (stBuild, _, errBuild) = try runCLI([
+                "build", srcURL.path,
+                "-o", builtBinURL.path,
+                "--aot", "--pgo", profURL.path, "--aot-size"
+            ])
+            #expect(stBuild == 0, "build failed: \(errBuild)")
+            let runBin = Process()
+            runBin.executableURL = builtBinURL
+            let binPipe = Pipe()
+            runBin.standardOutput = binPipe
+            runBin.standardError = Pipe()
+            try runBin.run()
+            let binOut = String(decoding: binPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            runBin.waitUntilExit()
+            #expect(runBin.terminationStatus == 0)
+            #expect(binOut == outProf)
+        }
+    }
 }

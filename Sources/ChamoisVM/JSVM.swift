@@ -2245,7 +2245,13 @@ public final class JSVM: GCRootVisitor {
 
     public func loadModule(_ module: BytecodeModule, sourceURL: String = "") throws -> LoadedModule {
         try withBoundary {
-            try loadModuleLocked(module, sourceURL: sourceURL)
+            let loaded = try loadModuleLocked(module, sourceURL: sourceURL)
+            if configuration.autoAttachStaticAOT && chamois_static_aot_module_count() > 0 {
+                if let staticMod = chamois_find_static_aot_module(loaded.contentHash, UInt32(loaded.functionCount)) {
+                    try registerAOTModule(staticMod, for: loaded)
+                }
+            }
+            return loaded
         }
     }
 
@@ -2253,7 +2259,13 @@ public final class JSVM: GCRootVisitor {
     /// without eagerly allocating inline caches, and without eagerly interning strings or atoms.
     public func loadMappedModule(_ image: MappedBytecodeImage, sourceURL: String = "") throws -> LoadedModule {
         try withBoundary {
-            try loadMappedModuleLocked(image, sourceURL: sourceURL)
+            let loaded = try loadMappedModuleLocked(image, sourceURL: sourceURL)
+            if configuration.autoAttachStaticAOT && chamois_static_aot_module_count() > 0 {
+                if let staticMod = chamois_find_static_aot_module(loaded.contentHash, UInt32(loaded.functionCount)) {
+                    try registerAOTModule(staticMod, for: loaded)
+                }
+            }
+            return loaded
         }
     }
 
@@ -2904,6 +2916,59 @@ public final class JSVM: GCRootVisitor {
                 }
                 funcMetaPtr[idx].aotFn = fnTable[i]
             }
+        }
+    }
+
+    /// Register a statically linked `ChAotModule` in the process-wide zero-dlopen registry
+    /// (used by iOS / embedded AOT builds). Any `JSVM` with `autoAttachStaticAOT == true`
+    /// automatically attaches matching modules when loading `.chbc` bytecode.
+    public static func registerStaticAOTModule(_ aotMod: UnsafePointer<ChAotModule>) {
+        chamois_register_static_aot_module(aotMod)
+    }
+
+    /// Remove a previously registered static `ChAotModule` from the process-wide registry.
+    public static func unregisterStaticAOTModule(_ aotMod: UnsafePointer<ChAotModule>) {
+        chamois_unregister_static_aot_module(aotMod)
+    }
+
+    /// Look up a statically registered `ChAotModule` matching `contentHash` and `functionCount`.
+    public static func findStaticAOTModule(contentHash: UInt64, functionCount: Int) -> UnsafePointer<ChAotModule>? {
+        chamois_find_static_aot_module(contentHash, UInt32(functionCount))
+    }
+
+    /// Number of statically linked `ChAotModule`s currently registered in this process.
+    public static var staticAOTModuleCount: Int {
+        Int(chamois_static_aot_module_count())
+    }
+
+    /// Explicitly attach a statically linked `ChAotModule` to `loaded` (zero `dlopen`).
+    public func registerStaticAOT(_ aotMod: UnsafePointer<ChAotModule>, for loaded: LoadedModule) throws {
+        try registerAOTModule(aotMod, for: loaded)
+    }
+
+    /// Attach a matching statically linked `ChAotModule` from the process-wide registry if present.
+    @discardableResult
+    public func attachStaticAOTIfAvailable(for loaded: LoadedModule) throws -> Bool {
+        try withBoundary {
+            guard let staticMod = chamois_find_static_aot_module(loaded.contentHash, UInt32(loaded.functionCount)) else {
+                return false
+            }
+            try registerAOTModule(staticMod, for: loaded)
+            return true
+        }
+    }
+
+    /// Number of functions in `loaded` currently bound to native AOT code.
+    public func aotFunctionCount(for loaded: LoadedModule) -> Int {
+        withBoundary {
+            var count = 0
+            for i in 0..<loaded.functionCount {
+                let fnId = loaded.baseFnId &+ UInt32(i)
+                if let denseId = resolveDenseFnId(fnId), funcMetaPtr[Int(denseId)].aotFn != nil {
+                    count += 1
+                }
+            }
+            return count
         }
     }
 

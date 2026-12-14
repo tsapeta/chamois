@@ -11,6 +11,9 @@
  */
 
 #include "DispatchABI.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 
 static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_global_cold_impl(
     const uint8_t *cage,
@@ -327,4 +330,75 @@ static const ChAotHelpers g_chamois_aot_helpers = {
 
 const ChAotHelpers *chamois_aot_helpers_table(void) {
     return &g_chamois_aot_helpers;
+}
+
+/* -------------------------------------------------------------------------
+ * Process-Wide Static AOT Module Registry (Zero-dlopen iOS / Embedded AOT)
+ * ------------------------------------------------------------------------- */
+
+static pthread_mutex_t g_static_aot_mutex = PTHREAD_MUTEX_INITIALIZER;
+static const ChAotModule **g_static_aot_mods = NULL;
+static uint32_t g_static_aot_len = 0;
+static uint32_t g_static_aot_cap = 0;
+static _Atomic uint32_t g_static_aot_count = 0;
+
+void chamois_register_static_aot_module(const ChAotModule *mod) {
+    if (!mod) return;
+    pthread_mutex_lock(&g_static_aot_mutex);
+    for (uint32_t i = 0; i < g_static_aot_len; i++) {
+        if (g_static_aot_mods[i] == mod) {
+            pthread_mutex_unlock(&g_static_aot_mutex);
+            return;
+        }
+    }
+    if (g_static_aot_len == g_static_aot_cap) {
+        uint32_t nextCap = g_static_aot_cap == 0 ? 8u : g_static_aot_cap * 2u;
+        const ChAotModule **nextBuf = (const ChAotModule **)realloc(
+            g_static_aot_mods, (size_t)nextCap * sizeof(const ChAotModule *));
+        if (!nextBuf) {
+            pthread_mutex_unlock(&g_static_aot_mutex);
+            return;
+        }
+        g_static_aot_mods = nextBuf;
+        g_static_aot_cap = nextCap;
+    }
+    g_static_aot_mods[g_static_aot_len++] = mod;
+    atomic_store_explicit(&g_static_aot_count, g_static_aot_len, memory_order_release);
+    pthread_mutex_unlock(&g_static_aot_mutex);
+}
+
+void chamois_unregister_static_aot_module(const ChAotModule *mod) {
+    if (!mod) return;
+    pthread_mutex_lock(&g_static_aot_mutex);
+    for (uint32_t i = 0; i < g_static_aot_len; i++) {
+        if (g_static_aot_mods[i] == mod) {
+            g_static_aot_mods[i] = g_static_aot_mods[g_static_aot_len - 1];
+            g_static_aot_len--;
+            atomic_store_explicit(&g_static_aot_count, g_static_aot_len, memory_order_release);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_static_aot_mutex);
+}
+
+const ChAotModule *chamois_find_static_aot_module(uint64_t moduleHash, uint32_t numFunctions) {
+    if (atomic_load_explicit(&g_static_aot_count, memory_order_acquire) == 0u) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_static_aot_mutex);
+    const ChAotModule *found = NULL;
+    for (uint32_t i = 0; i < g_static_aot_len; i++) {
+        const ChAotModule *m = g_static_aot_mods[i];
+        if (m && m->abiVersion == CH_AOT_ABI_VERSION &&
+            m->moduleHash == moduleHash && m->numFunctions == numFunctions) {
+            found = m;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_static_aot_mutex);
+    return found;
+}
+
+uint32_t chamois_static_aot_module_count(void) {
+    return atomic_load_explicit(&g_static_aot_count, memory_order_acquire);
 }

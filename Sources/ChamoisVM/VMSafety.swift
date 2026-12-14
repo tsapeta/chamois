@@ -36,14 +36,22 @@ public struct JSVMConfiguration: Sendable, Equatable {
     /// untouched bytecode pages never fault in from flash at startup. Defaults to `false`.
     public var skipBytecodeChecksum: Bool
 
+    /// When `true`, `loadModule` and `loadMappedModule` automatically attach any matching
+    /// statically linked `ChAotModule` registered via `chamois_register_static_aot_module`
+    /// (zero-dlopen iOS / embedded AOT). Checks a single atomic counter when no static modules
+    /// are linked. Defaults to `true`.
+    public var autoAttachStaticAOT: Bool
+
     public init(
         threadSafety: VMThreadSafetyMode = .unchecked,
         validateForeignValues: Bool = false,
-        skipBytecodeChecksum: Bool = false
+        skipBytecodeChecksum: Bool = false,
+        autoAttachStaticAOT: Bool = true
     ) {
         self.threadSafety = threadSafety
         self.validateForeignValues = validateForeignValues
         self.skipBytecodeChecksum = skipBytecodeChecksum
+        self.autoAttachStaticAOT = autoAttachStaticAOT
     }
 }
 

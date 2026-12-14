@@ -632,15 +632,23 @@ enum StandaloneBuilder {
             var aotPrefix: String? = nil
             if options.aot {
                 let prefix = "chamois_b_0"
-                let dylibURL = tmpDir.appendingPathComponent("mod_0.dylib")
-                try ClangAOTDriver.compileDylib(
-                    bytecode,
-                    outputDylibURL: dylibURL,
-                    options: AOTEmitOptions(symbolPrefix: prefix)
+                let emitOpts = try resolveAOTEmitOptions(
+                    for: bytecode,
+                    sourceURL: absEntry,
+                    options: options,
+                    symbolPrefix: prefix
                 )
-                let dylibBytes = try Data(contentsOf: dylibURL)
-                aotSlice = appendAligned(&payload, bytes: dylibBytes)
-                aotPrefix = prefix
+                if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
+                    let dylibURL = tmpDir.appendingPathComponent("mod_0.dylib")
+                    try ClangAOTDriver.compileDylib(
+                        bytecode,
+                        outputDylibURL: dylibURL,
+                        options: emitOpts
+                    )
+                    let dylibBytes = try Data(contentsOf: dylibURL)
+                    aotSlice = appendAligned(&payload, bytes: dylibBytes)
+                    aotPrefix = prefix
+                }
             }
 
             entryVirtualPath = "/" + URL(fileURLWithPath: absEntry).lastPathComponent
@@ -786,16 +794,24 @@ enum StandaloneBuilder {
                     var aotPrefix: String? = nil
                     if options.aot {
                         let prefix = "chamois_b_\(aotIdx)"
-                        aotIdx += 1
-                        let dylibURL = tmpDir.appendingPathComponent("mod_\(aotIdx).dylib")
-                        try ClangAOTDriver.compileDylib(
-                            cleanCompiled.bytecode,
-                            outputDylibURL: dylibURL,
-                            options: AOTEmitOptions(symbolPrefix: prefix)
+                        let emitOpts = try resolveAOTEmitOptions(
+                            for: cleanCompiled.bytecode,
+                            sourceURL: mod.absPath,
+                            options: options,
+                            symbolPrefix: prefix
                         )
-                        let dylibBytes = try Data(contentsOf: dylibURL)
-                        aotSlice = appendAligned(&payload, bytes: dylibBytes)
-                        aotPrefix = prefix
+                        if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
+                            aotIdx += 1
+                            let dylibURL = tmpDir.appendingPathComponent("mod_\(aotIdx).dylib")
+                            try ClangAOTDriver.compileDylib(
+                                cleanCompiled.bytecode,
+                                outputDylibURL: dylibURL,
+                                options: emitOpts
+                            )
+                            let dylibBytes = try Data(contentsOf: dylibURL)
+                            aotSlice = appendAligned(&payload, bytes: dylibBytes)
+                            aotPrefix = prefix
+                        }
                     }
 
                     let meta = BundledESMMeta(

@@ -18,12 +18,20 @@ Usage:
   chamois -p <code...> [options]            Evaluate inline code and print its result
   chamois eval [options] <code...>          Evaluate inline JS or TypeScript
   chamois compile <in.js|ts> -o <out.chbc>  Compile JS/TS source to .chbc bytecode
+  chamois compile-aot <in> -o <out.o|.a>    Compile JS/TS/.chbc to static C11 AOT (.c/.h/.o/.a)
   chamois build <entry.js|ts> [-o <out>]    Build a standalone native macOS executable
   chamois emit-c [options] <file.js|ts>     Emit generated C11 AOT source to stdout
   chamois repl [options]                    Start an interactive REPL (default with no args)
 
 Options:
   --aot                  Compile functions to native C11 AOT before execution (or embed in `build`)
+  --aot-size             Optimize AOT output for smaller binaries (-Os, outlined inline PICs)
+  --pgo <file.cpuprofile> Select only hot functions from a .cpuprofile for C11 AOT
+  --static               Emit static auto-registration constructor in `emit-c`
+  --target <triple>      Target for `compile-aot`: host, macos-arm64, macos-x86_64, ios-arm64, iossim-arm64
+  --symbol-prefix <name> C symbol prefix for `emit-c` / `compile-aot` (exports <name>_module)
+  --emit-chbc            Also write matching .chbc bytecode alongside `compile-aot` output
+  --archive              Produce a static .a archive in `compile-aot` (automatic when -o ends in .a)
   --ts, --typescript     Force TypeScript parsing (auto-detected for .ts/.mts/.cts)
   --js, --javascript     Force JavaScript parsing
   --module, --esm        Execute or bundle as an ES module (auto-detected for .mjs/.mts or import/export)
@@ -53,6 +61,13 @@ private func fail(_ message: String) -> Never {
 
 struct CLIOptions {
     var aot = false
+    var aotSize = false
+    var pgoProfilePath: String?
+    var emitStatic = false
+    var symbolPrefix: String?
+    var aotTarget: AOTTarget = .host
+    var emitChbc = false
+    var staticArchive = false
     var languageOverride: SourceLanguage?
     var forceModule = false
     var printResult = false
@@ -67,6 +82,26 @@ struct CLIOptions {
     var inspectConfig: CDPTargetConfig?
     var scriptArgs: [String] = []
     var isStandalone = false
+}
+
+func resolveAOTEmitOptions(
+    for module: BytecodeModule,
+    sourceURL: String?,
+    options: CLIOptions,
+    symbolPrefix: String = "chamois_aot",
+    autoRegisterStatic: Bool = false
+) throws -> AOTEmitOptions {
+    var mask: [Bool]? = nil
+    if let pgoPath = options.pgoProfilePath {
+        let profile = try CPUProfile.fromFile(at: pgoPath)
+        mask = profile.buildPGOCompileMask(for: module, sourceURL: sourceURL)
+    }
+    return AOTEmitOptions(
+        symbolPrefix: symbolPrefix,
+        compileMask: mask,
+        sizeMode: options.aotSize,
+        autoRegisterStatic: autoRegisterStatic
+    )
 }
 
 func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: JSVM, timers: JSTimerScheduler) {
@@ -539,9 +574,12 @@ final class CLIModuleLoader {
                 keptAOTLibraries.append(lib)
             }
         } else if options.aot {
-            let lib = try ClangAOTDriver.compileAndLoad(compiled.bytecode)
-            try vm.registerAOTModule(lib.modulePointer, for: loaded)
-            keptAOTLibraries.append(lib)
+            let emitOpts = try resolveAOTEmitOptions(for: compiled.bytecode, sourceURL: st.path, options: options)
+            if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
+                let lib = try ClangAOTDriver.compileAndLoad(compiled.bytecode, options: emitOpts)
+                try vm.registerAOTModule(lib.modulePointer, for: loaded)
+                keptAOTLibraries.append(lib)
+            }
         }
         let execFn = try vm.run(loaded)
         let execPin = vm.pinRoot(execFn)
@@ -736,10 +774,17 @@ private func runSource(
     onIdle: (() -> Void)? = nil
 ) throws -> JSValue {
     if options.aot {
-        let out = try vm.evaluateAOT(source, moduleName: moduleName, language: language)
-        let resPin = vm.pinRoot(out.result)
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+        let emitOpts = try resolveAOTEmitOptions(for: bytecode, sourceURL: moduleName, options: options)
+        let lib = try ClangAOTDriver.compileAndLoad(bytecode, options: emitOpts)
+        let res = try vm.withBoundary {
+            let loaded = try vm.loadModule(bytecode, sourceURL: moduleName)
+            try vm.registerAOTModule(lib.modulePointer, for: loaded)
+            return try vm.run(loaded)
+        }
+        let resPin = vm.pinRoot(res)
         defer { vm.unpinRoot(resPin) }
-        try withExtendedLifetime(out.library) {
+        try withExtendedLifetime(lib) {
             try timers.drain(on: vm, onIdle: onIdle)
         }
         return vm.getRoot(resPin)
@@ -812,7 +857,8 @@ private func runFile(path: String, options: CLIOptions) throws {
     if isBytecode {
         if options.aot {
             let bytecode = try data.withUnsafeBytes { try BytecodeModule(serialized: $0) }
-            let lib = try ClangAOTDriver.compileAndLoad(bytecode)
+            let emitOpts = try resolveAOTEmitOptions(for: bytecode, sourceURL: path, options: options)
+            let lib = try ClangAOTDriver.compileAndLoad(bytecode, options: emitOpts)
             result = try vm.withBoundary {
                 let loaded = try vm.loadModule(bytecode, sourceURL: path)
                 try vm.registerAOTModule(lib.modulePointer, for: loaded)
@@ -932,21 +978,103 @@ private func runCompile(inputPath: String, outputPath: String, options: CLIOptio
     try Data(module.serialized()).write(to: URL(fileURLWithPath: outputPath))
 }
 
-private func runEmitC(inputPath: String, options: CLIOptions) throws {
-    let source: String
+private func loadOrCompileBytecode(inputPath: String, options: CLIOptions) throws -> BytecodeModule {
+    let data: Data
     do {
-        source = try String(contentsOfFile: inputPath, encoding: .utf8)
+        data = try Data(contentsOf: URL(fileURLWithPath: inputPath))
     } catch {
         fail("cannot read '\(inputPath)': \(error.localizedDescription)")
     }
+    if data.withUnsafeBytes({ BytecodeModule.isSerialized($0) }) {
+        return try data.withUnsafeBytes { try BytecodeModule(serialized: $0) }
+    }
+    guard let source = String(data: data, encoding: .utf8) else {
+        fail("'\(inputPath)' is not valid UTF-8")
+    }
     let language = parseLanguage(path: inputPath, override: options.languageOverride)
-    let module = try JSCompiler.compile(
+    return try JSCompiler.compile(
         source,
         moduleName: options.moduleName ?? inputPath,
         language: language
     )
-    let cSource = try AOTEmitter.emitCModule(module)
-    print(cSource)
+}
+
+private func runEmitC(inputPath: String, options: CLIOptions) throws {
+    let module = try loadOrCompileBytecode(inputPath: inputPath, options: options)
+    let stem = URL(fileURLWithPath: inputPath).deletingPathExtension().lastPathComponent
+    let prefix = options.symbolPrefix.map(AOTEmitOptions.sanitizeSymbolPrefix)
+        ?? (options.emitStatic ? AOTEmitOptions.sanitizeSymbolPrefix("chamois_\(stem)") : "chamois_aot")
+    let emitOpts = try resolveAOTEmitOptions(
+        for: module,
+        sourceURL: inputPath,
+        options: options,
+        symbolPrefix: prefix,
+        autoRegisterStatic: options.emitStatic
+    )
+    let cSource = try AOTEmitter.emitCModule(module, options: emitOpts)
+    if let outPath = options.outputPath {
+        try cSource.write(toFile: outPath, atomically: true, encoding: .utf8)
+    } else {
+        print(cSource)
+    }
+}
+
+private func runCompileAOT(inputPath: String, outputPath: String, options: CLIOptions) throws {
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let module = try loadOrCompileBytecode(inputPath: inputPath, options: options)
+    let outURL = URL(fileURLWithPath: outputPath)
+    let stem = outURL.deletingPathExtension().lastPathComponent
+    let prefix = options.symbolPrefix.map(AOTEmitOptions.sanitizeSymbolPrefix)
+        ?? AOTEmitOptions.sanitizeSymbolPrefix(stem.hasPrefix("lib") ? String(stem.dropFirst(3)) : stem)
+    let emitOpts = try resolveAOTEmitOptions(
+        for: module,
+        sourceURL: inputPath,
+        options: options,
+        symbolPrefix: prefix,
+        autoRegisterStatic: true
+    )
+
+    let makeArchive = options.staticArchive || outURL.pathExtension.lowercased() == "a"
+    let finalURL: URL
+    if makeArchive {
+        finalURL = outURL.pathExtension.lowercased() == "a" ? outURL : outURL.appendingPathExtension("a")
+        try ClangAOTDriver.compileStaticArchive(
+            module,
+            outputArchiveURL: finalURL,
+            options: emitOpts,
+            target: options.aotTarget
+        )
+    } else {
+        finalURL = outURL.pathExtension.lowercased() == "o" ? outURL : outURL.appendingPathExtension("o")
+        try ClangAOTDriver.emitStaticObject(
+            module,
+            outputObjectURL: finalURL,
+            options: emitOpts,
+            target: options.aotTarget
+        )
+    }
+
+    if options.emitChbc {
+        let chbcURL = finalURL.deletingPathExtension().appendingPathExtension("chbc")
+        try Data(module.serialized()).write(to: chbcURL)
+    }
+
+    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+    let outBytes = (try? FileManager.default.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber)?.intValue ?? 0
+    let compiledCount = emitOpts.compileMask.map { $0.filter { $0 }.count } ?? module.functions.count
+    let modeTag = options.aotSize ? "size/-Os" : "speed/-O3"
+    print(String(
+        format: "Compiled static AOT %@ (%@, %@, %d/%d fns, %d B, symbol: %@_module, hash: 0x%llx, %.0f ms)",
+        finalURL.path,
+        options.aotTarget.rawValue,
+        modeTag,
+        compiledCount,
+        module.functions.count,
+        outBytes,
+        prefix,
+        module.contentHash,
+        elapsedMs
+    ))
 }
 
 private func runREPL(options: CLIOptions) throws {
@@ -958,6 +1086,7 @@ private enum Command {
     case run(path: String)
     case eval(code: String)
     case compile(input: String, output: String)
+    case compileAOT(input: String, output: String)
     case build(input: String, output: String)
     case emitC(path: String)
     case repl
@@ -981,7 +1110,7 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
     }
 
     var subcommand: String?
-    if let first = args.first, ["run", "eval", "compile", "build", "emit-c", "repl"].contains(first) {
+    if let first = args.first, ["run", "eval", "compile", "compile-aot", "build", "emit-c", "repl"].contains(first) {
         subcommand = args.removeFirst()
     }
 
@@ -999,6 +1128,26 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
             exit(0)
         case "--aot":
             options.aot = true
+        case "--aot-size":
+            options.aotSize = true
+        case "--pgo":
+            guard let path = args.popFirst() else { fail("--pgo requires a .cpuprofile path") }
+            options.pgoProfilePath = path
+        case "--static":
+            options.emitStatic = true
+        case "--symbol-prefix":
+            guard let pref = args.popFirst() else { fail("--symbol-prefix requires an identifier") }
+            options.symbolPrefix = pref
+        case "--target":
+            guard let raw = args.popFirst(), let target = AOTTarget(rawValue: raw) else {
+                let valid = AOTTarget.allCases.map(\.rawValue).joined(separator: ", ")
+                fail("--target requires one of: \(valid)")
+            }
+            options.aotTarget = target
+        case "--emit-chbc":
+            options.emitChbc = true
+        case "--archive":
+            options.staticArchive = true
         case "--ts", "--typescript":
             options.languageOverride = .typeScript
         case "--js", "--javascript":
@@ -1099,6 +1248,14 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
             fail("compile requires -o <output.chbc>")
         }
         return (.compile(input: input, output: output), options)
+    case "compile-aot":
+        guard let input = positionals.first, positionals.count == 1 else {
+            fail("usage: chamois compile-aot <input.js|ts|chbc> -o <output.o|output.a> [--target ios-arm64] [--pgo file.cpuprofile] [--aot-size]")
+        }
+        guard let output = options.outputPath else {
+            fail("compile-aot requires -o <output.o|output.a>")
+        }
+        return (.compileAOT(input: input, output: output), options)
     case "build":
         guard let input = positionals.first, positionals.count == 1 else {
             fail("usage: chamois build <entry.js|ts|chbc> [-o <output>] [--aot]")
@@ -1144,6 +1301,8 @@ private func runCLI() {
             try runEval(code: code, options: options)
         case .compile(let input, let output):
             try runCompile(inputPath: input, outputPath: output, options: options)
+        case .compileAOT(let input, let output):
+            try runCompileAOT(inputPath: input, outputPath: output, options: options)
         case .build(let input, let output):
             try runBuild(inputPath: input, outputPath: output, options: options)
         case .emitC(let path):

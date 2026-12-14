@@ -42,6 +42,105 @@ public struct CPUProfile: Codable, Sendable {
         }
         return try encoder.encode(self)
     }
+
+    /// Decode a standard V8 / Chrome DevTools `.cpuprofile` JSON blob.
+    public static func fromJSONData(_ data: Data) throws -> CPUProfile {
+        try JSONDecoder().decode(CPUProfile.self, from: data)
+    }
+
+    /// Load a `.cpuprofile` JSON file from disk.
+    public static func fromFile(at path: String) throws -> CPUProfile {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        return try fromJSONData(data)
+    }
+
+    /// Build a PGO-guided selective AOT compile mask directly from a saved `.cpuprofile`
+    /// without needing the live `VMProfilerSession`.
+    ///
+    /// Matches observed hot call-frame names (and optional `sourceURL` path/basename when present)
+    /// against `module.functions`. Functions meeting `minSamplePercent` (of total hits) and
+    /// `minHitCount` are selected for C11 AOT; cold functions stay `false` (interpreted).
+    public func buildPGOCompileMask(
+        for module: BytecodeModule,
+        sourceURL: String? = nil,
+        minSamplePercent: Double = 1.0,
+        minHitCount: Int = 1
+    ) -> [Bool] {
+        var mask = [Bool](repeating: false, count: module.functions.count)
+        guard !nodes.isEmpty else { return mask }
+
+        var hitsByName: [String: Int] = [:]
+        var hitsByBaseAndName: [String: Int] = [:]
+        var totalHits = 0
+
+        // Also give stack-ancestor frames partial weight via parent links so hot wrappers
+        // that call fast native/leaf helpers are still represented in PGO masks.
+        var parentOf: [Int: Int] = [:]
+        var nodeById: [Int: CPUProfileNode] = [:]
+        nodeById.reserveCapacity(nodes.count)
+        for n in nodes {
+            nodeById[n.id] = n
+            for child in n.children {
+                parentOf[child] = n.id
+            }
+        }
+
+        for n in nodes {
+            guard n.hitCount > 0 else { continue }
+            let fnName = n.callFrame.functionName
+            if fnName == "(root)" || fnName == "(idle)" || fnName == "(program)" { continue }
+            totalHits += n.hitCount
+            hitsByName[fnName, default: 0] += n.hitCount
+            if !n.callFrame.url.isEmpty {
+                let base = URL(fileURLWithPath: n.callFrame.url).lastPathComponent
+                hitsByBaseAndName["\(base)::\(fnName)", default: 0] += n.hitCount
+            }
+            // Credit immediate JS caller in call stack so outer hot loops calling a leaf
+            // function are also selected for AOT.
+            var cur = parentOf[n.id]
+            var seenNames: Set<String> = [fnName]
+            var depth = 0
+            while let pid = cur, let pNode = nodeById[pid], depth < 4 {
+                let pName = pNode.callFrame.functionName
+                if pName != "(root)" && pName != "(idle)" && pName != "(program)" && pName != "<main>" && seenNames.insert(pName).inserted {
+                    hitsByName[pName, default: 0] += n.hitCount
+                    if !pNode.callFrame.url.isEmpty {
+                        let base = URL(fileURLWithPath: pNode.callFrame.url).lastPathComponent
+                        hitsByBaseAndName["\(base)::\(pName)", default: 0] += n.hitCount
+                    }
+                }
+                cur = parentOf[pid]
+                depth += 1
+            }
+        }
+
+        guard totalHits > 0 else { return mask }
+        let targetBase: String? = sourceURL.flatMap { s in
+            s.isEmpty ? nil : URL(fileURLWithPath: s).lastPathComponent
+        }
+
+        for i in 0..<module.functions.count {
+            let rawName = module.functions[i].name
+            let fnName = rawName.isEmpty ? "(anonymous)" : rawName
+            // Skip cold top-level `<main>` unless it explicitly dominates samples.
+            let isMain = (i == Int(module.entryFunctionId)) || fnName == "<main>"
+
+            let hits: Int
+            if let base = targetBase, let exact = hitsByBaseAndName["\(base)::\(fnName)"] {
+                hits = exact
+            } else if let byName = hitsByName[fnName] {
+                hits = byName
+            } else {
+                hits = 0
+            }
+
+            let pct = Double(hits) * 100.0 / Double(totalHits)
+            if hits >= minHitCount && pct >= (isMain ? max(minSamplePercent, 25.0) : minSamplePercent) {
+                mask[i] = true
+            }
+        }
+        return mask
+    }
 }
 
 public struct ProfileHotFunction: Sendable {
