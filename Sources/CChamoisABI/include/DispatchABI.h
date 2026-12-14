@@ -32,7 +32,7 @@ extern "C" {
  * computed-goto loop (its inliner otherwise gives up on the very large dispatch function).
  * Every other translation unit, including emitted AOT C11, keeps plain `static inline`,
  * so AOT code generation is unchanged. */
-#if defined(CH_INTERP_FORCE_INLINE)
+#if defined(CH_INTERP_FORCE_INLINE) || (defined(CH_AOT_MODULE) && !defined(CH_AOT_UBSAN_OUTLINE))
 #define CH_HOT_INLINE static inline __attribute__((always_inline))
 #else
 #define CH_HOT_INLINE static inline
@@ -956,6 +956,7 @@ typedef struct {
 
 typedef struct ChVmState ChVmState;
 typedef struct ChCallFrame ChCallFrame;
+typedef struct ChAotHelpers ChAotHelpers;
 typedef int32_t (*ChAotFn)(ChVmState *vm, ChCallFrame *fp, uint64_t *outRet);
 typedef uint64_t (*ChFastGetterFn)(void *swiftObj);
 typedef void (*ChFastSetterFn)(void *swiftObj, uint64_t rawVal);
@@ -1366,6 +1367,8 @@ struct ChVmState {
     int32_t (*aotSetPropSlow)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, uint64_t val, ChPic4 *ic);
     int32_t (*aotSetElemSlow)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint64_t key, uint64_t val);
     int32_t (*aotNewArguments)(ChVmState *vm, ChCallFrame *fp, uint32_t restStart, uint64_t *outVal);
+    /* Shared out-of-line AOT helper dispatch table (implemented once in AotHelpers.c) */
+    const ChAotHelpers *aotHelpers;
     /* Pre-built unique generator shape ({ gen_step, gen_state }) for CH_NATIVE_FAST_GEN_NEXT */
     uint32_t genShapeId;
     uint32_t genPad;
@@ -1643,8 +1646,96 @@ int32_t chamois_verify_and_scan_atoms(
  * CH_DISPATCH_OK *outRet holds the result, and on CH_DISPATCH_THROW vm->exception holds the value. */
 int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 
-/* Populate vm->aot* C fast-path helpers so AOT dylibs share Dispatch.c fast paths. */
+/* Populate vm->aot* C fast-path helpers so AOT dylibs share Dispatch.c and AotHelpers.c fast paths. */
 void chamois_init_aot_helpers(ChVmState *vm);
+const ChAotHelpers *chamois_aot_helpers_table(void);
+
+#if !defined(__swift__)
+/* Shared table of out-of-line runtime helpers compiled once in CChamoisABI/AotHelpers.c
+ * and invoked indirectly from generated AOT dylibs. Keeps every cold helper and generic
+ * CALL/CONSTRUCT dispatcher out of emitted .dylibs while preserving caller-saved GPRs
+ * across cold guards via CH_PRESERVE_MOST. */
+struct ChAotHelpers {
+    int (CH_PRESERVE_MOST *allocBoxedOwnedCold)(
+        ChVmState *vm, uint8_t *cage, uint32_t containerOff,
+        uint8_t containerFlags, uint32_t slotByteOff, uint64_t val);
+    int (CH_PRESERVE_MOST *getGlobalCold)(
+        const uint8_t *cage, uint32_t epoch, uint32_t globalOff,
+        uint32_t globalLexOff, const ChPic4 *ic, uint64_t *outVal);
+    int (CH_PRESERVE_MOST *setGlobalCold)(
+        ChVmState *vm, uint32_t epoch, uint64_t val, const ChPic4 *ic);
+    int (CH_PRESERVE_MOST *getPropCold)(
+        const ChVmState *vm, const uint8_t *cage, uint32_t epoch,
+        uint64_t objVal, const ChPic4 *ic, uint64_t *outVal, uint32_t *outAccFnId);
+    int (CH_PRESERVE_MOST *megaObjMiss)(
+        const ChVmState *vm, const ChCallFrame *fp, uint64_t objVal,
+        uint32_t atomId, ChPic4 *ic, uint64_t *outVal);
+    int (CH_PRESERVE_MOST *setPropCold)(
+        ChVmState *vm, uint32_t epoch, uint64_t objVal, uint64_t val,
+        const ChPic4 *ic, uint32_t *outAccFnId);
+    int (CH_PRESERVE_MOST *getMethodCold)(
+        const ChVmState *vm, const uint8_t *cage, uint32_t epoch,
+        uint64_t objVal, const ChPic4 *ic, uint64_t *outVal, uint32_t *outAccFnId);
+    int (CH_PRESERVE_MOST *getElemCold)(
+        const ChVmState *vm, const uint8_t *cage, uint64_t objVal,
+        uint64_t keyVal, uint64_t *outVal);
+    int (CH_PRESERVE_MOST *setElemCold)(
+        ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t val);
+    int (CH_PRESERVE_MOST *getLengthCold)(
+        const uint8_t *cage, uint64_t objVal, uint64_t *outVal);
+    int (CH_PRESERVE_MOST *collGetFast)(
+        const ChVmState *vm, const uint8_t *cage, uint64_t callee,
+        uint64_t thisVal, uint64_t keyArg, uint64_t *outRet);
+    int (CH_PRESERVE_MOST *collHasFast)(
+        const ChVmState *vm, const uint8_t *cage, uint64_t callee,
+        uint64_t thisVal, uint64_t keyArg, uint64_t *outRet);
+    int (CH_PRESERVE_MOST *collSetFast)(
+        const ChVmState *vm, const uint8_t *cage, uint64_t callee,
+        uint64_t thisVal, uint64_t keyArg, uint64_t valArg, uint64_t *outRet);
+    int (CH_PRESERVE_MOST *collAddFast)(
+        const ChVmState *vm, const uint8_t *cage, uint64_t callee,
+        uint64_t thisVal, uint64_t keyArg, uint64_t *outRet);
+    int (CH_PRESERVE_MOST *instanceofFast)(
+        const ChVmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs);
+    int (CH_PRESERVE_MOST *concatStrFast)(
+        ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal);
+    int32_t (CH_PRESERVE_MOST *callGeneric)(
+        ChVmState *vm, ChCallFrame *fp, uint32_t nregs,
+        uint64_t callee, uint64_t thisVal, const uint64_t *args,
+        uint32_t argc, uint64_t *outRet);
+    int32_t (CH_PRESERVE_MOST *constructGeneric)(
+        ChVmState *vm, ChCallFrame *fp, uint32_t nregs,
+        uint64_t ctor, const uint64_t *args, uint32_t argc, uint64_t *outRet);
+    int32_t (CH_PRESERVE_MOST *getPropSlow)(
+        ChVmState *vm, ChCallFrame *fp, int hit, uint64_t objVal,
+        uint32_t atomId, ChPic4 *ic, uint32_t accFn, uint64_t *outVal);
+    int32_t (CH_PRESERVE_MOST *setPropSlow)(
+        ChVmState *vm, ChCallFrame *fp, int hit, uint64_t objVal,
+        uint32_t rawAtom, uint64_t val, ChPic4 *ic, uint32_t accFn);
+    /* Outlined full PIC/elem helpers for cold one-shot entry scripts (zero I-cache/compile bloat) */
+    int (CH_PRESERVE_MOST *getGlobalOl)(
+        const ChVmState *vm, const uint8_t *cage, uint32_t epoch,
+        uint32_t globalOff, uint32_t globalLexOff, const ChPic4 *ic, uint64_t *outVal);
+    int (CH_PRESERVE_MOST *setGlobalOl)(
+        ChVmState *vm, uint32_t epoch, uint64_t val, const ChPic4 *ic);
+    int (CH_PRESERVE_MOST *getPropMegaOl)(
+        const ChVmState *vm, const ChCallFrame *fp, const uint8_t *cage,
+        uint32_t epoch, uint64_t objVal, uint32_t atomId, ChPic4 *ic,
+        uint64_t *outVal, uint32_t *outAccFnId);
+    int (CH_PRESERVE_MOST *setPropOl)(
+        ChVmState *vm, uint32_t epoch, uint64_t objVal, uint64_t val,
+        const ChPic4 *ic, uint32_t *outAccFnId);
+    int (CH_PRESERVE_MOST *getMethodMegaOl)(
+        const ChVmState *vm, const ChCallFrame *fp, const uint8_t *cage,
+        uint32_t epoch, uint64_t objVal, uint32_t atomId, ChPic4 *ic,
+        uint64_t *outVal, uint32_t *outAccFnId);
+    int (CH_PRESERVE_MOST *getElemOl)(
+        const ChVmState *vm, const uint8_t *cage, uint64_t objVal,
+        uint64_t keyVal, uint64_t *outVal);
+    int (CH_PRESERVE_MOST *setElemOl)(
+        ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t val);
+};
+#endif
 
 /* -------------------------------------------------------------------------
  * Out-of-Line preserve_most Slow-Path Wrappers
@@ -2079,9 +2170,9 @@ static inline int ch_sv_to_f64_fast(const uint8_t *cage, uint32_t sv, double *ou
     return 0;
 }
 
+#if !defined(CH_AOT_MODULE)
 /* Out-of-line polymorphic / host-object / overflow PIC fallback helpers.
- * Declared static noinline in DispatchABI.h so both Dispatch.c and standalone AOT dylibs
- * keep hot loops tiny without requiring external symbol linkage. */
+ * Compiled into Dispatch.c and AotHelpers.c; AOT modules invoke them via vm->aotHelpers. */
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_get_prop_poly(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t objVal, const ChPic4 *ic, uint64_t *outVal, uint32_t *outAccFnId) {
     uint32_t off = ch_as_ptr(objVal);
     ChCellHeader hdr;
@@ -3259,6 +3350,7 @@ static inline int ch_mega_set_fast(ChVmState *vm, uint64_t objVal, uint32_t glob
     }
     return 1;
 }
+#endif /* !defined(CH_AOT_MODULE) */
 
 static inline int ch_is_symbol_val(const uint8_t *cage, uint64_t val) {
     if (!ch_is_cell(val)) return 0;
@@ -3373,6 +3465,7 @@ static inline int ch_str_eq_fast(const uint8_t *cage, uint64_t a, uint64_t b) {
     return memcmp(pa, pb, la) == 0 ? 1 : 0;
 }
 
+#if !defined(CH_AOT_MODULE)
 /* Pack up to 16 bytes of a JS string key into (keyLo, keyHi, keyLen) for ByVal cache */
 static inline int ch_byval_pack_key(const uint8_t *cage, uint64_t keyVal, uint64_t *outLo, uint64_t *outHi, uint32_t *outLen, uint32_t *outIdx, uint32_t shapeId) {
     uint32_t kOff = ch_as_ptr(keyVal);
@@ -3417,6 +3510,7 @@ static inline int ch_byval_pack_key(const uint8_t *cage, uint64_t keyVal, uint64
     *outIdx = (h ^ (h >> 16)) & CH_BYVAL_CACHE_MASK;
     return 1;
 }
+#endif /* !defined(CH_AOT_MODULE) */
 
 /* The ByVal caches (byValGet, byValSet, byValDefine) are 2-way set associative: the entry for
  * index `idx` of ch_byval_pack_key is at `idx` or at `idx ^ 1` (ch_byval_store). Returns the
@@ -3434,6 +3528,7 @@ static inline const ChByValEntry *ch_byval_find(const ChByValEntry *cache, uint3
     return NULL;
 }
 
+#if !defined(CH_AOT_MODULE)
 static inline int ch_byval_same_key(const ChByValEntry *a, const ChByValEntry *b) {
     return a->shapeId == b->shapeId && a->keyLo == b->keyLo && a->keyHi == b->keyHi && a->keyLen == b->keyLen;
 }
@@ -3933,6 +4028,7 @@ static inline int ch_set_elem_fast(ChVmState *vm, uint64_t objVal, uint64_t keyV
     }
     return 0;
 }
+#endif /* !defined(CH_AOT_MODULE) */
 
 /* -------------------------------------------------------------------------
  * Inline C Nursery Bump-Pointer Allocators (zero Swift FFI on fast path)
@@ -4041,6 +4137,7 @@ static inline int ch_new_closure_fast(ChVmState *vm, uint32_t fnId, uint64_t *ou
         nuv = vm->funcs[fnId].numUpvalues;
         cFlags = vm->funcs[fnId].closureFlags;
     } else {
+#if !defined(CH_AOT_MODULE)
         const uint32_t mappedIdx = fnId & ~CH_UNMAT_FN_BIT;
         const uint32_t slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
             ? vm->mappedFuncSlots[mappedIdx] : 0u;
@@ -4061,6 +4158,9 @@ static inline int ch_new_closure_fast(ChVmState *vm, uint32_t fnId, uint64_t *ou
             if (__builtin_expect(nuv > 255u, 0)) return 0;
             cFlags = (uint8_t)(((dFlags & 2u) ? CH_FLAG_CLASS_CTOR : 0u) | ((dFlags & 16u) ? CH_FLAG_NON_CTOR : 0u));
         }
+#else
+        return 0;
+#endif
     }
     uint32_t sz = (uint32_t)(((sizeof(ChClosureCell) + (size_t)nuv * 4u) + 7u) & ~7u);
     uint32_t off = vm->nurseryPtr;
@@ -4092,6 +4192,7 @@ static inline int ch_new_cell_fast(ChVmState *vm, uint64_t initVal, uint64_t *ou
     return 1;
 }
 
+#if !defined(CH_AOT_MODULE)
 /* `s + n` and `n + s` for an inline string s and an integral number n of magnitude below 2^53:
  * the digits of n are its ToString (every such integer is exact, so its shortest round-trip form
  * is the integer itself, and -0 is "0"). The digits are ASCII, so the result keeps the ASCII flag
@@ -4202,6 +4303,11 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
     *outVal = CH_PTAG_STRING | (uint64_t)off;
     return 1;
 }
+#else
+static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
+    return vm->aotHelpers->concatStrFast(vm, lhs, rhs, outVal);
+}
+#endif /* !defined(CH_AOT_MODULE) */
 
 /* Inline fast path for 1-arg `Array.prototype.push(x)` on pristine dense arrays
  * (handles both in-capacity append and nursery-bump doubling with rollback). */
@@ -4373,6 +4479,7 @@ static inline int ch_loose_eq_fast(const uint8_t *cage, uint64_t a, uint64_t b) 
     return -1;
 }
 
+#if !defined(CH_AOT_MODULE)
 static inline int ch_default_has_instance_abi(const ChVmState *vm, const uint8_t *cage, const ChClosureCell *cl) {
     if (vm->hasInstanceDefined != 0) return 0;
     uint32_t cur;
@@ -4448,6 +4555,11 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_instanceof_fast(const ChVmS
     }
     return cur == 0 ? 0 : -1;
 }
+#else
+static inline int ch_instanceof_fast(const ChVmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs) {
+    return vm->aotHelpers->instanceofFast(vm, cage, lhs, rhs);
+}
+#endif /* !defined(CH_AOT_MODULE) */
 
 /* -------------------------------------------------------------------------
  * C11 Generational Copying GC (GC.c)
@@ -4503,6 +4615,7 @@ static inline __attribute__((always_inline)) void ch_fill_undefined_slots(uint8_
     }
 }
 
+#if !defined(CH_AOT_MODULE)
 static inline int ch_pic_has_kind(const ChPic4 *ic, uint32_t kindEpoch) {
     return ic->entries[0].kindEpoch == kindEpoch || ic->entries[1].kindEpoch == kindEpoch ||
            ic->entries[2].kindEpoch == kindEpoch || ic->entries[3].kindEpoch == kindEpoch;
@@ -4669,6 +4782,7 @@ CH_AOT_INLINE int ch_get_prim_method_fast(
  * and tight in I-cache while executing monomorphic & 4-shape polymorphic
  * property/method/array operations 100% inline with zero function calls.
  * ------------------------------------------------------------------------- */
+#endif /* !defined(CH_AOT_MODULE) */
 
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST uint64_t ch_aot_unpack_sv_cold(const uint8_t *cage, uint32_t sv) {
     return ch_unpack_sv(cage, sv);
@@ -4750,6 +4864,7 @@ CH_AOT_INLINE int ch_aot_pack_sv_owned(ChVmState *vm, uint64_t v, uint32_t *outS
     return 0;
 }
 
+#if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_alloc_boxed_owned_cold(
     ChVmState *vm,
     uint8_t *cage,
@@ -4774,6 +4889,18 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_alloc_boxed_owned_cold(
     }
     return 1;
 }
+#else
+static inline int ch_aot_alloc_boxed_owned_cold(
+    ChVmState *vm,
+    uint8_t *cage,
+    uint32_t containerOff,
+    uint8_t containerFlags,
+    uint32_t slotByteOff,
+    uint64_t val
+) {
+    return vm->aotHelpers->allocBoxedOwnedCold(vm, cage, containerOff, containerFlags, slotByteOff, val);
+}
+#endif
 
 CH_AOT_INLINE int ch_aot_store_slot_owned(
     ChVmState *vm,
@@ -4814,7 +4941,9 @@ CH_AOT_INLINE int ch_aot_store_slot_owned(
     return 0;
 }
 
+#if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_global_cold(
+    const ChVmState *vm,
     const uint8_t *cage,
     uint32_t epoch,
     uint32_t globalOff,
@@ -4822,10 +4951,25 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_global_cold(
     const ChPic4 *ic,
     uint64_t *outVal
 ) {
+    (void)vm;
     return ch_pic_get_global_fast(cage, epoch, globalOff, globalLexOff, ic, outVal);
 }
+#else
+static inline int ch_aot_get_global_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint32_t globalOff,
+    uint32_t globalLexOff,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    return vm->aotHelpers->getGlobalCold(cage, epoch, globalOff, globalLexOff, ic, outVal);
+}
+#endif
 
 CH_AOT_INLINE int ch_aot_get_global(
+    const ChVmState *vm,
     const uint8_t *cage,
     uint32_t epoch,
     uint32_t globalOff,
@@ -4863,7 +5007,7 @@ CH_AOT_INLINE int ch_aot_get_global(
         }
         return 0;
     }
-    return ch_aot_get_global_cold(cage, epoch, globalOff, globalLexOff, ic, outVal);
+    return ch_aot_get_global_cold(vm, cage, epoch, globalOff, globalLexOff, ic, outVal);
 unpack:
     *outVal = ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE)
         ? (CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u))
@@ -4871,6 +5015,7 @@ unpack:
     return 1;
 }
 
+#if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_global_cold(
     ChVmState *vm,
     uint32_t epoch,
@@ -4879,6 +5024,16 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_global_cold(
 ) {
     return ch_pic_set_global_fast(vm, epoch, val, ic);
 }
+#else
+static inline int ch_aot_set_global_cold(
+    ChVmState *vm,
+    uint32_t epoch,
+    uint64_t val,
+    const ChPic4 *ic
+) {
+    return vm->aotHelpers->setGlobalCold(vm, epoch, val, ic);
+}
+#endif
 
 CH_AOT_INLINE int ch_aot_set_global(
     ChVmState *vm,
@@ -4920,6 +5075,7 @@ do_store:
     return ch_aot_store_slot_owned(vm, cage, cOff, cFlags, slotByteOff, val);
 }
 
+#if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_fn_own_fast(
     const uint8_t *cage,
     uint32_t epoch,
@@ -4985,6 +5141,19 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_prop_cold(
     if (hit != 0) return hit;
     return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
 }
+#else
+static inline int ch_aot_get_prop_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    const ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    return vm->aotHelpers->getPropCold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
+}
+#endif
 
 CH_AOT_INLINE int ch_aot_get_prop(
     const ChVmState *vm,
@@ -5004,15 +5173,14 @@ CH_AOT_INLINE int ch_aot_get_prop(
                 uint32_t sh = hdr.extra;
                 uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
                 const ChPicEntry *e = &ic->entries[0];
+                uint32_t slotIdx;
                 if (__builtin_expect(e->shapeId != sh, 0)) {
                     if (e->shapeId == CH_PIC_MEGA_SENTINEL && (e->kindEpoch >> 8) == epoch) {
                         if (__builtin_expect((hdr.flags & CH_FLAG_ARGUMENTS) == 0, 1)) {
                             const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(sh, e->slot)];
                             if (__builtin_expect(me->shapeId == sh && me->atomId == e->slot && me->kindEpoch == ownKE, 1)) {
-                                uint32_t sv;
-                                memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)me->slot * 4u, 4);
-                                *outVal = ch_aot_unpack_sv(cage, sv);
-                                return 1;
+                                slotIdx = me->slot;
+                                goto read_slot;
                             }
                         }
                         return 0;
@@ -5029,8 +5197,10 @@ CH_AOT_INLINE int ch_aot_get_prop(
                 }
             found:;
                 if (__builtin_expect(e->kindEpoch == ownKE, 1)) {
+                    slotIdx = e->slot;
+                read_slot:;
                     uint32_t sv;
-                    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+                    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slotIdx * 4u, 4);
                     *outVal = ch_aot_unpack_sv(cage, sv);
                     return 1;
                 }
@@ -5052,6 +5222,7 @@ static inline uint64_t ch_aot_mod_num(uint64_t lb, uint64_t rb) {
     return ch_f64_to_u64(fmod(l, r));
 }
 
+#if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_mega_obj_miss(
     const ChVmState *vm,
     const ChCallFrame *fp,
@@ -5074,6 +5245,18 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_mega_obj_miss(
     }
     return hit;
 }
+#else
+static inline int ch_aot_mega_obj_miss(
+    const ChVmState *vm,
+    const ChCallFrame *fp,
+    uint64_t objVal,
+    uint32_t atomId,
+    ChPic4 *ic,
+    uint64_t *outVal
+) {
+    return vm->aotHelpers->megaObjMiss(vm, fp, objVal, atomId, ic, outVal);
+}
+#endif
 
 CH_AOT_INLINE int ch_aot_get_prop_mega(
     const ChVmState *vm,
@@ -5095,15 +5278,14 @@ CH_AOT_INLINE int ch_aot_get_prop_mega(
                 uint32_t sh = hdr.extra;
                 uint32_t ownKE = (epoch << 8) | CH_PIC_OWN_INLINE;
                 const ChPicEntry *e = &ic->entries[0];
+                uint32_t slotIdx;
                 if (__builtin_expect(e->shapeId != sh, 0)) {
                     if (e->shapeId == CH_PIC_MEGA_SENTINEL && (e->kindEpoch >> 8) == epoch) {
                         if (__builtin_expect((hdr.flags & CH_FLAG_ARGUMENTS) == 0, 1)) {
                             const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(sh, e->slot)];
                             if (__builtin_expect(me->shapeId == sh && me->atomId == e->slot && me->kindEpoch == ownKE, 1)) {
-                                uint32_t sv;
-                                memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)me->slot * 4u, 4);
-                                *outVal = ch_aot_unpack_sv(cage, sv);
-                                return 1;
+                                slotIdx = me->slot;
+                                goto read_slot;
                             }
                         }
                         return ch_aot_mega_obj_miss(vm, fp, objVal, atomId, ic, outVal);
@@ -5120,8 +5302,10 @@ CH_AOT_INLINE int ch_aot_get_prop_mega(
                 }
             found:;
                 if (__builtin_expect(e->kindEpoch == ownKE, 1)) {
+                    slotIdx = e->slot;
+                read_slot:;
                     uint32_t sv;
-                    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+                    memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slotIdx * 4u, 4);
                     *outVal = ch_aot_unpack_sv(cage, sv);
                     return 1;
                 }
@@ -5132,6 +5316,7 @@ CH_AOT_INLINE int ch_aot_get_prop_mega(
     return ch_aot_get_prop_cold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
 }
 
+#if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_prop_cold(
     ChVmState *vm,
     uint32_t epoch,
@@ -5142,6 +5327,18 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_prop_cold(
 ) {
     return ch_pic_set_prop_fast(vm, epoch, objVal, val, ic, outAccFnId);
 }
+#else
+static inline int ch_aot_set_prop_cold(
+    ChVmState *vm,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint64_t val,
+    const ChPic4 *ic,
+    uint32_t *outAccFnId
+) {
+    return vm->aotHelpers->setPropCold(vm, epoch, objVal, val, ic, outAccFnId);
+}
+#endif
 
 CH_AOT_INLINE int ch_aot_set_prop(
     ChVmState *vm,
@@ -5178,24 +5375,24 @@ CH_AOT_INLINE int ch_aot_set_prop(
                     if (__builtin_expect(ch_aot_store_slot_owned(vm, cage, off, hdr.flags, off + (uint32_t)sizeof(ChObjectCell) + e->slot * 4u, val), 1)) {
                         return 1;
                     }
-                } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE_PROTO)) {
-                    uint32_t objProto;
-                    memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
-                    uint32_t slot = CH_PIC_ADD_PROTO_SLOT(e->slot);
-                    if (__builtin_expect(objProto == e->aux && slot < hdr.aux && !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) && ch_aot_pack_sv_owned(vm, val, &sv), 1)) {
-                        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
-                        uint32_t newSh = CH_PIC_ADD_PROTO_SHAPE(e->slot);
+                } else if (!(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER))) {
+                    uint32_t addSlot = UINT32_MAX, newSh = 0;
+                    if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE_PROTO)) {
+                        uint32_t objProto;
+                        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+                        if (__builtin_expect(objProto == e->aux, 1)) {
+                            addSlot = CH_PIC_ADD_PROTO_SLOT(e->slot);
+                            newSh = CH_PIC_ADD_PROTO_SHAPE(e->slot);
+                        }
+                    } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE)) {
+                        addSlot = e->slot;
+                        newSh = e->aux;
+                    }
+                    if (addSlot < hdr.aux && ch_aot_pack_sv_owned(vm, val, &sv)) {
+                        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)addSlot * 4u, &sv, 4);
                         memcpy(cage + off + offsetof(ChCellHeader, extra), &newSh, 4);
                         return 1;
                     }
-                } else if (ke == ((epoch << 8) | CH_PIC_ADD_INLINE) &&
-                           e->slot < hdr.aux &&
-                           !(hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) &&
-                           ch_aot_pack_sv_owned(vm, val, &sv)) {
-                    memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
-                    uint32_t newSh = e->aux;
-                    memcpy(cage + off + offsetof(ChCellHeader, extra), &newSh, 4);
-                    return 1;
                 }
             }
             return ch_aot_set_prop_cold(vm, epoch, objVal, val, ic, outAccFnId);
@@ -5204,6 +5401,7 @@ CH_AOT_INLINE int ch_aot_set_prop(
     return 0;
 }
 
+#if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_method_cold(
     const ChVmState *vm,
     const uint8_t *cage,
@@ -5221,6 +5419,19 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_method_cold(
     if (hit != 0) return hit;
     return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
 }
+#else
+static inline int ch_aot_get_method_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    const ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    return vm->aotHelpers->getMethodCold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
+}
+#endif
 
 CH_AOT_INLINE int ch_aot_get_method(
     const ChVmState *vm,
@@ -5253,16 +5464,13 @@ CH_AOT_INLINE int ch_aot_get_method(
             found:;
                 uint32_t ke = e->kindEpoch;
                 uint32_t slot = e->slot;
+                uint32_t sv;
                 if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_PROTO_INLINE), 1)) {
                     uint32_t objProto;
                     memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
                     if (__builtin_expect(objProto != 0 && objProto == e->aux, 1)) {
-                        uint32_t sv;
                         memcpy(&sv, cage + objProto + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
-                        *outVal = ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE)
-                            ? (CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u))
-                            : ch_aot_unpack_sv(cage, sv);
-                        return 1;
+                        goto unpack_m;
                     }
                 } else if (ke == ((epoch << 8) | CH_PIC_PROTO_OVERFLOW) && slot < 65536u) {
                     uint32_t objProto;
@@ -5271,17 +5479,13 @@ CH_AOT_INLINE int ch_aot_get_method(
                         uint32_t ovfOff;
                         memcpy(&ovfOff, cage + objProto + offsetof(ChObjectCell, overflow), 4);
                         if (__builtin_expect(ovfOff != 0, 1)) {
-                            uint32_t sv;
                             memcpy(&sv, cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)slot * 4u, 4);
-                            *outVal = ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE)
-                                ? (CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u))
-                                : ch_aot_unpack_sv(cage, sv);
-                            return 1;
+                            goto unpack_m;
                         }
                     }
                 } else if (ke == ((epoch << 8) | CH_PIC_OWN_INLINE)) {
-                    uint32_t sv;
                     memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+                unpack_m:;
                     *outVal = ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE)
                         ? (CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u))
                         : ch_aot_unpack_sv(cage, sv);
@@ -5337,6 +5541,7 @@ CH_AOT_INLINE int ch_aot_get_method_mega(
             if (__builtin_expect(hdr.kind == CH_CELL_OBJECT, 1)) {
                 uint32_t sh = hdr.extra;
                 const ChPicEntry *e = &ic->entries[0];
+                uint32_t sv;
                 if (__builtin_expect(e->shapeId != sh, 0)) {
                     if (e->shapeId == CH_PIC_MEGA_SENTINEL && (e->kindEpoch >> 8) == epoch) {
                         if (__builtin_expect((hdr.flags & CH_FLAG_ARGUMENTS) == 0, 1)) {
@@ -5348,12 +5553,8 @@ CH_AOT_INLINE int ch_aot_get_method_mega(
                                     ChCellHeader hh;
                                     memcpy(&hh, cage + objProto, sizeof(hh));
                                     if (__builtin_expect(hh.kind == CH_CELL_OBJECT && hh.extra == me->holderShape, 1)) {
-                                        uint32_t sv;
                                         memcpy(&sv, cage + objProto + sizeof(ChObjectCell) + (size_t)me->slot * 4u, 4);
-                                        *outVal = ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE)
-                                            ? (CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u))
-                                            : ch_aot_unpack_sv(cage, sv);
-                                        return 1;
+                                        goto unpack_mm;
                                     }
                                 }
                             }
@@ -5377,12 +5578,8 @@ CH_AOT_INLINE int ch_aot_get_method_mega(
                     uint32_t objProto;
                     memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
                     if (__builtin_expect(objProto != 0 && objProto == e->aux, 1)) {
-                        uint32_t sv;
                         memcpy(&sv, cage + objProto + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
-                        *outVal = ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE)
-                            ? (CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u))
-                            : ch_aot_unpack_sv(cage, sv);
-                        return 1;
+                        goto unpack_mm;
                     }
                 } else if (ke == ((epoch << 8) | CH_PIC_PROTO_OVERFLOW) && slot < 65536u) {
                     uint32_t objProto;
@@ -5391,17 +5588,13 @@ CH_AOT_INLINE int ch_aot_get_method_mega(
                         uint32_t ovfOff;
                         memcpy(&ovfOff, cage + objProto + offsetof(ChObjectCell, overflow), 4);
                         if (__builtin_expect(ovfOff != 0, 1)) {
-                            uint32_t sv;
                             memcpy(&sv, cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)slot * 4u, 4);
-                            *outVal = ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE)
-                                ? (CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u))
-                                : ch_aot_unpack_sv(cage, sv);
-                            return 1;
+                            goto unpack_mm;
                         }
                     }
                 } else if (ke == ((epoch << 8) | CH_PIC_OWN_INLINE)) {
-                    uint32_t sv;
                     memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+                unpack_mm:;
                     *outVal = ((sv & CH_STAG_MASK) == CH_STAG_CLOSURE)
                         ? (CH_PTAG_CLOSURE | (uint64_t)(sv & ~7u))
                         : ch_aot_unpack_sv(cage, sv);
@@ -5414,6 +5607,7 @@ CH_AOT_INLINE int ch_aot_get_method_mega(
     return ch_aot_get_method_cold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
 }
 
+#if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_cold(
     const ChVmState *vm,
     const uint8_t *cage,
@@ -5423,6 +5617,17 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_cold(
 ) {
     return ch_get_elem_fast(vm, cage, objVal, keyVal, outVal);
 }
+#else
+static inline int ch_aot_get_elem_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t *outVal
+) {
+    return vm->aotHelpers->getElemCold(vm, cage, objVal, keyVal, outVal);
+}
+#endif
 
 CH_AOT_INLINE int ch_aot_array_index(double kd, uint32_t *outIdx) {
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -5480,6 +5685,7 @@ CH_AOT_INLINE int ch_aot_get_elem(
     return ch_aot_get_elem_cold(vm, cage, objVal, keyVal, outVal);
 }
 
+#if !defined(CH_AOT_MODULE)
 static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_elem_cold(
     ChVmState *vm,
     uint64_t objVal,
@@ -5488,6 +5694,16 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_elem_cold(
 ) {
     return ch_set_elem_fast(vm, objVal, keyVal, val);
 }
+#else
+static inline int ch_aot_set_elem_cold(
+    ChVmState *vm,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t val
+) {
+    return vm->aotHelpers->setElemCold(vm, objVal, keyVal, val);
+}
+#endif
 
 CH_AOT_INLINE int ch_aot_set_elem(
     ChVmState *vm,
@@ -5531,11 +5747,177 @@ CH_AOT_INLINE int ch_aot_set_elem(
     return ch_aot_set_elem_cold(vm, objVal, keyVal, val);
 }
 
+#if !defined(CH_AOT_MODULE)
+static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_length_cold(
+    const uint8_t *cage,
+    uint64_t objVal,
+    uint64_t *outVal
+) {
+    if (ch_is_object(objVal)) {
+        uint32_t off = ch_as_ptr(objVal);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (hdr.kind == CH_CELL_TYPED_ARRAY && (hdr.flags & CH_FLAG_TA_HAS_PROPS) == 0) {
+                *outVal = ch_f64_to_u64_nonan((double)ch_typed_array_live_len(cage, off));
+                return 1;
+            }
+        }
+    } else if (ch_is_string(objVal)) {
+        uint32_t off = ch_as_ptr(objVal);
+        if (off != 0) {
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (hdr.flags & CH_FLAG_ASCII) {
+                *outVal = ch_f64_to_u64_nonan((double)hdr.extra);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+#else
+static inline int ch_aot_get_length_cold(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t objVal,
+    uint64_t *outVal
+) {
+    return vm->aotHelpers->getLengthCold(cage, objVal, outVal);
+}
+
+static inline int32_t ch_aot_call_generic(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    uint32_t nregs,
+    uint64_t callee,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *outRet
+) {
+    return vm->aotHelpers->callGeneric(vm, fp, nregs, callee, thisVal, args, argc, outRet);
+}
+
+static inline int32_t ch_aot_construct_generic(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    uint32_t nregs,
+    uint64_t ctor,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *outRet
+) {
+    return vm->aotHelpers->constructGeneric(vm, fp, nregs, ctor, args, argc, outRet);
+}
+
+static inline int32_t ch_aot_get_prop_slow(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    int hit,
+    uint64_t objVal,
+    uint32_t atomId,
+    ChPic4 *ic,
+    uint32_t accFn,
+    uint64_t *outVal
+) {
+    return vm->aotHelpers->getPropSlow(vm, fp, hit, objVal, atomId, ic, accFn, outVal);
+}
+
+static inline int32_t ch_aot_set_prop_slow(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    int hit,
+    uint64_t objVal,
+    uint32_t rawAtom,
+    uint64_t val,
+    ChPic4 *ic,
+    uint32_t accFn
+) {
+    return vm->aotHelpers->setPropSlow(vm, fp, hit, objVal, rawAtom, val, ic, accFn);
+}
+
+static inline int ch_aot_get_global_ol(
+    const ChVmState *vm, const uint8_t *cage, uint32_t epoch,
+    uint32_t globalOff, uint32_t globalLexOff, const ChPic4 *ic, uint64_t *outVal
+) {
+    return vm->aotHelpers->getGlobalOl(vm, cage, epoch, globalOff, globalLexOff, ic, outVal);
+}
+
+static inline int ch_aot_set_global_ol(
+    ChVmState *vm, uint32_t epoch, uint64_t val, const ChPic4 *ic
+) {
+    return vm->aotHelpers->setGlobalOl(vm, epoch, val, ic);
+}
+
+static inline int ch_aot_get_prop_mega_ol(
+    const ChVmState *vm, const ChCallFrame *fp, const uint8_t *cage,
+    uint32_t epoch, uint64_t objVal, uint32_t atomId, ChPic4 *ic,
+    uint64_t *outVal, uint32_t *outAccFnId
+) {
+    return vm->aotHelpers->getPropMegaOl(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+}
+
+static inline int ch_aot_set_prop_ol(
+    ChVmState *vm, uint32_t epoch, uint64_t objVal, uint64_t val,
+    const ChPic4 *ic, uint32_t *outAccFnId
+) {
+    return vm->aotHelpers->setPropOl(vm, epoch, objVal, val, ic, outAccFnId);
+}
+
+static inline int ch_aot_get_method_mega_ol(
+    const ChVmState *vm, const ChCallFrame *fp, const uint8_t *cage,
+    uint32_t epoch, uint64_t objVal, uint32_t atomId, ChPic4 *ic,
+    uint64_t *outVal, uint32_t *outAccFnId
+) {
+    return vm->aotHelpers->getMethodMegaOl(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+}
+
+static inline int ch_aot_get_elem_ol(
+    const ChVmState *vm, const uint8_t *cage, uint64_t objVal,
+    uint64_t keyVal, uint64_t *outVal
+) {
+    return vm->aotHelpers->getElemOl(vm, cage, objVal, keyVal, outVal);
+}
+
+static inline int ch_aot_set_elem_ol(
+    ChVmState *vm, uint64_t objVal, uint64_t keyVal, uint64_t val
+) {
+    return vm->aotHelpers->setElemOl(vm, objVal, keyVal, val);
+}
+#endif
+
+CH_AOT_INLINE int ch_aot_get_length(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t objVal,
+    uint64_t *outVal
+) {
+    if (__builtin_expect(ch_is_object(objVal), 1)) {
+        uint32_t off = ch_as_ptr(objVal);
+        if (__builtin_expect(off != 0, 1)) {
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + off, sizeof(hdr));
+            if (__builtin_expect(hdr.kind == CH_CELL_ARRAY, 1)) {
+                *outVal = ch_f64_to_u64_nonan((double)hdr.extra);
+                return 1;
+            }
+        }
+    }
+#if !defined(CH_AOT_MODULE)
+    (void)vm;
+    return ch_aot_get_length_cold(cage, objVal, outVal);
+#else
+    return ch_aot_get_length_cold(vm, cage, objVal, outVal);
+#endif
+}
+
 /* -------------------------------------------------------------------------
  * Zero-spill AOT Map / Set Fast Paths (in-capacity lookup / update / insert;
  * growth, hash rebuild, stale GC epochs, and BigInt keys bail to ch_interp_coll_op)
  * ------------------------------------------------------------------------- */
 
+#if !defined(CH_AOT_MODULE)
 static inline uint32_t ch_aot_coll_mix(uint64_t x) {
     uint64_t z = x * UINT64_C(0x9E3779B97F4A7C15);
     z ^= z >> 32;
@@ -5824,6 +6206,52 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_coll_add_fast(
     *outRet = thisVal;
     return 1;
 }
+#else
+static inline int ch_aot_coll_get_fast(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t callee,
+    uint64_t thisVal,
+    uint64_t keyArg,
+    uint64_t *outRet
+) {
+    return vm->aotHelpers->collGetFast(vm, cage, callee, thisVal, keyArg, outRet);
+}
+
+static inline int ch_aot_coll_has_fast(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t callee,
+    uint64_t thisVal,
+    uint64_t keyArg,
+    uint64_t *outRet
+) {
+    return vm->aotHelpers->collHasFast(vm, cage, callee, thisVal, keyArg, outRet);
+}
+
+static inline int ch_aot_coll_set_fast(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t callee,
+    uint64_t thisVal,
+    uint64_t keyArg,
+    uint64_t valArg,
+    uint64_t *outRet
+) {
+    return vm->aotHelpers->collSetFast(vm, cage, callee, thisVal, keyArg, valArg, outRet);
+}
+
+static inline int ch_aot_coll_add_fast(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t callee,
+    uint64_t thisVal,
+    uint64_t keyArg,
+    uint64_t *outRet
+) {
+    return vm->aotHelpers->collAddFast(vm, cage, callee, thisVal, keyArg, outRet);
+}
+#endif /* !defined(CH_AOT_MODULE) */
 #endif /* !defined(__swift__) */
 
 #ifdef __cplusplus

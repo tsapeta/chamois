@@ -493,7 +493,7 @@ enum FastLeaf {
         out += "        uint64_t _selfCl = CH_PTAG_CLOSURE | (uint64_t)fp->closure;\n"
         out += "        uint64_t _gv = CH_ETAG_UNDEFINED;\n"
         let firstIC = spec.selfGlobalICs[0]
-        out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(firstIC)], &_gv) && _gv == _selfCl, 1)) {\n"
+        out += "        if (__builtin_expect(ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(firstIC)], &_gv) && _gv == _selfCl, 1)) {\n"
         if let maxIn = spec.boundedInt64MaxInput {
             out += "            double _p0 = ch_u64_to_f64(r0);\n"
             out += "            if (__builtin_expect(r0 != UINT64_C(0x8000000000000000) && _p0 >= -32768.0 && _p0 <= (double)\(maxIn) && (double)(int32_t)_p0 == _p0, 1)) {\n"
@@ -1144,7 +1144,7 @@ enum FastLeaf {
                 out += "      r\(a) = _ev; }\n"
             case UInt32(CH_OP_GET_GLOBAL.rawValue):
                 out += "    { uint64_t _gv = CH_ETAG_UNDEFINED;\n"
-                out += "      if (__builtin_expect(!ch_aot_get_global(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(ins.extIC)], &_gv), 0)) \(bail)\n"
+                out += "      if (__builtin_expect(!ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(ins.extIC)], &_gv), 0)) \(bail)\n"
                 out += "      r\(a) = _gv; }\n"
             case UInt32(CH_OP_INSTANCEOF.rawValue):
                 out += "    { int _io = ch_instanceof_fast(vm, cage, r\(b), r\(c));\n"
@@ -1339,7 +1339,7 @@ enum FastLeaf {
                 out += "      r\(a) = _ev; }\n"
             case UInt32(CH_OP_GET_GLOBAL.rawValue):
                 out += "    { uint64_t _gv = CH_ETAG_UNDEFINED;\n"
-                out += "      if (__builtin_expect(!ch_aot_get_global(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(ins.extIC)], &_gv), 0)) \(bail)\n"
+                out += "      if (__builtin_expect(!ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(ins.extIC)], &_gv), 0)) \(bail)\n"
                 out += "      r\(a) = _gv; }\n"
             case UInt32(CH_OP_INSTANCEOF.rawValue):
                 out += "    { int _io = ch_instanceof_fast(vm, cage, r\(b), r\(c));\n"
@@ -1543,7 +1543,7 @@ enum FastLeaf {
                 out += "    if (r\(a) == CH_ETAG_TRUE || (r\(a) != CH_ETAG_FALSE && ch_inline_truthy(vm, r\(a)))) goto L_sf_\(ins.pc + ins.len + ins.sbx);\n"
             case UInt32(CH_OP_GET_PROP.rawValue):
                 out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
-                out += "      if (__builtin_expect(ch_pic_get_prop_fast(vm, cage, vm->picEpoch, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) return 0;\n"
+                out += "      if (__builtin_expect(ch_aot_get_prop(vm, cage, vm->picEpoch, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) return 0;\n"
                 out += "      r\(a) = _p; }\n"
             case UInt32(CH_OP_GET_UPVAL.rawValue):
                 if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {

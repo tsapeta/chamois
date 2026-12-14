@@ -1,0 +1,330 @@
+/*
+ * Chamois Shared Out-of-Line AOT Helpers (AotHelpers.c)
+ *
+ * Compiled once as part of CChamoisABI (-O3 -ffp-contract=off -fno-fast-math)
+ * and exposed to generated AOT dylibs via ChVmState.aotHelpers.
+ *
+ * Keeps cold PIC / megamorphic / element / collection / string / instanceof
+ * helpers and generic CALL / CONSTRUCT / GET_PROP / SET_PROP slow dispatchers
+ * out of every emitted AOT .c and .dylib, cutting emitted C11 size, dylib
+ * footprint, and Clang compile time while keeping hot inline paths intact.
+ */
+
+#include "DispatchABI.h"
+
+static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_global_cold_impl(
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint32_t globalOff,
+    uint32_t globalLexOff,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    return ch_pic_get_global_fast(cage, epoch, globalOff, globalLexOff, ic, outVal);
+}
+
+static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_concat_str_fast_impl(
+    ChVmState *vm,
+    uint64_t lhs,
+    uint64_t rhs,
+    uint64_t *outVal
+) {
+    return ch_concat_str_fast(vm, lhs, rhs, outVal);
+}
+
+static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_call_generic_impl(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    uint32_t nregs,
+    uint64_t callee,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *outRet
+) {
+    if (__builtin_expect(ch_is_closure(callee), 1)) {
+        uint8_t *cage = vm->cageBase;
+        uint32_t clOff = ch_as_ptr(callee);
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + clOff, sizeof(hdr));
+        uint32_t calleeFnId = hdr.extra;
+        if (__builtin_expect((hdr.flags & CH_FLAG_CLASS_CTOR) != 0 ||
+                             (calleeFnId & CH_UNMAT_FN_BIT) != 0 ||
+                             calleeFnId >= vm->numFuncs ||
+                             vm->funcs[calleeFnId].pad1 != (uint16_t)vm->padFast, 0)) {
+            return ch_slow_call_native(vm, callee, thisVal, args, argc, outRet);
+        }
+        ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+        ChCallFrame *nxt = fp + 1;
+        uint64_t *newRegs = fp->regs + nregs;
+        if (__builtin_expect(nxt >= vm->frameEnd || newRegs + cfm->numRegs > vm->regEnd, 0)) {
+            vm->exception = CH_ETAG_UNDEFINED;
+            return CH_DISPATCH_THROW;
+        }
+        uint32_t copyN = argc < cfm->numRegs ? argc : cfm->numRegs;
+        for (uint32_t i = 0; i < copyN; i++) {
+            newRegs[i] = args[i];
+        }
+        if (cfm->numRegs > copyN) {
+            ch_fill_undefined_regs(newRegs + copyN, cfm->numRegs - copyN);
+        }
+        nxt->regs = newRegs;
+        nxt->argPtr = args;
+        nxt->fnId = calleeFnId;
+        nxt->closure = clOff;
+        nxt->thisVal = thisVal;
+        nxt->newTarget = CH_ETAG_UNDEFINED;
+        nxt->argc = (uint16_t)argc;
+        nxt->tryDepth = 0;
+        vm->fp = nxt;
+        int32_t st;
+        if (cfm->aotFn != NULL && __builtin_expect(vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {
+            vm->aotDepth++;
+            st = cfm->aotFn(vm, nxt, outRet);
+            vm->aotDepth--;
+        } else {
+            st = ch_slow_dispatch_interpreted(vm, nxt, outRet);
+        }
+        vm->fp = fp;
+        return st;
+    }
+    return vm->aotCallNative
+        ? vm->aotCallNative(vm, fp, callee, thisVal, args, argc, outRet)
+        : vm->ops.callNative(vm, callee, thisVal, args, argc, outRet);
+}
+
+static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    uint32_t nregs,
+    uint64_t ctor,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *outRet
+) {
+    if (__builtin_expect(ch_is_closure(ctor) && vm->hasFuelLimit == 0 &&
+                         vm->gcStress == 0 && vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {
+        uint32_t clOff = ch_as_ptr(ctor);
+        if (__builtin_expect(clOff != 0, 1)) {
+            uint8_t *cage = vm->cageBase;
+            ChClosureCell cl;
+            memcpy(&cl, cage + clOff, sizeof(cl));
+            if (__builtin_expect((cl.header.flags & CH_FLAG_NON_CTOR) == 0 &&
+                                 cl.env != 0 &&
+                                 (cl.header.extra & CH_UNMAT_FN_BIT) == 0 &&
+                                 cl.header.extra < vm->numFuncs, 1)) {
+                uint32_t calleeFnId = cl.header.extra;
+                const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
+                if (__builtin_expect(cfm->pad1 == (uint16_t)vm->padFast &&
+                                     (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) == 0, 1)) {
+                    uint32_t cRegs = cfm->numRegs;
+                    uint32_t extra = argc > cRegs ? argc : 0u;
+                    ChCallFrame *nxt = fp + 1;
+                    uint64_t *base = fp->regs + nregs;
+                    uint64_t *newRegs = base + extra;
+                    uint32_t cap = ch_ctor_inline_cap(cfm);
+                    uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
+                    uint32_t objOff = vm->nurseryPtr;
+                    if (__builtin_expect(nxt < vm->frameEnd &&
+                                         newRegs + cRegs <= vm->regEnd &&
+                                         objOff + objSize <= vm->nurseryEnd &&
+                                         objOff + objSize >= objOff, 1)) {
+                        vm->nurseryPtr = objOff + objSize;
+                        ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, cl.env };
+                        memcpy(cage + objOff, &oc, sizeof(oc));
+                        ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), cap);
+                        if (__builtin_expect(extra != 0, 0)) {
+                            for (uint32_t i = 0; i < argc; i++) base[i] = args[i];
+                        }
+                        uint32_t copyN = argc < cRegs ? argc : cRegs;
+                        for (uint32_t i = 0; i < copyN; i++) newRegs[i] = args[i];
+                        if (cRegs > copyN) ch_fill_undefined_regs(newRegs + copyN, cRegs - copyN);
+                        nxt->regs = newRegs;
+                        nxt->argPtr = extra != 0 ? base : (argc > 0 ? args : newRegs);
+                        nxt->fnId = calleeFnId;
+                        nxt->closure = clOff;
+                        nxt->thisVal = CH_PTAG_OBJECT | (uint64_t)objOff;
+                        nxt->newTarget = ctor;
+                        nxt->argc = (uint16_t)argc;
+                        nxt->tryDepth = 0;
+                        vm->fp = nxt;
+                        uint64_t ret = CH_ETAG_UNDEFINED;
+                        int32_t st;
+                        if (cfm->aotFn != NULL) {
+                            vm->aotDepth++;
+                            st = cfm->aotFn(vm, nxt, &ret);
+                            vm->aotDepth--;
+                        } else {
+                            st = ch_slow_dispatch_interpreted(vm, nxt, &ret);
+                        }
+                        uint64_t instVal = nxt->thisVal;
+                        vm->fp = fp;
+                        if (__builtin_expect(st == CH_DISPATCH_OK, 1)) {
+                            *outRet = (ch_is_object(ret) || ch_is_closure(ret)) ? ret : instVal;
+                        }
+                        return st;
+                    }
+                }
+            }
+        }
+    }
+    return ch_slow_construct(vm, ctor, args, argc, outRet);
+}
+
+static CH_NOINLINE CH_COLD CH_PRESERVE_MOST int32_t ch_aot_get_prop_slow_impl(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    int hit,
+    uint64_t objVal,
+    uint32_t atomId,
+    ChPic4 *ic,
+    uint32_t accFn,
+    uint64_t *outVal
+) {
+    (void)fp;
+    if (hit == 3) {
+        return ch_slow_call_native(vm, *outVal, objVal, NULL, 0, outVal);
+    }
+    if (hit == 2) {
+        return ch_slow_call_native_id(vm, accFn, objVal, NULL, 0, outVal);
+    }
+    return ch_slow_get_prop(vm, objVal, atomId, ic, outVal);
+}
+
+static CH_NOINLINE CH_COLD CH_PRESERVE_MOST int32_t ch_aot_set_prop_slow_impl(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    int hit,
+    uint64_t objVal,
+    uint32_t rawAtom,
+    uint64_t val,
+    ChPic4 *ic,
+    uint32_t accFn
+) {
+    (void)fp;
+    if (hit == 3) {
+        uint64_t fn = ch_aot_unpack_sv(vm->cageBase, accFn);
+        uint64_t v = val;
+        uint64_t ign = CH_ETAG_UNDEFINED;
+        return ch_slow_call_native(vm, fn, objVal, &v, 1, &ign);
+    }
+    if (hit == 2) {
+        uint64_t v = val;
+        uint64_t ign = CH_ETAG_UNDEFINED;
+        return ch_slow_call_native_id(vm, accFn, objVal, &v, 1, &ign);
+    }
+    return ch_slow_set_prop(vm, objVal, rawAtom, val, ic);
+}
+
+static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_global_ol_impl(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint32_t globalOff,
+    uint32_t globalLexOff,
+    const ChPic4 *ic,
+    uint64_t *outVal
+) {
+    return ch_aot_get_global(vm, cage, epoch, globalOff, globalLexOff, ic, outVal);
+}
+
+static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_set_global_ol_impl(
+    ChVmState *vm,
+    uint32_t epoch,
+    uint64_t val,
+    const ChPic4 *ic
+) {
+    return ch_aot_set_global(vm, epoch, val, ic);
+}
+
+static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_prop_mega_ol_impl(
+    const ChVmState *vm,
+    const ChCallFrame *fp,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint32_t atomId,
+    ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    return ch_aot_get_prop_mega(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+}
+
+static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_set_prop_ol_impl(
+    ChVmState *vm,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint64_t val,
+    const ChPic4 *ic,
+    uint32_t *outAccFnId
+) {
+    return ch_aot_set_prop(vm, epoch, objVal, val, ic, outAccFnId);
+}
+
+static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_method_mega_ol_impl(
+    const ChVmState *vm,
+    const ChCallFrame *fp,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    uint32_t atomId,
+    ChPic4 *ic,
+    uint64_t *outVal,
+    uint32_t *outAccFnId
+) {
+    return ch_aot_get_method_mega(vm, fp, cage, epoch, objVal, atomId, ic, outVal, outAccFnId);
+}
+
+static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_get_elem_ol_impl(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t *outVal
+) {
+    return ch_aot_get_elem(vm, cage, objVal, keyVal, outVal);
+}
+
+static CH_NOINLINE CH_PRESERVE_MOST int ch_aot_set_elem_ol_impl(
+    ChVmState *vm,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t val
+) {
+    return ch_aot_set_elem(vm, objVal, keyVal, val);
+}
+
+static const ChAotHelpers g_chamois_aot_helpers = {
+    .allocBoxedOwnedCold = ch_aot_alloc_boxed_owned_cold,
+    .getGlobalCold       = ch_aot_get_global_cold_impl,
+    .setGlobalCold       = ch_aot_set_global_cold,
+    .getPropCold         = ch_aot_get_prop_cold,
+    .megaObjMiss         = ch_aot_mega_obj_miss,
+    .setPropCold         = ch_aot_set_prop_cold,
+    .getMethodCold       = ch_aot_get_method_cold,
+    .getElemCold         = ch_aot_get_elem_cold,
+    .setElemCold         = ch_aot_set_elem_cold,
+    .getLengthCold       = ch_aot_get_length_cold,
+    .collGetFast         = ch_aot_coll_get_fast,
+    .collHasFast         = ch_aot_coll_has_fast,
+    .collSetFast         = ch_aot_coll_set_fast,
+    .collAddFast         = ch_aot_coll_add_fast,
+    .instanceofFast      = ch_instanceof_fast,
+    .concatStrFast       = ch_aot_concat_str_fast_impl,
+    .callGeneric         = ch_aot_call_generic_impl,
+    .constructGeneric    = ch_aot_construct_generic_impl,
+    .getPropSlow         = ch_aot_get_prop_slow_impl,
+    .setPropSlow         = ch_aot_set_prop_slow_impl,
+    .getGlobalOl         = ch_aot_get_global_ol_impl,
+    .setGlobalOl         = ch_aot_set_global_ol_impl,
+    .getPropMegaOl       = ch_aot_get_prop_mega_ol_impl,
+    .setPropOl           = ch_aot_set_prop_ol_impl,
+    .getMethodMegaOl     = ch_aot_get_method_mega_ol_impl,
+    .getElemOl           = ch_aot_get_elem_ol_impl,
+    .setElemOl           = ch_aot_set_elem_ol_impl,
+};
+
+const ChAotHelpers *chamois_aot_helpers_table(void) {
+    return &g_chamois_aot_helpers;
+}

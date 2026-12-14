@@ -9245,4 +9245,5 @@ void chamois_init_aot_helpers(ChVmState *vm) {
     vm->aotSetPropSlow = chamois_aot_set_prop_slow_c;
     vm->aotSetElemSlow = chamois_aot_set_elem_slow_c;
     vm->aotNewArguments = chamois_aot_new_arguments_c;
+    vm->aotHelpers = chamois_aot_helpers_table();
 }

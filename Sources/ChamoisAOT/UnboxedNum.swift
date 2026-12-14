@@ -657,14 +657,14 @@ enum UnboxedNumOpt {
             out += "\(indent)if (__builtin_expect(\(okVar), 1)) {\n"
             out += "\(indent)    ChPic4 *_gics\(i) = vm->funcs[_ubBase + \(gc.ownerFnId)u].ics;\n"
             out += "\(indent)    uint64_t _ugv\(i) = CH_ETAG_UNDEFINED;\n"
-            out += "\(indent)    if (__builtin_expect(_gics\(i) == NULL || !ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &_gics\(i)[\(gc.icIdx)], &_ugv\(i)) || !ch_is_closure(_ugv\(i)) || ch_closure_fn_id(cage, _ugv\(i)) != _ubBase + \(gc.expectedTargetFnId)u, 0)) { \(okVar) = 0; }\n"
+            out += "\(indent)    if (__builtin_expect(_gics\(i) == NULL || !ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &_gics\(i)[\(gc.icIdx)], &_ugv\(i)) || !ch_is_closure(_ugv\(i)) || ch_closure_fn_id(cage, _ugv\(i)) != _ubBase + \(gc.expectedTargetFnId)u, 0)) { \(okVar) = 0; }\n"
             out += "\(indent)}\n"
         }
         for (i, mc) in spec.transitiveMathChecks.enumerated() {
             out += "\(indent)if (__builtin_expect(\(okVar), 1)) {\n"
             out += "\(indent)    ChPic4 *_mics\(i) = vm->funcs[_ubBase + \(mc.ownerFnId)u].ics;\n"
             out += "\(indent)    uint64_t _mgv\(i) = CH_ETAG_UNDEFINED, _mfv\(i) = CH_ETAG_UNDEFINED; uint32_t _macc\(i) = 0;\n"
-            out += "\(indent)    if (__builtin_expect(_mics\(i) == NULL || !ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &_mics\(i)[\(mc.mathGlobalIC)], &_mgv\(i)) || ch_aot_get_method(vm, cage, vm->picEpoch, _mgv\(i), &_mics\(i)[\(mc.methodIC)], &_mfv\(i), &_macc\(i)) != 1 || !ch_is_native_fast_kind(cage, _mfv\(i), \(mc.op.nativeFastKindMacro)), 0)) { \(okVar) = 0; }\n"
+            out += "\(indent)    if (__builtin_expect(_mics\(i) == NULL || !ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &_mics\(i)[\(mc.mathGlobalIC)], &_mgv\(i)) || ch_aot_get_method(vm, cage, vm->picEpoch, _mgv\(i), &_mics\(i)[\(mc.methodIC)], &_mfv\(i), &_macc\(i)) != 1 || !ch_is_native_fast_kind(cage, _mfv\(i), \(mc.op.nativeFastKindMacro)), 0)) { \(okVar) = 0; }\n"
             out += "\(indent)}\n"
         }
     }

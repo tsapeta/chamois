@@ -1401,7 +1401,7 @@ enum ArrayLoopOpt {
             out += "\(indent)uint64_t \(outVar) = ch_aot_unpack_sv(cage, _csv_\(outVar));\n"
         case .globalIC(let icIdx):
             out += "\(indent)uint64_t \(outVar) = CH_ETAG_UNDEFINED;\n"
-            out += "\(indent)if (__builtin_expect(!ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &\(outVar)), 0)) goto \(failLabel);\n"
+            out += "\(indent)if (__builtin_expect(!ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(icIdx)], &\(outVar)), 0)) goto \(failLabel);\n"
         }
     }
 

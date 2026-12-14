@@ -1449,9 +1449,9 @@ enum LoopOpt {
                 out += "        uint64_t _arrV = CH_ETAG_UNDEFINED;\n"
                 if let lgic = lengthGlobalIC {
                     out += "        uint64_t _lenArrV = CH_ETAG_UNDEFINED;\n"
-                    out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(lgic)], &_lenArrV) && _lenArrV == _arrV && ch_is_object(_arrV), 1)) {\n"
+                    out += "        if (__builtin_expect(ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(lgic)], &_lenArrV) && _lenArrV == _arrV && ch_is_object(_arrV), 1)) {\n"
                 } else {
-                    out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_is_object(_arrV), 1)) {\n"
+                    out += "        if (__builtin_expect(ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_is_object(_arrV), 1)) {\n"
                 }
             } else {
                 out += "        uint64_t _arrV = r\(arrReg);\n"
@@ -1514,7 +1514,7 @@ enum LoopOpt {
             out += "    if (__builtin_expect(!vm->hasFuelLimit && ch_is_number(r\(counterReg)) && ch_is_number(r\(accReg))\(limitReg != nil ? " && ch_is_number(r\(limitReg!))" : ""), 1)) {\n"
             if let gIC = arrGlobalIC {
                 out += "        uint64_t _arrV = CH_ETAG_UNDEFINED;\n"
-                out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_is_object(_arrV), 1)) {\n"
+                out += "        if (__builtin_expect(ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_arrV) && ch_is_object(_arrV), 1)) {\n"
             } else {
                 out += "        uint64_t _arrV = r\(arrReg);\n"
                 out += "        if (__builtin_expect(ch_is_object(_arrV), 1)) {\n"
@@ -1576,7 +1576,7 @@ enum LoopOpt {
             out += "    if (__builtin_expect(\(condCheck), 1)) {\n"
             out += "        uint64_t _baseV = CH_ETAG_UNDEFINED;\n"
             if let gIC = calleeGlobalIC {
-                out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_baseV), 1)) {\n"
+                out += "        if (__builtin_expect(ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_baseV), 1)) {\n"
             } else {
                 out += "        _baseV = r\(callInst.b);\n"
                 out += "        if (1) {\n"
@@ -1584,7 +1584,7 @@ enum LoopOpt {
             if isMethod {
                 out += "            uint64_t _thisV = _baseV;\n"
                 out += "            uint64_t _calleeV = CH_ETAG_UNDEFINED; uint32_t _mAcc = 0;\n"
-                out += "            if (__builtin_expect(ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _thisV, &ics[\(callInst.extIC)], &_calleeV, &_mAcc) == 1 && ch_is_closure(_calleeV), 1)) {\n"
+                out += "            if (__builtin_expect(ch_aot_get_prop(vm, cage, vm->picEpoch, _thisV, &ics[\(callInst.extIC)], &_calleeV, &_mAcc) == 1 && ch_is_closure(_calleeV), 1)) {\n"
             } else {
                 out += "            uint64_t _thisV = CH_ETAG_UNDEFINED;\n"
                 out += "            uint64_t _calleeV = _baseV;\n"
@@ -1723,18 +1723,18 @@ enum LoopOpt {
             out += "    if (__builtin_expect(!vm->hasFuelLimit && ch_is_number(r\(counterReg)) && ch_is_number(r\(accReg))\(needLimitReg ? " && ch_is_number(r\(limitReg))" : ""), 1)) {\n"
             if let aIC = arrGlobalIC {
                 out += "        uint64_t _arrV = CH_ETAG_UNDEFINED;\n"
-                out += "        int _arrOk = (ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(aIC)], &_arrV) && ch_is_object(_arrV));\n"
+                out += "        int _arrOk = (ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(aIC)], &_arrV) && ch_is_object(_arrV));\n"
             } else {
                 out += "        uint64_t _arrV = r\(arrReg);\n"
                 out += "        int _arrOk = ch_is_object(_arrV);\n"
             }
             if let lIC = lengthGlobalIC {
                 out += "        uint64_t _lenArrV = CH_ETAG_UNDEFINED;\n"
-                out += "        if (_arrOk) _arrOk = (ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(lIC)], &_lenArrV) && _lenArrV == _arrV);\n"
+                out += "        if (_arrOk) _arrOk = (ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(lIC)], &_lenArrV) && _lenArrV == _arrV);\n"
             }
             if let fIC = fnGlobalIC {
                 out += "        uint64_t _fnV = CH_ETAG_UNDEFINED;\n"
-                out += "        int _fnOk = _arrOk && (ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(fIC)], &_fnV) && ch_is_closure(_fnV));\n"
+                out += "        int _fnOk = _arrOk && (ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(fIC)], &_fnV) && ch_is_closure(_fnV));\n"
             } else {
                 out += "        uint64_t _fnV = r\(fnReg);\n"
                 out += "        int _fnOk = _arrOk && ch_is_closure(_fnV);\n"
@@ -2013,7 +2013,7 @@ enum LoopOpt {
             out += "    if (__builtin_expect(\(condCheck), 1)) {\n"
             out += "        uint64_t _baseV = CH_ETAG_UNDEFINED;\n"
             if let gIC = calleeGlobalIC {
-                out += "        if (__builtin_expect(ch_pic_get_global_fast(cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_baseV), 1)) {\n"
+                out += "        if (__builtin_expect(ch_aot_get_global(vm, cage, vm->picEpoch, vm->globalObj, vm->globalLexEnv, &ics[\(gIC)], &_baseV), 1)) {\n"
             } else {
                 out += "        _baseV = r\(callInst.b);\n"
                 out += "        if (1) {\n"
@@ -2021,7 +2021,7 @@ enum LoopOpt {
             if isMethod {
                 out += "            uint64_t _thisV = _baseV;\n"
                 out += "            uint64_t _calleeV = CH_ETAG_UNDEFINED; uint32_t _mAcc = 0;\n"
-                out += "            if (__builtin_expect(ch_pic_get_prop_fast(vm, cage, vm->picEpoch, _thisV, &ics[\(callInst.extIC)], &_calleeV, &_mAcc) == 1 && ch_is_closure(_calleeV), 1)) {\n"
+                out += "            if (__builtin_expect(ch_aot_get_prop(vm, cage, vm->picEpoch, _thisV, &ics[\(callInst.extIC)], &_calleeV, &_mAcc) == 1 && ch_is_closure(_calleeV), 1)) {\n"
             } else {
                 out += "            uint64_t _calleeV = _baseV;\n"
                 out += "            if (__builtin_expect(ch_is_closure(_calleeV), 1)) {\n"
