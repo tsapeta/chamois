@@ -139,12 +139,66 @@ enum EmbeddedBundleReader {
         guard let rawHdr = _dyld_get_image_header(0) else { return nil }
         let hdr64 = UnsafeRawPointer(rawHdr).assumingMemoryBound(to: mach_header_64.self)
         var sectSize: UInt = 0
-        guard let sectPtr = getsectiondata(hdr64, "__CHAMOIS", "__bundle", &sectSize) else {
+        if let sectPtr = getsectiondata(hdr64, "__CHAMOIS", "__bundle", &sectSize) {
+            let byteCount = Int(sectSize)
+            if byteCount >= headerSize,
+               let bundle = try? parse(basePtr: UnsafePointer(sectPtr), totalBytes: byteCount) {
+                return bundle
+            }
+        }
+        // Fallback for macOS stubs built without `-headerpad`: bundle sits in a CHMBTAIL overlay
+        // inside __LINKEDIT right before LC_CODE_SIGNATURE (or at EOF if unsigned).
+        var codeSigDataOff: Int? = nil
+        let hdrBytes = UnsafeRawPointer(hdr64)
+        var cmdOff = MemoryLayout<mach_header_64>.size
+        for _ in 0..<Int(hdr64.pointee.ncmds) {
+            let lc = hdrBytes.advanced(by: cmdOff).assumingMemoryBound(to: load_command.self).pointee
+            if lc.cmd == UInt32(LC_CODE_SIGNATURE) {
+                let sig = hdrBytes.advanced(by: cmdOff).assumingMemoryBound(to: linkedit_data_command.self).pointee
+                codeSigDataOff = Int(sig.dataoff)
+                break
+            }
+            cmdOff += Int(lc.cmdsize)
+        }
+        guard let exePath = ChamoisPlatform.currentExecutablePath(), !exePath.isEmpty else {
             return nil
         }
-        let byteCount = Int(sectSize)
-        guard byteCount >= headerSize else { return nil }
-        return try? parse(basePtr: UnsafePointer(sectPtr), totalBytes: byteCount)
+        var fileSize: Int = 0
+        guard let mapped = ch_mmap_file_ro(exePath, &fileSize, nil, 0) else {
+            return nil
+        }
+        let regionEnd = min(codeSigDataOff ?? fileSize, fileSize)
+        guard regionEnd >= trailerSize + headerSize else {
+            ch_munmap_file(mapped, fileSize)
+            return nil
+        }
+        let bytes = mapped.assumingMemoryBound(to: UInt8.self)
+        // Skip up to 15 zero alignment pad bytes inserted before LC_CODE_SIGNATURE.
+        var trailerEnd = regionEnd
+        let minTrailerEnd = max(regionEnd - 15, trailerSize + headerSize)
+        while trailerEnd > minTrailerEnd && bytes[trailerEnd - 1] == 0 {
+            trailerEnd -= 1
+        }
+        let magicOff = trailerEnd - 8
+        for i in 0..<8 {
+            if bytes[magicOff + i] != trailerMagic[i] {
+                ch_munmap_file(mapped, fileSize)
+                return nil
+            }
+        }
+        var rawLen: UInt64 = 0
+        memcpy(&rawLen, bytes.advanced(by: trailerEnd - trailerSize), 8)
+        let payloadLen = Int(UInt64(littleEndian: rawLen))
+        guard payloadLen >= headerSize, payloadLen <= trailerEnd - trailerSize else {
+            ch_munmap_file(mapped, fileSize)
+            return nil
+        }
+        let payloadStart = trailerEnd - trailerSize - payloadLen
+        guard let bundle = try? parse(basePtr: UnsafePointer(bytes.advanced(by: payloadStart)), totalBytes: payloadLen) else {
+            ch_munmap_file(mapped, fileSize)
+            return nil
+        }
+        return bundle
         #else
         // ELF (Linux) and PE (Windows): read zero-copy mmap'd overlay trailer at EOF.
         guard let exePath = ChamoisPlatform.currentExecutablePath(), !exePath.isEmpty else {
@@ -436,131 +490,155 @@ enum MachOBundleInjector {
         }
 
         let availablePad = minSectionFileOff - cmdsEnd
-        guard availablePad >= segCmdSize else {
-            throw StandaloneBuildError.insufficientHeaderPadding(needed: segCmdSize, available: availablePad)
-        }
-
-        let payloadLen = UInt64(max(payload.count, 1))
-        let segSize = (payloadLen + arm64PageSize - 1) & ~(arm64PageSize - 1)
-        let segSizeU32 = UInt32(segSize)
-
-        // Helper to shift a uint32 file offset field if it points into __LINKEDIT.
-        func shiftU32IfInLinkedit(_ fieldOff: Int) {
-            let cur = readU32(fieldOff)
-            if cur != 0 && UInt64(cur) >= linkeditFileOff {
-                writeU32(fieldOff, cur &+ segSizeU32)
-            }
-        }
-
-        // Shift all load commands that reference __LINKEDIT file offsets or vmaddr.
-        cursor = hdrSize
-        for _ in 0..<ncmds {
-            let cmd = readU32(cursor)
-            let cmdsize = Int(readU32(cursor + 4))
-            switch cmd {
-            case UInt32(LC_SEGMENT_64):
-                if readFixedString(cursor + 8, maxLen: 16) == "__LINKEDIT" {
-                    writeU64(cursor + 24, readU64(cursor + 24) &+ segSize) // vmaddr
-                    writeU64(cursor + 40, readU64(cursor + 40) &+ segSize) // fileoff
-                }
-            case UInt32(LC_SYMTAB):
-                shiftU32IfInLinkedit(cursor + 8)  // symoff
-                shiftU32IfInLinkedit(cursor + 16) // stroff
-            case UInt32(LC_DYSYMTAB):
-                shiftU32IfInLinkedit(cursor + 32) // tocoff
-                shiftU32IfInLinkedit(cursor + 40) // modtaboff
-                shiftU32IfInLinkedit(cursor + 48) // extrefsymoff
-                shiftU32IfInLinkedit(cursor + 56) // indirectsymoff
-                shiftU32IfInLinkedit(cursor + 64) // extreloff
-                shiftU32IfInLinkedit(cursor + 72) // locreloff
-            case UInt32(LC_DYLD_INFO), UInt32(LC_DYLD_INFO_ONLY):
-                shiftU32IfInLinkedit(cursor + 8)  // rebase_off
-                shiftU32IfInLinkedit(cursor + 16) // bind_off
-                shiftU32IfInLinkedit(cursor + 24) // weak_bind_off
-                shiftU32IfInLinkedit(cursor + 32) // lazy_bind_off
-                shiftU32IfInLinkedit(cursor + 40) // export_off
-            case UInt32(LC_CODE_SIGNATURE),
-                 UInt32(LC_SEGMENT_SPLIT_INFO),
-                 UInt32(LC_FUNCTION_STARTS),
-                 UInt32(LC_DATA_IN_CODE),
-                 UInt32(LC_DYLIB_CODE_SIGN_DRS),
-                 UInt32(LC_LINKER_OPTIMIZATION_HINT),
-                 UInt32(LC_DYLD_EXPORTS_TRIE),
-                 UInt32(LC_DYLD_CHAINED_FIXUPS):
-                shiftU32IfInLinkedit(cursor + 8)  // dataoff
-            default:
-                break
-            }
-            cursor += cmdsize
-        }
-
-        // Build LC_SEGMENT_64 (__CHAMOIS) + section_64 (__bundle).
-        var newCmd = [UInt8](repeating: 0, count: segCmdSize)
-        func setCmdU32(_ off: Int, _ val: UInt32) {
-            var le = val.littleEndian
-            newCmd.withUnsafeMutableBytes { raw in _ = memcpy(raw.baseAddress!.advanced(by: off), &le, 4) }
-        }
-        func setCmdU64(_ off: Int, _ val: UInt64) {
-            var le = val.littleEndian
-            newCmd.withUnsafeMutableBytes { raw in _ = memcpy(raw.baseAddress!.advanced(by: off), &le, 8) }
-        }
-        func setCmdStr(_ off: Int, _ str: String) {
-            let utf8 = Array(str.utf8)
-            for i in 0..<min(utf8.count, 16) {
-                newCmd[off + i] = utf8[i]
-            }
-        }
-
-        // segment_command_64 (72 bytes)
-        setCmdU32(0, UInt32(LC_SEGMENT_64))
-        setCmdU32(4, UInt32(segCmdSize))
-        setCmdStr(8, "__CHAMOIS")
-        setCmdU64(24, linkeditVmAddr)          // vmaddr
-        setCmdU64(32, segSize)                 // vmsize
-        setCmdU64(40, linkeditFileOff)         // fileoff
-        setCmdU64(48, segSize)                 // filesize
-        setCmdU32(56, UInt32(VM_PROT_READ))    // maxprot
-        setCmdU32(60, UInt32(VM_PROT_READ))    // initprot
-        setCmdU32(64, 1)                       // nsects
-        setCmdU32(68, 0)                       // flags
-
-        // section_64 (80 bytes, at offset 72)
-        let sBase = MemoryLayout<segment_command_64>.size
-        setCmdStr(sBase + 0, "__bundle")
-        setCmdStr(sBase + 16, "__CHAMOIS")
-        setCmdU64(sBase + 32, linkeditVmAddr)          // addr
-        setCmdU64(sBase + 40, UInt64(payload.count))   // size (exact payload length!)
-        setCmdU32(sBase + 48, UInt32(linkeditFileOff)) // offset
-        setCmdU32(sBase + 52, 4)                       // align = 2^4 = 16 bytes
-        setCmdU32(sBase + 56, 0)                       // reloff
-        setCmdU32(sBase + 60, 0)                       // nreloc
-        setCmdU32(sBase + 64, 0)                       // flags (S_REGULAR)
-
-        // Insert newCmd right before __LINKEDIT, shifting [linkeditOff ..< cmdsEnd] up by segCmdSize.
-        let tailCmdBytes = Array(bytes[linkeditOff..<cmdsEnd])
-        for i in 0..<segCmdSize {
-            bytes[linkeditOff + i] = newCmd[i]
-        }
-        for i in 0..<tailCmdBytes.count {
-            bytes[linkeditOff + segCmdSize + i] = tailCmdBytes[i]
-        }
-
-        // Update mach_header_64 ncmds and sizeofcmds.
-        writeU32(16, UInt32(ncmds + 1))
-        writeU32(20, UInt32(sizeofcmds + segCmdSize))
-
-        // Assemble output binary: prefix + padded payload + shifted __LINKEDIT.
-        let splitAt = Int(linkeditFileOff)
         let outTmpURL = tmpDir.appendingPathComponent("out")
-        var outData = Data(capacity: bytes.count + Int(segSize))
-        outData.append(contentsOf: bytes[0..<splitAt])
-        outData.append(payload)
-        let padCount = Int(segSize) - payload.count
-        if padCount > 0 {
-            outData.append(Data(count: padCount))
+
+        if availablePad >= segCmdSize {
+            let payloadLen = UInt64(max(payload.count, 1))
+            let segSize = (payloadLen + arm64PageSize - 1) & ~(arm64PageSize - 1)
+            let segSizeU32 = UInt32(segSize)
+
+            // Helper to shift a uint32 file offset field if it points into __LINKEDIT.
+            func shiftU32IfInLinkedit(_ fieldOff: Int) {
+                let cur = readU32(fieldOff)
+                if cur != 0 && UInt64(cur) >= linkeditFileOff {
+                    writeU32(fieldOff, cur &+ segSizeU32)
+                }
+            }
+
+            // Shift all load commands that reference __LINKEDIT file offsets or vmaddr.
+            cursor = hdrSize
+            for _ in 0..<ncmds {
+                let cmd = readU32(cursor)
+                let cmdsize = Int(readU32(cursor + 4))
+                switch cmd {
+                case UInt32(LC_SEGMENT_64):
+                    if readFixedString(cursor + 8, maxLen: 16) == "__LINKEDIT" {
+                        writeU64(cursor + 24, readU64(cursor + 24) &+ segSize) // vmaddr
+                        writeU64(cursor + 40, readU64(cursor + 40) &+ segSize) // fileoff
+                    }
+                case UInt32(LC_SYMTAB):
+                    shiftU32IfInLinkedit(cursor + 8)  // symoff
+                    shiftU32IfInLinkedit(cursor + 16) // stroff
+                case UInt32(LC_DYSYMTAB):
+                    shiftU32IfInLinkedit(cursor + 32) // tocoff
+                    shiftU32IfInLinkedit(cursor + 40) // modtaboff
+                    shiftU32IfInLinkedit(cursor + 48) // extrefsymoff
+                    shiftU32IfInLinkedit(cursor + 56) // indirectsymoff
+                    shiftU32IfInLinkedit(cursor + 64) // extreloff
+                    shiftU32IfInLinkedit(cursor + 72) // locreloff
+                case UInt32(LC_DYLD_INFO), UInt32(LC_DYLD_INFO_ONLY):
+                    shiftU32IfInLinkedit(cursor + 8)  // rebase_off
+                    shiftU32IfInLinkedit(cursor + 16) // bind_off
+                    shiftU32IfInLinkedit(cursor + 24) // weak_bind_off
+                    shiftU32IfInLinkedit(cursor + 32) // lazy_bind_off
+                    shiftU32IfInLinkedit(cursor + 40) // export_off
+                case UInt32(LC_CODE_SIGNATURE),
+                     UInt32(LC_SEGMENT_SPLIT_INFO),
+                     UInt32(LC_FUNCTION_STARTS),
+                     UInt32(LC_DATA_IN_CODE),
+                     UInt32(LC_DYLIB_CODE_SIGN_DRS),
+                     UInt32(LC_LINKER_OPTIMIZATION_HINT),
+                     UInt32(LC_DYLD_EXPORTS_TRIE),
+                     UInt32(LC_DYLD_CHAINED_FIXUPS):
+                    shiftU32IfInLinkedit(cursor + 8)  // dataoff
+                default:
+                    break
+                }
+                cursor += cmdsize
+            }
+
+            // Build LC_SEGMENT_64 (__CHAMOIS) + section_64 (__bundle).
+            var newCmd = [UInt8](repeating: 0, count: segCmdSize)
+            func setCmdU32(_ off: Int, _ val: UInt32) {
+                var le = val.littleEndian
+                newCmd.withUnsafeMutableBytes { raw in _ = memcpy(raw.baseAddress!.advanced(by: off), &le, 4) }
+            }
+            func setCmdU64(_ off: Int, _ val: UInt64) {
+                var le = val.littleEndian
+                newCmd.withUnsafeMutableBytes { raw in _ = memcpy(raw.baseAddress!.advanced(by: off), &le, 8) }
+            }
+            func setCmdStr(_ off: Int, _ str: String) {
+                let utf8 = Array(str.utf8)
+                for i in 0..<min(utf8.count, 16) {
+                    newCmd[off + i] = utf8[i]
+                }
+            }
+
+            // segment_command_64 (72 bytes)
+            setCmdU32(0, UInt32(LC_SEGMENT_64))
+            setCmdU32(4, UInt32(segCmdSize))
+            setCmdStr(8, "__CHAMOIS")
+            setCmdU64(24, linkeditVmAddr)          // vmaddr
+            setCmdU64(32, segSize)                 // vmsize
+            setCmdU64(40, linkeditFileOff)         // fileoff
+            setCmdU64(48, segSize)                 // filesize
+            setCmdU32(56, UInt32(VM_PROT_READ))    // maxprot
+            setCmdU32(60, UInt32(VM_PROT_READ))    // initprot
+            setCmdU32(64, 1)                       // nsects
+            setCmdU32(68, 0)                       // flags
+
+            // section_64 (80 bytes, at offset 72)
+            let sBase = MemoryLayout<segment_command_64>.size
+            setCmdStr(sBase + 0, "__bundle")
+            setCmdStr(sBase + 16, "__CHAMOIS")
+            setCmdU64(sBase + 32, linkeditVmAddr)          // addr
+            setCmdU64(sBase + 40, UInt64(payload.count))   // size (exact payload length!)
+            setCmdU32(sBase + 48, UInt32(linkeditFileOff)) // offset
+            setCmdU32(sBase + 52, 4)                       // align = 2^4 = 16 bytes
+            setCmdU32(sBase + 56, 0)                       // reloff
+            setCmdU32(sBase + 60, 0)                       // nreloc
+            setCmdU32(sBase + 64, 0)                       // flags (S_REGULAR)
+
+            // Insert newCmd right before __LINKEDIT, shifting [linkeditOff ..< cmdsEnd] up by segCmdSize.
+            let tailCmdBytes = Array(bytes[linkeditOff..<cmdsEnd])
+            for i in 0..<segCmdSize {
+                bytes[linkeditOff + i] = newCmd[i]
+            }
+            for i in 0..<tailCmdBytes.count {
+                bytes[linkeditOff + segCmdSize + i] = tailCmdBytes[i]
+            }
+
+            // Update mach_header_64 ncmds and sizeofcmds.
+            writeU32(16, UInt32(ncmds + 1))
+            writeU32(20, UInt32(sizeofcmds + segCmdSize))
+
+            // Assemble output binary: prefix + padded payload + shifted __LINKEDIT.
+            let splitAt = Int(linkeditFileOff)
+            var outData = Data(capacity: bytes.count + Int(segSize))
+            outData.append(contentsOf: bytes[0..<splitAt])
+            outData.append(payload)
+            let padCount = Int(segSize) - payload.count
+            if padCount > 0 {
+                outData.append(Data(count: padCount))
+            }
+            outData.append(contentsOf: bytes[splitAt...])
+            try outData.write(to: outTmpURL)
+        } else {
+            // No -headerpad room for a new LC_SEGMENT_64: append an 8-byte-aligned CHMBTAIL
+            // payload inside __LINKEDIT right before codesign appends LC_CODE_SIGNATURE.
+            let prePad = (8 - (bytes.count & 7)) & 7
+            let rawEnd = bytes.count + prePad + payload.count + EmbeddedBundleReader.trailerSize
+            let postPad = (16 - (rawEnd & 15)) & 15
+            let newFileLen = rawEnd + postPad
+            let newLinkeditFileSize = UInt64(newFileLen) - linkeditFileOff
+            let newLinkeditVmSize = (newLinkeditFileSize + arm64PageSize - 1) & ~(arm64PageSize - 1)
+            writeU64(linkeditOff + 32, newLinkeditVmSize)   // vmsize
+            writeU64(linkeditOff + 48, newLinkeditFileSize) // filesize
+
+            var outData = Data(capacity: newFileLen)
+            outData.append(contentsOf: bytes)
+            if prePad > 0 {
+                outData.append(Data(count: prePad))
+            }
+            outData.append(payload)
+            var leLen = UInt64(payload.count).littleEndian
+            withUnsafeBytes(of: &leLen) { outData.append(contentsOf: $0) }
+            outData.append(contentsOf: EmbeddedBundleReader.trailerMagic)
+            if postPad > 0 {
+                outData.append(Data(count: postPad))
+            }
+            try outData.write(to: outTmpURL)
         }
-        outData.append(contentsOf: bytes[splitAt...])
-        try outData.write(to: outTmpURL)
 
         chmod(outTmpURL.path, 0o755)
 

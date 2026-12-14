@@ -18,10 +18,19 @@
 extern "C" {
 #endif
 
-/* Virtual memory (demand-paged zeroed RW pages) */
+/* Virtual memory (demand-paged zeroed RW pages, CoW remap, and CoW file overlay) */
 void *ch_vm_alloc(size_t size);
 void ch_vm_free(void *ptr, size_t size);
 size_t ch_page_size(void);
+int ch_vm_remap_cow(void *dstAddr, const void *srcAddr, size_t size);
+int ch_mmap_file_cow_into(
+    const char *path,
+    uint64_t fileOffset,
+    void *targetAddr,
+    size_t size,
+    char *errBuf,
+    size_t errBufCap
+);
 
 /* Read-only memory-mapped files (for zero-copy .chbc v2 loading) */
 void *ch_mmap_file_ro(const char *path, size_t *outSize, char *errBuf, size_t errBufCap);

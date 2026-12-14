@@ -32,7 +32,7 @@ All C11 code (`Dispatch.c`, `GC.c`, `JSON.c`, `RegExp.c`, `Platform.c`, and `AOT
 
 ## IEEE-754 Determinism
 
-`CChamoisABI` and Clang AOT invocations must always pass `-ffp-contract=off -fno-fast-math`. Disabling FMA contraction and fast-math guarantees bit-identical IEEE-754 results (`-0.0`, `NaN`, rounding boundaries) between the C interpreter and C11 AOT across Apple Silicon, x86_64, Linux, and Windows.
+`DispatchABI.h` emits `#pragma STDC FP_CONTRACT OFF` (`#pragma fp_contract(off)` on MSVC) directly so `CChamoisABI` guarantees no FMA contraction even without SwiftPM `unsafeFlags` (keeping semver tag resolution working for downstream packages). Clang AOT invocations (and `CHAMOIS_FAST_BUILD=1`) also pass `-ffp-contract=off -fno-fast-math`. Disabling FMA contraction and fast-math guarantees bit-identical IEEE-754 results (`-0.0`, `NaN`, rounding boundaries) between the C interpreter and C11 AOT across Apple Silicon, x86_64, Linux, and Windows.
 
 ## Platform ABI
 

@@ -3,7 +3,7 @@ import Foundation
 
 /// Compact flat UTF-8 atom table with zero-allocation byte-slice lookup and open-addressed FNV-1a hashing.
 public final class AtomTable {
-    private struct Meta {
+    fileprivate struct Meta {
         let off: UInt32
         /// Low 31 bits: UTF-8 byte length; bit 31: 1 when every byte is ASCII (< 0x80).
         let lenAndFlags: UInt32
@@ -324,6 +324,61 @@ public final class AtomTable {
         }
         return try body(UnsafeBufferPointer(start: byteBase.advanced(by: Int(m.off)), count: len))
     }
+    struct Snapshot {
+        fileprivate let bytes: Data
+        fileprivate let byteCount: Int
+        fileprivate let metas: [Meta]
+        fileprivate let buckets: [UInt32]
+    }
+
+    func captureSnapshot() -> Snapshot {
+        let bytesData = byteCount > 0 ? Data(bytes: byteBase, count: byteCount) : Data()
+        var metasCopy: [Meta] = []
+        if metaCount > 0 {
+            metasCopy = Array(UnsafeBufferPointer(start: metaBase, count: metaCount))
+        }
+        let bucketsCopy = Array(UnsafeBufferPointer(start: buckets, count: bucketCap))
+        return Snapshot(bytes: bytesData, byteCount: byteCount, metas: metasCopy, buckets: bucketsCopy)
+    }
+
+    func restore(from snapshot: Snapshot) {
+        if snapshot.byteCount > byteCap {
+            growBytes(needed: snapshot.byteCount)
+        }
+        if snapshot.byteCount > 0 {
+            snapshot.bytes.withUnsafeBytes { raw in
+                if let src = raw.baseAddress {
+                    memcpy(byteBase, src, snapshot.byteCount)
+                }
+            }
+        }
+        byteCount = snapshot.byteCount
+
+        let mCount = snapshot.metas.count
+        if mCount > metaCap {
+            growMetas(needed: mCount)
+        }
+        if mCount > 0 {
+            snapshot.metas.withUnsafeBufferPointer { buf in
+                if let src = buf.baseAddress {
+                    memcpy(metaBase, src, mCount * MemoryLayout<Meta>.stride)
+                }
+            }
+        }
+        metaCount = mCount
+
+        let bCap = snapshot.buckets.count
+        if bCap != bucketCap {
+            buckets.deallocate()
+            buckets = UnsafeMutablePointer<UInt32>.allocate(capacity: bCap)
+            bucketCap = bCap
+        }
+        snapshot.buckets.withUnsafeBufferPointer { buf in
+            if let src = buf.baseAddress {
+                memcpy(buckets, src, bCap * MemoryLayout<UInt32>.stride)
+            }
+        }
+    }
 }
 
 /// ECMAScript property descriptor attribute flags (default data property = writable | enumerable | configurable).
@@ -398,12 +453,46 @@ public final class ShapeTable {
             slabs.removeAll()
             count = 0
         }
+
+        func copyAll() -> [Shape] {
+            var out: [Shape] = []
+            out.reserveCapacity(count)
+            var rem = count
+            var slabIdx = 0
+            while rem > 0 {
+                let take = min(rem, Self.slabSize)
+                let buf = UnsafeBufferPointer(start: slabs[slabIdx], count: take)
+                out.append(contentsOf: buf)
+                rem -= take
+                slabIdx += 1
+            }
+            return out
+        }
+
+        mutating func replaceAll(with source: [Shape]) {
+            let neededSlabs = (source.count + Self.slabSize - 1) >> Self.slabShift
+            while slabs.count < neededSlabs {
+                slabs.append(UnsafeMutablePointer<Shape>.allocate(capacity: Self.slabSize))
+            }
+            source.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                var copied = 0
+                var slabIdx = 0
+                while copied < source.count {
+                    let take = min(source.count - copied, Self.slabSize)
+                    memcpy(slabs[slabIdx], base.advanced(by: copied), take * MemoryLayout<Shape>.stride)
+                    copied += take
+                    slabIdx += 1
+                }
+            }
+            count = source.count
+        }
     }
 
     public private(set) var shapes = ShapeList()
     public let rootShapeId: UInt32 = 0
 
-    private struct Entry {
+    fileprivate struct Entry {
         let atom: UInt32
         let slot: UInt16
         let attrs: UInt8
@@ -421,6 +510,11 @@ public final class ShapeTable {
         static let linearLimit = 12
 
         init() {}
+
+        init(_ entries: [Entry], buckets: [UInt32]) {
+            self.entries = entries
+            self.buckets = buckets
+        }
 
         init(_ entries: [Entry]) {
             self.entries = entries
@@ -549,7 +643,7 @@ public final class ShapeTable {
         kind: .add, attrs: PropAttrs.defaultData.rawValue, accessor: false, overflow: false
     )
 
-    private struct ExtraEdgeEntry {
+    fileprivate struct ExtraEdgeEntry {
         var shape: UInt32
         var atom: UInt32
         var target: UInt32
@@ -937,6 +1031,71 @@ public final class ShapeTable {
             }
         }
         return result
+    }
+
+    struct Snapshot {
+        fileprivate let shapes: [Shape]
+        fileprivate let tables: [(entries: [Entry], buckets: [UInt32])]
+        fileprivate let extraEdges: [ExtraEdgeEntry]
+        fileprivate let extraEdgeCount: Int
+        let watchedAtom: UInt32
+        let symPrimAtom: UInt32
+    }
+
+    func captureSnapshot() -> Snapshot {
+        let shapesCopy = shapes.copyAll()
+        var tablesCopy: [(entries: [Entry], buckets: [UInt32])] = []
+        tablesCopy.reserveCapacity(tables.count)
+        for t in tables {
+            tablesCopy.append((entries: t.entries, buckets: t.buckets))
+        }
+        let edgesCopy: [ExtraEdgeEntry]
+        if let buf = extraEdges, extraEdgeCap > 0 {
+            edgesCopy = Array(UnsafeBufferPointer(start: buf, count: extraEdgeCap))
+        } else {
+            edgesCopy = []
+        }
+        return Snapshot(
+            shapes: shapesCopy,
+            tables: tablesCopy,
+            extraEdges: edgesCopy,
+            extraEdgeCount: extraEdgeCount,
+            watchedAtom: watchedAtom,
+            symPrimAtom: symPrimAtom
+        )
+    }
+
+    func restore(from snapshot: Snapshot) {
+        shapes.replaceAll(with: snapshot.shapes)
+        tables.removeAll(keepingCapacity: true)
+        tables.reserveCapacity(snapshot.tables.count)
+        for pair in snapshot.tables {
+            tables.append(PropertyTable(pair.entries, buckets: pair.buckets))
+        }
+        if snapshot.extraEdges.isEmpty {
+            extraEdges?.deallocate()
+            extraEdges = nil
+            extraEdgeCap = 0
+            extraEdgeCount = 0
+        } else {
+            let cap = snapshot.extraEdges.count
+            if extraEdgeCap != cap || extraEdges == nil {
+                extraEdges?.deallocate()
+                extraEdges = UnsafeMutablePointer<ExtraEdgeEntry>.allocate(capacity: cap)
+                extraEdgeCap = cap
+            }
+            snapshot.extraEdges.withUnsafeBufferPointer { buf in
+                if let src = buf.baseAddress, let dst = extraEdges {
+                    memcpy(dst, src, cap * MemoryLayout<ExtraEdgeEntry>.stride)
+                }
+            }
+            extraEdgeCount = snapshot.extraEdgeCount
+        }
+        watchedAtom = snapshot.watchedAtom
+        symPrimAtom = snapshot.symPrimAtom
+        // Invalidate direct-mapped lookup/add caches so no post-checkpoint shape edges leak across rollback.
+        slotKeys.initialize(repeating: .max, count: Self.cacheSize)
+        addKeys.initialize(repeating: .max, count: Self.cacheSize)
     }
 
     /// True if any own property on `shapeId` is a canonical array index (`0 <= idx < 2^32 - 1`).

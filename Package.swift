@@ -3,18 +3,32 @@ import Foundation
 import PackageDescription
 
 let enableJSI = ProcessInfo.processInfo.environment["CHAMOIS_ENABLE_JSI"] == "1"
+// Opt-in unsafe release flags (used by Chamois's own release CLI/benchmark builds).
+// Kept off by default so downstream SwiftPM / Xcode packages can depend on Chamois by semver tag (`from: "0.3.0"`).
+let enableFastBuild = ProcessInfo.processInfo.environment["CHAMOIS_FAST_BUILD"] == "1"
 // Override with CHAMOIS_RN_JSI_PATH when building ChamoisJSI against a local React Native checkout.
 let rnJsiPath = ProcessInfo.processInfo.environment["CHAMOIS_RN_JSI_PATH"]
     ?? "../react-native/packages/react-native/ReactCommon/jsi"
 
-// Release builds skip Swift's dynamic exclusivity checks (`swift_beginAccess`). Every C slow path,
-// native builtin call, and JSI call reads many `JSVM` / `HeapCage` class properties, and these
-// checks took 40% to 60% of the time of a builtin call such as `Math.floor` or `Array.prototype.push`.
-// Debug builds (and plain `swift test`) keep the checks, so tests still catch access conflicts.
-// @ref LLP 0000#release-only-unchecked-exclusivity -- Release skips dynamic exclusivity checks; Debug/tests keep them
-let runtimeSwiftSettings: [SwiftSetting] = [
-    .unsafeFlags(["-enforce-exclusivity=unchecked"], .when(configuration: .release)),
-]
+// Release CLI/benchmark builds (`CHAMOIS_FAST_BUILD=1`) skip Swift's dynamic exclusivity checks
+// (`swift_beginAccess`). Debug builds, `swift test`, and default SwiftPM tag consumers keep
+// standard safe flags with zero `unsafeFlags`.
+// @ref LLP 0000#release-only-unchecked-exclusivity -- Release skips dynamic exclusivity checks under CHAMOIS_FAST_BUILD=1; Debug/tests and semver consumers stay unsafeFlags-free
+let runtimeSwiftSettings: [SwiftSetting] = enableFastBuild
+    ? [.unsafeFlags(["-enforce-exclusivity=unchecked"], .when(configuration: .release))]
+    : []
+
+let cAbiSettings: [CSetting] = [
+    .define("_CRT_SECURE_NO_WARNINGS", .when(platforms: [.windows])),
+    .define("NOMINMAX", .when(platforms: [.windows])),
+] + (enableFastBuild ? [
+    // @ref LLP 0001#ieee-754-determinism -- DispatchABI.h already sets `#pragma STDC FP_CONTRACT OFF`; CHAMOIS_FAST_BUILD adds -O3 + explicit flags
+    .unsafeFlags(["-O3", "-ffp-contract=off", "-fno-fast-math"]),
+] : [])
+
+let cliLinkerSettings: [LinkerSetting] = enableFastBuild
+    ? [.unsafeFlags(["-Xlinker", "-headerpad", "-Xlinker", "0x400"], .when(platforms: [.macOS]))]
+    : []
 
 var products: [Product] = [
     .library(name: "Chamois", targets: ["Chamois"]),
@@ -31,12 +45,7 @@ var targets: [Target] = [
     .target(
         name: "CChamoisABI",
         publicHeadersPath: "include",
-        cSettings: [
-            // @ref LLP 0001#ieee-754-determinism -- Disable FMA contraction and fast-math for bit-identical IEEE-754
-            .unsafeFlags(["-O3", "-ffp-contract=off", "-fno-fast-math"]),
-            .define("_CRT_SECURE_NO_WARNINGS", .when(platforms: [.windows])),
-            .define("NOMINMAX", .when(platforms: [.windows])),
-        ],
+        cSettings: cAbiSettings,
         linkerSettings: [
             .linkedLibrary("m", .when(platforms: [.linux])),
             .linkedLibrary("ws2_32", .when(platforms: [.windows])),
@@ -76,9 +85,7 @@ var targets: [Target] = [
         name: "ChamoisCLI",
         dependencies: ["CChamoisABI", "Chamois"],
         swiftSettings: runtimeSwiftSettings,
-        linkerSettings: [
-            .unsafeFlags(["-Xlinker", "-headerpad", "-Xlinker", "0x400"], .when(platforms: [.macOS])),
-        ]
+        linkerSettings: cliLinkerSettings
     ),
     .executableTarget(
         name: "ChamoisBench",

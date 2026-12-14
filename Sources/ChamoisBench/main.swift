@@ -173,6 +173,10 @@ do {
         try runTsAotBenchSuite()
         ChamoisPlatform.exitProcess(0)
     }
+    if CommandLine.arguments.contains("--snapshots") {
+        try runSnapshotsBenchSuite()
+        ChamoisPlatform.exitProcess(0)
+    }
     print("Chamois Benchmarks (best of 5 runs, all timings in ns)")
     print("| Workload               |        Interpreter |         C11 AOT    | Speedup |")
     print("| :--------------------- | -----------------: | -----------------: | ------: |")
@@ -342,4 +346,89 @@ do {
 } catch {
     writeBenchStderr("Benchmark error: \(error)\n")
     ChamoisPlatform.exitProcess(1)
+}
+
+func runSnapshotsBenchSuite() throws {
+    let preloadSource = """
+        const helpers = {
+            clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); },
+            sum(arr) { let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i]; return s; },
+            indexBy(items, key) {
+                const m = new Map();
+                for (let i = 0; i < items.length; i++) m.set(items[i][key], items[i]);
+                return m;
+            }
+        };
+        const catalog = [];
+        for (let i = 0; i < 200; i++) {
+            catalog.push({ id: i, sku: "SKU-" + i, price: (i % 50) + 1.5 });
+        }
+        const byId = helpers.indexBy(catalog, "id");
+        """
+    let preloadBC = try JSCompiler.compile(preloadSource, moduleName: "preload.js")
+
+    func medianNs(samples: Int = 11, _ body: () throws -> Void) rethrows -> UInt64 {
+        try body() // warmup
+        var times: [UInt64] = []
+        times.reserveCapacity(samples)
+        for _ in 0..<samples {
+            let t0 = ChamoisPlatform.monotonicNanoseconds()
+            try body()
+            times.append(ChamoisPlatform.monotonicNanoseconds() &- t0)
+        }
+        times.sort()
+        return times[samples / 2]
+    }
+
+    let coldInitAndPreloadNs = try medianNs {
+        let v = JSVM(nurseryBytes: 512 * 1024, oldSemiSpaceBytes: 2 * 1024 * 1024)
+        let loaded = try v.loadModule(preloadBC)
+        _ = try v.run(loaded)
+    }
+
+    let vm = JSVM(nurseryBytes: 512 * 1024, oldSemiSpaceBytes: 2 * 1024 * 1024)
+    let loaded = try vm.loadModule(preloadBC)
+    _ = try vm.run(loaded)
+
+    var cp = try vm.checkpoint()
+    let checkpointNs = try medianNs {
+        cp = try vm.checkpoint()
+    }
+    let rollbackNs = try medianNs {
+        try vm.rollback(to: cp)
+    }
+    let forkNs = try medianNs {
+        let child = try cp.fork()
+        _ = child
+    }
+
+    // Large (~1 MiB) compacted old-gen heap to measure CoW remap fork/rollback
+    let bigVM = JSVM(nurseryBytes: 512 * 1024, oldSemiSpaceBytes: 4 * 1024 * 1024)
+    try bigVM.evaluate("""
+        const rows = [];
+        for (let i = 0; i < 12000; i++) {
+            rows.push({ id: i, name: "record_" + i, score: i * 2.5 });
+        }
+        """)
+    let bigCP = try bigVM.checkpoint()
+    let bigRollbackNs = try medianNs {
+        try bigVM.rollback(to: bigCP)
+    }
+    let bigForkNs = try medianNs {
+        let child = try bigCP.fork()
+        _ = child
+    }
+
+    print("Chamois Snapshot / Fork / Rollback Benchmarks (median of 11 runs, all timings in ns)")
+    print("  Standard sandbox heap: \(cp.heapUsedBytes) B old-gen")
+    print("  Large sandbox heap:    \(bigCP.heapUsedBytes) B old-gen")
+    print("")
+    print("| Operation                                    |         Median |")
+    print("| :------------------------------------------- | -------------: |")
+    print("| Cold JSVM() + preload 200 objects + Map      | \(padLeft(fmt(coldInitAndPreloadNs), 14)) |")
+    print("| vm.checkpoint() (compacted old-gen)          | \(padLeft(fmt(checkpointNs), 14)) |")
+    print("| vm.rollback(to: cp) (standard heap)          | \(padLeft(fmt(rollbackNs), 14)) |")
+    print("| cp.fork() -> fresh JSVM (standard heap)      | \(padLeft(fmt(forkNs), 14)) |")
+    print("| vm.rollback(to: bigCP) (~1 MiB CoW heap)     | \(padLeft(fmt(bigRollbackNs), 14)) |")
+    print("| bigCP.fork() -> fresh JSVM (~1 MiB CoW heap) | \(padLeft(fmt(bigForkNs), 14)) |")
 }

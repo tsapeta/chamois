@@ -47,12 +47,12 @@ Chamois links no C++ runtime, no bundled ICU tables, and no external Swift packa
 
 ### Release-only unchecked exclusivity
 
-`Package.swift` passes `-enforce-exclusivity=unchecked` to runtime targets in `.release` configuration only. Every C slow path, native builtin, and JSI call reads `JSVM` and `HeapCage` fields frequently; dynamic exclusivity checks added 40% to 60% overhead to short builtins in release mode. Debug builds and `swift test` keep dynamic exclusivity checks enabled so tests still catch access conflicts.
+`Package.swift` has zero `unsafeFlags` by default so downstream SwiftPM and Xcode packages can depend on Chamois by semver tag (`from: "0.3.0"`). Official release CLI and benchmark builds set `CHAMOIS_FAST_BUILD=1`, which passes `-enforce-exclusivity=unchecked` to runtime targets in `.release` configuration only (saving 40% to 60% on short builtin calls that read `JSVM` and `HeapCage` fields frequently) and `-O3` on `CChamoisABI`. Debug builds, `swift test`, and default semver consumers keep dynamic exclusivity checks enabled.
 
 ### Cross-platform standalone bundling
 
 `chamois build` embeds compiled bytecode and optional AOT libraries directly into a copy of the `chamois` executable:
-- macOS injects a dedicated `__CHAMOIS,__bundle` Mach-O segment, strips local debug symbols, and ad-hoc signs the binary.
+- macOS injects a dedicated `__CHAMOIS,__bundle` Mach-O segment when the stub has enough header padding (such as under `CHAMOIS_FAST_BUILD=1` with `-headerpad 0x400`), or falls back cleanly to an 8-byte-aligned `CHMBTAIL` overlay inside `__LINKEDIT` right before `LC_CODE_SIGNATURE` when built without `-headerpad`, then strips local debug symbols and ad-hoc signs the binary.
 - Linux (ELF) and Windows (PE) append an 8-byte aligned payload followed by a 16-byte trailer (`[uint64_le payloadLen]["CHMBTAIL"]`), read directly from the executable on launch.
 
 ## Corpus Map

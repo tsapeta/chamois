@@ -110,8 +110,8 @@ fi
 
 if [[ -z "$BINARY_PATH" ]]; then
   echo "==> Building release chamois binary..."
-  swift build -c release --product chamois --package-path "$ROOT"
-  BIN_DIR="$(swift build -c release --product chamois --package-path "$ROOT" --show-bin-path)"
+  CHAMOIS_FAST_BUILD=1 swift build -c release --product chamois --package-path "$ROOT"
+  BIN_DIR="$(CHAMOIS_FAST_BUILD=1 swift build -c release --product chamois --package-path "$ROOT" --show-bin-path)"
   BINARY_PATH="$BIN_DIR/chamois"
 fi
 

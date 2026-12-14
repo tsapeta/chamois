@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Zero-JIT, cross-platform Swift 6 JavaScript &amp; TypeScript engine with ahead-of-time bytecode, selective GNU C11 native compilation, and zero-copy Swift interop.</strong>
+  <strong>Zero-JIT, embeddable JavaScript &amp; TypeScript engine built for Swift 6 (macOS, iOS, Linux, Windows), sandboxed execution, and tiny standalone native binaries.</strong>
 </p>
 
 <p align="center">
@@ -20,18 +20,20 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue"></a>
 </p>
 
-Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built with zero external SwiftPM dependencies for Swift 6 (`macOS 14+`, `iOS 17+`, `Linux x64/arm64`, `Windows x64/arm64`), React Native, and Expo Modules v2.
+Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch in Swift 6 + C11 with zero external SwiftPM dependencies. Chamois gives Swift apps, AI-agent sandboxes, server workers, and CLI tools a modern, App Store-safe JavaScript &amp; TypeScript runtime that works identically on **macOS 14+, iOS 17+, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**.
 
 ## Why Chamois?
 
-- **#1 JIT-less JS engine on V8-v7 & 9/10 wins on Meta's Hermes Showcase:** Scores **15,843** in C11 AOT (+64.9% over Ibex AOT, +93.0% over Static Hermes, 2.48x Hermes, sweeping 8/8 suites against every JIT-less VM) and **8,417** in the pure bytecode interpreter (1.03x Static Hermes `-O`, 1.32x Hermes, 1.35x V8 `--jitless`) on Apple M5 Pro. Beats Static Hermes `-O` on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` and 6 realistic app benchmarks with zero JIT entitlements on iOS.
-- **Cross-platform, zero-dependency Swift 6 + C11:** Compiles out of the box with `swift build` on **macOS, iOS, Linux (`x64`/`arm64`, glibc `2.34+`), and Windows (`x64`/`arm64`)** with no C++ runtime, no bundled ICU tables, and no external SwiftPM dependencies. All five CI targets pass the full 149-test suite (interpreter, C11 AOT with Clang UBSan, `gcStress`, CDP inspector, and standalone bundling).
-- **Direct TypeScript + type-guided C11 AOT & App Store static archives:** Parses and runs TypeScript directly, and uses `: number` and `TypedArray` annotations in C11 AOT to emit unboxed helpers and SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT). Ship dynamic `.dylib`/`.so`/`.dll` AOT modules on desktop, or compile PGO-filtered static `.a` archives for App Store iOS/macOS (`chamois compile-aot app.ts -o libapp_aot.a --target ios-arm64 --pgo app.cpuprofile --aot-size --emit-chbc`) that auto-register with zero `dlopen`.
-- **Zero-copy Swift 6 interop + native `async`/`await` bridge:** Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, and raw binary buffers (`JSReadView`, `DetachedBufferScope` enforced via Swift 6 `~Copyable` lifetimes) with zero JSON serialization. Direct `@convention(c)` Swift property reads take **9 ns** (**4 ns** writes), and passing a 1 MiB Swift buffer into AOT JS takes **9,190 ns**. Bridge Swift `async`/`await` directly to JS `Promise` via `JSEventLoop`, `asyncFunction`, `asyncMethod`, `LockedJSVM.awaitPromise` / `evaluateAsync`, and opt-in Web/WinterCG globals (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.subtle`, `structuredClone`, `atob`/`btoa`).
-- **Standalone executables, CPU profiler & Chrome DevTools (CDP):** `chamois build app.ts -o myapp [--aot --pgo app.cpuprofile --aot-size]` bundles JS/TS, `.chbc`, or multi-file ES modules into self-contained native executables on macOS (Mach-O, ~5.5 MiB stripped & ad-hoc signed), Linux (ELF), and Windows (PE). Includes zero-overhead-when-disabled CPU profiling (`--profile`, V8 `.cpuprofile` export, PGO masks) and a zero-dependency WebSocket CDP inspector (`--inspect`, `--inspect-brk`).
-- **Drop-in React Native & Expo JSI runtime:** Optional `ChamoisJSI` (`CHAMOIS_ENABLE_JSI=1`) provides a C++ `facebook::jsi::Runtime` adapter with zero-copy `mmap` `.chbc` v2 bytecode loading and a 128-test JSI compliance suite. Averages **1.22x faster than Hermes** across the 176-benchmark `expo-modules-jsi` suite, and uses **14.6% less memory at first content** (`34,146,096 B` vs `39,995,184 B`) and **5.8% less settled memory** (`89,933,784 B` vs `95,422,400 B`) than Hermes on a physical iPhone 16 Pro running Release `BareExpo`.
-- **99.4% Test262 conformance & zero-bloat `Intl`:** **42,843 / 43,103** passing across 91 `built-ins/*` and `language/*` suites (85 suites at 100.0%, zero skips, 10.4 s full run), backed by a native C RegExp engine and covering ES2025/ES2026 (`Iterator` helpers, `Uint8Array` Base64/Hex, `Float16`, `DisposableStack`, `ShadowRealm`, `WeakRef`/`FinalizationRegistry`, `Proxy`, `BigInt`, multi-threaded `SharedArrayBuffer`/`Atomics`, ES modules). Full ECMA-402 `Intl` (**941 / 1,221** `intl402`, **81.2%** excluding `Temporal`) uses public Apple `Foundation` APIs on Apple platforms and portable Swift/Foundation fallbacks on Linux and Windows.
-- **Embeddable, predictable multi-VM runtime:** Zero mutable global state for lock-free multi-VM parallelism, opt-in re-entrant locking (`LockedJSVM`, backed by `os_unfair_lock` on Apple, `pthread_mutex_t` on Linux, and `SRWLOCK` on Windows), deterministic instruction fuel budgets, cross-VM value validation, and zero-copy `ArrayBuffer` transfer / `SharedArrayBuffer` sharing.
+- **#1 JIT-less JS engine on V8-v7 &amp; 9/10 wins on Meta's Hermes Showcase:** Scores **15,843** in C11 AOT (+64.9% over Ibex AOT, +93.0% over Static Hermes, 2.48x Hermes, sweeping 8/8 suites against every JIT-less VM) and **8,417** in the pure bytecode interpreter (1.03x Static Hermes `-O`, 1.32x Hermes, 1.35x V8 `--jitless`) on Apple M5 Pro. Beats Static Hermes `-O` on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements.
+- **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`73,708 ns`, ~13,500 isolated sandboxes/sec), and rolls back (`28,417 ns`, ~35,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, zero JIT (`MAP_JIT`) attack surface, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
+- **Modern cross-platform Swift 6 alternative to `JavaScriptCore`:** Zero C++ runtime, zero bundled ICU tables, and zero external SwiftPM dependencies. Compiles out of the box with SwiftPM (`from: "0.3.0"`) on **macOS, iOS, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**. Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView`, `DetachedBufferScope` via Swift 6 `~Copyable` lifetimes, 9 ns property reads), and native Swift `async`/`await` <-> JS `Promise` calls (`LockedJSVM`, `JSEventLoop`, opt-in Web/WinterCG globals).
+- **Direct TypeScript, type-guided SIMD AOT &amp; ~3 to 5 MiB standalone binaries:** Parses and runs TypeScript directly, using `: number` and `TypedArray` annotations in C11 AOT to emit unboxed helpers and SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT). Bundle JS/TS or multi-file ES modules into self-contained executables (`chamois build app.ts -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
+- **Battle-tested compatibility (99.4% Test262 &amp; real React Native apps):** Passes **42,843 / 43,103** across 91 `built-ins/*` and `language/*` suites (85 at 100.0%, zero skips, 10.4 s full run) plus **941 / 1,221** ECMA-402 `intl402` tests using system Foundation APIs (zero ICU bloat). Already boots a full React Native (`BareExpo`) app on a physical iPhone 16 Pro via the optional `ChamoisJSI` adapter with **14.6% less startup memory** (`34,146,096 B` vs `39,995,184 B`) than Hermes, and averages **1.22x faster than Hermes** across the 176-benchmark `expo-modules-jsi` suite.
+
+## When to Use (and Not Use) Chamois
+
+- **Great fit:** Embedding JS/TS scripting or plugins in Swift apps (macOS, iOS, Linux, Windows), sandboxed AI-agent / LLM code execution (fuel limits + hard memory ceiling + microsecond fork &amp; rollback), zero-JIT / App Store targets, server-side Swift multi-tenant transforms/SSR, TypeScript numeric/buffer kernels, and tiny self-contained JS/TS CLIs.
+- **Not a Node.js replacement:** If you need the full `node:*` standard library and npm native addon ecosystem for general backend services, use Node.js, Bun, or Deno. Chamois is built for fast, safe, zero-JIT embedding and compact standalone tools.
 
 ## Platform Support
 
@@ -98,66 +100,46 @@ swift run -c release chamois repl --ts
 
 ### Swift Package Manager
 
-Add Chamois to your `Package.swift` (use a `branch` or `revision` dependency because `CChamoisABI` passes explicit IEEE-754 determinism flags):
+Add Chamois directly by version tag in `Package.swift` or Xcode (zero `unsafeFlags`, zero external dependencies):
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/tsapeta/chamois.git", branch: "main"),
+    .package(url: "https://github.com/tsapeta/chamois.git", from: "0.3.0"),
 ]
 ```
 
-### Evaluate JavaScript or TypeScript from Swift
+## Quick Recipes
+
+### 1. Sandboxed AI-Agent / Untrusted Code Runner (Fuel + Memory Cap + Fork &amp; Rollback)
+
+Run untrusted or LLM-generated TypeScript in-process with zero JIT surface, hard memory and instruction budgets, atomic rollback on errors/OOM/infinite loops, and microsecond VM forking:
 
 ```swift
 import Chamois
 
-let vm = JSVM()
-let source = """
-function dot(a: Float64Array, b: Float64Array): number {
-    let acc = 0;
-    for (let i = 0; i < a.length; i++) acc += a[i] * b[i];
-    return acc;
-}
-dot(new Float64Array([1, 2, 3]), new Float64Array([4, 5, 6]));
-"""
-
-// Run in the bytecode interpreter:
-let result = try vm.evaluate(source, language: .typeScript)
-print(result.asNumber!) // 32.0
-
-// Or compile hot functions to native C11 AOT (zero JIT):
-let (aotResult, library) = try vm.evaluateAOT(source, language: .typeScript)
-print(aotResult.asNumber!) // 32.0
-_ = library
-```
-
-### Zero-Copy Swift 6 <-> JS Binary Buffers
-
-```swift
-import Chamois
-
-let vm = JSVM()
-_ = try vm.evaluateAOT("""
-function sumFrame(buf: Uint8Array): number {
-    let sum = 0;
-    for (let i = 0; i < buf.length; i++) sum += buf[i];
-    return sum;
-}
+// 512 KiB nursery + 2 MiB old-gen ceiling; zero ambient filesystem/network access.
+let base = JSVM(nurseryBytes: 512 * 1024, oldSemiSpaceBytes: 2 * 1024 * 1024)
+try base.evaluate("""
+    const helpers = {
+        sum: (xs: number[]) => xs.reduce((a, b) => a + b, 0),
+    };
 """, language: .typeScript)
 
-// Borrow a Swift byte buffer directly in JS with zero copy.
-// DetachedBufferScope (~Copyable) detaches the ArrayBuffer automatically on scope exit.
-var frame = [UInt8](repeating: 42, count: 1024 * 1024)
-let checksum = try frame.withUnsafeMutableBufferPointer { buf in
-    try vm.withDetachedBuffers { scope in
-        let u8 = try scope.borrowUint8Array(buf)
-        let sumFn = vm.getGlobal("sumFrame")
-        return try vm.call(sumFn, args: [u8]).asNumber ?? 0
-    }
+// Capture a reusable checkpoint once (~61 us), then fork isolated sandboxes (~74 us each):
+let template = try base.checkpoint()
+let sandbox = try template.fork()
+
+// Run untrusted code inside a transaction: OOM, infinite loops, or throws unwind cleanly in ~28 us.
+let total: Int = try sandbox.withTransaction { vm in
+    vm.setFuelBudget(1_000_000)
+    return try vm.evaluate("helpers.sum([10, 20, 12])", as: Int.self)
 }
+print(total) // 42
 ```
 
-### Swift `async`/`await` <-> JS `Promise` & Web Globals
+### 2. Cross-Platform `JavaScriptCore` Replacement (Typed Eval + Swift `async`/`await` + Web Globals)
+
+Works identically on macOS, iOS, Linux, and Windows:
 
 ```swift
 import Chamois
@@ -184,6 +166,32 @@ let answer: Int = try await vm.evaluateAsync("""
 print(answer) // 74
 ```
 
+### 3. Zero-Copy Swift 6 <-> TypeScript Binary Buffers &amp; SIMD AOT
+
+```swift
+import Chamois
+
+let vm = JSVM()
+_ = try vm.evaluateAOT("""
+function sumFrame(buf: Uint8Array): number {
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) sum += buf[i];
+    return sum;
+}
+""", language: .typeScript)
+
+// Borrow a Swift byte buffer directly in JS with zero copy.
+// DetachedBufferScope (~Copyable) detaches the ArrayBuffer automatically on scope exit.
+var frame = [UInt8](repeating: 42, count: 1024 * 1024)
+let checksum = try frame.withUnsafeMutableBufferPointer { buf in
+    try vm.withDetachedBuffers { scope in
+        let u8 = try scope.borrowUint8Array(buf)
+        let sumFn = vm.getGlobal("sumFrame")
+        return try vm.call(sumFn, args: [u8]).asNumber ?? 0
+    }
+}
+```
+
 ## Architecture
 
 - **`CChamoisABI`** (`DispatchABI.h`, `ChamoisPlatform.h`, `ChamoisSync.h`, `RegExpABI.h`, `Dispatch.c`, `DispatchTail.h`, `AotHelpers.c`, `GC.c`, `JSON.c`, `RegExp.c`, `Sync.c`, `Platform.c`): Single source of truth for the binary ABI shared verbatim across Swift, the handwritten C bytecode interpreter (32-byte-aligned `preserve_none` + `musttail` tail-call dispatch on Apple and Linux arm64/x86_64 with computed-goto fallback on Windows, `preserve_most` slow-path trampolines), native C11 stop-the-world generational copying GC (`GC.c`), native C11 NEON `JSON.parse`/`JSON.stringify`, a native C backtracking/DFA RegExp engine with lazy compilation, DFA leftmost-start acceleration, and ARM64 NEON literal/char-class scanning, cross-platform OS/crypto/socket primitives (`Platform.c`), re-entrant locks (`os_unfair_lock` on Apple, `pthread_mutex_t` on Linux, `SRWLOCK` on Windows), static AOT registry (`AotHelpers.c`), and emitted C11 native AOT modules.
@@ -191,7 +199,7 @@ print(answer) // 74
   - 64-bit NaN-boxed `JSValue` registers (`BitwiseCopyable`) and 32-bit `SmallValue` heap slots (compressed 8-byte aligned `HeapPtr32` + 29-bit SMIs + immediates).
   - Contiguous 32-bit offset heap cage backed by portable virtual memory (`ch_vm_alloc` / `ch_vm_free`) with a native C11 stop-the-world generational copying GC (`GC.c` + `HeapCage.swift`: bump-allocated nursery, semi-space old gen, write barriers, `HostArena` string copy-on-promotion, inline array expandos, and deterministic ARC finalization for swept host objects and `ArrayBuffer`s).
   - Register bytecode ISA, verifier, `.chbc` v2 zero-copy file-mapped bytecode loader (`MappedBytecodeImage`), portable `ChamoisLock` / `ChamoisPlatform`, and ECMA-262 RegExp flag/pattern validator.
-- **`ChamoisVM`** (`ShapeTable`, `JSVM`, `VMSafety`, `EventLoop`, `Timers`, `WebGlobals`, `SlowPaths`, `Builtins`, `BuiltinsExtra`, `BuiltinsCollections`, `BuiltinsES2025`, `BuiltinsAtomics`, `BuiltinsShadowRealm`, `BuiltinsIntl`, `BoundFunction`, `CollectionIndex`, `Profiler`, `RealmSupport`, `RegExpBuiltin`, `Uint8ArrayBase64Hex`, `IteratorHelpers`, `JSONBuiltin`, `JSIPrimitives`):
+- **`ChamoisVM`** (`ShapeTable`, `JSVM`, `SnapshotState`, `VMSafety`, `EventLoop`, `Timers`, `WebGlobals`, `SlowPaths`, `Builtins`, `BuiltinsExtra`, `BuiltinsCollections`, `BuiltinsES2025`, `BuiltinsAtomics`, `BuiltinsShadowRealm`, `BuiltinsIntl`, `BoundFunction`, `CollectionIndex`, `Profiler`, `RealmSupport`, `RegExpBuiltin`, `Uint8ArrayBase64Hex`, `IteratorHelpers`, `JSONBuiltin`, `JSIPrimitives`):
   - Hidden-class shapes, 4-entry polymorphic inline caches (`ChPic4`) for own properties, multi-hop/overflow/absent prototype chains, primitives, closures, and globals; `PackedDouble` arrays with automatic `PACKED_SV -> PACKED_DOUBLE` promotion; resizable/immutable `ArrayBuffer` and `SharedArrayBuffer`; `Atomics` (seq-cst C11 atomics, `wait`/`waitAsync`/`notify`, `pause`); all 11 `TypedArray`s (`Int8Array` through `BigUint64Array`); ES2025 `Uint8Array` Base64/Hex; `DataView` (including ES2025 `Float16`); `BigInt`; `Symbol`; `Map`/`Set`/`WeakMap`/`WeakSet` (including Symbol weak keys and `getOrInsert`/`getOrInsertComputed`); `WeakRef`/`FinalizationRegistry`; `Proxy`/`Reflect`; `Promise` + microtask queue (`allKeyed`/`allSettledKeyed`); `JSEventLoop`, `JSTimerScheduler`, and opt-in Web/WinterCG globals (`fetch`, `Headers`, `Request`, `Response`, `URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues` / `randomUUID` / `subtle.digest`, `structuredClone`, `atob`/`btoa`); `RegExp` (named capture groups, `/d` indices, `/v` unicodeSets, `RegExp.escape`); lossless WTF-8 `String`; ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`); `Error.isError`/`cause`/`Error.prototype.stack` accessor; `SuppressedError`; `DisposableStack`/`AsyncDisposableStack`; ES2025/ES2026 `Iterator` helpers; multi-realm execution and `ShadowRealm`; `AbstractModuleSource`; ES modules + dynamic `import()`; generators (`function*`); `async`/`await`; async iteration (`for await`, `async function*`, `Array.fromAsync`); deterministic fuel budgets; zero-overhead-when-disabled CPU profiling (`.cpuprofile` + PGO selective AOT masks) and live debugger hooks; flat generational `HostRoot` table (zero weak side tables); opt-in concurrency and cross-runtime safeguards (`JSVMConfiguration`); and transparent mixed-mode AOT + interpreter execution.
 - **`ChamoisJSI`** (opt-in via `CHAMOIS_ENABLE_JSI=1`, `CHAMOIS_RN_JSI_PATH=/path/to/ReactCommon/jsi`):
   - Optional C++ `facebook::jsi::Runtime` adapter (`ChamoisJSIRuntime`) and `ChamoisJSIBridge` C ABI for React Native and Expo Modules v2, with 2-way set-associative property lookup/transition caches, zero-copy `mmap` `.chbc` v2 bundle loading, zero-copy `ArrayBuffer` interop, and a 128-test `chamois-jsi-tests` suite.
@@ -228,6 +236,7 @@ CHAMOIS_BENCHMARK=1 swift test -c release --filter ChamoisBenchmarks
 swift run -c release chamois-bench
 swift run -c release chamois-bench --ibex3 --median
 swift run -c release chamois-bench --ts-aot
+swift run -c release chamois-bench --snapshots
 swift run -c release chamois-bench --json
 swift run -c release chamois-bench --app-seam
 
@@ -271,6 +280,19 @@ Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (
 | `map-objects` | **216 ms** | 380 ms | 276 ms | 277 ms | 529 ms | 335 ms |
 | `map-strings` | **271 ms** | 389 ms | 366 ms | 373 ms | 514 ms | 385 ms |
 | `string-switch` | 377 ms | 1,589 ms | 1,390 ms | **204 ms** | 1,460 ms | 612 ms |
+
+### VM Checkpoint, Rollback &amp; Fork (`chamois-bench --snapshots`)
+
+Measured on Apple M5 Pro in `-c release` (median of 11 runs, all timings in `ns`). Because Chamois's 32-bit offset heap cage needs zero object-graph deserialization and uses OS Copy-on-Write (`mach_vm_remap`) for large heaps, both rollback and fork stay flat even at ~1 MiB of live JS objects (12,000 objects):
+
+| Operation | Median |
+| :--- | ---: |
+| Cold `JSVM()` + preload 200 objects + `Map` | 805,750 ns |
+| `vm.checkpoint()` (compact old-gen, 44 KiB) | 61,584 ns |
+| `vm.rollback(to: cp)` (44 KiB heap) | **28,542 ns** |
+| `cp.fork()` -> isolated `JSVM` (44 KiB heap) | **74,792 ns** |
+| `vm.rollback(to: bigCP)` (~1 MiB CoW heap, 12k objects) | **28,417 ns** |
+| `bigCP.fork()` -> isolated `JSVM` (~1 MiB CoW heap, 12k objects) | **73,708 ns** |
 
 ### TypeScript Level 2 Type-Guided AOT (`chamois-bench --ts-aot`)
 

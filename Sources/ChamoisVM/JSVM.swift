@@ -216,6 +216,151 @@ public final class LoadedModule {
         }
     }
 
+    struct CloneResult {
+        let module: LoadedModule
+        let oldConstBase: UnsafePointer<Double>?
+        let oldConstCount: Int
+        let oldCodeSlabs: [(ptr: UnsafeMutablePointer<UInt32>, cap: Int, newPtr: UnsafeMutablePointer<UInt32>)]
+        let oldICSlabs: [(ptr: UnsafeMutablePointer<ChPic4>, cap: Int, newPtr: UnsafeMutablePointer<ChPic4>)]
+
+        func rebaseCode(_ p: UnsafePointer<UInt32>?) -> UnsafePointer<UInt32>? {
+            guard let p else { return nil }
+            let addr = UInt(bitPattern: p)
+            for s in oldCodeSlabs {
+                let lo = UInt(bitPattern: s.ptr)
+                let hi = lo &+ UInt(s.cap * MemoryLayout<UInt32>.stride)
+                if addr >= lo && addr < hi {
+                    let wordOff = Int(addr &- lo) / MemoryLayout<UInt32>.stride
+                    return UnsafePointer(s.newPtr.advanced(by: wordOff))
+                }
+            }
+            return p
+        }
+
+        func rebaseConsts(_ p: UnsafePointer<Double>?) -> UnsafePointer<Double>? {
+            guard let p, let oldBase = oldConstBase, let newBase = module.constBuf?.baseAddress else { return p }
+            let addr = UInt(bitPattern: p)
+            let lo = UInt(bitPattern: oldBase)
+            let hi = lo &+ UInt(oldConstCount * MemoryLayout<Double>.stride)
+            if addr >= lo && addr < hi {
+                let elemOff = Int(addr &- lo) / MemoryLayout<Double>.stride
+                return UnsafePointer(newBase.advanced(by: elemOff))
+            }
+            return p
+        }
+
+        func rebaseICs(_ p: UnsafeMutablePointer<ChPic4>?) -> UnsafeMutablePointer<ChPic4>? {
+            guard let p else { return nil }
+            let addr = UInt(bitPattern: p)
+            for s in oldICSlabs {
+                let lo = UInt(bitPattern: s.ptr)
+                let hi = lo &+ UInt(s.cap * MemoryLayout<ChPic4>.stride)
+                if addr >= lo && addr < hi {
+                    let elemOff = Int(addr &- lo) / MemoryLayout<ChPic4>.stride
+                    return s.newPtr.advanced(by: elemOff)
+                }
+            }
+            return p
+        }
+    }
+
+    /// Deep-clones this `LoadedModule` with independent mutable buffers (`strPoolBuf`, `atomMapBuf`,
+    /// `codeSlabs`, and cleanly zeroed `icSlabs`), sharing immutable `MappedBytecodeImage` storage.
+    func cloneForSnapshot() throws -> CloneResult {
+        let newConstBuf: UnsafeMutableBufferPointer<Double>?
+        let oldConstBase: UnsafePointer<Double>?
+        let oldConstCount: Int
+        if let cb = constBuf, let base = cb.baseAddress, cb.count > 0 {
+            let copy = UnsafeMutableBufferPointer<Double>.allocate(capacity: cb.count)
+            memcpy(copy.baseAddress!, base, cb.count * MemoryLayout<Double>.stride)
+            newConstBuf = copy
+            oldConstBase = UnsafePointer(base)
+            oldConstCount = cb.count
+        } else {
+            newConstBuf = nil
+            oldConstBase = nil
+            oldConstCount = 0
+        }
+
+        let strAllocCount = max(strPoolCount, 1)
+        guard let newStrRaw = calloc(strAllocCount, MemoryLayout<UInt64>.stride) else {
+            newConstBuf?.deallocate()
+            throw VMError.outOfMemory
+        }
+        let newStrBuf = newStrRaw.bindMemory(to: UInt64.self, capacity: strAllocCount)
+        if strPoolCount > 0 {
+            memcpy(newStrBuf, strPoolBuf, strPoolCount * MemoryLayout<UInt64>.stride)
+        }
+
+        let atomSlots = atomCount + 2
+        let newAtomBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: atomSlots)
+        memcpy(newAtomBuf, atomMapBuf, atomSlots * MemoryLayout<UInt32>.stride)
+
+        let cloned = LoadedModule(
+            backing: backing,
+            pendingBytecodeCode: pendingBytecodeCode,
+            baseFnId: baseFnId,
+            sourceURL: sourceURL,
+            contentHash: contentHash,
+            entryFunctionId: entryFunctionId,
+            functionCount: functionCount,
+            stringCount: stringCount,
+            atomCount: atomCount,
+            doneLocalAtom: doneLocalAtom,
+            valueLocalAtom: valueLocalAtom,
+            realmId: realmId,
+            constBuf: newConstBuf,
+            strPoolBuf: newStrBuf,
+            strPoolCount: strPoolCount,
+            atomMapBuf: newAtomBuf
+        )
+        cloned.moduleIndex = moduleIndex
+        cloned.minMaterializedStr = minMaterializedStr
+        cloned.maxMaterializedStr = maxMaterializedStr
+        cloned.preparedFunctionCount = preparedFunctionCount
+        cloned.warmFunctionCount = warmFunctionCount
+        cloned.materializedStringCount = materializedStringCount
+        cloned.internedAtomCount = internedAtomCount
+
+        var codeMap: [(ptr: UnsafeMutablePointer<UInt32>, cap: Int, newPtr: UnsafeMutablePointer<UInt32>)] = []
+        codeMap.reserveCapacity(codeSlabs.count)
+        for (i, slab) in codeSlabs.enumerated() {
+            guard let raw = malloc(slab.cap * MemoryLayout<UInt32>.stride) else {
+                throw VMError.outOfMemory
+            }
+            let newPtr = raw.bindMemory(to: UInt32.self, capacity: slab.cap)
+            let usedWords = (i == codeSlabs.count - 1) ? codeSlabUsed : slab.cap
+            if usedWords > 0 {
+                memcpy(newPtr, slab.ptr, usedWords * MemoryLayout<UInt32>.stride)
+            }
+            cloned.codeSlabs.append((ptr: newPtr, cap: slab.cap))
+            codeMap.append((ptr: slab.ptr, cap: slab.cap, newPtr: newPtr))
+        }
+        cloned.codeSlabUsed = codeSlabUsed
+        cloned.allocatedCodeBytes = allocatedCodeBytes
+
+        var icMap: [(ptr: UnsafeMutablePointer<ChPic4>, cap: Int, newPtr: UnsafeMutablePointer<ChPic4>)] = []
+        icMap.reserveCapacity(icSlabs.count)
+        for slab in icSlabs {
+            guard let raw = calloc(slab.cap, MemoryLayout<ChPic4>.stride) else {
+                throw VMError.outOfMemory
+            }
+            let newPtr = raw.bindMemory(to: ChPic4.self, capacity: slab.cap)
+            cloned.icSlabs.append((ptr: newPtr, cap: slab.cap))
+            icMap.append((ptr: slab.ptr, cap: slab.cap, newPtr: newPtr))
+        }
+        cloned.icSlabUsed = icSlabUsed
+        cloned.allocatedICBytes = allocatedICBytes
+
+        return CloneResult(
+            module: cloned,
+            oldConstBase: oldConstBase,
+            oldConstCount: oldConstCount,
+            oldCodeSlabs: codeMap,
+            oldICSlabs: icMap
+        )
+    }
+
     deinit {
         constBuf?.deallocate()
         free(strPoolBuf)
@@ -240,7 +385,7 @@ public struct HostRoot: Hashable, Sendable, BitwiseCopyable {
     }
 }
 
-private struct HostRootSlot {
+struct HostRootSlot {
     var value: JSValue
     var generation: UInt32
     var occupied: Bool
@@ -262,35 +407,35 @@ public final class JSVM: GCRootVisitor {
     // Contiguous VM register stack and call frame stack (demand-paged anonymous mmap so
     // unused deep stack pages stay clean kernel zero pages with 0 bytes physical footprint).
     private let regStack: UnsafeMutablePointer<UInt64>
-    private let regCapacity: Int
+    let regCapacity: Int
     private let regStackMmapBytes: Int
     let frameStack: UnsafeMutablePointer<ChCallFrame>
-    private let frameCapacity: Int
+    let frameCapacity: Int
     private let frameStackMmapBytes: Int
 
     // Dense function metadata table shared with C dispatch and AOT (only actually-materialized
     // functions occupy slots 0 ..< funcCount). Mapped .chbc v2 functions use virtual IDs with
     // CH_UNMAT_FN_BIT set; mappedFuncSlotsPtr[mappedIdx] holds 0 until first execution, then denseId + 1.
-    private var funcMetaCap: Int = 256
+    var funcMetaCap: Int = 256
     private var funcMetaMmapBytes: Int = 0
     var funcMetaPtr: UnsafeMutablePointer<ChFuncMeta>
     private var retiredFuncMetaPtrs: [(ptr: UnsafeMutablePointer<ChFuncMeta>, mmapBytes: Int)] = []
     private var funcOriginsMmapBytes: Int = 0
-    private var funcOriginsPtr: UnsafeMutablePointer<ChFuncOrigin>
+    var funcOriginsPtr: UnsafeMutablePointer<ChFuncOrigin>
     private var retiredFuncOriginsPtrs: [(ptr: UnsafeMutablePointer<ChFuncOrigin>, mmapBytes: Int)] = []
     @inline(__always)
     var funcCount: Int {
         get { Int(statePtr.pointee.numFuncs) }
         set { statePtr.pointee.numFuncs = UInt32(newValue) }
     }
-    private var mappedModules: [LoadedModule] = []
-    private var mappedSlotCount: Int = 0
-    private var mappedFuncSlotsCap: Int = 0
+    var mappedModules: [LoadedModule] = []
+    var mappedSlotCount: Int = 0
+    var mappedFuncSlotsCap: Int = 0
     private var mappedFuncSlotsMmapBytes: Int = 0
-    private var mappedFuncSlotsPtr: UnsafeMutablePointer<UInt32>?
+    var mappedFuncSlotsPtr: UnsafeMutablePointer<UInt32>?
     private var retiredMappedSlotsPtrs: [(ptr: UnsafeMutablePointer<UInt32>, mmapBytes: Int)] = []
-    private var lastMappedModuleCache: LoadedModule?
-    public private(set) var loadedModules: [LoadedModule] = []
+    var lastMappedModuleCache: LoadedModule?
+    public internal(set) var loadedModules: [LoadedModule] = []
 
     @inline(__always)
     func resolveDenseFnId(_ rawFnId: UInt32) -> UInt32? {
@@ -506,10 +651,10 @@ public final class JSVM: GCRootVisitor {
     private var jsiHostFnCtxBuf: UnsafeMutablePointer<UnsafeMutableRawPointer?>
     /// ChVmState.asciiCharStrings: the one-character strings for code units 0 ..< 128 (old gen,
     /// rooted in visitRoots), or 0 before they exist.
-    private let asciiCharStringsBuf: UnsafeMutablePointer<UInt64>
-    private let ownKeyCacheBuf: UnsafeMutablePointer<ChOwnKeyEntry>
+    let asciiCharStringsBuf: UnsafeMutablePointer<UInt64>
+    let ownKeyCacheBuf: UnsafeMutablePointer<ChOwnKeyEntry>
     /// ChVmState.absentCache (see DispatchABI.h), filled by recordProtoAbsentPIC.
-    private let absentCacheBuf: UnsafeMutablePointer<ChAbsentCacheEntry>
+    let absentCacheBuf: UnsafeMutablePointer<ChAbsentCacheEntry>
     /// Shared fixed-size caches for Cold tier (ics == NULL), megamorphic sites, and Symbol keys.
     let globalCacheBuf: UnsafeMutablePointer<ChGlobalCacheEntry>
     let megaGetCacheBuf: UnsafeMutablePointer<ChMegaGetEntry>
@@ -541,8 +686,8 @@ public final class JSVM: GCRootVisitor {
     }
     /// Direct-mapped caches of mapBackings / setBackings lookups (collection id & 7), cleared on
     /// every change of the dictionary. Collection ids start at 1, so id 0 marks an empty entry.
-    private var mapBackingCache = ContiguousArray<(UInt32, JSMapBacking?)>(repeating: (0, nil), count: 8)
-    private var setBackingCache = ContiguousArray<(UInt32, JSSetBacking?)>(repeating: (0, nil), count: 8)
+    var mapBackingCache = ContiguousArray<(UInt32, JSMapBacking?)>(repeating: (0, nil), count: 8)
+    var setBackingCache = ContiguousArray<(UInt32, JSSetBacking?)>(repeating: (0, nil), count: 8)
 
     /// mapBackings[id] through a small cache (Swift dictionary lookups dominate Map method calls).
     @inline(__always)
@@ -709,10 +854,10 @@ public final class JSVM: GCRootVisitor {
     /// current `picEpoch` (cleared in `invalidatePICs()`). Lets `defineJSAccessor`, non-writable
     /// `defineOwnProperty`, and `deleteProperty` skip full-VM `picEpoch` bumps on plain objects
     /// (such as ES module `exports`) that are never used as prototypes.
-    private var picPrototypeHolders: Set<UInt32> = []
+    var picPrototypeHolders: Set<UInt32> = []
     /// True whenever `picPrototypeHolders` includes at least one nursery object (requires bumping
     /// `picEpoch` on minor GC because cached prototype offsets relocate on minor scavenge).
-    private var hasNurseryProtoInPIC = false
+    var hasNurseryProtoInPIC = false
     /// The atom of `JSVM.symPrim`, the internal property of primitive wrapper objects.
     var symPrimAtom: UInt32 = 0
     var externalMemoryPressureBytes: Int = 0
@@ -728,9 +873,9 @@ public final class JSVM: GCRootVisitor {
     }
 
     // Flat generational host root table & temporary root stack (zero Dictionary hashing)
-    private var hostRootSlots: ContiguousArray<HostRootSlot> = []
-    private var freeHostRootSlots: ContiguousArray<UInt32> = []
-    private var activeHostRootCount: Int = 0
+    var hostRootSlots: ContiguousArray<HostRootSlot> = []
+    var freeHostRootSlots: ContiguousArray<UInt32> = []
+    var activeHostRootCount: Int = 0
     /// Unmanaged raw pointer root stack (zero COW uniqueness checks, zero memmove on pop).
     struct RawRootStack {
         var buf: UnsafeMutablePointer<JSValue>
@@ -783,31 +928,31 @@ public final class JSVM: GCRootVisitor {
     var tempRoots = RawRootStack()
 
     // Host object table (flat O(1) index-addressed ARC storage + raw C pointer mirror)
-    private var hostObjects: [AnyObject?] = [nil] // 0 reserved
-    private var hostPtrCap: Int = 256
-    private var hostPtrBuf: UnsafeMutablePointer<UnsafeMutableRawPointer?>
-    private var freeHostIds: [UInt32] = []
-    private var liveHostCount: Int = 0
-    private var hostIdentityMap: [ObjectIdentifier: HeapPtr32] = [:] {
+    var hostObjects: [AnyObject?] = [nil] // 0 reserved
+    var hostPtrCap: Int = 256
+    var hostPtrBuf: UnsafeMutablePointer<UnsafeMutableRawPointer?>
+    var freeHostIds: [UInt32] = []
+    var liveHostCount: Int = 0
+    var hostIdentityMap: [ObjectIdentifier: HeapPtr32] = [:] {
         didSet { if !hostIdentityMap.isEmpty { heap.hasActiveWeakRefs = true } }
     }
 
     // Direct C-ABI fast property getters/setters (zero SlowPaths / zero spill)
-    private var fastGetterCap: Int = 64
-    private var fastGetterBuf: UnsafeMutablePointer<ChFastGetterFn?>
-    private var fastGetterCount: Int = 0
-    private var fastSetterCap: Int = 64
-    private var fastSetterBuf: UnsafeMutablePointer<ChFastSetterFn?>
-    private var fastSetterCount: Int = 0
-    private let byValGetBuf: UnsafeMutablePointer<ChByValEntry>
-    private let byValSetBuf: UnsafeMutablePointer<ChByValEntry>
-    private let byValDefineBuf: UnsafeMutablePointer<ChByValEntry>
+    var fastGetterCap: Int = 64
+    var fastGetterBuf: UnsafeMutablePointer<ChFastGetterFn?>
+    var fastGetterCount: Int = 0
+    var fastSetterCap: Int = 64
+    var fastSetterBuf: UnsafeMutablePointer<ChFastSetterFn?>
+    var fastSetterCount: Int = 0
+    let byValGetBuf: UnsafeMutablePointer<ChByValEntry>
+    let byValSetBuf: UnsafeMutablePointer<ChByValEntry>
+    let byValDefineBuf: UnsafeMutablePointer<ChByValEntry>
     internal let objRestCacheBuf: UnsafeMutablePointer<ChObjRestEntry>
     /// Dense function ids whose ChFuncMeta.nameVal holds an old-gen cached `.name` string (major-GC roots).
-    private var cachedFuncNameIds: [Int] = []
+    var cachedFuncNameIds: [Int] = []
     /// ChVmState.collCache (CH_COLL_CACHE_SIZE entries) and the backings its entries keep alive.
-    private let collCacheBuf: UnsafeMutablePointer<ChCollCacheEntry>
-    private var collCacheOwners = ContiguousArray<AnyObject?>(repeating: nil, count: Int(CH_COLL_CACHE_SIZE))
+    let collCacheBuf: UnsafeMutablePointer<ChCollCacheEntry>
+    var collCacheOwners = ContiguousArray<AnyObject?>(repeating: nil, count: Int(CH_COLL_CACHE_SIZE))
 
     // Registered Swift class metadata -> JS prototype chain
     public struct RegisteredSwiftClass {
@@ -816,16 +961,16 @@ public final class JSVM: GCRootVisitor {
         public let shapeId: UInt32
         public var ctorValue: JSValue
     }
-    private var swiftClasses: [ObjectIdentifier: RegisteredSwiftClass] = [:]
-    private var derivedHostShapes: [UInt64: UInt32] = [:]
+    var swiftClasses: [ObjectIdentifier: RegisteredSwiftClass] = [:]
+    var derivedHostShapes: [UInt64: UInt32] = [:]
 
     // Native Swift functions (mapped to ChNativeFnCell.extra)
-    private var nativeFunctions: [NativeFunction] = []
+    var nativeFunctions: [NativeFunction] = []
     var nativeFnMeta: [(name: String, length: Int)] = []
-    private var nativeConstructors: [UInt32: NativeFunction] = [:]
+    var nativeConstructors: [UInt32: NativeFunction] = [:]
     /// Custom `[[Prototype]]` override for `CH_CELL_NATIVE_FN` cells (e.g., TypedArray constructors inheriting from `%TypedArray%`).
     var nativeFnCustomProto: [UInt32: JSValue] = [:]
-    private var nurseryNativeFnProtoKeys: [UInt32] = []
+    var nurseryNativeFnProtoKeys: [UInt32] = []
     /// Lightweight multi-realm support (empty for single-realm VMs -> zero overhead).
     var realms: [JSRealmState] = []
     public var activeRealmId: UInt32 = 0
@@ -842,7 +987,7 @@ public final class JSVM: GCRootVisitor {
     /// User-defined JS accessors (`defineJSAccessor`) store their JS callables directly as
     /// GC-traced `SmallValue`s inside `ChAccessorCell` with zero Swift closure or dictionary overhead.
     var accessorJSValues: [UInt32: JSValue] = [:]
-    private var nurseryAccessorKeys: [UInt32] = []
+    var nurseryAccessorKeys: [UInt32] = []
 
     /// `invalidate` may be false only for an id that no script has seen yet.
     @inline(__always)
@@ -906,7 +1051,7 @@ public final class JSVM: GCRootVisitor {
     let vmStartUptimeNs: UInt64 = ChamoisPlatform.monotonicNanoseconds()
     let vmTimeOriginMs: Double = Date().timeIntervalSince1970 * 1000.0
 
-    public init(
+    public convenience init(
         nurseryBytes: Int = 2 * 1024 * 1024,
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
         regStackCapacity: Int = 32_768,
@@ -914,7 +1059,31 @@ public final class JSVM: GCRootVisitor {
         configuration: JSVMConfiguration = .init()
     ) {
         let mintedId = allocateNextVMId()
-        self.vmId = mintedId
+        let stagger: UInt32 = configuration.validateForeignValues ? (((mintedId & 0x1F) + 1) * 8) : 0
+        let heap = HeapCage(
+            nurseryBytes: nurseryBytes,
+            oldSemiSpaceBytes: oldSemiSpaceBytes,
+            nurseryOffsetStagger: stagger
+        )
+        self.init(
+            vmId: mintedId,
+            heap: heap,
+            regStackCapacity: regStackCapacity,
+            frameStackCapacity: frameStackCapacity,
+            configuration: configuration,
+            bootstrapBuiltins: true
+        )
+    }
+
+    init(
+        vmId: UInt32,
+        heap: HeapCage,
+        regStackCapacity: Int,
+        frameStackCapacity: Int,
+        configuration: JSVMConfiguration,
+        bootstrapBuiltins: Bool
+    ) {
+        self.vmId = vmId
         self.configuration = configuration
         self.threadSafetyMode = configuration.threadSafety
         self.validateForeignValues = configuration.validateForeignValues
@@ -925,12 +1094,7 @@ public final class JSVM: GCRootVisitor {
             self.reentrantLock = nil
         }
 
-        let stagger: UInt32 = configuration.validateForeignValues ? (((mintedId & 0x1F) + 1) * 8) : 0
-        self.heap = HeapCage(
-            nurseryBytes: nurseryBytes,
-            oldSemiSpaceBytes: oldSemiSpaceBytes,
-            nurseryOffsetStagger: stagger
-        )
+        self.heap = heap
         self.regCapacity = regStackCapacity
         self.frameCapacity = frameStackCapacity
         let stackPageSize = 16_384
@@ -1121,6 +1285,19 @@ public final class JSVM: GCRootVisitor {
             let hasEph = !self.mapBackings.isEmpty || !self.setBackings.isEmpty || !self.weakMapBackings.isEmpty || !self.arrayExpandos.isEmpty
             self.heap.hasActiveEphemerons = hasEph
             self.heap.hasActiveWeakRefs = hasEph || !self.weakSetBackings.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0
+        }
+
+        guard bootstrapBuiltins else {
+            self.statePtr.pointee.asciiCharStrings = self.asciiCharStringsBuf
+            self.statePtr.pointee.ownKeyCache = self.ownKeyCacheBuf
+            self.statePtr.pointee.absentCache = self.absentCacheBuf
+            self.statePtr.pointee.globalCache = self.globalCacheBuf
+            self.statePtr.pointee.megaGetCache = self.megaGetCacheBuf
+            self.statePtr.pointee.megaSetCache = self.megaSetCacheBuf
+            self.statePtr.pointee.trustVerifiedBytecode = configuration.skipBytecodeChecksum ? 1 : 0
+            self.shapes.watchedAtomFlag = (UnsafeMutableRawPointer(self.statePtr) + MemoryLayout<ChVmState>.offset(of: \ChVmState.hasInstanceDefined)!)
+                .assumingMemoryBound(to: UInt32.self)
+            return
         }
 
         // Allocate root prototypes and global object
@@ -2118,7 +2295,7 @@ public final class JSVM: GCRootVisitor {
         return atomId
     }
 
-    private func ensureFuncMetaCapacity(_ needed: Int) {
+    func ensureFuncMetaCapacity(_ needed: Int) {
         if needed > funcMetaCap {
             let stride = MemoryLayout<ChFuncMeta>.stride
             let newBuf: UnsafeMutablePointer<ChFuncMeta>
@@ -2189,7 +2366,7 @@ public final class JSVM: GCRootVisitor {
         syncProfilerCapacityIfNeeded()
     }
 
-    private func ensureMappedSlotsCapacity(_ needed: Int) {
+    func ensureMappedSlotsCapacity(_ needed: Int) {
         guard needed > mappedFuncSlotsCap else { return }
         let stride = MemoryLayout<UInt32>.stride
         let newBuf: UnsafeMutablePointer<UInt32>

@@ -5,6 +5,90 @@ import Foundation
 
 public enum HeapError: Error, Equatable {
     case outOfMemory
+    case externalBufferNotSnapshotable
+    case incompatibleSnapshotLayout
+}
+
+/// Immutable, page-aligned snapshot of a compacted `HeapCage` old-gen image and its external buffers.
+public final class HeapSnapshotImage: @unchecked Sendable {
+    public struct ExternalBufferEntry: @unchecked Sendable {
+        public let id: UInt32
+        public let byteLength: Int
+        public let maxByteLength: Int?
+        public let isShared: Bool
+        public let sharedBox: ExternalBufferBox?
+        public let bytes: Data?
+    }
+
+    public let totalBytes: Int
+    public let nurseryStart: UInt32
+    public let nurseryEnd: UInt32
+    public let oldFromStart: UInt32
+    public let oldFromEnd: UInt32
+    public let oldToStart: UInt32
+    public let oldToEnd: UInt32
+    public let oldUsedBytes: Int
+    public let pageAlignedOldBytes: Int
+    public let maxExternalBytes: Int
+    public let oldFinalizers: [UInt32]
+    public let arrayBufferOffsets: [UInt32]
+    public let externalBuffers: [ExternalBufferEntry]
+    public let nextExternalId: UInt32
+    public let externalBytes: Int
+
+    let oldGenBuffer: UnsafeMutableRawPointer?
+    let oldGenBufferBytes: Int
+    let isMmapBacked: Bool
+
+    init(
+        totalBytes: Int,
+        nurseryStart: UInt32,
+        nurseryEnd: UInt32,
+        oldFromStart: UInt32,
+        oldFromEnd: UInt32,
+        oldToStart: UInt32,
+        oldToEnd: UInt32,
+        oldUsedBytes: Int,
+        pageAlignedOldBytes: Int,
+        maxExternalBytes: Int,
+        oldFinalizers: [UInt32],
+        arrayBufferOffsets: [UInt32],
+        externalBuffers: [ExternalBufferEntry],
+        nextExternalId: UInt32,
+        externalBytes: Int,
+        oldGenBuffer: UnsafeMutableRawPointer?,
+        oldGenBufferBytes: Int,
+        isMmapBacked: Bool
+    ) {
+        self.totalBytes = totalBytes
+        self.nurseryStart = nurseryStart
+        self.nurseryEnd = nurseryEnd
+        self.oldFromStart = oldFromStart
+        self.oldFromEnd = oldFromEnd
+        self.oldToStart = oldToStart
+        self.oldToEnd = oldToEnd
+        self.oldUsedBytes = oldUsedBytes
+        self.pageAlignedOldBytes = pageAlignedOldBytes
+        self.maxExternalBytes = maxExternalBytes
+        self.oldFinalizers = oldFinalizers
+        self.arrayBufferOffsets = arrayBufferOffsets
+        self.externalBuffers = externalBuffers
+        self.nextExternalId = nextExternalId
+        self.externalBytes = externalBytes
+        self.oldGenBuffer = oldGenBuffer
+        self.oldGenBufferBytes = oldGenBufferBytes
+        self.isMmapBacked = isMmapBacked
+    }
+
+    deinit {
+        if let buf = oldGenBuffer {
+            if isMmapBacked {
+                ch_vm_free(buf, oldGenBufferBytes)
+            } else {
+                buf.deallocate()
+            }
+        }
+    }
 }
 
 /// Callback interface for tracing external roots (VM registers, frames, globals, host handles).
@@ -266,16 +350,23 @@ public final class HeapCage {
     public var nurseryCapacityBytes: Int { Int(nurseryEnd &- nurseryStart) }
     public var oldUsedBytes: Int { Int(oldPtr &- oldFromStart) }
     public var oldCapacityBytes: Int { Int(oldFromEnd &- oldFromStart) }
+    public var oldGenStart: UInt32 { oldFromStart }
+    public var oldGenToStart: UInt32 { oldToStart }
 
     public init(
         nurseryBytes: Int = 2 * 1024 * 1024,
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
         nurseryOffsetStagger: UInt32 = 0
     ) {
+        let pageSize = max(Int(ch_page_size()), 4096)
         let nBytes = max(align8(nurseryBytes), 4096)
-        let oBytes = max(align8(oldSemiSpaceBytes), 16_384)
         let stagger = min(UInt32(align8(Int(nurseryOffsetStagger))), 256)
-        let total = 8 + Int(stagger) + nBytes + oBytes * 2
+        // Page-align oldFromStart and oldToStart so CoW remap / mmap(MAP_FIXED | MAP_PRIVATE)
+        // can overlay compacted old-gen directly into the cage with zero pointer swizzling.
+        let rawNurseryEnd = 8 + Int(stagger) + nBytes
+        let alignedOldFromStart = (rawNurseryEnd + pageSize - 1) & ~(pageSize - 1)
+        let oBytes = (max(align8(oldSemiSpaceBytes), 16_384) + pageSize - 1) & ~(pageSize - 1)
+        let total = alignedOldFromStart + oBytes * 2
         precondition(total < Int(UInt32.max), "HeapCage exceeds 4 GiB 32-bit offset limit")
 
         self.totalBytes = total
@@ -283,7 +374,7 @@ public final class HeapCage {
             self.base = ptr
             self.isMmapBacked = true
         } else {
-            self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 4096)
+            self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: pageSize)
             self.isMmapBacked = false
         }
         self.base.initializeMemory(as: UInt8.self, repeating: 0, count: 8 + Int(stagger))
@@ -292,7 +383,7 @@ public final class HeapCage {
         self.nurseryEnd = self.nurseryStart + UInt32(nBytes)
         self.nurseryPtr = self.nurseryStart
 
-        self.oldFromStart = self.nurseryEnd
+        self.oldFromStart = UInt32(alignedOldFromStart)
         self.oldFromEnd = self.oldFromStart + UInt32(oBytes)
         self.oldPtr = self.oldFromStart
 
@@ -300,6 +391,207 @@ public final class HeapCage {
         self.oldToEnd = self.oldToStart + UInt32(oBytes)
 
         self.maxExternalBytes = oBytes * 4
+    }
+
+    /// Creates a fresh `HeapCage` whose region offsets match `snapshot` identically so
+    /// 32-bit cage pointers restore with zero relocation.
+    public init(matchingLayoutOf snapshot: HeapSnapshotImage) {
+        let pageSize = max(Int(ch_page_size()), 4096)
+        self.totalBytes = snapshot.totalBytes
+        if let ptr = ch_vm_alloc(snapshot.totalBytes) {
+            self.base = ptr
+            self.isMmapBacked = true
+        } else {
+            self.base = UnsafeMutableRawPointer.allocate(byteCount: snapshot.totalBytes, alignment: pageSize)
+            self.isMmapBacked = false
+        }
+        self.base.initializeMemory(as: UInt8.self, repeating: 0, count: Int(snapshot.nurseryStart))
+
+        self.nurseryStart = snapshot.nurseryStart
+        self.nurseryEnd = snapshot.nurseryEnd
+        self.nurseryPtr = snapshot.nurseryStart
+
+        self.oldFromStart = snapshot.oldFromStart
+        self.oldFromEnd = snapshot.oldFromEnd
+        self.oldPtr = snapshot.oldFromStart
+
+        self.oldToStart = snapshot.oldToStart
+        self.oldToEnd = snapshot.oldToEnd
+
+        self.maxExternalBytes = snapshot.maxExternalBytes
+    }
+
+    /// Captures a snapshot of a freshly major-GC-compacted cage (`nurseryPtr == nurseryStart`).
+    /// Must only be called immediately after `collectMajor(roots:)`.
+    public func captureCompactedOldGenSnapshot() throws -> HeapSnapshotImage {
+        precondition(nurseryPtr == nurseryStart, "captureCompactedOldGenSnapshot requires an empty nursery")
+        var extEntries: [HeapSnapshotImage.ExternalBufferEntry] = []
+        extEntries.reserveCapacity(externalBuffers.count)
+        for (id, box) in externalBuffers {
+            if box.externalOwner != nil {
+                throw HeapError.externalBufferNotSnapshotable
+            }
+            if box.isShared {
+                extEntries.append(.init(
+                    id: id,
+                    byteLength: box.byteLength,
+                    maxByteLength: box.maxByteLength,
+                    isShared: true,
+                    sharedBox: box,
+                    bytes: nil
+                ))
+            } else {
+                let data: Data?
+                if box.byteLength > 0, let p = box.pointer {
+                    data = Data(bytes: p, count: box.byteLength)
+                } else {
+                    data = nil
+                }
+                extEntries.append(.init(
+                    id: id,
+                    byteLength: box.byteLength,
+                    maxByteLength: box.maxByteLength,
+                    isShared: false,
+                    sharedBox: nil,
+                    bytes: data
+                ))
+            }
+        }
+
+        // Record every live CH_CELL_ARRAY_BUFFER offset (both inline and external) so restore/fork
+        // rebinds ChArrayBufferCell.data in O(#ArrayBuffers) without scanning the heap on restore.
+        var abOffsets: [UInt32] = []
+        var scan = oldFromStart
+        while scan < oldPtr {
+            let cellRaw = base.advanced(by: Int(scan))
+            let hdr = cellRaw.load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_ARRAY_BUFFER {
+                abOffsets.append(scan)
+            }
+            let sz = Self.cellByteSize(at: cellRaw)
+            scan &+= UInt32(max(sz, 8))
+        }
+
+        let used = Int(oldPtr &- oldFromStart)
+        let pageSize = max(Int(ch_page_size()), 4096)
+        let alignedBytes = used > 0 ? ((used + pageSize - 1) & ~(pageSize - 1)) : 0
+        var buf: UnsafeMutableRawPointer? = nil
+        var bufMmap = false
+        if alignedBytes > 0 {
+            if let mapped = ch_vm_alloc(alignedBytes) {
+                buf = mapped
+                bufMmap = true
+            } else {
+                buf = UnsafeMutableRawPointer.allocate(byteCount: alignedBytes, alignment: pageSize)
+                bufMmap = false
+            }
+            let src = base.advanced(by: Int(oldFromStart))
+            // Use CoW remap for large page-aligned heaps on macOS, memcpy otherwise.
+            let ok = ch_vm_remap_cow(buf!, src, used)
+            if ok == 0 {
+                memcpy(buf!, src, used)
+            }
+        }
+
+        return HeapSnapshotImage(
+            totalBytes: totalBytes,
+            nurseryStart: nurseryStart,
+            nurseryEnd: nurseryEnd,
+            oldFromStart: oldFromStart,
+            oldFromEnd: oldFromEnd,
+            oldToStart: oldToStart,
+            oldToEnd: oldToEnd,
+            oldUsedBytes: used,
+            pageAlignedOldBytes: alignedBytes,
+            maxExternalBytes: maxExternalBytes,
+            oldFinalizers: oldFinalizers,
+            arrayBufferOffsets: abOffsets,
+            externalBuffers: extEntries,
+            nextExternalId: nextExternalId,
+            externalBytes: externalBytes,
+            oldGenBuffer: buf,
+            oldGenBufferBytes: alignedBytes,
+            isMmapBacked: bufMmap
+        )
+    }
+
+    /// Restores this cage's old-gen and external buffers from `snapshot`.
+    /// Existing mutable `ArrayBuffer` allocations are freed immediately so rollback leaks nothing.
+    public func restoreCompactedOldGenSnapshot(_ snapshot: HeapSnapshotImage) throws {
+        guard totalBytes == snapshot.totalBytes,
+              nurseryStart == snapshot.nurseryStart,
+              nurseryEnd == snapshot.nurseryEnd else {
+            throw HeapError.incompatibleSnapshotLayout
+        }
+
+        // Release all currently owned non-shared external buffers before replacing the map.
+        for (_, box) in externalBuffers where !box.isShared {
+            box.detach()
+        }
+        externalBuffers.removeAll(keepingCapacity: true)
+        hostArena.clear()
+        rememberedSet.removeAll(keepingCapacity: true)
+        nurseryFinalizers.removeAll(keepingCapacity: true)
+        isPoisoned = false
+
+        // Match semi-space orientation identically so every 32-bit old-gen offset stays valid.
+        oldFromStart = snapshot.oldFromStart
+        oldFromEnd = snapshot.oldFromEnd
+        oldToStart = snapshot.oldToStart
+        oldToEnd = snapshot.oldToEnd
+        nurseryPtr = nurseryStart
+        oldPtr = oldFromStart &+ UInt32(snapshot.oldUsedBytes)
+
+        if snapshot.oldUsedBytes > 0, let src = snapshot.oldGenBuffer {
+            let dst = base.advanced(by: Int(oldFromStart))
+            // Use page-aligned length when both buffers are page-aligned mmap regions so
+            // CoW remap covers the final partial page too.
+            let copyLen = (isMmapBacked && snapshot.isMmapBacked && snapshot.pageAlignedOldBytes <= Int(oldFromEnd &- oldFromStart))
+                ? snapshot.pageAlignedOldBytes
+                : snapshot.oldUsedBytes
+            let ok = ch_vm_remap_cow(dst, src, copyLen)
+            if ok == 0 {
+                memcpy(dst, src, snapshot.oldUsedBytes)
+            }
+        }
+
+        // Reconstruct independent ExternalBufferBoxes for plain ArrayBuffers; share SAB boxes.
+        for entry in snapshot.externalBuffers {
+            if entry.isShared, let shared = entry.sharedBox {
+                externalBuffers[entry.id] = shared
+            } else if let data = entry.bytes, !data.isEmpty {
+                let box = data.withUnsafeBytes { raw in
+                    ExternalBufferBox(
+                        copying: raw.bindMemory(to: UInt8.self),
+                        maxByteLength: entry.maxByteLength
+                    )
+                }
+                externalBuffers[entry.id] = box
+            } else {
+                externalBuffers[entry.id] = ExternalBufferBox(
+                    byteLength: entry.byteLength,
+                    maxByteLength: entry.maxByteLength,
+                    isShared: false
+                )
+            }
+        }
+        oldFinalizers = snapshot.oldFinalizers
+        nextExternalId = snapshot.nextExternalId
+        externalBytes = snapshot.externalBytes
+
+        // Rebind ChArrayBufferCell.data pointers for both inline (cage-relative) and external buffers.
+        let abHeaderStride = MemoryLayout<ChArrayBufferCell>.stride
+        for off in snapshot.arrayBufferOffsets {
+            let cellPtr = base.advanced(by: Int(off)).assumingMemoryBound(to: ChArrayBufferCell.self)
+            let hdr = cellPtr.pointee.header
+            if (hdr.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
+                cellPtr.pointee.data = nil
+            } else if (hdr.aux & UInt16(CH_AB_AUX_INLINE)) != 0 {
+                cellPtr.pointee.data = base.advanced(by: Int(off) + abHeaderStride).assumingMemoryBound(to: UInt8.self)
+            } else if cellPtr.pointee.externalId != 0 {
+                cellPtr.pointee.data = externalBuffers[cellPtr.pointee.externalId]?.pointer
+            }
+        }
     }
 
     deinit {

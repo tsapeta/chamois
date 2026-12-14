@@ -19,6 +19,65 @@ public extension JSVM {
         }
     }
 
+    /// Evaluate JS or TypeScript and convert the result directly to a Swift `JSConvertible` type.
+    func evaluate<R: JSConvertible>(
+        _ source: String,
+        as type: R.Type = R.self,
+        moduleName: String = "<eval>",
+        language: SourceLanguage = .javaScript
+    ) throws -> R {
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+        return try withBoundary {
+            let loaded = try loadModule(bytecode, sourceURL: moduleName)
+            let val = try run(loaded)
+            return try R.fromJSValue(val, in: self)
+        }
+    }
+
+    /// Set a global property directly from any Swift `JSConvertible` value.
+    func setGlobal<T: JSConvertible>(_ name: String, value: T) throws {
+        try withBoundary {
+            let jsVal = try value.toJSValue(in: self)
+            try setGlobal(name, jsVal)
+        }
+    }
+
+    /// Call a global JS function by name with Swift `JSConvertible` arguments and convert the return value.
+    func callFunction<R: JSConvertible>(
+        _ name: String,
+        args: [any JSConvertible] = [],
+        as type: R.Type = R.self
+    ) throws -> R {
+        try withBoundary {
+            try withRootScope { scope in
+                let fnRoot = scope.root(getGlobal(name))
+                var argRoots: [HostRoot] = []
+                argRoots.reserveCapacity(args.count)
+                for arg in args {
+                    argRoots.append(scope.root(try arg.toJSValue(in: self)))
+                }
+                let jsArgs = argRoots.map { scope.get($0) }
+                let ret = try call(scope.get(fnRoot), thisVal: .undefined, args: jsArgs)
+                return try R.fromJSValue(ret, in: self)
+            }
+        }
+    }
+
+    /// Runs `body` transactionally against a `VMCheckpoint`, rolling the VM back automatically if
+    /// `body` throws (including JS exceptions, `VMError.outOfFuel`, or `VMError.outOfMemory`).
+    func withTransaction<R>(
+        drainMicrotasks: Bool = true,
+        _ body: (JSVM) throws -> R
+    ) throws -> R {
+        let cp = try checkpoint(drainMicrotasks: drainMicrotasks)
+        do {
+            return try body(self)
+        } catch {
+            try rollback(to: cp)
+            throw error
+        }
+    }
+
     /// Convenience helper: compile JS or TypeScript -> bytecode -> C11 native AOT, load, register, and execute.
     /// Returns both the result and the loaded AOT library (keep alive while calling exported JS functions).
     @discardableResult

@@ -24,6 +24,15 @@ final class JSMapBacking {
         self.table = JSCollTables.make(isSet: false)
     }
 
+    init(ownerPtr: HeapPtr32, table: UnsafeMutablePointer<ChCollTable>) {
+        self.ownerPtr = ownerPtr
+        self.table = table
+    }
+
+    func clone() -> JSMapBacking {
+        JSMapBacking(ownerPtr: ownerPtr, table: JSCollTables.clone(table))
+    }
+
     deinit { JSCollTables.destroy(table) }
 
     @inline(__always) var entries: JSCollEntries<JSMapEntry> { JSCollEntries(table: table) }
@@ -47,6 +56,15 @@ final class JSSetBacking {
     init(ownerPtr: HeapPtr32) {
         self.ownerPtr = ownerPtr
         self.table = JSCollTables.make(isSet: true)
+    }
+
+    init(ownerPtr: HeapPtr32, table: UnsafeMutablePointer<ChCollTable>) {
+        self.ownerPtr = ownerPtr
+        self.table = table
+    }
+
+    func clone() -> JSSetBacking {
+        JSSetBacking(ownerPtr: ownerPtr, table: JSCollTables.clone(table))
     }
 
     deinit { JSCollTables.destroy(table) }

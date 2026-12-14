@@ -29,7 +29,12 @@
 #  include <time.h>
 #  include <unistd.h>
 #  if defined(__APPLE__)
+#    include <TargetConditionals.h>
 #    include <mach-o/dyld.h>
+#    if !TARGET_OS_IPHONE
+#      include <mach/mach.h>
+#      include <mach/mach_vm.h>
+#    endif
 #  elif defined(__linux__)
 #    include <sys/random.h>
 #  endif
@@ -115,6 +120,129 @@ void ch_vm_free(void *ptr, size_t size) {
     VirtualFree(ptr, 0, MEM_RELEASE);
 #else
     (void)munmap(ptr, size);
+#endif
+}
+
+int ch_vm_remap_cow(void *dstAddr, const void *srcAddr, size_t size) {
+    if (size == 0) return 1;
+    if (!dstAddr || !srcAddr) return 0;
+    if (dstAddr == srcAddr) return 1;
+#if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && !TARGET_OS_IPHONE
+    size_t ps = ch_page_size();
+    if (ps > 0 && size >= 262144u &&
+        (((uintptr_t)dstAddr & (ps - 1u)) == 0) &&
+        (((uintptr_t)srcAddr & (ps - 1u)) == 0)) {
+        size_t aligned = size & ~(ps - 1u);
+        mach_vm_address_t dstVm = (mach_vm_address_t)(uintptr_t)dstAddr;
+        vm_prot_t curProt = VM_PROT_NONE;
+        vm_prot_t maxProt = VM_PROT_NONE;
+        kern_return_t kr = mach_vm_remap(
+            mach_task_self(),
+            &dstVm,
+            (mach_vm_size_t)aligned,
+            0,
+            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            mach_task_self(),
+            (mach_vm_address_t)(uintptr_t)srcAddr,
+            TRUE,
+            &curProt,
+            &maxProt,
+            VM_INHERIT_DEFAULT);
+        if (kr == KERN_SUCCESS) {
+            if (size > aligned) {
+                memcpy((uint8_t *)dstAddr + aligned, (const uint8_t *)srcAddr + aligned, size - aligned);
+            }
+            return 1;
+        }
+    }
+#endif
+    memcpy(dstAddr, srcAddr, size);
+    return 1;
+}
+
+int ch_mmap_file_cow_into(
+    const char *path,
+    uint64_t fileOffset,
+    void *targetAddr,
+    size_t size,
+    char *errBuf,
+    size_t errBufCap
+) {
+    if (size == 0) return 1;
+    if (!path || !targetAddr) {
+        ch_write_err(errBuf, errBufCap, "null argument");
+        return 0;
+    }
+#if defined(_WIN32)
+    wchar_t *wpath = ch_utf8_to_wide(path);
+    if (!wpath) {
+        ch_write_err(errBuf, errBufCap, "invalid UTF-8 path");
+        return 0;
+    }
+    HANDLE hFile = CreateFileW(
+        wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        ch_write_win_err(errBuf, errBufCap, "CreateFileW failed", GetLastError());
+        return 0;
+    }
+    LARGE_INTEGER li;
+    li.QuadPart = (LONGLONG)fileOffset;
+    if (!SetFilePointerEx(hFile, li, NULL, FILE_BEGIN)) {
+        ch_write_win_err(errBuf, errBufCap, "SetFilePointerEx failed", GetLastError());
+        CloseHandle(hFile);
+        return 0;
+    }
+    uint8_t *dst = (uint8_t *)targetAddr;
+    size_t remaining = size;
+    while (remaining > 0) {
+        DWORD chunk = remaining > 0x40000000u ? 0x40000000u : (DWORD)remaining;
+        DWORD got = 0;
+        if (!ReadFile(hFile, dst, chunk, &got, NULL) || got == 0) {
+            ch_write_win_err(errBuf, errBufCap, "ReadFile failed", GetLastError());
+            CloseHandle(hFile);
+            return 0;
+        }
+        dst += got;
+        remaining -= got;
+    }
+    CloseHandle(hFile);
+    return 1;
+#else
+    size_t ps = ch_page_size();
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        ch_write_err(errBuf, errBufCap, strerror(errno));
+        return 0;
+    }
+    if (ps > 0 &&
+        ((fileOffset & (uint64_t)(ps - 1u)) == 0) &&
+        (((uintptr_t)targetAddr & (ps - 1u)) == 0)) {
+        void *mapped = mmap(targetAddr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)fileOffset);
+        if (mapped == targetAddr) {
+            close(fd);
+            return 1;
+        }
+    }
+    /* Portable fallback when file offset or target address is not host-page aligned. */
+    uint8_t *dst = (uint8_t *)targetAddr;
+    size_t remaining = size;
+    off_t curOff = (off_t)fileOffset;
+    while (remaining > 0) {
+        ssize_t got = pread(fd, dst, remaining, curOff);
+        if (got <= 0) {
+            if (got < 0 && errno == EINTR) continue;
+            ch_write_err(errBuf, errBufCap, got < 0 ? strerror(errno) : "unexpected EOF");
+            close(fd);
+            return 0;
+        }
+        dst += (size_t)got;
+        remaining -= (size_t)got;
+        curOff += (off_t)got;
+    }
+    close(fd);
+    return 1;
 #endif
 }
 

@@ -13,6 +13,7 @@ Chamois uses a stop-the-world generational copying garbage collector (`Sources/C
 - Fresh objects bump-allocate in a contiguous nursery (`nurseryPtr` -> `nurseryLimit`).
 - Minor GC (`ch_gc_scavenge_minor`) evacuates live nursery cells into old gen and updates all roots and remembered old-to-nursery edges.
 - Major GC (`ch_gc_scavenge_major`) evacuates all live nursery and old from-space cells into old to-space, then flips semi-spaces.
+- Both old-gen semi-space bases (`oldFromStart` and `oldToStart`) are OS page-aligned so `VMCheckpoint` (`checkpoint()` / `rollback(to:)` / `fork()`) can remap compacted old-gen pages via OS Copy-on-Write (`ch_vm_remap_cow`) with zero pointer swizzling. On snapshot restore or fork, `HeapCage` rebinds `ChArrayBufferCell.data` for all live inline and external `ArrayBuffer` cells in `O(#ArrayBuffers)`.
 
 **Core invariant:** Any allocation (`heap.alloc`, `allocString`, `allocObjectCell`, `packSmallValue`, or any C slow-path callback) can trigger minor or major GC and relocate every cell in the nursery or old from-space. Never hold a raw `HeapPtr32` or raw pointer into the cage across an allocation without re-deriving it from a rooted `JSValue`.
 

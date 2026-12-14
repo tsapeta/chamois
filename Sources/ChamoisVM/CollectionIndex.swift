@@ -27,6 +27,31 @@ enum JSCollTables {
         t.deallocate()
     }
 
+    static func clone(_ src: UnsafeMutablePointer<ChCollTable>) -> UnsafeMutablePointer<ChCollTable> {
+        let dst = make(isSet: src.pointee.isSet != 0)
+        let count = Int(src.pointee.count)
+        if count > 0, let srcEntries = src.pointee.entries {
+            reserve(dst, count)
+            memcpy(dst.pointee.entries!, srcEntries, count * MemoryLayout<ChCollEntry>.stride)
+        }
+        let slotCount = Int(src.pointee.slotCount)
+        if slotCount > 0, let srcSlots = src.pointee.slots {
+            resetSlots(dst, count: slotCount)
+            memcpy(dst.pointee.slots!, srcSlots, slotCount * MemoryLayout<UInt32>.stride)
+        }
+        dst.pointee.count = src.pointee.count
+        dst.pointee.used = src.pointee.used
+        dst.pointee.liveCount = src.pointee.liveCount
+        dst.pointee.addressKeys = src.pointee.addressKeys
+        dst.pointee.youngAddressKeys = 0
+        // Mark address-key hashes as needing refresh against the restored VM's gcEpoch.
+        dst.pointee.minorGCs = UInt32.max
+        dst.pointee.majorGCs = UInt32.max
+        dst.pointee.validEpoch = 0
+        dst.pointee.isSet = src.pointee.isSet
+        return dst
+    }
+
     /// Grows the entries storage to hold at least `n` entries.
     static func reserve(_ t: UnsafeMutablePointer<ChCollTable>, _ n: Int) {
         let cap = Int(t.pointee.cap)

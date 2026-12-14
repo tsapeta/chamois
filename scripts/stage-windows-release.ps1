@@ -25,10 +25,12 @@ if (-not $SkipBuild) {
     }
 
     Write-Host "==> Building release chamois..."
+    $env:CHAMOIS_FAST_BUILD = "1"
     swift build -c release --product chamois -Xswiftc -gnone
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
+$env:CHAMOIS_FAST_BUILD = "1"
 $binDir = (swift build -c release --product chamois -Xswiftc -gnone --show-bin-path).Trim()
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

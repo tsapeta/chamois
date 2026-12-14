@@ -153,6 +153,7 @@ jobs:
         env:
           VERSION: ${{ needs.resolve-version.outputs.version }}
           ARCH: ${{ matrix.arch }}
+          CHAMOIS_FAST_BUILD: '1'
         run: |
           swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections
           bin_dir="$(swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections --show-bin-path)"

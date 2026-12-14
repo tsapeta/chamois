@@ -18,6 +18,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+// @ref LLP 0001#ieee-754-determinism -- Disable FMA contraction via ISO C pragma so downstream SwiftPM tags need no unsafeFlags
+#if !defined(__swift__)
+#if defined(__clang__) || defined(__GNUC__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+#endif
 #if !defined(__swift__) && (defined(__aarch64__) || defined(_M_ARM64))
 #include <arm_neon.h>
 #endif

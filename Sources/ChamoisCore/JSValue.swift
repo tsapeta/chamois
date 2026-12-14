@@ -155,6 +155,30 @@ public struct JSValue: Equatable, Hashable, Sendable, BitwiseCopyable {
     }
 }
 
+extension JSValue: CustomStringConvertible {
+    public var description: String {
+        if let d = asNumber {
+            if d.isNaN { return "NaN" }
+            if d.isInfinite { return d.sign == .minus ? "-Infinity" : "Infinity" }
+            if d == 0 { return d.sign == .minus ? "-0" : "0" }
+            if d.rounded(.towardZero) == d && d >= -9_007_199_254_740_991 && d <= 9_007_199_254_740_991 {
+                return String(Int64(d))
+            }
+            return String(d)
+        }
+        if isUndefined { return "undefined" }
+        if isNull { return "null" }
+        if let b = asBool { return b ? "true" : "false" }
+        if isEmpty { return "<empty>" }
+        if let cap = asHostCap { return "<hostCap:\(cap.raw)>" }
+        if isString, let p = asPtr { return "<string@\(p.raw)>" }
+        if isClosure, let p = asPtr { return "<function@\(p.raw)>" }
+        if isObject, let p = asPtr { return "<object@\(p.raw)>" }
+        if isCell, let p = asPtr { return "<cell@\(p.raw)>" }
+        return "JSValue(raw: \(raw))"
+    }
+}
+
 /// 32-bit compressed heap slot value (layout locked to `DispatchABI.h`).
 public struct SmallValue: Equatable, Hashable, Sendable, BitwiseCopyable {
     public var raw: UInt32
