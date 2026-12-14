@@ -598,7 +598,12 @@ final class REPLEditor {
         return 80
         #else
         var ws = winsize()
-        if ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 {
+        #if canImport(Musl)
+        let req = Int32(TIOCGWINSZ)
+        #else
+        let req = UInt(TIOCGWINSZ)
+        #endif
+        if ioctl(STDOUT_FILENO, req, &ws) == 0 && ws.ws_col > 0 {
             return Int(ws.ws_col)
         }
         return 80
