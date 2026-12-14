@@ -11,6 +11,7 @@ let rnJsiPath = ProcessInfo.processInfo.environment["CHAMOIS_RN_JSI_PATH"]
 // native builtin call, and JSI call reads many `JSVM` / `HeapCage` class properties, and these
 // checks took 40% to 60% of the time of a builtin call such as `Math.floor` or `Array.prototype.push`.
 // Debug builds (and plain `swift test`) keep the checks, so tests still catch access conflicts.
+// @ref LLP 0000#release-only-unchecked-exclusivity -- Release skips dynamic exclusivity checks; Debug/tests keep them
 let runtimeSwiftSettings: [SwiftSetting] = [
     .unsafeFlags(["-enforce-exclusivity=unchecked"], .when(configuration: .release)),
 ]
@@ -31,6 +32,7 @@ var targets: [Target] = [
         name: "CChamoisABI",
         publicHeadersPath: "include",
         cSettings: [
+            // @ref LLP 0001#ieee-754-determinism -- Disable FMA contraction and fast-math for bit-identical IEEE-754
             .unsafeFlags(["-O3", "-ffp-contract=off", "-fno-fast-math"]),
             .define("_CRT_SECURE_NO_WARNINGS", .when(platforms: [.windows])),
             .define("NOMINMAX", .when(platforms: [.windows])),

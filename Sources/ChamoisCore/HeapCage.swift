@@ -1,3 +1,5 @@
+// @ref LLP 0002#moving-gc-model -- Contiguous 32-bit offset cage; every allocation may relocate cells
+// @ref LLP 0002#host-finalization-and-verification -- HostStringArena copy-on-promotion and deterministic ARC sweep
 import CChamoisABI
 import Foundation
 

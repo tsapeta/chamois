@@ -5,6 +5,7 @@ import Foundation
 /// Speculative direct C `static double` emitter for pure/self-recursive numeric functions
 /// (such as `fib(n)`), eliminating `ChCallFrame` setup, register spilling, and global PIC lookup
 /// inside recursion while preserving 100% JS semantics via entry guards.
+// @ref LLP 0004#fast-leaf-and-typed-aot -- Speculative inline leaves must guard inputs/nursery and spill past CH_AOT_MAX_DEPTH
 struct NumericLeafSpec {
     let fnId: Int
     let numParams: Int

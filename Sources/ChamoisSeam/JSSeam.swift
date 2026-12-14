@@ -22,6 +22,7 @@ public enum SeamError: Error, CustomStringConvertible {
 /// Stack-only, non-copyable read view over a stopped `JSVM` heap cage.
 /// Because Chamois's GC is stop-the-world, no allocation or object movement can occur
 /// while reading zero-copy slices directly out of the cage inside `vm.withReadView { ... }`.
+// @ref LLP 0005#noncopyable-zero-copy-seam -- Preserve ~Copyable lifetimes and macOS 26 Span gating; no JSON on fast paths
 public struct JSReadView: ~Copyable {
     public unowned(unsafe) let vm: JSVM
 

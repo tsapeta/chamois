@@ -9,6 +9,8 @@
  *   3. Generated GNU C11 native AOT modules (ChamoisAOT)
  */
 
+// @ref LLP 0001#single-source-of-truth -- Shared binary ABI across Swift, C interpreter, GC, JSON, RegExp, and AOT
+// @ref LLP 0001#nan-boxing-and-smallvalue -- 64-bit NaN-boxed JSValue and 32-bit SmallValue layouts
 #ifndef CHAMOIS_DISPATCH_ABI_H
 #define CHAMOIS_DISPATCH_ABI_H
 
@@ -66,6 +68,7 @@ extern "C" {
 #define CH_AOT_INLINE static inline
 #endif
 
+// @ref LLP 0001#platform-abi -- Export AOT module descriptors for Windows DLLs and POSIX shared libraries
 #if defined(_WIN32)
 #  if defined(CH_AOT_STATIC_OBJECT)
 #    define CH_AOT_EXPORT
@@ -2105,6 +2108,7 @@ static inline int ch_sv_is_nursery_ptr(uint32_t nurseryEnd, uint32_t sv) {
     return (uint32_t)(sv - 8u) < (uint32_t)(nurseryEnd - 8u) && ch_sv_is_ptr(sv);
 }
 
+// @ref LLP 0002#write-barriers-and-array-expandos -- Record old-to-nursery pointer stores for minor GC
 static inline __attribute__((always_inline)) void ch_check_write_barrier(ChVmState *vm, uint32_t objOff, uint32_t sv) {
     uint32_t nurseryEnd = vm->nurseryEnd;
     if (__builtin_expect(objOff < nurseryEnd, 1)) return;

@@ -4,32 +4,45 @@ Guidance for coding agents working in the **Chamois** repository.
 
 ## Overview
 
-Chamois is a zero-JIT, Swift-native JavaScript engine (Swift 6.0, macOS 14+ / iOS 17+) with ahead-of-time (AOT) bytecode, a handwritten C `preserve_none` tail-call / computed-goto interpreter, selective GNU C11 native AOT compilation, and a zero-copy Swift <-> JS seam.
+Chamois is a zero-JIT, cross-platform Swift 6 JavaScript and TypeScript engine (macOS 14+, iOS 17+, Linux `x64`/`arm64`, Windows `x64`/`arm64`) with ahead-of-time (AOT) bytecode, a handwritten C `preserve_none` tail-call / computed-goto interpreter, selective GNU C11 native AOT compilation, and a zero-copy Swift <-> JS seam.
+
+## Linked Literate Programming (`llp/`)
+
+Chamois tracks enduring design invariants and architectural decisions in numbered markdown documents under `llp/`:
+- **`llp/foundation/`**: Symlinks to active kernel documents (`LLP 0000` through `LLP 0005`) covering architecture, ABI/IEEE-754, moving GC/rooting, shapes/PICs, AOT soundness/bailouts, and the Swift 6 seam/concurrency model.
+- **`llp/current/`**: Symlinks to active in-progress specs or plans (remove the link when work completes).
+- **`@ref` annotations**: Source files carry one-line pointers (`// @ref LLP NNNN#section -- short gloss`) strictly where an agent might otherwise simplify away a load-bearing invariant. Before editing a subsystem, read its governing LLP section via `llp/foundation/` or the `@ref`s in the files you touch.
+- **Co-evolution and validation**: Update the governing LLP in the same commit when changing a documented decision, prefer extending an existing LLP over creating a new one, and run `./scripts/ref-check` (also enforced in CI) to verify metadata, overlays, and anchors.
 
 ## Repository Layout
 
+- `llp/`: Numbered LLP design documents (`NNNN-slug.type.md`), `foundation/` kernel overlay, and `current/` working overlay; validated by `scripts/ref-check`.
 - `Sources/CChamoisABI/` (compiled with `-O3 -ffp-contract=off -fno-fast-math`):
   - `include/DispatchABI.h`: Single source of truth for the binary ABI shared verbatim across Swift, the C interpreter, and generated C11 AOT modules (`JSValue` NaN-boxing, 32-bit `SmallValue`, 8-byte-aligned cage cell layouts, `ChPic4`, `ChByValEntry`, `ChVmState`, `ChSlowOps`, inline fast paths).
-  - `Dispatch.c` + `DispatchTail.h`: 32-byte-aligned `preserve_none` + `musttail` tail-call bytecode interpreter on Clang arm64/x86_64 with computed-goto fallback (`-DCH_HAVE_TAIL_DISPATCH=0`) and superinstruction fusion (`chamois_dispatch_run`, `chamois_interp_fuse`).
+  - `include/ChamoisPlatform.h` + `Platform.c`: Pure C11 cross-platform OS and crypto layer (VM alloc, read-only file mapping, thread stack bounds, large-stack worker threads, monotonic clock, CSPRNG, SHA-1/256/384/512, `dlopen`/`LoadLibraryW`, `ch_memmem`, TCP sockets).
+  - `Sync.c` + `AotHelpers.c`: Allocation-free re-entrant locks (`os_unfair_lock` / `pthread_mutex_t` / `SRWLOCK`), shared AOT helpers, and process-wide static AOT registry.
+  - `Dispatch.c` + `DispatchTail.h`: 32-byte-aligned `preserve_none` + `musttail` tail-call bytecode interpreter on Apple/Linux arm64/x86_64 with computed-goto fallback (`-DCH_HAVE_TAIL_DISPATCH=0`, default on Windows) and superinstruction fusion (`chamois_dispatch_run`, `chamois_interp_fuse`).
   - `GC.c`: Native C11 generational copying GC (`ch_gc_scavenge_minor`, `ch_gc_scavenge_major`, root scanning, Cheney loop, weak-set/expando updates).
   - `JSON.c`: Native C11 `JSON.parse` and `JSON.stringify` (ARM64 NEON string scanning/escaping, depth-separated next-key predictor, shape transition cache, pre-quoted key cache, 2-digit integer formatter).
   - `RegExp.c`: Native C backtracking/DFA RegExp engine (DFA leftmost-start accelerator, ARM64 NEON 2-byte literal search and `vqtbl1q_u8` 128-bit ASCII char-class scanning).
 - `Sources/ChamoisCore/`:
   - `JSValue.swift`: 64-bit NaN-boxed `JSValue`, 32-bit `SmallValue`, `HeapPtr32`, `fnv1a32`.
   - `HeapCage.swift`: Contiguous 32-bit offset heap cage with stop-the-world generational copying GC (bump-allocated nursery, semi-space old gen, write barriers, `HostStringArena` copy-on-promotion, deterministic finalization for `HostObject` and `ArrayBuffer`).
-  - `Bytecode.swift`: Register bytecode module representation (`.chbc`) and verifier.
+  - `Bytecode.swift` + `BytecodeFile.swift`: Register bytecode module representation (`.chbc` v2), verifier, and zero-copy file-mapped loader.
+  - `PlatformLock.swift`: `ChamoisLock` and `ChamoisPlatform` Swift wrappers over `CChamoisABI`.
 - `Sources/ChamoisVM/`:
   - `JSVM.swift`: VM lifecycle, `syncFromC()` / `syncToC()`, GC root visitor (`visitRoots`), atom table, allocation helpers, AOT module registration.
   - `ShapeTable.swift`: Hidden-class shape tree and slot maps.
+  - `VMSafety.swift`, `EventLoop.swift`, `Timers.swift`, `WebGlobals.swift`: Opt-in thread safety (`LockedJSVM`), cross-VM value isolation, Swift `async`/`await` <-> JS `Promise` event loop, timers, and opt-in Web/WinterCG globals.
   - `SlowPaths.swift`: C-to-Swift slow-path callbacks (`ChSlowOps`).
   - `Builtins.swift`: Built-in JS globals (`Math`, `console`, `Array`, `ArrayBuffer`, `Uint8Array`, `Int32Array`, `Float64Array`, `String.prototype`, `Object`).
-  - `BuiltinsIntl.swift`: Zero-bloat ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`) backed by public Apple `Foundation` APIs.
+  - `BuiltinsIntl.swift`: Zero-bloat ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`) backed by public Apple `Foundation` APIs on Apple platforms and portable Swift/Foundation fallbacks on Linux and Windows.
   - `Profiler.swift`: Sampling CPU profiler (V8 `.cpuprofile` JSON, PGO selective AOT `buildPGOCompileMask`) and live debugger call-frame hooks.
   - `JSONBuiltin.swift`: Swift host bridge for `JSON.c`, plus optional `reviver` and `replacer` support.
 - `Sources/ChamoisCLI/`:
-  - `main.swift`: User-facing `chamois` CLI runner, REPL, bytecode compiler, profiler flags (`--profile`, `--profile-out`), and CDP inspector flags (`--inspect`, `--inspect-brk`).
-  - `StandaloneBuilder.swift`: `chamois build` standalone arm64 Mach-O executable bundler (`__CHAMOIS,__bundle` segment injector, single script, multi-file ESM, and embedded `--aot` dylibs).
-  - `CDPInspector.swift`: Zero-dependency POSIX + `CryptoKit` HTTP/WebSocket Chrome DevTools Protocol server (`Runtime`, `Debugger`, `Profiler`, `HeapProfiler`).
+  - `main.swift`: User-facing `chamois` CLI runner, REPL, bytecode compiler, static AOT compiler (`compile-aot`), profiler flags (`--profile`, `--profile-out`), and CDP inspector flags (`--inspect`, `--inspect-brk`).
+  - `StandaloneBuilder.swift`: `chamois build` standalone native executable bundler (Mach-O `__CHAMOIS,__bundle` on macOS, ELF/PE `CHMBTAIL` overlay on Linux and Windows, single script, multi-file ESM, and embedded `--aot` libraries).
+  - `CDPInspector.swift`: Zero-dependency portable TCP socket + pure-C SHA-1 HTTP/WebSocket Chrome DevTools Protocol server (`Runtime`, `Debugger`, `Profiler`, `HeapProfiler`).
 - `Sources/ChamoisSeam/`:
   - `JSSeam.swift`: Swift 6 `~Copyable` zero-copy types (`JSReadView` with `@available(macOS 26, iOS 26, *)` `Span` views, `RootScope`, `DetachedBufferScope`), pre-shaped `JSRecord`, `@dynamicMemberLookup`/`@dynamicCallable` `JSHandle`.
   - `JSClass.swift`: Unified Swift class -> JS prototype chain, `instanceof`, JS `extends`, KeyPath and direct `@convention(c)` fast C-ABI properties (`CH_PIC_FAST_ACCESSOR`), weak identity map, lazy expandos.
@@ -43,7 +56,7 @@ Chamois is a zero-JIT, Swift-native JavaScript engine (Swift 6.0, macOS 14+ / iO
   - `LoopOpt.swift`: Counted-loop detection, `int64_t` specialization, chunked NEON `Uint8Array` summation, hoisted leaf-call loops.
   - `FastLeaf.swift`: Speculative `always_inline` value, terminal-`SET_PROP` mutating, and constructor leaf analysis (with nursery watermark rollback) and deduplicated SMI `FusedPropLeaf` dispatch.
   - `UnboxedNum.swift` / `TypedArrayLoopOpt.swift`: TypeScript Level 2 unboxed `: number` multi-function helpers and SIMD-friendly `TypedArray` compute loops.
-  - `ClangAOTDriver.swift`: Invokes Clang to compile emitted C11 to a `.dylib` and loads `ChAotModule` (supports `ubsan: true` in tests).
+  - `ClangAOTDriver.swift`: Invokes Clang to compile emitted C11 to `.dylib`/`.so`/`.dll` or static `.o`/`.a` archives and loads `ChAotModule` (supports `ubsan: true` in tests).
 - `Sources/Chamois/Chamois.swift`: Umbrella re-export module.
 - `Sources/ChamoisBench/`:
   - `main.swift`: Core kernel and Swift seam microbenchmarks (`--ibex3`, `--app-seam`, `--json`).
@@ -60,6 +73,9 @@ Chamois is a zero-JIT, Swift-native JavaScript engine (Swift 6.0, macOS 14+ / iO
 # Build (debug / release)
 swift build
 swift build -c release
+
+# Validate LLP design docs, overlays, and @ref pointers
+./scripts/ref-check
 
 # Run the full test suite (includes Clang UBSan and gcStress = true)
 swift test
@@ -86,11 +102,13 @@ swift run -c release chamois-bench --ibex3 --dump j1-1shape
 
 ## Critical Invariants (Do Not Break)
 
-### 1. Single ABI Source of Truth (`DispatchABI.h`)
+Detailed contracts live in `llp/foundation/` (`LLP 0001` through `LLP 0005`).
+
+### 1. Single ABI Source of Truth (`DispatchABI.h`, `LLP 0001`)
 - Every struct layout, tag constant, cell kind, flag bit, and `ChVmState` field is defined once in `Sources/CChamoisABI/include/DispatchABI.h`.
 - `ChamoisAOT` emits `#include "DispatchABI.h"` directly from `Sources/CChamoisABI/include`. After editing `ChVmState` or any cell struct, always rebuild both `CChamoisABI` and `ChamoisTests` so Swift, `Dispatch.c`, `JSON.c`, and AOT modules stay layout-identical.
 
-### 2. Moving Copying GC & Rooting Discipline
+### 2. Moving Copying GC & Rooting Discipline (`LLP 0002`)
 - Chamois uses a stop-the-world generational copying GC (`GC.c` + `HeapCage.swift`). Any allocation (`heap.alloc`, `allocString`, `allocObjectCell`, `packSmallValue`, C slow-path callbacks) can trigger minor or major GC and **relocate every cell in the nursery or old from-space**.
 - `CH_CELL_ARRAY` cells (`ChSmallValueArrayCell` / `ChDoubleArrayCell`) store an optional inline expando `ChObjectCell` offset in their `pad` field (offset 12), which is traced directly by `GC.c`; always initialize `pad = 0` on fresh array cells and call `ch_check_write_barrier` when attaching a nursery expando to an old-gen array.
 - **In Swift (`JSVM`, `Builtins`, `JSSeam`, `JSONBuiltin`):**
@@ -102,19 +120,19 @@ swift run -c release chamois-bench --ibex3 --dump j1-1shape
   - Call `ch_check_write_barrier(vm, containerOff, sv)` whenever storing a heap pointer `SmallValue` into an object or `SmallValueArrayCell` that may reside in old gen.
 - **Verification:** Always verify GC-sensitive changes with `heap.gcStress = true` (triggers minor GC on every allocation).
 
-### Shapes and Inline Slots
+### Shapes and Inline Slots (`LLP 0003`)
 - Own-property PICs compare only the shape, then read slot `i` inline (`i < header.aux`) or from the overflow array. So every object with one shape must keep the same slots inline, even when objects have different inline capacities (`{}` has 4, `new F()` has 8, `JSON.parse` has one per key).
 - `ShapeTable.transitionAdd(from:atomId:inlineCap:)` keeps this true: pass the object's `header.aux`, or `ShapeTable.allInline` when every object with the new shape keeps all its slots inline. Code that gives an object an existing shape directly (Object.assign, JSON.parse templates, pre-built shapes) must keep the same rule.
 - Shapes whose identity marks an internal kind (Date, Promise, collections, iterators, `arguments`, host classes) use `unique: true`, so that script code cannot build a plain object with that shape.
 
-### 3. Strict-Aliasing & Floating-Point Determinism in C11
+### 3. Strict-Aliasing & Floating-Point Determinism in C11 (`LLP 0001`, `LLP 0004`)
 - All C code (`Dispatch.c`, `JSON.c`, and `AOTEmitter.swift` output) must be **Clang UBSan-clean**:
   - Use `memcpy` for NaN-box bit casts and unaligned or cross-type cage accesses (never type-pun via pointer casts).
   - Avoid signed integer overflow UB (cast to `uint32_t` / `uint64_t` for wrapping arithmetic or check ranges explicitly).
   - Keep `-ffp-contract=off -fno-fast-math` so JavaScript IEEE-754 semantics (`-0.0`, `NaN`, canonical NaN boxing) match the interpreter bit-for-bit.
 - Never add speculative AOT fast paths without a sound guard and fallback to the general path, and verify parity against the interpreter with `evaluateAOT(..., ubsan: true)`.
 
-### 4. Swift 6 Concurrency & Zero-Copy Seam Rules
+### 4. Swift 6 Concurrency & Zero-Copy Seam Rules (`LLP 0005`)
 - Preserve `~Copyable` and `borrowing` / `consuming` annotations on `JSReadView`, `RootScope`, `DetachedBufferScope`, and `JSRecord` writers so zero-copy cage views cannot escape a stopped VM.
 - Keep `Span<Double>` / `Span<UInt8>` helpers gated with `@available(macOS 26, iOS 26, *)` so the package continues building on macOS 14+ / iOS 17+.
 - Never introduce JSON serialization on the `JSSeam` / `JSRecord` / `JSClass` fast paths.

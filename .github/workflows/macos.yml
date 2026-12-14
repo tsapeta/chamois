@@ -32,6 +32,9 @@ jobs:
           git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch --depth 1 origin "${GITHUB_REF}"
           git checkout --detach FETCH_HEAD
 
+      - name: Validate LLP refs
+        run: python3 scripts/ref-check --verbose
+
       - name: Swift version
         run: |
           swift --version

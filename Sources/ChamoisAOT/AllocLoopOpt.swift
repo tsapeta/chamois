@@ -22,6 +22,7 @@ import Foundation
 ///    failure, rolls back iteration `i` cleanly and falls through to the general loop body,
 ///    which runs GC / warms PICs for 1 iteration and jumps back to `L_pc_<loopTop>` to
 ///    re-enter the fast loop.
+// @ref LLP 0004#alloc-and-array-loop-bailouts -- Roll back uncommitted nursery watermark and materialize scalars on bailout
 enum AllocLoopOpt {
     struct HoistedGlobal {
         let atomId: UInt32

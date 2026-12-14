@@ -3,6 +3,7 @@ import ChamoisCore
 import Foundation
 
 /// Source of a loop-invariant array or scalar hoisted into the preheader of a versioned JS array loop.
+// @ref LLP 0004#alloc-and-array-loop-bailouts -- Guard array kind/length/picEpoch and bail out cleanly at exact index
 enum ArrayLoopSource: Hashable {
     case reg(Int)
     case upval(Int)

@@ -357,6 +357,7 @@ static uint32_t g_static_aot_len = 0;
 static uint32_t g_static_aot_cap = 0;
 static _Atomic uint32_t g_static_aot_count = 0;
 
+// @ref LLP 0004#static-aot-and-pgo -- Process-wide static AOT registry matched by bytecode contentHash
 void chamois_register_static_aot_module(const ChAotModule *mod) {
     if (!mod) return;
     CH_STATIC_AOT_LOCK();

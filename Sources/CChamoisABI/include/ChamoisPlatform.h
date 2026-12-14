@@ -7,6 +7,7 @@
  * dynamic library loading, executable path discovery, and TCP sockets.
  */
 
+// @ref LLP 0001#platform-abi -- Pure C11 OS/crypto header with zero platform headers leaked into Swift
 #ifndef CHAMOIS_PLATFORM_H
 #define CHAMOIS_PLATFORM_H
 

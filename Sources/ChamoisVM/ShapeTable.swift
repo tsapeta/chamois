@@ -762,6 +762,8 @@ public final class ShapeTable {
     ///   - unique: Make a new shape that no other edge leads to. Internal objects whose shape
     ///     identifies their kind (Date, Promise, collections, iterators, `arguments`) use this, so
     ///     that a script can not make a plain object with the same shape.
+    // @ref LLP 0003#inline-slot-invariance -- Pass object header.aux or ShapeTable.allInline so shapes never split inline/overflow slots
+    // @ref LLP 0003#unique-internal-shapes -- Internal kinds use unique: true so script objects cannot alias them
     public func transitionAdd(
         from shapeId: UInt32,
         atomId: UInt32,

@@ -5,6 +5,8 @@
  * Strict-aliasing clean (uses memcpy for all cross-type cage reads/writes).
  */
 
+// @ref LLP 0002#moving-gc-model -- Stop-the-world generational copying GC (Cheney scan and evacuation)
+// @ref LLP 0001#strict-aliasing-and-ubsan -- All cage memory accesses use memcpy to stay UBSan-clean
 #include "DispatchABI.h"
 #include <string.h>
 

@@ -8,6 +8,7 @@ import Foundation
 /// All three values are pinned as `HostRoot`s until settled or released via `release(in:)`.
 /// Use `JSAsyncPromiseHandle` (via `JSEventLoop.makeAsyncPromise(on:)`) when settling a
 /// Promise from a background thread or Swift concurrency `Task`.
+// @ref LLP 0005#async-promise-bridge -- Bridges Swift async/await to JS Promise without blocking Swift cooperative threads
 public struct JSPromiseCapability {
     public let promiseRoot: HostRoot
     public let resolveRoot: HostRoot

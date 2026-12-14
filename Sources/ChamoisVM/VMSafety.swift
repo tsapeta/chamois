@@ -7,6 +7,7 @@ import Foundation
 /// Independent `JSVM` instances share no mutable global state and already execute safely in parallel
 /// on separate threads. This option controls synchronization when a single `JSVM` instance may be
 /// touched from more than one thread.
+// @ref LLP 0005#no-actor-for-jsvm -- JSVM stays non-Sendable with opt-in thread safety instead of a Swift actor
 public enum VMThreadSafetyMode: UInt8, Sendable, Equatable {
     /// Zero synchronization overhead (default). Caller ensures single-threaded or externally serialized access.
     case unchecked = 0
@@ -116,6 +117,7 @@ public struct VMLockToken: ~Copyable {
 ///
 /// A plain `JSVM` is intentionally non-`Sendable` so Swift 6 catches accidental cross-thread capture
 /// of `.unchecked` VMs at compile time. Wrap a `.locked` VM in `LockedJSVM` to share it across threads.
+// @ref LLP 0005#cross-vm-isolation -- Sendable wrapper enforcing re-entrant lock and vmId isolation
 public struct LockedJSVM: @unchecked Sendable {
     private let vm: JSVM
 

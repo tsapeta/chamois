@@ -258,6 +258,7 @@ public enum ClangAOTDriver {
         #if !os(Windows)
         args.append("-fPIC")
         #endif
+        // @ref LLP 0001#strict-aliasing-and-ubsan -- Linux/Windows AOT DLLs use trap-on-UB (host lacks __ubsan_handle_*)
         if ubsan {
             #if os(macOS)
             args.insert(contentsOf: ["-fsanitize=undefined", "-fno-sanitize-recover=all", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
@@ -480,6 +481,7 @@ public enum ClangAOTDriver {
 
     /// Emit a standalone C11 file, optional companion `.h` header, and static `.o` object file
     /// (for zero-dlopen iOS / macOS / Xcode static AOT linking).
+    // @ref LLP 0004#static-aot-and-pgo -- Emit static .o/.a archives with CH_AOT_STATIC_OBJECT and auto-registration
     @discardableResult
     public static func emitStaticObject(
         _ module: BytecodeModule,
