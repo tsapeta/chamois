@@ -729,6 +729,29 @@ void ch_exit_process(int32_t code) {
     exit((int)code);
 }
 
+const void *ch_memmem(const void *haystack, size_t haystackLen, const void *needle, size_t needleLen) {
+    if (needleLen == 0) return haystack;
+    if (!haystack || !needle || needleLen > haystackLen) return NULL;
+#if defined(__APPLE__) || defined(__linux__)
+    return memmem(haystack, haystackLen, needle, needleLen);
+#else
+    const uint8_t *h = (const uint8_t *)haystack;
+    const uint8_t *n = (const uint8_t *)needle;
+    uint8_t first = n[0];
+    size_t maxStart = haystackLen - needleLen;
+    size_t pos = 0;
+    while (pos <= maxStart) {
+        const uint8_t *p = (const uint8_t *)memchr(h + pos, (int)first, maxStart - pos + 1);
+        if (!p) return NULL;
+        if (needleLen == 1 || memcmp(p + 1, n + 1, needleLen - 1) == 0) {
+            return p;
+        }
+        pos = (size_t)(p - h) + 1;
+    }
+    return NULL;
+#endif
+}
+
 /* -------------------------------------------------------------------------
  * Portable IPv4 TCP Sockets
  * ------------------------------------------------------------------------- */

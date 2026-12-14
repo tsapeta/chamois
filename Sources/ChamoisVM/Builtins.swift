@@ -572,11 +572,11 @@ extension JSVM {
         // 3. Math namespace (full ES2024 constants & functions with spec descriptor attributes)
         let mathPtr = try allocObjectCell(inlineCap: 48, proto: objectProto, oldGen: true)
         let mathObj = JSValue.object(mathPtr)
-        try defineBuiltin(mathObj, name: "E", value: .number(M_E), attrs: .builtinConst)
-        try defineBuiltin(mathObj, name: "LN2", value: .number(M_LN2), attrs: .builtinConst)
-        try defineBuiltin(mathObj, name: "LN10", value: .number(M_LN10), attrs: .builtinConst)
-        try defineBuiltin(mathObj, name: "LOG2E", value: .number(M_LOG2E), attrs: .builtinConst)
-        try defineBuiltin(mathObj, name: "LOG10E", value: .number(M_LOG10E), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "E", value: .number(2.718281828459045), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "LN2", value: .number(0.6931471805599453), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "LN10", value: .number(2.302585092994046), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "LOG2E", value: .number(1.4426950408889634), attrs: .builtinConst)
+        try defineBuiltin(mathObj, name: "LOG10E", value: .number(0.4342944819032518), attrs: .builtinConst)
         try defineBuiltin(mathObj, name: "PI", value: .number(.pi), attrs: .builtinConst)
         try defineBuiltin(mathObj, name: "SQRT1_2", value: .number(0.5.squareRoot()), attrs: .builtinConst)
         try defineBuiltin(mathObj, name: "SQRT2", value: .number(2.0.squareRoot()), attrs: .builtinConst)
@@ -2294,7 +2294,7 @@ extension JSVM {
                         } else {
                             foundBytePos = nil
                         }
-                    } else if let hit = memmem(sBase, sLen, qBase, searchLen) {
+                    } else if let hit = ch_memmem(sBase, sLen, qBase, searchLen) {
                         foundBytePos = UnsafeRawPointer(hit) - UnsafeRawPointer(sBase)
                     } else {
                         foundBytePos = nil

@@ -57,6 +57,9 @@ __declspec(noreturn)
 #endif
 void ch_exit_process(int32_t code);
 
+/* Portable byte-needle search (uses libc memmem on POSIX and memchr+memcmp on Windows) */
+const void *ch_memmem(const void *haystack, size_t haystackLen, const void *needle, size_t needleLen);
+
 /* Portable IPv4 TCP socket primitives (for CDP inspector server & tests) */
 int64_t ch_sock_listen_tcp(const char *host, uint16_t port, uint16_t *outBoundPort, char *errBuf, size_t errBufCap);
 int64_t ch_sock_connect_tcp(const char *host, uint16_t port, char *errBuf, size_t errBufCap);
