@@ -21,12 +21,40 @@ permissions:
   id-token: write
 
 jobs:
-  build-macos:
-    name: Build & publish macOS (arm64)
-    runs-on: macos-26
-    timeout-minutes: 45
+  resolve-version:
+    name: Resolve release version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch --depth 1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="$(node -p "require('./npm/chamois/package.json').version")"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${VERSION}"
+
+  build-macos:
+    name: Build & publish macOS (arm64)
+    needs: resolve-version
+    runs-on: macos-26
+    timeout-minutes: 45
     steps:
       - name: Checkout
         env:
@@ -43,31 +71,18 @@ jobs:
         with:
           node-version: 24
 
-      - name: Resolve release version
-        id: version
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            VERSION="${{ inputs.version }}"
-          else
-            VERSION="$(node -p "require('./npm/chamois/package.json').version")"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Release version: ${VERSION}"
-
       - name: Build, stage, smoke-test, and archive
         run: |
           ./scripts/prepare-npm.sh \
-            --version "${{ steps.version.outputs.version }}" \
+            --version "${{ needs.resolve-version.outputs.version }}" \
             --smoke-test \
             --archive dist
 
       - name: Upload macOS archive
         uses: actions/upload-artifact@v4
         with:
-          name: chamois-v${{ steps.version.outputs.version }}-darwin-arm64
-          path: dist/chamois-v${{ steps.version.outputs.version }}-darwin-arm64.tar.gz
+          name: chamois-v${{ needs.resolve-version.outputs.version }}-darwin-arm64
+          path: dist/chamois-v${{ needs.resolve-version.outputs.version }}-darwin-arm64.tar.gz
           if-no-files-found: error
 
       - name: Publish to npm
@@ -89,7 +104,7 @@ jobs:
             npm config set "//registry.npmjs.org/:_authToken=${NPM_TOKEN}"
           fi
 
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.resolve-version.outputs.version }}"
           publish_if_missing() {
             local dir="$1"
             local name
@@ -107,18 +122,22 @@ jobs:
 
   build-linux:
     name: Build Linux (${{ matrix.arch }})
-    needs: build-macos
+    needs: resolve-version
     runs-on: ${{ matrix.runner }}
     container: swift:6.4.0-rhel-ubi9@sha256:802a003f1eacbca9c20664a8ba79621d13f4538c3d329e745b7f8d53c70604a3
     timeout-minutes: 45
+    env:
+      MAX_GLIBC_VERSION: '2.34'
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x64
             runner: ubuntu-24.04
+            elf_machine: 'X86-64'
           - arch: arm64
             runner: ubuntu-24.04-arm
+            elf_machine: 'AArch64'
     steps:
       - name: Checkout
         env:
@@ -132,32 +151,105 @@ jobs:
 
       - name: Build, strip, smoke-test, and archive
         env:
-          VERSION: ${{ needs.build-macos.outputs.version }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
           ARCH: ${{ matrix.arch }}
         run: |
-          swift build -c release --product chamois -Xswiftc -static-stdlib
-          swift build -c release --product chamoisc -Xswiftc -static-stdlib
-          bin_dir="$(swift build -c release --product chamois -Xswiftc -static-stdlib --show-bin-path)"
+          swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections
+          swift build -c release --product chamoisc -Xswiftc -static-stdlib -Xlinker --gc-sections
+          bin_dir="$(swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections --show-bin-path)"
           stage="dist/chamois-v${VERSION}-linux-${ARCH}"
           mkdir -p "$stage/bin" "$stage/include"
           cp "$bin_dir/chamois" "$stage/bin/chamois"
           cp "$bin_dir/chamoisc" "$stage/bin/chamoisc"
+          echo "Unstripped sizes:"
+          ls -lh "$stage/bin/chamois" "$stage/bin/chamoisc"
           strip "$stage/bin/chamois" "$stage/bin/chamoisc"
+          echo "Stripped sizes:"
+          ls -lh "$stage/bin/chamois" "$stage/bin/chamoisc"
           cp Sources/CChamoisABI/include/*.h "$stage/include/"
           cp LICENSE README.md "$stage/"
+
+          # Verify ELF arch, static Swift runtime, and glibc ceiling.
+          readelf -h "$stage/bin/chamois" | grep -q "${{ matrix.elf_machine }}"
+          needed="$(readelf --dynamic "$stage/bin/chamois" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p')"
+          echo "Needed libraries:" $needed
+          if echo "$needed" | grep -E 'libswift|libFoundation|libdispatch|libBlocksRuntime'; then
+            echo "Release binary still links Swift runtime dynamically"
+            exit 1
+          fi
+          glibc="$(objdump -T "$stage/bin/chamois" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
+          echo "Newest glibc symbol version: $glibc"
+          if [ -n "$glibc" ] && [ "$(printf '%s\n' "$glibc" "$MAX_GLIBC_VERSION" | sort -V | tail -n 1)" != "$MAX_GLIBC_VERSION" ]; then
+            echo "Release binary needs glibc $glibc > $MAX_GLIBC_VERSION"
+            exit 1
+          fi
+
+          # Smoke-test interpreter, AOT, and standalone ELF bundling.
           test "$("$stage/bin/chamois" -e 'console.log(2 + 2)')" = "4"
+          test "$("$stage/bin/chamois" -e 'function sum(n: number): number { let s = 0; for (let i = 0; i < n; i++) s += i; return s; } console.log(sum(100))' --ts --aot)" = "4950"
           tar -C dist -czf "dist/chamois-v${VERSION}-linux-${ARCH}.tar.gz" "chamois-v${VERSION}-linux-${ARCH}"
+          ls -lh "dist/chamois-v${VERSION}-linux-${ARCH}.tar.gz"
 
       - name: Upload Linux archive
         uses: actions/upload-artifact@v4
         with:
-          name: chamois-v${{ needs.build-macos.outputs.version }}-linux-${{ matrix.arch }}
-          path: dist/chamois-v${{ needs.build-macos.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
+          name: chamois-v${{ needs.resolve-version.outputs.version }}-linux-${{ matrix.arch }}
+          path: dist/chamois-v${{ needs.resolve-version.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
+
+  verify-linux:
+    name: Verify Linux archive on clean distros (${{ matrix.arch }})
+    needs: [resolve-version, build-linux]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Download Linux archive
+        uses: actions/download-artifact@v4
+        with:
+          name: chamois-v${{ needs.resolve-version.outputs.version }}-linux-${{ matrix.arch }}
+          path: dist
+
+      - name: Verify inside clean distro containers (no Swift toolchain)
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          tar -C dist -xzf "dist/chamois-v${VERSION}-linux-${ARCH}.tar.gz"
+          root="$PWD/dist/chamois-v${VERSION}-linux-${ARCH}"
+          for image in ubuntu:22.04 debian:12 amazonlinux:2023; do
+            echo "::group::$image"
+            docker run --rm -v "$root:/chamois:ro" "$image" sh -eu -c '
+              getconf GNU_LIBC_VERSION || true
+              ldd /chamois/bin/chamois || true
+              if ldd /chamois/bin/chamois 2>&1 | grep -q "libcurl.so.4 => not found"; then
+                echo "Note: minimal base image lacks libcurl4; installing libcurl4 to test runtime..."
+                if command -v apt-get >/dev/null 2>&1; then
+                  apt-get update -qq >/dev/null
+                  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libcurl4 >/dev/null
+                fi
+              fi
+              /chamois/bin/chamois --version
+              test "$(/chamois/bin/chamois -e "console.log(6 * 7)")" = "42"
+              sha="$(/chamois/bin/chamois -e "(async () => { const d = await crypto.subtle.digest(\"SHA-256\", new TextEncoder().encode(\"chamois\")); console.log(new Uint8Array(d).length); })()")"
+              test "$sha" = "32"
+              printf "console.log(9 * 9);\n" > /tmp/t.js
+              /chamois/bin/chamoisc /tmp/t.js -o /tmp/t.chbc
+              test "$(/chamois/bin/chamois /tmp/t.chbc)" = "81"
+            '
+            echo "::endgroup::"
+          done
 
   build-windows:
     name: Build Windows (${{ matrix.arch }})
-    needs: build-macos
+    needs: resolve-version
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -195,39 +287,79 @@ jobs:
           swift-build: 6.4.0-RELEASE
           build_arch: ${{ matrix.build_arch }}
 
-      - name: Build, strip, smoke-test, and archive
+      - name: Build, stage, smoke-test, and archive
         shell: pwsh
-        env:
-          VERSION: ${{ needs.build-macos.outputs.version }}
-          ARCH: ${{ matrix.arch }}
         run: |
-          swift build -c release --product chamois
+          ./scripts/stage-windows-release.ps1 `
+            -Version "${{ needs.resolve-version.outputs.version }}" `
+            -Arch "${{ matrix.arch }}" `
+            -OutDir dist `
+            -CreateZip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          swift build -c release --product chamoisc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $binDir = (swift build -c release --product chamois --show-bin-path).Trim()
-          $stageName = "chamois-v$($env:VERSION)-win32-$($env:ARCH)"
-          $stage = Join-Path "dist" $stageName
-          New-Item -ItemType Directory -Force -Path (Join-Path $stage "bin"), (Join-Path $stage "include") | Out-Null
-          Copy-Item (Join-Path $binDir "chamois.exe") (Join-Path $stage "bin/chamois.exe")
-          Copy-Item (Join-Path $binDir "chamoisc.exe") (Join-Path $stage "bin/chamoisc.exe")
-          llvm-strip (Join-Path $stage "bin/chamois.exe") (Join-Path $stage "bin/chamoisc.exe")
-          Copy-Item "Sources/CChamoisABI/include/*.h" (Join-Path $stage "include/")
-          Copy-Item "LICENSE", "README.md" $stage
-          $out = (& (Join-Path $stage "bin/chamois.exe") -e 'console.log(2 + 2)').Trim()
-          if ($LASTEXITCODE -ne 0 -or $out -ne "4") { throw "smoke test failed: '$out'" }
-          Compress-Archive -Path $stage -DestinationPath (Join-Path "dist" "$stageName.zip") -Force
 
       - name: Upload Windows archive
         uses: actions/upload-artifact@v4
         with:
-          name: chamois-v${{ needs.build-macos.outputs.version }}-win32-${{ matrix.arch }}
-          path: dist/chamois-v${{ needs.build-macos.outputs.version }}-win32-${{ matrix.arch }}.zip
+          name: chamois-v${{ needs.resolve-version.outputs.version }}-win32-${{ matrix.arch }}
+          path: dist/chamois-v${{ needs.resolve-version.outputs.version }}-win32-${{ matrix.arch }}.zip
           if-no-files-found: error
+
+  verify-windows:
+    name: Verify Windows archive without Swift (${{ matrix.arch }})
+    needs: [resolve-version, build-windows]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    steps:
+      - name: Download Windows archive
+        uses: actions/download-artifact@v4
+        with:
+          name: chamois-v${{ needs.resolve-version.outputs.version }}-win32-${{ matrix.arch }}
+          path: dist
+
+      - name: Verify unzipped chamois.exe with no Swift toolchain installed
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $name = "chamois-v$($env:VERSION)-win32-$($env:ARCH)"
+          $zip = Join-Path "dist" "$name.zip"
+          $extract = Join-Path $env:RUNNER_TEMP "verify-$name"
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $binDir = Join-Path (Join-Path $extract $name) "bin"
+          $chamois = Join-Path $binDir "chamois.exe"
+          $chamoisc = Join-Path $binDir "chamoisc.exe"
+          Get-ChildItem $binDir | Format-Table Name, Length
+
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $ver = (& $chamois --version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "chamois --version failed ($LASTEXITCODE)" }
+          Write-Host "Version: $ver"
+          $out = (& $chamois -e 'const xs: number[] = [1, 2, 3]; console.log(xs.reduce((a, b) => a + b, 0))' --ts).Trim()
+          if ($LASTEXITCODE -ne 0 -or $out -ne "6") { throw "TS eval failed: '$out' ($LASTEXITCODE)" }
+          $intl = (& $chamois -e 'console.log(new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(1234.5))').Trim()
+          if ($LASTEXITCODE -ne 0 -or $intl -ne '$1,234.50') { throw "Intl failed: '$intl' ($LASTEXITCODE)" }
+          $sha = (& $chamois -e '(async () => { const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("chamois")); console.log(new Uint8Array(d).length); })()').Trim()
+          if ($LASTEXITCODE -ne 0 -or $sha -ne "32") { throw "crypto.subtle failed: '$sha' ($LASTEXITCODE)" }
+          $src = Join-Path $extract "t.js"
+          $bc = Join-Path $extract "t.chbc"
+          Set-Content -Path $src -NoNewline -Value "console.log(6 * 7);`n"
+          & $chamoisc $src -o $bc
+          if ($LASTEXITCODE -ne 0) { throw "chamoisc failed ($LASTEXITCODE)" }
+          $bcOut = (& $chamois $bc).Trim()
+          if ($LASTEXITCODE -ne 0 -or $bcOut -ne "42") { throw ".chbc run failed: '$bcOut' ($LASTEXITCODE)" }
 
   github-release:
     name: Create GitHub Release
-    needs: [build-macos, build-linux, build-windows]
+    needs: [resolve-version, build-macos, verify-linux, verify-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:

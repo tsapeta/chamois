@@ -1,7 +1,8 @@
 name: Windows
 
-# Builds and tests Chamois on Windows (x64 and arm64) with Swift 6.4 and verifies the release CLI,
-# PE architecture, C11 AOT, .chbc bytecode, and standalone PE bundling.
+# Builds and tests Chamois on Windows (x64 and arm64) with Swift 6.4, stages a self-contained
+# release bundle (stripped PE binaries + required non-system Swift runtime DLLs), and verifies
+# execution with a clean Windows-only PATH as well as C11 AOT and standalone PE bundling.
 
 on:
   push:
@@ -26,11 +27,9 @@ jobs:
           - arch: x64
             runner: windows-latest
             build_arch: amd64
-            pe_machine: '0x8664'
           - arch: arm64
             runner: windows-11-arm
             build_arch: arm64
-            pe_machine: '0xaa64'
     steps:
       - name: Checkout
         shell: pwsh
@@ -76,55 +75,9 @@ jobs:
           swift test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build release CLI
+      - name: Build, stage, and verify self-contained release CLI
         shell: pwsh
         run: |
-          swift build -c release --product chamois
+          $pkgVer = (Get-Content "npm/chamois/package.json" -Raw | ConvertFrom-Json).version
+          ./scripts/stage-windows-release.ps1 -Version $pkgVer -Arch ${{ matrix.arch }} -OutDir dist -CreateZip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          swift build -c release --product chamoisc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Verify release CLI binary
-        shell: pwsh
-        run: |
-          $binDir = (swift build -c release --product chamois --show-bin-path).Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = Join-Path $binDir "chamois.exe"
-          Get-Item $exe | Format-Table Name, Length
-
-          # Verify PE machine type matches the matrix runner.
-          $bytes = [System.IO.File]::ReadAllBytes($exe)
-          $peOffset = [System.BitConverter]::ToUInt32($bytes, 0x3c)
-          $sig = [System.Text.Encoding]::ASCII.GetString($bytes, $peOffset, 4)
-          if ($sig -ne "PE`0`0") { throw "$exe is not a PE executable" }
-          $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
-          $expected = [Convert]::ToUInt16("${{ matrix.pe_machine }}", 16)
-          if ($machine -ne $expected) {
-            throw ("{0} has PE machine 0x{1:x}, expected 0x{2:x}" -f $exe, $machine, $expected)
-          }
-
-          # Smoke-test interpreter, TypeScript, C11 AOT, .chbc compilation, and standalone PE build.
-          $out = (& $exe -e 'const xs: number[] = [1, 2, 3]; console.log(xs.reduce((a, b) => a + b, 0))' --ts).Trim()
-          if ($LASTEXITCODE -ne 0 -or $out -ne "6") { throw "Interpreter smoke test failed: '$out' (exit $LASTEXITCODE)" }
-
-          $aotOut = (& $exe -e 'function sum(n: number): number { let s = 0; for (let i = 0; i < n; i++) s += i; return s; } console.log(sum(100))' --ts --aot).Trim()
-          if ($LASTEXITCODE -ne 0 -or $aotOut -ne "4950") { throw "AOT smoke test failed: '$aotOut' (exit $LASTEXITCODE)" }
-
-          $tmp = Join-Path $env:RUNNER_TEMP ("chamois-smoke-" + [Guid]::NewGuid().ToString("N"))
-          New-Item -ItemType Directory -Path $tmp | Out-Null
-          try {
-            $appTs = Join-Path $tmp "app.ts"
-            $appChbc = Join-Path $tmp "app.chbc"
-            $appExe = Join-Path $tmp "app.exe"
-            Set-Content -Path $appTs -NoNewline -Value "function sq(n: number): number { let s = 0; for (let i = 1; i <= n; i++) s += i * i; return s; }`nconsole.log(sq(20));`n"
-            & $exe compile $appTs -o $appChbc
-            if ($LASTEXITCODE -ne 0) { throw "compile failed ($LASTEXITCODE)" }
-            $bcOut = (& $exe $appChbc).Trim()
-            if ($LASTEXITCODE -ne 0 -or $bcOut -ne "2870") { throw "bytecode run failed: '$bcOut'" }
-            & $exe build $appTs -o $appExe --aot
-            if ($LASTEXITCODE -ne 0) { throw "standalone build failed ($LASTEXITCODE)" }
-            $binOut = (& $appExe).Trim()
-            if ($LASTEXITCODE -ne 0 -or $binOut -ne "2870") { throw "standalone exe failed: '$binOut'" }
-          } finally {
-            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-          }

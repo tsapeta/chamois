@@ -1,7 +1,7 @@
 name: Linux
 
 # Builds and tests Chamois on Linux (x64 and arm64) inside the glibc 2.34 UBI 9 Swift 6.4 container,
-# and verifies the release CLI binary (static Swift runtime, glibc ceiling, ELF arch, AOT, and standalone build).
+# builds a stripped static-stdlib release CLI, and verifies it inside clean Linux distros with no Swift toolchain.
 
 on:
   push:
@@ -61,16 +61,24 @@ jobs:
           CHAMOIS_AOT_CONCURRENCY: 3
         run: swift test
 
-      - name: Build release CLI
+      - name: Build and strip release CLI
         run: |
-          swift build -c release --product chamois -Xswiftc -static-stdlib
-          swift build -c release --product chamoisc -Xswiftc -static-stdlib
+          swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections
+          swift build -c release --product chamoisc -Xswiftc -static-stdlib -Xlinker --gc-sections
+          bin_dir="$(swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections --show-bin-path)"
+          mkdir -p dist/bin dist/include
+          cp "$bin_dir/chamois" dist/bin/chamois
+          cp "$bin_dir/chamoisc" dist/bin/chamoisc
+          echo "Unstripped sizes:"
+          ls -lh dist/bin/chamois dist/bin/chamoisc
+          strip dist/bin/chamois dist/bin/chamoisc
+          echo "Stripped sizes:"
+          ls -lh dist/bin/chamois dist/bin/chamoisc
+          cp Sources/CChamoisABI/include/*.h dist/include/
 
       - name: Verify release CLI binary
         run: |
-          bin_dir="$(swift build -c release --product chamois -Xswiftc -static-stdlib --show-bin-path)"
-          bin="$bin_dir/chamois"
-          ls -lh "$bin"
+          bin="dist/bin/chamois"
 
           # Verify ELF architecture matches the matrix runner.
           elf_machine="$(readelf -h "$bin" | awk '/Machine:/ { print $0 }')"
@@ -80,8 +88,8 @@ jobs:
           # Check dynamic dependencies and glibc ceiling.
           needed="$(readelf --dynamic "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p')"
           echo "Needed libraries:" $needed
-          if echo "$needed" | grep -E 'libswiftCore'; then
-            echo "The release CLI still links libswiftCore dynamically"
+          if echo "$needed" | grep -E 'libswift|libFoundation|libdispatch|libBlocksRuntime'; then
+            echo "The release CLI still links a Swift runtime library dynamically"
             exit 1
           fi
           glibc="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
@@ -103,3 +111,60 @@ jobs:
           "$bin" build "$tmp/app.ts" -o "$tmp/app" --aot
           test "$("$tmp/app")" = "2870"
           rm -rf "$tmp"
+
+      - name: Upload stripped CLI for distro checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-linux-${{ matrix.arch }}-cli
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  verify-linux-distros:
+    name: Verify on clean Linux distros (${{ matrix.arch }})
+    needs: linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Download stripped CLI
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-linux-${{ matrix.arch }}-cli
+          path: dist
+
+      - name: Smoke-test inside clean distro containers (no Swift toolchain)
+        run: |
+          chmod +x dist/bin/chamois dist/bin/chamoisc
+          for image in ubuntu:22.04 debian:12 amazonlinux:2023; do
+            echo "::group::$image"
+            docker run --rm -v "$PWD/dist:/chamois:ro" "$image" sh -eu -c '
+              getconf GNU_LIBC_VERSION || true
+              ldd /chamois/bin/chamois || true
+              if ldd /chamois/bin/chamois 2>&1 | grep -q "libcurl.so.4 => not found"; then
+                echo "Note: minimal base image lacks libcurl4; installing libcurl4 to test runtime..."
+                if command -v apt-get >/dev/null 2>&1; then
+                  apt-get update -qq >/dev/null
+                  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libcurl4 >/dev/null
+                fi
+              fi
+              /chamois/bin/chamois --version
+              out="$(/chamois/bin/chamois -e "const xs: number[] = [1, 2, 3]; console.log(xs.reduce((a, b) => a + b, 0))" --ts)"
+              test "$out" = "6"
+              sha="$(/chamois/bin/chamois -e "(async () => { const d = await crypto.subtle.digest(\"SHA-256\", new TextEncoder().encode(\"chamois\")); console.log(new Uint8Array(d).length); })()")"
+              test "$sha" = "32"
+              printf "console.log(6 * 7);\n" > /tmp/t.js
+              /chamois/bin/chamoisc /tmp/t.js -o /tmp/t.chbc
+              test "$(/chamois/bin/chamois /tmp/t.chbc)" = "42"
+              /chamois/bin/chamois build /tmp/t.js -o /tmp/tbin
+              test "$(/tmp/tbin)" = "42"
+            '
+            echo "::endgroup::"
+          done
