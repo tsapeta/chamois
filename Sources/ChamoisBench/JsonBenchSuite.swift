@@ -109,12 +109,12 @@ func runJsonBenchSuite() throws {
                 for _ in 0..<3 {
                     _ = try vm.call(vm.getRoot(fnRoot))
                 }
-                let t0 = DispatchTime.now().uptimeNanoseconds
+                let t0 = ChamoisPlatform.monotonicNanoseconds()
                 var last = JSValue.undefined
                 for _ in 0..<c.runs {
                     last = try vm.call(vm.getRoot(fnRoot))
                 }
-                let dt = (DispatchTime.now().uptimeNanoseconds - t0) / UInt64(c.runs)
+                let dt = (ChamoisPlatform.monotonicNanoseconds() &- t0) / UInt64(c.runs)
                 precondition((last.asNumber ?? -1) > 0)
                 vm.unpinRoot(fnRoot)
                 samples.append(dt)
@@ -125,10 +125,6 @@ func runJsonBenchSuite() throws {
 
         let (parseNs, bytes) = try measureOp("benchParse")
         let (strNs, _) = try measureOp("benchStringify")
-        print(String(format: "| %-18s | %6d | %14s | %14s |",
-                     (c.id as NSString).utf8String!,
-                     bytes,
-                     (fmt(parseNs) as NSString).utf8String!,
-                     (fmt(strNs) as NSString).utf8String!))
+        print("| \(padRight(c.id, 18)) | \(String(format: "%6d", bytes)) | \(padLeft(fmt(parseNs), 14)) | \(padLeft(fmt(strNs), 14)) |")
     }
 }

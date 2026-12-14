@@ -1,16 +1,25 @@
 #include "ChamoisSync.h"
 
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 
-#ifdef __APPLE__
+#if defined(__APPLE__)
 #include <os/lock.h>
+#include <pthread.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
 #endif
 
 struct ChReentrantLock {
-#ifdef __APPLE__
+#if defined(__APPLE__)
     os_unfair_lock lock;
+#elif defined(_WIN32)
+    SRWLOCK lock;
 #else
     pthread_mutex_t lock;
 #endif
@@ -19,14 +28,20 @@ struct ChReentrantLock {
 };
 
 uintptr_t ch_current_thread_id(void) {
+#if defined(_WIN32)
+    return (uintptr_t)GetCurrentThreadId();
+#else
     return (uintptr_t)pthread_self();
+#endif
 }
 
 ChReentrantLock *ch_reentrant_lock_create(void) {
     ChReentrantLock *l = (ChReentrantLock *)malloc(sizeof(ChReentrantLock));
     if (!l) return NULL;
-#ifdef __APPLE__
+#if defined(__APPLE__)
     l->lock = OS_UNFAIR_LOCK_INIT;
+#elif defined(_WIN32)
+    InitializeSRWLock(&l->lock);
 #else
     pthread_mutex_init(&l->lock, NULL);
 #endif
@@ -37,20 +52,22 @@ ChReentrantLock *ch_reentrant_lock_create(void) {
 
 void ch_reentrant_lock_destroy(ChReentrantLock *l) {
     if (!l) return;
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(_WIN32)
     pthread_mutex_destroy(&l->lock);
 #endif
     free(l);
 }
 
 void ch_reentrant_lock(ChReentrantLock *l) {
-    uintptr_t self = (uintptr_t)pthread_self();
+    uintptr_t self = ch_current_thread_id();
     if (__builtin_expect(atomic_load_explicit(&l->owner, memory_order_relaxed) == self, 0)) {
         l->depth += 1u;
         return;
     }
-#ifdef __APPLE__
+#if defined(__APPLE__)
     os_unfair_lock_lock(&l->lock);
+#elif defined(_WIN32)
+    AcquireSRWLockExclusive(&l->lock);
 #else
     pthread_mutex_lock(&l->lock);
 #endif
@@ -61,8 +78,10 @@ void ch_reentrant_lock(ChReentrantLock *l) {
 void ch_reentrant_unlock(ChReentrantLock *l) {
     if (__builtin_expect(--l->depth == 0u, 1)) {
         atomic_store_explicit(&l->owner, (uintptr_t)0, memory_order_relaxed);
-#ifdef __APPLE__
+#if defined(__APPLE__)
         os_unfair_lock_unlock(&l->lock);
+#elif defined(_WIN32)
+        ReleaseSRWLockExclusive(&l->lock);
 #else
         pthread_mutex_unlock(&l->lock);
 #endif
@@ -100,7 +119,9 @@ CH_DEF_ATOMIC_OPS(u32, uint32_t)
 CH_DEF_ATOMIC_OPS(u64, uint64_t)
 
 void ch_atomic_pause(void) {
-#if defined(__aarch64__) || defined(__arm64__)
+#if defined(_WIN32)
+    YieldProcessor();
+#elif defined(__aarch64__) || defined(__arm64__)
     __asm__ __volatile__("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");

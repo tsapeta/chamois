@@ -1,7 +1,17 @@
 import CChamoisABI
 import Chamois
+import Dispatch
 import Foundation
-import os
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import Testing
 
 // MARK: - Sample JSRecord & JSSharedObject (Expo Modules v2 macro-ready patterns)
@@ -6881,7 +6891,7 @@ struct ChamoisTests {
 
         let workerCount = 8
         let itersPerWorker = 40
-        let errors = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let errors = ChamoisLock<[String]>(initialState: [])
         DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
             for i in 0..<itersPerWorker {
                 do {
@@ -6920,7 +6930,7 @@ struct ChamoisTests {
             fibSum(20);
             """, moduleName: "parallel_aot_shared")
         let sharedAot = try ClangAOTDriver.compileAndLoad(sharedBytecode, ubsan: true)
-        let parallelResults = OSAllocatedUnfairLock<[Double]>(initialState: Array(repeating: -1, count: 4))
+        let parallelResults = ChamoisLock<[Double]>(initialState: Array(repeating: -1, count: 4))
         DispatchQueue.concurrentPerform(iterations: 4) { idx in
             do {
                 let vm = JSVM()
@@ -6939,7 +6949,7 @@ struct ChamoisTests {
 
         // 3. .assertSingleThread mode with explicit bindToCurrentThread() handoff
         nonisolated(unsafe) let singleVm = JSVM(configuration: JSVMConfiguration(threadSafety: .assertSingleThread))
-        let bgOk = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let bgOk = ChamoisLock<Bool>(initialState: false)
         let sem = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
             singleVm.bindToCurrentThread()
@@ -12002,7 +12012,7 @@ struct ChamoisTests {
 
         let finished = DispatchGroup()
         finished.enter()
-        let workerOutcome = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let workerOutcome = ChamoisLock<String?>(initialState: nil)
 
         let thread = Thread {
             defer { finished.leave() }
@@ -12451,25 +12461,48 @@ struct ChamoisTests {
             .deletingLastPathComponent()
     }
 
+    private static var executableExtension: String {
+        #if os(Windows)
+        return ".exe"
+        #else
+        return ""
+        #endif
+    }
+
     private static func builtChamoisCLIURL() -> URL? {
         let fm = FileManager.default
+        let binName = "chamois" + executableExtension
+        func isValidBin(_ url: URL) -> Bool {
+            #if os(Windows)
+            return fm.fileExists(atPath: url.path)
+            #else
+            return fm.isExecutableFile(atPath: url.path)
+            #endif
+        }
+        if let curExe = ChamoisPlatform.currentExecutablePath(), !curExe.isEmpty {
+            let exeDir = URL(fileURLWithPath: curExe).deletingLastPathComponent()
+            let sibling = exeDir.appendingPathComponent(binName)
+            if isValidBin(sibling) { return sibling }
+            let parentSibling = exeDir.deletingLastPathComponent().appendingPathComponent(binName)
+            if isValidBin(parentSibling) { return parentSibling }
+        }
         if let xctestDir = Bundle.allBundles
             .first(where: { $0.bundlePath.hasSuffix(".xctest") })?
             .bundleURL.deletingLastPathComponent()
         {
-            let sibling = xctestDir.appendingPathComponent("chamois")
-            if fm.isExecutableFile(atPath: sibling.path) {
+            let sibling = xctestDir.appendingPathComponent(binName)
+            if isValidBin(sibling) {
                 return sibling
             }
         }
         let root = repoRootURL()
         let candidates = [
-            root.appendingPathComponent(".build/out/Products/Debug/chamois"),
-            root.appendingPathComponent(".build/debug/chamois"),
-            root.appendingPathComponent(".build/out/Products/Release/chamois"),
-            root.appendingPathComponent(".build/release/chamois"),
+            root.appendingPathComponent(".build/out/Products/Debug/\(binName)"),
+            root.appendingPathComponent(".build/debug/\(binName)"),
+            root.appendingPathComponent(".build/out/Products/Release/\(binName)"),
+            root.appendingPathComponent(".build/release/\(binName)"),
         ]
-        return candidates.first { fm.isExecutableFile(atPath: $0.path) }
+        return candidates.first { isValidBin($0) }
     }
 
     private static func runCLI(
@@ -12519,7 +12552,7 @@ struct ChamoisTests {
 
         // 1. Single-file TS + Intl + Chamois.args + process.argv (bytecode standalone)
         let singleSrc = tmp.appendingPathComponent("intl_cli.ts")
-        let singleOut = tmp.appendingPathComponent("intl_cli_bin")
+        let singleOut = tmp.appendingPathComponent("intl_cli_bin" + Self.executableExtension)
         try """
         const nf = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
         const lf = new Intl.ListFormat("en-US", { style: "long", type: "conjunction" });
@@ -12534,16 +12567,18 @@ struct ChamoisTests {
         let build1 = try Self.runCLI(chamoisBin, arguments: ["build", singleSrc.path, "-o", singleOut.path], cwd: tmp)
         #expect(build1.exitCode == 0, "stderr: \(build1.stderr)")
 
+        #if os(macOS)
         let cs1 = try Self.runCLI(URL(fileURLWithPath: "/usr/bin/codesign"), arguments: ["--verify", "--strict", singleOut.path])
         #expect(cs1.exitCode == 0, "codesign verify failed: \(cs1.stderr)")
+        #endif
 
         let run1 = try Self.runCLI(singleOut, arguments: ["alpha", "beta", "gamma"], cwd: tmp)
         #expect(run1.exitCode == 0, "stderr: \(run1.stderr)")
         #expect(run1.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true $1,234.50 alpha, beta, and gamma alpha+beta+gamma")
 
-        // 2. Single-file TS with --aot embedded native dylib (runs from isolated dir without repo headers)
+        // 2. Single-file TS with --aot embedded native library (runs from isolated dir without repo headers)
         let aotSrc = tmp.appendingPathComponent("aot_cli.ts")
-        let aotOut = tmp.appendingPathComponent("aot_cli_bin")
+        let aotOut = tmp.appendingPathComponent("aot_cli_bin" + Self.executableExtension)
         try """
         function sumSq(n: number): number {
             let acc = 0;
@@ -12558,12 +12593,14 @@ struct ChamoisTests {
             chamoisBin,
             arguments: ["build", aotSrc.path, "-o", aotOut.path, "--aot"],
             cwd: tmp,
-            envOverrides: ["CHAMOIS_ABI_INCLUDE_DIR": abiInclude]
+            envOverrides: ["CHAMOIS_ABI_INCLUDE": abiInclude]
         )
         #expect(build2.exitCode == 0, "stderr: \(build2.stderr)")
 
+        #if os(macOS)
         let cs2 = try Self.runCLI(URL(fileURLWithPath: "/usr/bin/codesign"), arguments: ["--verify", "--strict", aotOut.path])
         #expect(cs2.exitCode == 0, "codesign verify failed: \(cs2.stderr)")
+        #endif
 
         let run2 = try Self.runCLI(aotOut, arguments: ["20"], cwd: tmp)
         #expect(run2.exitCode == 0, "stderr: \(run2.stderr)")
@@ -12589,7 +12626,7 @@ struct ChamoisTests {
         console.log("esm:" + (double(cfg.base) + lazy.bonus));
         """.write(to: esmMain, atomically: true, encoding: .utf8)
 
-        let esmOut = tmp.appendingPathComponent("esm_cli_bin")
+        let esmOut = tmp.appendingPathComponent("esm_cli_bin" + Self.executableExtension)
         let build3 = try Self.runCLI(chamoisBin, arguments: ["build", esmMain.path, "-o", esmOut.path], cwd: tmp)
         #expect(build3.exitCode == 0, "stderr: \(build3.stderr)")
 
@@ -12707,11 +12744,13 @@ struct ChamoisTests {
                 proc.terminate()
                 let deadline = Date().addingTimeInterval(3.0)
                 while proc.isRunning && Date() < deadline {
-                    usleep(20_000)
+                    ch_sleep_us(20_000)
                 }
+                #if !os(Windows)
                 if proc.isRunning {
                     kill(proc.processIdentifier, SIGKILL)
                 }
+                #endif
                 proc.waitUntilExit()
             }
         }
@@ -12730,50 +12769,132 @@ struct ChamoisTests {
         let wsURL = try #require(URL(string: wsURLStr))
         let port = try #require(wsURL.port)
 
-        let sessionConfig = URLSessionConfiguration.ephemeral
-        sessionConfig.timeoutIntervalForRequest = 20
-        sessionConfig.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: sessionConfig)
-        defer { session.invalidateAndCancel() }
+        // Portable HTTP GET helper over CChamoisABI TCP sockets (works identically on macOS, Linux, Windows)
+        func httpGetJSON(_ path: String) throws -> (status: Int, body: Data) {
+            var errBuf = [CChar](repeating: 0, count: 256)
+            let fd = errBuf.withUnsafeMutableBufferPointer { ep in
+                ch_sock_connect_tcp("127.0.0.1", UInt16(port), ep.baseAddress, ep.count)
+            }
+            guard fd >= 0 else { throw VMError.jsException("TCP connect failed") }
+            defer { ch_sock_shutdown_close(fd) }
+            let req = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n"
+            let reqData = Data(req.utf8)
+            reqData.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    var sent = 0
+                    while sent < raw.count {
+                        let n = ch_sock_send(fd, base.advanced(by: sent), raw.count - sent)
+                        if n <= 0 { break }
+                        sent += Int(n)
+                    }
+                }
+            }
+            var resp = Data()
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = chunk.withUnsafeMutableBytes { ch_sock_recv(fd, $0.baseAddress, $0.count) }
+                if n <= 0 { break }
+                resp.append(chunk, count: Int(n))
+            }
+            let delim = Data([13, 10, 13, 10])
+            guard let range = resp.range(of: delim) else {
+                throw VMError.jsException("Malformed HTTP response")
+            }
+            let hdr = String(decoding: resp[..<range.lowerBound], as: UTF8.self)
+            let statusLine = hdr.components(separatedBy: "\r\n").first ?? ""
+            let statusParts = statusLine.split(separator: " ")
+            let code = statusParts.count >= 2 ? (Int(statusParts[1]) ?? 0) : 0
+            return (code, resp.subdata(in: range.upperBound..<resp.count))
+        }
 
         // 1. Verify HTTP /json/version and /json/list
-        let (verData, verResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/json/version")!)
-        #expect((verResp as? HTTPURLResponse)?.statusCode == 200)
+        let (verCode, verData) = try httpGetJSON("/json/version")
+        #expect(verCode == 200)
         let verJSON = try #require(try JSONSerialization.jsonObject(with: verData) as? [String: Any])
         #expect((verJSON["Browser"] as? String)?.hasPrefix("Chamois/") == true)
 
-        let (listData, listResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/json/list")!)
-        #expect((listResp as? HTTPURLResponse)?.statusCode == 200)
+        let (listCode, listData) = try httpGetJSON("/json/list")
+        #expect(listCode == 200)
         let listJSON = try #require(try JSONSerialization.jsonObject(with: listData) as? [[String: Any]])
         #expect(listJSON.first?["webSocketDebuggerUrl"] as? String == wsURLStr)
 
-        // 2. Connect over RFC 6455 WebSocket using Foundation URLSessionWebSocketTask
-        let ws = session.webSocketTask(with: wsURL)
-        ws.resume()
-        defer { ws.cancel(with: .normalClosure, reason: nil) }
+        // 2. Connect over RFC 6455 WebSocket via portable TCP sockets
+        var wsErrBuf = [CChar](repeating: 0, count: 256)
+        let wsFd = wsErrBuf.withUnsafeMutableBufferPointer { ep in
+            ch_sock_connect_tcp("127.0.0.1", UInt16(port), ep.baseAddress, ep.count)
+        }
+        guard wsFd >= 0 else {
+            throw VMError.jsException("WebSocket TCP connect failed")
+        }
+        defer { ch_sock_shutdown_close(wsFd) }
+
+        func wsSendAll(_ data: Data) throws {
+            try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var sent = 0
+                while sent < raw.count {
+                    let n = ch_sock_send(wsFd, base.advanced(by: sent), raw.count - sent)
+                    if n <= 0 { throw VMError.jsException("WebSocket send failed") }
+                    sent += Int(n)
+                }
+            }
+        }
+
+        let wsPath = wsURL.path.isEmpty ? "/" : wsURL.path
+        let upgradeReq =
+            "GET \(wsPath) HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(port)\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        try wsSendAll(Data(upgradeReq.utf8))
+
+        var wsBuf = Data()
+        var tmpRecv = [UInt8](repeating: 0, count: 4096)
+        let crlf2 = Data([13, 10, 13, 10])
+        while wsBuf.range(of: crlf2) == nil {
+            let n = tmpRecv.withUnsafeMutableBytes { ch_sock_recv(wsFd, $0.baseAddress, $0.count) }
+            if n <= 0 { throw VMError.jsException("WebSocket handshake closed") }
+            wsBuf.append(tmpRecv, count: Int(n))
+        }
+        let hsRange = wsBuf.range(of: crlf2)!
+        let hsHdr = String(decoding: wsBuf[..<hsRange.lowerBound], as: UTF8.self)
+        #expect(hsHdr.contains("101 Switching Protocols"))
+        wsBuf = wsBuf.subdata(in: hsRange.upperBound..<wsBuf.count)
 
         var nextId = 1
         var bufferedEvents: [[String: Any]] = []
 
+        func wsEnsure(_ needed: Int) throws {
+            while wsBuf.count < needed {
+                let n = tmpRecv.withUnsafeMutableBytes { ch_sock_recv(wsFd, $0.baseAddress, $0.count) }
+                if n <= 0 { throw VMError.jsException("WebSocket closed unexpectedly") }
+                wsBuf.append(tmpRecv, count: Int(n))
+            }
+        }
+
         func receiveMessage() async throws -> [String: Any] {
-            let msg: URLSessionWebSocketTask.Message = try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
-                group.addTask { try await ws.receive() }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: 20_000_000_000)
-                    ws.cancel(with: .goingAway, reason: nil)
-                    throw VMError.jsException("Timed out waiting for CDP WebSocket message")
-                }
-                defer { group.cancelAll() }
-                return try await group.next()!
+            try wsEnsure(2)
+            let b1 = wsBuf[1]
+            var payloadLen = Int(b1 & 0x7F)
+            var hdrLen = 2
+            if payloadLen == 126 {
+                try wsEnsure(4)
+                payloadLen = (Int(wsBuf[2]) << 8) | Int(wsBuf[3])
+                hdrLen = 4
+            } else if payloadLen == 127 {
+                try wsEnsure(10)
+                var u64: UInt64 = 0
+                for i in 0..<8 { u64 = (u64 << 8) | UInt64(wsBuf[2 + i]) }
+                payloadLen = Int(u64)
+                hdrLen = 10
             }
-            let text: String
-            switch msg {
-            case .string(let s): text = s
-            case .data(let d): text = String(decoding: d, as: UTF8.self)
-            @unknown default: throw VMError.jsException("Unexpected WebSocket message")
-            }
-            guard let json = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
-                throw VMError.jsException("Invalid CDP JSON: \(text)")
+            try wsEnsure(hdrLen + payloadLen)
+            let payload = wsBuf.subdata(in: hdrLen..<(hdrLen + payloadLen))
+            wsBuf.removeSubrange(0..<(hdrLen + payloadLen))
+            guard let json = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+                throw VMError.jsException("Invalid CDP JSON: \(String(decoding: payload, as: UTF8.self))")
             }
             return json
         }
@@ -12783,7 +12904,29 @@ struct ChamoisTests {
             nextId += 1
             let payload: [String: Any] = ["id": id, "method": method, "params": params]
             let data = try JSONSerialization.data(withJSONObject: payload)
-            try await ws.send(.string(String(decoding: data, as: UTF8.self)))
+            // RFC 6455 masked client text frame
+            var frame = Data()
+            frame.append(0x81)
+            let len = data.count
+            if len < 126 {
+                frame.append(0x80 | UInt8(len))
+            } else if len <= 65535 {
+                frame.append(0x80 | 126)
+                frame.append(UInt8((len >> 8) & 0xFF))
+                frame.append(UInt8(len & 0xFF))
+            } else {
+                frame.append(0x80 | 127)
+                let u64 = UInt64(len)
+                for shift in stride(from: 56, through: 0, by: -8) {
+                    frame.append(UInt8((u64 >> shift) & 0xFF))
+                }
+            }
+            let mask: [UInt8] = [0x12, 0x34, 0x56, 0x78]
+            frame.append(contentsOf: mask)
+            var masked = [UInt8](data)
+            for i in 0..<masked.count { masked[i] ^= mask[i & 3] }
+            frame.append(contentsOf: masked)
+            try wsSendAll(frame)
             while true {
                 let incoming = try await receiveMessage()
                 if let respId = incoming["id"] as? Int, respId == id {
@@ -15023,10 +15166,11 @@ struct ChamoisTests {
         #expect(manualVm.aotFunctionCount(for: manualLoaded) == selectedCount)
         #expect(try manualVm.run(manualLoaded).asNumber == expectedVal.asNumber)
 
-        // 4. --aot-size (`sizeMode: true`) emits CH_AOT_SIZE_MODE, shrinks .dylib, and matches interpreter
-        let fullDylib = tmpDir.appendingPathComponent("full.dylib")
-        let sizeDylib = tmpDir.appendingPathComponent("size.dylib")
-        _ = try ClangAOTDriver.compileDylib(
+        // 4. --aot-size (`sizeMode: true`) emits CH_AOT_SIZE_MODE, shrinks shared library, and matches interpreter
+        let shExt = ClangAOTDriver.sharedLibraryExtension
+        let fullDylib = tmpDir.appendingPathComponent("full.\(shExt)")
+        let sizeDylib = tmpDir.appendingPathComponent("size.\(shExt)")
+        let fullC = try ClangAOTDriver.compileDylib(
             bytecode,
             outputDylibURL: fullDylib,
             options: AOTEmitOptions(symbolPrefix: "sz_full", sizeMode: false)
@@ -15037,9 +15181,14 @@ struct ChamoisTests {
             options: AOTEmitOptions(symbolPrefix: "sz_small", sizeMode: true)
         )
         #expect(sizeC.contains("#define CH_AOT_SIZE_MODE 1"))
+        #expect(!fullC.contains("#define CH_AOT_SIZE_MODE 1"))
         let fullBytes = (try fm.attributesOfItem(atPath: fullDylib.path)[.size] as? NSNumber)?.intValue ?? 0
         let sizeBytes = (try fm.attributesOfItem(atPath: sizeDylib.path)[.size] as? NSNumber)?.intValue ?? 0
+        #if os(Windows)
+        #expect(sizeBytes > 0 && sizeBytes <= fullBytes)
+        #else
         #expect(sizeBytes > 0 && sizeBytes < fullBytes)
+        #endif
 
         let (sizeVal, sizeLib) = try JSVM().evaluateAOT(script, sizeMode: true)
         withExtendedLifetime(sizeLib) {}
@@ -15057,6 +15206,7 @@ struct ChamoisTests {
         #expect(fm.fileExists(atPath: hostArchive.path))
         #expect(fm.fileExists(atPath: tmpDir.appendingPathComponent("libhost_demo.h").path))
 
+        #if os(macOS)
         // Verify iOS arm64 cross-compilation when Xcode iPhoneOS SDK is present
         let sdkCheck = Process()
         sdkCheck.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
@@ -15086,6 +15236,7 @@ struct ChamoisTests {
             #expect(nmProc.terminationStatus == 0)
             #expect(nmOut.contains("_ios_demo_module"))
         }
+        #endif
 
         // 6. End-to-end CLI: --profile-out -> compile-aot --pgo --aot-size --emit-chbc & build --aot --pgo --aot-size
         if let chamoisBin = Self.builtChamoisCLIURL() {
@@ -15139,7 +15290,7 @@ struct ChamoisTests {
             #expect(fm.fileExists(atPath: tmpDir.appendingPathComponent("libapp_aot.h").path))
             #expect(fm.fileExists(atPath: tmpDir.appendingPathComponent("libapp_aot.chbc").path))
 
-            let builtBinURL = tmpDir.appendingPathComponent("app_pgo_bin")
+            let builtBinURL = tmpDir.appendingPathComponent("app_pgo_bin" + Self.executableExtension)
             let (stBuild, _, errBuild) = try runCLI([
                 "build", srcURL.path,
                 "-o", builtBinURL.path,

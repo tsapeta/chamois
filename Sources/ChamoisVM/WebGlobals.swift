@@ -1,8 +1,8 @@
 import CChamoisABI
 import ChamoisCore
 import Foundation
-#if canImport(CryptoKit)
-import CryptoKit
+#if canImport(FoundationNetworking)
+import FoundationNetworking
 #endif
 #if canImport(Security)
 import Security
@@ -1443,7 +1443,9 @@ private extension JSVM {
             throw VMError.jsException("OperationError: Failed to generate secure random bytes")
         }
         #else
-        arc4random_buf(ptr, count)
+        if ch_random_bytes(ptr, count) == 0 {
+            throw VMError.jsException("OperationError: Failed to generate secure random bytes")
+        }
         #endif
     }
 
@@ -1514,7 +1516,6 @@ private extension JSVM {
         defer { unpinRoot(uuidPin) }
         try defineBuiltin(getRoot(cryptoPin), name: "randomUUID", value: getRoot(uuidPin), attrs: .builtinMethod)
 
-        #if canImport(CryptoKit)
         let subtleObj = JSValue.object(try allocObjectCell(inlineCap: 4, oldGen: true))
         let subtlePin = pinRoot(subtleObj)
         defer { unpinRoot(subtlePin) }
@@ -1548,13 +1549,37 @@ private extension JSVM {
                 let digestBytes: [UInt8]
                 switch algName {
                 case "SHA-1":
-                    digestBytes = Array(Insecure.SHA1.hash(data: bytes))
+                    var out = [UInt8](repeating: 0, count: 20)
+                    bytes.withUnsafeBufferPointer { src in
+                        out.withUnsafeMutableBufferPointer { dst in
+                            ch_sha1(src.baseAddress, src.count, dst.baseAddress)
+                        }
+                    }
+                    digestBytes = out
                 case "SHA-256":
-                    digestBytes = Array(SHA256.hash(data: bytes))
+                    var out = [UInt8](repeating: 0, count: 32)
+                    bytes.withUnsafeBufferPointer { src in
+                        out.withUnsafeMutableBufferPointer { dst in
+                            ch_sha256(src.baseAddress, src.count, dst.baseAddress)
+                        }
+                    }
+                    digestBytes = out
                 case "SHA-384":
-                    digestBytes = Array(SHA384.hash(data: bytes))
+                    var out = [UInt8](repeating: 0, count: 48)
+                    bytes.withUnsafeBufferPointer { src in
+                        out.withUnsafeMutableBufferPointer { dst in
+                            ch_sha384(src.baseAddress, src.count, dst.baseAddress)
+                        }
+                    }
+                    digestBytes = out
                 case "SHA-512":
-                    digestBytes = Array(SHA512.hash(data: bytes))
+                    var out = [UInt8](repeating: 0, count: 64)
+                    bytes.withUnsafeBufferPointer { src in
+                        out.withUnsafeMutableBufferPointer { dst in
+                            ch_sha512(src.baseAddress, src.count, dst.baseAddress)
+                        }
+                    }
+                    digestBytes = out
                 default:
                     throw VMError.jsException("NotSupportedError: Unsupported digest algorithm '\(algName)'")
                 }
@@ -1571,7 +1596,6 @@ private extension JSVM {
         defer { unpinRoot(digPin) }
         try defineBuiltin(getRoot(subtlePin), name: "digest", value: getRoot(digPin), attrs: .builtinMethod)
         try defineBuiltin(getRoot(cryptoPin), name: "subtle", value: getRoot(subtlePin), attrs: .builtinMethod)
-        #endif
 
         try defineBuiltin(.object(globalObject), name: "crypto", value: getRoot(cryptoPin), attrs: .builtinMethod)
     }

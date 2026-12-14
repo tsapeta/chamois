@@ -207,10 +207,7 @@ public enum AOTEmitter {
         }
         out += "};\n\n"
 
-        out += "#if defined(__GNUC__) || defined(__clang__)\n"
-        out += "__attribute__((visibility(\"default\")))\n"
-        out += "#endif\n"
-        out += "const ChAotModule \(prefix)_module = {\n"
+        out += "CH_AOT_EXPORT const ChAotModule \(prefix)_module = {\n"
         out += "    CH_AOT_ABI_VERSION,\n"
         out += "    \(nf)u,\n"
         out += "    UINT64_C(0x\(String(module.contentHash, radix: 16))),\n"

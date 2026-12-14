@@ -243,7 +243,7 @@ func runAppSeamSuite() throws {
     _ = frameLib
 
     func row(_ label: String, _ ns: UInt64) {
-        print(String(format: "| %-59s | %19s |", (label as NSString).utf8String!, (fmt(ns) as NSString).utf8String!))
+        print("| \(padRight(label, 59)) | \(padLeft(fmt(ns), 19)) |")
     }
 
     row("1a. Timeline 1,000 msgs: Swift JSONEncoder (\(jsonBytes / 1024) KB)", jsonEncodeNs)

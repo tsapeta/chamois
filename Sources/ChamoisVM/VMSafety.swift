@@ -1,7 +1,6 @@
 import CChamoisABI
 import ChamoisCore
 import Foundation
-import os
 
 /// Opt-in concurrency enforcement mode for a `JSVM` instance.
 ///
@@ -55,7 +54,7 @@ public struct JSVMConfiguration: Sendable, Equatable {
     }
 }
 
-private let vmIdGenerator = OSAllocatedUnfairLock<UInt32>(initialState: 1)
+private let vmIdGenerator = ChamoisLock<UInt32>(initialState: 1)
 
 @inline(__always)
 func allocateNextVMId() -> UInt32 {

@@ -3272,14 +3272,14 @@ extension JSVM {
             } else {
                 yStr = String(format: "%04lld", y)
             }
-            return String(format: "%@-%02lld-%02lldT%02lld:%02lld:%02lld.%03lldZ", yStr, m0 + 1, d, h, mi, s, millis)
+            return "\(yStr)-\(String(format: "%02lld-%02lldT%02lld:%02lld:%02lld.%03lldZ", m0 + 1, d, h, mi, s, millis))"
         }
 
         func formatDateString(_ localMs: Double) -> String {
             let (dayNum, _) = splitDayAndTime(localMs)
             let (y, m0, d) = civilFromDays(dayNum)
             let wd = Int(weekdayFromDays(dayNum))
-            return String(format: "%@ %@ %02lld %@", dayNames[wd], monthNames[Int(m0)], d, pad4Year(y))
+            return "\(dayNames[wd]) \(monthNames[Int(m0)]) \(String(format: "%02lld", d)) \(pad4Year(y))"
         }
 
         func formatTimeString(_ localMs: Double, offsetMs: Double) -> String {
@@ -3292,7 +3292,7 @@ extension JSVM {
             let absMin = abs(totalMin)
             let offH = absMin / 60
             let offM = absMin % 60
-            return String(format: "%02lld:%02lld:%02lld GMT%@%02lld%02lld", h, mi, s, sign, offH, offM)
+            return "\(String(format: "%02lld:%02lld:%02lld", h, mi, s)) GMT\(sign)\(String(format: "%02lld%02lld", offH, offM))"
         }
 
         func formatToString(_ utcMs: Double) -> String {
@@ -3310,7 +3310,7 @@ extension JSVM {
             let h = tod / 3_600_000
             let mi = (tod / 60_000) % 60
             let s = (tod / 1_000) % 60
-            return String(format: "%@, %02lld %@ %@ %02lld:%02lld:%02lld GMT", dayNames[wd], d, monthNames[Int(m0)], pad4Year(y), h, mi, s)
+            return "\(dayNames[wd]), \(String(format: "%02lld", d)) \(monthNames[Int(m0)]) \(pad4Year(y)) \(String(format: "%02lld:%02lld:%02lld", h, mi, s)) GMT"
         }
 
         func parseMonthAbbr(_ s: Substring) -> Int64? {

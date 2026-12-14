@@ -13,8 +13,8 @@
  * (see DispatchABI.h). Only this translation unit sets it, so AOT codegen is unaffected. */
 #define CH_INTERP_FORCE_INLINE 1
 #include "include/DispatchABI.h"
+#include "include/ChamoisPlatform.h"
 #include <stdlib.h>
-#include <time.h>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -48,14 +48,7 @@ static __attribute__((noinline)) int32_t ch_handle_debug_event(
         uint32_t stride = vm->profileTickStride;
         if (stride == 0u) stride = 256u;
         if ((vm->profileTickAccum & (uint64_t)(stride - 1u)) == 0u && vm->debugHook != NULL) {
-            uint64_t now = 0u;
-#if defined(__APPLE__)
-            now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-#else
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            now = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-#endif
+            uint64_t now = ch_monotonic_ns();
             if (now >= vm->profileLastSampleNs + vm->profileIntervalNs) {
                 vm->profileLastSampleNs = now;
                 vm->fp = fp;

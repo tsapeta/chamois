@@ -24,9 +24,9 @@ private func medianNs(runs: Int = 7, _ body: () throws -> Void) rethrows -> UInt
     var samples: [UInt64] = []
     samples.reserveCapacity(runs)
     for _ in 0..<runs {
-        let t0 = DispatchTime.now().uptimeNanoseconds
+        let t0 = ChamoisPlatform.monotonicNanoseconds()
         try body()
-        samples.append(DispatchTime.now().uptimeNanoseconds - t0)
+        samples.append(ChamoisPlatform.monotonicNanoseconds() &- t0)
     }
     samples.sort()
     return samples[samples.count / 2]
@@ -243,8 +243,8 @@ func runTsAotBenchSuite() throws {
 
     if let dumpId = dumpFilter {
         guard let c = cases.first(where: { $0.id == dumpId }) else {
-            fputs("Unknown --ts-aot workload: \(dumpId)\n", stderr)
-            exit(1)
+            writeBenchStderr("Unknown --ts-aot workload: \(dumpId)\n")
+            ChamoisPlatform.exitProcess(1)
         }
         let bc = try JSCompiler.compile(c.tsSource, moduleName: "\(c.id).ts", language: .typeScript)
         print(try AOTEmitter.emitCModule(bc, options: AOTEmitOptions(symbolPrefix: "ts_\(c.id)")))
@@ -303,12 +303,6 @@ func runTsAotBenchSuite() throws {
 
         let vsJs = Double(jsAotNs) / Double(max(tsAotNs, 1))
         let vsInterp = Double(interpNs) / Double(max(tsAotNs, 1))
-        print(String(format: "| %-16s | %18s | %18s | %18s | %11.2fx | %11.2fx |",
-                     (c.id as NSString).utf8String!,
-                     (fmtNs(interpNs) as NSString).utf8String!,
-                     (fmtNs(jsAotNs) as NSString).utf8String!,
-                     (fmtNs(tsAotNs) as NSString).utf8String!,
-                     vsJs,
-                     vsInterp))
+        print("| \(padRight(c.id, 16)) | \(padLeft(fmtNs(interpNs), 18)) | \(padLeft(fmtNs(jsAotNs), 18)) | \(padLeft(fmtNs(tsAotNs), 18)) | \(String(format: "%11.2fx", vsJs)) | \(String(format: "%11.2fx", vsInterp)) |")
     }
 }

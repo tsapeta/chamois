@@ -1,10 +1,5 @@
 import ChamoisCore
 import Dispatch
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#endif
 
 /// Opt-in host timer scheduler providing standard `setTimeout`, `clearTimeout`, `setInterval`,
 /// and `clearInterval` globals for a `JSVM`.
@@ -128,7 +123,7 @@ public final class JSTimerScheduler {
             clampedMs = rawDelay
         }
         let delayNs = UInt64((clampedMs * 1_000_000.0).rounded(.up))
-        let now = DispatchTime.now().uptimeNanoseconds
+        let now = ChamoisPlatform.monotonicNanoseconds()
         let deadlineNs = Self.saturatingAdd(now, delayNs)
 
         let id = nextId
@@ -188,7 +183,7 @@ public final class JSTimerScheduler {
     @discardableResult
     public func fireNextDueTimer(
         on vm: JSVM,
-        now: UInt64 = DispatchTime.now().uptimeNanoseconds
+        now: UInt64 = ChamoisPlatform.monotonicNanoseconds()
     ) throws -> Bool {
         var bestIndex = -1
         for i in entries.indices {
@@ -245,7 +240,7 @@ public final class JSTimerScheduler {
         }
         var fired = 0
         while fired < maxFires {
-            let now = DispatchTime.now().uptimeNanoseconds
+            let now = ChamoisPlatform.monotonicNanoseconds()
             guard try fireNextDueTimer(on: vm, now: now) else { break }
             fired += 1
             if let loop = vm.attachedEventLoop {
@@ -274,7 +269,7 @@ public final class JSTimerScheduler {
 
             if shouldStop?() == true { return }
 
-            let now = DispatchTime.now().uptimeNanoseconds
+            let now = ChamoisPlatform.monotonicNanoseconds()
             if try fireNextDueTimer(on: vm, now: now) {
                 continue
             }
@@ -301,7 +296,7 @@ public final class JSTimerScheduler {
                 maxSliceNs = 100_000_000 // 100 ms max slice for responsive signal handling
             }
 
-            let curNow = DispatchTime.now().uptimeNanoseconds
+            let curNow = ChamoisPlatform.monotonicNanoseconds()
             let sleepNs: UInt64
             if let dl = nextDl {
                 sleepNs = dl > curNow ? min(dl - curNow, maxSliceNs) : 0
@@ -320,11 +315,8 @@ public final class JSTimerScheduler {
 
     private static func sleepNanoseconds(_ ns: UInt64) {
         guard ns > 0 else { return }
-        var ts = timespec(
-            tv_sec: Int(ns / 1_000_000_000),
-            tv_nsec: Int(ns % 1_000_000_000)
-        )
-        _ = nanosleep(&ts, nil)
+        let us = UInt32(min((ns + 999) / 1_000, UInt64(UInt32.max)))
+        ChamoisPlatform.sleepMicroseconds(us)
     }
 }
 

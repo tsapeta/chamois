@@ -66,7 +66,19 @@ extern "C" {
 #define CH_AOT_INLINE static inline
 #endif
 
-#if defined(__clang__) && defined(__has_attribute)
+#if defined(_WIN32)
+#  if defined(CH_AOT_STATIC_OBJECT)
+#    define CH_AOT_EXPORT
+#  else
+#    define CH_AOT_EXPORT __declspec(dllexport)
+#  endif
+#elif defined(__GNUC__) || defined(__clang__)
+#  define CH_AOT_EXPORT __attribute__((visibility("default")))
+#else
+#  define CH_AOT_EXPORT
+#endif
+
+#if defined(__clang__) && defined(__has_attribute) && !defined(_WIN32)
 #  if __has_attribute(preserve_most) && (defined(__aarch64__) || defined(__x86_64__))
 #    define CH_PRESERVE_MOST __attribute__((preserve_most))
 #  else

@@ -1,10 +1,5 @@
 import Chamois
 import Foundation
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#endif
 
 final class REPLSession {
     private let baseOptions: CLIOptions
@@ -283,8 +278,20 @@ final class REPLSession {
         return false
     }
 
+    private static func expandTildePath(_ path: String) -> String {
+        guard path == "~" || path.hasPrefix("~/") || path.hasPrefix("~\\") else {
+            return path
+        }
+        let env = ProcessInfo.processInfo.environment
+        guard let home = env["HOME"] ?? env["USERPROFILE"], !home.isEmpty else {
+            return path
+        }
+        if path == "~" { return home }
+        return home + String(path.dropFirst())
+    }
+
     private func loadFileIntoSession(path: String) {
-        let resolvedPath = (path as NSString).expandingTildeInPath
+        let resolvedPath = Self.expandTildePath(path)
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: resolvedPath))
             let isBytecode = data.withUnsafeBytes { BytecodeModule.isSerialized($0) }
@@ -415,7 +422,7 @@ final class REPLSession {
         let pPin = vm.pinRoot(promiseVal)
         defer { vm.unpinRoot(pPin) }
 
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ 30_000_000_000 // 30s safety cap
+        let deadline = ChamoisPlatform.monotonicNanoseconds() &+ 30_000_000_000 // 30s safety cap
         let loop = vm.attachedEventLoop
         while true {
             _ = try? loop?.drainHostCallbacks(on: vm)
@@ -436,7 +443,7 @@ final class REPLSession {
             if loop?.hasPendingCallbacks == true || vm.hasPendingMicrotasks {
                 continue
             }
-            let now = DispatchTime.now().uptimeNanoseconds
+            let now = ChamoisPlatform.monotonicNanoseconds()
             let hasHostOps = loop?.hasPendingHostOps ?? false
             if (!vm.hasPendingAtomicAsyncWaiters && !timers.hasPending && !hasHostOps) || now >= deadline {
                 // Pending promise with no pending timers, host ops, or async waiters: return the Promise object itself.
@@ -450,15 +457,13 @@ final class REPLSession {
                 sleepNs = maxSleepNs
             }
             if sleepNs > 0 {
+                let sleepUs = UInt32(min((sleepNs + 999) / 1_000, UInt64(UInt32.max)))
                 if let loop {
                     if !loop.hasPendingCallbacks {
-                        // Sleep up to 1 ms, waking immediately if a background op posts
-                        var ts = timespec(tv_sec: 0, tv_nsec: Int(sleepNs))
-                        _ = nanosleep(&ts, nil)
+                        ChamoisPlatform.sleepMicroseconds(sleepUs)
                     }
                 } else {
-                    var ts = timespec(tv_sec: 0, tv_nsec: Int(sleepNs))
-                    _ = nanosleep(&ts, nil)
+                    ChamoisPlatform.sleepMicroseconds(sleepUs)
                 }
             }
         }

@@ -1,4 +1,4 @@
-import Darwin
+import CChamoisABI
 import Foundation
 
 /// Compact flat UTF-8 atom table with zero-allocation byte-slice lookup and open-addressed FNV-1a hashing.
@@ -35,8 +35,7 @@ public final class AtomTable {
     private static func allocRawBytes(_ size: Int) -> (UnsafeMutablePointer<UInt8>, Bool) {
         let pageSize = 16_384
         let rounded = (size + pageSize - 1) & ~(pageSize - 1)
-        let mapped = mmap(nil, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-        if mapped != MAP_FAILED, let raw = mapped {
+        if let raw = ch_vm_alloc(rounded) {
             return (raw.assumingMemoryBound(to: UInt8.self), true)
         }
         return (UnsafeMutablePointer<UInt8>.allocate(capacity: rounded), false)
@@ -46,8 +45,7 @@ public final class AtomTable {
         let stride = MemoryLayout<Meta>.stride
         let pageSize = 16_384
         let rawBytes = ((cap * stride) + pageSize - 1) & ~(pageSize - 1)
-        let mapped = mmap(nil, rawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-        if mapped != MAP_FAILED, let raw = mapped {
+        if let raw = ch_vm_alloc(rawBytes) {
             return (raw.assumingMemoryBound(to: Meta.self), rawBytes / stride, rawBytes)
         }
         return (UnsafeMutablePointer<Meta>.allocate(capacity: cap), cap, 0)
@@ -74,12 +72,12 @@ public final class AtomTable {
     deinit {
         buckets.deallocate()
         if byteIsMmap {
-            munmap(byteBase, byteCap)
+            ch_vm_free(byteBase, byteCap)
         } else {
             byteBase.deallocate()
         }
         if metaMmapBytes > 0 {
-            munmap(metaBase, metaMmapBytes)
+            ch_vm_free(metaBase, metaMmapBytes)
         } else {
             metaBase.deallocate()
         }
@@ -93,7 +91,7 @@ public final class AtomTable {
             memcpy(newPtr, byteBase, byteCount)
         }
         if byteIsMmap {
-            munmap(byteBase, byteCap)
+            ch_vm_free(byteBase, byteCap)
         } else {
             byteBase.deallocate()
         }
@@ -109,7 +107,7 @@ public final class AtomTable {
             memcpy(newPtr, metaBase, metaCount * MemoryLayout<Meta>.stride)
         }
         if metaMmapBytes > 0 {
-            munmap(metaBase, metaMmapBytes)
+            ch_vm_free(metaBase, metaMmapBytes)
         } else {
             metaBase.deallocate()
         }

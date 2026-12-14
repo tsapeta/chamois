@@ -9,7 +9,7 @@ import Foundation
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data("chamoisc: \(message)\n".utf8))
-    exit(1)
+    ChamoisPlatform.exitProcess(1)
 }
 
 var input: String?
@@ -29,7 +29,7 @@ while let arg = args.popFirst() {
         forceTypeScript = true
     case "-h", "--help":
         print("usage: chamoisc <input.js|ts> -o <output.chbc> [--module-name <name>] [--ts]")
-        exit(0)
+        ChamoisPlatform.exitProcess(0)
     default:
         guard input == nil else { fail("unexpected argument '\(arg)'") }
         input = arg

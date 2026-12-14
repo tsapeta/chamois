@@ -1,6 +1,5 @@
 import CChamoisABI
 import ChamoisCore
-import Darwin
 import Foundation
 
 // MARK: - V8 / Chrome DevTools `.cpuprofile` Format & PGO AOT Recommender
@@ -300,7 +299,7 @@ final class VMProfilerSession {
 
     init(samplingIntervalUs: Int, funcCap: Int) {
         let nowUs = Int64(Date().timeIntervalSince1970 * 1_000_000.0)
-        let nowMono = DispatchTime.now().uptimeNanoseconds
+        let nowMono = ChamoisPlatform.monotonicNanoseconds()
         self.startTimeUs = nowUs
         self.startMonotonicNs = nowMono
         self.lastSampleMonotonicNs = nowMono
@@ -426,7 +425,7 @@ extension JSVM {
             statePtr.pointee.profileTickStride = 256
             statePtr.pointee.profileTickAccum = 0
             statePtr.pointee.profileIntervalNs = UInt64(session.samplingIntervalUs) * 1_000
-            statePtr.pointee.profileLastSampleNs = DispatchTime.now().uptimeNanoseconds
+            statePtr.pointee.profileLastSampleNs = ChamoisPlatform.monotonicNanoseconds()
             statePtr.pointee.debugFlags |= UInt32(CH_DEBUG_FLAG_PROFILE)
         }
     }
@@ -445,7 +444,7 @@ extension JSVM {
             }
             self.activeProfiler = nil
 
-            let endMonoNs = DispatchTime.now().uptimeNanoseconds
+            let endMonoNs = ChamoisPlatform.monotonicNanoseconds()
             let durationNs = endMonoNs >= session.startMonotonicNs ? (endMonoNs - session.startMonotonicNs) : 0
             let endTimeUs = session.startTimeUs + Int64(durationNs / 1_000)
 
@@ -664,7 +663,7 @@ extension JSVM {
                 depth += 1
             }
             stack.reverse() // root -> leaf order for `.cpuprofile` tree
-            session.recordStackSample(frames: stack, nowMonoNs: DispatchTime.now().uptimeNanoseconds)
+            session.recordStackSample(frames: stack, nowMonoNs: ChamoisPlatform.monotonicNanoseconds())
             return Int32(CH_DISPATCH_OK)
         }
 

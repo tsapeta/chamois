@@ -1,3 +1,4 @@
+import ChamoisCore
 import Foundation
 
 /// Stack protection for the compiler.
@@ -23,20 +24,17 @@ enum CompileStack {
         if StackGuard.stackSize() >= UInt(threadStackSize) { throw StackGuard.error }
 
         let box = ResultBox<T>()
-        let done = DispatchSemaphore(value: 0)
-        let thread = Thread {
+        let ran = ChamoisPlatform.runOnLargeStack(stackBytes: threadStackSize) {
             let bigStack = StackGuard()
             let result = Result { try body(bigStack) }
             // The parser catches some errors to try another parse. A run whose guard tripped
             // never returns a result, even when an error was caught on the way out.
             box.result = bigStack.tripped ? .failure(StackGuard.error) : result
-            done.signal()
         }
-        thread.stackSize = threadStackSize
-        thread.qualityOfService = Thread.current.qualityOfService
-        thread.start()
-        done.wait()
-        return try box.result!.get()
+        guard ran, let finalResult = box.result else {
+            throw StackGuard.error
+        }
+        return try finalResult.get()
     }
 
     /// Written once by the compile thread before it signals, read by the caller after the wait.
@@ -81,10 +79,13 @@ final class StackGuard {
     static func stackSize() -> UInt { stackBounds().size }
 
     private static func stackBounds() -> (low: UInt, size: UInt) {
-        let thread = pthread_self()
-        let top = UInt(bitPattern: pthread_get_stackaddr_np(thread))
-        let size = UInt(pthread_get_stacksize_np(thread))
-        return (top - size, size)
+        if let bounds = ChamoisPlatform.currentThreadStackBounds() {
+            return bounds
+        }
+        // Conservative fallback if OS stack bounds query is unavailable.
+        let cur = currentAddress()
+        let fallbackSize: UInt = 512 << 10
+        return (cur > fallbackSize ? cur - fallbackSize : 0, fallbackSize)
     }
 
     @inline(__always)

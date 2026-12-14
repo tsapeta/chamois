@@ -45,7 +45,7 @@ final class GlobalAtomicWaiterRegistry: @unchecked Sendable {
     @inline(__always)
     private static func deadlineNs(for timeoutMs: Double) -> UInt64? {
         guard timeoutMs.isFinite else { return nil }
-        let now = DispatchTime.now().uptimeNanoseconds
+        let now = ChamoisPlatform.monotonicNanoseconds()
         let clampedMs = min(max(timeoutMs, 0.0), 1e11)
         let deltaNs = UInt64((clampedMs * 1_000_000.0).rounded(.up))
         return now &+ deltaNs
@@ -109,7 +109,7 @@ final class GlobalAtomicWaiterRegistry: @unchecked Sendable {
 
         while !waiter.notified && !waiter.aborted {
             if let dl {
-                let now = DispatchTime.now().uptimeNanoseconds
+                let now = ChamoisPlatform.monotonicNanoseconds()
                 if now >= dl { break }
                 let remSec = Double(dl - now) / 1_000_000_000.0
                 _ = cond.wait(until: Date(timeIntervalSinceNow: remSec))
@@ -182,7 +182,7 @@ final class GlobalAtomicWaiterRegistry: @unchecked Sendable {
         maxWake: Int
     ) -> (woken: Int, sameVmReady: [(waiterId: UInt64, outcome: String)]) {
         lock.lock()
-        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let nowNs = ChamoisPlatform.monotonicNanoseconds()
         expireAsyncWaitersLocked(at: loc, nowNs: nowNs)
 
         var woken = 0
@@ -227,7 +227,7 @@ final class GlobalAtomicWaiterRegistry: @unchecked Sendable {
 
     func pollAsync(vmId: UInt32) -> (ready: [(waiterId: UInt64, outcome: String)], hasPending: Bool) {
         lock.lock()
-        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let nowNs = ChamoisPlatform.monotonicNanoseconds()
         if let pending = asyncPendingByVM[vmId], !pending.isEmpty {
             var kept: [GlobalAtomicWaiter] = []
             kept.reserveCapacity(pending.count)

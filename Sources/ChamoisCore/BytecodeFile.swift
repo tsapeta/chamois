@@ -1,5 +1,4 @@
 import CChamoisABI
-import Darwin
 import Foundation
 
 /// Errors from `BytecodeModule(serialized:)` and `MappedBytecodeImage`.
@@ -98,36 +97,34 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     }
     private let cleanup: (() -> Void)?
 
-    /// Maps a `.chbc` v2 file read-only via `mmap(PROT_READ, MAP_PRIVATE)`.
-    /// The file descriptor is closed immediately after mapping; `deinit` calls `munmap`.
+    /// Maps a `.chbc` v2 file read-only via `mmap(PROT_READ, MAP_PRIVATE)` (POSIX) or
+    /// `CreateFileMappingW` / `MapViewOfFile` (Windows).
+    /// The file handle is closed immediately after mapping; `deinit` unmaps the view.
     public convenience init(contentsOfFile path: String, verifyChecksum: Bool = true) throws {
-        let fd = open(path, O_RDONLY)
-        guard fd >= 0 else {
-            throw BytecodeFileError.ioError("open(\(path)) failed: \(String(cString: strerror(errno)))")
+        var size: Int = 0
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let mapped = errBuf.withUnsafeMutableBufferPointer { errPtr in
+            ch_mmap_file_ro(path, &size, errPtr.baseAddress, errPtr.count)
         }
-        var st = stat()
-        guard fstat(fd, &st) == 0 else {
-            let err = errno
-            close(fd)
-            throw BytecodeFileError.ioError("fstat(\(path)) failed: \(String(cString: strerror(err)))")
+        guard let mapped else {
+            let msg = errBuf.withUnsafeBufferPointer { ptr -> String in
+                ptr.baseAddress.map { String(cString: $0) } ?? "unknown error"
+            }
+            if msg == "file is empty" {
+                throw BytecodeFileError.truncated
+            }
+            throw BytecodeFileError.ioError(msg)
         }
-        let size = Int(st.st_size)
         guard size >= Self.headerSize + 8 else {
-            close(fd)
+            ch_munmap_file(mapped, size)
             throw BytecodeFileError.truncated
-        }
-        let mapped = mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0)
-        let mapErr = errno
-        close(fd)
-        guard mapped != MAP_FAILED, let mapped else {
-            throw BytecodeFileError.ioError("mmap(\(path)) failed: \(String(cString: strerror(mapErr)))")
         }
         let rawBase = UnsafePointer(mapped.assumingMemoryBound(to: UInt8.self))
         try self.init(
             validatedBase: rawBase,
             count: size,
             verifyChecksum: verifyChecksum,
-            cleanup: { _ = munmap(mapped, size) }
+            cleanup: { ch_munmap_file(mapped, size) }
         )
     }
 

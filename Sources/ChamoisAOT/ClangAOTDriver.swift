@@ -1,11 +1,8 @@
 import CChamoisABI
 import ChamoisCore
 import ChamoisVM
-import Darwin
+import Dispatch
 import Foundation
-#if canImport(MachO)
-import MachO
-#endif
 
 public enum AOTDriverError: Error, CustomStringConvertible {
     case clangFailed(Int32, String)
@@ -76,7 +73,7 @@ public final class CompiledAOTLibrary: @unchecked Sendable {
     }
 
     deinit {
-        dlclose(dlHandle)
+        ch_dlclose(dlHandle)
         if deleteParentOnDeinit {
             try? FileManager.default.removeItem(at: dylibURL.deletingLastPathComponent())
         }
@@ -122,24 +119,131 @@ public enum ClangAOTDriver {
         return (proc.terminationStatus, String(decoding: errData, as: UTF8.self))
     }
 
-    /// Resolve the actual path to the current executable, following symlinks.
-    private static func resolvedExecutableURL() -> URL? {
-        #if canImport(MachO)
-        var size: UInt32 = 0
-        _ = _NSGetExecutablePath(nil, &size)
-        if size > 0 {
-            var buf = [CChar](repeating: 0, count: Int(size))
-            if _NSGetExecutablePath(&buf, &size) == 0 {
-                let rawPath = buf.withUnsafeBufferPointer { ptr -> String in
-                    guard let base = ptr.baseAddress else { return "" }
-                    return String(cString: base)
-                }
-                if !rawPath.isEmpty {
-                    return URL(fileURLWithPath: rawPath).resolvingSymlinksInPath()
+    /// Host shared library extension (`.dylib` on macOS, `.so` on Linux, `.dll` on Windows).
+    public static var sharedLibraryExtension: String {
+        #if os(Windows)
+        return "dll"
+        #elseif os(macOS) || os(iOS)
+        return "dylib"
+        #else
+        return "so"
+        #endif
+    }
+
+    /// Locate a CLI tool across explicit environment override, `PATH`, and fallback paths.
+    private static func findExecutable(envVar: String, names: [String], fallbacks: [String]) -> String {
+        let env = ProcessInfo.processInfo.environment
+        let fm = FileManager.default
+        if let override = env[envVar], !override.isEmpty {
+            return override
+        }
+        #if os(Windows)
+        let pathSep: Character = ";"
+        #else
+        let pathSep: Character = ":"
+        #endif
+        if let pathEnv = env["PATH"] {
+            for dir in pathEnv.split(separator: pathSep) {
+                let dirStr = String(dir)
+                for name in names {
+                    let candidate = URL(fileURLWithPath: dirStr).appendingPathComponent(name).path
+                    if fm.fileExists(atPath: candidate) {
+                        #if os(Windows)
+                        return candidate
+                        #else
+                        if fm.isExecutableFile(atPath: candidate) {
+                            return candidate
+                        }
+                        #endif
+                    }
                 }
             }
         }
+        for fb in fallbacks {
+            if fm.fileExists(atPath: fb) {
+                return fb
+            }
+        }
+        return fallbacks.first ?? names.first ?? ""
+    }
+
+    private static func resolveClangPath() -> String {
+        #if os(Windows)
+        return findExecutable(
+            envVar: "CHAMOIS_CLANG",
+            names: ["clang.exe"],
+            fallbacks: [
+                "C:\\Program Files\\LLVM\\bin\\clang.exe",
+                "clang.exe",
+            ]
+        )
+        #elseif os(macOS)
+        return findExecutable(
+            envVar: "CHAMOIS_CLANG",
+            names: ["clang"],
+            fallbacks: ["/usr/bin/clang", "/usr/local/bin/clang"]
+        )
+        #else
+        return findExecutable(
+            envVar: "CHAMOIS_CLANG",
+            names: ["clang", "clang-19", "clang-18", "clang-17", "cc"],
+            fallbacks: ["/usr/bin/clang", "/usr/local/bin/clang", "/usr/bin/cc"]
+        )
         #endif
+    }
+
+    private static func resolveArPath() -> String {
+        #if os(Windows)
+        return findExecutable(
+            envVar: "CHAMOIS_AR",
+            names: ["llvm-ar.exe", "ar.exe"],
+            fallbacks: ["llvm-ar.exe"]
+        )
+        #else
+        return findExecutable(
+            envVar: "CHAMOIS_AR",
+            names: ["ar", "llvm-ar"],
+            fallbacks: ["/usr/bin/ar", "/usr/local/bin/ar"]
+        )
+        #endif
+    }
+
+    private static func buildSharedLibraryArgs(
+        cURL: URL,
+        outputURL: URL,
+        includePath: String,
+        effectiveOpt: String,
+        ubsan: Bool
+    ) -> [String] {
+        var args: [String] = [
+            "-std=gnu11",
+            effectiveOpt,
+            "-ffp-contract=off",
+            "-fno-fast-math",
+            "-shared",
+        ]
+        #if !os(Windows)
+        args.append("-fPIC")
+        #endif
+        if ubsan {
+            #if os(Windows)
+            args.insert(contentsOf: ["-fsanitize=undefined", "-fsanitize-trap=undefined", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
+            #else
+            args.insert(contentsOf: ["-fsanitize=undefined", "-fno-sanitize-recover=all", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
+            #endif
+        }
+        args.append(contentsOf: ["-I", includePath, cURL.path, "-o", outputURL.path])
+        #if !os(Windows)
+        args.append("-lm")
+        #endif
+        return args
+    }
+
+    /// Resolve the actual path to the current executable, following symlinks.
+    private static func resolvedExecutableURL() -> URL? {
+        if let rawPath = ChamoisPlatform.currentExecutablePath(), !rawPath.isEmpty {
+            return URL(fileURLWithPath: rawPath).resolvingSymlinksInPath()
+        }
         if let bundleExe = Bundle.main.executableURL {
             return bundleExe.resolvingSymlinksInPath()
         }
@@ -206,28 +310,20 @@ public enum ClangAOTDriver {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
 
         let cURL = tmpDir.appendingPathComponent("\(options.symbolPrefix).c")
-        let dylibURL = tmpDir.appendingPathComponent("lib\(options.symbolPrefix).dylib")
+        let dylibURL = tmpDir.appendingPathComponent("lib\(options.symbolPrefix).\(sharedLibraryExtension)")
         try cSource.write(to: cURL, atomically: true, encoding: .utf8)
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")
-        var args = [
-            "-std=gnu11",
-            effectiveOpt,
-            "-ffp-contract=off",
-            "-fno-fast-math",
-            "-shared",
-            "-fPIC",
-            "-I", includePath,
-            cURL.path,
-            "-o", dylibURL.path,
-            "-lm",
-        ]
-        if ubsan {
-            args.insert(contentsOf: ["-fsanitize=undefined", "-fno-sanitize-recover=all", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
-        }
+        let args = buildSharedLibraryArgs(
+            cURL: cURL,
+            outputURL: dylibURL,
+            includePath: includePath,
+            effectiveOpt: effectiveOpt,
+            ubsan: ubsan
+        )
 
         let (status, errMsg) = try runSubprocessCapturingStderr(
-            executablePath: "/usr/bin/clang",
+            executablePath: resolveClangPath(),
             arguments: args,
             throttleClang: true
         )
@@ -235,27 +331,15 @@ public enum ClangAOTDriver {
             throw AOTDriverError.clangFailed(status, errMsg)
         }
 
-        guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
-            let err = dlerror().map { String(cString: $0) } ?? "unknown"
-            throw AOTDriverError.dlopenFailed(err)
-        }
-
-        let symName = "\(options.symbolPrefix)_module"
-        guard let sym = dlsym(handle, symName) else {
-            dlclose(handle)
-            throw AOTDriverError.symbolNotFound(symName)
-        }
-
-        let modPtr = UnsafePointer<ChAotModule>(sym.assumingMemoryBound(to: ChAotModule.self))
-        return CompiledAOTLibrary(
+        return try loadDylib(
+            at: dylibURL,
+            symbolPrefix: options.symbolPrefix,
             cSource: cSource,
-            dylibURL: dylibURL,
-            dlHandle: handle,
-            modulePointer: modPtr
+            deleteParentOnDeinit: true
         )
     }
 
-    /// Emit C11 and compile a standalone ad-hoc signed `.dylib` to `outputDylibURL` without loading it.
+    /// Emit C11 and compile a standalone shared library (`.dylib` / `.so` / `.dll`) to `outputDylibURL` without loading it.
     @discardableResult
     public static func compileDylib(
         _ module: BytecodeModule,
@@ -275,24 +359,16 @@ public enum ClangAOTDriver {
         try cSource.write(to: cURL, atomically: true, encoding: .utf8)
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")
-        var args = [
-            "-std=gnu11",
-            effectiveOpt,
-            "-ffp-contract=off",
-            "-fno-fast-math",
-            "-shared",
-            "-fPIC",
-            "-I", includePath,
-            cURL.path,
-            "-o", outputDylibURL.path,
-            "-lm",
-        ]
-        if ubsan {
-            args.insert(contentsOf: ["-fsanitize=undefined", "-fno-sanitize-recover=all", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
-        }
+        let args = buildSharedLibraryArgs(
+            cURL: cURL,
+            outputURL: outputDylibURL,
+            includePath: includePath,
+            effectiveOpt: effectiveOpt,
+            ubsan: ubsan
+        )
 
         let (status, errMsg) = try runSubprocessCapturingStderr(
-            executablePath: "/usr/bin/clang",
+            executablePath: resolveClangPath(),
             arguments: args,
             throttleClang: true
         )
@@ -300,30 +376,38 @@ public enum ClangAOTDriver {
             throw AOTDriverError.clangFailed(status, errMsg)
         }
 
+        #if os(macOS)
         // Ad-hoc sign so the embedded dylib loads cleanly on Apple Silicon macOS.
         _ = try? runSubprocessCapturingStderr(
             executablePath: "/usr/bin/codesign",
             arguments: ["--force", "--sign", "-", outputDylibURL.path]
         )
+        #endif
 
         return cSource
     }
 
-    /// Load a previously compiled AOT `.dylib` from disk.
+    /// Load a previously compiled AOT shared library from disk.
     public static func loadDylib(
         at dylibURL: URL,
         symbolPrefix: String,
         cSource: String = "",
         deleteParentOnDeinit: Bool = false
     ) throws -> CompiledAOTLibrary {
-        guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
-            let err = dlerror().map { String(cString: $0) } ?? "unknown"
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let handle = errBuf.withUnsafeMutableBufferPointer { errPtr in
+            ch_dlopen(dylibURL.path, errPtr.baseAddress, errPtr.count)
+        }
+        guard let handle else {
+            let err = errBuf.withUnsafeBufferPointer { ptr -> String in
+                ptr.baseAddress.map { String(cString: $0) } ?? "unknown"
+            }
             throw AOTDriverError.dlopenFailed(err)
         }
 
         let symName = "\(symbolPrefix)_module"
-        guard let sym = dlsym(handle, symName) else {
-            dlclose(handle)
+        guard let sym = ch_dlsym(handle, symName) else {
+            ch_dlclose(handle)
             throw AOTDriverError.symbolNotFound(symName)
         }
 
@@ -391,10 +475,14 @@ public enum ClangAOTDriver {
         let executablePath: String
         var args: [String] = []
         if let sdk = target.sdkName {
+            #if os(macOS)
             executablePath = "/usr/bin/xcrun"
             args.append(contentsOf: ["--sdk", sdk, "clang"])
+            #else
+            throw AOTDriverError.clangFailed(-1, "Apple SDK target '\(target.rawValue)' requires macOS with Xcode installed")
+            #endif
         } else {
-            executablePath = "/usr/bin/clang"
+            executablePath = resolveClangPath()
         }
         if let triple = target.clangTargetTriple {
             args.append(contentsOf: ["-target", triple])
@@ -404,7 +492,12 @@ public enum ClangAOTDriver {
             effectiveOpt,
             "-ffp-contract=off",
             "-fno-fast-math",
-            "-fvisibility=hidden",
+            "-DCH_AOT_STATIC_OBJECT=1",
+        ])
+        #if !os(Windows)
+        args.append("-fvisibility=hidden")
+        #endif
+        args.append(contentsOf: [
             "-c",
             "-I", includePath,
             cURL.path,
@@ -453,7 +546,7 @@ public enum ClangAOTDriver {
         // Remove stale archive so ar creates a clean single-member archive
         try? FileManager.default.removeItem(at: outputArchiveURL)
         let (status, errMsg) = try runSubprocessCapturingStderr(
-            executablePath: "/usr/bin/ar",
+            executablePath: resolveArPath(),
             arguments: ["rcs", outputArchiveURL.path, objURL.path]
         )
         if status != 0 {

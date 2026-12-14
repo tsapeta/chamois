@@ -21,8 +21,12 @@ permissions:
   id-token: write
 
 jobs:
-  release:
+  build-macos:
+    name: Build & publish macOS (arm64)
     runs-on: macos-26
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
         env:
@@ -58,12 +62,12 @@ jobs:
             --smoke-test \
             --archive dist
 
-      - name: Upload dry-run artifacts
-        if: github.event_name == 'workflow_dispatch'
+      - name: Upload macOS archive
         uses: actions/upload-artifact@v4
         with:
           name: chamois-v${{ steps.version.outputs.version }}-darwin-arm64
-          path: dist/*
+          path: dist/chamois-v${{ steps.version.outputs.version }}-darwin-arm64.tar.gz
+          if-no-files-found: error
 
       - name: Publish to npm
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == true
@@ -100,24 +104,150 @@ jobs:
           publish_if_missing "npm/chamois-darwin-arm64"
           publish_if_missing "npm/chamois"
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    needs: build-macos
+    runs-on: ${{ matrix.runner }}
+    container: swift:6.4.0-rhel-ubi9@sha256:802a003f1eacbca9c20664a8ba79621d13f4538c3d329e745b7f8d53c70604a3
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch --depth 1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Build, strip, smoke-test, and archive
+        env:
+          VERSION: ${{ needs.build-macos.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          swift build -c release --product chamois -Xswiftc -static-stdlib
+          swift build -c release --product chamoisc -Xswiftc -static-stdlib
+          bin_dir="$(swift build -c release --product chamois -Xswiftc -static-stdlib --show-bin-path)"
+          stage="dist/chamois-v${VERSION}-linux-${ARCH}"
+          mkdir -p "$stage/bin" "$stage/include"
+          cp "$bin_dir/chamois" "$stage/bin/chamois"
+          cp "$bin_dir/chamoisc" "$stage/bin/chamoisc"
+          strip "$stage/bin/chamois" "$stage/bin/chamoisc"
+          cp Sources/CChamoisABI/include/*.h "$stage/include/"
+          cp LICENSE README.md "$stage/"
+          test "$("$stage/bin/chamois" -e 'console.log(2 + 2)')" = "4"
+          tar -C dist -czf "dist/chamois-v${VERSION}-linux-${ARCH}.tar.gz" "chamois-v${VERSION}-linux-${ARCH}"
+
+      - name: Upload Linux archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: chamois-v${{ needs.build-macos.outputs.version }}-linux-${{ matrix.arch }}
+          path: dist/chamois-v${{ needs.build-macos.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    needs: build-macos
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            build_arch: amd64
+          - arch: arm64
+            runner: windows-11-arm
+            build_arch: arm64
+    steps:
+      - name: Checkout
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git remote add origin "https://x-access-token:$($env:GH_TOKEN)@github.com/$($env:GITHUB_REPOSITORY).git"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git fetch --depth 1 origin "$($env:GITHUB_SHA)"
+          if ($LASTEXITCODE -ne 0) {
+            git fetch --depth 1 origin "$($env:GITHUB_REF)"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install Swift
+        uses: compnerd/gha-setup-swift@bbae8ce86bac5a3449f3992b3d88bc4ca25f2057 # v0.5.0
+        with:
+          swift-version: swift-6.4.0-release
+          swift-build: 6.4.0-RELEASE
+          build_arch: ${{ matrix.build_arch }}
+
+      - name: Build, strip, smoke-test, and archive
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.build-macos.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          swift build -c release --product chamois
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          swift build -c release --product chamoisc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binDir = (swift build -c release --product chamois --show-bin-path).Trim()
+          $stageName = "chamois-v$($env:VERSION)-win32-$($env:ARCH)"
+          $stage = Join-Path "dist" $stageName
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "bin"), (Join-Path $stage "include") | Out-Null
+          Copy-Item (Join-Path $binDir "chamois.exe") (Join-Path $stage "bin/chamois.exe")
+          Copy-Item (Join-Path $binDir "chamoisc.exe") (Join-Path $stage "bin/chamoisc.exe")
+          llvm-strip (Join-Path $stage "bin/chamois.exe") (Join-Path $stage "bin/chamoisc.exe")
+          Copy-Item "Sources/CChamoisABI/include/*.h" (Join-Path $stage "include/")
+          Copy-Item "LICENSE", "README.md" $stage
+          $out = (& (Join-Path $stage "bin/chamois.exe") -e 'console.log(2 + 2)').Trim()
+          if ($LASTEXITCODE -ne 0 -or $out -ne "4") { throw "smoke test failed: '$out'" }
+          Compress-Archive -Path $stage -DestinationPath (Join-Path "dist" "$stageName.zip") -Force
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: chamois-v${{ needs.build-macos.outputs.version }}-win32-${{ matrix.arch }}
+          path: dist/chamois-v${{ needs.build-macos.outputs.version }}-win32-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  github-release:
+    name: Create GitHub Release
+    needs: [build-macos, build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chamois-v*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release-assets
+          sha256sum chamois-v* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
           TAG="${GITHUB_REF_NAME}"
-          VERSION="${{ steps.version.outputs.version }}"
           if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              --repo "${GITHUB_REPOSITORY}" \
-              "dist/chamois-v${VERSION}-darwin-arm64.tar.gz" \
-              "dist/SHA256SUMS.txt" \
-              --clobber
+            gh release upload "$TAG" --repo "${GITHUB_REPOSITORY}" chamois-v* SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG" \
-              --repo "${GITHUB_REPOSITORY}" \
-              "dist/chamois-v${VERSION}-darwin-arm64.tar.gz" \
-              "dist/SHA256SUMS.txt" \
+            gh release create "$TAG" --repo "${GITHUB_REPOSITORY}" chamois-v* SHA256SUMS.txt \
               --title "Chamois ${TAG}" \
               --generate-notes
           fi

@@ -1,10 +1,6 @@
+import CChamoisABI
 import Chamois
 import Foundation
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#endif
 
 let chamoisVersion = "0.2.0"
 
@@ -19,7 +15,7 @@ Usage:
   chamois eval [options] <code...>          Evaluate inline JS or TypeScript
   chamois compile <in.js|ts> -o <out.chbc>  Compile JS/TS source to .chbc bytecode
   chamois compile-aot <in> -o <out.o|.a>    Compile JS/TS/.chbc to static C11 AOT (.c/.h/.o/.a)
-  chamois build <entry.js|ts> [-o <out>]    Build a standalone native macOS executable
+  chamois build <entry.js|ts> [-o <out>]    Build a standalone native executable
   chamois emit-c [options] <file.js|ts>     Emit generated C11 AOT source to stdout
   chamois repl [options]                    Start an interactive REPL (default with no args)
 
@@ -56,7 +52,7 @@ func writeStderr(_ message: String) {
 
 private func fail(_ message: String) -> Never {
     writeStderr("chamois: \(message)\n")
-    exit(1)
+    ChamoisPlatform.exitProcess(1)
 }
 
 struct CLIOptions {
@@ -111,7 +107,7 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: 
     )
     vm.onConsoleLog = { line in
         print(line)
-        fflush(stdout)
+        ChamoisPlatform.flushStdout()
     }
     vm.onConsoleWarn = { line in
         writeStderr("\(line)\n")
@@ -123,7 +119,7 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: 
         let printFn = try vm.registerNativeFunction({ vm, _, args in
             let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
             print(line)
-            fflush(stdout)
+            ChamoisPlatform.flushStdout()
             return .undefined
         }, name: "print", length: 1)
         try vm.setGlobal("print", printFn)
@@ -149,9 +145,9 @@ private func installCLIHostGlobals(vm: JSVM, options: CLIOptions, entryScriptNam
         } else {
             code = 0
         }
-        fflush(stdout)
-        fflush(stderr)
-        Darwin.exit(code)
+        ChamoisPlatform.flushStdout()
+        ChamoisPlatform.flushStderr()
+        ChamoisPlatform.exitProcess(code)
     }, name: "exit", length: 1)
     let exitPin = vm.pinRoot(exitFn)
     defer { vm.unpinRoot(exitPin) }
@@ -218,6 +214,8 @@ private func installCLIHostGlobals(vm: JSVM, options: CLIOptions, entryScriptNam
     defer { vm.unpinRoot(processPin) }
     #if os(macOS)
     let platName = "darwin"
+    #elseif os(Windows)
+    let platName = "win32"
     #else
     let platName = "linux"
     #endif
@@ -750,18 +748,18 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
 }
 
 private func runBuild(inputPath: String, outputPath: String, options: CLIOptions) throws {
-    let t0 = DispatchTime.now().uptimeNanoseconds
+    let t0 = ChamoisPlatform.monotonicNanoseconds()
     let info = try StandaloneBuilder.build(
         entryPath: inputPath,
         outputPath: outputPath,
         options: options,
         stubPath: options.stubPath
     )
-    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+    let elapsedMs = Double(ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000_000.0
     let sizeMB = Double(info.outputBytes) / (1024.0 * 1024.0)
     let modeLabel = info.hasAOT ? "C11 AOT + bytecode" : "bytecode"
     let kindLabel = info.isESModule ? "\(info.moduleCount) ES module\(info.moduleCount == 1 ? "" : "s")" : "1 script"
-    print(String(format: "Built %@ (%.2f MiB, %@, %@, %.0f ms)", outputPath, sizeMB, kindLabel, modeLabel, elapsedMs))
+    print("Built \(outputPath) (\(String(format: "%.2f", sizeMB)) MiB, \(kindLabel), \(modeLabel), \(String(format: "%.0f", elapsedMs)) ms)")
 }
 
 private func runSource(
@@ -1020,7 +1018,7 @@ private func runEmitC(inputPath: String, options: CLIOptions) throws {
 }
 
 private func runCompileAOT(inputPath: String, outputPath: String, options: CLIOptions) throws {
-    let t0 = DispatchTime.now().uptimeNanoseconds
+    let t0 = ChamoisPlatform.monotonicNanoseconds()
     let module = try loadOrCompileBytecode(inputPath: inputPath, options: options)
     let outURL = URL(fileURLWithPath: outputPath)
     let stem = outURL.deletingPathExtension().lastPathComponent
@@ -1059,22 +1057,12 @@ private func runCompileAOT(inputPath: String, outputPath: String, options: CLIOp
         try Data(module.serialized()).write(to: chbcURL)
     }
 
-    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+    let elapsedMs = Double(ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000_000.0
     let outBytes = (try? FileManager.default.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber)?.intValue ?? 0
     let compiledCount = emitOpts.compileMask.map { $0.filter { $0 }.count } ?? module.functions.count
     let modeTag = options.aotSize ? "size/-Os" : "speed/-O3"
-    print(String(
-        format: "Compiled static AOT %@ (%@, %@, %d/%d fns, %d B, symbol: %@_module, hash: 0x%llx, %.0f ms)",
-        finalURL.path,
-        options.aotTarget.rawValue,
-        modeTag,
-        compiledCount,
-        module.functions.count,
-        outBytes,
-        prefix,
-        module.contentHash,
-        elapsedMs
-    ))
+    let hashHex = String(module.contentHash, radix: 16)
+    print("Compiled static AOT \(finalURL.path) (\(options.aotTarget.rawValue), \(modeTag), \(compiledCount)/\(module.functions.count) fns, \(outBytes) B, symbol: \(prefix)_module, hash: 0x\(hashHex), \(String(format: "%.0f", elapsedMs)) ms)")
 }
 
 private func runREPL(options: CLIOptions) throws {
@@ -1095,10 +1083,20 @@ private enum Command {
 private func defaultBuildOutputPath(for input: String) -> String {
     let url = URL(fileURLWithPath: input)
     let stem = url.deletingPathExtension().lastPathComponent
+    #if os(Windows)
+    let base: String
+    if stem.isEmpty || stem == url.lastPathComponent {
+        base = stem.isEmpty ? "chamois-app" : stem
+    } else {
+        base = stem
+    }
+    return base.lowercased().hasSuffix(".exe") ? base : "\(base).exe"
+    #else
     if stem.isEmpty || stem == url.lastPathComponent {
         return stem.isEmpty ? "chamois-app" : "\(stem).out"
     }
     return stem
+    #endif
 }
 
 private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
@@ -1122,10 +1120,10 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
         switch arg {
         case "-h", "--help":
             print(usageText)
-            exit(0)
+            ChamoisPlatform.exitProcess(0)
         case "-v", "--version":
             print("chamois \(chamoisVersion)")
-            exit(0)
+            ChamoisPlatform.exitProcess(0)
         case "--aot":
             options.aot = true
         case "--aot-size":

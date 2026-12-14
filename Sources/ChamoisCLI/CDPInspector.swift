@@ -1,6 +1,5 @@
+import CChamoisABI
 import Chamois
-import CryptoKit
-import Darwin
 import Foundation
 
 // MARK: - Chrome DevTools Protocol (CDP) Inspector Server (`--inspect` / `--inspect-brk`)
@@ -16,7 +15,7 @@ final class CDPInspectorServer: @unchecked Sendable {
         let id: Int
         let method: String
         let params: [String: Any]
-        let clientFd: Int32
+        let clientFd: Int64
     }
 
     private struct BreakpointRecord {
@@ -39,11 +38,11 @@ final class CDPInspectorServer: @unchecked Sendable {
     let scriptURL: String
     let breakOnStart: Bool
 
-    private var listenFd: Int32 = -1
+    private var listenFd: Int64 = -1
     private var serverThread: Thread?
     private let cond = NSCondition()
     private var stopped = false
-    private var clientFds: [Int32] = []
+    private var clientFds: [Int64] = []
     private var pendingCommands: [QueuedCommand] = []
     private var hasClientConnected = false
     private var waitingForInitialResume = false
@@ -119,56 +118,20 @@ final class CDPInspectorServer: @unchecked Sendable {
     }
 
     func start() throws {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        var actualPort: UInt16 = boundPort
+        var errBuf = [CChar](repeating: 0, count: 256)
+        let fd = errBuf.withUnsafeMutableBufferPointer { errPtr in
+            ch_sock_listen_tcp(host, boundPort, &actualPort, errPtr.baseAddress, errPtr.count)
+        }
         guard fd >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        var one: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = boundPort.bigEndian
-        if host == "localhost" || host == "127.0.0.1" {
-            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        } else if host == "0.0.0.0" {
-            addr.sin_addr.s_addr = INADDR_ANY
-        } else {
-            addr.sin_addr.s_addr = inet_addr(host)
-        }
-
-        let bindRes = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            let msg = errBuf.withUnsafeBufferPointer { ptr -> String in
+                ptr.baseAddress.map { String(cString: $0) } ?? "socket error"
             }
-        }
-        guard bindRes == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
-                NSLocalizedDescriptionKey: "Failed to bind inspector on \(host):\(boundPort): \(String(cString: strerror(err)))"
+            throw NSError(domain: "ChamoisCDP", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to bind inspector on \(host):\(boundPort): \(msg)"
             ])
         }
-
-        // Read back actual assigned port (supports port 0 ephemeral binding in tests!)
-        var boundAddr = sockaddr_in()
-        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let gnRes = withUnsafeMutablePointer(to: &boundAddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.getsockname(fd, sa, &boundLen)
-            }
-        }
-        if gnRes == 0 {
-            self.boundPort = UInt16(bigEndian: boundAddr.sin_port)
-        }
-
-        guard Darwin.listen(fd, 8) == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-        }
-
+        self.boundPort = actualPort
         self.listenFd = fd
         let t = Thread { [weak self] in
             self?.acceptLoop()
@@ -198,12 +161,10 @@ final class CDPInspectorServer: @unchecked Sendable {
         cond.unlock()
 
         for cfd in fds {
-            Darwin.shutdown(cfd, SHUT_RDWR)
-            Darwin.close(cfd)
+            ch_sock_shutdown_close(cfd)
         }
         if lfd >= 0 {
-            Darwin.shutdown(lfd, SHUT_RDWR)
-            Darwin.close(lfd)
+            ch_sock_shutdown_close(lfd)
         }
         if let vm = attachedVM {
             for (_, root) in pinnedObjects {
@@ -646,7 +607,7 @@ final class CDPInspectorServer: @unchecked Sendable {
         return ["result": propList]
     }
 
-    private func emitScriptParsed(scriptId: String, url: String, source: String, onlyTo fd: Int32? = nil) {
+    private func emitScriptParsed(scriptId: String, url: String, source: String, onlyTo fd: Int64? = nil) {
         let lines = source.split(separator: "\n", omittingEmptySubsequences: false)
         let params: [String: Any] = [
             "scriptId": scriptId,
@@ -666,7 +627,7 @@ final class CDPInspectorServer: @unchecked Sendable {
         }
     }
 
-    private func emitDebuggerPaused(vm: JSVM, reason: String, onlyTo fd: Int32? = nil) {
+    private func emitDebuggerPaused(vm: JSVM, reason: String, onlyTo fd: Int64? = nil) {
         let rawFrames = vm.captureCallFrames()
         var cdpFrames: [[String: Any]] = []
         if rawFrames.isEmpty {
@@ -729,13 +690,7 @@ final class CDPInspectorServer: @unchecked Sendable {
         while true {
             let lfd = listenFd
             if lfd < 0 { break }
-            var clientAddr = sockaddr_in()
-            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let cfd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.accept(lfd, sa, &clientLen)
-                }
-            }
+            let cfd = ch_sock_accept(lfd)
             if cfd < 0 {
                 cond.lock()
                 let isStopped = stopped
@@ -743,8 +698,6 @@ final class CDPInspectorServer: @unchecked Sendable {
                 if isStopped { break }
                 continue
             }
-            var noSigPipe: Int32 = 1
-            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
             let clientThread = Thread { [weak self] in
                 self?.handleClient(fd: cfd)
@@ -754,13 +707,13 @@ final class CDPInspectorServer: @unchecked Sendable {
         }
     }
 
-    private func handleClient(fd: Int32) {
+    private func handleClient(fd: Int64) {
         defer {
             cond.lock()
             clientFds.removeAll { $0 == fd }
             cond.broadcast()
             cond.unlock()
-            Darwin.close(fd)
+            ch_sock_shutdown_close(fd)
         }
 
         // Read HTTP request header up to \r\n\r\n
@@ -770,9 +723,11 @@ final class CDPInspectorServer: @unchecked Sendable {
         var leftover = Data()
 
         while headerData.count < 32_768 {
-            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            let n = chunk.withUnsafeMutableBytes { raw in
+                ch_sock_recv(fd, raw.baseAddress, raw.count)
+            }
             if n <= 0 { return }
-            headerData.append(chunk, count: n)
+            headerData.append(chunk, count: Int(n))
             if let range = headerData.range(of: delim) {
                 leftover = headerData.subdata(in: range.upperBound..<headerData.count)
                 headerData = headerData.subdata(in: 0..<range.lowerBound)
@@ -855,20 +810,27 @@ final class CDPInspectorServer: @unchecked Sendable {
     }
 
     private func computeWebSocketAccept(_ key: String) -> String {
-        let magic = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-        let digest = Insecure.SHA1.hash(data: Data(magic.utf8))
+        let magic = Array((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8)
+        var digest = [UInt8](repeating: 0, count: 20)
+        magic.withUnsafeBufferPointer { src in
+            digest.withUnsafeMutableBufferPointer { dst in
+                ch_sha1(src.baseAddress, src.count, dst.baseAddress)
+            }
+        }
         return Data(digest).base64EncodedString()
     }
 
-    private func readWebSocketLoop(fd: Int32, initialBuffer: Data) {
+    private func readWebSocketLoop(fd: Int64, initialBuffer: Data) {
         var buf = initialBuffer
         var tmp = [UInt8](repeating: 0, count: 4096)
 
         func ensureBytes(_ count: Int) -> Bool {
             while buf.count < count {
-                let n = Darwin.recv(fd, &tmp, tmp.count, 0)
+                let n = tmp.withUnsafeMutableBytes { raw in
+                    ch_sock_recv(fd, raw.baseAddress, raw.count)
+                }
                 if n <= 0 { return false }
-                buf.append(tmp, count: n)
+                buf.append(tmp, count: Int(n))
             }
             return true
         }
@@ -944,13 +906,13 @@ final class CDPInspectorServer: @unchecked Sendable {
         }
     }
 
-    private func sendResponse(id: Int, result: [String: Any], to fd: Int32) {
+    private func sendResponse(id: Int, result: [String: Any], to fd: Int64) {
         let obj: [String: Any] = ["id": id, "result": result]
         guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
         sendWebSocketFrame(fd: fd, opcode: 0x1, payload: data)
     }
 
-    private func sendEvent(method: String, params: [String: Any], to fd: Int32) {
+    private func sendEvent(method: String, params: [String: Any], to fd: Int64) {
         let obj: [String: Any] = ["method": method, "params": params]
         guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
         sendWebSocketFrame(fd: fd, opcode: 0x1, payload: data)
@@ -968,7 +930,7 @@ final class CDPInspectorServer: @unchecked Sendable {
         }
     }
 
-    private func sendWebSocketFrame(fd: Int32, opcode: UInt8, payload: Data) {
+    private func sendWebSocketFrame(fd: Int64, opcode: UInt8, payload: Data) {
         var header = Data()
         header.append(0x80 | (opcode & 0x0F))
         let len = payload.count
@@ -990,14 +952,14 @@ final class CDPInspectorServer: @unchecked Sendable {
         sendAll(fd: fd, data: frame)
     }
 
-    private func sendAll(fd: Int32, data: Data) {
+    private func sendAll(fd: Int64, data: Data) {
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var sent = 0
             while sent < data.count {
-                let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                let n = ch_sock_send(fd, base.advanced(by: sent), data.count - sent)
                 if n <= 0 { break }
-                sent += n
+                sent += Int(n)
             }
         }
     }

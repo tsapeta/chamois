@@ -3,6 +3,8 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 
 enum REPLReadResult {
@@ -27,7 +29,11 @@ final class REPLEditor {
     private var pendingPastedLines: [String] = []
 
     var isInteractive: Bool {
-        isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0
+        #if os(Windows)
+        return false
+        #else
+        return isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0
+        #endif
     }
 
     var useColor: Bool {
@@ -42,9 +48,9 @@ final class REPLEditor {
         if let historyPath {
             self.historyPath = historyPath
         } else {
-            let envHome = ProcessInfo.processInfo.environment["HOME"]
+            let envHome = ProcessInfo.processInfo.environment["HOME"] ?? ProcessInfo.processInfo.environment["USERPROFILE"]
             let home = (envHome?.isEmpty == false) ? envHome! : FileManager.default.homeDirectoryForCurrentUser.path
-            self.historyPath = (home as NSString).appendingPathComponent(".chamois_history")
+            self.historyPath = URL(fileURLWithPath: home).appendingPathComponent(".chamois_history").path
         }
         self.maxHistoryEntries = maxHistoryEntries
         loadHistory()
@@ -110,15 +116,22 @@ final class REPLEditor {
         }
 
         if !isInteractive {
+            #if !os(Windows)
             if isatty(STDIN_FILENO) != 0 {
                 writeOut(prompt)
             }
+            #endif
             guard let line = Swift.readLine() else {
                 return .eof
             }
             return .line(line)
         }
 
+        #if os(Windows)
+        writeOut(prompt)
+        guard let line = Swift.readLine() else { return .eof }
+        return .line(line)
+        #else
         var origTerm = termios()
         guard tcgetattr(STDIN_FILENO, &origTerm) == 0 else {
             writeOut(prompt)
@@ -333,6 +346,7 @@ final class REPLEditor {
                 }
             }
         }
+        #endif
     }
 
     private func handleCSI(
@@ -523,6 +537,9 @@ final class REPLEditor {
     }
 
     private func readByte(timeoutMs: Int32? = nil) -> UInt8? {
+        #if os(Windows)
+        return nil
+        #else
         if let timeoutMs {
             var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
             let ready = poll(&pfd, 1, timeoutMs)
@@ -536,6 +553,7 @@ final class REPLEditor {
             if errno == EINTR { continue }
             return nil
         }
+        #endif
     }
 
     private func decodeUTF8Char(firstByte: UInt8) -> Character? {
@@ -576,15 +594,22 @@ final class REPLEditor {
     }
 
     private func terminalWidth() -> Int {
+        #if os(Windows)
+        return 80
+        #else
         var ws = winsize()
         if ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 {
             return Int(ws.ws_col)
         }
         return 80
+        #endif
     }
 
     private func writeOut(_ s: String) {
         let data = Data(s.utf8)
+        #if os(Windows)
+        FileHandle.standardOutput.write(data)
+        #else
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var remaining = raw.count
@@ -601,5 +626,6 @@ final class REPLEditor {
                 }
             }
         }
+        #endif
     }
 }

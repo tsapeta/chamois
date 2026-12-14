@@ -1,6 +1,5 @@
 import ChamoisCore
 import Foundation
-import os
 
 public struct EvalParseContext: Sendable {
     public var isStrict: Bool
@@ -25,7 +24,7 @@ public struct EvalParseContext: Sendable {
 }
 
 public struct Parser {
-    private static let templateSiteCounter = OSAllocatedUnfairLock<UInt64>(initialState: 1)
+    private static let templateSiteCounter = ChamoisLock<UInt64>(initialState: 1)
 
     private static func nextTemplateSiteId() -> UInt64 {
         templateSiteCounter.withLock { id in

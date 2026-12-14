@@ -1003,7 +1003,7 @@ extension JSVM {
         let perfPtr = try allocObjectCell(inlineCap: 4, proto: objectProto, oldGen: true)
         let perfObj = JSValue.object(perfPtr)
         try defineBuiltin(perfObj, name: "now", value: try registerNativeFunction({ vm, _, _ in
-            let elapsedNs = DispatchTime.now().uptimeNanoseconds &- vm.vmStartUptimeNs
+            let elapsedNs = ChamoisPlatform.monotonicNanoseconds() &- vm.vmStartUptimeNs
             return .number(Double(elapsedNs) / 1_000_000.0)
         }, name: "now", length: 0), attrs: .builtinMethod)
         try defineBuiltin(perfObj, name: "timeOrigin", value: .number(vmTimeOriginMs), attrs: .builtinMethod)

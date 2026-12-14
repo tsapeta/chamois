@@ -1,5 +1,5 @@
+import CChamoisABI
 import Chamois
-import Darwin
 import Foundation
 #if canImport(MachO)
 import MachO
@@ -66,7 +66,8 @@ struct LoadedEmbeddedBundle {
             .appendingPathComponent("chamois-aot-cache", isDirectory: true)
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
-        let fileName = String(format: "ch_%016llx_%d.dylib", hash, entry.aotDylibLength)
+        let ext = ClangAOTDriver.sharedLibraryExtension
+        let fileName = String(format: "ch_%016llx_%d.\(ext)", hash, entry.aotDylibLength)
         let dylibURL = cacheDir.appendingPathComponent(fileName)
 
         let fm = FileManager.default
@@ -75,8 +76,13 @@ struct LoadedEmbeddedBundle {
             let tmpURL = cacheDir.appendingPathComponent(".\(fileName).\(UUID().uuidString).tmp")
             let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: entry.aotDylibLength, deallocator: .none)
             try data.write(to: tmpURL)
-            // Atomic swap so concurrent launches never see a partial dylib.
-            if rename(tmpURL.path, dylibURL.path) != 0 {
+            // Swap atomically (or remove-and-move on Windows) so concurrent launches never see a partial library.
+            do {
+                if fm.fileExists(atPath: dylibURL.path) {
+                    try? fm.removeItem(at: dylibURL)
+                }
+                try fm.moveItem(at: tmpURL, to: dylibURL)
+            } catch {
                 try? fm.removeItem(at: tmpURL)
             }
         }
@@ -124,6 +130,9 @@ enum EmbeddedBundleReader {
     static let formatVersion: UInt32 = 1
     static let headerSize = 40
 
+    static let trailerMagic: [UInt8] = [0x43, 0x48, 0x4D, 0x42, 0x54, 0x41, 0x49, 0x4C] // "CHMBTAIL"
+    static let trailerSize = 16 // 8-byte little-endian payload length + 8-byte trailer magic
+
     static func detect() -> LoadedEmbeddedBundle? {
         #if canImport(MachO)
         guard let rawHdr = _dyld_get_image_header(0) else { return nil }
@@ -136,7 +145,40 @@ enum EmbeddedBundleReader {
         guard byteCount >= headerSize else { return nil }
         return try? parse(basePtr: UnsafePointer(sectPtr), totalBytes: byteCount)
         #else
-        return nil
+        // ELF (Linux) and PE (Windows): read zero-copy mmap'd overlay trailer at EOF.
+        guard let exePath = ChamoisPlatform.currentExecutablePath(), !exePath.isEmpty else {
+            return nil
+        }
+        var fileSize: Int = 0
+        guard let mapped = ch_mmap_file_ro(exePath, &fileSize, nil, 0) else {
+            return nil
+        }
+        guard fileSize >= trailerSize + headerSize else {
+            ch_munmap_file(mapped, fileSize)
+            return nil
+        }
+        let bytes = mapped.assumingMemoryBound(to: UInt8.self)
+        let magicOff = fileSize - 8
+        for i in 0..<8 {
+            if bytes[magicOff + i] != trailerMagic[i] {
+                ch_munmap_file(mapped, fileSize)
+                return nil
+            }
+        }
+        var rawLen: UInt64 = 0
+        memcpy(&rawLen, bytes.advanced(by: fileSize - trailerSize), 8)
+        let payloadLen = Int(UInt64(littleEndian: rawLen))
+        guard payloadLen >= headerSize, payloadLen <= fileSize - trailerSize else {
+            ch_munmap_file(mapped, fileSize)
+            return nil
+        }
+        let payloadStart = fileSize - trailerSize - payloadLen
+        guard let bundle = try? parse(basePtr: UnsafePointer(bytes.advanced(by: payloadStart)), totalBytes: payloadLen) else {
+            ch_munmap_file(mapped, fileSize)
+            return nil
+        }
+        // Keep the read-only file mapping alive for the lifetime of this standalone executable process.
+        return bundle
         #endif
     }
 
@@ -206,24 +248,14 @@ enum EmbeddedBundleReader {
 
 enum MachOBundleInjector {
     private static let arm64PageSize: UInt64 = 16_384
+    #if canImport(MachO)
     private static let segCmdSize = MemoryLayout<segment_command_64>.size + MemoryLayout<section_64>.size // 72 + 80 = 152
+    #endif
 
     static func resolveCurrentExecutablePath() throws -> String {
-        #if canImport(MachO)
-        var size: UInt32 = 0
-        _ = _NSGetExecutablePath(nil, &size)
-        if size > 0 {
-            var buf = [CChar](repeating: 0, count: Int(size))
-            if _NSGetExecutablePath(&buf, &size) == 0 {
-                let raw = buf.withUnsafeBufferPointer { ptr -> String in
-                    ptr.baseAddress.map { String(cString: $0) } ?? ""
-                }
-                if !raw.isEmpty {
-                    return URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
-                }
-            }
+        if let raw = ChamoisPlatform.currentExecutablePath(), !raw.isEmpty {
+            return URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
         }
-        #endif
         if let url = Bundle.main.executableURL {
             return url.resolvingSymlinksInPath().path
         }
@@ -232,7 +264,50 @@ enum MachOBundleInjector {
 
     static func inject(stubPath: String, payload: Data, outputPath: String) throws {
         #if !canImport(MachO)
-        throw StandaloneBuildError.invalidMachO("Mach-O standalone bundling is only supported on macOS")
+        // ELF (Linux) and PE (Windows): append an 8-byte-aligned overlay payload + 16-byte trailer.
+        var stubData = try Data(contentsOf: URL(fileURLWithPath: stubPath))
+        // Strip any pre-existing CHMBTAIL overlay if re-bundling from an already-bundled binary.
+        if stubData.count >= EmbeddedBundleReader.trailerSize {
+            let magicStart = stubData.count - 8
+            var hasTrailer = true
+            for i in 0..<8 {
+                if stubData[magicStart + i] != EmbeddedBundleReader.trailerMagic[i] {
+                    hasTrailer = false
+                    break
+                }
+            }
+            if hasTrailer {
+                var prevLen: UInt64 = 0
+                stubData.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        memcpy(&prevLen, base.advanced(by: stubData.count - EmbeddedBundleReader.trailerSize), 8)
+                    }
+                }
+                let prevPayloadLen = Int(UInt64(littleEndian: prevLen))
+                let cut = stubData.count - EmbeddedBundleReader.trailerSize - prevPayloadLen
+                if cut > 0 {
+                    stubData.removeSubrange(cut..<stubData.count)
+                }
+            }
+        }
+        let pad = (8 - (stubData.count & 7)) & 7
+        if pad > 0 {
+            stubData.append(contentsOf: [UInt8](repeating: 0, count: pad))
+        }
+        stubData.append(payload)
+        var leLen = UInt64(payload.count).littleEndian
+        withUnsafeBytes(of: &leLen) { stubData.append(contentsOf: $0) }
+        stubData.append(contentsOf: EmbeddedBundleReader.trailerMagic)
+
+        let outURL = URL(fileURLWithPath: outputPath)
+        try FileManager.default.createDirectory(
+            at: outURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try stubData.write(to: outURL, options: .atomic)
+        #if !os(Windows)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outputPath)
+        #endif
         #else
         let fm = FileManager.default
         let tmpDir = fm.temporaryDirectory.appendingPathComponent("chamois-build-\(UUID().uuidString)", isDirectory: true)
@@ -639,7 +714,7 @@ enum StandaloneBuilder {
                     symbolPrefix: prefix
                 )
                 if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
-                    let dylibURL = tmpDir.appendingPathComponent("mod_0.dylib")
+                    let dylibURL = tmpDir.appendingPathComponent("mod_0.\(ClangAOTDriver.sharedLibraryExtension)")
                     try ClangAOTDriver.compileDylib(
                         bytecode,
                         outputDylibURL: dylibURL,
@@ -802,7 +877,7 @@ enum StandaloneBuilder {
                         )
                         if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
                             aotIdx += 1
-                            let dylibURL = tmpDir.appendingPathComponent("mod_\(aotIdx).dylib")
+                            let dylibURL = tmpDir.appendingPathComponent("mod_\(aotIdx).\(ClangAOTDriver.sharedLibraryExtension)")
                             try ClangAOTDriver.compileDylib(
                                 cleanCompiled.bytecode,
                                 outputDylibURL: dylibURL,

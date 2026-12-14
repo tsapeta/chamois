@@ -24,8 +24,9 @@ function resolveBinaryPath() {
 
   if (!pkg) {
     const lines = [
-      `Chamois does not ship a prebuilt binary for ${key}.`,
+      `Chamois does not ship a prebuilt npm binary for ${key}.`,
       "Prebuilt npm binaries currently target Apple Silicon macOS (darwin-arm64, macOS 14+).",
+      "Linux (x64/arm64) and Windows (x64/arm64) binaries are available on GitHub Releases or via `swift build`.",
     ];
     if (process.platform === "darwin" && process.arch === "x64") {
       lines.push(
@@ -36,11 +37,13 @@ function resolveBinaryPath() {
     throw new Error(lines.join("\n"));
   }
 
+  const exeName = process.platform === "win32" ? "chamois.exe" : "chamois";
+
   try {
-    return require.resolve(`${pkg}/bin/chamois`);
+    return require.resolve(`${pkg}/bin/${exeName}`);
   } catch {
     // Allow running directly inside a local repository checkout before npm install.
-    const localSibling = path.join(__dirname, "..", "..", pkg, "bin", "chamois");
+    const localSibling = path.join(__dirname, "..", "..", pkg, "bin", exeName);
     if (fs.existsSync(localSibling)) {
       return localSibling;
     }
@@ -93,17 +96,33 @@ function spawnCli(args) {
 
   // Let the child handle terminal Ctrl-C directly (important for the interactive REPL).
   const ignoreSigint = () => {};
-  const forwardSigterm = () => child.kill("SIGTERM");
-  const forwardSighup = () => child.kill("SIGHUP");
+  const forwardSigterm = () => {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Ignore if the child already exited.
+    }
+  };
+  const forwardSighup = () => {
+    try {
+      child.kill("SIGHUP");
+    } catch {
+      // Ignore if the child already exited.
+    }
+  };
 
   process.on("SIGINT", ignoreSigint);
   process.on("SIGTERM", forwardSigterm);
-  process.on("SIGHUP", forwardSighup);
+  if (process.platform !== "win32") {
+    process.on("SIGHUP", forwardSighup);
+  }
 
   const cleanup = () => {
     process.off("SIGINT", ignoreSigint);
     process.off("SIGTERM", forwardSigterm);
-    process.off("SIGHUP", forwardSighup);
+    if (process.platform !== "win32") {
+      process.off("SIGHUP", forwardSighup);
+    }
   };
 
   child.on("error", (err) => {

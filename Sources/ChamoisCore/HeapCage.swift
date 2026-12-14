@@ -277,8 +277,7 @@ public final class HeapCage {
         precondition(total < Int(UInt32.max), "HeapCage exceeds 4 GiB 32-bit offset limit")
 
         self.totalBytes = total
-        let mapped = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-        if mapped != MAP_FAILED, let ptr = mapped {
+        if let ptr = ch_vm_alloc(total) {
             self.base = ptr
             self.isMmapBacked = true
         } else {
@@ -305,7 +304,7 @@ public final class HeapCage {
         hostArena.clear()
         externalBuffers.removeAll()
         if isMmapBacked {
-            munmap(base, totalBytes)
+            ch_vm_free(base, totalBytes)
         } else {
             base.deallocate()
         }

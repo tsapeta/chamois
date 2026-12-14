@@ -224,7 +224,7 @@ func runIbex3Suite() throws {
         }
         let warmup = (id == "j7-u8-16m") ? 1 : 2
         let innerRuns = id.hasPrefix("m-") ? 3 : (id.hasPrefix("j1-") ? 5 : 3)
-        let warmStart = DispatchTime.now().uptimeNanoseconds
+        let warmStart = ChamoisPlatform.monotonicNanoseconds()
         for _ in 0..<warmup {
             try runOnce()
             try postSample()
@@ -233,7 +233,7 @@ func runIbex3Suite() throws {
         // the thread back onto a P-core after Clang AOT compilation returns.
         if id != "j7-u8-16m" {
             var extraWarm = 0
-            while extraWarm < 120 && (DispatchTime.now().uptimeNanoseconds - warmStart) < 20_000_000 {
+            while extraWarm < 120 && (ChamoisPlatform.monotonicNanoseconds() &- warmStart) < 20_000_000 {
                 try runOnce()
                 try postSample()
                 extraWarm += 1
@@ -242,11 +242,11 @@ func runIbex3Suite() throws {
         var samples: [UInt64] = []
         samples.reserveCapacity(5)
         for _ in 0..<5 {
-            let t0 = DispatchTime.now().uptimeNanoseconds
+            let t0 = ChamoisPlatform.monotonicNanoseconds()
             for _ in 0..<innerRuns {
                 try runOnce()
             }
-            let dt = (DispatchTime.now().uptimeNanoseconds - t0) / UInt64(innerRuns)
+            let dt = (ChamoisPlatform.monotonicNanoseconds() &- t0) / UInt64(innerRuns)
             samples.append(dt)
             try postSample()
         }
@@ -302,11 +302,7 @@ func runIbex3Suite() throws {
         precondition(ares.asNumber == w.expected, "AOT mismatch on \(w.id): got \(ares.asNumber ?? -1), expected \(w.expected)")
 
         let sp = Double(ins) / Double(max(ans, 1))
-        print(String(format: "| %-16s | %19s | %19s | %6.2fx |",
-                     (w.id as NSString).utf8String!,
-                     (fmt(ins) as NSString).utf8String!,
-                     (fmt(ans) as NSString).utf8String!,
-                     sp))
+        print("| \(padRight(w.id, 16)) | \(padLeft(fmt(ins), 19)) | \(padLeft(fmt(ans), 19)) | \(String(format: "%6.2fx", sp)) |")
         if CommandLine.arguments.contains("--profile") {
             print("  profile \(w.id): interp GC=\(ivm.heap.minorGCs)/\(ivm.heap.majorGCs), aot GC=\(avm.heap.minorGCs)/\(avm.heap.majorGCs)")
         }
@@ -321,13 +317,13 @@ func runIbex3Suite() throws {
             _ = try pvm.jsonStringify(wParsed)
             try pvm.collectMinorGC()
             let gc0 = (pvm.heap.minorGCs, pvm.heap.majorGCs)
-            let tParse0 = DispatchTime.now().uptimeNanoseconds
+            let tParse0 = ChamoisPlatform.monotonicNanoseconds()
             let parsed = try pvm.jsonParse(pvm.getRoot(seedJson))
-            let tParse1 = DispatchTime.now().uptimeNanoseconds
+            let tParse1 = ChamoisPlatform.monotonicNanoseconds()
             let parsedRoot = pvm.pinRoot(parsed)
-            let tStr0 = DispatchTime.now().uptimeNanoseconds
+            let tStr0 = ChamoisPlatform.monotonicNanoseconds()
             _ = try pvm.jsonStringify(pvm.getRoot(parsedRoot))
-            let tStr1 = DispatchTime.now().uptimeNanoseconds
+            let tStr1 = ChamoisPlatform.monotonicNanoseconds()
             let gc1 = (pvm.heap.minorGCs, pvm.heap.majorGCs)
             pvm.unpinRoot(parsedRoot); pvm.unpinRoot(seedJson)
             print("  warm profile (no GC): parse=\(fmt(tParse1 - tParse0)), stringify=\(fmt(tStr1 - tStr0)), total=\(fmt((tParse1 - tParse0) + (tStr1 - tStr0))) (GC \(gc1.0 - gc0.0)/\(gc1.1 - gc0.1))")

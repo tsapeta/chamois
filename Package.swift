@@ -32,6 +32,13 @@ var targets: [Target] = [
         publicHeadersPath: "include",
         cSettings: [
             .unsafeFlags(["-O3", "-ffp-contract=off", "-fno-fast-math"]),
+            .define("_CRT_SECURE_NO_WARNINGS", .when(platforms: [.windows])),
+            .define("NOMINMAX", .when(platforms: [.windows])),
+        ],
+        linkerSettings: [
+            .linkedLibrary("m", .when(platforms: [.linux])),
+            .linkedLibrary("ws2_32", .when(platforms: [.windows])),
+            .linkedLibrary("bcrypt", .when(platforms: [.windows])),
         ]
     ),
     .target(
@@ -65,10 +72,10 @@ var targets: [Target] = [
     ),
     .executableTarget(
         name: "ChamoisCLI",
-        dependencies: ["Chamois"],
+        dependencies: ["CChamoisABI", "Chamois"],
         swiftSettings: runtimeSwiftSettings,
         linkerSettings: [
-            .unsafeFlags(["-Xlinker", "-headerpad", "-Xlinker", "0x400"]),
+            .unsafeFlags(["-Xlinker", "-headerpad", "-Xlinker", "0x400"], .when(platforms: [.macOS])),
         ]
     ),
     .executableTarget(
@@ -77,7 +84,7 @@ var targets: [Target] = [
     ),
     .executableTarget(
         name: "ChamoisTest262",
-        dependencies: ["Chamois"]
+        dependencies: ["CChamoisABI", "Chamois"]
     ),
     .executableTarget(
         name: "ChamoisCompilerCLI",
@@ -86,7 +93,7 @@ var targets: [Target] = [
     ),
     .testTarget(
         name: "ChamoisTests",
-        dependencies: ["Chamois"]
+        dependencies: ["CChamoisABI", "Chamois"]
     ),
     .testTarget(
         name: "ChamoisBenchmarks",

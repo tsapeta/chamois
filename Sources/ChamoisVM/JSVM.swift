@@ -903,7 +903,7 @@ public final class JSVM: GCRootVisitor {
     public var onConsoleWarn: ((String) -> Void)?
     public var onConsoleError: ((String) -> Void)?
     public var consoleOutput: [String] = []
-    let vmStartUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    let vmStartUptimeNs: UInt64 = ChamoisPlatform.monotonicNanoseconds()
     let vmTimeOriginMs: Double = Date().timeIntervalSince1970 * 1000.0
 
     public init(
@@ -935,8 +935,7 @@ public final class JSVM: GCRootVisitor {
         self.frameCapacity = frameStackCapacity
         let stackPageSize = 16_384
         let regRawBytes = ((regStackCapacity * MemoryLayout<UInt64>.stride) + stackPageSize - 1) & ~(stackPageSize - 1)
-        let regMapped = mmap(nil, regRawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-        if regMapped != MAP_FAILED, let ptr = regMapped {
+        if let ptr = ch_vm_alloc(regRawBytes) {
             self.regStack = ptr.assumingMemoryBound(to: UInt64.self)
             self.regStackMmapBytes = regRawBytes
         } else {
@@ -945,8 +944,7 @@ public final class JSVM: GCRootVisitor {
             self.regStackMmapBytes = 0
         }
         let frameRawBytes = ((frameStackCapacity * MemoryLayout<ChCallFrame>.stride) + stackPageSize - 1) & ~(stackPageSize - 1)
-        let frameMapped = mmap(nil, frameRawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-        if frameMapped != MAP_FAILED, let ptr = frameMapped {
+        if let ptr = ch_vm_alloc(frameRawBytes) {
             self.frameStack = ptr.assumingMemoryBound(to: ChCallFrame.self)
             self.frameStackMmapBytes = frameRawBytes
         } else {
@@ -1299,25 +1297,25 @@ public final class JSVM: GCRootVisitor {
         fastGetterBuf.deallocate()
         fastSetterBuf.deallocate()
         if funcMetaMmapBytes > 0 {
-            _ = munmap(funcMetaPtr, funcMetaMmapBytes)
+            ch_vm_free(funcMetaPtr, funcMetaMmapBytes)
         } else {
             funcMetaPtr.deallocate()
         }
         for old in retiredFuncMetaPtrs {
             if old.mmapBytes > 0 {
-                _ = munmap(old.ptr, old.mmapBytes)
+                ch_vm_free(old.ptr, old.mmapBytes)
             } else {
                 old.ptr.deallocate()
             }
         }
         if funcOriginsMmapBytes > 0 {
-            _ = munmap(funcOriginsPtr, funcOriginsMmapBytes)
+            ch_vm_free(funcOriginsPtr, funcOriginsMmapBytes)
         } else {
             funcOriginsPtr.deallocate()
         }
         for old in retiredFuncOriginsPtrs {
             if old.mmapBytes > 0 {
-                _ = munmap(old.ptr, old.mmapBytes)
+                ch_vm_free(old.ptr, old.mmapBytes)
             } else {
                 old.ptr.deallocate()
             }
@@ -1325,26 +1323,26 @@ public final class JSVM: GCRootVisitor {
         retiredFuncMetaPtrs.removeAll()
         if let slotsPtr = mappedFuncSlotsPtr {
             if mappedFuncSlotsMmapBytes > 0 {
-                _ = munmap(slotsPtr, mappedFuncSlotsMmapBytes)
+                ch_vm_free(slotsPtr, mappedFuncSlotsMmapBytes)
             } else {
                 slotsPtr.deallocate()
             }
         }
         for old in retiredMappedSlotsPtrs {
             if old.mmapBytes > 0 {
-                _ = munmap(old.ptr, old.mmapBytes)
+                ch_vm_free(old.ptr, old.mmapBytes)
             } else {
                 old.ptr.deallocate()
             }
         }
         retiredMappedSlotsPtrs.removeAll()
         if frameStackMmapBytes > 0 {
-            _ = munmap(frameStack, frameStackMmapBytes)
+            ch_vm_free(frameStack, frameStackMmapBytes)
         } else {
             frameStack.deallocate()
         }
         if regStackMmapBytes > 0 {
-            _ = munmap(regStack, regStackMmapBytes)
+            ch_vm_free(regStack, regStackMmapBytes)
         } else {
             regStack.deallocate()
         }
@@ -2132,8 +2130,7 @@ public final class JSVM: GCRootVisitor {
             let minEntries = max(32_768, max(funcMetaCap * 2, needed + 4096))
             let pageSize = 16_384
             let rawBytes = ((minEntries * stride) + pageSize - 1) & ~(pageSize - 1)
-            let mapped = mmap(nil, rawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-            if mapped != MAP_FAILED, let rawPtr = mapped {
+            if let rawPtr = ch_vm_alloc(rawBytes) {
                 newCap = rawBytes / stride
                 newMmapBytes = rawBytes
                 newBuf = rawPtr.assumingMemoryBound(to: ChFuncMeta.self)
@@ -2151,10 +2148,9 @@ public final class JSVM: GCRootVisitor {
             }
             let origStride = MemoryLayout<ChFuncOrigin>.stride
             let origRawBytes = ((newCap * origStride) + pageSize - 1) & ~(pageSize - 1)
-            let origMapped = mmap(nil, origRawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
             let newOriginsBuf: UnsafeMutablePointer<ChFuncOrigin>
             let newOriginsMmapBytes: Int
-            if origMapped != MAP_FAILED, let rawOrig = origMapped {
+            if let rawOrig = ch_vm_alloc(origRawBytes) {
                 newOriginsMmapBytes = origRawBytes
                 newOriginsBuf = rawOrig.assumingMemoryBound(to: ChFuncOrigin.self)
                 if funcCount > 0 {
@@ -2203,8 +2199,7 @@ public final class JSVM: GCRootVisitor {
             let minEntries = max(mappedFuncSlotsCap * 2, needed + 4096)
             let pageSize = 16_384
             let rawBytes = ((minEntries * stride) + pageSize - 1) & ~(pageSize - 1)
-            let mapped = mmap(nil, rawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
-            if mapped != MAP_FAILED, let rawPtr = mapped {
+            if let rawPtr = ch_vm_alloc(rawBytes) {
                 newCap = rawBytes / stride
                 newMmapBytes = rawBytes
                 newBuf = rawPtr.assumingMemoryBound(to: UInt32.self)

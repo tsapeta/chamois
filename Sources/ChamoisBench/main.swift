@@ -45,13 +45,25 @@ struct BenchRow: JSRecord {
     }
 }
 
+func padRight(_ s: String, _ width: Int) -> String {
+    s.count >= width ? s : s + String(repeating: " ", count: width - s.count)
+}
+
+func padLeft(_ s: String, _ width: Int) -> String {
+    s.count >= width ? s : String(repeating: " ", count: width - s.count) + s
+}
+
+func writeBenchStderr(_ msg: String) {
+    FileHandle.standardError.write(Data(msg.utf8))
+}
+
 func measureNs(iterations: Int = 5, _ body: () throws -> Void) rethrows -> UInt64 {
     try body() // warmup
     var best = UInt64.max
     for _ in 0..<iterations {
-        let t0 = DispatchTime.now().uptimeNanoseconds
+        let t0 = ChamoisPlatform.monotonicNanoseconds()
         try body()
-        let dt = DispatchTime.now().uptimeNanoseconds - t0
+        let dt = ChamoisPlatform.monotonicNanoseconds() &- t0
         if dt < best { best = dt }
     }
     return best
@@ -97,11 +109,7 @@ func runBenchmark(_ name: String, source: String, entryCall: String) throws {
 
     precondition(interpResult == aotResult, "Mismatch on \(name): interp=\(interpVm.toDisplayString(interpResult)) aot=\(aotVm.toDisplayString(aotResult))")
     let speedup = Double(interpNs) / Double(max(aotNs, 1))
-    print(String(format: "| %-22s | %18s | %18s | %6.2fx |",
-                 (name as NSString).utf8String!,
-                 (fmt(interpNs) as NSString).utf8String!,
-                 (fmt(aotNs) as NSString).utf8String!,
-                 speedup))
+    print("| \(padRight(name, 22)) | \(padLeft(fmt(interpNs), 18)) | \(padLeft(fmt(aotNs), 18)) | \(String(format: "%6.2fx", speedup)) |")
 }
 
 #if canImport(Darwin)
@@ -123,47 +131,47 @@ do {
         let src = try String(contentsOfFile: path, encoding: .utf8)
         let forceTS = CommandLine.arguments.contains("--ts") || CommandLine.arguments.contains("--typescript")
         let lang: SourceLanguage = forceTS ? .typeScript : .infer(fromPath: path)
-        let tCompile0 = DispatchTime.now().uptimeNanoseconds
-        let bc = try JSCompiler.compile(src, moduleName: (path as NSString).lastPathComponent, language: lang)
-        let compileMs = Double(DispatchTime.now().uptimeNanoseconds - tCompile0) / 1_000_000.0
+        let tCompile0 = ChamoisPlatform.monotonicNanoseconds()
+        let bc = try JSCompiler.compile(src, moduleName: URL(fileURLWithPath: path).lastPathComponent, language: lang)
+        let compileMs = Double(ChamoisPlatform.monotonicNanoseconds() &- tCompile0) / 1_000_000.0
         let vm = JSVM(nurseryBytes: nurseryMB * 1024 * 1024, oldSemiSpaceBytes: oldMB * 1024 * 1024)
         try vm.setGlobal("print", try vm.registerNativeFunction({ vm, _, args in
             let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
             print(line)
-            fflush(stdout)
+            ChamoisPlatform.flushStdout()
             return .undefined
         }, name: "print", length: 1))
         let loaded = try vm.loadModule(bc, sourceURL: path)
         var aotLib: CompiledAOTLibrary? = nil
         if useAOT {
-            let tAot0 = DispatchTime.now().uptimeNanoseconds
+            let tAot0 = ChamoisPlatform.monotonicNanoseconds()
             let lib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: "eval_aot"))
             try vm.registerAOTModule(lib.modulePointer, for: loaded)
             aotLib = lib
-            let aotMs = Double(DispatchTime.now().uptimeNanoseconds - tAot0) / 1_000_000.0
-            fputs(String(format: "[chamois-aot] compile=%.1fms aot=%.1fms\n", compileMs, aotMs), stderr)
+            let aotMs = Double(ChamoisPlatform.monotonicNanoseconds() &- tAot0) / 1_000_000.0
+            writeBenchStderr(String(format: "[chamois-aot] compile=%.1fms aot=%.1fms\n", compileMs, aotMs))
         } else {
-            fputs(String(format: "[chamois-interp] compile=%.1fms\n", compileMs), stderr)
+            writeBenchStderr(String(format: "[chamois-interp] compile=%.1fms\n", compileMs))
         }
         _ = try vm.run(loaded)
         _ = aotLib
-        exit(0)
+        ChamoisPlatform.exitProcess(0)
     }
     if CommandLine.arguments.contains("--ibex3") {
         try runIbex3Suite()
-        exit(0)
+        ChamoisPlatform.exitProcess(0)
     }
     if CommandLine.arguments.contains("--app-seam") {
         try runAppSeamSuite()
-        exit(0)
+        ChamoisPlatform.exitProcess(0)
     }
     if CommandLine.arguments.contains("--json") {
         try runJsonBenchSuite()
-        exit(0)
+        ChamoisPlatform.exitProcess(0)
     }
     if CommandLine.arguments.contains("--ts-aot") {
         try runTsAotBenchSuite()
-        exit(0)
+        ChamoisPlatform.exitProcess(0)
     }
     print("Chamois Benchmarks (best of 5 runs, all timings in ns)")
     print("| Workload               |        Interpreter |         C11 AOT    | Speedup |")
@@ -332,6 +340,6 @@ do {
     print("  Fast C-ABI (Interpreter):    \(fmt(fastPropInterpNs))")
     print("  Fast C-ABI (C11 AOT):        \(fmt(fastPropAotNs))")
 } catch {
-    fputs("Benchmark error: \(error)\n", stderr)
-    exit(1)
+    writeBenchStderr("Benchmark error: \(error)\n")
+    ChamoisPlatform.exitProcess(1)
 }

@@ -1,6 +1,16 @@
+import CChamoisABI
 import Chamois
 import Dispatch
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(ucrt)
+import ucrt
+#endif
 
 struct Test262Metadata {
     var includes: [String] = []
@@ -384,7 +394,7 @@ final class Test262TimerQueue {
             } else {
                 delayMs = 0.0
             }
-            let now = DispatchTime.now().uptimeNanoseconds
+            let now = ChamoisPlatform.monotonicNanoseconds()
             let dl = now &+ UInt64((delayMs * 1_000_000.0).rounded(.up))
             let id = self.nextId
             self.nextId += 1
@@ -409,7 +419,7 @@ final class Test262TimerQueue {
     @discardableResult
     func fireDueTimers(on vm: JSVM) throws -> Int {
         guard !entries.isEmpty else { return 0 }
-        let now = DispatchTime.now().uptimeNanoseconds
+        let now = ChamoisPlatform.monotonicNanoseconds()
         var due: [Entry] = []
         var kept: [Entry] = []
         for e in entries {
@@ -574,7 +584,7 @@ final class Test262AgentCoordinator: @unchecked Sendable {
                 _ = try workerVM.run(loaded)
                 try workerVM.drainMicrotasks()
 
-                let deadline = DispatchTime.now().uptimeNanoseconds &+ 18_000_000_000
+                let deadline = ChamoisPlatform.monotonicNanoseconds() &+ 18_000_000_000
                 while !workerLeaving && !coord.isShuttingDown {
                     _ = try workerTimers.fireDueTimers(on: workerVM)
                     _ = try workerVM.pollAtomicAsyncWaiters()
@@ -583,14 +593,16 @@ final class Test262AgentCoordinator: @unchecked Sendable {
                     if !workerVM.hasPendingAtomicAsyncWaiters && !workerTimers.hasPending {
                         break
                     }
-                    if DispatchTime.now().uptimeNanoseconds >= deadline { break }
-                    usleep(1000)
+                    if ChamoisPlatform.monotonicNanoseconds() >= deadline { break }
+                    ch_sleep_us(1000)
                 }
             } catch {
                 // Worker script errors do not crash the host runner
             }
         }
+        #if canImport(Darwin)
         thread.stackSize = 4 * 1024 * 1024
+        #endif
         thread.start()
     }
 }
@@ -643,14 +655,14 @@ func installTest262AgentObject(
         let ms = args.isEmpty ? 0.0 : (try vm.toNumberThrowing(args[0]))
         if ms.isFinite && ms > 0.0 {
             let clamped = min(ms, 30_000.0)
-            let target = DispatchTime.now().uptimeNanoseconds &+ UInt64((clamped * 1_000_000.0).rounded(.up))
-            while DispatchTime.now().uptimeNanoseconds < target {
+            let target = ChamoisPlatform.monotonicNanoseconds() &+ UInt64((clamped * 1_000_000.0).rounded(.up))
+            while ChamoisPlatform.monotonicNanoseconds() < target {
                 if coordinator.isShuttingDown { break }
-                let now = DispatchTime.now().uptimeNanoseconds
+                let now = ChamoisPlatform.monotonicNanoseconds()
                 if now >= target { break }
                 let remUs = (target - now) / 1000
-                let stepUs = useconds_t(min(max(remUs, 1), 10_000))
-                usleep(stepUs)
+                let stepUs = UInt32(min(max(remUs, 1), 10_000))
+                ch_sleep_us(stepUs)
             }
         }
         return .undefined
@@ -658,7 +670,7 @@ func installTest262AgentObject(
     try vm.defineBuiltin(vm.getRoot(agentRoot), name: "sleep", value: sleepFn, attrs: .builtinMethod)
 
     let monotonicNowFn = try vm.registerNativeFunction({ _, _, _ in
-        let ns = DispatchTime.now().uptimeNanoseconds
+        let ns = ChamoisPlatform.monotonicNanoseconds()
         return .number(Double(ns) / 1_000_000.0)
     }, name: "monotonicNow", length: 0)
     try vm.defineBuiltin(vm.getRoot(agentRoot), name: "monotonicNow", value: monotonicNowFn, attrs: .builtinMethod)
@@ -1490,7 +1502,7 @@ func runSingleTest(
         }
         try vm.drainMicrotasks()
         if isAsync && !asyncState.done && (agentCoordinator.hasActiveWorkers || vm.hasPendingAtomicAsyncWaiters || mainTimers.hasPending) {
-            let asyncDeadline = DispatchTime.now().uptimeNanoseconds &+ 20_000_000_000
+            let asyncDeadline = ChamoisPlatform.monotonicNanoseconds() &+ 20_000_000_000
             while !asyncState.done {
                 _ = try mainTimers.fireDueTimers(on: vm)
                 _ = try vm.pollAtomicAsyncWaiters()
@@ -1499,8 +1511,8 @@ func runSingleTest(
                 if !agentCoordinator.hasActiveWorkers && !vm.hasPendingAtomicAsyncWaiters && !mainTimers.hasPending {
                     break
                 }
-                if DispatchTime.now().uptimeNanoseconds >= asyncDeadline { break }
-                usleep(1000)
+                if ChamoisPlatform.monotonicNanoseconds() >= asyncDeadline { break }
+                ch_sleep_us(1000)
             }
         }
         try vm.drainFinalizerJobs()
@@ -1605,8 +1617,8 @@ if suites.isEmpty {
 let fm = FileManager.default
 let harnessDir = (test262Root as NSString).appendingPathComponent("harness")
 guard fm.fileExists(atPath: harnessDir) else {
-    fputs("Error: test262 not found at '\(test262Root)'. Run scripts/fetch-test262.sh first.\n", stderr)
-    exit(1)
+    FileHandle.standardError.write(Data("Error: test262 not found at '\(test262Root)'. Run scripts/fetch-test262.sh first.\n".utf8))
+    ChamoisPlatform.exitProcess(1)
 }
 
 var compiledHarness: [String: BytecodeModule] = [:]
@@ -1632,7 +1644,7 @@ var grandFail = 0
 var globalReasons: [String: Int] = [:]
 var sampleFailures: [(String, String)] = []
 
-let tStart = DispatchTime.now().uptimeNanoseconds
+let tStart = ChamoisPlatform.monotonicNanoseconds()
 
 for suite in suites {
     let suiteDir = (testBase as NSString).appendingPathComponent(suite)
@@ -1690,15 +1702,15 @@ for suite in suites {
 
     let executed = pass + fail
     let pct = executed > 0 ? (Double(pass) * 100.0 / Double(executed)) : 0.0
-    print(String(format: "%-28s  pass=%4d  fail=%4d  skip=%3d  (%.1f%% of %d)",
-                 (suite as NSString).utf8String!, pass, fail, skip, pct, executed))
+    let paddedSuite = suite.count >= 28 ? suite : suite + String(repeating: " ", count: 28 - suite.count)
+    print("\(paddedSuite)  \(String(format: "pass=%4d  fail=%4d  skip=%3d  (%.1f%% of %d)", pass, fail, skip, pct, executed))")
     grandTotal += count
     grandPass += pass
     grandSkip += skip
     grandFail += fail
 }
 
-let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - tStart) / 1_000_000.0
+let elapsedMs = Double(ChamoisPlatform.monotonicNanoseconds() - tStart) / 1_000_000.0
 let grandExec = grandPass + grandFail
 let grandPct = grandExec > 0 ? (Double(grandPass) * 100.0 / Double(grandExec)) : 0.0
 print(String(format: "TOTAL: pass=%d fail=%d skip=%d (%.1f%% of %d) in %.0f ms",
@@ -1707,7 +1719,7 @@ print(String(format: "TOTAL: pass=%d fail=%d skip=%d (%.1f%% of %d) in %.0f ms",
 if showTopFailures > 0 && !globalReasons.isEmpty {
     print("\nTop failure reasons:")
     for (reason, cnt) in globalReasons.sorted(by: { $0.value > $1.value }).prefix(showTopFailures) {
-        print(String(format: "  %5d  %s", cnt, (reason as NSString).utf8String!))
+        print("  \(String(format: "%5d", cnt))  \(reason)")
     }
 }
 

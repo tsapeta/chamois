@@ -2,12 +2,6 @@ import CChamoisABI
 import ChamoisCore
 import Dispatch
 import Foundation
-import os
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#endif
 
 /// Same-VM handle for a newly created ES `Promise` and its `resolve` / `reject` callbacks.
 ///
@@ -60,7 +54,7 @@ public final class JSAsyncPromiseHandle: @unchecked Sendable {
     private let eventLoop: JSEventLoop
     private let resolveRoot: HostRoot
     private let rejectRoot: HostRoot
-    private let settled = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let settled = ChamoisLock<Bool>(initialState: false)
 
     init(eventLoop: JSEventLoop, resolveRoot: HostRoot, rejectRoot: HostRoot) {
         self.eventLoop = eventLoop
@@ -202,7 +196,7 @@ public final class JSEventLoop: @unchecked Sendable {
     }
 
     public let timers: JSTimerScheduler
-    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+    private let state = ChamoisLock<State>(initialState: State())
     private let wakeSemaphore = DispatchSemaphore(value: 0)
 
     public init(timers: JSTimerScheduler = JSTimerScheduler()) {
@@ -413,7 +407,7 @@ public final class JSEventLoop: @unchecked Sendable {
 
             if shouldStop?() == true { return }
 
-            let now = DispatchTime.now().uptimeNanoseconds
+            let now = ChamoisPlatform.monotonicNanoseconds()
             if try timers.fireNextDueTimer(on: vm, now: now) {
                 continue
             }
@@ -440,7 +434,7 @@ public final class JSEventLoop: @unchecked Sendable {
                 maxSliceNs = 100_000_000
             }
 
-            let curNow = DispatchTime.now().uptimeNanoseconds
+            let curNow = ChamoisPlatform.monotonicNanoseconds()
             let sleepNs: UInt64
             if let dl = nextDl {
                 sleepNs = dl > curNow ? min(dl - curNow, maxSliceNs) : 0
@@ -473,7 +467,7 @@ public final class JSEventLoop: @unchecked Sendable {
                     return (true, 0, nil)
                 }
 
-                let now = DispatchTime.now().uptimeNanoseconds
+                let now = ChamoisPlatform.monotonicNanoseconds()
                 if try self.timers.fireNextDueTimer(on: vm, now: now) {
                     _ = try vm.pollAtomicAsyncWaiters()
                     _ = try vm.drainMicrotasks()
@@ -492,7 +486,7 @@ public final class JSEventLoop: @unchecked Sendable {
                     return (true, gen, nil)
                 }
 
-                let curNow = DispatchTime.now().uptimeNanoseconds
+                let curNow = ChamoisPlatform.monotonicNanoseconds()
                 var waitNs: UInt64? = nil
                 if let dl = nextDl {
                     waitNs = dl > curNow ? (dl - curNow) : 0
@@ -706,7 +700,7 @@ public extension JSVM {
                 return getRoot(promiseRoot)
             }
 
-            let now = DispatchTime.now().uptimeNanoseconds
+            let now = ChamoisPlatform.monotonicNanoseconds()
             if let activeTimers, try activeTimers.fireNextDueTimer(on: self, now: now) {
                 continue
             }
@@ -722,7 +716,7 @@ public extension JSVM {
             }
 
             let maxSliceNs: UInt64 = hasAsyncWaiters ? 1_000_000 : 50_000_000
-            let curNow = DispatchTime.now().uptimeNanoseconds
+            let curNow = ChamoisPlatform.monotonicNanoseconds()
             let sleepNs: UInt64
             if let dl = nextDl {
                 sleepNs = dl > curNow ? min(dl - curNow, maxSliceNs) : 0
@@ -734,8 +728,8 @@ public extension JSVM {
                     loop.waitSynchronously(timeoutNs: sleepNs)
                 }
             } else if sleepNs > 0 {
-                var ts = timespec(tv_sec: Int(sleepNs / 1_000_000_000), tv_nsec: Int(sleepNs % 1_000_000_000))
-                _ = nanosleep(&ts, nil)
+                let us = UInt32(min((sleepNs + 999) / 1_000, UInt64(UInt32.max)))
+                ch_sleep_us(us)
             }
         }
     }
@@ -844,7 +838,7 @@ public extension LockedJSVM {
                         }
                     }
 
-                    let now = DispatchTime.now().uptimeNanoseconds
+                    let now = ChamoisPlatform.monotonicNanoseconds()
                     if try loop.timers.fireNextDueTimer(on: vm, now: now) {
                         _ = try vm.pollAtomicAsyncWaiters()
                         _ = try vm.drainMicrotasks()
@@ -871,7 +865,7 @@ public extension LockedJSVM {
                         throw VMError.runtimeError("Promise remained pending with no remaining event loop work")
                     }
 
-                    let curNow = DispatchTime.now().uptimeNanoseconds
+                    let curNow = ChamoisPlatform.monotonicNanoseconds()
                     var waitNs: UInt64? = nil
                     if let dl = nextDl {
                         waitNs = dl > curNow ? (dl - curNow) : 0

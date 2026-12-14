@@ -255,7 +255,11 @@ enum IntlTagEngine {
     }()
 
     static let supportedCurrenciesSorted: [String] = {
+        #if canImport(Darwin)
         Locale.Currency.isoCurrencies.map { $0.identifier.uppercased() }.sorted()
+        #else
+        Locale.isoCurrencyCodes.map { $0.uppercased() }.sorted()
+        #endif
     }()
 
     static let supportedCalendarsSorted: [String] = [
@@ -784,7 +788,7 @@ enum IntlTagEngine {
         let absSecs = abs(secs)
         let h = absSecs / 3600
         let m = (absSecs % 3600) / 60
-        return String(format: "%@%02d:%02d", sign, h, m)
+        return "\(sign)\(String(format: "%02d:%02d", h, m))"
     }
 
     static func foundationTimeZone(for identifier: String) -> TimeZone {
@@ -1664,9 +1668,10 @@ enum IntlFormatterEngine {
         }
     }
 
-    // MARK: Segmenter (UTF-16 accurate via NSString.enumerateSubstrings)
+    // MARK: Segmenter (UTF-16 accurate)
 
     static func computeSegments(_ data: IntlSegmenterData, input: String) -> [IntlSegmentEntry] {
+        #if canImport(Darwin)
         let ns = input as NSString
         let totalLen = ns.length
         if totalLen == 0 { return [] }
@@ -1718,6 +1723,71 @@ enum IntlFormatterEngine {
             break
         }
         return entries
+        #else
+        if input.isEmpty { return [] }
+        var entries: [IntlSegmentEntry] = []
+        switch data.granularity {
+        case "grapheme":
+            var utf16Pos = 0
+            for ch in input {
+                let len = ch.utf16.count
+                entries.append(IntlSegmentEntry(segment: String(ch), index: utf16Pos, utf16Length: len, isWordLike: nil))
+                utf16Pos += len
+            }
+        case "word":
+            let chars = Array(input)
+            var utf16Pos = 0
+            var i = 0
+            func isWordChar(_ ch: Character) -> Bool {
+                ch.isLetter || ch.isNumber || ch == "_"
+            }
+            while i < chars.count {
+                if isWordChar(chars[i]) {
+                    let startUtf16 = utf16Pos
+                    var seg = ""
+                    while i < chars.count && isWordChar(chars[i]) {
+                        seg.append(chars[i])
+                        utf16Pos += chars[i].utf16.count
+                        i += 1
+                    }
+                    entries.append(IntlSegmentEntry(segment: seg, index: startUtf16, utf16Length: utf16Pos - startUtf16, isWordLike: true))
+                } else {
+                    let len = chars[i].utf16.count
+                    entries.append(IntlSegmentEntry(segment: String(chars[i]), index: utf16Pos, utf16Length: len, isWordLike: false))
+                    utf16Pos += len
+                    i += 1
+                }
+            }
+        case "sentence":
+            let chars = Array(input)
+            var utf16Pos = 0
+            var segStart = 0
+            var seg = ""
+            var i = 0
+            while i < chars.count {
+                let ch = chars[i]
+                seg.append(ch)
+                utf16Pos += ch.utf16.count
+                i += 1
+                if ch == "." || ch == "!" || ch == "?" || ch == "\u{3002}" || ch == "\u{FF01}" || ch == "\u{FF1F}" || ch == "\n" {
+                    while i < chars.count && chars[i].isWhitespace && chars[i] != "\n" {
+                        seg.append(chars[i])
+                        utf16Pos += chars[i].utf16.count
+                        i += 1
+                    }
+                    entries.append(IntlSegmentEntry(segment: seg, index: segStart, utf16Length: utf16Pos - segStart, isWordLike: nil))
+                    seg = ""
+                    segStart = utf16Pos
+                }
+            }
+            if !seg.isEmpty {
+                entries.append(IntlSegmentEntry(segment: seg, index: segStart, utf16Length: utf16Pos - segStart, isWordLike: nil))
+            }
+        default:
+            break
+        }
+        return entries
+        #endif
     }
 
     // MARK: ListFormat
@@ -1831,6 +1901,7 @@ enum IntlFormatterEngine {
             throw VMError.jsException("RangeError: Value need to be finite number for Intl.RelativeTimeFormat.prototype.format()")
         }
         let canonUnit = try canonicalRelativeUnit(unit)
+        #if canImport(Darwin)
         let loc = IntlTagEngine.foundationLocale(for: data.locale)
         let rtf = RelativeDateTimeFormatter()
         rtf.locale = loc
@@ -1867,6 +1938,42 @@ enum IntlFormatterEngine {
         }
         let raw = rtf.localizedString(from: comps)
         return IntlTagEngine.transliterateDigits(raw, numberingSystem: data.numberingSystem)
+        #else
+        let intVal = Int(value.rounded(.towardZero))
+        let absInt = abs(intVal)
+        let isPast = value < 0 || value.sign == .minus
+        if data.numeric == "auto" {
+            switch (canonUnit, intVal) {
+            case ("day", -1): return "yesterday"
+            case ("day", 0): return "today"
+            case ("day", 1): return "tomorrow"
+            case ("second", 0): return "now"
+            case (_, -1): return "last \(canonUnit)"
+            case (_, 0): return "this \(canonUnit)"
+            case (_, 1): return "next \(canonUnit)"
+            default: break
+            }
+        }
+        let label: String
+        switch data.style {
+        case "short", "narrow":
+            switch canonUnit {
+            case "year": label = "yr."
+            case "quarter": label = "qtr."
+            case "month": label = "mo."
+            case "week": label = "wk."
+            case "day": label = absInt == 1 ? "day" : "days"
+            case "hour": label = "hr."
+            case "minute": label = "min."
+            case "second": label = "sec."
+            default: label = canonUnit
+            }
+        default:
+            label = absInt == 1 ? canonUnit : "\(canonUnit)s"
+        }
+        let numStr = IntlTagEngine.transliterateDigits(String(absInt), numberingSystem: data.numberingSystem)
+        return isPast ? "\(numStr) \(label) ago" : "in \(numStr) \(label)"
+        #endif
     }
 
     // MARK: DisplayNames
@@ -3519,7 +3626,7 @@ extension JSVM {
             } else {
                 n = Int(trunc(rawNum))
             }
-            let totalUTF16 = (segs.input as NSString).length
+            let totalUTF16 = segs.input.utf16.count
             if n < 0 || n >= totalUTF16 { return .undefined }
             for e in segs.entries {
                 if n >= e.index && n < e.index + e.utf16Length {

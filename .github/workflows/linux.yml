@@ -1,0 +1,104 @@
+name: Linux
+
+# Builds and tests Chamois on Linux (x64 and arm64) inside the glibc 2.34 UBI 9 Swift 6.4 container,
+# and verifies the release CLI binary (static Swift runtime, glibc ceiling, ELF arch, AOT, and standalone build).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Build & test (Linux ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    # Red Hat UBI 9 ships glibc 2.34, giving broad compatibility across modern Linux distros.
+    container: swift:6.4.0-rhel-ubi9@sha256:802a003f1eacbca9c20664a8ba79621d13f4538c3d329e745b7f8d53c70604a3
+    timeout-minutes: 45
+    env:
+      MAX_GLIBC_VERSION: '2.34'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            elf_machine: 'X86-64'
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            elf_machine: 'AArch64'
+    steps:
+      - name: Checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch --depth 1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Toolchain info
+        run: |
+          swift --version
+          clang --version
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        env:
+          CHAMOIS_AOT_CONCURRENCY: 3
+        run: swift test
+
+      - name: Build release CLI
+        run: |
+          swift build -c release --product chamois -Xswiftc -static-stdlib
+          swift build -c release --product chamoisc -Xswiftc -static-stdlib
+
+      - name: Verify release CLI binary
+        run: |
+          bin_dir="$(swift build -c release --product chamois -Xswiftc -static-stdlib --show-bin-path)"
+          bin="$bin_dir/chamois"
+          ls -lh "$bin"
+
+          # Verify ELF architecture matches the matrix runner.
+          elf_machine="$(readelf -h "$bin" | awk '/Machine:/ { print $0 }')"
+          echo "$elf_machine"
+          echo "$elf_machine" | grep -q "${{ matrix.elf_machine }}"
+
+          # Check dynamic dependencies and glibc ceiling.
+          needed="$(readelf --dynamic "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p')"
+          echo "Needed libraries:" $needed
+          if echo "$needed" | grep -E 'libswiftCore'; then
+            echo "The release CLI still links libswiftCore dynamically"
+            exit 1
+          fi
+          glibc="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
+          echo "Newest glibc symbol version: $glibc"
+          if [ -n "$glibc" ] && [ "$(printf '%s\n' "$glibc" "$MAX_GLIBC_VERSION" | sort -V | tail -n 1)" != "$MAX_GLIBC_VERSION" ]; then
+            echo "The release CLI needs glibc $glibc, newer than $MAX_GLIBC_VERSION"
+            exit 1
+          fi
+
+          # Smoke-test interpreter, TypeScript, C11 AOT, .chbc compilation, and standalone ELF build.
+          out="$("$bin" -e 'const xs: number[] = [1, 2, 3]; console.log(xs.reduce((a, b) => a + b, 0))' --ts)"
+          test "$out" = "6"
+          aot_out="$("$bin" -e 'function sum(n: number): number { let s = 0; for (let i = 0; i < n; i++) s += i; return s; } console.log(sum(100))' --ts --aot)"
+          test "$aot_out" = "4950"
+          tmp="$(mktemp -d)"
+          printf 'function sq(n: number): number { let s = 0; for (let i = 1; i <= n; i++) s += i * i; return s; }\nconsole.log(sq(20));\n' > "$tmp/app.ts"
+          "$bin" compile "$tmp/app.ts" -o "$tmp/app.chbc"
+          test "$("$bin" "$tmp/app.chbc")" = "2870"
+          "$bin" build "$tmp/app.ts" -o "$tmp/app" --aot
+          test "$("$tmp/app")" = "2870"
+          rm -rf "$tmp"

@@ -1,0 +1,934 @@
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
+#include "ChamoisPlatform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#  include <windows.h>
+#  include <bcrypt.h>
+#else
+#  include <arpa/inet.h>
+#  include <dlfcn.h>
+#  include <errno.h>
+#  include <fcntl.h>
+#  include <netinet/in.h>
+#  include <pthread.h>
+#  include <sys/mman.h>
+#  include <sys/socket.h>
+#  include <sys/stat.h>
+#  include <time.h>
+#  include <unistd.h>
+#  if defined(__APPLE__)
+#    include <mach-o/dyld.h>
+#  elif defined(__linux__)
+#    include <sys/random.h>
+#  endif
+#endif
+
+static void ch_write_err(char *buf, size_t cap, const char *msg) {
+    if (!buf || cap == 0) return;
+    if (!msg) msg = "unknown error";
+    size_t n = strlen(msg);
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, msg, n);
+    buf[n] = '\0';
+}
+
+#if defined(_WIN32)
+static void ch_write_win_err(char *buf, size_t cap, const char *prefix, DWORD err) {
+    if (!buf || cap == 0) return;
+    char sysMsg[256];
+    DWORD len = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        sysMsg, (DWORD)(sizeof(sysMsg) - 1), NULL);
+    while (len > 0 && (sysMsg[len - 1] == '\r' || sysMsg[len - 1] == '\n' || sysMsg[len - 1] == ' ')) {
+        len--;
+    }
+    sysMsg[len] = '\0';
+    if (len > 0) {
+        snprintf(buf, cap, "%s: %s (code %lu)", prefix, sysMsg, (unsigned long)err);
+    } else {
+        snprintf(buf, cap, "%s (code %lu)", prefix, (unsigned long)err);
+    }
+}
+
+static wchar_t *ch_utf8_to_wide(const char *s) {
+    if (!s) return NULL;
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (needed <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)needed * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, needed) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+#endif
+
+/* -------------------------------------------------------------------------
+ * Virtual Memory
+ * ------------------------------------------------------------------------- */
+
+size_t ch_page_size(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwPageSize > 0 ? (size_t)si.dwPageSize : 4096u;
+#else
+    long ps = sysconf(_SC_PAGESIZE);
+    return ps > 0 ? (size_t)ps : 4096u;
+#endif
+}
+
+void *ch_vm_alloc(size_t size) {
+    if (size == 0) return NULL;
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    int flags = MAP_PRIVATE;
+#  if defined(MAP_ANON)
+    flags |= MAP_ANON;
+#  elif defined(MAP_ANONYMOUS)
+    flags |= MAP_ANONYMOUS;
+#  endif
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+#endif
+}
+
+void ch_vm_free(void *ptr, size_t size) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    (void)size;
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    (void)munmap(ptr, size);
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * Read-Only File Mapping
+ * ------------------------------------------------------------------------- */
+
+void *ch_mmap_file_ro(const char *path, size_t *outSize, char *errBuf, size_t errBufCap) {
+    if (outSize) *outSize = 0;
+    if (!path) {
+        ch_write_err(errBuf, errBufCap, "null path");
+        return NULL;
+    }
+#if defined(_WIN32)
+    wchar_t *wpath = ch_utf8_to_wide(path);
+    if (!wpath) {
+        ch_write_err(errBuf, errBufCap, "invalid UTF-8 path");
+        return NULL;
+    }
+    HANDLE hFile = CreateFileW(
+        wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        ch_write_win_err(errBuf, errBufCap, "CreateFileW failed", GetLastError());
+        return NULL;
+    }
+    LARGE_INTEGER fileSize;
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0) {
+        DWORD err = GetLastError();
+        CloseHandle(hFile);
+        if (fileSize.QuadPart == 0) {
+            ch_write_err(errBuf, errBufCap, "file is empty");
+        } else {
+            ch_write_win_err(errBuf, errBufCap, "GetFileSizeEx failed", err);
+        }
+        return NULL;
+    }
+    HANDLE hMap = CreateFileMappingW(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hMap) {
+        DWORD err = GetLastError();
+        CloseHandle(hFile);
+        ch_write_win_err(errBuf, errBufCap, "CreateFileMappingW failed", err);
+        return NULL;
+    }
+    void *view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+    DWORD mapErr = view ? 0 : GetLastError();
+    CloseHandle(hMap);
+    CloseHandle(hFile);
+    if (!view) {
+        ch_write_win_err(errBuf, errBufCap, "MapViewOfFile failed", mapErr);
+        return NULL;
+    }
+    if (outSize) *outSize = (size_t)fileSize.QuadPart;
+    return view;
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        snprintf(errBuf ? errBuf : (char[1]){0}, errBuf ? errBufCap : 0,
+                 "open(%s) failed: %s", path, strerror(errno));
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        snprintf(errBuf ? errBuf : (char[1]){0}, errBuf ? errBufCap : 0,
+                 "fstat(%s) failed: %s", path, strerror(e));
+        return NULL;
+    }
+    if (st.st_size <= 0) {
+        close(fd);
+        ch_write_err(errBuf, errBufCap, "file is empty");
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    void *mapped = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    int mapErr = errno;
+    close(fd);
+    if (mapped == MAP_FAILED) {
+        snprintf(errBuf ? errBuf : (char[1]){0}, errBuf ? errBufCap : 0,
+                 "mmap(%s) failed: %s", path, strerror(mapErr));
+        return NULL;
+    }
+    if (outSize) *outSize = sz;
+    return mapped;
+#endif
+}
+
+void ch_munmap_file(void *ptr, size_t size) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    (void)size;
+    UnmapViewOfFile(ptr);
+#else
+    (void)munmap(ptr, size);
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * Thread Stack Bounds & Large-Stack Synchronous Runner
+ * ------------------------------------------------------------------------- */
+
+int ch_thread_stack_bounds(uintptr_t *outLow, size_t *outSize) {
+    if (!outLow || !outSize) return 0;
+#if defined(__APPLE__)
+    pthread_t t = pthread_self();
+    uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(t);
+    size_t sz = pthread_get_stacksize_np(t);
+    *outLow = top - sz;
+    *outSize = sz;
+    return 1;
+#elif defined(_WIN32)
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    if (high <= low) return 0;
+    *outLow = (uintptr_t)low;
+    *outSize = (size_t)(high - low);
+    return 1;
+#elif defined(__linux__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+    void *addr = NULL;
+    size_t sz = 0;
+    int ok = (pthread_attr_getstack(&attr, &addr, &sz) == 0 && addr != NULL && sz > 0);
+    pthread_attr_destroy(&attr);
+    if (!ok) return 0;
+    *outLow = (uintptr_t)addr;
+    *outSize = sz;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+typedef struct {
+    void (*fn)(void *);
+    void *ctx;
+} ChStackWorkerArg;
+
+#if defined(_WIN32)
+static DWORD WINAPI ch_win_stack_worker(LPVOID raw) {
+    ChStackWorkerArg *arg = (ChStackWorkerArg *)raw;
+    arg->fn(arg->ctx);
+    return 0;
+}
+#else
+static void *ch_posix_stack_worker(void *raw) {
+    ChStackWorkerArg *arg = (ChStackWorkerArg *)raw;
+    arg->fn(arg->ctx);
+    return NULL;
+}
+#endif
+
+int ch_run_on_large_stack(size_t stackBytes, void (*fn)(void *), void *ctx) {
+    if (!fn) return 0;
+    ChStackWorkerArg arg = { fn, ctx };
+#if defined(_WIN32)
+    /* STACK_SIZE_PARAM_IS_A_RESERVATION reserves virtual space without committing all pages eagerly. */
+    size_t candidates[3] = { stackBytes, 64u << 20, 16u << 20 };
+    for (int i = 0; i < 3; i++) {
+        size_t sz = candidates[i];
+        if (i > 0 && sz >= stackBytes) continue;
+        HANDLE h = CreateThread(NULL, sz, ch_win_stack_worker, &arg, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (h != NULL) {
+            WaitForSingleObject(h, INFINITE);
+            CloseHandle(h);
+            return 1;
+        }
+    }
+    return 0;
+#else
+    size_t candidates[3] = { stackBytes, 64u << 20, 16u << 20 };
+    for (int i = 0; i < 3; i++) {
+        size_t sz = candidates[i];
+        if (i > 0 && sz >= stackBytes) continue;
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0) continue;
+        if (pthread_attr_setstacksize(&attr, sz) == 0) {
+            pthread_t tid;
+            int rc = pthread_create(&tid, &attr, ch_posix_stack_worker, &arg);
+            pthread_attr_destroy(&attr);
+            if (rc == 0) {
+                pthread_join(tid, NULL);
+                return 1;
+            }
+        } else {
+            pthread_attr_destroy(&attr);
+        }
+    }
+    return 0;
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * Monotonic Clock & Sleep
+ * ------------------------------------------------------------------------- */
+
+uint64_t ch_monotonic_ns(void) {
+#if defined(__APPLE__)
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#elif defined(_WIN32)
+    static LARGE_INTEGER freq = { 0 };
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    LARGE_INTEGER cnt;
+    QueryPerformanceCounter(&cnt);
+    uint64_t f = (uint64_t)freq.QuadPart;
+    uint64_t c = (uint64_t)cnt.QuadPart;
+    if (f == 0) return 0;
+    uint64_t sec = c / f;
+    uint64_t rem = c % f;
+    return sec * 1000000000ULL + (rem * 1000000000ULL) / f;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+void ch_sleep_us(uint32_t microseconds) {
+    if (microseconds == 0) return;
+#if defined(_WIN32)
+    DWORD ms = (DWORD)((microseconds + 999u) / 1000u);
+    if (ms == 0) ms = 1;
+    Sleep(ms);
+#else
+    struct timespec req;
+    req.tv_sec = (time_t)(microseconds / 1000000u);
+    req.tv_nsec = (long)((microseconds % 1000000u) * 1000u);
+    nanosleep(&req, NULL);
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * OS Cryptographic Random Bytes
+ * ------------------------------------------------------------------------- */
+
+int ch_random_bytes(void *buf, size_t len) {
+    if (len == 0) return 1;
+    if (!buf) return 0;
+#if defined(__APPLE__)
+    arc4random_buf(buf, len);
+    return 1;
+#elif defined(_WIN32)
+    uint8_t *p = (uint8_t *)buf;
+    size_t rem = len;
+    while (rem > 0) {
+        ULONG chunk = rem > 0x7fffffffu ? 0x7fffffffu : (ULONG)rem;
+        NTSTATUS st = BCryptGenRandom(NULL, p, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        if (st < 0) return 0;
+        p += chunk;
+        rem -= (size_t)chunk;
+    }
+    return 1;
+#elif defined(__linux__)
+    uint8_t *p = (uint8_t *)buf;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t n = getrandom(p, rem, 0);
+        if (n > 0) {
+            p += (size_t)n;
+            rem -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            /* Fallback to /dev/urandom */
+            int fd = open("/dev/urandom", O_RDONLY);
+            if (fd < 0) return 0;
+            while (rem > 0) {
+                ssize_t r = read(fd, p, rem);
+                if (r > 0) {
+                    p += (size_t)r;
+                    rem -= (size_t)r;
+                } else if (r < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    close(fd);
+                    return 0;
+                }
+            }
+            close(fd);
+            return 1;
+        }
+    }
+    return 1;
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return 0;
+    uint8_t *p = (uint8_t *)buf;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t r = read(fd, p, rem);
+        if (r > 0) {
+            p += (size_t)r;
+            rem -= (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            close(fd);
+            return 0;
+        }
+    }
+    close(fd);
+    return 1;
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * Portable Pure-C SHA-1 (RFC 3174) & SHA-256 / SHA-384 / SHA-512 (FIPS 180-4)
+ * ------------------------------------------------------------------------- */
+
+static inline uint32_t ch_rol32(uint32_t x, uint32_t n) {
+    return (x << n) | (x >> (32u - n));
+}
+static inline uint32_t ch_ror32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+static inline uint64_t ch_ror64(uint64_t x, uint32_t n) {
+    return (x >> n) | (x << (64u - n));
+}
+static inline uint32_t ch_load_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
+}
+static inline void ch_store_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+static inline uint64_t ch_load_be64(const uint8_t *p) {
+    return ((uint64_t)ch_load_be32(p) << 32) | (uint64_t)ch_load_be32(p + 4);
+}
+static inline void ch_store_be64(uint8_t *p, uint64_t v) {
+    ch_store_be32(p, (uint32_t)(v >> 32));
+    ch_store_be32(p + 4, (uint32_t)v);
+}
+
+static void ch_sha1_block(uint32_t h[5], const uint8_t block[64]) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++) w[i] = ch_load_be32(block + i * 4);
+    for (int i = 16; i < 80; i++) w[i] = ch_rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1u);
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; i++) {
+        uint32_t f, k;
+        if (i < 20)      { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+        else if (i < 40) { f = b ^ c ^ d;            k = 0x6ED9EBA1u; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+        else             { f = b ^ c ^ d;            k = 0xCA62C1D6u; }
+        uint32_t tmp = ch_rol32(a, 5u) + f + e + k + w[i];
+        e = d; d = c; c = ch_rol32(b, 30u); b = a; a = tmp;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+
+void ch_sha1(const uint8_t *data, size_t len, uint8_t out20[20]) {
+    uint32_t h[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+    size_t pos = 0;
+    while (pos + 64u <= len) {
+        ch_sha1_block(h, data + pos);
+        pos += 64u;
+    }
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    size_t rem = len - pos;
+    if (rem > 0 && data) memcpy(tail, data + pos, rem);
+    tail[rem] = 0x80u;
+    size_t totalPad = (rem < 56u) ? 64u : 128u;
+    ch_store_be64(tail + totalPad - 8u, (uint64_t)len * 8ULL);
+    ch_sha1_block(h, tail);
+    if (totalPad == 128u) ch_sha1_block(h, tail + 64u);
+    for (int i = 0; i < 5; i++) ch_store_be32(out20 + i * 4, h[i]);
+}
+
+static const uint32_t CH_SHA256_K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+static void ch_sha256_block(uint32_t h[8], const uint8_t block[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) w[i] = ch_load_be32(block + i * 4);
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = ch_ror32(w[i - 15], 7u) ^ ch_ror32(w[i - 15], 18u) ^ (w[i - 15] >> 3);
+        uint32_t s1 = ch_ror32(w[i - 2], 17u) ^ ch_ror32(w[i - 2], 19u) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = ch_ror32(e, 6u) ^ ch_ror32(e, 11u) ^ ch_ror32(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = hh + S1 + ch + CH_SHA256_K[i] + w[i];
+        uint32_t S0 = ch_ror32(a, 2u) ^ ch_ror32(a, 13u) ^ ch_ror32(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+void ch_sha256(const uint8_t *data, size_t len, uint8_t out32[32]) {
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    size_t pos = 0;
+    while (pos + 64u <= len) {
+        ch_sha256_block(h, data + pos);
+        pos += 64u;
+    }
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    size_t rem = len - pos;
+    if (rem > 0 && data) memcpy(tail, data + pos, rem);
+    tail[rem] = 0x80u;
+    size_t totalPad = (rem < 56u) ? 64u : 128u;
+    ch_store_be64(tail + totalPad - 8u, (uint64_t)len * 8ULL);
+    ch_sha256_block(h, tail);
+    if (totalPad == 128u) ch_sha256_block(h, tail + 64u);
+    for (int i = 0; i < 8; i++) ch_store_be32(out32 + i * 4, h[i]);
+}
+
+static const uint64_t CH_SHA512_K[80] = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+    0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+    0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+    0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+    0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+    0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+    0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+    0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+    0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+    0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+    0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+    0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+    0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+    0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+    0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+    0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+    0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+};
+
+static void ch_sha512_block(uint64_t h[8], const uint8_t block[128]) {
+    uint64_t w[80];
+    for (int i = 0; i < 16; i++) w[i] = ch_load_be64(block + i * 8);
+    for (int i = 16; i < 80; i++) {
+        uint64_t s0 = ch_ror64(w[i - 15], 1u) ^ ch_ror64(w[i - 15], 8u) ^ (w[i - 15] >> 7);
+        uint64_t s1 = ch_ror64(w[i - 2], 19u) ^ ch_ror64(w[i - 2], 61u) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint64_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 80; i++) {
+        uint64_t S1 = ch_ror64(e, 14u) ^ ch_ror64(e, 18u) ^ ch_ror64(e, 41u);
+        uint64_t ch = (e & f) ^ ((~e) & g);
+        uint64_t t1 = hh + S1 + ch + CH_SHA512_K[i] + w[i];
+        uint64_t S0 = ch_ror64(a, 28u) ^ ch_ror64(a, 34u) ^ ch_ror64(a, 39u);
+        uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint64_t t2 = S0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+static void ch_sha512_core(uint64_t h[8], const uint8_t *data, size_t len) {
+    size_t pos = 0;
+    while (pos + 128u <= len) {
+        ch_sha512_block(h, data + pos);
+        pos += 128u;
+    }
+    uint8_t tail[256];
+    memset(tail, 0, sizeof(tail));
+    size_t rem = len - pos;
+    if (rem > 0 && data) memcpy(tail, data + pos, rem);
+    tail[rem] = 0x80u;
+    size_t totalPad = (rem < 112u) ? 128u : 256u;
+    uint64_t bitsHi = (uint64_t)len >> 61;
+    uint64_t bitsLo = (uint64_t)len << 3;
+    ch_store_be64(tail + totalPad - 16u, bitsHi);
+    ch_store_be64(tail + totalPad - 8u, bitsLo);
+    ch_sha512_block(h, tail);
+    if (totalPad == 256u) ch_sha512_block(h, tail + 128u);
+}
+
+void ch_sha384(const uint8_t *data, size_t len, uint8_t out48[48]) {
+    uint64_t h[8] = {
+        0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
+        0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL
+    };
+    ch_sha512_core(h, data, len);
+    for (int i = 0; i < 6; i++) ch_store_be64(out48 + i * 8, h[i]);
+}
+
+void ch_sha512(const uint8_t *data, size_t len, uint8_t out64[64]) {
+    uint64_t h[8] = {
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+    };
+    ch_sha512_core(h, data, len);
+    for (int i = 0; i < 8; i++) ch_store_be64(out64 + i * 8, h[i]);
+}
+
+/* -------------------------------------------------------------------------
+ * Dynamic Library Loader
+ * ------------------------------------------------------------------------- */
+
+void *ch_dlopen(const char *path, char *errBuf, size_t errBufCap) {
+    if (!path) {
+        ch_write_err(errBuf, errBufCap, "null library path");
+        return NULL;
+    }
+#if defined(_WIN32)
+    wchar_t *wpath = ch_utf8_to_wide(path);
+    if (!wpath) {
+        ch_write_err(errBuf, errBufCap, "invalid UTF-8 library path");
+        return NULL;
+    }
+    HMODULE h = LoadLibraryW(wpath);
+    DWORD err = h ? 0 : GetLastError();
+    free(wpath);
+    if (!h) {
+        ch_write_win_err(errBuf, errBufCap, "LoadLibraryW failed", err);
+        return NULL;
+    }
+    return (void *)h;
+#else
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char *e = dlerror();
+        ch_write_err(errBuf, errBufCap, e ? e : "dlopen failed");
+        return NULL;
+    }
+    return h;
+#endif
+}
+
+void *ch_dlsym(void *handle, const char *symbol) {
+    if (!handle || !symbol) return NULL;
+#if defined(_WIN32)
+    return (void *)GetProcAddress((HMODULE)handle, symbol);
+#else
+    return dlsym(handle, symbol);
+#endif
+}
+
+void ch_dlclose(void *handle) {
+    if (!handle) return;
+#if defined(_WIN32)
+    FreeLibrary((HMODULE)handle);
+#else
+    dlclose(handle);
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * Executable Path & Process Exit
+ * ------------------------------------------------------------------------- */
+
+size_t ch_executable_path(char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
+#if defined(__APPLE__)
+    uint32_t sz = (uint32_t)(cap > 0x7fffffffu ? 0x7fffffffu : cap);
+    if (_NSGetExecutablePath(buf, &sz) == 0) {
+        buf[cap - 1] = '\0';
+        return strlen(buf);
+    }
+    return 0;
+#elif defined(_WIN32)
+    wchar_t wbuf[32768];
+    DWORD wlen = GetModuleFileNameW(NULL, wbuf, (DWORD)(sizeof(wbuf) / sizeof(wbuf[0])));
+    if (wlen == 0 || wlen >= (DWORD)(sizeof(wbuf) / sizeof(wbuf[0]))) return 0;
+    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wlen, buf, (int)(cap - 1), NULL, NULL);
+    if (utf8Len <= 0) return 0;
+    buf[utf8Len] = '\0';
+    return (size_t)utf8Len;
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return (size_t)n;
+#else
+    return 0;
+#endif
+}
+
+void ch_flush_stdout(void) {
+    fflush(stdout);
+}
+
+void ch_flush_stderr(void) {
+    fflush(stderr);
+}
+
+void ch_exit_process(int32_t code) {
+    fflush(stdout);
+    fflush(stderr);
+    exit((int)code);
+}
+
+/* -------------------------------------------------------------------------
+ * Portable IPv4 TCP Sockets
+ * ------------------------------------------------------------------------- */
+
+#if defined(_WIN32)
+static INIT_ONCE g_wsa_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK ch_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wsa;
+    return WSAStartup(MAKEWORD(2, 2), &wsa) == 0 ? TRUE : FALSE;
+}
+static int ch_sock_ensure_init(void) {
+    return InitOnceExecuteOnce(&g_wsa_once, ch_wsa_init_cb, NULL, NULL) ? 1 : 0;
+}
+#else
+static int ch_sock_ensure_init(void) { return 1; }
+#endif
+
+static void ch_sock_disable_sigpipe(int64_t fd) {
+#if defined(__APPLE__)
+    int one = 1;
+    setsockopt((int)fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+
+int64_t ch_sock_listen_tcp(const char *host, uint16_t port, uint16_t *outBoundPort, char *errBuf, size_t errBufCap) {
+    if (!ch_sock_ensure_init()) {
+        ch_write_err(errBuf, errBufCap, "WSAStartup failed");
+        return -1;
+    }
+#if defined(_WIN32)
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        ch_write_win_err(errBuf, errBufCap, "socket failed", (DWORD)WSAGetLastError());
+        return -1;
+    }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+#else
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) {
+        ch_write_err(errBuf, errBufCap, strerror(errno));
+        return -1;
+    }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
+    ch_sock_disable_sigpipe((int64_t)s);
+#endif
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (!host || strcmp(host, "localhost") == 0 || strcmp(host, "127.0.0.1") == 0) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else if (strcmp(host, "0.0.0.0") == 0) {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else {
+        if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        }
+    }
+
+    if (bind(s, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+#if defined(_WIN32)
+        DWORD err = (DWORD)WSAGetLastError();
+        closesocket(s);
+        ch_write_win_err(errBuf, errBufCap, "bind failed", err);
+#else
+        int e = errno;
+        close(s);
+        ch_write_err(errBuf, errBufCap, strerror(e));
+#endif
+        return -1;
+    }
+
+    struct sockaddr_in boundAddr;
+    memset(&boundAddr, 0, sizeof(boundAddr));
+    socklen_t boundLen = (socklen_t)sizeof(boundAddr);
+    if (getsockname(s, (struct sockaddr *)&boundAddr, &boundLen) == 0 && outBoundPort) {
+        *outBoundPort = ntohs(boundAddr.sin_port);
+    }
+
+    if (listen(s, 8) != 0) {
+#if defined(_WIN32)
+        DWORD err = (DWORD)WSAGetLastError();
+        closesocket(s);
+        ch_write_win_err(errBuf, errBufCap, "listen failed", err);
+#else
+        int e = errno;
+        close(s);
+        ch_write_err(errBuf, errBufCap, strerror(e));
+#endif
+        return -1;
+    }
+
+    return (int64_t)s;
+}
+
+int64_t ch_sock_connect_tcp(const char *host, uint16_t port, char *errBuf, size_t errBufCap) {
+    if (!ch_sock_ensure_init()) {
+        ch_write_err(errBuf, errBufCap, "WSAStartup failed");
+        return -1;
+    }
+#if defined(_WIN32)
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        ch_write_win_err(errBuf, errBufCap, "socket failed", (DWORD)WSAGetLastError());
+        return -1;
+    }
+#else
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) {
+        ch_write_err(errBuf, errBufCap, strerror(errno));
+        return -1;
+    }
+    ch_sock_disable_sigpipe((int64_t)s);
+#endif
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (!host || strcmp(host, "localhost") == 0 || strcmp(host, "127.0.0.1") == 0) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+
+    if (connect(s, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+#if defined(_WIN32)
+        DWORD err = (DWORD)WSAGetLastError();
+        closesocket(s);
+        ch_write_win_err(errBuf, errBufCap, "connect failed", err);
+#else
+        int e = errno;
+        close(s);
+        ch_write_err(errBuf, errBufCap, strerror(e));
+#endif
+        return -1;
+    }
+    return (int64_t)s;
+}
+
+int64_t ch_sock_accept(int64_t listenFd) {
+    if (listenFd < 0) return -1;
+#if defined(_WIN32)
+    SOCKET c = accept((SOCKET)listenFd, NULL, NULL);
+    return (c == INVALID_SOCKET) ? -1 : (int64_t)c;
+#else
+    int c = accept((int)listenFd, NULL, NULL);
+    if (c >= 0) ch_sock_disable_sigpipe((int64_t)c);
+    return (c < 0) ? -1 : (int64_t)c;
+#endif
+}
+
+int64_t ch_sock_recv(int64_t fd, void *buf, size_t len) {
+    if (fd < 0 || !buf || len == 0) return -1;
+#if defined(_WIN32)
+    int cap = len > 0x7fffffffu ? 0x7fffffff : (int)len;
+    int n = recv((SOCKET)fd, (char *)buf, cap, 0);
+    return (int64_t)n;
+#else
+    ssize_t n;
+    do {
+        n = recv((int)fd, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+    return (int64_t)n;
+#endif
+}
+
+int64_t ch_sock_send(int64_t fd, const void *buf, size_t len) {
+    if (fd < 0 || !buf) return -1;
+    if (len == 0) return 0;
+#if defined(_WIN32)
+    int cap = len > 0x7fffffffu ? 0x7fffffff : (int)len;
+    int n = send((SOCKET)fd, (const char *)buf, cap, 0);
+    return (int64_t)n;
+#else
+    int flags = 0;
+#  if defined(MSG_NOSIGNAL)
+    flags = MSG_NOSIGNAL;
+#  endif
+    ssize_t n;
+    do {
+        n = send((int)fd, buf, len, flags);
+    } while (n < 0 && errno == EINTR);
+    return (int64_t)n;
+#endif
+}
+
+void ch_sock_shutdown_close(int64_t fd) {
+    if (fd < 0) return;
+#if defined(_WIN32)
+    shutdown((SOCKET)fd, SD_BOTH);
+    closesocket((SOCKET)fd);
+#else
+    shutdown((int)fd, SHUT_RDWR);
+    close((int)fd);
+#endif
+}
