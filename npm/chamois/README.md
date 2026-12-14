@@ -1,16 +1,17 @@
 # chamois
 
-Zero-JIT, Swift-native JavaScript & TypeScript engine with ahead-of-time bytecode, selective GNU C11 native compilation, and zero-copy Swift 6 interop.
+Zero-JIT, cross-platform Swift 6 JavaScript & TypeScript engine with ahead-of-time bytecode, selective GNU C11 native compilation, and zero-copy Swift interop.
 
-- **Direct TypeScript + type-guided C11 AOT:** Run `.ts` files directly or compile hot functions to native C11 with `--aot` (zero JIT).
-- **Standalone native executables (~5.5 MiB):** Bundle JS/TS scripts or multi-file ES module graphs into self-contained arm64 macOS executables with `chamois build app.ts -o myapp [--aot]`.
+- **#1 JIT-less VM on V8-v7 & 9/10 wins on Meta's Hermes Showcase:** 15,843 in C11 AOT and 8,417 in the pure bytecode interpreter on Apple M5 Pro, with zero JIT entitlements.
+- **Direct TypeScript + type-guided C11 AOT:** Run `.ts` files directly, compile hot functions to native C11 with `--aot` (`.dylib`/`.so`/`.dll`), or emit App Store-ready static `.a` archives with `chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`.
+- **Standalone native executables:** Bundle JS/TS scripts or multi-file ES module graphs into self-contained executables (`chamois build app.ts -o myapp [--aot --pgo app.cpuprofile --aot-size]`) on macOS (Mach-O, ~5.5 MiB), Linux (ELF), and Windows (PE).
 - **Zero-copy `.chbc` v2 bytecode:** Precompile JS/TS bundles with `chamois compile` (or `chamoisc`) and execute them via `mmap`.
-- **Zero-bloat `Intl`:** Full ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`) backed by Apple `Foundation` with zero bundled ICU tables.
+- **Web/WinterCG globals & zero-bloat `Intl`:** Built-in `fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.subtle`, `structuredClone`, timers, plus full ECMA-402 `Intl` with zero bundled ICU tables.
 - **CPU Profiler + Chrome DevTools (CDP):** Export V8 `.cpuprofile` flamegraphs and PGO AOT recommendations (`--profile`, `--profile-out`), or attach Chrome DevTools via `--inspect` / `--inspect-brk`.
 - **Interactive REPL:** Line editing, Tab completion, pretty inspection, top-level `await`, and `.aot` / `.c` commands.
 - **99.4% Test262 conformance:** 42,843 / 43,103 tests passing across 91 `built-ins/*` and `language/*` suites (85 at 100.0%), plus 941 / 1,221 across 16 `intl402/*` suites.
 
-> Prebuilt npm binaries currently target **Apple Silicon macOS (`darwin-arm64`, macOS 14+)**. Using `--aot` requires Clang (`/usr/bin/clang`, provided by Xcode Command Line Tools).
+> Prebuilt npm binaries currently target **Apple Silicon macOS (`darwin-arm64`, macOS 14+)**. Prebuilt **Linux (`x64`/`arm64`)** and **Windows (`x64`/`arm64`)** binaries are available on [GitHub Releases](https://github.com/tsapeta/chamois/releases), or build from source with Swift 6. Using `--aot` or `compile-aot` requires Clang.
 
 ## Quick Start
 
@@ -36,6 +37,9 @@ npx chamois app.chbc
 # Profile hot functions (V8 .cpuprofile) or debug in Chrome DevTools (CDP)
 npx chamois --profile --profile-out app.cpuprofile app.ts
 npx chamois --inspect-brk=127.0.0.1:9229 app.ts
+
+# Build a PGO static C11 AOT archive for iOS/macOS apps (zero dlopen)
+npx chamois compile-aot app.ts -o libapp_aot.a --target ios-arm64 --pgo app.cpuprofile --aot-size --emit-chbc
 
 # Inspect generated C11 AOT source
 npx chamois emit-c app.ts
