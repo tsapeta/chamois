@@ -130,11 +130,35 @@ public enum ClangAOTDriver {
         #endif
     }
 
-    /// Locate a CLI tool across explicit environment override, `PATH`, and fallback paths.
+    /// Write UTF-8 text without atomic temp-file rename races (which hit `ERROR_SHARING_VIOLATION`
+    /// under Windows Defender / concurrent temp scans on Windows).
+    private static func writeUTF8File(_ text: String, to url: URL) throws {
+        let data = Data(text.utf8)
+        #if os(Windows)
+        var lastError: Error?
+        for attempt in 0..<6 {
+            do {
+                try data.write(to: url, options: [])
+                return
+            } catch {
+                lastError = error
+                if attempt < 5 {
+                    ChamoisPlatform.sleepMicroseconds(UInt32((attempt + 1) * 15_000))
+                }
+            }
+        }
+        throw lastError!
+        #else
+        try data.write(to: url, options: [])
+        #endif
+    }
+
+    /// Locate a CLI tool across explicit environment override, `PATH` (case-insensitive on Windows), and fallback paths.
     private static func findExecutable(envVar: String, names: [String], fallbacks: [String]) -> String {
         let env = ProcessInfo.processInfo.environment
         let fm = FileManager.default
-        if let override = env[envVar], !override.isEmpty {
+        if let override = env[envVar] ?? env.first(where: { $0.key.caseInsensitiveCompare(envVar) == .orderedSame })?.value,
+           !override.isEmpty {
             return override
         }
         #if os(Windows)
@@ -142,9 +166,13 @@ public enum ClangAOTDriver {
         #else
         let pathSep: Character = ":"
         #endif
-        if let pathEnv = env["PATH"] {
+        let pathEnv = env["PATH"]
+            ?? env["Path"]
+            ?? env.first(where: { $0.key.caseInsensitiveCompare("PATH") == .orderedSame })?.value
+        if let pathEnv {
             for dir in pathEnv.split(separator: pathSep) {
-                let dirStr = String(dir)
+                let dirStr = String(dir).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                guard !dirStr.isEmpty else { continue }
                 for name in names {
                     let candidate = URL(fileURLWithPath: dirStr).appendingPathComponent(name).path
                     if fm.fileExists(atPath: candidate) {
@@ -194,10 +222,15 @@ public enum ClangAOTDriver {
 
     private static func resolveArPath() -> String {
         #if os(Windows)
+        let clangDir = URL(fileURLWithPath: resolveClangPath()).deletingLastPathComponent().path
         return findExecutable(
             envVar: "CHAMOIS_AR",
             names: ["llvm-ar.exe", "ar.exe"],
-            fallbacks: ["llvm-ar.exe"]
+            fallbacks: [
+                URL(fileURLWithPath: clangDir).appendingPathComponent("llvm-ar.exe").path,
+                "C:\\Program Files\\LLVM\\bin\\llvm-ar.exe",
+                "llvm-ar.exe",
+            ]
         )
         #else
         return findExecutable(
@@ -226,10 +259,10 @@ public enum ClangAOTDriver {
         args.append("-fPIC")
         #endif
         if ubsan {
-            #if os(Windows)
-            args.insert(contentsOf: ["-fsanitize=undefined", "-fsanitize-trap=undefined", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
-            #else
+            #if os(macOS)
             args.insert(contentsOf: ["-fsanitize=undefined", "-fno-sanitize-recover=all", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
+            #else
+            args.insert(contentsOf: ["-fsanitize=undefined", "-fsanitize-trap=undefined", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
             #endif
         }
         args.append(contentsOf: ["-I", includePath, cURL.path, "-o", outputURL.path])
@@ -311,7 +344,7 @@ public enum ClangAOTDriver {
 
         let cURL = tmpDir.appendingPathComponent("\(options.symbolPrefix).c")
         let dylibURL = tmpDir.appendingPathComponent("lib\(options.symbolPrefix).\(sharedLibraryExtension)")
-        try cSource.write(to: cURL, atomically: true, encoding: .utf8)
+        try writeUTF8File(cSource, to: cURL)
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")
         let args = buildSharedLibraryArgs(
@@ -356,7 +389,7 @@ public enum ClangAOTDriver {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let cURL = tmpDir.appendingPathComponent("\(options.symbolPrefix).c")
-        try cSource.write(to: cURL, atomically: true, encoding: .utf8)
+        try writeUTF8File(cSource, to: cURL)
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")
         let args = buildSharedLibraryArgs(
@@ -459,7 +492,7 @@ public enum ClangAOTDriver {
     ) throws -> String {
         let cSource = try AOTEmitter.emitCModule(module, options: options)
         let cURL = outputObjectURL.deletingPathExtension().appendingPathExtension("c")
-        try cSource.write(to: cURL, atomically: true, encoding: .utf8)
+        try writeUTF8File(cSource, to: cURL)
 
         if writeHeader {
             let hURL = outputObjectURL.deletingPathExtension().appendingPathExtension("h")
@@ -468,7 +501,7 @@ public enum ClangAOTDriver {
                 moduleHash: module.contentHash,
                 functionCount: module.functions.count
             )
-            try hSource.write(to: hURL, atomically: true, encoding: .utf8)
+            try writeUTF8File(hSource, to: hURL)
         }
 
         let effectiveOpt = optLevel ?? (options.sizeMode ? "-Os" : "-O3")

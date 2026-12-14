@@ -304,8 +304,10 @@ enum MachOBundleInjector {
             at: outURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+        #if os(Windows)
+        try stubData.write(to: outURL, options: [])
+        #else
         try stubData.write(to: outURL, options: .atomic)
-        #if !os(Windows)
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outputPath)
         #endif
         #else
