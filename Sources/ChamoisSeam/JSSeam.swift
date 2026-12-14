@@ -645,3 +645,25 @@ public extension JSVM {
         try writeInlineSlot(jsStr, to: slots, index: index, containerOff: containerOff)
     }
 }
+
+public extension LockedJSVM {
+    /// Asynchronously awaits a JS `Promise` (or plain value) produced by `createPromise` and converts
+    /// its fulfilled value to `R` on the VM thread.
+    func awaitPromise<R: JSConvertible & Sendable>(
+        as type: R.Type = R.self,
+        eventLoop: JSEventLoop? = nil,
+        _ createPromise: (borrowing JSVM) throws -> JSValue
+    ) async throws -> R {
+        try await awaitPromiseExtracting(eventLoop: eventLoop, createPromise) { val, vm in
+            try R.fromJSValue(val, in: vm)
+        }
+    }
+
+    /// Asynchronously awaits a JS `Promise` whose fulfilled value is ignored.
+    func awaitVoidPromise(
+        eventLoop: JSEventLoop? = nil,
+        _ createPromise: (borrowing JSVM) throws -> JSValue
+    ) async throws {
+        let _: Bool = try await awaitPromiseExtracting(eventLoop: eventLoop, createPromise) { _, _ in true }
+    }
+}

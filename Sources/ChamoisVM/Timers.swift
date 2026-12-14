@@ -59,6 +59,9 @@ public final class JSTimerScheduler {
     /// Installs `setTimeout`, `clearTimeout`, `setInterval`, and `clearInterval` on `vm.globalObject`.
     public func install(on vm: JSVM) throws {
         self.vm = vm
+        if vm._eventLoop == nil {
+            vm._eventLoop = JSEventLoop(timers: self)
+        }
 
         let setTimeoutFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
             guard let self else { return .number(0) }
@@ -234,28 +237,38 @@ public final class JSTimerScheduler {
         return true
     }
 
-    /// Fires up to `maxFires` currently due timers, draining microtasks and async waiters after each.
+    /// Fires up to `maxFires` currently due timers, draining host callbacks, microtasks, and async waiters after each.
     @discardableResult
     public func fireDueTimers(on vm: JSVM, maxFires: Int = .max) throws -> Int {
+        if let loop = vm.attachedEventLoop {
+            _ = try loop.drainHostCallbacks(on: vm)
+        }
         var fired = 0
         while fired < maxFires {
             let now = DispatchTime.now().uptimeNanoseconds
             guard try fireNextDueTimer(on: vm, now: now) else { break }
             fired += 1
+            if let loop = vm.attachedEventLoop {
+                _ = try loop.drainHostCallbacks(on: vm)
+            }
             _ = try vm.pollAtomicAsyncWaiters()
             _ = try vm.drainMicrotasks()
         }
         return fired
     }
 
-    /// Runs the full timer + microtask + `Atomics.waitAsync` event loop until no pending timers,
-    /// microtasks, or async waiters remain (or `shouldStop()` returns `true`).
+    /// Runs the full timer + async host callback + microtask + `Atomics.waitAsync` event loop until
+    /// no pending timers, host ops, microtasks, or async waiters remain (or `shouldStop()` returns `true`).
     public func drain(
         on vm: JSVM,
         onIdle: (() -> Void)? = nil,
         shouldStop: (() -> Bool)? = nil
     ) throws {
+        let loop = vm.attachedEventLoop
         while true {
+            if let loop {
+                _ = try loop.drainHostCallbacks(on: vm)
+            }
             _ = try vm.pollAtomicAsyncWaiters()
             _ = try vm.drainMicrotasks()
 
@@ -266,13 +279,14 @@ public final class JSTimerScheduler {
                 continue
             }
 
-            if vm.hasPendingMicrotasks {
+            if vm.hasPendingMicrotasks || (loop?.hasPendingCallbacks == true) {
                 continue
             }
 
             let nextDl = nextDeadlineNanoseconds
             let hasAsyncWaiters = vm.hasPendingAtomicAsyncWaiters
-            if nextDl == nil && !hasAsyncWaiters {
+            let hasHostOps = loop?.hasPendingHostOps ?? false
+            if nextDl == nil && !hasAsyncWaiters && !hasHostOps {
                 return
             }
 
@@ -294,7 +308,13 @@ public final class JSTimerScheduler {
             } else {
                 sleepNs = maxSliceNs
             }
-            Self.sleepNanoseconds(sleepNs)
+            if let loop {
+                if !loop.hasPendingCallbacks {
+                    loop.waitSynchronously(timeoutNs: sleepNs)
+                }
+            } else {
+                Self.sleepNanoseconds(sleepNs)
+            }
         }
     }
 
@@ -313,7 +333,7 @@ extension JSVM {
     /// and returns the `JSTimerScheduler` driving them.
     @discardableResult
     public func installTimers() throws -> JSTimerScheduler {
-        let scheduler = JSTimerScheduler()
+        let scheduler = _eventLoop?.timers ?? JSTimerScheduler()
         try scheduler.install(on: self)
         return scheduler
     }

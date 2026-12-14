@@ -43,3 +43,35 @@ public extension JSVM {
         return (res, lib)
     }
 }
+
+public extension LockedJSVM {
+    /// Compile and evaluate JS or TypeScript on a locked VM, awaiting the resulting Promise (or value)
+    /// asynchronously without blocking Swift's cooperative thread pool.
+    func evaluateAsync<R: JSConvertible & Sendable>(
+        _ source: String,
+        as type: R.Type = R.self,
+        moduleName: String = "<eval>",
+        language: SourceLanguage = .javaScript,
+        eventLoop: JSEventLoop? = nil
+    ) async throws -> R {
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+        return try await awaitPromise(as: R.self, eventLoop: eventLoop) { vm in
+            let loaded = try vm.loadModule(bytecode, sourceURL: moduleName)
+            return try vm.run(loaded)
+        }
+    }
+
+    /// Compile and evaluate JS or TypeScript on a locked VM, awaiting any resulting Promise until settled.
+    func evaluateAsync(
+        _ source: String,
+        moduleName: String = "<eval>",
+        language: SourceLanguage = .javaScript,
+        eventLoop: JSEventLoop? = nil
+    ) async throws {
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+        try await awaitVoidPromise(eventLoop: eventLoop) { vm in
+            let loaded = try vm.loadModule(bytecode, sourceURL: moduleName)
+            return try vm.run(loaded)
+        }
+    }
+}

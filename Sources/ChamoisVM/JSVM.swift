@@ -491,6 +491,7 @@ public final class JSVM: GCRootVisitor {
     // FIFO microtask queue (Promise & JSI queueMicrotask/drainMicrotasks)
     var microtaskQueue: ContiguousArray<MicrotaskJob> = []
     var microtaskHead: Int = 0
+    var _eventLoop: JSEventLoop?
 
     // JSI HostObject, NativeState, HostFunction, & WeakObject flat tables
     var jsiHostObjects: [JsiHostObjectEntry?] = [nil] // 0 reserved
@@ -1248,6 +1249,8 @@ public final class JSVM: GCRootVisitor {
     }
 
     deinit {
+        _eventLoop?.clearAll(on: self, markStopped: true)
+        _eventLoop = nil
         GlobalAtomicWaiterRegistry.shared.cleanup(vmId: vmId)
         heap.onReleaseHostObject = nil
         heap.onReleaseJsiHostObject = nil

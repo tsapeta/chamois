@@ -14588,4 +14588,352 @@ struct ChamoisTests {
             #expect(out3 == "aot:42")
         }
     }
+
+    @Test("Swift async/await <-> JS Promise bridge (JSEventLoop, asyncFunction, asyncMethod, LockedJSVM.awaitPromise/evaluateAsync) passes interpreter, AOT UBSan, and gcStress")
+    func testAsyncPromiseBridgeAndEventLoop() async throws {
+        final class AsyncWorker: @unchecked Sendable {
+            let prefix: String
+            init(prefix: String) { self.prefix = prefix }
+            func compute(_ x: Int) async throws -> String {
+                try await Task.sleep(for: .milliseconds(3))
+                if x < 0 {
+                    throw VMError.jsException("RangeError: negative input \(x)")
+                }
+                return "\(prefix):\(x * 3)"
+            }
+        }
+
+        // 1. LockedJSVM + asyncFunction + asyncMethod + evaluateAsync
+        let locked = LockedJSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 2 * 1024 * 1024)
+        _ = try locked.installEventLoop()
+
+        try locked.withVM { vm in
+            try vm.registerModule(named: "HostAsync") { mod in
+                try mod.asyncFunction("addDelayed") { (a: Int, b: Int) async throws -> Int in
+                    try await Task.sleep(for: .milliseconds(4))
+                    return a + b
+                }
+                try mod.asyncFunction("failLater") { () async throws -> String in
+                    try await Task.sleep(for: .milliseconds(2))
+                    throw VMError.jsException("TypeError: boom-async")
+                }
+                try mod.asyncVoidFunction("ping") { () async throws in
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+            }
+            try vm.registerClass(AsyncWorker.self, named: "AsyncWorker") { cls in
+                cls.constructor { (prefix: String) in AsyncWorker(prefix: prefix) }
+                try cls.asyncMethod("compute") { (worker: AsyncWorker, x: Int) async throws -> String in
+                    try await worker.compute(x)
+                }
+            }
+        }
+
+        let combined: String = try await locked.evaluateAsync("""
+            (async () => {
+                const sum = await HostAsync.addDelayed(19, 23);
+                await HostAsync.ping();
+                const w = new AsyncWorker("job");
+                const computed = await w.compute(7);
+                let caught = "";
+                try {
+                    await HostAsync.failLater();
+                } catch (e) {
+                    caught = e.name + ":" + e.message;
+                }
+                let classCaught = "";
+                try {
+                    await w.compute(-1);
+                } catch (e) {
+                    classCaught = e.name + ":" + e.message;
+                }
+                const afterTimer = await new Promise((r) => setTimeout(() => r(sum + 100), 4));
+                return computed + "|" + afterTimer + "|" + caught + "|" + classCaught;
+            })()
+            """, as: String.self)
+        #expect(combined == "job:21|142|TypeError:boom-async|RangeError:negative input -1")
+
+        // Rejected Promise surfaces as VMError.jsException in Swift async await
+        var sawRejection = false
+        do {
+            let _: Int = try await locked.evaluateAsync(
+                "Promise.reject(new RangeError('bad-val'))",
+                as: Int.self
+            )
+        } catch let err as VMError {
+            if case .jsException(let msg) = err {
+                sawRejection = msg.contains("RangeError") && msg.contains("bad-val")
+            }
+        }
+        #expect(sawRejection)
+
+        // Never-settling Promise fails cleanly instead of hanging forever
+        var sawPendingErr = false
+        do {
+            let _: Int = try await locked.evaluateAsync("new Promise(() => {})", as: Int.self)
+        } catch {
+            sawPendingErr = true
+        }
+        #expect(sawPendingErr)
+
+        // 2. Synchronous JSVM.awaitPromise + createPromise + AOT UBSan + gcStress
+        let aotVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        aotVm.heap.gcStress = true
+        _ = try aotVm.installEventLoop()
+        try aotVm.registerModule(named: "FastHost") { mod in
+            try mod.asyncFunction("square") { (n: Int) async throws -> Int in
+                try await Task.sleep(for: .milliseconds(2))
+                return n * n
+            }
+        }
+        let nativePromise = try aotVm.createPromise {
+            try await Task.sleep(for: .milliseconds(2))
+            return .number(11)
+        }
+        try aotVm.setGlobal("nativeSeed", nativePromise)
+
+        let (aotPromise, aotLib) = try aotVm.evaluateAOT("""
+            (async () => {
+                const seed = await nativeSeed;
+                const sq = await FastHost.square(seed);
+                return sq + 1;
+            })()
+            """, moduleName: "async_bridge_aot", ubsan: true)
+        let resolvedVal = try withExtendedLifetime(aotLib) {
+            try aotVm.awaitPromise(aotPromise)
+        }
+        #expect(resolvedVal.asNumber == 122.0)
+        #expect(aotVm.heap.minorGCs > 5)
+    }
+
+    @Test("Opt-in Web globals (atob/btoa, TextEncoder/TextDecoder, structuredClone, crypto, URL/URLSearchParams, Headers/Request/Response/fetch) pass interpreter, AOT UBSan, gcStress, and CLI")
+    func testWebGlobalsAndCLI() throws {
+        final class MockFetchProtocol: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let url = request.url else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                let path = url.path
+                let method = request.httpMethod ?? "GET"
+                let status: Int
+                let body: Data
+                let headers: [String: String]
+                if path == "/json" {
+                    status = 200
+                    body = Data("{\"ok\":true,\"method\":\"\(method)\",\"query\":\"\(url.query ?? "")\"}".utf8)
+                    headers = ["Content-Type": "application/json", "X-Custom": "chamois-test"]
+                } else if path == "/echo" {
+                    status = 201
+                    var reqBody = request.httpBody ?? Data()
+                    if reqBody.isEmpty, let stream = request.httpBodyStream {
+                        stream.open()
+                        var buf = [UInt8](repeating: 0, count: 1024)
+                        while stream.hasBytesAvailable {
+                            let n = stream.read(&buf, maxLength: buf.count)
+                            if n > 0 { reqBody.append(contentsOf: buf[0..<n]) }
+                            else { break }
+                        }
+                        stream.close()
+                    }
+                    let xHeader = request.value(forHTTPHeaderField: "x-token") ?? ""
+                    body = Data("\(method)|\(xHeader)|\(String(decoding: reqBody, as: UTF8.self))".utf8)
+                    headers = ["Content-Type": "text/plain"]
+                } else {
+                    status = 404
+                    body = Data("not found".utf8)
+                    headers = ["Content-Type": "text/plain"]
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockFetchProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+
+        let script = #"""
+            (async () => {
+                // 1. atob / btoa
+                if (btoa("Hello, Chamois!") !== "SGVsbG8sIENoYW1vaXMh") throw "btoa";
+                if (atob("  SGVsbG8s\nIENoYW1vaXMh ") !== "Hello, Chamois!") throw "atob";
+                let btoaThrew = false;
+                try { btoa("😀"); } catch (e) { btoaThrew = true; }
+                if (!btoaThrew) throw "btoa-unicode";
+
+                // 2. TextEncoder / TextDecoder
+                const enc = new TextEncoder();
+                if (enc.encoding !== "utf-8") throw "te-enc";
+                const utf8 = enc.encode("Hi 🚀!");
+                if (!(utf8 instanceof Uint8Array) || utf8.length !== 8) throw "te-len:" + utf8.length;
+                const dec = new TextDecoder("utf-8");
+                if (dec.encoding !== "utf-8" || dec.decode(utf8) !== "Hi 🚀!") throw "td-roundtrip";
+                const intoBuf = new Uint8Array(5);
+                const intoRes = enc.encodeInto("Hi 🚀!", intoBuf);
+                if (intoRes.read !== 3 || intoRes.written !== 3) throw "te-into:" + JSON.stringify(intoRes);
+                const bomBytes = new Uint8Array([0xEF, 0xBB, 0xBF, 0x41, 0x42]);
+                if (new TextDecoder().decode(bomBytes) !== "AB") throw "td-bom-strip";
+                if (new TextDecoder("utf-8", { ignoreBOM: true }).decode(bomBytes).charCodeAt(0) !== 0xFEFF) throw "td-bom-keep";
+                let fatalThrew = false;
+                try { new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xFF, 0xFE])); } catch (e) { fatalThrew = true; }
+                if (!fatalThrew) throw "td-fatal";
+
+                // 3. structuredClone (cycles, Date, RegExp, Map, Set, TypedArray shared buffer, transfer, DataCloneError)
+                const sharedBuf = new ArrayBuffer(8);
+                const v1 = new Uint8Array(sharedBuf, 0, 4);
+                const v2 = new Uint8Array(sharedBuf, 4, 4);
+                v1[0] = 77; v2[0] = 88;
+                const orig = {
+                    n: 42,
+                    b: 12345678901234567890n,
+                    d: new Date(1700000000000),
+                    r: /abc+/gi,
+                    m: new Map([["k", [1, 2]]]),
+                    s: new Set(["x", "y"]),
+                    v1,
+                    v2,
+                    err: new TypeError("oops", { cause: "root" }),
+                };
+                orig.self = orig;
+                const copy = structuredClone(orig);
+                if (copy === orig || copy.self !== copy) throw "sc-cycle";
+                if (copy.b !== 12345678901234567890n || copy.d.getTime() !== 1700000000000 || copy.d === orig.d) throw "sc-date-bi";
+                if (copy.r.source !== "abc+" || copy.r.flags !== "gi" || copy.r === orig.r) throw "sc-re";
+                if (copy.m.get("k")[1] !== 2 || copy.m === orig.m || !copy.s.has("y")) throw "sc-coll";
+                if (copy.v1.buffer !== copy.v2.buffer || copy.v1.buffer === orig.v1.buffer) throw "sc-shared-ab";
+                copy.v1[0] = 99;
+                if (orig.v1[0] !== 77 || copy.v2[0] !== 88) throw "sc-ab-iso";
+                if (copy.err.name !== "TypeError" || copy.err.message !== "oops" || copy.err.cause !== "root") throw "sc-err";
+
+                const xferBuf = new ArrayBuffer(4);
+                new Uint8Array(xferBuf).set([1, 2, 3, 4]);
+                const xferClone = structuredClone(xferBuf, { transfer: [xferBuf] });
+                if (!xferBuf.detached || xferClone.byteLength !== 4 || new Uint8Array(xferClone)[3] !== 4) throw "sc-transfer";
+                let fnCloneThrew = false;
+                try { structuredClone(() => {}); } catch (e) { fnCloneThrew = true; }
+                if (!fnCloneThrew) throw "sc-fn";
+
+                // 4. crypto (getRandomValues, randomUUID, subtle.digest)
+                const rnd = new Uint8Array(32);
+                const ret = crypto.getRandomValues(rnd);
+                if (ret !== rnd) throw "crypto-ret";
+                let anyNonZero = false;
+                for (let i = 0; i < rnd.length; i++) if (rnd[i] !== 0) anyNonZero = true;
+                if (!anyNonZero) throw "crypto-zero";
+                const uuid = crypto.randomUUID();
+                if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid)) throw "crypto-uuid:" + uuid;
+                const digestBuf = await crypto.subtle.digest("SHA-256", enc.encode("abc"));
+                const digestHex = Array.from(new Uint8Array(digestBuf)).map(x => x.toString(16).padStart(2, "0")).join("");
+                if (digestHex !== "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") throw "crypto-sha256:" + digestHex;
+
+                // 5. URL & URLSearchParams
+                const u = new URL("/api/v1?a=1&b=two#sec", "https://example.com:8443");
+                if (u.origin !== "https://example.com:8443" || u.hostname !== "example.com" || u.port !== "8443" || u.pathname !== "/api/v1" || u.hash !== "#sec") throw "url-parts:" + u.href;
+                if (u.searchParams.get("b") !== "two" || u.searchParams.size !== 2) throw "url-sp-get";
+                u.searchParams.append("c", "hello world");
+                if (u.search !== "?a=1&b=two&c=hello+world") throw "url-sp-live:" + u.search;
+                u.search = "?x=9";
+                if (u.searchParams.get("x") !== "9" || u.searchParams.has("a")) throw "url-search-sync";
+                if (!URL.canParse("https://chamois.dev") || URL.canParse("not a url") || URL.parse("bad") !== null) throw "url-static";
+                const sp = new URLSearchParams([["k", "1"], ["k", "2"]]);
+                if (sp.getAll("k").join(",") !== "1,2") throw "sp-getAll";
+                const spEntries = [];
+                for (const [k, v] of sp) spEntries.push(k + "=" + v);
+                if (spEntries.join("&") !== "k=1&k=2") throw "sp-iter";
+
+                // 6. Headers, Response, Request, fetch (mock URLSession)
+                const h = new Headers({ "Content-Type": "text/plain" });
+                h.append("X-Test", "one");
+                h.append("x-test", "two");
+                if (h.get("X-TEST") !== "one, two" || !h.has("content-type")) throw "headers";
+
+                const localResp = Response.json({ hello: "world" }, { status: 201 });
+                if (!localResp.ok || localResp.status !== 201 || localResp.headers.get("content-type") !== "application/json") throw "resp-static";
+                const clonedResp = localResp.clone();
+                if ((await localResp.json()).hello !== "world" || !localResp.bodyUsed) throw "resp-json";
+                if ((await clonedResp.text()) !== '{"hello":"world"}') throw "resp-clone";
+
+                const r1 = await fetch("https://mock.test/json?ping=1");
+                if (!r1.ok || r1.status !== 200 || r1.headers.get("x-custom") !== "chamois-test") throw "fetch-r1-hdr";
+                const j1 = await r1.json();
+                if (!j1.ok || j1.method !== "GET" || j1.query !== "ping=1") throw "fetch-r1-body";
+
+                const r2 = await fetch("https://mock.test/echo", {
+                    method: "POST",
+                    headers: { "X-Token": "secret" },
+                    body: "payload-42",
+                });
+                if (r2.status !== 201 || (await r2.text()) !== "POST|secret|payload-42") throw "fetch-r2";
+
+                const r3 = await fetch("https://mock.test/missing");
+                if (r3.ok || r3.status !== 404 || (await r3.text()) !== "not found") throw "fetch-r3";
+
+                return "web-globals-ok";
+            })()
+            """#
+
+        // 1. Interpreter
+        do {
+            let vm = JSVM()
+            _ = try vm.installWebGlobals(options: WebGlobalsOptions(installTimers: true, enableFetch: true, urlSession: mockSession))
+            let p = try vm.evaluate(script, moduleName: "web_globals_interp")
+            let res = try vm.awaitPromise(p)
+            #expect(vm.readString(res) == "web-globals-ok")
+        }
+
+        // 2. Full C11 AOT (UBSan) + gcStress = true
+        do {
+            let vm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+            vm.heap.gcStress = true
+            _ = try vm.installWebGlobals(options: WebGlobalsOptions(installTimers: true, enableFetch: true, urlSession: mockSession))
+            let (p, lib) = try vm.evaluateAOT(script, moduleName: "web_globals_aot_ubsan", ubsan: true)
+            let res = try withExtendedLifetime(lib) {
+                try vm.awaitPromise(p)
+            }
+            #expect(vm.readString(res) == "web-globals-ok")
+            #expect(vm.heap.minorGCs > 15)
+        }
+
+        // 3. Sandboxed mode omits fetch while keeping non-network Web globals
+        do {
+            let vm = JSVM()
+            _ = try vm.installWebGlobals(options: .sandboxed)
+            let check = try vm.evaluate("typeof fetch === 'undefined' && typeof TextEncoder === 'function' && typeof URL === 'function' && typeof structuredClone === 'function'")
+            #expect(check == .true)
+        }
+
+        // 4. End-to-end chamois CLI
+        if let chamoisBin = Self.builtChamoisCLIURL() {
+            let proc = Process()
+            proc.executableURL = chamoisBin
+            proc.arguments = [
+                "-e",
+                """
+                const u = new URL("https://chamois.dev/docs?x=1");
+                const enc = new TextEncoder().encode(u.hostname);
+                const dec = new TextDecoder().decode(enc);
+                const cl = structuredClone({ host: dec, b64: btoa("ok") });
+                console.log(cl.host + ":" + atob(cl.b64) + ":" + (crypto.randomUUID().length === 36));
+                """
+            ]
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            try proc.run()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let stderr = String(data: errData, encoding: .utf8) ?? ""
+            #expect(proc.terminationStatus == 0, "CLI failed: \(stderr)")
+            let stdout = (String(data: outData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            #expect(stdout == "chamois.dev:ok:true")
+        }
+    }
 }

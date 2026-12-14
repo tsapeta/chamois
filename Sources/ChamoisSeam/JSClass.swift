@@ -226,6 +226,132 @@ public final class JSClassBuilder<T: AnyObject> {
     }
 }
 
+public extension JSClassBuilder where T: Sendable {
+    func asyncMethod<R: JSConvertible & Sendable>(
+        _ name: String,
+        eventLoop: JSEventLoop? = nil,
+        _ body: @escaping @Sendable (T) async throws -> R
+    ) throws {
+        let fn = try vm.registerNativeFunction { vm, thisVal, _ in
+            guard let inst = vm.unwrapHostObject(thisVal, as: T.self) else {
+                throw SeamError.typeMismatch(expected: String(describing: T.self), got: vm.toDisplayString(thisVal))
+            }
+            let loop = eventLoop ?? vm.ensureEventLoop()
+            let (promise, handle) = try loop.makeAsyncPromise(on: vm)
+            Task.detached {
+                do {
+                    let result = try await body(inst)
+                    handle.resolve { vm in try result.toJSValue(in: vm) }
+                } catch {
+                    handle.reject(error: error)
+                }
+            }
+            return promise
+        }
+        try vm.setProperty(.object(protoPtr), atomId: vm.internAtom(name), value: fn)
+    }
+
+    func asyncMethod<A: JSConvertible & Sendable, R: JSConvertible & Sendable>(
+        _ name: String,
+        eventLoop: JSEventLoop? = nil,
+        _ body: @escaping @Sendable (T, A) async throws -> R
+    ) throws {
+        let fn = try vm.registerNativeFunction { vm, thisVal, args in
+            guard let inst = vm.unwrapHostObject(thisVal, as: T.self) else {
+                throw SeamError.typeMismatch(expected: String(describing: T.self), got: vm.toDisplayString(thisVal))
+            }
+            let a = try A.fromJSValue(args.count > 0 ? args[0] : .undefined, in: vm)
+            let loop = eventLoop ?? vm.ensureEventLoop()
+            let (promise, handle) = try loop.makeAsyncPromise(on: vm)
+            Task.detached {
+                do {
+                    let result = try await body(inst, a)
+                    handle.resolve { vm in try result.toJSValue(in: vm) }
+                } catch {
+                    handle.reject(error: error)
+                }
+            }
+            return promise
+        }
+        try vm.setProperty(.object(protoPtr), atomId: vm.internAtom(name), value: fn)
+    }
+
+    func asyncMethod<A: JSConvertible & Sendable, B: JSConvertible & Sendable, R: JSConvertible & Sendable>(
+        _ name: String,
+        eventLoop: JSEventLoop? = nil,
+        _ body: @escaping @Sendable (T, A, B) async throws -> R
+    ) throws {
+        let fn = try vm.registerNativeFunction { vm, thisVal, args in
+            guard let inst = vm.unwrapHostObject(thisVal, as: T.self) else {
+                throw SeamError.typeMismatch(expected: String(describing: T.self), got: vm.toDisplayString(thisVal))
+            }
+            let a = try A.fromJSValue(args.count > 0 ? args[0] : .undefined, in: vm)
+            let b = try B.fromJSValue(args.count > 1 ? args[1] : .undefined, in: vm)
+            let loop = eventLoop ?? vm.ensureEventLoop()
+            let (promise, handle) = try loop.makeAsyncPromise(on: vm)
+            Task.detached {
+                do {
+                    let result = try await body(inst, a, b)
+                    handle.resolve { vm in try result.toJSValue(in: vm) }
+                } catch {
+                    handle.reject(error: error)
+                }
+            }
+            return promise
+        }
+        try vm.setProperty(.object(protoPtr), atomId: vm.internAtom(name), value: fn)
+    }
+
+    func asyncVoidMethod(
+        _ name: String,
+        eventLoop: JSEventLoop? = nil,
+        _ body: @escaping @Sendable (T) async throws -> Void
+    ) throws {
+        let fn = try vm.registerNativeFunction { vm, thisVal, _ in
+            guard let inst = vm.unwrapHostObject(thisVal, as: T.self) else {
+                throw SeamError.typeMismatch(expected: String(describing: T.self), got: vm.toDisplayString(thisVal))
+            }
+            let loop = eventLoop ?? vm.ensureEventLoop()
+            let (promise, handle) = try loop.makeAsyncPromise(on: vm)
+            Task.detached {
+                do {
+                    try await body(inst)
+                    handle.resolveUndefined()
+                } catch {
+                    handle.reject(error: error)
+                }
+            }
+            return promise
+        }
+        try vm.setProperty(.object(protoPtr), atomId: vm.internAtom(name), value: fn)
+    }
+
+    func asyncVoidMethod<A: JSConvertible & Sendable>(
+        _ name: String,
+        eventLoop: JSEventLoop? = nil,
+        _ body: @escaping @Sendable (T, A) async throws -> Void
+    ) throws {
+        let fn = try vm.registerNativeFunction { vm, thisVal, args in
+            guard let inst = vm.unwrapHostObject(thisVal, as: T.self) else {
+                throw SeamError.typeMismatch(expected: String(describing: T.self), got: vm.toDisplayString(thisVal))
+            }
+            let a = try A.fromJSValue(args.count > 0 ? args[0] : .undefined, in: vm)
+            let loop = eventLoop ?? vm.ensureEventLoop()
+            let (promise, handle) = try loop.makeAsyncPromise(on: vm)
+            Task.detached {
+                do {
+                    try await body(inst, a)
+                    handle.resolveUndefined()
+                } catch {
+                    handle.reject(error: error)
+                }
+            }
+            return promise
+        }
+        try vm.setProperty(.object(protoPtr), atomId: vm.internAtom(name), value: fn)
+    }
+}
+
 public extension JSVM {
     /// Register any Swift class directly on the JS prototype chain (`globalThis[name]`).
     /// If `inherits` is provided, `Sub.prototype.__proto__` is linked to `Super.prototype`,

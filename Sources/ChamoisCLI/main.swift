@@ -94,7 +94,8 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: 
         try vm.setGlobal("print", printFn)
 
         try installCLIHostGlobals(vm: vm, options: options, entryScriptName: entryScriptName)
-        return try vm.installTimers()
+        let loop = try vm.installWebGlobals()
+        return loop.timers
     }
     if let fuel = options.fuel {
         vm.setFuelBudget(fuel)

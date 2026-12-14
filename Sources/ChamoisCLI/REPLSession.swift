@@ -416,7 +416,9 @@ final class REPLSession {
         defer { vm.unpinRoot(pPin) }
 
         let deadline = DispatchTime.now().uptimeNanoseconds &+ 30_000_000_000 // 30s safety cap
+        let loop = vm.attachedEventLoop
         while true {
+            _ = try? loop?.drainHostCallbacks(on: vm)
             _ = try? vm.pollAtomicAsyncWaiters()
             _ = try? vm.drainMicrotasks()
             if let info = vm.inspectPromiseState(vm.getRoot(pPin)) {
@@ -431,9 +433,13 @@ final class REPLSession {
             if (try? timers.fireNextDueTimer(on: vm)) == true {
                 continue
             }
+            if loop?.hasPendingCallbacks == true || vm.hasPendingMicrotasks {
+                continue
+            }
             let now = DispatchTime.now().uptimeNanoseconds
-            if (!vm.hasPendingAtomicAsyncWaiters && !timers.hasPending) || now >= deadline {
-                // Pending promise with no pending timers or async waiters: return the Promise object itself.
+            let hasHostOps = loop?.hasPendingHostOps ?? false
+            if (!vm.hasPendingAtomicAsyncWaiters && !timers.hasPending && !hasHostOps) || now >= deadline {
+                // Pending promise with no pending timers, host ops, or async waiters: return the Promise object itself.
                 return vm.getRoot(pPin)
             }
             let maxSleepNs: UInt64 = 1_000_000 // 1 ms
@@ -444,8 +450,16 @@ final class REPLSession {
                 sleepNs = maxSleepNs
             }
             if sleepNs > 0 {
-                var ts = timespec(tv_sec: 0, tv_nsec: Int(sleepNs))
-                _ = nanosleep(&ts, nil)
+                if let loop {
+                    if !loop.hasPendingCallbacks {
+                        // Sleep up to 1 ms, waking immediately if a background op posts
+                        var ts = timespec(tv_sec: 0, tv_nsec: Int(sleepNs))
+                        _ = nanosleep(&ts, nil)
+                    }
+                } else {
+                    var ts = timespec(tv_sec: 0, tv_nsec: Int(sleepNs))
+                    _ = nanosleep(&ts, nil)
+                }
             }
         }
     }
