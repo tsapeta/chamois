@@ -273,7 +273,7 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
 /* 1 when vm->absentCache says that the plain object `obj` and its prototype have no property
  * `globalAtom` (see ChAbsentCacheEntry): the read gives undefined. */
 static inline int ch_interp_absent_cache_hit(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint32_t globalAtom) {
-    if (!ch_is_object(obj) || vm->absentCache == NULL) return 0;
+    if (!ch_is_object(obj) || vm->absentCache == NULL || globalAtom == UINT32_MAX) return 0;
     const uint32_t off = ch_as_ptr(obj);
     if (off == 0) return 0;
     ChObjectCell oc;
@@ -2626,6 +2626,71 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         return argc >= 1 && ch_interp_object_keys(vm, args[0], out);
     case CH_NATIVE_FAST_OBJECT_ENTRIES:
         return argc >= 1 && ch_interp_object_entries(vm, args[0], out);
+    case CH_NATIVE_FAST_REGEXP_LITERAL: {
+        /* Trusted Release .chbc v2 fast path for __ch_regexp(pattern, flags): validates canonical
+         * sorted flags ("dgimsuvy", no duplicates, not both u and v) and bump-allocates a 4-slot
+         * nursery RegExp cell; actual pattern compilation runs lazily on first match/exec/test. */
+        if (vm->trustVerifiedBytecode == 0 || vm->gcStress != 0 ||
+            vm->regExpShapeId == 0 || vm->regexpProto == 0 ||
+            argc < 2u || !ch_is_string(args[0]) || !ch_is_string(args[1])) {
+            return 0;
+        }
+        const uint32_t patOff = ch_as_ptr(args[0]);
+        const uint32_t flgOff = ch_as_ptr(args[1]);
+        if (patOff == 0 || flgOff == 0) return 0;
+        ChCellHeader fh;
+        memcpy(&fh, cage + flgOff, sizeof(fh));
+        const uint32_t flgLen = fh.extra;
+        if (flgLen > 7u) return 0;
+        if (flgLen > 0) {
+            const uint8_t *fb = NULL;
+            if (fh.kind == CH_CELL_STRING_INLINE) {
+                fb = cage + flgOff + sizeof(ChStringInlineCell);
+            } else if (fh.kind == CH_CELL_STRING_EXT) {
+                ChStringExternalCell ext;
+                memcpy(&ext, cage + flgOff, sizeof(ext));
+                fb = ext.ptr;
+            } else {
+                return 0;
+            }
+            if (fb == NULL) return 0;
+            uint8_t prev = 0;
+            int hasU = 0;
+            for (uint32_t i = 0; i < flgLen; i++) {
+                const uint8_t c = fb[i];
+                if (c <= prev) return 0;
+                switch (c) {
+                    case 'd': case 'g': case 'i': case 'm': case 's': case 'y':
+                        break;
+                    case 'u':
+                        hasU = 1;
+                        break;
+                    case 'v':
+                        if (hasU) return 0;
+                        break;
+                    default:
+                        return 0;
+                }
+                prev = c;
+            }
+        }
+        const uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~7u);
+        const uint32_t objOff = vm->nurseryPtr;
+        if (__builtin_expect(objOff + objSize > vm->nurseryEnd, 0)) return 0;
+        vm->nurseryPtr = objOff + objSize;
+        uint8_t *wCage = vm->cageBase;
+        ChObjectCell oc = { { CH_CELL_OBJECT, 0, 4u, vm->regExpShapeId }, 0, vm->regexpProto };
+        memcpy(wCage + objOff, &oc, sizeof(oc));
+        const uint32_t slots[4] = {
+            patOff | CH_STAG_STRING,
+            flgOff | CH_STAG_STRING,
+            CH_STAG_SMI,
+            CH_SV_UNDEFINED
+        };
+        memcpy(wCage + objOff + sizeof(ChObjectCell), slots, sizeof(slots));
+        *out = CH_PTAG_OBJECT | (uint64_t)objOff;
+        return 1;
+    }
     case CH_NATIVE_FAST_OBJECT_ASSIGN: {
         if (argc < 1) return 0;
         if (argc == 1 && ch_is_object(args[0])) {
@@ -4413,6 +4478,152 @@ static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uin
  * mappedFuncSlots or calling ops.prepareFunc and patching header.extra), and Cold-tier
  * closures (decrementing countdown or promoting on the 4th call). Returns dense fnId
  * (< vm->numFuncs) ready for active-realm execution, or UINT32_MAX to fall back to Swift. */
+/* Pure-C cold materialization of a trusted mapped .chbc v2 function (zero Swift boundary calls).
+ * Returns the newly assigned dense fnId, or UINT32_MAX to fall back to Swift vm->ops.prepareFunc. */
+static __attribute__((noinline)) uint32_t ch_interp_materialize_cold_mapped(ChVmState *vm, uint32_t mappedIdx) {
+    if (vm->trustVerifiedBytecode == 0 || vm->debugFlags != 0 ||
+        vm->mappedFuncTable == NULL || vm->funcOrigins == NULL ||
+        vm->mappedCodeSection == NULL || vm->mappedConstSection == NULL ||
+        vm->mappedStrPool == NULL || vm->mappedAtomMap == NULL ||
+        vm->numFuncs >= vm->funcCap) {
+        return UINT32_MAX;
+    }
+    const uint32_t baseSlot = vm->mappedBaseFnId & ~CH_UNMAT_FN_BIT;
+    if (mappedIdx < baseSlot) return UINT32_MAX;
+    const uint32_t localId = mappedIdx - baseSlot;
+    if (localId >= vm->mappedFuncCount) return UINT32_MAX;
+
+    const uint8_t *p = vm->mappedFuncTable + (size_t)localId * 48u;
+    uint32_t codeWordOffset, codeLen, constOffset, constLen, closureBase;
+    uint16_t numRegs, numParams, numUpvalues, numICs;
+    const uint8_t flags = p[46];
+    const uint8_t generatorKind = p[47];
+    memcpy(&codeWordOffset, p + 0, 4);
+    memcpy(&codeLen, p + 4, 4);
+    memcpy(&constOffset, p + 8, 4);
+    memcpy(&constLen, p + 12, 4);
+    memcpy(&closureBase, p + 32, 4);
+    memcpy(&numRegs, p + 36, 2);
+    memcpy(&numParams, p + 38, 2);
+    memcpy(&numUpvalues, p + 42, 2);
+    memcpy(&numICs, p + 44, 2);
+    if (codeLen == 0u ||
+        (uint64_t)codeWordOffset + (uint64_t)codeLen > (uint64_t)vm->mappedTotalCodeWords ||
+        (uint64_t)constOffset + (uint64_t)constLen > (uint64_t)vm->mappedTotalConsts) {
+        return UINT32_MAX;
+    }
+    const uint32_t *rawCode = vm->mappedCodeSection + codeWordOffset;
+    const uint32_t lastOpAndZeroBC = rawCode[codeLen - 1u] & 0xffff00ffu;
+    if (lastOpAndZeroBC != CH_OP_RET && lastOpAndZeroBC != CH_OP_THROW) {
+        return UINT32_MAX;
+    }
+
+    uint8_t cFlags = 0;
+    if ((flags & 0x02u) != 0) cFlags |= CH_FLAG_CLASS_CTOR;
+    if ((flags & 0x10u) != 0) cFlags |= CH_FLAG_NON_CTOR;
+    uint8_t fFlags = CH_FUNC_FLAG_COLD;
+    if ((flags & 0x01u) != 0) fFlags |= CH_FUNC_FLAG_STRICT;
+    if ((flags & 0x04u) != 0) fFlags |= CH_FUNC_FLAG_DERIVED_CTOR;
+    if ((flags & 0x08u) != 0) fFlags |= CH_FUNC_FLAG_TOP_LEVEL;
+    if ((flags & 0x10u) != 0) fFlags |= CH_FUNC_FLAG_NON_CTOR;
+    if ((flags & (0x01u | 0x20u)) != 0) fFlags |= CH_FUNC_FLAG_UNMAPPED_ARGS;
+    if (generatorKind == 0u) fFlags |= CH_FUNC_FLAG_PLAIN_FN_PROTO;
+
+    const uint32_t denseIdx = vm->numFuncs;
+    ChFuncMeta *fm = &vm->funcs[denseIdx];
+    fm->code = rawCode;
+    fm->ics = NULL;
+    fm->consts = vm->mappedConstSection + constOffset;
+    fm->strPool = vm->mappedStrPool;
+    fm->atomMap = vm->mappedAtomMap;
+    fm->aotFn = NULL;
+    fm->codeLen = codeLen;
+    fm->numStrings = vm->mappedStringCount;
+    fm->atomMapCount = vm->mappedAtomCount;
+    fm->numRegs = numRegs;
+    fm->numParams = numParams;
+    fm->numUpvalues = numUpvalues;
+    fm->numIcs = numICs;
+    fm->closureFlags = cFlags;
+    fm->pad0 = fFlags;
+    fm->pad1 = (uint16_t)(vm->mappedRealmPad | CH_FUNC_PAD1_COLD | (CH_FUNC_COLD_INIT_COUNT << CH_FUNC_PAD1_COUNT_SHIFT));
+    fm->ctorInlineCap = 0;
+    fm->closureBase = vm->mappedBaseFnId + closureBase;
+    vm->funcOrigins[denseIdx].modIndex = vm->mappedModIndex;
+    vm->funcOrigins[denseIdx].localId = localId;
+    vm->mappedFuncSlots[mappedIdx] = denseIdx + 1u;
+    vm->numFuncs = denseIdx + 1u;
+    return denseIdx;
+}
+
+/* Pure-C lazy materialization for ASCII strings from the primary mapped .chbc v2 image.
+ * Allocates inline (<= 64 B) or zero-copy external (> 64 B) strings directly in old gen
+ * (matching JSVM.materializeModuleStringLocked) and tracks [mappedStrMinIdx..mappedStrMaxIdx]
+ * so major GC visits every materialized entry. */
+static __attribute__((noinline)) int ch_interp_load_mapped_str(
+    ChVmState *vm,
+    const ChFuncMeta *fm,
+    uint32_t idx,
+    uint64_t *outVal
+) {
+    if (vm->gcStress != 0 || vm->mappedStrPool == NULL || fm->strPool != vm->mappedStrPool ||
+        idx >= vm->mappedStringCount || vm->mappedStringTable == NULL || vm->mappedUtf8Blob == NULL) {
+        return 0;
+    }
+    uint32_t off, len;
+    memcpy(&off, vm->mappedStringTable + (size_t)idx * 8u, 4);
+    memcpy(&len, vm->mappedStringTable + (size_t)idx * 8u + 4u, 4);
+    if ((uint64_t)off + (uint64_t)len > (uint64_t)vm->mappedUtf8BlobSize) return 0;
+    const uint8_t *p = vm->mappedUtf8Blob + off;
+    uint64_t val = 0;
+    if (len == 1u && p[0] < 0x80u && vm->asciiCharStrings != NULL && vm->asciiCharStrings[p[0]] != 0) {
+        val = vm->asciiCharStrings[p[0]];
+    } else {
+        if (len >= 6u && len <= 9u) {
+            if (len == 9u && memcmp(p, "undefined", 9) == 0) val = vm->typeofUndefined;
+            else if (len == 7u && memcmp(p, "boolean", 7) == 0) val = vm->typeofBoolean;
+            else if (len == 6u && memcmp(p, "number", 6) == 0) val = vm->typeofNumber;
+            else if (len == 6u && memcmp(p, "string", 6) == 0) val = vm->typeofString;
+            else if (len == 6u && memcmp(p, "symbol", 6) == 0) val = vm->typeofSymbol;
+            else if (len == 6u && memcmp(p, "object", 6) == 0) val = vm->typeofObject;
+            else if (len == 8u && memcmp(p, "function", 8) == 0) val = vm->typeofFunction;
+            else if (len == 6u && memcmp(p, "bigint", 6) == 0) val = vm->typeofBigInt;
+        }
+        if (val == 0) {
+            uint8_t orMask = 0;
+            for (uint32_t i = 0; i < len; i++) orMask |= p[i];
+            if ((orMask & 0x80u) != 0) return 0;
+            if (len > 64u) {
+                const uint32_t cellSize = (uint32_t)((sizeof(ChStringExternalCell) + 7u) & ~7u);
+                const uint32_t cellOff = vm->oldPtr;
+                if (__builtin_expect(cellOff < vm->nurseryEnd || cellOff + cellSize > vm->oldEnd, 0)) return 0;
+                vm->oldPtr = cellOff + cellSize;
+                ChStringExternalCell ext = { { CH_CELL_STRING_EXT, CH_FLAG_OLD_GEN | CH_FLAG_ASCII, 0, len }, 0, 0, p };
+                memcpy(vm->cageBase + cellOff, &ext, sizeof(ext));
+                val = CH_PTAG_STRING | (uint64_t)cellOff;
+            } else {
+                const uint32_t cellSize = (uint32_t)((sizeof(ChStringInlineCell) + len + 7u) & ~7u);
+                const uint32_t cellOff = vm->oldPtr;
+                if (__builtin_expect(cellOff < vm->nurseryEnd || cellOff + cellSize > vm->oldEnd, 0)) return 0;
+                vm->oldPtr = cellOff + cellSize;
+                ChStringInlineCell sc = { { CH_CELL_STRING_INLINE, CH_FLAG_OLD_GEN | CH_FLAG_ASCII, 0, len }, 0, 0 };
+                memcpy(vm->cageBase + cellOff, &sc, sizeof(sc));
+                if (len > 0) {
+                    const uint64_t zero = 0;
+                    memcpy(vm->cageBase + cellOff + cellSize - 8u, &zero, 8u);
+                    memcpy(vm->cageBase + cellOff + sizeof(ChStringInlineCell), p, len);
+                }
+                val = CH_PTAG_STRING | (uint64_t)cellOff;
+            }
+        }
+    }
+    vm->mappedStrPool[idx] = val;
+    if (idx < vm->mappedStrMinIdx) vm->mappedStrMinIdx = idx;
+    if (idx > vm->mappedStrMaxIdx) vm->mappedStrMaxIdx = idx;
+    *outVal = val;
+    return 1;
+}
+
 static inline uint32_t ch_interp_prepare_closure_target(
     ChVmState *vm,
     ChCallFrame *fp,
@@ -4432,12 +4643,18 @@ static inline uint32_t ch_interp_prepare_closure_target(
         uint32_t slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
             ? vm->mappedFuncSlots[mappedIdx] : 0u;
         if (slot == 0u) {
-            if (fp != NULL) ch_sync_before_slow(vm, fp, ip);
-            if (vm->ops.prepareFunc(vm, fnId, 0u) != CH_DISPATCH_OK) return UINT32_MAX;
-            slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
-                ? vm->mappedFuncSlots[mappedIdx] : 0u;
-            if (slot == 0u) return UINT32_MAX;
-            justPrepared = 1;
+            const uint32_t mat = ch_interp_materialize_cold_mapped(vm, mappedIdx);
+            if (mat != UINT32_MAX) {
+                slot = mat + 1u;
+                justPrepared = 1;
+            } else {
+                if (fp != NULL) ch_sync_before_slow(vm, fp, ip);
+                if (vm->ops.prepareFunc(vm, fnId, 0u) != CH_DISPATCH_OK) return UINT32_MAX;
+                slot = (mappedIdx < vm->mappedSlotCount && vm->mappedFuncSlots != NULL)
+                    ? vm->mappedFuncSlots[mappedIdx] : 0u;
+                if (slot == 0u) return UINT32_MAX;
+                justPrepared = 1;
+            }
         }
         fnId = slot - 1u;
         /* Patch closure header.extra to the dense ID so future calls skip mappedFuncSlots. */
@@ -5165,8 +5382,12 @@ L_load_str: {
             DISPATCH();
         }
     }
-    ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
+    if (ch_interp_load_mapped_str(vm, fm, idx, &out)) {
+        regs[a] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.loadStr(vm, idx, &out));
     cage = vm->cageBase;
     fm = &vm->funcs[fp->fnId];
@@ -5920,22 +6141,24 @@ L_get_prop: {
                     void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                     if (ctx != NULL) {
                         uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-                        ch_sync_before_slow(vm, fp, ip);
-                        HANDLE_STATUS(vm->jsiHostObjGetFast(vm, ctx, globalAtom, &out));
-                        cage = vm->cageBase;
-                        if (out == CH_ETAG_UNDEFINED) {
-                            uint64_t curObj = regs[B_OF(w)];
-                            if (ch_is_object(curObj)) {
-                                ChJsiHostObjectCell hoc;
-                                memcpy(&hoc, cage + ch_as_ptr(curObj), sizeof(hoc));
-                                if (hoc.proto != 0) {
-                                    HANDLE_STATUS(vm->ops.getProtoProp(vm, curObj, hoc.proto, atomId, &out));
-                                    cage = vm->cageBase;
+                        if (globalAtom != UINT32_MAX) {
+                            ch_sync_before_slow(vm, fp, ip);
+                            HANDLE_STATUS(vm->jsiHostObjGetFast(vm, ctx, globalAtom, &out));
+                            cage = vm->cageBase;
+                            if (out == CH_ETAG_UNDEFINED) {
+                                uint64_t curObj = regs[B_OF(w)];
+                                if (ch_is_object(curObj)) {
+                                    ChJsiHostObjectCell hoc;
+                                    memcpy(&hoc, cage + ch_as_ptr(curObj), sizeof(hoc));
+                                    if (hoc.proto != 0) {
+                                        HANDLE_STATUS(vm->ops.getProtoProp(vm, curObj, hoc.proto, atomId, &out));
+                                        cage = vm->cageBase;
+                                    }
                                 }
                             }
+                            regs[A_OF(w)] = out;
+                            DISPATCH();
                         }
-                        regs[A_OF(w)] = out;
-                        DISPATCH();
                     }
                 }
             }
@@ -6032,10 +6255,12 @@ L_set_prop: {
                     void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                     if (ctx != NULL) {
                         uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-                        ch_sync_before_slow(vm, fp, ip);
-                        HANDLE_STATUS(vm->jsiHostObjSetFast(vm, ctx, globalAtom, val));
-                        cage = vm->cageBase;
-                        DISPATCH();
+                        if (globalAtom != UINT32_MAX) {
+                            ch_sync_before_slow(vm, fp, ip);
+                            HANDLE_STATUS(vm->jsiHostObjSetFast(vm, ctx, globalAtom, val));
+                            cage = vm->cageBase;
+                            DISPATCH();
+                        }
                     }
                 }
             }
@@ -8932,7 +9157,7 @@ static int32_t chamois_aot_get_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
     const uint8_t *cage = vm->cageBase;
     const uint32_t globalAtom = (fp != NULL && fp->fnId < vm->numFuncs && atomId < vm->funcs[fp->fnId].atomMapCount)
         ? vm->funcs[fp->fnId].atomMap[atomId] : atomId;
-    if (ch_is_object(obj) && vm->jsiHostObjGetFast != NULL) {
+    if (globalAtom != UINT32_MAX && ch_is_object(obj) && vm->jsiHostObjGetFast != NULL) {
         const uint32_t off = ch_as_ptr(obj);
         if (off != 0) {
             ChCellHeader hdr;
@@ -8979,7 +9204,7 @@ static int32_t chamois_aot_set_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
     const int isDefine = (rawAtom & 0x80000000u) != 0;
     const uint32_t globalAtom = (fp != NULL && fp->fnId < vm->numFuncs && localAtom < vm->funcs[fp->fnId].atomMapCount)
         ? vm->funcs[fp->fnId].atomMap[localAtom] : localAtom;
-    if (ch_is_object(obj) && vm->jsiHostObjSetFast != NULL) {
+    if (globalAtom != UINT32_MAX && ch_is_object(obj) && vm->jsiHostObjSetFast != NULL) {
         const uint32_t off = ch_as_ptr(obj);
         if (off != 0) {
             ChCellHeader hdr;

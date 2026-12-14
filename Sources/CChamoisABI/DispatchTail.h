@@ -279,8 +279,12 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_load_imm(CH_TC_PARAMS) {
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_load_str_slow(CH_TC_PARAMS) {
     uint8_t a = A_OF(w);
     uint16_t idx = BX_OF(w);
-    ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
+    if (ch_interp_load_mapped_str(vm, fm, idx, &out)) {
+        regs[a] = out;
+        CH_TC_DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
     CH_TC_HANDLE_STATUS(vm->ops.loadStr(vm, idx, &out));
     cage = vm->cageBase;
     fm = &vm->funcs[fp->fnId];
@@ -852,22 +856,24 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
                 void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                 if (ctx != NULL) {
                     uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-                    ch_sync_before_slow(vm, fp, ip);
-                    CH_TC_HANDLE_STATUS(vm->jsiHostObjGetFast(vm, ctx, globalAtom, &out));
-                    CH_TC_RELOAD_SLOW();
-                    if (out == CH_ETAG_UNDEFINED) {
-                        uint64_t curObj = regs[B_OF(w)];
-                        if (ch_is_object(curObj)) {
-                            ChJsiHostObjectCell hoc;
-                            memcpy(&hoc, cage + ch_as_ptr(curObj), sizeof(hoc));
-                            if (hoc.proto != 0) {
-                                CH_TC_HANDLE_STATUS(vm->ops.getProtoProp(vm, curObj, hoc.proto, atomId, &out));
-                                CH_TC_RELOAD_SLOW();
+                    if (globalAtom != UINT32_MAX) {
+                        ch_sync_before_slow(vm, fp, ip);
+                        CH_TC_HANDLE_STATUS(vm->jsiHostObjGetFast(vm, ctx, globalAtom, &out));
+                        CH_TC_RELOAD_SLOW();
+                        if (out == CH_ETAG_UNDEFINED) {
+                            uint64_t curObj = regs[B_OF(w)];
+                            if (ch_is_object(curObj)) {
+                                ChJsiHostObjectCell hoc;
+                                memcpy(&hoc, cage + ch_as_ptr(curObj), sizeof(hoc));
+                                if (hoc.proto != 0) {
+                                    CH_TC_HANDLE_STATUS(vm->ops.getProtoProp(vm, curObj, hoc.proto, atomId, &out));
+                                    CH_TC_RELOAD_SLOW();
+                                }
                             }
                         }
+                        regs[A_OF(w)] = out;
+                        CH_TC_DISPATCH();
                     }
-                    regs[A_OF(w)] = out;
-                    CH_TC_DISPATCH();
                 }
             }
         }
@@ -962,10 +968,12 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_prop_slow(CH_TC_PARAMS) {
                 void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                 if (ctx != NULL) {
                     uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-                    ch_sync_before_slow(vm, fp, ip);
-                    CH_TC_HANDLE_STATUS(vm->jsiHostObjSetFast(vm, ctx, globalAtom, val));
-                    CH_TC_RELOAD_SLOW();
-                    CH_TC_DISPATCH();
+                    if (globalAtom != UINT32_MAX) {
+                        ch_sync_before_slow(vm, fp, ip);
+                        CH_TC_HANDLE_STATUS(vm->jsiHostObjSetFast(vm, ctx, globalAtom, val));
+                        CH_TC_RELOAD_SLOW();
+                        CH_TC_DISPATCH();
+                    }
                 }
             }
         }

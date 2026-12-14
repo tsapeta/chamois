@@ -271,16 +271,18 @@ public final class JSVM: GCRootVisitor {
     // Dense function metadata table shared with C dispatch and AOT (only actually-materialized
     // functions occupy slots 0 ..< funcCount). Mapped .chbc v2 functions use virtual IDs with
     // CH_UNMAT_FN_BIT set; mappedFuncSlotsPtr[mappedIdx] holds 0 until first execution, then denseId + 1.
-    private struct FuncOrigin {
-        let modIndex: UInt32
-        let localId: UInt32
-    }
     private var funcMetaCap: Int = 256
     private var funcMetaMmapBytes: Int = 0
     var funcMetaPtr: UnsafeMutablePointer<ChFuncMeta>
     private var retiredFuncMetaPtrs: [(ptr: UnsafeMutablePointer<ChFuncMeta>, mmapBytes: Int)] = []
-    var funcCount: Int = 0
-    private var funcOrigins: [FuncOrigin] = []
+    private var funcOriginsMmapBytes: Int = 0
+    private var funcOriginsPtr: UnsafeMutablePointer<ChFuncOrigin>
+    private var retiredFuncOriginsPtrs: [(ptr: UnsafeMutablePointer<ChFuncOrigin>, mmapBytes: Int)] = []
+    @inline(__always)
+    var funcCount: Int {
+        get { Int(statePtr.pointee.numFuncs) }
+        set { statePtr.pointee.numFuncs = UInt32(newValue) }
+    }
     private var mappedModules: [LoadedModule] = []
     private var mappedSlotCount: Int = 0
     private var mappedFuncSlotsCap: Int = 0
@@ -305,8 +307,8 @@ public final class JSVM: GCRootVisitor {
     func resolveFunctionOrigin(_ rawFnId: UInt32) -> (mod: LoadedModule, localId: Int)? {
         if (rawFnId & CH_UNMAT_FN_BIT) == 0 {
             let idx = Int(rawFnId)
-            guard idx < funcOrigins.count else { return nil }
-            let o = funcOrigins[idx]
+            guard idx < funcCount else { return nil }
+            let o = funcOriginsPtr[idx]
             return (loadedModules[Int(o.modIndex)], Int(o.localId))
         }
         return resolveMappedFunctionOrigin(rawFnId)
@@ -444,6 +446,8 @@ public final class JSVM: GCRootVisitor {
     }
     var defaultSetValuesFn: JSValue = .undefined
     var defaultSetIterNextFn: JSValue = .undefined
+    var defaultStringIterFn: JSValue = .undefined
+    var defaultStringIterNextFn: JSValue = .undefined
     var defaultRegExpCtor: JSValue = .undefined
     /// %Array.prototype.values% of the active realm (the @@iterator of `arguments` objects).
     var arrayValuesFn: JSValue = .undefined
@@ -471,6 +475,7 @@ public final class JSVM: GCRootVisitor {
     var reFlagsAtomId: UInt32 = 0
     var lastIndexAtomId: UInt32 = 0
     var defaultSetIterProtoShape: UInt32 = 0
+    var defaultStringIterProtoShape: UInt32 = 0
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
     var hasPendingJSException: Bool = false
@@ -947,6 +952,8 @@ public final class JSVM: GCRootVisitor {
         }
         self.funcMetaPtr = UnsafeMutablePointer<ChFuncMeta>.allocate(capacity: funcMetaCap)
         self.funcMetaPtr.initialize(repeating: ChFuncMeta(), count: funcMetaCap)
+        self.funcOriginsPtr = UnsafeMutablePointer<ChFuncOrigin>.allocate(capacity: funcMetaCap)
+        self.funcOriginsPtr.initialize(repeating: ChFuncOrigin(), count: funcMetaCap)
         self.hostPtrBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: hostPtrCap)
         self.hostPtrBuf.initialize(repeating: nil, count: hostPtrCap)
         self.jsiHostFnCtxBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: jsiHostFnCtxCap)
@@ -992,6 +999,8 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.cageBase = heap.base.assumingMemoryBound(to: UInt8.self)
         self.statePtr.pointee.nurseryPtr = heap.nurseryPtr
         self.statePtr.pointee.nurseryEnd = heap.nurseryEnd
+        self.statePtr.pointee.oldPtr = heap.oldPtr
+        self.statePtr.pointee.oldEnd = heap.oldFromEnd
         self.statePtr.pointee.picEpoch = 1
         self.statePtr.pointee.padFast = 1
         self.statePtr.pointee.aotDepth = 0
@@ -1003,6 +1012,10 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.exception = CH_ETAG_UNDEFINED
         self.statePtr.pointee.funcs = funcMetaPtr
         self.statePtr.pointee.numFuncs = 0
+        self.statePtr.pointee.funcOrigins = funcOriginsPtr
+        self.statePtr.pointee.funcCap = UInt32(funcMetaCap)
+        self.statePtr.pointee.mappedStrMinIdx = UInt32.max
+        self.statePtr.pointee.mappedStrMaxIdx = 0
         self.statePtr.pointee.frames = frameStack
         self.statePtr.pointee.fp = nil
         self.statePtr.pointee.entryFp = nil
@@ -1183,6 +1196,7 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.mappedBaseFnId = 0
             self.statePtr.pointee.mappedFuncCount = 0
             self.statePtr.pointee.mappedRealmPad = 0
+            self.statePtr.pointee.trustVerifiedBytecode = configuration.skipBytecodeChecksum ? 1 : 0
             self.symPrimAtom = self.internAtom(JSVM.symPrim)
             self.shapes.symPrimAtom = self.symPrimAtom
             try installBuiltins()
@@ -1285,6 +1299,18 @@ public final class JSVM: GCRootVisitor {
                 old.ptr.deallocate()
             }
         }
+        if funcOriginsMmapBytes > 0 {
+            _ = munmap(funcOriginsPtr, funcOriginsMmapBytes)
+        } else {
+            funcOriginsPtr.deallocate()
+        }
+        for old in retiredFuncOriginsPtrs {
+            if old.mmapBytes > 0 {
+                _ = munmap(old.ptr, old.mmapBytes)
+            } else {
+                old.ptr.deallocate()
+            }
+        }
         retiredFuncMetaPtrs.removeAll()
         if let slotsPtr = mappedFuncSlotsPtr {
             if mappedFuncSlotsMmapBytes > 0 {
@@ -1324,6 +1350,7 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     public func syncFromC() {
         heap.nurseryPtr = statePtr.pointee.nurseryPtr
+        heap.oldPtr = statePtr.pointee.oldPtr
     }
 
     @inline(__always)
@@ -1332,6 +1359,8 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.nurseryStart = heap.nurseryStart
         statePtr.pointee.nurseryPtr = heap.nurseryPtr
         statePtr.pointee.nurseryEnd = heap.nurseryEnd
+        statePtr.pointee.oldPtr = heap.oldPtr
+        statePtr.pointee.oldEnd = heap.oldFromEnd
         statePtr.pointee.minorGCs = UInt32(truncatingIfNeeded: heap.minorGCs)
         statePtr.pointee.majorGCs = UInt32(truncatingIfNeeded: heap.majorGCs)
         statePtr.pointee.globalObj = globalObject.raw
@@ -1343,6 +1372,8 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.dateProto = dateProto.raw
         statePtr.pointee.dateShapeId = dateShapeId
         statePtr.pointee.dateCtor = defaultDateCtor.raw
+        statePtr.pointee.regexpProto = regexpProto.raw
+        statePtr.pointee.regExpShapeId = regExpShapeId
         statePtr.pointee.argsCalleeAccessor = argumentsCalleeAccessor.raw
         statePtr.pointee.argsValuesFn = arrayValuesFn.raw
         statePtr.pointee.arrayIterProto = arrayIterProto.raw
@@ -1909,6 +1940,8 @@ public final class JSVM: GCRootVisitor {
         visitValue(&defaultIteratorCtor)
         visitValue(&defaultSetValuesFn)
         visitValue(&defaultSetIterNextFn)
+        visitValue(&defaultStringIterFn)
+        visitValue(&defaultStringIterNextFn)
         visitValue(&defaultRegExpCtor)
         visitValue(&defaultDateCtor)
         for key in regExpFlagsStrings.keys {
@@ -1972,6 +2005,20 @@ public final class JSVM: GCRootVisitor {
         }
 
         // 4. Module string caches (always allocated in oldGen; only scan materialized range)
+        if statePtr.pointee.mappedStrPool != nil {
+            let cMin = Int(statePtr.pointee.mappedStrMinIdx)
+            let cMax = Int(statePtr.pointee.mappedStrMaxIdx)
+            if cMin <= cMax {
+                let mIdx = Int(statePtr.pointee.mappedModIndex)
+                if mIdx < loadedModules.count {
+                    let primaryMod = loadedModules[mIdx]
+                    if cMin < primaryMod.minMaterializedStr { primaryMod.minMaterializedStr = cMin }
+                    if cMax > primaryMod.maxMaterializedStr { primaryMod.maxMaterializedStr = cMax }
+                }
+                statePtr.pointee.mappedStrMinIdx = UInt32.max
+                statePtr.pointee.mappedStrMaxIdx = 0
+            }
+        }
         if let ctx {
             for mod in loadedModules where mod.minMaterializedStr <= mod.maxMaterializedStr {
                 let start = mod.minMaterializedStr
@@ -2084,13 +2131,37 @@ public final class JSVM: GCRootVisitor {
                     newBuf.update(from: funcMetaPtr, count: funcCount)
                 }
             }
+            let origStride = MemoryLayout<ChFuncOrigin>.stride
+            let origRawBytes = ((newCap * origStride) + pageSize - 1) & ~(pageSize - 1)
+            let origMapped = mmap(nil, origRawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+            let newOriginsBuf: UnsafeMutablePointer<ChFuncOrigin>
+            let newOriginsMmapBytes: Int
+            if origMapped != MAP_FAILED, let rawOrig = origMapped {
+                newOriginsMmapBytes = origRawBytes
+                newOriginsBuf = rawOrig.assumingMemoryBound(to: ChFuncOrigin.self)
+                if funcCount > 0 {
+                    memcpy(newOriginsBuf, funcOriginsPtr, funcCount * origStride)
+                }
+            } else {
+                newOriginsMmapBytes = 0
+                newOriginsBuf = UnsafeMutablePointer<ChFuncOrigin>.allocate(capacity: newCap)
+                newOriginsBuf.initialize(repeating: ChFuncOrigin(), count: newCap)
+                if funcCount > 0 {
+                    newOriginsBuf.update(from: funcOriginsPtr, count: funcCount)
+                }
+            }
             // Keep prior buffer alive until VM deinit because active C frames in Dispatch.c
             // cache `ChFuncMeta *fm = &vm->funcs[fp->fnId]` across native `eval` / `Function` calls.
             retiredFuncMetaPtrs.append((ptr: funcMetaPtr, mmapBytes: funcMetaMmapBytes))
+            retiredFuncOriginsPtrs.append((ptr: funcOriginsPtr, mmapBytes: funcOriginsMmapBytes))
             funcMetaPtr = newBuf
             funcMetaCap = newCap
             funcMetaMmapBytes = newMmapBytes
+            funcOriginsPtr = newOriginsBuf
+            funcOriginsMmapBytes = newOriginsMmapBytes
             statePtr.pointee.funcs = funcMetaPtr
+            statePtr.pointee.funcOrigins = funcOriginsPtr
+            statePtr.pointee.funcCap = UInt32(newCap)
             if let topFp = statePtr.pointee.fp, topFp > frameStack {
                 var cur = frameStack.advanced(by: 1)
                 while cur <= topFp {
@@ -2268,11 +2339,10 @@ public final class JSVM: GCRootVisitor {
         let prepStub = chamois_interp_prep_stub_ptr()
         let emptyCode = chamois_interp_empty_code_ptr()
         let encodedRealm = UInt16(activeRealmId + 1)
-        funcOrigins.reserveCapacity(funcCount + fnCount)
         for (i, fn) in module.functions.enumerated() {
             let idx = funcCount
-            funcCount += 1
-            funcOrigins.append(FuncOrigin(modIndex: modIndex, localId: UInt32(i)))
+            funcCount = idx + 1
+            funcOriginsPtr[idx] = ChFuncOrigin(modIndex: modIndex, localId: UInt32(i))
             var cFlags: UInt8 = 0
             if fn.isClassConstructor { cFlags |= UInt8(CH_FLAG_CLASS_CTOR) }
             if fn.isNonConstructor { cFlags |= UInt8(CH_FLAG_NON_CTOR) }
@@ -2347,10 +2417,40 @@ public final class JSVM: GCRootVisitor {
         // Mapped .chbc v2 functions consume 0 ChFuncMeta entries until first execution; each executed
         // function gets a compact dense ChFuncMeta slot indexed via mappedFuncSlots (4 B/fn vs 80 B/fn).
         if fnCount > Int(statePtr.pointee.mappedFuncCount) {
+            if configuration.skipBytecodeChecksum && fnCount > funcMetaCap {
+                // Demand-paged anonymous mmap (0 physical bytes until touched) so C cold
+                // materialization never needs to bounce to Swift for capacity growth.
+                ensureFuncMetaCapacity(min(fnCount, 32_768))
+            }
+            // Flush any previously tracked C-materialized string range before switching primary module.
+            if statePtr.pointee.mappedStrPool != nil {
+                let prevMin = Int(statePtr.pointee.mappedStrMinIdx)
+                let prevMax = Int(statePtr.pointee.mappedStrMaxIdx)
+                let prevModIdx = Int(statePtr.pointee.mappedModIndex)
+                if prevMin <= prevMax && prevModIdx < loadedModules.count {
+                    let prevMod = loadedModules[prevModIdx]
+                    if prevMin < prevMod.minMaterializedStr { prevMod.minMaterializedStr = prevMin }
+                    if prevMax > prevMod.maxMaterializedStr { prevMod.maxMaterializedStr = prevMax }
+                }
+            }
             statePtr.pointee.mappedFuncTable = image.funcTableBytesPtr
             statePtr.pointee.mappedBaseFnId = baseFnId
             statePtr.pointee.mappedFuncCount = UInt32(fnCount)
             statePtr.pointee.mappedRealmPad = UInt32(loaded.realmId) + 1
+            statePtr.pointee.mappedModIndex = loaded.moduleIndex
+            statePtr.pointee.mappedCodeSection = image.codeSectionPtr
+            statePtr.pointee.mappedConstSection = image.constSectionPtr
+            statePtr.pointee.mappedStrPool = strPoolBuf
+            statePtr.pointee.mappedAtomMap = UnsafePointer(atomMapBuf)
+            statePtr.pointee.mappedStringTable = image.stringTableBytesPtr
+            statePtr.pointee.mappedUtf8Blob = image.utf8BlobBytesPtr
+            statePtr.pointee.mappedTotalCodeWords = UInt32(image.totalCodeWords)
+            statePtr.pointee.mappedTotalConsts = UInt32(image.totalConsts)
+            statePtr.pointee.mappedStringCount = UInt32(image.stringCount)
+            statePtr.pointee.mappedAtomCount = UInt32(image.atomCount)
+            statePtr.pointee.mappedUtf8BlobSize = UInt32(image.utf8BlobSize)
+            statePtr.pointee.mappedStrMinIdx = UInt32.max
+            statePtr.pointee.mappedStrMaxIdx = 0
         }
         return loaded
     }
@@ -2397,7 +2497,7 @@ public final class JSVM: GCRootVisitor {
         let denseIdx = funcCount
         ensureFuncMetaCapacity(denseIdx + 1)
         funcCount = denseIdx + 1
-        funcOrigins.append(FuncOrigin(modIndex: mod.moduleIndex, localId: UInt32(localId)))
+        funcOriginsPtr[denseIdx] = ChFuncOrigin(modIndex: mod.moduleIndex, localId: UInt32(localId))
         funcMetaPtr[denseIdx] = ChFuncMeta(
             code: d.codeLen == 0 ? chamois_interp_empty_code_ptr() : chamois_interp_prep_stub_ptr(),
             ics: nil,
@@ -2545,26 +2645,38 @@ public final class JSVM: GCRootVisitor {
             let rawCode = img.codePointer(for: d)
             var endsWithTerm = true
             if isUnprepared {
-                let constLen = Int(d.constLen)
-                if constLen > 0 {
-                    let cPtr = img.constPointer(for: d)
-                    for ci in 0..<constLen {
-                        if cPtr[ci].bitPattern >= CH_FIRST_TAG_BITS {
-                            throw VMError.runtimeError("Corrupted bytecode: non-canonical NaN constant in function \(localId)")
+                if configuration.skipBytecodeChecksum {
+                    // Trusted Release .chbc v2 bundle: skip per-function bytecode/const verification
+                    // and eager atom interning; atoms intern lazily on first slow-path access.
+                    if codeLen > 0 {
+                        let lastWord = rawCode[codeLen - 1]
+                        let opAndZeroBC = lastWord & 0xffff_00ff
+                        endsWithTerm = opAndZeroBC == UInt32(CH_OP_RET.rawValue) || opAndZeroBC == UInt32(CH_OP_THROW.rawValue)
+                    } else {
+                        endsWithTerm = false
+                    }
+                } else {
+                    let constLen = Int(d.constLen)
+                    if constLen > 0 {
+                        let cPtr = img.constPointer(for: d)
+                        for ci in 0..<constLen {
+                            if cPtr[ci].bitPattern >= CH_FIRST_TAG_BITS {
+                                throw VMError.runtimeError("Corrupted bytecode: non-canonical NaN constant in function \(localId)")
+                            }
                         }
                     }
+                    endsWithTerm = try verifyAndInternAtomsLocked(
+                        mod: mod,
+                        localId: localId,
+                        rawCode: rawCode,
+                        codeLen: codeLen,
+                        numRegs: d.numRegs,
+                        numParams: d.numParams,
+                        constCount: Int(d.constLen),
+                        numICs: d.numICs,
+                        closureBase: d.closureBase
+                    )
                 }
-                endsWithTerm = try verifyAndInternAtomsLocked(
-                    mod: mod,
-                    localId: localId,
-                    rawCode: rawCode,
-                    codeLen: codeLen,
-                    numRegs: d.numRegs,
-                    numParams: d.numParams,
-                    constCount: Int(d.constLen),
-                    numICs: d.numICs,
-                    closureBase: d.closureBase
-                )
                 mod.preparedFunctionCount += 1
             }
             if !warm && funcMetaPtr[idx].aotFn == nil && endsWithTerm && codeLen > 0 {

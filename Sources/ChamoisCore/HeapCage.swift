@@ -214,8 +214,8 @@ public final class HeapCage {
     public var nurseryPtr: UInt32
 
     private var oldFromStart: UInt32
-    private var oldFromEnd: UInt32
-    private var oldPtr: UInt32
+    public var oldFromEnd: UInt32
+    public var oldPtr: UInt32
     private var oldToStart: UInt32
     private var oldToEnd: UInt32
 

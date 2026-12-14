@@ -14242,4 +14242,198 @@ struct ChamoisTests {
         _ = stressLib
         #expect(stressVm.readString(stressVal) == expected)
     }
+
+    @Test("Cold startup fast paths (trusted .chbc v2 lazy atoms & regex literals, Array.from string, for-in plain chain, lazy method/accessor names) match interpreter, AOT UBSan, and GC stress")
+    func testColdStartupFastPaths() throws {
+        let script = #"""
+            // 1. RegExp literals (empty, canonical flags, unsorted flags, repeated calls, lazy exec/test/source/flags, functional replace)
+            function testRegexLiterals() {
+                const r0 = /abc/;
+                const r1 = /foo(\d+)/gi;
+                const r2 = /bar/ig; // unsorted flags must still normalize to "gi"
+                const r3 = /(?:)/;
+                const unused = /never_executed_[a-z]{2,4}/gmy;
+                const m = r1.exec("xxFOO42yy");
+                // Functional replace via native C engine (ASCII + captures + non-ASCII return + sticky + zero-len)
+                const uuid = "xx-4x-yx".replace(/[xy]/g, (c, idx) => c === "x" ? String(idx) : "Y");
+                const capRep = "ab a".replace(/(a)(b)?/g, (all, g1, g2, pos) => (g2 ? g2 + g1 : g1.toUpperCase()) + "@" + pos);
+                const uniRep = "hi!".replace(/i/g, () => "😀");
+                const stickyRe = /[a-z]/y;
+                stickyRe.lastIndex = 1;
+                const stickyRep = "0ab".replace(stickyRe, (c) => c.toUpperCase());
+                const zeroRep = "ab".replace(/c*/g, () => ".");
+                return [
+                    r0.source, r0.flags, r0.test("zabc"),
+                    r1.flags, m ? m[1] : "null", r1.lastIndex,
+                    r2.flags, r2.test("BAR"),
+                    r3.source, unused.flags,
+                    uuid, capRep, uniRep, stickyRep, stickyRe.lastIndex, zeroRep
+                ].join("|");
+            }
+
+            // 2. Array.from on ASCII, Unicode, surrogate pairs, mapFn + thisArg, throw -> IteratorClose, and mutated iterator bailout
+            function testArrayFromString() {
+                const a1 = Array.from("hello");
+                const a2 = Array.from("abcd", function(ch, i) { return ch.charCodeAt(0) + i + this.bias; }, { bias: 10 });
+                const a3 = Array.from("A😀é\uD83D\uDE80");
+                const a4 = Array.from("😀x", (ch, i) => ch + ":" + i);
+                // Spec IteratorClose on mapFn throw
+                let closed = 0;
+                const strIterProto = Object.getPrototypeOf(""[Symbol.iterator]());
+                strIterProto.return = function() { closed++; return { value: undefined, done: true }; };
+                let caught = "";
+                try {
+                    Array.from("abc", (ch, i) => { if (i === 1) throw new Error("stop"); return ch; });
+                } catch (e) {
+                    caught = e.message;
+                }
+                delete strIterProto.return;
+                // Mutated String.prototype[Symbol.iterator] must bail out to general path
+                const origIter = String.prototype[Symbol.iterator];
+                String.prototype[Symbol.iterator] = function* () { yield "X"; yield "Y"; };
+                const a5 = Array.from("ignored", (c, i) => c + i);
+                String.prototype[Symbol.iterator] = origIter;
+                return [
+                    a1.join("-"), a2.join(","), a3.length, a3.join("|"), a4.join(","),
+                    closed, caught, a5.join(",")
+                ].join("|");
+            }
+
+            // 3. __ch_for_in_keys plain chain walker (null proto, pristine Object.prototype, shadowing, non-enumerable shadowing, indices, Proxy)
+            function testForInChains() {
+                const collect = (o) => { const ks = []; for (const k in o) ks.push(k); return ks.join(","); };
+                const oNull = Object.create(null);
+                oNull.b = 1; oNull[2] = 2; oNull[0] = 3; oNull.a = 4;
+                const oPlain = { z: 1, 1: 2, a: 3 };
+                Object.defineProperty(oPlain, "hidden", { value: 9, enumerable: false });
+                const grand = { g: 1, shared: 2, shadowedByNonEnum: 3 };
+                const parent = Object.create(grand);
+                parent.p = 10;
+                Object.defineProperty(parent, "shadowedByNonEnum", { value: 99, enumerable: false });
+                const child = Object.create(parent);
+                child.c = 20;
+                child.shared = 30;
+                child[1] = 40;
+                const proxy = new Proxy({ px: 1, py: 2 }, {
+                    ownKeys() { return ["py", "px"]; },
+                    getOwnPropertyDescriptor(t, k) { return { enumerable: true, configurable: true, value: t[k] }; }
+                });
+                // Object.entries on plain object with mixed array-index + string keys + non-enum + getter
+                const entObj = { z: 1, 10: "ten", 2: "two", a: 3, 0: "zero" };
+                Object.defineProperty(entObj, "skip", { value: 99, enumerable: false });
+                Object.defineProperty(entObj, "g", { get() { return 42; }, enumerable: true });
+                const entStr = Object.entries(entObj).map(([k, v]) => k + "=" + v).join(",");
+                // Long literal (> 64 bytes) to exercise C mapped external string cell + minor GC promotion
+                const longLit = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_TAIL";
+                return [
+                    collect(oNull),
+                    collect(oPlain),
+                    collect(child),
+                    collect(proxy),
+                    collect(Object.prototype),
+                    entStr,
+                    longLit.length + ":" + longLit.endsWith("_TAIL")
+                ].join("|");
+            }
+
+            // 4. __ch_def_method and __ch_def_accessor lazy closure .name, descriptors, getter+setter merge, computed & symbol keys
+            function testMethodsAndAccessors() {
+                const sym = Symbol("mySym");
+                const sym2 = Symbol("mySym2");
+                const dyn = "compKey";
+                class Box {
+                    constructor(v) { this._v = v; }
+                    double() { return this._v * 2; }
+                    get val() { return this._v; }
+                    set val(x) { this._v = x; }
+                    [dyn]() { return this._v + 1; }
+                    [sym]() { return this._v + 2; }
+                    get [sym2]() { return this._v + 3; }
+                    static make(v) { return new Box(v); }
+                }
+                const lit = {
+                    _x: 5,
+                    get x() { return this._x; },
+                    set x(v) { this._x = v * 10; }
+                };
+                const b = Box.make(4);
+                b.val = 7;
+                lit.x = 3;
+                const dMethod = Object.getOwnPropertyDescriptor(Box.prototype.double, "name");
+                const dVal = Object.getOwnPropertyDescriptor(Box.prototype, "val");
+                const dLit = Object.getOwnPropertyDescriptor(lit, "x");
+                return [
+                    Box.prototype.double.name,
+                    dMethod.value, dMethod.writable, dMethod.enumerable, dMethod.configurable,
+                    dVal.get.name, dVal.set.name, dVal.enumerable, dVal.configurable,
+                    Box.prototype[dyn].name, Box.prototype[sym].name,
+                    Object.getOwnPropertyDescriptor(Box.prototype, sym2).get.name,
+                    Box.make.name,
+                    dLit.get.name, dLit.set.name, dLit.enumerable,
+                    b.double(), b[dyn](), b[sym](), b[sym2], lit.x
+                ].join("|");
+            }
+
+            // Exercise cold -> warm promotion as well
+            var out = "";
+            for (let iter = 0; iter < 5; iter++) {
+                out = [
+                    testRegexLiterals(),
+                    testArrayFromString(),
+                    testForInChains(),
+                    testMethodsAndAccessors()
+                ].join(";;");
+            }
+            out;
+            """#
+
+        let expected = [
+            "abc||true|gi|42|7|gi|true|(?:)|gmy|01-44-Y7|ba@0 A@3|h😀!|0Ab|2|.a.b.",
+            "h-e-l-l-o|107,109,111,113|4|A|😀|é|🚀|😀:0,x:1|1|stop|X0,Y1",
+            "0,2,b,a|1,z,a|1,c,shared,p,g|py,px||0=zero,2=two,10=ten,z=1,a=3,g=42|69:true",
+            "double|double|false|false|true|get val|set val|false|true|compKey|[mySym]|get [mySym2]|make|get x|set x|true|14|8|9|10|30",
+        ].joined(separator: ";;")
+
+        // 1. Standard interpreter
+        let interpVm = JSVM()
+        let interpVal = try interpVm.evaluate(script, moduleName: "cold_startup_interp")
+        #expect(interpVm.readString(interpVal) == expected)
+
+        // 2. Trusted Release .chbc v2 (skipBytecodeChecksum: true) with small nursery (real minor + major GC
+        //    while C cold materialization & C mapped string loader are active!)
+        let bc = try JSCompiler.compile(script, moduleName: "cold_startup_mapped")
+        let bytes = bc.serialized()
+        let mappedImg = try bytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: false) }
+        let trustedVm = JSVM(
+            nurseryBytes: 16_384,
+            oldSemiSpaceBytes: 2_097_152,
+            configuration: JSVMConfiguration(skipBytecodeChecksum: true)
+        )
+        let trustedMod = try trustedVm.loadMappedModule(mappedImg)
+        let trustedVal = try trustedVm.run(trustedMod)
+        #expect(trustedVm.readString(trustedVal) == expected)
+        #expect(trustedVm.heap.minorGCs >= 1)
+        try trustedVm.collectMajorGC()
+        let trustedVal2 = try trustedVm.run(trustedMod)
+        #expect(trustedVm.readString(trustedVal2) == expected)
+
+        // 2b. Trusted Release .chbc v2 under gcStress = true
+        let trustedStressVm = JSVM(
+            nurseryBytes: 32_768,
+            oldSemiSpaceBytes: 2_097_152,
+            configuration: JSVMConfiguration(skipBytecodeChecksum: true)
+        )
+        trustedStressVm.heap.gcStress = true
+        let trustedStressMod = try trustedStressVm.loadMappedModule(mappedImg)
+        let trustedStressVal = try trustedStressVm.run(trustedStressMod)
+        #expect(trustedStressVm.readString(trustedStressVal) == expected)
+        #expect(trustedStressVm.heap.minorGCs > 10)
+
+        // 3. Full C11 AOT with Clang UBSan + gcStress = true
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let (stressVal, stressLib) = try stressVm.evaluateAOT(script, moduleName: "cold_startup_aot_ubsan", ubsan: true)
+        _ = stressLib
+        #expect(stressVm.readString(stressVal) == expected)
+    }
 }

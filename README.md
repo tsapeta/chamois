@@ -28,7 +28,7 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built for Swift 6 
 - **Zero-bloat `Intl` backed by Apple `Foundation`:** Implements ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`, `getCanonicalLocales`, `supportedValuesOf`) and `toLocale*`/`localeCompare` prototype hooks using 100% public App Store-safe `Foundation` APIs with zero bundled ICU tables (**941 / 1,221** Test262 `intl402` passing, **81.2%** excluding `Temporal`).
 - **CPU Profiler + Chrome DevTools (CDP) Inspector:** Zero-overhead-when-disabled C/Swift profiling (`--profile`, `--profile-out app.cpuprofile`) that exports standard V8 `.cpuprofile` flamegraphs and PGO selective AOT masks (`buildPGOCompileMask`), plus a zero-dependency WebSocket CDP server (`--inspect`, `--inspect-brk`) supporting `Runtime`, `Debugger`, `Profiler`, and `HeapProfiler`.
 - **Zero-copy Swift 6 <-> JS seam:** Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, and raw binary buffers (`JSReadView` / `DetachedBufferScope` using Swift 6 `~Copyable` lifetime enforcement) with no JSON serialization. Direct `@convention(c)` Swift property reads run in 9 ns (4 ns writes), and passing a 1 MiB Swift buffer into AOT JS takes 9,190 ns.
-- **Real React Native & Expo JSI integration:** Enable `ChamoisJSI` (`CHAMOIS_ENABLE_JSI=1`) for a C++ `facebook::jsi::Runtime` adapter with zero-copy `mmap` `.chbc` v2 bytecode loading and a 128-test JSI compliance suite. Across the 176-benchmark `expo-modules-jsi` Release Mac Catalyst suite, Chamois averages **1.22x faster than Hermes** (118 wins, 15 ties, 43 losses). On a physical iPhone 16 Pro running the Release `BareExpo` app, Chamois uses **11.8% less memory at first content** (`35,604,320 B` vs `40,372,016 B`) and **7.6% less settled memory** (`88,082,368 B` vs `95,291,328 B`) than Hermes, with a `145,700,000 ns` median cold startup (`138,300,000 ns` for Hermes).
+- **Real React Native & Expo JSI integration:** Enable `ChamoisJSI` (`CHAMOIS_ENABLE_JSI=1`) for a C++ `facebook::jsi::Runtime` adapter with zero-copy `mmap` `.chbc` v2 bytecode loading and a 128-test JSI compliance suite. Across the 176-benchmark `expo-modules-jsi` Release Mac Catalyst suite, Chamois averages **1.22x faster than Hermes** (118 wins, 15 ties, 43 losses). On a physical iPhone 16 Pro running the Release `BareExpo` app, Chamois uses **14.6% less memory at first content** (`34,146,096 B` vs `39,995,184 B`) and **5.8% less settled memory** (`89,933,784 B` vs `95,422,400 B`) than Hermes, with a `139,000,000 ns` median cold startup (`135,800,000 ns` for Hermes).
 - **99.4% Test262 conformance:** **42,843 / 43,103** passing across 91 `built-ins/*` and `language/*` suites (85 suites at 100.0%, including 61 of 63 `built-ins/*` suites at 100.0%, zero skips, runs in 10.4 s), backed by a native C RegExp engine and covering ES2025/ES2026 features including `Iterator` helpers, `Uint8Array` Base64/Hex, `Float16`, `DisposableStack`, `ShadowRealm`, `WeakRef`/`FinalizationRegistry`, `Proxy`, `BigInt`, multi-threaded `SharedArrayBuffer`/`Atomics`, and ES modules.
 - **Predictable, embeddable runtime:** Zero mutable global state for lock-free multi-VM parallelism, opt-in re-entrant `os_unfair_lock` synchronization (`LockedJSVM`), deterministic instruction fuel budgets, cross-VM value validation, zero-copy `ArrayBuffer` transfer and `SharedArrayBuffer` sharing, and Clang UBSan + `gcStress` test coverage.
 
@@ -246,10 +246,10 @@ Measured on a physical iPhone 16 Pro running the Expo `BareExpo` Release app (me
 
 | Metric | Chamois (`.chbc` v2) | Hermes (`.hbc`) | Delta |
 | :--- | ---: | ---: | ---: |
-| Cold launch to first content (`contentDidAppear`, median) | 145,700,000 ns | 138,300,000 ns | +5.4% |
-| Cold launch to first content (`contentDidAppear`, min) | 140,000,000 ns | 134,200,000 ns | +4.3% |
-| Memory footprint at first content (`fp0`, median) | **35,604,320 B** | 40,372,016 B | **-11.8%** |
-| Settled memory footprint at +5s (`fp5`, median) | **88,082,368 B** | 95,291,328 B | **-7.6%** |
+| Cold launch to first content (`contentDidAppear`, median) | 139,000,000 ns | 135,800,000 ns | +2.4% |
+| Cold launch to first content (`contentDidAppear`, min) | 135,800,000 ns | 131,600,000 ns | +3.2% |
+| Memory footprint at first content (`fp0`, median) | **34,146,096 B** | 39,995,184 B | **-14.6%** |
+| Settled memory footprint at +5s (`fp5`, median) | **89,933,784 B** | 95,422,400 B | **-5.8%** |
 
 ### Exact `expo/ibex3` Suite (16 Workloads)
 

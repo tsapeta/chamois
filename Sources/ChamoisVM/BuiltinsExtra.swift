@@ -1316,6 +1316,138 @@ extension JSVM {
                 guard vm.isCallable(iterMethod) else {
                     throw VMError.jsException("TypeError: Symbol.iterator is not a function")
                 }
+                // Fast path: unmodified String with default Array constructor (with or without mapFn).
+                // Skips StringIterator allocation, per-char {value, done} boxes, and ASCII 1-char allocs.
+                let itemsNow = vm.tempRoot(at: itemsIdx)
+                if (!ctorIsCtor || isDefaultArr) && itemsNow.isString && iterMethod == vm.defaultStringIterFn,
+                   !vm.stringIterProto.isNull,
+                   vm.heap.rawPtr(vm.stringIterProto).load(as: ChCellHeader.self).extra == vm.defaultStringIterProtoShape,
+                   vm.getProperty(.object(vm.stringIterProto), atomId: vm.internAtom("next")) == vm.defaultStringIterNextFn,
+                   let rawBytes = vm.readStringBytes(itemsNow) {
+                    let isAscii = vm.isAsciiString(itemsNow)
+                    let byteLen = rawBytes.count
+                    let returnAtom = vm.internAtom("return")
+                    func closePristineStringIterOnError(_ error: Error) throws -> Never {
+                        let hadExc = vm.hasPendingJSException
+                        let savedExcIdx = hadExc ? vm.pushTempRoot(JSValue(raw: vm.statePtr.pointee.exception)) : -1
+                        if let retFn = try? vm.getPropertyThrowing(.object(vm.stringIterProto), atomId: returnAtom),
+                           !retFn.isUndefined && !retFn.isNull && vm.isCallable(retFn) {
+                            if let iterPtr = try? vm.allocObjectCell(inlineCap: 4, proto: vm.stringIterProto) {
+                                let itIdx = vm.pushTempRoot(.object(iterPtr))
+                                _ = try? vm.call(retFn, thisVal: vm.tempRoot(at: itIdx), args: [])
+                                vm.popTempRoots(to: itIdx)
+                            }
+                        }
+                        if hadExc {
+                            vm.statePtr.pointee.exception = vm.tempRoot(at: savedExcIdx).raw
+                            vm.hasPendingJSException = true
+                        }
+                        throw error
+                    }
+                    if isAscii {
+                        if !hasMap {
+                            let aVal = try vm.allocArray(capacity: max(byteLen, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                            let aIdx = vm.pushTempRoot(aVal)
+                            if byteLen > 0, let curBytes = vm.readStringBytes(vm.tempRoot(at: itemsIdx)) {
+                                let curArrPtr = vm.tempRoot(at: aIdx).asPtr!
+                                let arrCell = vm.heap.rawPtr(curArrPtr).assumingMemoryBound(to: ChArrayCell.self)
+                                let stOff = arrCell.pointee.storage
+                                let stRaw = vm.heap.rawPtr(HeapPtr32(unchecked: stOff))
+                                let sa = stRaw.assumingMemoryBound(to: ChSmallValueArrayCell.self)
+                                if UInt32(byteLen) <= sa.pointee.header.extra {
+                                    let slots = stRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
+                                    for i in 0..<byteLen {
+                                        let chVal = vm.asciiCharString(curBytes[i])!
+                                        slots[i] = SmallValue.string(chVal.asPtr!).raw
+                                    }
+                                    sa.pointee.len = UInt32(byteLen)
+                                    arrCell.pointee.header.extra = UInt32(byteLen)
+                                }
+                            }
+                            return vm.tempRoot(at: aIdx)
+                        } else {
+                            let bytesCopy = Array(rawBytes)
+                            let aVal = try vm.allocArray(capacity: max(byteLen, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                            let aIdx = vm.pushTempRoot(aVal)
+                            var callArgs: (JSValue, JSValue) = (.undefined, .undefined)
+                            do {
+                                for k in 0..<byteLen {
+                                    let chVal = vm.asciiCharString(bytesCopy[k])!
+                                    callArgs = (chVal, .number(Double(k)))
+                                    let finalVal = try withUnsafeBytes(of: &callArgs) { raw in
+                                        let buf = raw.bindMemory(to: JSValue.self)
+                                        return try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), argsBuf: buf)
+                                    }
+                                    try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: finalVal)
+                                }
+                            } catch {
+                                try closePristineStringIterOnError(error)
+                            }
+                            return vm.tempRoot(at: aIdx)
+                        }
+                    } else {
+                        let bytesCopy = Array(rawBytes)
+                        let aVal = try vm.allocArray(capacity: min(max(byteLen, 4), 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                        let aIdx = vm.pushTempRoot(aVal)
+                        var callArgs: (JSValue, JSValue) = (.undefined, .undefined)
+                        var pos = 0
+                        var k = 0
+                        while pos < byteLen {
+                            let b0 = bytesCopy[pos]
+                            let chVal: JSValue
+                            if b0 < 0x80 {
+                                pos += 1
+                                chVal = vm.asciiCharString(b0)!
+                            } else if (b0 & 0xE0) == 0xC0 && pos + 2 <= byteLen {
+                                chVal = try bytesCopy[pos..<(pos + 2)].withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
+                                pos += 2
+                            } else if (b0 & 0xF0) == 0xE0 && pos + 3 <= byteLen {
+                                if b0 == 0xED && bytesCopy[pos + 1] >= 0xA0 && bytesCopy[pos + 1] <= 0xAF &&
+                                   pos + 6 <= byteLen && bytesCopy[pos + 3] == 0xED && bytesCopy[pos + 4] >= 0xB0 && bytesCopy[pos + 4] <= 0xBF {
+                                    let hi = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytesCopy[pos + 1] & 0x3F) << 6) | UInt32(bytesCopy[pos + 2] & 0x3F)
+                                    let lo = (UInt32(bytesCopy[pos + 3] & 0x0F) << 12) | (UInt32(bytesCopy[pos + 4] & 0x3F) << 6) | UInt32(bytesCopy[pos + 5] & 0x3F)
+                                    let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                                    let utf8Bytes: [UInt8] = [
+                                        UInt8(0xF0 | (cp >> 18)),
+                                        UInt8(0x80 | ((cp >> 12) & 0x3F)),
+                                        UInt8(0x80 | ((cp >> 6) & 0x3F)),
+                                        UInt8(0x80 | (cp & 0x3F)),
+                                    ]
+                                    chVal = try utf8Bytes.withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
+                                    pos += 6
+                                } else {
+                                    chVal = try bytesCopy[pos..<(pos + 3)].withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
+                                    pos += 3
+                                }
+                            } else if (b0 & 0xF8) == 0xF0 && pos + 4 <= byteLen {
+                                chVal = try bytesCopy[pos..<(pos + 4)].withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
+                                pos += 4
+                            } else {
+                                chVal = try bytesCopy[pos..<(pos + 1)].withUnsafeBufferPointer { try vm.allocStringInline(bytes: $0) }
+                                pos += 1
+                            }
+                            if hasMap {
+                                let chIdx = vm.pushTempRoot(chVal)
+                                do {
+                                    callArgs = (vm.tempRoot(at: chIdx), .number(Double(k)))
+                                    let finalVal = try withUnsafeBytes(of: &callArgs) { raw in
+                                        let buf = raw.bindMemory(to: JSValue.self)
+                                        return try vm.call(vm.tempRoot(at: mapIdx), thisVal: vm.tempRoot(at: thisArgIdx), argsBuf: buf)
+                                    }
+                                    try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: finalVal)
+                                } catch {
+                                    vm.popTempRoots(to: chIdx)
+                                    try closePristineStringIterOnError(error)
+                                }
+                                vm.popTempRoots(to: chIdx)
+                            } else {
+                                try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: chVal)
+                            }
+                            k += 1
+                        }
+                        return vm.tempRoot(at: aIdx)
+                    }
+                }
                 // Fast path: unmodified Set with default Array constructor and no mapFn
                 if !hasMap && (!ctorIsCtor || isDefaultArr) && iterMethod == vm.defaultSetValuesFn,
                    !vm.setIterProto.isNull,

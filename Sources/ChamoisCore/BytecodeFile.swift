@@ -88,8 +88,14 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     public let codeSectionPtr: UnsafePointer<UInt32>
     public let constSectionPtr: UnsafePointer<Double>
     private let stringTablePtr: UnsafeRawPointer
+    public var stringTableBytesPtr: UnsafePointer<UInt8> {
+        stringTablePtr.assumingMemoryBound(to: UInt8.self)
+    }
     private let atomTablePtr: UnsafeRawPointer
     private let utf8BlobPtr: UnsafePointer<UInt8>
+    public var utf8BlobBytesPtr: UnsafePointer<UInt8> {
+        utf8BlobPtr
+    }
     private let cleanup: (() -> Void)?
 
     /// Maps a `.chbc` v2 file read-only via `mmap(PROT_READ, MAP_PRIVATE)`.

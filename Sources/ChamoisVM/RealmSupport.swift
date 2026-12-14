@@ -132,9 +132,12 @@ struct JSRealmState {
     var arrayValuesFn: JSValue = .undefined
     var argumentsCalleeAccessor: HeapPtr32 = .null
     var defaultSetIterNextFn: JSValue = .undefined
+    var defaultStringIterFn: JSValue = .undefined
+    var defaultStringIterNextFn: JSValue = .undefined
     var defaultRegExpCtor: JSValue = .undefined
     var defaultDateCtor: JSValue = .undefined
     var defaultSetIterProtoShape: UInt32 = 0
+    var defaultStringIterProtoShape: UInt32 = 0
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
 
@@ -214,6 +217,8 @@ struct JSRealmState {
             visitPtr(&argumentsCalleeAccessor)
         }
         visitValue(&defaultSetIterNextFn)
+        visitValue(&defaultStringIterFn)
+        visitValue(&defaultStringIterNextFn)
         visitValue(&defaultRegExpCtor)
         visitValue(&defaultDateCtor)
         for key in errorCtors.keys {
@@ -362,9 +367,12 @@ extension JSVM {
         r.arrayValuesFn = arrayValuesFn
         r.argumentsCalleeAccessor = argumentsCalleeAccessor
         r.defaultSetIterNextFn = defaultSetIterNextFn
+        r.defaultStringIterFn = defaultStringIterFn
+        r.defaultStringIterNextFn = defaultStringIterNextFn
         r.defaultRegExpCtor = defaultRegExpCtor
         r.defaultDateCtor = defaultDateCtor
         r.defaultSetIterProtoShape = defaultSetIterProtoShape
+        r.defaultStringIterProtoShape = defaultStringIterProtoShape
         r.errorCtors = errorCtors
         r.errorProtos = errorProtos
         return r
@@ -448,9 +456,12 @@ extension JSVM {
         arrayValuesFn = r.arrayValuesFn
         argumentsCalleeAccessor = r.argumentsCalleeAccessor
         defaultSetIterNextFn = r.defaultSetIterNextFn
+        defaultStringIterFn = r.defaultStringIterFn
+        defaultStringIterNextFn = r.defaultStringIterNextFn
         defaultRegExpCtor = r.defaultRegExpCtor
         defaultDateCtor = r.defaultDateCtor
         defaultSetIterProtoShape = r.defaultSetIterProtoShape
+        defaultStringIterProtoShape = r.defaultStringIterProtoShape
         errorCtors = r.errorCtors
         errorProtos = r.errorProtos
         statePtr.pointee.globalObj = globalObject.raw
@@ -460,6 +471,8 @@ extension JSVM {
         statePtr.pointee.stringProto = stringProto.raw
         statePtr.pointee.dateProto = dateProto.raw
         statePtr.pointee.dateCtor = defaultDateCtor.raw
+        statePtr.pointee.regexpProto = regexpProto.raw
+        statePtr.pointee.regExpShapeId = regExpShapeId
         statePtr.pointee.arrayIterProto = arrayIterProto.raw
         statePtr.pointee.padFast = activeRealmId + 1
         statePtr.pointee.picEpoch &+= 1
@@ -592,8 +605,11 @@ extension JSVM {
                 self.arrayValuesFn = .undefined
                 self.argumentsCalleeAccessor = .null
                 self.defaultSetIterNextFn = .undefined
+                self.defaultStringIterFn = .undefined
+                self.defaultStringIterNextFn = .undefined
                 self.defaultRegExpCtor = .undefined
                 self.defaultSetIterProtoShape = 0
+                self.defaultStringIterProtoShape = 0
                 self.weakRefProto = .null
                 self.finalizationRegistryProto = .null
                 self.disposableStackProto = .null

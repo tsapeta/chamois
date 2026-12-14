@@ -551,16 +551,51 @@ public final class ShapeTable {
         kind: .add, attrs: PropAttrs.defaultData.rawValue, accessor: false, overflow: false
     )
 
-    private struct ExtraEdgeKey: Hashable {
-        let shape: UInt32
-        let atom: UInt32
-        let tag: UInt8
+    private struct ExtraEdgeEntry {
+        var shape: UInt32
+        var atom: UInt32
+        var target: UInt32
+        var tag: UInt8
+        var pad0: UInt8
+        var pad1: UInt16
     }
 
-    /// Spill table for shapes that branch (2nd and subsequent outgoing transitions of any kind).
-    /// Linear chains (including overflow and `defineProperty` chains) store their single edge inline
-    /// in `Shape.firstEdge*` without ever touching this dictionary.
-    private var extraTransitions: [ExtraEdgeKey: UInt32] = [:]
+    /// Flat open-addressed spill table for shapes that branch (2nd and subsequent outgoing
+    /// transitions of any kind). Avoids Swift Dictionary SipHash and CoW overhead on high-fanout
+    /// shapes like shape 0 and Babel's `{ __esModule: true }` shape. Linear chains store their
+    /// single edge inline in `Shape.firstEdge*` without touching this table.
+    private var extraEdges: UnsafeMutablePointer<ExtraEdgeEntry>? = nil
+    private var extraEdgeCap: Int = 0
+    private var extraEdgeCount: Int = 0
+
+    @inline(__always)
+    private static func extraEdgeHash(shape: UInt32, atom: UInt32, tag: UInt8) -> Int {
+        let k = (UInt64(shape) &* 0x9E37_79B9_7F4A_7C15)
+            ^ (UInt64(atom) &* 0xBF58_476D_1CE4_E5B9)
+            ^ (UInt64(tag) &* 0x94D0_49BB_1331_11EB)
+        return Int(truncatingIfNeeded: k ^ (k >> 32))
+    }
+
+    @inline(never)
+    private func growExtraEdges() {
+        let newCap = extraEdgeCap == 0 ? 256 : extraEdgeCap * 2
+        let newBuf = UnsafeMutablePointer<ExtraEdgeEntry>.allocate(capacity: newCap)
+        newBuf.initialize(repeating: ExtraEdgeEntry(shape: UInt32.max, atom: 0, target: 0, tag: 0, pad0: 0, pad1: 0), count: newCap)
+        let mask = newCap - 1
+        if let oldBuf = extraEdges {
+            for i in 0..<extraEdgeCap {
+                let e = oldBuf[i]
+                if e.shape != UInt32.max {
+                    var h = Self.extraEdgeHash(shape: e.shape, atom: e.atom, tag: e.tag) & mask
+                    while newBuf[h].shape != UInt32.max { h = (h + 1) & mask }
+                    newBuf[h] = e
+                }
+            }
+            oldBuf.deallocate()
+        }
+        extraEdges = newBuf
+        extraEdgeCap = newCap
+    }
 
     @inline(__always)
     private func lookupEdge(from shapeId: UInt32, atomId: UInt32, tag: UInt8) -> UInt32? {
@@ -568,8 +603,17 @@ public final class ShapeTable {
         if s.firstEdgeAtom == atomId && (s.firstEdgeMeta & 0x7F) == tag {
             return s.firstEdgeTarget
         }
-        if (s.firstEdgeMeta & 0x80) != 0 {
-            return extraTransitions[ExtraEdgeKey(shape: shapeId, atom: atomId, tag: tag)]
+        if (s.firstEdgeMeta & 0x80) != 0, let buf = extraEdges {
+            let mask = extraEdgeCap - 1
+            var h = Self.extraEdgeHash(shape: shapeId, atom: atomId, tag: tag) & mask
+            while true {
+                let e = buf[h]
+                if e.shape == UInt32.max { return nil }
+                if e.shape == shapeId && e.atom == atomId && e.tag == tag {
+                    return e.target
+                }
+                h = (h + 1) & mask
+            }
         }
         return nil
     }
@@ -583,7 +627,25 @@ public final class ShapeTable {
             shapes[idx].firstEdgeMeta = tag
         } else {
             shapes[idx].firstEdgeMeta |= 0x80
-            extraTransitions[ExtraEdgeKey(shape: shapeId, atom: atomId, tag: tag)] = target
+            if (extraEdgeCount + 1) * 10 >= extraEdgeCap * 7 {
+                growExtraEdges()
+            }
+            let buf = extraEdges!
+            let mask = extraEdgeCap - 1
+            var h = Self.extraEdgeHash(shape: shapeId, atom: atomId, tag: tag) & mask
+            while true {
+                let cur = buf[h].shape
+                if cur == UInt32.max {
+                    buf[h] = ExtraEdgeEntry(shape: shapeId, atom: atomId, target: target, tag: tag, pad0: 0, pad1: 0)
+                    extraEdgeCount += 1
+                    return
+                }
+                if cur == shapeId && buf[h].atom == atomId && buf[h].tag == tag {
+                    buf[h].target = target
+                    return
+                }
+                h = (h + 1) & mask
+            }
         }
     }
 
@@ -649,6 +711,7 @@ public final class ShapeTable {
     }
 
     deinit {
+        extraEdges?.deallocate()
         slotKeys.deallocate()
         slotVals.deallocate()
         addKeys.deallocate()

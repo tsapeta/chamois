@@ -484,6 +484,8 @@ typedef struct {
 /* Object.entries on plain cached shapes and Array.prototype.flatMap on dense arrays. */
 #define CH_NATIVE_FAST_OBJECT_ENTRIES    74u
 #define CH_NATIVE_FAST_ARRAY_FLAT_MAP    75u
+/* Trusted Release .chbc v2 fast path for __ch_regexp(pattern, flags) literals. */
+#define CH_NATIVE_FAST_REGEXP_LITERAL    76u
 
 /* Direct-mapped cache for Object.defineProperty / Reflect.defineProperty keys of 17..32 bytes
  * (keys <= 16 bytes use byValDefine). Value-copied bytes, zero GC pointers. */
@@ -1048,6 +1050,11 @@ typedef struct {
 #define CH_ARGS_MAP_CACHE_INDEX(fromShape, idx) ((((fromShape) * 7u) + (idx)) & (CH_ARGS_MAP_CACHE_SIZE - 1u))
 
 typedef struct {
+    uint32_t modIndex;
+    uint32_t localId;
+} ChFuncOrigin;
+
+typedef struct {
     const uint32_t *code;
     ChPic4 *ics;
     const double *consts;
@@ -1388,6 +1395,30 @@ struct ChVmState {
     uint32_t minorGCs;
     uint32_t majorGCs;
     uint32_t gcCountsPad;
+    /* Active realm RegExp fast-path state and trusted bytecode flag (synced by JSVM.syncToC) */
+    uint32_t regexpProto;
+    uint32_t regExpShapeId;
+    uint32_t trustVerifiedBytecode;
+    uint32_t funcCap;
+    /* Primary mapped .chbc v2 C fast materialization & string loading state */
+    ChFuncOrigin *funcOrigins;
+    const uint32_t *mappedCodeSection;
+    const double *mappedConstSection;
+    uint64_t *mappedStrPool;
+    const uint32_t *mappedAtomMap;
+    const uint8_t *mappedStringTable;
+    const uint8_t *mappedUtf8Blob;
+    uint32_t mappedModIndex;
+    uint32_t mappedTotalCodeWords;
+    uint32_t mappedTotalConsts;
+    uint32_t mappedStringCount;
+    uint32_t mappedAtomCount;
+    uint32_t mappedUtf8BlobSize;
+    uint32_t mappedStrMinIdx;
+    uint32_t mappedStrMaxIdx;
+    /* Old-gen bump pointer synced by JSVM.syncFromC/syncToC for permanent mapped string literals */
+    uint32_t oldPtr;
+    uint32_t oldEnd;
 };
 
 static inline uint32_t ch_long_define_hash(uint32_t shapeId, const uint8_t *bytes, uint32_t len) {
@@ -2761,7 +2792,7 @@ static inline int ch_pic_set_global_fast(ChVmState *vm, uint32_t epoch, uint64_t
 
 /* Shared global lookup cache for Cold tier (ics == NULL) and first-time Warm GET_GLOBAL sites. */
 static inline int ch_global_cache_get_fast(const ChVmState *vm, const uint8_t *cage, uint32_t globalAtom, uint64_t *outVal, ChPic4 *ic) {
-    if (__builtin_expect(vm->globalCache == NULL, 0)) return 0;
+    if (__builtin_expect(vm->globalCache == NULL || globalAtom == UINT32_MAX, 0)) return 0;
     const ChGlobalCacheEntry *e = &vm->globalCache[CH_GLOBAL_CACHE_INDEX(globalAtom)];
     uint32_t ke = e->kindEpoch;
     if (e->atomId != globalAtom || e->pad != vm->padFast || (ke >> 8) != vm->picEpoch) return 0;
@@ -2877,7 +2908,7 @@ static inline void ch_mega_backfill_pic(ChPic4 *ic, uint32_t epoch, uint32_t sha
 /* Shared megamorphic / Cold-tier / Symbol property read cache keyed by (shapeId, globalAtom).
  * Returns: 1 = value in *outVal, 3 = JS getter callable in *outVal, 0 = miss. */
 static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uint64_t objVal, uint32_t globalAtom, uint64_t *outVal, ChPic4 *ic) {
-    if (vm->megaGetCache == NULL) return 0;
+    if (vm->megaGetCache == NULL || globalAtom == UINT32_MAX) return 0;
     if (ch_is_object(objVal)) {
         const uint32_t off = ch_as_ptr(objVal);
         if (off == 0) return 0;
@@ -3149,7 +3180,7 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
 
 /* Shared megamorphic / Cold-tier / Symbol property write cache keyed by (shapeId, globalAtom). */
 static inline int ch_mega_set_fast(ChVmState *vm, uint64_t objVal, uint32_t globalAtom, uint64_t val, int isDefine, ChPic4 *ic) {
-    if (!ch_is_object(objVal) || vm->megaSetCache == NULL) return 0;
+    if (!ch_is_object(objVal) || vm->megaSetCache == NULL || globalAtom == UINT32_MAX) return 0;
     const uint32_t off = ch_as_ptr(objVal);
     if (off == 0 || off == vm->arrayProto) return 0;
     uint8_t *cage = vm->cageBase;
@@ -5032,6 +5063,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_mega_obj_miss(
     if (vm->megaGetCache == NULL) return 0;
     const ChFuncMeta *fm = &vm->funcs[fp->fnId];
     const uint32_t globalAtom = atomId < fm->atomMapCount ? fm->atomMap[atomId] : atomId;
+    if (globalAtom == UINT32_MAX) return 0;
     const int hit = ch_mega_get_fast(vm, vm->cageBase, objVal, globalAtom, outVal, ic);
     if (hit == 1 && ic != NULL && ic->entries[0].shapeId != CH_PIC_MEGA_SENTINEL &&
         (ic->entries[3].kindEpoch & 0xffu) != CH_PIC_EMPTY &&
