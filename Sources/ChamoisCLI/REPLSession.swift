@@ -11,6 +11,7 @@ final class REPLSession {
     private var tsMode: Bool
     private var aotMode: Bool
     private var vm: JSVM
+    private var timers: JSTimerScheduler
     private var moduleLoader: CLIModuleLoader
     private var inspector: REPLInspector
     private var keptAOTLibraries: [CompiledAOTLibrary] = []
@@ -26,7 +27,9 @@ final class REPLSession {
         self.baseOptions = options
         self.tsMode = options.languageOverride == .typeScript
         self.aotMode = options.aot
-        self.vm = try makeVM(options: options)
+        let (vm, timers) = try makeVM(options: options)
+        self.vm = vm
+        self.timers = timers
         self.moduleLoader = CLIModuleLoader(options: options)
         self.inspector = try REPLInspector(vm: self.vm)
         wireDynamicImport()
@@ -43,11 +46,14 @@ final class REPLSession {
     private func resetContext() throws {
         var opts = baseOptions
         opts.aot = aotMode
-        let newVM = try makeVM(options: opts)
+        let (newVM, newTimers) = try makeVM(options: opts)
         let newLoader = CLIModuleLoader(options: opts)
         let newInspector = try REPLInspector(vm: newVM)
+        // Release pinned timer roots before swapping out the old VM.
+        self.timers.clearAll(on: self.vm)
         // Swap live references first so old VM tears down before its AOT dylibs close.
         self.inspector = newInspector
+        self.timers = newTimers
         self.vm = newVM
         self.moduleLoader = newLoader
         self.keptAOTLibraries.removeAll()
@@ -292,16 +298,22 @@ final class REPLSession {
                         let loaded = try vm.loadModule(bc, sourceURL: resolvedPath)
                         try vm.registerAOTModule(lib.modulePointer, for: loaded)
                         let r = try vm.run(loaded)
+                        let rPin = vm.pinRoot(r)
+                        defer { vm.unpinRoot(rPin) }
                         _ = try? vm.drainMicrotasks()
-                        return r
+                        _ = try? timers.fireDueTimers(on: vm, maxFires: 1024)
+                        return vm.getRoot(rPin)
                     }
                 } else {
                     let image = try MappedBytecodeImage(contentsOfFile: resolvedPath)
                     result = try vm.withBoundary {
                         let loaded = try vm.loadMappedModule(image, sourceURL: resolvedPath)
                         let r = try vm.run(loaded)
+                        let rPin = vm.pinRoot(r)
+                        defer { vm.unpinRoot(rPin) }
                         _ = try? vm.drainMicrotasks()
-                        return r
+                        _ = try? timers.fireDueTimers(on: vm, maxFires: 1024)
+                        return vm.getRoot(rPin)
                     }
                 }
             } else {
@@ -312,8 +324,11 @@ final class REPLSession {
                 if looksLikeESModule(path: resolvedPath, source: source) {
                     result = try vm.withBoundary {
                         let r = try moduleLoader.loadAndEvaluate(vm: vm, path: resolvedPath)
+                        let rPin = vm.pinRoot(r)
+                        defer { vm.unpinRoot(rPin) }
                         _ = try? vm.drainMicrotasks()
-                        return r
+                        _ = try? timers.fireDueTimers(on: vm, maxFires: 1024)
+                        return vm.getRoot(rPin)
                     }
                 } else {
                     let lang = parseLanguage(path: resolvedPath, override: nil)
@@ -374,9 +389,12 @@ final class REPLSession {
         } else {
             result = try vm.evaluate(source, moduleName: moduleName, language: language)
         }
+        let resPin = vm.pinRoot(result)
+        defer { vm.unpinRoot(resPin) }
         _ = try? vm.pollAtomicAsyncWaiters()
         _ = try? vm.drainMicrotasks()
-        return result
+        _ = try? timers.fireDueTimers(on: vm, maxFires: 1024)
+        return vm.getRoot(resPin)
     }
 
     private func executeTopLevelAwait(_ source: String, moduleName: String, language: SourceLanguage) throws -> JSValue {
@@ -410,11 +428,25 @@ final class REPLSession {
                     throw VMError.jsException(msg)
                 }
             }
-            if !vm.hasPendingAtomicAsyncWaiters || DispatchTime.now().uptimeNanoseconds >= deadline {
-                // Pending promise with no pending native async waiters: return the Promise object itself.
+            if (try? timers.fireNextDueTimer(on: vm)) == true {
+                continue
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if (!vm.hasPendingAtomicAsyncWaiters && !timers.hasPending) || now >= deadline {
+                // Pending promise with no pending timers or async waiters: return the Promise object itself.
                 return vm.getRoot(pPin)
             }
-            usleep(1000)
+            let maxSleepNs: UInt64 = 1_000_000 // 1 ms
+            let sleepNs: UInt64
+            if let nextDl = timers.nextDeadlineNanoseconds {
+                sleepNs = nextDl > now ? min(nextDl - now, maxSleepNs) : 0
+            } else {
+                sleepNs = maxSleepNs
+            }
+            if sleepNs > 0 {
+                var ts = timespec(tv_sec: 0, tv_nsec: Int(sleepNs))
+                _ = nanosleep(&ts, nil)
+            }
         }
     }
 

@@ -69,7 +69,7 @@ struct CLIOptions {
     var isStandalone = false
 }
 
-func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> JSVM {
+func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: JSVM, timers: JSTimerScheduler) {
     let vm = JSVM(
         nurseryBytes: max(1, options.nurseryMB) * 1024 * 1024,
         oldSemiSpaceBytes: max(2, options.oldMB) * 1024 * 1024
@@ -84,7 +84,7 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> JSVM 
     vm.onConsoleError = { line in
         writeStderr("\(line)\n")
     }
-    try vm.withBoundary {
+    let timers = try vm.withBoundary {
         let printFn = try vm.registerNativeFunction({ vm, _, args in
             let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
             print(line)
@@ -94,11 +94,12 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> JSVM 
         try vm.setGlobal("print", printFn)
 
         try installCLIHostGlobals(vm: vm, options: options, entryScriptName: entryScriptName)
+        return try vm.installTimers()
     }
     if let fuel = options.fuel {
         vm.setFuelBudget(fuel)
     }
-    return vm
+    return (vm, timers)
 }
 
 private func installCLIHostGlobals(vm: JSVM, options: CLIOptions, entryScriptName: String?) throws {
@@ -613,7 +614,12 @@ final class CLIModuleLoader {
     }
 }
 
-private func drainModulePromiseAndMicrotasks(vm: JSVM, result: JSValue) throws -> JSValue {
+private func drainModulePromiseAndMicrotasks(
+    vm: JSVM,
+    timers: JSTimerScheduler,
+    result: JSValue,
+    onIdle: (() -> Void)? = nil
+) throws -> JSValue {
     var rejectionMessage: String?
     let resPin = vm.pinRoot(result)
     defer { vm.unpinRoot(resPin) }
@@ -634,7 +640,7 @@ private func drainModulePromiseAndMicrotasks(vm: JSVM, result: JSValue) throws -
         }
         _ = try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(resPin), args: [.undefined, vm.getRoot(rejPin)])
     }
-    _ = try vm.drainMicrotasks()
+    try timers.drain(on: vm, onIdle: onIdle)
     if let rej = rejectionMessage {
         throw VMError.jsException(rej)
     }
@@ -651,7 +657,7 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
     options.isStandalone = true
 
     let entryPath = bundle.manifest.entryPath
-    let vm = try makeVM(options: options, entryScriptName: entryPath)
+    let (vm, timers) = try makeVM(options: options, entryScriptName: entryPath)
     let loader = CLIModuleLoader(options: options, embeddedBundle: bundle)
     vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
         let resolved = loader.resolvePath(referrer: referrer, specifier: specifier)
@@ -661,7 +667,7 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
     if bundle.isESModule {
         _ = try vm.withBoundary {
             let res = try loader.loadAndEvaluate(vm: vm, path: entryPath)
-            return try drainModulePromiseAndMicrotasks(vm: vm, result: res)
+            return try drainModulePromiseAndMicrotasks(vm: vm, timers: timers, result: res)
         }
         withExtendedLifetime(loader.keptAOTLibraries) {}
         return
@@ -679,8 +685,10 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
             let loaded = try vm.loadModule(bytecode, sourceURL: entryPath)
             try vm.registerAOTModule(lib.modulePointer, for: loaded)
             let res = try vm.run(loaded)
-            _ = try vm.drainMicrotasks()
-            return res
+            let resPin = vm.pinRoot(res)
+            defer { vm.unpinRoot(resPin) }
+            try timers.drain(on: vm)
+            return vm.getRoot(resPin)
         }
         withExtendedLifetime(lib) {}
     } else {
@@ -693,8 +701,10 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
         _ = try vm.withBoundary {
             let loaded = try vm.loadMappedModule(image, sourceURL: entryPath)
             let res = try vm.run(loaded)
-            _ = try vm.drainMicrotasks()
-            return res
+            let resPin = vm.pinRoot(res)
+            defer { vm.unpinRoot(resPin) }
+            try timers.drain(on: vm)
+            return vm.getRoot(resPin)
         }
         withExtendedLifetime(image) {}
     }
@@ -720,20 +730,25 @@ private func runSource(
     moduleName: String,
     language: SourceLanguage,
     options: CLIOptions,
-    vm: JSVM
+    vm: JSVM,
+    timers: JSTimerScheduler,
+    onIdle: (() -> Void)? = nil
 ) throws -> JSValue {
-    let result: JSValue
     if options.aot {
         let out = try vm.evaluateAOT(source, moduleName: moduleName, language: language)
-        result = out.result
-        withExtendedLifetime(out.library) {
-            _ = try? vm.drainMicrotasks()
+        let resPin = vm.pinRoot(out.result)
+        defer { vm.unpinRoot(resPin) }
+        try withExtendedLifetime(out.library) {
+            try timers.drain(on: vm, onIdle: onIdle)
         }
+        return vm.getRoot(resPin)
     } else {
-        result = try vm.evaluate(source, moduleName: moduleName, language: language)
-        _ = try vm.drainMicrotasks()
+        let res = try vm.evaluate(source, moduleName: moduleName, language: language)
+        let resPin = vm.pinRoot(res)
+        defer { vm.unpinRoot(resPin) }
+        try timers.drain(on: vm, onIdle: onIdle)
+        return vm.getRoot(resPin)
     }
-    return result
 }
 
 private func finishProfilingIfEnabled(vm: JSVM, options: CLIOptions) throws {
@@ -758,7 +773,7 @@ private func runFile(path: String, options: CLIOptions) throws {
     }
 
     let isBytecode = data.withUnsafeBytes { BytecodeModule.isSerialized($0) }
-    let vm = try makeVM(options: options, entryScriptName: path)
+    let (vm, timers) = try makeVM(options: options, entryScriptName: path)
     let absPath = URL(fileURLWithPath: path).standardizedFileURL.path
     let inspector: CDPInspectorServer?
     if let cfg = options.inspectConfig {
@@ -790,6 +805,7 @@ private func runFile(path: String, options: CLIOptions) throws {
         let resolved = loader.resolvePath(referrer: referrer, specifier: specifier)
         return try loader.loadAndEvaluate(vm: vm, path: resolved)
     }
+    let onIdle: (() -> Void)? = inspector.map { srv in { srv.drainPendingCommands(vm: vm) } }
     let result: JSValue
 
     if isBytecode {
@@ -800,8 +816,10 @@ private func runFile(path: String, options: CLIOptions) throws {
                 let loaded = try vm.loadModule(bytecode, sourceURL: path)
                 try vm.registerAOTModule(lib.modulePointer, for: loaded)
                 let res = try vm.run(loaded)
-                _ = try vm.drainMicrotasks()
-                return res
+                let resPin = vm.pinRoot(res)
+                defer { vm.unpinRoot(resPin) }
+                try timers.drain(on: vm, onIdle: onIdle)
+                return vm.getRoot(resPin)
             }
             withExtendedLifetime(lib) {}
         } else {
@@ -809,9 +827,12 @@ private func runFile(path: String, options: CLIOptions) throws {
             result = try vm.withBoundary {
                 let loaded = try vm.loadMappedModule(image, sourceURL: path)
                 let res = try vm.run(loaded)
-                _ = try vm.drainMicrotasks()
-                return res
+                let resPin = vm.pinRoot(res)
+                defer { vm.unpinRoot(resPin) }
+                try timers.drain(on: vm, onIdle: onIdle)
+                return vm.getRoot(resPin)
             }
+            withExtendedLifetime(image) {}
         }
     } else {
         guard let source = String(data: data, encoding: .utf8) else {
@@ -820,7 +841,7 @@ private func runFile(path: String, options: CLIOptions) throws {
         if options.forceModule || looksLikeESModule(path: path, source: source) {
             result = try vm.withBoundary {
                 let res = try loader.loadAndEvaluate(vm: vm, path: path)
-                return try drainModulePromiseAndMicrotasks(vm: vm, result: res)
+                return try drainModulePromiseAndMicrotasks(vm: vm, timers: timers, result: res, onIdle: onIdle)
             }
             withExtendedLifetime(loader.keptAOTLibraries) {}
         } else {
@@ -830,7 +851,9 @@ private func runFile(path: String, options: CLIOptions) throws {
                 moduleName: options.moduleName ?? path,
                 language: language,
                 options: options,
-                vm: vm
+                vm: vm,
+                timers: timers,
+                onIdle: onIdle
             )
         }
     }
@@ -844,7 +867,7 @@ private func runFile(path: String, options: CLIOptions) throws {
 }
 
 private func runEval(code: String, options: CLIOptions) throws {
-    let vm = try makeVM(options: options)
+    let (vm, timers) = try makeVM(options: options)
     let inspector: CDPInspectorServer?
     if let cfg = options.inspectConfig {
         let srv = CDPInspectorServer(
@@ -873,13 +896,16 @@ private func runEval(code: String, options: CLIOptions) throws {
         let resolved = loader.resolvePath(referrer: referrer, specifier: specifier)
         return try loader.loadAndEvaluate(vm: vm, path: resolved)
     }
+    let onIdle: (() -> Void)? = inspector.map { srv in { srv.drainPendingCommands(vm: vm) } }
     let language = options.languageOverride ?? .javaScript
     let result = try runSource(
         code,
         moduleName: options.moduleName ?? "<eval>",
         language: language,
         options: options,
-        vm: vm
+        vm: vm,
+        timers: timers,
+        onIdle: onIdle
     )
     if options.printResult {
         print(vm.toDisplayString(result))

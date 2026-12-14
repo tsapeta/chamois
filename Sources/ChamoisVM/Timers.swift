@@ -1,0 +1,320 @@
+import ChamoisCore
+import Dispatch
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+/// Opt-in host timer scheduler providing standard `setTimeout`, `clearTimeout`, `setInterval`,
+/// and `clearInterval` globals for a `JSVM`.
+///
+/// `JSVM` itself intentionally stays free of wall-clock timer I/O (matching V8, JSC, and Hermes
+/// so embedders such as React Native can provide their own timing module). CLI hosts, standalone
+/// binaries, and Swift apps opt in with `let timers = try vm.installTimers()` and drive pending
+/// work via `fireDueTimers(on:)` or `drain(on:)`.
+public final class JSTimerScheduler {
+    private struct Entry {
+        let id: Int
+        var deadlineNs: UInt64
+        let intervalNs: UInt64
+        let repeating: Bool
+        let fnRoot: HostRoot
+        let argRoots: [HostRoot]
+    }
+
+    private static let maxDelayMs: Double = 2_147_483_647.0
+
+    private weak var vm: JSVM?
+    private var nextId: Int = 1
+    private var entries: [Entry] = []
+
+    public init() {}
+
+    deinit {
+        if let vm {
+            clearAll(on: vm)
+        }
+    }
+
+    /// True while at least one timeout or interval is scheduled.
+    public var hasPending: Bool { !entries.isEmpty }
+
+    /// Number of currently scheduled timers.
+    public var pendingCount: Int { entries.count }
+
+    /// Earliest scheduled monotonic uptime deadline (nanoseconds), or `nil` when idle.
+    public var nextDeadlineNanoseconds: UInt64? {
+        var earliest: UInt64?
+        for e in entries {
+            if let cur = earliest {
+                if e.deadlineNs < cur { earliest = e.deadlineNs }
+            } else {
+                earliest = e.deadlineNs
+            }
+        }
+        return earliest
+    }
+
+    /// Installs `setTimeout`, `clearTimeout`, `setInterval`, and `clearInterval` on `vm.globalObject`.
+    public func install(on vm: JSVM) throws {
+        self.vm = vm
+
+        let setTimeoutFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
+            guard let self else { return .number(0) }
+            return try self.schedule(on: vm, args: args, repeating: false)
+        }, name: "setTimeout", length: 1)
+        let stPin = vm.pinRoot(setTimeoutFn)
+        defer { vm.unpinRoot(stPin) }
+        try vm.defineBuiltin(.object(vm.globalObject), name: "setTimeout", value: vm.getRoot(stPin), attrs: .builtinMethod)
+
+        let clearTimeoutFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
+            guard let self else { return .undefined }
+            try self.cancel(on: vm, args: args)
+            return .undefined
+        }, name: "clearTimeout", length: 0)
+        let ctPin = vm.pinRoot(clearTimeoutFn)
+        defer { vm.unpinRoot(ctPin) }
+        try vm.defineBuiltin(.object(vm.globalObject), name: "clearTimeout", value: vm.getRoot(ctPin), attrs: .builtinMethod)
+
+        let setIntervalFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
+            guard let self else { return .number(0) }
+            return try self.schedule(on: vm, args: args, repeating: true)
+        }, name: "setInterval", length: 1)
+        let siPin = vm.pinRoot(setIntervalFn)
+        defer { vm.unpinRoot(siPin) }
+        try vm.defineBuiltin(.object(vm.globalObject), name: "setInterval", value: vm.getRoot(siPin), attrs: .builtinMethod)
+
+        let clearIntervalFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
+            guard let self else { return .undefined }
+            try self.cancel(on: vm, args: args)
+            return .undefined
+        }, name: "clearInterval", length: 0)
+        let ciPin = vm.pinRoot(clearIntervalFn)
+        defer { vm.unpinRoot(ciPin) }
+        try vm.defineBuiltin(.object(vm.globalObject), name: "clearInterval", value: vm.getRoot(ciPin), attrs: .builtinMethod)
+    }
+
+    private static func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? UInt64.max : sum
+    }
+
+    private func schedule(on vm: JSVM, args: UnsafeBufferPointer<JSValue>, repeating: Bool) throws -> JSValue {
+        guard let cb = args.first, vm.isCallable(cb) else {
+            throw VMError.jsException("TypeError: Timer callback must be a function")
+        }
+        let hasDelay = args.count > 1
+        let delayArg: JSValue = hasDelay ? args[1] : .undefined
+        // Root callback and extra arguments across ToNumber(delay), which may invoke user valueOf/GC.
+        let mark = vm.pushTempRoot(cb)
+        var extraTempIndices: [Int] = []
+        if args.count > 2 {
+            extraTempIndices.reserveCapacity(args.count - 2)
+            for i in 2..<args.count {
+                extraTempIndices.append(vm.pushTempRoot(args[i]))
+            }
+        }
+        defer { vm.popTempRoots(to: mark) }
+
+        let rawDelay: Double = hasDelay ? try vm.toNumberThrowing(delayArg) : 0.0
+        let clampedMs: Double
+        if !rawDelay.isFinite || rawDelay <= 0.0 || rawDelay > Self.maxDelayMs {
+            clampedMs = 0.0
+        } else {
+            clampedMs = rawDelay
+        }
+        let delayNs = UInt64((clampedMs * 1_000_000.0).rounded(.up))
+        let now = DispatchTime.now().uptimeNanoseconds
+        let deadlineNs = Self.saturatingAdd(now, delayNs)
+
+        let id = nextId
+        nextId += 1
+
+        let fnRoot = vm.pinRoot(vm.tempRoot(at: mark))
+        var argRoots: [HostRoot] = []
+        if !extraTempIndices.isEmpty {
+            argRoots.reserveCapacity(extraTempIndices.count)
+            for idx in extraTempIndices {
+                argRoots.append(vm.pinRoot(vm.tempRoot(at: idx)))
+            }
+        }
+
+        entries.append(Entry(
+            id: id,
+            deadlineNs: deadlineNs,
+            intervalNs: delayNs,
+            repeating: repeating,
+            fnRoot: fnRoot,
+            argRoots: argRoots
+        ))
+        return .number(Double(id))
+    }
+
+    private func cancel(on vm: JSVM, args: UnsafeBufferPointer<JSValue>) throws {
+        guard let first = args.first, !first.isUndefined && !first.isNull else { return }
+        let n = try vm.toNumberThrowing(first)
+        guard n.isFinite, n >= 1.0, n < Double(nextId) else { return }
+        let id = Int(trunc(n))
+        guard id > 0, let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+        let removed = entries.remove(at: idx)
+        vm.unpinRoot(removed.fnRoot)
+        for r in removed.argRoots {
+            vm.unpinRoot(r)
+        }
+    }
+
+    /// Cancels all pending timers and releases their pinned `HostRoot`s.
+    public func clearAll(on vm: JSVM? = nil) {
+        let targetVm = vm ?? self.vm
+        let old = entries
+        entries.removeAll(keepingCapacity: false)
+        if let targetVm {
+            for e in old {
+                targetVm.unpinRoot(e.fnRoot)
+                for r in e.argRoots {
+                    targetVm.unpinRoot(r)
+                }
+            }
+        }
+    }
+
+    /// Fires the single earliest due timer (breaking deadline ties by creation order) and returns
+    /// `true` if a timer fired. Does not drain microtasks; callers driving an event loop should
+    /// drain microtasks after each fired timer.
+    @discardableResult
+    public func fireNextDueTimer(
+        on vm: JSVM,
+        now: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) throws -> Bool {
+        var bestIndex = -1
+        for i in entries.indices {
+            let e = entries[i]
+            if e.deadlineNs <= now {
+                if bestIndex == -1
+                    || e.deadlineNs < entries[bestIndex].deadlineNs
+                    || (e.deadlineNs == entries[bestIndex].deadlineNs && e.id < entries[bestIndex].id)
+                {
+                    bestIndex = i
+                }
+            }
+        }
+        guard bestIndex >= 0 else { return false }
+
+        let entry = entries[bestIndex]
+        let mark = vm.pushTempRoot(vm.getRoot(entry.fnRoot))
+        var argTempIndices: [Int] = []
+        if !entry.argRoots.isEmpty {
+            argTempIndices.reserveCapacity(entry.argRoots.count)
+            for r in entry.argRoots {
+                argTempIndices.append(vm.pushTempRoot(vm.getRoot(r)))
+            }
+        }
+        defer { vm.popTempRoots(to: mark) }
+
+        if entry.repeating {
+            let nextDl = Self.saturatingAdd(entry.deadlineNs, entry.intervalNs)
+            entries[bestIndex].deadlineNs = nextDl > now ? nextDl : Self.saturatingAdd(now, entry.intervalNs)
+        } else {
+            entries.remove(at: bestIndex)
+            vm.unpinRoot(entry.fnRoot)
+            for r in entry.argRoots {
+                vm.unpinRoot(r)
+            }
+        }
+
+        var callArgs: [JSValue] = []
+        if !argTempIndices.isEmpty {
+            callArgs.reserveCapacity(argTempIndices.count)
+            for idx in argTempIndices {
+                callArgs.append(vm.tempRoot(at: idx))
+            }
+        }
+        _ = try vm.call(vm.tempRoot(at: mark), thisVal: .object(vm.globalObject), args: callArgs)
+        return true
+    }
+
+    /// Fires up to `maxFires` currently due timers, draining microtasks and async waiters after each.
+    @discardableResult
+    public func fireDueTimers(on vm: JSVM, maxFires: Int = .max) throws -> Int {
+        var fired = 0
+        while fired < maxFires {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard try fireNextDueTimer(on: vm, now: now) else { break }
+            fired += 1
+            _ = try vm.pollAtomicAsyncWaiters()
+            _ = try vm.drainMicrotasks()
+        }
+        return fired
+    }
+
+    /// Runs the full timer + microtask + `Atomics.waitAsync` event loop until no pending timers,
+    /// microtasks, or async waiters remain (or `shouldStop()` returns `true`).
+    public func drain(
+        on vm: JSVM,
+        onIdle: (() -> Void)? = nil,
+        shouldStop: (() -> Bool)? = nil
+    ) throws {
+        while true {
+            _ = try vm.pollAtomicAsyncWaiters()
+            _ = try vm.drainMicrotasks()
+
+            if shouldStop?() == true { return }
+
+            let now = DispatchTime.now().uptimeNanoseconds
+            if try fireNextDueTimer(on: vm, now: now) {
+                continue
+            }
+
+            if vm.hasPendingMicrotasks {
+                continue
+            }
+
+            let nextDl = nextDeadlineNanoseconds
+            let hasAsyncWaiters = vm.hasPendingAtomicAsyncWaiters
+            if nextDl == nil && !hasAsyncWaiters {
+                return
+            }
+
+            onIdle?()
+
+            let maxSliceNs: UInt64
+            if hasAsyncWaiters {
+                maxSliceNs = 1_000_000 // 1 ms poll for cross-thread Atomics.waitAsync
+            } else if onIdle != nil {
+                maxSliceNs = 10_000_000 // 10 ms slice while inspector/idle hook is active
+            } else {
+                maxSliceNs = 100_000_000 // 100 ms max slice for responsive signal handling
+            }
+
+            let curNow = DispatchTime.now().uptimeNanoseconds
+            let sleepNs: UInt64
+            if let dl = nextDl {
+                sleepNs = dl > curNow ? min(dl - curNow, maxSliceNs) : 0
+            } else {
+                sleepNs = maxSliceNs
+            }
+            Self.sleepNanoseconds(sleepNs)
+        }
+    }
+
+    private static func sleepNanoseconds(_ ns: UInt64) {
+        guard ns > 0 else { return }
+        var ts = timespec(
+            tv_sec: Int(ns / 1_000_000_000),
+            tv_nsec: Int(ns % 1_000_000_000)
+        )
+        _ = nanosleep(&ts, nil)
+    }
+}
+
+extension JSVM {
+    /// Installs `setTimeout`, `clearTimeout`, `setInterval`, and `clearInterval` on `globalThis`
+    /// and returns the `JSTimerScheduler` driving them.
+    @discardableResult
+    public func installTimers() throws -> JSTimerScheduler {
+        let scheduler = JSTimerScheduler()
+        try scheduler.install(on: self)
+        return scheduler
+    }
+}

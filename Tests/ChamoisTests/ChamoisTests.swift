@@ -14436,4 +14436,156 @@ struct ChamoisTests {
         _ = stressLib
         #expect(stressVm.readString(stressVal) == expected)
     }
+
+    @Test("JSTimerScheduler and chamois CLI timers (setTimeout, clearTimeout, setInterval, clearInterval, args, microtask order, top-level await) pass interpreter, AOT UBSan, and GC stress")
+    func testTimersSchedulerAndCLI() throws {
+        let script = #"""
+            const log = [];
+
+            // Invalid callback throws TypeError
+            let badCbThrew = false;
+            try { setTimeout("not-a-fn", 0); } catch (e) { badCbThrew = e instanceof TypeError; }
+            if (!badCbThrew) throw new Error("expected TypeError for non-callable callback");
+
+            // Non-numeric / null / undefined / out-of-range cancel ids are safe no-ops
+            clearTimeout();
+            clearTimeout(undefined);
+            clearTimeout(null);
+            clearTimeout("abc");
+            clearTimeout(1e30);
+            clearTimeout(Infinity);
+            clearTimeout(NaN);
+            clearInterval(-1);
+
+            // Microtask draining between equal-deadline timers + extra args + valueOf delay coercion
+            let cancelSiblingId = 0;
+            const t1 = setTimeout((a, b) => {
+                log.push("t1:" + a + ":" + b);
+                clearTimeout(cancelSiblingId);
+                Promise.resolve().then(() => log.push("m1"));
+            }, { valueOf() { const tmp = { pad: "gc" }; return tmp.pad ? 0 : 1; } }, "hi", 42);
+            cancelSiblingId = setTimeout(() => {
+                log.push("should-not-run");
+            }, 0);
+            const t3 = setTimeout((x) => {
+                log.push("t3:" + x);
+                Promise.resolve().then(() => log.push("m3"));
+            }, 0, "ok");
+
+            // Cross-clear: clearTimeout cancels an interval, clearInterval cancels a timeout
+            const crossInt = setInterval(() => log.push("bad-int"), 0);
+            clearTimeout(crossInt);
+            const crossTo = setTimeout(() => log.push("bad-to"), 0);
+            clearInterval(crossTo);
+
+            // setInterval fires 3 times with args and self-cancels, then resolves a gate for async/await
+            let ticks = 0;
+            let resolveGate;
+            const gate = new Promise((r) => { resolveGate = r; });
+            const iv = setInterval((tag) => {
+                ticks += 1;
+                log.push(tag + ticks);
+                if (ticks === 3) {
+                    clearInterval(iv);
+                    resolveGate();
+                }
+            }, 2, "iv");
+
+            // async/await over setTimeout (starts after interval finishes, so order is 100% deterministic)
+            (async () => {
+                await gate;
+                await new Promise((resolve) => setTimeout(resolve, 5));
+                log.push("awaited:" + typeof t1 + ":" + (t3 > t1));
+            })();
+
+            globalThis.__timerLog = log;
+            """#
+
+        let expected = "t1:hi:42|m1|t3:ok|m3|iv1|iv2|iv3|awaited:number:true"
+
+        // 1. Interpreter
+        do {
+            let vm = JSVM()
+            let timers = try vm.installTimers()
+            _ = try vm.evaluate(script, moduleName: "timers_interp")
+            try timers.drain(on: vm)
+            #expect(!timers.hasPending)
+            let joined = try vm.evaluate("__timerLog.join('|')")
+            #expect(vm.readString(joined) == expected)
+        }
+
+        // 2. Full C11 AOT (UBSan) + gcStress = true
+        do {
+            let vm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+            vm.heap.gcStress = true
+            let timers = try vm.installTimers()
+            let (_, lib) = try vm.evaluateAOT(script, moduleName: "timers_aot_ubsan", ubsan: true)
+            try withExtendedLifetime(lib) {
+                try timers.drain(on: vm)
+            }
+            #expect(!timers.hasPending)
+            #expect(vm.heap.minorGCs > 10)
+            let joined = try vm.evaluate("__timerLog.join('|')")
+            #expect(vm.readString(joined) == expected)
+        }
+
+        // 3. End-to-end chamois CLI (`-e` and top-level `await` ESM file)
+        if let chamoisBin = Self.builtChamoisCLIURL() {
+            func runCLI(_ args: [String]) throws -> (Int32, String) {
+                let proc = Process()
+                proc.executableURL = chamoisBin
+                proc.arguments = args
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+                try proc.run()
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                let stdout = String(data: outData, encoding: .utf8) ?? ""
+                let stderr = String(data: errData, encoding: .utf8) ?? ""
+                if proc.terminationStatus != 0 {
+                    Issue.record("chamois CLI failed (\(proc.terminationStatus)): \(stderr)")
+                }
+                return (proc.terminationStatus, stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+
+            let (st1, out1) = try runCLI([
+                "-e",
+                """
+                const out = [];
+                let n = 0;
+                setTimeout((v) => out.push("t" + v), 0, 9);
+                const id = setInterval(() => {
+                    out.push("i" + (++n));
+                    if (n === 2) { clearInterval(id); console.log(out.join(",")); }
+                }, 2);
+                """
+            ])
+            #expect(st1 == 0)
+            #expect(out1 == "t9,i1,i2")
+
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("chamois-timers-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+            let esmURL = tmp.appendingPathComponent("tla.mjs")
+            try """
+            await new Promise((r) => setTimeout(r, 5));
+            console.log("tla-done");
+            """.write(to: esmURL, atomically: true, encoding: .utf8)
+
+            let (st2, out2) = try runCLI([esmURL.path])
+            #expect(st2 == 0)
+            #expect(out2 == "tla-done")
+
+            let (st3, out3) = try runCLI([
+                "--aot", "-e",
+                "setTimeout((a, b) => console.log('aot:' + (a + b)), 3, 20, 22);"
+            ])
+            #expect(st3 == 0)
+            #expect(out3 == "aot:42")
+        }
+    }
 }
