@@ -153,7 +153,7 @@ public final class JSTimerScheduler {
         guard let first = args.first, !first.isUndefined && !first.isNull else { return }
         let n = try vm.toNumberThrowing(first)
         guard n.isFinite, n >= 1.0, n < Double(nextId) else { return }
-        let id = Int(trunc(n))
+        let id = Int(n.rounded(.towardZero))
         guard id > 0, let idx = entries.firstIndex(where: { $0.id == id }) else { return }
         let removed = entries.remove(at: idx)
         vm.unpinRoot(removed.fnRoot)
