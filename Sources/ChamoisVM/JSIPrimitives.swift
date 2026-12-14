@@ -184,7 +184,7 @@ extension JSVM {
     func noteSymbolFor(key: JSValue, symbol: JSValue) {
         guard key.isString else { return }
         var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
-        guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, 0) != 0 else { return }
+        guard ch_byval_pack_key16(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, 0) != 0 else { return }
         withUnsafeMutablePointer(to: &statePtr.pointee.symForCache) { tuplePtr in
             tuplePtr.withMemoryRebound(to: ChSymForEntry.self, capacity: Int(CH_SYMFOR_CACHE_SIZE)) { buf in
                 buf[Int(cIdx & (CH_SYMFOR_CACHE_SIZE - 1))] = ChSymForEntry(keyLo: lo, keyHi: hi, keyLen: len, pad: 0, sym: symbol.raw)

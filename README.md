@@ -22,12 +22,12 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built for Swift 6 
 
 ## Why Chamois?
 
-- **#1 JIT-less VM on V8 Benchmark Suite v7 & 7/10 wins on Meta's Hermes Showcase:** Scores **15,843** in C11 AOT (+64.9% over Ibex AOT, +93.0% over Static Hermes, 2.48x Hermes, sweeping all 8/8 suites against every JIT-less engine) and **8,417** in the pure bytecode interpreter (1.03x Static Hermes `-O`, 1.12x Ibex Interpreter, 1.32x Hermes, 1.35x V8 JIT-less) on Apple M5 Pro. Beats Static Hermes `-O` on **7 of 10** Meta Hermes showcase workloads (including `many-subclasses`, `raytracer`, `widgets-classes`, `richards`, `map-objects`, `map-strings`, and `string-switch`), Hermes on **8 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads and 6 realistic application benchmarks with no JIT entitlements required on iOS.
+- **#1 JIT-less VM on V8 Benchmark Suite v7 & 9/10 wins on Meta's Hermes Showcase:** Scores **15,843** in C11 AOT (+64.9% over Ibex AOT, +93.0% over Static Hermes, 2.48x Hermes, sweeping all 8/8 suites against every JIT-less engine) and **8,417** in the pure bytecode interpreter (1.03x Static Hermes `-O`, 1.12x Ibex Interpreter, 1.32x Hermes, 1.35x V8 JIT-less) on Apple M5 Pro. Beats Static Hermes `-O` on **9 of 10** Meta Hermes showcase workloads (`nbody`, `raytracer`, `widgets-classes`, `MiniReact`, `richards`, `many-subclasses`, `map-objects`, `map-strings`, and `string-switch`), Hermes on **9 of 10**, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads and 6 realistic application benchmarks with no JIT entitlements required on iOS.
 - **Direct TypeScript + type-guided AOT:** Parses and executes TypeScript directly (type annotations, interfaces, type aliases, enums, namespaces, parameter properties, `as`, `satisfies`), and uses `: number` and `TypedArray` annotations in C11 AOT to emit unboxed `double`/`int32_t` helpers and hoisted SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT).
-- **Standalone native executables (~5.5 MiB):** `chamois build app.ts -o myapp [--aot]` bundles single JS/TS files, precompiled `.chbc`, or multi-file ES module graphs (with optional precompiled C11 AOT `.dylib` payloads) into a stripped, ad-hoc signed arm64 Mach-O executable with zero external runtime dependencies.
+- **Standalone executables & iOS static AOT:** `chamois build app.ts -o myapp [--aot --pgo app.cpuprofile --aot-size]` bundles single JS/TS files, precompiled `.chbc`, or multi-file ES module graphs into a stripped, ad-hoc signed ~5.5 MiB arm64 Mach-O executable. For App Store iOS/macOS apps, `chamois compile-aot app.ts -o libapp_aot.a --target ios-arm64 --pgo app.cpuprofile --aot-size --emit-chbc` emits statically linked `.a` archives that auto-register and attach on `loadModule` / `loadMappedModule` with zero `dlopen`.
 - **Zero-bloat `Intl` backed by Apple `Foundation`:** Implements ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`, `getCanonicalLocales`, `supportedValuesOf`) and `toLocale*`/`localeCompare` prototype hooks using 100% public App Store-safe `Foundation` APIs with zero bundled ICU tables (**941 / 1,221** Test262 `intl402` passing, **81.2%** excluding `Temporal`).
 - **CPU Profiler + Chrome DevTools (CDP) Inspector:** Zero-overhead-when-disabled C/Swift profiling (`--profile`, `--profile-out app.cpuprofile`) that exports standard V8 `.cpuprofile` flamegraphs and PGO selective AOT masks (`buildPGOCompileMask`), plus a zero-dependency WebSocket CDP server (`--inspect`, `--inspect-brk`) supporting `Runtime`, `Debugger`, `Profiler`, and `HeapProfiler`.
-- **Zero-copy Swift 6 <-> JS seam:** Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, and raw binary buffers (`JSReadView` / `DetachedBufferScope` using Swift 6 `~Copyable` lifetime enforcement) with no JSON serialization. Direct `@convention(c)` Swift property reads run in 9 ns (4 ns writes), and passing a 1 MiB Swift buffer into AOT JS takes 9,190 ns.
+- **Zero-copy Swift 6 <-> JS seam & `async`/`await` bridge:** Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView` / `DetachedBufferScope` using Swift 6 `~Copyable` lifetime enforcement), Swift `async`/`await` <-> JS `Promise` bridging (`JSEventLoop`, `asyncFunction`, `asyncMethod`, `LockedJSVM.awaitPromise`), and opt-in Web/WinterCG globals (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto`, `structuredClone`, `atob`/`btoa`) with no JSON serialization. Direct `@convention(c)` Swift property reads run in 9 ns (4 ns writes), and passing a 1 MiB Swift buffer into AOT JS takes 9,190 ns.
 - **Real React Native & Expo JSI integration:** Enable `ChamoisJSI` (`CHAMOIS_ENABLE_JSI=1`) for a C++ `facebook::jsi::Runtime` adapter with zero-copy `mmap` `.chbc` v2 bytecode loading and a 128-test JSI compliance suite. Across the 176-benchmark `expo-modules-jsi` Release Mac Catalyst suite, Chamois averages **1.22x faster than Hermes** (118 wins, 15 ties, 43 losses). On a physical iPhone 16 Pro running the Release `BareExpo` app, Chamois uses **14.6% less memory at first content** (`34,146,096 B` vs `39,995,184 B`) and **5.8% less settled memory** (`89,933,784 B` vs `95,422,400 B`) than Hermes, with a `139,000,000 ns` median cold startup (`135,800,000 ns` for Hermes).
 - **99.4% Test262 conformance:** **42,843 / 43,103** passing across 91 `built-ins/*` and `language/*` suites (85 suites at 100.0%, including 61 of 63 `built-ins/*` suites at 100.0%, zero skips, runs in 10.4 s), backed by a native C RegExp engine and covering ES2025/ES2026 features including `Iterator` helpers, `Uint8Array` Base64/Hex, `Float16`, `DisposableStack`, `ShadowRealm`, `WeakRef`/`FinalizationRegistry`, `Proxy`, `BigInt`, multi-threaded `SharedArrayBuffer`/`Atomics`, and ES modules.
 - **Predictable, embeddable runtime:** Zero mutable global state for lock-free multi-VM parallelism, opt-in re-entrant `os_unfair_lock` synchronization (`LockedJSVM`), deterministic instruction fuel budgets, cross-VM value validation, zero-copy `ArrayBuffer` transfer and `SharedArrayBuffer` sharing, and Clang UBSan + `gcStress` test coverage.
@@ -212,20 +212,20 @@ Standard 8-suite `v8-v7` composite score across JIT-less engines on Apple M5 Pro
 
 ### Meta Hermes Showcase Suite (10 Workloads, JIT-less VMs)
 
-Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (median of 3 runs in `ms`, lower is faster). Chamois AOT beats Static Hermes (`-O`) on **7 of 10**, Hermes on **8 of 10**, V8 (`--jitless`) on **9 of 10**, and JSC (`--useJIT=false`) on **9 of 10**:
+Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (median of 3 runs in `ms`, lower is faster). Chamois AOT beats Static Hermes (`-O`) on **9 of 10**, Hermes on **9 of 10**, V8 (`--jitless`) on **9 of 10**, and sweeps JSC (`--useJIT=false`) **10 of 10**:
 
 | Benchmark | Chamois AOT | Chamois Interp | Static Hermes (`-O`) | Hermes | V8 (`--jitless`) | JSC (`--useJIT=false`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nbody` | 180 ms | 288 ms | **155 ms** | 220 ms | 609 ms | 491 ms |
+| `nbody` | **60 ms** | 288 ms | 155 ms | 220 ms | 609 ms | 491 ms |
 | `raytracer` | **245 ms** | 402 ms | 356 ms | 473 ms | 636 ms | 589 ms |
-| `widgets` | 524 ms | 619 ms | 459 ms | 523 ms | **445 ms** | 835 ms |
+| `widgets` | 489 ms | 599 ms | 459 ms | 523 ms | **445 ms** | 835 ms |
 | `widgets-classes` | **400 ms** | 484 ms | 451 ms | 490 ms | 450 ms | 843 ms |
-| `MiniReact` | 1,151 ms | 1,341 ms | **906 ms** | 1,184 ms | 1,620 ms | 1,990 ms |
-| `richards` | **202 ms** | 347 ms | 214 ms | 376 ms | 467 ms | 395 ms |
+| `MiniReact` | **848 ms** | 1,203 ms | 906 ms | 1,184 ms | 1,620 ms | 1,990 ms |
+| `richards` | **195 ms** | 320 ms | 214 ms | 376 ms | 467 ms | 395 ms |
 | `many-subclasses` | **3,093 ms** | 9,084 ms | 4,803 ms | 7,480 ms | 8,319 ms | 14,594 ms |
 | `map-objects` | **216 ms** | 380 ms | 276 ms | 277 ms | 529 ms | 335 ms |
-| `map-strings` | **271 ms** | 410 ms | 366 ms | 373 ms | 514 ms | 385 ms |
-| `string-switch` | 950 ms | 1,589 ms | 1,390 ms | **204 ms** | 1,460 ms | 612 ms |
+| `map-strings` | **271 ms** | 389 ms | 366 ms | 373 ms | 514 ms | 385 ms |
+| `string-switch` | 377 ms | 1,589 ms | 1,390 ms | **204 ms** | 1,460 ms | 612 ms |
 
 ### TypeScript Level 2 Type-Guided AOT (`chamois-bench --ts-aot`)
 

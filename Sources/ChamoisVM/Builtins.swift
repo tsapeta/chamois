@@ -3446,6 +3446,7 @@ extension JSVM {
             if vm.isBigIntValue(prim) { return prim }
             return .number(try vm.toNumberThrowing(prim))
         })
+        setNativeFastKind(getGlobal("__ch_to_numeric"), CH_NATIVE_FAST_TO_NUMERIC)
         try setGlobal("__ch_assert_global", try registerNativeFunction { vm, _, args in
             guard let first = args.first, let name = vm.readString(first) else { return .undefined }
             let atom = vm.internAtom(name)
@@ -4190,6 +4191,24 @@ extension JSVM {
                             kept.append(e)
                         }
                         if fastOk {
+                            let srcShapeId = srcHdr.extra
+                            var cacheLo: UInt64 = 0, cacheHi: UInt64 = 0
+                            var cacheKeyLen: UInt16 = 0
+                            var canCacheRest = false
+                            if kept.count <= Int(CH_OBJ_REST_MAX_COPY), kept.allSatisfy({ $0.slot < srcHdr.aux }) {
+                                if exclAtoms.isEmpty {
+                                    cacheKeyLen = 0xFFFF
+                                    canCacheRest = true
+                                } else if exclAtoms.count == 1, args.count > 1 {
+                                    let k0 = vm.getIndexedElement(args[1], index: 0)
+                                    var klen: UInt32 = 0, dummyIdx: UInt32 = 0
+                                    if k0.isString,
+                                       ch_byval_pack_key16(vm.statePtr.pointee.cageBase, k0.raw, &cacheLo, &cacheHi, &klen, &dummyIdx, 0) != 0 {
+                                        cacheKeyLen = UInt16(klen)
+                                        canCacheRest = true
+                                    }
+                                }
+                            }
                             let mark = vm.pushTempRoot(src)
                             let outCap: UInt16 = kept.count <= 4 ? 4 : UInt16(min((kept.count + 3) & ~3, 32))
                             let outPtr = try vm.allocObjectCell(inlineCap: outCap, proto: vm.objectProto)
@@ -4216,7 +4235,30 @@ extension JSVM {
                                 let val = vm.heap.unpackSmallValue(SmallValue(raw: sv))
                                 try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: e.atomId, value: val, attrs: .defaultData)
                             }
-                            return vm.tempRoot(at: outIdx)
+                            let outVal = vm.tempRoot(at: outIdx)
+                            if canCacheRest, let finalOutPtr = outVal.asPtr, !finalOutPtr.isNull {
+                                let outHdr = vm.heap.rawPtr(finalOutPtr).load(as: ChCellHeader.self)
+                                if UInt32(outHdr.kind) == CH_CELL_OBJECT && Int(outHdr.aux) >= kept.count {
+                                    var entry = ChObjRestEntry()
+                                    entry.keyLo = cacheLo
+                                    entry.keyHi = cacheHi
+                                    entry.srcShapeId = srcShapeId
+                                    entry.dstShapeId = outHdr.extra
+                                    entry.epoch = vm.statePtr.pointee.picEpoch
+                                    entry.keyLen = cacheKeyLen
+                                    entry.dstInlineCap = outHdr.aux
+                                    entry.numCopy = UInt8(kept.count)
+                                    entry.valid = 1
+                                    withUnsafeMutableBytes(of: &entry.srcSlots) { rawSlots in
+                                        for (i, e) in kept.enumerated() {
+                                            rawSlots[i] = UInt8(e.slot)
+                                        }
+                                    }
+                                    let idx = Int(ch_obj_rest_hash(srcShapeId, cacheLo, cacheHi, cacheKeyLen))
+                                    vm.objRestCacheBuf[idx] = entry
+                                }
+                            }
+                            return outVal
                         }
                     }
                 }
@@ -4262,6 +4304,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         })
+        setNativeFastKind(getGlobal("__ch_obj_rest"), CH_NATIVE_FAST_OBJ_REST)
         try setGlobal("__ch_def_field", try registerNativeFunction { vm, _, args in
             guard args.count >= 3 else { return .undefined }
             let mark = vm.pushTempRoot(args[0])
@@ -4697,6 +4740,32 @@ extension JSVM {
             return try vm.constructValue(vm.tempRoot(at: mark), args: UnsafeBufferPointer(rebasing: args[2...]), newTarget: vm.tempRoot(at: ntIdx))
         })
         setNativeFastKind(getGlobal("__ch_construct_args"), CH_NATIVE_FAST_CONSTRUCT_ARGS)
+        // Default derived class constructor (`class Sub extends Base {}`): forwards the current
+        // frame's incoming arguments directly to Construct(target, argumentsList, newTarget) without
+        // allocating an `arguments` object or invoking @@iterator.
+        try setGlobal("__ch_construct_forward", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else { return .undefined }
+            let mark = vm.tempRoots.count
+            let targetIdx = vm.pushTempRoot(args[0])
+            let ntIdx = vm.pushTempRoot(args[1])
+            var argCount = 0
+            if let curFp = vm.statePtr.pointee.fp, let argPtr = curFp.pointee.argPtr {
+                argCount = Int(curFp.pointee.argc)
+                for i in 0..<argCount {
+                    _ = vm.pushTempRoot(JSValue(raw: argPtr[i]))
+                }
+            }
+            defer { vm.popTempRoots(to: mark) }
+            var fwdArgs: [JSValue] = []
+            fwdArgs.reserveCapacity(argCount)
+            for i in 0..<argCount {
+                fwdArgs.append(vm.tempRoot(at: ntIdx + 1 + i))
+            }
+            return try fwdArgs.withUnsafeBufferPointer { buf in
+                try vm.constructValue(vm.tempRoot(at: targetIdx), args: buf, newTarget: vm.tempRoot(at: ntIdx))
+            }
+        })
+        setNativeFastKind(getGlobal("__ch_construct_forward"), CH_NATIVE_FAST_CONSTRUCT_FORWARD)
 
         // 13. Symbol, BigInt, Promise & Microtasks (JSIPrimitives.swift)
         try installSymbolBuiltin()

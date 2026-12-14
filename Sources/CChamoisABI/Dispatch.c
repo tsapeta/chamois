@@ -1107,10 +1107,10 @@ static int ch_interp_define_data_property(ChVmState *vm, const uint64_t *args, u
     if ((attrs & CH_PROP_WRITABLE) == 0 && (hdr.flags & CH_FLAG_OLD_GEN) != 0) return 0;
     uint32_t targetSlot = 0;
     uint32_t targetShape = 0;
-    uint64_t lo, hi;
+    uint64_t lo, hi, hi2, hi3;
     uint32_t len, cIdx;
-    if (ch_byval_pack_key(cage, args[1], &lo, &hi, &len, &cIdx, hdr.extra)) {
-        const ChByValEntry *e = ch_byval_find(vm->byValDefine, cIdx, hdr.extra, lo, hi, len, vm->picEpoch);
+    if (ch_byval_pack_key(cage, args[1], &lo, &hi, &hi2, &hi3, &len, &cIdx, hdr.extra)) {
+        const ChByValEntry *e = ch_byval_find(vm->byValDefine, cIdx, hdr.extra, lo, hi, hi2, hi3, len, vm->picEpoch);
         if (e == NULL || (e->kindEpoch & 0xffu) != CH_PIC_ADD_INLINE || e->slot >= hdr.aux || e->pad != attrs) {
             return 0;
         }
@@ -1482,7 +1482,7 @@ static ChCollTable *ch_interp_coll_table(const ChVmState *vm, uint64_t recv, uin
  * immediates hash their bits (every NaN as the canonical NaN), strings their bytes (fnv1a32), and
  * objects, functions, and symbols their address (*byAddress = 1). Returns 0 for BigInts and for
  * strings that C cannot read. */
-static int ch_interp_coll_key(const uint8_t *cage, uint64_t raw, uint64_t *key, uint32_t *hash, int *byAddress) {
+static int ch_interp_coll_key(uint8_t *cage, uint64_t raw, uint64_t *key, uint32_t *hash, int *byAddress) {
     *key = raw;
     *byAddress = 0;
     if (ch_is_number(raw)) {
@@ -1496,15 +1496,17 @@ static int ch_interp_coll_key(const uint8_t *cage, uint64_t raw, uint64_t *key, 
         return 1;
     }
     if (ch_is_string(raw)) {
-        const uint8_t *bytes;
-        uint32_t len;
-        uint8_t flags;
-        if (!ch_interp_str_bytes(cage, raw, &bytes, &len, &flags)) return 0;
-        uint32_t h = 2166136261u;
-        for (uint32_t i = 0; i < len; i++) {
-            h ^= bytes[i];
-            h *= 16777619u;
+        uint32_t off = ch_as_ptr(raw);
+        if (__builtin_expect(off == 0, 0)) return 0;
+        uint32_t h;
+        memcpy(&h, cage + off + offsetof(ChStringInlineCell, hash), 4);
+        if (__builtin_expect(h != 0u, 1)) {
+            *hash = h;
+            return 1;
         }
+        const uint8_t *bytes = NULL;
+        uint32_t len = 0;
+        if (!ch_str_hash_cached_bytes(cage, raw, &h, &bytes, &len)) return 0;
         *hash = h;
         return 1;
     }
@@ -1679,7 +1681,7 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
     const uint32_t isSet = (kind == CH_NATIVE_FAST_SET_HAS || kind == CH_NATIVE_FAST_SET_ADD) ? 1u : 0u;
     ChCollTable *t = ch_interp_coll_table(vm, thisVal, isSet);
     if (t == NULL) return 0;
-    const uint8_t *cage = vm->cageBase;
+    uint8_t *cage = vm->cageBase;
     uint64_t key;
     uint32_t hash;
     int byAddress;
@@ -2507,7 +2509,7 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         if (argc < 1u || !ch_is_string(args[0])) return 0;
         uint64_t lo, hi;
         uint32_t len, cIdx;
-        if (!ch_byval_pack_key(cage, args[0], &lo, &hi, &len, &cIdx, 0)) return 0;
+        if (!ch_byval_pack_key16(cage, args[0], &lo, &hi, &len, &cIdx, 0)) return 0;
         const ChSymForEntry *e = &vm->symForCache[cIdx & (CH_SYMFOR_CACHE_SIZE - 1u)];
         if (e->sym == 0 || e->keyLo != lo || e->keyHi != hi || e->keyLen != len) return 0;
         *out = e->sym;
@@ -2622,6 +2624,14 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         if (argc < 2 || !ch_interp_spread_array(vm, args[0], args[1])) return 0;
         *out = args[0];
         return 1;
+    case CH_NATIVE_FAST_OBJ_REST:
+        return argc >= 2u && ch_obj_rest_fast(vm, args[0], args[1], out);
+    case CH_NATIVE_FAST_TO_NUMERIC:
+        if (argc >= 1u && ch_is_number(args[0])) {
+            *out = args[0];
+            return 1;
+        }
+        return 0;
     case CH_NATIVE_FAST_OBJECT_KEYS:
         return argc >= 1 && ch_interp_object_keys(vm, args[0], out);
     case CH_NATIVE_FAST_OBJECT_ENTRIES:
@@ -3658,8 +3668,8 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
                     ch_interp_apply_frame(vm, fp, ip, ics, hdr.aux, thisVal, args, argc, dst) != NULL) {
                     return CH_INTERP_FRAME_PUSHED;
                 }
-                if ((hdr.aux == CH_NATIVE_FAST_REFLECT_CONSTRUCT || hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS) &&
-                    ch_interp_reflect_construct_frame(vm, fp, ip, ics, args, argc, dst, hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS) != NULL) {
+                if ((hdr.aux == CH_NATIVE_FAST_REFLECT_CONSTRUCT || hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS || hdr.aux == CH_NATIVE_FAST_CONSTRUCT_FORWARD) &&
+                    ch_interp_reflect_construct_frame(vm, fp, ip, ics, args, argc, dst, hdr.aux == CH_NATIVE_FAST_CONSTRUCT_FORWARD ? 2 : (hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS ? 1 : 0)) != NULL) {
                     return CH_INTERP_FRAME_PUSHED;
                 }
                 if (argc == 1u && hdr.extra == vm->arrayPushNativeId &&
@@ -4952,7 +4962,11 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     const size_t room = (size_t)(vm->regEnd - base);
     const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
     uint32_t n;
-    if (direct) {
+    if (direct == 2) {
+        n = fp->argc;
+        if (n > cap || (n > 0 && fp->argPtr == NULL)) return NULL;
+        for (uint32_t i = 0; i < n; i++) base[i] = fp->argPtr[i];
+    } else if (direct) {
         n = argc - 2u;
         if (n > cap) return NULL;
         for (uint32_t i = 0; i < n; i++) base[i] = args[2u + i];
@@ -9013,25 +9027,30 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
                                 return CH_DISPATCH_OK;
                             }
                         }
-                    } else if ((hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS || hdr.aux == CH_NATIVE_FAST_REFLECT_CONSTRUCT) &&
+                    } else if ((hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS || hdr.aux == CH_NATIVE_FAST_CONSTRUCT_FORWARD || hdr.aux == CH_NATIVE_FAST_REFLECT_CONSTRUCT) &&
                                fp != NULL && vm->hasFuelLimit == 0 && vm->gcStress == 0 &&
                                vm->hostCallDepth < vm->hostCallDepthMax && argc >= 2u) {
-                        const int direct = (hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS);
-                        if (direct || ch_is_object(args[1])) {
-                            const uint64_t target = args[0];
-                            const uint64_t newTarget = direct ? args[1] : (argc >= 3u ? args[2] : target);
-                            if (direct) {
-                                const int32_t st = ch_aot_construct_closure(vm, fp, target, newTarget, argc > 2u ? &args[2] : NULL, argc - 2u, outRet);
-                                if (st != CH_DISPATCH_FALLBACK) return st;
-                            } else {
-                                uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
-                                if (fp + 1 < vm->frameEnd && base < vm->regEnd) {
-                                    const size_t room = (size_t)(vm->regEnd - base);
-                                    const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
-                                    uint32_t n = 0;
-                                    if (ch_interp_list_elems(vm, args[1], base, cap, &n)) {
-                                        const int32_t st = ch_aot_construct_closure(vm, fp, target, newTarget, base, n, outRet);
-                                        if (st != CH_DISPATCH_FALLBACK) return st;
+                        if (hdr.aux == CH_NATIVE_FAST_CONSTRUCT_FORWARD) {
+                            const int32_t st = ch_aot_construct_closure(vm, fp, args[0], args[1], fp->argPtr, fp->argc, outRet);
+                            if (st != CH_DISPATCH_FALLBACK) return st;
+                        } else {
+                            const int direct = (hdr.aux == CH_NATIVE_FAST_CONSTRUCT_ARGS);
+                            if (direct || ch_is_object(args[1])) {
+                                const uint64_t target = args[0];
+                                const uint64_t newTarget = direct ? args[1] : (argc >= 3u ? args[2] : target);
+                                if (direct) {
+                                    const int32_t st = ch_aot_construct_closure(vm, fp, target, newTarget, argc > 2u ? &args[2] : NULL, argc - 2u, outRet);
+                                    if (st != CH_DISPATCH_FALLBACK) return st;
+                                } else {
+                                    uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+                                    if (fp + 1 < vm->frameEnd && base < vm->regEnd) {
+                                        const size_t room = (size_t)(vm->regEnd - base);
+                                        const uint32_t cap = room < 4096u ? (uint32_t)room : 4096u;
+                                        uint32_t n = 0;
+                                        if (ch_interp_list_elems(vm, args[1], base, cap, &n)) {
+                                            const int32_t st = ch_aot_construct_closure(vm, fp, target, newTarget, base, n, outRet);
+                                            if (st != CH_DISPATCH_FALLBACK) return st;
+                                        }
                                     }
                                 }
                             }
@@ -9080,7 +9099,7 @@ static int32_t ch_aot_construct_closure(ChVmState *vm, ChCallFrame *fp, uint64_t
     if (!derived && nt.env == 0) return CH_DISPATCH_FALLBACK;
 
     const uint32_t calleeRegs = cfm->numRegs;
-    const uint32_t extra = argc > calleeRegs ? argc : 0u;
+    const uint32_t extra = (argc > calleeRegs || (derived && argc > 0u)) ? argc : 0u;
     ChCallFrame *nxt = fp + 1;
     uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
     uint64_t *newRegs = base + extra;

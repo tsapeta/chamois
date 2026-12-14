@@ -588,6 +588,11 @@ enum FastLeaf {
                 // when no prior allocation or cold bailout happened and the remainder to `RET` is strictly infallible.
                 guard !allocates, !mutatesExisting, bailoutIndices.isEmpty, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
                 mutatesExisting = true
+            case UInt32(CH_OP_SET_ELEM.rawValue):
+                // Allow a single terminal `SET_ELEM` (e.g. `function s(n, k, v) { n[k] = v; }`)
+                // when no prior allocation or mutation or cold bailout happened and the remainder to `RET` is strictly infallible.
+                guard !allocates, !mutatesExisting, bailoutIndices.isEmpty, tailIsStrictlyInfallible(from: idx + 1) else { return nil }
+                mutatesExisting = true
             case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
                  UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
                  UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_TYPEOF.rawValue),
@@ -918,7 +923,8 @@ enum FastLeaf {
         for p in 0..<spec.numParams { params += ", uint64_t a\(p)" }
         params += ", uint64_t *outRet"
         let bail = spec.allocates ? "{ vm->nurseryPtr = _savedNursery; return 0; }" : "return 0;"
-        let inlineAttr = spec.insts.count <= 14 ? "static __attribute__((always_inline)) inline" : "static inline"
+        let hasSetElem = spec.insts.contains { $0.op == UInt32(CH_OP_SET_ELEM.rawValue) }
+        let inlineAttr = (spec.insts.count <= 14 && !hasSetElem) ? "static __attribute__((always_inline)) inline" : "static inline"
         out += "\(inlineAttr) int \(prefix)_inl_\(spec.fnId)(\(params)) {\n"
         out += "    const ChPic4 *ics = fm->ics;\n"
         out += "    const double *consts = fm->consts;\n"
@@ -1155,6 +1161,8 @@ enum FastLeaf {
                 out += "      if (__builtin_expect(ch_aot_set_prop(vm, vm->picEpoch, r\(a), r\(b), &ics[\(ins.extIC)], &_ac) != 1, 0)) \(bail) }\n"
             case UInt32(CH_OP_SET_GLOBAL.rawValue):
                 out += "    if (__builtin_expect(!ch_aot_set_global(vm, vm->picEpoch, r\(a), &ics[\(ins.extIC)]), 0)) \(bail)\n"
+            case UInt32(CH_OP_SET_ELEM.rawValue):
+                out += "    if (__builtin_expect(!ch_aot_set_elem(vm, r\(a), r\(b), r\(c)), 0)) \(bail)\n"
             case UInt32(CH_OP_GET_UPVAL.rawValue):
                 if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
                     out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_aot_unpack_sv(cage, _sv); }\n"
@@ -1350,6 +1358,8 @@ enum FastLeaf {
                 out += "      if (__builtin_expect(ch_aot_set_prop(vm, vm->picEpoch, r\(a), r\(b), &ics[\(ins.extIC)], &_ac) != 1, 0)) \(bail) }\n"
             case UInt32(CH_OP_SET_GLOBAL.rawValue):
                 out += "    if (__builtin_expect(!ch_aot_set_global(vm, vm->picEpoch, r\(a), &ics[\(ins.extIC)]), 0)) \(bail)\n"
+            case UInt32(CH_OP_SET_ELEM.rawValue):
+                out += "    if (__builtin_expect(!ch_aot_set_elem(vm, r\(a), r\(b), r\(c)), 0)) \(bail)\n"
             case UInt32(CH_OP_GET_UPVAL.rawValue):
                 if idx + 1 < spec.insts.count && spec.insts[idx + 1].op == UInt32(CH_OP_LOAD_CELL.rawValue) && spec.insts[idx + 1].b == a {
                     out += "    { uint32_t _sv; memcpy(&_sv, cage + clOff + sizeof(ChClosureCell) + (size_t)\(b)u * 4u, 4); r\(a) = (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_CELL, 1)) ? (CH_PTAG_CELL | (uint64_t)(_sv & ~7u)) : ch_aot_unpack_sv(cage, _sv); }\n"
@@ -1982,21 +1992,21 @@ enum FastLeaf {
         out += "        uint32_t _kHashBase = (uint32_t)((_lo ^ (_lo >> 32) ^ _hi ^ (_hi >> 32)) * 2654435761u) ^ _slen;\n"
         out += "        uint32_t _sh = _kHashBase ^ (_sShape * 2246822519u);\n"
         // The ByVal caches are 2-way set associative (ch_byval_find).
-        out += "        const ChByValEntry *_es = ch_byval_find(_bvg, (_sh ^ (_sh >> 16)) & CH_BYVAL_CACHE_MASK, _sShape, _lo, _hi, _slen, _epoch);\n"
+        out += "        const ChByValEntry *_es = ch_byval_find(_bvg, (_sh ^ (_sh >> 16)) & CH_BYVAL_CACHE_MASK, _sShape, _lo, _hi, 0u, 0u, _slen, _epoch);\n"
         out += "        if (__builtin_expect(_es == NULL || _es->kindEpoch != _ownKe, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
         out += "        _tmpPlan.sSlot[_i] = (uint16_t)_es->slot;\n"
         out += "        uint32_t _calSv; memcpy(&_calSv, _sSlots + (size_t)_es->slot * 4u, 4);\n"
         out += "        if (__builtin_expect((_calSv & CH_STAG_MASK) != CH_STAG_CLOSURE, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
         out += "        uint32_t _calOff = _calSv & ~7u;\n"
         out += "        uint32_t _vh = _kHashBase ^ (_vShape * 2246822519u);\n"
-        out += "        const ChByValEntry *_ev = ch_byval_find(_bvg, (_vh ^ (_vh >> 16)) & CH_BYVAL_CACHE_MASK, _vShape, _lo, _hi, _slen, _epoch);\n"
+        out += "        const ChByValEntry *_ev = ch_byval_find(_bvg, (_vh ^ (_vh >> 16)) & CH_BYVAL_CACHE_MASK, _vShape, _lo, _hi, 0u, 0u, _slen, _epoch);\n"
         out += "        if (__builtin_expect(_ev == NULL || _ev->kindEpoch != _ownKe, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
         out += "        _tmpPlan.vSlot[_i] = (uint16_t)_ev->slot;\n"
         out += "        uint32_t _valSv; memcpy(&_valSv, _vSlots + (size_t)_ev->slot * 4u, 4);\n"
         out += "        uint64_t _arg0 = ch_unpack_sv(cage, _valSv);\n"
         out += emitChildDispatch("        ")
         out += "        uint32_t _oh = _kHashBase ^ (_outShape * 2246822519u);\n"
-        out += "        const ChByValEntry *_eo = ch_byval_find(_bvs, (_oh ^ (_oh >> 16)) & CH_BYVAL_CACHE_MASK, _outShape, _lo, _hi, _slen, _epoch);\n"
+        out += "        const ChByValEntry *_eo = ch_byval_find(_bvs, (_oh ^ (_oh >> 16)) & CH_BYVAL_CACHE_MASK, _outShape, _lo, _hi, 0u, 0u, _slen, _epoch);\n"
         out += "        if (__builtin_expect(_eo == NULL || _eo->slot >= _outCap, 0)) { vm->nurseryPtr = _savedNursery; return 0; }\n"
         out += "        uint32_t _eoKe = _eo->kindEpoch;\n"
         out += "        if (__builtin_expect(_eoKe == _addKe && _eo->pad == vm->objectProto, 1)) { _outShape = _eo->aux; }\n"

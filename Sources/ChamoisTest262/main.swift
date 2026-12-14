@@ -1452,6 +1452,8 @@ func runSingleTest(
                 }
             }
         }
+        var keepAotLib: CompiledAOTLibrary? = nil
+        defer { withExtendedLifetime(keepAotLib) {} }
         var topModuleRejection: String? = nil
         if isModuleTest {
             let modRes = try moduleLoader.loadAndEvaluate(vm: vm, path: path, options: .undefined, phase: "eval")
@@ -1479,9 +1481,9 @@ func runSingleTest(
             if useAOT {
                 let sym = "t262_" + String(abs(relPath.hashValue))
                 let lib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: sym))
+                keepAotLib = lib
                 try vm.registerAOTModule(lib.modulePointer, for: loaded)
                 _ = try vm.run(loaded)
-                _ = lib
             } else {
                 _ = try vm.run(loaded)
             }

@@ -433,11 +433,52 @@ public enum AOTEmitter {
         into out: inout String
     ) {
         let nregs = Int(fn.numRegs)
+        // Discover jump targets & try catch targets before scalar-register sizing so collapsed
+        // string-switch chains don't penalize effective code size.
+        var labelPcs: Set<Int> = []
+        var catchPcs: Set<Int> = []
+        var scan = 0
+        while scan < fn.code.count {
+            let w = fn.code[scan]
+            let op = w & 0xff
+            let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
+            if op == UInt32(CH_OP_JMP.rawValue) ||
+               op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+               op == UInt32(CH_OP_JMP_TRUE.rawValue) {
+                labelPcs.insert(scan + 1 + sbx)
+            } else if op == UInt32(CH_OP_ENTER_TRY.rawValue) {
+                let target = scan + 1 + sbx
+                labelPcs.insert(target)
+                catchPcs.insert(target)
+            }
+            if op == UInt32(CH_OP_GET_PROP.rawValue) ||
+               op == UInt32(CH_OP_SET_PROP.rawValue) ||
+               op == UInt32(CH_OP_CALL_METHOD.rawValue) ||
+               op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
+               op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
+                scan += 1
+            }
+            scan += 1
+        }
+        let decodedInsts = decodeInstructions(fn.code)
+        var pcToInstIdx: [Int: Int] = [:]
+        pcToInstIdx.reserveCapacity(decodedInsts.count)
+        for (i, ins) in decodedInsts.enumerated() { pcToInstIdx[ins.pc] = i }
+
+        let rawStringSwitchChains = detectStringSwitchChains(
+            insts: decodedInsts,
+            strings: module.strings,
+            labelPcs: labelPcs,
+            catchPcs: catchPcs
+        )
+        let stringSwitchSavedWords = rawStringSwitchChains.values.reduce(0) { $0 + ($1.endPc - $1.startPc) }
+        let effectiveCodeCount = fn.code.count - stringSwitchSavedWords
+
         // With liveness-filtered spills/reloads and compact inline AOT helpers, functions up to
         // 40 registers / 600 bytecode words (32 / 400 in large bundles) stay tight in Clang.
         let useScalarRegs = (module.functions.count <= 64)
-            ? (nregs <= 40 && fn.code.count <= 600)
-            : (nregs <= 32 && fn.code.count <= 400)
+            ? (nregs <= 40 && effectiveCodeCount <= 600)
+            : (nregs <= 32 && effectiveCodeCount <= 400)
         var needsTdzThrowLabel = false
         let noinl = (isLargeBundle && fn.code.count > 100) ? "CH_NOINLINE " : ""
         out += "/* JS function '\(fn.name)' (id=\(fnId), regs=\(nregs), params=\(fn.numParams)) */\n"
@@ -449,9 +490,16 @@ public enum AOTEmitter {
         out += "    uint64_t * __restrict fregs = fp->regs;\n"
 
         if useScalarRegs {
-            // Declare scalar local registers so Clang keeps loop counters & values in arm64 CPU registers
+            // Declare scalar local registers so Clang keeps loop counters & values in arm64 CPU registers.
+            // Only formal parameter registers (0..<numParams) carry incoming values from fregs[];
+            // non-parameter locals always start as undefined (eliminates redundant store-to-load loads).
+            let paramCount = Int(fn.numParams)
             for r in 0..<nregs {
-                out += "    uint64_t r\(r) = fregs[\(r)];\n"
+                if r < paramCount {
+                    out += "    uint64_t r\(r) = fregs[\(r)];\n"
+                } else {
+                    out += "    uint64_t r\(r) = CH_ETAG_UNDEFINED;\n"
+                }
             }
         } else {
             // Large or high-register functions read/write fp->regs directly to avoid O(nregs * safepoints) spill bloat
@@ -509,35 +557,7 @@ public enum AOTEmitter {
             out += Self.checkStatusCode(stVar, indent: indent)
         }
 
-        // Discover jump targets & try catch targets so we emit only needed labels
-        var labelPcs: Set<Int> = []
-        var catchPcs: Set<Int> = []
-        var scan = 0
-        while scan < fn.code.count {
-            let w = fn.code[scan]
-            let op = w & 0xff
-            let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
-            if op == UInt32(CH_OP_JMP.rawValue) ||
-               op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
-               op == UInt32(CH_OP_JMP_TRUE.rawValue) {
-                labelPcs.insert(scan + 1 + sbx)
-            } else if op == UInt32(CH_OP_ENTER_TRY.rawValue) {
-                let target = scan + 1 + sbx
-                labelPcs.insert(target)
-                catchPcs.insert(target)
-            }
-            if op == UInt32(CH_OP_GET_PROP.rawValue) ||
-               op == UInt32(CH_OP_SET_PROP.rawValue) ||
-               op == UInt32(CH_OP_CALL_METHOD.rawValue) ||
-               op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
-               op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
-                scan += 1
-            }
-            scan += 1
-        }
-
         // Detect counted hot loops for unboxed/vectorized/hoisted C11 emission
-        let decodedInsts = decodeInstructions(fn.code)
         let hasTAHints = fn.paramTypeHints.contains { $0.typedArrayKind != nil }
         let hasBackJump = Self.functionHasBackwardJump(fn)
         let isColdEntry = (fnId == Int(module.entryFunctionId)) &&
@@ -549,18 +569,31 @@ public enum AOTEmitter {
         let setElemFn = useCompactOps ? "ch_aot_set_elem_ol" : "ch_aot_set_elem"
         let getGlobalFn = useCompactOps ? "ch_aot_get_global_ol" : "ch_aot_get_global"
         let setGlobalFn = useCompactOps ? "ch_aot_set_global_ol" : "ch_aot_set_global"
-        let liveness = (useScalarRegs || ((hasTAHints || hasBackJump) && nregs <= 256 && fn.code.count <= 2000))
+        let liveness = (useScalarRegs || (!rawStringSwitchChains.isEmpty && nregs <= 256) || ((hasTAHints || hasBackJump) && nregs <= 256 && fn.code.count <= 2000))
             ? computeLiveness(insts: decodedInsts, nregs: nregs, numParams: Int(fn.numParams), catchPcs: catchPcs)
             : nil
+        let stringSwitchChains: [Int: StringSwitchChain]
+        if let lv = liveness, !rawStringSwitchChains.isEmpty {
+            stringSwitchChains = rawStringSwitchChains.filter { _, sw in
+                // Require tmpReg and condReg to be dead at every case target and fallthrough.
+                for c in sw.cases {
+                    guard let tIdx = pcToInstIdx[c.targetPc] else { return false }
+                    if lv.liveIn[tIdx].contains(sw.tmpReg) || lv.liveIn[tIdx].contains(sw.condReg) { return false }
+                }
+                if let endIdx = pcToInstIdx[sw.endPc] {
+                    if lv.liveIn[endIdx].contains(sw.tmpReg) || lv.liveIn[endIdx].contains(sw.condReg) { return false }
+                }
+                return true
+            }
+        } else {
+            stringSwitchChains = [:]
+        }
         let knownNums = computeKnownNums(
             insts: decodedInsts,
             nregs: nregs,
             catchPcs: catchPcs,
             initialKnownNums: seededNumParams
         )
-        var pcToInstIdx: [Int: Int] = [:]
-        pcToInstIdx.reserveCapacity(decodedInsts.count)
-        for (i, ins) in decodedInsts.enumerated() { pcToInstIdx[ins.pc] = i }
         let allRegsMask = RegSet.all(count: nregs)
         let specializedLoops = LoopOpt.detectLoops(
             insts: decodedInsts,
@@ -606,6 +639,22 @@ public enum AOTEmitter {
         } else {
             [:]
         }
+        // Detect monomorphic object-array numeric loops (including 2-level nested physics/record loops)
+        let objLoops: [Int: ObjLoopSpec] = if let lv = liveness, hasBackJump {
+            ObjLoopOpt.detectLoops(
+                insts: decodedInsts,
+                consts: fn.consts,
+                atoms: module.atoms,
+                nregs: nregs,
+                existingLoopPcs: Set(specializedLoops.keys).union(allocLoops.keys).union(arrayLoops.keys),
+                catchPcs: catchPcs,
+                liveness: lv,
+                pcToInstIdx: pcToInstIdx,
+                labelPcs: &labelPcs
+            )
+        } else {
+            [:]
+        }
 
         // Detect sunk-result + lazy-arg callsites (zero wrapper allocation, skip dead path concat)
         let sunkCallSites: [Int: SunkCallSite] = (useScalarRegs && (inlineLeaves.contains { $0.supportsSunkFastPath } || !sunkLoops.isEmpty))
@@ -620,22 +669,63 @@ public enum AOTEmitter {
         // Detect integer `switch` chains (`LOAD_INT; STRICT_EQ; JMP_TRUE`) for O(1) C switch jump tables
         let intSwitchChains = detectIntSwitchChains(insts: decodedInsts, labelPcs: labelPcs)
 
-        // Track static callee hints per callsite for O(1) targeted inline leaves and guarded direct calls
-        var regCalleeHint: [Int: [Int]] = [:]
+        // Detect fused array iterator steps (`__ch_iter_step(iter, next)` + `.done` + branch + `.value`)
+        // for zero-allocation, zero-spill AOT `for..of` loops (mirrors Dispatch.c `ch_fuse_iter_step`).
+        let fusedIterSteps = detectFusedIterSteps(
+            insts: decodedInsts,
+            atoms: module.atoms,
+            codeCount: fn.code.count,
+            pcToInstIdx: pcToInstIdx,
+            catchPcs: catchPcs,
+            labelPcs: &labelPcs
+        )
+
+        // Track static callee hints per callsite for O(1) targeted inline leaves and guarded direct calls.
+        // Pre-scan all NEW_CLOSURE targets per register so loop headers (`labelPcs`) and prologue temp
+        // reuses do not discard local function callee hints (every consumer guards on `_calleeFnId`).
+        var regClosureTargets: [Int: [Int]] = [:]
+        for ins in decodedInsts where ins.op == UInt32(CH_OP_NEW_CLOSURE.rawValue) {
+            let r = ins.a
+            let tid = Int(fn.closureBase) + ins.bx
+            if r >= 0 && r < nregs && tid < compiled.count && compiled[tid] {
+                var list = regClosureTargets[r] ?? []
+                if !list.contains(tid) && list.count < 3 {
+                    list.append(tid)
+                    regClosureTargets[r] = list
+                }
+            }
+        }
+        var invariantCalleeHints: [Int: [Int]] = [:]
+        for (r, tids) in regClosureTargets where tids.count <= 2 {
+            invariantCalleeHints[r] = tids
+        }
+
+        var regCalleeHint: [Int: [Int]] = invariantCalleeHints
+        var regGlobalName: [Int: String] = [:]
         var callCandidatesAtPc: [Int: [Int]] = [:]
+        var callGlobalNameAtPc: [Int: String] = [:]
         for ins in decodedInsts {
             if labelPcs.contains(ins.pc) {
-                regCalleeHint.removeAll()
+                regCalleeHint = invariantCalleeHints
+                regGlobalName.removeAll()
             }
             switch ins.op {
             case UInt32(CH_OP_GET_GLOBAL.rawValue):
                 let atomIdx = Int(ins.extAtom)
-                if atomIdx < module.atoms.count, let cands = calleeHints.globalCandidates[module.atoms[atomIdx]] {
-                    regCalleeHint[ins.a] = cands
+                if atomIdx < module.atoms.count {
+                    let gName = module.atoms[atomIdx]
+                    regGlobalName[ins.a] = gName
+                    if let cands = calleeHints.globalCandidates[gName] {
+                        regCalleeHint[ins.a] = cands
+                    } else {
+                        regCalleeHint.removeValue(forKey: ins.a)
+                    }
                 } else {
+                    regGlobalName.removeValue(forKey: ins.a)
                     regCalleeHint.removeValue(forKey: ins.a)
                 }
             case UInt32(CH_OP_GET_PROP.rawValue):
+                regGlobalName.removeValue(forKey: ins.a)
                 let atomIdx = Int(ins.extAtom)
                 if atomIdx < module.atoms.count, let cands = calleeHints.propCandidates[module.atoms[atomIdx]] {
                     regCalleeHint[ins.a] = cands
@@ -643,6 +733,7 @@ public enum AOTEmitter {
                     regCalleeHint.removeValue(forKey: ins.a)
                 }
             case UInt32(CH_OP_NEW_CLOSURE.rawValue):
+                regGlobalName.removeValue(forKey: ins.a)
                 let tid = Int(fn.closureBase) + ins.bx
                 if tid < compiled.count && compiled[tid] {
                     regCalleeHint[ins.a] = [tid]
@@ -650,18 +741,25 @@ public enum AOTEmitter {
                     regCalleeHint.removeValue(forKey: ins.a)
                 }
             case UInt32(CH_OP_GET_UPVAL.rawValue):
+                regGlobalName.removeValue(forKey: ins.a)
                 if let cands = calleeHints.upvalCandidates[fnId]?[ins.b] {
                     regCalleeHint[ins.a] = cands
                 } else {
                     regCalleeHint.removeValue(forKey: ins.a)
                 }
             case UInt32(CH_OP_LOAD_CELL.rawValue):
+                regGlobalName.removeValue(forKey: ins.a)
                 if let cands = regCalleeHint[ins.b] {
                     regCalleeHint[ins.a] = cands
                 } else {
                     regCalleeHint.removeValue(forKey: ins.a)
                 }
             case UInt32(CH_OP_MOVE.rawValue):
+                if let gName = regGlobalName[ins.b] {
+                    regGlobalName[ins.a] = gName
+                } else {
+                    regGlobalName.removeValue(forKey: ins.a)
+                }
                 if let cands = regCalleeHint[ins.b] {
                     regCalleeHint[ins.a] = cands
                 } else {
@@ -671,13 +769,18 @@ public enum AOTEmitter {
                 if let cands = regCalleeHint[ins.b] {
                     callCandidatesAtPc[ins.pc] = cands
                 }
+                if ins.op == UInt32(CH_OP_CALL.rawValue), let gName = regGlobalName[ins.b] {
+                    callGlobalNameAtPc[ins.pc] = gName
+                }
                 regCalleeHint.removeValue(forKey: ins.a)
+                regGlobalName.removeValue(forKey: ins.a)
             case UInt32(CH_OP_CALL_METHOD.rawValue):
                 let atomIdx = Int(ins.extAtom)
                 if atomIdx < module.atoms.count, let cands = calleeHints.propCandidates[module.atoms[atomIdx]] {
                     callCandidatesAtPc[ins.pc] = cands
                 }
                 regCalleeHint.removeValue(forKey: ins.a)
+                regGlobalName.removeValue(forKey: ins.a)
             case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue),
                  UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
                  UInt32(CH_OP_ENTER_TRY.rawValue), UInt32(CH_OP_LEAVE_TRY.rawValue),
@@ -689,6 +792,7 @@ public enum AOTEmitter {
                 break
             default:
                 regCalleeHint.removeValue(forKey: ins.a)
+                regGlobalName.removeValue(forKey: ins.a)
             }
         }
 
@@ -768,6 +872,8 @@ public enum AOTEmitter {
                 AllocLoopOpt.emitFastLoop(aloop, curFnId: fnId, nregs: nregs, prefix: prefix, into: &out)
             } else if let arrLoop = arrayLoops[pc] {
                 ArrayLoopOpt.emitFastLoop(arrLoop, consts: fn.consts, into: &out)
+            } else if let objLoop = objLoops[pc] {
+                ObjLoopOpt.emitFastLoop(objLoop, consts: fn.consts, into: &out)
             }
             if let fused = fusedLiterals[pc] {
                 emitFusedLiteral(fused, curFnId: fnId, into: &out)
@@ -779,6 +885,14 @@ public enum AOTEmitter {
                 emitIntSwitchChain(sw, into: &out)
                 pc = sw.endPc
                 continue
+            }
+            if let ssw = stringSwitchChains[pc] {
+                emitStringSwitchChain(ssw, into: &out)
+                pc = ssw.endPc
+                continue
+            }
+            if let fis = fusedIterSteps[pc] {
+                emitFusedIterStep(fis, into: &out)
             }
             if let sp = skippedPrologueArgs, sp.pc == pc {
                 // Defer `arguments` materialization unless fp->argPtr aliases our own fregs[]
@@ -892,7 +1006,7 @@ public enum AOTEmitter {
                 if kn.contains(b) && kn.contains(c) {
                     out += "    r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
                 } else {
-                    let numCond = kn.contains(b) ? "ch_is_number(r\(c))" : (kn.contains(c) ? "ch_is_number(r\(b))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
+                    let numCond = (b == c || kn.contains(c)) ? "ch_is_number(r\(b))" : (kn.contains(b) ? "ch_is_number(r\(c))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
                     out += "    if (__builtin_expect(\(numCond), 1)) {\n"
                     out += "        r\(a) = ch_box_arith_result(ch_u64_to_f64(r\(b)) + ch_u64_to_f64(r\(c)));\n"
                     out += "    } else {\n"
@@ -931,8 +1045,8 @@ public enum AOTEmitter {
                 if kn.contains(b) && kn.contains(c) {
                     out += "    r\(a) = \(fastStmt);\n"
                 } else {
-                    let numCond = kn.contains(b) ? "ch_is_number(r\(c))" : (kn.contains(c) ? "ch_is_number(r\(b))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
-                    let biCond = kn.contains(b) ? "ch_may_be_bigint(r\(c))" : (kn.contains(c) ? "ch_may_be_bigint(r\(b))" : "ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c))")
+                    let numCond = (b == c || kn.contains(c)) ? "ch_is_number(r\(b))" : (kn.contains(b) ? "ch_is_number(r\(c))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
+                    let biCond = (b == c || kn.contains(c)) ? "ch_may_be_bigint(r\(b))" : (kn.contains(b) ? "ch_may_be_bigint(r\(c))" : "ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c))")
                     out += "    if (__builtin_expect(\(numCond), 1)) {\n"
                     out += "        r\(a) = \(fastStmt);\n"
                     out += "    } else if (__builtin_expect(\(biCond), 0)) {\n"
@@ -1003,8 +1117,8 @@ public enum AOTEmitter {
                 if kn.contains(b) && kn.contains(c) {
                     out += "    { double _l = ch_u64_to_f64(r\(b)), _r = ch_u64_to_f64(r\(c)); r\(a) = ch_f64_to_u64_nonan(\(bitExpr)); }\n"
                 } else {
-                    let numCond = kn.contains(b) ? "ch_is_number(r\(c))" : (kn.contains(c) ? "ch_is_number(r\(b))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
-                    let biCond = kn.contains(b) ? "ch_may_be_bigint(r\(c))" : (kn.contains(c) ? "ch_may_be_bigint(r\(b))" : "ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c))")
+                    let numCond = (b == c || kn.contains(c)) ? "ch_is_number(r\(b))" : (kn.contains(b) ? "ch_is_number(r\(c))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
+                    let biCond = (b == c || kn.contains(c)) ? "ch_may_be_bigint(r\(b))" : (kn.contains(b) ? "ch_may_be_bigint(r\(c))" : "ch_may_be_bigint(r\(b)) || ch_may_be_bigint(r\(c))")
                     out += "    if (__builtin_expect(\(numCond), 1)) {\n"
                     out += "        double _l = ch_u64_to_f64(r\(b)), _r = ch_u64_to_f64(r\(c));\n"
                     out += "        r\(a) = ch_f64_to_u64_nonan(\(bitExpr));\n"
@@ -1051,7 +1165,7 @@ public enum AOTEmitter {
                 if kn.contains(b) && kn.contains(c) {
                     out += "    r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                 } else {
-                    let numCond = kn.contains(b) ? "ch_is_number(r\(c))" : (kn.contains(c) ? "ch_is_number(r\(b))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
+                    let numCond = (b == c || kn.contains(c)) ? "ch_is_number(r\(b))" : (kn.contains(b) ? "ch_is_number(r\(c))" : "ch_is_number(r\(b)) && ch_is_number(r\(c))")
                     out += "    if (__builtin_expect(\(numCond), 1)) {\n"
                     out += "        r\(a) = (ch_u64_to_f64(r\(b)) \(cmpOp) ch_u64_to_f64(r\(c))) ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
                     out += "    } else {\n"
@@ -1353,7 +1467,7 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_CALL.rawValue):
-                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: false, nregs: nregs, useScalarRegs: useScalarRegs, useCompactOps: useCompactOps, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
+                emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: false, nregs: nregs, useScalarRegs: useScalarRegs, useCompactOps: useCompactOps, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], globalHint: callGlobalNameAtPc[pc], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
 
             case UInt32(CH_OP_CALL_THIS.rawValue):
                 emitCall(dst: a, calleeReg: b, argc: c, methodAtom: nil, icIdx: nil, hasExplicitThis: true, nregs: nregs, useScalarRegs: useScalarRegs, useCompactOps: useCompactOps, knownNums: kn, spillMask: spillMask, reloadMidMask: reloadMidMask, reloadEndMask: reloadEndMask, curFnId: fnId, callPc: pc, module: module, prefix: prefix, unboxedSpecs: unboxedSpecs, inlineLeaves: inlineLeaves, inlineLeavesById: inlineLeavesById, directCandidates: callCandidatesAtPc[pc] ?? [], usedInlineLeafIds: &usedInlineLeafIds, into: &out)
@@ -1459,7 +1573,9 @@ public enum AOTEmitter {
                 out += "    }\n"
 
             case UInt32(CH_OP_SUPER_INIT.rawValue):
-                out += "    {\n"
+                out += "    if (__builtin_expect(ch_super_init_fast(cage, r\(b), r\(c)), 1)) {\n"
+                out += "        r\(a) = r\(b);\n"
+                out += "    } else {\n"
                 emitSpillMask(spillMask)
                 out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
                 out += "        int32_t _st = ch_slow_super_init(vm, r\(b), r\(c), &_out);\n"
@@ -1966,6 +2082,7 @@ public enum AOTEmitter {
         inlineLeaves: [InlineLeafSpec],
         inlineLeavesById: [Int: InlineLeafSpec],
         directCandidates: [Int],
+        globalHint: String? = nil,
         usedInlineLeafIds: inout Set<Int>,
         into out: inout String
     ) {
@@ -2047,6 +2164,13 @@ public enum AOTEmitter {
             return mod.atoms[Int(atomId)]
         }()
         let emitArrayPushFast = (argc == 1 && methodName == "push")
+        let emitArrayIsArrayFast = (argc == 1 && methodName == "isArray")
+        let emitRequireObjFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_require_obj")
+        let emitGetIterFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_get_iter")
+        let emitIterCloseFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_iter_close")
+        let emitObjRestFast = (argc == 2 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_obj_rest")
+        let emitToNumericFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_to_numeric")
+        let emitToStrFast = (argc == 1 && !hasExplicitThis && methodAtom == nil && globalHint == "__ch_to_str")
         let emitMath1Fast: (kind: String, cFn: String)? = {
             guard argc == 1, let name = methodName else { return nil }
             switch name {
@@ -2142,6 +2266,53 @@ public enum AOTEmitter {
             out += "            }\n"
             out += "        }\n"
         }
+        if emitArrayIsArrayFast {
+            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_ARRAY_IS_ARRAY), 1)) {\n"
+            out += "            uint64_t _iaRet = CH_ETAG_FALSE;\n"
+            out += "            if (__builtin_expect(ch_aot_array_is_array_fast(vm, cage, r\(argBase), &_iaRet), 1)) {\n"
+            out += "                r\(dst) = _iaRet; goto L_call_done_\(callPc);\n"
+            out += "            }\n"
+            out += "        }\n"
+        }
+        if emitRequireObjFast {
+            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_REQUIRE_OBJ) && r\(argBase) != CH_ETAG_UNDEFINED && r\(argBase) != CH_ETAG_NULL, 1)) {\n"
+            out += "            r\(dst) = r\(argBase); goto L_call_done_\(callPc);\n"
+            out += "        }\n"
+        }
+        if emitGetIterFast {
+            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_GET_ITER), 1)) {\n"
+            out += "            uint64_t _giRet = CH_ETAG_UNDEFINED;\n"
+            out += "            if (__builtin_expect(ch_aot_get_array_iter(vm, r\(argBase), &_giRet), 1)) {\n"
+            out += "                r\(dst) = _giRet; goto L_call_done_\(callPc);\n"
+            out += "            }\n"
+            out += "        }\n"
+        }
+        if emitIterCloseFast {
+            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_ITER_CLOSE) && ch_aot_array_iter_close(vm, r\(argBase)), 1)) {\n"
+            out += "            r\(dst) = CH_ETAG_UNDEFINED; goto L_call_done_\(callPc);\n"
+            out += "        }\n"
+        }
+        if emitObjRestFast {
+            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_OBJ_REST), 1)) {\n"
+            out += "            uint64_t _orRet = CH_ETAG_UNDEFINED;\n"
+            out += "            if (__builtin_expect(ch_obj_rest_fast(vm, r\(argBase), r\(argBase + 1), &_orRet), 1)) {\n"
+            out += "                r\(dst) = _orRet; goto L_call_done_\(callPc);\n"
+            out += "            }\n"
+            out += "        }\n"
+        }
+        if emitToNumericFast {
+            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_TO_NUMERIC) && ch_is_number(r\(argBase)), 1)) {\n"
+            out += "            r\(dst) = r\(argBase); goto L_call_done_\(callPc);\n"
+            out += "        }\n"
+        }
+        if emitToStrFast {
+            out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, CH_NATIVE_FAST_TO_STRING), 1)) {\n"
+            out += "            uint64_t _tsRet = CH_ETAG_UNDEFINED;\n"
+            out += "            if (__builtin_expect(ch_aot_to_string_fast(vm, r\(argBase), &_tsRet), 1)) {\n"
+            out += "                r\(dst) = _tsRet; goto L_call_done_\(callPc);\n"
+            out += "            }\n"
+            out += "        }\n"
+        }
         if let m1 = emitMath1Fast {
             let numCond = knownNums.contains(argBase) ? "" : " && ch_is_number(r\(argBase))"
             out += "        if (__builtin_expect(ch_is_native_fast_kind(cage, _callee, \(m1.kind))\(numCond), 1)) {\n"
@@ -2212,7 +2383,7 @@ public enum AOTEmitter {
         out += reloadCode(mask: reloadEndMask, useScalarRegs: useScalarRegs, indent: "        ")
         out += checkStatusCode("_st", indent: "        ")
         out += "        r\(dst) = _ret;\n"
-        if !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil {
+        if !matchingUnboxed.isEmpty || !matchingLeaves.isEmpty || emitArrayPushFast || emitArrayIsArrayFast || emitRequireObjFast || emitGetIterFast || emitIterCloseFast || emitObjRestFast || emitToNumericFast || emitToStrFast || emitMath1Fast != nil || emitMath2Fast != nil || emitCollFast != nil {
             out += "    L_call_done_\(callPc): ;\n"
         }
         out += "    }\n"
@@ -2574,6 +2745,323 @@ public enum AOTEmitter {
         let lastVal = sw.cases.last!.val
         out += "    r\(sw.tmpReg) = ch_f64_to_u64_nonan((double)\(lastVal));\n"
         out += "    r\(sw.condReg) = CH_ETAG_FALSE;\n"
+    }
+
+    // MARK: - Hashed String Switch Detection
+
+    struct StringSwitchCase {
+        let bytes: [UInt8]
+        let hash: UInt32
+        let targetPc: Int
+    }
+
+    struct StringSwitchChain {
+        let startPc: Int
+        let endPc: Int
+        let discReg: Int
+        let tmpReg: Int
+        let condReg: Int
+        let cases: [StringSwitchCase]
+    }
+
+    private static func fnv1a32Bytes(_ bytes: [UInt8]) -> UInt32 {
+        var h: UInt32 = 2166136261
+        for b in bytes {
+            h ^= UInt32(b)
+            h &*= 16777619
+        }
+        return h
+    }
+
+    private static func containsLoneSurrogateSentinel(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count >= 3 else { return false }
+        var i = 0
+        while i + 2 < bytes.count {
+            if bytes[i] == 0xEE && bytes[i + 1] == 0x80 && bytes[i + 2] == 0x84 {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static func cEscapedByteLiteral(_ bytes: [UInt8]) -> String {
+        var s = "\""
+        s.reserveCapacity(bytes.count + 2)
+        for b in bytes {
+            // Printable ASCII excluding `"`, `\`, and `?` (avoids C trigraphs).
+            // All other bytes use 3-digit octal (never greedy in C, unlike \x).
+            if b >= 0x20 && b <= 0x7E && b != 0x22 && b != 0x5C && b != 0x3F {
+                s.append(Character(UnicodeScalar(b)))
+            } else {
+                let d2 = (b >> 6) & 7
+                let d1 = (b >> 3) & 7
+                let d0 = b & 7
+                s.append("\\")
+                s.append(Character(UnicodeScalar(48 + d2)))
+                s.append(Character(UnicodeScalar(48 + d1)))
+                s.append(Character(UnicodeScalar(48 + d0)))
+            }
+        }
+        s.append("\"")
+        return s
+    }
+
+    private static func detectStringSwitchChains(
+        insts: [DecodedInst],
+        strings: [String],
+        labelPcs: Set<Int>,
+        catchPcs: Set<Int>
+    ) -> [Int: StringSwitchChain] {
+        var result: [Int: StringSwitchChain] = [:]
+        var i = 0
+        while i + 2 < insts.count {
+            func parseTriplet(_ idx: Int) -> (disc: Int, tmp: Int, cond: Int, bytes: [UInt8], target: Int, endPc: Int)? {
+                guard idx + 2 < insts.count else { return nil }
+                let i0 = insts[idx], i1 = insts[idx + 1], i2 = insts[idx + 2]
+                guard i0.op == UInt32(CH_OP_LOAD_STR.rawValue),
+                      i1.op == UInt32(CH_OP_STRICT_EQ.rawValue),
+                      i2.op == UInt32(CH_OP_JMP_TRUE.rawValue),
+                      i0.bx < strings.count,
+                      i2.a == i1.a,
+                      i2.sbx >= 0,
+                      !labelPcs.contains(i1.pc),
+                      !labelPcs.contains(i2.pc),
+                      !catchPcs.contains(i1.pc),
+                      !catchPcs.contains(i2.pc) else {
+                    return nil
+                }
+                let tmp = i0.a
+                let disc: Int
+                if i1.b == tmp && i1.c != tmp {
+                    disc = i1.c
+                } else if i1.c == tmp && i1.b != tmp {
+                    disc = i1.b
+                } else {
+                    return nil
+                }
+                guard i1.a != disc && i1.a != tmp else { return nil }
+                let bytes = Array(strings[i0.bx].utf8)
+                guard !containsLoneSurrogateSentinel(bytes) else { return nil }
+                let target = i2.pc + 1 + i2.sbx
+                return (disc, tmp, i1.a, bytes, target, i2.pc + i2.len)
+            }
+
+            guard !catchPcs.contains(insts[i].pc),
+                  let first = parseTriplet(i) else {
+                i += 1
+                continue
+            }
+            var cases: [StringSwitchCase] = [
+                StringSwitchCase(bytes: first.bytes, hash: fnv1a32Bytes(first.bytes), targetPc: first.target)
+            ]
+            var seen: Set<[UInt8]> = [first.bytes]
+            var endPc = first.endPc
+            var j = i + 3
+            while j + 2 < insts.count {
+                if labelPcs.contains(insts[j].pc) || catchPcs.contains(insts[j].pc) { break }
+                guard let next = parseTriplet(j),
+                      next.disc == first.disc,
+                      next.tmp == first.tmp,
+                      next.cond == first.cond else {
+                    break
+                }
+                if seen.insert(next.bytes).inserted {
+                    cases.append(StringSwitchCase(bytes: next.bytes, hash: fnv1a32Bytes(next.bytes), targetPc: next.target))
+                }
+                endPc = next.endPc
+                j += 3
+            }
+            let startPc = insts[i].pc
+            let allTargetsOutside = cases.allSatisfy { $0.targetPc >= endPc || $0.targetPc <= startPc }
+            if cases.count >= 4 && allTargetsOutside {
+                result[startPc] = StringSwitchChain(
+                    startPc: startPc,
+                    endPc: endPc,
+                    discReg: first.disc,
+                    tmpReg: first.tmp,
+                    condReg: first.cond,
+                    cases: cases
+                )
+                i = j
+            } else {
+                i += 1
+            }
+        }
+        return result
+    }
+
+    private static func emitStringSwitchChain(_ sw: StringSwitchChain, into out: inout String) {
+        out += "    /* Hashed string switch (\(sw.cases.count) cases) @pc \(sw.startPc) -> \(sw.endPc) */\n"
+        out += "    {\n"
+        out += "        uint32_t _swh = 0, _swlen = 0;\n"
+        out += "        const uint8_t *_swp = NULL;\n"
+        out += "        if (__builtin_expect(ch_str_hash_cached_bytes(cage, r\(sw.discReg), &_swh, &_swp, &_swlen), 1)) {\n"
+        out += "            switch (_swh) {\n"
+        var hashOrder: [UInt32] = []
+        var buckets: [UInt32: [StringSwitchCase]] = [:]
+        for c in sw.cases {
+            if buckets[c.hash] == nil { hashOrder.append(c.hash) }
+            buckets[c.hash, default: []].append(c)
+        }
+        for h in hashOrder {
+            let hexH = String(h, radix: 16)
+            out += "                case 0x\(hexH)u:\n"
+            for c in buckets[h]! {
+                if c.bytes.isEmpty {
+                    out += "                    if (_swlen == 0u) { goto L_pc_\(c.targetPc); }\n"
+                } else {
+                    let lit = cEscapedByteLiteral(c.bytes)
+                    out += "                    if (_swlen == \(c.bytes.count)u && memcmp(_swp, \(lit), \(c.bytes.count)u) == 0) { goto L_pc_\(c.targetPc); }\n"
+                }
+            }
+            out += "                    break;\n"
+        }
+        out += "                default: break;\n"
+        out += "            }\n"
+        out += "        }\n"
+        out += "    }\n"
+    }
+
+    // MARK: - Fused Array Iterator Step Detection (for..of / destructuring)
+
+    struct FusedIterStep {
+        let callPc: Int
+        let endPc: Int
+        let exitPc: Int
+        let sReg: Int
+        let calleeReg: Int
+        let doneReg: Int
+        let notReg: Int?
+        let immReg: Int?
+        let immTag: String?
+        let valReg: Int
+    }
+
+    private static func detectFusedIterSteps(
+        insts: [DecodedInst],
+        atoms: [String],
+        codeCount: Int,
+        pcToInstIdx: [Int: Int],
+        catchPcs: Set<Int>,
+        labelPcs: inout Set<Int>
+    ) -> [Int: FusedIterStep] {
+        guard let doneAtom = atoms.firstIndex(of: "done"),
+              let valueAtom = atoms.firstIndex(of: "value") else {
+            return [:]
+        }
+        var result: [Int: FusedIterStep] = [:]
+        var i = 0
+        while i + 3 < insts.count {
+            let i0 = insts[i]
+            guard i0.op == UInt32(CH_OP_CALL.rawValue), i0.c == 2, i0.b <= 252 else {
+                i += 1
+                continue
+            }
+            let sReg = i0.a
+            let i1 = insts[i + 1]
+            guard i1.op == UInt32(CH_OP_GET_PROP.rawValue),
+                  i1.b == sReg, i1.a != sReg,
+                  Int(i1.extAtom) == doneAtom,
+                  !labelPcs.contains(i1.pc), !catchPcs.contains(i1.pc) else {
+                i += 1
+                continue
+            }
+            let doneReg = i1.a
+            let i2 = insts[i + 2]
+            guard !labelPcs.contains(i2.pc), !catchPcs.contains(i2.pc) else {
+                i += 1
+                continue
+            }
+            var notReg: Int? = nil
+            let exitPc: Int
+            var q: Int
+            if i2.op == UInt32(CH_OP_JMP_TRUE.rawValue), i2.a == doneReg {
+                exitPc = i2.pc + 1 + i2.sbx
+                q = i + 3
+            } else if i2.op == UInt32(CH_OP_NOT.rawValue), i2.b == doneReg, i2.a != sReg,
+                      i + 3 < insts.count {
+                let i3 = insts[i + 3]
+                guard i3.op == UInt32(CH_OP_JMP_FALSE.rawValue), i3.a == i2.a,
+                      !labelPcs.contains(i3.pc), !catchPcs.contains(i3.pc) else {
+                    i += 1
+                    continue
+                }
+                notReg = i2.a
+                exitPc = i3.pc + 1 + i3.sbx
+                q = i + 4
+            } else {
+                i += 1
+                continue
+            }
+            guard q < insts.count else { i += 1; continue }
+            var immReg: Int? = nil
+            var immTag: String? = nil
+            let iq = insts[q]
+            if iq.op == UInt32(CH_OP_LOAD_IMM.rawValue), iq.a != sReg, iq.b <= 4,
+               !labelPcs.contains(iq.pc), !catchPcs.contains(iq.pc) {
+                immReg = iq.a
+                immTag = switch iq.b {
+                case 1: "CH_ETAG_NULL"
+                case 2: "CH_ETAG_FALSE"
+                case 3: "CH_ETAG_TRUE"
+                case 4: "CH_ETAG_EMPTY"
+                default: "CH_ETAG_UNDEFINED"
+                }
+                q += 1
+            }
+            guard q < insts.count else { i += 1; continue }
+            let iv = insts[q]
+            guard iv.op == UInt32(CH_OP_GET_PROP.rawValue),
+                  iv.b == sReg,
+                  Int(iv.extAtom) == valueAtom,
+                  !labelPcs.contains(iv.pc), !catchPcs.contains(iv.pc) else {
+                i += 1
+                continue
+            }
+            let endPc = iv.pc + iv.len
+            guard endPc < codeCount, pcToInstIdx[exitPc] != nil, pcToInstIdx[endPc] != nil else {
+                i += 1
+                continue
+            }
+            labelPcs.insert(exitPc)
+            labelPcs.insert(endPc)
+            result[i0.pc] = FusedIterStep(
+                callPc: i0.pc,
+                endPc: endPc,
+                exitPc: exitPc,
+                sReg: sReg,
+                calleeReg: i0.b,
+                doneReg: doneReg,
+                notReg: notReg,
+                immReg: immReg,
+                immTag: immTag,
+                valReg: iv.a
+            )
+            i = q + 1
+        }
+        return result
+    }
+
+    private static func emitFusedIterStep(_ fis: FusedIterStep, into out: inout String) {
+        out += "    /* Fused array iterator step (zero allocation, zero spill) @pc \(fis.callPc) -> \(fis.endPc) */\n"
+        out += "    {\n"
+        out += "        uint64_t _iv = CH_ETAG_UNDEFINED;\n"
+        out += "        int _ir = ch_aot_array_iter_step(vm, r\(fis.calleeReg), r\(fis.calleeReg + 1), r\(fis.calleeReg + 2), &_iv);\n"
+        out += "        if (__builtin_expect(_ir >= 0, 1)) {\n"
+        out += "            r\(fis.sReg) = CH_ETAG_UNDEFINED;\n"
+        out += "            r\(fis.doneReg) = _ir != 0 ? CH_ETAG_TRUE : CH_ETAG_FALSE;\n"
+        if let nr = fis.notReg {
+            out += "            r\(nr) = _ir != 0 ? CH_ETAG_FALSE : CH_ETAG_TRUE;\n"
+        }
+        out += "            if (_ir != 0) goto L_pc_\(fis.exitPc);\n"
+        if let ir = fis.immReg, let it = fis.immTag {
+            out += "            r\(ir) = \(it);\n"
+        }
+        out += "            r\(fis.valReg) = _iv;\n"
+        out += "            goto L_pc_\(fis.endPc);\n"
+        out += "        }\n"
+        out += "    }\n"
     }
 
     // MARK: - Fused Object & Array Literal Allocation

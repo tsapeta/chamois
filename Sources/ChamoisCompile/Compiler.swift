@@ -2818,8 +2818,9 @@ public final class JSCompiler {
         if let ctor {
             ctorBody = superClass != nil ? ctor.body : (instInitStmts + ctor.body)
         } else if superClass != nil {
-            // Default derived constructor forwards all arguments to `super(...arguments)`
-            ctorBody = [.expr(.superCall([.spread(.identifier("arguments"))]))]
+            // Default derived constructor forwards all incoming arguments directly to the superclass
+            // constructor without allocating `arguments` or consulting @@iterator (ECMA-262 15.7.14).
+            ctorBody = [.expr(.superCall([.spread(.identifier("__ch_forward_args"))]))]
         } else {
             ctorBody = instInitStmts
         }
@@ -4259,12 +4260,16 @@ public final class JSCompiler {
             throw CompileError.codegenError("'super()' used outside derived class constructor")
         }
         let superInstReg = try fb.allocReg()
-        let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
-        if hasSpread || args.count > 200 {
-            try emitExpr(.call(.identifier("__ch_construct"), [superExpr, .array(args), .newTarget]), into: superInstReg, fb: fb)
+        if args.count == 1, case .spread(.identifier("__ch_forward_args")) = args[0] {
+            try emitExpr(.call(.identifier("__ch_construct_forward"), [superExpr, .newTarget]), into: superInstReg, fb: fb)
         } else {
-            // The arguments go straight to the call, so no argument array is made.
-            try emitExpr(.call(.identifier("__ch_construct_args"), [superExpr, .newTarget] + args), into: superInstReg, fb: fb)
+            let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
+            if hasSpread || args.count > 200 {
+                try emitExpr(.call(.identifier("__ch_construct"), [superExpr, .array(args), .newTarget]), into: superInstReg, fb: fb)
+            } else {
+                // The arguments go straight to the call, so no argument array is made.
+                try emitExpr(.call(.identifier("__ch_construct_args"), [superExpr, .newTarget] + args), into: superInstReg, fb: fb)
+            }
         }
         let targetCtorReg = try fb.allocReg()
         try emitExpr(.newTarget, into: targetCtorReg, fb: fb)

@@ -802,6 +802,9 @@ public final class JSVM: GCRootVisitor {
     private let byValGetBuf: UnsafeMutablePointer<ChByValEntry>
     private let byValSetBuf: UnsafeMutablePointer<ChByValEntry>
     private let byValDefineBuf: UnsafeMutablePointer<ChByValEntry>
+    internal let objRestCacheBuf: UnsafeMutablePointer<ChObjRestEntry>
+    /// Dense function ids whose ChFuncMeta.nameVal holds an old-gen cached `.name` string (major-GC roots).
+    private var cachedFuncNameIds: [Int] = []
     /// ChVmState.collCache (CH_COLL_CACHE_SIZE entries) and the backings its entries keep alive.
     private let collCacheBuf: UnsafeMutablePointer<ChCollCacheEntry>
     private var collCacheOwners = ContiguousArray<AnyObject?>(repeating: nil, count: Int(CH_COLL_CACHE_SIZE))
@@ -991,6 +994,8 @@ public final class JSVM: GCRootVisitor {
         self.byValSetBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
         self.byValDefineBuf = UnsafeMutablePointer<ChByValEntry>.allocate(capacity: Int(CH_BYVAL_CACHE_SIZE))
         self.byValDefineBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
+        self.objRestCacheBuf = UnsafeMutablePointer<ChObjRestEntry>.allocate(capacity: Int(CH_OBJ_REST_CACHE_SIZE))
+        self.objRestCacheBuf.initialize(repeating: ChObjRestEntry(), count: Int(CH_OBJ_REST_CACHE_SIZE))
         self.collCacheBuf = UnsafeMutablePointer<ChCollCacheEntry>.allocate(capacity: Int(CH_COLL_CACHE_SIZE))
         self.collCacheBuf.initialize(repeating: ChCollCacheEntry(), count: Int(CH_COLL_CACHE_SIZE))
 
@@ -1043,6 +1048,7 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.byValGet = byValGetBuf
         self.statePtr.pointee.byValSet = byValSetBuf
         self.statePtr.pointee.byValDefine = byValDefineBuf
+        self.statePtr.pointee.objRestCache = objRestCacheBuf
         self.statePtr.pointee.collCache = collCacheBuf
         self.statePtr.pointee.ops = Self.makeSlowOps()
         chamois_init_aot_helpers(self.statePtr)
@@ -1276,6 +1282,8 @@ public final class JSVM: GCRootVisitor {
         byValGetBuf.deallocate()
         byValSetBuf.deallocate()
         byValDefineBuf.deallocate()
+        statePtr.pointee.objRestCache = nil
+        objRestCacheBuf.deallocate()
         statePtr.pointee.collCache = nil
         collCacheBuf.deallocate()
         hostPtrBuf.deallocate()
@@ -1839,9 +1847,16 @@ public final class JSVM: GCRootVisitor {
         // never reference stale semi-space addresses or clog entries[0] with outdated protoOffs.
         invalidatePICs()
 
-        // 2b. Major GC: visit all old-gen intrinsic roots, accessors, and native-fn custom prototypes
+        // 2b. Major GC: visit all old-gen intrinsic roots, accessors, cached fn names, and native-fn custom prototypes
         for i in 0..<oldIntrinsicRoots.count {
             visitValue(&oldIntrinsicRoots[i])
+        }
+        for denseId in cachedFuncNameIds {
+            if denseId < funcCount && funcMetaPtr[denseId].nameVal != 0 {
+                var v = JSValue(raw: funcMetaPtr[denseId].nameVal)
+                visitValue(&v)
+                funcMetaPtr[denseId].nameVal = v.raw
+            }
         }
         if !accessorJSValues.isEmpty {
             for key in accessorJSValues.keys {
@@ -2386,7 +2401,8 @@ public final class JSVM: GCRootVisitor {
                 pad0: fFlags,
                 pad1: encodedRealm,
                 ctorInlineCap: 0,
-                closureBase: baseFnId + fn.closureBase
+                closureBase: baseFnId + fn.closureBase,
+                nameVal: 0
             )
         }
         statePtr.pointee.numFuncs = UInt32(funcCount)
@@ -2531,7 +2547,8 @@ public final class JSVM: GCRootVisitor {
             pad0: fFlags,
             pad1: mod.realmId + 1,
             ctorInlineCap: 0,
-            closureBase: mod.baseFnId + d.closureBase
+            closureBase: mod.baseFnId + d.closureBase,
+            nameVal: 0
         )
         let denseId = UInt32(denseIdx)
         slots[mappedIdx] = denseId + 1
@@ -3111,7 +3128,8 @@ public final class JSVM: GCRootVisitor {
             frame = frameStack
             baseRegs = regStack
         }
-        let extraArgs = args.count > Int(fm.numRegs) ? args.count : 0
+        let isDerivedCtor = (fm.pad0 & UInt8(CH_FUNC_FLAG_DERIVED_CTOR)) != 0
+        let extraArgs = (args.count > Int(fm.numRegs) || (isDerivedCtor && args.count > 0)) ? args.count : 0
         let regs = baseRegs.advanced(by: extraArgs)
         guard frame < statePtr.pointee.frameEnd && regs.advanced(by: Int(fm.numRegs)) <= statePtr.pointee.regEnd else {
             throw VMError.jsException("RangeError: Maximum call stack size exceeded")
@@ -5894,7 +5912,7 @@ public final class JSVM: GCRootVisitor {
                 let pRaw = heap.rawPtr(pPtr)
                 let pHdr = pRaw.load(as: ChCellHeader.self)
                 if shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId) != nil {
-                    if JSVM.closurePICAllowed(propName) {
+                    if propName != "prototype" && propName != "caller" && propName != "arguments" {
                         if let ic {
                             recordClosurePIC(ic: ic, holder: pPtr, atomId: atomId, kind: CH_PIC_FN_OWN_INLINE)
                         }
@@ -5965,7 +5983,24 @@ public final class JSVM: GCRootVisitor {
                 return try lookupProtoProperty(receiver: objVal, proto: HeapPtr32(unchecked: customProto), atomId: atomId, receiverShape: nil, ic: nil)
             }
             if propName == "name" {
-                return try allocString(closureIntrinsicName(fnId: Int(cl.header.extra)))
+                let rawFnId = cl.header.extra
+                if let denseId = resolveDenseFnId(rawFnId), Int(denseId) < funcCount {
+                    let existing = funcMetaPtr[Int(denseId)].nameVal
+                    if existing != 0 {
+                        if let ic {
+                            recordPIC(ic: ic, shapeId: UInt32.max, kind: CH_PIC_CLOSURE_NAME, slot: 0, aux: 0)
+                        }
+                        return JSValue(raw: existing)
+                    }
+                    let s = try allocString(closureIntrinsicName(fnId: Int(rawFnId)), oldGen: true)
+                    funcMetaPtr[Int(denseId)].nameVal = s.raw
+                    cachedFuncNameIds.append(Int(denseId))
+                    if let ic {
+                        recordPIC(ic: ic, shapeId: UInt32.max, kind: CH_PIC_CLOSURE_NAME, slot: 0, aux: 0)
+                    }
+                    return s
+                }
+                return try allocString(closureIntrinsicName(fnId: Int(rawFnId)))
             }
             if propName == "length" {
                 let fnId = Int(cl.header.extra)
@@ -6926,6 +6961,24 @@ public final class JSVM: GCRootVisitor {
                 try defineOwnProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), attrs: [.writable])
             } else {
                 try setProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), strict: strict)
+                if let ic, !isOwnPrototypeProp, JSVM.closurePICAllowed(propName),
+                   let latestFnPtr = tempRoot(at: fnIdx).asPtr, !latestFnPtr.isNull {
+                    let latestCl = heap.rawPtr(latestFnPtr).load(as: ChClosureCell.self)
+                    if (latestCl.header.flags & UInt8(CH_FLAG_FROZEN)) == 0 && latestCl.pad != 0 {
+                        let pRaw = heap.rawPtr(HeapPtr32(unchecked: latestCl.pad))
+                        let pHdr = pRaw.load(as: ChCellHeader.self)
+                        if UInt32(pHdr.kind) == CH_CELL_OBJECT,
+                           (pHdr.flags & UInt8(CH_FLAG_FROZEN)) == 0,
+                           shapes.attrs(of: pHdr.extra, atomId: atomId).contains(.writable),
+                           let slot = shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId),
+                           slot < pHdr.aux {
+                            let sv = pRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+                            if asAccessorCell(heap.unpackSmallValue(SmallValue(raw: sv))) == nil {
+                                recordPIC(ic: ic, shapeId: pHdr.extra, kind: CH_PIC_FN_OWN_INLINE, slot: UInt32(slot), aux: 0)
+                            }
+                        }
+                    }
+                }
             }
             if isOwnPrototypeProp {
                 let latestVal = tempRoot(at: valIdx)
@@ -7137,7 +7190,7 @@ public final class JSVM: GCRootVisitor {
             }
             let propName = atomName(atomId)
             if propName == "length" {
-                _ = try arraySetLength(
+                let ok = try arraySetLength(
                     tempRoot(at: objIdx),
                     newLenVal: tempRoot(at: valIdx),
                     reqWritable: nil,
@@ -7146,6 +7199,12 @@ public final class JSVM: GCRootVisitor {
                     isSet: true,
                     throwOnReject: strict
                 )
+                if ok, let ic, let arrPtr = tempRoot(at: objIdx).asPtr, !arrPtr.isNull {
+                    let curHdr = heap.rawPtr(arrPtr).load(as: ChCellHeader.self)
+                    if UInt32(curHdr.kind) == CH_CELL_ARRAY && (curHdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_ARRAY_HAS_PROPS)) == 0 {
+                        recordPIC(ic: ic, shapeId: UInt32.max, kind: CH_PIC_ARRAY_LENGTH, slot: 0, aux: 0)
+                    }
+                }
                 return
             }
             var hadOwnInExpando = false
@@ -8497,8 +8556,8 @@ public final class JSVM: GCRootVisitor {
         let hdr = raw.load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT, (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 else { return }
         let shapeId = hdr.extra
-        var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
-        guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, shapeId) != 0 else { return }
+        var lo: UInt64 = 0, hi: UInt64 = 0, hi2: UInt64 = 0, hi3: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
+        guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &hi2, &hi3, &len, &cIdx, shapeId) != 0 else { return }
         guard let slot = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) else {
             let oc = raw.load(as: ChObjectCell.self)
             var protoShape: UInt32 = 0
@@ -8511,7 +8570,7 @@ public final class JSVM: GCRootVisitor {
             }
             let ke = (statePtr.pointee.picEpoch << 8) | (CH_PIC_PROTO_ABSENT & 0xff)
             var entry = ChByValEntry(
-                keyLo: lo, keyHi: hi, shapeId: shapeId, aux: oc.proto, slot: 0, kindEpoch: ke, keyLen: len, pad: protoShape
+                keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: shapeId, aux: oc.proto, slot: 0, kindEpoch: ke, keyLen: len, pad: protoShape
             )
             ch_byval_store(byValGetBuf, cIdx, &entry)
             return
@@ -8539,7 +8598,7 @@ public final class JSVM: GCRootVisitor {
         }
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
         var entry = ChByValEntry(
-            keyLo: lo, keyHi: hi, shapeId: shapeId, aux: 0, slot: slotIdx, kindEpoch: ke, keyLen: len, pad: 0
+            keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: shapeId, aux: 0, slot: slotIdx, kindEpoch: ke, keyLen: len, pad: 0
         )
         ch_byval_store(byValGetBuf, cIdx, &entry)
     }
@@ -8565,11 +8624,11 @@ public final class JSVM: GCRootVisitor {
             let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
             let v = heap.unpackSmallValue(SmallValue(raw: slots[ovIdx]))
             if asAccessorCell(v) != nil { return }
-            var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
-            guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, oldShape) != 0 else { return }
+            var lo: UInt64 = 0, hi: UInt64 = 0, hi2: UInt64 = 0, hi3: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
+            guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &hi2, &hi3, &len, &cIdx, oldShape) != 0 else { return }
             let ke = (statePtr.pointee.picEpoch << 8) | (CH_PIC_OWN_OVERFLOW & 0xff)
             var entry = ChByValEntry(
-                keyLo: lo, keyHi: hi, shapeId: oldShape, aux: 0, slot: UInt32(ovIdx), kindEpoch: ke, keyLen: len, pad: 0
+                keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: oldShape, aux: 0, slot: UInt32(ovIdx), kindEpoch: ke, keyLen: len, pad: 0
             )
             ch_byval_store(byValSetBuf, cIdx, &entry)
             return
@@ -8583,12 +8642,12 @@ public final class JSVM: GCRootVisitor {
             guard let pg = addCacheProtoGuard(proto: raw.load(as: ChObjectCell.self).proto, atomId: atomId) else { return }
             protoGuard = pg
         }
-        var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
-        guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, oldShape) != 0 else { return }
+        var lo: UInt64 = 0, hi: UInt64 = 0, hi2: UInt64 = 0, hi3: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
+        guard ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &hi2, &hi3, &len, &cIdx, oldShape) != 0 else { return }
         let kind = isNew ? CH_PIC_ADD_INLINE : CH_PIC_OWN_INLINE
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
         var entry = ChByValEntry(
-            keyLo: lo, keyHi: hi, shapeId: oldShape, aux: isNew ? newShape : 0, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
+            keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: oldShape, aux: isNew ? newShape : 0, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
             pad: protoGuard
         )
         ch_byval_store(byValSetBuf, cIdx, &entry)
@@ -8655,11 +8714,11 @@ public final class JSVM: GCRootVisitor {
         let attrs = shapes.attrs(of: newShape, atomId: atomId)
         guard shapes.existingAdd(from: oldShape, atomId: atomId, inlineCap: hdr.aux, attrs: attrs) == newShape,
               let slot = shapes.lookupSlot(shapeId: newShape, atomId: atomId), slot < hdr.aux else { return }
-        var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
-        if ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &len, &cIdx, oldShape) != 0 {
+        var lo: UInt64 = 0, hi: UInt64 = 0, hi2: UInt64 = 0, hi3: UInt64 = 0, len: UInt32 = 0, cIdx: UInt32 = 0
+        if ch_byval_pack_key(statePtr.pointee.cageBase, key.raw, &lo, &hi, &hi2, &hi3, &len, &cIdx, oldShape) != 0 {
             let ke = (statePtr.pointee.picEpoch << 8) | (CH_PIC_ADD_INLINE & 0xff)
             var entry = ChByValEntry(
-                keyLo: lo, keyHi: hi, shapeId: oldShape, aux: newShape, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
+                keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: oldShape, aux: newShape, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
                 pad: UInt32(attrs.rawValue)
             )
             ch_byval_store(byValDefineBuf, cIdx, &entry)
@@ -8808,10 +8867,15 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func recordMegaGet(shapeId: UInt32, atomId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, holderShape: UInt32) {
-        if aux != 0 && (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_DEEP_INLINE || kind == CH_PIC_PROTO_OVERFLOW || kind == CH_PIC_PROTO_SLOT_ACCESSOR) {
+        let isProtoKind = (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_DEEP_INLINE || kind == CH_PIC_PROTO_OVERFLOW || kind == CH_PIC_PROTO_SLOT_ACCESSOR)
+        if aux != 0 && isProtoKind {
             markProtoChainInPIC(aux)
         }
-        let hashKey = (shapeId == 0 && aux != 0) ? aux : shapeId
+        // Key prototype lookups on plain objects by (shapeId ^ protoOff) so distinct subclasses with
+        // identical instance shapes (e.g. Button vs Floater both having `{ num }`) never thrash.
+        let hashKey = (aux != 0 && isProtoKind && (shapeId & 0xC000_0000) == 0)
+            ? (shapeId ^ aux)
+            : ((shapeId == 0 && aux != 0) ? aux : shapeId)
         let idx = Int((((hashKey &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_GET_MASK)
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
         megaGetCacheBuf[idx] = ChMegaGetEntry(

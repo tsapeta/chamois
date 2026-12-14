@@ -5854,12 +5854,12 @@ struct ChamoisTests {
     func byValCacheSetsKeepTwoKeys() {
         var cache = [ChByValEntry](repeating: ChByValEntry(), count: 4)
         func store(_ idx: UInt32, shape: UInt32, key: UInt64, slot: UInt32, epoch: UInt32 = 1) {
-            var e = ChByValEntry(keyLo: key, keyHi: 0, shapeId: shape, aux: 0, slot: slot,
+            var e = ChByValEntry(keyLo: key, keyHi: 0, keyHi2: 0, keyHi3: 0, shapeId: shape, aux: 0, slot: slot,
                                  kindEpoch: (epoch << 8) | CH_PIC_OWN_INLINE, keyLen: 1, pad: 0)
             cache.withUnsafeMutableBufferPointer { ch_byval_store($0.baseAddress!, idx, &e) }
         }
         func find(_ idx: UInt32, shape: UInt32, key: UInt64, epoch: UInt32 = 1) -> UInt32? {
-            cache.withUnsafeBufferPointer { ch_byval_find($0.baseAddress!, idx, shape, key, 0, 1, epoch)?.pointee.slot }
+            cache.withUnsafeBufferPointer { ch_byval_find($0.baseAddress!, idx, shape, key, 0, 0, 0, 1, epoch)?.pointee.slot }
         }
         // Keys whose indices are 2 and 3 share a set. Each fills an empty slot, so both stay.
         store(2, shape: 10, key: 0x61, slot: 1)
@@ -15158,5 +15158,385 @@ struct ChamoisTests {
             #expect(runBin.terminationStatus == 0)
             #expect(binOut == outProf)
         }
+    }
+
+    @Test("Hashed string switch, 32-byte ByVal keys, terminal SET_ELEM leaf, and cached string hashes")
+    func stringSwitchDynamicKeysAndCachedHashParity() throws {
+        let script = #"""
+            function classifyKey(k) {
+                switch (k) {
+                    case "alignmentBaseline": return 1;
+                    case "backgroundColor": return 2;
+                    case "borderBottomLeftRadius": return 3;
+                    case "colorInterpolationFilters": return 4;
+                    case "dominantBaseline": return 5;
+                    case "alignmentBaseline": return 99;
+                    case "": return 6;
+                    case "caf\u00e9": return 7;
+                    case "fallA":
+                    case "fallB": return 8;
+                    case "zIndex": return 9;
+                    default: return -1;
+                }
+            }
+            function setStyle(obj, prop, val) {
+                obj[prop] = val;
+            }
+            function getStyle(obj, prop) {
+                return obj[prop];
+            }
+
+            const dyn1 = "alignment" + "Baseline";
+            const dyn2 = "colorInterpolation" + "Filters";
+            const dynLong = "veryLongPropertyNameExceedingThirtyTwoBytes";
+            const swRes = [
+                classifyKey(dyn1),
+                classifyKey("borderBottomLeftRadius"),
+                classifyKey(dyn2),
+                classifyKey(""),
+                classifyKey("caf" + "\u00e9"),
+                classifyKey("fallA"),
+                classifyKey("fallB"),
+                classifyKey("zIndex"),
+                classifyKey("unknown"),
+                classifyKey(1),
+                classifyKey(null),
+                classifyKey(undefined)
+            ].join(",");
+
+            const style = {};
+            const keys = [
+                "alignmentBaseline",
+                "colorInterpolationFilters",
+                "borderBottomLeftRadius",
+                "backgroundColor",
+                dynLong
+            ];
+            for (let i = 0; i < 60; i++) {
+                const k = keys[i % keys.length];
+                setStyle(style, k, i);
+            }
+            const got1 = keys.map(k => getStyle(style, k)).join(",");
+            // Absent dynamic key read + prototype mutation invalidation
+            const absentBefore = getStyle(style, "missingLongCssProperty") === undefined;
+            Object.prototype.missingLongCssProperty = "protoHit";
+            const absentAfter = getStyle(style, "missingLongCssProperty");
+            delete Object.prototype.missingLongCssProperty;
+            const absentRestored = getStyle(style, "missingLongCssProperty") === undefined;
+
+            // Map and Set with cached string hashes across allocations / GC
+            const map = new Map();
+            const set = new Set();
+            for (let i = 0; i < 40; i++) {
+                const k = "key_" + i + "_long_suffix";
+                map.set(k, i * 2);
+                set.add(k);
+            }
+            let mapSum = 0;
+            for (let i = 0; i < 40; i++) {
+                const k = ("key_" + i) + "_long_suffix";
+                if (set.has(k)) mapSum += map.get(k);
+            }
+            [swRes, got1, absentBefore, absentAfter, absentRestored, mapSum].join("|");
+            """#
+
+        let bytecode = try JSCompiler.compile(script, moduleName: "string_switch_byval.js")
+        let emittedC = try AOTEmitter.emitCModule(bytecode, options: AOTEmitOptions(symbolPrefix: "sw_test"))
+        #expect(emittedC.contains("ch_str_hash_cached_bytes"))
+        #expect(emittedC.contains("switch ("))
+
+        try expectInterpreterScriptMatches(
+            script,
+            expected: "1,3,4,6,7,8,8,9,-1,-1,-1,-1|55,56,57,58,59|true|protoHit|true|1560",
+            moduleName: "string_switch_byval.js"
+        )
+    }
+
+    @Test("Object rest, fused AOT for..of, inline builtins, array.length PIC, closure PICs, and derived constructors")
+    func objectRestFusedIterAndClassPICParity() throws {
+        let script = #"""
+            // 1. Object rest: 0..8 inline keys, >8 keys, 0 excluded keys, boxed-double independence, accessor bailout
+            function stripChildren(props) {
+                const { children, ...rest } = props;
+                return [children, rest];
+            }
+            const r0 = stripChildren({ children: "only" });
+            const src = { a: 1.5, b: 2.25, children: "ch", c: "hi", d: true };
+            const r1 = stripChildren(src);
+            src.a = 99.5;
+            r1[1].b = -4.5;
+            const boxedIndep = [src.a, src.b, r1[1].a, r1[1].b].join(",");
+            const big = { k0: 0, k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7, k8: 8, k9: 9, children: "big" };
+            const rBig = stripChildren(big);
+            const accObj = { children: "ac" };
+            Object.defineProperty(accObj, "dyn", { get() { return 42; }, enumerable: true });
+            const rAcc = stripChildren(accObj);
+            const cloneAll = { ...{ x: 7, y: 8 } };
+            const restSummary = [
+                Object.keys(r0[1]).length,
+                r1[0],
+                Object.keys(r1[1]).join(""),
+                boxedIndep,
+                Object.keys(rBig[1]).length,
+                rBig[1].k9,
+                rAcc[1].dyn,
+                cloneAll.x + cloneAll.y
+            ].join(":");
+
+            // 2. Fused AOT for..of + Array.isArray + __ch_to_numeric + __ch_to_str
+            function sumForOf(arr, stopAt) {
+                let total = 0;
+                for (const v of arr) {
+                    if (v === stopAt) break;
+                    total += v;
+                }
+                return total;
+            }
+            const svArr = [1, 2, 3, 4, 5];
+            const dblArr = [1.5, 2.5, 3.5];
+            const holeArr = Array(3);
+            holeArr[0] = 10;
+            holeArr[2] = 20;
+            let holeOut = [];
+            for (const v of holeArr) holeOut.push(String(v));
+            const customIter = {
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return { next() { return i < 3 ? { value: ++i * 10, done: false } : { value: undefined, done: true }; } };
+                }
+            };
+            let iterSum = 0;
+            for (const v of customIter) iterSum += v;
+            const isArrRes = [Array.isArray(svArr), Array.isArray({}), Array.isArray(new Proxy([], {}))].join(",");
+            const counter = { n: 5 };
+            const postInc = counter.n++;
+            const postDec = counter.n--;
+            const strRes = `${postInc}/${postDec}/${counter.n}`;
+
+            // 3. CH_PIC_ARRAY_LENGTH: truncation, no-op, strict non-writable length throw, non-configurable element
+            function clearArr(a) { a.length = 0; return a.length; }
+            function clearArrStrict(a) { "use strict"; a.length = 0; return a.length; }
+            const a1 = [1, 2, 3, 4];
+            const a2 = [];
+            const a3 = [9, 8];
+            const lenRes = [clearArr(a1), clearArr(a2), clearArrStrict(a3), a1.length];
+            const frozenArr = Object.freeze([1, 2]);
+            let frozenThrew = false;
+            try { clearArrStrict(frozenArr); } catch (e) { frozenThrew = e instanceof TypeError; }
+            const ncArr = [1, 2, 3];
+            Object.defineProperty(ncArr, 1, { value: 2, configurable: false, writable: true });
+            try { clearArrStrict(ncArr); } catch (e) {}
+            const lenSummary = [lenRes.join(","), frozenThrew, ncArr.length].join(":");
+
+            // 4. Closure .name PIC, static SET_PROP, __ch_construct_forward (with poisoned Array iterator), 6 same-shape subclasses
+            class Base {
+                static idCounter = 0;
+                constructor(n, tag) {
+                    this.num = n;
+                    this.tag = tag;
+                    this.id = Base.idCounter++;
+                }
+                kind() { return "Base"; }
+            }
+            class Sub1 extends Base { kind() { return "Sub1"; } }
+            class Sub2 extends Base { kind() { return "Sub2"; } }
+            class Sub3 extends Base { kind() { return "Sub3"; } }
+            class Sub4 extends Base { kind() { return "Sub4"; } }
+            class Sub5 extends Base { kind() { return "Sub5"; } }
+            class Sub6 extends Base { kind() { return "Sub6"; } }
+            class MidDefault extends Sub1 {}
+            class LeafDefault extends MidDefault {}
+
+            // Poison Array.prototype[Symbol.iterator] while calling default derived constructors
+            const savedIter = Array.prototype[Symbol.iterator];
+            Array.prototype[Symbol.iterator] = function () { throw new Error("should not iterate"); };
+            const subs = [Sub1, Sub2, Sub3, Sub4, Sub5, Sub6];
+            const instances = [];
+            for (let r = 0; r < 3; r++) {
+                for (let i = 0; i < subs.length; i++) {
+                    instances.push(new subs[i](i + r, "t" + i));
+                }
+            }
+            const multiLevel = new LeafDefault(42, "deep");
+            Array.prototype[Symbol.iterator] = savedIter;
+
+            function readCtorAndKind(inst) {
+                return inst.constructor.name + ":" + inst.kind();
+            }
+            const polyNames = [];
+            for (let i = 0; i < 6; i++) polyNames.push(readCtorAndKind(instances[i]));
+            for (let i = 0; i < 6; i++) polyNames.push(readCtorAndKind(instances[6 + i]));
+
+            // Overridden closure .name + frozen closure static write
+            function namedFn() {}
+            const nBefore = namedFn.name;
+            Object.defineProperty(namedFn, "name", { value: "customName", configurable: true });
+            const nAfter = namedFn.name;
+            const frozenCls = Object.freeze(function () {});
+            let frozenClsThrew = false;
+            try { (function () { "use strict"; frozenCls.idCounter = 1; })(); } catch (e) { frozenClsThrew = e instanceof TypeError; }
+
+            [
+                restSummary,
+                sumForOf(svArr, 4),
+                sumForOf(dblArr, -1),
+                holeOut.join(","),
+                iterSum,
+                isArrRes,
+                strRes,
+                lenSummary,
+                Base.idCounter,
+                multiLevel.num + ":" + multiLevel.tag + ":" + (multiLevel instanceof LeafDefault) + ":" + (multiLevel instanceof Base),
+                polyNames.slice(6).join(","),
+                nBefore + "->" + nAfter,
+                frozenClsThrew
+            ].join("|");
+            """#
+
+        let bytecode = try JSCompiler.compile(script, moduleName: "rest_iter_class_pic.js")
+        let emittedC = try AOTEmitter.emitCModule(bytecode, options: AOTEmitOptions(symbolPrefix: "ric_test"))
+        #expect(emittedC.contains("ch_obj_rest_fast"))
+        #expect(emittedC.contains("ch_aot_array_iter_step"))
+
+        try expectInterpreterScriptMatches(
+            script,
+            expected: "0:ch:abcd:99.5,2.25,1.5,-4.5:10:9:42:15|6|7.5|10,undefined,20|60|true,false,true|5/6/5|0,0,0,0:true:2|19|42:deep:true:true|Sub1:Sub1,Sub2:Sub2,Sub3:Sub3,Sub4:Sub4,Sub5:Sub5,Sub6:Sub6|namedFn->customName|true",
+            moduleName: "rest_iter_class_pic.js"
+        )
+    }
+
+    @Test("ObjLoopOpt monomorphic object-array numeric loops match interpreter with UBSan, gcStress, and bailouts")
+    func objLoopOptNumericArrayVersioningParity() throws {
+        let script = #"""
+            function Body(x, y, vx, vy, mass) {
+                this.x = x;
+                this.y = y;
+                this.vx = vx;
+                this.vy = vy;
+                this.mass = mass;
+            }
+            function advance(bodies, dt) {
+                const n = bodies.length;
+                for (let i = 0; i < n; i++) {
+                    const bi = bodies[i];
+                    for (let j = i + 1; j < n; j++) {
+                        const bj = bodies[j];
+                        const dx = bi.x - bj.x;
+                        const dy = bi.y - bj.y;
+                        const d2 = dx * dx + dy * dy;
+                        const mag = dt / (d2 * Math.sqrt(d2));
+                        bi.vx -= dx * bj.mass * mag;
+                        bi.vy -= dy * bj.mass * mag;
+                        bj.vx += dx * bi.mass * mag;
+                        bj.vy += dy * bi.mass * mag;
+                    }
+                }
+                for (let i = 0; i < n; i++) {
+                    const b = bodies[i];
+                    b.x += dt * b.vx;
+                    b.y += dt * b.vy;
+                }
+            }
+            function energy(bodies) {
+                let e = 0.0;
+                const n = bodies.length;
+                for (let i = 0; i < n; i++) {
+                    const bi = bodies[i];
+                    e += 0.5 * bi.mass * (bi.vx * bi.vx + bi.vy * bi.vy);
+                    for (let j = i + 1; j < n; j++) {
+                        const bj = bodies[j];
+                        const dx = bi.x - bj.x;
+                        const dy = bi.y - bj.y;
+                        e -= (bi.mass * bj.mass) / Math.sqrt(dx * dx + dy * dy);
+                    }
+                }
+                return e;
+            }
+
+            const bodies = [
+                new Body(0.0, 0.0, 0.0, 0.0, 39.47841760435743),
+                new Body(4.8414314424647209, -1.16032004402742839, 0.606306765242718, 2.81198684491626, 0.03769367487038949),
+                new Body(8.34336671824457987, 4.12479856412430479, -1.01053033432959, 1.82566237123041, 0.011286326131968767)
+            ];
+            for (let step = 0; step < 50; step++) advance(bodies, 0.01);
+            const e1 = energy(bodies).toFixed(12);
+
+            // Bailout 1: shared/unowned boxed double must NOT alias when mutated in-place
+            const sharedSrc = new Body(1.25, 2.5, 0.5, 0.25, 1.0);
+            const sharedCopy = { x: sharedSrc.x, y: sharedSrc.y };
+            const pair = [sharedSrc, new Body(3.25, 4.5, -0.5, 0.75, 2.0)];
+            advance(pair, 0.01);
+            const noAlias = (sharedCopy.x === 1.25 && sharedCopy.y === 2.5 && sharedSrc.x !== 1.25);
+
+            // Bailout 2: shape change mid-array (extra property on one body)
+            const mixedShape = [
+                new Body(1.0, 2.0, 0.1, 0.2, 1.0),
+                new Body(3.0, 4.0, -0.1, 0.3, 1.5)
+            ];
+            mixedShape[1].extra = "changedShape";
+            advance(mixedShape, 0.01);
+            const eMixed = energy(mixedShape).toFixed(12);
+
+            // Bailout 3: non-number property mid-loop (string coercion)
+            function scaleX(arr, f) {
+                for (let i = 0; i < arr.length; i++) {
+                    const o = arr[i];
+                    o.x = o.x * f + 1;
+                }
+            }
+            const numArr = [{ x: 1.5 }, { x: 2.5 }, { x: 3.5 }];
+            scaleX(numArr, 2);
+            const strArr = [{ x: 1.5 }, { x: "4" }, { x: 3.5 }];
+            scaleX(strArr, 2);
+
+            // Bailout 4: frozen object in strict mode throws TypeError
+            const frozenArr = [{ x: 1.5 }, Object.freeze({ x: 2.5 })];
+            let frozenThrew = false;
+            try {
+                (function () {
+                    "use strict";
+                    for (let i = 0; i < frozenArr.length; i++) {
+                        const o = frozenArr[i];
+                        o.x = o.x + 1.5;
+                    }
+                })();
+            } catch (e) {
+                frozenThrew = e instanceof TypeError;
+            }
+
+            // Bailout 5: monkey-patched Math.sqrt invalidates fast Math.sqrt path
+            const origSqrt = Math.sqrt;
+            Math.sqrt = function (v) { return origSqrt(v) * 2; };
+            const ePatched = energy(mixedShape).toFixed(12);
+            Math.sqrt = origSqrt;
+
+            [
+                e1,
+                noAlias,
+                eMixed,
+                numArr.map(o => o.x).join(","),
+                strArr.map(o => o.x).join(","),
+                frozenThrew,
+                frozenArr[1].x,
+                ePatched
+            ].join("|");
+            """#
+
+        let bytecode = try JSCompiler.compile(script, moduleName: "objloop_opt.js")
+        let emittedC = try AOTEmitter.emitCModule(bytecode, options: AOTEmitOptions(symbolPrefix: "olo_test"))
+        #expect(emittedC.contains("ch_objloop_store_f64"))
+
+        // Verify interpreter exact parity across AOT+UBSan, gcStress, fuel, and AOT+UBSan+gcStress
+        let refVm = JSVM()
+        let refLoaded = try refVm.loadModule(bytecode, sourceURL: "objloop_opt.js")
+        let expected = refVm.readString(try refVm.run(refLoaded)) ?? ""
+        #expect(expected.contains("|true|"))
+        #expect(expected.contains("|4,6,8|4,9,8|true|2.5|"))
+
+        try expectInterpreterScriptMatches(
+            script,
+            expected: expected,
+            moduleName: "objloop_opt.js"
+        )
     }
 }
