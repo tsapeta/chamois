@@ -155,16 +155,16 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections
-          swift build -c release --product chamoisc -Xswiftc -static-stdlib -Xlinker --gc-sections
           bin_dir="$(swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections --show-bin-path)"
           stage="dist/chamois-v${VERSION}-linux-${ARCH}"
           mkdir -p "$stage/bin" "$stage/include"
           cp "$bin_dir/chamois" "$stage/bin/chamois"
-          cp "$bin_dir/chamoisc" "$stage/bin/chamoisc"
-          echo "Unstripped sizes:"
-          ls -lh "$stage/bin/chamois" "$stage/bin/chamoisc"
-          strip "$stage/bin/chamois" "$stage/bin/chamoisc"
-          echo "Stripped sizes:"
+          printf '#!/bin/sh\nexec "$(dirname "$0")/chamois" compile "$@"\n' > "$stage/bin/chamoisc"
+          chmod +x "$stage/bin/chamoisc"
+          echo "Unstripped size:"
+          ls -lh "$stage/bin/chamois"
+          strip "$stage/bin/chamois"
+          echo "Stripped size:"
           ls -lh "$stage/bin/chamois" "$stage/bin/chamoisc"
           cp Sources/CChamoisABI/include/*.h "$stage/include/"
           cp LICENSE README.md "$stage/"
@@ -187,7 +187,7 @@ jobs:
           # Smoke-test interpreter, AOT, and standalone ELF bundling.
           test "$("$stage/bin/chamois" -e 'console.log(2 + 2)')" = "4"
           test "$("$stage/bin/chamois" -e 'function sum(n: number): number { let s = 0; for (let i = 0; i < n; i++) s += i; return s; } console.log(sum(100))' --ts --aot)" = "4950"
-          tar -C dist -czf "dist/chamois-v${VERSION}-linux-${ARCH}.tar.gz" "chamois-v${VERSION}-linux-${ARCH}"
+          GZIP=-9 tar -C dist -czf "dist/chamois-v${VERSION}-linux-${ARCH}.tar.gz" "chamois-v${VERSION}-linux-${ARCH}"
           ls -lh "dist/chamois-v${VERSION}-linux-${ARCH}.tar.gz"
 
       - name: Upload Linux archive
@@ -336,7 +336,7 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $extract -Force
           $binDir = Join-Path (Join-Path $extract $name) "bin"
           $chamois = Join-Path $binDir "chamois.exe"
-          $chamoisc = Join-Path $binDir "chamoisc.exe"
+          $chamoisc = Join-Path $binDir "chamoisc.cmd"
           Get-ChildItem $binDir | Format-Table Name, Length
 
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
@@ -353,7 +353,7 @@ jobs:
           $bc = Join-Path $extract "t.chbc"
           Set-Content -Path $src -NoNewline -Value "console.log(6 * 7);`n"
           & $chamoisc $src -o $bc
-          if ($LASTEXITCODE -ne 0) { throw "chamoisc failed ($LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0) { throw "chamoisc.cmd failed ($LASTEXITCODE)" }
           $bcOut = (& $chamois $bc).Trim()
           if ($LASTEXITCODE -ne 0 -or $bcOut -ne "42") { throw ".chbc run failed: '$bcOut' ($LASTEXITCODE)" }
 

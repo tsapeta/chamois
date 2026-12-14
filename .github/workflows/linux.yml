@@ -64,15 +64,15 @@ jobs:
       - name: Build and strip release CLI
         run: |
           swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections
-          swift build -c release --product chamoisc -Xswiftc -static-stdlib -Xlinker --gc-sections
           bin_dir="$(swift build -c release --product chamois -Xswiftc -static-stdlib -Xlinker --gc-sections --show-bin-path)"
           mkdir -p dist/bin dist/include
           cp "$bin_dir/chamois" dist/bin/chamois
-          cp "$bin_dir/chamoisc" dist/bin/chamoisc
-          echo "Unstripped sizes:"
-          ls -lh dist/bin/chamois dist/bin/chamoisc
-          strip dist/bin/chamois dist/bin/chamoisc
-          echo "Stripped sizes:"
+          printf '#!/bin/sh\nexec "$(dirname "$0")/chamois" compile "$@"\n' > dist/bin/chamoisc
+          chmod +x dist/bin/chamoisc
+          echo "Unstripped size:"
+          ls -lh dist/bin/chamois
+          strip dist/bin/chamois
+          echo "Stripped size:"
           ls -lh dist/bin/chamois dist/bin/chamoisc
           cp Sources/CChamoisABI/include/*.h dist/include/
 

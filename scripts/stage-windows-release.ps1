@@ -24,10 +24,8 @@ if (-not $SkipBuild) {
         }
     }
 
-    Write-Host "==> Building release chamois and chamoisc..."
+    Write-Host "==> Building release chamois..."
     swift build -c release --product chamois -Xswiftc -gnone
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    swift build -c release --product chamoisc -Xswiftc -gnone
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -45,27 +43,25 @@ if (Test-Path $stage) {
 New-Item -ItemType Directory -Force -Path $stageBin, $stageInc | Out-Null
 
 $chamoisExe = Join-Path $stageBin "chamois.exe"
-$chamoiscExe = Join-Path $stageBin "chamoisc.exe"
+$chamoiscCmd = Join-Path $stageBin "chamoisc.cmd"
 
 Copy-Item (Join-Path $binDir "chamois.exe") $chamoisExe
-Copy-Item (Join-Path $binDir "chamoisc.exe") $chamoiscExe
+Set-Content -Path $chamoiscCmd -Encoding ASCII -Value "@echo off`r`n`"%~dp0chamois.exe`" compile %*"
 
 $beforeSize = (Get-Item $chamoisExe).Length
-llvm-strip $chamoisExe $chamoiscExe
+llvm-strip $chamoisExe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $afterSize = (Get-Item $chamoisExe).Length
 Write-Host ("chamois.exe size: {0:N0} B -> {1:N0} B after llvm-strip" -f $beforeSize, $afterSize)
 
 # Verify PE machine type matches expected architecture.
-foreach ($exePath in @($chamoisExe, $chamoiscExe)) {
-    $bytes = [System.IO.File]::ReadAllBytes($exePath)
-    $peOffset = [System.BitConverter]::ToUInt32($bytes, 0x3c)
-    $sig = [System.Text.Encoding]::ASCII.GetString($bytes, $peOffset, 4)
-    if ($sig -ne "PE`0`0") { throw "$exePath is not a PE executable" }
-    $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
-    if ($machine -ne $expectedMachine) {
-        throw ("{0} has PE machine 0x{1:x}, expected 0x{2:x}" -f $exePath, $machine, $expectedMachine)
-    }
+$bytes = [System.IO.File]::ReadAllBytes($chamoisExe)
+$peOffset = [System.BitConverter]::ToUInt32($bytes, 0x3c)
+$sig = [System.Text.Encoding]::ASCII.GetString($bytes, $peOffset, 4)
+if ($sig -ne "PE`0`0") { throw "$chamoisExe is not a PE executable" }
+$machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+if ($machine -ne $expectedMachine) {
+    throw ("{0} has PE machine 0x{1:x}, expected 0x{2:x}" -f $chamoisExe, $machine, $expectedMachine)
 }
 
 # Collect all non-system runtime DLLs transitively imported by chamois.exe and chamoisc.exe
@@ -105,7 +101,6 @@ function Get-PeImports([string]$BinaryPath) {
 $visited = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $queue = New-Object 'System.Collections.Generic.Queue[string]'
 $queue.Enqueue($chamoisExe)
-$queue.Enqueue($chamoiscExe)
 
 $bundledDlls = New-Object System.Collections.Generic.List[string]
 $systemOnlyDlls = New-Object System.Collections.Generic.List[string]
@@ -174,8 +169,8 @@ try {
         $src = Join-Path $tmpClean "app.ts"
         $bc = Join-Path $tmpClean "app.chbc"
         Set-Content -Path $src -NoNewline -Value "const sq = (n: number): number => n * n;`nconsole.log(sq(7));`n"
-        & $chamoiscExe $src -o $bc --ts
-        if ($LASTEXITCODE -ne 0) { throw "Clean PATH chamoisc failed ($LASTEXITCODE)" }
+        & $chamoiscCmd $src -o $bc --ts
+        if ($LASTEXITCODE -ne 0) { throw "Clean PATH chamoisc.cmd failed ($LASTEXITCODE)" }
         $bcOut = (& $chamoisExe $bc).Trim()
         if ($LASTEXITCODE -ne 0 -or $bcOut -ne "49") { throw "Clean PATH .chbc run failed: '$bcOut' ($LASTEXITCODE)" }
     } finally {
