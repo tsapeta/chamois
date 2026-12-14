@@ -52,6 +52,18 @@ extern "C" {
 #define CH_UNUSED
 #endif
 
+/* AOT inline fast-path helpers: force-inlined in normal -O3 builds for peak performance,
+ * outlined under CH_AOT_UBSAN_OUTLINE (set by ClangAOTDriver when ubsan == true) so
+ * Clang -O3 -fsanitize=undefined checks every helper without quadratic CFG blowup on
+ * large multi-thousand-line AOT test modules. */
+#if defined(CH_AOT_UBSAN_OUTLINE)
+#define CH_AOT_INLINE static CH_NOINLINE CH_UNUSED
+#elif defined(__GNUC__) || defined(__clang__)
+#define CH_AOT_INLINE static inline __attribute__((always_inline))
+#else
+#define CH_AOT_INLINE static inline
+#endif
+
 #if defined(__clang__) && defined(__has_attribute)
 #  if __has_attribute(preserve_most) && (defined(__aarch64__) || defined(__x86_64__))
 #    define CH_PRESERVE_MOST __attribute__((preserve_most))
@@ -4470,7 +4482,7 @@ static inline int ch_pic_has_kind(const ChPic4 *ic, uint32_t kindEpoch) {
  * CH_PIC_CLOSURE_PROTO_INLINE, CH_PIC_NATIVE_PROTOTYPE, CH_PIC_NATIVE_PROTO_INLINE,
  * CH_PIC_ARRAY_PROTO_INLINE, CH_PIC_STRING_PROTO_INLINE, and CH_PIC_HOLDER_ABSENT.
  * Read-only (no allocations, no GC); returns 1 on hit (*outVal set), 0 on miss. */
-static inline __attribute__((always_inline)) int ch_get_prim_method_fast(
+CH_AOT_INLINE int ch_get_prim_method_fast(
     const ChVmState *vm,
     const uint8_t *cage,
     uint32_t epoch,
@@ -4631,7 +4643,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST uint64_t ch_aot_unpack_sv_cold(con
     return ch_unpack_sv(cage, sv);
 }
 
-static inline __attribute__((always_inline)) uint64_t ch_aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
+CH_AOT_INLINE uint64_t ch_aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
     uint32_t tag = sv & CH_STAG_MASK;
     if (__builtin_expect(tag == CH_STAG_SMI, 1)) {
         return ch_f64_to_u64_nonan((double)(((int32_t)sv) >> 3));
@@ -4653,7 +4665,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_pack_sv_noalloc_cold(ui
     return ch_try_pack_sv_noalloc(v, outSv);
 }
 
-static inline __attribute__((always_inline)) int ch_aot_pack_sv_noalloc(uint64_t v, uint32_t *outSv) {
+CH_AOT_INLINE int ch_aot_pack_sv_noalloc(uint64_t v, uint32_t *outSv) {
     if (v < CH_FIRST_TAG_BITS) {
         if (v == 0) { *outSv = CH_STAG_SMI; return 1; }
         double d = ch_u64_to_f64(v);
@@ -4671,7 +4683,7 @@ static inline __attribute__((always_inline)) int ch_aot_pack_sv_noalloc(uint64_t
     return ch_aot_pack_sv_noalloc_cold(v, outSv);
 }
 
-static inline __attribute__((always_inline)) int ch_aot_pack_sv_fast(ChVmState *vm, uint64_t v, uint32_t *outSv) {
+CH_AOT_INLINE int ch_aot_pack_sv_fast(ChVmState *vm, uint64_t v, uint32_t *outSv) {
     if (__builtin_expect(ch_aot_pack_sv_noalloc(v, outSv), 1)) return 1;
     if (v < CH_FIRST_TAG_BITS && vm->gcStress == 0) {
         uint32_t off = vm->nurseryPtr;
@@ -4689,7 +4701,7 @@ static inline __attribute__((always_inline)) int ch_aot_pack_sv_fast(ChVmState *
     return 0;
 }
 
-static inline __attribute__((always_inline)) int ch_aot_pack_sv_owned(ChVmState *vm, uint64_t v, uint32_t *outSv) {
+CH_AOT_INLINE int ch_aot_pack_sv_owned(ChVmState *vm, uint64_t v, uint32_t *outSv) {
     if (__builtin_expect(ch_aot_pack_sv_noalloc(v, outSv), 1)) return 1;
     if (v < CH_FIRST_TAG_BITS && vm->gcStress == 0) {
         uint32_t off = vm->nurseryPtr;
@@ -4732,7 +4744,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_alloc_boxed_owned_cold(
     return 1;
 }
 
-static inline __attribute__((always_inline)) int ch_aot_store_slot_owned(
+CH_AOT_INLINE int ch_aot_store_slot_owned(
     ChVmState *vm,
     uint8_t *cage,
     uint32_t containerOff,
@@ -4782,7 +4794,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_global_cold(
     return ch_pic_get_global_fast(cage, epoch, globalOff, globalLexOff, ic, outVal);
 }
 
-static inline __attribute__((always_inline)) int ch_aot_get_global(
+CH_AOT_INLINE int ch_aot_get_global(
     const uint8_t *cage,
     uint32_t epoch,
     uint32_t globalOff,
@@ -4837,7 +4849,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_global_cold(
     return ch_pic_set_global_fast(vm, epoch, val, ic);
 }
 
-static inline __attribute__((always_inline)) int ch_aot_set_global(
+CH_AOT_INLINE int ch_aot_set_global(
     ChVmState *vm,
     uint32_t epoch,
     uint64_t val,
@@ -4943,7 +4955,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_prop_cold(
     return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
 }
 
-static inline __attribute__((always_inline)) int ch_aot_get_prop(
+CH_AOT_INLINE int ch_aot_get_prop(
     const ChVmState *vm,
     const uint8_t *cage,
     uint32_t epoch,
@@ -5031,7 +5043,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_mega_obj_miss(
     return hit;
 }
 
-static inline __attribute__((always_inline)) int ch_aot_get_prop_mega(
+CH_AOT_INLINE int ch_aot_get_prop_mega(
     const ChVmState *vm,
     const ChCallFrame *fp,
     const uint8_t *cage,
@@ -5099,7 +5111,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_prop_cold(
     return ch_pic_set_prop_fast(vm, epoch, objVal, val, ic, outAccFnId);
 }
 
-static inline __attribute__((always_inline)) int ch_aot_set_prop(
+CH_AOT_INLINE int ch_aot_set_prop(
     ChVmState *vm,
     uint32_t epoch,
     uint64_t objVal,
@@ -5178,7 +5190,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_method_cold(
     return ch_get_prim_method_fast(vm, cage, epoch, objVal, ic, outVal);
 }
 
-static inline __attribute__((always_inline)) int ch_aot_get_method(
+CH_AOT_INLINE int ch_aot_get_method(
     const ChVmState *vm,
     const uint8_t *cage,
     uint32_t epoch,
@@ -5274,7 +5286,7 @@ static inline __attribute__((always_inline)) int ch_aot_get_method(
     return ch_aot_get_method_cold(vm, cage, epoch, objVal, ic, outVal, outAccFnId);
 }
 
-static inline __attribute__((always_inline)) int ch_aot_get_method_mega(
+CH_AOT_INLINE int ch_aot_get_method_mega(
     const ChVmState *vm,
     const ChCallFrame *fp,
     const uint8_t *cage,
@@ -5380,7 +5392,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_get_elem_cold(
     return ch_get_elem_fast(vm, cage, objVal, keyVal, outVal);
 }
 
-static inline __attribute__((always_inline)) int ch_aot_array_index(double kd, uint32_t *outIdx) {
+CH_AOT_INLINE int ch_aot_array_index(double kd, uint32_t *outIdx) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     uint64_t i = vcvtd_u64_f64(kd);
     if (__builtin_expect((double)i != kd || i >= 2147483647u, 0)) return 0;
@@ -5395,7 +5407,7 @@ static inline __attribute__((always_inline)) int ch_aot_array_index(double kd, u
 #endif
 }
 
-static inline __attribute__((always_inline)) int ch_aot_get_elem(
+CH_AOT_INLINE int ch_aot_get_elem(
     const ChVmState *vm,
     const uint8_t *cage,
     uint64_t objVal,
@@ -5445,7 +5457,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_aot_set_elem_cold(
     return ch_set_elem_fast(vm, objVal, keyVal, val);
 }
 
-static inline __attribute__((always_inline)) int ch_aot_set_elem(
+CH_AOT_INLINE int ch_aot_set_elem(
     ChVmState *vm,
     uint64_t objVal,
     uint64_t keyVal,

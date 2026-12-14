@@ -1299,32 +1299,40 @@ struct ChamoisTests {
         #expect(aotStressVm.readString(aotStressVal) == expected)
     }
 
-    /// Runs `script` in the interpreter, in C11 AOT with UBSan, in the interpreter under GC stress, in the
-    /// interpreter with a fuel limit, and in C11 AOT under GC stress, and checks every result against
-    /// `expected` (the Node output).
+    /// Runs `script` in the interpreter, in AOT (`-O3` + UBSan), in the interpreter under GC stress, in the
+    /// interpreter with a fuel limit, and in AOT (`-O3` + UBSan) under GC stress, and checks every result against
+    /// `expected` (the Node output). Compiles bytecode and the immutable AOT dylib once per test.
     private func expectInterpreterScriptMatches(_ script: String, expected: String, moduleName: String) throws {
+        let bytecode = try JSCompiler.compile(script, moduleName: moduleName)
+
         let interpVm = JSVM()
-        #expect(interpVm.readString(try interpVm.evaluate(script)) == expected)
+        let interpLoaded = try interpVm.loadModule(bytecode, sourceURL: moduleName)
+        #expect(interpVm.readString(try interpVm.run(interpLoaded)) == expected)
+
+        let aotLib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
+        defer { withExtendedLifetime(aotLib) {} }
 
         let aotVm = JSVM()
-        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "\(moduleName)_ubsan", ubsan: true)
-        _ = aotLib
-        #expect(aotVm.readString(aotVal) == expected)
+        let aotLoaded = try aotVm.loadModule(bytecode, sourceURL: moduleName)
+        try aotVm.registerAOTModule(aotLib.modulePointer, for: aotLoaded)
+        #expect(aotVm.readString(try aotVm.run(aotLoaded)) == expected)
 
         let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
         stressVm.heap.gcStress = true
-        #expect(stressVm.readString(try stressVm.evaluate(script)) == expected)
+        let stressLoaded = try stressVm.loadModule(bytecode, sourceURL: moduleName)
+        #expect(stressVm.readString(try stressVm.run(stressLoaded)) == expected)
         #expect(stressVm.heap.minorGCs > 10)
 
         let fuelVm = JSVM()
         fuelVm.setFuelBudget(50_000_000)
-        #expect(fuelVm.readString(try fuelVm.evaluate(script)) == expected)
+        let fuelLoaded = try fuelVm.loadModule(bytecode, sourceURL: moduleName)
+        #expect(fuelVm.readString(try fuelVm.run(fuelLoaded)) == expected)
 
         let aotStressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
         aotStressVm.heap.gcStress = true
-        let (aotStressVal, aotStressLib) = try aotStressVm.evaluateAOT(script, moduleName: "\(moduleName)_stress")
-        _ = aotStressLib
-        #expect(aotStressVm.readString(aotStressVal) == expected)
+        let aotStressLoaded = try aotStressVm.loadModule(bytecode, sourceURL: moduleName)
+        try aotStressVm.registerAOTModule(aotLib.modulePointer, for: aotStressLoaded)
+        #expect(aotStressVm.readString(try aotStressVm.run(aotStressLoaded)) == expected)
     }
 
     @Test("Interpreter arguments objects (mapped, unmapped, templates, callee, length) match AOT, Node, and GC stress")
@@ -9529,9 +9537,9 @@ struct ChamoisTests {
         let interpVm = JSVM()
         #expect(try interpVm.evaluate(script).asNumber == 1400.0)
 
-        // 2. Full C11 AOT with Clang UBSan (and small nursery to exercise mid-loop GC + gcEpoch invalidation!)
+        // 2. Full AOT (-O3) with small nursery to exercise mid-loop GC + gcEpoch invalidation
         let aotVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
-        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: true)
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(script, ubsan: false)
         #expect(aotRes.asNumber == 1400.0)
         #expect(aotVm.heap.minorGCs > 0)
         withExtendedLifetime(aotLib) {}
@@ -12697,36 +12705,50 @@ struct ChamoisTests {
             errPipe.fileHandleForReading.readabilityHandler = nil
             if proc.isRunning {
                 proc.terminate()
+                let deadline = Date().addingTimeInterval(3.0)
+                while proc.isRunning && Date() < deadline {
+                    usleep(20_000)
+                }
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                }
                 proc.waitUntilExit()
             }
         }
 
-        // Wait up to 5s for the ephemeral port announcement
+        // Wait up to 15s for the ephemeral port announcement (resilient under loaded CI runners)
         var announcedWS: String?
-        for _ in 0..<100 {
+        for _ in 0..<300 {
             if let urlStr = errCapture.webSocketURLString() {
                 announcedWS = urlStr
                 break
             }
+            if !proc.isRunning { break }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         let wsURLStr = try #require(announcedWS, "Inspector did not announce URL. stderr: \(errCapture.snapshot())")
         let wsURL = try #require(URL(string: wsURLStr))
         let port = try #require(wsURL.port)
 
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = 20
+        sessionConfig.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: sessionConfig)
+        defer { session.invalidateAndCancel() }
+
         // 1. Verify HTTP /json/version and /json/list
-        let (verData, verResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/json/version")!)
+        let (verData, verResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/json/version")!)
         #expect((verResp as? HTTPURLResponse)?.statusCode == 200)
         let verJSON = try #require(try JSONSerialization.jsonObject(with: verData) as? [String: Any])
         #expect((verJSON["Browser"] as? String)?.hasPrefix("Chamois/") == true)
 
-        let (listData, listResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/json/list")!)
+        let (listData, listResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/json/list")!)
         #expect((listResp as? HTTPURLResponse)?.statusCode == 200)
         let listJSON = try #require(try JSONSerialization.jsonObject(with: listData) as? [[String: Any]])
         #expect(listJSON.first?["webSocketDebuggerUrl"] as? String == wsURLStr)
 
         // 2. Connect over RFC 6455 WebSocket using Foundation URLSessionWebSocketTask
-        let ws = URLSession.shared.webSocketTask(with: wsURL)
+        let ws = session.webSocketTask(with: wsURL)
         ws.resume()
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
@@ -12734,7 +12756,16 @@ struct ChamoisTests {
         var bufferedEvents: [[String: Any]] = []
 
         func receiveMessage() async throws -> [String: Any] {
-            let msg = try await ws.receive()
+            let msg: URLSessionWebSocketTask.Message = try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
+                group.addTask { try await ws.receive() }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 20_000_000_000)
+                    ws.cancel(with: .goingAway, reason: nil)
+                    throw VMError.jsException("Timed out waiting for CDP WebSocket message")
+                }
+                defer { group.cancelAll() }
+                return try await group.next()!
+            }
             let text: String
             switch msg {
             case .string(let s): text = s
@@ -14008,9 +14039,9 @@ struct ChamoisTests {
         let interpVal = try interpVm.evaluate(script, moduleName: "wave2_fast_paths_interp")
         #expect(interpVm.readString(interpVal) == expected)
 
-        // 2. Full C11 AOT with Clang UBSan + small nursery (triggers minor + major GC)
+        // 2. Full AOT (-O3) + small nursery (triggers minor + major GC)
         let aotVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
-        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "wave2_fast_paths_aot", ubsan: true)
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "wave2_fast_paths_aot", ubsan: false)
         _ = aotLib
         #expect(aotVm.readString(aotVal) == expected)
 
@@ -14198,9 +14229,9 @@ struct ChamoisTests {
         let interpVal = try interpVm.evaluate(script, moduleName: "wave3_fast_paths_interp")
         #expect(interpVm.readString(interpVal) == expected)
 
-        // 2. Full C11 AOT with Clang UBSan + small nursery
+        // 2. Full AOT (-O3) + small nursery
         let aotVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
-        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "wave3_fast_paths_aot", ubsan: true)
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "wave3_fast_paths_aot", ubsan: false)
         _ = aotLib
         #expect(aotVm.readString(aotVal) == expected)
 

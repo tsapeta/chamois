@@ -55,6 +55,43 @@ public final class CompiledAOTLibrary: @unchecked Sendable {
 
 /// Build-time Clang AOT compiler driver (`-O3 -ffp-contract=off -fno-fast-math`).
 public enum ClangAOTDriver {
+    /// Caps concurrent Clang invocations so parallel test suites on low-core CI runners
+    /// do not spawn dozens of simultaneous `-O3` / UBSan compiler processes and thrash memory.
+    private static let clangConcurrencyLimit: Int = {
+        if let raw = ProcessInfo.processInfo.environment["CHAMOIS_AOT_CONCURRENCY"],
+           let parsed = Int(raw), parsed >= 1 {
+            return parsed
+        }
+        return max(2, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+    }()
+    private static let clangSemaphore = DispatchSemaphore(value: clangConcurrencyLimit)
+
+    private static func runSubprocessCapturingStderr(
+        executablePath: String,
+        arguments: [String],
+        throttleClang: Bool = false
+    ) throws -> (status: Int32, stderr: String) {
+        if throttleClang {
+            clangSemaphore.wait()
+        }
+        defer {
+            if throttleClang {
+                clangSemaphore.signal()
+            }
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        proc.standardOutput = FileHandle.nullDevice
+        try proc.run()
+        // Drain stderr before waitUntilExit() to prevent a POSIX pipe-buffer deadlock on verbose output.
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        return (proc.terminationStatus, String(decoding: errData, as: UTF8.self))
+    }
+
     /// Resolve the actual path to the current executable, following symlinks.
     private static func resolvedExecutableURL() -> URL? {
         #if canImport(MachO)
@@ -130,7 +167,8 @@ public enum ClangAOTDriver {
         _ module: BytecodeModule,
         options: AOTEmitOptions = AOTEmitOptions(),
         includePath: String = defaultABIIncludePath,
-        ubsan: Bool = false
+        ubsan: Bool = false,
+        optLevel: String? = nil
     ) throws -> CompiledAOTLibrary {
         let cSource = try AOTEmitter.emitCModule(module, options: options)
         let tmpDir = FileManager.default.temporaryDirectory
@@ -141,9 +179,10 @@ public enum ClangAOTDriver {
         let dylibURL = tmpDir.appendingPathComponent("lib\(options.symbolPrefix).dylib")
         try cSource.write(to: cURL, atomically: true, encoding: .utf8)
 
+        let effectiveOpt = optLevel ?? "-O3"
         var args = [
             "-std=gnu11",
-            "-O3",
+            effectiveOpt,
             "-ffp-contract=off",
             "-fno-fast-math",
             "-shared",
@@ -154,21 +193,16 @@ public enum ClangAOTDriver {
             "-lm",
         ]
         if ubsan {
-            args.insert(contentsOf: ["-fsanitize=undefined", "-fno-sanitize-recover=all"], at: 2)
+            args.insert(contentsOf: ["-fsanitize=undefined", "-fno-sanitize-recover=all", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
-        proc.arguments = args
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        if proc.terminationStatus != 0 {
-            let msg = String(decoding: errData, as: UTF8.self)
-            throw AOTDriverError.clangFailed(proc.terminationStatus, msg)
+        let (status, errMsg) = try runSubprocessCapturingStderr(
+            executablePath: "/usr/bin/clang",
+            arguments: args,
+            throttleClang: true
+        )
+        if status != 0 {
+            throw AOTDriverError.clangFailed(status, errMsg)
         }
 
         guard let handle = dlopen(dylibURL.path, RTLD_NOW | RTLD_LOCAL) else {
@@ -198,7 +232,8 @@ public enum ClangAOTDriver {
         outputDylibURL: URL,
         options: AOTEmitOptions = AOTEmitOptions(),
         includePath: String = defaultABIIncludePath,
-        ubsan: Bool = false
+        ubsan: Bool = false,
+        optLevel: String? = nil
     ) throws -> String {
         let cSource = try AOTEmitter.emitCModule(module, options: options)
         let tmpDir = FileManager.default.temporaryDirectory
@@ -209,9 +244,10 @@ public enum ClangAOTDriver {
         let cURL = tmpDir.appendingPathComponent("\(options.symbolPrefix).c")
         try cSource.write(to: cURL, atomically: true, encoding: .utf8)
 
+        let effectiveOpt = optLevel ?? "-O3"
         var args = [
             "-std=gnu11",
-            "-O3",
+            effectiveOpt,
             "-ffp-contract=off",
             "-fno-fast-math",
             "-shared",
@@ -222,31 +258,23 @@ public enum ClangAOTDriver {
             "-lm",
         ]
         if ubsan {
-            args.insert(contentsOf: ["-fsanitize=undefined", "-fno-sanitize-recover=all"], at: 2)
+            args.insert(contentsOf: ["-fsanitize=undefined", "-fno-sanitize-recover=all", "-DCH_AOT_UBSAN_OUTLINE=1"], at: 2)
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
-        proc.arguments = args
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        if proc.terminationStatus != 0 {
-            let msg = String(decoding: errData, as: UTF8.self)
-            throw AOTDriverError.clangFailed(proc.terminationStatus, msg)
+        let (status, errMsg) = try runSubprocessCapturingStderr(
+            executablePath: "/usr/bin/clang",
+            arguments: args,
+            throttleClang: true
+        )
+        if status != 0 {
+            throw AOTDriverError.clangFailed(status, errMsg)
         }
 
         // Ad-hoc sign so the embedded dylib loads cleanly on Apple Silicon macOS.
-        let sign = Process()
-        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        sign.arguments = ["--force", "--sign", "-", outputDylibURL.path]
-        sign.standardError = Pipe()
-        sign.standardOutput = Pipe()
-        try? sign.run()
-        sign.waitUntilExit()
+        _ = try? runSubprocessCapturingStderr(
+            executablePath: "/usr/bin/codesign",
+            arguments: ["--force", "--sign", "-", outputDylibURL.path]
+        )
 
         return cSource
     }
@@ -290,26 +318,22 @@ public enum ClangAOTDriver {
         let cURL = outputObjectURL.deletingPathExtension().appendingPathExtension("c")
         try cSource.write(to: cURL, atomically: true, encoding: .utf8)
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
-        proc.arguments = [
-            "-std=gnu11",
-            "-O3",
-            "-ffp-contract=off",
-            "-fno-fast-math",
-            "-c",
-            "-I", includePath,
-            cURL.path,
-            "-o", outputObjectURL.path,
-        ]
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-
-        if proc.terminationStatus != 0 {
-            let msg = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            throw AOTDriverError.clangFailed(proc.terminationStatus, msg)
+        let (status, errMsg) = try runSubprocessCapturingStderr(
+            executablePath: "/usr/bin/clang",
+            arguments: [
+                "-std=gnu11",
+                "-O3",
+                "-ffp-contract=off",
+                "-fno-fast-math",
+                "-c",
+                "-I", includePath,
+                cURL.path,
+                "-o", outputObjectURL.path,
+            ],
+            throttleClang: true
+        )
+        if status != 0 {
+            throw AOTDriverError.clangFailed(status, errMsg)
         }
         return cSource
     }

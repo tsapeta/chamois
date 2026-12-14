@@ -201,7 +201,7 @@ Standard 8-suite `v8-v7` composite score across JIT-less engines on Apple M5 Pro
 
 | Engine | Score | Richards | DeltaBlue | Crypto | RayTrace | EarleyBoyer | RegExp | Splay | NavierStokes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Chamois C11 AOT** | **15,843** | 7,699 | 8,549 | 21,922 | 17,355 | 20,680 | 7,749 | 25,588 | 38,655 |
+| **Chamois AOT** | **15,843** | 7,699 | 8,549 | 21,922 | 17,355 | 20,680 | 7,749 | 25,588 | 38,655 |
 | Ibex AOT | 9,610 | 5,588 | 6,321 | 8,108 | 11,004 | 20,809 | 6,442 | 19,925 | 8,643 |
 | **Chamois Interpreter** | **8,417** | 3,957 | 5,732 | 5,232 | 11,129 | 18,798 | 7,470 | 19,028 | 7,136 |
 | Static Hermes (`-O`) | 8,207 | 5,532 | 5,296 | 8,394 | 14,623 | 17,684 | 2,338 | 13,642 | 10,148 |
@@ -212,9 +212,9 @@ Standard 8-suite `v8-v7` composite score across JIT-less engines on Apple M5 Pro
 
 ### Meta Hermes Showcase Suite (10 Workloads, JIT-less VMs)
 
-Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (median of 3 runs in `ms`, lower is faster). Chamois C11 AOT beats Static Hermes (`-O`) on **7 of 10**, Hermes on **8 of 10**, V8 (`--jitless`) on **9 of 10**, and JSC (`--useJIT=false`) on **9 of 10**:
+Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (median of 3 runs in `ms`, lower is faster). Chamois AOT beats Static Hermes (`-O`) on **7 of 10**, Hermes on **8 of 10**, V8 (`--jitless`) on **9 of 10**, and JSC (`--useJIT=false`) on **9 of 10**:
 
-| Benchmark | Chamois C11 AOT | Chamois Interp | Static Hermes (`-O`) | Hermes | V8 (`--jitless`) | JSC (`--useJIT=false`) |
+| Benchmark | Chamois AOT | Chamois Interp | Static Hermes (`-O`) | Hermes | V8 (`--jitless`) | JSC (`--useJIT=false`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `nbody` | 180 ms | 288 ms | **155 ms** | 220 ms | 609 ms | 491 ms |
 | `raytracer` | **245 ms** | 402 ms | 356 ms | 473 ms | 636 ms | 589 ms |
@@ -255,7 +255,7 @@ Measured on a physical iPhone 16 Pro running the Expo `BareExpo` Release app (me
 
 Median of 7 calibrated 50 ms samples (5 samples for `j7-u8-16m`) in nanoseconds (`ns`), comparing against Bun `1.4.5` (JavaScriptCore FTL), Node.js `v26.13.1` (V8 14.6 TurboFan), Static Hermes (`shermes -O`), and Hermes on the same machine under identical interactive QoS:
 
-| Workload | Chamois C11 AOT | Bun (JSC FTL) | Node.js (V8) | Static Hermes (`-O`) | Hermes | Chamois Interp |
+| Workload | Chamois AOT | Bun (JSC FTL) | Node.js (V8) | Static Hermes (`-O`) | Hermes | Chamois Interp |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `j1-1shape` | **75,649 ns** | 116,517 ns | 92,992 ns | 811,112 ns | 1,492,307 ns | 1,737,871 ns |
 | `j1-2shape` | **89,069 ns** | 133,208 ns | 114,958 ns | 2,216,666 ns | 1,869,998 ns | 1,990,693 ns |
@@ -276,7 +276,7 @@ Median of 7 calibrated 50 ms samples (5 samples for `j7-u8-16m`) in nanoseconds 
 
 ### Realistic Application JS Suite (6 Workloads)
 
-| Workload | Description | Chamois C11 AOT | Bun (JSC FTL) | Node.js (V8) | Static Hermes (`-O`) | Chamois Interp |
+| Workload | Description | Chamois AOT | Bun (JSC FTL) | Node.js (V8) | Static Hermes (`-O`) | Chamois Interp |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | `r1-fib30` | Recursive numeric compute (`fib(30)`) | **1,108,510 ns** | 2,921,551 ns | 4,364,898 ns | 15,666,688 ns | 22,901,354 ns |
 | `r2-u8-frame-sum` | 4 MiB global `Uint8Array` checksum | **35,267 ns** | 1,031,553 ns | 1,094,820 ns | 64,000,000 ns | 25,457,583 ns |
