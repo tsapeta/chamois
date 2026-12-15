@@ -10,6 +10,8 @@ DerivedData/
 *.dylib
 *.o
 dist/
-npm/chamois-darwin-arm64/bin/chamois
-npm/chamois-darwin-arm64/include/*.h
+npm/chamois-*/bin/chamois
+npm/chamois-*/bin/chamois.exe
+npm/chamois-*/bin/*.dll
+npm/chamois-*/include/*.h
 npm/*.tgz

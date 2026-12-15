@@ -1,0 +1,35 @@
+{
+  "name": "chamois-linux-x64",
+  "version": "0.3.0",
+  "description": "Linux x64 (glibc) binary for Chamois",
+  "license": "MIT",
+  "author": "Tomasz Sapeta",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tsapeta/chamois.git",
+    "directory": "npm/chamois-linux-x64"
+  },
+  "homepage": "https://github.com/tsapeta/chamois#readme",
+  "bugs": {
+    "url": "https://github.com/tsapeta/chamois/issues"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "preferUnplugged": true,
+  "files": [
+    "bin/chamois",
+    "include/*.h",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

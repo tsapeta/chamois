@@ -6,7 +6,30 @@ const path = require("node:path");
 
 const PLATFORMS = Object.freeze({
   "darwin-arm64": "chamois-darwin-arm64",
+  "linux-x64": "chamois-linux-x64",
+  "linux-arm64": "chamois-linux-arm64",
+  "win32-x64": "chamois-win32-x64",
+  "win32-arm64": "chamois-win32-arm64",
 });
+
+function isLinuxMusl() {
+  if (process.platform !== "linux") {
+    return false;
+  }
+  try {
+    const report = process.report && process.report.getReport();
+    const header = report && report.header;
+    if (header && typeof header.glibcVersionRuntime === "string") {
+      return header.glibcVersionRuntime.length === 0;
+    }
+    if (header && header.glibcVersionRuntime === undefined) {
+      return true;
+    }
+  } catch {
+    // Ignore report failures and let normal package resolution run.
+  }
+  return false;
+}
 
 function resolveBinaryPath() {
   const override = process.env.CHAMOIS_BINARY_PATH;
@@ -25,8 +48,7 @@ function resolveBinaryPath() {
   if (!pkg) {
     const lines = [
       `Chamois does not ship a prebuilt npm binary for ${key}.`,
-      "Prebuilt npm binaries currently target Apple Silicon macOS (darwin-arm64, macOS 14+).",
-      "Linux (x64/arm64) and Windows (x64/arm64) binaries are available on GitHub Releases or via `swift build`.",
+      "Prebuilt npm binaries target macOS arm64 (macOS 14+), Linux x64/arm64 (glibc 2.34+), and Windows x64/arm64.",
     ];
     if (process.platform === "darwin" && process.arch === "x64") {
       lines.push(
@@ -49,14 +71,23 @@ function resolveBinaryPath() {
     }
   }
 
-  throw new Error(
-    [
-      `Could not find the platform package "${pkg}" for ${key}.`,
+  const missingLines = [
+    `Could not find the platform package "${pkg}" for ${key}.`,
+  ];
+  if (isLinuxMusl()) {
+    missingLines.push(
+      "Detected a musl Linux environment (such as Alpine). Prebuilt Linux npm binaries currently target glibc 2.34+."
+    );
+  } else {
+    missingLines.push(
       "This usually happens when optional dependencies are disabled (--omit=optional / --no-optional)",
-      "or when a lockfile was generated on a different operating system.",
-      "Reinstall with optional dependencies enabled (e.g. `npm install chamois`), or set CHAMOIS_BINARY_PATH.",
-    ].join("\n")
+      "or when a lockfile was generated on a different operating system."
+    );
+  }
+  missingLines.push(
+    "Reinstall with optional dependencies enabled (e.g. `npm install chamois`), or set CHAMOIS_BINARY_PATH."
   );
+  throw new Error(missingLines.join("\n"));
 }
 
 function resolveIncludeDir(binaryPath) {

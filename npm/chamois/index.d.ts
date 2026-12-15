@@ -33,7 +33,7 @@ export declare function compile(
 ): string;
 
 export interface BuildOptions {
-  /** Precompile hot functions to native C11 AOT and embed the `.dylib` inside the standalone binary. */
+  /** Precompile hot functions to native C11 AOT and embed the native library inside the standalone binary. */
   aot?: boolean;
   /** Force TypeScript parsing (auto-detected for `.ts`/`.mts`/`.cts`). */
   typescript?: boolean;
@@ -45,7 +45,7 @@ export interface BuildOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-/** Compiles a JS/TS script, `.chbc`, or multi-file ES module graph into a standalone arm64 macOS executable. */
+/** Compiles a JS/TS script, `.chbc`, or multi-file ES module graph into a standalone native executable. */
 export declare function build(
   inputPath: string,
   outputPath: string,

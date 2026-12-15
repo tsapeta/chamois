@@ -24,6 +24,8 @@
     "swift",
     "macos",
     "ios",
+    "linux",
+    "windows",
     "react-native",
     "jsi",
     "no-jit",
@@ -50,6 +52,10 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "chamois-darwin-arm64": "0.3.0"
+    "chamois-darwin-arm64": "0.3.0",
+    "chamois-linux-x64": "0.3.0",
+    "chamois-linux-arm64": "0.3.0",
+    "chamois-win32-x64": "0.3.0",
+    "chamois-win32-arm64": "0.3.0"
   }
 }

@@ -1,0 +1,2 @@
+# Override root .gitignore so staged release binaries, runtime DLLs, and C ABI headers are packed.
+**/.gitkeep

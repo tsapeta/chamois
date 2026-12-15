@@ -1,0 +1,33 @@
+{
+  "name": "chamois-win32-arm64",
+  "version": "0.3.0",
+  "description": "Windows arm64 binary for Chamois",
+  "license": "MIT",
+  "author": "Tomasz Sapeta",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tsapeta/chamois.git",
+    "directory": "npm/chamois-win32-arm64"
+  },
+  "homepage": "https://github.com/tsapeta/chamois#readme",
+  "bugs": {
+    "url": "https://github.com/tsapeta/chamois/issues"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "preferUnplugged": true,
+  "files": [
+    "bin/chamois.exe",
+    "bin/*.dll",
+    "include/*.h",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

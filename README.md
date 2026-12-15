@@ -48,10 +48,10 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch
 
 ### npm & Prebuilt Binaries (`chamois` & `chamoisc`)
 
-Prebuilt npm binaries currently target Apple Silicon macOS (`darwin-arm64`, macOS 14+). Prebuilt Linux (`x64`/`arm64`, statically linked Swift stdlib, glibc `2.34+`) and Windows (`x64`/`arm64`) archives are published on [GitHub Releases](https://github.com/tsapeta/chamois/releases), or build directly from source on any platform with Swift 6.
+Prebuilt npm binaries target **Apple Silicon macOS** (`chamois-darwin-arm64`, macOS 14+), **Linux** (`chamois-linux-x64` / `chamois-linux-arm64`, statically linked Swift stdlib, glibc `2.34+`), and **Windows** (`chamois-win32-x64` / `chamois-win32-arm64`). Release archives are also published on [GitHub Releases](https://github.com/tsapeta/chamois/releases), or build directly from source on any platform with Swift 6.
 
 ```bash
-# Run immediately with npx on Apple Silicon macOS (no build required)
+# Run immediately with npx (no build required)
 npx chamois                                          # interactive REPL
 npx chamois -p "const xs: number[] = [1, 2, 3]; xs.reduce((a, b) => a + b, 0)" --ts
 npx chamois run --aot examples/typed_aot.ts          # C11 native AOT (requires Clang)

@@ -74,24 +74,14 @@ if [[ -z "$VERSION" ]]; then
 fi
 
 if [[ "$SYNC_VERSION" -eq 1 ]]; then
-  node - "$VERSION" "$NPM_MAIN/package.json" "$NPM_ARM64/package.json" <<'NODE'
-const fs = require("node:fs");
-const [ver, mainPath, arm64Path] = process.argv.slice(2);
-const mainPkg = JSON.parse(fs.readFileSync(mainPath, "utf8"));
-mainPkg.version = ver;
-mainPkg.optionalDependencies["chamois-darwin-arm64"] = ver;
-fs.writeFileSync(mainPath, JSON.stringify(mainPkg, null, 2) + "\n");
-
-const arm64Pkg = JSON.parse(fs.readFileSync(arm64Path, "utf8"));
-arm64Pkg.version = ver;
-fs.writeFileSync(arm64Path, JSON.stringify(arm64Pkg, null, 2) + "\n");
-NODE
+  "$ROOT/scripts/publish-npm.sh" --bump "$VERSION"
   PKG_VERSION="$VERSION"
 fi
 
 ARM64_VERSION="$(node -p "require('$NPM_ARM64/package.json').version")"
 OPT_VERSION="$(node -p "require('$NPM_MAIN/package.json').optionalDependencies['chamois-darwin-arm64']")"
 CLI_VERSION="$(sed -n 's/^let chamoisVersion = "\([^"]*\)"/\1/p' "$ROOT/Sources/ChamoisCLI/main.swift" | head -n 1)"
+POD_VERSION="$(sed -n "s/^[[:space:]]*VERSION = '\([^']*\)'/\1/p" "$ROOT/scripts/chamois_podspec.rb" | head -n 1)"
 
 if [[ "$PKG_VERSION" != "$VERSION" || "$ARM64_VERSION" != "$VERSION" || "$OPT_VERSION" != "$VERSION" ]]; then
   echo "prepare-npm.sh: version mismatch:" >&2
@@ -99,12 +89,17 @@ if [[ "$PKG_VERSION" != "$VERSION" || "$ARM64_VERSION" != "$VERSION" || "$OPT_VE
   echo "  npm/chamois:              $PKG_VERSION" >&2
   echo "  npm/chamois-darwin-arm64: $ARM64_VERSION" >&2
   echo "  optionalDependencies:     $OPT_VERSION" >&2
-  echo "Pass --sync-version to update npm package manifests." >&2
+  echo "Pass --sync-version (or run scripts/publish-npm.sh --bump $VERSION) to update all versions." >&2
   exit 1
 fi
 
 if [[ "$CLI_VERSION" != "$VERSION" ]]; then
   echo "prepare-npm.sh: Sources/ChamoisCLI/main.swift chamoisVersion ($CLI_VERSION) != $VERSION" >&2
+  exit 1
+fi
+
+if [[ "$POD_VERSION" != "$VERSION" ]]; then
+  echo "prepare-npm.sh: scripts/chamois_podspec.rb VERSION ($POD_VERSION) != $VERSION" >&2
   exit 1
 fi
 

@@ -51,7 +51,7 @@ jobs:
           echo "Release version: ${VERSION}"
 
   build-macos:
-    name: Build & publish macOS (arm64)
+    name: Build macOS (arm64)
     needs: resolve-version
     runs-on: macos-26
     timeout-minutes: 45
@@ -84,41 +84,6 @@ jobs:
           name: chamois-v${{ needs.resolve-version.outputs.version }}-darwin-arm64
           path: dist/chamois-v${{ needs.resolve-version.outputs.version }}-darwin-arm64.tar.gz
           if-no-files-found: error
-
-      - name: Publish to npm
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == true
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          # npm Trusted Publishing (OIDC) requires npm >= 11.5.1.
-          node -e '
-            const { execSync } = require("node:child_process");
-            const [M, m, p] = execSync("npm --version", { encoding: "utf8" }).trim().split(".").map(Number);
-            process.exit((M > 11 || (M === 11 && (m > 5 || (m === 5 && p >= 1)))) ? 0 : 1);
-          ' || npm install -g npm@latest
-          echo "Using npm $(npm --version)"
-
-          # Support both npm Trusted Publishing (OIDC, no token) and an optional NPM_TOKEN secret.
-          # Avoid setting an empty _authToken in .npmrc, which disables OIDC Trusted Publishing.
-          if [[ -n "${NPM_TOKEN:-}" ]]; then
-            npm config set "//registry.npmjs.org/:_authToken=${NPM_TOKEN}"
-          fi
-
-          VERSION="${{ needs.resolve-version.outputs.version }}"
-          publish_if_missing() {
-            local dir="$1"
-            local name
-            name="$(node -p "require('./${dir}/package.json').name")"
-            if [[ "$(npm view "${name}@${VERSION}" version 2>/dev/null || true)" == "${VERSION}" ]]; then
-              echo "${name}@${VERSION} is already published on npm; skipping."
-              return 0
-            fi
-            echo "Publishing ${name}@${VERSION}..."
-            (cd "$dir" && npm publish --access public --provenance)
-          }
-
-          publish_if_missing "npm/chamois-darwin-arm64"
-          publish_if_missing "npm/chamois"
 
   build-linux:
     name: Build Linux (${{ matrix.arch }})
@@ -357,6 +322,61 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "chamoisc.cmd failed ($LASTEXITCODE)" }
           $bcOut = (& $chamois $bc).Trim()
           if ($LASTEXITCODE -ne 0 -or $bcOut -ne "42") { throw ".chbc run failed: '$bcOut' ($LASTEXITCODE)" }
+
+  publish-npm:
+    name: Stage, verify & publish npm packages
+    needs: [resolve-version, build-macos, verify-linux, verify-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch --depth 1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download verified release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chamois-v*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == true
+        run: |
+          node -e '
+            const { execSync } = require("node:child_process");
+            const [M, m, p] = execSync("npm --version", { encoding: "utf8" }).trim().split(".").map(Number);
+            process.exit((M > 11 || (M === 11 && (m > 5 || (m === 5 && p >= 1)))) ? 0 : 1);
+          ' || npm install -g npm@latest
+          echo "Using npm $(npm --version)"
+
+      - name: Stage, smoke-test, and publish all npm packages
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          SHOULD_PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == true }}
+        run: |
+          ARGS=(
+            --version "${{ needs.resolve-version.outputs.version }}"
+            --from-archives release-assets
+            --smoke-test
+          )
+          if [[ "$SHOULD_PUBLISH" == "true" ]]; then
+            ARGS+=(--provenance)
+          else
+            ARGS+=(--dry-run --no-provenance)
+          fi
+          ./scripts/publish-npm.sh "${ARGS[@]}"
 
   github-release:
     name: Create GitHub Release

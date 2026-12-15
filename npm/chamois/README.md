@@ -12,7 +12,7 @@ Zero-JIT, embeddable JavaScript & TypeScript engine built for Swift 6 (macOS, iO
 - **Interactive REPL:** Line editing, Tab completion, pretty inspection, top-level `await`, and `.aot` / `.c` commands.
 - **99.4% Test262 conformance:** 42,843 / 43,103 tests passing across 91 `built-ins/*` and `language/*` suites (85 at 100.0%), plus 941 / 1,221 across 16 `intl402/*` suites.
 
-> Prebuilt npm binaries currently target **Apple Silicon macOS (`darwin-arm64`, macOS 14+)**. Prebuilt **Linux (`x64`/`arm64`)** and **Windows (`x64`/`arm64`)** binaries are available on [GitHub Releases](https://github.com/tsapeta/chamois/releases), or build from source with Swift 6. Using `--aot` or `compile-aot` requires Clang.
+> Prebuilt npm binaries target **Apple Silicon macOS (`darwin-arm64`, macOS 14+)**, **Linux (`linux-x64` and `linux-arm64`, glibc 2.34+)**, and **Windows (`win32-x64` and `win32-arm64`)**. Archives are also published on [GitHub Releases](https://github.com/tsapeta/chamois/releases), or build from source with Swift 6. Using `--aot` or `compile-aot` requires Clang.
 
 ## Quick Start
 
