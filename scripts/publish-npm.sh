@@ -23,11 +23,11 @@ usage() {
 Usage: scripts/publish-npm.sh [options]
 
 Stages, verifies, smoke-tests, and publishes the cross-platform Chamois npm packages:
-  - chamois-darwin-arm64
-  - chamois-linux-x64
-  - chamois-linux-arm64
-  - chamois-win32-x64
-  - chamois-win32-arm64
+  - @chamois/darwin-arm64
+  - @chamois/linux-x64
+  - @chamois/linux-arm64
+  - @chamois/win32-x64
+  - @chamois/win32-arm64
   - chamois (meta-package with optionalDependencies, published last)
 
 Options:
@@ -179,7 +179,8 @@ const mainPkg = JSON.parse(fs.readFileSync(mainPath, "utf8"));
 mainPkg.version = ver;
 mainPkg.optionalDependencies = mainPkg.optionalDependencies || {};
 for (const p of platforms) {
-  mainPkg.optionalDependencies[`chamois-${p}`] = ver;
+  delete mainPkg.optionalDependencies[`chamois-${p}`];
+  mainPkg.optionalDependencies[`@chamois/${p}`] = ver;
 }
 fs.writeFileSync(mainPath, JSON.stringify(mainPkg, null, 2) + "\n");
 
@@ -256,16 +257,20 @@ if (mainPkg.version !== expected) {
 }
 
 for (const p of platforms) {
-  const pkgName = `chamois-${p}`;
+  const pkgName = `@chamois/${p}`;
+  const dirName = `chamois-${p}`;
   const optVer = (mainPkg.optionalDependencies || {})[pkgName] || "<missing>";
   if (optVer !== expected) {
     errors.push(`npm/chamois optionalDependencies[${pkgName}]: ${optVer} (expected ${expected})`);
   }
   const platPkg = JSON.parse(
-    fs.readFileSync(path.join(root, "npm", pkgName, "package.json"), "utf8")
+    fs.readFileSync(path.join(root, "npm", dirName, "package.json"), "utf8")
   );
+  if (platPkg.name !== pkgName) {
+    errors.push(`npm/${dirName}/package.json name: ${platPkg.name} (expected ${pkgName})`);
+  }
   if (platPkg.version !== expected) {
-    errors.push(`npm/${pkgName}/package.json: ${platPkg.version} (expected ${expected})`);
+    errors.push(`npm/${dirName}/package.json: ${platPkg.version} (expected ${expected})`);
   }
 }
 
@@ -362,7 +367,7 @@ if [[ -n "$ARCHIVES_DIR" ]]; then
       if [[ "${#dlls[@]}" -gt 0 ]]; then
         cp "${dlls[@]}" "$pkg_dir/bin/"
       fi
-      echo "    Staged chamois-${p}: chamois.exe + ${#dlls[@]} DLL(s)"
+      echo "    Staged @chamois/${p}: chamois.exe + ${#dlls[@]} DLL(s)"
     else
       if [[ ! -f "$bundle_dir/bin/chamois" ]]; then
         echo "publish-npm.sh: missing bin/chamois in $(basename "$archive")" >&2
@@ -370,7 +375,7 @@ if [[ -n "$ARCHIVES_DIR" ]]; then
       fi
       cp "$bundle_dir/bin/chamois" "$pkg_dir/bin/chamois"
       chmod 755 "$pkg_dir/bin/chamois"
-      echo "    Staged chamois-${p}: bin/chamois"
+      echo "    Staged @chamois/${p}: bin/chamois"
     fi
 
     shopt -s nullglob
@@ -480,7 +485,7 @@ for (const p of platforms) {
   }
 
   const sizeMiB = (stat.size / (1024 * 1024)).toFixed(2);
-  console.log(`    Verified chamois-${p} (${sizeMiB} MiB binary, headers OK)`);
+  console.log(`    Verified @chamois/${p} (${sizeMiB} MiB binary, headers OK)`);
 }
 NODE
 

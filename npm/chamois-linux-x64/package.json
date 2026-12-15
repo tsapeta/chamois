@@ -1,5 +1,5 @@
 {
-  "name": "chamois-linux-x64",
+  "name": "@chamois/linux-x64",
   "version": "0.3.0",
   "description": "Linux x64 (glibc) binary for Chamois",
   "license": "MIT",

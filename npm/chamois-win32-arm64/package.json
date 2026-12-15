@@ -1,5 +1,5 @@
 {
-  "name": "chamois-win32-arm64",
+  "name": "@chamois/win32-arm64",
   "version": "0.3.0",
   "description": "Windows arm64 binary for Chamois",
   "license": "MIT",

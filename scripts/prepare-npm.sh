@@ -79,7 +79,7 @@ if [[ "$SYNC_VERSION" -eq 1 ]]; then
 fi
 
 ARM64_VERSION="$(node -p "require('$NPM_ARM64/package.json').version")"
-OPT_VERSION="$(node -p "require('$NPM_MAIN/package.json').optionalDependencies['chamois-darwin-arm64']")"
+OPT_VERSION="$(node -p "require('$NPM_MAIN/package.json').optionalDependencies['@chamois/darwin-arm64']")"
 CLI_VERSION="$(sed -n 's/^let chamoisVersion = "\([^"]*\)"/\1/p' "$ROOT/Sources/ChamoisCLI/main.swift" | head -n 1)"
 POD_VERSION="$(sed -n "s/^[[:space:]]*VERSION = '\([^']*\)'/\1/p" "$ROOT/scripts/chamois_podspec.rb" | head -n 1)"
 

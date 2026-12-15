@@ -5,11 +5,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const PLATFORMS = Object.freeze({
-  "darwin-arm64": "chamois-darwin-arm64",
-  "linux-x64": "chamois-linux-x64",
-  "linux-arm64": "chamois-linux-arm64",
-  "win32-x64": "chamois-win32-x64",
-  "win32-arm64": "chamois-win32-arm64",
+  "darwin-arm64": "@chamois/darwin-arm64",
+  "linux-x64": "@chamois/linux-x64",
+  "linux-arm64": "@chamois/linux-arm64",
+  "win32-x64": "@chamois/win32-x64",
+  "win32-arm64": "@chamois/win32-arm64",
 });
 
 function isLinuxMusl() {
@@ -65,7 +65,7 @@ function resolveBinaryPath() {
     return require.resolve(`${pkg}/bin/${exeName}`);
   } catch {
     // Allow running directly inside a local repository checkout before npm install.
-    const localSibling = path.join(__dirname, "..", "..", pkg, "bin", exeName);
+    const localSibling = path.join(__dirname, "..", "..", `chamois-${key}`, "bin", exeName);
     if (fs.existsSync(localSibling)) {
       return localSibling;
     }
