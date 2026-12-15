@@ -88,6 +88,10 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_call_generic_impl(
         nxt->tryDepth = 0;
         vm->fp = nxt;
         int32_t st;
+        if (cfm->aotFn == NULL && __builtin_expect(vm->jitEnabled != 0u, 0)) {
+            chamois_jit_record_event(vm, calleeFnId, CH_DEBUG_EVENT_CALL);
+            cfm = &vm->funcs[calleeFnId];
+        }
         if (cfm->aotFn != NULL && __builtin_expect(vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {
             vm->aotDepth++;
             st = cfm->aotFn(vm, nxt, outRet);
@@ -160,6 +164,10 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
                         vm->fp = nxt;
                         uint64_t ret = CH_ETAG_UNDEFINED;
                         int32_t st;
+                        if (cfm->aotFn == NULL && __builtin_expect(vm->jitEnabled != 0u, 0)) {
+                            chamois_jit_record_event(vm, calleeFnId, CH_DEBUG_EVENT_CALL);
+                            cfm = &vm->funcs[calleeFnId];
+                        }
                         if (cfm->aotFn != NULL) {
                             vm->aotDepth++;
                             st = cfm->aotFn(vm, nxt, &ret);

@@ -228,6 +228,10 @@ public final class VMCheckpoint: @unchecked Sendable {
             let orig = vm.funcOriginsPtr[i]
             origins.append(orig)
             var fm = vm.funcMetaPtr[i]
+            if (fm.pad0 & UInt8(CH_FUNC_FLAG_JIT)) != 0 {
+                fm.aotFn = nil
+                fm.pad0 &= ~UInt8(CH_FUNC_FLAG_JIT)
+            }
             let modIdx = Int(orig.modIndex)
             if modIdx < cloneResults.count {
                 let cr = cloneResults[modIdx]
@@ -891,6 +895,9 @@ extension JSVM {
         }
 
         oldGenRegExpCacheEpoch = -1
+        regExpFastCacheBuf.initialize(repeating: ChRegExpFastEntry(), count: Int(CH_REGEXP_FAST_CACHE_SIZE))
+        statePtr.pointee.regExpCacheEpoch = UInt32.max
+        chamois_jit_reset(statePtr)
         collectionSlotCache = (.max, 0)
         descriptorFieldAtomsCache = nil
         for i in descShapeCache.indices { descShapeCache[i] = DescShapeLayout() }

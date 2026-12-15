@@ -272,6 +272,24 @@ extension JSVM {
     /// Avoids all Swift `String` allocations on cache hits for regex literals and `RegExp` instances.
     /// Pass `resolveNative: true` on match paths so the native C regex is compiled lazily on first match
     /// and cached directly in `oldGenRegExpCache`.
+    @inline(__always)
+    private func syncRegExpFastCacheEntry(idx: Int, majorEpoch: Int) {
+        let e = oldGenRegExpCache[idx]
+        if let nr = e.nativeRegex, !e.hasNamedGroups, e.patOff != 0 {
+            let numRanges = UInt32(max(1, Int(ch_re_capture_count(nr))))
+            regExpFastCacheBuf[idx] = ChRegExpFastEntry(
+                patOff: e.patOff,
+                flgOff: e.flgOff,
+                flagsRaw: UInt32(e.flagsRaw),
+                numRanges: numRanges,
+                nativeRegex: UnsafeMutableRawPointer(nr)
+            )
+            statePtr.pointee.regExpCacheEpoch = UInt32(truncatingIfNeeded: majorEpoch)
+        } else {
+            regExpFastCacheBuf[idx] = ChRegExpFastEntry()
+        }
+    }
+
     func compileRegExpFromValues(patternVal: JSValue, flagsVal: JSValue?, resolveNative: Bool = false) throws -> CompiledJSRegExp {
         let majorEpoch = heap.majorGCs
         if oldGenRegExpCacheEpoch != majorEpoch {
@@ -279,20 +297,34 @@ extension JSVM {
             for i in 0..<oldGenRegExpCache.count {
                 oldGenRegExpCache[i] = OldGenRegExpCacheEntry()
             }
+            regExpFastCacheBuf.initialize(repeating: ChRegExpFastEntry(), count: Int(CH_REGEXP_FAST_CACHE_SIZE))
+            statePtr.pointee.regExpCacheEpoch = UInt32(truncatingIfNeeded: majorEpoch)
         }
         let patOff = patternVal.asPtr?.raw ?? 0
         let flgOff = flagsVal?.asPtr?.raw ?? 0
         let canCache = patOff != 0 && !heap.isInNursery(patOff) && (flgOff == 0 || !heap.isInNursery(flgOff))
         if canCache {
-            let idx = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 22) & 1023
-            let entry = oldGenRegExpCache[idx]
-            if entry.patOff == patOff && entry.flgOff == flgOff, let compiled = entry.compiled {
-                if resolveNative && !entry.nativeChecked {
-                    let nr = compiled.resolvedNativeRegex()
-                    oldGenRegExpCache[idx].nativeRegex = nr
-                    oldGenRegExpCache[idx].nativeChecked = true
+            let base = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 20) & 4094
+            for way in 0..<2 {
+                let idx = base | way
+                let entry = oldGenRegExpCache[idx]
+                if entry.patOff == patOff && entry.flgOff == flgOff, let compiled = entry.compiled {
+                    if resolveNative && !entry.nativeChecked {
+                        let nr = compiled.resolvedNativeRegex()
+                        oldGenRegExpCache[idx].nativeRegex = nr
+                        oldGenRegExpCache[idx].nativeChecked = true
+                        syncRegExpFastCacheEntry(idx: idx, majorEpoch: majorEpoch)
+                    }
+                    return compiled
                 }
-                return compiled
+            }
+            let idx: Int
+            if oldGenRegExpCache[base].patOff == 0 {
+                idx = base
+            } else if oldGenRegExpCache[base | 1].patOff == 0 {
+                idx = base | 1
+            } else {
+                idx = base | Int((patOff >> 3) & 1)
             }
             let rawFlags = flagsVal.flatMap { readString($0) } ?? ""
             let compiled: CompiledJSRegExp
@@ -319,6 +351,7 @@ extension JSVM {
                 nativeChecked: checked,
                 compiled: compiled
             )
+            syncRegExpFastCacheEntry(idx: idx, majorEpoch: majorEpoch)
             return compiled
         }
         let rawFlags = flagsVal.flatMap { readString($0) } ?? ""
@@ -334,6 +367,7 @@ extension JSVM {
         let nr = compiled.resolvedNativeRegex()
         oldGenRegExpCache[idx].nativeRegex = nr
         oldGenRegExpCache[idx].nativeChecked = true
+        syncRegExpFastCacheEntry(idx: idx, majorEpoch: heap.majorGCs)
         guard let nr else { return nil }
         return (nr, JSRegExpFlags(rawValue: oldGenRegExpCache[idx].flagsRaw))
     }
@@ -348,24 +382,28 @@ extension JSVM {
         let patOff = patternVal.asPtr?.raw ?? 0
         let flgOff = flagsVal?.asPtr?.raw ?? 0
         guard patOff != 0, !heap.isInNursery(patOff), (flgOff == 0 || !heap.isInNursery(flgOff)) else { return nil }
-        let idx = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 22) & 1023
-        var needsLazyCompile = false
+        let base = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 20) & 4094
+        var lazyIdx = -1
         let fastHit: (nativeRegex: OpaquePointer, flags: JSRegExpFlags)? = oldGenRegExpCache.withUnsafeBufferPointer { buf in
-            let p = buf.baseAddress!.advanced(by: idx)
-            guard p.pointee.patOff == patOff,
-                  p.pointee.flgOff == flgOff,
-                  !p.pointee.hasNamedGroups else { return nil }
-            if let nr = p.pointee.nativeRegex {
-                return (nr, JSRegExpFlags(rawValue: p.pointee.flagsRaw))
-            }
-            if !p.pointee.nativeChecked {
-                needsLazyCompile = true
+            for way in 0..<2 {
+                let idx = base | way
+                let p = buf.baseAddress!.advanced(by: idx)
+                if p.pointee.patOff == patOff && p.pointee.flgOff == flgOff {
+                    guard !p.pointee.hasNamedGroups else { return nil }
+                    if let nr = p.pointee.nativeRegex {
+                        return (nr, JSRegExpFlags(rawValue: p.pointee.flagsRaw))
+                    }
+                    if !p.pointee.nativeChecked {
+                        lazyIdx = idx
+                    }
+                    return nil
+                }
             }
             return nil
         }
         if let fastHit { return fastHit }
-        if needsLazyCompile {
-            return resolveCachedNativeRegExpSlow(idx: idx)
+        if lazyIdx >= 0 {
+            return resolveCachedNativeRegExpSlow(idx: lazyIdx)
         }
         return nil
     }
@@ -1422,12 +1460,13 @@ extension JSVM {
             return try vm.regExpBuiltinExec(vm.tempRoot(at: mark), stringVal: strVal)
         }, name: "exec", length: 1)
         try defineBuiltin(regexpProtoVal, name: "exec", value: regExpExecFnVal, attrs: .builtinMethod)
+        setNativeFastKind(regExpExecFnVal, CH_NATIVE_FAST_REGEXP_EXEC)
         if let execPtr = regExpExecFnVal.asPtr {
             defaultRegExpExecNativeId = heap.rawPtr(execPtr).load(as: ChCellHeader.self).extra
         }
 
         // RegExp.prototype.test
-        try defineBuiltin(regexpProtoVal, name: "test", value: try registerNativeFunction({ vm, thisVal, args in
+        let regExpTestFnVal = try registerNativeFunction({ vm, thisVal, args in
             guard thisVal.isObject || thisVal.isClosure else {
                 throw VMError.jsException("TypeError: RegExp.prototype.test called on non-object")
             }
@@ -1601,7 +1640,9 @@ extension JSVM {
             }
             let res = try vm.regExpExec(vm.tempRoot(at: mark), stringVal: vm.tempRoot(at: strIdx))
             return .bool(!res.isNull)
-        }, name: "test", length: 1), attrs: .builtinMethod)
+        }, name: "test", length: 1)
+        try defineBuiltin(regexpProtoVal, name: "test", value: regExpTestFnVal, attrs: .builtinMethod)
+        setNativeFastKind(regExpTestFnVal, CH_NATIVE_FAST_REGEXP_TEST)
 
         // RegExp.prototype.toString
         try defineBuiltin(regexpProtoVal, name: "toString", value: try registerNativeFunction({ vm, thisVal, _ in
@@ -2988,6 +3029,14 @@ extension JSVM {
         if regExpFlagsStrings[0] == nil {
             regExpFlagsStrings[0] = try allocString("", oldGen: true)
         }
+        statePtr.pointee.regExpResultExpandoShapeId = regExpResultExpandoShapeId
+        statePtr.pointee.regExpEmptyStrOff = regExpFlagsStrings[0]?.asPtr?.raw ?? 0
+        statePtr.pointee.regExpProtoPristineShape = pristineRegExpProtoShape
+        statePtr.pointee.regExpProtoExecSlot = pristineRegExpProtoExecSlot
+        statePtr.pointee.regExpProtoReplaceSlot = pristineRegExpProtoReplaceSlot
+        statePtr.pointee.defaultRegExpExecNativeId = defaultRegExpExecNativeId
+        statePtr.pointee.defaultRegExpReplaceNativeId = defaultRegExpReplaceNativeId
+        statePtr.pointee.regExpProtoMutated = regExpProtoAccessorsMutated ? 1 : 0
     }
 
     /// Direct fast path for `String.prototype.replace(pristineRegExp, string)`.

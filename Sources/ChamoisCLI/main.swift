@@ -21,6 +21,7 @@ Usage:
 
 Options:
   --aot                  Compile functions to native C11 AOT before execution (or embed in `build`)
+  --jit                  Enable the opt-in runtime native JIT tier (macOS/Linux arm64)
   --aot-size             Optimize AOT output for smaller binaries (-Os, outlined inline PICs)
   --pgo <file.cpuprofile> Select only hot functions from a .cpuprofile for C11 AOT
   --static               Emit static auto-registration constructor in `emit-c`
@@ -57,6 +58,8 @@ private func fail(_ message: String) -> Never {
 
 struct CLIOptions {
     var aot = false
+    var jit = false
+    var jitThreshold: UInt32?
     var aotSize = false
     var pgoProfilePath: String?
     var emitStatic = false
@@ -105,6 +108,10 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: 
         nurseryBytes: max(1, options.nurseryMB) * 1024 * 1024,
         oldSemiSpaceBytes: max(2, options.oldMB) * 1024 * 1024
     )
+    if options.jit {
+        if let th = options.jitThreshold { vm.jitThreshold = th }
+        vm.jitEnabled = true
+    }
     vm.onConsoleLog = { line in
         print(line)
         ChamoisPlatform.flushStdout()
@@ -1126,6 +1133,11 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
             ChamoisPlatform.exitProcess(0)
         case "--aot":
             options.aot = true
+        case "--jit":
+            options.jit = true
+        case "--jit-threshold":
+            guard let raw = args.popFirst(), let th = UInt32(raw) else { fail("--jit-threshold requires an integer") }
+            options.jitThreshold = th
         case "--aot-size":
             options.aotSize = true
         case "--pgo":

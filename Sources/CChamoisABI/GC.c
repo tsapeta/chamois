@@ -67,14 +67,32 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_cell_size(const uint
 }
 
 static inline __attribute__((always_inline)) void ch_gc_copy_cell(uint8_t * __restrict dst, const uint8_t * __restrict src, uint32_t size) {
-    switch (size) {
-        case 16u: memcpy(dst, src, 16u); return;
-        case 24u: memcpy(dst, src, 24u); return;
-        case 32u: memcpy(dst, src, 32u); return;
-        case 40u: memcpy(dst, src, 40u); return;
-        case 48u: memcpy(dst, src, 48u); return;
-        default:  memcpy(dst, src, (size_t)size); return;
+    if (__builtin_expect(size <= 128u, 1)) {
+        switch (size) {
+            case 16u: memcpy(dst, src, 16u); return;
+            case 24u: memcpy(dst, src, 24u); return;
+            case 32u: memcpy(dst, src, 32u); return;
+            case 40u: memcpy(dst, src, 40u); return;
+            case 48u: memcpy(dst, src, 48u); return;
+            case 56u: memcpy(dst, src, 56u); return;
+            case 64u: memcpy(dst, src, 64u); return;
+            case 72u: memcpy(dst, src, 72u); return;
+            case 80u: memcpy(dst, src, 80u); return;
+            case 96u: memcpy(dst, src, 96u); return;
+            default: {
+                uint32_t off = 0u;
+                while (off + 16u <= size) {
+                    memcpy(dst + off, src + off, 16u);
+                    off += 16u;
+                }
+                if (off < size) {
+                    memcpy(dst + off, src + off, 8u);
+                }
+                return;
+            }
+        }
     }
+    memcpy(dst, src, (size_t)size);
 }
 
 static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCtx * __restrict ctx, uint32_t off) {

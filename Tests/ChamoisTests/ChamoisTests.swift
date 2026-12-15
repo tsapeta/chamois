@@ -15690,4 +15690,700 @@ struct ChamoisTests {
             moduleName: "objloop_opt.js"
         )
     }
+
+    @Test("Wave 4 AOT optimizations (virtual read-only arguments, equality/instanceof folding, int64 bitwise ArrayLoopOpt, Pass-2 nested leaves, 2-hop method PIC, apply init leaves, property CSE, compact literals) pass interpreter, AOT UBSan, and gcStress")
+    func testWave4AOTOptimizationsParity() throws {
+        let script = #"""
+            // 1. Virtual read-only arguments (with local alias, OOB, non-index key fallback, and .apply forwarding)
+            function sumArgsAlias() {
+                var a = arguments;
+                var total = 0;
+                for (var i = 0; i < a.length; i++) {
+                    total += a[i];
+                }
+                return total + (a[99] === undefined ? 1 : 0);
+            }
+            function readKeyedArg() {
+                var a = arguments;
+                return a.length + ":" + a[0] + ":" + a["1"] + ":" + (a["missing"] === undefined);
+            }
+            const rArgs1 = sumArgsAlias(10, 20, 30, 40);
+            const rArgs2 = sumArgsAlias.apply(null, [1, 2, 3, 4, 5, 6, 7]);
+            const rArgs3 = readKeyedArg("hi", 77);
+
+            // 2. Equality constant folding, bool-branch folding, and 1-hop inline instanceof (+ Symbol.hasInstance)
+            function checkEqAndInst(x, C) {
+                var a = (x == null) ? 1 : 0;
+                var b = (x != undefined) ? 2 : 0;
+                var c = (x === null) ? 4 : 0;
+                var d = (x !== undefined) ? 8 : 0;
+                var isBool = (a === 1);
+                var e = isBool ? 16 : 32;
+                var inst = (x instanceof C) ? 64 : 0;
+                return a + b + c + d + e + inst;
+            }
+            function Box(v) { this.v = v; }
+            function SubBox(v) { this.v = v; }
+            SubBox.prototype = Object.create(Box.prototype);
+            const eqInst1 = checkEqAndInst(null, Box);
+            const eqInst2 = checkEqAndInst(undefined, Box);
+            const eqInst3 = checkEqAndInst(new Box(1), Box);
+            const eqInst4 = checkEqAndInst(new SubBox(2), Box);
+            const eqInst5 = checkEqAndInst(42, Box);
+            const CustomInst = { [Symbol.hasInstance](v) { return v === 42; } };
+            const eqInst6 = checkEqAndInst(42, CustomInst);
+
+            // 3. ArrayLoopOpt pure int64 bitwise loop on PACKED_DOUBLE array + mid-loop >2^53 / NaN bailout
+            function bitMix(arr) {
+                var acc = 0;
+                for (var i = 0; i < arr.length; i++) {
+                    acc = (acc + ((arr[i] & 0xffff) ^ (arr[i] >>> 3))) | 0;
+                }
+                return acc;
+            }
+            const dblIntArr = [1.5, 2.5];
+            dblIntArr.length = 0;
+            for (let i = 0; i < 40; i++) dblIntArr.push(i * 13 + 7);
+            const rBit1 = bitMix(dblIntArr);
+            const dblBailArr = dblIntArr.slice();
+            dblBailArr[20] = 1e20;
+            dblBailArr[21] = NaN;
+            const rBit2 = bitMix(dblBailArr);
+
+            // 4. Pass-2 nested FastLeaf + 2-hop prototype method PIC + dynamic override bailout
+            function BaseNode(v) { this.v = v; }
+            BaseNode.prototype.p0 = 0;
+            BaseNode.prototype.p1 = 1;
+            BaseNode.prototype.p2 = 2;
+            BaseNode.prototype.p3 = 3;
+            BaseNode.prototype.p4 = 4;
+            BaseNode.prototype.getVal = function() { return this.v; };
+            BaseNode.prototype.getAt = function(i) { return this.v[i]; };
+            function SubNode(v) { this.v = v; }
+            SubNode.prototype = Object.create(BaseNode.prototype);
+            SubNode.prototype.readFirst = function() { return this.getVal()[0]; };
+            SubNode.prototype.readIdx = function(i) { return this.getAt(i); };
+            function Wrapper(node) { this.node = node; }
+            Wrapper.prototype.first = function() { return this.node.readFirst(); };
+            Wrapper.prototype.at = function(i) { return this.node.readIdx(i); };
+            const w = new Wrapper(new SubNode([10, 20, 30, 40]));
+            let rNested = 0;
+            for (let i = 0; i < 20; i++) {
+                rNested += w.first() + w.at(i & 3);
+            }
+            // Monkey-patch deep inherited method to verify sound invalidation
+            const origGetAt = BaseNode.prototype.getAt;
+            BaseNode.prototype.getAt = function(i) { return this.v[i] * 10; };
+            const rNestedPatched = w.at(2);
+            BaseNode.prototype.getAt = origGetAt;
+
+            // 5. Prototype.js Class.create() (`this.initialize.apply(this, arguments)`) inline init + rollback
+            const ClassCreate = function() {
+                return function() { this.initialize.apply(this, arguments); };
+            };
+            const Vec3 = ClassCreate();
+            Vec3.prototype = {
+                initialize: function(x, y, z) {
+                    this.x = x ? x : 0;
+                    this.y = y ? y : 0;
+                    this.z = z ? z : 0;
+                }
+            };
+            let vSum = 0;
+            for (let i = 0; i < 30; i++) {
+                const v = new Vec3(i + 0.5, i * 2, i === 25 ? 0 : -i);
+                vSum += v.x + v.y + v.z;
+            }
+            // Non-new call through apply wrapper (must NOT take fresh-this newTarget fast path)
+            const plainRecv = { initialize: Vec3.prototype.initialize, existing: 99 };
+            Vec3.call(plainRecv, 3, 4, 5);
+            const rPlainInit = plainRecv.existing + ":" + plainRecv.x + "," + plainRecv.y + "," + plainRecv.z;
+
+            // 6. Bitmask-gated pure own-property load/store CSE soundness
+            let getterHits = 0;
+            function readRepeated(o, other) {
+                let s = 0;
+                for (let i = 0; i < 4; i++) {
+                    if (o.cur != null) {
+                        s += o.cur;
+                        o.cur = o.cur + 1;
+                        s += o.cur;
+                        if (other != null) {
+                            other.cur = o.cur + 10;
+                            s += o.cur;
+                        }
+                    }
+                }
+                return s;
+            }
+            const plainObj = { cur: 1 };
+            const rCseData = readRepeated(plainObj, null);
+            const aliasObj = { cur: 1 };
+            const rCseAlias = readRepeated(aliasObj, aliasObj);
+            const getterObj = { get cur() { getterHits++; return 5; }, set cur(v) {} };
+            const rCseGetter = readRepeated(getterObj, null);
+            // Non-writable property must NOT forward the rejected store
+            const roObj = {};
+            Object.defineProperty(roObj, "cur", { value: 7, writable: false, enumerable: true, configurable: false });
+            function writeReadRo(o) {
+                o.cur = 999;
+                return o.cur;
+            }
+            const rCseRo = writeReadRo(roObj);
+
+            // 7. Compact 2-slot object literals (grown past 2 slots), SMI PACKED_SV array literals,
+            //    -0 preservation, 16-element literal fusion, and 56..128B GC copy cells
+            const twoSlot = { a: 1, b: 2 };
+            twoSlot.c = 3;
+            twoSlot.d = 4;
+            const negZeroArr = [-0, 0, 1];
+            const smiTen = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+            const bigLit = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+            let gcCopyCheck = 0;
+            const keep = [];
+            for (let i = 0; i < 200; i++) {
+                const pair = { left: i, right: "str-payload-of-around-sixty-four-bytes-" + i + "-end" };
+                const a10 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+                if ((i & 7) === 0) keep.push({ p: pair, a: a10 });
+                gcCopyCheck += pair.left + a10[9];
+            }
+            const rLiterals = [
+                twoSlot.a + twoSlot.b + twoSlot.c + twoSlot.d,
+                Object.is(negZeroArr[0], -0),
+                Object.is(negZeroArr[1], 0),
+                smiTen.reduce((x, y) => x + y, 0),
+                bigLit.reduce((x, y) => x + y, 0),
+                keep.length,
+                keep[keep.length - 1].p.right.length > 40,
+                gcCopyCheck
+            ].join(",");
+
+            [
+                rArgs1, rArgs2, rArgs3,
+                eqInst1, eqInst2, eqInst3, eqInst4, eqInst5, eqInst6,
+                rBit1, rBit2,
+                rNested, rNestedPatched,
+                vSum, rPlainInit,
+                rCseData, rCseAlias, rCseGetter, getterHits, rCseRo,
+                rLiterals
+            ].join("|");
+            """#
+
+        let bytecode = try JSCompiler.compile(script, moduleName: "wave4_aot.js")
+        let emittedC = try AOTEmitter.emitCModule(bytecode, options: AOTEmitOptions(symbolPrefix: "w4_test"))
+        #expect(emittedC.contains("ch_aot_instanceof_inline"))
+        #expect(emittedC.contains("_propValidMask"))
+        #expect(emittedC.contains("w4_test_inlinit_"))
+
+        let refVm = JSVM()
+        let refLoaded = try refVm.loadModule(bytecode, sourceURL: "wave4_aot.js")
+        let expected = refVm.readString(try refVm.run(refLoaded)) ?? ""
+        #expect(expected.contains("|101|29|2:hi:77:true|") || expected.hasPrefix("101|29|2:hi:77:true|"))
+        #expect(expected.contains("|99:3,4,5|"))
+        #expect(expected.contains("|10,true,true,45,105,25,true,"))
+
+        try expectInterpreterScriptMatches(
+            script,
+            expected: expected,
+            moduleName: "wave4_aot.js"
+        )
+    }
+
+    @Test("Pure-C RegExp fast paths (exec, test, replace, cached literals, 2-way 4096 cache, and snapshot rollback/fork) match spec under AOT UBSan and gcStress")
+    func testPureCRegExpFastPathsAndSnapshotIsolation() throws {
+        let script = #"""
+            // 1. Pristine exec/test with g, y, i, m, s flags, captures (including undefined), and lastIndex
+            const reG = /([a-z]+)(\d+)?/gi;
+            const matches = [];
+            let m;
+            while ((m = reG.exec("foo12 bar baz3")) !== null) {
+                matches.push(m[0] + ":" + m[1] + ":" + (m[2] === undefined ? "_" : m[2]) + "@" + m.index + "/" + m.input.length + "/" + (m.groups === undefined));
+            }
+            const reY = /ab/y;
+            reY.lastIndex = 2;
+            const y1 = reY.test("xxabxx") + ":" + reY.lastIndex;
+            const y2 = reY.test("xxabxx") + ":" + reY.lastIndex;
+
+            // 2. Non-SMI lastIndex observable ToLength side effect
+            let liSideEffect = 0;
+            const reObs = /cd/g;
+            reObs.lastIndex = { valueOf() { liSideEffect++; return 2; } };
+            const obsHit = reObs.exec("abcd")[0] + ":" + liSideEffect + ":" + reObs.lastIndex;
+
+            // 3. Pure-C String.prototype.replace (ASCII + UTF-8 + replacement templates)
+            const rep1 = "hello 123 world 456".replace(/(\d+)/g, "[$1/$&/$$]");
+            const rep2 = "alpha beta gamma".replace(/beta/, "<$`|$'>");
+            const rep3 = "café 42 naïve 99".replace(/(\d+)/g, "#$1");
+            const reNonG = /foo/;
+            reNonG.lastIndex = 5;
+            const rep4 = "foo bar foo".replace(reNonG, "baz") + ":" + reNonG.lastIndex;
+
+            // 4. Cached regex literal fast path in hot loop + > 1024 distinct regexes (2-way 4096 cache)
+            let litCount = 0;
+            for (let i = 0; i < 40; i++) {
+                const r = /item-(\d+)/g;
+                if (r.test("x item-" + i)) litCount++;
+            }
+            let manyOk = 0;
+            for (let i = 0; i < 1100; i++) {
+                const rx = new RegExp("k" + i + "_(\\d+)");
+                const hit = rx.exec("k" + i + "_7");
+                if (hit && hit[1] === "7") manyOk++;
+            }
+
+            // 5. Mutating RegExp.prototype.exec / [Symbol.replace] must invalidate C fast paths
+            const origExec = RegExp.prototype.exec;
+            let customExecCalls = 0;
+            RegExp.prototype.exec = function(s) {
+                customExecCalls++;
+                return origExec.call(this, s);
+            };
+            const mutTest = /xyz/.test("abcxyz") + ":" + customExecCalls;
+            const mutRep = "abcxyz".replace(/xyz/, "!") + ":" + customExecCalls;
+            RegExp.prototype.exec = origExec;
+
+            [
+                matches.join(";"),
+                y1, y2, obsHit,
+                rep1, rep2, rep3, rep4,
+                litCount, manyOk,
+                mutTest, mutRep
+            ].join("|");
+            """#
+
+        let refVm = JSVM()
+        let expected = refVm.readString(try refVm.evaluate(script)) ?? ""
+        #expect(expected.contains("foo12:foo:12@0/14/true;bar:bar:_@6/14/true;baz3:baz:3@10/14/true"))
+        #expect(expected.contains("|true:4|false:0|cd:1:4|"))
+        #expect(expected.contains("|hello [123/123/$] world [456/456/$]|alpha <alpha | gamma> gamma|café #42 naïve #99|baz bar foo:5|"))
+        #expect(expected.contains("|40|1100|true:1|abc!:2"))
+
+        try expectInterpreterScriptMatches(
+            script,
+            expected: expected,
+            moduleName: "regexp_fast.js"
+        )
+
+        // Verify regExpFastCache stays valid across VM checkpoint, rollback, and fork
+        let snapVm = JSVM()
+        _ = try snapVm.evaluate("const rx = /abc(\\d+)/g; rx.exec('abc1 abc2');")
+        let cp = try snapVm.checkpoint()
+        _ = try snapVm.evaluate("rx.lastIndex = 0; rx.exec('abc99');")
+        try snapVm.rollback(to: cp)
+        let afterRollback = snapVm.readString(try snapVm.evaluate("rx.exec('abc1 abc2')[1] + ':' + 'abc7'.replace(/(\\d+)/, '[$1]')"))
+        #expect(afterRollback == "2:abc[7]")
+
+        let forkedVm = try cp.fork()
+        let afterFork = snapVm.readString(try snapVm.evaluate("'abc8'.replace(/(\\d+)/, '($1)')"))
+        let forkedRes = forkedVm.readString(try forkedVm.evaluate("rx.exec('abc1 abc2')[1] + ':' + 'abc9'.replace(/(\\d+)/, '<$1>')"))
+        #expect(afterFork == "abc(8)")
+        #expect(forkedRes == "2:abc<9>")
+    }
+
+    @Test("Opt-in ARM64 runtime JIT parity, promoted loop bailouts, polymorphic/megamorphic PICs, GC stress, fuel limits, and VMCheckpoint rollback/fork")
+    func testOptInRuntimeJITParityBailoutsGCAndCheckpoints() throws {
+        // 1. Core parity script covering Tier A int64 loops, Tier B double + 4-array loops,
+        //    hoisted upvalues, mid-loop bailouts (overflow, -0.0, holes, frozen, expando, OOB,
+        //    non-int FJCVTZS key, early break live-out), polymorphic + megamorphic PICs,
+        //    in-place CH_FLAG_BOXED_OWNED double writes, global inline/overflow/lex PICs,
+        //    CONSTRUCT (default/custom/primitive/GC), try/catch unwind, BigInt/Symbol eq & truthiness.
+        let script = #"""
+            // 1a. Tier A int64_t loop + bitwise + Uint8Array + Int32Array + PACKED_SV
+            function intSumAndBits(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += ((i & 15) ^ ((i << 2) & 63)) + (i >>> 1);
+                }
+                return s;
+            }
+            function sumU8(buf) {
+                let s = 0;
+                for (let i = 0; i < buf.length; i++) s += buf[i];
+                return s;
+            }
+            function sumI32(buf) {
+                let s = 0;
+                for (let i = 0; i < buf.length; i++) s += buf[i];
+                return s;
+            }
+            const u8 = new Uint8Array(64);
+            for (let i = 0; i < 64; i++) u8[i] = (i * 7) & 255;
+            const i32 = new Int32Array([-5, 10, -100, 42, 7]);
+            let rInt = 0, rU8 = 0, rI32 = 0;
+            for (let k = 0; k < 8; k++) {
+                rInt = intSumAndBits(200);
+                rU8 = sumU8(u8);
+                rI32 = sumI32(i32);
+            }
+
+            // 1b. Tier A exact bailouts: 53-bit overflow, -0.0 from 0*-1 and -0, early-break live-out
+            function overflowInt52(iters) {
+                let x = 1125899906842624; // 2^50
+                for (let i = 0; i < iters; i++) {
+                    x = x + x;
+                }
+                return x;
+            }
+            function negZeroMul(a, b) {
+                let r = 1;
+                for (let i = 0; i < 4; i++) {
+                    r = a * b;
+                }
+                return r;
+            }
+            function negZeroUnary(a) {
+                let r = 1;
+                for (let i = 0; i < 4; i++) {
+                    r = -a;
+                }
+                return r;
+            }
+            function earlyBreakLiveOut(n) {
+                let x = "keep";
+                for (let i = 0; i < n; i++) {
+                    if (i === 0) break;
+                    x = i + 1;
+                }
+                return x;
+            }
+            let rOv = 0, rNz1 = false, rNz2 = false, rLive = "";
+            for (let k = 0; k < 8; k++) {
+                rOv = overflowInt52(5); // 2^55 > 2^52 -> bails cleanly to double
+                rNz1 = Object.is(negZeroMul(0, -1), -0);
+                rNz2 = Object.is(negZeroUnary(0), -0);
+                rLive = earlyBreakLiveOut(10);
+            }
+
+            // 1c. Tier B 4-array double stencil + hoisted closure upvalues + Float64Array + FJCVTZS key bailouts
+            let stencilWidth = 16;
+            function stencil4(x, x0, y, y0, a, invC) {
+                let acc = 0;
+                for (let i = 1; i < stencilWidth - 1; i++) {
+                    const vx = (x0[i] + a * (x[i - 1] + x[i + 1])) * invC;
+                    const vy = (y0[i] + a * (y[i - 1] + y[i + 1])) * invC;
+                    x[i] = vx;
+                    y[i] = vy;
+                    acc += vx + vy;
+                }
+                return acc;
+            }
+            const ax = new Array(16), ax0 = new Array(16), ay = new Array(16), ay0 = new Array(16);
+            for (let i = 0; i < 16; i++) {
+                ax[i] = i * 0.25 + 0.1;
+                ax0[i] = i * 0.5 + 0.2;
+                ay[i] = i * 0.125 + 0.3;
+                ay0[i] = i * 0.75 + 0.4;
+            }
+            let rStencil = 0;
+            for (let k = 0; k < 8; k++) {
+                rStencil = stencil4(ax, ax0, ay, ay0, 0.25, 0.5);
+            }
+            const f64 = new Float64Array([1.5, NaN, -2.5, 4.0]);
+            function sumF64Clean(arr) {
+                let s = 0;
+                for (let i = 0; i < arr.length; i++) {
+                    const v = arr[i];
+                    if (v === v) s += v;
+                }
+                return s;
+            }
+            let rF64 = 0;
+            for (let k = 0; k < 8; k++) rF64 = sumF64Clean(f64);
+
+            // Array bailout edge cases: fractional key, negative key, -0.0 key, OOB, hole, frozen, expando
+            function readKey(arr, key) {
+                let r = 0;
+                for (let i = 0; i < 2; i++) r = arr[key];
+                return r;
+            }
+            function writeKey(arr, key, val) {
+                for (let i = 0; i < 2; i++) arr[key] = val;
+                return arr[key];
+            }
+            const plainA = [10, 20, 30];
+            plainA[1.5] = 99;
+            const holey = [1, , 3];
+            const frozenA = Object.freeze([7, 8, 9]);
+            const expA = [100, 200];
+            expA.extra = 55;
+            let rEdge = "";
+            for (let k = 0; k < 6; k++) {
+                const e1 = readKey(plainA, 1.5);
+                const e2 = readKey(plainA, -0);
+                const e3 = readKey(plainA, -1);
+                const e4 = readKey(plainA, 99);
+                const e5 = readKey(holey, 1);
+                const e6 = writeKey(frozenA, 0, 123);
+                const e7 = readKey(expA, 0) + expA.extra;
+                rEdge = [e1, e2, String(e3), String(e4), String(e5), e6, e7].join(",");
+            }
+
+            // 1d. Polymorphic (1..4) and megamorphic (6 shapes) GET_PROP / SET_PROP / CALL_METHOD + boxed double
+            function getX(o) { return o.x; }
+            function setX(o, v) { o.x = v; }
+            function callVal(o) { return o.val(); }
+            const shapes = [
+                { x: 1.5 },
+                { a: 1, x: 2.5 },
+                { a: 1, b: 2, x: 3.5 },
+                { a: 1, b: 2, c: 3, x: 4.5 },
+                { a: 1, b: 2, c: 3, d: 4, x: 5.5 },
+                { a: 1, b: 2, c: 3, d: 4, e: 5, x: 6.5 }
+            ];
+            class Base { val() { return this.x * 2; } }
+            class Sub1 extends Base { constructor(x) { super(); this.x = x; } }
+            class Sub2 extends Base { constructor(x) { super(); this.a = 1; this.x = x; } }
+            class Sub3 extends Base { constructor(x) { super(); this.a = 1; this.b = 2; this.x = x; } }
+            class Sub4 extends Base { constructor(x) { super(); this.a = 1; this.b = 2; this.c = 3; this.x = x; } }
+            class Sub5 extends Base { constructor(x) { super(); this.a = 1; this.b = 2; this.c = 3; this.d = 4; this.x = x; } }
+            const insts = [new Sub1(1), new Sub2(2), new Sub3(3), new Sub4(4), new Sub5(5)];
+            let rMega = 0, rCallM = 0;
+            for (let k = 0; k < 8; k++) {
+                rMega = 0;
+                for (let i = 0; i < shapes.length; i++) {
+                    setX(shapes[i], shapes[i].x + 0.25);
+                    rMega += getX(shapes[i]);
+                }
+                rCallM = 0;
+                for (let i = 0; i < insts.length; i++) rCallM += callVal(insts[i]);
+            }
+
+            // Prototype overflow (>8 props on proto) + deep proto + absent proto
+            const bigProto = {};
+            for (let i = 0; i < 14; i++) bigProto["p" + i] = i * 10;
+            bigProto.hit = function() { return this.tag + 7; };
+            const midProto = Object.create(bigProto);
+            const leafObj = Object.create(midProto);
+            leafObj.tag = 35;
+            function readProto(o) { return o.p12 + o.hit() + (o.missing === undefined ? 1 : 0); }
+            let rProto = 0;
+            for (let k = 0; k < 8; k++) rProto = readProto(leafObj);
+
+            // 1e. Inline CONSTRUCT: default this, custom object return, primitive/BigInt/Symbol return
+            function Point(x, y) { this.x = x; this.y = y; }
+            function CustomRet(v) { this.ignored = 1; return { custom: v }; }
+            function PrimRet(v) { this.v = v; return 123n; }
+            function SymRet(v) { this.v = v; return Symbol("s"); }
+            function buildAll(k) {
+                const p = new Point(k, k + 0.5);
+                const c = new CustomRet(k * 2);
+                const pr = new PrimRet(k + 3);
+                const sr = new SymRet(k + 4);
+                return p.x + p.y + c.custom + pr.v + sr.v;
+            }
+            let rCtor = 0;
+            for (let k = 0; k < 8; k++) rCtor = buildAll(k);
+
+            // 1f. try/catch across JIT-to-JIT calls + BigInt/Symbol equality & truthiness + FJCVTZS bitwise
+            function mayThrow(n) {
+                if (n === 3) throw "boom:" + n;
+                return n * 10;
+            }
+            function catchCaller(n) {
+                try {
+                    return mayThrow(n);
+                } catch (e) {
+                    return e;
+                }
+            }
+            function checkEqAndTruth(a, b, sym) {
+                let mask = 0;
+                if (a === b) mask |= 1;
+                if (a == 1) mask |= 2;
+                if (a) mask |= 4;
+                if (!0n) mask |= 8;
+                if (sym === sym) mask |= 16;
+                if (sym !== Symbol("x")) mask |= 32;
+                if (sym) mask |= 64;
+                if (null == undefined && !(null === undefined)) mask |= 128;
+                return mask;
+            }
+            function bitEdge(x) {
+                return ((x | 0) + (x >>> 0)) ^ (~x);
+            }
+            let rTry = "", rEq = 0, rBit = 0;
+            const mySym = Symbol("x");
+            for (let k = 0; k < 8; k++) {
+                rTry = catchCaller(2) + "," + catchCaller(3);
+                rEq = checkEqAndTruth(1n, 1n, mySym);
+                rBit = bitEdge(2147483648.0) + bitEdge(-1.0) + bitEdge(NaN) + bitEdge(4294967296.5);
+            }
+
+            // 1g. Global var (overflow) + global let (lexical env)
+            var gVar = 10;
+            let gLet = 20;
+            function bumpGlobals(d) {
+                gVar = gVar + d;
+                return gVar + gLet;
+            }
+            let rGlob = 0;
+            for (let k = 0; k < 8; k++) rGlob = bumpGlobals(1.5);
+
+            [
+                rInt, rU8, rI32,
+                rOv, rNz1, rNz2, rLive,
+                rStencil.toFixed(6), rF64, rEdge,
+                rMega.toFixed(2), rCallM, rProto, rCtor,
+                rTry, rEq, rBit, rGlob
+            ].join("|");
+            """#
+
+        let interpVm = JSVM()
+        let expected = interpVm.readString(try interpVm.evaluate(script)) ?? ""
+        #expect(!expected.isEmpty)
+        #expect(expected.contains("|true|true|keep|"))
+        #expect(expected.contains("|99,10,undefined,undefined,undefined,7,155|"))
+        #expect(expected.contains("|20,boom:3|255|"))
+
+        // JIT mode (low threshold so every function compiles quickly and runs in JIT)
+        let jitVm = JSVM()
+        jitVm.jitEnabled = true
+        jitVm.jitThreshold = 2
+        let jitActual = jitVm.readString(try jitVm.evaluate(script)) ?? ""
+        #expect(jitActual == expected)
+
+        // Trigger explicit Major GC mid-flight to advance picEpoch and relocate all old-gen cells,
+        // then re-run JIT functions verifying baked + dynamic PICs and WB guards stay 100% sound.
+        let gcScript = #"""
+            function mutateOld(o, i) {
+                o.a = "nursery_" + i;
+                o.b = i + 0.125;
+                o.c = { v: i };
+                return o.a.length + o.b + o.c.v;
+            }
+            const oldObj = { a: "init", b: 1.5, c: { v: 0 } };
+            let s1 = 0;
+            for (let i = 0; i < 6; i++) s1 += mutateOld(oldObj, i);
+            s1;
+            """#
+        let gcRef = try interpVm.evaluate(gcScript).asNumber
+        let gcJit1 = try jitVm.evaluate(gcScript).asNumber
+        #expect(gcJit1 == gcRef)
+        try jitVm.collectMajorGC()
+        let gcJitAfterMajor = try jitVm.evaluate("""
+            let s2 = 0;
+            for (let i = 0; i < 6; i++) s2 += mutateOld(oldObj, i);
+            s2;
+            """).asNumber
+        #expect(gcJitAfterMajor == gcRef)
+        try jitVm.collectMinorGC()
+        let checkOldAfterMinor = jitVm.readString(try jitVm.evaluate("oldObj.a + ':' + oldObj.b + ':' + oldObj.c.v"))
+        #expect(checkOldAfterMinor == "nursery_5:5.125:5")
+
+        // 2. JIT under gcStress = true (minor GC on EVERY allocation!)
+        let stressJitVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressJitVm.jitEnabled = true
+        stressJitVm.jitThreshold = 2
+        stressJitVm.heap.gcStress = true
+        let stressActual = stressJitVm.readString(try stressJitVm.evaluate(script)) ?? ""
+        #expect(stressActual == expected)
+        #expect(stressJitVm.heap.minorGCs > 20)
+
+        // 3. Fuel exhaustion inside JIT loops and recursive JIT calls
+        let fuelVm = JSVM()
+        fuelVm.jitEnabled = true
+        fuelVm.jitThreshold = 2
+        _ = try fuelVm.evaluate("""
+            function spin(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += i & 1;
+                return s;
+            }
+            for (let k = 0; k < 6; k++) spin(50);
+            """)
+        fuelVm.setFuelBudget(200)
+        var hitBudget = false
+        do {
+            _ = try fuelVm.evaluate("spin(1000000);")
+        } catch VMError.outOfFuel {
+            hitBudget = true
+        }
+        #expect(hitBudget)
+        fuelVm.setFuelBudget(nil)
+        #expect(try fuelVm.evaluate("spin(100);").asNumber == 50.0)
+
+        // 4. VMCheckpoint rollback & fork cleanly resets JIT state and re-tiers cleanly
+        let snapJitVm = JSVM()
+        snapJitVm.jitEnabled = true
+        snapJitVm.jitThreshold = 2
+        _ = try snapJitVm.evaluate("""
+            let counter = 0;
+            function step(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += i;
+                counter += s;
+                return counter;
+            }
+            for (let k = 0; k < 6; k++) step(10);
+            """)
+        let beforeCp = try snapJitVm.evaluate("counter").asNumber
+        #expect(beforeCp == 270.0)
+        let cp = try snapJitVm.checkpoint()
+        _ = try snapJitVm.evaluate("step(20);")
+        #expect(try snapJitVm.evaluate("counter").asNumber == 460.0)
+        try snapJitVm.rollback(to: cp)
+        #expect(try snapJitVm.evaluate("counter").asNumber == 270.0)
+        // Re-tier after rollback
+        for _ in 0..<6 {
+            _ = try snapJitVm.evaluate("step(10);")
+        }
+        #expect(try snapJitVm.evaluate("counter").asNumber == 540.0)
+
+        let forkedJit = try cp.fork()
+        forkedJit.jitEnabled = true
+        forkedJit.jitThreshold = 2
+        #expect(try forkedJit.evaluate("counter").asNumber == 270.0)
+        for _ in 0..<6 {
+            _ = try forkedJit.evaluate("step(10);")
+        }
+        #expect(try forkedJit.evaluate("counter").asNumber == 540.0)
+
+        // 5. jitThreshold = 1 lazy-prep guard + CH_FLAG_ARRAY_HAS_PROPS / CH_FLAG_TA_HAS_PROPS regressions
+        let edgeVm = JSVM()
+        edgeVm.jitEnabled = true
+        edgeVm.jitThreshold = 1
+        let edgeRes = edgeVm.readString(try edgeVm.evaluate("""
+            // Fresh unprepared function called immediately at threshold=1 must NOT compile the 1-word prep stub
+            function retConst(a, b) { return 42; }
+            const lazy1 = retConst(10, 20);
+            const lazy2 = retConst(10, 20);
+
+            // Array with CH_FLAG_ARRAY_HAS_PROPS (non-configurable hole replaced during sort)
+            function readElems(a) {
+                let s = "";
+                for (let i = 0; i < a.length; i++) s += (i ? "," : "") + a[i];
+                return s;
+            }
+            readElems([1, 2]);
+            readElems([3, 4]);
+            const sortArr = new Array(3);
+            sortArr[0] = 2;
+            sortArr[1] = 1;
+            try {
+                sortArr.sort(function(a, b) {
+                    Object.defineProperty(sortArr, "2", { value: -1, configurable: false, writable: true });
+                    return a - b;
+                });
+            } catch (e) {}
+            const sortStr = readElems(sortArr);
+
+            // TypedArray with overridden length getter (CH_FLAG_TA_HAS_PROPS)
+            function taLenGeneric(t) { return t.length; }
+            function taLenLoop(t) {
+                let s = 0;
+                for (let i = 0; i < t.length; i++) s += 1;
+                return s;
+            }
+            const plainU8 = new Uint8Array([1, 2]);
+            taLenGeneric(plainU8); taLenGeneric(plainU8);
+            taLenLoop(plainU8); taLenLoop(plainU8);
+            const propU8 = new Uint8Array([1, 2]);
+            Object.defineProperty(propU8, "length", { get() { return 5; } });
+            const taG = taLenGeneric(propU8);
+            const taL = taLenLoop(propU8);
+
+            [lazy1, lazy2, sortStr, taG, taL].join("|");
+            """))
+        #expect(edgeRes == "42|42|1,2,-1|5|5")
+    }
 }

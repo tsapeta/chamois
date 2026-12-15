@@ -11,7 +11,7 @@
 
 Own-property inline caches (`ChPic4`) compare only `obj->header.extra` (the `shapeId`) and then read or write slot `i` either inline (`i < header.aux`) or from the overflow array (`slots[i - header.aux]`).
 
-**Core invariant:** Every object carrying a given `shapeId` must place the exact same slot indices inline vs in overflow, even when objects are constructed with different inline capacities (`{}` allocates `inlineCap = 4`, `new F()` allocates `inlineCap = 8`, `JSON.parse` allocates one inline slot per key).
+**Core invariant:** Every object carrying a given `shapeId` must place the exact same slot indices inline vs in overflow, even when objects are constructed with different inline capacities (1-to-2-property non-spread object literals allocate `inlineCap = 2`, `{}` allocates `inlineCap = 4`, `new F()` allocates `inlineCap = 8`, `JSON.parse` allocates one inline slot per key).
 
 - Always call `ShapeTable.transitionAdd(from:atomId:inlineCap:)` with the target object's actual `header.aux`, or pass `ShapeTable.allInline` only when every object receiving that shape is guaranteed to store all slots inline.
 - Any path that assigns an existing shape directly (`Object.assign`, `JSON.parse` object templates, pre-built `JSRecord` shapes, class constructors) must uphold the same inline/overflow split.

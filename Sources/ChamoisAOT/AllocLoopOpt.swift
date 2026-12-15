@@ -1397,7 +1397,7 @@ enum AllocLoopOpt {
                 out += "            }\n"
 
             case UInt32(CH_OP_NEW_OBJECT.rawValue):
-                let cap = max(ins.b, 4)
+                let cap = ins.b == 0 ? 4 : max(ins.b, 2)
                 writeGeneral(ins.a)
                 out += "            {\n"
                 out += "                const uint32_t _sz = (uint32_t)(((sizeof(ChObjectCell) + (size_t)\(cap)u * 4u) + 7u) & ~7u);\n"

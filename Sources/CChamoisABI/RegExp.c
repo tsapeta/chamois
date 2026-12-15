@@ -2371,6 +2371,24 @@ typedef struct {
     int look_depth;
 } ChReVm;
 
+static inline void vm_reset_caps(int32_t *caps, int32_t num_caps) {
+    const int32_t n = num_caps * 2;
+    const uint64_t neg1 = UINT64_MAX;
+    if (__builtin_expect(n <= 8, 1)) {
+        memcpy(caps, &neg1, 8);
+        if (n > 2) memcpy(caps + 2, &neg1, 8);
+        if (n > 4) memcpy(caps + 4, &neg1, 8);
+        if (n > 6) memcpy(caps + 6, &neg1, 8);
+        return;
+    }
+    int32_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        __asm__("" : "+r"(caps));
+        memcpy(caps + i, &neg1, 8);
+    }
+    if (i < n) caps[i] = -1;
+}
+
 static inline void vm_init(ChReVm *vm, int32_t num_caps, int32_t max_steps) {
     vm->bt = vm->stack_bt;
     vm->bt_len = 0;
@@ -2378,7 +2396,7 @@ static inline void vm_init(ChReVm *vm, int32_t num_caps, int32_t max_steps) {
     vm->undo = vm->stack_undo;
     vm->undo_len = 0;
     vm->undo_cap = STACK_UNDO_INIT;
-    for (int32_t i = 0; i < num_caps * 2; i++) vm->caps[i] = -1;
+    vm_reset_caps(vm->caps, num_caps);
     vm->steps_left = max_steps > 0 ? max_steps : CH_RE_DEFAULT_MAX_STEPS;
     vm->look_depth = 0;
 }
@@ -2981,7 +2999,7 @@ int32_t ch_re_exec_ascii(
     int32_t result = 0;
 
     if (has_dfa_start) {
-        for (int32_t k = 0; k < re->num_captures * 2; k++) vm.caps[k] = -1;
+        vm_reset_caps(vm.caps, re->num_captures);
         result = vm_run(re, &vm, input, input_len, 0, (uint32_t)dfa_exact_start, 0);
     } else if (re->anchored_start) {
         if (start_pos == 0) {
@@ -3034,7 +3052,7 @@ int32_t ch_re_exec_ascii(
 
             vm.bt_len = 0;
             vm.undo_len = 0;
-            for (int32_t k = 0; k < re->num_captures * 2; k++) vm.caps[k] = -1;
+            vm_reset_caps(vm.caps, re->num_captures);
             int32_t r = vm_run(re, &vm, input, input_len, 0, (uint32_t)pos, 0);
             if (r != 0) {
                 result = r;
@@ -3980,7 +3998,7 @@ static int32_t ch_re_exec_utf8(
 
             vm.bt_len = 0;
             vm.undo_len = 0;
-            for (int32_t k = 0; k < re->num_captures * 2; k++) vm.caps[k] = -1;
+            vm_reset_caps(vm.caps, re->num_captures);
             int32_t r = vm_run_utf8(re, &vm, input, input_len, 0, (uint32_t)pos, 0);
             if (r != 0) {
                 result = r;

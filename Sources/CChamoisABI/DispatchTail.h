@@ -795,7 +795,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_new_object_slow(CH_TC_PARAMS) 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_new_object(CH_TC_PARAMS) {
     if (__builtin_expect(vm->gcStress != 0, 0)) CH_TC_TAIL(ch_tc_new_object_slow);
     const uint32_t inlineCap = B_OF(w);
-    const uint32_t cap = inlineCap < 4u ? 4u : inlineCap;
+    const uint32_t cap = inlineCap == 0u ? 4u : (inlineCap < 2u ? 2u : inlineCap);
     const uint32_t sz = (uint32_t)(((sizeof(ChObjectCell) + (size_t)cap * 4u) + 7u) & ~7u);
     const uint32_t off = vm->nurseryPtr;
     const uint32_t next = off + sz;
@@ -809,6 +809,8 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_new_object(CH_TC_PARAMS) {
     if (__builtin_expect(cap == 4u, 1)) {
         memcpy(slots, &undef2, 8);
         memcpy(slots + 8u, &undef2, 8);
+    } else if (cap == 2u) {
+        memcpy(slots, &undef2, 8);
     } else {
         uint32_t i = 0;
         for (; i + 2u <= cap; i += 2u) {
@@ -1522,7 +1524,7 @@ static CH_NOINLINE int32_t ch_tc_do_call_cold_impl(
         if (cfm->aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH) {
             vm->fp = nxt;
             vm->curIp = ip;
-            if (__builtin_expect(vm->debugFlags != 0u, 0)) {
+            if (__builtin_expect((vm->debugFlags & (CH_DEBUG_FLAG_PROFILE | CH_DEBUG_FLAG_DEBUGGER)) != 0u, 0)) {
                 int32_t dbgSt = ch_handle_debug_event(vm, nxt, cfm->code, CH_DEBUG_EVENT_CALL);
                 if (dbgSt != CH_DISPATCH_OK) return dbgSt;
                 cfm = &vm->funcs[calleeFnId];
@@ -1542,6 +1544,17 @@ static CH_NOINLINE int32_t ch_tc_do_call_cold_impl(
             ch_sync_before_slow(vm, nxt, cfm->code);
             int32_t dbgSt = ch_handle_debug_event(vm, nxt, cfm->code, CH_DEBUG_EVENT_CALL);
             if (dbgSt != CH_DISPATCH_OK) return dbgSt;
+            cfm = &vm->funcs[calleeFnId];
+            if (__builtin_expect(cfm->aotFn != NULL && vm->aotDepth < CH_AOT_MAX_DEPTH, 0)) {
+                vm->aotDepth++;
+                uint64_t aotRet = CH_ETAG_UNDEFINED;
+                int32_t st = cfm->aotFn(vm, nxt, &aotRet);
+                vm->aotDepth--;
+                vm->fp = fp;
+                if (st != CH_DISPATCH_OK) return st;
+                regs[dst] = aotRet;
+                return CH_DISPATCH_OK;
+            }
         }
         return CH_INTERP_FRAME_PUSHED;
     }
@@ -1774,6 +1787,9 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_slow(CH_TC_PARAMS) {
     if (__builtin_expect(nxt != NULL, 1)) {
         fp = nxt;
         vm->fp = fp;
+        if (__builtin_expect((vm->debugFlags & CH_DEBUG_FLAG_JIT) != 0u, 0)) {
+            chamois_jit_record_event(vm, fp->fnId, CH_DEBUG_EVENT_CALL);
+        }
         cage = vm->cageBase;
         fm = &vm->funcs[fp->fnId];
         ip = fm->code;

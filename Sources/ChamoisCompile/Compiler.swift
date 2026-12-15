@@ -3481,7 +3481,15 @@ public final class JSCompiler {
             if case .number = $0 { return true }
             return false
         }
-        let elemKind: UInt8 = allNumeric ? UInt8(CH_ELEM_PACKED_DOUBLE) : UInt8(CH_ELEM_PACKED_SV)
+        let allSmiInt = allNumeric && elems.allSatisfy {
+            if case .number(let d) = $0 {
+                return d.isFinite && d == d.rounded(.towardZero) &&
+                       d >= -268_435_456.0 && d <= 268_435_455.0 &&
+                       d.bitPattern != 0x8000_0000_0000_0000
+            }
+            return false
+        }
+        let elemKind: UInt8 = (allNumeric && !allSmiInt) ? UInt8(CH_ELEM_PACKED_DOUBLE) : UInt8(CH_ELEM_PACKED_SV)
         let initCap = UInt8(min(max(elems.count, 4), 64))
         fb.emit(Insn.abc(CH_OP_NEW_ARRAY, a: dst, b: initCap, c: elemKind))
         let valReg = try fb.allocReg()
@@ -4309,7 +4317,7 @@ public final class JSCompiler {
 
     @inline(never)
     private func emitObjectExpr(entries: [(String, Expr)], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
-        let cap = UInt8(min(max(entries.count, 4), 64))
+        let cap: UInt8 = (entries.count == 1 || entries.count == 2) ? 2 : UInt8(min(max(entries.count, 4), 64))
         fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
         let hasMethod = entries.contains {
             if case .functionExpr(_, _, _, _, _, _, _, true, _, _, _, _, _) = $0.1 { return true }
@@ -4343,7 +4351,8 @@ public final class JSCompiler {
 
     @inline(never)
     private func emitObjectRichExpr(items: [ObjectPropItem], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
-        let cap = UInt8(min(max(items.count, 4), 64))
+        let hasSpreadItem = items.contains { if case .spread = $0 { return true }; return false }
+        let cap: UInt8 = (!hasSpreadItem && (items.count == 1 || items.count == 2)) ? 2 : UInt8(min(max(items.count, 4), 64))
         fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
         let hasMethod = items.contains { item in
             switch item {

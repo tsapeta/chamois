@@ -24,7 +24,7 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch
 
 ## Why Chamois?
 
-- **#1 JIT-less JS engine on V8-v7 &amp; 9/10 wins on Meta's Hermes Showcase:** Scores **15,843** in C11 AOT (+64.9% over Ibex AOT, +93.0% over Static Hermes, 2.48x Hermes, sweeping 8/8 suites against every JIT-less VM) and **8,417** in the pure bytecode interpreter (1.03x Static Hermes `-O`, 1.32x Hermes, 1.35x V8 `--jitless`) on Apple M5 Pro. Beats Static Hermes `-O` on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements.
+- **#1 JIT-less JS engine on V8-v7 &amp; 9/10 wins on Meta's Hermes Showcase:** Scores **15,739** in C11 AOT (1.38x Ibex AOT `361b8d4`, 1.92x Static Hermes `-O`, 2.46x Hermes) and **8,221** in the pure bytecode interpreter (1.07x Ibex Interpreter, 1.29x Hermes, 1.32x V8 `--jitless`, edging out Static Hermes `-O`) on Apple M5 Pro. Beats Static Hermes `-O` on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements.
 - **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`73,708 ns`, ~13,500 isolated sandboxes/sec), and rolls back (`28,417 ns`, ~35,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, zero JIT (`MAP_JIT`) attack surface, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
 - **Modern cross-platform Swift 6 alternative to `JavaScriptCore`:** Zero C++ runtime, zero bundled ICU tables, and zero external SwiftPM dependencies. Compiles out of the box with SwiftPM (`from: "0.3.0"`) on **macOS, iOS, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**. Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView`, `DetachedBufferScope` via Swift 6 `~Copyable` lifetimes, 9 ns property reads), and native Swift `async`/`await` <-> JS `Promise` calls (`LockedJSVM`, `JSEventLoop`, opt-in Web/WinterCG globals).
 - **Direct TypeScript, type-guided SIMD AOT &amp; ~3 to 5 MiB standalone binaries:** Parses and runs TypeScript directly, using `: number` and `TypedArray` annotations in C11 AOT to emit unboxed helpers and SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT). Bundle JS/TS or multi-file ES modules into self-contained executables (`chamois build app.ts -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
@@ -251,15 +251,15 @@ All macOS numbers below were measured on Apple Silicon (Apple M5 Pro, arm64 macO
 
 ### V8 Benchmark Suite v7 (JIT-less VMs)
 
-Standard 8-suite `v8-v7` composite score across JIT-less engines on Apple M5 Pro (higher is faster; Chamois reports median of 3 runs; Ibex run with `--max-heap-mb 512` so `Splay` does not hit its default heap cap):
+Standard 8-suite `v8-v7` composite score across JIT-less engines on Apple M5 Pro (higher is faster; median of 3 alternating runs for Chamois `0.3.0` and Ibex `361b8d4`; Ibex compiled with `--script` and run with `--no-lockdown --max-heap-mb 512` so `Splay` does not hit its default heap cap):
 
 | Engine | Score | Richards | DeltaBlue | Crypto | RayTrace | EarleyBoyer | RegExp | Splay | NavierStokes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Chamois AOT** | **15,843** | 7,699 | 8,549 | 21,922 | 17,355 | 20,680 | 7,749 | 25,588 | 38,655 |
-| Ibex AOT | 9,610 | 5,588 | 6,321 | 8,108 | 11,004 | 20,809 | 6,442 | 19,925 | 8,643 |
-| **Chamois Interpreter** | **8,417** | 3,957 | 5,732 | 5,232 | 11,129 | 18,798 | 7,470 | 19,028 | 7,136 |
+| **Chamois AOT (`0.3.0`)** | **15,739** | 7,509 | 8,146 | 32,228 | 16,724 | 20,590 | 7,252 | 20,902 | 38,173 |
+| Ibex AOT (`361b8d4`) | 11,409 | 5,567 | 6,294 | 8,448 | 10,867 | 21,476 | 6,377 | 21,856 | 30,035 |
+| **Chamois Interpreter (`0.3.0`)** | **8,221** | 4,049 | 5,780 | 5,254 | 10,550 | 19,062 | 7,161 | 16,632 | 7,129 |
 | Static Hermes (`-O`) | 8,207 | 5,532 | 5,296 | 8,394 | 14,623 | 17,684 | 2,338 | 13,642 | 10,148 |
-| Ibex Interpreter | 7,516 | 4,236 | 5,190 | 4,043 | 10,276 | 15,107 | 6,546 | 19,338 | 5,831 |
+| Ibex Interpreter (`361b8d4`) | 7,697 | 4,317 | 5,429 | 4,007 | 10,392 | 14,984 | 6,513 | 19,322 | 6,523 |
 | Hermes | 6,385 | 3,287 | 3,749 | 5,645 | 11,384 | 13,703 | 2,375 | 12,260 | 8,738 |
 | V8 (Node.js `--jitless`) | 6,230 | 3,011 | 3,385 | 2,923 | 9,546 | 14,143 | 7,539 | 16,950 | 4,414 |
 | JSC (`jsc --useJIT=false`) | 5,214 | 3,498 | 3,016 | 4,077 | 7,407 | 10,304 | 2,073 | 16,510 | 4,858 |

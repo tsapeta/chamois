@@ -848,7 +848,7 @@ public final class JSVM: GCRootVisitor {
         var nativeChecked: Bool = false
         var compiled: CompiledJSRegExp? = nil
     }
-    var oldGenRegExpCache = ContiguousArray<OldGenRegExpCacheEntry>(repeating: OldGenRegExpCacheEntry(), count: 1024)
+    var oldGenRegExpCache = ContiguousArray<OldGenRegExpCacheEntry>(repeating: OldGenRegExpCacheEntry(), count: 4096)
     var oldGenRegExpCacheEpoch: Int = -1
     /// Old-gen `CH_CELL_OBJECT` offsets referenced as prototypes by any live PIC/cache entry in the
     /// current `picEpoch` (cleared in `invalidatePICs()`). Lets `defineJSAccessor`, non-writable
@@ -948,11 +948,39 @@ public final class JSVM: GCRootVisitor {
     let byValSetBuf: UnsafeMutablePointer<ChByValEntry>
     let byValDefineBuf: UnsafeMutablePointer<ChByValEntry>
     internal let objRestCacheBuf: UnsafeMutablePointer<ChObjRestEntry>
+    internal let regExpFastCacheBuf: UnsafeMutablePointer<ChRegExpFastEntry>
     /// Dense function ids whose ChFuncMeta.nameVal holds an old-gen cached `.name` string (major-GC roots).
     var cachedFuncNameIds: [Int] = []
     /// ChVmState.collCache (CH_COLL_CACHE_SIZE entries) and the backings its entries keep alive.
     let collCacheBuf: UnsafeMutablePointer<ChCollCacheEntry>
     var collCacheOwners = ContiguousArray<AnyObject?>(repeating: nil, count: Int(CH_COLL_CACHE_SIZE))
+
+    /// Returns `true` when the native runtime JIT is compiled into this build (macOS/Linux arm64).
+    public static var isJITSupported: Bool {
+        chamois_jit_is_supported() != 0
+    }
+
+    /// Enables or disables the opt-in runtime native JIT compiler for this VM (default `false`).
+    /// Ignored on zero-JIT builds (such as iOS/App Store targets).
+    public var jitEnabled: Bool {
+        get { statePtr.pointee.jitEnabled != 0 }
+        set {
+            if newValue && chamois_jit_is_supported() != 0 {
+                chamois_jit_init(statePtr)
+                statePtr.pointee.jitEnabled = 1
+                statePtr.pointee.debugFlags |= UInt32(CH_DEBUG_FLAG_JIT)
+            } else {
+                statePtr.pointee.jitEnabled = 0
+                statePtr.pointee.debugFlags &= ~UInt32(CH_DEBUG_FLAG_JIT)
+            }
+        }
+    }
+
+    /// Number of calls/backedge ticks before a warm function tiers up to the runtime JIT (0 = default).
+    public var jitThreshold: UInt32 {
+        get { statePtr.pointee.jitThreshold }
+        set { statePtr.pointee.jitThreshold = newValue }
+    }
 
     // Registered Swift class metadata -> JS prototype chain
     public struct RegisteredSwiftClass {
@@ -1158,6 +1186,8 @@ public final class JSVM: GCRootVisitor {
         self.byValDefineBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
         self.objRestCacheBuf = UnsafeMutablePointer<ChObjRestEntry>.allocate(capacity: Int(CH_OBJ_REST_CACHE_SIZE))
         self.objRestCacheBuf.initialize(repeating: ChObjRestEntry(), count: Int(CH_OBJ_REST_CACHE_SIZE))
+        self.regExpFastCacheBuf = UnsafeMutablePointer<ChRegExpFastEntry>.allocate(capacity: Int(CH_REGEXP_FAST_CACHE_SIZE))
+        self.regExpFastCacheBuf.initialize(repeating: ChRegExpFastEntry(), count: Int(CH_REGEXP_FAST_CACHE_SIZE))
         self.collCacheBuf = UnsafeMutablePointer<ChCollCacheEntry>.allocate(capacity: Int(CH_COLL_CACHE_SIZE))
         self.collCacheBuf.initialize(repeating: ChCollCacheEntry(), count: Int(CH_COLL_CACHE_SIZE))
 
@@ -1211,6 +1241,12 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.byValSet = byValSetBuf
         self.statePtr.pointee.byValDefine = byValDefineBuf
         self.statePtr.pointee.objRestCache = objRestCacheBuf
+        self.statePtr.pointee.regExpFastCache = regExpFastCacheBuf
+        self.statePtr.pointee.regExpCacheEpoch = UInt32.max
+        self.statePtr.pointee.regExpProtoExecSlot = UInt32.max
+        self.statePtr.pointee.regExpProtoReplaceSlot = UInt32.max
+        self.statePtr.pointee.defaultRegExpExecNativeId = UInt32.max
+        self.statePtr.pointee.defaultRegExpReplaceNativeId = UInt32.max
         self.statePtr.pointee.collCache = collCacheBuf
         self.statePtr.pointee.ops = Self.makeSlowOps()
         chamois_init_aot_helpers(self.statePtr)
@@ -1459,6 +1495,8 @@ public final class JSVM: GCRootVisitor {
         byValDefineBuf.deallocate()
         statePtr.pointee.objRestCache = nil
         objRestCacheBuf.deallocate()
+        statePtr.pointee.regExpFastCache = nil
+        regExpFastCacheBuf.deallocate()
         statePtr.pointee.collCache = nil
         collCacheBuf.deallocate()
         hostPtrBuf.deallocate()
@@ -1524,6 +1562,7 @@ public final class JSVM: GCRootVisitor {
             regStack.deallocate()
         }
         allFunctionProtosBuf?.deallocate()
+        chamois_jit_destroy(statePtr)
         statePtr.deallocate()
         if let lockPtr = reentrantLock {
             ch_reentrant_lock_destroy(lockPtr)
@@ -1560,6 +1599,14 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.dateCtor = defaultDateCtor.raw
         statePtr.pointee.regexpProto = regexpProto.raw
         statePtr.pointee.regExpShapeId = regExpShapeId
+        statePtr.pointee.regExpResultExpandoShapeId = regExpResultExpandoShapeId
+        statePtr.pointee.regExpEmptyStrOff = regExpFlagsStrings[0]?.asPtr?.raw ?? 0
+        statePtr.pointee.regExpProtoPristineShape = pristineRegExpProtoShape
+        statePtr.pointee.regExpProtoExecSlot = pristineRegExpProtoExecSlot
+        statePtr.pointee.regExpProtoReplaceSlot = pristineRegExpProtoReplaceSlot
+        statePtr.pointee.defaultRegExpExecNativeId = defaultRegExpExecNativeId
+        statePtr.pointee.defaultRegExpReplaceNativeId = defaultRegExpReplaceNativeId
+        statePtr.pointee.regExpProtoMutated = regExpProtoAccessorsMutated ? 1 : 0
         statePtr.pointee.argsCalleeAccessor = argumentsCalleeAccessor.raw
         statePtr.pointee.argsValuesFn = arrayValuesFn.raw
         statePtr.pointee.arrayIterProto = arrayIterProto.raw
@@ -3385,7 +3432,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func allocObjectCellLocked(inlineCap: UInt16, shapeId: UInt32, proto: HeapPtr32?, oldGen: Bool) throws -> HeapPtr32 {
-        let cap = max(inlineCap, 4)
+        let cap: UInt16 = inlineCap == 0 ? 4 : max(inlineCap, 2)
         let bytes = MemoryLayout<ChObjectCell>.stride + Int(cap) * 4
         let rootMark = tempRoots.count
         let actualProto = proto ?? objectProto
@@ -4764,6 +4811,7 @@ public final class JSVM: GCRootVisitor {
         let shapeBefore = plainObjectShape(tempRoot(at: targetIdx))
         if pristineRegExpProtoShape != 0, tempRoot(at: targetIdx).asPtr == regexpProto {
             regExpProtoAccessorsMutated = true
+            statePtr.pointee.regExpProtoMutated = 1
         }
         try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: .object(movedAccPtr), attrs: attrs)
         invalidatePICsAfterAccessorDefine(tempRoot(at: targetIdx), shapeBefore: shapeBefore)
@@ -4898,6 +4946,7 @@ public final class JSVM: GCRootVisitor {
         let shapeBefore = plainObjectShape(tempRoot(at: targetIdx))
         if pristineRegExpProtoShape != 0, tempRoot(at: targetIdx).asPtr == regexpProto {
             regExpProtoAccessorsMutated = true
+            statePtr.pointee.regExpProtoMutated = 1
         }
         try defineOwnProperty(tempRoot(at: targetIdx), atomId: atom, value: movedAcc, attrs: attrs)
         invalidatePICsAfterAccessorDefine(tempRoot(at: targetIdx), shapeBefore: shapeBefore)
@@ -5035,6 +5084,7 @@ public final class JSVM: GCRootVisitor {
         raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = targetShape
         if pristineRegExpProtoShape != 0 && ptr == regexpProto {
             regExpProtoAccessorsMutated = true
+            statePtr.pointee.regExpProtoMutated = 1
         }
         if targetShape == oldShape || (!picPrototypeHolders.isEmpty && picPrototypeHolders.contains(ptr.raw)) {
             invalidatePICs()

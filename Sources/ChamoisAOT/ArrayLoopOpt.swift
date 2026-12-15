@@ -1308,32 +1308,61 @@ enum ArrayLoopOpt {
             out += "        if (_ac_\(sIdx).header.aux != CH_ELEM_PACKED_SV) _allSV = 0;\n"
         }
 
-        // 3. Emit Version A: CH_ELEM_PACKED_DOUBLE (flat double* storage).
-        out += "        if (_allDouble) {\n"
-        for sIdx in 0..<spec.arrays.count {
-            out += "            uint32_t _len_\(sIdx); memcpy(&_len_\(sIdx), cage + _ac_\(sIdx).storage + offsetof(ChDoubleArrayCell, len), 4);\n"
-            out += "            if (_len_\(sIdx) > _ac_\(sIdx).header.extra) _len_\(sIdx) = _ac_\(sIdx).header.extra;\n"
-            out += "            uint8_t *_p_\(sIdx) = cage + _ac_\(sIdx).storage + sizeof(ChDoubleArrayCell);\n"
-            if spec.arrays[sIdx].usedForLength {
-                out += "            double _arrLenD_\(sIdx) = (double)_ac_\(sIdx).header.extra;\n"
+        // 3. Emit Version A: CH_ELEM_PACKED_DOUBLE (pure int64_t when bitwise + int64-eligible, else flat double*).
+        let hasBitwise = spec.body.contains { ins in
+            switch ins.op {
+            case UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+                 UInt32(CH_OP_BIT_XOR.rawValue), UInt32(CH_OP_SHL.rawValue),
+                 UInt32(CH_OP_SHR.rawValue), UInt32(CH_OP_USHR.rawValue),
+                 UInt32(CH_OP_BIT_NOT.rawValue):
+                return true
+            default:
+                return false
             }
         }
-        emitVersionBody(spec, consts: consts, mode: .packedDouble, genLabel: genLabel, into: &out)
+        let emitInt64Guards: (String) -> String = { ind in
+            var g = ""
+            for r in spec.liveInNumRegs {
+                g += "\(ind)double _id0_\(r) = ch_u64_to_f64(r\(r));\n"
+                g += "\(ind)if (__builtin_expect(!(_id0_\(r) >= -4503599627370496.0 && _id0_\(r) <= 4503599627370495.0 && r\(r) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
+                g += "\(ind)int64_t _iv0_\(r) = (int64_t)_id0_\(r);\n"
+                g += "\(ind)if (__builtin_expect((double)_iv0_\(r) != _id0_\(r), 0)) goto \(genLabel);\n"
+            }
+            for hIdx in 0..<spec.hoistedScalars.count {
+                g += "\(ind)if (__builtin_expect(!(_hsD_\(hIdx) >= -4503599627370496.0 && _hsD_\(hIdx) <= 4503599627370495.0 && _hsRaw_\(hIdx) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
+                g += "\(ind)int64_t _hsI_\(hIdx) = (int64_t)_hsD_\(hIdx);\n"
+                g += "\(ind)if (__builtin_expect((double)_hsI_\(hIdx) != _hsD_\(hIdx), 0)) goto \(genLabel);\n"
+            }
+            return g
+        }
+
+        out += "        if (_allDouble) {\n"
+        if spec.canUseInt64SV && hasBitwise {
+            out += emitInt64Guards("            ")
+            for sIdx in 0..<spec.arrays.count {
+                out += "            uint32_t _len_\(sIdx); memcpy(&_len_\(sIdx), cage + _ac_\(sIdx).storage + offsetof(ChDoubleArrayCell, len), 4);\n"
+                out += "            if (_len_\(sIdx) > _ac_\(sIdx).header.extra) _len_\(sIdx) = _ac_\(sIdx).header.extra;\n"
+                out += "            uint8_t *_p_\(sIdx) = cage + _ac_\(sIdx).storage + sizeof(ChDoubleArrayCell);\n"
+                if spec.arrays[sIdx].usedForLength {
+                    out += "            int64_t _arrLenI_\(sIdx) = (int64_t)_ac_\(sIdx).header.extra;\n"
+                }
+            }
+            emitVersionBody(spec, consts: consts, mode: .packedDoubleInt64, genLabel: genLabel, into: &out)
+        } else {
+            for sIdx in 0..<spec.arrays.count {
+                out += "            uint32_t _len_\(sIdx); memcpy(&_len_\(sIdx), cage + _ac_\(sIdx).storage + offsetof(ChDoubleArrayCell, len), 4);\n"
+                out += "            if (_len_\(sIdx) > _ac_\(sIdx).header.extra) _len_\(sIdx) = _ac_\(sIdx).header.extra;\n"
+                out += "            uint8_t *_p_\(sIdx) = cage + _ac_\(sIdx).storage + sizeof(ChDoubleArrayCell);\n"
+                if spec.arrays[sIdx].usedForLength {
+                    out += "            double _arrLenD_\(sIdx) = (double)_ac_\(sIdx).header.extra;\n"
+                }
+            }
+            emitVersionBody(spec, consts: consts, mode: .packedDouble, genLabel: genLabel, into: &out)
+        }
         out += "        } else if (_allSV) {\n"
         // 4. Emit Version B: CH_ELEM_PACKED_SV (int64_t when eligible, else double).
         if spec.canUseInt64SV {
-            // Guard all live-in scalars and hoisted scalars are exact integers in [-2^52, 2^52) and not -0.0.
-            for r in spec.liveInNumRegs {
-                out += "            double _id0_\(r) = ch_u64_to_f64(r\(r));\n"
-                out += "            if (__builtin_expect(!(_id0_\(r) >= -4503599627370496.0 && _id0_\(r) <= 4503599627370495.0 && r\(r) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
-                out += "            int64_t _iv0_\(r) = (int64_t)_id0_\(r);\n"
-                out += "            if (__builtin_expect((double)_iv0_\(r) != _id0_\(r), 0)) goto \(genLabel);\n"
-            }
-            for hIdx in 0..<spec.hoistedScalars.count {
-                out += "            if (__builtin_expect(!(_hsD_\(hIdx) >= -4503599627370496.0 && _hsD_\(hIdx) <= 4503599627370495.0 && _hsRaw_\(hIdx) != UINT64_C(0x8000000000000000)), 0)) goto \(genLabel);\n"
-                out += "            int64_t _hsI_\(hIdx) = (int64_t)_hsD_\(hIdx);\n"
-                out += "            if (__builtin_expect((double)_hsI_\(hIdx) != _hsD_\(hIdx), 0)) goto \(genLabel);\n"
-            }
+            out += emitInt64Guards("            ")
             for sIdx in 0..<spec.arrays.count {
                 out += "            uint32_t _len_\(sIdx); memcpy(&_len_\(sIdx), cage + _ac_\(sIdx).storage + offsetof(ChSmallValueArrayCell, len), 4);\n"
                 out += "            if (_len_\(sIdx) > _ac_\(sIdx).header.extra) _len_\(sIdx) = _ac_\(sIdx).header.extra;\n"
@@ -1354,6 +1383,29 @@ enum ArrayLoopOpt {
             }
             emitVersionBody(spec, consts: consts, mode: .packedSVDouble, genLabel: genLabel, into: &out)
         }
+        if spec.canUseInt64SV && hasBitwise && spec.arrays.count >= 2 {
+            // 5. Emit Version C: Mixed PACKED_DOUBLE + PACKED_SV arrays in exact int64_t mode
+            // (handles e.g. BigInteger am3 where one limb array promoted to PACKED_DOUBLE while the other stayed PACKED_SV).
+            out += "        } else {\n"
+            out += emitInt64Guards("            ")
+            for sIdx in 0..<spec.arrays.count {
+                out += "            int _isD_\(sIdx) = (_ac_\(sIdx).header.aux == CH_ELEM_PACKED_DOUBLE);\n"
+                out += "            if (__builtin_expect(!_isD_\(sIdx) && _ac_\(sIdx).header.aux != CH_ELEM_PACKED_SV, 0)) goto \(genLabel);\n"
+                out += "            uint32_t _len_\(sIdx); uint8_t *_p_\(sIdx);\n"
+                out += "            if (_isD_\(sIdx)) {\n"
+                out += "                memcpy(&_len_\(sIdx), cage + _ac_\(sIdx).storage + offsetof(ChDoubleArrayCell, len), 4);\n"
+                out += "                _p_\(sIdx) = cage + _ac_\(sIdx).storage + sizeof(ChDoubleArrayCell);\n"
+                out += "            } else {\n"
+                out += "                memcpy(&_len_\(sIdx), cage + _ac_\(sIdx).storage + offsetof(ChSmallValueArrayCell, len), 4);\n"
+                out += "                _p_\(sIdx) = cage + _ac_\(sIdx).storage + sizeof(ChSmallValueArrayCell);\n"
+                out += "            }\n"
+                out += "            if (_len_\(sIdx) > _ac_\(sIdx).header.extra) _len_\(sIdx) = _ac_\(sIdx).header.extra;\n"
+                if spec.arrays[sIdx].usedForLength {
+                    out += "            int64_t _arrLenI_\(sIdx) = (int64_t)_ac_\(sIdx).header.extra;\n"
+                }
+            }
+            emitVersionBody(spec, consts: consts, mode: .mixedInt64, genLabel: genLabel, into: &out)
+        }
         out += "        }\n"
         out += "    }\n"
         out += "\(genLabel):\n"
@@ -1361,19 +1413,23 @@ enum ArrayLoopOpt {
 
     private enum EmitMode {
         case packedDouble
+        case packedDoubleInt64
         case packedSVDouble
         case packedSVInt64
+        case mixedInt64
 
         var tag: String {
             switch self {
             case .packedDouble: return "d"
+            case .packedDoubleInt64: return "di"
             case .packedSVDouble: return "sd"
             case .packedSVInt64: return "si"
+            case .mixedInt64: return "mi"
             }
         }
 
-        var isInt64: Bool { self == .packedSVInt64 }
-        var isSV: Bool { self != .packedDouble }
+        var isInt64: Bool { self == .packedSVInt64 || self == .packedDoubleInt64 || self == .mixedInt64 }
+        var isSV: Bool { self == .packedSVDouble || self == .packedSVInt64 }
     }
 
     private static func emitLoadSource(
@@ -1525,10 +1581,14 @@ enum ArrayLoopOpt {
                 switch mode {
                 case .packedDouble:
                     out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.c), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); double _v; memcpy(&_v, _p_\(sIdx) + (size_t)_idx * 8u, 8u); _d\(ins.a) = _v; }\n"
+                case .packedDoubleInt64:
+                    out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); uint64_t _vb; memcpy(&_vb, &_v, 8u); if (__builtin_expect(!(_v >= -4503599627370496.0 && _v <= 4503599627370495.0 && _vb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int64_t _vi = (int64_t)_v; if (__builtin_expect((double)_vi != _v, 0)) goto \(bl); _i\(ins.a) = _vi; }\n"
                 case .packedSVDouble:
                     out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.c), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)_idx * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) == CH_STAG_SMI, 1)) { _d\(ins.a) = (double)((int32_t)_sv >> 3); } else if ((_sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE) { double _v; memcpy(&_v, cage + (_sv & ~CH_STAG_MASK) + offsetof(ChBoxedDoubleCell, value), 8u); _d\(ins.a) = _v; } else goto \(bl); }\n"
                 case .packedSVInt64:
                     out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) goto \(bl); _i\(ins.a) = (int64_t)((int32_t)_sv >> 3); }\n"
+                case .mixedInt64:
+                    out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.c) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); if (_isD_\(sIdx)) { double _v; memcpy(&_v, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 8u, 8u); uint64_t _vb; memcpy(&_vb, &_v, 8u); if (__builtin_expect(!(_v >= -4503599627370496.0 && _v <= 4503599627370495.0 && _vb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int64_t _vi = (int64_t)_v; if (__builtin_expect((double)_vi != _v, 0)) goto \(bl); _i\(ins.a) = _vi; } else { uint32_t _sv; memcpy(&_sv, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.c) * 4u, 4u); if (__builtin_expect((_sv & CH_STAG_MASK) != CH_STAG_SMI, 0)) goto \(bl); _i\(ins.a) = (int64_t)((int32_t)_sv >> 3); } }\n"
                 }
 
             case UInt32(CH_OP_SET_ELEM.rawValue):
@@ -1538,6 +1598,8 @@ enum ArrayLoopOpt {
                 switch mode {
                 case .packedDouble:
                     out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.b), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); double _wv = _d\(ins.c); memcpy(_p_\(sIdx) + (size_t)_idx * 8u, &_wv, 8u); }\n"
+                case .packedDoubleInt64:
+                    out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); }\n"
                 case .packedSVDouble:
                     out += "\(ind){ uint32_t _idx; if (__builtin_expect(!ch_aot_array_index(_d\(ins.b), &_idx) || _idx >= _len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)_idx * 4u, 4u); double _wv = _d\(ins.c); uint64_t _wb; memcpy(&_wb, &_wv, 8u); if (__builtin_expect(_cur == CH_SV_EMPTY || !(_wv >= -268435456.0 && _wv <= 268435455.0 && _wb != UINT64_C(0x8000000000000000)), 0)) goto \(bl); int32_t _wi = (int32_t)_wv; if (__builtin_expect((double)_wi != _wv, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)_wi << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)_idx * 4u, &_nsv, 4u); }\n"
                 case .packedSVInt64:
@@ -1545,6 +1607,12 @@ enum ArrayLoopOpt {
                         out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
                     } else {
                         out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY || (uint64_t)(_i\(ins.c) + INT64_C(268435456)) >= UINT64_C(536870912), 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); }\n"
+                    }
+                case .mixedInt64:
+                    if spec.noSmiCheckSetElemPcs.contains(ins.pc) {
+                        out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); if (_isD_\(sIdx)) { double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); } else { uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY, 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); } }\n"
+                    } else {
+                        out += "\(ind){ if (__builtin_expect((uint64_t)_i\(ins.b) >= (uint64_t)_len_\(sIdx), 0)) goto \(bl); if (_isD_\(sIdx)) { double _wv = (double)_i\(ins.c); memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 8u, &_wv, 8u); } else { uint32_t _cur; memcpy(&_cur, _p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, 4u); if (__builtin_expect(_cur == CH_SV_EMPTY || (uint64_t)(_i\(ins.c) + INT64_C(268435456)) >= UINT64_C(536870912), 0)) goto \(bl); uint32_t _nsv = ((uint32_t)(int32_t)_i\(ins.c) << 3) | CH_STAG_SMI; memcpy(_p_\(sIdx) + (size_t)(uint64_t)_i\(ins.b) * 4u, &_nsv, 4u); } }\n"
                     }
                 }
 

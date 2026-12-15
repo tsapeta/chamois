@@ -2,7 +2,7 @@
 
 Zero-JIT, embeddable JavaScript & TypeScript engine built for Swift 6 (macOS, iOS, Linux, Windows), sandboxed execution, and tiny standalone native binaries.
 
-- **#1 JIT-less VM on V8-v7 & 9/10 wins on Meta's Hermes Showcase:** 15,843 in C11 AOT and 8,417 in the pure bytecode interpreter on Apple M5 Pro, with zero JIT entitlements.
+- **#1 JIT-less VM on V8-v7 & 9/10 wins on Meta's Hermes Showcase:** 15,739 in C11 AOT and 8,221 in the pure bytecode interpreter on Apple M5 Pro, with zero JIT entitlements.
 - **Microsecond VM fork & rollback (Swift API):** Checkpoint, fork (`73,708 ns`, ~13,500 isolated sandboxes/sec), and roll back (`28,417 ns`) a warmed ~1 MiB VM with deterministic fuel and memory caps.
 - **Direct TypeScript + type-guided C11 AOT:** Run `.ts` files directly, compile hot functions to native C11 with `--aot` (`.dylib`/`.so`/`.dll`), or emit App Store-ready static `.a` archives with `chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`.
 - **Standalone native executables:** Bundle JS/TS scripts or multi-file ES module graphs into self-contained executables (`chamois build app.ts -o myapp [--aot --pgo app.cpuprofile --aot-size]`) on macOS (Mach-O, ~5.5 MiB), Linux (ELF), and Windows (PE).

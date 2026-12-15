@@ -21,6 +21,7 @@ let runtimeSwiftSettings: [SwiftSetting] = enableFastBuild
 let cAbiSettings: [CSetting] = [
     .define("_CRT_SECURE_NO_WARNINGS", .when(platforms: [.windows])),
     .define("NOMINMAX", .when(platforms: [.windows])),
+    .define("CH_ENABLE_JIT", to: "1", .when(platforms: [.macOS, .linux])),
 ] + (enableFastBuild ? [
     // @ref LLP 0001#ieee-754-determinism -- DispatchABI.h already sets `#pragma STDC FP_CONTRACT OFF`; CHAMOIS_FAST_BUILD adds -O3 + explicit flags
     .unsafeFlags(["-O3", "-ffp-contract=off", "-fno-fast-math"]),

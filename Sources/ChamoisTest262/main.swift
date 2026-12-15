@@ -1369,6 +1369,7 @@ func runSingleTest(
     relPath: String,
     compiledHarness: [String: BytecodeModule],
     useAOT: Bool,
+    useJIT: Bool,
     fuelLimit: Int64
 ) -> TestOutcome {
     guard let src = try? String(contentsOfFile: path, encoding: .utf8) else {
@@ -1410,6 +1411,10 @@ func runSingleTest(
     }
 
     let vm = JSVM(nurseryBytes: 4 * 1024 * 1024, oldSemiSpaceBytes: 32 * 1024 * 1024)
+    if useJIT {
+        vm.jitThreshold = 1
+        vm.jitEnabled = true
+    }
     vm.setFuelBudget(fuelLimit)
     let asyncState = AsyncTestState()
     let moduleLoader = Test262ModuleLoader()
@@ -1584,6 +1589,7 @@ var filterSubstr: String? = nil
 var showTopFailures = 15
 var showSampleFails = 0
 var useAOT = false
+var useJIT = false
 var fuelLimit: Int64 = 80_000_000
 
 let args = CommandLine.arguments
@@ -1602,6 +1608,8 @@ while argIdx < args.count {
         argIdx += 1; if argIdx < args.count { showSampleFails = Int(args[argIdx]) ?? 10 }
     case "--aot":
         useAOT = true
+    case "--jit":
+        useJIT = true
     case "--fuel":
         argIdx += 1; if argIdx < args.count { fuelLimit = Int64(args[argIdx]) ?? 5_000_000 }
     default:
@@ -1635,6 +1643,7 @@ if let hFiles = try? fm.contentsOfDirectory(atPath: harnessDir) {
 let testBase = (test262Root as NSString).appendingPathComponent("test")
 let finalHarness = compiledHarness
 let finalUseAOT = useAOT
+let finalUseJIT = useJIT
 let finalFuel = fuelLimit
 
 var grandTotal = 0
@@ -1679,6 +1688,7 @@ for suite in suites {
             relPath: snapshotFiles[i].rel,
             compiledHarness: finalHarness,
             useAOT: finalUseAOT,
+            useJIT: finalUseJIT,
             fuelLimit: finalFuel
         )
     }

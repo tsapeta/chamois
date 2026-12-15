@@ -254,9 +254,15 @@ func runIbex3Suite() throws {
         return samples[samples.count / 2]
     }
 
+    let useJIT = CommandLine.arguments.contains("--jit")
     print("Exact ibex3 Benchmark Suite on Chamois (\(useMedian ? "median of 5 samples matching bench/run.mjs" : "best of 5 runs"), all timings in ns)")
-    print("| Workload         |      Chamois Interp |     Chamois C11 AOT | Speedup |")
-    print("| :--------------- | ------------------: | ------------------: | ------: |")
+    if useJIT {
+        print("| Workload         |      Chamois Interp |         Chamois JIT |     Chamois C11 AOT | JIT/Int | AOT/Int |")
+        print("| :--------------- | ------------------: | ------------------: | ------------------: | ------: | ------: |")
+    } else {
+        print("| Workload         |      Chamois Interp |     Chamois C11 AOT | Speedup |")
+        print("| :--------------- | ------------------: | ------------------: | ------: |")
+    }
 
     let filter: String? = {
         if let idx = CommandLine.arguments.firstIndex(of: "--filter"), idx + 1 < CommandLine.arguments.count {
@@ -284,6 +290,24 @@ func runIbex3Suite() throws {
         ivm.unpinRoot(ifnRoot)
         precondition(ires.asNumber == w.expected, "Interp mismatch on \(w.id): got \(ires.asNumber ?? -1), expected \(w.expected)")
 
+        // Runtime JIT (when --jit is passed)
+        var jns: UInt64 = 0
+        if useJIT {
+            let jvm = JSVM(nurseryBytes: 4 * 1024 * 1024, oldSemiSpaceBytes: 32 * 1024 * 1024)
+            jvm.jitEnabled = true
+            let jloaded = try jvm.loadModule(bc)
+            try jvm.run(jloaded)
+            let jfnRoot = jvm.pinRoot(jvm.getGlobal("benchMain"))
+            var jres = JSValue.undefined
+            jns = try measureMatch(w.id, {
+                jres = try jvm.call(jvm.getRoot(jfnRoot))
+            }, postSample: {
+                if w.id == "j7-u8-16m" { try jvm.collectMajorGC() }
+            })
+            jvm.unpinRoot(jfnRoot)
+            precondition(jres.asNumber == w.expected, "JIT mismatch on \(w.id): got \(jres.asNumber ?? -1), expected \(w.expected)")
+        }
+
         // C11 AOT
         let avm = JSVM(nurseryBytes: 4 * 1024 * 1024, oldSemiSpaceBytes: 32 * 1024 * 1024)
         let aloaded = try avm.loadModule(bc)
@@ -302,7 +326,12 @@ func runIbex3Suite() throws {
         precondition(ares.asNumber == w.expected, "AOT mismatch on \(w.id): got \(ares.asNumber ?? -1), expected \(w.expected)")
 
         let sp = Double(ins) / Double(max(ans, 1))
-        print("| \(padRight(w.id, 16)) | \(padLeft(fmt(ins), 19)) | \(padLeft(fmt(ans), 19)) | \(String(format: "%6.2fx", sp)) |")
+        if useJIT {
+            let jsp = Double(ins) / Double(max(jns, 1))
+            print("| \(padRight(w.id, 16)) | \(padLeft(fmt(ins), 19)) | \(padLeft(fmt(jns), 19)) | \(padLeft(fmt(ans), 19)) | \(String(format: "%6.2fx", jsp)) | \(String(format: "%6.2fx", sp)) |")
+        } else {
+            print("| \(padRight(w.id, 16)) | \(padLeft(fmt(ins), 19)) | \(padLeft(fmt(ans), 19)) | \(String(format: "%6.2fx", sp)) |")
+        }
         if CommandLine.arguments.contains("--profile") {
             print("  profile \(w.id): interp GC=\(ivm.heap.minorGCs)/\(ivm.heap.majorGCs), aot GC=\(avm.heap.minorGCs)/\(avm.heap.majorGCs)")
         }

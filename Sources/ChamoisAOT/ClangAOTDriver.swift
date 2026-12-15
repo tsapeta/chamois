@@ -255,6 +255,13 @@ public enum ClangAOTDriver {
             "-fno-fast-math",
             "-shared",
         ]
+        #if os(macOS) && arch(arm64)
+        // Prevent Apple Clang's arm64 MachineOutliner from pulling hot instruction sequences
+        // out-of-line across large multi-megabyte AOT dylibs in -O3 speed mode.
+        if effectiveOpt == "-O3" {
+            args.append("-mno-outline")
+        }
+        #endif
         #if !os(Windows)
         args.append("-fPIC")
         #endif
@@ -529,6 +536,18 @@ public enum ClangAOTDriver {
             "-fno-fast-math",
             "-DCH_AOT_STATIC_OBJECT=1",
         ])
+        if effectiveOpt == "-O3" {
+            switch target {
+            case .macOSArm64, .iOSArm64, .iOSSimulatorArm64:
+                args.append("-mno-outline")
+            case .host:
+                #if os(macOS) && arch(arm64)
+                args.append("-mno-outline")
+                #endif
+            case .macOSX86_64:
+                break
+            }
+        }
         #if !os(Windows)
         args.append("-fvisibility=hidden")
         #endif

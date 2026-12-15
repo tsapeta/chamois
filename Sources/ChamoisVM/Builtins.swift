@@ -2237,7 +2237,7 @@ extension JSVM {
             for r in argRoots { result += try vm.toJSString(vm.tempRoot(at: r)) }
             return try vm.allocString(result)
         }, name: "concat", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(strProtoVal, name: "replace", value: try registerNativeFunction({ vm, thisVal, args in
+        let strReplaceFnVal = try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.replace called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
             let a0 = args.count > 0 ? vm.pushTempRoot(args[0]) : -1
@@ -2387,7 +2387,9 @@ extension JSVM {
             let afterPos = pos + searchUnits.count
             if afterPos < sUnits.count { out.append(contentsOf: sUnits[afterPos..<sUnits.count]) }
             return try vm.allocStringFromUTF16Slice(out, start: 0, end: out.count)
-        }, name: "replace", length: 2), attrs: .builtinMethod)
+        }, name: "replace", length: 2)
+        try defineBuiltin(strProtoVal, name: "replace", value: strReplaceFnVal, attrs: .builtinMethod)
+        setNativeFastKind(strReplaceFnVal, CH_NATIVE_FAST_STR_REPLACE)
 
         // 8. Number & Number.prototype
         func toNumberForNumberCtor(_ vm: JSVM, _ val: JSValue) throws -> Double {
