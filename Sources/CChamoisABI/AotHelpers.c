@@ -185,6 +185,53 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
                 }
             }
         }
+    } else if (ch_is_object(ctor) && vm->hasFuelLimit == 0 && vm->gcStress == 0 &&
+               vm->arrayProto != 0 && vm->arrayCtorNativeId != UINT32_MAX && argc <= 1u) {
+        uint32_t cOff = ch_as_ptr(ctor);
+        if (cOff != 0) {
+            uint8_t *cage = vm->cageBase;
+            ChCellHeader hdr;
+            memcpy(&hdr, cage + cOff, sizeof(hdr));
+            if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) == 0 &&
+                hdr.extra == vm->arrayCtorNativeId) {
+                uint32_t initLen = 0u, cap = 4u;
+                int ok = 1;
+                if (argc == 1u) {
+                    if (ch_is_number(args[0])) {
+                        double d = ch_u64_to_f64(args[0]);
+                        if (d >= 0.0 && d <= 1024.0 && (double)(uint32_t)d == d) {
+                            initLen = (uint32_t)d;
+                            cap = initLen > 4u ? initLen : 4u;
+                        } else {
+                            ok = 0;
+                        }
+                    } else {
+                        ok = 0;
+                    }
+                }
+                if (ok) {
+                    uint32_t arrSize = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~7u);
+                    uint32_t storSize = (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)cap * 4u + 7u) & ~7u);
+                    uint32_t totalSize = arrSize + storSize;
+                    uint32_t arrOff = vm->nurseryPtr;
+                    if (arrOff + totalSize <= vm->nurseryEnd && arrOff + totalSize >= arrOff) {
+                        uint32_t storOff = arrOff + arrSize;
+                        vm->nurseryPtr = arrOff + totalSize;
+                        ChArrayCell ac = { { CH_CELL_ARRAY, 0, CH_ELEM_PACKED_SV, initLen }, storOff, vm->arrayProto };
+                        memcpy(cage + arrOff, &ac, sizeof(ac));
+                        ChSmallValueArrayCell sc = { { CH_CELL_SV_ARRAY, 0, 0, cap }, initLen, 0 };
+                        memcpy(cage + storOff, &sc, sizeof(sc));
+                        const uint32_t empty = CH_SV_EMPTY;
+                        uint8_t *slotBase = cage + storOff + sizeof(ChSmallValueArrayCell);
+                        for (uint32_t i = 0; i < cap; i++) {
+                            memcpy(slotBase + (size_t)i * 4u, &empty, 4);
+                        }
+                        *outRet = CH_PTAG_OBJECT | (uint64_t)arrOff;
+                        return CH_DISPATCH_OK;
+                    }
+                }
+            }
+        }
     }
     return ch_slow_construct(vm, ctor, args, argc, outRet);
 }

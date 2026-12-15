@@ -1802,7 +1802,11 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_construct_slow(CH_TC_PARAMS) {
     uint8_t argc = C_OF(w);
     ch_sync_before_slow(vm, fp, ip);
     uint64_t out = CH_ETAG_UNDEFINED;
-    CH_TC_HANDLE_STATUS(vm->ops.construct(vm, regs[calleeReg], &regs[calleeReg + 1], argc, &out));
+    if (vm->aotHelpers != NULL && vm->aotHelpers->constructGeneric != NULL) {
+        CH_TC_HANDLE_STATUS(vm->aotHelpers->constructGeneric(vm, fp, fm->numRegs, regs[calleeReg], &regs[calleeReg + 1], argc, &out));
+    } else {
+        CH_TC_HANDLE_STATUS(vm->ops.construct(vm, regs[calleeReg], &regs[calleeReg + 1], argc, &out));
+    }
     cage = vm->cageBase;
     fm = &vm->funcs[fp->fnId];
     regs[dst] = out;

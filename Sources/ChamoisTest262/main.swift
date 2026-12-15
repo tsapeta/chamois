@@ -1415,7 +1415,9 @@ func runSingleTest(
         vm.jitThreshold = 1
         vm.jitEnabled = true
     }
-    vm.setFuelBudget(fuelLimit)
+    if fuelLimit > 0 {
+        vm.setFuelBudget(fuelLimit)
+    }
     let asyncState = AsyncTestState()
     let moduleLoader = Test262ModuleLoader()
     let agentCoordinator = Test262AgentCoordinator(fuelLimit: fuelLimit)

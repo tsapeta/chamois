@@ -16386,4 +16386,367 @@ struct ChamoisTests {
             """))
         #expect(edgeRes == "42|42|1,2,-1|5|5")
     }
+
+    @Test("Runtime JIT Wave 5: leaf/ctor/factory inlining, hot/cold PICs, BB cache, virt arguments, BCE, and GC rollback")
+    func testRuntimeJITWave5OptimizationsBailoutsAndGC() throws {
+        let script = #"""
+            const out = [];
+
+            // 1. 4-way polymorphic method dispatch + 5th shape fallback + nested leaf + mustThrow guard
+            function A(v) { this.x = v; }
+            A.prototype.val = function() { return this.x + 1; };
+            function B(v) { this.b = 0; this.x = v; }
+            B.prototype.val = function() { return this.x + 2; };
+            function C(v) { this.c1 = 0; this.c2 = 0; this.x = v; }
+            C.prototype.val = function() { return this.x + 3; };
+            function D(v) { this.d1 = 0; this.d2 = 0; this.d3 = 0; this.x = v; }
+            D.prototype.val = function() { return this.x + 4; };
+            function E(v) { this.e1 = 0; this.e2 = 0; this.e3 = 0; this.e4 = 0; this.x = v; }
+            E.prototype.val = function() { return this.x + 5; };
+
+            function callPoly(o) { return o.val(); }
+            const objs4 = [new A(10), new B(10), new C(10), new D(10)];
+            let pSum = 0;
+            for (let i = 0; i < 16; i++) pSum += callPoly(objs4[i & 3]);
+            // 5th shape triggers megamorphic fallback; then mutate prototype method
+            pSum += callPoly(new E(10));
+            A.prototype.val = function() { return this.x + 100; };
+            pSum += callPoly(objs4[0]);
+            // Object.setPrototypeOf invalidation
+            const sub = new B(10);
+            Object.setPrototypeOf(sub, C.prototype);
+            pSum += callPoly(sub);
+            out.push("poly=" + pSum);
+
+            // 2. Multi-branch terminal SET_PROP (in-place owned double + frozen bailout) + CH_PIC_FN_OWN_INLINE overflow
+            function Box(x, y) { this.x = x; this.y = y; }
+            Box.prototype.bump = function(flag, v) {
+                if (flag) { this.x = v; return 1; }
+                this.y = v; return 2;
+            };
+            const bx = new Box(1.5, 2.5);
+            let bRes = 0;
+            for (let i = 0; i < 10; i++) bRes += bx.bump((i & 1) === 0, i + 0.25);
+            const frz = Object.freeze(new Box(3, 4));
+            bx.bump(true, 9.5);
+            frz.bump(true, 99);
+            function FnHost() {}
+            FnHost.p1 = 1; FnHost.p2 = 2; FnHost.p3 = 3; FnHost.p4 = 4;
+            FnHost.p5 = function(k) { return k * 3; };
+            FnHost.p6 = 60;
+            function readFnHost(h, k) { return h.p5(k) + h.p6 + (h.prototype ? 1 : 0); }
+            let fhSum = 0;
+            for (let i = 0; i < 8; i++) fhSum += readFnHost(FnHost, i);
+            out.push("box=" + bRes + "," + bx.x + "," + bx.y + "," + frz.x + "," + fhSum);
+
+            // 3. Inline Array.prototype.push / pop + SET_ELEM append + prototype setter guard
+            function pushPopTest(a, v) {
+                a.push(v);
+                return a.pop();
+            }
+            const dArr = [1.5, 2.5];
+            const svArr = ["a", { v: 1 }];
+            let ppSum = 0;
+            for (let i = 0; i < 10; i++) {
+                ppSum += pushPopTest(dArr, i + 0.5);
+                const s = pushPopTest(svArr, "k" + i);
+                ppSum += s.length;
+            }
+            const emptyArr = [];
+            const emptyPop = pushPopTest(emptyArr, 7);
+            const realEmptyPop = (function(a) { return a.pop(); })([]);
+            const holeArr = [1, , ];
+            const holePop = (function(a) { return a.pop(); })(holeArr);
+            function appendElem(a, n) {
+                for (let i = 0; i < n; i++) a[a.length] = i * 2;
+                return a.length;
+            }
+            const appA = [];
+            for (let i = 0; i < 6; i++) appendElem(appA, 4);
+            // Redefine Array.prototype[0] setter temporarily to verify safeArrayProtoShape bailout
+            let setterHits = 0;
+            Object.defineProperty(Array.prototype, "0", {
+                configurable: true,
+                set(v) { setterHits += v; },
+                get() { return 0; }
+            });
+            const setterArr = [];
+            appendElem(setterArr, 1);
+            delete Array.prototype[0];
+            out.push("arr=" + ppSum + "," + emptyPop + "," + realEmptyPop + "," + holePop + "," + appA.length + "," + setterHits);
+
+            // 4. Global CH_OP_CALL leaf inlining + self-recursive bl + global reassignment invalidation
+            function leafAdd(a, b) { return a + b; }
+            function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
+            function callGlob(x) { return leafAdd(x, 5); }
+            let gSum = 0;
+            for (let i = 0; i < 8; i++) gSum += callGlob(i);
+            const oldLeafAdd = leafAdd;
+            leafAdd = function(a, b) { return a * b; };
+            gSum += callGlob(4);
+            leafAdd = oldLeafAdd;
+            let fSum = 0;
+            for (let i = 0; i < 6; i++) fSum += fib(8);
+            out.push("call=" + gSum + "," + fSum);
+
+            // 5. Inline INSTANCEOF + INSTANCEOF+JMP fusion (subclasses, primitives, Symbol.hasInstance, non-callable)
+            function Base() {}
+            function Derived() {}
+            Derived.prototype = Object.create(Base.prototype);
+            function checkInst(x, ctor) {
+                if (x instanceof ctor) return 1;
+                return 0;
+            }
+            const dInst = new Derived();
+            let instSum = 0;
+            for (let i = 0; i < 10; i++) {
+                instSum += checkInst(dInst, Base) * 10 + checkInst(dInst, Derived) + checkInst(42, Base) + checkInst(null, Base);
+            }
+            const customHas = { [Symbol.hasInstance](x) { return x === 99; } };
+            instSum += checkInst(99, customHas) * 100 + checkInst(1, customHas);
+            let badInstErr = false;
+            try { checkInst({}, 123); } catch (e) { badInstErr = (e instanceof TypeError); }
+            out.push("inst=" + instSum + "," + badInstErr);
+
+            // 6. Virtual read-only arguments + var a = arguments + strict params + fn.apply(this, arguments)
+            function sumVirtArgs() {
+                let s = arguments.length * 100;
+                for (let i = 0; i < arguments.length; i++) s += arguments[i];
+                if (arguments[99] !== undefined) s += 9999;
+                return s;
+            }
+            function copyArgsAlias() {
+                var a = arguments;
+                return a.length + a[0] + a[1];
+            }
+            function strictArgs(x, y) {
+                "use strict";
+                return arguments.length + arguments[0] + arguments[1] + x + y;
+            }
+            let vaSum = 0;
+            for (let i = 0; i < 10; i++) {
+                vaSum += sumVirtArgs(1, 2, i) + copyArgsAlias(i, 3) + strictArgs(i, 2);
+            }
+            out.push("args=" + vaSum);
+
+            // 7. Watermark-rollback constructor inlining (direct, nested, Class.create wrapper, factory, mustThrow, custom return, apply monkey-patch)
+            function Pair(car, cdr) { this.car = car; this.cdr = cdr; }
+            function cons(a, b) { return new Pair(a, b); }
+            function Bag() { this.items = []; this.tag = 7; }
+            function OuterCtor(v) { this.inner = new Pair(v, v + 1); this.k = 2; }
+            function makeClass() {
+                return function() { this.initialize.apply(this, arguments); };
+            }
+            const Vec = makeClass();
+            Vec.prototype = {
+                x: 0, y: 0, z: 0,
+                initialize: function(x, y, z) {
+                    this.x = x ? x : 0;
+                    this.y = y ? y : 0;
+                    this.z = z ? z : 0;
+                },
+                magnitude: function() { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z); },
+                normalize: function() {
+                    const m = this.magnitude();
+                    return new Vec(this.x / m, this.y / m, this.z / m);
+                },
+                subtract: function(v, w) {
+                    if (!w || !v) throw "missing " + v + "," + w;
+                    return new Vec(v.x - w.x, v.y - w.y, v.z - w.z);
+                }
+            };
+            const Col = makeClass();
+            Col.prototype = {
+                red: 0, green: 0, blue: 0,
+                initialize: function(r, g, b) { this.red = r; this.green = g; this.blue = b; },
+                add: function(c1, c2) {
+                    const r = new Col(0, 0, 0);
+                    r.red = c1.red + c2.red;
+                    r.green = c1.green + c2.green;
+                    r.blue = c1.blue + c2.blue;
+                    return r;
+                }
+            };
+            let customReturnFlag = false;
+            const sentinelObj = { custom: 777 };
+            function MaybeCustom(x) {
+                this.x = x;
+                if (customReturnFlag) return sentinelObj;
+            }
+            function buildAll(i) {
+                const p = cons(i, i + 1);
+                const bg = new Bag();
+                const oc = new OuterCtor(i);
+                const v1 = new Vec(3, 4, 0);
+                const vn = v1.normalize();
+                const vs = Vec.prototype.subtract(v1, vn);
+                const c = Col.prototype.add(new Col(0.25, 0.5, 0.75), new Col(0.5, 0.25, 0.25));
+                const mc = new MaybeCustom(i);
+                return p.car + p.cdr + bg.items.length + bg.tag + oc.inner.cdr + vs.x + c.red + c.green + c.blue + (mc.custom || mc.x);
+            }
+            let ctorSum = 0;
+            for (let i = 0; i < 12; i++) ctorSum += buildAll(i);
+            customReturnFlag = true;
+            ctorSum += buildAll(5);
+            customReturnFlag = false;
+            let throwCaught = "";
+            try { Vec.prototype.subtract(null, new Vec(1, 2, 3)); } catch (e) { throwCaught = String(e); }
+            // Monkey-patch Function.prototype.apply to verify wrapper guard invalidation
+            const origApply = Function.prototype.apply;
+            let applyIntercepts = 0;
+            Function.prototype.apply = function(t, a) { applyIntercepts++; return origApply.call(this, t, a); };
+            const vPatched = new Vec(5, 6, 7);
+            Function.prototype.apply = origApply;
+            out.push("ctor=" + Math.round(ctorSum * 100) + "," + throwCaught + "," + applyIntercepts + "," + vPatched.x);
+
+            // 8. Inline 2-arg Math.min / Math.max (-0.0, NaN, non-number) + charCodeAt (ASCII + non-ASCII + OOB)
+            function mathAndChar(a, b, s, idx) {
+                return [
+                    1 / Math.min(a, b),
+                    1 / Math.max(a, b),
+                    s.charCodeAt(idx)
+                ].join(":");
+            }
+            let mcLast = "";
+            for (let i = 0; i < 8; i++) mcLast = mathAndChar(i, 3, "ABCDE", i % 5);
+            const negZeroCheck = mathAndChar(-0, 0, "hi", 1);
+            const nanCheck = mathAndChar(NaN, 5, "\u00e9\u2603", 1);
+            const oobCharCheck = mathAndChar(2, "10", "xy", 5);
+            out.push("mc=" + mcLast + "|" + negZeroCheck + "|" + nanCheck + "|" + oobCharCheck);
+
+            // 9. Peephole 1B (== null, != null, === undefined, === true/false, loose == false coercion)
+            function cmpNullBool(x) {
+                let r = 0;
+                if (x == null) r += 1;
+                if (x != null) r += 2;
+                if (x === null) r += 4;
+                if (x === undefined) r += 8;
+                if (x === true) r += 16;
+                if (x === false) r += 32;
+                if (x == false) r += 64;
+                return r;
+            }
+            const cmpVals = [null, undefined, true, false, 0, "", 1, {}];
+            let cmpRes = [];
+            for (let k = 0; k < 4; k++) {
+                cmpRes = [];
+                for (let i = 0; i < cmpVals.length; i++) cmpRes.push(cmpNullBool(cmpVals[i]));
+            }
+            out.push("cmp=" + cmpRes.join(","));
+
+            // 10. Intra-BB object/shape/this caching under getter shape mutation, valueOf side effect, aliased SET_PROP, sloppy primitive this
+            function bbGetterTest(o) {
+                return o.a + o.b + o.a;
+            }
+            const plainBB = { a: 1, b: 2 };
+            let bbSum = 0;
+            for (let i = 0; i < 8; i++) bbSum += bbGetterTest(plainBB);
+            const mutObj = { a: 10, c: 0 };
+            Object.defineProperty(mutObj, "b", {
+                get() { this.d = 99; this.a = 20; return 5; }
+            });
+            bbSum += bbGetterTest(mutObj);
+            function bbValueOfTest(o, k) {
+                return o.a + (k + 0) + o.a;
+            }
+            for (let i = 0; i < 8; i++) bbSum += bbValueOfTest(plainBB, i);
+            const sneaky = { a: 3 };
+            const mutKey = { valueOf() { sneaky.z = 1; sneaky.a = 30; return 1; } };
+            bbSum += bbValueOfTest(sneaky, mutKey);
+            function bbAliasSet(x, y) {
+                const v1 = x.a;
+                y.extra = 5;
+                return v1 + x.a + x.extra;
+            }
+            const al1 = { a: 7 }, al2 = { a: 8, extra: 1 };
+            for (let i = 0; i < 8; i++) bbSum += bbAliasSet({ a: 2, extra: 3 }, { a: 2 });
+            bbSum += bbAliasSet(al1, al1);
+            function sloppyThisTest() { return typeof this + ":" + (this === globalThis); }
+            let stRes = "";
+            for (let i = 0; i < 8; i++) stRes = sloppyThisTest.call(plainBB);
+            stRes += "|" + sloppyThisTest.call(null) + "|" + sloppyThisTest.call(42);
+            out.push("bb=" + bbSum + "|" + stRes);
+
+            // 11. Tier A 26-reg integer loop + Dual-Domain Tier B + BCE bailout
+            function tierA26(arr) {
+                let a0=0,a1=1,a2=2,a3=3,a4=4,a5=5,a6=6,a7=7,a8=8,a9=9;
+                let b0=10,b1=11,b2=12,b3=13,b4=14,b5=15;
+                const n = arr.length;
+                for (let i = 0; i < n; i++) {
+                    const v = arr[i] | 0;
+                    a0 = (a0 + v) | 0; a1 = (a1 ^ a0) | 0; a2 = (a2 + a1) | 0; a3 = (a3 ^ a2) | 0;
+                    a4 = (a4 + a3) | 0; a5 = (a5 ^ a4) | 0; a6 = (a6 + a5) | 0; a7 = (a7 ^ a6) | 0;
+                    a8 = (a8 + a7) | 0; a9 = (a9 ^ a8) | 0; b0 = (b0 + a9) | 0; b1 = (b1 ^ b0) | 0;
+                    b2 = (b2 + b1) | 0; b3 = (b3 ^ b2) | 0; b4 = (b4 + b3) | 0; b5 = (b5 ^ b4) | 0;
+                }
+                return (a0 + a5 + a9 + b0 + b5) | 0;
+            }
+            function tierBWithBail(arr, n) {
+                let s = 0.5;
+                for (let i = 0; i < n; i++) s += arr[i] * 1.25 + (i & 3);
+                return s;
+            }
+            const tArr = [1, 2, 3, 4, 5, 6, 7, 8];
+            let lpSum = 0;
+            for (let i = 0; i < 8; i++) lpSum += tierA26(tArr) + tierBWithBail(tArr, tArr.length);
+            // Mid-loop BCE/hole bailout
+            const holey = [1, 2, , 4];
+            const holeSum = tierBWithBail(holey, 4);
+            out.push("loop=" + lpSum + "," + isNaN(holeSum));
+
+            out.join(" || ");
+            """#
+
+        let interpVm = JSVM()
+        let expected = interpVm.readString(try interpVm.evaluate(script)) ?? ""
+        #expect(!expected.isEmpty)
+        #expect(expected.contains("inst=210,true"))
+        #expect(expected.contains("missing null,[object Object],1,5"))
+
+        // 1. Standard JIT parity (threshold = 2)
+        let jitVm = JSVM()
+        jitVm.jitEnabled = true
+        jitVm.jitThreshold = 2
+        let jitActual = jitVm.readString(try jitVm.evaluate(script)) ?? ""
+        #expect(jitActual == expected)
+
+        // 2. Small nursery (16 KiB) forces frequent nursery OOM rollbacks inside inlined constructors & factories
+        let smallNurseryVm = JSVM(nurseryBytes: 16_384, oldSemiSpaceBytes: 2_097_152)
+        smallNurseryVm.jitEnabled = true
+        smallNurseryVm.jitThreshold = 2
+        let smallActual = smallNurseryVm.readString(try smallNurseryVm.evaluate(script)) ?? ""
+        #expect(smallActual == expected)
+        #expect(smallNurseryVm.heap.minorGCs > 0)
+
+        // 3. gcStress = true (minor GC on EVERY allocation)
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.jitEnabled = true
+        stressVm.jitThreshold = 2
+        stressVm.heap.gcStress = true
+        let stressActual = stressVm.readString(try stressVm.evaluate(script)) ?? ""
+        #expect(stressActual == expected)
+        #expect(stressVm.heap.minorGCs > 50)
+
+        // 4. Major GC + Minor GC mid-flight verifying hot/cold baked PICs, BB cache, and WB guards
+        try jitVm.collectMajorGC()
+        let afterMajor = try jitVm.evaluate("buildAll(3) + callPoly(objs4[1]) + bbGetterTest(plainBB);").asNumber
+        let refAfterMajor = try interpVm.evaluate("buildAll(3) + callPoly(objs4[1]) + bbGetterTest(plainBB);").asNumber
+        #expect(afterMajor == refAfterMajor)
+        try jitVm.collectMinorGC()
+        let afterMinor = try jitVm.evaluate("buildAll(4) + callGlob(6) + sumVirtArgs(1, 2, 3);").asNumber
+        let refAfterMinor = try interpVm.evaluate("buildAll(4) + callGlob(6) + sumVirtArgs(1, 2, 3);").asNumber
+        #expect(afterMinor == refAfterMinor)
+
+        // 5. Fuel limit inside inlined leaf/constructor calls
+        jitVm.setFuelBudget(50)
+        var fuelThrown = false
+        do {
+            _ = try jitVm.evaluate("for (let i = 0; i < 1000; i++) buildAll(i);")
+        } catch VMError.outOfFuel {
+            fuelThrown = true
+        }
+        #expect(fuelThrown)
+        jitVm.setFuelBudget(nil)
+        #expect(try jitVm.evaluate("buildAll(1);").asNumber == (try interpVm.evaluate("buildAll(1);").asNumber))
+    }
 }
