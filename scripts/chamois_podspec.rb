@@ -2,7 +2,7 @@
 # CocoaPods app (for example a React Native app); `Package.swift` stays the main build.
 # Each Swift module is its own pod, because the sources import each other by module name.
 module ChamoisPodspec
-  VERSION = '0.3.0'
+  VERSION = '0.4.0'
 
   def self.common(s, name, summary)
     s.name = name

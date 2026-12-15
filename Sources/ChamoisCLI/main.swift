@@ -2,7 +2,7 @@ import CChamoisABI
 import Chamois
 import Foundation
 
-let chamoisVersion = "0.3.0"
+let chamoisVersion = "0.4.0"
 
 private let usageText = """
 Chamois \(chamoisVersion) - Zero-JIT Swift-native JavaScript & TypeScript engine
