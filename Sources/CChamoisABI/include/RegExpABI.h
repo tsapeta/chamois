@@ -35,6 +35,9 @@ int32_t ch_re_capture_count(const ChRegex *re);
 /* Non-zero if this compiled regex can execute directly on BMP WTF-8 byte buffers. */
 int32_t ch_re_is_utf8_safe(const ChRegex *re);
 
+/* Non-zero if this compiled regex can execute directly on UTF-16 code unit buffers. */
+int32_t ch_re_is_utf16_safe(const ChRegex *re);
+
 /* Execute on ASCII byte buffer input[0..input_len) starting at start_pos.
  * sticky: if non-zero, only matches beginning at start_pos.
  * out_caps: int32_t array of length out_caps_len (pairs [start, end], -1 if unset).

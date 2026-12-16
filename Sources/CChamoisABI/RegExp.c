@@ -21,7 +21,8 @@
 
 #define CH_RE_INF UINT32_MAX
 #define CH_RE_MAX_LOOPS 16
-#define CH_RE_MAX_LOOKAHEAD_DEPTH 8
+#define CH_RE_MAX_LOOKAHEAD_DEPTH 16
+#define CH_RE_MAX_ALL_CAPTURES 1024
 #define CH_RE_DFA_MAX_NFA 128
 #define CH_RE_DFA_MAX_STATES 255
 #define CH_RE_DFA_DEAD 0xFFu
@@ -211,19 +212,20 @@ static inline int mask_single_byte(const uint64_t m[2]) {
 typedef enum {
     NODE_EMPTY = 0,
     NODE_FAIL,
-    NODE_CHAR,      /* data.ch, flags icase */
-    NODE_DOT,       /* dotAll via flags */
-    NODE_CLASS,     /* data.class_idx */
-    NODE_BOL,       /* ^ */
-    NODE_EOL,       /* $ */
+    NODE_CHAR,      /* val = code unit (0..0xFFFF), flags = effective modifiers */
+    NODE_DOT,       /* flags = effective modifiers (dotAll) */
+    NODE_CLASS,     /* val = class_idx */
+    NODE_BOL,       /* flags = effective modifiers (multiline) */
+    NODE_EOL,       /* flags = effective modifiers (multiline) */
     NODE_WB,        /* \b */
     NODE_NWB,       /* \B */
-    NODE_BACKREF,   /* data.cap_idx (1..31) */
+    NODE_BACKREF,   /* val = cap_idx (or bitmask when greedy==1), flags = effective modifiers */
     NODE_SEQ,       /* child = first, next links siblings */
     NODE_ALT,       /* child = first branch, next links branches */
-    NODE_CAPTURE,   /* data.cap_idx (1..31), child = inner */
+    NODE_CAPTURE,   /* val = cap_idx (1..1023), child = inner */
     NODE_QUANT,     /* child = inner, min, max, greedy */
-    NODE_LOOKAHEAD, /* child = inner, positive = 1/0 */
+    NODE_LOOKAHEAD, /* child = inner, val = positive (1/0) */
+    NODE_LOOKBEHIND,/* child = inner, val = positive (1/0) */
 } ReNodeKind;
 
 typedef struct {
@@ -232,11 +234,12 @@ typedef struct {
     int32_t next;
     uint32_t min_rep;
     uint32_t max_rep;
-    int32_t val;      /* char byte / class_idx / cap_idx / positive */
+    int32_t val;      /* char code unit / class_idx / cap_idx or mask / positive */
     int32_t cap_lo;   /* lowest capture group index inside subtree (0 if none) */
     int32_t cap_hi;   /* highest capture group index inside subtree (0 if none) */
-    uint8_t greedy;
+    uint8_t greedy;   /* also marks bitmask backref on NODE_BACKREF */
     uint8_t can_empty;
+    uint8_t flags;    /* effective CH_RE_FLAG_{ICASE,MULTILINE,DOTALL} at parse time */
 } ReNode;
 
 typedef struct {
@@ -253,6 +256,9 @@ typedef struct {
     int32_t cur_capture;
     int failed;
     int has_non_ascii_fail;
+    int has_non_ascii_char;
+    int has_modifiers;
+    int has_lookbehind;
     int has_named_captures;
     uint32_t cap_name_off[CH_RE_MAX_CAPTURES];
     uint32_t cap_name_len[CH_RE_MAX_CAPTURES];
@@ -268,7 +274,7 @@ typedef struct {
 
 static int32_t parser_alloc_node(ReParser *p, ReNodeKind kind) {
     if (p->failed) return -1;
-    if (p->node_count >= 4096) {
+    if (p->node_count >= 8192) {
         p->failed = 1;
         return -1;
     }
@@ -287,6 +293,7 @@ static int32_t parser_alloc_node(ReParser *p, ReNodeKind kind) {
     p->nodes[id].kind = kind;
     p->nodes[id].child = -1;
     p->nodes[id].next = -1;
+    p->nodes[id].flags = p->flags;
     return id;
 }
 
@@ -395,7 +402,11 @@ static int parser_prescan(ReParser *p) {
                 if (q == '<') {
                     if (i + 3 >= p->len) return 0;
                     uint8_t q2 = p->pat[i + 3];
-                    if (q2 == '=' || q2 == '!') return 0; /* lookbehind -> ICU */
+                    if (q2 == '=' || q2 == '!') {
+                        /* Lookbehind (?<= or (?<! */
+                        i += 4;
+                        continue;
+                    }
                     /* Named capturing group (?<name>...) with simple ASCII identifier name */
                     size_t name_start = i + 3;
                     size_t j = name_start;
@@ -415,11 +426,35 @@ static int parser_prescan(ReParser *p) {
                     i = j + 1;
                     continue;
                 }
-                /* ES2025 modifiers (?ims-ims: -> ICU */
+                if (q == 'i' || q == 'm' || q == 's' || q == '-') {
+                    /* ES2025 modifier group (?ims-ims:...) */
+                    size_t j = i + 2;
+                    uint8_t seen_en = 0, seen_dis = 0;
+                    int seen_dash = 0;
+                    while (j < p->len && p->pat[j] != ':') {
+                        uint8_t mc = p->pat[j++];
+                        if (mc == '-') {
+                            if (seen_dash) return 0;
+                            seen_dash = 1;
+                            continue;
+                        }
+                        uint8_t bit = 0;
+                        if (mc == 'i') bit = CH_RE_FLAG_ICASE;
+                        else if (mc == 'm') bit = CH_RE_FLAG_MULTILINE;
+                        else if (mc == 's') bit = CH_RE_FLAG_DOTALL;
+                        else return 0;
+                        if ((seen_en | seen_dis) & bit) return 0;
+                        if (seen_dash) seen_dis |= bit;
+                        else seen_en |= bit;
+                    }
+                    if (j >= p->len || p->pat[j] != ':' || (seen_en | seen_dis) == 0) return 0;
+                    i = j + 1;
+                    continue;
+                }
                 return 0;
             }
             caps++;
-            if (caps >= CH_RE_MAX_CAPTURES) return 0;
+            if (caps >= CH_RE_MAX_ALL_CAPTURES) return 0;
             i++;
             continue;
         }
@@ -642,7 +677,7 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
     case '[':
         return parser_parse_class(p);
     case '(': {
-        if (depth > 32) { p->failed = 1; return -1; }
+        if (depth > 512) { p->failed = 1; return -1; }
         if (p->pos < p->len && p->pat[p->pos] == '?') {
             p->pos++;
             if (p->pos >= p->len) { p->failed = 1; return -1; }
@@ -665,11 +700,59 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
                 *quantifiable = 0;
                 return la;
             } else if (q == '<') {
+                if (p->pos < p->len && (p->pat[p->pos] == '=' || p->pat[p->pos] == '!')) {
+                    uint8_t lbq = p->pat[p->pos++];
+                    p->has_lookbehind = 1;
+                    int32_t inner = parser_parse_alt(p, depth + 1);
+                    if (p->failed || p->pos >= p->len || p->pat[p->pos] != ')') { p->failed = 1; return -1; }
+                    p->pos++;
+                    int32_t lb = parser_alloc_node(p, NODE_LOOKBEHIND);
+                    if (lb >= 0) {
+                        p->nodes[lb].child = inner;
+                        p->nodes[lb].val = (lbq == '=') ? 1 : 0;
+                    }
+                    *quantifiable = 0;
+                    return lb;
+                }
                 /* Named capturing group (?<name>...) validated during prescan */
                 while (p->pos < p->len && p->pat[p->pos] != '>') p->pos++;
                 if (p->pos >= p->len || p->pat[p->pos] != '>') { p->failed = 1; return -1; }
                 p->pos++; /* consume '>' */
                 /* Fall through to normal capture creation */
+            } else if (q == 'i' || q == 'm' || q == 's' || q == '-') {
+                /* ES2025 modifier group (?ims-ims:...) */
+                uint8_t en = 0, dis = 0;
+                int seen_dash = 0;
+                p->pos--; /* re-read q */
+                while (p->pos < p->len && p->pat[p->pos] != ':') {
+                    uint8_t mc = p->pat[p->pos++];
+                    if (mc == '-') {
+                        if (seen_dash) { p->failed = 1; return -1; }
+                        seen_dash = 1;
+                        continue;
+                    }
+                    uint8_t bit = 0;
+                    if (mc == 'i') bit = CH_RE_FLAG_ICASE;
+                    else if (mc == 'm') bit = CH_RE_FLAG_MULTILINE;
+                    else if (mc == 's') bit = CH_RE_FLAG_DOTALL;
+                    else { p->failed = 1; return -1; }
+                    if ((en | dis) & bit) { p->failed = 1; return -1; }
+                    if (seen_dash) dis |= bit;
+                    else en |= bit;
+                }
+                if (p->pos >= p->len || p->pat[p->pos] != ':' || (en | dis) == 0) {
+                    p->failed = 1;
+                    return -1;
+                }
+                p->pos++; /* consume ':' */
+                uint8_t saved_flags = p->flags;
+                p->flags = (uint8_t)((saved_flags | en) & ~dis);
+                p->has_modifiers = 1;
+                int32_t inner = parser_parse_alt(p, depth + 1);
+                p->flags = saved_flags;
+                if (p->failed || p->pos >= p->len || p->pat[p->pos] != ')') { p->failed = 1; return -1; }
+                p->pos++;
+                return inner;
             } else {
                 p->failed = 1;
                 return -1;
@@ -717,7 +800,10 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
             }
             if ((int32_t)num <= p->total_captures && num >= 1) {
                 int32_t n = parser_alloc_node(p, NODE_BACKREF);
-                if (n >= 0) p->nodes[n].val = (int32_t)(1u << num);
+                if (n >= 0) {
+                    p->nodes[n].val = (int32_t)num;
+                    p->nodes[n].greedy = 0; /* single capture index */
+                }
                 return n;
             }
             /* Annex B legacy octal / decimal escape -> decline to ICU */
@@ -733,7 +819,7 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
                 size_t name_len = p->pos - name_start;
                 p->pos++; /* consume '>' */
                 uint32_t mask = 0;
-                for (int32_t g = 1; g <= p->total_captures; g++) {
+                for (int32_t g = 1; g <= p->total_captures && g < CH_RE_MAX_CAPTURES; g++) {
                     if (p->cap_name_len[g] == (uint32_t)name_len &&
                         memcmp(p->pat + p->cap_name_off[g], p->pat + name_start, name_len) == 0) {
                         mask |= (1u << (uint32_t)g);
@@ -741,7 +827,10 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
                 }
                 if (mask == 0) { p->failed = 1; return -1; }
                 int32_t n = parser_alloc_node(p, NODE_BACKREF);
-                if (n >= 0) p->nodes[n].val = (int32_t)mask;
+                if (n >= 0) {
+                    p->nodes[n].val = (int32_t)mask;
+                    p->nodes[n].greedy = 1; /* bitmask of named capture groups */
+                }
                 return n;
             }
             if (is_unicode || p->has_named_captures) { p->failed = 1; return -1; }
@@ -767,8 +856,11 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
                     int32_t v = (h0 << 4) | h1;
                     if (v >= 128) {
                         if (is_unicode) { p->failed = 1; return -1; }
-                        p->has_non_ascii_fail = 1;
-                        return parser_alloc_node(p, NODE_FAIL);
+                        if (p->flags & CH_RE_FLAG_ICASE) {
+                            p->has_non_ascii_fail = 1;
+                            return parser_alloc_node(p, NODE_FAIL);
+                        }
+                        p->has_non_ascii_char = 1;
                     }
                     int32_t n = parser_alloc_node(p, NODE_CHAR);
                     if (n >= 0) p->nodes[n].val = v;
@@ -788,8 +880,12 @@ static int32_t parser_parse_atom(ReParser *p, int depth, int *quantifiable) {
                     int32_t v = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
                     if (v >= 128) {
                         if (is_unicode) { p->failed = 1; return -1; }
-                        p->has_non_ascii_fail = 1;
-                        return parser_alloc_node(p, NODE_FAIL);
+                        int is_surrogate = (v >= 0xD800 && v <= 0xDFFF);
+                        if ((p->flags & CH_RE_FLAG_ICASE) && !is_surrogate) {
+                            p->has_non_ascii_fail = 1;
+                            return parser_alloc_node(p, NODE_FAIL);
+                        }
+                        p->has_non_ascii_char = 1;
                     }
                     int32_t n = parser_alloc_node(p, NODE_CHAR);
                     if (n >= 0) p->nodes[n].val = v;
@@ -917,6 +1013,7 @@ static void ast_analyze(ReParser *p, int32_t id) {
         if (p->nodes[n->child].cap_hi > n->cap_hi) n->cap_hi = p->nodes[n->child].cap_hi;
         return;
     case NODE_LOOKAHEAD:
+    case NODE_LOOKBEHIND:
         ast_analyze(p, n->child);
         n->can_empty = 1;
         n->cap_lo = p->nodes[n->child].cap_lo;
@@ -962,8 +1059,6 @@ static void ast_analyze(ReParser *p, int32_t id) {
  * must continue to next sibling in a sequence). */
 static int ast_first_mask(const ReParser *p, int32_t id, uint64_t out[2]) {
     const ReNode *n = &p->nodes[id];
-    int icase = (p->flags & CH_RE_FLAG_ICASE) != 0;
-    int dotall = (p->flags & CH_RE_FLAG_DOTALL) != 0;
     switch (n->kind) {
     case NODE_EMPTY:
     case NODE_BOL:
@@ -977,10 +1072,10 @@ static int ast_first_mask(const ReParser *p, int32_t id, uint64_t out[2]) {
         mask_set_all(out);
         return 1;
     case NODE_CHAR:
-        mask_add_char(out, (uint32_t)n->val, icase);
+        mask_add_char(out, (uint32_t)n->val, (n->flags & CH_RE_FLAG_ICASE) != 0);
         return 0;
     case NODE_DOT:
-        mask_add_dot(out, dotall);
+        mask_add_dot(out, (n->flags & CH_RE_FLAG_DOTALL) != 0);
         return 0;
     case NODE_CLASS:
         mask_or(out, p->masks[n->val].m);
@@ -988,7 +1083,8 @@ static int ast_first_mask(const ReParser *p, int32_t id, uint64_t out[2]) {
     case NODE_CAPTURE:
         return ast_first_mask(p, n->child, out);
     case NODE_LOOKAHEAD:
-        /* Lookahead consumes nothing; conservative pass-through */
+    case NODE_LOOKBEHIND:
+        /* Lookaround consumes nothing; conservative pass-through */
         return 1;
     case NODE_QUANT:
         (void)ast_first_mask(p, n->child, out);
@@ -1070,6 +1166,7 @@ static void ast_extract_req_lit(
     if (cur < 0) return;
 
     if (p->nodes[cur].kind == NODE_CHAR) {
+        if (p->nodes[cur].val >= 128) return;
         out_lit[0] = (uint8_t)p->nodes[cur].val;
         *out_len = 1;
         *out_is_prefix = 1;
@@ -1090,11 +1187,12 @@ static void ast_extract_req_lit(
         int32_t u = c;
         while (u >= 0 && p->nodes[u].kind == NODE_CAPTURE) u = p->nodes[u].child;
         ReNodeKind k = p->nodes[u].kind;
-        if (k == NODE_CHAR) {
+        if (k == NODE_CHAR && p->nodes[u].val < 128) {
             if (run_len == 0) run_is_prefix = !seen_consuming;
             if (run_len < 32) run[run_len++] = (uint8_t)p->nodes[u].val;
             seen_consuming = 1;
-        } else if (k == NODE_EMPTY || k == NODE_BOL || k == NODE_WB || k == NODE_NWB) {
+        } else if (k == NODE_EMPTY || k == NODE_BOL || k == NODE_WB || k == NODE_NWB ||
+                   k == NODE_LOOKAHEAD || k == NODE_LOOKBEHIND) {
             /* Zero-width boundary: terminates current contiguous literal run */
             if (run_len > best_len || (run_len == best_len && run_is_prefix && !best_prefix)) {
                 memcpy(best, run, run_len);
@@ -1233,9 +1331,11 @@ static int32_t dfa_lower(DfaBuilder *b, const ReParser *p, int32_t id, int32_t n
     case NODE_NWB:
     case NODE_BACKREF:
     case NODE_LOOKAHEAD:
+    case NODE_LOOKBEHIND:
         b->ok = 0;
         return -1;
     case NODE_CHAR: {
+        if (n->val >= 128) { b->ok = 0; return -1; }
         int32_t nid = dfa_add_node(b, NFA_MASK, next_id, -1);
         if (nid >= 0) mask_add_char(b->nodes[nid].mask, (uint32_t)n->val, icase);
         return nid;
@@ -1553,8 +1653,9 @@ typedef enum {
     OP_SPLIT,           /* a = preferred_pc, b = fallback_pc */
     OP_SAVE,            /* a = slot (0..63) */
     OP_CLEAR_CAPS,      /* a = cap_lo (1..31), b = cap_hi (1..31) */
-    OP_BACKREF,         /* a = cap_idx (1..31), b = icase */
+    OP_BACKREF,         /* a = cap_idx (or bitmask when c==1), b = icase, c = is_mask */
     OP_LOOKAHEAD,       /* a = sub_pc, b = positive (1/0) */
+    OP_LOOKBEHIND,      /* a = sub_pc, b = positive (1/0) */
     /* Fused single-token repeat loops (zero per-char backtrack stack) */
     OP_REP_CLASS_GREEDY, /* a = mask_idx, b = min, c = max */
     OP_REP_CLASS_LAZY,   /* a = mask_idx, b = min, c = max */
@@ -1587,6 +1688,7 @@ typedef enum {
 struct ChRegex {
     uint8_t flags;
     uint8_t utf8_safe;
+    uint8_t utf16_safe;
     uint8_t fast_kind;
     uint8_t fast_bol;      /* requires ^ (non-m) */
     uint8_t fast_eol;      /* requires $ (non-m) */
@@ -1629,7 +1731,7 @@ struct ChRegex {
 };
 
 static int emit_insn(ChRegex *re, ChReOp op, uint32_t a, uint32_t b, uint32_t c) {
-    if (re->code_len >= 8192) return -1;
+    if (re->code_len >= 16384) return -1;
     if (re->code_len >= re->code_cap) {
         uint32_t ncap = re->code_cap ? re->code_cap * 2 : 16;
         ChReInsn *nc = (ChReInsn *)realloc(re->code, (size_t)ncap * sizeof(ChReInsn));
@@ -1663,13 +1765,77 @@ static int32_t emit_lit_bytes(ChRegex *re, const uint8_t *bytes, uint32_t len, i
     return (int32_t)off;
 }
 
-static int compile_node(ChRegex *re, const ReParser *p, int32_t id);
+static int compile_node(ChRegex *re, const ReParser *p, int32_t id, int dir);
 
-static int compile_node(ChRegex *re, const ReParser *p, int32_t id) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int compile_seq_rev(ChRegex *re, const ReParser *p, const ReNode *n) {
+    int32_t stack_items[128];
+    int32_t *items = stack_items;
+    int cnt = 0;
+    int cap = 128;
+    for (int32_t c = n->child; c >= 0; c = p->nodes[c].next) {
+        if (cnt >= cap) {
+            int ncap = cap * 2;
+            int32_t *ni = (items == stack_items)
+                ? (int32_t *)malloc((size_t)ncap * sizeof(int32_t))
+                : (int32_t *)realloc(items, (size_t)ncap * sizeof(int32_t));
+            if (!ni) {
+                if (items != stack_items) free(items);
+                return 0;
+            }
+            if (items == stack_items) memcpy(ni, stack_items, (size_t)cnt * sizeof(int32_t));
+            items = ni;
+            cap = ncap;
+        }
+        items[cnt++] = c;
+    }
+    int ok = 1;
+    for (int i = cnt - 1; i >= 0; i--) {
+        if (!compile_node(re, p, items[i], -1)) { ok = 0; break; }
+    }
+    if (items != stack_items) free(items);
+    return ok;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int compile_alt_node(ChRegex *re, const ReParser *p, const ReNode *n, int dir) {
+    int32_t branches[128];
+    int cnt = 0;
+    for (int32_t c = n->child; c >= 0; c = p->nodes[c].next) {
+        if (cnt >= 128) return 0;
+        branches[cnt++] = c;
+    }
+    if (cnt == 0) return 1;
+    if (cnt == 1) return compile_node(re, p, branches[0], dir);
+
+    uint32_t end_jumps[128];
+    for (int i = 0; i < cnt - 1; i++) {
+        int split_pc = emit_insn(re, OP_SPLIT, 0, 0, 0);
+        if (split_pc < 0) return 0;
+        re->code[split_pc].a = re->code_len;
+        if (!compile_node(re, p, branches[i], dir)) return 0;
+        int jmp_pc = emit_insn(re, OP_JUMP, 0, 0, 0);
+        if (jmp_pc < 0) return 0;
+        end_jumps[i] = (uint32_t)jmp_pc;
+        re->code[split_pc].b = re->code_len;
+    }
+    if (!compile_node(re, p, branches[cnt - 1], dir)) return 0;
+    uint32_t after = re->code_len;
+    for (int i = 0; i < cnt - 1; i++) {
+        re->code[end_jumps[i]].a = after;
+    }
+    return 1;
+}
+
+static int compile_node(ChRegex *re, const ReParser *p, int32_t id, int dir) {
     const ReNode *n = &p->nodes[id];
-    int icase = (p->flags & CH_RE_FLAG_ICASE) != 0;
-    int multiline = (p->flags & CH_RE_FLAG_MULTILINE) != 0;
-    int dotall = (p->flags & CH_RE_FLAG_DOTALL) != 0;
+    int icase = (n->flags & CH_RE_FLAG_ICASE) != 0;
+    int multiline = (n->flags & CH_RE_FLAG_MULTILINE) != 0;
+    int dotall = (n->flags & CH_RE_FLAG_DOTALL) != 0;
 
     switch (n->kind) {
     case NODE_EMPTY:
@@ -1677,9 +1843,9 @@ static int compile_node(ChRegex *re, const ReParser *p, int32_t id) {
     case NODE_FAIL:
         return emit_insn(re, OP_FAIL, 0, 0, 0) >= 0;
     case NODE_CHAR: {
-        uint8_t ch = (uint8_t)n->val;
-        if (icase && ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))) {
-            return emit_insn(re, OP_CHAR_ICASE, ch_re_ascii_lower(ch), 0, 0) >= 0;
+        uint32_t ch = (uint32_t)n->val;
+        if (ch < 128u && icase && ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))) {
+            return emit_insn(re, OP_CHAR_ICASE, ch_re_ascii_lower((uint8_t)ch), 0, 0) >= 0;
         }
         return emit_insn(re, OP_CHAR, ch, 0, 0) >= 0;
     }
@@ -1699,31 +1865,42 @@ static int compile_node(ChRegex *re, const ReParser *p, int32_t id) {
     case NODE_NWB:
         return emit_insn(re, OP_NWB, 0, 0, 0) >= 0;
     case NODE_BACKREF:
-        return emit_insn(re, OP_BACKREF, (uint32_t)n->val, (uint32_t)icase, 0) >= 0;
+        return emit_insn(re, OP_BACKREF, (uint32_t)n->val, (uint32_t)icase, (uint32_t)n->greedy) >= 0;
     case NODE_CAPTURE: {
         uint32_t slot = (uint32_t)n->val * 2u;
-        if (emit_insn(re, OP_SAVE, slot, 0, 0) < 0) return 0;
-        if (!compile_node(re, p, n->child)) return 0;
-        if (emit_insn(re, OP_SAVE, slot + 1u, 0, 0) < 0) return 0;
+        if (dir > 0) {
+            if (emit_insn(re, OP_SAVE, slot, 0, 0) < 0) return 0;
+            if (!compile_node(re, p, n->child, dir)) return 0;
+            if (emit_insn(re, OP_SAVE, slot + 1u, 0, 0) < 0) return 0;
+        } else {
+            if (emit_insn(re, OP_SAVE, slot + 1u, 0, 0) < 0) return 0;
+            if (!compile_node(re, p, n->child, dir)) return 0;
+            if (emit_insn(re, OP_SAVE, slot, 0, 0) < 0) return 0;
+        }
         return 1;
     }
     case NODE_SEQ: {
-        /* Coalesce runs of adjacent NODE_CHAR into OP_LIT / OP_LIT_ICASE */
+        if (dir < 0) {
+            return compile_seq_rev(re, p, n);
+        }
+        /* Coalesce runs of adjacent ASCII NODE_CHAR with identical icase into OP_LIT / OP_LIT_ICASE */
         int32_t c = n->child;
         while (c >= 0) {
-            if (p->nodes[c].kind == NODE_CHAR) {
+            if (p->nodes[c].kind == NODE_CHAR && p->nodes[c].val < 128) {
                 uint8_t buf[64];
                 uint32_t blen = 0;
                 int has_alpha = 0;
+                int run_icase = (p->nodes[c].flags & CH_RE_FLAG_ICASE) != 0;
                 int32_t scan = c;
-                while (scan >= 0 && p->nodes[scan].kind == NODE_CHAR && blen < 64) {
+                while (scan >= 0 && p->nodes[scan].kind == NODE_CHAR && p->nodes[scan].val < 128 &&
+                       ((p->nodes[scan].flags & CH_RE_FLAG_ICASE) != 0) == run_icase && blen < 64) {
                     uint8_t ch = (uint8_t)p->nodes[scan].val;
                     if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) has_alpha = 1;
                     buf[blen++] = ch;
                     scan = p->nodes[scan].next;
                 }
                 if (blen >= 2) {
-                    int use_icase = icase && has_alpha;
+                    int use_icase = run_icase && has_alpha;
                     int32_t off = emit_lit_bytes(re, buf, blen, use_icase);
                     if (off < 0) return 0;
                     if (emit_insn(re, use_icase ? OP_LIT_ICASE : OP_LIT, (uint32_t)off, blen, 0) < 0) return 0;
@@ -1731,54 +1908,39 @@ static int compile_node(ChRegex *re, const ReParser *p, int32_t id) {
                     continue;
                 }
             }
-            if (!compile_node(re, p, c)) return 0;
+            if (!compile_node(re, p, c, dir)) return 0;
             c = p->nodes[c].next;
         }
         return 1;
     }
-    case NODE_ALT: {
-        int32_t branches[128];
-        int cnt = 0;
-        for (int32_t c = n->child; c >= 0; c = p->nodes[c].next) {
-            if (cnt >= 128) return 0;
-            branches[cnt++] = c;
-        }
-        if (cnt == 0) return 1;
-        if (cnt == 1) return compile_node(re, p, branches[0]);
-
-        uint32_t end_jumps[128];
-        for (int i = 0; i < cnt - 1; i++) {
-            int split_pc = emit_insn(re, OP_SPLIT, 0, 0, 0);
-            if (split_pc < 0) return 0;
-            re->code[split_pc].a = re->code_len;
-            if (!compile_node(re, p, branches[i])) return 0;
-            int jmp_pc = emit_insn(re, OP_JUMP, 0, 0, 0);
-            if (jmp_pc < 0) return 0;
-            end_jumps[i] = (uint32_t)jmp_pc;
-            re->code[split_pc].b = re->code_len;
-        }
-        if (!compile_node(re, p, branches[cnt - 1])) return 0;
-        uint32_t after = re->code_len;
-        for (int i = 0; i < cnt - 1; i++) {
-            re->code[end_jumps[i]].a = after;
-        }
-        return 1;
-    }
+    case NODE_ALT:
+        return compile_alt_node(re, p, n, dir);
     case NODE_LOOKAHEAD: {
         int la_pc = emit_insn(re, OP_LOOKAHEAD, 0, (uint32_t)n->val, 0);
         if (la_pc < 0) return 0;
         int skip_pc = emit_insn(re, OP_JUMP, 0, 0, 0);
         if (skip_pc < 0) return 0;
         re->code[la_pc].a = re->code_len;
-        if (!compile_node(re, p, n->child)) return 0;
+        if (!compile_node(re, p, n->child, 1)) return 0;
+        if (emit_insn(re, OP_LOOK_MATCH, 0, 0, 0) < 0) return 0;
+        re->code[skip_pc].a = re->code_len;
+        return 1;
+    }
+    case NODE_LOOKBEHIND: {
+        int lb_pc = emit_insn(re, OP_LOOKBEHIND, 0, (uint32_t)n->val, 0);
+        if (lb_pc < 0) return 0;
+        int skip_pc = emit_insn(re, OP_JUMP, 0, 0, 0);
+        if (skip_pc < 0) return 0;
+        re->code[lb_pc].a = re->code_len;
+        if (!compile_node(re, p, n->child, -1)) return 0;
         if (emit_insn(re, OP_LOOK_MATCH, 0, 0, 0) < 0) return 0;
         re->code[skip_pc].a = re->code_len;
         return 1;
     }
     case NODE_QUANT: {
         const ReNode *ch = &p->nodes[n->child];
-        /* Fused single-byte repeat loops: zero per-char backtrack frames */
-        if (ch->kind == NODE_CLASS) {
+        /* Fused single-byte repeat loops (forward mode only; zero per-char backtrack frames) */
+        if (dir > 0 && ch->kind == NODE_CLASS) {
             if (mask_is_all(p->masks[ch->val].m) && p->masks[ch->val].non_ascii_mode == 1) {
                 return emit_insn(
                     re,
@@ -1796,18 +1958,20 @@ static int compile_node(ChRegex *re, const ReParser *p, int32_t id) {
                 n->max_rep
             ) >= 0;
         }
-        if (ch->kind == NODE_DOT) {
+        if (dir > 0 && ch->kind == NODE_DOT) {
+            int ch_dotall = (ch->flags & CH_RE_FLAG_DOTALL) != 0;
             return emit_insn(
                 re,
                 n->greedy ? OP_REP_DOT_GREEDY : OP_REP_DOT_LAZY,
-                (uint32_t)dotall,
+                (uint32_t)ch_dotall,
                 n->min_rep,
                 n->max_rep
             ) >= 0;
         }
-        if (ch->kind == NODE_CHAR) {
+        if (dir > 0 && ch->kind == NODE_CHAR && ch->val < 128) {
             uint8_t byte = (uint8_t)ch->val;
-            int use_ic = icase && ((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z'));
+            int ch_icase = (ch->flags & CH_RE_FLAG_ICASE) != 0;
+            int use_ic = ch_icase && ((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z'));
             uint32_t enc = (uint32_t)(use_ic ? ch_re_ascii_lower(byte) : byte) | ((uint32_t)use_ic << 8u);
             return emit_insn(
                 re,
@@ -1828,7 +1992,7 @@ static int compile_node(ChRegex *re, const ReParser *p, int32_t id) {
         if (n->cap_lo > 0) {
             if (emit_insn(re, OP_CLEAR_CAPS, (uint32_t)n->cap_lo, (uint32_t)n->cap_hi, 0) < 0) return 0;
         }
-        if (!compile_node(re, p, n->child)) return 0;
+        if (!compile_node(re, p, n->child, dir)) return 0;
         if (emit_insn(re, OP_LOOP_CHECK, lid, head_pc, 0) < 0) return 0;
         uint32_t exit_pc = re->code_len;
         if (exit_pc > 0xFFFFu) return 0;
@@ -1841,6 +2005,7 @@ static int compile_node(ChRegex *re, const ReParser *p, int32_t id) {
 
 /* Classify Tier-0 fast paths (pure literal / icase literal / single class+) */
 static void classify_fast_path(ChRegex *re, const ReParser *p, int32_t root) {
+    if (p->has_modifiers || p->has_non_ascii_char || p->has_lookbehind) return;
     if (ast_never_matches(p, root)) {
         re->fast_kind = CH_RE_FAST_NEVER;
         return;
@@ -1946,48 +2111,51 @@ ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags
     re->first_single_byte = -1;
 
     /* Copy class masks */
-    int utf8_ok = !p.has_non_ascii_fail && ((flags & (CH_RE_FLAG_UNICODE | CH_RE_FLAG_UNICODE_SETS)) == 0);
+    int utf16_ok = !p.has_non_ascii_fail && ((flags & (CH_RE_FLAG_UNICODE | CH_RE_FLAG_UNICODE_SETS)) == 0);
     if (p.mask_count > 0) {
         re->masks = (ReMask *)malloc((size_t)p.mask_count * sizeof(ReMask));
         if (!re->masks) { ch_re_free(re); free(p.nodes); free(p.masks); return NULL; }
         memcpy(re->masks, p.masks, (size_t)p.mask_count * sizeof(ReMask));
         re->mask_count = p.mask_count;
         for (int32_t i = 0; i < p.mask_count; i++) {
-            if (p.masks[i].non_ascii_mode == 4) utf8_ok = 0;
+            if (p.masks[i].non_ascii_mode == 4) utf16_ok = 0;
         }
     }
-    re->utf8_safe = utf8_ok ? 1u : 0u;
+    re->utf16_safe = utf16_ok ? 1u : 0u;
+    re->utf8_safe = (utf16_ok && !p.has_non_ascii_char && !p.has_lookbehind) ? 1u : 0u;
 
     /* Static pre-filters */
-    int starts_bol = ast_starts_with_bol(&p, root);
-    if (starts_bol) {
-        if (flags & CH_RE_FLAG_MULTILINE) re->anchored_line_start = 1;
-        else re->anchored_start = 1;
-    }
-
-    uint64_t fm[2] = {0, 0};
-    int fm_can_empty = ast_first_mask(&p, root, fm);
-    if (!fm_can_empty && !mask_is_all(fm)) {
-        re->has_first_mask = 1;
-        re->first_mask[0] = fm[0];
-        re->first_mask[1] = fm[1];
-        re->first_single_byte = mask_single_byte(fm);
-    }
-
-    uint8_t rlit[32];
-    uint8_t rlen = 0, rpre = 0;
-    ast_extract_req_lit(&p, root, rlit, &rlen, &rpre);
-    if (rlen >= 2) {
-        int ic = (flags & CH_RE_FLAG_ICASE) != 0;
-        int any_alpha = 0;
-        for (uint8_t i = 0; i < rlen; i++) {
-            if ((rlit[i] >= 'A' && rlit[i] <= 'Z') || (rlit[i] >= 'a' && rlit[i] <= 'z')) any_alpha = 1;
+    if (!p.has_modifiers && !p.has_non_ascii_char) {
+        int starts_bol = ast_starts_with_bol(&p, root);
+        if (starts_bol) {
+            if (flags & CH_RE_FLAG_MULTILINE) re->anchored_line_start = 1;
+            else re->anchored_start = 1;
         }
-        re->req_lit_icase = (ic && any_alpha) ? 1u : 0u;
-        re->req_lit_len = rlen;
-        re->req_is_prefix = rpre;
-        for (uint8_t i = 0; i < rlen; i++) {
-            re->req_lit[i] = re->req_lit_icase ? ch_re_ascii_lower(rlit[i]) : rlit[i];
+
+        uint64_t fm[2] = {0, 0};
+        int fm_can_empty = ast_first_mask(&p, root, fm);
+        if (!fm_can_empty && !mask_is_all(fm)) {
+            re->has_first_mask = 1;
+            re->first_mask[0] = fm[0];
+            re->first_mask[1] = fm[1];
+            re->first_single_byte = mask_single_byte(fm);
+        }
+
+        uint8_t rlit[32];
+        uint8_t rlen = 0, rpre = 0;
+        ast_extract_req_lit(&p, root, rlit, &rlen, &rpre);
+        if (rlen >= 2) {
+            int ic = (flags & CH_RE_FLAG_ICASE) != 0;
+            int any_alpha = 0;
+            for (uint8_t i = 0; i < rlen; i++) {
+                if ((rlit[i] >= 'A' && rlit[i] <= 'Z') || (rlit[i] >= 'a' && rlit[i] <= 'z')) any_alpha = 1;
+            }
+            re->req_lit_icase = (ic && any_alpha) ? 1u : 0u;
+            re->req_lit_len = rlen;
+            re->req_is_prefix = rpre;
+            for (uint8_t i = 0; i < rlen; i++) {
+                re->req_lit[i] = re->req_lit_icase ? ch_re_ascii_lower(rlit[i]) : rlit[i];
+            }
         }
     }
 
@@ -1995,13 +2163,13 @@ ChRegex *ch_re_compile(const uint8_t *pattern, size_t pattern_len, uint8_t flags
     classify_fast_path(re, &p, root);
 
     /* Tier 1 DFA (when Tier 0 didn't already specialize it) */
-    if (re->fast_kind == CH_RE_FAST_NONE) {
+    if (re->fast_kind == CH_RE_FAST_NONE && !p.has_modifiers && !p.has_non_ascii_char && !p.has_lookbehind) {
         re->dfa = dfa_build(&p, root);
     }
 
     /* Tier 2 bytecode program */
     if (emit_insn(re, OP_SAVE, 0, 0, 0) < 0 ||
-        !compile_node(re, &p, root) ||
+        !compile_node(re, &p, root, 1) ||
         emit_insn(re, OP_SAVE, 1, 0, 0) < 0 ||
         emit_insn(re, OP_MATCH, 0, 0, 0) < 0) {
         ch_re_free(re);
@@ -2030,6 +2198,10 @@ int32_t ch_re_capture_count(const ChRegex *re) {
 
 int32_t ch_re_is_utf8_safe(const ChRegex *re) {
     return (re && re->utf8_safe) ? 1 : 0;
+}
+
+int32_t ch_re_is_utf16_safe(const ChRegex *re) {
+    return (re && re->utf16_safe) ? 1 : 0;
 }
 
 /* ============================================================================
@@ -2346,7 +2518,8 @@ typedef enum {
 
 typedef struct {
     uint8_t kind;
-    uint8_t idx;
+    uint8_t pad_;
+    uint16_t idx;
     int32_t old_val;
 } ChReUndo;
 
@@ -2364,7 +2537,8 @@ typedef struct {
     uint32_t undo_len;
     uint32_t undo_cap;
 
-    int32_t caps[CH_RE_MAX_CAPTURES * 2];
+    int32_t stack_caps[CH_RE_MAX_CAPTURES * 2];
+    int32_t *caps;
     int32_t loop_cnt[CH_RE_MAX_LOOPS];
     int32_t loop_pos[CH_RE_MAX_LOOPS];
     int32_t steps_left;
@@ -2389,21 +2563,29 @@ static inline void vm_reset_caps(int32_t *caps, int32_t num_caps) {
     if (i < n) caps[i] = -1;
 }
 
-static inline void vm_init(ChReVm *vm, int32_t num_caps, int32_t max_steps) {
+static inline int vm_init(ChReVm *vm, int32_t num_caps, int32_t max_steps) {
     vm->bt = vm->stack_bt;
     vm->bt_len = 0;
     vm->bt_cap = STACK_BT_INIT;
     vm->undo = vm->stack_undo;
     vm->undo_len = 0;
     vm->undo_cap = STACK_UNDO_INIT;
+    if (num_caps <= CH_RE_MAX_CAPTURES) {
+        vm->caps = vm->stack_caps;
+    } else {
+        vm->caps = (int32_t *)malloc((size_t)num_caps * 2u * sizeof(int32_t));
+        if (!vm->caps) return 0;
+    }
     vm_reset_caps(vm->caps, num_caps);
     vm->steps_left = max_steps > 0 ? max_steps : CH_RE_DEFAULT_MAX_STEPS;
     vm->look_depth = 0;
+    return 1;
 }
 
 static inline void vm_destroy(ChReVm *vm) {
     if (vm->bt != vm->stack_bt) free(vm->bt);
     if (vm->undo != vm->stack_undo) free(vm->undo);
+    if (vm->caps && vm->caps != vm->stack_caps) free(vm->caps);
 }
 
 static int vm_push_bt(ChReVm *vm, ChReBt e) {
@@ -2426,7 +2608,7 @@ static int vm_push_bt(ChReVm *vm, ChReBt e) {
     return 1;
 }
 
-static inline int vm_push_undo(ChReVm *vm, uint8_t kind, uint8_t idx, int32_t old_val) {
+static inline int vm_push_undo(ChReVm *vm, uint8_t kind, uint16_t idx, int32_t old_val) {
     if (vm->bt_len == 0 && vm->look_depth == 0) return 1; /* nothing can backtrack past here */
     if (vm->undo_len >= vm->undo_cap) {
         if (vm->undo_cap >= 131072u) return 0;
@@ -2444,6 +2626,7 @@ static inline int vm_push_undo(ChReVm *vm, uint8_t kind, uint8_t idx, int32_t ol
         vm->undo_cap = ncap;
     }
     vm->undo[vm->undo_len].kind = kind;
+    vm->undo[vm->undo_len].pad_ = 0;
     vm->undo[vm->undo_len].idx = idx;
     vm->undo[vm->undo_len].old_val = old_val;
     vm->undo_len++;
@@ -2459,7 +2642,7 @@ static inline void vm_rollback_undo(ChReVm *vm, uint32_t mark) {
     }
 }
 
-/* Execute bytecode starting at `entry_pc` and `start_pos`.
+/* Execute bytecode starting at `entry_pc` and `start_pos` in direction `dir` (+1 forward, -1 backward).
  * Returns 1 = matched, 0 = no match, -1 = bailout. */
 static int32_t vm_run(
     const ChRegex *re,
@@ -2468,7 +2651,8 @@ static int32_t vm_run(
     size_t len,
     uint32_t entry_pc,
     uint32_t start_pos,
-    uint32_t bt_floor
+    uint32_t bt_floor,
+    int dir
 ) {
     const ChReInsn *code = re->code;
     uint32_t pc = entry_pc;
@@ -2486,13 +2670,23 @@ static int32_t vm_run(
             goto backtrack;
 
         case OP_CHAR:
-            if (pos >= ulen || s[pos] != (uint8_t)ins.a) goto backtrack;
-            pos++;
+            if (dir > 0) {
+                if (pos >= ulen || (uint32_t)s[pos] != ins.a) goto backtrack;
+                pos++;
+            } else {
+                if (pos == 0 || (uint32_t)s[pos - 1u] != ins.a) goto backtrack;
+                pos--;
+            }
             break;
 
         case OP_CHAR_ICASE:
-            if (pos >= ulen || ch_re_ascii_lower(s[pos]) != (uint8_t)ins.a) goto backtrack;
-            pos++;
+            if (dir > 0) {
+                if (pos >= ulen || ch_re_ascii_lower(s[pos]) != (uint8_t)ins.a) goto backtrack;
+                pos++;
+            } else {
+                if (pos == 0 || ch_re_ascii_lower(s[pos - 1u]) != (uint8_t)ins.a) goto backtrack;
+                pos--;
+            }
             break;
 
         case OP_LIT:
@@ -2506,18 +2700,33 @@ static int32_t vm_run(
             break;
 
         case OP_DOT:
-            if (pos >= ulen || ch_re_is_line_term(s[pos])) goto backtrack;
-            pos++;
+            if (dir > 0) {
+                if (pos >= ulen || ch_re_is_line_term(s[pos])) goto backtrack;
+                pos++;
+            } else {
+                if (pos == 0 || ch_re_is_line_term(s[pos - 1u])) goto backtrack;
+                pos--;
+            }
             break;
 
         case OP_ANY:
-            if (pos >= ulen) goto backtrack;
-            pos++;
+            if (dir > 0) {
+                if (pos >= ulen) goto backtrack;
+                pos++;
+            } else {
+                if (pos == 0) goto backtrack;
+                pos--;
+            }
             break;
 
         case OP_CLASS:
-            if (pos >= ulen || !mask_test(re->masks[ins.a].m, s[pos])) goto backtrack;
-            pos++;
+            if (dir > 0) {
+                if (pos >= ulen || !mask_test(re->masks[ins.a].m, s[pos])) goto backtrack;
+                pos++;
+            } else {
+                if (pos == 0 || !mask_test(re->masks[ins.a].m, s[pos - 1u])) goto backtrack;
+                pos--;
+            }
             break;
 
         case OP_BOL:
@@ -2562,7 +2771,7 @@ static int32_t vm_run(
         }
 
         case OP_SAVE: {
-            uint8_t slot = (uint8_t)ins.a;
+            uint16_t slot = (uint16_t)ins.a;
             int32_t oldv = vm->caps[slot];
             if (oldv != (int32_t)pos) {
                 if (!vm_push_undo(vm, UNDO_CAP, slot, oldv)) return -1;
@@ -2573,8 +2782,8 @@ static int32_t vm_run(
 
         case OP_CLEAR_CAPS: {
             for (uint32_t g = ins.a; g <= ins.b; g++) {
-                uint8_t s0 = (uint8_t)(g * 2u);
-                uint8_t s1 = (uint8_t)(g * 2u + 1u);
+                uint16_t s0 = (uint16_t)(g * 2u);
+                uint16_t s1 = (uint16_t)(g * 2u + 1u);
                 if (vm->caps[s0] != -1) {
                     if (!vm_push_undo(vm, UNDO_CAP, s0, vm->caps[s0])) return -1;
                     vm->caps[s0] = -1;
@@ -2588,48 +2797,65 @@ static int32_t vm_run(
         }
 
         case OP_BACKREF: {
-            uint32_t mask = ins.a;
             int32_t cs = -1, ce = -1;
-            while (mask) {
-                uint32_t g = (uint32_t)__builtin_ctz(mask);
-                mask &= mask - 1u;
+            if (ins.c == 0) {
+                uint32_t g = ins.a;
                 if (vm->caps[g * 2u] >= 0 && vm->caps[g * 2u + 1u] >= 0) {
                     cs = vm->caps[g * 2u];
                     ce = vm->caps[g * 2u + 1u];
-                    break;
+                }
+            } else {
+                uint32_t mask = ins.a;
+                while (mask) {
+                    uint32_t g = (uint32_t)__builtin_ctz(mask);
+                    mask &= mask - 1u;
+                    if (vm->caps[g * 2u] >= 0 && vm->caps[g * 2u + 1u] >= 0) {
+                        cs = vm->caps[g * 2u];
+                        ce = vm->caps[g * 2u + 1u];
+                        break;
+                    }
                 }
             }
             if (cs < 0 || ce < 0) break; /* ECMA-262: unset capture matches empty */
             uint32_t clen = (uint32_t)(ce - cs);
-            if (pos + clen > ulen) goto backtrack;
+            uint32_t cmp_pos;
+            if (dir > 0) {
+                if (pos + clen > ulen) goto backtrack;
+                cmp_pos = pos;
+            } else {
+                if (pos < clen) goto backtrack;
+                cmp_pos = pos - clen;
+            }
             if (ins.b) {
                 for (uint32_t i = 0; i < clen; i++) {
-                    if (ch_re_ascii_lower(s[pos + i]) != ch_re_ascii_lower(s[(uint32_t)cs + i])) goto backtrack;
+                    if (ch_re_ascii_lower(s[cmp_pos + i]) != ch_re_ascii_lower(s[(uint32_t)cs + i])) goto backtrack;
                 }
             } else {
-                if (clen > 0 && memcmp(s + pos, s + cs, clen) != 0) goto backtrack;
+                if (clen > 0 && memcmp(s + cmp_pos, s + cs, clen) != 0) goto backtrack;
             }
-            pos += clen;
+            pos = (dir > 0) ? (pos + clen) : (pos - clen);
             break;
         }
 
-        case OP_LOOKAHEAD: {
+        case OP_LOOKAHEAD:
+        case OP_LOOKBEHIND: {
             if (vm->look_depth >= CH_RE_MAX_LOOKAHEAD_DEPTH) return -1;
             uint32_t save_bt = vm->bt_len;
             uint32_t save_undo = vm->undo_len;
+            int sub_dir = (ins.op == OP_LOOKBEHIND) ? -1 : 1;
             vm->look_depth++;
-            int32_t r = vm_run(re, vm, s, len, ins.a, pos, save_bt);
+            int32_t r = vm_run(re, vm, s, len, ins.a, pos, save_bt, sub_dir);
             vm->look_depth--;
-            vm->bt_len = save_bt; /* discard lookahead's internal choice points */
+            vm->bt_len = save_bt; /* discard lookaround's internal choice points */
             if (r < 0) return -1;
             if (ins.b) {
-                /* Positive lookahead: keep captures (undo entries stay on trail for outer backtrack!) */
+                /* Positive lookaround: keep captures (undo entries stay on trail for outer backtrack!) */
                 if (!r) {
                     vm_rollback_undo(vm, save_undo);
                     goto backtrack;
                 }
             } else {
-                /* Negative lookahead: always discard inner capture writes */
+                /* Negative lookaround: always discard inner capture writes */
                 vm_rollback_undo(vm, save_undo);
                 if (r) goto backtrack;
             }
@@ -2995,18 +3221,18 @@ int32_t ch_re_exec_ascii(
 
     /* Tier 2 VM search */
     ChReVm vm;
-    vm_init(&vm, re->num_captures, max_steps);
+    if (!vm_init(&vm, re->num_captures, max_steps)) return -1;
     int32_t result = 0;
 
     if (has_dfa_start) {
         vm_reset_caps(vm.caps, re->num_captures);
-        result = vm_run(re, &vm, input, input_len, 0, (uint32_t)dfa_exact_start, 0);
+        result = vm_run(re, &vm, input, input_len, 0, (uint32_t)dfa_exact_start, 0, 1);
     } else if (re->anchored_start) {
         if (start_pos == 0) {
-            result = vm_run(re, &vm, input, input_len, 0, 0, 0);
+            result = vm_run(re, &vm, input, input_len, 0, 0, 0, 1);
         }
     } else if (sticky) {
-        result = vm_run(re, &vm, input, input_len, 0, (uint32_t)start_pos, 0);
+        result = vm_run(re, &vm, input, input_len, 0, (uint32_t)start_pos, 0, 1);
     } else {
         size_t pos = start_pos;
         while (pos <= input_len) {
@@ -3053,7 +3279,7 @@ int32_t ch_re_exec_ascii(
             vm.bt_len = 0;
             vm.undo_len = 0;
             vm_reset_caps(vm.caps, re->num_captures);
-            int32_t r = vm_run(re, &vm, input, input_len, 0, (uint32_t)pos, 0);
+            int32_t r = vm_run(re, &vm, input, input_len, 0, (uint32_t)pos, 0, 1);
             if (r != 0) {
                 result = r;
                 break;
@@ -3233,6 +3459,7 @@ int32_t ch_re_replace_ascii(
     if (start_pos > input_len) return 0;
 
     int has_dollar = (replacement_len > 0 && memchr(replacement, '$', replacement_len) != NULL);
+    if (has_dollar && re->num_captures > CH_RE_MAX_CAPTURES) return -1;
     int32_t caps[CH_RE_MAX_CAPTURES * 2];
     int32_t caps_needed = has_dollar ? (re->num_captures * 2) : 2;
 
@@ -3522,7 +3749,7 @@ static int32_t vm_run_utf8(
         }
 
         case OP_SAVE: {
-            uint8_t slot = (uint8_t)ins.a;
+            uint16_t slot = (uint16_t)ins.a;
             int32_t oldv = vm->caps[slot];
             if (oldv != (int32_t)pos) {
                 if (!vm_push_undo(vm, UNDO_CAP, slot, oldv)) return -1;
@@ -3533,8 +3760,8 @@ static int32_t vm_run_utf8(
 
         case OP_CLEAR_CAPS: {
             for (uint32_t g = ins.a; g <= ins.b; g++) {
-                uint8_t s0 = (uint8_t)(g * 2u);
-                uint8_t s1 = (uint8_t)(g * 2u + 1u);
+                uint16_t s0 = (uint16_t)(g * 2u);
+                uint16_t s1 = (uint16_t)(g * 2u + 1u);
                 if (vm->caps[s0] != -1) {
                     if (!vm_push_undo(vm, UNDO_CAP, s0, vm->caps[s0])) return -1;
                     vm->caps[s0] = -1;
@@ -3548,15 +3775,23 @@ static int32_t vm_run_utf8(
         }
 
         case OP_BACKREF: {
-            uint32_t mask = ins.a;
             int32_t cs = -1, ce = -1;
-            while (mask) {
-                uint32_t g = (uint32_t)__builtin_ctz(mask);
-                mask &= mask - 1u;
+            if (ins.c == 0) {
+                uint32_t g = ins.a;
                 if (vm->caps[g * 2u] >= 0 && vm->caps[g * 2u + 1u] >= 0) {
                     cs = vm->caps[g * 2u];
                     ce = vm->caps[g * 2u + 1u];
-                    break;
+                }
+            } else {
+                uint32_t mask = ins.a;
+                while (mask) {
+                    uint32_t g = (uint32_t)__builtin_ctz(mask);
+                    mask &= mask - 1u;
+                    if (vm->caps[g * 2u] >= 0 && vm->caps[g * 2u + 1u] >= 0) {
+                        cs = vm->caps[g * 2u];
+                        ce = vm->caps[g * 2u + 1u];
+                        break;
+                    }
                 }
             }
             if (cs < 0 || ce < 0) break;
@@ -3592,6 +3827,9 @@ static int32_t vm_run_utf8(
             }
             break;
         }
+
+        case OP_LOOKBEHIND:
+            return -1;
 
         case OP_REP_CLASS_GREEDY: {
             const ReMask *rm = &re->masks[ins.a];
@@ -3959,7 +4197,7 @@ static int32_t ch_re_exec_utf8(
     }
 
     ChReVm vm;
-    vm_init(&vm, re->num_captures, max_steps);
+    if (!vm_init(&vm, re->num_captures, max_steps)) return -1;
     int32_t result = 0;
 
     if (re->anchored_start) {
@@ -4054,6 +4292,7 @@ int32_t ch_re_replace_utf8(
     if (start_pos > input_len) return 0;
 
     int has_dollar = (replacement_len > 0 && memchr(replacement, '$', replacement_len) != NULL);
+    if (has_dollar && re->num_captures > CH_RE_MAX_CAPTURES) return -1;
     int32_t caps[CH_RE_MAX_CAPTURES * 2];
     int32_t caps_needed = has_dollar ? (re->num_captures * 2) : 2;
 
@@ -4167,7 +4406,8 @@ static int32_t vm_run_utf16(
     size_t len,
     uint32_t start_pc,
     uint32_t start_pos,
-    uint32_t bt_floor
+    uint32_t bt_floor,
+    int dir
 ) {
     const ChReInsn *code = re->code;
     uint32_t pc = start_pc;
@@ -4190,13 +4430,23 @@ static int32_t vm_run_utf16(
             goto backtrack;
 
         case OP_CHAR:
-            if (pos >= ulen || s[pos] != (uint16_t)ins.a) goto backtrack;
-            pos++;
+            if (dir > 0) {
+                if (pos >= ulen || s[pos] != (uint16_t)ins.a) goto backtrack;
+                pos++;
+            } else {
+                if (pos == 0 || s[pos - 1u] != (uint16_t)ins.a) goto backtrack;
+                pos--;
+            }
             break;
 
         case OP_CHAR_ICASE:
-            if (pos >= ulen || s[pos] >= 0x80u || ch_re_ascii_lower((uint8_t)s[pos]) != (uint8_t)ins.a) goto backtrack;
-            pos++;
+            if (dir > 0) {
+                if (pos >= ulen || s[pos] >= 0x80u || ch_re_ascii_lower((uint8_t)s[pos]) != (uint8_t)ins.a) goto backtrack;
+                pos++;
+            } else {
+                if (pos == 0 || s[pos - 1u] >= 0x80u || ch_re_ascii_lower((uint8_t)s[pos - 1u]) != (uint8_t)ins.a) goto backtrack;
+                pos--;
+            }
             break;
 
         case OP_LIT: {
@@ -4221,21 +4471,39 @@ static int32_t vm_run_utf16(
         }
 
         case OP_DOT:
-            if (pos >= ulen || ch_re_is_unicode_line_term((uint32_t)s[pos])) goto backtrack;
-            pos++;
+            if (dir > 0) {
+                if (pos >= ulen || ch_re_is_unicode_line_term((uint32_t)s[pos])) goto backtrack;
+                pos++;
+            } else {
+                if (pos == 0 || ch_re_is_unicode_line_term((uint32_t)s[pos - 1u])) goto backtrack;
+                pos--;
+            }
             break;
 
         case OP_ANY:
-            if (pos >= ulen) goto backtrack;
-            pos++;
+            if (dir > 0) {
+                if (pos >= ulen) goto backtrack;
+                pos++;
+            } else {
+                if (pos == 0) goto backtrack;
+                pos--;
+            }
             break;
 
         case OP_CLASS: {
-            if (pos >= ulen) goto backtrack;
-            int hit = ch_re_mask_test_u16(&re->masks[ins.a], s[pos]);
-            if (hit < 0) return -1;
-            if (!hit) goto backtrack;
-            pos++;
+            if (dir > 0) {
+                if (pos >= ulen) goto backtrack;
+                int hit = ch_re_mask_test_u16(&re->masks[ins.a], s[pos]);
+                if (hit < 0) return -1;
+                if (!hit) goto backtrack;
+                pos++;
+            } else {
+                if (pos == 0) goto backtrack;
+                int hit = ch_re_mask_test_u16(&re->masks[ins.a], s[pos - 1u]);
+                if (hit < 0) return -1;
+                if (!hit) goto backtrack;
+                pos--;
+            }
             break;
         }
 
@@ -4284,7 +4552,7 @@ static int32_t vm_run_utf16(
         }
 
         case OP_SAVE: {
-            uint8_t slot = (uint8_t)ins.a;
+            uint16_t slot = (uint16_t)ins.a;
             int32_t oldv = vm->caps[slot];
             if (oldv != (int32_t)pos) {
                 if (!vm_push_undo(vm, UNDO_CAP, slot, oldv)) return -1;
@@ -4295,8 +4563,8 @@ static int32_t vm_run_utf16(
 
         case OP_CLEAR_CAPS: {
             for (uint32_t g = ins.a; g <= ins.b; g++) {
-                uint8_t s0 = (uint8_t)(g * 2u);
-                uint8_t s1 = (uint8_t)(g * 2u + 1u);
+                uint16_t s0 = (uint16_t)(g * 2u);
+                uint16_t s1 = (uint16_t)(g * 2u + 1u);
                 if (vm->caps[s0] != -1) {
                     if (!vm_push_undo(vm, UNDO_CAP, s0, vm->caps[s0])) return -1;
                     vm->caps[s0] = -1;
@@ -4310,41 +4578,58 @@ static int32_t vm_run_utf16(
         }
 
         case OP_BACKREF: {
-            uint32_t mask = ins.a;
             int32_t cs = -1, ce = -1;
-            while (mask) {
-                uint32_t g = (uint32_t)__builtin_ctz(mask);
-                mask &= mask - 1u;
+            if (ins.c == 0) {
+                uint32_t g = ins.a;
                 if (vm->caps[g * 2u] >= 0 && vm->caps[g * 2u + 1u] >= 0) {
                     cs = vm->caps[g * 2u];
                     ce = vm->caps[g * 2u + 1u];
-                    break;
+                }
+            } else {
+                uint32_t mask = ins.a;
+                while (mask) {
+                    uint32_t g = (uint32_t)__builtin_ctz(mask);
+                    mask &= mask - 1u;
+                    if (vm->caps[g * 2u] >= 0 && vm->caps[g * 2u + 1u] >= 0) {
+                        cs = vm->caps[g * 2u];
+                        ce = vm->caps[g * 2u + 1u];
+                        break;
+                    }
                 }
             }
             if (cs < 0 || ce < 0) break;
             uint32_t clen = (uint32_t)(ce - cs);
-            if (pos + clen > ulen) goto backtrack;
+            uint32_t cmp_pos;
+            if (dir > 0) {
+                if (pos + clen > ulen) goto backtrack;
+                cmp_pos = pos;
+            } else {
+                if (pos < clen) goto backtrack;
+                cmp_pos = pos - clen;
+            }
             if (ins.b) {
                 for (uint32_t i = 0; i < clen; i++) {
-                    uint16_t a = s[pos + i], b = s[(uint32_t)cs + i];
+                    uint16_t a = s[cmp_pos + i], b = s[(uint32_t)cs + i];
                     if (a >= 0x80u || b >= 0x80u) return -1;
                     if (ch_re_ascii_lower((uint8_t)a) != ch_re_ascii_lower((uint8_t)b)) goto backtrack;
                 }
             } else {
                 for (uint32_t i = 0; i < clen; i++) {
-                    if (s[pos + i] != s[(uint32_t)cs + i]) goto backtrack;
+                    if (s[cmp_pos + i] != s[(uint32_t)cs + i]) goto backtrack;
                 }
             }
-            pos += clen;
+            pos = (dir > 0) ? (pos + clen) : (pos - clen);
             break;
         }
 
-        case OP_LOOKAHEAD: {
+        case OP_LOOKAHEAD:
+        case OP_LOOKBEHIND: {
             if (vm->look_depth >= CH_RE_MAX_LOOKAHEAD_DEPTH) return -1;
             uint32_t save_bt = vm->bt_len;
             uint32_t save_undo = vm->undo_len;
+            int sub_dir = (ins.op == OP_LOOKBEHIND) ? -1 : 1;
             vm->look_depth++;
-            int32_t r = vm_run_utf16(re, vm, s, len, ins.a, pos, save_bt);
+            int32_t r = vm_run_utf16(re, vm, s, len, ins.a, pos, save_bt, sub_dir);
             vm->look_depth--;
             vm->bt_len = save_bt;
             if (r < 0) return -1;
@@ -4708,12 +4993,12 @@ int32_t ch_re_exec_utf16(
     int32_t out_caps_len,
     int32_t max_steps
 ) {
-    if (!re || !re->utf8_safe) return -1;
+    if (!re || !re->utf16_safe) return -1;
     if (start_pos > input_len) return 0;
     if (input_len > 0x7FFFFFFFu) return -1;
 
     ChReVm vm;
-    vm_init(&vm, re->num_captures, max_steps);
+    if (!vm_init(&vm, re->num_captures, max_steps)) return -1;
 
     size_t end_try = (sticky || re->anchored_start) ? start_pos : input_len;
     if (re->anchored_start && start_pos > 0) {
@@ -4730,7 +5015,7 @@ int32_t ch_re_exec_utf16(
         vm.undo_len = 0;
         for (int32_t i = 0; i < re->num_captures * 2; i++) vm.caps[i] = -1;
         vm.caps[0] = (int32_t)pos;
-        int32_t r = vm_run_utf16(re, &vm, input, input_len, 0, (uint32_t)pos, 0);
+        int32_t r = vm_run_utf16(re, &vm, input, input_len, 0, (uint32_t)pos, 0, 1);
         if (r < 0) {
             result = -1;
             break;

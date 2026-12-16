@@ -979,7 +979,7 @@ extension JSVM {
         //  (a) ASCII strings with named capture groups or /d indices (exact ECMA-262 capture clearing & duplicate names)
         //  (b) Non-ASCII strings in non-Unicode mode (exact ECMA-262 16-bit UTF-16 code unit '.' semantics)
         if let nativeRe = compiled.resolvedNativeRegex(),
-           (strIsAscii || (!flags.isUnicodeMode && ch_re_is_utf8_safe(nativeRe) != 0)) {
+           (strIsAscii || (!flags.isUnicodeMode && ch_re_is_utf16_safe(nativeRe) != 0)) {
             let numRanges = Int(ch_re_capture_count(nativeRe))
             let utf16Units: [UInt16]? = strIsAscii ? nil : readStringUTF16(strCur)
             let sLen: Int = strIsAscii ? (readStringBytesLocked(strCur)?.count ?? 0) : (utf16Units?.count ?? 0)
@@ -1566,7 +1566,7 @@ extension JSVM {
                         }
                     } else if !strIsAscii, !compiled.flags.isUnicodeMode,
                               let nativeRe = compiled.resolvedNativeRegex(),
-                              ch_re_is_utf8_safe(nativeRe) != 0 {
+                              ch_re_is_utf16_safe(nativeRe) != 0 {
                         let units = vm.readStringUTF16(curStr)
                         let sLen = units.count
                         var startIdx = 0
@@ -1711,7 +1711,7 @@ extension JSVM {
                         }
                     } else if !strIsAscii, !fullUnicode,
                               let nativeRe = compiled.resolvedNativeRegex(),
-                              ch_re_is_utf8_safe(nativeRe) != 0 {
+                              ch_re_is_utf16_safe(nativeRe) != 0 {
                         let units = vm.readStringUTF16(curStr)
                         let sLen = units.count
                         var spans: [(Int, Int)] = []

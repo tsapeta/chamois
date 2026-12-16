@@ -149,7 +149,9 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         icuOptions: NSRegularExpression.Options,
         icuRegex: NSRegularExpression?,
         totalCaptures: Int,
-        namedGroups: [JSRegExpNamedGroup]
+        namedGroups: [JSRegExpNamedGroup],
+        nativeRegex: OpaquePointer? = nil,
+        nativeRegexChecked: Bool = false
     ) {
         self.pattern = pattern
         self.flags = flags
@@ -158,8 +160,8 @@ public final class CompiledJSRegExp: @unchecked Sendable {
         self.cachedICURegex = icuRegex
         self.totalCaptures = totalCaptures
         self.namedGroups = namedGroups
-        self.cachedNativeRegex = nil
-        self.nativeRegexChecked = false
+        self.cachedNativeRegex = nativeRegex
+        self.nativeRegexChecked = nativeRegexChecked
     }
 }
 
@@ -246,12 +248,33 @@ public enum JSRegExpCompiler {
         if flags.contains(.ignoreCase) { opts.insert(.caseInsensitive) }
         if flags.contains(.multiline) { opts.insert(.anchorsMatchLines) }
         let effective = icuPattern.isEmpty ? "(?:)" : icuPattern
-        // Eagerly invoke ICU when the translated pattern is large (can hit ICU nesting limits)
-        // or uses lookbehind assertions (which ICU can reject if unbounded). All other ECMAScript
-        // syntax validation is performed by Translator.translate(), so both native C and ICU
-        // regex compilation are deferred until the first match.
+        // Eagerly invoke native C compiler or ICU when the translated pattern is large
+        // (can hit ICU nesting limits) or uses lookbehind assertions (which ICU rejects if unbounded).
+        // If our native C engine compiles the pattern (supporting deep parens and full backward
+        // variable-length lookbehind), skip eager ICU validation.
         let needsEagerICU = effective.utf8.count > 256 || effective.contains("(?<=") || effective.contains("(?<!")
         if needsEagerICU {
+            let nativeRe: OpaquePointer? = pattern.utf8.withContiguousStorageIfAvailable { buf in
+                ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
+            } ?? {
+                let bytes = Array(pattern.utf8)
+                return bytes.withUnsafeBufferPointer { buf in
+                    ch_re_compile(buf.baseAddress, buf.count, flags.rawValue)
+                }
+            }()
+            if let nativeRe {
+                return CompiledJSRegExp(
+                    pattern: pattern,
+                    flags: flags,
+                    icuPattern: effective,
+                    icuOptions: opts,
+                    icuRegex: nil,
+                    totalCaptures: totalCaptures,
+                    namedGroups: namedGroups,
+                    nativeRegex: nativeRe,
+                    nativeRegexChecked: true
+                )
+            }
             do {
                 let regex = try NSRegularExpression(pattern: effective, options: opts)
                 return CompiledJSRegExp(
@@ -261,7 +284,9 @@ public enum JSRegExpCompiler {
                     icuOptions: opts,
                     icuRegex: regex,
                     totalCaptures: totalCaptures,
-                    namedGroups: namedGroups
+                    namedGroups: namedGroups,
+                    nativeRegex: nil,
+                    nativeRegexChecked: true
                 )
             } catch {
                 throw JSRegExpError.invalidPattern("/\(pattern)/\(flags.canonicalString)")
@@ -413,6 +438,7 @@ public enum JSRegExpCompiler {
                 isTopLevel: true,
                 dotAll: flags.contains(.dotAll),
                 ignoreCase: flags.contains(.ignoreCase),
+                multiline: flags.contains(.multiline),
                 closedCaptures: &closed
             )
             var namedList: [JSRegExpNamedGroup] = []
@@ -641,117 +667,160 @@ public enum JSRegExpCompiler {
             return cp
         }
 
+        private struct GroupFrame {
+            var out: String
+            let prefix: String
+            let capIdx: Int?
+            let dotAll: Bool
+            let ignoreCase: Bool
+            let multiline: Bool
+            let isAssertion: Bool
+            let quantifiableLookahead: Bool
+            var canQuantify: Bool = false
+            var lastWasAssertion: Bool = false
+            var lastWasQuantifiableLookahead: Bool = false
+        }
+
         private mutating func translateSequence(
             isTopLevel: Bool,
-            dotAll: Bool,
-            ignoreCase: Bool,
+            dotAll initDotAll: Bool,
+            ignoreCase initIgnoreCase: Bool,
+            multiline initMultiline: Bool,
             closedCaptures: inout Set<Int>
         ) throws -> String {
-            var out = ""
-            out.reserveCapacity(units.count - pos + 16)
-            var canQuantify = false
-            var lastWasAssertion = false
-            var lastWasQuantifiableLookahead = false
+            var rootOut = ""
+            rootOut.reserveCapacity(units.count - pos + 16)
+            var stack: [GroupFrame] = [
+                GroupFrame(
+                    out: rootOut,
+                    prefix: "",
+                    capIdx: nil,
+                    dotAll: initDotAll,
+                    ignoreCase: initIgnoreCase,
+                    multiline: initMultiline,
+                    isAssertion: false,
+                    quantifiableLookahead: false
+                )
+            ]
 
             while pos < units.count {
+                let top = stack.count - 1
+                let dotAll = stack[top].dotAll
+                let ignoreCase = stack[top].ignoreCase
+                let multiline = stack[top].multiline
                 let u = units[pos]
 
                 if u == 0x29 { // ')'
-                    if isTopLevel {
-                        throw JSRegExpError.invalidPattern("Unmatched ')'")
+                    if stack.count == 1 {
+                        if isTopLevel {
+                            throw JSRegExpError.invalidPattern("Unmatched ')'")
+                        }
+                        pos += 1
+                        return stack[0].out
                     }
                     pos += 1
-                    return out
+                    let finished = stack.removeLast()
+                    if let cid = finished.capIdx {
+                        closedCaptures.insert(cid)
+                    }
+                    let parent = stack.count - 1
+                    stack[parent].out.append(finished.prefix)
+                    stack[parent].out.append(finished.out)
+                    stack[parent].out.append(")")
+                    stack[parent].canQuantify = true
+                    stack[parent].lastWasAssertion = finished.isAssertion
+                    stack[parent].lastWasQuantifiableLookahead = finished.quantifiableLookahead
+                    continue
                 }
 
                 if u == 0x7C { // '|'
-                    out.append("|")
+                    stack[top].out.append("|")
                     pos += 1
-                    canQuantify = false
-                    lastWasAssertion = false
-                    lastWasQuantifiableLookahead = false
+                    stack[top].canQuantify = false
+                    stack[top].lastWasAssertion = false
+                    stack[top].lastWasQuantifiableLookahead = false
                     continue
                 }
 
                 if u == 0x5E { // '^'
-                    out.append("^")
+                    stack[top].out.append(multiline ? "(?:\\A|(?<=[\\n\\r\\u2028\\u2029]))" : "\\A")
                     pos += 1
-                    canQuantify = true
-                    lastWasAssertion = true
-                    lastWasQuantifiableLookahead = false
+                    stack[top].canQuantify = true
+                    stack[top].lastWasAssertion = true
+                    stack[top].lastWasQuantifiableLookahead = false
                     continue
                 }
 
                 if u == 0x24 { // '$'
-                    out.append("$")
+                    stack[top].out.append(multiline ? "(?:\\z|(?=[\\n\\r\\u2028\\u2029]))" : "\\z")
                     pos += 1
-                    canQuantify = true
-                    lastWasAssertion = true
-                    lastWasQuantifiableLookahead = false
+                    stack[top].canQuantify = true
+                    stack[top].lastWasAssertion = true
+                    stack[top].lastWasQuantifiableLookahead = false
                     continue
                 }
 
                 if u == 0x2E { // '.'
                     if dotAll {
-                        out.append("[\\s\\S]")
+                        stack[top].out.append("[\\s\\S]")
                     } else {
-                        out.append("[^\\n\\r\\u2028\\u2029]")
+                        stack[top].out.append("[^\\n\\r\\u2028\\u2029]")
                     }
                     pos += 1
-                    canQuantify = true
-                    lastWasAssertion = false
-                    lastWasQuantifiableLookahead = false
+                    stack[top].canQuantify = true
+                    stack[top].lastWasAssertion = false
+                    stack[top].lastWasQuantifiableLookahead = false
                     continue
                 }
 
                 // Quantifiers *, +, ?
                 if u == 0x2A || u == 0x2B || u == 0x3F {
-                    if !canQuantify {
+                    if !stack[top].canQuantify {
                         throw JSRegExpError.invalidPattern("Nothing to repeat")
                     }
-                    if lastWasAssertion && (isUnicode || !lastWasQuantifiableLookahead) {
+                    if stack[top].lastWasAssertion && (isUnicode || !stack[top].lastWasQuantifiableLookahead) {
                         throw JSRegExpError.invalidPattern("Cannot quantify assertion")
                     }
-                    out.append(Character(UnicodeScalar(u)!))
+                    stack[top].out.append(Character(UnicodeScalar(u)!))
                     pos += 1
                     if pos < units.count && units[pos] == 0x3F { // lazy '?'
-                        out.append("?")
+                        stack[top].out.append("?")
                         pos += 1
                     }
-                    canQuantify = false
-                    lastWasAssertion = false
-                    lastWasQuantifiableLookahead = false
+                    stack[top].canQuantify = false
+                    stack[top].lastWasAssertion = false
+                    stack[top].lastWasQuantifiableLookahead = false
                     continue
                 }
 
                 // Quantifier {n}, {n,}, {n,m}
                 if u == 0x7B { // '{'
                     if let (qStr, nextPos) = try parseBracedQuantifier(from: pos) {
-                        if !canQuantify {
+                        if !stack[top].canQuantify {
                             throw JSRegExpError.invalidPattern("Nothing to repeat")
                         }
-                        if lastWasAssertion && (isUnicode || !lastWasQuantifiableLookahead) {
+                        if stack[top].lastWasAssertion && (isUnicode || !stack[top].lastWasQuantifiableLookahead) {
                             throw JSRegExpError.invalidPattern("Cannot quantify assertion")
                         }
-                        out.append(qStr)
+                        stack[top].out.append(qStr)
                         pos = nextPos
                         if pos < units.count && units[pos] == 0x3F {
-                            out.append("?")
+                            stack[top].out.append("?")
                             pos += 1
                         }
-                        canQuantify = false
-                        lastWasAssertion = false
-                        lastWasQuantifiableLookahead = false
+                        stack[top].canQuantify = false
+                        stack[top].lastWasAssertion = false
+                        stack[top].lastWasQuantifiableLookahead = false
                         continue
                     } else {
                         if isUnicode {
                             throw JSRegExpError.invalidPattern("Lone '{' in Unicode RegExp")
                         }
-                        out.append("\\{")
+                        stack[top].out.append("\\{")
                         pos += 1
-                        canQuantify = true
-                        lastWasAssertion = false
-                        lastWasQuantifiableLookahead = false
+                        stack[top].canQuantify = true
+                        stack[top].lastWasAssertion = false
+                        stack[top].lastWasQuantifiableLookahead = false
                         continue
                     }
                 }
@@ -760,11 +829,11 @@ public enum JSRegExpCompiler {
                     if isUnicode {
                         throw JSRegExpError.invalidPattern("Lone '}' in Unicode RegExp")
                     }
-                    out.append("\\}")
+                    stack[top].out.append("\\}")
                     pos += 1
-                    canQuantify = true
-                    lastWasAssertion = false
-                    lastWasQuantifiableLookahead = false
+                    stack[top].canQuantify = true
+                    stack[top].lastWasAssertion = false
+                    stack[top].lastWasQuantifiableLookahead = false
                     continue
                 }
 
@@ -772,21 +841,21 @@ public enum JSRegExpCompiler {
                     if isUnicode {
                         throw JSRegExpError.invalidPattern("Lone ']' in Unicode RegExp")
                     }
-                    out.append("\\]")
+                    stack[top].out.append("\\]")
                     pos += 1
-                    canQuantify = true
-                    lastWasAssertion = false
-                    lastWasQuantifiableLookahead = false
+                    stack[top].canQuantify = true
+                    stack[top].lastWasAssertion = false
+                    stack[top].lastWasQuantifiableLookahead = false
                     continue
                 }
 
                 // Character class [...]
                 if u == 0x5B {
                     let cls = try translateCharClass(ignoreCase: ignoreCase)
-                    out.append(cls)
-                    canQuantify = true
-                    lastWasAssertion = false
-                    lastWasQuantifiableLookahead = false
+                    stack[top].out.append(cls)
+                    stack[top].canQuantify = true
+                    stack[top].lastWasAssertion = false
+                    stack[top].lastWasQuantifiableLookahead = false
                     continue
                 }
 
@@ -801,22 +870,18 @@ public enum JSRegExpCompiler {
                         let ch = units[pos]
                         if ch == 0x3A { // '(?:' non-capturing
                             pos += 1
-                            let inner = try translateSequence(isTopLevel: false, dotAll: dotAll, ignoreCase: ignoreCase, closedCaptures: &closedCaptures)
-                            out.append("(?:")
-                            out.append(inner)
-                            out.append(")")
-                            canQuantify = true
-                            lastWasAssertion = false
-                            lastWasQuantifiableLookahead = false
+                            stack.append(GroupFrame(
+                                out: "", prefix: "(?:", capIdx: nil,
+                                dotAll: dotAll, ignoreCase: ignoreCase, multiline: multiline,
+                                isAssertion: false, quantifiableLookahead: false
+                            ))
                         } else if ch == 0x3D || ch == 0x21 { // '(?=' or '(?!' lookahead
                             pos += 1
-                            let inner = try translateSequence(isTopLevel: false, dotAll: dotAll, ignoreCase: ignoreCase, closedCaptures: &closedCaptures)
-                            out.append(ch == 0x3D ? "(?=" : "(?!")
-                            out.append(inner)
-                            out.append(")")
-                            canQuantify = true
-                            lastWasAssertion = true
-                            lastWasQuantifiableLookahead = true
+                            stack.append(GroupFrame(
+                                out: "", prefix: ch == 0x3D ? "(?=" : "(?!", capIdx: nil,
+                                dotAll: dotAll, ignoreCase: ignoreCase, multiline: multiline,
+                                isAssertion: true, quantifiableLookahead: true
+                            ))
                         } else if ch == 0x3C { // '(?<'
                             pos += 1
                             guard pos < units.count else {
@@ -825,26 +890,21 @@ public enum JSRegExpCompiler {
                             if units[pos] == 0x3D || units[pos] == 0x21 { // lookbehind (?<= or (?<!
                                 let lbCh = units[pos]
                                 pos += 1
-                                let inner = try translateSequence(isTopLevel: false, dotAll: dotAll, ignoreCase: ignoreCase, closedCaptures: &closedCaptures)
-                                out.append(lbCh == 0x3D ? "(?<=" : "(?<!")
-                                out.append(inner)
-                                out.append(")")
-                                canQuantify = true
-                                lastWasAssertion = true
-                                lastWasQuantifiableLookahead = false
+                                stack.append(GroupFrame(
+                                    out: "", prefix: lbCh == 0x3D ? "(?<=" : "(?<!", capIdx: nil,
+                                    dotAll: dotAll, ignoreCase: ignoreCase, multiline: multiline,
+                                    isAssertion: true, quantifiableLookahead: false
+                                ))
                             } else {
                                 // Named capture group (?<name>...) -> emit plain '(' for ICU
                                 _ = try parseGroupName(from: &pos)
                                 currentCaptureCounter += 1
                                 let capIdx = currentCaptureCounter
-                                let inner = try translateSequence(isTopLevel: false, dotAll: dotAll, ignoreCase: ignoreCase, closedCaptures: &closedCaptures)
-                                closedCaptures.insert(capIdx)
-                                out.append("(")
-                                out.append(inner)
-                                out.append(")")
-                                canQuantify = true
-                                lastWasAssertion = false
-                                lastWasQuantifiableLookahead = false
+                                stack.append(GroupFrame(
+                                    out: "", prefix: "(", capIdx: capIdx,
+                                    dotAll: dotAll, ignoreCase: ignoreCase, multiline: multiline,
+                                    isAssertion: false, quantifiableLookahead: false
+                                ))
                             }
                         } else if ch == 0x69 || ch == 0x6D || ch == 0x73 || ch == 0x2D {
                             // ES2025 RegExp Modifiers (?ims-ims:...)
@@ -890,25 +950,24 @@ public enum JSRegExpCompiler {
                             }
                             let childDotAll = (enableSet & 4) != 0 ? true : ((disableSet & 4) != 0 ? false : dotAll)
                             let childIgnoreCase = (enableSet & 1) != 0 ? true : ((disableSet & 1) != 0 ? false : ignoreCase)
-                            let inner = try translateSequence(isTopLevel: false, dotAll: childDotAll, ignoreCase: childIgnoreCase, closedCaptures: &closedCaptures)
+                            let childMultiline = (enableSet & 2) != 0 ? true : ((disableSet & 2) != 0 ? false : multiline)
                             var icuEn = ""
                             var icuDis = ""
                             if (enableSet & 1) != 0 { icuEn.append("i") }
-                            if (enableSet & 2) != 0 { icuEn.append("m") }
                             if (disableSet & 1) != 0 { icuDis.append("i") }
-                            if (disableSet & 2) != 0 { icuDis.append("m") }
+                            let prefix: String
                             if icuEn.isEmpty && icuDis.isEmpty {
-                                out.append("(?:")
+                                prefix = "(?:"
                             } else if icuDis.isEmpty {
-                                out.append("(?\(icuEn):")
+                                prefix = "(?\(icuEn):"
                             } else {
-                                out.append("(?\(icuEn)-\(icuDis):")
+                                prefix = "(?\(icuEn)-\(icuDis):"
                             }
-                            out.append(inner)
-                            out.append(")")
-                            canQuantify = true
-                            lastWasAssertion = false
-                            lastWasQuantifiableLookahead = false
+                            stack.append(GroupFrame(
+                                out: "", prefix: prefix, capIdx: nil,
+                                dotAll: childDotAll, ignoreCase: childIgnoreCase, multiline: childMultiline,
+                                isAssertion: false, quantifiableLookahead: false
+                            ))
                         } else {
                             throw JSRegExpError.invalidPattern("Invalid group")
                         }
@@ -916,14 +975,11 @@ public enum JSRegExpCompiler {
                         // Capturing group (...)
                         currentCaptureCounter += 1
                         let capIdx = currentCaptureCounter
-                        let inner = try translateSequence(isTopLevel: false, dotAll: dotAll, ignoreCase: ignoreCase, closedCaptures: &closedCaptures)
-                        closedCaptures.insert(capIdx)
-                        out.append("(")
-                        out.append(inner)
-                        out.append(")")
-                        canQuantify = true
-                        lastWasAssertion = false
-                        lastWasQuantifiableLookahead = false
+                        stack.append(GroupFrame(
+                            out: "", prefix: "(", capIdx: capIdx,
+                            dotAll: dotAll, ignoreCase: ignoreCase, multiline: multiline,
+                            isAssertion: false, quantifiableLookahead: false
+                        ))
                     }
                     continue
                 }
@@ -931,41 +987,41 @@ public enum JSRegExpCompiler {
                 // Backslash escape
                 if u == 0x5C {
                     let (escStr, isAssertion) = try translateAtomEscape(ignoreCase: ignoreCase, closedCaptures: closedCaptures)
-                    out.append(escStr)
-                    canQuantify = true
-                    lastWasAssertion = isAssertion
-                    lastWasQuantifiableLookahead = false
+                    stack[top].out.append(escStr)
+                    stack[top].canQuantify = true
+                    stack[top].lastWasAssertion = isAssertion
+                    stack[top].lastWasQuantifiableLookahead = false
                     continue
                 }
 
                 // Ordinary character (combine surrogate pair if valid)
                 if u >= 0xD800 && u <= 0xDBFF && pos + 1 < units.count && units[pos + 1] >= 0xDC00 && units[pos + 1] <= 0xDFFF {
                     let cp = 0x10000 + ((UInt32(u) - 0xD800) << 10) + (UInt32(units[pos + 1]) - 0xDC00)
-                    out.append(Self.icuEscapeScalar(cp))
+                    stack[top].out.append(Self.icuEscapeScalar(cp))
                     pos += 2
                 } else {
                     if !isUnicode && ignoreCase {
                         switch u {
-                        case 0x212A: out.append("(?-i:\\u212A)")
-                        case 0x017F: out.append("(?-i:\\u017F)")
-                        case 0x4B, 0x6B: out.append("(?-i:[Kk])")
-                        case 0x53, 0x73: out.append("(?-i:[Ss])")
-                        default: out.append(Self.icuEmitUnit(u))
+                        case 0x212A: stack[top].out.append("(?-i:\\u212A)")
+                        case 0x017F: stack[top].out.append("(?-i:\\u017F)")
+                        case 0x4B, 0x6B: stack[top].out.append("(?-i:[Kk])")
+                        case 0x53, 0x73: stack[top].out.append("(?-i:[Ss])")
+                        default: stack[top].out.append(Self.icuEmitUnit(u))
                         }
                     } else {
-                        out.append(Self.icuEmitUnit(u))
+                        stack[top].out.append(Self.icuEmitUnit(u))
                     }
                     pos += 1
                 }
-                canQuantify = true
-                lastWasAssertion = false
-                lastWasQuantifiableLookahead = false
+                stack[top].canQuantify = true
+                stack[top].lastWasAssertion = false
+                stack[top].lastWasQuantifiableLookahead = false
             }
 
-            if !isTopLevel {
+            if !isTopLevel || stack.count != 1 {
                 throw JSRegExpError.invalidPattern("Unterminated group")
             }
-            return out
+            return stack[0].out
         }
 
         private func parseBracedQuantifier(from start: Int) throws -> (String, Int)? {
@@ -1016,10 +1072,12 @@ public enum JSRegExpCompiler {
             switch u {
             case 0x62: // \b
                 pos += 1
-                return ("\\b", true)
+                let w = (ignoreCase && isUnicode) ? "[A-Za-z0-9_\\u017F\\u212A]" : "[A-Za-z0-9_]"
+                return ("(?-i:(?:(?<=\(w))(?!\(w))|(?<!\(w))(?=\(w))))", true)
             case 0x42: // \B
                 pos += 1
-                return ("\\B", true)
+                let w = (ignoreCase && isUnicode) ? "[A-Za-z0-9_\\u017F\\u212A]" : "[A-Za-z0-9_]"
+                return ("(?-i:(?:(?<=\(w))(?=\(w))|(?<!\(w))(?!\(w))))", true)
             case 0x64: // \d
                 pos += 1
                 return ("[0-9]", false)
@@ -1188,9 +1246,15 @@ public enum JSRegExpCompiler {
                 if !isUnicode {
                     return (negated ? "P" : "p", false)
                 }
-                let propExpr = try parseUnicodePropertyEscape(negated: negated)
+                let propExpr = try parseUnicodePropertyEscape(negated: negated, ignoreCase: ignoreCase)
                 if propExpr == "__CH_EMOJI_KEYCAP__" {
                     return ("(?:\(Self.emojiKeycapMulti.joined(separator: "|")))", false)
+                }
+                if propExpr.hasPrefix("__CH_EMOJI_PROP__:") {
+                    let name = String(propExpr.dropFirst("__CH_EMOJI_PROP__:".count))
+                    if let pat = JSRegExpEmojiData.icuPattern(for: name) {
+                        return (pat, false)
+                    }
                 }
                 return (propExpr, false)
             default:
@@ -1211,7 +1275,7 @@ public enum JSRegExpCompiler {
             0x23, 0x2A, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39
         ] as [UInt32]).map { "\(icuEscapeScalar($0))\(icuEscapeScalar(0xFE0F))\(icuEscapeScalar(0x20E3))" }
 
-        private mutating func parseUnicodePropertyEscape(negated: Bool, inNegatedVClass: Bool = false) throws -> String {
+        private mutating func parseUnicodePropertyEscape(negated: Bool, ignoreCase: Bool = false, inNegatedVClass: Bool = false) throws -> String {
             guard pos < units.count && units[pos] == 0x7B else {
                 throw JSRegExpError.invalidPattern("Missing '{' after \\p or \\P")
             }
@@ -1234,13 +1298,46 @@ public enum JSRegExpCompiler {
                 throw JSRegExpError.invalidPattern("Empty Unicode property escape")
             }
 
+            // In /u (not /v) mode with ignoreCase, \P{X} applies complement BEFORE case folding.
+            // ICU folds before negating \P{X}, so add case-partner classes whose members are outside X.
+            let extraNegatedICase: String = {
+                guard negated && isUnicode && !isVMode && ignoreCase else { return "" }
+                let val: String
+                if let eq = raw.firstIndex(of: "=") {
+                    let pname = String(raw[..<eq])
+                    if pname == "General_Category" || pname == "gc" {
+                        val = String(raw[raw.index(after: eq)...])
+                    } else {
+                        return ""
+                    }
+                } else {
+                    val = raw
+                }
+                switch val {
+                case "Lu", "Uppercase_Letter", "Uppercase", "Upper":
+                    return "\\p{gc=Ll}\\p{gc=Lt}"
+                case "Ll", "Lowercase_Letter", "Lowercase", "Lower":
+                    return "\\p{gc=Lu}\\p{gc=Lt}"
+                case "Lt", "Titlecase_Letter":
+                    return "\\p{gc=Lu}\\p{gc=Ll}"
+                case "Changes_When_Lowercased", "CWL":
+                    return "\\p{gc=Ll}"
+                case "Changes_When_Uppercased", "CWU":
+                    return "\\p{gc=Lu}"
+                case "Changes_When_Titlecased", "CWT":
+                    return "\\p{gc=Lt}"
+                default:
+                    return ""
+                }
+            }()
+
             @inline(__always)
             func adjustApplePUA(_ icuProp: String, shouldIncludePUA: Bool, isAnyOrAssigned: Bool = false) -> String {
                 if isAnyOrAssigned { return icuProp }
                 if shouldIncludePUA {
-                    return negated ? "[\(icuProp)--[\\uE000-\\uF8FF]]" : "[\(icuProp)\\uE000-\\uF8FF]"
+                    return negated ? "[\(icuProp)\(extraNegatedICase)--[\\uE000-\\uF8FF]]" : "[\(icuProp)\\uE000-\\uF8FF]"
                 } else {
-                    return negated ? "[\(icuProp)\\uE000-\\uF8FF]" : "[\(icuProp)--[\\uE000-\\uF8FF]]"
+                    return negated ? "[\(icuProp)\(extraNegatedICase)\\uE000-\\uF8FF]" : "[\(icuProp)--[\\uE000-\\uF8FF]]"
                 }
             }
 
@@ -1281,7 +1378,7 @@ public enum JSRegExpCompiler {
                     if raw == "Emoji_Keycap_Sequence" {
                         return "__CH_EMOJI_KEYCAP__"
                     }
-                    return "\\p{\(raw)}"
+                    return "__CH_EMOJI_PROP__:\(raw)"
                 }
                 if JSRegExpCompiler.binaryProperties.contains(raw) {
                     let isAnyOrAssigned = (raw == "Any" || raw == "Assigned")
@@ -1668,9 +1765,15 @@ public enum JSRegExpCompiler {
                 if !isUnicode {
                     return .single(UInt32(u), negated ? "P" : "p")
                 }
-                let propExpr = try parseUnicodePropertyEscape(negated: negated, inNegatedVClass: inNegatedVClass)
+                let propExpr = try parseUnicodePropertyEscape(negated: negated, ignoreCase: ignoreCase, inNegatedVClass: inNegatedVClass)
                 if propExpr == "__CH_EMOJI_KEYCAP__" {
                     return .stringSet(singles: [], multi: Self.emojiKeycapMulti)
+                }
+                if propExpr.hasPrefix("__CH_EMOJI_PROP__:") {
+                    let name = String(propExpr.dropFirst("__CH_EMOJI_PROP__:".count))
+                    if let pat = JSRegExpEmojiData.icuPattern(for: name) {
+                        return .stringSet(singles: [], multi: [pat])
+                    }
                 }
                 return .set(propExpr)
             case 0x71: // \q{...} in v-mode

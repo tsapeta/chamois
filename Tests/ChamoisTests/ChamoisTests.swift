@@ -8458,6 +8458,68 @@ struct ChamoisTests {
         #expect(stressVm.heap.minorGCs > 20)
     }
 
+    @Test("RegExp full built-in conformance (backward lookbehind, deep parens, UTF-16 surrogates, modifiers, /v emoji string properties) passes interpreter, AOT UBSan, and gcStress")
+    func testRegExpFullConformance() throws {
+        let script = """
+            // 1. Variable-length backward lookbehind (captures, backrefs, nested lookaround, no backtracking)
+            const lb1 = "ababc".match(/(?<=\\1(\\w+))c/);
+            if (!lb1 || lb1[0] !== "c" || lb1[1] !== "ab") throw "lb-backref";
+            const lb2 = /(?<=a(.\\2)b(\\1)).{4}/.exec("aabcacbc");
+            if (!lb2 || lb2[0] !== "cacb" || lb2[1] !== "a" || lb2[2] !== "") throw "lb-mutual";
+            if ("abcdbc".match(/(?<=([abc]+)).\\1/) !== null) throw "lb-no-backtrack";
+            const lb3 = "faaao".match(/^faaao?(?<=^f[oa]+(?=o))/);
+            if (!lb3 || lb3[0] !== "faaa") throw "lb-nested";
+            const lb4 = "abcdef".match(/(?<=(?<a>\\w)+)f/u);
+            if (!lb4 || lb4.groups.a !== "a") throw "lb-named";
+
+            // 2. Deeply nested capturing and non-capturing parens (200 levels)
+            const re200 = new RegExp("(".repeat(200) + "hello" + ")".repeat(200));
+            const m200 = re200.exec("hello");
+            if (!m200 || m200.length !== 201 || m200[200] !== "hello") throw "deep-cap";
+            const re200nc = new RegExp("(?:".repeat(200) + "hello" + ")".repeat(200));
+            const m200nc = re200nc.exec("hello");
+            if (!m200nc || m200nc.length !== 1 || m200nc[0] !== "hello") throw "deep-nc";
+
+            // 3. Non-unicode UTF-16 surrogate matching and Symbol.replace unicode coercion
+            const rSur = /\\udf06/;
+            Object.defineProperty(rSur, "unicode", { value: true });
+            if (rSur[Symbol.match]("\\ud834\\udf06") === null) throw "sur-match";
+            const rRep = /^|\\udf06/g;
+            Object.defineProperty(rRep, "unicode", { writable: true, value: false });
+            if (rRep[Symbol.replace]("\\ud834\\udf06", "XXX") !== "XXX\\ud834XXX") throw "sur-rep-0";
+            rRep.unicode = true;
+            if (rRep[Symbol.replace]("\\ud834\\udf06", "XXX") !== "XXX\\ud834\\udf06") throw "sur-rep-1";
+
+            // 4. ES2025 RegExp modifiers (dotAll UTF-16, multiline $, ignoreCase \\P{Lu} & \\b/\\B)
+            if (/(?s:^.$)/.test("\\u{10300}")) throw "mod-dotall-astral";
+            if (!/(?s:^.$)/.test("\\n")) throw "mod-dotall-nl";
+            if (/^a\\n(?m:^b$)\\nc$/.test("a\\nb\\nc\\n")) throw "mod-multiline-trail";
+            if (!/(?i:\\P{Lu})/u.test("A")) throw "mod-icase-P";
+            if (/(?-i:\\b)/ui.test("\\u017f")) throw "mod-icase-b";
+            if (/(?-i:Z\\B\\u017f)/ui.test("Z\\u017f")) throw "mod-icase-B";
+
+            // 5. Unicode 17.0 /v properties of strings (Basic_Emoji, RGI_Emoji*)
+            if (!/^\\p{Basic_Emoji}+$/v.test("\\u00A9\\uFE0F\\u231A")) throw "emoji-basic";
+            if (!/^\\p{RGI_Emoji_Flag_Sequence}+$/v.test("\\u{1F1E8}\\u{1F1F6}")) throw "emoji-flag";
+            if (!/^\\p{RGI_Emoji_Tag_Sequence}+$/v.test("\\u{1F3F4}\\u{E0067}\\u{E0062}\\u{E0065}\\u{E006E}\\u{E0067}\\u{E007F}")) throw "emoji-tag";
+            if (!/^\\p{RGI_Emoji}+$/v.test("\\u{1F468}\\u{1F3FB}\\u200D\\u{1F430}\\u200D\\u{1F468}\\u{1F3FC}\\u0023\\uFE0F\\u20E3")) throw "emoji-rgi17";
+
+            100;
+        """
+
+        let vm = JSVM()
+        #expect(try vm.evaluate(script).asNumber == 100.0)
+
+        let aotVm = JSVM()
+        let aot = try aotVm.evaluateAOT(script, ubsan: true)
+        #expect(aot.result.asNumber == 100.0)
+
+        let stressVm = JSVM()
+        stressVm.heap.gcStress = true
+        #expect(try stressVm.evaluate(script).asNumber == 100.0)
+        #expect(stressVm.heap.minorGCs > 20)
+    }
+
     @Test("Phase 7: Number(BigInt), class static/builtin inheritance, DataView Float16, Uint8Array Base64/Hex, Immutable ArrayBuffer, and SharedArrayBuffer pass interpreter, major GC, AOT UBSan, and gcStress")
     func testTypedArrayDataViewBase64HexSharedImmutablePhase7() throws {
         let script = """
