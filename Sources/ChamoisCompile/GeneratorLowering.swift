@@ -961,7 +961,8 @@ enum GeneratorLowering {
                     keyExpr: .identifier(kt),
                     isPrivate: f.isPrivate,
                     isStatic: f.isStatic,
-                    initExpr: f.initExpr
+                    initExpr: f.initExpr,
+                    staticBlockIndex: f.staticBlockIndex
                 )
             }
             return .classExpr(name: name, superClass: loweredSc, constructor: ctor, methods: loweredMethods, fields: loweredFields, staticBlocks: sb)

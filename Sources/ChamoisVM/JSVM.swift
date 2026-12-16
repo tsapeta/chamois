@@ -6749,6 +6749,65 @@ public final class JSVM: GCRootVisitor {
                     }
                 }
                 pCur = pRaw.load(as: ChArrayCell.self).proto
+            } else if pKind == CH_CELL_CLOSURE {
+                let cl = pRaw.load(as: ChClosureCell.self)
+                let propName = atomName(atomId)
+                if propName == "name" || propName == "length" || (propName == "prototype" && closureHasPrototypeProperty(cl)) {
+                    if cl.pad != 0 {
+                        let cPtr = HeapPtr32(unchecked: cl.pad)
+                        let cHdr = heap.rawPtr(cPtr).load(as: ChCellHeader.self)
+                        if shapes.lookupSlot(shapeId: cHdr.extra, atomId: atomId) != nil {
+                            if let acc = lookupOwnAccessor(cPtr, atomId: atomId) {
+                                if accessorHasSetter(acc) {
+                                    try invokeAccessorSetter(acc, receiver: tempRoot(at: receiverIdx), value: tempRoot(at: valIdx))
+                                } else if strict {
+                                    throw VMError.jsException("TypeError: Cannot set property \(propName) which has only a getter")
+                                }
+                                return true
+                            }
+                            if !shapes.attrs(of: cHdr.extra, atomId: atomId).contains(.writable) {
+                                if strict {
+                                    throw VMError.jsException("TypeError: Cannot assign to read only property '\(propName)'")
+                                }
+                                return true
+                            }
+                            return false
+                        }
+                    }
+                    let isReadOnly = propName == "name" || propName == "length" || (cl.header.flags & UInt8(CH_FLAG_CLASS_CTOR | CH_FLAG_FROZEN)) != 0
+                    if isReadOnly {
+                        if strict {
+                            throw VMError.jsException("TypeError: Cannot assign to read only property '\(propName)'")
+                        }
+                        return true
+                    }
+                    return false
+                }
+                if cl.pad != 0 {
+                    let cPtr = HeapPtr32(unchecked: cl.pad)
+                    let cRaw = heap.rawPtr(cPtr)
+                    let cHdr = cRaw.load(as: ChCellHeader.self)
+                    if shapes.lookupSlot(shapeId: cHdr.extra, atomId: atomId) != nil {
+                        if let acc = lookupOwnAccessor(cPtr, atomId: atomId) {
+                            if accessorHasSetter(acc) {
+                                try invokeAccessorSetter(acc, receiver: tempRoot(at: receiverIdx), value: tempRoot(at: valIdx))
+                            } else if strict {
+                                throw VMError.jsException("TypeError: Cannot set property \(propName) which has only a getter")
+                            }
+                            return true
+                        }
+                        if !shapes.attrs(of: cHdr.extra, atomId: atomId).contains(.writable) {
+                            if strict {
+                                throw VMError.jsException("TypeError: Cannot assign to read only property '\(propName)'")
+                            }
+                            return true
+                        }
+                        return false
+                    }
+                    pCur = cRaw.load(as: ChObjectCell.self).proto
+                } else {
+                    pCur = closureDefaultProto(fnId: Int(cl.header.extra)).raw
+                }
             } else {
                 break
             }

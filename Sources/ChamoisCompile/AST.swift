@@ -147,13 +147,15 @@ public struct ClassField: Sendable {
     public let isPrivate: Bool
     public let isStatic: Bool
     public let initExpr: Expr?
+    public let staticBlockIndex: Int?
 
-    public init(name: String?, keyExpr: Expr? = nil, isPrivate: Bool = false, isStatic: Bool = false, initExpr: Expr?) {
+    public init(name: String?, keyExpr: Expr? = nil, isPrivate: Bool = false, isStatic: Bool = false, initExpr: Expr?, staticBlockIndex: Int? = nil) {
         self.name = name
         self.keyExpr = keyExpr
         self.isPrivate = isPrivate
         self.isStatic = isStatic
         self.initExpr = initExpr
+        self.staticBlockIndex = staticBlockIndex
     }
 }
 

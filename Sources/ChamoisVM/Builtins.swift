@@ -4711,45 +4711,110 @@ extension JSVM {
             }
             return .bool(vm.hasOwnProperty(curTarget, key: keyStr))
         })
+        try setGlobal("__ch_super_base", try registerNativeFunction { vm, _, args in
+            guard let homeObj = args.first else { return .null }
+            return try vm.getPrototypeOfThrowing(homeObj)
+        })
+        try setGlobal("__ch_super_get_base", try registerNativeFunction { vm, _, args in
+            guard args.count >= 3 else { return .undefined }
+            let superProto = args[0]
+            if superProto.isNull || superProto.isUndefined {
+                throw VMError.jsException("TypeError: Cannot read properties of null")
+            }
+            let mark = vm.pushTempRoot(superProto)
+            let recvIdx = vm.pushTempRoot(args[1])
+            let keyIdx = vm.pushTempRoot(args[2])
+            defer { vm.popTempRoots(to: mark) }
+            let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
+            let atomId = vm.internAtom(keyStr)
+            return try vm.lookupPropertyWithReceiver(on: vm.tempRoot(at: mark), receiver: vm.tempRoot(at: recvIdx), atomId: atomId)
+        })
+        try setGlobal("__ch_super_set_base", try registerNativeFunction { vm, _, args in
+            guard args.count >= 4 else { return .undefined }
+            let strict = args.count < 5 || vm.isTruthy(args[4])
+            let superProto = args[0]
+            if superProto.isNull || superProto.isUndefined {
+                throw VMError.jsException("TypeError: Cannot set properties of null")
+            }
+            let mark = vm.pushTempRoot(superProto)
+            let recvIdx = vm.pushTempRoot(args[1])
+            let keyIdx = vm.pushTempRoot(args[2])
+            let valIdx = vm.pushTempRoot(args[3])
+            defer { vm.popTempRoots(to: mark) }
+            let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
+            let atomId = vm.internAtom(keyStr)
+            let ok = try vm.setPropertyWithReceiver(
+                target: vm.tempRoot(at: mark),
+                atomId: atomId,
+                value: vm.tempRoot(at: valIdx),
+                receiver: vm.tempRoot(at: recvIdx)
+            )
+            if !ok && strict {
+                throw VMError.jsException("TypeError: Cannot assign to super property '\(keyStr)'")
+            }
+            return vm.tempRoot(at: valIdx)
+        })
+        try setGlobal("__ch_get_super_ctor", try registerNativeFunction { vm, _, args in
+            guard let cls = args.first else { return .null }
+            return try vm.getPrototypeOfThrowing(cls)
+        })
+        try setGlobal("__ch_bind_this_cell", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else { return .undefined }
+            let thisCell = args[0]
+            let inst = args[1]
+            let mark = vm.pushTempRoot(thisCell)
+            let instIdx = vm.pushTempRoot(inst)
+            defer { vm.popTempRoots(to: mark) }
+            let cur = vm.readUpvalCellValue(vm.tempRoot(at: mark))
+            if !cur.isEmpty {
+                throw VMError.jsException("ReferenceError: Super constructor may only be called once")
+            }
+            try vm.writeUpvalCellValue(vm.tempRoot(at: mark), value: vm.tempRoot(at: instIdx))
+            return vm.tempRoot(at: instIdx)
+        })
         try setGlobal("__ch_super_get", try registerNativeFunction { vm, _, args in
             guard args.count >= 3 else { return .undefined }
             let mark = vm.pushTempRoot(args[0])
             let recvIdx = vm.pushTempRoot(args[1])
             let keyIdx = vm.pushTempRoot(args[2])
             defer { vm.popTempRoots(to: mark) }
-            let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
             let superProto = try vm.getPrototypeOfThrowing(vm.tempRoot(at: mark))
             if superProto.isNull || superProto.isUndefined {
-                throw VMError.jsException("TypeError: Cannot read properties of null (reading '\(keyStr)')")
+                throw VMError.jsException("TypeError: Cannot read properties of null")
             }
+            let spIdx = vm.pushTempRoot(superProto)
+            let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
             let atomId = vm.internAtom(keyStr)
+            let curSuperProto = vm.tempRoot(at: spIdx)
             if vm.tempRoot(at: keyIdx).isString {
                 // Lets the C path (CH_NATIVE_FAST_SUPER_GET) read an own data property next time.
-                vm.recordByValGet(obj: superProto, key: vm.tempRoot(at: keyIdx), atomId: atomId)
+                vm.recordByValGet(obj: curSuperProto, key: vm.tempRoot(at: keyIdx), atomId: atomId)
             }
-            return try vm.lookupPropertyWithReceiver(on: superProto, receiver: vm.tempRoot(at: recvIdx), atomId: atomId)
+            return try vm.lookupPropertyWithReceiver(on: curSuperProto, receiver: vm.tempRoot(at: recvIdx), atomId: atomId)
         })
         setNativeFastKind(getGlobal("__ch_super_get"), CH_NATIVE_FAST_SUPER_GET)
         try setGlobal("__ch_super_set", try registerNativeFunction { vm, _, args in
             guard args.count >= 4 else { return .undefined }
+            let strict = args.count < 5 || vm.isTruthy(args[4])
             let mark = vm.pushTempRoot(args[0])
             let recvIdx = vm.pushTempRoot(args[1])
             let keyIdx = vm.pushTempRoot(args[2])
             let valIdx = vm.pushTempRoot(args[3])
             defer { vm.popTempRoots(to: mark) }
-            let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
             let superProto = try vm.getPrototypeOfThrowing(vm.tempRoot(at: mark))
             if superProto.isNull || superProto.isUndefined {
-                throw VMError.jsException("TypeError: Cannot set properties of null (setting '\(keyStr)')")
+                throw VMError.jsException("TypeError: Cannot set properties of null")
             }
+            let spIdx = vm.pushTempRoot(superProto)
+            let keyStr = try vm.toPropertyKey(vm.tempRoot(at: keyIdx))
             let atomId = vm.internAtom(keyStr)
             let ok = try vm.setPropertyWithReceiver(
-                target: superProto,
+                target: vm.tempRoot(at: spIdx),
                 atomId: atomId,
                 value: vm.tempRoot(at: valIdx),
                 receiver: vm.tempRoot(at: recvIdx)
             )
-            if !ok {
+            if !ok && strict {
                 throw VMError.jsException("TypeError: Cannot assign to super property '\(keyStr)'")
             }
             return vm.tempRoot(at: valIdx)

@@ -2012,7 +2012,9 @@ public struct Parser {
                     if Self.stmtsContainDirectArguments(blockBody) {
                         throw CompileError.parseError("'arguments' is not allowed in class static initialization blocks", elemTok.line, elemTok.col)
                     }
+                    let sbIdx = staticBlocks.count
                     staticBlocks.append(blockBody)
+                    fields.append(ClassField(name: nil, keyExpr: nil, isPrivate: false, isStatic: true, initExpr: nil, staticBlockIndex: sbIdx))
                     continue
                 }
             }

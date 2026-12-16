@@ -329,7 +329,8 @@ enum AsyncLowering {
                         name: f.name,
                         keyExpr: f.keyExpr.map { rwExpr($0, env: env, inNested: inNested) },
                         isPrivate: f.isPrivate, isStatic: f.isStatic,
-                        initExpr: f.initExpr.map { rwExpr($0, env: nextEnv, inNested: true) }
+                        initExpr: f.initExpr.map { rwExpr($0, env: nextEnv, inNested: true) },
+                        staticBlockIndex: f.staticBlockIndex
                     )
                 }
                 let rwSbs = sbs.map { b -> [Stmt] in
@@ -417,7 +418,7 @@ enum AsyncLowering {
                 return .funcDecl(name: n, params: ps, formalLength: fl, restParam: rp, body: body.map { rwNestedStmt($0, env: fEnv) }, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK, typeHints: hints)
             case .classDecl(let n, let sc, let ctor, let methods, let fields, let sbs):
                 var cEnv = env; cEnv.removeValue(forKey: n)
-                return .classDecl(name: n, superClass: sc.map { rwExpr($0, env: env, inNested: true) }, constructor: ctor.map { rwMethod($0, env: cEnv, keyEnv: env, inNested: true) }, methods: methods.map { rwMethod($0, env: cEnv, keyEnv: env, inNested: true) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, env: env, inNested: true) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, env: cEnv, inNested: true) }) }, staticBlocks: sbs.map { b in var sbEnv = cEnv; var sh: Set<String> = []; collectInnerBlockNames(b, into: &sh); for s in sh { sbEnv.removeValue(forKey: s) }; return b.map { rwNestedStmt($0, env: sbEnv) } })
+                return .classDecl(name: n, superClass: sc.map { rwExpr($0, env: env, inNested: true) }, constructor: ctor.map { rwMethod($0, env: cEnv, keyEnv: env, inNested: true) }, methods: methods.map { rwMethod($0, env: cEnv, keyEnv: env, inNested: true) }, fields: fields.map { ClassField(name: $0.name, keyExpr: $0.keyExpr.map { rwExpr($0, env: env, inNested: true) }, isPrivate: $0.isPrivate, isStatic: $0.isStatic, initExpr: $0.initExpr.map { rwExpr($0, env: cEnv, inNested: true) }, staticBlockIndex: $0.staticBlockIndex) }, staticBlocks: sbs.map { b in var sbEnv = cEnv; var sh: Set<String> = []; collectInnerBlockNames(b, into: &sh); for s in sh { sbEnv.removeValue(forKey: s) }; return b.map { rwNestedStmt($0, env: sbEnv) } })
             default: return s
             }
         }
@@ -622,7 +623,7 @@ enum AsyncLowering {
                 let rwCtor = ctor.map { rwMethod($0, env: innerEnv, keyEnv: env, inNested: false) }
                 let rwMethods = methods.map { rwMethod($0, env: innerEnv, keyEnv: env, inNested: false) }
                 let rwFields = fields.map { f in
-                    ClassField(name: f.name, keyExpr: f.keyExpr.map { rwExpr($0, env: env, inNested: false) }, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr.map { rwExpr($0, env: innerEnv, inNested: true) })
+                    ClassField(name: f.name, keyExpr: f.keyExpr.map { rwExpr($0, env: env, inNested: false) }, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr.map { rwExpr($0, env: innerEnv, inNested: true) }, staticBlockIndex: f.staticBlockIndex)
                 }
                 let rwSbs = sbs.map { b -> [Stmt] in
                     var sbEnv = innerEnv
@@ -1436,7 +1437,7 @@ enum AsyncLowering {
                     } else {
                         savedKey = kVal
                     }
-                    loweredFields.append(ClassField(name: f.name, keyExpr: savedKey, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr))
+                    loweredFields.append(ClassField(name: f.name, keyExpr: savedKey, isPrivate: f.isPrivate, isStatic: f.isStatic, initExpr: f.initExpr, staticBlockIndex: f.staticBlockIndex))
                 } else {
                     loweredFields.append(f)
                 }

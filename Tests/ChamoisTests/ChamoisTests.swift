@@ -17639,4 +17639,152 @@ struct ChamoisTests {
             #expect(vm.readString(vm.getGlobal("__w2Async")) == "10,20,30")
         }
     }
+
+    @Test func testLanguageConformanceWave3() throws {
+        let js = """
+        (function() {
+            const out = [];
+
+            // 1. try/catch/finally: catch throws still runs finally, finally overrides catch
+            let finRan = 0;
+            let caught1 = "";
+            try {
+                try { throw "e1"; } catch (e) { throw "e2"; } finally { finRan++; throw "e3"; }
+            } catch (e) { caught1 = e; }
+            out.push("tcf:" + finRan + ":" + caught1);
+
+            // 2. Derived constructor: double super() throws ReferenceError after Base() runs and without re-running fields
+            let baseCalls = 0, fieldInits = 0;
+            class Base { constructor() { baseCalls++; } }
+            class Sub extends Base {
+                f = ++fieldInits;
+                constructor() {
+                    super();
+                    let err = null;
+                    try { super(); } catch (e) { err = e instanceof ReferenceError; }
+                    this.doubleErr = err;
+                }
+            }
+            const sub = new Sub();
+            out.push("dbl:" + baseCalls + ":" + fieldInits + ":" + sub.doubleErr);
+
+            // 4. Derived constructor return override runs finally { super(); } before checking `this`
+            class RetFin extends Base {
+                constructor() {
+                    try { return; } finally { super(); }
+                }
+            }
+            out.push("retfin:" + (typeof new RetFin()));
+
+            // 5. super[key] evaluates GetThisBinding before key, and GetSuperBase before ToPropertyKey
+            let uninitSuperErr = false;
+            class BadBase { constructor() { throw new Error("should not run"); } }
+            class UninitSub extends BadBase {
+                constructor() { super[super()]; }
+            }
+            try { new UninitSub(); } catch (e) { uninitSuperErr = e instanceof ReferenceError; }
+
+            const p1 = { p: 1 }, p2 = { p: -1 };
+            const obj = { __proto__: p1, m() { return super[{ toString() { Object.setPrototypeOf(obj, p2); return "p"; } }] += 1; } };
+            out.push("sup:" + uninitSuperErr + ":" + obj.m());
+
+            // 6. Sloppy super.y = 9 on frozen receiver does not throw; null super evaluates RHS first
+            const sloppyObj = { method() { super.x = 1; Object.freeze(sloppyObj); super.y = 2; } };
+            sloppyObj.method();
+            let rhsCount = 0, nullSupErr = false;
+            class NullSup { static m() { super.x = (rhsCount += 1); } }
+            Object.setPrototypeOf(NullSup, null);
+            try { NullSup.m(); } catch (e) { nullSupErr = e instanceof TypeError; }
+            out.push("sloppy:" + ("x" in sloppyObj) + ":" + ("y" in sloppyObj) + ":" + rhsCount + ":" + nullSupErr);
+
+            // 7. Derived class restricted properties (caller/arguments) and strict extends expression
+            class RBase {}
+            class RSub extends RBase {}
+            let subCallerSetErr = false;
+            try { RSub.caller = {}; } catch (e) { subCallerSetErr = e instanceof TypeError; }
+            const StrictExt = class extends function() { arguments.callee; } {};
+            let strictExtErr = false;
+            try { new StrictExt(); } catch (e) { strictExtErr = e instanceof TypeError; }
+            out.push("restr:" + subCallerSetErr + ":" + strictExtErr);
+
+            // 8. Class inner name lexical scope in heritage & TDZ
+            let tdzExtErr = false;
+            try { var x = (class x extends x {}); } catch (e) { tdzExtErr = e instanceof ReferenceError; }
+            let probeH, setH;
+            class HCls extends (probeH = () => HCls, setH = () => { HCls = null; }, Object) {}
+            const origHCls = HCls;
+            HCls = null;
+            let setHErr = false;
+            try { setH(); } catch (e) { setHErr = e instanceof TypeError; }
+            out.push("heritage:" + tdzExtErr + ":" + (probeH() === origHCls) + ":" + setHErr);
+
+            // 9. Static fields and static blocks run in interleaved source order with separate var scopes
+            const seq = [];
+            var outerV = "outer";
+            let seenV = "";
+            class StatOrder {
+                static a = seq.push("f1");
+                static { var outerV = "b1"; seq.push("b1"); }
+                static b = seq.push("f2");
+                static { seenV = outerV; seq.push("b2"); }
+            }
+            out.push("static:" + seq.join(",") + ":" + seenV);
+
+            return out.join("|");
+        })();
+        """
+
+        let expected = [
+            "tcf:1:e3",
+            "dbl:2:1:true",
+            "retfin:object",
+            "sup:true:2",
+            "sloppy:true:false:1:true",
+            "restr:true:true",
+            "heritage:true:true:true",
+            "static:f1,b1,f2,b2:outer",
+        ].joined(separator: "|")
+
+        let cvBreakVal = "99; do { -99; try { 39 } catch (e) { -1 } finally { 42; break; -2 }; } while (false);"
+        let cvBreakEmpty = "99; do { -99; try { 39 } catch (e) { -1 } finally { break; -2 }; } while (false);"
+        let cvNormal = "99; do { -99; try { 39 } catch (e) { -1 } finally { 42; }; } while (false);"
+
+        // 1. Interpreter
+        do {
+            let vm = JSVM()
+            let res = try vm.evaluate(js)
+            #expect(vm.readString(res) == expected)
+            #expect(try vm.evaluate(cvBreakVal).asNumber == 42)
+            #expect(try vm.evaluate(cvBreakEmpty).isUndefined)
+            #expect(try vm.evaluate(cvNormal).asNumber == 39)
+        }
+
+        // 2. Full C11 AOT with UBSan
+        do {
+            let vm = JSVM()
+            let (res, lib) = try vm.evaluateAOT(js, ubsan: true)
+            #expect(vm.readString(res) == expected)
+            withExtendedLifetime(lib) {}
+            let (r1, l1) = try vm.evaluateAOT(cvBreakVal, ubsan: true)
+            #expect(r1.asNumber == 42)
+            withExtendedLifetime(l1) {}
+            let (r2, l2) = try vm.evaluateAOT(cvBreakEmpty, ubsan: true)
+            #expect(r2.isUndefined)
+            withExtendedLifetime(l2) {}
+            let (r3, l3) = try vm.evaluateAOT(cvNormal, ubsan: true)
+            #expect(r3.asNumber == 39)
+            withExtendedLifetime(l3) {}
+        }
+
+        // 3. gcStress = true
+        do {
+            let vm = JSVM()
+            vm.heap.gcStress = true
+            let res = try vm.evaluate(js)
+            #expect(vm.readString(res) == expected)
+            #expect(try vm.evaluate(cvBreakVal).asNumber == 42)
+            #expect(try vm.evaluate(cvBreakEmpty).isUndefined)
+            #expect(try vm.evaluate(cvNormal).asNumber == 39)
+        }
+    }
 }
