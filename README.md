@@ -24,10 +24,10 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch
 
 ## Why Chamois?
 
-- **#1 JIT-less JS engine on V8-v7 &amp; 9/10 wins on Meta's Hermes Showcase:** Scores **15,739** in C11 AOT (1.38x Ibex AOT `361b8d4`, 1.92x Static Hermes `-O`, 2.46x Hermes) and **8,221** in the pure bytecode interpreter (1.07x Ibex Interpreter, 1.29x Hermes, 1.32x V8 `--jitless`, edging out Static Hermes `-O`) on Apple M5 Pro. Beats Static Hermes `-O` on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements.
-- **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`73,708 ns`, ~13,500 isolated sandboxes/sec), and rolls back (`28,417 ns`, ~35,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, zero JIT (`MAP_JIT`) attack surface, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
-- **Modern cross-platform Swift 6 alternative to `JavaScriptCore`:** Zero C++ runtime, zero bundled ICU tables, and zero external SwiftPM dependencies. Compiles out of the box with SwiftPM (`from: "0.3.0"`) on **macOS, iOS, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**. Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView`, `DetachedBufferScope` via Swift 6 `~Copyable` lifetimes, 9 ns property reads), and native Swift `async`/`await` <-> JS `Promise` calls (`LockedJSVM`, `JSEventLoop`, opt-in Web/WinterCG globals).
-- **Direct TypeScript, type-guided SIMD AOT &amp; ~3 to 5 MiB standalone binaries:** Parses and runs TypeScript directly, using `: number` and `TypedArray` annotations in C11 AOT to emit unboxed helpers and SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT). Bundle JS/TS or multi-file ES modules into self-contained executables (`chamois build app.ts -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
+- **#1 JIT-less JS engine on V8-v7 &amp; 9/10 wins on Meta's Hermes Showcase (plus opt-in desktop ARM64 JIT):** Scores **19,579** in zero-JIT C11 AOT (1.72x Ibex AOT `361b8d4`, 2.39x Static Hermes `-O`, 3.07x Hermes, sweeping all 8/8 suites) and **8,670** in the pure bytecode interpreter (1.06x Static Hermes `-O`, 1.13x Ibex Interpreter, 1.36x Hermes, 1.39x V8 `--jitless`) on Apple M5 Pro, or **20,668** with the opt-in `--jit` tier on macOS/Linux ARM64 (compiled out completely on iOS and Windows). Beats Static Hermes `-O` on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements.
+- **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`73,708 ns`, ~13,500 isolated sandboxes/sec), and rolls back (`28,417 ns`, ~35,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, zero JIT (`MAP_JIT`) attack surface by default, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
+- **Modern cross-platform Swift 6 alternative to `JavaScriptCore`:** Zero C++ runtime, zero bundled ICU tables, and zero external SwiftPM dependencies. Compiles out of the box with SwiftPM (`from: "0.4.0"`) on **macOS, iOS, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**. Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView`, `DetachedBufferScope` via Swift 6 `~Copyable` lifetimes, 9 ns property reads), and native Swift `async`/`await` <-> JS `Promise` calls (`LockedJSVM`, `JSEventLoop`, opt-in Web/WinterCG globals).
+- **Direct TypeScript, JSX/TSX, `node_modules` resolution &amp; standalone binaries:** Parses and runs `.ts`, `.jsx`, and `.tsx` directly (classic and React 17+ automatic JSX runtimes, `@jsx`/`@jsxImportSource` pragmas), resolves `node_modules` (`package.json` `exports`/`imports`, scoped packages, symlinks, CommonJS interop), and uses `: number` and `TypedArray` annotations in C11 AOT for SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT). Bundle JS/TS/TSX, ESM, CJS, and `node_modules` graphs into self-contained executables (`chamois build app.tsx -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
 - **Battle-tested compatibility (99.4% Test262 &amp; real React Native apps):** Passes **42,843 / 43,103** across 91 `built-ins/*` and `language/*` suites (85 at 100.0%, zero skips, 10.4 s full run) plus **941 / 1,221** ECMA-402 `intl402` tests using system Foundation APIs (zero ICU bloat). Already boots a full React Native (`BareExpo`) app on a physical iPhone 16 Pro via the optional `ChamoisJSI` adapter with **14.6% less startup memory** (`34,146,096 B` vs `39,995,184 B`) than Hermes, and averages **1.22x faster than Hermes** across the 176-benchmark `expo-modules-jsi` suite.
 
 ## When to Use (and Not Use) Chamois
@@ -37,12 +37,12 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch
 
 ## Platform Support
 
-| Platform | Architectures | Bytecode Interpreter | C11 AOT | Static `.a` AOT | Standalone `chamois build` | Web Globals, `Intl` & CDP |
+| Platform | Architectures | Bytecode Interpreter | C11 AOT | Opt-In Runtime JIT | Standalone `chamois build` | Web Globals, `Intl` & CDP |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **macOS 14+** | `arm64`, `x86_64` | `preserve_none` tail-call | `.dylib` (Clang) | Yes (`host`, `ios-arm64`, `iossim-arm64`) | Mach-O (`__CHAMOIS,__bundle`) | Full (Apple `Foundation`) |
-| **iOS 17+** | `arm64`, Simulator | `preserve_none` tail-call | Static `.a` (App Store safe) | Yes (zero `dlopen`, auto-register) | N/A (embedded in app) | Full (Apple `Foundation`) |
-| **Linux** | `x64`, `arm64` (glibc `2.34+`) | `preserve_none` tail-call | `.so` (Clang) | Yes (`host`) | ELF overlay binary | Full (`FoundationNetworking` + pure-C SHA) |
-| **Windows** | `x64`, `arm64` | Computed-goto | `.dll` (Clang) | Yes (`host`) | PE `.exe` overlay binary | Full (`FoundationNetworking` + pure-C SHA) |
+| **macOS 14+** | `arm64`, `x86_64` | `preserve_none` tail-call | `.dylib` + static `.a` (`host`, `ios-arm64`) | ARM64 (`--jit`, off by default) | Mach-O (`__CHAMOIS,__bundle`) | Full (Apple `Foundation`) |
+| **iOS 17+** | `arm64`, Simulator | `preserve_none` tail-call | Static `.a` (App Store safe, zero `dlopen`) | Compiled out (0 bytes) | N/A (embedded in app) | Full (Apple `Foundation`) |
+| **Linux** | `x64`, `arm64` (glibc `2.34+`) | `preserve_none` tail-call | `.so` + static `.a` (`host`) | ARM64 (`--jit`, off by default) | ELF overlay binary | Full (`FoundationNetworking` + pure-C SHA) |
+| **Windows** | `x64`, `arm64` | Computed-goto | `.dll` + static `.a` (`host`) | Compiled out (0 bytes) | PE `.exe` overlay binary | Full (`FoundationNetworking` + pure-C SHA) |
 
 ## Quick Start
 
@@ -55,8 +55,10 @@ Prebuilt npm binaries target **Apple Silicon macOS** (`@chamois/darwin-arm64`, m
 npx chamois                                          # interactive REPL
 npx chamois -p "const xs: number[] = [1, 2, 3]; xs.reduce((a, b) => a + b, 0)" --ts
 npx chamois run --aot examples/typed_aot.ts          # C11 native AOT (requires Clang)
+npx chamois run --jit examples/typed_aot.ts          # opt-in ARM64 runtime JIT (macOS/Linux arm64)
+npx chamois app.tsx                                  # native JSX/TSX + node_modules (ESM & CJS)
 npx chamois compile examples/typed_aot.ts -o app.chbc && npx chamois app.chbc
-npx chamois build examples/typed_aot.ts -o ./myapp --aot  # standalone native binary
+npx chamois build examples/typed_aot.ts -o ./myapp --aot  # standalone native binary (bundles node_modules)
 npx chamois --profile --profile-out app.cpuprofile examples/typed_aot.ts
 npx chamois --inspect-brk=127.0.0.1:9229 examples/typed_aot.ts
 
@@ -104,7 +106,7 @@ Add Chamois directly by version tag in `Package.swift` or Xcode (zero `unsafeFla
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/tsapeta/chamois.git", from: "0.3.0"),
+    .package(url: "https://github.com/tsapeta/chamois.git", from: "0.4.0"),
 ]
 ```
 
@@ -194,7 +196,7 @@ let checksum = try frame.withUnsafeMutableBufferPointer { buf in
 
 ## Architecture
 
-- **`CChamoisABI`** (`DispatchABI.h`, `ChamoisPlatform.h`, `ChamoisSync.h`, `RegExpABI.h`, `Dispatch.c`, `DispatchTail.h`, `AotHelpers.c`, `GC.c`, `JSON.c`, `RegExp.c`, `Sync.c`, `Platform.c`): Single source of truth for the binary ABI shared verbatim across Swift, the handwritten C bytecode interpreter (32-byte-aligned `preserve_none` + `musttail` tail-call dispatch on Apple and Linux arm64/x86_64 with computed-goto fallback on Windows, `preserve_most` slow-path trampolines), native C11 stop-the-world generational copying GC (`GC.c`), native C11 NEON `JSON.parse`/`JSON.stringify`, a native C backtracking/DFA RegExp engine with lazy compilation, DFA leftmost-start acceleration, and ARM64 NEON literal/char-class scanning, cross-platform OS/crypto/socket primitives (`Platform.c`), re-entrant locks (`os_unfair_lock` on Apple, `pthread_mutex_t` on Linux, `SRWLOCK` on Windows), static AOT registry (`AotHelpers.c`), and emitted C11 native AOT modules.
+- **`CChamoisABI`** (`DispatchABI.h`, `ChamoisPlatform.h`, `ChamoisSync.h`, `RegExpABI.h`, `Dispatch.c`, `DispatchTail.h`, `JIT.c`, `AotHelpers.c`, `GC.c`, `JSON.c`, `RegExp.c`, `Sync.c`, `Platform.c`): Single source of truth for the binary ABI shared verbatim across Swift, the handwritten C bytecode interpreter (32-byte-aligned `preserve_none` + `musttail` tail-call dispatch on Apple and Linux arm64/x86_64 with computed-goto fallback on Windows, `preserve_most` slow-path trampolines), the opt-in ARM64 runtime JIT (`JIT.c`, compiled out on iOS and Windows), native C11 stop-the-world generational copying GC (`GC.c`), native C11 NEON `JSON.parse`/`JSON.stringify`, a native C backtracking/DFA RegExp engine with lazy compilation, DFA leftmost-start acceleration, and ARM64 NEON literal/char-class scanning, cross-platform OS/crypto/socket primitives (`Platform.c`), re-entrant locks (`os_unfair_lock` on Apple, `pthread_mutex_t` on Linux, `SRWLOCK` on Windows), static AOT registry (`AotHelpers.c`), and emitted C11 native AOT modules.
 - **`ChamoisCore`** (`JSValue`, `HeapCage`, `Bytecode`, `BytecodeFile`, `JSRegExp`, `PlatformLock`):
   - 64-bit NaN-boxed `JSValue` registers (`BitwiseCopyable`) and 32-bit `SmallValue` heap slots (compressed 8-byte aligned `HeapPtr32` + 29-bit SMIs + immediates).
   - Contiguous 32-bit offset heap cage backed by portable virtual memory (`ch_vm_alloc` / `ch_vm_free`) with a native C11 stop-the-world generational copying GC (`GC.c` + `HeapCage.swift`: bump-allocated nursery, semi-space old gen, write barriers, `HostArena` string copy-on-promotion, inline array expandos, and deterministic ARC finalization for swept host objects and `ArrayBuffer`s).
@@ -207,7 +209,7 @@ let checksum = try frame.withUnsafeMutableBufferPointer { buf in
   - Unified Swift class -> JS prototype chain (`vm.registerClass(Dog.self, inherits: Animal.self)`): real prototype inheritance, `instanceof`, JS `class MyDog extends Dog { constructor(...) { super(...); } }`, KeyPath-backed and direct `@convention(c)` fast C-ABI live Swift properties (`CH_PIC_FAST_ACCESSOR`), GC-tracked 1:1 `===` identity preservation, and lazy expando properties on Swift instances.
   - Pre-registered `JSRecord` shapes (`borrowing` slot writers, realm-checked via `vmId`) for O(1) Swift struct <-> JS object materialization and extraction with no JSON serialization.
   - Swift 6 non-copyable (`~Copyable`) zero-copy seam types: `JSReadView` (with `@available(macOS 26, iOS 26, *)` `Span<Double>` / `Span<UInt8>` views), `RootScope`, `DetachedBufferScope` (including zero-copy `borrowUint8Array` with automatic detachment on scope exit), `VMLockToken`, typed `JSModuleBuilder` sync and `asyncFunction` / `asyncMethod` thunks, and `@dynamicMemberLookup` / `@dynamicCallable` `JSHandle`.
-- **`ChamoisCompile`**: Zero-dependency pure-Swift JS & TypeScript lexer, recursive-descent parser (`TypeScriptParser`), lexical upvalue resolver (unboxed direct upvalues for read-only captures, boxed `ChUpvalCell` only for mutated captures), type-hint capture, and register bytecode compiler.
+- **`ChamoisCompile`**: Zero-dependency pure-Swift JS, TypeScript, JSX, and TSX lexer/parser (`TypeScriptParser`, `JSXParser` with classic and React 17+ automatic runtimes + pragmas), Node.js `node_modules` / `package.json` `exports`/`imports` resolver (`ModuleResolver`), lexical upvalue resolver (unboxed direct upvalues for read-only captures, boxed `ChUpvalCell` only for mutated captures), type-hint capture, and register bytecode compiler.
 - **`ChamoisAOT`** (`AOTEmitter`, `AllocLoopOpt`, `ArrayLoopOpt`, `LoopOpt`, `FastLeaf`, `UnboxedNum`, `TypedArrayLoopOpt`, `ClangAOTDriver`): Bytecode -> GNU C11 emitter (strict-aliasing clean via `memcpy`, `__restrict` pointers, `-ffp-contract=off -fno-fast-math`, inline C nursery allocators, liveness-filtered spills, `KnownNum` branchless numeric dataflow, shared interpreter PICs + devirtualized calls, allocating-loop versioning with LICM and scalar promotion, untyped JS array loop versioning for `PACKED_DOUBLE` and `PACKED_SV` arrays with exact bailout, speculative `always_inline` value/mutating/constructor leaves with nursery rollback, TypeScript Level 2 unboxed `: number` multi-function C helpers and hoisted SIMD `TypedArray` compute loops, `--aot-size` / `-Os` outlined PIC mode, PGO compile masks, static auto-registering `.o`/`.a` archives, and transparent mixed-mode AOT/interpreter calls) + cross-platform Clang driver (`.dylib` / `.so` / `.dll` / `.a`).
 - **`ChamoisCLI` & `ChamoisCompilerCLI`**: User-facing `chamois` runner/REPL/compiler/static-AOT compiler (`compile-aot`)/standalone-binary builder (`StandaloneBuilder`: Mach-O `__CHAMOIS,__bundle` on macOS, ELF overlay on Linux, PE overlay on Windows)/CPU profiler/Chrome DevTools CDP server (`CDPInspector`) and lightweight `chamoisc` build-time `.chbc` bundler compiler.
 
@@ -249,15 +251,16 @@ CHAMOIS_ENABLE_JSI=1 CHAMOIS_RN_JSI_PATH=/path/to/react-native/packages/react-na
 
 All macOS numbers below were measured on Apple Silicon (Apple M5 Pro, arm64 macOS) in `-c release` with interactive P-core QoS scheduling.
 
-### V8 Benchmark Suite v7 (JIT-less VMs)
+### V8 Benchmark Suite v7 (JIT-less VMs &amp; Opt-In Chamois ARM64 JIT)
 
-Standard 8-suite `v8-v7` composite score across JIT-less engines on Apple M5 Pro (higher is faster; median of 3 alternating runs for Chamois `0.3.0` and Ibex `361b8d4`; Ibex compiled with `--script` and run with `--no-lockdown --max-heap-mb 512` so `Splay` does not hit its default heap cap):
+Standard 8-suite `v8-v7` composite score on Apple M5 Pro (higher is faster; median of 3 runs in `-c release` with `CHAMOIS_FAST_BUILD=1` for Chamois `0.4.0`; Ibex `361b8d4` compiled with `--script` and run with `--no-lockdown --max-heap-mb 512` so `Splay` does not hit its default heap cap):
 
 | Engine | Score | Richards | DeltaBlue | Crypto | RayTrace | EarleyBoyer | RegExp | Splay | NavierStokes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Chamois AOT (`0.3.0`)** | **15,739** | 7,509 | 8,146 | 32,228 | 16,724 | 20,590 | 7,252 | 20,902 | 38,173 |
+| **Chamois Opt-In JIT (`0.4.0`, `--jit`, ARM64)** | **20,668** | 9,366 | 14,625 | 26,461 | 39,811 | 30,158 | 9,508 | 22,663 | 35,509 |
+| **Chamois AOT (`0.4.0`, zero-JIT)** | **19,579** | 8,737 | 10,850 | 33,213 | 19,388 | 34,731 | 10,173 | 25,735 | 38,912 |
 | Ibex AOT (`361b8d4`) | 11,409 | 5,567 | 6,294 | 8,448 | 10,867 | 21,476 | 6,377 | 21,856 | 30,035 |
-| **Chamois Interpreter (`0.3.0`)** | **8,221** | 4,049 | 5,780 | 5,254 | 10,550 | 19,062 | 7,161 | 16,632 | 7,129 |
+| **Chamois Interpreter (`0.4.0`, zero-JIT)** | **8,670** | 4,007 | 5,713 | 5,231 | 10,941 | 18,521 | 10,011 | 18,507 | 7,102 |
 | Static Hermes (`-O`) | 8,207 | 5,532 | 5,296 | 8,394 | 14,623 | 17,684 | 2,338 | 13,642 | 10,148 |
 | Ibex Interpreter (`361b8d4`) | 7,697 | 4,317 | 5,429 | 4,007 | 10,392 | 14,984 | 6,513 | 19,322 | 6,523 |
 | Hermes | 6,385 | 3,287 | 3,749 | 5,645 | 11,384 | 13,703 | 2,375 | 12,260 | 8,738 |

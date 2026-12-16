@@ -22,6 +22,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `include/ChamoisPlatform.h` + `Platform.c`: Pure C11 cross-platform OS and crypto layer (VM alloc, read-only file mapping, thread stack bounds, large-stack worker threads, monotonic clock, CSPRNG, SHA-1/256/384/512, `dlopen`/`LoadLibraryW`, `ch_memmem`, TCP sockets).
   - `Sync.c` + `AotHelpers.c`: Allocation-free re-entrant locks (`os_unfair_lock` / `pthread_mutex_t` / `SRWLOCK`), shared AOT helpers, and process-wide static AOT registry.
   - `Dispatch.c` + `DispatchTail.h`: 32-byte-aligned `preserve_none` + `musttail` tail-call bytecode interpreter on Apple/Linux arm64/x86_64 with computed-goto fallback (`-DCH_HAVE_TAIL_DISPATCH=0`, default on Windows) and superinstruction fusion (`chamois_dispatch_run`, `chamois_interp_fuse`).
+  - `JIT.c`: Opt-in ARM64 runtime JIT compiler (macOS/Linux ARM64 under `CH_ENABLE_JIT=1`, off unless `--jit` / `JSVM.jitEnabled = true`, compiled to zero-byte stubs on iOS and Windows).
   - `GC.c`: Native C11 generational copying GC (`ch_gc_scavenge_minor`, `ch_gc_scavenge_major`, root scanning, Cheney loop, weak-set/expando updates).
   - `JSON.c`: Native C11 `JSON.parse` and `JSON.stringify` (ARM64 NEON string scanning/escaping, depth-separated next-key predictor, shape transition cache, pre-quoted key cache, 2-digit integer formatter).
   - `RegExp.c`: Native C backtracking/DFA RegExp engine (DFA leftmost-start accelerator, ARM64 NEON 2-byte literal search and `vqtbl1q_u8` 128-bit ASCII char-class scanning).
@@ -33,7 +34,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
 - `Sources/ChamoisVM/`:
   - `JSVM.swift`: VM lifecycle, `syncFromC()` / `syncToC()`, GC root visitor (`visitRoots`), atom table, allocation helpers, AOT module registration.
   - `ShapeTable.swift`: Hidden-class shape tree and slot maps.
-  - `VMSafety.swift`, `EventLoop.swift`, `Timers.swift`, `WebGlobals.swift`: Opt-in thread safety (`LockedJSVM`), cross-VM value isolation, Swift `async`/`await` <-> JS `Promise` event loop, timers, and opt-in Web/WinterCG globals.
+  - `VMSafety.swift`, `SnapshotState.swift`, `EventLoop.swift`, `Timers.swift`, `WebGlobals.swift`: Opt-in thread safety (`LockedJSVM`), cross-VM value isolation, microsecond `VMCheckpoint` / `rollback` / `fork`, Swift `async`/`await` <-> JS `Promise` event loop, timers, and opt-in Web/WinterCG globals.
   - `SlowPaths.swift`: C-to-Swift slow-path callbacks (`ChSlowOps`).
   - `Builtins.swift`: Built-in JS globals (`Math`, `console`, `Array`, `ArrayBuffer`, `Uint8Array`, `Int32Array`, `Float64Array`, `String.prototype`, `Object`).
   - `BuiltinsIntl.swift`: Zero-bloat ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `Segmenter`, `ListFormat`, `RelativeTimeFormat`, `DisplayNames`) backed by public Apple `Foundation` APIs on Apple platforms and portable Swift/Foundation fallbacks on Linux and Windows.
@@ -48,7 +49,8 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `JSClass.swift`: Unified Swift class -> JS prototype chain, `instanceof`, JS `extends`, KeyPath and direct `@convention(c)` fast C-ABI properties (`CH_PIC_FAST_ACCESSOR`), weak identity map, lazy expandos.
   - `JSModule.swift`: Typed `JSModuleBuilder` for Expo-style native modules.
 - `Sources/ChamoisCompile/`:
-  - `Lexer.swift`, `Parser.swift`, `AST.swift`, `Compiler.swift`: Pure-Swift JS frontend and bytecode emitter (read-only upvalues are unboxed; mutated upvalues use `ChUpvalCell`).
+  - `Lexer.swift`, `Parser.swift`, `TypeScriptParser.swift`, `JSXParser.swift`, `AST.swift`, `Compiler.swift`, `ESModuleCompiler.swift`: Pure-Swift JS/TS/JSX/TSX frontend and bytecode emitter (read-only upvalues are unboxed; mutated upvalues use `ChUpvalCell`).
+  - `ModuleResolver.swift`: Cross-platform Node.js `node_modules` and `package.json` `exports`/`imports` resolver with order-preserving JSON parsing and lexical ESM detection.
 - `Sources/ChamoisAOT/`:
   - `AOTEmitter.swift`: Bytecode -> GNU C11 code generator (includes `DispatchABI.h` directly).
   - `AllocLoopOpt.swift`: Allocating-loop versioning with LICM and scalar promotion.

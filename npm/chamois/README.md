@@ -2,10 +2,10 @@
 
 Zero-JIT, embeddable JavaScript & TypeScript engine built for Swift 6 (macOS, iOS, Linux, Windows), sandboxed execution, and tiny standalone native binaries.
 
-- **#1 JIT-less VM on V8-v7 & 9/10 wins on Meta's Hermes Showcase:** 15,739 in C11 AOT and 8,221 in the pure bytecode interpreter on Apple M5 Pro, with zero JIT entitlements.
+- **#1 JIT-less VM on V8-v7 & 9/10 wins on Meta's Hermes Showcase:** 19,579 in zero-JIT C11 AOT and 8,670 in the pure bytecode interpreter on Apple M5 Pro (or 20,668 with opt-in `--jit` on macOS/Linux ARM64), with zero JIT entitlements by default.
 - **Microsecond VM fork & rollback (Swift API):** Checkpoint, fork (`73,708 ns`, ~13,500 isolated sandboxes/sec), and roll back (`28,417 ns`) a warmed ~1 MiB VM with deterministic fuel and memory caps.
-- **Direct TypeScript + type-guided C11 AOT:** Run `.ts` files directly, compile hot functions to native C11 with `--aot` (`.dylib`/`.so`/`.dll`), or emit App Store-ready static `.a` archives with `chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`.
-- **Standalone native executables:** Bundle JS/TS scripts or multi-file ES module graphs into self-contained executables (`chamois build app.ts -o myapp [--aot --pgo app.cpuprofile --aot-size]`) on macOS (Mach-O, ~5.5 MiB), Linux (ELF), and Windows (PE).
+- **Direct TypeScript, JSX/TSX & `node_modules` resolution:** Run `.ts`, `.jsx`, and `.tsx` files directly (classic and React 17+ automatic JSX runtimes, `@jsx` / `@jsxImportSource` pragmas) with full `node_modules` (`package.json` `exports`/`imports`, scoped packages, symlinks) and CommonJS interop, compile hot functions to native C11 with `--aot` (`.dylib`/`.so`/`.dll`), or emit App Store-ready static `.a` archives with `chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`.
+- **Standalone native executables:** Bundle JS/TS/TSX scripts, multi-file ES/CJS module graphs, and `node_modules` dependencies into self-contained executables (`chamois build app.tsx -o myapp [--aot --pgo app.cpuprofile --aot-size]`) on macOS (Mach-O, ~5.5 MiB), Linux (ELF), and Windows (PE).
 - **Zero-copy `.chbc` v2 bytecode:** Precompile JS/TS bundles with `chamois compile` (or `chamoisc`) and execute them via `mmap`.
 - **Web/WinterCG globals & zero-bloat `Intl`:** Built-in `fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.subtle`, `structuredClone`, timers, plus full ECMA-402 `Intl` with zero bundled ICU tables.
 - **CPU Profiler + Chrome DevTools (CDP):** Export V8 `.cpuprofile` flamegraphs and PGO AOT recommendations (`--profile`, `--profile-out`), or attach Chrome DevTools via `--inspect` / `--inspect-brk`.
@@ -23,9 +23,10 @@ npx chamois
 # Evaluate inline TypeScript
 npx chamois -p "const xs: number[] = [1, 2, 3]; xs.reduce((a, b) => a + b, 0)" --ts
 
-# Run a TypeScript file in the bytecode interpreter or with C11 native AOT
-npx chamois run app.ts
+# Run a TypeScript or TSX file (interpreter, C11 AOT, or opt-in ARM64 JIT)
+npx chamois run app.tsx
 npx chamois run --aot app.ts
+npx chamois run --jit app.ts
 
 # Compile a script or multi-file ES module graph into a ~5.5 MiB standalone executable
 npx chamois build app.ts -o ./myapp
