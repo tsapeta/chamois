@@ -16749,4 +16749,454 @@ struct ChamoisTests {
         jitVm.setFuelBudget(nil)
         #expect(try jitVm.evaluate("buildAll(1);").asNumber == (try interpVm.evaluate("buildAll(1);").asNumber))
     }
+
+    @Test("JSX and TSX compilation and execution (tags, fragments, spreads, entities, generics, pragmas) pass interpreter, AOT UBSan, and GC stress")
+    func testJSXAndTSXCompilationAndExecution() throws {
+        // 1. SourceLanguage inference
+        #expect(SourceLanguage.infer(fromPath: "App.tsx") == .tsx)
+        #expect(SourceLanguage.infer(fromPath: "Widget.jsx") == .jsx)
+        #expect(SourceLanguage.infer(fromPath: "util.ts") == .typeScript)
+        #expect(SourceLanguage.infer(fromPath: "util.js") == .javaScript)
+        #expect(SourceLanguage.tsx.isTypeScript && SourceLanguage.tsx.isJSX)
+        #expect(!SourceLanguage.jsx.isTypeScript && SourceLanguage.jsx.isJSX)
+
+        // 2. Comprehensive TSX program with pragma override, spreads, entities, comments, generics, and nesting
+        let tsxSource = #"""
+        /**
+         * @jsx h
+         * @jsxFrag Frag
+         */
+        const Frag = "__Frag";
+        function h(tag: any, props: any, ...children: any[]): any {
+            const name = typeof tag === "function" ? tag.name : tag;
+            return { tag: name, props, children };
+        }
+        const UI = {
+            Card: {
+                Header(p: { title: string }) { return p.title; }
+            }
+        };
+        function List<T>(p: { items: T[] }) { return p.items; }
+        const identity = <T,>(x: T): T => x;
+        const constrained = <T extends number>(x: T): number => x * 2;
+        const withJsxDefault = (el: any = <span>don't ) break</span>) => el;
+        const base = { role: "main", id: "old" };
+
+        const tree = (
+            <div {...base} id="root" disabled data-raw="a\nb &amp; &#65; &#x42;" icon=<my-icon name="star" />>
+                <>
+                    <UI.Card.Header title="Hi" />
+                    <svg:path d="M0 0" />
+                    <p>
+                        Don't stop! 100% &amp; &lt;ok&gt;
+                        /* not a comment */
+                        {/* real comment */}
+                        {identity(constrained(21))}
+                    </p>
+                    <List<number>>single</List>
+                    <List<Array<number>>>nested</List>
+                    {`tpl:${<em>a / b</em>.tag}:${/ok/.test("ok")}`}
+                    {withJsxDefault()}
+                </>
+            </div>
+        );
+        JSON.stringify(tree);
+        """#
+
+        let vm = JSVM()
+        let interpStr = vm.readString(try vm.evaluate(tsxSource, moduleName: "App.tsx", language: .tsx)) ?? ""
+        #expect(interpStr.contains(#""tag":"div""#))
+        #expect(interpStr.contains(#""role":"main","id":"root","disabled":true"#))
+        #expect(interpStr.contains(#""data-raw":"a\\nb & A B""#))
+        #expect(interpStr.contains(#""tag":"my-icon""#))
+        #expect(interpStr.contains(#""tag":"__Frag""#))
+        #expect(interpStr.contains(#""tag":"Header""#))
+        #expect(interpStr.contains(#""tag":"svg:path""#))
+        #expect(interpStr.contains(#"Don't stop! 100% & <ok> /* not a comment */"#))
+        #expect(interpStr.contains(",42]"))
+        #expect(interpStr.contains(#"{"tag":"List","props":null,"children":["single"]}"#))
+        #expect(interpStr.contains(#"{"tag":"List","props":null,"children":["nested"]}"#))
+        #expect(interpStr.contains(#""tpl:em:true""#))
+        #expect(interpStr.contains(#"{"tag":"span","props":null,"children":["don't ) break"]}"#))
+
+        // 3. C11 AOT with UBSan parity
+        let aotVm = JSVM()
+        let (aotRes, aotLib) = try aotVm.evaluateAOT(tsxSource, moduleName: "App.tsx", ubsan: true, language: .tsx)
+        let aotStr = withExtendedLifetime(aotLib) { aotVm.readString(aotRes) ?? "" }
+        #expect(aotStr == interpStr)
+
+        // 4. gcStress parity
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152)
+        stressVm.heap.gcStress = true
+        let stressStr = stressVm.readString(try stressVm.evaluate(tsxSource, moduleName: "App.tsx", language: .tsx)) ?? ""
+        #expect(stressStr == interpStr)
+        #expect(stressVm.heap.minorGCs > 20)
+
+        // 5. Explicit JSXOptions (classic custom factory/fragment) without pragmas
+        let jsxOnly = #"""
+        const F = "F";
+        const mk = (t, p, ...c) => t + ":" + (p ? p.x : "null") + ":" + c.join(",");
+        <><box x={7}>hi</box></>;
+        """#
+        let opts = JSXOptions(runtime: .classic, factory: "mk", fragment: "F")
+        let customOut: String = try vm.evaluate(jsxOnly, as: String.self, moduleName: "a.jsx", language: .jsx, jsx: opts)
+        #expect(customOut == "F:null:box:7:hi")
+
+        // 6. Syntax error validation
+        #expect(throws: CompileError.self) {
+            _ = try JSCompiler.compile("const a = <div></span>;", language: .jsx)
+        }
+        #expect(throws: CompileError.self) {
+            _ = try JSCompiler.compile("const a = <div>a > b</div>;", language: .jsx)
+        }
+        #expect(throws: CompileError.self) {
+            _ = try JSCompiler.compile("const a = <div>a } b</div>;", language: .jsx)
+        }
+        #expect(throws: CompileError.self) {
+            _ = try JSCompiler.compile("const a = <div x={} />;", language: .jsx)
+        }
+        #expect(throws: CompileError.self) {
+            // Angle-bracket type assertion is disallowed in TSX
+            _ = try JSCompiler.compile("const a = <number>42;", language: .tsx)
+        }
+        #expect(throws: CompileError.self) {
+            // Automatic JSX runtime requires ES module mode
+            _ = try JSCompiler.compile("const a = <div />;", language: .tsx, jsx: .automatic(importSource: "react"))
+        }
+    }
+
+    @Test("Automatic JSX runtime emits jsx/jsxs/Fragment imports, handles key extraction, and skips unused imports")
+    func testAutomaticJSXRuntimeAndPragmas() throws {
+        // 1. File with @jsxImportSource pragma using jsx, jsxs, Fragment, and key rules
+        let autoSrc = #"""
+        /** @jsxImportSource my-ui */
+        export const a = <div id="one" />;
+        export const b = <div key="k1" id="two">only-child</div>;
+        export const c = <div key="k2" id="three"><span>1</span><span>2</span></div>;
+        export const d = <>{a}{b}</>;
+        const extra = { key: "override", z: 9 };
+        export const e = <div key="k0" {...extra} />;
+        """#
+        let mod = try JSCompiler.compileModule(autoSrc, moduleName: "auto.tsx", language: .tsx)
+        let jsxImport = try #require(mod.imports.first(where: { $0.specifier == "my-ui/jsx-runtime" }))
+        let importedNames = Set(jsxImport.bindings.compactMap(\.importedName))
+        #expect(importedNames == ["jsx", "jsxs", "Fragment"])
+        #expect(mod.requestedModules.contains(where: { $0.specifier == "my-ui/jsx-runtime" }))
+
+        // Execute compiled module with a mock runtime namespace to verify exact call shapes
+        let vm = JSVM()
+        let driver = #"""
+        const runtime = {
+            Fragment: "__FRAG__",
+            jsx(type, props, key) { return { fn: "jsx", type, props, key: key ?? null }; },
+            jsxs(type, props, key) { return { fn: "jsxs", type, props, key: key ?? null }; },
+        };
+        const exportsObj = {};
+        """#
+        _ = try vm.evaluate(driver)
+        let resultStr = try vm.withBoundary { () -> String in
+            let loaded = try vm.loadModule(mod.bytecode, sourceURL: "auto.tsx")
+            let execFn = try vm.run(loaded)
+            let execPin = vm.pinRoot(execFn)
+            defer { vm.unpinRoot(execPin) }
+            let rtVal = vm.getGlobal("runtime")
+            let rtPin = vm.pinRoot(rtVal)
+            defer { vm.unpinRoot(rtPin) }
+            let impArr = try vm.allocSVArray(capacity: 1)
+            let impArrPin = vm.pinRoot(impArr)
+            defer { vm.unpinRoot(impArrPin) }
+            try vm.arrayPush(arrayVal: vm.getRoot(impArrPin), element: vm.getRoot(rtPin))
+            let regFn = try vm.evaluate("(function(name, getter) { exportsObj[name] = getter; })")
+            let regPin = vm.pinRoot(regFn)
+            defer { vm.unpinRoot(regPin) }
+            let noopFn = try vm.evaluate("(function() {})")
+            let noopPin = vm.pinRoot(noopFn)
+            defer { vm.unpinRoot(noopPin) }
+            _ = try vm.call(vm.getRoot(execPin), thisVal: .undefined, args: [
+                vm.getRoot(impArrPin), vm.getRoot(regPin), vm.getRoot(noopPin)
+            ])
+            let summary = try vm.evaluate("""
+            JSON.stringify({
+                a: exportsObj.a(),
+                b: exportsObj.b(),
+                c: exportsObj.c(),
+                d: exportsObj.d(),
+                e: exportsObj.e(),
+            })
+            """)
+            return vm.readString(summary) ?? ""
+        }
+        #expect(resultStr.contains(#""a":{"fn":"jsx","type":"div","props":{"id":"one"},"key":null}"#))
+        #expect(resultStr.contains(#""b":{"fn":"jsx","type":"div","props":{"id":"two","children":"only-child"},"key":"k1"}"#))
+        #expect(resultStr.contains(#""c":{"fn":"jsxs","type":"div","props":{"id":"three","children":[{"fn":"jsx","type":"span","props":{"children":"1"},"key":null},{"fn":"jsx","type":"span","props":{"children":"2"},"key":null}]},"key":"k2"}"#))
+        #expect(resultStr.contains(#""d":{"fn":"jsxs","type":"__FRAG__""#))
+        // Spread after `key` preserves key inside props so spread can override it
+        #expect(resultStr.contains(#""e":{"fn":"jsx","type":"div","props":{"key":"override","z":9},"key":null}"#))
+
+        // 2. TSX file without JSX in automatic mode must NOT inject a jsx-runtime import
+        let noJsx = try JSCompiler.compileModule(
+            "export const add = (a: number, b: number): number => a + b;",
+            moduleName: "helpers.tsx",
+            language: .tsx,
+            jsx: .automatic(importSource: "react")
+        )
+        #expect(noJsx.imports.isEmpty)
+        #expect(noJsx.requestedModules.isEmpty)
+    }
+
+    @Test("ModuleResolver resolves node_modules, scoped packages, exports conditions/patterns, imports, self-ref, and symlinks")
+    func testModuleResolverNodeModulesExportsAndImports() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("chamois-resolver-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        func write(_ relPath: String, _ content: String) throws -> String {
+            let url = root.appendingPathComponent(relPath)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            return url.resolvingSymlinksInPath().path
+        }
+
+        // Root package with self-reference & `#` subpath imports
+        _ = try write("package.json", """
+        {
+          "name": "my-app",
+          "type": "module",
+          "exports": {
+            ".": "./src/public.ts"
+          },
+          "imports": {
+            "#util": "./src/util.ts",
+            "#sub/*": "./src/sub/*.tsx",
+            "#ext": "dual-pkg"
+          }
+        }
+        """)
+        let appEntry = try write("src/nested/app.tsx", "export {};\n")
+        let publicTS = try write("src/public.ts", "export const pub = 1;\n")
+        let utilTS = try write("src/util.ts", "export const u = 2;\n")
+        let subCardTSX = try write("src/sub/card.tsx", "export const c = 3;\n")
+
+        // Dual ESM/CJS package with ordered conditional exports, wildcard patterns, null block, and trailing-slash prefix
+        _ = try write("node_modules/dual-pkg/package.json", """
+        {
+          "name": "dual-pkg",
+          "exports": {
+            ".": {
+              "types": "./dist/index.d.ts",
+              "import": "./dist/index.mjs",
+              "require": "./dist/index.cjs",
+              "default": "./dist/fallback.js"
+            },
+            "./feat/*": "./dist/feat/*.mjs",
+            "./internal": null,
+            "./legacy/": "./dist/legacy/"
+          }
+        }
+        """)
+        let dualESM = try write("node_modules/dual-pkg/dist/index.mjs", "export const kind = 'esm';\n")
+        let dualCJS = try write("node_modules/dual-pkg/dist/index.cjs", "module.exports = { kind: 'cjs' };\n")
+        let dualFeat = try write("node_modules/dual-pkg/dist/feat/alpha.mjs", "export const alpha = 1;\n")
+        let dualLegacy = try write("node_modules/dual-pkg/dist/legacy/old.js", "module.exports = 9;\n")
+
+        // Scoped package with legacy `module` vs `main` fields (no `exports`)
+        _ = try write("node_modules/@acme/lib/package.json", """
+        {
+          "name": "@acme/lib",
+          "module": "./esm/entry.js",
+          "main": "./cjs/entry.js"
+        }
+        """)
+        let acmeESM = try write("node_modules/@acme/lib/esm/entry.js", "var a=1;export{a};\n")
+        let acmeCJS = try write("node_modules/@acme/lib/cjs/entry.js", "exports.a = 1;\n")
+
+        // Symlinked pnpm-style package whose transitive dependency lives beside its realpath
+        let pnpmStorePkg = root.appendingPathComponent("store/linked-pkg")
+        _ = try write("store/linked-pkg/package.json", """
+        { "name": "linked-pkg", "main": "./index.js" }
+        """)
+        let linkedIndex = try write("store/linked-pkg/index.js", "module.exports = require('leaf-dep');\n")
+        let leafIndex = try write("store/node_modules/leaf-dep/index.js", "module.exports = 77;\n")
+        let symlinkPath = root.appendingPathComponent("node_modules/linked-pkg")
+        try fm.createSymbolicLink(at: symlinkPath, withDestinationURL: pnpmStorePkg)
+
+        let resolver = ModuleResolver()
+
+        // Ancestor node_modules + conditional exports order (import vs require, skipping `types`)
+        let resESM = try resolver.resolve(specifier: "dual-pkg", from: appEntry, isRequire: false)
+        #expect(resESM.path == dualESM)
+        #expect(resESM.format == .esm)
+
+        let resCJS = try resolver.resolve(specifier: "dual-pkg", from: appEntry, isRequire: true)
+        #expect(resCJS.path == dualCJS)
+        #expect(resCJS.format == .commonJS)
+
+        // Wildcard `*` export pattern
+        let resFeat = try resolver.resolve(specifier: "dual-pkg/feat/alpha", from: appEntry)
+        #expect(resFeat.path == dualFeat)
+
+        // Legacy trailing-slash export
+        let resLeg = try resolver.resolve(specifier: "dual-pkg/legacy/old.js", from: appEntry)
+        #expect(resLeg.path == dualLegacy)
+
+        // Explicitly null-blocked export fails with packageExportNotDefined
+        #expect(throws: ModuleResolutionError.packageExportNotDefined(packageName: "dual-pkg", subpath: "./internal")) {
+            _ = try resolver.resolve(specifier: "dual-pkg/internal", from: appEntry)
+        }
+
+        // Scoped package legacy `module` (ESM) vs `main` (CJS) + minified single-line ESM detection
+        let resAcmeESM = try resolver.resolve(specifier: "@acme/lib", from: appEntry, isRequire: false)
+        #expect(resAcmeESM.path == acmeESM)
+        #expect(resAcmeESM.format == .esm)
+        let resAcmeCJS = try resolver.resolve(specifier: "@acme/lib", from: appEntry, isRequire: true)
+        #expect(resAcmeCJS.path == acmeCJS)
+        #expect(resAcmeCJS.format == .commonJS)
+
+        // Package `#` imports (exact, wildcard, and bare package target)
+        #expect((try resolver.resolve(specifier: "#util", from: appEntry)).path == utilTS)
+        #expect((try resolver.resolve(specifier: "#sub/card", from: appEntry)).path == subCardTSX)
+        #expect((try resolver.resolve(specifier: "#ext", from: appEntry)).path == dualESM)
+
+        // Package self-reference
+        #expect((try resolver.resolve(specifier: "my-app", from: appEntry)).path == publicTS)
+
+        // TypeScript `.js` -> `.ts` / `.jsx` -> `.tsx` relative specifier rewriting
+        #expect((try resolver.resolve(specifier: "../util.js", from: appEntry)).path == utilTS)
+        #expect((try resolver.resolve(specifier: "../sub/card.jsx", from: appEntry)).path == subCardTSX)
+
+        // Symlinked pnpm-style package resolves its transitive dep from realpath ancestor node_modules
+        let resLinked = try resolver.resolve(specifier: "linked-pkg", from: appEntry, isRequire: true)
+        #expect(resLinked.path == linkedIndex)
+        let resLeaf = try resolver.resolve(specifier: "leaf-dep", from: resLinked.path, isRequire: true)
+        #expect(resLeaf.path == leafIndex)
+
+        // Lexical ESM syntax detector (minified ESM vs CJS vs strings/comments)
+        #expect(ModuleResolver.containsESModuleSyntax("var n=1;export{n};"))
+        #expect(ModuleResolver.containsESModuleSyntax("/* c */ import x from 'y';"))
+        #expect(!ModuleResolver.containsESModuleSyntax("const s = 'import x from \"y\"'; module.exports = s;"))
+        #expect(!ModuleResolver.containsESModuleSyntax("const p = import('./dyn.js'); console.log(import.meta);"))
+    }
+
+    @Test("chamois CLI and standalone build resolve node_modules (ESM, CJS interop, automatic TSX runtime, #imports)")
+    func testCLINodeModulesCommonJSInteropAndTSXStandaloneBuild() throws {
+        let chamoisBin = try #require(Self.builtChamoisCLIURL())
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chamois-nm-e2e-\(UUID().uuidString)", isDirectory: true)
+        let proj = tmp.appendingPathComponent("proj", isDirectory: true)
+        try fm.createDirectory(at: proj, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        func write(_ rel: String, _ body: String) throws -> URL {
+            let u = proj.appendingPathComponent(rel)
+            try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try body.write(to: u, atomically: true, encoding: .utf8)
+            return u
+        }
+
+        // Root package.json with `#` import
+        _ = try write("package.json", """
+        {
+          "name": "demo-tsx-app",
+          "type": "module",
+          "imports": {
+            "#brand": "./src/brand.ts"
+          }
+        }
+        """)
+        _ = try write("src/brand.ts", "export const BRAND = 'Chamois';\n")
+
+        // 1. ESM JSX runtime package in node_modules (minified single-line ESM without `"type": "module"`, like Preact)
+        _ = try write("node_modules/mini-jsx/package.json", """
+        {
+          "name": "mini-jsx",
+          "exports": {
+            ".": { "import": "./dist/index.module.js" },
+            "./jsx-runtime": { "import": "./dist/jsx-runtime.module.js" }
+          }
+        }
+        """)
+        _ = try write("node_modules/mini-jsx/dist/jsx-runtime.module.js", """
+        const Fragment="__F__";function jsx(t,p,k){return{t:typeof t==="function"?t(p):t,p,k:k??null}}const jsxs=jsx;export{Fragment,jsx,jsxs};
+        """)
+        _ = try write("node_modules/mini-jsx/dist/index.module.js", """
+        function render(node){if(node==null||typeof node==="boolean")return"";if(typeof node!=="object")return String(node);if(Array.isArray(node))return node.map(render).join("");if(node.t&&typeof node.t==="object")return render(node.t);const c=render(node.p&&node.p.children);if(node.t==="__F__")return c;const attrs=Object.keys(node.p||{}).filter(k=>k!=="children").map(k=>` ${k}="${node.p[k]}"`).join("");return `<${node.t}${attrs}>${c}</${node.t}>`;}export{render};
+        """)
+
+        // 2. CommonJS package in node_modules with relative require(), JSON require(), and circular require()
+        _ = try write("node_modules/cjs-math/package.json", """
+        { "name": "cjs-math", "main": "./index.js" }
+        """)
+        _ = try write("node_modules/cjs-math/data.json", """
+        { "offset": 10 }
+        """)
+        _ = try write("node_modules/cjs-math/helper.js", """
+        const data = require('./data.json');
+        exports.addOffset = function(x) { return x + data.offset; };
+        """)
+        _ = try write("node_modules/cjs-math/index.js", """
+        const helper = require('./helper');
+        function compute(n) { return helper.addOffset(n * 3); }
+        module.exports = { compute, version: '1.0' };
+        """)
+
+        // 3. Scoped ESM package
+        _ = try write("node_modules/@demo/badge/package.json", """
+        { "name": "@demo/badge", "type": "module", "exports": "./index.js" }
+        """)
+        _ = try write("node_modules/@demo/badge/index.js", """
+        export function formatBadge(label, val) { return `${label}:${val}`; }
+        """)
+
+        // Entry TSX file exercising automatic JSX runtime, CJS default+named imports, scoped package, and `#` imports
+        let entryTSX = try write("src/app.tsx", """
+        /** @jsxImportSource mini-jsx */
+        import { render } from "mini-jsx";
+        import cjsMath, { compute } from "cjs-math";
+        import { formatBadge } from "@demo/badge";
+        import { BRAND } from "#brand";
+
+        function Pill({ text }: { text: string }) {
+            return <span class="pill">{text}</span>;
+        }
+
+        const total = compute(7);
+        const html = render(
+            <div data-v={cjsMath.version}>
+                <>
+                    <Pill text={formatBadge(BRAND, total)} />
+                    <b>done</b>
+                </>
+            </div>
+        );
+        console.log(html);
+        """)
+
+        let expectedHTML = #"<div data-v="1.0"><span class="pill">Chamois:31</span><b>done</b></div>"#
+
+        // Run directly via CLI
+        let runDirect = try Self.runCLI(chamoisBin, arguments: [entryTSX.path], cwd: proj)
+        #expect(runDirect.exitCode == 0, "stderr: \(runDirect.stderr)")
+        #expect(runDirect.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == expectedHTML)
+
+        // Build standalone executable, delete project & node_modules, and execute standalone binary
+        let outBin = tmp.appendingPathComponent("tsx_nm_bin" + Self.executableExtension)
+        let buildRes = try Self.runCLI(chamoisBin, arguments: ["build", entryTSX.path, "-o", outBin.path], cwd: proj)
+        #expect(buildRes.exitCode == 0, "stderr: \(buildRes.stderr)")
+
+        // Also test direct `.cjs` execution before deleting `proj`
+        let entryCJS = try write("entry.cjs", """
+        const m = require('cjs-math');
+        console.log('cjs:' + m.compute(4) + ':' + (typeof require.resolve('cjs-math') === 'string'));
+        """)
+        let runCJS = try Self.runCLI(chamoisBin, arguments: [entryCJS.path], cwd: proj)
+        #expect(runCJS.exitCode == 0, "stderr: \(runCJS.stderr)")
+        #expect(runCJS.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "cjs:22:true")
+
+        // Delete entire project + node_modules to verify standalone binary is 100% self-contained
+        try fm.removeItem(at: proj)
+        let runStandalone = try Self.runCLI(outBin, arguments: [], cwd: tmp)
+        #expect(runStandalone.exitCode == 0, "stderr: \(runStandalone.stderr)")
+        #expect(runStandalone.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == expectedHTML)
+    }
 }

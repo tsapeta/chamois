@@ -1,5 +1,6 @@
 /*
  * Chamois Opt-In ARM64 Runtime JIT (Sources/CChamoisABI/JIT.c)
+ * @ref LLP 0004#opt-in-arm64-runtime-jit -- Opt-in ARM64 JIT platform gating, dual-entry ABI, GC/bailout soundness, and checkpoint reset
  *
  * Strictly opt-in (compiled only on macOS/Linux ARM64 when CH_ENABLE_JIT=1, and off at
  * runtime unless JSVM.jitEnabled = true / `--jit`). Compiles warm Chamois functions directly

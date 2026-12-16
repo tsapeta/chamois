@@ -15,7 +15,8 @@ func fail(_ message: String) -> Never {
 var input: String?
 var output: String?
 var moduleName = "<main>"
-var forceTypeScript = false
+var languageOverride: SourceLanguage?
+var jsxOptions = JSXOptions.classic
 var args = CommandLine.arguments.dropFirst()
 while let arg = args.popFirst() {
     switch arg {
@@ -26,16 +27,27 @@ while let arg = args.popFirst() {
         guard let name = args.popFirst() else { fail("--module-name needs a name") }
         moduleName = name
     case "--ts", "--typescript":
-        forceTypeScript = true
+        languageOverride = .typeScript
+    case "--jsx":
+        languageOverride = .jsx
+    case "--tsx":
+        languageOverride = .tsx
+    case "--jsx-factory":
+        guard let expr = args.popFirst() else { fail("--jsx-factory needs an expression") }
+        jsxOptions.factory = expr
+        jsxOptions.runtime = .classic
+    case "--jsx-fragment":
+        guard let expr = args.popFirst() else { fail("--jsx-fragment needs an expression") }
+        jsxOptions.fragment = expr
     case "-h", "--help":
-        print("usage: chamoisc <input.js|ts> -o <output.chbc> [--module-name <name>] [--ts]")
+        print("usage: chamoisc <input.js|ts|jsx|tsx> -o <output.chbc> [--module-name <name>] [--ts|--jsx|--tsx]")
         ChamoisPlatform.exitProcess(0)
     default:
         guard input == nil else { fail("unexpected argument '\(arg)'") }
         input = arg
     }
 }
-guard let input, let output else { fail("usage: chamoisc <input.js|ts> -o <output.chbc> [--module-name <name>] [--ts]") }
+guard let input, let output else { fail("usage: chamoisc <input.js|ts|jsx|tsx> -o <output.chbc> [--module-name <name>] [--ts|--jsx|--tsx]") }
 
 let source: String
 do {
@@ -43,9 +55,9 @@ do {
 } catch {
     fail("cannot read \(input): \(error.localizedDescription)")
 }
-let language: SourceLanguage = forceTypeScript ? .typeScript : .infer(fromPath: input)
+let language: SourceLanguage = languageOverride ?? .infer(fromPath: input)
 do {
-    let module = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+    let module = try JSCompiler.compile(source, moduleName: moduleName, language: language, jsx: jsxOptions)
     try Data(module.serialized()).write(to: URL(fileURLWithPath: output))
 } catch {
     fail("\(input): \(error)")

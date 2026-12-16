@@ -5,28 +5,30 @@
 @_exported import ChamoisAOT
 
 public extension JSVM {
-    /// Convenience helper: compile JS or TypeScript source to bytecode, load it, and run it in the interpreter.
+    /// Convenience helper: compile JS, TypeScript, JSX, or TSX source to bytecode, load it, and run it in the interpreter.
     @discardableResult
     func evaluate(
         _ source: String,
         moduleName: String = "<eval>",
-        language: SourceLanguage = .javaScript
+        language: SourceLanguage = .javaScript,
+        jsx: JSXOptions = .classic
     ) throws -> JSValue {
-        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language, jsx: jsx)
         return try withBoundary {
             let loaded = try loadModule(bytecode, sourceURL: moduleName)
             return try run(loaded)
         }
     }
 
-    /// Evaluate JS or TypeScript and convert the result directly to a Swift `JSConvertible` type.
+    /// Evaluate JS, TypeScript, JSX, or TSX and convert the result directly to a Swift `JSConvertible` type.
     func evaluate<R: JSConvertible>(
         _ source: String,
         as type: R.Type = R.self,
         moduleName: String = "<eval>",
-        language: SourceLanguage = .javaScript
+        language: SourceLanguage = .javaScript,
+        jsx: JSXOptions = .classic
     ) throws -> R {
-        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language, jsx: jsx)
         return try withBoundary {
             let loaded = try loadModule(bytecode, sourceURL: moduleName)
             let val = try run(loaded)
@@ -87,9 +89,10 @@ public extension JSVM {
         compileMask: [Bool]? = nil,
         sizeMode: Bool = false,
         ubsan: Bool = false,
-        language: SourceLanguage = .javaScript
+        language: SourceLanguage = .javaScript,
+        jsx: JSXOptions = .classic
     ) throws -> (result: JSValue, library: CompiledAOTLibrary) {
-        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language, jsx: jsx)
         let lib = try ClangAOTDriver.compileAndLoad(
             bytecode,
             options: AOTEmitOptions(compileMask: compileMask, sizeMode: sizeMode),
@@ -112,9 +115,10 @@ public extension LockedJSVM {
         as type: R.Type = R.self,
         moduleName: String = "<eval>",
         language: SourceLanguage = .javaScript,
+        jsx: JSXOptions = .classic,
         eventLoop: JSEventLoop? = nil
     ) async throws -> R {
-        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language, jsx: jsx)
         return try await awaitPromise(as: R.self, eventLoop: eventLoop) { vm in
             let loaded = try vm.loadModule(bytecode, sourceURL: moduleName)
             return try vm.run(loaded)
@@ -126,9 +130,10 @@ public extension LockedJSVM {
         _ source: String,
         moduleName: String = "<eval>",
         language: SourceLanguage = .javaScript,
+        jsx: JSXOptions = .classic,
         eventLoop: JSEventLoop? = nil
     ) async throws {
-        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language, jsx: jsx)
         try await awaitVoidPromise(eventLoop: eventLoop) { vm in
             let loaded = try vm.loadModule(bytecode, sourceURL: moduleName)
             return try vm.run(loaded)

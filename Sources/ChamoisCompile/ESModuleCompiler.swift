@@ -618,6 +618,31 @@ extension Parser {
 
             stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: true))
         }
+        try checkCurrentLexError()
+
+        // Inject synthetic automatic JSX runtime import if JSX automatic mode emitted helpers
+        if jsxUsedJSX || jsxUsedJSXS || jsxUsedFragment {
+            var baseSrc = jsxOptions.importSource
+            while baseSrc.hasSuffix("/") { baseSrc.removeLast() }
+            let runtimeSpec = "\(baseSrc)/jsx-runtime"
+            var jsxBindings: [ESModuleImportBinding] = []
+            if jsxUsedJSX {
+                jsxBindings.append(ESModuleImportBinding(localName: "__ch_jsx", importedName: "jsx"))
+            }
+            if jsxUsedJSXS {
+                jsxBindings.append(ESModuleImportBinding(localName: "__ch_jsxs", importedName: "jsxs"))
+            }
+            if jsxUsedFragment {
+                jsxBindings.append(ESModuleImportBinding(localName: "__ch_jsx_Fragment", importedName: "Fragment"))
+            }
+            imports.append(ESModuleImport(specifier: runtimeSpec, phase: "eval", attributes: [:], bindings: jsxBindings))
+            let alreadyRequested = requestedModules.contains {
+                $0.specifier == runtimeSpec && $0.phase == "eval" && $0.attributes.isEmpty
+            }
+            if !alreadyRequested {
+                requestedModules.append(ESModuleRequest(specifier: runtimeSpec, phase: "eval", attributes: [:]))
+            }
+        }
 
         try validateScopeDeclarations(stmts, isFunctionOrScript: false, extraLexNames: importedNames, checkExtraAgainstVar: true, line: 1, col: 1)
         try ensureNoUncoveredInits()
@@ -692,10 +717,11 @@ extension JSCompiler {
         _ source: String,
         moduleName: String = "<module>",
         forceAsync: Bool = false,
-        language: SourceLanguage = .javaScript
+        language: SourceLanguage = .javaScript,
+        jsx: JSXOptions = .classic
     ) throws -> CompiledESModule {
         try CompileStack.run { stack in
-            try compileModule(source, moduleName: moduleName, forceAsync: forceAsync, language: language, stackGuard: stack)
+            try compileModule(source, moduleName: moduleName, forceAsync: forceAsync, language: language, jsx: jsx, stackGuard: stack)
         }
     }
 
@@ -704,12 +730,27 @@ extension JSCompiler {
         moduleName: String,
         forceAsync: Bool,
         language: SourceLanguage,
+        jsx: JSXOptions,
         stackGuard: StackGuard
     ) throws -> CompiledESModule {
-        let isTS = language == .typeScript
-        var lexer = Lexer(source, isTypeScript: isTS)
-        let tokens = try lexer.tokenize()
-        var parser = Parser(tokens, isModule: true, isTypeScript: isTS, source: source, stackGuard: stackGuard)
+        let isTS = language.isTypeScript
+        var parser: Parser
+        if language.isJSX {
+            let effectiveJSX = JSXOptions.resolvingPragmas(in: source, defaults: jsx)
+            let stream = JSXTokenStream(source, isTypeScript: isTS)
+            parser = Parser(
+                jsxStream: stream,
+                isModule: true,
+                isTypeScript: isTS,
+                jsxOptions: effectiveJSX,
+                source: source,
+                stackGuard: stackGuard
+            )
+        } else {
+            var lexer = Lexer(source, isTypeScript: isTS)
+            let tokens = try lexer.tokenize()
+            parser = Parser(tokens, isModule: true, isTypeScript: isTS, source: source, stackGuard: stackGuard)
+        }
         let parsed = try parser.parseModule()
 
         // Map imported local identifier names -> (importIdx, importedName?)

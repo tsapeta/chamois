@@ -51,8 +51,14 @@ public struct Parser {
     var inStrictMode: Bool = false
     var isModule: Bool = false
     var isTypeScript: Bool = false
+    var isJSX: Bool = false
+    var jsxOptions: JSXOptions = .classic
+    var jsxStream: JSXTokenStream? = nil
+    var jsxUsedJSX: Bool = false
+    var jsxUsedJSXS: Bool = false
+    var jsxUsedFragment: Bool = false
     var tsBacktrackDepth: Int = 0
-    var tsTokenEdits: [(index: Int, original: Token)] = []
+    var tsTokenEdits: [(index: Int, original: Token, originalStart: Lexer.Position?)] = []
     var loopDepth: Int = 0
     var switchDepth: Int = 0
     var activeLabels: [(name: String, isLoop: Bool)] = []
@@ -96,6 +102,24 @@ public struct Parser {
         self.sourceText = source
     }
 
+    init(
+        jsxStream: JSXTokenStream,
+        isModule: Bool = false,
+        isTypeScript: Bool = false,
+        jsxOptions: JSXOptions = .classic,
+        source: String,
+        stackGuard: StackGuard
+    ) {
+        self.stackGuard = stackGuard
+        self.tokens = []
+        self.isModule = isModule
+        self.isTypeScript = isTypeScript
+        self.isJSX = true
+        self.jsxOptions = jsxOptions
+        self.jsxStream = jsxStream
+        self.sourceText = source
+    }
+
     private func sliceSource(from startTok: Token, toEndOf endTok: Token) -> String? {
         guard !sourceText.isEmpty else { return nil }
         let utf8 = Array(sourceText.utf8)
@@ -130,17 +154,51 @@ public struct Parser {
         return String(decoding: utf8[sOff..<(eOff + 1)], as: UTF8.self)
     }
 
-    var current: Token { tokens[pos] }
-    var previous: Token { pos > 0 ? tokens[pos - 1] : tokens[0] }
-    func peek(_ offset: Int = 0) -> Token {
-        let i = min(pos + offset, tokens.count - 1)
+    @inline(__always)
+    func tokenAt(_ index: Int) -> Token {
+        if let stream = jsxStream {
+            return stream.token(at: index)
+        }
+        let i = min(index, tokens.count - 1)
         return tokens[i]
+    }
+
+    @inline(__always)
+    mutating func setToken(at index: Int, _ tok: Token, startPos: Lexer.Position? = nil) {
+        if let stream = jsxStream {
+            stream.ensure(through: index)
+            stream.tokens[index] = tok
+            if let startPos {
+                stream.spans[index].start = startPos
+            }
+        } else {
+            tokens[index] = tok
+        }
+    }
+
+    @inline(__always)
+    func checkCurrentLexError() throws {
+        if let stream = jsxStream {
+            try stream.checkError(at: pos)
+        }
+    }
+
+    var current: Token { tokenAt(pos) }
+    var previous: Token { pos > 0 ? tokenAt(pos - 1) : tokenAt(0) }
+    func peek(_ offset: Int = 0) -> Token {
+        tokenAt(pos + offset)
     }
 
     @discardableResult
     mutating func advance() -> Token {
-        let t = tokens[pos]
-        if pos + 1 < tokens.count { pos += 1 }
+        let t = tokenAt(pos)
+        if let stream = jsxStream {
+            if t.kind != .eof || pos + 1 < stream.tokens.count {
+                pos += 1
+            }
+        } else {
+            if pos + 1 < tokens.count { pos += 1 }
+        }
         return t
     }
 
@@ -157,6 +215,7 @@ public struct Parser {
         if current.kind == kind {
             return advance()
         }
+        try checkCurrentLexError()
         throw CompileError.parseError("Expected \(msg), got \(current.kind)", current.line, current.col)
     }
 
@@ -184,20 +243,16 @@ public struct Parser {
     /// Check if a directive prologue starting at token index `startIdx` contains an unescaped `"use strict"` directive.
     private func peekBodyHasUseStrict(at startIdx: Int) -> Bool {
         var k = startIdx
-        while k < tokens.count {
-            let tok = tokens[k]
+        while true {
+            let tok = tokenAt(k)
             guard case .string(let s) = tok.kind else { break }
             let nextIdx = k + 1
-            if nextIdx < tokens.count {
-                let nxt = tokens[nextIdx]
-                let isTerminated = nxt.kind == .semicolon || nxt.kind == .rBrace || nxt.kind == .eof || nxt.line != tok.line
-                if !isTerminated { break }
-                if s == "use strict" && !tok.escaped { return true }
-                k = nxt.kind == .semicolon ? nextIdx + 1 : nextIdx
-            } else {
-                if s == "use strict" && !tok.escaped { return true }
-                break
-            }
+            let nxt = tokenAt(nextIdx)
+            let isTerminated = nxt.kind == .semicolon || nxt.kind == .rBrace || nxt.kind == .eof || nxt.line != tok.line
+            if !isTerminated { break }
+            if s == "use strict" && !tok.escaped { return true }
+            if nxt.kind == .eof { break }
+            k = nxt.kind == .semicolon ? nextIdx + 1 : nextIdx
         }
         return false
     }
@@ -213,12 +268,12 @@ public struct Parser {
 
     private func isLoopAhead(at startIdx: Int) -> Bool {
         var k = startIdx
-        while k < tokens.count {
-            switch tokens[k].kind {
+        while true {
+            switch tokenAt(k).kind {
             case .kwFor, .kwWhile, .kwDo:
                 return true
             case .identifier:
-                if k + 1 < tokens.count && tokens[k + 1].kind == .colon {
+                if tokenAt(k + 1).kind == .colon {
                     k += 2
                     continue
                 }
@@ -227,7 +282,6 @@ public struct Parser {
                 return false
             }
         }
-        return false
     }
 
     /// Collect all bound names from a BindingPattern.
@@ -761,6 +815,7 @@ public struct Parser {
         while current.kind != .eof {
             stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: isModule))
         }
+        try checkCurrentLexError()
         try validateScopeDeclarations(stmts, isFunctionOrScript: true, line: 1, col: 1)
         try ensureNoUncoveredInits()
         if let ec = evalContext, ec.inClassField, Self.stmtsContainDirectArguments(stmts) {
@@ -2554,7 +2609,7 @@ public struct Parser {
                     return .forInStmt(isDecl: false, target: initExpr, iterable: iterable, body: body)
                 }
                 if case .identifier("of") = current.kind, !current.escaped {
-                    if !isForAwait, case .identifier("async") = initExpr, lhsEnd - lhsStart == 1, !tokens[lhsStart].escaped {
+                    if !isForAwait, case .identifier("async") = initExpr, lhsEnd - lhsStart == 1, !tokenAt(lhsStart).escaped {
                         throw CompileError.parseError("The left-hand side of a for-of loop may not be 'async'", lhsTok.line, lhsTok.col)
                     }
                     advance()
@@ -2663,7 +2718,7 @@ public struct Parser {
 
     // MARK: - Expressions
 
-    private mutating func parseExpression() throws -> Expr {
+    mutating func parseExpression() throws -> Expr {
         let first = try parseAssignment()
         if current.kind != .comma {
             return first
@@ -2819,6 +2874,15 @@ public struct Parser {
             let isArrowHeader: Bool
             if isTypeScript {
                 isArrowHeader = tsIsArrowHeaderFromLParen()
+            } else if isJSX {
+                if let info = jsxScanMatchingRParenInfo(from: pos) {
+                    let tailStream = JSXTokenStream(sourceText, isTypeScript: false)
+                    tailStream.lexer.restore(info.afterClosePos)
+                    let afterTok = tailStream.token(at: 0)
+                    isArrowHeader = afterTok.kind == .arrow && afterTok.line == info.closeLine
+                } else {
+                    isArrowHeader = false
+                }
             } else {
                 // Scan ahead cheaply to find matching ')' followed by '=>' on the same line
                 var depth = 0
@@ -3037,7 +3101,7 @@ public struct Parser {
         switch tok.kind {
         case .minus, .plus, .bang, .bitNot, .kwTypeof, .kwVoid, .kwDelete:
             return true
-        case .lt where isTypeScript:
+        case .lt where isTypeScript && !isJSX:
             return true
         case .identifier("await") where asyncDepth > 0 && !tok.escaped:
             return true
@@ -3088,8 +3152,8 @@ public struct Parser {
         try checkStack()
         let tok = current
         switch tok.kind {
-        case .lt where isTypeScript:
-            // TypeScript angle-bracket type assertion: `<Type>expr`
+        case .lt where isTypeScript && !isJSX:
+            // TypeScript angle-bracket type assertion: `<Type>expr` (disabled in TSX)
             advance() // '<'
             try skipTSType(allowFunctionType: true, allowConditional: true)
             try tsExpectClosingAngle()
@@ -3658,7 +3722,10 @@ public struct Parser {
             return try parseClassExpr()
         case .kwNew:
             return try parseNewExpr()
+        case .lt where isJSX:
+            return try parseJSXElementOrFragment()
         default:
+            try checkCurrentLexError()
             throw CompileError.parseError("Unexpected token \(current.kind)", current.line, current.col)
         }
     }

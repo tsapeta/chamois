@@ -251,25 +251,31 @@ final class ChamoisUIRuntime: ObservableObject {
         errorMessage = nil
         let t0 = DispatchTime.now().uptimeNanoseconds
 
-        let transpiled: String
-        do {
-            transpiled = try TSXTranspiler.transpile(sourceCode)
-        } catch {
-            errorMessage = "\(error)"
-            return
-        }
-        transpiledSource = transpiled
-
-        let fullProgram = ReconcilerRuntime.source + "\n" + transpiled + "\nrenderRoot(App);\n"
+        let fullProgram = ReconcilerRuntime.source + "\n" + sourceCode + "\nrenderRoot(App);\n"
         let bytecode: BytecodeModule
         do {
-            bytecode = try JSCompiler.compile(fullProgram, moduleName: "app.tsx", language: .typeScript)
+            bytecode = try JSCompiler.compile(
+                fullProgram,
+                moduleName: "app.tsx",
+                language: .tsx,
+                jsx: JSXOptions(runtime: .classic, factory: "__h", fragment: "__Fragment")
+            )
         } catch {
             errorMessage = "Compile error: \(error)"
             return
         }
         let tCompiled = DispatchTime.now().uptimeNanoseconds
         compileTimeNs = tCompiled &- t0
+
+        let userFunctions = bytecode.functions.filter { !$0.name.hasPrefix("__") }
+        let summaryLines = [
+            "// Compiled directly by Chamois JSCompiler (.tsx -> .chbc v2)",
+            "// Functions: \(bytecode.functions.count) total (\(userFunctions.count) user), Strings: \(bytecode.strings.count), Atoms: \(bytecode.atoms.count)",
+            ""
+        ] + bytecode.functions.enumerated().map { idx, fn in
+            "fn[\(idx)] \(fn.name)(\(fn.numParams) params): \(fn.code.count) insns, \(fn.numRegs) regs"
+        }
+        transpiledSource = summaryLines.joined(separator: "\n")
 
         // Tear down prior VM and nodes cleanly before installing the new tree
         tearDownVM()

@@ -1045,6 +1045,7 @@ typedef void (*ChFastSetterFn)(void *swiftObj, uint64_t rawVal);
 #define CH_FUNC_FLAG_UNMAPPED_ARGS 0x10u /* strict or non-simple parameters: unmapped `arguments` */
 #define CH_FUNC_FLAG_PLAIN_FN_PROTO 0x20u /* not a generator or async function: closures default to %Function.prototype% */
 #define CH_FUNC_FLAG_COLD         0x40u /* 1st-tier cold execution: runs mmap raw code directly with ics == NULL */
+/* @ref LLP 0004#opt-in-arm64-runtime-jit -- Distinguish VM-private JIT code pointers from static/dynamic AOT for checkpoint reset */
 #define CH_FUNC_FLAG_JIT          0x80u /* aotFn points into this VM's runtime JIT code arena (not static/dynamic AOT) */
 
 /* ChFuncMeta.pad1 encoding:

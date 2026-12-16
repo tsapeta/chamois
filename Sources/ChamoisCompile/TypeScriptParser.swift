@@ -5,10 +5,25 @@ import Foundation
 public enum SourceLanguage: Equatable, Sendable {
     case javaScript
     case typeScript
+    case jsx
+    case tsx
 
-    /// Infer source language from a file path extension (`.ts`, `.mts`, `.cts` -> `.typeScript`).
+    /// True for `.typeScript` and `.tsx`.
+    public var isTypeScript: Bool {
+        self == .typeScript || self == .tsx
+    }
+
+    /// True for `.jsx` and `.tsx`.
+    public var isJSX: Bool {
+        self == .jsx || self == .tsx
+    }
+
+    /// Infer source language from a file path extension
+    /// (`.tsx` -> `.tsx`, `.jsx` -> `.jsx`, `.ts`/`.mts`/`.cts` -> `.typeScript`, else `.javaScript`).
     public static func infer(fromPath path: String) -> SourceLanguage {
         let lower = path.lowercased()
+        if lower.hasSuffix(".tsx") { return .tsx }
+        if lower.hasSuffix(".jsx") { return .jsx }
         if lower.hasSuffix(".ts") || lower.hasSuffix(".mts") || lower.hasSuffix(".cts") {
             return .typeScript
         }
@@ -32,7 +47,7 @@ extension Parser {
         pos = state.pos
         while tsTokenEdits.count > state.editMark {
             let edit = tsTokenEdits.removeLast()
-            tokens[edit.index] = edit.original
+            setToken(at: edit.index, edit.original, startPos: edit.originalStart)
         }
         tsBacktrackDepth -= 1
         if tsBacktrackDepth == 0 {
@@ -50,16 +65,29 @@ extension Parser {
 
     @inline(__always)
     private mutating func tsReplaceCurrentToken(_ newKind: TokenKind) {
-        let old = tokens[pos]
-        if tsBacktrackDepth > 0 {
-            tsTokenEdits.append((pos, old))
+        let old = tokenAt(pos)
+        let oldStart: Lexer.Position? = jsxStream.map { s in
+            s.ensure(through: pos)
+            return s.spans[pos].start
         }
-        tokens[pos] = Token(
-            kind: newKind,
-            line: old.line,
-            col: old.col + 1,
-            escaped: false,
-            legacyStrictError: false
+        if tsBacktrackDepth > 0 {
+            tsTokenEdits.append((pos, old, oldStart))
+        }
+        var nextStart = oldStart
+        if nextStart != nil {
+            nextStart!.idx += 1
+            nextStart!.col += 1
+        }
+        setToken(
+            at: pos,
+            Token(
+                kind: newKind,
+                line: old.line,
+                col: old.col + 1,
+                escaped: false,
+                legacyStrictError: false
+            ),
+            startPos: nextStart
         )
     }
 
@@ -223,13 +251,13 @@ extension Parser {
             // Check if matching ')' is immediately followed by '=>'
             var depth = 0
             var scan = pos
-            while scan < tokens.count {
-                let k = tokens[scan].kind
+            while true {
+                let k = tokenAt(scan).kind
                 if k == .lParen { depth += 1 }
                 else if k == .rParen {
                     depth -= 1
                     if depth == 0 {
-                        return scan + 1 < tokens.count && tokens[scan + 1].kind == .arrow
+                        return tokenAt(scan + 1).kind == .arrow
                     }
                 } else if k == .eof {
                     return false
@@ -455,27 +483,32 @@ extension Parser {
     }
 
     /// Skip `<T, const U extends Foo = Bar>` type parameter list if present.
-    mutating func skipTSTypeParameters() throws {
-        guard isTypeScript, current.kind == .lt else { return }
+    @discardableResult
+    mutating func skipTSTypeParameters() throws -> Bool {
+        guard isTypeScript, current.kind == .lt else { return false }
         advance() // '<'
+        var unambiguousInTSX = false
         while !tsIsClosingAngle() && current.kind != .eof {
             // Optional variance / const modifiers: `const`, `in`, `out`, `in out`
             while true {
                 if current.kind == .kwConst {
                     let nxt = peek(1).kind
                     if nxt != .comma && nxt != .assign && nxt != .kwExtends && !tsIsClosingAngle() {
+                        unambiguousInTSX = true
                         advance()
                         continue
                     }
                 } else if current.kind == .kwIn {
                     let nxt = peek(1).kind
                     if nxt != .comma && nxt != .assign && nxt != .kwExtends && !tsIsClosingAngle() {
+                        unambiguousInTSX = true
                         advance()
                         continue
                     }
                 } else if case .identifier("out") = current.kind, !current.escaped {
                     let nxt = peek(1).kind
                     if nxt != .comma && nxt != .assign && nxt != .kwExtends && !tsIsClosingAngle() {
+                        unambiguousInTSX = true
                         advance()
                         continue
                     }
@@ -484,14 +517,21 @@ extension Parser {
             }
             _ = try parseTSIdentOrKeywordName()
             if match(.kwExtends) {
+                unambiguousInTSX = true
                 try skipTSType(allowFunctionType: true, allowConditional: true)
             }
             if match(.assign) {
+                unambiguousInTSX = true
                 try skipTSType(allowFunctionType: true, allowConditional: true)
             }
-            if !match(.comma) { break }
+            if match(.comma) {
+                unambiguousInTSX = true
+            } else {
+                break
+            }
         }
         try tsExpectClosingAngle()
+        return unambiguousInTSX
     }
 
     /// Skip `<Type1, Type2>` type arguments (assumes current token is `<`).
@@ -541,7 +581,12 @@ extension Parser {
         guard isTypeScript, current.kind == .lt else { return false }
         let saved = tsSave()
         do {
-            try skipTSTypeParameters()
+            let unambiguousInTSX = try skipTSTypeParameters()
+            // In `.tsx`, bare `<T>` without `,`, `extends`, `=`, or a modifier is a JSX opening tag, not a generic arrow.
+            if isJSX && !unambiguousInTSX {
+                tsRestore(saved)
+                return false
+            }
             if current.kind == .lParen {
                 tsCommit(saved)
                 return true
@@ -557,11 +602,38 @@ extension Parser {
     /// Check if `(` starts a TS arrow function header `(...) [: ReturnType] =>` on the same line.
     /// Returns true if a valid arrow header follows; always leaves `pos` unchanged.
     mutating func tsIsArrowHeaderFromLParen() -> Bool {
+        guard current.kind == .lParen else { return false }
+        if isJSX {
+            guard let info = jsxScanMatchingRParenInfo(from: pos) else { return false }
+            let tailStream = JSXTokenStream(sourceText, isTypeScript: true)
+            tailStream.lexer.restore(info.afterClosePos)
+            let firstAfter = tailStream.token(at: 0)
+            if firstAfter.kind == .arrow && firstAfter.line == info.closeLine {
+                return true
+            }
+            if firstAfter.kind == .colon {
+                var tailParser = Parser(
+                    jsxStream: tailStream,
+                    isModule: isModule,
+                    isTypeScript: true,
+                    jsxOptions: jsxOptions,
+                    source: sourceText,
+                    stackGuard: stackGuard
+                )
+                tailParser.advance() // ':'
+                do {
+                    try tailParser.skipTSReturnType(allowFunctionType: false)
+                    return tailParser.current.kind == .arrow && tailParser.current.line == tailParser.previous.line
+                } catch {
+                    return false
+                }
+            }
+            return false
+        }
         let saved = tsSave()
         defer { tsRestore(saved) }
-        guard current.kind == .lParen else { return false }
         var depth = 0
-        while pos < tokens.count {
+        while current.kind != .eof {
             let k = current.kind
             if k == .lParen { depth += 1 }
             else if k == .rParen {
@@ -582,8 +654,6 @@ extension Parser {
                     }
                     return false
                 }
-            } else if k == .eof {
-                return false
             }
             advance()
         }

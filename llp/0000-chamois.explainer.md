@@ -2,10 +2,10 @@
 
 **Type:** Explainer
 **Status:** Active
-**Systems:** Core, VM, AOT, Seam, CLI
+**Systems:** Core, VM, Compile, AOT, Seam, CLI
 **Role:** Root
 **Author:** Tomasz Sapeta
-**Date:** 2026-12-14
+**Date:** 2026-12-16
 **Related:** LLP 0001, LLP 0002, LLP 0003, LLP 0004, LLP 0005
 
 ## Overview
@@ -23,12 +23,12 @@ It combines four layers:
 Modules form a strict DAG with zero circular dependencies:
 
 ```text
-CChamoisABI (C11 ABI, interpreter, GC, JSON, RegExp, locks, OS/crypto)
+CChamoisABI (C11 ABI, interpreter, opt-in ARM64 JIT, GC, JSON, RegExp, locks, OS/crypto)
   -> ChamoisCore (JSValue, HeapCage, Bytecode, MappedBytecodeImage, PlatformLock)
     -> ChamoisVM (JSVM, ShapeTable, SlowPaths, Builtins, Intl, EventLoop, WebGlobals, Profiler)
       -> ChamoisSeam (JSRecord, JSClass, JSModule, ~Copyable zero-copy views)
       -> ChamoisAOT (AOTEmitter, LoopOpt/AllocLoopOpt/ArrayLoopOpt/FastLeaf, ClangAOTDriver)
-    -> ChamoisCompile (JS/TS Lexer, Parser, AST, Bytecode Compiler)
+    -> ChamoisCompile (JS/TS/JSX/TSX Lexer, Parser, AST, Bytecode Compiler, ModuleResolver)
   -> Chamois (umbrella re-export)
     -> ChamoisCLI (`chamois`), ChamoisCompilerCLI (`chamoisc`), ChamoisBench, ChamoisTest262
 ```
@@ -37,9 +37,9 @@ Optional React Native / Expo JSI integration (`ChamoisJSI` / `CChamoisJSI`) is g
 
 ## Key Decisions
 
-### Zero-JIT by design
+### Zero-JIT by default (with opt-in desktop ARM64 JIT)
 
-iOS App Store binaries cannot allocate writable+executable JIT pages. Chamois achieves near-JIT and above-JIT throughput through a tight C11 interpreter paired with ahead-of-time C11 compilation (`chamois compile-aot --target ios-arm64`), so hot functions compile to native machine code at build time with zero runtime code generation.
+iOS App Store binaries cannot allocate writable+executable JIT pages. Chamois stays zero-JIT by default across all platforms and compiles `JIT.c` out to zero-byte stubs on iOS, tvOS, visionOS, watchOS, and Windows, achieving near-JIT and above-JIT throughput through its C11 interpreter paired with ahead-of-time C11 compilation (`chamois compile-aot --target ios-arm64`). On macOS and Linux ARM64, an opt-in runtime JIT (`CH_ENABLE_JIT=1`, off unless `--jit` or `JSVM.jitEnabled = true`) can tier up warm functions directly from bytecode and live `ChPic4` caches; its soundness and lifecycle invariants live in `LLP 0004`.
 
 ### Zero external SwiftPM dependencies
 
@@ -47,11 +47,27 @@ Chamois links no C++ runtime, no bundled ICU tables, and no external Swift packa
 
 ### Release-only unchecked exclusivity
 
-`Package.swift` has zero `unsafeFlags` by default so downstream SwiftPM and Xcode packages can depend on Chamois by semver tag (`from: "0.3.0"`). Official release CLI and benchmark builds set `CHAMOIS_FAST_BUILD=1`, which passes `-enforce-exclusivity=unchecked` to runtime targets in `.release` configuration only (saving 40% to 60% on short builtin calls that read `JSVM` and `HeapCage` fields frequently) and `-O3` on `CChamoisABI`. Debug builds, `swift test`, and default semver consumers keep dynamic exclusivity checks enabled.
+`Package.swift` has zero `unsafeFlags` by default so downstream SwiftPM and Xcode packages can depend on Chamois by semver tag (`from: "0.4.0"`). Official release CLI and benchmark builds set `CHAMOIS_FAST_BUILD=1`, which passes `-enforce-exclusivity=unchecked` to runtime targets in `.release` configuration only (saving 40% to 60% on short builtin calls that read `JSVM` and `HeapCage` fields frequently) and `-O3` on `CChamoisABI`. Debug builds, `swift test`, and default semver consumers keep dynamic exclusivity checks enabled.
+
+### JSX/TSX lazy pull-lexing and pragma lowering
+
+Plain `.js` and `.ts` files pre-tokenize eagerly via `Lexer.tokenize()` with zero overhead from JSX support. `.jsx` and `.tsx` switch to `JSXTokenStream` (on-demand pull lexing) because raw JSX text (apostrophes, slashes, HTML entities) is not valid JS tokens:
+- Deferred lex errors stay buffered as `.eof` during speculative lookahead (such as generic arrow `<T,>(...) =>` or parenthesized JSX `(<div />)` checks) and only throw if the parser actually commits to that token.
+- `Lexer.braceFrames` tracks nested template `${...}` vs JSX `{...}` containers so arbitrarily nested template-in-JSX-in-template expressions close the right delimiter.
+- `TypeScriptParser.tsReplaceCurrentToken` shifts `JSXTokenStream.spans[pos].start` by 1 byte when splitting `>>` / `>>>` so generic JSX opening tags like `<List<Array<number>>>text</List>` rewind to the exact closing `>` byte.
+- JSX lowers purely in the frontend AST (classic `factory`/`fragment` or React 17+ automatic `jsx`/`jsxs`/`Fragment` synthetic imports with `key` extraction, driven by `JSXOptions` and `@jsx`/`@jsxFrag`/`@jsxRuntime`/`@jsxImportSource` pragmas), leaving bytecode, GC, AOT, and JIT untouched.
+
+### Node.js module resolution and CommonJS interop
+
+`ModuleResolver` resolves relative paths, `file://` URLs, TS/JSX extension rewrites (`.js` -> `.ts`/`.tsx`, `.jsx` -> `.tsx`, `.mjs` -> `.mts`, `.cjs` -> `.cts`), `#` subpath `"imports"`, package self-references, and ancestor `node_modules` (plus `NODE_PATH`):
+- `package.json` `"exports"` and `"imports"` MUST be parsed with the order-preserving `OrderedJSON` parser (never Foundation `JSONSerialization`) because Node.js conditional resolution depends on JSON key declaration order; unordered dictionaries can let `"default"` beat `"import"` or `"require"`.
+- Resolved paths are canonicalized via `resolvingSymlinksInPath()` so symlinked packages (`pnpm`, npm workspaces) resolve their own transitive dependencies beside their real location and share a single module instance in `CLIModuleLoader`.
+- `ModuleResolver.containsESModuleSyntax` performs a fast lexical top-level scan (skipping strings, templates, comments, and regexes) so minified single-line ESM bundles (such as Preact's `.module.js` without `"type": "module"`) are recognized as ESM rather than CommonJS.
+- CommonJS modules execute inside `(function(exports, require, module, __filename, __dirname) { ... })` with circular `require()` support (`module` rooted before body execution) and expose `default` plus live named getters for own enumerable `module.exports` keys to ESM importers.
 
 ### Cross-platform standalone bundling
 
-`chamois build` embeds compiled bytecode and optional AOT libraries directly into a copy of the `chamois` executable:
+`chamois build` embeds compiled bytecode (scripts, ES modules, CommonJS wrappers, JSON, and resolved `node_modules` graphs with per-module `resolvedSpecifiers` maps) and optional AOT libraries directly into a copy of the `chamois` executable:
 - macOS injects a dedicated `__CHAMOIS,__bundle` Mach-O segment when the stub has enough header padding (such as under `CHAMOIS_FAST_BUILD=1` with `-headerpad 0x400`), or falls back cleanly to an 8-byte-aligned `CHMBTAIL` overlay inside `__LINKEDIT` right before `LC_CODE_SIGNATURE` when built without `-headerpad`, then strips local debug symbols and ad-hoc signs the binary.
 - Linux (ELF) and Windows (PE) append an 8-byte aligned payload followed by a 16-byte trailer (`[uint64_le payloadLen]["CHMBTAIL"]`), read directly from the executable on launch.
 
@@ -60,5 +76,5 @@ Chamois links no C++ runtime, no bundled ICU tables, and no external Swift packa
 - [LLP 0001: Binary ABI, NaN-Boxing, and IEEE-754 Determinism](./0001-binary-abi-and-ieee754.spec.md)
 - [LLP 0002: Moving Generational GC and Rooting Discipline](./0002-generational-gc-and-rooting.spec.md)
 - [LLP 0003: Hidden-Class Shapes and Inline Caches](./0003-shapes-and-inline-caches.spec.md)
-- [LLP 0004: C11 AOT Soundness, Bailouts, and Static Archives](./0004-aot-soundness-and-bailouts.spec.md)
+- [LLP 0004: C11 AOT and Opt-In ARM64 JIT Soundness, Bailouts, and Static Archives](./0004-aot-soundness-and-bailouts.spec.md)
 - [LLP 0005: Swift 6 Zero-Copy Seam and Concurrency Model](./0005-swift-seam-and-concurrency.decision.md)

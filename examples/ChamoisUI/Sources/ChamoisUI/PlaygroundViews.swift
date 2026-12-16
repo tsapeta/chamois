@@ -109,7 +109,7 @@ private struct PlaygroundHeaderBar: View {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.left.forwardslash.chevron.right")
                         .font(.system(size: 10))
-                    Text("View JS")
+                    Text("Bytecode")
                         .font(.system(size: 11, weight: .medium))
                         .lineLimit(1)
                 }
@@ -348,9 +348,9 @@ private struct TranspiledJSSheet: View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Transpiled TypeScript (__h calls)")
+                    Text("Native Chamois TSX Bytecode")
                         .font(.system(size: 14, weight: .semibold))
-                    Text("TSXTranspiler output compiled directly by Chamois JSCompiler")
+                    Text("Compiled directly by Chamois JSCompiler (.tsx -> .chbc v2)")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(PlaygroundTheme.textMuted)
                 }

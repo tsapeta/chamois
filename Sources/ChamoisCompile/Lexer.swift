@@ -198,11 +198,71 @@ public enum CompileError: Error, CustomStringConvertible, Equatable {
 }
 
 public struct Lexer {
+    struct BraceFrame: Sendable {
+        var isTemplate: Bool
+        var depth: Int
+    }
+
+    struct Position: Sendable {
+        var idx: Int
+        var line: Int
+        var col: Int
+        var braceFrames: [BraceFrame]
+    }
+
     private let bytes: [UInt8]
     private let isTypeScript: Bool
     private var idx: Int = 0
     private var line: Int = 1
     private var col: Int = 1
+    private var braceFrames: [BraceFrame] = []
+
+    var position: Position {
+        Position(idx: idx, line: line, col: col, braceFrames: braceFrames)
+    }
+
+    var currentLine: Int { line }
+    var currentCol: Int { col }
+    var isAtEOF: Bool { idx >= bytes.count }
+
+    mutating func restore(_ pos: Position) {
+        idx = pos.idx
+        line = pos.line
+        col = pos.col
+        braceFrames = pos.braceFrames
+    }
+
+    mutating func pushJSXExprFrame() {
+        braceFrames.append(BraceFrame(isTemplate: false, depth: 0))
+    }
+
+    mutating func popJSXExprFrame() {
+        if let last = braceFrames.last, !last.isTemplate {
+            braceFrames.removeLast()
+        }
+    }
+
+    @inline(__always)
+    func peekByte(_ offset: Int = 0) -> UInt8? {
+        peek(offset)
+    }
+
+    @inline(__always)
+    @discardableResult
+    mutating func consumeByte() -> UInt8 {
+        advance()
+    }
+
+    mutating func skipHashbangIfNeeded() {
+        if idx == 0 && peek(0) == 35 && peek(1) == 33 {
+            advance(); advance()
+            while !isEOF && !isLineTerminatorAt(idx) { advance() }
+        }
+    }
+
+    mutating func skipJSXWhitespaceAndComments() throws {
+        try skipWhitespaceAndComments()
+    }
 
     public init(_ source: String, isTypeScript: Bool = false) {
         self.bytes = Array(source.utf8)
@@ -1316,5 +1376,526 @@ public struct Lexer {
     }
     @inline(__always) private func isAsciiIdentPart(_ b: UInt8) -> Bool {
         isAsciiIdentStart(b) || isDigit(b)
+    }
+
+    // MARK: - On-Demand Pull Lexing & JSX Scanning (used only when isJSX == true)
+
+    mutating func nextTokenWithStart(prevTokens: [Token]) throws -> (Token, Position) {
+        try skipWhitespaceAndComments()
+        let startPos = position
+        let startLine = line
+        let startCol = col
+        guard let ch = peek() else {
+            return (Token(kind: .eof, line: startLine, col: startCol), startPos)
+        }
+
+        // Numbers & BigInt literals
+        if isDigit(ch) || (ch == 46 /* '.' */ && peek(1).map(isDigit) == true) {
+            let (kind, legacyStrict) = try readNumberOrBigInt()
+            return (Token(kind: kind, line: startLine, col: startCol, legacyStrictError: legacyStrict), startPos)
+        }
+
+        // Strings
+        if ch == 34 /* '"' */ || ch == 39 /* '\'' */ {
+            let (str, hadEscape, legacyStrict) = try readString(quote: ch)
+            return (Token(kind: .string(str), line: startLine, col: startCol, escaped: hadEscape, legacyStrictError: legacyStrict), startPos)
+        }
+
+        // Template literal head or no-sub chunk (lazy so nested `${<jsx/>}` works seamlessly)
+        if ch == 96 /* '`' */ {
+            advance() // opening `
+            let tok = try readTemplateChunk(isFirst: true, startLine: startLine, startCol: startCol)
+            return (tok, startPos)
+        }
+
+        // Private identifier `#name`
+        if ch == 35 /* '#' */ {
+            advance()
+            guard let next = peek() else {
+                throw CompileError.lexError("Unexpected character '#'", startLine, startCol)
+            }
+            if isAsciiIdentStart(next) || next == 92 || (next >= 0x80 && decodeUTF8(at: idx).map({ isUnicodeIdentStart($0.0) }) == true) {
+                let (ident, escaped) = try readIdentifier(startLine: startLine, startCol: startCol)
+                return (Token(kind: .privateIdent("#" + ident), line: startLine, col: startCol, escaped: escaped), startPos)
+            }
+            throw CompileError.lexError("Unexpected character '#'", startLine, startCol)
+        }
+
+        // Identifiers & keywords
+        if isAsciiIdentStart(ch) || ch == 92 || (ch >= 0x80 && decodeUTF8(at: idx).map({ isUnicodeIdentStart($0.0) }) == true) {
+            let (ident, escaped) = try readIdentifier(startLine: startLine, startCol: startCol)
+            if escaped {
+                return (Token(kind: .identifier(ident), line: startLine, col: startCol, escaped: true), startPos)
+            }
+            return (Token(kind: keywordOrIdent(ident), line: startLine, col: startCol), startPos)
+        }
+
+        // Operators & punctuation
+        advance()
+        switch ch {
+        case 40: return (Token(kind: .lParen, line: startLine, col: startCol), startPos)
+        case 41: return (Token(kind: .rParen, line: startLine, col: startCol), startPos)
+        case 123:
+            if !braceFrames.isEmpty {
+                braceFrames[braceFrames.count - 1].depth += 1
+            }
+            return (Token(kind: .lBrace, line: startLine, col: startCol), startPos)
+        case 125:
+            if !braceFrames.isEmpty {
+                let lastIdx = braceFrames.count - 1
+                if braceFrames[lastIdx].depth > 0 {
+                    braceFrames[lastIdx].depth -= 1
+                    return (Token(kind: .rBrace, line: startLine, col: startCol), startPos)
+                }
+                if braceFrames[lastIdx].isTemplate {
+                    braceFrames.removeLast()
+                    let tok = try readTemplateChunk(isFirst: false, startLine: startLine, startCol: startCol)
+                    return (tok, startPos)
+                }
+                // Closing brace of a JSX expression container `{ ... }`: JSXParser consumes and pops frame.
+                return (Token(kind: .rBrace, line: startLine, col: startCol), startPos)
+            }
+            return (Token(kind: .rBrace, line: startLine, col: startCol), startPos)
+        case 91: return (Token(kind: .lBracket, line: startLine, col: startCol), startPos)
+        case 93: return (Token(kind: .rBracket, line: startLine, col: startCol), startPos)
+        case 44: return (Token(kind: .comma, line: startLine, col: startCol), startPos)
+        case 46:
+            if peek() == 46 && peek(1) == 46 {
+                advance(); advance()
+                return (Token(kind: .ellipsis, line: startLine, col: startCol), startPos)
+            }
+            return (Token(kind: .dot, line: startLine, col: startCol), startPos)
+        case 59: return (Token(kind: .semicolon, line: startLine, col: startCol), startPos)
+        case 58: return (Token(kind: .colon, line: startLine, col: startCol), startPos)
+        case 63:
+            if peek() == 63 {
+                advance()
+                if peek() == 61 { advance(); return (Token(kind: .nullishAssign, line: startLine, col: startCol), startPos) }
+                return (Token(kind: .nullish, line: startLine, col: startCol), startPos)
+            } else if peek() == 46 && !(peek(1).map(isDigit) ?? false) {
+                advance()
+                return (Token(kind: .questionDot, line: startLine, col: startCol), startPos)
+            }
+            return (Token(kind: .question, line: startLine, col: startCol), startPos)
+        case 43:
+            if peek() == 43 { advance(); return (Token(kind: .plusPlus, line: startLine, col: startCol), startPos) }
+            if peek() == 61 { advance(); return (Token(kind: .plusAssign, line: startLine, col: startCol), startPos) }
+            return (Token(kind: .plus, line: startLine, col: startCol), startPos)
+        case 45:
+            if peek() == 45 { advance(); return (Token(kind: .minusMinus, line: startLine, col: startCol), startPos) }
+            if peek() == 61 { advance(); return (Token(kind: .minusAssign, line: startLine, col: startCol), startPos) }
+            return (Token(kind: .minus, line: startLine, col: startCol), startPos)
+        case 42:
+            if peek() == 42 {
+                advance()
+                if peek() == 61 { advance(); return (Token(kind: .starStarAssign, line: startLine, col: startCol), startPos) }
+                return (Token(kind: .starStar, line: startLine, col: startCol), startPos)
+            }
+            if peek() == 61 { advance(); return (Token(kind: .starAssign, line: startLine, col: startCol), startPos) }
+            return (Token(kind: .star, line: startLine, col: startCol), startPos)
+        case 47:
+            if !Self.canFollowWithDivision(prevTokens, upTo: prevTokens.count - 1, isTypeScript: isTypeScript) {
+                let (pat, flags) = try readRegexLiteral(startLine: startLine, startCol: startCol)
+                return (Token(kind: .regex(pat, flags), line: startLine, col: startCol), startPos)
+            }
+            if peek() == 61 { advance(); return (Token(kind: .slashAssign, line: startLine, col: startCol), startPos) }
+            return (Token(kind: .slash, line: startLine, col: startCol), startPos)
+        case 37:
+            if peek() == 61 { advance(); return (Token(kind: .percentAssign, line: startLine, col: startCol), startPos) }
+            return (Token(kind: .percent, line: startLine, col: startCol), startPos)
+        case 61:
+            if peek() == 62 { advance(); return (Token(kind: .arrow, line: startLine, col: startCol), startPos) }
+            if peek() == 61 {
+                advance()
+                if peek() == 61 { advance(); return (Token(kind: .strictEq, line: startLine, col: startCol), startPos) }
+                return (Token(kind: .eq, line: startLine, col: startCol), startPos)
+            }
+            return (Token(kind: .assign, line: startLine, col: startCol), startPos)
+        case 33:
+            if peek() == 61 {
+                advance()
+                if peek() == 61 { advance(); return (Token(kind: .strictNeq, line: startLine, col: startCol), startPos) }
+                return (Token(kind: .neq, line: startLine, col: startCol), startPos)
+            }
+            return (Token(kind: .bang, line: startLine, col: startCol), startPos)
+        case 126:
+            return (Token(kind: .bitNot, line: startLine, col: startCol), startPos)
+        case 60:
+            if peek() == 60 {
+                advance()
+                if peek() == 61 { advance(); return (Token(kind: .shlAssign, line: startLine, col: startCol), startPos) }
+                return (Token(kind: .shl, line: startLine, col: startCol), startPos)
+            }
+            if peek() == 61 { advance(); return (Token(kind: .le, line: startLine, col: startCol), startPos) }
+            return (Token(kind: .lt, line: startLine, col: startCol), startPos)
+        case 62:
+            if peek() == 62 {
+                advance()
+                if peek() == 62 {
+                    advance()
+                    if peek() == 61 { advance(); return (Token(kind: .ushrAssign, line: startLine, col: startCol), startPos) }
+                    return (Token(kind: .ushr, line: startLine, col: startCol), startPos)
+                }
+                if peek() == 61 { advance(); return (Token(kind: .shrAssign, line: startLine, col: startCol), startPos) }
+                return (Token(kind: .shr, line: startLine, col: startCol), startPos)
+            }
+            if peek() == 61 { advance(); return (Token(kind: .ge, line: startLine, col: startCol), startPos) }
+            return (Token(kind: .gt, line: startLine, col: startCol), startPos)
+        case 38:
+            if peek() == 38 {
+                advance()
+                if peek() == 61 { advance(); return (Token(kind: .andAndAssign, line: startLine, col: startCol), startPos) }
+                return (Token(kind: .andAnd, line: startLine, col: startCol), startPos)
+            }
+            if peek() == 61 { advance(); return (Token(kind: .bitAndAssign, line: startLine, col: startCol), startPos) }
+            return (Token(kind: .bitAnd, line: startLine, col: startCol), startPos)
+        case 124:
+            if peek() == 124 {
+                advance()
+                if peek() == 61 { advance(); return (Token(kind: .orOrAssign, line: startLine, col: startCol), startPos) }
+                return (Token(kind: .orOr, line: startLine, col: startCol), startPos)
+            }
+            if peek() == 61 { advance(); return (Token(kind: .bitOrAssign, line: startLine, col: startCol), startPos) }
+            return (Token(kind: .bitOr, line: startLine, col: startCol), startPos)
+        case 94:
+            if peek() == 61 { advance(); return (Token(kind: .bitXorAssign, line: startLine, col: startCol), startPos) }
+            return (Token(kind: .bitXor, line: startLine, col: startCol), startPos)
+        default:
+            throw CompileError.lexError("Unexpected character '\(UnicodeScalar(ch))'", startLine, startCol)
+        }
+    }
+
+    private mutating func readTemplateChunk(isFirst: Bool, startLine: Int, startCol: Int) throws -> Token {
+        var cookedBytes: [UInt8] = []
+        var rawBytes: [UInt8] = []
+        var cookedValid = true
+
+        while let c = peek() {
+            if c == 96 { // `
+                advance()
+                let cooked: String? = cookedValid ? String(decoding: cookedBytes, as: UTF8.self) : nil
+                let raw = String(decoding: rawBytes, as: UTF8.self)
+                let kind: TokenKind = isFirst
+                    ? .templateNoSub(cooked: cooked, raw: raw)
+                    : .templateTail(cooked: cooked, raw: raw)
+                return Token(kind: kind, line: startLine, col: startCol)
+            }
+            if c == 36 && peek(1) == 123 { // ${
+                let cooked: String? = cookedValid ? String(decoding: cookedBytes, as: UTF8.self) : nil
+                let raw = String(decoding: rawBytes, as: UTF8.self)
+                let kind: TokenKind = isFirst
+                    ? .templateHead(cooked: cooked, raw: raw)
+                    : .templateMiddle(cooked: cooked, raw: raw)
+                advance(); advance() // ${
+                braceFrames.append(BraceFrame(isTemplate: true, depth: 0))
+                return Token(kind: kind, line: startLine, col: startCol)
+            }
+            if c == 92 { // '\'
+                rawBytes.append(advance())
+                guard let next = peek() else {
+                    throw CompileError.lexError("Unterminated template literal", startLine, startCol)
+                }
+                if next == 13 {
+                    advance()
+                    if peek() == 10 { advance() }
+                    rawBytes.append(10)
+                } else if next == 10 {
+                    advance()
+                    rawBytes.append(10)
+                } else if isLineSepAt(idx) {
+                    rawBytes.append(bytes[idx])
+                    rawBytes.append(bytes[idx + 1])
+                    rawBytes.append(bytes[idx + 2])
+                    idx += 3; line += 1; col = 1
+                } else if cookedValid {
+                    let escStartIdx = idx
+                    let escStartLine = line
+                    let escStartCol = col
+                    do {
+                        var dummyLegacy = false
+                        try readEscapeSequence(into: &cookedBytes, startLine: startLine, startCol: startCol, isTemplate: true, legacyStrictError: &dummyLegacy)
+                        var r = escStartIdx
+                        while r < idx {
+                            let rb = bytes[r]
+                            if rb == 13 {
+                                if r + 1 < idx && bytes[r + 1] == 10 { r += 1 }
+                                rawBytes.append(10)
+                            } else {
+                                rawBytes.append(rb)
+                            }
+                            r += 1
+                        }
+                    } catch {
+                        cookedValid = false
+                        idx = escStartIdx
+                        line = escStartLine
+                        col = escStartCol
+                        rawBytes.append(advance())
+                    }
+                } else {
+                    rawBytes.append(advance())
+                }
+            } else if c == 13 {
+                advance()
+                if peek() == 10 { advance() }
+                if cookedValid { cookedBytes.append(10) }
+                rawBytes.append(10)
+            } else {
+                let b = advance()
+                if cookedValid { cookedBytes.append(b) }
+                rawBytes.append(b)
+            }
+        }
+        throw CompileError.lexError("Unterminated template literal", startLine, startCol)
+    }
+
+    func canStartJSXIdentifier() -> Bool {
+        guard let b = peek() else { return false }
+        if isAsciiIdentStart(b) { return true }
+        if b >= 0x80, let (scalar, _) = decodeUTF8(at: idx) {
+            return isUnicodeIdentStart(scalar)
+        }
+        return false
+    }
+
+    /// Read a JSXIdentifier (JS identifier start, then JS identifier part or `-`).
+    mutating func readJSXIdentifier() throws -> String {
+        let startLine = line
+        let startCol = col
+        guard let first = peek() else {
+            throw CompileError.parseError("Expected JSX identifier, got EOF", startLine, startCol)
+        }
+        let start = idx
+        if isAsciiIdentStart(first) {
+            advance()
+        } else if first >= 0x80, let (scalar, len) = decodeUTF8(at: idx), isUnicodeIdentStart(scalar) {
+            idx += len
+            col += 1
+        } else {
+            throw CompileError.parseError("Expected JSX identifier", startLine, startCol)
+        }
+        while let b = peek() {
+            if isAsciiIdentPart(b) || b == 45 /* '-' */ {
+                advance()
+            } else if b >= 0x80, let (scalar, len) = decodeUTF8(at: idx), isUnicodeIdentPart(scalar) {
+                idx += len
+                col += 1
+            } else {
+                break
+            }
+        }
+        return String(decoding: bytes[start..<idx], as: UTF8.self)
+    }
+
+    /// Read a JSX attribute string literal (`"..."` or `'...'`): no JS backslash escapes, allows newlines, decodes HTML entities.
+    mutating func readJSXString(quote: UInt8) throws -> String {
+        let startLine = line
+        let startCol = col
+        advance() // opening quote
+        let start = idx
+        while let c = peek() {
+            if c == quote {
+                let raw = String(decoding: bytes[start..<idx], as: UTF8.self)
+                advance() // closing quote
+                return Self.decodeJSXEntities(raw)
+            }
+            if isLineSepAt(idx) {
+                idx += 3; line += 1; col = 1
+            } else {
+                advance()
+            }
+        }
+        throw CompileError.lexError("Unterminated JSX string literal", startLine, startCol)
+    }
+
+    /// Read raw JSXText characters until `<`, `{`, `>`, `}`, or EOF, returning the raw uncleaned string.
+    mutating func readJSXTextRaw() throws -> String {
+        let start = idx
+        while let c = peek() {
+            if c == 60 /* '<' */ || c == 123 /* '{' */ {
+                break
+            }
+            if c == 62 /* '>' */ {
+                throw CompileError.parseError("Unexpected token '>'. Did you mean '&gt;' or `{'>'}`?", line, col)
+            }
+            if c == 125 /* '}' */ {
+                throw CompileError.parseError("Unexpected token '}'. Did you mean '&#125;' or `{'}'}`?", line, col)
+            }
+            if isLineSepAt(idx) {
+                idx += 3; line += 1; col = 1
+            } else {
+                advance()
+            }
+        }
+        return String(decoding: bytes[start..<idx], as: UTF8.self)
+    }
+
+    /// Clean JSX text whitespace per the JSX / Babel / TypeScript specification, then decode HTML entities.
+    static func cleanJSXText(_ raw: String) -> String? {
+        if raw.isEmpty { return nil }
+        let hasNewline = raw.unicodeScalars.contains {
+            $0 == "\n" || $0 == "\r" || $0.value == 0x2028 || $0.value == 0x2029
+        }
+        if !hasNewline {
+            return decodeJSXEntities(raw)
+        }
+        // Split on CRLF, LF, CR, U+2028, U+2029
+        var lines: [String] = []
+        var cur = ""
+        let scalars = Array(raw.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            if s == "\r" {
+                lines.append(cur)
+                cur = ""
+                if i + 1 < scalars.count && scalars[i + 1] == "\n" { i += 1 }
+            } else if s == "\n" || s.value == 0x2028 || s.value == 0x2029 {
+                lines.append(cur)
+                cur = ""
+            } else {
+                cur.unicodeScalars.append(s)
+            }
+            i += 1
+        }
+        lines.append(cur)
+
+        var lastNonEmpty = -1
+        for idx in 0..<lines.count {
+            if lines[idx].unicodeScalars.contains(where: { $0 != " " && $0 != "\t" }) {
+                lastNonEmpty = idx
+            }
+        }
+        if lastNonEmpty < 0 { return nil }
+
+        var out = ""
+        for idx in 0..<lines.count {
+            var line = lines[idx]
+            let isFirst = idx == 0
+            let isLast = idx == lines.count - 1
+            let isLastNonEmpty = idx == lastNonEmpty
+
+            // Replace tabs with spaces per JSX spec (Babel/TS normalize tabs on multiline JSX text)
+            if line.contains("\t") {
+                line = line.replacingOccurrences(of: "\t", with: " ")
+            }
+            if !isFirst {
+                while line.first == " " { line.removeFirst() }
+            }
+            if !isLast {
+                while line.last == " " { line.removeLast() }
+            }
+            if !line.isEmpty {
+                if !isLastNonEmpty {
+                    line.append(" ")
+                }
+                out.append(line)
+            }
+        }
+        if out.isEmpty { return nil }
+        return decodeJSXEntities(out)
+    }
+
+    static func decodeJSXEntities(_ s: String) -> String {
+        guard s.contains("&") else { return s }
+        var out = ""
+        out.reserveCapacity(s.count)
+        let bytes = Array(s.utf8)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 38 /* '&' */ {
+                var j = i + 1
+                while j < bytes.count && j - i <= 32 && bytes[j] != 59 /* ';' */ && bytes[j] != 38 && bytes[j] != 32 && bytes[j] != 10 {
+                    j += 1
+                }
+                if j < bytes.count && bytes[j] == 59 && j > i + 1 {
+                    let entity = String(decoding: bytes[(i + 1)..<j], as: UTF8.self)
+                    if let decoded = decodeSingleHTMLEntity(entity) {
+                        out.append(decoded)
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+            // Copy one UTF-8 scalar cleanly
+            let b0 = bytes[i]
+            let charLen: Int
+            if b0 < 0x80 { charLen = 1 }
+            else if (b0 & 0xE0) == 0xC0 { charLen = 2 }
+            else if (b0 & 0xF0) == 0xE0 { charLen = 3 }
+            else if (b0 & 0xF8) == 0xF0 { charLen = 4 }
+            else { charLen = 1 }
+            let end = min(i + charLen, bytes.count)
+            out.append(String(decoding: bytes[i..<end], as: UTF8.self))
+            i = end
+        }
+        return out
+    }
+
+    private static func decodeSingleHTMLEntity(_ entity: String) -> String? {
+        if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
+            let hex = entity.dropFirst(2)
+            if !hex.isEmpty, let cp = UInt32(hex, radix: 16), let scalar = UnicodeScalar(cp) {
+                return String(scalar)
+            }
+            return nil
+        }
+        if entity.hasPrefix("#") {
+            let dec = entity.dropFirst(1)
+            if !dec.isEmpty, let cp = UInt32(dec, radix: 10), let scalar = UnicodeScalar(cp) {
+                return String(scalar)
+            }
+            return nil
+        }
+        switch entity {
+        case "amp": return "&"
+        case "lt": return "<"
+        case "gt": return ">"
+        case "quot": return "\""
+        case "apos": return "'"
+        case "nbsp": return "\u{00A0}"
+        case "copy": return "\u{00A9}"
+        case "reg": return "\u{00AE}"
+        case "trade": return "\u{2122}"
+        case "mdash": return "\u{2014}"
+        case "ndash": return "\u{2013}"
+        case "hellip": return "\u{2026}"
+        case "lsquo": return "\u{2018}"
+        case "rsquo": return "\u{2019}"
+        case "ldquo": return "\u{201C}"
+        case "rdquo": return "\u{201D}"
+        case "bull": return "\u{2022}"
+        case "middot": return "\u{00B7}"
+        case "times": return "\u{00D7}"
+        case "divide": return "\u{00F7}"
+        case "plusmn": return "\u{00B1}"
+        case "deg": return "\u{00B0}"
+        case "laquo": return "\u{00AB}"
+        case "raquo": return "\u{00BB}"
+        case "larr": return "\u{2190}"
+        case "uarr": return "\u{2191}"
+        case "rarr": return "\u{2192}"
+        case "darr": return "\u{2193}"
+        case "harr": return "\u{2194}"
+        case "euro": return "\u{20AC}"
+        case "pound": return "\u{00A3}"
+        case "yen": return "\u{00A5}"
+        case "cent": return "\u{00A2}"
+        case "sect": return "\u{00A7}"
+        case "para": return "\u{00B6}"
+        case "check": return "\u{2713}"
+        case "cross": return "\u{2717}"
+        case "hearts": return "\u{2665}"
+        case "spades": return "\u{2660}"
+        case "clubs": return "\u{2663}"
+        case "diams": return "\u{2666}"
+        case "zwj": return "\u{200D}"
+        case "zwnj": return "\u{200C}"
+        case "shy": return "\u{00AD}"
+        case "ensp": return "\u{2002}"
+        case "emsp": return "\u{2003}"
+        case "thinsp": return "\u{2009}"
+        default: return nil
+        }
     }
 }

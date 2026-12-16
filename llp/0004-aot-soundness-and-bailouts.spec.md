@@ -1,10 +1,10 @@
-# LLP 0004: C11 AOT Soundness, Bailouts, and Static Archives
+# LLP 0004: C11 AOT and Opt-In ARM64 JIT Soundness, Bailouts, and Static Archives
 
 **Type:** Spec
 **Status:** Active
 **Systems:** ChamoisAOT, CChamoisABI, ChamoisVM
 **Author:** Tomasz Sapeta
-**Date:** 2026-12-14
+**Date:** 2026-12-16
 **Related:** LLP 0000, LLP 0001, LLP 0002, LLP 0003
 
 ## Soundness Contract
@@ -31,3 +31,17 @@ C11 AOT compilation is strictly speculative and semantics-preserving:
 - `JSVM.loadModule` and `JSVM.loadMappedModule` automatically match registered static AOT modules by 64-bit bytecode `contentHash` (`CH_AOT_STATIC_OBJECT`), requiring zero `dlopen` on App Store iOS/macOS.
 - `--pgo <file.cpuprofile>` filters compilation to hot functions via `buildPGOCompileMask` (cold functions stay in the bytecode interpreter).
 - `--aot-size` (`sizeMode: true`) emits `#define CH_AOT_SIZE_MODE 1`, compiles with `-Os`, and outlines shared inline PIC helpers to shrink binary footprint. Standard `-O3` builds on Apple arm64 pass `-mno-outline` so Clang's MachineOutliner does not pull hot-path sequences into distant stubs across large bundles.
+
+## Opt-In ARM64 Runtime JIT
+
+`Sources/CChamoisABI/JIT.c` provides a strictly opt-in ARM64 runtime JIT compiler that tiers up warm functions directly from bytecode and live `ChPic4` inline caches:
+
+- **Platform gating & zero-JIT safety:** Active only when `CH_ENABLE_JIT=1` on macOS and Linux ARM64 (`!TARGET_OS_IPHONE`, `!_WIN32`); iOS, tvOS, visionOS, watchOS, and Windows compile to tiny no-op stubs (`chamois_jit_is_supported() == 0`) with zero `MAP_JIT` or executable page allocations. Disabled at runtime unless `JSVM.jitEnabled = true` (`--jit`), gated in the interpreter via `vm->debugFlags & CH_DEBUG_FLAG_JIT` so default VMs pay zero dispatch overhead.
+- **Dual-entry ABI & code arenas:** Compiled code lives in VM-scoped executable chunks (`MAP_JIT` with `pthread_jit_write_protect_np` + `sys_icache_invalidate` on Apple; W^X `mmap`/`mprotect` on Linux) and exports two entries: the standard `ChAotFn` ABI at `+0` bytes and a fast JIT-to-JIT entry at `+128` bytes (`CH_JIT_FAST_ENTRY_BYTES`) that reuses pinned VM registers (`x19`, `x23`, `x26`, `x27`, `x28`) and returns `(status in w0, value in x1)`.
+- **Metadata ownership & `VMCheckpoint` invalidation:** JIT entries set `CH_FUNC_FLAG_JIT` (`0x80`) in `ChFuncMeta.pad0` to distinguish VM-private JIT code pointers from process-wide static/dynamic AOT modules. Because JIT code bakes VM-local shapes/PICs and points into a VM's private `ChJitState` arena, `VMCheckpoint` capture strips `CH_FUNC_FLAG_JIT` and clears `aotFn`, and rollback/restore calls `chamois_jit_reset(vm)` so stale or foreign JIT pointers are never invoked across rollbacks or forked VMs.
+- **GC safety, loop BCE, and speculative inlining bailouts:**
+  - Inline nursery allocations (`NEW_OBJECT`, `NEW_ARRAY`, `ARRAY_PUSH`, `NEW_CLOSURE`, `CONSTRUCT`, `new Array()`) guard `gcStress == 0` and nursery bounds, emit old-to-nursery write barriers when storing into containers, and roll back the nursery watermark atomically on constructor-inlining bailouts.
+  - Intra-basic-block object/shape/`this` caching (`x21`/`w24`) and hot/cold `coldB` PIC splitting flush at every safepoint, call, and mutating store so moving minor/major GC never sees stale cage offsets or pointers.
+  - Tier A (up to 26-register integer promotion) and Tier B / Dual-Domain loops guard array kind, length, preheader linear-IV BCE bounds, and `picEpoch`, materializing unboxed registers back to NaN-boxed frame slots at exact iteration indices on bailout.
+  - Speculative monomorphic/polymorphic leaf and constructor inlining guards callee identity, active realm, plain function prototype, `CH_FUNC_FLAG_JIT`, and fuel budgets, falling back cleanly to the general call path or interpreter.
+  - Every JIT optimization must preserve exact parity with the bytecode interpreter under `gcStress = true`, small-nursery OOM rollbacks, mid-flight minor/major GC, fuel limits, `VMCheckpoint` rollback/fork, and Test262 (`--jit --fuel 0`).

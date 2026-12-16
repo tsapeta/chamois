@@ -33,8 +33,8 @@ final class REPLSession {
     private func wireDynamicImport() {
         let loader = self.moduleLoader
         vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
-            let resolved = loader.resolvePath(referrer: referrer, specifier: specifier)
-            return try loader.loadAndEvaluate(vm: vm, path: resolved)
+            let resolved = try loader.resolveModule(referrer: referrer, specifier: specifier, isRequire: false)
+            return try loader.loadAndEvaluate(vm: vm, path: resolved.path, formatOverride: resolved.format)
         }
     }
 

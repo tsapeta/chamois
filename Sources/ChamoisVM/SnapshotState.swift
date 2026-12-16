@@ -228,6 +228,7 @@ public final class VMCheckpoint: @unchecked Sendable {
             let orig = vm.funcOriginsPtr[i]
             origins.append(orig)
             var fm = vm.funcMetaPtr[i]
+            // @ref LLP 0004#opt-in-arm64-runtime-jit -- Strip VM-private JIT code pointers before capturing an immutable checkpoint
             if (fm.pad0 & UInt8(CH_FUNC_FLAG_JIT)) != 0 {
                 fm.aotFn = nil
                 fm.pad0 &= ~UInt8(CH_FUNC_FLAG_JIT)
@@ -897,6 +898,7 @@ extension JSVM {
         oldGenRegExpCacheEpoch = -1
         regExpFastCacheBuf.initialize(repeating: ChRegExpFastEntry(), count: Int(CH_REGEXP_FAST_CACHE_SIZE))
         statePtr.pointee.regExpCacheEpoch = UInt32.max
+        // @ref LLP 0004#opt-in-arm64-runtime-jit -- Clear VM-private JIT pointers and hotness on checkpoint restore
         chamois_jit_reset(statePtr)
         collectionSlotCache = (.max, 0)
         descriptorFieldAtomsCache = nil

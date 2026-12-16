@@ -18,7 +18,7 @@ struct BundledESMMeta: Codable, Sendable {
 
 struct BundledModuleEntry: Codable, Sendable {
     let virtualPath: String
-    /// "script", "esm", or "json"
+    /// "script", "esm", "cjs", or "json"
     let kind: String
     let payloadOffset: Int
     let payloadLength: Int
@@ -26,6 +26,29 @@ struct BundledModuleEntry: Codable, Sendable {
     let aotDylibLength: Int
     let aotSymbolPrefix: String?
     let esmMeta: BundledESMMeta?
+    let resolvedSpecifiers: [String: String]?
+
+    init(
+        virtualPath: String,
+        kind: String,
+        payloadOffset: Int,
+        payloadLength: Int,
+        aotDylibOffset: Int,
+        aotDylibLength: Int,
+        aotSymbolPrefix: String?,
+        esmMeta: BundledESMMeta?,
+        resolvedSpecifiers: [String: String]? = nil
+    ) {
+        self.virtualPath = virtualPath
+        self.kind = kind
+        self.payloadOffset = payloadOffset
+        self.payloadLength = payloadLength
+        self.aotDylibOffset = aotDylibOffset
+        self.aotDylibLength = aotDylibLength
+        self.aotSymbolPrefix = aotSymbolPrefix
+        self.esmMeta = esmMeta
+        self.resolvedSpecifiers = resolvedSpecifiers
+    }
 }
 
 struct BundleManifest: Codable, Sendable {
@@ -673,6 +696,26 @@ enum MachOBundleInjector {
 // MARK: - Standalone Bundle Builder (`chamois build`)
 
 enum StandaloneBuilder {
+    private static func extractRequireSpecifiers(from source: String) -> [String] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?<![.\w$])require\s*\(\s*(['"])([^'"\n\r]+)\1\s*\)"#,
+            options: []
+        ) else {
+            return []
+        }
+        let ns = source as NSString
+        let matches = regex.matches(in: source, range: NSRange(location: 0, length: ns.length))
+        var out: [String] = []
+        out.reserveCapacity(matches.count)
+        for m in matches where m.numberOfRanges >= 3 {
+            let r = m.range(at: 2)
+            if r.location != NSNotFound {
+                out.append(ns.substring(with: r))
+            }
+        }
+        return out
+    }
+
     private static func extractDynamicImportSpecifiers(from source: String) -> [String] {
         guard let regex = try? NSRegularExpression(
             pattern: #"(?<![.\w$])import\s*\(\s*(['"])([^'"\n\r]+)\1"#,
@@ -748,13 +791,25 @@ enum StandaloneBuilder {
 
         let isBytecodeInput = rawData.withUnsafeBytes { BytecodeModule.isSerialized($0) }
         let isESModule: Bool
+        let entryFormat: ModuleFormat
         if isBytecodeInput {
             isESModule = false
+            entryFormat = .esm
         } else {
             guard let source = String(data: rawData, encoding: .utf8) else {
                 throw StandaloneBuildError.corruptBundle("'\(entryPath)' is not valid UTF-8")
             }
-            isESModule = options.forceModule || looksLikeESModule(path: absEntry, source: source)
+            let entryLang = parseLanguage(path: absEntry, override: options.languageOverride)
+            if options.forceModule || looksLikeESModule(path: absEntry, source: source, language: entryLang, jsxOptions: options.jsxOptions) {
+                isESModule = true
+                entryFormat = .esm
+            } else if looksLikeCommonJSEntry(path: absEntry) {
+                isESModule = true
+                entryFormat = .commonJS
+            } else {
+                isESModule = false
+                entryFormat = .esm
+            }
         }
 
         let tmpDir = FileManager.default.temporaryDirectory
@@ -778,7 +833,8 @@ enum StandaloneBuilder {
                 bytecode = try JSCompiler.compile(
                     source,
                     moduleName: options.moduleName ?? URL(fileURLWithPath: absEntry).lastPathComponent,
-                    language: lang
+                    language: lang,
+                    jsx: options.jsxOptions
                 )
                 chbcData = Data(bytecode.serialized())
             }
@@ -819,20 +875,29 @@ enum StandaloneBuilder {
                 esmMeta: nil
             ))
         } else {
-            // Walk the static ES module graph from absEntry and bundle every reachable module.
-            let resolver = CLIModuleLoader(options: options)
+            // Walk the static ES / CommonJS module graph (including node_modules) from absEntry and bundle every reachable module.
+            let resolver = ModuleResolver()
             struct Discovered {
                 let absPath: String
-                let isJSON: Bool
+                let format: ModuleFormat
                 let source: String
                 let compiled: CompiledESModule?
+                var resolvedAbsSpecs: [String: String]
             }
 
             var discoveredOrder: [String] = []
             var discoveredByKey: [String: Discovered] = [:]
 
-            func visit(path: String, isJSON: Bool) throws {
-                let key = isJSON ? "json:\(path)" : "js:\(path)"
+            func canonicalPath(_ p: String) -> String {
+                let u = URL(fileURLWithPath: p).standardizedFileURL
+                return FileManager.default.fileExists(atPath: u.path) ? u.resolvingSymlinksInPath().path : u.path
+            }
+
+            let canonicalEntry = canonicalPath(absEntry)
+
+            func visit(path rawPath: String, format: ModuleFormat) throws {
+                let path = canonicalPath(rawPath)
+                let key = "\(format.rawValue):\(path)"
                 if discoveredByKey[key] != nil { return }
                 let src: String
                 do {
@@ -840,33 +905,55 @@ enum StandaloneBuilder {
                 } catch {
                     throw StandaloneBuildError.corruptBundle("cannot read imported module '\(path)': \(error.localizedDescription)")
                 }
-                if isJSON {
-                    discoveredByKey[key] = Discovered(absPath: path, isJSON: true, source: src, compiled: nil)
+                if format == .json {
+                    discoveredByKey[key] = Discovered(absPath: path, format: .json, source: src, compiled: nil, resolvedAbsSpecs: [:])
                     discoveredOrder.append(key)
                     return
                 }
+                if format == .commonJS {
+                    var resolvedSpecs: [String: String] = [:]
+                    let reqSpecs = Self.extractRequireSpecifiers(from: src)
+                    discoveredByKey[key] = Discovered(absPath: path, format: .commonJS, source: src, compiled: nil, resolvedAbsSpecs: [:])
+                    discoveredOrder.append(key)
+                    for reqSpec in reqSpecs {
+                        if let dep = try? resolver.resolve(specifier: reqSpec, from: path, isRequire: true) {
+                            resolvedSpecs[reqSpec] = dep.path
+                            try visit(path: dep.path, format: dep.format)
+                        }
+                    }
+                    discoveredByKey[key]?.resolvedAbsSpecs = resolvedSpecs
+                    return
+                }
+
                 let lang = parseLanguage(path: path, override: options.languageOverride)
-                let compiled = try JSCompiler.compileModule(src, moduleName: path, language: lang)
-                discoveredByKey[key] = Discovered(absPath: path, isJSON: false, source: src, compiled: compiled)
+                let compiled = try JSCompiler.compileModule(src, moduleName: path, language: lang, jsx: options.jsxOptions)
+                var resolvedSpecs: [String: String] = [:]
+                discoveredByKey[key] = Discovered(absPath: path, format: .esm, source: src, compiled: compiled, resolvedAbsSpecs: [:])
                 discoveredOrder.append(key)
 
                 for req in compiled.requestedModules {
-                    let depPath = resolver.resolvePath(referrer: path, specifier: req.specifier)
-                    let depIsJSON = req.attributes["type"] == "json" || depPath.lowercased().hasSuffix(".json")
-                    try visit(path: depPath, isJSON: depIsJSON)
+                    let dep: ResolvedModule
+                    do {
+                        dep = try resolver.resolve(specifier: req.specifier, from: path, isRequire: false)
+                    } catch {
+                        throw StandaloneBuildError.corruptBundle("\(error)")
+                    }
+                    let depFormat: ModuleFormat = req.attributes["type"] == "json" ? .json : dep.format
+                    resolvedSpecs[req.specifier] = dep.path
+                    try visit(path: dep.path, format: depFormat)
                 }
 
                 // Also discover static string-literal dynamic `import("...")` / `import('...')` targets.
                 for dynSpec in Self.extractDynamicImportSpecifiers(from: src) {
-                    let depPath = resolver.resolvePath(referrer: path, specifier: dynSpec)
-                    if FileManager.default.fileExists(atPath: depPath) {
-                        let depIsJSON = depPath.lowercased().hasSuffix(".json")
-                        try visit(path: depPath, isJSON: depIsJSON)
+                    if let dep = try? resolver.resolve(specifier: dynSpec, from: path, isRequire: false) {
+                        resolvedSpecs[dynSpec] = dep.path
+                        try visit(path: dep.path, format: dep.format)
                     }
                 }
+                discoveredByKey[key]?.resolvedAbsSpecs = resolvedSpecs
             }
 
-            try visit(path: absEntry, isJSON: false)
+            try visit(path: canonicalEntry, format: entryFormat)
 
             // Compute common directory prefix so embedded paths are clean virtual paths (no host home dirs).
             let allDirs = discoveredOrder.compactMap { discoveredByKey[$0]?.absPath }.map {
@@ -891,7 +978,7 @@ enum StandaloneBuilder {
                 return absPath
             }
 
-            entryVirtualPath = virtualPath(for: absEntry)
+            entryVirtualPath = virtualPath(for: canonicalEntry)
 
             // Propagate top-level await up the dependency graph so bundled importers compile with forceAsync: true.
             var asyncCache: [String: Bool] = [:]
@@ -904,9 +991,8 @@ enum StandaloneBuilder {
                     return true
                 }
                 for req in comp.requestedModules {
-                    let depPath = resolver.resolvePath(referrer: mod.absPath, specifier: req.specifier)
-                    let depIsJSON = req.attributes["type"] == "json" || depPath.lowercased().hasSuffix(".json")
-                    let depKey = depIsJSON ? "json:\(depPath)" : "js:\(depPath)"
+                    guard let depPath = mod.resolvedAbsSpecs[req.specifier] else { continue }
+                    let depKey = "esm:\(depPath)"
                     if hasAsyncSubgraph(depKey, visiting: &visiting) {
                         asyncCache[key] = true
                         return true
@@ -920,7 +1006,11 @@ enum StandaloneBuilder {
             for key in discoveredOrder {
                 guard let mod = discoveredByKey[key] else { continue }
                 let vPath = virtualPath(for: mod.absPath)
-                if mod.isJSON {
+                let vSpecMap: [String: String]? = mod.resolvedAbsSpecs.isEmpty
+                    ? nil
+                    : mod.resolvedAbsSpecs.mapValues { virtualPath(for: $0) }
+
+                if mod.format == .json {
                     let jsonSlice = appendAligned(&payload, bytes: Data(mod.source.utf8))
                     entries.append(BundledModuleEntry(
                         virtualPath: vPath,
@@ -930,7 +1020,54 @@ enum StandaloneBuilder {
                         aotDylibOffset: 0,
                         aotDylibLength: 0,
                         aotSymbolPrefix: nil,
-                        esmMeta: nil
+                        esmMeta: nil,
+                        resolvedSpecifiers: nil
+                    ))
+                } else if mod.format == .commonJS {
+                    let lang = parseLanguage(path: mod.absPath, override: options.languageOverride)
+                    let cjsBC = try CLIModuleLoader.compileCommonJSWrapper(
+                        source: mod.source,
+                        moduleName: vPath,
+                        language: lang,
+                        jsx: options.jsxOptions
+                    )
+                    let chbcData = Data(cjsBC.serialized())
+                    let bcSlice = appendAligned(&payload, bytes: chbcData)
+
+                    var aotSlice = (offset: 0, length: 0)
+                    var aotPrefix: String? = nil
+                    if options.aot {
+                        let prefix = "chamois_b_\(aotIdx)"
+                        let emitOpts = try resolveAOTEmitOptions(
+                            for: cjsBC,
+                            sourceURL: mod.absPath,
+                            options: options,
+                            symbolPrefix: prefix
+                        )
+                        if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
+                            aotIdx += 1
+                            let dylibURL = tmpDir.appendingPathComponent("mod_\(aotIdx).\(ClangAOTDriver.sharedLibraryExtension)")
+                            try ClangAOTDriver.compileDylib(
+                                cjsBC,
+                                outputDylibURL: dylibURL,
+                                options: emitOpts
+                            )
+                            let dylibBytes = try Data(contentsOf: dylibURL)
+                            aotSlice = appendAligned(&payload, bytes: dylibBytes)
+                            aotPrefix = prefix
+                        }
+                    }
+
+                    entries.append(BundledModuleEntry(
+                        virtualPath: vPath,
+                        kind: "cjs",
+                        payloadOffset: bcSlice.offset,
+                        payloadLength: bcSlice.length,
+                        aotDylibOffset: aotSlice.offset,
+                        aotDylibLength: aotSlice.length,
+                        aotSymbolPrefix: aotPrefix,
+                        esmMeta: nil,
+                        resolvedSpecifiers: vSpecMap
                     ))
                 } else if let compiled = mod.compiled {
                     // Recompile with virtual path as moduleName so stack traces don't leak build paths.
@@ -941,7 +1078,8 @@ enum StandaloneBuilder {
                         mod.source,
                         moduleName: vPath,
                         forceAsync: needsForceAsync,
-                        language: lang
+                        language: lang,
+                        jsx: options.jsxOptions
                     )
                     let chbcData = Data(cleanCompiled.bytecode.serialized())
                     let bcSlice = appendAligned(&payload, bytes: chbcData)
@@ -985,7 +1123,8 @@ enum StandaloneBuilder {
                         aotDylibOffset: aotSlice.offset,
                         aotDylibLength: aotSlice.length,
                         aotSymbolPrefix: aotPrefix,
-                        esmMeta: meta
+                        esmMeta: meta,
+                        resolvedSpecifiers: vSpecMap
                     ))
                 }
             }
