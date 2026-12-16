@@ -12505,6 +12505,41 @@ struct ChamoisTests {
         return candidates.first { isValidBin($0) }
     }
 
+    static func writeTextFile(_ content: String, to url: URL) throws {
+        let data = Data(content.utf8)
+        var lastError: Error?
+        for attempt in 0..<8 {
+            do {
+                try data.write(to: url, options: [])
+                return
+            } catch {
+                lastError = error
+                if attempt < 7 {
+                    ChamoisPlatform.sleepMicroseconds(25_000)
+                }
+            }
+        }
+        throw lastError!
+    }
+
+    static func removeTree(_ url: URL) throws {
+        let fm = FileManager.default
+        var lastError: Error?
+        for attempt in 0..<10 {
+            do {
+                try fm.removeItem(at: url)
+                return
+            } catch {
+                lastError = error
+                if !fm.fileExists(atPath: url.path) { return }
+                if attempt < 9 {
+                    ChamoisPlatform.sleepMicroseconds(50_000)
+                }
+            }
+        }
+        throw lastError!
+    }
+
     static func runCLI(
         _ executable: URL,
         arguments: [String],
@@ -12562,7 +12597,7 @@ struct ChamoisTests {
             lf.format(Chamois.args),
             process.argv.slice(2).join("+")
         );
-        """.write(to: singleSrc, atomically: true, encoding: .utf8)
+        """.write(to: singleSrc, atomically: false, encoding: .utf8)
 
         let build1 = try Self.runCLI(chamoisBin, arguments: ["build", singleSrc.path, "-o", singleOut.path], cwd: tmp)
         #expect(build1.exitCode == 0, "stderr: \(build1.stderr)")
@@ -12587,7 +12622,7 @@ struct ChamoisTests {
         }
         const n = Number(Chamois.args[0] || "10");
         console.log("aot:" + sumSq(n));
-        """.write(to: aotSrc, atomically: true, encoding: .utf8)
+        """.write(to: aotSrc, atomically: false, encoding: .utf8)
 
         let build2 = try Self.runCLI(
             chamoisBin,
@@ -12611,20 +12646,20 @@ struct ChamoisTests {
         try fm.createDirectory(at: esmDir, withIntermediateDirectories: true)
         try """
         export function double(x: number): number { return x * 2; }
-        """.write(to: esmDir.appendingPathComponent("math.ts"), atomically: true, encoding: .utf8)
+        """.write(to: esmDir.appendingPathComponent("math.ts"), atomically: false, encoding: .utf8)
         try """
         export const bonus: number = 7;
-        """.write(to: esmDir.appendingPathComponent("lazy.ts"), atomically: true, encoding: .utf8)
+        """.write(to: esmDir.appendingPathComponent("lazy.ts"), atomically: false, encoding: .utf8)
         try """
         { "base": 15 }
-        """.write(to: esmDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        """.write(to: esmDir.appendingPathComponent("config.json"), atomically: false, encoding: .utf8)
         let esmMain = esmDir.appendingPathComponent("main.ts")
         try """
         import { double } from "./math.ts";
         import cfg from "./config.json";
         const lazy = await import("./lazy.ts");
         console.log("esm:" + (double(cfg.base) + lazy.bonus));
-        """.write(to: esmMain, atomically: true, encoding: .utf8)
+        """.write(to: esmMain, atomically: false, encoding: .utf8)
 
         let esmOut = tmp.appendingPathComponent("esm_cli_bin" + Self.executableExtension)
         let build3 = try Self.runCLI(chamoisBin, arguments: ["build", esmMain.path, "-o", esmOut.path], cwd: tmp)
@@ -12696,7 +12731,7 @@ struct ChamoisTests {
             return acc;
         }
         globalThis.cdpFinal = outer(200);
-        """.write(to: scriptURL, atomically: true, encoding: .utf8)
+        """.write(to: scriptURL, atomically: false, encoding: .utf8)
 
         let proc = Process()
         proc.executableURL = chamoisBin
@@ -14717,7 +14752,7 @@ struct ChamoisTests {
             try """
             await new Promise((r) => setTimeout(r, 5));
             console.log("tla-done");
-            """.write(to: esmURL, atomically: true, encoding: .utf8)
+            """.write(to: esmURL, atomically: false, encoding: .utf8)
 
             let (st2, out2) = try runCLI([esmURL.path])
             #expect(st2 == 0)
@@ -15268,7 +15303,7 @@ struct ChamoisTests {
             }
             function unusedCold(x) { return x * x + 1; }
             console.log(hotSum(40000));
-            """.write(to: srcURL, atomically: true, encoding: .utf8)
+            """.write(to: srcURL, atomically: false, encoding: .utf8)
 
             let profURL = tmpDir.appendingPathComponent("app.cpuprofile")
             let (stProf, outProf, errProf) = try runCLI(["--profile-out", profURL.path, srcURL.path])
@@ -16954,7 +16989,7 @@ struct ChamoisTests {
         func write(_ relPath: String, _ content: String) throws -> String {
             let url = root.appendingPathComponent(relPath)
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try content.write(to: url, atomically: true, encoding: .utf8)
+            try Self.writeTextFile(content, to: url)
             return url.resolvingSymlinksInPath().path
         }
 
@@ -17090,7 +17125,7 @@ struct ChamoisTests {
         func write(_ rel: String, _ body: String) throws -> URL {
             let u = proj.appendingPathComponent(rel)
             try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try body.write(to: u, atomically: true, encoding: .utf8)
+            try Self.writeTextFile(body, to: u)
             return u
         }
 
@@ -17194,7 +17229,7 @@ struct ChamoisTests {
         #expect(runCJS.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "cjs:22:true")
 
         // Delete entire project + node_modules to verify standalone binary is 100% self-contained
-        try fm.removeItem(at: proj)
+        try Self.removeTree(proj)
         let runStandalone = try Self.runCLI(outBin, arguments: [], cwd: tmp)
         #expect(runStandalone.exitCode == 0, "stderr: \(runStandalone.stderr)")
         #expect(runStandalone.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == expectedHTML)
@@ -17210,7 +17245,7 @@ struct ChamoisTests {
         func write(_ rel: String, _ content: String) throws -> URL {
             let url = tmp.appendingPathComponent(rel)
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try content.write(to: url, atomically: true, encoding: .utf8)
+            try Self.writeTextFile(content, to: url)
             return url
         }
 

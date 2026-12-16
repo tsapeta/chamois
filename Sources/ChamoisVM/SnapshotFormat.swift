@@ -1022,7 +1022,11 @@ public extension JSVM {
     func saveSnapshot(to url: URL, options: SnapshotSaveOptions = .init()) throws {
         let data = try serializeSnapshot(options: options)
         do {
+            #if os(Windows)
+            try data.write(to: url, options: [])
+            #else
             try data.write(to: url, options: .atomic)
+            #endif
         } catch {
             throw SnapshotError.ioError(error.localizedDescription)
         }

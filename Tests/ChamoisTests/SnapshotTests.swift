@@ -722,7 +722,7 @@ struct SnapshotTests {
         func write(_ rel: String, _ content: String) throws -> URL {
             let url = proj.appendingPathComponent(rel)
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try content.write(to: url, atomically: true, encoding: .utf8)
+            try ChamoisTests.writeTextFile(content, to: url)
             return url
         }
 
@@ -824,7 +824,7 @@ struct SnapshotTests {
         )
         #expect(buildRes.exitCode == 0, "stderr: \(buildRes.stderr)")
 
-        try fm.removeItem(at: proj)
+        try ChamoisTests.removeTree(proj)
         let runStandalone = try ChamoisTests.runCLI(outBin, arguments: ["k19", "z"], cwd: tmp)
         #expect(runStandalone.exitCode == 0, "stderr: \(runStandalone.stderr)")
         #expect(runStandalone.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "<p>warm-cli:1:k19=361:2</p>")
