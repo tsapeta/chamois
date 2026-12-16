@@ -17465,4 +17465,178 @@ struct ChamoisTests {
         }
         #expect(tlaTotal == 19)
     }
+
+    @Test func testLanguageConformanceWave2() throws {
+        // Early SyntaxErrors fixed in Wave 2
+        let invalidSnippets = [
+            "if (false) lbl: function f() {}",
+            "var o = {}; o.'a';",
+            "var o = {}; o?.123;",
+            "function* g() { (x = yield) => {}; }",
+            "({ __proto__: null, '__proto__': null });",
+        ]
+        for bad in invalidSnippets {
+            #expect(throws: Error.self) {
+                _ = try JSCompiler.compile(bad, moduleName: "invalid_wave2.js")
+            }
+        }
+
+        let js = """
+        (function() {
+            const results = [];
+
+            // 1. Division after function expression
+            const divRes = (function(){ return 6; } / { valueOf() { return 2; } });
+            results.push("div:" + divRes);
+
+            // 2. Parenthesized identifier assignment does not infer function name
+            let fn;
+            (fn) = function() {};
+            results.push("fnName:" + fn.name);
+
+            // 3. Computed property ToPropertyKey before value evaluation
+            const order1 = [];
+            const obj1 = {
+                [{ toString() { order1.push("key"); return "k"; } }]: (order1.push("val"), 42)
+            };
+            results.push("comp:" + order1.join(",") + ":" + obj1.k);
+
+            // 4. Keyed destructuring target evaluation order
+            const order2 = [];
+            ({
+                [{ toString() { order2.push("sk"); return "p"; } }]:
+                (order2.push("tgt"), { set q(v) { order2.push("set:" + v); } })[
+                    (order2.push("tk"), { toString() { order2.push("tk-str"); return "q"; } })
+                ] = (order2.push("def"), 9)
+            } = { get p() { order2.push("get"); return undefined; } });
+            results.push("dstr:" + order2.join(","));
+
+            // 5. Object rest on Proxy preserves single ownKeys order and skips excluded before gopd
+            const traps = [];
+            const sym = Symbol("s");
+            const pTarget = { a: 1, [sym]: 2, b: 3 };
+            const proxy = new Proxy(pTarget, {
+                ownKeys(t) { traps.push("ownKeys"); return ["a", sym, "b"]; },
+                getOwnPropertyDescriptor(t, k) {
+                    traps.push("gopd:" + String(k));
+                    return Reflect.getOwnPropertyDescriptor(t, k);
+                }
+            });
+            const { a, ...rest } = proxy;
+            results.push("rest:" + a + ":" + rest[sym] + ":" + rest.b + ":" + traps.join(","));
+
+            // 6. for-in skips keys deleted before being visited
+            const m = Object.create(null);
+            m.aa = 1; m.ba = 2; m.ca = 3;
+            let acc = "";
+            for (var k in m) {
+                delete m.ba;
+                acc += k + m[k];
+            }
+            results.push("forin:" + acc);
+
+            // 7. for-of head TDZ leaves closure in iterable permanently uninitialized
+            let x = "outside";
+            var probeExpr, probeDecl, probeBody;
+            for (let [x, _ = (probeDecl = () => x)] of (probeExpr = () => typeof x, [["inside"]])) {
+                probeBody = () => x;
+            }
+            let headTdzThrew = false;
+            try { probeExpr(); } catch (e) { headTdzThrew = e instanceof ReferenceError; }
+            results.push("forTdz:" + headTdzThrew + ":" + probeDecl() + ":" + probeBody());
+
+            // 8. Generator preserves 'use strict' and closes destructuring iterator on return()
+            let closeCount = 0;
+            const innerIter = {
+                next() { return { done: false, value: undefined }; },
+                return() { closeCount += 1; return {}; }
+            };
+            const innerIterable = { [Symbol.iterator]() { return innerIter; } };
+            const objM = {
+                *m() {
+                    'use strict';
+                    return this;
+                }
+            };
+            const strictThis = (0, objM.m)().next().value;
+            function* gClose() {
+                for ([{} = yield] of [innerIterable]) {}
+            }
+            const gc = gClose();
+            gc.next();
+            const r = gc.return(777);
+            results.push("gen:" + (strictThis === undefined) + ":" + closeCount + ":" + r.value + ":" + r.done);
+
+            // 9. Non-await async function hoists nested function declarations
+            let awaitedVal = 0;
+            async function noAwaitAsync() {
+                function inner() { awaitedVal = 5; }
+                inner();
+            }
+            noAwaitAsync();
+            results.push("noAwait:" + awaitedVal);
+
+            // 10. Async loop per-iteration lexical binding capture across await
+            globalThis.__w2Async = "";
+            (async function() {
+                const fns = [];
+                for (let item of [10, 20, 30]) {
+                    await Promise.resolve();
+                    let copy = item;
+                    fns.push(() => copy);
+                }
+                globalThis.__w2Async = fns.map(f => f()).join(",");
+            })();
+
+            return results.join("|");
+        })();
+        """
+
+        let expected = [
+            "div:NaN",
+            "fnName:",
+            "comp:key,val:42",
+            "dstr:sk,tgt,tk,get,def,tk-str,set:9",
+            "rest:1:2:3:ownKeys,gopd:Symbol(s),gopd:b",
+            "forin:aa1ca3",
+            "forTdz:true:inside:inside",
+            "gen:true:1:777:true",
+            "noAwait:5",
+        ].joined(separator: "|")
+
+        // 1. Interpreter
+        do {
+            let vm = JSVM()
+            let res = try vm.evaluate(js)
+            let resPin = vm.pinRoot(res)
+            defer { vm.unpinRoot(resPin) }
+            try vm.drainMicrotasks()
+            #expect(vm.readString(vm.getRoot(resPin)) == expected)
+            #expect(vm.readString(vm.getGlobal("__w2Async")) == "10,20,30")
+        }
+
+        // 2. Full C11 AOT with UBSan
+        do {
+            let vm = JSVM()
+            let (res, lib) = try vm.evaluateAOT(js, ubsan: true)
+            let resPin = vm.pinRoot(res)
+            defer { vm.unpinRoot(resPin) }
+            try vm.drainMicrotasks()
+            #expect(vm.readString(vm.getRoot(resPin)) == expected)
+            #expect(vm.readString(vm.getGlobal("__w2Async")) == "10,20,30")
+            withExtendedLifetime(lib) {}
+        }
+
+        // 3. gcStress = true
+        do {
+            let vm = JSVM()
+            vm.heap.gcStress = true
+            let res = try vm.evaluate(js)
+            let resPin = vm.pinRoot(res)
+            defer { vm.unpinRoot(resPin) }
+            try vm.drainMicrotasks()
+            #expect(vm.readString(vm.getRoot(resPin)) == expected)
+            #expect(vm.readString(vm.getGlobal("__w2Async")) == "10,20,30")
+        }
+    }
 }

@@ -65,6 +65,7 @@ public struct Parser {
     var invalidDestructSpreadPositions: [Int] = []
     var parenPatternPositions: [Int] = []
     var coverInitPositions: [(pos: Int, line: Int, col: Int)] = []
+    var dupProtoPositions: [(pos: Int, line: Int, col: Int)] = []
 
     mutating func freshTemp(_ prefix: String = "__ch_d") -> String {
         tmpSeq += 1
@@ -637,13 +638,20 @@ public struct Parser {
                 throw CompileError.parseError("Invalid left-hand side in assignment", line, col)
             }
         }
-        // Check for trailing comma or elements after rest inside any array/object destructuring in this LHS span
-        for p in invalidDestructSpreadPositions where p >= lhsStartPos && p < lhsEndPos {
-            throw CompileError.parseError("Rest element must be last element", line, col)
+        let isDestructPattern: Bool
+        switch target {
+        case .array, .object, .objectRich: isDestructPattern = true
+        default: isDestructPattern = false
         }
-        // Check for parenthesized array/object destructuring patterns like `([a]) = [1]` or `({a}) = {}`
-        for p in parenPatternPositions where p >= lhsStartPos && p < lhsEndPos {
-            throw CompileError.parseError("Invalid left-hand side in assignment", line, col)
+        if isDestructPattern {
+            // Check for trailing comma or elements after rest inside any array/object destructuring in this LHS span
+            for p in invalidDestructSpreadPositions where p >= lhsStartPos && p < lhsEndPos {
+                throw CompileError.parseError("Rest element must be last element", line, col)
+            }
+            // Check for parenthesized array/object destructuring patterns like `([a]) = [1]` or `({a}) = {}`
+            for p in parenPatternPositions where p >= lhsStartPos && p < lhsEndPos {
+                throw CompileError.parseError("Invalid left-hand side in assignment", line, col)
+            }
         }
         func checkTarget(_ e: Expr, allowDefault: Bool) throws {
             switch e {
@@ -714,15 +722,26 @@ public struct Parser {
         try checkTarget(target, allowDefault: false)
     }
 
-    private mutating func consumeCoverInits(in range: Range<Int>) {
-        if !coverInitPositions.isEmpty {
-            coverInitPositions.removeAll { range.contains($0.pos) }
+    private mutating func consumeCoverInits(in range: Range<Int>, target: Expr) {
+        switch target {
+        case .array, .object, .objectRich:
+            if !coverInitPositions.isEmpty {
+                coverInitPositions.removeAll { range.contains($0.pos) }
+            }
+            if !dupProtoPositions.isEmpty {
+                dupProtoPositions.removeAll { range.contains($0.pos) }
+            }
+        default:
+            break
         }
     }
 
     func ensureNoUncoveredInits() throws {
         if let first = coverInitPositions.first {
             throw CompileError.parseError("Shorthand property initializer is only allowed in destructuring assignment", first.line, first.col)
+        }
+        if let first = dupProtoPositions.first {
+            throw CompileError.parseError("Duplicate __proto__ fields are not allowed in object literals", first.line, first.col)
         }
     }
 
@@ -856,7 +875,7 @@ public struct Parser {
         return isUsingBindingStart(nxt)
     }
 
-    mutating func parseStatement(allowLexDecl: Bool = true, allowFuncDecl: Bool = true, allowUsingDecl: Bool = false) throws -> Stmt {
+    mutating func parseStatement(allowLexDecl: Bool = true, allowFuncDecl: Bool = true, allowUsingDecl: Bool = false, allowLabelledFunc: Bool = true) throws -> Stmt {
         try checkStack()
         if isTypeScript, let tsStmt = try tryParseTSStatement(allowLexDecl: allowLexDecl) {
             return tsStmt
@@ -865,7 +884,7 @@ public struct Parser {
         case .lBrace:
             return .block(try parseBlock())
         case .kwLet:
-            return try parseLetStmt(allowLexDecl: allowLexDecl, allowFuncDecl: allowFuncDecl)
+            return try parseLetStmt(allowLexDecl: allowLexDecl, allowFuncDecl: allowFuncDecl, allowLabelledFunc: allowLabelledFunc)
         case .kwConst:
             if !allowLexDecl {
                 throw CompileError.parseError("Lexical declaration cannot appear in a single-statement context", current.line, current.col)
@@ -933,9 +952,9 @@ public struct Parser {
             advance()
             return .block([])
         case .identifier(let s) where peek(1).kind == .colon && !isIllegalIdent(s, escaped: current.escaped):
-            return try parseLabeledStmt(label: s, allowFuncDecl: allowFuncDecl)
+            return try parseLabeledStmt(label: s, allowFuncDecl: allowFuncDecl, allowLabelledFunc: allowLabelledFunc)
         case .kwUndefined where peek(1).kind == .colon:
-            return try parseLabeledStmt(label: "undefined", allowFuncDecl: allowFuncDecl)
+            return try parseLabeledStmt(label: "undefined", allowFuncDecl: allowFuncDecl, allowLabelledFunc: allowLabelledFunc)
         default:
             let e = try parseExpression()
             try ensureNoUncoveredInits()
@@ -954,7 +973,7 @@ public struct Parser {
         let obj = try parseExpression()
         try ensureNoUncoveredInits()
         try expect(.rParen, "')'")
-        let body = try parseStatement(allowLexDecl: false, allowFuncDecl: false, allowUsingDecl: false)
+        let body = try parseStatement(allowLexDecl: false, allowFuncDecl: false, allowUsingDecl: false, allowLabelledFunc: false)
         return .withStmt(object: obj, body: body)
     }
 
@@ -1115,7 +1134,7 @@ public struct Parser {
     }
 
     @inline(never)
-    private mutating func parseLabeledStmt(label: String, allowFuncDecl: Bool) throws -> Stmt {
+    private mutating func parseLabeledStmt(label: String, allowFuncDecl: Bool, allowLabelledFunc: Bool = true) throws -> Stmt {
         let lblTok = advance()
         advance() // ':'
         if activeLabels.contains(where: { $0.name == label }) {
@@ -1123,16 +1142,22 @@ public struct Parser {
         }
         activeLabels.append((label, isLoopAhead(at: pos)))
         defer { activeLabels.removeLast() }
-        let body = try parseStatement(allowLexDecl: false, allowFuncDecl: allowFuncDecl && !inStrictMode)
+        let body = try parseStatement(allowLexDecl: false, allowFuncDecl: allowFuncDecl && allowLabelledFunc && !inStrictMode, allowLabelledFunc: allowLabelledFunc)
+        if case .block(var stmts) = body, stmts.count == 3,
+           case .varDecl(kind: .letKind, name: let itName, initExpr: nil) = stmts[0],
+           itName.hasPrefix("__ch_it") {
+            stmts[2] = .labeled(label: label, body: stmts[2])
+            return .block(stmts)
+        }
         return .labeled(label: label, body: body)
     }
 
     @inline(never)
-    private mutating func parseLetStmt(allowLexDecl: Bool, allowFuncDecl: Bool) throws -> Stmt {
+    private mutating func parseLetStmt(allowLexDecl: Bool, allowFuncDecl: Bool, allowLabelledFunc: Bool = true) throws -> Stmt {
         if !allowLexDecl {
             if !inStrictMode && peek(1).kind != .lBracket {
                 if peek(1).kind == .colon {
-                    return try parseLabeledStmt(label: "let", allowFuncDecl: allowFuncDecl)
+                    return try parseLabeledStmt(label: "let", allowFuncDecl: allowFuncDecl, allowLabelledFunc: allowLabelledFunc)
                 }
                 let e = try parseExpression()
                 try ensureNoUncoveredInits()
@@ -1143,7 +1168,7 @@ public struct Parser {
         }
         if !inStrictMode && !isLetDeclStart() {
             if peek(1).kind == .colon {
-                return try parseLabeledStmt(label: "let", allowFuncDecl: allowFuncDecl)
+                return try parseLabeledStmt(label: "let", allowFuncDecl: allowFuncDecl, allowLabelledFunc: allowLabelledFunc)
             }
             let e = try parseExpression()
             try ensureNoUncoveredInits()
@@ -2255,10 +2280,10 @@ public struct Parser {
         let cond = try parseExpression()
         try ensureNoUncoveredInits()
         try expect(.rParen, "')'")
-        let thenBranch = try parseStatement(allowLexDecl: false, allowFuncDecl: !inStrictMode)
+        let thenBranch = try parseStatement(allowLexDecl: false, allowFuncDecl: !inStrictMode, allowLabelledFunc: false)
         var elseBranch: Stmt? = nil
         if match(.kwElse) {
-            elseBranch = try parseStatement(allowLexDecl: false, allowFuncDecl: !inStrictMode)
+            elseBranch = try parseStatement(allowLexDecl: false, allowFuncDecl: !inStrictMode, allowLabelledFunc: false)
         }
         return .ifStmt(cond: cond, thenBranch: thenBranch, elseBranch: elseBranch)
     }
@@ -2397,9 +2422,11 @@ public struct Parser {
                         .varDecl(kind: declKind, name: name, initExpr: .identifier(tmp)),
                         body
                     ]))
-                    return isForAwait
-                        ? .forAwaitOfStmt(isDecl: true, declKind: .constKind, target: .identifier(tmp), iterable: iterable, body: iterBlock)
-                        : .forOfStmt(isDecl: true, declKind: .constKind, target: .identifier(tmp), iterable: iterable, body: iterBlock)
+                    return wrapForHeadTDZ(names: [name], iterable: iterable) { iterSrc in
+                        isForAwait
+                            ? .forAwaitOfStmt(isDecl: true, declKind: .constKind, target: .identifier(tmp), iterable: iterSrc, body: iterBlock)
+                            : .forOfStmt(isDecl: true, declKind: .constKind, target: .identifier(tmp), iterable: iterSrc, body: iterBlock)
+                    }
                 }
                 let prevAllowIn = allowIn
                 allowIn = false
@@ -2491,6 +2518,14 @@ public struct Parser {
                     loopDepth -= 1
                     if declKind == .letKind || declKind == .constKind {
                         try validateScopeDeclarations([body], isFunctionOrScript: false, extraLexNames: [name], checkExtraAgainstVar: true, line: forTok.line, col: forTok.col)
+                        return wrapForHeadTDZ(names: [name], iterable: iterable) { iterSrc in
+                            if isIn {
+                                return .forInStmt(isDecl: true, declKind: declKind, target: .identifier(name), iterable: iterSrc, body: body)
+                            }
+                            return isForAwait
+                                ? .forAwaitOfStmt(isDecl: true, declKind: declKind, target: .identifier(name), iterable: iterSrc, body: body)
+                                : .forOfStmt(isDecl: true, declKind: declKind, target: .identifier(name), iterable: iterSrc, body: body)
+                        }
                     }
                     if isIn {
                         return .forInStmt(isDecl: true, declKind: declKind, target: .identifier(name), iterable: iterable, body: body)
@@ -2502,6 +2537,7 @@ public struct Parser {
                 if next1 == .lBracket || next1 == .lBrace {
                     let saved = pos
                     let savedCovers = coverInitPositions
+                    let savedDupProtos = dupProtoPositions
                     let savedSpreads = invalidDestructSpreadPositions
                     let savedParens = parenPatternPositions
                     advance() // let/const/var
@@ -2542,6 +2578,16 @@ public struct Parser {
                         let tmp = freshTemp("__ch_for")
                         let desugared = desugarBinding(pat, from: .identifier(tmp), isDecl: true, declKind: declKind)
                         let wrappedBody = Stmt.block(desugared + [body])
+                        if declKind == .letKind || declKind == .constKind {
+                            return wrapForHeadTDZ(names: patNames, iterable: iterable) { iterSrc in
+                                if isIn {
+                                    return .forInStmt(isDecl: true, declKind: .varKind, target: .identifier(tmp), iterable: iterSrc, body: wrappedBody)
+                                }
+                                return isForAwait
+                                    ? .forAwaitOfStmt(isDecl: true, declKind: .varKind, target: .identifier(tmp), iterable: iterSrc, body: wrappedBody)
+                                    : .forOfStmt(isDecl: true, declKind: .varKind, target: .identifier(tmp), iterable: iterSrc, body: wrappedBody)
+                            }
+                        }
                         if isIn {
                             return .forInStmt(isDecl: true, declKind: .varKind, target: .identifier(tmp), iterable: iterable, body: wrappedBody)
                         }
@@ -2551,6 +2597,7 @@ public struct Parser {
                     }
                     pos = saved
                     coverInitPositions = savedCovers
+                    dupProtoPositions = savedDupProtos
                     invalidDestructSpreadPositions = savedSpreads
                     parenPatternPositions = savedParens
                 }
@@ -2594,7 +2641,7 @@ public struct Parser {
                         throw CompileError.parseError("Invalid for-await-in loop", current.line, current.col)
                     }
                     try validateAssignmentTarget(initExpr, isCompound: false, lhsStartPos: lhsStart, lhsEndPos: lhsEnd, line: lhsTok.line, col: lhsTok.col)
-                    consumeCoverInits(in: lhsStart..<lhsEnd)
+                    consumeCoverInits(in: lhsStart..<lhsEnd, target: initExpr)
                     let iterable = try parseExpression()
                     try ensureNoUncoveredInits()
                     try expect(.rParen, "')'")
@@ -2614,7 +2661,7 @@ public struct Parser {
                     }
                     advance()
                     try validateAssignmentTarget(initExpr, isCompound: false, lhsStartPos: lhsStart, lhsEndPos: lhsEnd, line: lhsTok.line, col: lhsTok.col)
-                    consumeCoverInits(in: lhsStart..<lhsEnd)
+                    consumeCoverInits(in: lhsStart..<lhsEnd, target: initExpr)
                     let iterable = try parseAssignment()
                     try ensureNoUncoveredInits()
                     try expect(.rParen, "')'")
@@ -2705,7 +2752,12 @@ public struct Parser {
                 }
                 try expect(.rParen, "')'")
             }
-            catchBody = catchPreamble + (try parseBlock(extraLexNames: catchExtraLex, checkExtraAgainstVar: catchCheckVar))
+            let rawCatchBody = try parseBlock(extraLexNames: catchExtraLex, checkExtraAgainstVar: catchCheckVar)
+            if catchPreamble.isEmpty {
+                catchBody = rawCatchBody
+            } else {
+                catchBody = catchPreamble + [.block(rawCatchBody)]
+            }
         }
         if match(.kwFinally) {
             finallyBody = try parseBlock()
@@ -2714,6 +2766,112 @@ public struct Parser {
             throw CompileError.parseError("Expected 'catch' or 'finally' after try block", current.line, current.col)
         }
         return .tryCatch(tryBody: tryBody, catchVar: catchVar, catchBody: catchBody, finallyBody: finallyBody)
+    }
+
+    private mutating func wrapForHeadTDZ(names: [String], iterable: Expr, makeLoop: (Expr) -> Stmt) -> Stmt {
+        guard !names.isEmpty else { return makeLoop(iterable) }
+        var nameSet = Set(names)
+        nameSet.insert("eval")
+        guard Self.exprReferencesAny(iterable, names: nameSet) else { return makeLoop(iterable) }
+        let iterTmp = freshTemp("__ch_it")
+        let tdzLabel = freshTemp("__ch_tdz")
+        var tdzStmts: [Stmt] = [
+            .expr(.assign(.identifier(iterTmp), .assign, iterable)),
+            .breakStmt(tdzLabel),
+        ]
+        for n in names {
+            tdzStmts.append(.varDecl(kind: .letKind, name: n, initExpr: nil))
+        }
+        return .block([
+            .varDecl(kind: .letKind, name: iterTmp, initExpr: nil),
+            .labeled(label: tdzLabel, body: .block(tdzStmts)),
+            makeLoop(.identifier(iterTmp)),
+        ])
+    }
+
+    private static func exprReferencesAny(_ expr: Expr, names: Set<String>) -> Bool {
+        switch expr {
+        case .identifier(let n): return names.contains(n)
+        case .unary(_, let x), .spread(let x), .awaitExpr(let x), .member(let x, _), .privateMember(let x, _), .privateIn(_, let x), .superIndex(let x):
+            return exprReferencesAny(x, names: names)
+        case .yieldExpr(let x, _): return x.map { exprReferencesAny($0, names: names) } ?? false
+        case .binary(_, let l, let r), .assign(let l, _, let r), .index(let l, let r):
+            return exprReferencesAny(l, names: names) || exprReferencesAny(r, names: names)
+        case .update(_, _, let t): return exprReferencesAny(t, names: names)
+        case .ternary(let c, let t, let f):
+            return exprReferencesAny(c, names: names) || exprReferencesAny(t, names: names) || exprReferencesAny(f, names: names)
+        case .call(let c, let args), .newExpr(let c, let args):
+            return exprReferencesAny(c, names: names) || args.contains { exprReferencesAny($0, names: names) }
+        case .superCall(let args), .array(let args), .sequence(let args):
+            return args.contains { exprReferencesAny($0, names: names) }
+        case .object(let ps): return ps.contains { exprReferencesAny($0.1, names: names) }
+        case .objectRich(let items):
+            return items.contains { item in
+                switch item {
+                case .staticProp(_, let v), .setProto(let v), .spread(let v): return exprReferencesAny(v, names: names)
+                case .computedProp(let k, let v), .getter(let k, let v), .setter(let k, let v):
+                    return exprReferencesAny(k, names: names) || exprReferencesAny(v, names: names)
+                }
+            }
+        case .optionalChain(let base, let ops):
+            if exprReferencesAny(base, names: names) { return true }
+            return ops.contains { op in
+                switch op {
+                case .index(let idx, _): return exprReferencesAny(idx, names: names)
+                case .call(let args, _): return args.contains { exprReferencesAny($0, names: names) }
+                case .member, .privateMember: return false
+                }
+            }
+        case .dynamicImport(let s, let o, _):
+            return exprReferencesAny(s, names: names) || (o.map { exprReferencesAny($0, names: names) } ?? false)
+        case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
+            return body.contains { stmtReferencesAny($0, names: names) }
+        case .classExpr(_, let sc, let ctor, let methods, let fields, let sbs):
+            if let sc, exprReferencesAny(sc, names: names) { return true }
+            if let ctor, ctor.body.contains(where: { stmtReferencesAny($0, names: names) }) { return true }
+            for m in methods {
+                if let ke = m.keyExpr, exprReferencesAny(ke, names: names) { return true }
+                if m.body.contains(where: { stmtReferencesAny($0, names: names) }) { return true }
+            }
+            for f in fields {
+                if let ke = f.keyExpr, exprReferencesAny(ke, names: names) { return true }
+                if let ie = f.initExpr, exprReferencesAny(ie, names: names) { return true }
+            }
+            return sbs.contains { $0.contains { stmtReferencesAny($0, names: names) } }
+        default:
+            return false
+        }
+    }
+
+    private static func stmtReferencesAny(_ stmt: Stmt, names: Set<String>) -> Bool {
+        switch stmt {
+        case .expr(let e), .throwStmt(let e): return exprReferencesAny(e, names: names)
+        case .varDecl(_, _, let ie), .returnStmt(let ie): return ie.map { exprReferencesAny($0, names: names) } ?? false
+        case .seq(let list), .block(let list): return list.contains { stmtReferencesAny($0, names: names) }
+        case .labeled(_, let b): return stmtReferencesAny(b, names: names)
+        case .ifStmt(let c, let t, let e):
+            return exprReferencesAny(c, names: names) || stmtReferencesAny(t, names: names) || (e.map { stmtReferencesAny($0, names: names) } ?? false)
+        case .whileStmt(let c, let b), .doWhileStmt(let b, let c):
+            return exprReferencesAny(c, names: names) || stmtReferencesAny(b, names: names)
+        case .forStmt(let i, let c, let u, let b):
+            return (i.map { stmtReferencesAny($0, names: names) } ?? false)
+                || (c.map { exprReferencesAny($0, names: names) } ?? false)
+                || (u.map { exprReferencesAny($0, names: names) } ?? false)
+                || stmtReferencesAny(b, names: names)
+        case .forInStmt(_, _, let t, let it, let b), .forOfStmt(_, _, let t, let it, let b), .forAwaitOfStmt(_, _, let t, let it, let b):
+            return exprReferencesAny(t, names: names) || exprReferencesAny(it, names: names) || stmtReferencesAny(b, names: names)
+        case .switchStmt(let d, let cs):
+            return exprReferencesAny(d, names: names) || cs.contains { ($0.test.map { exprReferencesAny($0, names: names) } ?? false) || $0.body.contains { stmtReferencesAny($0, names: names) } }
+        case .tryCatch(let tb, _, let cb, let fb, _):
+            return tb.contains { stmtReferencesAny($0, names: names) }
+                || (cb?.contains { stmtReferencesAny($0, names: names) } ?? false)
+                || (fb?.contains { stmtReferencesAny($0, names: names) } ?? false)
+        case .withStmt(let o, let b): return exprReferencesAny(o, names: names) || stmtReferencesAny(b, names: names)
+        case .funcDecl(_, _, _, _, let body, _, _, _, _): return body.contains { stmtReferencesAny($0, names: names) }
+        case .classDecl(_, let sc, let ctor, let methods, let fields, let sbs):
+            return exprReferencesAny(.classExpr(name: nil, superClass: sc, constructor: ctor, methods: methods, fields: fields, staticBlocks: sbs), names: names)
+        default: return false
+        }
     }
 
     // MARK: - Expressions
@@ -2778,13 +2936,15 @@ public struct Parser {
         if let op {
             try validateAssignmentTarget(lhs, isCompound: op != .assign, lhsStartPos: lhsStart, lhsEndPos: lhsEnd, line: lhsTok.line, col: lhsTok.col)
             if op == .assign {
-                consumeCoverInits(in: lhsStart..<lhsEnd)
+                consumeCoverInits(in: lhsStart..<lhsEnd, target: lhs)
             }
             advance()
             let savedCovers = coverInitPositions
+            let savedDupProtos = dupProtoPositions
             let savedSpreads = invalidDestructSpreadPositions
             let savedParens = parenPatternPositions
             coverInitPositions = []
+            dupProtoPositions = []
             invalidDestructSpreadPositions = []
             parenPatternPositions = []
             var rhs: Expr
@@ -2793,14 +2953,16 @@ public struct Parser {
                 try ensureNoUncoveredInits()
             } catch {
                 coverInitPositions = savedCovers
+                dupProtoPositions = savedDupProtos
                 invalidDestructSpreadPositions = savedSpreads
                 parenPatternPositions = savedParens
                 throw error
             }
             coverInitPositions = savedCovers
+            dupProtoPositions = savedDupProtos
             invalidDestructSpreadPositions = savedSpreads
             parenPatternPositions = savedParens
-            if case .identifier(let n) = lhs {
+            if case .identifier(let n) = lhs, tokenAt(lhsStart).kind != .lParen {
                 rhs = Self.inferName(rhs, name: n)
             }
             return .assign(lhs, op, rhs)
@@ -2917,7 +3079,7 @@ public struct Parser {
                     inAsyncParams = true
                 }
                 generatorDepth = 0
-                inGeneratorParams = false
+                inGeneratorParams = prevGen > 0
                 let paramRes: ParamListResult
                 var returnHint: TypeHint = .any
                 do {
@@ -3230,13 +3392,16 @@ public struct Parser {
 
     private mutating func parseCallArgs() throws -> [Expr] {
         let savedCovers = coverInitPositions
+        let savedDupProtos = dupProtoPositions
         let savedSpreads = invalidDestructSpreadPositions
         let savedParens = parenPatternPositions
         coverInitPositions = []
+        dupProtoPositions = []
         invalidDestructSpreadPositions = []
         parenPatternPositions = []
         defer {
             coverInitPositions = savedCovers
+            dupProtoPositions = savedDupProtos
             invalidDestructSpreadPositions = savedSpreads
             parenPatternPositions = savedParens
         }
@@ -3260,14 +3425,17 @@ public struct Parser {
         let prevAllowIn = allowIn
         allowIn = true
         let savedCovers = coverInitPositions
+        let savedDupProtos = dupProtoPositions
         let savedSpreads = invalidDestructSpreadPositions
         let savedParens = parenPatternPositions
         coverInitPositions = []
+        dupProtoPositions = []
         invalidDestructSpreadPositions = []
         parenPatternPositions = []
         defer {
             allowIn = prevAllowIn
             coverInitPositions = savedCovers
+            dupProtoPositions = savedDupProtos
             invalidDestructSpreadPositions = savedSpreads
             parenPatternPositions = savedParens
         }
@@ -3334,17 +3502,17 @@ public struct Parser {
             if match(.questionDot) {
                 if optOps == nil { optOps = [] }
                 if match(.lBracket) {
-                    let savedCovers = coverInitPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
-                    coverInitPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
+                    let savedCovers = coverInitPositions; let savedDupProtos = dupProtoPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
+                    coverInitPositions = []; dupProtoPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
                     let idx: Expr
                     do {
                         idx = try parseExpression()
                         try ensureNoUncoveredInits()
                     } catch {
-                        coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                        coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                         throw error
                     }
-                    coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                    coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                     try expect(.rBracket, "']'")
                     optOps!.append(.index(idx, isOptional: true))
                 } else if isTypeScript && allowCall && current.kind == .lt && trySkipTSTypeArguments(isValidFollower: { next, _ in next == .lParen }) {
@@ -3358,7 +3526,7 @@ public struct Parser {
                     advance()
                     optOps!.append(.privateMember(pName, isOptional: true))
                 } else {
-                    let prop = try parsePropertyName()
+                    let prop = try parseIdentifierName()
                     optOps!.append(.member(prop, isOptional: true))
                 }
             } else if match(.dot) {
@@ -3370,7 +3538,7 @@ public struct Parser {
                         expr = .privateMember(expr, pName)
                     }
                 } else {
-                    let prop = try parsePropertyName()
+                    let prop = try parseIdentifierName()
                     if optOps != nil {
                         optOps!.append(.member(prop, isOptional: false))
                     } else {
@@ -3378,17 +3546,17 @@ public struct Parser {
                     }
                 }
             } else if match(.lBracket) {
-                let savedCovers = coverInitPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
-                coverInitPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
+                let savedCovers = coverInitPositions; let savedDupProtos = dupProtoPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
+                coverInitPositions = []; dupProtoPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
                 let idx: Expr
                 do {
                     idx = try parseExpression()
                     try ensureNoUncoveredInits()
                 } catch {
-                    coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                    coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                     throw error
                 }
-                coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                 try expect(.rBracket, "']'")
                 if optOps != nil {
                     optOps!.append(.index(idx, isOptional: false))
@@ -3456,20 +3624,21 @@ public struct Parser {
                 let prevAllowIn = allowIn
                 allowIn = true
                 let savedCovers = coverInitPositions
+                let savedDupProtos = dupProtoPositions
                 let savedSpreads = invalidDestructSpreadPositions
                 let savedParens = parenPatternPositions
-                coverInitPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
+                coverInitPositions = []; dupProtoPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
                 let subExpr: Expr
                 do {
                     subExpr = try parseExpression()
                     try ensureNoUncoveredInits()
                 } catch {
                     allowIn = prevAllowIn
-                    coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                    coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                     throw error
                 }
                 allowIn = prevAllowIn
-                coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                 exprs.append(subExpr)
                 switch current.kind {
                 case .templateMiddle(let cm, let rm):
@@ -3584,6 +3753,15 @@ public struct Parser {
             }
         }
         return s
+    }
+
+    mutating func parseIdentifierName() throws -> String {
+        switch current.kind {
+        case .string, .number, .bigInt:
+            throw CompileError.parseError("Expected identifier name, got \(current.kind)", current.line, current.col)
+        default:
+            return try parsePropertyName()
+        }
     }
 
     mutating func parsePropertyName() throws -> String {
@@ -3737,7 +3915,7 @@ public struct Parser {
             guard allowSuperProp else {
                 throw CompileError.parseError("'super' property access is not allowed here", superTok.line, superTok.col)
             }
-            let prop = try parsePropertyName()
+            let prop = try parseIdentifierName()
             return .superMember(prop)
         }
         if match(.lBracket) {
@@ -3934,6 +4112,7 @@ public struct Parser {
         var richItems: [ObjectPropItem] = []
         var isRich = false
         var sawSpread = false
+        var sawProtoProp = false
         func promoteToRich() {
             if !isRich {
                 isRich = true
@@ -3966,16 +4145,16 @@ public struct Parser {
                     let keyExpr: Expr
                     let fnName: String
                     if match(.lBracket) {
-                        let savedCovers = coverInitPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
-                        coverInitPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
+                        let savedCovers = coverInitPositions; let savedDupProtos = dupProtoPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
+                        coverInitPositions = []; dupProtoPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
                         do {
                             keyExpr = try parseAssignment()
                             try ensureNoUncoveredInits()
                         } catch {
-                            coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                            coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                             throw error
                         }
-                        coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                        coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                         try expect(.rBracket, "']'")
                         fnName = accKind
                     } else {
@@ -4008,17 +4187,17 @@ public struct Parser {
                 if match(.lBracket) {
                     let keyTok = methodStartTok ?? previous
                     promoteToRich()
-                    let savedCovers = coverInitPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
-                    coverInitPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
+                    let savedCovers = coverInitPositions; let savedDupProtos = dupProtoPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
+                    coverInitPositions = []; dupProtoPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
                     let keyExpr: Expr
                     do {
                         keyExpr = try parseAssignment()
                         try ensureNoUncoveredInits()
                     } catch {
-                        coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                        coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                         throw error
                     }
-                    coverInitPositions = savedCovers; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
+                    coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                     try expect(.rBracket, "']'")
                     if current.kind == .lParen || isObjMethodAsync || isObjMethodGen || (isTypeScript && current.kind == .lt) {
                         let fnExpr = try parseObjectMethodExpr(name: nil, isAsync: isObjMethodAsync, isGen: isObjMethodGen, tok: keyTok)
@@ -4030,6 +4209,7 @@ public struct Parser {
                     }
                     continue
                 }
+                let keyTokPos = pos
                 let keyTok = current
                 let key = try parsePropertyName()
                 let valExpr: Expr
@@ -4038,6 +4218,10 @@ public struct Parser {
                 } else if match(.colon) {
                     let rhs = try parseAssignment()
                     if key == "__proto__" {
+                        if sawProtoProp {
+                            dupProtoPositions.append((keyTokPos, keyTok.line, keyTok.col))
+                        }
+                        sawProtoProp = true
                         promoteToRich()
                         richItems.append(.setProto(rhs))
                         continue
@@ -4049,16 +4233,20 @@ public struct Parser {
                     let eqTok = previous
                     let eqPos = pos - 1
                     let savedCovers = coverInitPositions
+                    let savedDupProtos = dupProtoPositions
                     coverInitPositions = []
+                    dupProtoPositions = []
                     let defExpr: Expr
                     do {
                         defExpr = try parseAssignment()
                         try ensureNoUncoveredInits()
                     } catch {
                         coverInitPositions = savedCovers
+                        dupProtoPositions = savedDupProtos
                         throw error
                     }
                     coverInitPositions = savedCovers
+                    dupProtoPositions = savedDupProtos
                     coverInitPositions.append((eqPos, eqTok.line, eqTok.col))
                     valExpr = .assign(.identifier(key), .assign, Self.inferName(defExpr, name: key))
                 } else {

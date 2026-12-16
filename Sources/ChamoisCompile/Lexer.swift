@@ -942,7 +942,35 @@ public struct Lexer {
                     depth -= 1
                     if depth == 0 {
                         if i == 0 { return false }
-                        switch tokens[i - 1].kind {
+                        let prevIdx: Int
+                        if tokens[i - 1].kind == .rParen {
+                            // `function [name](...) { ... } / expr` divides when `function` is an expression.
+                            var pDepth = 0
+                            var j = i - 1
+                            var matchedLParen = -1
+                            while j >= 0 {
+                                if tokens[j].kind == .rParen { pDepth += 1 }
+                                else if tokens[j].kind == .lParen {
+                                    pDepth -= 1
+                                    if pDepth == 0 { matchedLParen = j; break }
+                                }
+                                j -= 1
+                            }
+                            guard matchedLParen > 0 else { return false }
+                            var fnIdx = matchedLParen - 1
+                            if case .identifier = tokens[fnIdx].kind { fnIdx -= 1 }
+                            if fnIdx >= 0 && tokens[fnIdx].kind == .star { fnIdx -= 1 }
+                            guard fnIdx >= 0 && tokens[fnIdx].kind == .kwFunction else { return false }
+                            if fnIdx > 0, case .identifier("async") = tokens[fnIdx - 1].kind, !tokens[fnIdx - 1].escaped,
+                               tokens[fnIdx - 1].line == tokens[fnIdx].line {
+                                fnIdx -= 1
+                            }
+                            if fnIdx == 0 { return false }
+                            prevIdx = fnIdx - 1
+                        } else {
+                            prevIdx = i - 1
+                        }
+                        switch tokens[prevIdx].kind {
                         case .lParen, .lBracket, .comma, .colon, .question, .arrow,
                              .assign, .plusAssign, .minusAssign, .starAssign, .slashAssign,
                              .percentAssign, .starStarAssign, .bitAndAssign, .bitOrAssign, .bitXorAssign,
@@ -953,7 +981,7 @@ public struct Lexer {
                              .bang, .bitNot, .ellipsis,
                              .kwReturn, .kwThrow, .kwCase, .kwTypeof, .kwVoid, .kwDelete, .kwIn, .kwInstanceof, .kwNew:
                             return true
-                        case .identifier(let kw) where !tokens[i - 1].escaped && (kw == "yield" || kw == "await" || kw == "of"):
+                        case .identifier(let kw) where !tokens[prevIdx].escaped && (kw == "yield" || kw == "await" || kw == "of"):
                             return true
                         default:
                             return false

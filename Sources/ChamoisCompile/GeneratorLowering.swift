@@ -211,12 +211,54 @@ enum GeneratorLowering {
         case .tryCatch(let tb, _, let cb, let fb, _):
             if fb != nil { return true }
             return containsFinally(stmts: tb) || (cb.map { containsFinally(stmts: $0) } ?? false)
+        case .expr(let e): return containsFinally(expr: e)
+        case .varDecl(_, _, let ie): return ie.map { containsFinally(expr: $0) } ?? false
+        case .returnStmt(let e): return e.map { containsFinally(expr: $0) } ?? false
+        case .throwStmt(let e): return containsFinally(expr: e)
         case .seq(let ss), .block(let ss): return containsFinally(stmts: ss)
         case .labeled(_, let b): return containsFinally(stmt: b)
-        case .ifStmt(_, let t, let e): return containsFinally(stmt: t) || (e.map { containsFinally(stmt: $0) } ?? false)
-        case .whileStmt(_, let b), .doWhileStmt(let b, _), .forStmt(_, _, _, let b), .forInStmt(_, _, _, _, let b), .forOfStmt(_, _, _, _, let b), .forAwaitOfStmt(_, _, _, _, let b), .withStmt(_, let b):
-            return containsFinally(stmt: b)
-        case .switchStmt(_, let cs): return cs.contains { containsFinally(stmts: $0.body) }
+        case .ifStmt(let c, let t, let e):
+            return containsFinally(expr: c) || containsFinally(stmt: t) || (e.map { containsFinally(stmt: $0) } ?? false)
+        case .whileStmt(let c, let b), .doWhileStmt(let b, let c):
+            return containsFinally(expr: c) || containsFinally(stmt: b)
+        case .forStmt(let i, let c, let u, let b):
+            return (i.map { containsFinally(stmt: $0) } ?? false)
+                || (c.map { containsFinally(expr: $0) } ?? false)
+                || (u.map { containsFinally(expr: $0) } ?? false)
+                || containsFinally(stmt: b)
+        case .forInStmt(_, _, let t, let it, let b), .forOfStmt(_, _, let t, let it, let b), .forAwaitOfStmt(_, _, let t, let it, let b):
+            if case .array = t, containsSuspend(expr: t) { return true }
+            return containsFinally(expr: t) || containsFinally(expr: it) || containsFinally(stmt: b)
+        case .withStmt(let o, let b): return containsFinally(expr: o) || containsFinally(stmt: b)
+        case .switchStmt(let d, let cs):
+            return containsFinally(expr: d) || cs.contains { ($0.test.map { containsFinally(expr: $0) } ?? false) || containsFinally(stmts: $0.body) }
+        default: return false
+        }
+    }
+
+    private static func containsFinally(expr: Expr) -> Bool {
+        switch expr {
+        case .assign(let l, let op, let r):
+            if op == .assign, case .array = l, containsSuspend(expr: l) { return true }
+            return containsFinally(expr: l) || containsFinally(expr: r)
+        case .unary(_, let x), .spread(let x), .awaitExpr(let x), .member(let x, _), .privateMember(let x, _), .privateIn(_, let x), .superIndex(let x):
+            return containsFinally(expr: x)
+        case .yieldExpr(let x, _): return x.map { containsFinally(expr: $0) } ?? false
+        case .binary(_, let l, let r), .index(let l, let r): return containsFinally(expr: l) || containsFinally(expr: r)
+        case .ternary(let c, let t, let f): return containsFinally(expr: c) || containsFinally(expr: t) || containsFinally(expr: f)
+        case .call(let c, let args), .newExpr(let c, let args):
+            return containsFinally(expr: c) || args.contains { containsFinally(expr: $0) }
+        case .superCall(let args), .array(let args), .sequence(let args):
+            return args.contains { containsFinally(expr: $0) }
+        case .object(let ps): return ps.contains { containsFinally(expr: $0.1) }
+        case .objectRich(let items):
+            return items.contains { item in
+                switch item {
+                case .staticProp(_, let v), .setProto(let v), .spread(let v): return containsFinally(expr: v)
+                case .computedProp(let k, let v): return containsFinally(expr: k) || containsFinally(expr: v)
+                case .getter(let k, _), .setter(let k, _): return containsFinally(expr: k)
+                }
+            }
         default: return false
         }
     }
@@ -239,6 +281,7 @@ enum GeneratorLowering {
         private var currentState: Int = 0
         private var hoistedVars: [String] = []
         private var hoistedVarSet: Set<String> = []
+        private var hoistedLexVars: Set<String> = []
         private var tempSeq: Int = 0
         private var renameSeq: Int = 0
         private var loopTargets: [LoopTarget] = []
@@ -273,6 +316,7 @@ enum GeneratorLowering {
             }
             if scopeStack.count <= 1 && !hoistedVarSet.contains(name) {
                 addHoistedVar(name)
+                if kind.isLexical { hoistedLexVars.insert(name) }
                 scopeStack[0][name] = name
                 return name
             }
@@ -394,13 +438,22 @@ enum GeneratorLowering {
         }
 
         mutating func build(preamble: [Stmt], body: [Stmt]) -> [Stmt] {
-            captureArguments = GeneratorLowering.usesIdentifier("arguments", in: body)
-            usesFinally = GeneratorLowering.containsFinally(stmts: body)
+            // Preserve leading directive prologue (e.g. `'use strict';`) on the outer generator function
+            var directivePrologue: [Stmt] = []
+            var bodyStart = 0
+            while bodyStart < body.count, case .expr(.string(_)) = body[bodyStart] {
+                directivePrologue.append(body[bodyStart])
+                bodyStart += 1
+            }
+            let effectiveBody = bodyStart > 0 ? Array(body[bodyStart...]) : body
+
+            captureArguments = GeneratorLowering.usesIdentifier("arguments", in: effectiveBody)
+            usesFinally = GeneratorLowering.containsFinally(stmts: effectiveBody)
             if usesFinally { usesHandlers = true }
 
             // Hoist function declarations inside generator body (ES6 hoisting inside generator block)
             var hoistedFns: [Stmt] = []
-            for s in body {
+            for s in effectiveBody {
                 if case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor, let hasNonSimple, let genKind, let hints) = s {
                     addHoistedVar(name)
                     hoistedFns.append(.expr(.assign(
@@ -413,7 +466,7 @@ enum GeneratorLowering {
 
             currentState = 0
             for hf in hoistedFns { emit(hf) }
-            for s in body {
+            for s in effectiveBody {
                 if case .funcDecl = s { continue }
                 lowerStmt(s)
             }
@@ -473,7 +526,7 @@ enum GeneratorLowering {
                 .whileStmt(cond: .bool(true), body: .block([loopInner])),
             ]
 
-            var outer: [Stmt] = preamble
+            var outer: [Stmt] = directivePrologue + preamble
             if !preamble.isEmpty {
                 outer.append(.varDecl(kind: .varKind, name: "__ch_param_body_split", initExpr: nil))
             }
@@ -493,7 +546,8 @@ enum GeneratorLowering {
                 outer.append(.varDecl(kind: .varKind, name: "$ch_g_pt", initExpr: .number(0)))
             }
             for v in hoistedVars {
-                outer.append(.varDecl(kind: .varKind, name: v, initExpr: .undefined))
+                let kind: VarDeclKind = hoistedLexVars.contains(v) ? .letKind : .varKind
+                outer.append(.varDecl(kind: kind, name: v, initExpr: .undefined))
             }
 
             let stepFn = Expr.functionExpr(
@@ -1123,7 +1177,8 @@ enum GeneratorLowering {
                     let bound = isDecl ? declareLocal(kind: dk, name: vn) : resolveIdent(vn)
                     emit(.expr(.assign(.identifier(bound), .assign, .index(.identifier(keysVar), .identifier(idxVar)))))
                 } else {
-                    emit(.expr(.assign(lowerExpr(target), .assign, .index(.identifier(keysVar), .identifier(idxVar)))))
+                    let assigned = lowerExpr(.assign(target, .assign, .index(.identifier(keysVar), .identifier(idxVar))))
+                    if case .assign = assigned { emit(.expr(assigned)) }
                 }
                 loopTargets.append(.init(label: label, breakState: exitState, continueState: updateState, iterVar: nil, isAsyncIter: false, finallyDepth: activeFinallyStates.count, handlerDepth: handlerDepth))
                 lowerStmt(body)
@@ -1162,7 +1217,8 @@ enum GeneratorLowering {
                     let bound = isDecl ? declareLocal(kind: dk, name: vn) : resolveIdent(vn)
                     emit(.expr(.assign(.identifier(bound), .assign, .member(.identifier(stepVar), "value"))))
                 } else {
-                    emit(.expr(.assign(lowerExpr(target), .assign, .member(.identifier(stepVar), "value"))))
+                    let assigned = lowerExpr(.assign(target, .assign, .member(.identifier(stepVar), "value")))
+                    if case .assign = assigned { emit(.expr(assigned)) }
                 }
                 loopTargets.append(.init(label: label, breakState: exitState, continueState: condState, iterVar: iterVar, isAsyncIter: false, finallyDepth: activeFinallyStates.count, handlerDepth: handlerDepth))
                 lowerStmt(body)
@@ -1209,7 +1265,8 @@ enum GeneratorLowering {
                     let bound = isDecl ? declareLocal(kind: dk, name: vn) : resolveIdent(vn)
                     emit(.expr(.assign(.identifier(bound), .assign, .identifier(valVar))))
                 } else {
-                    emit(.expr(.assign(lowerExpr(target), .assign, .identifier(valVar))))
+                    let assigned = lowerExpr(.assign(target, .assign, .identifier(valVar)))
+                    if case .assign = assigned { emit(.expr(assigned)) }
                 }
                 loopTargets.append(.init(label: label, breakState: exitState, continueState: condState, iterVar: iterVar, isAsyncIter: true, finallyDepth: activeFinallyStates.count, handlerDepth: outerHandlerDepth))
                 lowerStmt(body)

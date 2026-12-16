@@ -3805,6 +3805,30 @@ extension JSVM {
             return vm.tempRoot(at: outIdx)
         })
         setNativeFastKind(getGlobal("__ch_for_in_keys"), CH_NATIVE_FAST_FOR_IN_KEYS)
+        try setGlobal("__ch_for_in_has", try registerNativeFunction { vm, _, args in
+            guard args.count >= 2 else { return .bool(true) }
+            let obj = args[0]
+            if !(obj.isObject || obj.isClosure) { return .bool(true) }
+            guard let ks = vm.readString(args[1]) else { return .bool(true) }
+            let mark = vm.pushTempRoot(obj)
+            defer { vm.popTempRoots(to: mark) }
+            var cur = obj
+            var steps = 0
+            while steps < 64 {
+                if vm.isProxyValue(cur) { return .bool(true) }
+                if vm.hasOwnProperty(cur, key: ks) {
+                    if let attrs = vm.getOwnPropertyAttrs(cur, key: ks) {
+                        return .bool(attrs.contains(.enumerable))
+                    }
+                    return .bool(true)
+                }
+                let next = try vm.getPrototypeOfThrowing(cur)
+                if next.isNull || next.isUndefined { return .bool(false) }
+                cur = next
+                steps += 1
+            }
+            return .bool(false)
+        })
         try setGlobal("__ch_slice", try registerNativeFunction { vm, _, args in
             guard let src = args.first else {
                 return try vm.allocArray(capacity: 0, elementsKind: UInt16(CH_ELEM_PACKED_SV))
@@ -4278,6 +4302,28 @@ extension JSVM {
                     let k = vm.getIndexedElement(vm.tempRoot(at: exclIdx), index: i)
                     excluded.insert(try vm.toPropertyKey(k))
                 }
+            }
+            if vm.isProxyValue(vm.tempRoot(at: mark)) {
+                let allKeys = try vm.proxyOwnKeys(proxy: vm.tempRoot(at: mark))
+                let akIdx = vm.pushTempRoot(allKeys)
+                let len = vm.getArrayLikeLength(allKeys)
+                for i in 0..<len {
+                    let k = vm.getIndexedElement(vm.tempRoot(at: akIdx), index: i)
+                    let ks = try vm.toPropertyKey(k)
+                    if excluded.contains(ks) { continue }
+                    if let desc = try vm.proxyGetOwnPropertyDescriptor(proxy: vm.tempRoot(at: mark), key: ks) {
+                        let isEnum: Bool
+                        switch desc {
+                        case .data(_, let a), .accessor(_, _, let a): isEnum = a.contains(.enumerable)
+                        }
+                        if isEnum {
+                            let atom = vm.internAtom(ks)
+                            let v = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: atom)
+                            try vm.defineOwnProperty(vm.tempRoot(at: outIdx), atomId: atom, value: v, attrs: .defaultData)
+                        }
+                    }
+                }
+                return vm.tempRoot(at: outIdx)
             }
             let keysArr = try vm.ownPropertyNamesArray(vm.tempRoot(at: mark), onlyEnumerable: true)
             let keysIdx = vm.pushTempRoot(keysArr)
