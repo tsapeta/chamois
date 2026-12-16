@@ -12,7 +12,7 @@ module ChamoisPodspec
     s.license = { :type => 'MIT', :file => 'LICENSE' }
     s.author = 'Chamois'
     s.source = { :git => 'https://github.com/tsapeta/chamois.git' }
-    s.platforms = { :ios => '17.0', :osx => '14.0' }
+    s.platforms = { :ios => '16.4', :osx => '14.0' }
     s.static_framework = true
   end
 
