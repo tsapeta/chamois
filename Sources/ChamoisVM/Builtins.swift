@@ -4969,7 +4969,8 @@ extension JSVM {
         return kind == CH_CELL_CLOSURE ? .closure(ptr) : .object(ptr)
     }
 
-    func getPrototypeOfThrowing(_ val: JSValue) throws -> JSValue {
+    @_spi(ChamoisInternal)
+    public func getPrototypeOfThrowing(_ val: JSValue) throws -> JSValue {
         if val.isCell {
             if isSymbolValue(val) { return .object(symbolProto) }
             if isBigIntValue(val) { return .object(bigintProto) }

@@ -1824,20 +1824,23 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
+    @_spi(ChamoisInternal)
     @inline(__always)
-    func pushTempRoot(_ val: JSValue) -> Int {
+    public func pushTempRoot(_ val: JSValue) -> Int {
         let idx = tempRoots.count
         tempRoots.append(val)
         return idx
     }
 
+    @_spi(ChamoisInternal)
     @inline(__always)
-    func tempRoot(at idx: Int) -> JSValue {
+    public func tempRoot(at idx: Int) -> JSValue {
         tempRoots[idx]
     }
 
+    @_spi(ChamoisInternal)
     @inline(__always)
-    func popTempRoots(to count: Int) {
+    public func popTempRoots(to count: Int) {
         tempRoots.truncate(to: count)
     }
 
@@ -10341,7 +10344,8 @@ public final class JSVM: GCRootVisitor {
         return false
     }
 
-    func toPropertyKey(_ val: JSValue) throws -> String {
+    @_spi(ChamoisInternal)
+    public func toPropertyKey(_ val: JSValue) throws -> String {
         if let symAtom = symbolAtomId(val) { return atomName(symAtom) }
         if let s = readString(val) { return s }
         if val.isUndefined { return "undefined" }
@@ -11071,8 +11075,9 @@ public final class JSVM: GCRootVisitor {
         (try? setPrototypeOfThrowing(objVal, protoVal)) ?? false
     }
 
+    @_spi(ChamoisInternal)
     @discardableResult
-    func setPrototypeOfThrowing(_ objVal: JSValue, _ protoVal: JSValue) throws -> Bool {
+    public func setPrototypeOfThrowing(_ objVal: JSValue, _ protoVal: JSValue) throws -> Bool {
         try withBoundary {
             if validateForeignValues && (!isValidValue(objVal) || !isValidValue(protoVal)) { return false }
             return try setProtoCheckedLocked(objVal, protoVal)
@@ -11313,7 +11318,8 @@ public final class JSVM: GCRootVisitor {
         return instance
     }
 
-    func constructValue(_ callee: JSValue, args: UnsafeBufferPointer<JSValue>, newTarget: JSValue? = nil) throws -> JSValue {
+    @_spi(ChamoisInternal)
+    public func constructValue(_ callee: JSValue, args: UnsafeBufferPointer<JSValue>, newTarget: JSValue? = nil) throws -> JSValue {
         if callee.isObject, let ptr = callee.asPtr, !ptr.isNull {
             let raw = heap.rawPtr(ptr)
             let hdr = raw.load(as: ChCellHeader.self)

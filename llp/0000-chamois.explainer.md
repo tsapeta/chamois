@@ -30,6 +30,7 @@ CChamoisABI (C11 ABI, interpreter, opt-in ARM64 JIT, GC, JSON, RegExp, locks, OS
       -> ChamoisAOT (AOTEmitter, LoopOpt/AllocLoopOpt/ArrayLoopOpt/FastLeaf, ClangAOTDriver)
     -> ChamoisCompile (JS/TS/JSX/TSX Lexer, Parser, AST, Bytecode Compiler, ModuleResolver)
   -> Chamois (umbrella re-export, JSModuleLoader, JSVM.evaluateModule / LockedJSVM.evaluateModuleAsync)
+    -> ChamoisNode (opt-in Node.js built-ins: path, buffer, fs, fs/promises, crypto, events, url, util, os, process)
     -> ChamoisCLI (`chamois`), ChamoisCompilerCLI (`chamoisc`), ChamoisBench, ChamoisTest262
 ```
 
@@ -65,6 +66,14 @@ Plain `.js` and `.ts` files pre-tokenize eagerly via `Lexer.tokenize()` with zer
 - `JSModuleLoader` (and convenience `JSVM.evaluateModule` / `LockedJSVM.evaluateModuleAsync`) is part of the public `Chamois` library API (with `CLIModuleLoader` in `ChamoisCLI` as a thin wrapper for CLI flags and embedded standalone bundles), supporting ESM, CommonJS, JSON, virtual in-memory modules, dynamic `import()`, top-level `await`, and optional C11 AOT per module.
 - `ModuleResolver.containsESModuleSyntax` performs a fast lexical top-level scan (skipping strings, templates, comments, and regexes) so minified single-line ESM bundles (such as Preact's `.module.js` without `"type": "module"`) are recognized as ESM rather than CommonJS.
 - CommonJS modules execute inside `(function(exports, require, module, __filename, __dirname) { ... })` with circular `require()` support (`module` rooted before body execution) and expose `default` plus live named getters for own enumerable `module.exports` keys to ESM importers.
+
+### Opt-in Node.js built-ins (`ChamoisNode`)
+
+Node.js standard library modules (`node:path`, `node:buffer` + global `Buffer`, `node:fs`, `node:fs/promises`, `node:crypto`, `node:events`, `node:url`, `node:util`, `node:os`, `node:process` + global `process`) live in a separate opt-in `ChamoisNode` library product rather than `ChamoisRuntime`:
+- iOS and sandboxed mobile embedders linking `ChamoisRuntime` incur zero binary overhead and zero host filesystem/OS API surface.
+- Embedders opting in via `vm.installNodeBuiltins(options:)` (or `NodeBuiltins.install(on:loader:options:)`) can choose `.default` or `.sandboxed` (pure in-memory modules without `node:fs`, `node:os`, or host `process.env`).
+- Built-in modules plug lazily into `JSModuleLoader.registerBuiltinModule(canonicalName:aliases:provider:)` so both `node:*` and bare specifiers share one module instance across ESM `import`, dynamic `import()`, and CommonJS `require()`, while `StandaloneBuilder` leaves built-in specifiers external so bundled binaries resolve them at runtime.
+- Portable OS metadata, constant-time byte comparison, reverse needle search, and HMAC-SHA live in `CChamoisABI/Platform.c` (macOS, iOS, Linux, Windows). Every registered native function is stateless and carries a symbolic `snapshotKey` bound by `NodeBuiltins.makeSnapshotHostBinder()` so `.chsnap` heap snapshots round-trip cleanly.
 
 ### Cross-platform standalone bundling
 

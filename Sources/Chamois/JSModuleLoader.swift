@@ -126,6 +126,8 @@ public final class JSModuleLoader {
 
     private var states: [String: ModuleState] = [:]
     private var virtualModules: [String: VirtualModuleRecord] = [:]
+    private var builtinProviders: [String: (_ vm: JSVM) throws -> JSValue] = [:]
+    private var builtinAliases: [String: String] = [:]
     private var dfsStack: [ModuleState] = []
     private var nextDfsIndex: Int = 0
 
@@ -181,6 +183,30 @@ public final class JSModuleLoader {
         virtualModules[specifier] = VirtualModuleRecord(path: specifier, source: source, language: lang, format: fmt)
     }
 
+    /// Register a lazy native built-in module under `canonicalName` and optional `aliases`
+    /// (for example `canonicalName: "node:path"`, `aliases: ["path"]`).
+    ///
+    /// The `provider` runs at most once per loader cache lifetime on first `import` or `require`
+    /// and returns the module's exports object. Its own enumerable properties become named ESM
+    /// exports, and the exports object itself is exposed as both the ESM `default` export and
+    /// the CommonJS `require()` return value.
+    public func registerBuiltinModule(
+        canonicalName: String,
+        aliases: [String] = [],
+        provider: @escaping (_ vm: JSVM) throws -> JSValue
+    ) {
+        builtinProviders[canonicalName] = provider
+        builtinAliases[canonicalName] = canonicalName
+        for alias in aliases {
+            builtinAliases[alias] = canonicalName
+        }
+    }
+
+    /// Returns `true` if `specifier` matches a registered built-in module name or alias.
+    public func hasBuiltinModule(_ specifier: String) -> Bool {
+        builtinAliases[specifier] != nil
+    }
+
     /// Wire this loader to `vm.dynamicImportHandler` so `import(...)` resolves through it.
     ///
     /// When `retainLoader` is `true` (the default), `vm.dynamicImportHandler` retains this loader strongly.
@@ -210,6 +236,11 @@ public final class JSModuleLoader {
         from referrer: String = "",
         isRequire: Bool = false
     ) throws -> ResolvedModule {
+        // 0. Registered host built-in module (e.g. `node:fs`, `fs`)
+        if let canonical = builtinAliases[specifier] {
+            return ResolvedModule(path: canonical, format: .commonJS, language: .javaScript)
+        }
+
         // 1. Exact virtual module match (with optional extension probing)
         if let virt = virtualModules[specifier] {
             return ResolvedModule(path: virt.path, format: virt.format, language: virt.language)
@@ -273,7 +304,9 @@ public final class JSModuleLoader {
         formatOverride: ModuleFormat? = nil
     ) throws -> JSValue {
         let resolvedPath: String
-        if options.isVirtualBundle || virtualModules[path] != nil {
+        if let canonical = builtinAliases[path] {
+            resolvedPath = canonical
+        } else if options.isVirtualBundle || virtualModules[path] != nil {
             resolvedPath = path
         } else {
             resolvedPath = URL(fileURLWithPath: path).standardizedFileURL.path
@@ -344,6 +377,49 @@ public final class JSModuleLoader {
         path: String,
         formatOverride: ModuleFormat?
     ) throws -> ModuleState {
+        // 0. Registered host built-in module (lazy instantiation, shared across `node:*` and bare aliases)
+        if let canonical = builtinAliases[path], let provider = builtinProviders[canonical] {
+            let key = "builtin:\(canonical)"
+            if let existing = states[key] { return existing }
+            let st = ModuleState(path: canonical, cacheKey: key, format: .commonJS, source: "", language: .javaScript)
+            let exportsObj = try provider(vm)
+            let exportsPin = vm.pinRoot(exportsObj)
+            defer { vm.unpinRoot(exportsPin) }
+
+            let moduleObj = JSValue.object(try vm.allocObjectCell(inlineCap: 4))
+            let modulePin = vm.pinRoot(moduleObj)
+            try vm.setProperty(vm.getRoot(modulePin), atomId: vm.internAtom("exports"), value: vm.getRoot(exportsPin))
+            st.cjsModuleRoot = modulePin
+
+            var exportNames: [String] = ["default"]
+            let finalVal = vm.getRoot(exportsPin)
+            if finalVal.isObject || vm.isCallable(finalVal) {
+                let keys = try vm.ownEnumerableKeys(finalVal)
+                var seen: Set<String> = ["default"]
+                for k in keys where seen.insert(k).inserted {
+                    exportNames.append(k)
+                }
+            }
+
+            let modVal = vm.getRoot(modulePin)
+            var staticBindings: [(name: String, binding: ModuleNamespaceBinding)] = []
+            staticBindings.reserveCapacity(exportNames.count)
+            for name in exportNames {
+                if name == "default" {
+                    staticBindings.append((name: "default", binding: .commonJSExport(moduleObject: modVal, propertyName: nil)))
+                } else {
+                    staticBindings.append((name: name, binding: .commonJSExport(moduleObject: modVal, propertyName: name)))
+                }
+            }
+            let nsObj = try vm.buildStaticModuleNamespace(exports: staticBindings)
+            st.cjsExportNames = exportNames
+            st.nsRoot = vm.pinRoot(nsObj)
+            st.linked = true
+            st.evaluated = true
+            states[key] = st
+            return st
+        }
+
         // 1. Virtual module
         if let virt = virtualModules[path] {
             let fmt = formatOverride ?? virt.format

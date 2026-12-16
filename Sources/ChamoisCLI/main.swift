@@ -1,5 +1,6 @@
 import CChamoisABI
 import Chamois
+import ChamoisNode
 import Foundation
 
 let chamoisVersion = "0.4.0"
@@ -150,6 +151,11 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: 
 
         try installCLIHostGlobals(vm: vm, options: options, entryScriptName: entryScriptName)
         let loop = try vm.installWebGlobals()
+        try NodeBuiltins.install(
+            on: vm,
+            loader: vm.defaultModuleLoader,
+            options: NodeBuiltinsOptions(allowProcessExit: true)
+        )
         return loop.timers
     }
     if let fuel = options.fuel {
@@ -159,28 +165,31 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: 
 }
 
 func makeCLISnapshotHostBinder() -> DictionarySnapshotHostBinder {
-    DictionarySnapshotHostBinder(functions: [
-        "chamois.cli.print": { vm, _, args in
-            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
-            print(line)
-            ChamoisPlatform.flushStdout()
-            return .undefined
-        },
-        "chamois.cli.exit": { _, _, args in
-            let code: Int32
-            if let first = args.first, let num = first.asNumber, num.isFinite {
-                code = Int32(truncatingIfNeeded: Int(num))
-            } else {
-                code = 0
-            }
-            ChamoisPlatform.flushStdout()
-            ChamoisPlatform.flushStderr()
-            ChamoisPlatform.exitProcess(code)
-        },
-        "chamois.cli.cwd": { vm, _, _ in
-            try vm.allocString(FileManager.default.currentDirectoryPath)
-        },
-    ])
+    NodeBuiltins.makeSnapshotHostBinder(
+        allowProcessExit: true,
+        extraFunctions: [
+            "chamois.cli.print": { vm, _, args in
+                let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
+                print(line)
+                ChamoisPlatform.flushStdout()
+                return .undefined
+            },
+            "chamois.cli.exit": { _, _, args in
+                let code: Int32
+                if let first = args.first, let num = first.asNumber, num.isFinite {
+                    code = Int32(truncatingIfNeeded: Int(num))
+                } else {
+                    code = 0
+                }
+                ChamoisPlatform.flushStdout()
+                ChamoisPlatform.flushStderr()
+                ChamoisPlatform.exitProcess(code)
+            },
+            "chamois.cli.cwd": { vm, _, _ in
+                try vm.allocString(FileManager.default.currentDirectoryPath)
+            },
+        ]
+    )
 }
 
 func refreshCLIProcessGlobals(vm: JSVM, options: CLIOptions, entryScriptName: String?) throws {
@@ -634,6 +643,7 @@ final class CLIModuleLoader {
             }
         }
         self.inner = JSModuleLoader(options: loaderOpts)
+        NodeBuiltins.registerModules(on: self.inner, options: NodeBuiltinsOptions(allowProcessExit: true))
         if embeddedBundle == nil {
             self.inner.options.aotEmitOptionsProvider = { [weak self] bytecode, sourceURL in
                 let opts = self?.options ?? options

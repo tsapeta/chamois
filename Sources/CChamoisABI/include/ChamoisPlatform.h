@@ -50,6 +50,18 @@ void ch_sha1(const uint8_t *data, size_t len, uint8_t out20[20]);
 void ch_sha256(const uint8_t *data, size_t len, uint8_t out32[32]);
 void ch_sha384(const uint8_t *data, size_t len, uint8_t out48[48]);
 void ch_sha512(const uint8_t *data, size_t len, uint8_t out64[64]);
+/* HMAC-SHA (algo: 1=sha1, 2=sha256, 3=sha384, 4=sha512). Returns 1 on success, 0 on invalid algo. */
+int32_t ch_hmac(
+    int32_t algo,
+    const uint8_t *key,
+    size_t keyLen,
+    const uint8_t *data,
+    size_t dataLen,
+    uint8_t *outBuf,
+    size_t *outLen
+);
+/* Constant-time byte comparison (returns 1 if equal, 0 otherwise). */
+int32_t ch_timing_safe_equal(const uint8_t *a, const uint8_t *b, size_t len);
 
 /* Dynamic shared library loading (.dylib / .so / .dll) */
 void *ch_dlopen(const char *path, char *errBuf, size_t errBufCap);
@@ -69,6 +81,32 @@ void ch_exit_process(int32_t code);
 
 /* Portable byte-needle search (uses libc memmem on POSIX and memchr+memcmp on Windows) */
 const void *ch_memmem(const void *haystack, size_t haystackLen, const void *needle, size_t needleLen);
+const void *ch_memrmem(const void *haystack, size_t haystackLen, const void *needle, size_t needleLen);
+
+/* Portable OS info & filesystem metadata (backing opt-in ChamoisNode) */
+size_t ch_hostname(char *buf, size_t cap);
+uint32_t ch_cpu_count(void);
+int32_t ch_getpid(void);
+int32_t ch_is_little_endian(void);
+
+typedef struct ChFsStat {
+    uint64_t size;
+    uint32_t mode;
+    uint32_t kind; /* 1=file, 2=dir, 3=symlink, 4=fifo, 5=socket, 6=blk, 7=chr, 0=other */
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t nlink;
+    uint32_t uid;
+    uint32_t gid;
+    double atimeMs;
+    double mtimeMs;
+    double ctimeMs;
+    double birthtimeMs;
+} ChFsStat;
+
+int32_t ch_fs_stat(const char *path, int32_t followSymlinks, ChFsStat *out, int32_t *outErrno);
+size_t ch_fs_realpath(const char *path, char *buf, size_t cap, int32_t *outErrno);
+int32_t ch_fs_chmod(const char *path, uint32_t mode, int32_t *outErrno);
 
 /* Portable IPv4 TCP socket primitives (for CDP inspector server & tests) */
 int64_t ch_sock_listen_tcp(const char *host, uint16_t port, uint16_t *outBoundPort, char *errBuf, size_t errBufCap);

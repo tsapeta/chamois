@@ -759,6 +759,73 @@ void ch_sha512(const uint8_t *data, size_t len, uint8_t out64[64]) {
     for (int i = 0; i < 8; i++) ch_store_be64(out64 + i * 8, h[i]);
 }
 
+static void ch_hash_dispatch(int32_t algo, const uint8_t *data, size_t len, uint8_t *out) {
+    switch (algo) {
+    case 1: ch_sha1(data, len, out); break;
+    case 2: ch_sha256(data, len, out); break;
+    case 3: ch_sha384(data, len, out); break;
+    case 4: ch_sha512(data, len, out); break;
+    default: break;
+    }
+}
+
+int32_t ch_hmac(
+    int32_t algo,
+    const uint8_t *key,
+    size_t keyLen,
+    const uint8_t *data,
+    size_t dataLen,
+    uint8_t *outBuf,
+    size_t *outLen
+) {
+    size_t blockSize = 0;
+    size_t digestSize = 0;
+    switch (algo) {
+    case 1: blockSize = 64; digestSize = 20; break;
+    case 2: blockSize = 64; digestSize = 32; break;
+    case 3: blockSize = 128; digestSize = 48; break;
+    case 4: blockSize = 128; digestSize = 64; break;
+    default: return 0;
+    }
+    if (!outBuf) return 0;
+
+    uint8_t keyBlock[128];
+    memset(keyBlock, 0, sizeof(keyBlock));
+    if (key && keyLen > 0) {
+        if (keyLen > blockSize) {
+            ch_hash_dispatch(algo, key, keyLen, keyBlock);
+        } else {
+            memcpy(keyBlock, key, keyLen);
+        }
+    }
+
+    uint8_t *inner = (uint8_t *)malloc(blockSize + dataLen);
+    if (!inner) return 0;
+    for (size_t i = 0; i < blockSize; i++) inner[i] = (uint8_t)(keyBlock[i] ^ 0x36u);
+    if (data && dataLen > 0) memcpy(inner + blockSize, data, dataLen);
+
+    uint8_t innerDigest[64];
+    ch_hash_dispatch(algo, inner, blockSize + dataLen, innerDigest);
+    free(inner);
+
+    uint8_t outer[128 + 64];
+    for (size_t i = 0; i < blockSize; i++) outer[i] = (uint8_t)(keyBlock[i] ^ 0x5cu);
+    memcpy(outer + blockSize, innerDigest, digestSize);
+    ch_hash_dispatch(algo, outer, blockSize + digestSize, outBuf);
+    if (outLen) *outLen = digestSize;
+    return 1;
+}
+
+int32_t ch_timing_safe_equal(const uint8_t *a, const uint8_t *b, size_t len) {
+    if (len == 0) return 1;
+    if (!a || !b) return 0;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < len; i++) {
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    }
+    return diff == 0 ? 1 : 0;
+}
+
 /* -------------------------------------------------------------------------
  * Dynamic Library Loader
  * ------------------------------------------------------------------------- */
@@ -877,6 +944,308 @@ const void *ch_memmem(const void *haystack, size_t haystackLen, const void *need
         pos = (size_t)(p - h) + 1;
     }
     return NULL;
+#endif
+}
+
+const void *ch_memrmem(const void *haystack, size_t haystackLen, const void *needle, size_t needleLen) {
+    if (needleLen == 0) return (const uint8_t *)haystack + haystackLen;
+    if (!haystack || !needle || needleLen > haystackLen) return NULL;
+    const uint8_t *h = (const uint8_t *)haystack;
+    const uint8_t *n = (const uint8_t *)needle;
+    uint8_t first = n[0];
+    size_t pos = haystackLen - needleLen;
+    for (;;) {
+        if (h[pos] == first && (needleLen == 1 || memcmp(h + pos + 1, n + 1, needleLen - 1) == 0)) {
+            return h + pos;
+        }
+        if (pos == 0) break;
+        pos--;
+    }
+    return NULL;
+}
+
+/* -------------------------------------------------------------------------
+ * Portable OS Info & Filesystem Metadata (for opt-in ChamoisNode)
+ * ------------------------------------------------------------------------- */
+
+size_t ch_hostname(char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
+#if defined(_WIN32)
+    DWORD wcap = 256;
+    wchar_t wbuf[256];
+    if (GetComputerNameExW(ComputerNameDnsHostname, wbuf, &wcap) ||
+        GetComputerNameW(wbuf, &wcap)) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wcap, buf, (int)(cap - 1), NULL, NULL);
+        if (n > 0) {
+            buf[n] = '\0';
+            return (size_t)n;
+        }
+    }
+    return 0;
+#else
+    if (gethostname(buf, cap - 1) == 0) {
+        buf[cap - 1] = '\0';
+        return strlen(buf);
+    }
+    return 0;
+#endif
+}
+
+uint32_t ch_cpu_count(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (uint32_t)si.dwNumberOfProcessors : 1u;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (uint32_t)n : 1u;
+#endif
+}
+
+int32_t ch_getpid(void) {
+#if defined(_WIN32)
+    return (int32_t)GetCurrentProcessId();
+#else
+    return (int32_t)getpid();
+#endif
+}
+
+int32_t ch_is_little_endian(void) {
+    uint16_t v = 1;
+    uint8_t b = 0;
+    memcpy(&b, &v, 1);
+    return b == 1 ? 1 : 0;
+}
+
+#if defined(_WIN32)
+static double ch_win_filetime_to_ms(FILETIME ft) {
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    /* 11644473600 seconds between 1601-01-01 and 1970-01-01 */
+    const uint64_t epochDiff = 116444736000000000ULL;
+    if (ticks < epochDiff) return 0.0;
+    return (double)(ticks - epochDiff) / 10000.0;
+}
+
+static int32_t ch_win_err_to_posix(DWORD err) {
+    switch (err) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_NAME:
+        return 2; /* ENOENT */
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+        return 13; /* EACCES */
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS:
+        return 17; /* EEXIST */
+    case ERROR_DIRECTORY:
+        return 20; /* ENOTDIR */
+    case ERROR_DIR_NOT_EMPTY:
+        return 39; /* ENOTEMPTY */
+    default:
+        return 22; /* EINVAL */
+    }
+}
+#endif
+
+int32_t ch_fs_stat(const char *path, int32_t followSymlinks, ChFsStat *out, int32_t *outErrno) {
+    if (!path || !out) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+#if defined(_WIN32)
+    wchar_t *wpath = ch_utf8_to_wide(path);
+    if (!wpath) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | (followSymlinks ? 0u : FILE_FLAG_OPEN_REPARSE_POINT);
+    HANDLE h = CreateFileW(
+        wpath,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        flags,
+        NULL
+    );
+    DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, &info)) {
+        err = GetLastError();
+        CloseHandle(h);
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    CloseHandle(h);
+    out->size = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
+    out->dev = (uint64_t)info.dwVolumeSerialNumber;
+    out->ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+    out->nlink = (uint64_t)info.nNumberOfLinks;
+    out->atimeMs = ch_win_filetime_to_ms(info.ftLastAccessTime);
+    out->mtimeMs = ch_win_filetime_to_ms(info.ftLastWriteTime);
+    out->ctimeMs = out->mtimeMs;
+    out->birthtimeMs = ch_win_filetime_to_ms(info.ftCreationTime);
+    if (!followSymlinks && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        out->kind = 3;
+        out->mode = 0120777u;
+    } else if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        out->kind = 2;
+        out->mode = 0040777u;
+    } else {
+        out->kind = 1;
+        out->mode = (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0 ? 0100444u : 0100666u;
+    }
+    if (outErrno) *outErrno = 0;
+    return 1;
+#else
+    struct stat st;
+    int rc = followSymlinks ? stat(path, &st) : lstat(path, &st);
+    if (rc != 0) {
+        if (outErrno) *outErrno = errno;
+        return 0;
+    }
+    out->size = st.st_size > 0 ? (uint64_t)st.st_size : 0u;
+    out->mode = (uint32_t)st.st_mode;
+    out->dev = (uint64_t)st.st_dev;
+    out->ino = (uint64_t)st.st_ino;
+    out->nlink = (uint64_t)st.st_nlink;
+    out->uid = (uint32_t)st.st_uid;
+    out->gid = (uint32_t)st.st_gid;
+    if (S_ISREG(st.st_mode)) out->kind = 1;
+    else if (S_ISDIR(st.st_mode)) out->kind = 2;
+    else if (S_ISLNK(st.st_mode)) out->kind = 3;
+    else if (S_ISFIFO(st.st_mode)) out->kind = 4;
+    else if (S_ISSOCK(st.st_mode)) out->kind = 5;
+    else if (S_ISBLK(st.st_mode)) out->kind = 6;
+    else if (S_ISCHR(st.st_mode)) out->kind = 7;
+    else out->kind = 0;
+#  if defined(__APPLE__)
+    out->atimeMs = (double)st.st_atimespec.tv_sec * 1000.0 + (double)st.st_atimespec.tv_nsec / 1e6;
+    out->mtimeMs = (double)st.st_mtimespec.tv_sec * 1000.0 + (double)st.st_mtimespec.tv_nsec / 1e6;
+    out->ctimeMs = (double)st.st_ctimespec.tv_sec * 1000.0 + (double)st.st_ctimespec.tv_nsec / 1e6;
+    out->birthtimeMs = (double)st.st_birthtimespec.tv_sec * 1000.0 + (double)st.st_birthtimespec.tv_nsec / 1e6;
+#  else
+    out->atimeMs = (double)st.st_atim.tv_sec * 1000.0 + (double)st.st_atim.tv_nsec / 1e6;
+    out->mtimeMs = (double)st.st_mtim.tv_sec * 1000.0 + (double)st.st_mtim.tv_nsec / 1e6;
+    out->ctimeMs = (double)st.st_ctim.tv_sec * 1000.0 + (double)st.st_ctim.tv_nsec / 1e6;
+    out->birthtimeMs = out->ctimeMs;
+#  endif
+    if (outErrno) *outErrno = 0;
+    return 1;
+#endif
+}
+
+size_t ch_fs_realpath(const char *path, char *buf, size_t cap, int32_t *outErrno) {
+    if (!path || !buf || cap == 0) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    buf[0] = '\0';
+#if defined(_WIN32)
+    wchar_t *wpath = ch_utf8_to_wide(path);
+    if (!wpath) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    HANDLE h = CreateFileW(
+        wpath,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        NULL
+    );
+    DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    wchar_t wout[32768];
+    DWORD wlen = GetFinalPathNameByHandleW(h, wout, (DWORD)(sizeof(wout) / sizeof(wout[0])), FILE_NAME_NORMALIZED);
+    err = wlen == 0 ? GetLastError() : 0;
+    CloseHandle(h);
+    if (wlen == 0 || wlen >= (DWORD)(sizeof(wout) / sizeof(wout[0]))) {
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    const wchar_t *src = wout;
+    DWORD srcLen = wlen;
+    if (srcLen > 4 && src[0] == L'\\' && src[1] == L'\\' && src[2] == L'?' && src[3] == L'\\') {
+        src += 4;
+        srcLen -= 4;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, (int)srcLen, buf, (int)(cap - 1), NULL, NULL);
+    if (n <= 0) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    buf[n] = '\0';
+    if (outErrno) *outErrno = 0;
+    return (size_t)n;
+#else
+    char *resolved = realpath(path, NULL);
+    if (!resolved) {
+        if (outErrno) *outErrno = errno;
+        return 0;
+    }
+    size_t len = strlen(resolved);
+    if (len >= cap) {
+        free(resolved);
+        if (outErrno) *outErrno = 36; /* ENAMETOOLONG */
+        return 0;
+    }
+    memcpy(buf, resolved, len + 1);
+    free(resolved);
+    if (outErrno) *outErrno = 0;
+    return len;
+#endif
+}
+
+int32_t ch_fs_chmod(const char *path, uint32_t mode, int32_t *outErrno) {
+    if (!path) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+#if defined(_WIN32)
+    wchar_t *wpath = ch_utf8_to_wide(path);
+    if (!wpath) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        free(wpath);
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    DWORD nextAttrs = (mode & 0222u) == 0 ? (attrs | FILE_ATTRIBUTE_READONLY) : (attrs & ~FILE_ATTRIBUTE_READONLY);
+    BOOL ok = SetFileAttributesW(wpath, nextAttrs);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wpath);
+    if (!ok) {
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    if (outErrno) *outErrno = 0;
+    return 1;
+#else
+    if (chmod(path, (mode_t)(mode & 07777u)) != 0) {
+        if (outErrno) *outErrno = errno;
+        return 0;
+    }
+    if (outErrno) *outErrno = 0;
+    return 1;
 #endif
 }
 

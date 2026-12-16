@@ -34,6 +34,7 @@ let cliLinkerSettings: [LinkerSetting] = enableFastBuild
 var products: [Product] = [
     .library(name: "Chamois", targets: ["Chamois"]),
     .library(name: "ChamoisRuntime", targets: ["ChamoisCore", "ChamoisVM", "ChamoisSeam"]),
+    .library(name: "ChamoisNode", targets: ["ChamoisNode"]),
     .library(name: "ChamoisCompile", targets: ["ChamoisCompile"]),
     .library(name: "ChamoisAOT", targets: ["ChamoisAOT"]),
     .executable(name: "chamois", targets: ["ChamoisCLI"]),
@@ -82,9 +83,14 @@ var targets: [Target] = [
         name: "Chamois",
         dependencies: ["ChamoisCore", "ChamoisVM", "ChamoisSeam", "ChamoisCompile", "ChamoisAOT"]
     ),
+    .target(
+        name: "ChamoisNode",
+        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "Chamois"],
+        swiftSettings: runtimeSwiftSettings
+    ),
     .executableTarget(
         name: "ChamoisCLI",
-        dependencies: ["CChamoisABI", "Chamois"],
+        dependencies: ["CChamoisABI", "Chamois", "ChamoisNode"],
         swiftSettings: runtimeSwiftSettings,
         linkerSettings: cliLinkerSettings
     ),
@@ -103,7 +109,7 @@ var targets: [Target] = [
     ),
     .testTarget(
         name: "ChamoisTests",
-        dependencies: ["CChamoisABI", "Chamois"]
+        dependencies: ["CChamoisABI", "Chamois", "ChamoisNode"]
     ),
     .testTarget(
         name: "ChamoisBenchmarks",

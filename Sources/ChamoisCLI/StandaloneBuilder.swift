@@ -1,5 +1,6 @@
 import CChamoisABI
 import Chamois
+import ChamoisNode
 import Foundation
 #if canImport(MachO)
 import MachO
@@ -968,6 +969,7 @@ enum StandaloneBuilder {
                     discoveredByKey[key] = Discovered(absPath: path, format: .commonJS, source: src, compiled: nil, resolvedAbsSpecs: [:])
                     discoveredOrder.append(key)
                     for reqSpec in reqSpecs {
+                        if NodeBuiltins.canonicalModuleName(for: reqSpec) != nil { continue }
                         if let dep = try? resolver.resolve(specifier: reqSpec, from: path, isRequire: true) {
                             resolvedSpecs[reqSpec] = dep.path
                             try visit(path: dep.path, format: dep.format)
@@ -984,6 +986,7 @@ enum StandaloneBuilder {
                 discoveredOrder.append(key)
 
                 for req in compiled.requestedModules {
+                    if NodeBuiltins.canonicalModuleName(for: req.specifier) != nil { continue }
                     let dep: ResolvedModule
                     do {
                         dep = try resolver.resolve(specifier: req.specifier, from: path, isRequire: false)
@@ -997,6 +1000,7 @@ enum StandaloneBuilder {
 
                 // Also discover static string-literal dynamic `import("...")` / `import('...')` targets.
                 for dynSpec in Self.extractDynamicImportSpecifiers(from: src) {
+                    if NodeBuiltins.canonicalModuleName(for: dynSpec) != nil { continue }
                     if let dep = try? resolver.resolve(specifier: dynSpec, from: path, isRequire: false) {
                         resolvedSpecs[dynSpec] = dep.path
                         try visit(path: dep.path, format: dep.format)
