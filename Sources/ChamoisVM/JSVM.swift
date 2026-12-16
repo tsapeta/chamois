@@ -1428,8 +1428,12 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.initialize(to: ChVmState())
 
         self.statePtr.pointee.cageBase = heap.base.assumingMemoryBound(to: UInt8.self)
+        self.statePtr.pointee.nurseryStart = heap.nurseryStart
         self.statePtr.pointee.nurseryPtr = heap.nurseryPtr
         self.statePtr.pointee.nurseryEnd = heap.nurseryEnd
+        self.statePtr.pointee.barrierLimit = heap.barrierLimit
+        self.heap.cBarrierLimitPtr = (UnsafeMutableRawPointer(self.statePtr) + MemoryLayout<ChVmState>.offset(of: \ChVmState.barrierLimit)!)
+            .assumingMemoryBound(to: UInt32.self)
         self.statePtr.pointee.oldPtr = heap.oldPtr
         self.statePtr.pointee.oldEnd = heap.oldFromEnd
         self.statePtr.pointee.picEpoch = 1
@@ -1553,9 +1557,9 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             self.updateCollectionWeakRefs(resolveAlive: resolveAlive)
-            let hasEph = !self.mapBackings.isEmpty || !self.setBackings.isEmpty || !self.weakMapBackings.isEmpty || !self.arrayExpandos.isEmpty
+            let hasEph = !self.mapBackings.isEmpty || !self.setBackings.isEmpty || !self.weakMapBackings.isEmpty || !self.arrayExpandos.isEmpty || !self.finalizationRegistryBackings.isEmpty
             self.heap.hasActiveEphemerons = hasEph
-            self.heap.hasActiveWeakRefs = hasEph || !self.weakSetBackings.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0
+            self.heap.hasActiveWeakRefs = hasEph || !self.weakSetBackings.isEmpty || !self.weakRefBackings.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0
         }
 
         guard bootstrapBuiltins else {
@@ -1800,6 +1804,7 @@ public final class JSVM: GCRootVisitor {
             regStack.deallocate()
         }
         allFunctionProtosBuf?.deallocate()
+        heap.cBarrierLimitPtr = nil
         chamois_jit_destroy(statePtr)
         statePtr.deallocate()
         if let lockPtr = reentrantLock {
@@ -1822,6 +1827,7 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.nurseryStart = heap.nurseryStart
         statePtr.pointee.nurseryPtr = heap.nurseryPtr
         statePtr.pointee.nurseryEnd = heap.nurseryEnd
+        statePtr.pointee.barrierLimit = heap.barrierLimit
         statePtr.pointee.oldPtr = heap.oldPtr
         statePtr.pointee.oldEnd = heap.oldFromEnd
         statePtr.pointee.minorGCs = UInt32(truncatingIfNeeded: heap.minorGCs)
@@ -2087,8 +2093,9 @@ public final class JSVM: GCRootVisitor {
 
     public func visitRootsFast(ctx: UnsafeMutablePointer<ChGcCtx>) {
         let isMajor = ctx.pointee.isMajor != 0
+        let skipPicInvalidate = ctx.pointee.skipPicInvalidate != 0
         clearForInCache()
-        if isMajor || hasNurseryProtoInPIC { invalidatePICs() }
+        if (!skipPicInvalidate && isMajor) || hasNurseryProtoInPIC { invalidatePICs() }
         clearObjectKeysCache()
         clearSymbolForCache()
 
@@ -2316,9 +2323,11 @@ public final class JSVM: GCRootVisitor {
         // Permanently old-gen roots only relocate on major GC (nursery refs stored into them use write barriers)
         guard isMajor else { return }
 
-        // Major GC relocates all old-gen prototypes; bump picEpoch so cached CH_PIC_PROTO_* offsets
-        // never reference stale semi-space addresses or clog entries[0] with outdated protoOffs.
-        invalidatePICs()
+        // Major GC relocates all old-gen prototypes (or Final Remark frees dead ones); bump picEpoch
+        // unless this is Initial Mark (which frees and moves nothing).
+        if ctx == nil || ctx!.pointee.skipPicInvalidate == 0 {
+            invalidatePICs()
+        }
 
         // 2b. Major GC: visit all old-gen intrinsic roots, accessors, cached fn names, and native-fn custom prototypes
         for i in 0..<oldIntrinsicRoots.count {

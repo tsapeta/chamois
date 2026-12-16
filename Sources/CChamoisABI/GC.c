@@ -1,11 +1,11 @@
 /*
- * Chamois C11 Generational Copying GC (Cheney BFS Scan & Evacuation)
+ * Chamois C11 Generational Copying & Incremental Tri-Color Mark-Sweep GC
  *
  * Compiled with -O3 -ffp-contract=off -fno-fast-math alongside Dispatch.c.
  * Strict-aliasing clean (uses memcpy for all cross-type cage reads/writes).
  */
 
-// @ref LLP 0002#moving-gc-model -- Stop-the-world generational copying GC (Cheney scan and evacuation)
+// @ref LLP 0002#moving-gc-model -- Generational copying nursery + incremental mark-sweep and compacting old gen
 // @ref LLP 0001#strict-aliasing-and-ubsan -- All cage memory accesses use memcpy to stay UBSan-clean
 #include "DispatchABI.h"
 #include <string.h>
@@ -16,6 +16,8 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_align8(uint32_t n) {
 
 static inline __attribute__((always_inline)) uint32_t ch_gc_cell_size(const uint8_t *raw, ChCellHeader hdr) {
     switch ((uint32_t)hdr.kind) {
+        case CH_CELL_FREE:
+            return hdr.extra >= 8u ? hdr.extra : 8u;
         case CH_CELL_BOXED_DOUBLE:
             return ch_gc_align8((uint32_t)sizeof(ChBoxedDoubleCell));
         case CH_CELL_OBJECT:
@@ -65,6 +67,346 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_cell_size(const uint
             return 8u;
     }
 }
+
+/* -------------------------------------------------------------------------
+ * Segregated Free Lists (CH_CELL_FREE)
+ * ------------------------------------------------------------------------- */
+
+static inline __attribute__((always_inline)) uint32_t ch_gc_free_class(uint32_t size) {
+    if (size <= 128u) {
+        return size <= 16u ? 0u : ((size - 16u) >> 3);
+    }
+    if (size < 256u) return 15u;
+    uint32_t bit = 31u - (uint32_t)__builtin_clz(size); /* >= 8 */
+    uint32_t cls = 16u + (bit - 8u);
+    return cls < (CH_GC_NUM_FREE_CLASSES - 1u) ? cls : (CH_GC_NUM_FREE_CLASSES - 1u);
+}
+
+static inline __attribute__((always_inline)) void ch_gc_free_stamp_and_push(
+    uint8_t *base,
+    uint32_t off,
+    uint32_t spanBytes,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes
+) {
+    if (spanBytes == 0u) return;
+    ChCellHeader freeHdr = { (uint8_t)CH_CELL_FREE, (uint8_t)CH_FLAG_OLD_GEN, 0u, spanBytes };
+    memcpy(base + off, &freeHdr, sizeof(freeHdr));
+    if (spanBytes >= 16u) {
+        uint32_t cls = ch_gc_free_class(spanBytes);
+        uint32_t prevHead = freeListHeads[cls];
+        memcpy(base + off + sizeof(ChCellHeader), &prevHead, 4u);
+        freeListHeads[cls] = off;
+        *freeListMask |= (1u << cls);
+        *freeListBytes += (uint64_t)spanBytes;
+    }
+}
+
+/* Pops a free block of at least `minSize` bytes.
+ * When `preferLarge` is nonzero, prefers the largest available class >= 1 KiB to serve as a
+ * bump-allocated minor-GC LAB; otherwise returns the smallest fitting class (best-fit). */
+static uint32_t ch_gc_free_pop(
+    uint8_t *base,
+    uint32_t minSize,
+    int preferLarge,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes,
+    uint32_t *outBlockSize
+) {
+    uint32_t mask = *freeListMask;
+    if (mask == 0u) return 0u;
+    uint32_t minCls = ch_gc_free_class(minSize);
+
+    /* Fast LAB path: grab a medium-large LAB (1 KiB ..< 64 KiB, classes 18..23) for small cells
+     * without shredding >= 64 KiB large-object spans (classes 24..31), which preserves large blocks
+     * for large array storage reuse. */
+    if (preferLarge) {
+        uint32_t labMask = (minSize <= 4096u) ? (mask & 0x00FC0000u) : mask;
+        if (labMask != 0u) {
+            uint32_t highCls = 31u - (uint32_t)__builtin_clz(labMask);
+            if (highCls >= 18u && highCls > minCls) {
+                uint32_t blkOff = freeListHeads[highCls];
+                ChCellHeader hdr;
+                memcpy(&hdr, base + blkOff, sizeof(hdr));
+                uint32_t nextOff = 0u;
+                memcpy(&nextOff, base + blkOff + sizeof(ChCellHeader), 4u);
+                freeListHeads[highCls] = nextOff;
+                if (nextOff == 0u) *freeListMask = mask & ~(1u << highCls);
+                *freeListBytes -= (uint64_t)hdr.extra;
+                *outBlockSize = hdr.extra;
+                return blkOff;
+            }
+        }
+    }
+
+    /* Check minCls itself first: exact fit for classes 0..14 (16..128 B), bounded probe for range classes. */
+    if ((mask & (1u << minCls)) != 0u) {
+        if (minCls <= 14u) {
+            uint32_t blkOff = freeListHeads[minCls];
+            ChCellHeader hdr;
+            memcpy(&hdr, base + blkOff, sizeof(hdr));
+            uint32_t nextOff = 0u;
+            memcpy(&nextOff, base + blkOff + sizeof(ChCellHeader), 4u);
+            freeListHeads[minCls] = nextOff;
+            if (nextOff == 0u) *freeListMask = mask & ~(1u << minCls);
+            *freeListBytes -= (uint64_t)hdr.extra;
+            *outBlockSize = hdr.extra;
+            return blkOff;
+        }
+        uint32_t prevOff = 0u;
+        uint32_t curOff = freeListHeads[minCls];
+        for (uint32_t steps = 0u; curOff != 0u && steps < 8u; steps++) {
+            ChCellHeader hdr;
+            memcpy(&hdr, base + curOff, sizeof(hdr));
+            uint32_t nextOff = 0u;
+            memcpy(&nextOff, base + curOff + sizeof(ChCellHeader), 4u);
+            if (hdr.extra >= minSize) {
+                if (prevOff == 0u) {
+                    freeListHeads[minCls] = nextOff;
+                    if (nextOff == 0u) *freeListMask = mask & ~(1u << minCls);
+                } else {
+                    memcpy(base + prevOff + sizeof(ChCellHeader), &nextOff, 4u);
+                }
+                *freeListBytes -= (uint64_t)hdr.extra;
+                *outBlockSize = hdr.extra;
+                return curOff;
+            }
+            prevOff = curOff;
+            curOff = nextOff;
+        }
+    }
+
+    /* Any block in a class strictly above minCls is guaranteed >= minSize. */
+    if (minCls + 1u < CH_GC_NUM_FREE_CLASSES) {
+        uint32_t upperMask = mask & (~0u << (minCls + 1u));
+        if (upperMask != 0u) {
+            uint32_t cls = (uint32_t)__builtin_ctz(upperMask);
+            uint32_t blkOff = freeListHeads[cls];
+            ChCellHeader hdr;
+            memcpy(&hdr, base + blkOff, sizeof(hdr));
+            uint32_t nextOff = 0u;
+            memcpy(&nextOff, base + blkOff + sizeof(ChCellHeader), 4u);
+            freeListHeads[cls] = nextOff;
+            if (nextOff == 0u) *freeListMask = mask & ~(1u << cls);
+            *freeListBytes -= (uint64_t)hdr.extra;
+            *outBlockSize = hdr.extra;
+            return blkOff;
+        }
+    }
+
+    return 0u;
+}
+
+uint32_t ch_gc_free_list_alloc(
+    uint8_t *base,
+    uint32_t size,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes
+) {
+    uint32_t blkSize = 0u;
+    uint32_t blkOff = ch_gc_free_pop(base, size, 0, freeListHeads, freeListMask, freeListBytes, &blkSize);
+    if (blkOff == 0u) return 0u;
+    uint32_t rem = blkSize - size;
+    if (rem > 0u) {
+        ch_gc_free_stamp_and_push(base, blkOff + size, rem, freeListHeads, freeListMask, freeListBytes);
+    }
+    return blkOff;
+}
+
+/* -------------------------------------------------------------------------
+ * Incremental Tri-Color Marking Helpers
+ * ------------------------------------------------------------------------- */
+
+static inline __attribute__((always_inline)) void ch_gc_mark_black_allocated(ChGcCtx * __restrict ctx, uint32_t off, uint32_t size) {
+    uint32_t rel = off - ctx->markBase;
+    if (__builtin_expect(rel < ctx->markSpan, 1)) {
+        uint32_t gran = rel >> 3;
+        uint32_t wordIdx = gran >> 6;
+        uint64_t mask = 1ULL << (gran & 63u);
+        uint64_t word = ctx->markBitmap[wordIdx];
+        if ((word & mask) == 0ULL) {
+            ctx->markBitmap[wordIdx] = word | mask;
+            ctx->markedBytes += (uint64_t)size;
+        }
+    }
+}
+
+static inline __attribute__((always_inline)) void ch_gc_mark_gray(ChGcCtx * __restrict ctx, uint32_t off) {
+    uint32_t rel = off - ctx->markBase;
+    if (__builtin_expect(rel >= ctx->markSpan, 0)) return;
+    uint32_t gran = rel >> 3;
+    uint32_t wordIdx = gran >> 6;
+    uint64_t mask = 1ULL << (gran & 63u);
+    uint64_t word = ctx->markBitmap[wordIdx];
+    if ((word & mask) != 0ULL) return;
+    ctx->markBitmap[wordIdx] = word | mask;
+
+    if (__builtin_expect(ctx->markStackCount >= ctx->markStackCap, 0)) {
+        if (ctx->growMarkStack != NULL) {
+            ctx->growMarkStack(ctx->growMarkStackCtx, ctx);
+        }
+        if (ctx->markStackCount >= ctx->markStackCap) {
+            ctx->poisoned = 1u;
+            return;
+        }
+    }
+    ctx->markStack[ctx->markStackCount++] = off;
+}
+
+static inline __attribute__((always_inline)) uint32_t ch_gc_mark_ptr_noop(ChGcCtx * __restrict ctx, uint32_t off) {
+    ch_gc_mark_gray(ctx, off);
+    return off;
+}
+
+static inline __attribute__((always_inline)) uint32_t ch_gc_mark_sv_noop(ChGcCtx * __restrict ctx, uint32_t sv) {
+    uint32_t tag = sv & CH_STAG_MASK;
+    if (((0x37u >> tag) & 1u) != 0u) {
+        uint32_t off = sv & ~CH_STAG_MASK;
+        if (off != 0u) {
+            if (tag == CH_STAG_BOXED_DOUBLE) {
+                ch_gc_mark_black_allocated(ctx, off, 16u);
+            } else {
+                ch_gc_mark_gray(ctx, off);
+            }
+        }
+    }
+    return sv;
+}
+
+/* -------------------------------------------------------------------------
+ * Multi-LAB Refill & Closing (Minor GC Promotion into Free Lists / Frontier)
+ * ------------------------------------------------------------------------- */
+
+static int ch_gc_push_lab(ChGcCtx * __restrict ctx, uint32_t start) {
+    if (__builtin_expect(ctx->labCount >= ctx->labCap, 0)) {
+        if (ctx->growLabs != NULL) {
+            ctx->growLabs(ctx->growLabsCtx, ctx);
+        }
+        if (ctx->labCount >= ctx->labCap) {
+            ctx->poisoned = 1u;
+            return 0;
+        }
+    }
+    ctx->labs[ctx->labCount].start = start;
+    ctx->labs[ctx->labCount].end = start;
+    ctx->labCount++;
+    return 1;
+}
+
+static int ch_gc_refill_lab(ChGcCtx * __restrict ctx, uint32_t neededSize, int allowGrowDst) {
+    /* Close the active LAB */
+    if (ctx->labCount > 0u) {
+        ctx->labs[ctx->labCount - 1u].end = ctx->dstPtr;
+    }
+    if (ctx->curLabIsFrontier != 0u) {
+        ctx->frontierPtr = ctx->dstPtr;
+    } else {
+        uint32_t rem = ctx->dstEnd - ctx->dstPtr;
+        if (rem > 0u) {
+            ch_gc_free_stamp_and_push(
+                ctx->base, ctx->dstPtr, rem,
+                ctx->freeListHeads, &ctx->freeListMask, &ctx->freeListBytes
+            );
+        }
+    }
+
+    /* 1. Try reusing a free-list block (large LABs first, then best-fit), running on-demand
+     *    lazy sweep chunks from [sweepCursor ..< sweepEnd) before bumping frontierPtr. */
+    if (ctx->freeListHeads != NULL) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            if (ctx->freeListMask != 0u) {
+                uint32_t blkSize = 0u;
+                uint32_t blkOff = ch_gc_free_pop(
+                    ctx->base, neededSize, 1,
+                    ctx->freeListHeads, &ctx->freeListMask, &ctx->freeListBytes,
+                    &blkSize
+                );
+                if (blkOff != 0u) {
+                    ctx->curLabStart = blkOff;
+                    ctx->dstPtr = blkOff;
+                    ctx->dstEnd = blkOff + blkSize;
+                    ctx->curLabIsFrontier = 0u;
+                    return ch_gc_push_lab(ctx, blkOff);
+                }
+            }
+            if (ctx->sweepCursor < ctx->sweepEnd && ctx->markBitmap != NULL) {
+                uint32_t noShrink = 0u;
+                uint32_t stepBudget = neededSize > (2u * 1024u * 1024u) ? neededSize : (2u * 1024u * 1024u);
+                ctx->sweepCursor = ch_gc_sweep_slice(
+                    ctx->base,
+                    ctx->sweepCursor,
+                    ctx->sweepEnd,
+                    stepBudget,
+                    ctx->markBitmap,
+                    ctx->markBase,
+                    ctx->freeListHeads,
+                    &ctx->freeListMask,
+                    &ctx->freeListBytes,
+                    &noShrink
+                );
+            } else {
+                break;
+            }
+        }
+    }
+
+    /* 2. Switch to the contiguous bump frontier. */
+    if (neededSize <= ctx->frontierEnd - ctx->frontierPtr) {
+        uint32_t start = ctx->frontierPtr;
+        ctx->curLabStart = start;
+        ctx->dstPtr = start;
+        ctx->dstEnd = ctx->frontierEnd;
+        ctx->curLabIsFrontier = 1u;
+        return ch_gc_push_lab(ctx, start);
+    }
+
+    /* 3. For host-arena string inline expansion, ask Swift to extend the bump frontier. */
+    if (allowGrowDst && ctx->growDst != NULL) {
+        ctx->growDst(ctx->growDstCtx, ctx, (uint64_t)neededSize);
+        if (neededSize <= ctx->frontierEnd - ctx->frontierPtr) {
+            uint32_t start = ctx->frontierPtr;
+            ctx->curLabStart = start;
+            ctx->dstPtr = start;
+            ctx->dstEnd = ctx->frontierEnd;
+            ctx->curLabIsFrontier = 1u;
+            return ch_gc_push_lab(ctx, start);
+        }
+    }
+
+    /* Leave ctx in a safe empty state so subsequent checks fail cleanly. */
+    ctx->curLabStart = ctx->frontierPtr;
+    ctx->dstPtr = ctx->frontierPtr;
+    ctx->dstEnd = ctx->frontierEnd;
+    ctx->curLabIsFrontier = 1u;
+    return 0;
+}
+
+void ch_gc_finish_minor_labs(ChGcCtx *ctx) {
+    if (ctx->labCount > 0u) {
+        ctx->labs[ctx->labCount - 1u].end = ctx->dstPtr;
+    }
+    if (ctx->curLabIsFrontier != 0u) {
+        ctx->frontierPtr = ctx->dstPtr;
+    } else {
+        uint32_t rem = ctx->dstEnd - ctx->dstPtr;
+        if (rem > 0u) {
+            ch_gc_free_stamp_and_push(
+                ctx->base, ctx->dstPtr, rem,
+                ctx->freeListHeads, &ctx->freeListMask, &ctx->freeListBytes
+            );
+        }
+        ctx->curLabIsFrontier = 1u;
+        ctx->dstPtr = ctx->frontierPtr;
+        ctx->dstEnd = ctx->frontierEnd;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Cell Copy & Evacuation Core
+ * ------------------------------------------------------------------------- */
 
 static inline __attribute__((always_inline)) void ch_gc_copy_cell(uint8_t * __restrict dst, const uint8_t * __restrict src, uint32_t size) {
     if (__builtin_expect(size <= 128u, 1)) {
@@ -116,9 +458,13 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
         // @ref LLP 0002#string-append-buffers -- an arena string leaves the GC inline, or the heap is poisoned
         uint64_t inlineSize64 = ((uint64_t)sizeof(ChStringInlineCell) + (uint64_t)byteLen + 7u) & ~(uint64_t)7u;
         int fits = 1;
-        if (__builtin_expect((uint64_t)ctx->dstPtr + inlineSize64 > (uint64_t)ctx->dstEnd, 0)) {
-            if (ctx->growDst != NULL) ctx->growDst(ctx->growDstCtx, ctx, inlineSize64);
-            if ((uint64_t)ctx->dstPtr + inlineSize64 > (uint64_t)ctx->dstEnd) {
+        if (__builtin_expect(inlineSize64 > (uint64_t)(ctx->dstEnd - ctx->dstPtr), 0)) {
+            if (ctx->isMajor == 0u && ctx->useFreeLists != 0u && inlineSize64 <= (uint64_t)UINT32_MAX) {
+                (void)ch_gc_refill_lab(ctx, (uint32_t)inlineSize64, 1);
+            } else if (ctx->growDst != NULL) {
+                ctx->growDst(ctx->growDstCtx, ctx, inlineSize64);
+            }
+            if (inlineSize64 > (uint64_t)(ctx->dstEnd - ctx->dstPtr)) {
                 if (off >= ctx->nurseryStart && off < ctx->nurseryEnd) {
                     ctx->poisoned = 1u;
                     return off;
@@ -133,6 +479,7 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
             uint32_t inlineSize = (uint32_t)inlineSize64;
             uint32_t dstOff = ctx->dstPtr;
             ctx->dstPtr += inlineSize;
+            ctx->promotedBytes += (uint64_t)inlineSize;
             uint8_t *dstRaw = base + dstOff;
             ChStringInlineCell ic;
             ic.header.kind = (uint8_t)CH_CELL_STRING_INLINE;
@@ -145,6 +492,9 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
             if (byteLen > 0 && ext.ptr != NULL) {
                 memcpy(dstRaw + sizeof(ChStringInlineCell), ext.ptr, (size_t)byteLen);
             }
+            if (__builtin_expect(ctx->isIncMarking != 0u, 0)) {
+                ch_gc_mark_black_allocated(ctx, dstOff, inlineSize);
+            }
             hdr.flags |= CH_FLAG_FORWARDED;
             hdr.extra = dstOff;
             memcpy(srcRaw, &hdr, sizeof(hdr));
@@ -153,12 +503,20 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
     }
 
     uint32_t size = ch_gc_cell_size(srcRaw, hdr);
-    if (__builtin_expect(ctx->dstPtr + size > ctx->dstEnd, 0)) {
-        ctx->poisoned = 1u;
-        return off;
+    if (__builtin_expect(size > ctx->dstEnd - ctx->dstPtr, 0)) {
+        if (ctx->isMajor == 0u && ctx->useFreeLists != 0u) {
+            if (!ch_gc_refill_lab(ctx, size, 0)) {
+                ctx->poisoned = 1u;
+                return off;
+            }
+        } else {
+            ctx->poisoned = 1u;
+            return off;
+        }
     }
     uint32_t dstOff = ctx->dstPtr;
     ctx->dstPtr += size;
+    ctx->promotedBytes += (uint64_t)size;
     uint8_t *dstRaw = base + dstOff;
     ch_gc_copy_cell(dstRaw, srcRaw, size);
 
@@ -171,6 +529,10 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
                          (dstHdr.flags & CH_FLAG_DETACHED) == 0, 0)) {
         uint8_t *inlineData = dstRaw + sizeof(ChArrayBufferCell);
         memcpy(dstRaw + offsetof(ChArrayBufferCell, data), &inlineData, sizeof(inlineData));
+    }
+
+    if (__builtin_expect(ctx->isIncMarking != 0u, 0)) {
+        ch_gc_mark_black_allocated(ctx, dstOff, size);
     }
 
     hdr.flags |= CH_FLAG_FORWARDED;
@@ -186,6 +548,16 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_minor(ChGcC
         return off;
     }
     return ch_gc_evacuate_core(ctx, off);
+}
+
+static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_minor_inc(ChGcCtx * __restrict ctx, uint32_t off) {
+    uint32_t nStart = ctx->nurseryStart;
+    uint32_t nLen = ctx->nurseryEnd - nStart;
+    if ((uint32_t)(off - nStart) < nLen) {
+        return ch_gc_evacuate_core(ctx, off);
+    }
+    if (off != 0u) ch_gc_mark_gray(ctx, off);
+    return off;
 }
 
 static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_major(ChGcCtx * __restrict ctx, uint32_t off) {
@@ -205,6 +577,24 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_minor(Ch
     uint32_t nStart = ctx->nurseryStart;
     if ((uint32_t)(off - nStart) >= (ctx->nurseryEnd - nStart)) return sv;
     return ch_gc_evacuate_core(ctx, off) | tag;
+}
+
+static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_minor_inc(ChGcCtx * __restrict ctx, uint32_t sv) {
+    uint32_t tag = sv & CH_STAG_MASK;
+    if (((0x37u >> tag) & 1u) == 0) return sv;
+    uint32_t off = sv & ~CH_STAG_MASK;
+    uint32_t nStart = ctx->nurseryStart;
+    if ((uint32_t)(off - nStart) < (ctx->nurseryEnd - nStart)) {
+        return ch_gc_evacuate_core(ctx, off) | tag;
+    }
+    if (off != 0u) {
+        if (tag == CH_STAG_BOXED_DOUBLE) {
+            ch_gc_mark_black_allocated(ctx, off, 16u);
+        } else {
+            ch_gc_mark_gray(ctx, off);
+        }
+    }
+    return sv;
 }
 
 static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_major(ChGcCtx * __restrict ctx, uint32_t sv) {
@@ -415,8 +805,15 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_major(Ch
     } while (0)
 
 uint32_t ch_gc_evacuate_ptr(ChGcCtx *ctx, uint32_t off) {
+    if (__builtin_expect(ctx->isMarkOnly != 0u, 0)) {
+        if (off != 0u) ch_gc_mark_gray(ctx, off);
+        return off;
+    }
     if (ctx->isMajor) {
         return ch_gc_evacuate_major(ctx, off);
+    }
+    if (__builtin_expect(ctx->isIncMarking != 0u, 0)) {
+        return ch_gc_evacuate_minor_inc(ctx, off);
     }
     return ch_gc_evacuate_minor(ctx, off);
 }
@@ -425,11 +822,32 @@ uint64_t ch_gc_evacuate_val(ChGcCtx *ctx, uint64_t val) {
     if (val < CH_FIRST_PTR_BITS) return val;
     uint32_t off = (uint32_t)val;
     if (off == 0) return val;
-    uint32_t noff = ctx->isMajor ? ch_gc_evacuate_major(ctx, off) : ch_gc_evacuate_minor(ctx, off);
+    if (__builtin_expect(ctx->isMarkOnly != 0u, 0)) {
+        ch_gc_mark_gray(ctx, off);
+        return val;
+    }
+    uint32_t noff;
+    if (ctx->isMajor) {
+        noff = ch_gc_evacuate_major(ctx, off);
+    } else if (__builtin_expect(ctx->isIncMarking != 0u, 0)) {
+        noff = ch_gc_evacuate_minor_inc(ctx, off);
+    } else {
+        noff = ch_gc_evacuate_minor(ctx, off);
+    }
     return (val & 0xffffffff00000000ULL) | (uint64_t)noff;
 }
 
 void ch_gc_evacuate_val_slice(ChGcCtx *ctx, uint64_t *vals, uint32_t count) {
+    if (__builtin_expect(ctx->isMarkOnly != 0u, 0)) {
+        for (uint32_t i = 0; i < count; i++) {
+            uint64_t v = vals[i];
+            if (v >= CH_FIRST_PTR_BITS) {
+                uint32_t off = (uint32_t)v;
+                if (off != 0u) ch_gc_mark_gray(ctx, off);
+            }
+        }
+        return;
+    }
     if (ctx->isMajor) {
         for (uint32_t i = 0; i < count; i++) {
             uint64_t v = vals[i];
@@ -438,6 +856,21 @@ void ch_gc_evacuate_val_slice(ChGcCtx *ctx, uint64_t *vals, uint32_t count) {
                 if (off != 0) {
                     uint32_t noff = ch_gc_evacuate_major(ctx, off);
                     if (noff != off) vals[i] = (v & 0xffffffff00000000ULL) | (uint64_t)noff;
+                }
+            }
+        }
+    } else if (__builtin_expect(ctx->isIncMarking != 0u, 0)) {
+        uint32_t nStart = ctx->nurseryStart;
+        uint32_t nLen = ctx->nurseryEnd - nStart;
+        for (uint32_t i = 0; i < count; i++) {
+            uint64_t v = vals[i];
+            if (v >= CH_FIRST_PTR_BITS) {
+                uint32_t off = (uint32_t)v;
+                if ((uint32_t)(off - nStart) < nLen) {
+                    uint32_t noff = ch_gc_evacuate_core(ctx, off);
+                    vals[i] = (v & 0xffffffff00000000ULL) | (uint64_t)noff;
+                } else if (off != 0u) {
+                    ch_gc_mark_gray(ctx, off);
                 }
             }
         }
@@ -466,11 +899,28 @@ void ch_gc_evacuate_frames(
     if (topFp == NULL || frameStack == NULL) return;
     ChCallFrame *cur = frameStack;
     uint64_t *prevRegsEnd = NULL;
+    if (__builtin_expect(ctx->isMarkOnly != 0u, 0)) {
+        while (cur <= topFp) {
+            if (cur->closure != 0u) ch_gc_mark_gray(ctx, cur->closure);
+            (void)ch_gc_evacuate_val(ctx, cur->thisVal);
+            (void)ch_gc_evacuate_val(ctx, cur->newTarget);
+            uint32_t numRegs = funcMeta[cur->fnId].numRegs;
+            uint64_t *rBase = cur->regs;
+            if (rBase != NULL) {
+                uint64_t *argBase = (uint64_t *)cur->argPtr;
+                if (argBase != NULL && argBase < rBase && (prevRegsEnd == NULL || argBase >= prevRegsEnd)) {
+                    ch_gc_evacuate_val_slice(ctx, argBase, cur->argc);
+                }
+                ch_gc_evacuate_val_slice(ctx, rBase, numRegs);
+                prevRegsEnd = rBase + numRegs;
+            }
+            cur++;
+        }
+        return;
+    }
     while (cur <= topFp) {
         if (cur->closure != 0) {
-            cur->closure = ctx->isMajor
-                ? ch_gc_evacuate_major(ctx, cur->closure)
-                : ch_gc_evacuate_minor(ctx, cur->closure);
+            cur->closure = ch_gc_evacuate_ptr(ctx, cur->closure);
         }
         cur->thisVal = ch_gc_evacuate_val(ctx, cur->thisVal);
         cur->newTarget = ch_gc_evacuate_val(ctx, cur->newTarget);
@@ -491,14 +941,44 @@ void ch_gc_evacuate_frames(
 
 void ch_gc_minor_scan_remembered(ChGcCtx *ctx, const uint32_t *remembered, uint32_t count) {
     uint8_t *base = ctx->base;
-    for (uint32_t r = 0; r < count; r++) {
-        uint32_t oldOff = remembered[r];
-        uint8_t *raw = base + oldOff;
+    if (__builtin_expect(ctx->isIncMarking != 0u, 0)) {
+        for (uint32_t r = 0; r < count; r++) {
+            uint32_t oldOff = remembered[r];
+            uint8_t *raw = base + oldOff;
+            ChCellHeader hdr;
+            memcpy(&hdr, raw, sizeof(hdr));
+            hdr.flags &= (uint8_t)~CH_FLAG_REMEMBERED;
+            memcpy(raw, &hdr, sizeof(hdr));
+            if (__builtin_expect((uint32_t)hdr.kind == CH_CELL_FREE, 0)) continue;
+            CH_GC_SCAN_CELL_BODY(ch_gc_evacuate_minor_inc, ch_gc_evacuate_sv_minor_inc);
+        }
+    } else {
+        for (uint32_t r = 0; r < count; r++) {
+            uint32_t oldOff = remembered[r];
+            uint8_t *raw = base + oldOff;
+            ChCellHeader hdr;
+            memcpy(&hdr, raw, sizeof(hdr));
+            hdr.flags &= (uint8_t)~CH_FLAG_REMEMBERED;
+            memcpy(raw, &hdr, sizeof(hdr));
+            if (__builtin_expect((uint32_t)hdr.kind == CH_CELL_FREE, 0)) continue;
+            CH_GC_SCAN_CELL_BODY(ch_gc_evacuate_minor, ch_gc_evacuate_sv_minor);
+        }
+    }
+}
+
+void ch_gc_scan_cells_for_mark(ChGcCtx *ctx, const uint32_t *offsets, uint32_t count, uint32_t clearRemembered) {
+    uint8_t *base = ctx->base;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off = offsets[i];
+        uint8_t *raw = base + off;
         ChCellHeader hdr;
         memcpy(&hdr, raw, sizeof(hdr));
-        hdr.flags &= (uint8_t)~CH_FLAG_REMEMBERED;
-        memcpy(raw, &hdr, sizeof(hdr));
-        CH_GC_SCAN_CELL_BODY(ch_gc_evacuate_minor, ch_gc_evacuate_sv_minor);
+        if (clearRemembered && (hdr.flags & CH_FLAG_REMEMBERED) != 0u) {
+            hdr.flags &= (uint8_t)~CH_FLAG_REMEMBERED;
+            memcpy(raw, &hdr, sizeof(hdr));
+        }
+        if (__builtin_expect((uint32_t)hdr.kind == CH_CELL_FREE, 0)) continue;
+        CH_GC_SCAN_CELL_BODY(ch_gc_mark_ptr_noop, ch_gc_mark_sv_noop);
     }
 }
 
@@ -514,6 +994,16 @@ uint32_t ch_gc_cheney_scan(ChGcCtx *ctx, uint32_t scanPtr) {
             CH_GC_SCAN_CELL_BODY(ch_gc_evacuate_major, ch_gc_evacuate_sv_major);
             scanPtr += size;
         }
+    } else if (__builtin_expect(ctx->isIncMarking != 0u, 0)) {
+        while (scanPtr < ctx->dstPtr) {
+            __builtin_prefetch(base + scanPtr + 256u, 0, 1);
+            uint8_t *raw = base + scanPtr;
+            ChCellHeader hdr;
+            memcpy(&hdr, raw, sizeof(hdr));
+            uint32_t size = ch_gc_cell_size(raw, hdr);
+            CH_GC_SCAN_CELL_BODY(ch_gc_evacuate_minor_inc, ch_gc_evacuate_sv_minor_inc);
+            scanPtr += size;
+        }
     } else {
         while (scanPtr < ctx->dstPtr) {
             __builtin_prefetch(base + scanPtr + 256u, 0, 1);
@@ -526,4 +1016,126 @@ uint32_t ch_gc_cheney_scan(ChGcCtx *ctx, uint32_t scanPtr) {
         }
     }
     return scanPtr;
+}
+
+void ch_gc_cheney_scan_labs(ChGcCtx *ctx) {
+    uint8_t *base = ctx->base;
+    if (ctx->scanPtr == 0u && ctx->labCount > 0u) {
+        ctx->scanPtr = ctx->labs[0].start;
+    }
+    while (1) {
+        uint32_t idx = ctx->scanLabIdx;
+        if (idx >= ctx->labCount) break;
+        uint32_t labEnd = (idx + 1u == ctx->labCount) ? ctx->dstPtr : ctx->labs[idx].end;
+        uint32_t sp = ctx->scanPtr;
+        if (__builtin_expect(ctx->isIncMarking != 0u, 0)) {
+            while (sp < labEnd) {
+                __builtin_prefetch(base + sp + 256u, 0, 1);
+                uint8_t *raw = base + sp;
+                ChCellHeader hdr;
+                memcpy(&hdr, raw, sizeof(hdr));
+                uint32_t size = ch_gc_cell_size(raw, hdr);
+                CH_GC_SCAN_CELL_BODY(ch_gc_evacuate_minor_inc, ch_gc_evacuate_sv_minor_inc);
+                sp += size;
+                labEnd = (idx + 1u == ctx->labCount) ? ctx->dstPtr : ctx->labs[idx].end;
+            }
+        } else {
+            while (sp < labEnd) {
+                __builtin_prefetch(base + sp + 256u, 0, 1);
+                uint8_t *raw = base + sp;
+                ChCellHeader hdr;
+                memcpy(&hdr, raw, sizeof(hdr));
+                uint32_t size = ch_gc_cell_size(raw, hdr);
+                CH_GC_SCAN_CELL_BODY(ch_gc_evacuate_minor, ch_gc_evacuate_sv_minor);
+                sp += size;
+                labEnd = (idx + 1u == ctx->labCount) ? ctx->dstPtr : ctx->labs[idx].end;
+            }
+        }
+        ctx->scanPtr = sp;
+        if (idx + 1u < ctx->labCount) {
+            ctx->scanLabIdx = idx + 1u;
+            ctx->scanPtr = ctx->labs[idx + 1u].start;
+        } else {
+            if (sp >= ctx->dstPtr) break;
+        }
+    }
+}
+
+uint32_t ch_gc_mark_slice(ChGcCtx *ctx, uint32_t byteBudget) {
+    uint64_t startMarked = ctx->markedBytes;
+    uint64_t budget64 = (uint64_t)byteBudget;
+    uint8_t *base = ctx->base;
+    while (ctx->markStackCount > 0u && (ctx->markedBytes - startMarked) < budget64) {
+        uint32_t cnt = ctx->markStackCount - 1u;
+        ctx->markStackCount = cnt;
+        uint32_t off = ctx->markStack[cnt];
+        if (cnt >= 4u) {
+            __builtin_prefetch(base + ctx->markStack[cnt - 4u], 0, 1);
+        }
+        if (cnt >= 8u) {
+            __builtin_prefetch(base + ctx->markStack[cnt - 8u], 0, 1);
+        }
+        uint8_t *raw = base + off;
+        ChCellHeader hdr;
+        memcpy(&hdr, raw, sizeof(hdr));
+        uint32_t size = ch_gc_cell_size(raw, hdr);
+        ctx->markedBytes += (uint64_t)size;
+        if (__builtin_expect((uint32_t)hdr.kind == CH_CELL_FREE, 0)) continue;
+        CH_GC_SCAN_CELL_BODY(ch_gc_mark_ptr_noop, ch_gc_mark_sv_noop);
+    }
+    uint64_t delta = ctx->markedBytes - startMarked;
+    return delta > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)delta;
+}
+
+uint32_t ch_gc_sweep_slice(
+    uint8_t *base,
+    uint32_t cursor,
+    uint32_t sweepEnd,
+    uint32_t byteBudget,
+    const uint64_t *markBitmap,
+    uint32_t markBase,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes,
+    uint32_t *oldPtrInOut
+) {
+    uint32_t scanned = 0u;
+    uint32_t maxCoalesce = byteBudget > (UINT32_MAX / 2u) ? UINT32_MAX : (byteBudget * 2u);
+    while (cursor < sweepEnd && scanned < byteBudget) {
+        __builtin_prefetch(base + cursor + 256u, 0, 1);
+        uint32_t rel = cursor - markBase;
+        uint32_t gran = rel >> 3;
+        uint64_t bit = (markBitmap[gran >> 6] >> (gran & 63u)) & 1ULL;
+        if (bit != 0ULL) {
+            const uint8_t *raw = base + cursor;
+            ChCellHeader hdr;
+            memcpy(&hdr, raw, sizeof(hdr));
+            uint32_t sz = ch_gc_cell_size(raw, hdr);
+            cursor += sz;
+            scanned += sz;
+        } else {
+            uint32_t spanStart = cursor;
+            while (cursor < sweepEnd && scanned < maxCoalesce) {
+                uint32_t r2 = cursor - markBase;
+                uint32_t g2 = r2 >> 3;
+                if (((markBitmap[g2 >> 6] >> (g2 & 63u)) & 1ULL) != 0ULL) break;
+                const uint8_t *raw = base + cursor;
+                ChCellHeader hdr;
+                memcpy(&hdr, raw, sizeof(hdr));
+                uint32_t sz = ch_gc_cell_size(raw, hdr);
+                cursor += sz;
+                scanned += sz;
+            }
+            uint32_t spanBytes = cursor - spanStart;
+            if (cursor == sweepEnd && *oldPtrInOut == sweepEnd) {
+                *oldPtrInOut = spanStart;
+            } else {
+                ch_gc_free_stamp_and_push(
+                    base, spanStart, spanBytes,
+                    freeListHeads, freeListMask, freeListBytes
+                );
+            }
+        }
+    }
+    return cursor;
 }

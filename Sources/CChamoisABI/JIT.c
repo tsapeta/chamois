@@ -1607,7 +1607,7 @@ static void e_emit_wb_guard(JitCtx *jc, JitBuf *b, uint32_t flagsReg, uint32_t c
     uint32_t brHost = e_bcond_raw(b, A64_EQ, 0);
     e_and32_not7(b, 9, 2); /* heap offset */
     uint32_t brNull = e_cbz32_raw(b, 9, 0);
-    e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, nurseryEnd));
+    e_ldr32(b, 11, R_VM, (uint32_t)offsetof(ChVmState, barrierLimit));
     e_cmp32(b, 9, 11);
     uint32_t brNeedWb = e_bcond_raw(b, A64_LO, 0);
     jc_add_fixup(jc, st, brNeedWb, FIX_BC19, TGT_COLD, coldFailIdx);
@@ -9225,7 +9225,7 @@ static void jit_emit_call_method_pic(
         uint32_t brPushNurs = e_bcond_raw(cb, A64_EQ, 0);
         e_tst32_0x04(cb, 12); /* CH_FLAG_REMEMBERED */
         uint32_t brPushRem = e_bcond_raw(cb, A64_NE, 0);
-        e_ldr32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, nurseryEnd));
+        e_ldr32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, barrierLimit));
         e_cmp32(cb, 2, 9);
         e_bcond_raw(cb, A64_LO, (int32_t)coldIdx - (int32_t)cb->len);
         patch_b19_local(cb, brPushNurs, cb->len);
@@ -12292,7 +12292,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     uint32_t brAppNurs = e_bcond_raw(cb, A64_EQ, 0);
                     e_tst32_0x04(cb, 12); /* CH_FLAG_REMEMBERED */
                     uint32_t brAppRem = e_bcond_raw(cb, A64_NE, 0);
-                    e_ldr32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, nurseryEnd));
+                    e_ldr32(cb, 9, R_VM, (uint32_t)offsetof(ChVmState, barrierLimit));
                     e_cmp32(cb, 2, 9);
                     e_bcond_raw(cb, A64_LO, (int32_t)coldIdx - (int32_t)cb->len);
                     patch_b19_local(cb, brAppNurs, cb->len);

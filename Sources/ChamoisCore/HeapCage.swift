@@ -1,4 +1,5 @@
 // @ref LLP 0002#moving-gc-model -- Contiguous 32-bit offset cage; every allocation may relocate cells
+// @ref LLP 0002#incremental-mark-sweep-old-generation -- Incremental tri-color mark-sweep old gen with barrierLimit switch and free-list LAB reuse
 // @ref LLP 0002#host-finalization-and-verification -- HostStringArena copy-on-promotion and deterministic ARC sweep
 import CChamoisABI
 import Foundation
@@ -431,13 +432,74 @@ public final class HeapCage {
 
     /// Optional stress flag: triggers minor GC on every allocation to test rooting invariants.
     public var gcStress: Bool = false
+    /// When true (default), automatic old-gen GC uses incremental tri-color mark-sweep with
+    /// budgeted slices piggybacked on minor GCs and free-list LAB reuse. Explicit `collectMajor`,
+    /// checkpoints, `.chsnap` snapshots, and fragmentation fallback still use semi-space compaction.
+    public var incrementalGCEnabled: Bool = true
     public private(set) var minorGCs: Int = 0
     public private(set) var majorGCs: Int = 0
+    public private(set) var incrementalMajorGCs: Int = 0
+    public private(set) var compactingMajorGCs: Int = 0
     public private(set) var isPoisoned: Bool = false
+
+    public enum IncrementalGCPhase: UInt8 {
+        case idle = 0
+        case marking = 1
+        case sweeping = 2
+    }
+
+    public private(set) var incrementalPhase: IncrementalGCPhase = .idle {
+        didSet {
+            cBarrierLimitPtr?.pointee = barrierLimit
+        }
+    }
+
+    /// True while incremental old-gen marking is active.
+    @inline(__always)
+    public var isIncrementalMarking: Bool { incrementalPhase == .marking }
+
+    /// Upper bound synced to `ChVmState.barrierLimit`: `nurseryEnd` when idle/sweeping,
+    /// `0xFFFF_FFF8` while incremental marking is active so old->old stores record in `rememberedSet`.
+    @inline(__always)
+    public var barrierLimit: UInt32 { incrementalPhase == .marking ? 0xFFFF_FFF8 : nurseryEnd }
+
+    /// Optional direct pointer to `ChVmState.barrierLimit` updated immediately on phase changes.
+    public var cBarrierLimitPtr: UnsafeMutablePointer<UInt32>?
+
+    /// Optional testing knob: caps each incremental mark slice byte budget when > 0.
+    public var debugMarkSliceBudgetOverride: UInt32 = 0
+
+    // Incremental tri-color mark-sweep state
+    private var markBase: UInt32 = 0
+    private var markCeiling: UInt32 = 0
+    private var markBitmap: UnsafeMutablePointer<UInt64>? = nil
+    private var markBitmapWordCap: Int = 0
+    private var markStack: UnsafeMutablePointer<UInt32>? = nil
+    private var markStackCount: UInt32 = 0
+    private var markStackCap: UInt32 = 0
+    private var markedBytes: UInt64 = 0
+    /// Direct old-gen cells allocated via `bumpOld` while marking is active (scanned on minor GC
+    /// and Final Remark so bulk `memcpy` initializers cannot hide white old-gen pointers).
+    private var oldAllocDuringMark: [UInt32] = []
+    private var sweepCursor: UInt32 = 0
+    private var sweepEnd: UInt32 = 0
+    private var nextMarkTriggerBytes: Int = 0
+
+    // Segregated free lists (`CH_GC_NUM_FREE_CLASSES` = 32) and reusable minor-GC LAB table
+    private let freeListHeads: UnsafeMutablePointer<UInt32>
+    private var freeListMask: UInt32 = 0
+    private var freeListBytes: UInt64 = 0
+    private var gcLabs: UnsafeMutablePointer<ChGcLab>
+    private var gcLabsCap: UInt32 = 256
 
     public var nurseryUsedBytes: Int { Int(nurseryPtr &- nurseryStart) }
     public var nurseryCapacityBytes: Int { Int(nurseryEnd &- nurseryStart) }
-    public var oldUsedBytes: Int { Int(oldPtr &- oldFromStart) }
+    public var oldUsedBytes: Int {
+        let span = Int(oldPtr &- oldFromStart)
+        let free = Int(min(freeListBytes, UInt64(span)))
+        return span - free
+    }
+    public var oldFreeListBytes: Int { Int(freeListBytes) }
     public var oldCapacityBytes: Int { Int(oldFromEnd &- oldFromStart) }
     public var oldMaxCapacityBytes: Int { oldReservedBytes }
 
@@ -538,6 +600,10 @@ public final class HeapCage {
 
         self.maxExternalBytes = rBytes * 4
         self.externalSoftLimitBytes = oBytes * 4
+        self.freeListHeads = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(CH_GC_NUM_FREE_CLASSES))
+        self.freeListHeads.initialize(repeating: 0, count: Int(CH_GC_NUM_FREE_CLASSES))
+        self.gcLabs = UnsafeMutablePointer<ChGcLab>.allocate(capacity: 256)
+        self.nextMarkTriggerBytes = max(oBytes * 4 / 10, 32 * 1024)
     }
 
     /// Creates a fresh `HeapCage` whose region offsets match `snapshot` identically so
@@ -589,6 +655,10 @@ public final class HeapCage {
             snapshot.maxExternalBytes,
             max(snapshot.initialOldBytes * 4, snapshot.externalBytes * 2)
         )
+        self.freeListHeads = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(CH_GC_NUM_FREE_CLASSES))
+        self.freeListHeads.initialize(repeating: 0, count: Int(CH_GC_NUM_FREE_CLASSES))
+        self.gcLabs = UnsafeMutablePointer<ChGcLab>.allocate(capacity: 256)
+        self.nextMarkTriggerBytes = max(limit * 4 / 10, 32 * 1024)
     }
 
     // MARK: - Old-generation limit
@@ -636,23 +706,73 @@ public final class HeapCage {
         guard let cagePtr, let ctxPtr else { return }
         let cage = Unmanaged<HeapCage>.fromOpaque(cagePtr).takeUnretainedValue()
         let ctx = ctxPtr.assumingMemoryBound(to: ChGcCtx.self)
-        let start = ctx.pointee.dstStart
-        let used = UInt64(ctx.pointee.dstPtr &- start)
-        let wanted = used + needed
-        guard wanted <= UInt64(cage.oldReservedBytes) else { return }
-        // Grow by at least a quarter, so that many views do not make many small steps.
-        let target = min(cage.pageAlign(Int(wanted) + Int(wanted) / 4), cage.oldReservedBytes)
-        let usable = cage.commitSpace(start: start, bytes: target)
-        guard UInt64(usable) >= wanted else { return }
-        let newEnd = start &+ UInt32(usable)
-        guard newEnd > ctx.pointee.dstEnd else { return }
-        ctx.pointee.dstEnd = newEnd
         if ctx.pointee.isMajor != 0 {
+            let start = ctx.pointee.dstStart
+            let used = UInt64(ctx.pointee.dstPtr &- start)
+            let wanted = used + needed
+            guard wanted <= UInt64(cage.oldReservedBytes) else { return }
+            // Grow by at least a quarter, so that many views do not make many small steps.
+            let target = min(cage.pageAlign(Int(wanted) + Int(wanted) / 4), cage.oldReservedBytes)
+            let usable = cage.commitSpace(start: start, bytes: target)
+            guard UInt64(usable) >= wanted else { return }
+            let newEnd = start &+ UInt32(usable)
+            guard newEnd > ctx.pointee.dstEnd else { return }
+            ctx.pointee.dstEnd = newEnd
             cage.oldToEnd = newEnd
         } else {
+            let start = ctx.pointee.frontierStart
+            let curFrontier = ctx.pointee.curLabIsFrontier != 0 ? ctx.pointee.dstPtr : ctx.pointee.frontierPtr
+            let used = UInt64(curFrontier &- start)
+            let wanted = used + needed
+            guard wanted <= UInt64(cage.oldReservedBytes) else { return }
+            let target = min(cage.pageAlign(Int(wanted) + Int(wanted) / 4), cage.oldReservedBytes)
+            let usable = cage.commitSpace(start: start, bytes: target)
+            guard UInt64(usable) >= wanted else { return }
+            let newEnd = start &+ UInt32(usable)
+            guard newEnd > ctx.pointee.frontierEnd else { return }
+            ctx.pointee.frontierEnd = newEnd
+            if ctx.pointee.curLabIsFrontier != 0 {
+                ctx.pointee.dstEnd = newEnd
+            }
             cage.oldFromEnd = newEnd
             cage.oldGrowths += 1
         }
+    }
+
+    private static let growMarkStackCallback: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void = { cagePtr, ctxPtr in
+        guard let cagePtr, let ctxPtr else { return }
+        let cage = Unmanaged<HeapCage>.fromOpaque(cagePtr).takeUnretainedValue()
+        let ctx = ctxPtr.assumingMemoryBound(to: ChGcCtx.self)
+        let newCap = max(cage.markStackCap &* 2, 4096)
+        guard newCap > cage.markStackCap else { return }
+        let newBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(newCap))
+        if let oldBuf = cage.markStack {
+            if ctx.pointee.markStackCount > 0 {
+                memcpy(newBuf, oldBuf, Int(ctx.pointee.markStackCount) * MemoryLayout<UInt32>.stride)
+            }
+            oldBuf.deallocate()
+        }
+        cage.markStack = newBuf
+        cage.markStackCap = newCap
+        ctx.pointee.markStack = newBuf
+        ctx.pointee.markStackCap = newCap
+    }
+
+    private static let growLabsCallback: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void = { cagePtr, ctxPtr in
+        guard let cagePtr, let ctxPtr else { return }
+        let cage = Unmanaged<HeapCage>.fromOpaque(cagePtr).takeUnretainedValue()
+        let ctx = ctxPtr.assumingMemoryBound(to: ChGcCtx.self)
+        let newCap = max(cage.gcLabsCap &* 2, 256)
+        guard newCap > cage.gcLabsCap else { return }
+        let newBuf = UnsafeMutablePointer<ChGcLab>.allocate(capacity: Int(newCap))
+        if ctx.pointee.labCount > 0 {
+            memcpy(newBuf, cage.gcLabs, Int(ctx.pointee.labCount) * MemoryLayout<ChGcLab>.stride)
+        }
+        cage.gcLabs.deallocate()
+        cage.gcLabs = newBuf
+        cage.gcLabsCap = newCap
+        ctx.pointee.labs = newBuf
+        ctx.pointee.labCap = newCap
     }
 
     /// Makes room for `size` more old-gen bytes when the reservation permits it.
@@ -750,6 +870,10 @@ public final class HeapCage {
         // that the saved VM accepted.
         self.maxExternalBytes = max(rBytes * 4, maxExternalBytes)
         self.externalSoftLimitBytes = oBytes * 4
+        self.freeListHeads = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(CH_GC_NUM_FREE_CLASSES))
+        self.freeListHeads.initialize(repeating: 0, count: Int(CH_GC_NUM_FREE_CLASSES))
+        self.gcLabs = UnsafeMutablePointer<ChGcLab>.allocate(capacity: 256)
+        self.nextMarkTriggerBytes = max(oBytes * 4 / 10, 32 * 1024)
     }
 
     /// Marks `CH_CELL_STRING_EXT` cells in compacted old-gen for copy-on-promotion into
@@ -961,6 +1085,7 @@ public final class HeapCage {
         for (_, box) in externalBuffers where !box.isShared {
             box.detach()
         }
+        abortIncrementalGC()
         externalBuffers.removeAll(keepingCapacity: true)
         hostArena.clear()
         rememberedSet.removeAll(keepingCapacity: true)
@@ -969,6 +1094,7 @@ public final class HeapCage {
 
         nurseryPtr = nurseryStart
         oldPtr = oldFromStart &+ UInt32(oldUsedBytes)
+        updateNextMarkTrigger(liveBytes: oldUsedBytes)
 
         if oldUsedBytes > 0 {
             let dst = base.advanced(by: Int(oldFromStart))
@@ -1165,6 +1291,7 @@ public final class HeapCage {
         for (_, box) in externalBuffers where !box.isShared {
             box.detach()
         }
+        abortIncrementalGC()
         externalBuffers.removeAll(keepingCapacity: true)
         hostArena.clear()
         rememberedSet.removeAll(keepingCapacity: true)
@@ -1178,6 +1305,7 @@ public final class HeapCage {
         oldToEnd = oldToStart &+ UInt32(commitSpace(start: snapshot.oldToStart, bytes: snapshotLimit))
         nurseryPtr = nurseryStart
         oldPtr = oldFromStart &+ UInt32(snapshot.oldUsedBytes)
+        updateNextMarkTrigger(liveBytes: snapshot.oldUsedBytes)
 
         if snapshot.oldUsedBytes > 0, let src = snapshot.oldGenBuffer {
             let dst = base.advanced(by: Int(oldFromStart))
@@ -1235,6 +1363,10 @@ public final class HeapCage {
     deinit {
         hostArena.clear()
         externalBuffers.removeAll()
+        markBitmap?.deallocate()
+        markStack?.deallocate()
+        freeListHeads.deallocate()
+        gcLabs.deallocate()
         if isMmapBacked {
             ch_vm_free(base, totalBytes)
         } else {
@@ -1310,10 +1442,11 @@ public final class HeapCage {
         }
     }
 
-    /// Record old-gen -> nursery reference for write barrier.
+    /// Record old-gen -> nursery reference (and old-gen -> old-gen while incremental marking is active).
     @inline(__always)
     public func writeBarrier(container off: UInt32, stored sv: SmallValue) {
-        guard !isInNursery(off), let target = sv.asPtr, isInNursery(target.raw) else { return }
+        guard !isInNursery(off), let target = sv.asPtr else { return }
+        if !isIncrementalMarking && !isInNursery(target.raw) { return }
         let hdrPtr = base.advanced(by: Int(off)).assumingMemoryBound(to: ChCellHeader.self)
         if (hdrPtr.pointee.flags & UInt8(CH_FLAG_OLD_GEN)) != 0 &&
            (hdrPtr.pointee.flags & UInt8(CH_FLAG_REMEMBERED)) == 0 {
@@ -1356,16 +1489,51 @@ public final class HeapCage {
         return try bumpOld(size: sz, roots: roots)
     }
 
-    /// Bump-allocates `sz` bytes in old gen. Runs a major GC when the soft limit is reached,
-    /// then moves the limit up when the reservation permits it.
+    /// Allocates `sz` bytes in old gen (reusing segregated free lists first, then bumping `oldPtr`).
+    /// Runs major GC when the soft limit is reached, then moves the limit up when the reservation permits it.
     private func bumpOld(size sz: UInt32, roots: GCRootVisitor?) throws -> HeapPtr32 {
+        // 1. Try segregated free list reuse first (avoids advancing the contiguous frontier).
+        if freeListMask != 0 && freeListBytes >= UInt64(sz) {
+            let off = ch_gc_free_list_alloc(
+                base.assumingMemoryBound(to: UInt8.self),
+                sz,
+                freeListHeads,
+                &freeListMask,
+                &freeListBytes
+            )
+            if off != 0 {
+                if isIncrementalMarking {
+                    markDirectOldAlloc(off, size: sz)
+                }
+                return HeapPtr32(unchecked: off)
+            }
+        }
+
+        // 2. If bumping oldPtr exceeds oldFromEnd, finish any pending sweep first; otherwise compact.
         // 64-bit arithmetic: `oldPtr + sz` can be above 4 GiB for a very large request.
         if UInt64(oldPtr) + UInt64(sz) > UInt64(oldFromEnd) {
-            if let roots {
-                try collectMajor(roots: roots)
+            if incrementalPhase == .sweeping {
+                stepIncrementalSweep(byteBudget: UInt32.max)
+                if freeListMask != 0 && freeListBytes >= UInt64(sz) {
+                    let off = ch_gc_free_list_alloc(
+                        base.assumingMemoryBound(to: UInt8.self),
+                        sz,
+                        freeListHeads,
+                        &freeListMask,
+                        &freeListBytes
+                    )
+                    if off != 0 {
+                        return HeapPtr32(unchecked: off)
+                    }
+                }
             }
             if UInt64(oldPtr) + UInt64(sz) > UInt64(oldFromEnd) {
-                _ = growOldLimit(toFit: Int(sz))
+                if let roots {
+                    try collectMajor(roots: roots)
+                }
+                if UInt64(oldPtr) + UInt64(sz) > UInt64(oldFromEnd) {
+                    _ = growOldLimit(toFit: Int(sz))
+                }
             }
         }
         guard UInt64(oldPtr) + UInt64(sz) <= UInt64(oldFromEnd) else {
@@ -1374,6 +1542,9 @@ public final class HeapCage {
         }
         let off = oldPtr
         oldPtr &+= sz
+        if isIncrementalMarking {
+            oldAllocDuringMark.append(off)
+        }
         return HeapPtr32(unchecked: off)
     }
 
@@ -1511,6 +1682,8 @@ public final class HeapCage {
     public static func cellByteSize(at ptr: UnsafeRawPointer) -> Int {
         let hdr = ptr.load(as: ChCellHeader.self)
         switch UInt32(hdr.kind) {
+        case CH_CELL_FREE:
+            return max(Int(hdr.extra), 8)
         case CH_CELL_BOXED_DOUBLE:
             return align8(MemoryLayout<ChBoxedDoubleCell>.stride)
         case CH_CELL_OBJECT:
@@ -1560,45 +1733,422 @@ public final class HeapCage {
         }
     }
 
-    // MARK: - Minor GC (Nursery -> Old From-Space)
+    // MARK: - Incremental Tri-Color Mark-Sweep Helpers
+
+    private func ensureMarkBitmap(bytes: Int) {
+        let wordsNeeded = ((bytes + 511) >> 9) + 1
+        if wordsNeeded > markBitmapWordCap {
+            markBitmap?.deallocate()
+            let newCap = max(wordsNeeded, max(markBitmapWordCap * 2, 1024))
+            let buf = UnsafeMutablePointer<UInt64>.allocate(capacity: newCap)
+            buf.initialize(repeating: 0, count: newCap)
+            markBitmap = buf
+            markBitmapWordCap = newCap
+        } else if let bm = markBitmap {
+            memset(bm, 0, wordsNeeded * MemoryLayout<UInt64>.stride)
+        }
+    }
+
+    private func ensureMarkStack(minCap: UInt32) {
+        if minCap > markStackCap {
+            let newCap = max(minCap, max(markStackCap &* 2, 4096))
+            let buf = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(newCap))
+            if let old = markStack {
+                if markStackCount > 0 {
+                    memcpy(buf, old, Int(markStackCount) * MemoryLayout<UInt32>.stride)
+                }
+                old.deallocate()
+            }
+            markStack = buf
+            markStackCap = newCap
+        }
+    }
+
+    private func resetFreeLists() {
+        memset(freeListHeads, 0, Int(CH_GC_NUM_FREE_CLASSES) * MemoryLayout<UInt32>.stride)
+        freeListMask = 0
+        freeListBytes = 0
+    }
+
+    private func abortIncrementalGC() {
+        if incrementalPhase == .marking {
+            onMajorGCDidScan?(false)
+        }
+        incrementalPhase = .idle
+        markStackCount = 0
+        markedBytes = 0
+        markBase = 0
+        markCeiling = 0
+        sweepCursor = 0
+        sweepEnd = 0
+        oldAllocDuringMark.removeAll(keepingCapacity: true)
+        resetFreeLists()
+    }
+
+    private func updateNextMarkTrigger(liveBytes: Int) {
+        let cap = oldCapacityBytes
+        let minGrowth = max(cap / 10, 32 * 1024)
+        let desired = max(cap / 2, liveBytes + minGrowth)
+        let maxSafe = max(cap / 2, cap - max(nurseryCapacityBytes * 3, cap * 3 / 8))
+        let floorTrigger = liveBytes + max(cap / 16, 16 * 1024)
+        nextMarkTriggerBytes = min(max(min(desired, maxSafe), floorTrigger), max(cap - 8192, cap / 2))
+    }
+
+    @inline(__always)
+    private func isAliveInOld(_ off: UInt32) -> Bool {
+        if off >= markCeiling { return off < oldPtr }
+        if off < markBase { return false }
+        guard let bm = markBitmap else { return false }
+        let gran = Int((off &- markBase) >> 3)
+        return ((bm[gran >> 6] >> (gran & 63)) & 1) != 0
+    }
+
+    private func markDirectOldAlloc(_ off: UInt32, size: UInt32) {
+        if off >= markBase && off < markCeiling, let bm = markBitmap {
+            let gran = Int((off &- markBase) >> 3)
+            let wordIdx = gran >> 6
+            let mask: UInt64 = 1 &<< (gran & 63)
+            if (bm[wordIdx] & mask) == 0 {
+                bm[wordIdx] |= mask
+                markedBytes &+= UInt64(size)
+            }
+        }
+        oldAllocDuringMark.append(off)
+    }
+
+    private func makeEmptyGcCtx() -> ChGcCtx {
+        var ctx = ChGcCtx()
+        ctx.base = base.assumingMemoryBound(to: UInt8.self)
+        ctx.nurseryStart = nurseryStart
+        ctx.nurseryEnd = nurseryEnd
+        return ctx
+    }
+
+    private func makeMarkCtx(skipPicInvalidate: Bool) -> ChGcCtx {
+        var ctx = makeEmptyGcCtx()
+        ctx.isMajor = 1
+        ctx.isMarkOnly = 1
+        ctx.skipPicInvalidate = skipPicInvalidate ? 1 : 0
+        ctx.isIncMarking = 1
+        ctx.markBase = markBase
+        ctx.markSpan = markCeiling &- markBase
+        ctx.markBitmap = markBitmap
+        ctx.markStack = markStack
+        ctx.markStackCount = markStackCount
+        ctx.markStackCap = markStackCap
+        ctx.markedBytes = markedBytes
+        ctx.dictShapeSeen = dictionaryShapeSeen
+        ctx.dictShapeSeenCtx = dictionaryShapeSeenContext
+        ctx.growMarkStack = HeapCage.growMarkStackCallback
+        ctx.growMarkStackCtx = Unmanaged.passUnretained(self).toOpaque()
+        return ctx
+    }
+
+    private func syncBackMarkCtx(_ ctx: ChGcCtx) {
+        markStackCount = ctx.markStackCount
+        markedBytes = ctx.markedBytes
+        if ctx.poisoned != 0 { isPoisoned = true }
+    }
+
+    private func computeMarkSliceBudget(promotedBytes: UInt64, frontierHeadroom: Int64) -> UInt32 {
+        if debugMarkSliceBudgetOverride > 0 {
+            if frontierHeadroom == 0 && freeListBytes < UInt64(nurseryCapacityBytes) {
+                return UInt32.max
+            }
+            return debugMarkSliceBudgetOverride
+        }
+        if frontierHeadroom == 0 && freeListBytes < UInt64(nurseryCapacityBytes) {
+            return UInt32.max
+        }
+        let markSpanBytes = Int(markCeiling &- markBase)
+        let remainingWork = max(256 * 1024, markSpanBytes - Int(min(markedBytes, UInt64(markSpanBytes))))
+        let totalHeadroom = Int(frontierHeadroom) + Int(freeListBytes * 3 / 4)
+        let promotedStep = max(Int(promotedBytes), 128 * 1024)
+        let estSlicesLeft = max(1, totalHeadroom / promotedStep)
+        // Smooth linear pacing with a 1.25x cushion so slices stay uniform instead of front-loading.
+        let raw = (remainingWork * 5) / (estSlicesLeft * 4)
+        return UInt32(min(max(raw, 256 * 1024), Int(UInt32.max)))
+    }
+
+    /// Starts an incremental old-gen marking cycle immediately after a minor GC (nursery &
+    /// `rememberedSet` are both empty). Runs Initial Mark root scanning inside the caller's pause.
+    private func startIncrementalMark(roots: GCRootVisitor) {
+        guard incrementalPhase == .idle else { return }
+        markBase = oldFromStart
+        markCeiling = oldPtr
+        guard markCeiling > markBase else { return }
+        ensureMarkBitmap(bytes: Int(markCeiling &- markBase))
+        ensureMarkStack(minCap: 4096)
+        markStackCount = 0
+        markedBytes = 0
+        oldAllocDuringMark.removeAll(keepingCapacity: true)
+        majorGCRequested = false
+        onMajorGCWillScan?()
+        incrementalPhase = .marking
+
+        var ctx = makeMarkCtx(skipPicInvalidate: true)
+        withUnsafeMutablePointer(to: &ctx) { ctxPtr in
+            roots.visitRootsFast(ctx: ctxPtr)
+        }
+        syncBackMarkCtx(ctx)
+    }
+
+    private func stepIncrementalMark(byteBudget: UInt32) {
+        guard incrementalPhase == .marking else { return }
+        var ctx = makeMarkCtx(skipPicInvalidate: true)
+        withUnsafeMutablePointer(to: &ctx) { ctxPtr in
+            if !oldAllocDuringMark.isEmpty {
+                let directAllocs = oldAllocDuringMark
+                oldAllocDuringMark.removeAll(keepingCapacity: true)
+                directAllocs.withUnsafeBufferPointer { buf in
+                    ch_gc_scan_cells_for_mark(ctxPtr, buf.baseAddress, UInt32(buf.count), 0)
+                }
+            }
+            _ = ch_gc_mark_slice(ctxPtr, byteBudget)
+        }
+        syncBackMarkCtx(ctx)
+    }
+
+    /// Completes incremental marking with a short Final Remark pause (nursery must be empty):
+    /// drains remaining roots/ephemerons, sweeps dead finalizers and weak refs, grows the old-gen
+    /// soft limit in place (zero copy) if live bytes exceed 50%, and transitions to incremental sweep.
+    private func finishIncrementalMarkRemark(roots: GCRootVisitor) throws {
+        guard incrementalPhase == .marking else { return }
+        majorGCs += 1
+        incrementalMajorGCs += 1
+        let pauseStart = onGCPause != nil ? ch_monotonic_ns() : 0
+        defer {
+            if let report = onGCPause { report(true, ch_monotonic_ns() &- pauseStart) }
+        }
+
+        var ctx = makeMarkCtx(skipPicInvalidate: false)
+        withUnsafeMutablePointer(to: &ctx) { ctxPtr in
+            if !rememberedSet.isEmpty {
+                let remembered = rememberedSet
+                rememberedSet.removeAll(keepingCapacity: true)
+                remembered.withUnsafeBufferPointer { buf in
+                    ch_gc_scan_cells_for_mark(ctxPtr, buf.baseAddress, UInt32(buf.count), 1)
+                }
+            }
+            if !oldAllocDuringMark.isEmpty {
+                let directAllocs = oldAllocDuringMark
+                oldAllocDuringMark.removeAll(keepingCapacity: true)
+                directAllocs.withUnsafeBufferPointer { buf in
+                    ch_gc_scan_cells_for_mark(ctxPtr, buf.baseAddress, UInt32(buf.count), 0)
+                }
+            }
+            roots.visitRootsFast(ctx: ctxPtr)
+            if ctxPtr.pointee.markStackCount > 0 {
+                _ = ch_gc_mark_slice(ctxPtr, UInt32.max)
+            }
+            if hasActiveEphemerons, let traceEphemerons = onVisitEphemerons {
+                let resolveMark: (UInt32) -> UInt32? = { [self] off in
+                    isAliveInOld(off) ? off : nil
+                }
+                let visitEphemeronVal: (inout JSValue) -> Void = { v in
+                    _ = ch_gc_evacuate_val(ctxPtr, v.raw)
+                }
+                while true {
+                    let prevMarked = ctxPtr.pointee.markedBytes
+                    let prevStack = ctxPtr.pointee.markStackCount
+                    let tracedAny = traceEphemerons(resolveMark, visitEphemeronVal)
+                    let newlyMarked = (ctxPtr.pointee.markedBytes != prevMarked || ctxPtr.pointee.markStackCount != prevStack)
+                    if ctxPtr.pointee.markStackCount > 0 {
+                        _ = ch_gc_mark_slice(ctxPtr, UInt32.max)
+                    }
+                    if !tracedAny || !newlyMarked { break }
+                }
+            }
+        }
+        syncBackMarkCtx(ctx)
+        onMajorGCDidScan?(ctx.poisoned == 0)
+
+        // Finalize dead old-gen cells before sweep overwrites them with CH_CELL_FREE.
+        if !oldFinalizers.isEmpty {
+            var surviving: [UInt32] = []
+            surviving.reserveCapacity(oldFinalizers.count)
+            for off in oldFinalizers {
+                if isAliveInOld(off) {
+                    surviving.append(off)
+                } else {
+                    let raw = base.advanced(by: Int(off))
+                    let hdr = raw.load(as: ChCellHeader.self)
+                    finalizeCell(at: raw, header: hdr)
+                }
+            }
+            oldFinalizers = surviving
+        }
+
+        // Prune dead weak references and collection backings before sweep reclaims memory.
+        if hasActiveWeakRefs, let updateWeak = onUpdateWeakRefs {
+            updateWeak { [self] off in
+                isAliveInOld(off) ? off : nil
+            }
+        }
+
+        // Compute live old-gen bytes and grow soft limit in place (zero copying) when live + reserve
+        // exceeds the current limit. Adding 2x nurseryCapacity above 2x live keeps a contiguous
+        // safety reserve at the bump frontier so free-list reuse avoids unnecessary compaction.
+        let liveBytes = Int(markedBytes) + Int(oldPtr &- markCeiling)
+        let previousLimit = Int(oldFromEnd &- oldFromStart)
+        let desiredLimit = max(initialOldBytes, liveBytes * 2 + nurseryCapacityBytes * 2)
+        if desiredLimit > previousLimit {
+            setOldLimit(desiredLimit, previous: previousLimit)
+        }
+        externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, externalBytes * 2))
+
+        // Transition to incremental sweep of [markBase ..< markCeiling).
+        // Skip sweep completely when there were no prior free blocks and > 90% of old gen survived
+        // (e.g. monotonic retention workloads where sweeping yields almost no reusable space).
+        let markSpan = Int(markCeiling &- markBase)
+        let deadBytes = markSpan - Int(min(markedBytes, UInt64(markSpan)))
+        let hadPriorFreeBlocks = (freeListMask != 0)
+        if !hadPriorFreeBlocks && deadBytes < max(64 * 1024, markSpan / 10) {
+            sweepCursor = markCeiling
+            sweepEnd = markCeiling
+            incrementalPhase = .idle
+        } else {
+            // Reset free lists first: every old free block < markCeiling has mark bit 0 and will
+            // be rediscovered and coalesced with newly dead cells during sweep.
+            resetFreeLists()
+            sweepCursor = markBase
+            sweepEnd = markCeiling
+            incrementalPhase = (sweepCursor < sweepEnd) ? .sweeping : .idle
+        }
+        updateNextMarkTrigger(liveBytes: liveBytes)
+
+        if isPoisoned {
+            throw HeapError.outOfMemory
+        }
+    }
+
+    private func stepIncrementalSweep(byteBudget: UInt32) {
+        guard incrementalPhase == .sweeping, let bm = markBitmap else { return }
+        sweepCursor = ch_gc_sweep_slice(
+            base.assumingMemoryBound(to: UInt8.self),
+            sweepCursor,
+            sweepEnd,
+            byteBudget,
+            bm,
+            markBase,
+            freeListHeads,
+            &freeListMask,
+            &freeListBytes,
+            &oldPtr
+        )
+        if sweepCursor >= sweepEnd {
+            incrementalPhase = .idle
+        }
+    }
+
+    // MARK: - Minor GC (Nursery -> Old From-Space LABs + Incremental Slices)
 
     public func collectMinor(roots: GCRootVisitor) throws {
-        // Ensure worst-case nursery evacuation fits in old gen; if not, run major GC.
-        // The bytes of the host arena are an estimate: the live arena strings become inline
-        // cells, and many views of one append buffer can need more (`ChGcCtx.growDst`).
-        let nurseryUsed = nurseryPtr - nurseryStart
-        let promoted = UInt64(oldPtr) + UInt64(nurseryUsed) + UInt64(hostArena.allocatedBytes) + 4096
-        if majorGCRequested || promoted > UInt64(oldFromEnd) {
-            try collectMajor(roots: roots)
-            return
+        // Ensure worst-case nursery evacuation fits in the contiguous old-gen frontier reserve.
+        // The bytes of the host arena are an estimate: live arena strings become inline cells,
+        // and many views of one append buffer can need more (`ChGcCtx.growDst`).
+        let nurseryUsed = nurseryPtr &- nurseryStart
+        let nurseryWorstCase = UInt64(nurseryUsed) + UInt64(hostArena.allocatedBytes) + 4096
+
+        if !incrementalGCEnabled {
+            if majorGCRequested || UInt64(oldPtr) + nurseryWorstCase > UInt64(oldFromEnd) {
+                try collectMajor(roots: roots)
+                return
+            }
+        } else if UInt64(oldPtr) + nurseryWorstCase > UInt64(oldFromEnd) {
+            // Try finishing any pending sweep first (dead tail can shrink oldPtr directly).
+            if incrementalPhase == .sweeping {
+                stepIncrementalSweep(byteBudget: UInt32.max)
+            }
+            if UInt64(oldPtr) + nurseryWorstCase > UInt64(oldFromEnd) {
+                // Fragmentation or hard limit reached: fall back to semi-space compaction.
+                try collectMajor(roots: roots)
+                return
+            }
         }
 
         minorGCs += 1
         let pauseStart = onGCPause != nil ? ch_monotonic_ns() : 0
-        defer {
-            if let report = onGCPause { report(false, ch_monotonic_ns() &- pauseStart) }
+        var minorPauseReported = false
+        func finishMinorPauseTimer() {
+            if !minorPauseReported {
+                minorPauseReported = true
+                if let report = onGCPause { report(false, ch_monotonic_ns() &- pauseStart) }
+            }
         }
-        var scanPtr = oldPtr
-        var ctx = ChGcCtx(
-            base: base.assumingMemoryBound(to: UInt8.self),
-            nurseryStart: nurseryStart,
-            nurseryEnd: nurseryEnd,
-            dstStart: oldFromStart,
-            dstPtr: oldPtr,
-            dstEnd: oldFromEnd,
-            isMajor: 0,
-            poisoned: 0,
-            dictShapeSeen: nil,
-            dictShapeSeenCtx: nil,
-            growDst: HeapCage.growGCDestination,
-            growDstCtx: Unmanaged.passUnretained(self).toOpaque()
-        )
+        defer { finishMinorPauseTimer() }
+
+        // 0. If incremental sweeping is active, on-demand lazy sweep inside `ch_gc_refill_lab`
+        //    will sweep only what minor-GC promotions actually need so `oldPtr` does not creep
+        //    upward while swept dead blocks remain in `[sweepCursor ..< sweepEnd)`.
+
+        let incMarking = isIncrementalMarking
+        let incSweeping = (incrementalPhase == .sweeping)
+        let reuseFreeLists = incrementalGCEnabled && (freeListMask != 0 || incSweeping)
+        var ctx = makeEmptyGcCtx()
+        ctx.dstStart = oldFromStart
+        ctx.isMajor = 0
+        ctx.poisoned = 0
+        ctx.dictShapeSeen = incMarking ? dictionaryShapeSeen : nil
+        ctx.dictShapeSeenCtx = incMarking ? dictionaryShapeSeenContext : nil
+        ctx.growDst = HeapCage.growGCDestination
+        ctx.growDstCtx = Unmanaged.passUnretained(self).toOpaque()
+        ctx.frontierStart = oldFromStart
+        ctx.frontierPtr = oldPtr
+        ctx.frontierEnd = oldFromEnd
+        ctx.useFreeLists = reuseFreeLists ? 1 : 0
+        ctx.labs = gcLabs
+        ctx.labCap = gcLabsCap
+        ctx.growLabs = HeapCage.growLabsCallback
+        ctx.growLabsCtx = Unmanaged.passUnretained(self).toOpaque()
+        ctx.freeListHeads = freeListHeads
+        ctx.freeListMask = freeListMask
+        ctx.freeListBytes = freeListBytes
+        if incSweeping {
+            ctx.markBase = markBase
+            ctx.markBitmap = markBitmap
+            ctx.sweepCursor = sweepCursor
+            ctx.sweepEnd = sweepEnd
+        }
+
+        if reuseFreeLists {
+            // Start with an empty initial LAB so the first promoted cell pops from freeListHeads.
+            ctx.curLabStart = oldPtr
+            ctx.dstPtr = oldPtr
+            ctx.dstEnd = oldPtr
+            ctx.curLabIsFrontier = 1
+            ctx.labCount = 0
+            ctx.scanLabIdx = 0
+            ctx.scanPtr = 0
+        } else {
+            ctx.curLabStart = oldPtr
+            ctx.dstPtr = oldPtr
+            ctx.dstEnd = oldFromEnd
+            ctx.curLabIsFrontier = 1
+            gcLabs[0] = ChGcLab(start: oldPtr, end: oldPtr)
+            ctx.labCount = 1
+            ctx.scanLabIdx = 0
+            ctx.scanPtr = oldPtr
+        }
+
+        if incMarking {
+            ctx.isIncMarking = 1
+            ctx.markBase = markBase
+            ctx.markSpan = markCeiling &- markBase
+            ctx.markBitmap = markBitmap
+            ctx.markStack = markStack
+            ctx.markStackCount = markStackCount
+            ctx.markStackCap = markStackCap
+            ctx.markedBytes = markedBytes
+            ctx.growMarkStack = HeapCage.growMarkStackCallback
+            ctx.growMarkStackCtx = Unmanaged.passUnretained(self).toOpaque()
+        }
 
         withUnsafeMutablePointer(to: &ctx) { ctxPtr in
             // 1. Trace external roots (minor GC skips permanently-old-gen roots)
             roots.visitRootsFast(ctx: ctxPtr)
 
-            // 2. Trace remembered old-gen cells in C
+            // 2. Trace remembered old-gen cells in C (evacuates nursery refs and shades old->old during marking)
             if !rememberedSet.isEmpty {
                 let remembered = rememberedSet
                 rememberedSet.removeAll(keepingCapacity: true)
@@ -1607,8 +2157,17 @@ public final class HeapCage {
                 }
             }
 
-            // 3. Cheney BFS scan of newly promoted objects in C
-            scanPtr = ch_gc_cheney_scan(ctxPtr, scanPtr)
+            // 2b. Scan direct old-gen allocations made during incremental marking
+            if incMarking && !oldAllocDuringMark.isEmpty {
+                let directAllocs = oldAllocDuringMark
+                oldAllocDuringMark.removeAll(keepingCapacity: true)
+                directAllocs.withUnsafeBufferPointer { buf in
+                    ch_gc_scan_cells_for_mark(ctxPtr, buf.baseAddress, UInt32(buf.count), 0)
+                }
+            }
+
+            // 3. Cheney BFS scan of newly promoted objects across all active LABs
+            ch_gc_cheney_scan_labs(ctxPtr)
 
             // 3b. Ephemeron fixpoint pass (WeakMap values whose keys survived)
             if hasActiveEphemerons, let traceEphemerons = onVisitEphemerons {
@@ -1621,15 +2180,29 @@ public final class HeapCage {
                     v = JSValue(raw: ch_gc_evacuate_val(ctxPtr, v.raw))
                 }
                 while true {
-                    let prevOld = ctxPtr.pointee.dstPtr
+                    let prevPromoted = ctxPtr.pointee.promotedBytes
                     let tracedAny = traceEphemerons(resolveMinor, visitEphemeronVal)
-                    scanPtr = ch_gc_cheney_scan(ctxPtr, scanPtr)
-                    if !tracedAny || ctxPtr.pointee.dstPtr == prevOld { break }
+                    ch_gc_cheney_scan_labs(ctxPtr)
+                    if !tracedAny || ctxPtr.pointee.promotedBytes == prevPromoted { break }
                 }
             }
+
+            // Close final active LAB and return any unused free-list tail
+            ch_gc_finish_minor_labs(ctxPtr)
         }
 
-        oldPtr = ctx.dstPtr
+        oldPtr = ctx.frontierPtr
+        freeListMask = ctx.freeListMask
+        freeListBytes = ctx.freeListBytes
+        if incSweeping {
+            sweepCursor = ctx.sweepCursor
+            if sweepCursor >= sweepEnd {
+                incrementalPhase = .idle
+            }
+        }
+        if incMarking {
+            syncBackMarkCtx(ctx)
+        }
         if ctx.poisoned != 0 { isPoisoned = true }
 
         // 4. Sweep nursery finalizers (promote surviving ones, finalize dead ones)
@@ -1662,12 +2235,61 @@ public final class HeapCage {
         if isPoisoned {
             throw HeapError.outOfMemory
         }
+
+        // 6. Piggyback incremental old-gen marking step now that nursery and rememberedSet are empty.
+        if incrementalGCEnabled {
+            let reserve = UInt64(nurseryCapacityBytes) + 65_536
+            let frontierHeadroom = oldFromEnd > oldPtr
+                ? max(Int64(0), Int64(UInt64(oldFromEnd &- oldPtr)) - Int64(reserve))
+                : 0
+            if incrementalPhase == .sweeping {
+                if majorGCRequested || (frontierHeadroom == 0 && freeListBytes < UInt64(nurseryCapacityBytes)) {
+                    stepIncrementalSweep(byteBudget: UInt32.max)
+                } else {
+                    // Sweep aggressively enough (4-6 MiB, ~150-250 us) that sweeping finishes in
+                    // a few minor GCs well before the next mark cycle trigger is reached.
+                    let remaining = sweepEnd &- sweepCursor
+                    let bgSweepBudget = min(max(4 * 1024 * 1024, remaining / 3), 8 * 1024 * 1024)
+                    stepIncrementalSweep(byteBudget: bgSweepBudget)
+                }
+            }
+            if incrementalPhase == .idle {
+                let shouldStart = majorGCRequested
+                    || oldUsedBytes >= nextMarkTriggerBytes
+                if shouldStart && oldPtr > oldFromStart {
+                    startIncrementalMark(roots: roots)
+                    let budget = computeMarkSliceBudget(
+                        promotedBytes: ctx.promotedBytes,
+                        frontierHeadroom: frontierHeadroom
+                    )
+                    stepIncrementalMark(byteBudget: budget)
+                }
+            } else if incrementalPhase == .marking {
+                let budget = computeMarkSliceBudget(
+                    promotedBytes: ctx.promotedBytes,
+                    frontierHeadroom: frontierHeadroom
+                )
+                stepIncrementalMark(byteBudget: budget)
+            }
+
+            if incrementalPhase == .marking && markStackCount == 0 {
+                // Close minor pause timer before Final Remark starts its own major pause timer.
+                finishMinorPauseTimer()
+                try finishIncrementalMarkRemark(roots: roots)
+            }
+        }
     }
 
-    // MARK: - Major GC (Nursery + Old From-Space -> Old To-Space)
+    // MARK: - Compacting Major GC (Nursery + Old From-Space -> Old To-Space)
 
+    /// Performs a full stop-the-world semi-space copying major GC that compacts all live objects
+    /// contiguously into `[oldFromStart ..< oldPtr)` with zero `CH_CELL_FREE` gaps.
+    /// Used by explicit `collectMajorGC()`, `VMCheckpoint`, `.chsnap` snapshots, external-memory
+    /// reclamation, and fragmentation fallback.
     public func collectMajor(roots: GCRootVisitor) throws {
+        abortIncrementalGC()
         majorGCs += 1
+        compactingMajorGCs += 1
         majorGCRequested = false
         onMajorGCWillScan?()
         let pauseStart = onGCPause != nil ? ch_monotonic_ns() : 0
@@ -1682,20 +2304,16 @@ public final class HeapCage {
         let toBytes = commitSpace(start: oldToStart, bytes: max(previousLimit, worstCase))
         oldToEnd = oldToStart &+ UInt32(toBytes)
         var scanPtr = oldToStart
-        var ctx = ChGcCtx(
-            base: base.assumingMemoryBound(to: UInt8.self),
-            nurseryStart: nurseryStart,
-            nurseryEnd: nurseryEnd,
-            dstStart: oldToStart,
-            dstPtr: oldToStart,
-            dstEnd: oldToEnd,
-            isMajor: 1,
-            poisoned: 0,
-            dictShapeSeen: dictionaryShapeSeen,
-            dictShapeSeenCtx: dictionaryShapeSeenContext,
-            growDst: HeapCage.growGCDestination,
-            growDstCtx: Unmanaged.passUnretained(self).toOpaque()
-        )
+        var ctx = makeEmptyGcCtx()
+        ctx.dstStart = oldToStart
+        ctx.dstPtr = oldToStart
+        ctx.dstEnd = oldToEnd
+        ctx.isMajor = 1
+        ctx.poisoned = 0
+        ctx.dictShapeSeen = dictionaryShapeSeen
+        ctx.dictShapeSeenCtx = dictionaryShapeSeenContext
+        ctx.growDst = HeapCage.growGCDestination
+        ctx.growDstCtx = Unmanaged.passUnretained(self).toOpaque()
 
         withUnsafeMutablePointer(to: &ctx) { ctxPtr in
             roots.visitRootsFast(ctx: ctxPtr)
@@ -1769,6 +2387,7 @@ public final class HeapCage {
         let live = Int(oldPtr &- oldFromStart)
         setOldLimit(max(initialOldBytes, live * 2), previous: previousLimit)
         externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, externalBytes * 2))
+        updateNextMarkTrigger(liveBytes: live)
 
         if isPoisoned {
             throw HeapError.outOfMemory

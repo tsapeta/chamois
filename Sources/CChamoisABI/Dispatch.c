@@ -4528,7 +4528,7 @@ static inline __attribute__((always_inline)) int ch_interp_set_prop_fast(ChVmSta
         memcpy(cage + dOff, &dh, sizeof(dh));
         memcpy(cage + dOff + 8u, &d, 8u);
         sv = dOff | CH_STAG_BOXED_DOUBLE;
-    } else if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
+    } else if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) {
         return 0;
     }
     memcpy(cage + slotByteOff, &sv, 4);
@@ -4710,7 +4710,7 @@ static inline __attribute__((always_inline)) int ch_get_elem_sv_array_fast(const
 /* Interpreter-only indexed write for plain Arrays (PACKED_DOUBLE and no-alloc PACKED_SV without
  * write barriers or double-promotion). Uses ARM64 vcvtd_u64_f64 for index validation and falls
  * back to ch_set_elem_fast for TypedArrays, non-SMI double boxing/promotion, holes, or ByVal keys. */
-static inline __attribute__((always_inline)) int ch_interp_set_elem_array_fast(uint8_t *cage, uint32_t nurseryEnd, uint64_t objVal, uint64_t keyVal, uint64_t val) {
+static inline __attribute__((always_inline)) int ch_interp_set_elem_array_fast(uint8_t *cage, uint32_t barrierLimit, uint64_t objVal, uint64_t keyVal, uint64_t val) {
     if (__builtin_expect(!ch_is_number(keyVal), 0)) return 0;
     uint32_t idx;
     if (__builtin_expect(!ch_interp_array_index(ch_u64_to_f64(keyVal), &idx), 0)) return 0;
@@ -4744,7 +4744,7 @@ static inline __attribute__((always_inline)) int ch_interp_set_elem_array_fast(u
     if (__builtin_expect(curSv == CH_SV_EMPTY, 0)) return 0;
     uint32_t sv;
     if (__builtin_expect(!ch_interp_pack_sv_noalloc(val, &sv), 0)) return 0;
-    if (__builtin_expect((sc.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(nurseryEnd, sv), 0)) return 0;
+    if (__builtin_expect((sc.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(barrierLimit, sv), 0)) return 0;
     memcpy(cage + stOff + sizeof(ChSmallValueArrayCell) + (size_t)idx * 4u, &sv, 4);
     return 1;
 }
@@ -5596,7 +5596,7 @@ static inline uint32_t ch_array_run_next_kind(const uint32_t *ip, uint32_t arrRe
     return 6u;
 }
 
-static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uint32_t nurseryEnd, uint64_t *regs, const uint32_t *ip,
+static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uint32_t barrierLimit, uint64_t *regs, const uint32_t *ip,
                                                              uint32_t w, const ChFuncMeta *fm) {
     const uint32_t *const ip0 = ip;
     uint32_t kind = OP_OF(w) - CH_XOP_KI_ARRAY_PUSH; /* 5 or more for ARRAY_PUSH */
@@ -5647,7 +5647,7 @@ static __attribute__((noinline)) uint32_t ch_interp_array_run(uint8_t *cage, uin
                     v = regs[B_OF(w)];
                 }
                 if (__builtin_expect(!ch_interp_pack_sv_noalloc(v, &sv), 0)) break;
-                if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_nursery_ptr(nurseryEnd, sv), 0)) break;
+                if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_barrier_ptr(barrierLimit, sv), 0)) break;
             }
             memcpy(elems + (size_t)len * 4u, &sv, 4);
             len++;
@@ -7001,7 +7001,7 @@ L_get_elem: {
 }
 
 L_set_elem: {
-    if (__builtin_expect(ch_interp_set_elem_array_fast(cage, vm->nurseryEnd, regs[A_OF(w)], regs[B_OF(w)], regs[C_OF(w)]), 1)) {
+    if (__builtin_expect(ch_interp_set_elem_array_fast(cage, vm->barrierLimit, regs[A_OF(w)], regs[B_OF(w)], regs[C_OF(w)]), 1)) {
         DISPATCH();
     }
     CH_SLOW_PATH_BARRIER();
@@ -7086,7 +7086,7 @@ L_x_mv_array_push:
 L_x_imm_array_push:
 L_x_str_array_push: {
     {
-        const uint32_t r = ch_interp_array_run(cage, vm->nurseryEnd, regs, ip, w, fm);
+        const uint32_t r = ch_interp_array_run(cage, vm->barrierLimit, regs, ip, w, fm);
         ip += r >> 1;
         if (__builtin_expect((r & 1u) != 0, 1)) {
             DISPATCH();
@@ -8571,7 +8571,7 @@ L_x_str_set_prop: {
                 if (__builtin_expect(v == 0u, 0)) break;
                 sv = ((uint32_t)v) | CH_STAG_STRING;
             }
-            if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) break;
+            if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) break;
             regs[A_OF(w)] = v;
             memcpy(slots + (size_t)slot * 4u, &sv, 4);
             shape = newShape;

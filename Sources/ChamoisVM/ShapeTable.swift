@@ -814,6 +814,9 @@ public final class ShapeTable {
     /// Dictionary shapes that a sweep keeps: the shapes of objects that JSON.parse has not
     /// completed yet. The parser keeps their ids in C locals.
     private var pinnedDictionaries: [DictionaryShape] = []
+    /// True while a major or incremental GC sweep of dictionary shapes is in progress.
+    /// Any dictionary shape created or mutated during the sweep is marked live immediately.
+    private var dictionarySweepActive = false
     /// Called when the table has many more dictionary shapes than after the last sweep. The
     /// receiver starts a major GC soon: only a sweep releases the shapes of dead objects.
     public var onDictionarySweepWanted: (() -> Void)?
@@ -896,6 +899,7 @@ public final class ShapeTable {
         d.prevId = shapeId
         d.id = 0
         assignDictionaryId(d)
+        if dictionarySweepActive { d.marked = true }
         lastTouchedDictionary = d
         return d.id
     }
@@ -903,6 +907,7 @@ public final class ShapeTable {
     private func registerDictionary(_ d: DictionaryShape) -> UInt32 {
         d.prevId = 0
         assignDictionaryId(d)
+        if dictionarySweepActive { d.marked = true }
         lastTouchedDictionary = d
         dictionaryCount += 1
         if !dictionarySweepWanted && dictionaryCount > max(dictionarySweepMinimum, 2 * dictionaryCountAfterSweep) {
@@ -977,7 +982,14 @@ public final class ShapeTable {
     /// Starts a sweep of the dictionary shapes: after it, `markDictionaryLive` marks the shape
     /// of each object that is alive, and `sweepUnmarkedDictionaries` releases the others.
     public func beginDictionarySweep() {
+        dictionarySweepActive = true
         forEachDictionary { $0.marked = false }
+    }
+
+    /// Cancels an active dictionary sweep without releasing any shapes (used if an incremental
+    /// cycle is aborted before completion).
+    public func cancelDictionarySweep() {
+        dictionarySweepActive = false
     }
 
     @inline(__always)
@@ -1018,6 +1030,7 @@ public final class ShapeTable {
             d.id = 0
             d.prevId = 0
         }
+        dictionarySweepActive = false
         dictionaryCount -= dead.count
         dictionaryCountAfterSweep = dictionaryCount
         dictionarySweepWanted = false

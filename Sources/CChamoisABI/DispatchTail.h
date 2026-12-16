@@ -1222,7 +1222,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_elem_slow(CH_TC_PARAMS) {
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_set_elem(CH_TC_PARAMS) {
-    if (__builtin_expect(ch_interp_set_elem_array_fast(cage, vm->nurseryEnd, regs[A_OF(w)], regs[B_OF(w)], regs[C_OF(w)]), 1)) {
+    if (__builtin_expect(ch_interp_set_elem_array_fast(cage, vm->barrierLimit, regs[A_OF(w)], regs[B_OF(w)], regs[C_OF(w)]), 1)) {
         CH_TC_DISPATCH();
     }
     CH_TC_TAIL(ch_tc_set_elem_slow);
@@ -1300,7 +1300,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_array_push_slow(CH_TC_PARAMS) 
 }
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_array_push(CH_TC_PARAMS) {
-    const uint32_t r = ch_interp_array_run(cage, vm->nurseryEnd, regs, ip, w, fm);
+    const uint32_t r = ch_interp_array_run(cage, vm->barrierLimit, regs, ip, w, fm);
     ip += r >> 1;
     if (__builtin_expect((r & 1u) != 0, 1)) {
         CH_TC_DISPATCH();
@@ -1387,7 +1387,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_set_cl_upval(CH_TC_PARAMS) {
     uint32_t sv;
     if (__builtin_expect(ch_try_pack_sv_fast(vm, regs[C_OF(w)], &sv), 1)) {
         uint8_t flags = cage[off + 1];
-        if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
+        if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) {
             CH_TC_TAIL(ch_tc_set_cl_upval_slow);
         }
         memcpy(cage + off + sizeof(ChClosureCell) + (size_t)B_OF(w) * 4u, &sv, 4);
@@ -1468,7 +1468,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_store_cell(CH_TC_PARAMS) {
     uint32_t sv;
     if (__builtin_expect(ch_try_pack_sv_fast(vm, regs[B_OF(w)], &sv), 1)) {
         uint8_t flags = cage[off + 1];
-        if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
+        if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) {
             CH_TC_TAIL(ch_tc_store_cell_slow);
         }
         memcpy(cage + off + offsetof(ChUpvalCell, slot), &sv, 4);
@@ -1548,7 +1548,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_set_global(CH_TC_PARAMS) {
             memcpy(&hdr, cage + gOff, sizeof(hdr));
             uint32_t sv;
             if (__builtin_expect(e0->shapeId == hdr.extra && !(hdr.flags & CH_FLAG_FROZEN) && ch_interp_pack_sv_noalloc(regs[A_OF(w)], &sv), 1)) {
-                if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
+                if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) {
                     CH_TC_TAIL(ch_tc_set_global_slow);
                 }
                 memcpy(cage + gOff + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, &sv, 4);
@@ -2548,7 +2548,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_upval_store_cell(CH_TC_PARAM
     uint32_t nsv;
     if (__builtin_expect((C_OF(w2) == 0 || prevSv != CH_SV_EMPTY) && ch_interp_pack_sv_noalloc(regs[B_OF(w2)], &nsv), 1)) {
         uint8_t flags = cage[cellOff + 1];
-        if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, nsv), 0)) {
+        if (__builtin_expect((flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, nsv), 0)) {
             CH_TC_DISPATCH();
         }
         memcpy(cage + cellOff + offsetof(ChUpvalCell, slot), &nsv, 4);
@@ -2927,7 +2927,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_set_prop_run(CH_TC_PARAMS) {
             if (__builtin_expect(v == 0u, 0)) break;
             sv = ((uint32_t)v) | CH_STAG_STRING;
         }
-        if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) break;
+        if (__builtin_expect(ptrNeedsBarrier && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) break;
     L_store_sv_ready:
         regs[A_OF(w)] = v;
         memcpy(slots + (size_t)slot * 4u, &sv, 4);

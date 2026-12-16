@@ -9,13 +9,25 @@
 
 ## Moving GC Model
 
-Chamois uses a stop-the-world generational copying garbage collector (`Sources/CChamoisABI/GC.c` + `Sources/ChamoisCore/HeapCage.swift`):
-- Fresh objects bump-allocate in a contiguous nursery (`nurseryPtr` -> `nurseryLimit`).
-- Minor GC (`ch_gc_scavenge_minor`) evacuates live nursery cells into old gen and updates all roots and remembered old-to-nursery edges.
-- Major GC (`ch_gc_scavenge_major`) evacuates all live nursery and old from-space cells into old to-space, then flips semi-spaces.
-- Both old-gen semi-space bases (`oldFromStart` and `oldToStart`) are OS page-aligned so `VMCheckpoint` (`checkpoint()` / `rollback(to:)` / `fork()`) and `.chsnap` v1 disk snapshots (`LLP 0006`) can remap or overlay compacted old-gen pages via OS Copy-on-Write with zero pointer swizzling.
+Chamois uses a generational garbage collector (`Sources/CChamoisABI/GC.c` + `Sources/ChamoisCore/HeapCage.swift`) combining a bump-allocated copying nursery with an incremental tri-color mark-sweep old generation and a semi-space compacting fallback:
+- Fresh objects bump-allocate in a contiguous nursery (`nurseryPtr` -> `nurseryEnd`).
+- Minor GC evacuates live nursery cells into old-gen LABs (reusing segregated `CH_CELL_FREE` free lists before advancing the contiguous bump frontier `oldPtr`), updates all roots and remembered edges, and piggybacks budgeted incremental mark or sweep slices.
+- Automatic old-gen collection runs incrementally (Initial Mark, budgeted mark slices, short Final Remark with ephemerons/weak refs/finalizers/dictionary shapes, zero-copy soft-limit growth when live bytes exceed 50%, and lazy + paced coalescing sweep).
+- Explicit `collectMajor`, `VMCheckpoint` (`checkpoint()` / `rollback(to:)` / `fork()`), `.chsnap` v1 disk snapshots (`LLP 0006`), external-memory reclamation, and fragmentation fallback abort any active incremental cycle and run stop-the-world semi-space copying (`oldFrom` -> `oldTo`) so `[oldFromStart ..< oldPtr)` is compacted with zero `CH_CELL_FREE` gaps and page-aligned bases for OS Copy-on-Write remapping.
 
-**Core invariant:** Any allocation (`heap.alloc`, `allocString`, `allocObjectCell`, `packSmallValue`, or any C slow-path callback) can trigger minor or major GC and relocate every cell in the nursery or old from-space. Never hold a raw `HeapPtr32` or raw pointer into the cage across an allocation without re-deriving it from a rooted `JSValue`.
+**Core invariant:** Any allocation (`heap.alloc`, `allocString`, `allocObjectCell`, `packSmallValue`, or any C slow-path callback) can trigger minor or major GC and relocate every cell in the nursery (and, on compacting major GC, old from-space). Never hold a raw `HeapPtr32` or raw pointer into the cage across an allocation without re-deriving it from a rooted `JSValue`.
+
+## Incremental Mark-Sweep Old Generation
+
+Automatic old-gen collection (`HeapCage.incrementalGCEnabled == true`, the default) avoids multi-millisecond stop-the-world copying pauses on 120 Hz UI workloads:
+
+- **Three-phase state machine:** `HeapCage.incrementalPhase` transitions `.idle -> .marking -> .sweeping -> .idle`. Initial Mark and Final Remark always run right after a minor GC (or after draining `rememberedSet` and `oldAllocDuringMark`) when the nursery is empty.
+- **Zero-overhead write barrier switch (`vm->barrierLimit`):** `ChVmState.barrierLimit` equals `nurseryEnd` during `.idle` and `.sweeping` (so C, AOT, JIT, and JSI barriers only fire on old-to-nursery writes) and switches to `0xFFFFFFF8u` during `.marking` (`HeapCage.cBarrierLimitPtr` updates `vm->barrierLimit` immediately on phase transitions). While `.marking`, any old-to-old heap pointer write sets `CH_FLAG_REMEMBERED` and appends the container to `rememberedSet`, which minor GC and Final Remark scan to shade `< markCeiling` targets gray. Direct old-gen allocations (`bumpOld`) append to `oldAllocDuringMark` so bulk `memcpy` initializers (growing array/overflow storage) cannot hide white pointers.
+- **Allocate-black and `markBitmap`:** `markCeiling = oldPtr` at Initial Mark. Cells allocated at `>= markCeiling` during marking are implicitly live (allocate-black). `markBitmap` stores 1 bit per 8-byte granule for `[markBase ..< markCeiling)`. Nursery cells promoted into `< markCeiling` free-list LABs during `.marking` immediately set their mark bit and have their children shaded gray by `ch_gc_cheney_scan_labs`.
+- **Mark slices without push-time DRAM loads:** `ch_gc_mark_gray` sets the bitmap bit and pushes to `markStack` without dereferencing the target cell (`CH_STAG_BOXED_DOUBLE` marks black directly in 16 bytes without pushing). `ch_gc_mark_slice` prefetches `markStack[cnt - 4]` and `markStack[cnt - 8]`, reads each cell once, and paces work against `markedBytes` so slices stay uniform.
+- **Final Remark and zero-copy growth:** Once `markStack` drains, Final Remark re-scans roots (invalidating PICs once so freed prototype addresses cannot alias cached `CH_PIC_PROTO_*` entries), runs the ephemeron fixpoint loop, sweeps `oldFinalizers`, prunes weak references (`onUpdateWeakRefs`), and sweeps unmarked dictionary shapes. If `liveBytes * 2 + nurseryCapacity * 2` exceeds the current soft limit and `oldReservedBytes` permits, `setOldLimit` commits additional pages in place with zero copying.
+- **Segregated free lists (`CH_CELL_FREE`) and lazy sweep:** Free spans carry `ChCellHeader(kind: CH_CELL_FREE, flags: CH_FLAG_OLD_GEN, aux: 0, extra: spanBytes)` (a multiple of 8, `>= 8`); spans `>= 16` link via `uint32_t nextFree` at byte offset 8 into 32 size classes (exact 8-byte classes 16..128 B, log-spaced above). During `.sweeping`, `ch_gc_refill_lab` lazily sweeps on demand before bumping `oldPtr`, and prefers medium LABs (1 KiB ..< 64 KiB) for small cells so `>= 64 KiB` spans stay intact for large array storage. Sweeps are skipped when there are no prior free blocks and `< 10%` of `[markBase ..< markCeiling)` died.
+- **Compacting fallback:** If `oldPtr` approaches `oldFromEnd` with less than `nurseryUsed + hostArena + 4096` contiguous reserve even after finishing sweep, `collectMinor` falls back to `collectMajor` (semi-space compaction) so fragmentation never poisons the heap.
 
 ## Old-Generation Growth
 
@@ -85,15 +97,16 @@ The buffers have the lifetime of the host arena: each minor and major GC copies 
 
 ## Write Barriers and Array Expandos
 
-- Whenever storing a heap-pointer `SmallValue` into an object slot, overflow array, or `SmallValueArrayCell` that may live in old gen, call `ch_check_write_barrier(vm, containerOff, sv)` so minor GC discovers the old-to-nursery edge.
+- Whenever storing a heap-pointer `SmallValue` into an object slot, overflow array, or `SmallValueArrayCell` that may live in old gen, call `ch_check_write_barrier(vm, containerOff, sv)` (in C/AOT/JIT, comparing against `vm->barrierLimit`) or `heap.writeBarrier(container:stored:)` (in Swift). When idle, this records old-to-nursery edges for minor GC; while incremental marking is active (`vm->barrierLimit == 0xFFFFFFF8u`), it also records old-to-old edges so minor GC and Final Remark shade white targets gray.
 - `CH_CELL_ARRAY` cells (`ChSmallValueArrayCell` and `ChDoubleArrayCell`) store an optional inline expando `ChObjectCell` offset in their `pad` field (byte offset 12), traced directly by `GC.c`. Always initialize `pad = 0` on fresh array cells and fire `ch_check_write_barrier` when attaching a nursery expando to an old-gen array.
 
 ## Dictionary Shape Sweep
 
-Dictionary shapes (`LLP 0003#dictionary-shapes`) are Swift objects outside the cage, one for each object that has one. A major GC is the only collection that finds the dead ones:
+Dictionary shapes (`LLP 0003#dictionary-shapes`) are Swift objects outside the cage, one for each object that has one. Both incremental mark-sweep cycles and compacting major GCs reclaim dead dictionary shapes:
 
-- `HeapCage.collectMajor` calls `onMajorGCWillScan`, gives `GC.c` the `dictShapeSeen` callback in `ChGcCtx`, and calls `onMajorGCDidScan` after the scan. `GC.c` calls the callback for each live `CH_CELL_OBJECT` whose `header.extra` is a dictionary id. A minor GC passes no callback.
-- `HeapCage.majorGCRequested` makes the next minor GC run as a major GC. The shape table sets it when the number of dictionary shapes is large.
+- At Initial Mark (or the start of compacting `collectMajor`), `HeapCage` calls `onMajorGCWillScan` (`ShapeTable.beginDictionarySweep`), passes `dictShapeSeen` in `ChGcCtx` (including during minor GCs while incremental marking is active), and calls `onMajorGCDidScan` at Final Remark (or compaction end). If an incremental cycle is aborted early, `onMajorGCDidScan(false)` calls `ShapeTable.cancelDictionarySweep()` without releasing shapes.
+- While `ShapeTable.dictionarySweepActive` is true, any dictionary shape newly created (`registerDictionary`) or mutated (`renewDictionaryId`) is immediately marked live so objects promoted or modified mid-marking never lose their dictionary shape.
+- `HeapCage.majorGCRequested` triggers an incremental mark-sweep cycle on the next minor GC (or a compacting major GC if incremental GC is disabled). The shape table sets it when the number of dictionary shapes is large.
 
 ## Host Finalization and Verification
 

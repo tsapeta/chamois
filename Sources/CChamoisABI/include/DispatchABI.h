@@ -1445,7 +1445,10 @@ struct ChVmState {
     uint32_t hasFuelLimit;
     uint32_t debugFlags;
     uint32_t numFuncs;
-    uint32_t padHot0;
+    /* Upper bound for write-barrier target offsets: equals nurseryEnd when idle, and 0xFFFFFFF8u
+     * while incremental old-gen marking is active so every old->old store also triggers the barrier
+     * with zero extra steady-state instructions. */
+    uint32_t barrierLimit;
     ChFuncMeta *funcs;
     ChCallFrame *frames;
     ChCallFrame *fp;
@@ -2347,6 +2350,13 @@ static inline int ch_sv_is_ptr(uint32_t sv) {
     return ((0x37u >> (sv & CH_STAG_MASK)) & 1u) != 0;
 }
 
+/* True iff `sv` is a non-null heap pointer below `barrierLimit`.
+ * Equals `ch_sv_is_nursery_ptr` when idle (barrierLimit == nurseryEnd), and matches every non-null
+ * heap pointer (nursery + old gen) while incremental marking is active (barrierLimit == 0xFFFFFFF8u). */
+static inline int ch_sv_is_barrier_ptr(uint32_t barrierLimit, uint32_t sv) {
+    return (uint32_t)(sv - 8u) < (uint32_t)(barrierLimit - 8u) && ch_sv_is_ptr(sv);
+}
+
 /* True iff `sv` is a non-null heap pointer residing in the nursery (< nurseryEnd).
  * Because nurseryEnd is 8-byte aligned and every live cell offset is >= 8,
  * (off != 0 && off < nurseryEnd) is equivalent to ((uint32_t)(sv - 8u) < (uint32_t)(nurseryEnd - 8u)). */
@@ -2354,11 +2364,10 @@ static inline int ch_sv_is_nursery_ptr(uint32_t nurseryEnd, uint32_t sv) {
     return (uint32_t)(sv - 8u) < (uint32_t)(nurseryEnd - 8u) && ch_sv_is_ptr(sv);
 }
 
-// @ref LLP 0002#write-barriers-and-array-expandos -- Record old-to-nursery pointer stores for minor GC
+// @ref LLP 0002#write-barriers-and-array-expandos -- Record old->nursery (and during incremental mark, old->old) pointer stores
 static inline __attribute__((always_inline)) void ch_check_write_barrier(ChVmState *vm, uint32_t objOff, uint32_t sv) {
-    uint32_t nurseryEnd = vm->nurseryEnd;
-    if (__builtin_expect(objOff < nurseryEnd, 1)) return;
-    if (__builtin_expect(!ch_sv_is_nursery_ptr(nurseryEnd, sv), 1)) return;
+    if (__builtin_expect(objOff < vm->nurseryEnd, 1)) return;
+    if (__builtin_expect(!ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 1)) return;
     ChCellHeader hdr;
     memcpy(&hdr, vm->cageBase + objOff, sizeof(hdr));
     if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN, 0)) {
@@ -2699,7 +2708,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_set_prop_poly(ChVmState
                     uint32_t sv;
                     if (!ch_try_pack_sv_fast(vm, val, &sv)) return 0;
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
-                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
+                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) {
                         ch_slow_write_barrier(vm, off, sv);
                     }
                     return 1;
@@ -2728,7 +2737,7 @@ static CH_NOINLINE CH_UNUSED CH_PRESERVE_MOST int ch_pic_set_prop_poly(ChVmState
                     memcpy(cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, &sv, 4);
                     hdr.extra = newShape;
                     memcpy(cage + off, &hdr, sizeof(hdr));
-                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
+                    if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) {
                         ch_slow_write_barrier(vm, off, sv);
                     }
                     return 1;
@@ -2999,7 +3008,7 @@ static inline int ch_store_slot_owned(
     uint32_t sv;
     if (__builtin_expect(ch_try_pack_sv_noalloc(val, &sv), 1)) {
         memcpy(cage + slotByteOff, &sv, 4);
-        if (__builtin_expect((containerFlags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
+        if (__builtin_expect((containerFlags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) {
             ch_slow_write_barrier(vm, containerOff, sv);
         }
         return 1;
@@ -5350,8 +5359,15 @@ CH_AOT_INLINE int ch_aot_instanceof_inline(const ChVmState *vm, const uint8_t *c
 }
 
 /* -------------------------------------------------------------------------
- * C11 Generational Copying GC (GC.c)
+ * C11 Generational Copying + Incremental Mark-Sweep GC (GC.c)
  * ------------------------------------------------------------------------- */
+
+#define CH_GC_NUM_FREE_CLASSES 32u
+
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+} ChGcLab;
 
 typedef struct {
     uint8_t *base;
@@ -5363,15 +5379,50 @@ typedef struct {
     uint32_t isMajor;
     uint32_t poisoned;
     /* Called for the shape id of each CH_CELL_OBJECT with a dictionary shape that the scan visits
-     * (major GC only; NULL in a minor GC). The shape table releases the dictionary shapes that
-     * get no call. The function must not allocate in the cage. */
+     * (major GC / incremental mark only; NULL in a plain minor GC). The shape table releases the
+     * dictionary shapes that get no call. The function must not allocate in the cage. */
     void (*dictShapeSeen)(void *ctx, uint32_t shapeId);
     void *dictShapeSeenCtx;
-    /* Called when the inline copy of a host arena string does not fit below dstEnd. The cell is
-     * 24 bytes in the nursery, so the worst case of the GC does not include its bytes. The
-     * function makes `needed` more bytes usable at dstPtr and moves dstEnd, or changes nothing. */
+    /* Called when the inline copy of a host arena string does not fit below dstEnd / frontierEnd.
+     * The cell is 24 bytes in the nursery, so the worst case of the GC does not include its bytes.
+     * The function makes `needed` more bytes usable at the destination frontier and moves dstEnd /
+     * frontierEnd, or changes nothing. */
     void (*growDst)(void *growCtx, void *gcCtx, uint64_t needed);
     void *growDstCtx;
+    /* Incremental tri-color mark-sweep fields */
+    uint32_t isMarkOnly;        /* 1 during Initial Mark / Final Remark root scan (never moves cells) */
+    uint32_t skipPicInvalidate; /* 1 during Initial Mark so mutator PICs stay warm across slices */
+    uint32_t isIncMarking;      /* 1 during minor GC while an incremental mark cycle is active */
+    uint32_t markBase;          /* oldFromStart at Initial Mark */
+    uint32_t markSpan;          /* markCeiling - markBase; cells at >= markCeiling are allocate-black */
+    uint32_t markStackCount;
+    uint32_t markStackCap;
+    uint32_t useFreeLists;      /* 1 during minor GC when free-list LAB reuse is enabled */
+    uint64_t *markBitmap;       /* 1 bit per 8-byte granule in [markBase ..< markBase + markSpan) */
+    uint32_t *markStack;        /* gray worklist of 8-byte-aligned old-gen cell offsets */
+    uint64_t markedBytes;       /* total live bytes marked in [markBase ..< markCeiling) */
+    void (*growMarkStack)(void *ctx, void *gcCtx);
+    void *growMarkStackCtx;
+    /* Multi-LAB promotion & segregated free-list state (minor GC) */
+    uint32_t frontierStart;
+    uint32_t frontierPtr;
+    uint32_t frontierEnd;
+    uint32_t curLabStart;
+    uint32_t curLabIsFrontier;
+    uint32_t labCount;
+    uint32_t labCap;
+    uint32_t scanLabIdx;
+    uint32_t scanPtr;
+    uint32_t freeListMask;
+    uint32_t sweepCursor;       /* on-demand lazy sweep cursor during minor GC (.sweeping phase) */
+    uint32_t sweepEnd;
+    uint32_t sweepPad;
+    uint64_t freeListBytes;
+    uint64_t promotedBytes;
+    ChGcLab *labs;
+    void (*growLabs)(void *ctx, void *gcCtx);
+    void *growLabsCtx;
+    uint32_t *freeListHeads;    /* CH_GC_NUM_FREE_CLASSES head offsets (0 = empty) */
 } ChGcCtx;
 
 uint32_t ch_gc_evacuate_ptr(ChGcCtx *ctx, uint32_t off);
@@ -5385,6 +5436,29 @@ void ch_gc_evacuate_frames(
 );
 void ch_gc_minor_scan_remembered(ChGcCtx *ctx, const uint32_t *remembered, uint32_t count);
 uint32_t ch_gc_cheney_scan(ChGcCtx *ctx, uint32_t scanPtr);
+void ch_gc_cheney_scan_labs(ChGcCtx *ctx);
+void ch_gc_finish_minor_labs(ChGcCtx *ctx);
+void ch_gc_scan_cells_for_mark(ChGcCtx *ctx, const uint32_t *offsets, uint32_t count, uint32_t clearRemembered);
+uint32_t ch_gc_mark_slice(ChGcCtx *ctx, uint32_t byteBudget);
+uint32_t ch_gc_sweep_slice(
+    uint8_t *base,
+    uint32_t cursor,
+    uint32_t sweepEnd,
+    uint32_t byteBudget,
+    const uint64_t *markBitmap,
+    uint32_t markBase,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes,
+    uint32_t *oldPtrInOut
+);
+uint32_t ch_gc_free_list_alloc(
+    uint8_t *base,
+    uint32_t size,
+    uint32_t *freeListHeads,
+    uint32_t *freeListMask,
+    uint64_t *freeListBytes
+);
 
 #if !defined(__swift__)
 /* Stores undefined in n registers, two per store pair. The empty asm statements keep Clang from
@@ -5738,7 +5812,7 @@ CH_AOT_INLINE int ch_aot_store_slot_owned(
     uint32_t sv;
     if (__builtin_expect(ch_aot_pack_sv_noalloc(val, &sv), 1)) {
         memcpy(cage + slotByteOff, &sv, 4);
-        if (__builtin_expect((containerFlags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_nursery_ptr(vm->nurseryEnd, sv), 0)) {
+        if (__builtin_expect((containerFlags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) {
             ch_slow_write_barrier(vm, containerOff, sv);
         }
         return 1;

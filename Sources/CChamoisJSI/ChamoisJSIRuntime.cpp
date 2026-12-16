@@ -2342,7 +2342,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
                   std::memcpy(dstSlots + i * 4u, &sv, 4);
                   if (needWbCheck && nurseryPtrSv == 0 && ch_sv_is_ptr(sv)) {
                     uint32_t p = sv & ~7u;
-                    if (p != 0 && p < vmState_->nurseryEnd) {
+                    if (p != 0 && p < vmState_->barrierLimit) {
                       nurseryPtrSv = sv;
                     }
                   }

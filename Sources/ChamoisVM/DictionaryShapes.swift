@@ -28,7 +28,11 @@ extension JSVM {
             self.shapes.beginDictionarySweep()
         }
         heap.onMajorGCDidScan = { [unowned(unsafe) self] complete in
-            if complete { self.shapes.sweepUnmarkedDictionaries() }
+            if complete {
+                self.shapes.sweepUnmarkedDictionaries()
+            } else {
+                self.shapes.cancelDictionarySweep()
+            }
         }
     }
 
