@@ -56,7 +56,8 @@ struct SnapshotTests {
 
     @Test("rollback recovers atomically after outOfFuel, outOfMemory, and uncaught JS exceptions")
     func transactionalRecoveryAfterErrors() throws {
-        let vm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 512 * 1024)
+        // A fixed-size old generation, so that the test reaches the out-of-memory state fast.
+        let vm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 512 * 1024, maxOldSemiSpaceBytes: 512 * 1024)
         try vm.evaluate("""
             let ledger = { balance: 1000, ops: ["init"] };
             function debit(amt, label) {
@@ -828,5 +829,111 @@ struct SnapshotTests {
         let runStandalone = try ChamoisTests.runCLI(outBin, arguments: ["k19", "z"], cwd: tmp)
         #expect(runStandalone.exitCode == 0, "stderr: \(runStandalone.stderr)")
         #expect(runStandalone.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "<p>warm-cli:1:k19=361:2</p>")
+    }
+
+    @Test("disk .chsnap keeps dictionary shapes, source positions, eval, sort, append buffers, and a growing old generation")
+    func diskSnapshotKeepsDictionaryShapesAndDebugInfo() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("chamois_chsnap_dict_\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let src = """
+        var d = {}; for (var i = 0; i < 40; i++) d['k' + i] = i; for (var i = 0; i < 30; i++) delete d['k' + i];
+        d.name = 'saved';
+        var big = {}; for (var i = 0; i < 70000; i++) big['p' + i] = i;
+        function thrower(n) {
+          if (n === 0) throw new Error("deep");
+          return thrower(n - 1);
+        }
+        function stackOf() { try { thrower(2); } catch (e) { return e.stack; } }
+        var viaFunction = new Function("a", "b", "return a * b + 1;");
+        var words = []; for (var i = 0; i < 300; i++) words.push("w" + i);
+        var arr = []; for (var i = 0; i < 100; i++) arr.push((i * 7919) % 101);
+        """
+        // The probe changes `d` and `big`, but a second run gives the same text.
+        func probe(_ vm: JSVM, steps: Int) throws -> String {
+            vm.readString(try vm.evaluate("""
+            (function () {
+              var out = [];
+              out.push(big.p69999 + ":" + Object.keys(big).length);
+              d.z = 1; delete d.k30; out.push(Object.keys(d).join());
+              delete big.p5; big.q = 2; out.push(Object.keys(big).length + ":" + big.q + ":" + big.p5);
+              out.push(stackOf());
+              out.push(String(viaFunction(6, 7)));
+              out.push(String(eval("d.name + words.length")));
+              var s = ""; for (var i = 0; i < \(steps); i++) s += words[i % 300] + ",";
+              out.push(s.length + ":" + s.slice(-12));
+              out.push(arr.slice().sort(function (a, b) { return a - b; }).slice(0, 5).join());
+              return out.join("|");
+            })()
+            """, moduleName: "probe.js")) ?? "<not a string>"
+        }
+
+        let vm = JSVM(nurseryBytes: 256 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
+        _ = try vm.evaluate(src, moduleName: "snap_debug.js")
+        let snapURL = tmpDir.appendingPathComponent("dict.chsnap")
+        try vm.saveSnapshot(to: snapURL)
+        let snapData = try vm.serializeSnapshot()
+
+        let expected = try probe(vm, steps: 20000)
+        let expectedShort = try probe(vm, steps: 300)
+        #expect(expected.hasPrefix("69999:70000|k31,k32,k33,k34,k35,k36,k37,k38,k39,name,z|70000:2:undefined|"))
+        // The frames of `thrower` have their lines: the snapshot keeps the source positions.
+        #expect(expected.contains("snap_debug.js:5:"))
+        #expect(expected.contains("snap_debug.js:6:"))
+        #expect(expected.contains("|43|saved300|"))
+
+        // 1. From the file (copy-on-write map) and from memory.
+        let fromFile = try JSVM(snapshotURL: snapURL)
+        #expect(fromFile.readString(try fromFile.evaluate("Object.keys(d).join();")) == "k30,k31,k32,k33,k34,k35,k36,k37,k38,k39,name")
+        #expect(try probe(fromFile, steps: 20000) == expected)
+        #expect(try probe(fromFile, steps: 20000) == expected)
+        let fromData = try JSVM(snapshotData: snapData)
+        #expect(try probe(fromData, steps: 20000) == expected)
+
+        // The nursery of the restored VM has the size of the saved one (plus page alignment).
+        #expect(fromFile.heap.nurseryCapacityBytes >= vm.heap.nurseryCapacityBytes)
+        #expect(fromFile.heap.nurseryCapacityBytes < vm.heap.nurseryCapacityBytes + 65_536)
+
+        // 2. GC stress, and a second snapshot of a restored VM.
+        let stressed = try JSVM(snapshotURL: snapURL)
+        stressed.heap.gcStress = true
+        #expect(try probe(stressed, steps: 300) == expectedShort)
+        stressed.heap.gcStress = false
+        let second = try JSVM(snapshotData: try stressed.serializeSnapshot())
+        #expect(try probe(second, steps: 300) == expectedShort)
+
+        // 3. The old generation of a restored VM grows above its first limit.
+        let growing = try JSVM(snapshotURL: snapURL, options: SnapshotLoadOptions(maxOldSemiSpaceBytes: 128 * 1024 * 1024))
+        #expect(growing.heap.oldMaxCapacityBytes == 128 * 1024 * 1024)
+        let firstLimit = growing.heap.oldCapacityBytes
+        let kept = growing.readString(try growing.evaluate("""
+            var keep = []; for (var i = 0; i < 400000; i++) keep.push({ a: i, b: "v" + i });
+            keep.length + ":" + keep[399999].b + ":" + Object.keys(d).length + ":" + big.p69999;
+            """))
+        #expect(kept == "400000:v399999:11:69999")
+        #expect(growing.heap.oldCapacityBytes > firstLimit)
+        #expect(try probe(growing, steps: 300) == expectedShort)
+
+        // A fixed size gives a catchable error, not a crash.
+        let fixed = try JSVM(snapshotURL: snapURL, options: SnapshotLoadOptions(
+            oldSemiSpaceBytes: 8 * 1024 * 1024, maxOldSemiSpaceBytes: 8 * 1024 * 1024))
+        #expect(fixed.heap.oldMaxCapacityBytes == fixed.heap.oldCapacityBytes)
+        #expect(throws: (any Error).self) {
+            _ = try fixed.evaluate("var keep = []; for (var i = 0; i < 400000; i++) keep.push({ a: i, b: 'v' + i });")
+        }
+
+        // 4. The configuration of the restored VM controls eval and Function.
+        let noEval = try JSVM(snapshotURL: snapURL, options: SnapshotLoadOptions(
+            configuration: JSVMConfiguration(allowsDynamicCode: false)))
+        let refused = noEval.readString(try noEval.evaluate("""
+            var r = [];
+            try { eval("1"); r.push("ran"); } catch (e) { r.push(e.name); }
+            try { new Function("return 1"); r.push("ran"); } catch (e) { r.push(e.name); }
+            r.push(String(viaFunction(2, 3)));
+            r.join();
+            """))
+        #expect(refused == "EvalError,EvalError,7")
     }
 }

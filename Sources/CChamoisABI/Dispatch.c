@@ -75,6 +75,24 @@ static __attribute__((noinline)) int32_t ch_handle_debug_event(
     return CH_DISPATCH_OK;
 }
 
+/* Reports a debugger marker (a CH_OP_NOP with operand A != 0) to the debugger hook.
+ * `ip` is the instruction after the marker. The reported pc is the pc of the marker, which is
+ * the pc that the source position table has for the statement. */
+static __attribute__((noinline)) int32_t ch_handle_debug_marker(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    const uint32_t *ip,
+    uint32_t marker
+) {
+    if (vm->debugHook == NULL) return CH_DISPATCH_OK;
+    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
+    const uint32_t pc = (fm->code != NULL && ip > fm->code) ? (uint32_t)(ip - fm->code) - 1u : 0u;
+    vm->fp = fp;
+    vm->curIp = ip;
+    return vm->debugHook(
+        vm, fp, marker == CH_NOP_DEBUGGER_STMT ? CH_DEBUG_EVENT_DEBUGGER : CH_DEBUG_EVENT_STATEMENT, pc);
+}
+
 /* ---- Interpreter-only fast-path helpers (AOT code does not use them) ---- */
 
 /* ECMAScript ToInt32 for the interpreter's bitwise fast paths (delegates to shared ch_f64_to_i32
@@ -382,7 +400,7 @@ static int ch_interp_spread_array(ChVmState *vm, uint64_t target, uint64_t src) 
     const uint32_t n = sc.header.extra;
     const uint32_t t0 = tc.header.extra;
     if (n == 0) return 1;
-    if (sc.storage == 0 || n > 65536u || t0 > 65536u) return 0;
+    if (sc.storage == 0 || t0 >= CH_ARRAY_DENSE_LIMIT || n > CH_ARRAY_DENSE_LIMIT - t0) return 0;
     ChSmallValueArrayCell ts;
     memcpy(&ts, cage + tc.storage, sizeof(ts));
     if (ts.len != t0) return 0;
@@ -2184,7 +2202,7 @@ static __attribute__((noinline)) int ch_interp_array_push_multi(
         *out = ch_f64_to_u64((double)len);
         return 1;
     }
-    if (argc > 32768u || len > 65536u) return 0;
+    if (argc > 32768u || len >= CH_ARRAY_DENSE_LIMIT - 32768u) return 0;
     const uint32_t newLen = len + argc;
 
     if (ac.header.aux == CH_ELEM_PACKED_SV) {
@@ -3596,7 +3614,10 @@ static int32_t ch_interp_call_closure_nested(ChVmState *vm, uint32_t clOff, uint
     const uint32_t copy = argc < numRegs ? argc : numRegs;
     for (uint32_t i = 0; i < copy; i++) regs[i] = args[i];
     ch_fill_undefined_regs(regs + copy, numRegs - copy);
-    frame->savedIp = NULL;
+    /* An entry frame never resumes through savedIp, so it holds the caller's ip for stack traces
+     * (JSVM.framePc checks it against the caller's code). curIp comes back after the call. */
+    const uint32_t *callerIp = vm->curIp;
+    frame->savedIp = callerIp;
     frame->savedRegs = NULL;
     frame->savedIcs = NULL;
     frame->savedFm = NULL;
@@ -3627,6 +3648,7 @@ static int32_t ch_interp_call_closure_nested(ChVmState *vm, uint32_t clOff, uint
     }
     vm->hostCallDepth--;
     vm->fp = prevFp;
+    vm->curIp = callerIp;
     *outRet = ret;
     return st;
 }
@@ -3657,9 +3679,10 @@ static inline int ch_interp_iter_own_element(const uint8_t *cage, uint32_t off, 
     return 1;
 }
 
-/* Stores `v` at index k of the SmallValue storage of map's result array `arr` and sets its length
- * to `len`. The array's storage holds at least k + 1 slots. */
-static inline int32_t ch_interp_iter_store(ChVmState *vm, uint64_t arr, uint32_t k, uint64_t v, uint32_t len) {
+/* Stores `v` at index k of the SmallValue storage of map's result array and sets its length to
+ * `len`. The array's storage holds at least k + 1 slots. `arrRoot` is the rooted slot of the
+ * array: a GC in boxDouble can move the array, so the function reads the slot after that call. */
+static inline int32_t ch_interp_iter_store(ChVmState *vm, const uint64_t *arrRoot, uint32_t k, uint64_t v, uint32_t len) {
     uint32_t sv;
     if (!ch_try_pack_sv_fast(vm, v, &sv)) {
         /* Only a number that needs a heap double fails here, so a GC in boxDouble moves nothing
@@ -3668,7 +3691,7 @@ static inline int32_t ch_interp_iter_store(ChVmState *vm, uint64_t arr, uint32_t
         if (st != CH_DISPATCH_OK) return st;
     }
     uint8_t *cage = vm->cageBase;
-    const uint32_t off = ch_as_ptr(arr);
+    const uint32_t off = ch_as_ptr(*arrRoot);
     ChArrayCell ac;
     memcpy(&ac, cage + off, sizeof(ac));
     memcpy(cage + ac.storage + sizeof(ChSmallValueArrayCell) + (size_t)k * 4u, &sv, 4);
@@ -3790,7 +3813,7 @@ static __attribute__((noinline)) int32_t ch_interp_array_iter(ChVmState *vm, ChC
         if (st != CH_DISPATCH_OK) break;
         if (kind == CH_NATIVE_FAST_ARRAY_FOR_EACH) continue;
         if (kind == CH_NATIVE_FAST_ARRAY_MAP) {
-            st = ch_interp_iter_store(vm, roots[R_RES], k, ret, len);
+            st = ch_interp_iter_store(vm, &roots[R_RES], k, ret, len);
             continue;
         }
         if (kind == CH_NATIVE_FAST_ARRAY_FLAT_MAP) {
@@ -3952,7 +3975,8 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
     const uint32_t copy = 2u < stepRegs ? 2u : stepRegs;
     ch_fill_undefined_regs(newRegs + copy, stepRegs - copy);
     ChCallFrame *frame = fp + 1;
-    frame->savedIp = NULL;
+    const uint32_t *callerIp = vm->curIp;
+    frame->savedIp = callerIp; /* for stack traces, see ch_interp_call_closure_nested */
     frame->savedRegs = NULL;
     frame->savedIcs = NULL;
     frame->savedFm = NULL;
@@ -3980,6 +4004,7 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
     }
     vm->hostCallDepth--;
     vm->fp = fp;
+    vm->curIp = callerIp;
     cage = vm->cageBase;
     if (__builtin_expect(st != CH_DISPATCH_OK, 0)) {
         if (ch_is_object(roots[0])) {
@@ -5771,6 +5796,16 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
     DISPATCH();
 
 L_nop:
+    // @ref LLP 0001#source-positions-and-debugger-markers -- operand A != 0 is a debugger marker; fusion must not rewrite NOP
+    if (__builtin_expect(A_OF(w) != 0u && (vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) != 0u, 0)) {
+        const ptrdiff_t dbgPc = ip - fm->code;
+        ch_sync_before_slow(vm, fp, ip);
+        HANDLE_STATUS(ch_handle_debug_marker(vm, fp, ip, A_OF(w)));
+        cage = vm->cageBase;
+        fm = &vm->funcs[fp->fnId];
+        ics = fm->ics;
+        ip = fm->code + dbgPc;
+    }
     DISPATCH();
 
 L_load_const:
@@ -7069,8 +7104,8 @@ L_do_call: {
         uint64_t *newRegs = regs + fm->numRegs;
         const uint32_t calleeRegs = cfm->numRegs;
         if (__builtin_expect(nxt >= vm->frameEnd || newRegs + calleeRegs > vm->regEnd, 0)) {
-            vm->exception = CH_ETAG_UNDEFINED;
-            goto L_unwind_throw;
+            ch_sync_before_slow(vm, fp, ip);
+            HANDLE_STATUS(vm->ops.stackOverflow(vm));
         }
         const uint32_t copyCount = argc < calleeRegs ? argc : calleeRegs;
         const uint64_t *argSrc = &regs[argStart];
@@ -7195,8 +7230,8 @@ L_do_call: {
         newRegs = regs + fm->numRegs;
         const uint32_t slowCalleeRegs = cfm->numRegs;
         if (__builtin_expect(nxt >= vm->frameEnd || newRegs + slowCalleeRegs > vm->regEnd, 0)) {
-            vm->exception = CH_ETAG_UNDEFINED;
-            goto L_unwind_throw;
+            ch_sync_before_slow(vm, fp, ip);
+            HANDLE_STATUS(vm->ops.stackOverflow(vm));
         }
         const uint32_t slowCopy = argc < slowCalleeRegs ? argc : slowCalleeRegs;
         const uint64_t *slowArgSrc = &regs[argStart];
@@ -9435,6 +9470,35 @@ int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, 
     vm->fp = prevFp;
     *outRet = ret;
     return st;
+}
+
+/*
+ * Callback call for a Swift builtin that runs below an interpreter frame (see DispatchABI.h). The
+ * checks are those of ch_interp_array_iter, done again for each call because the callback can
+ * change the function table. ch_interp_prepare_closure_target does not allocate in the cage, so
+ * `callee` and `args` are still current when ch_interp_call_closure_nested copies them.
+ */
+// @ref LLP 0002#sort-buffers -- the Swift caller keeps the VM state in C current between calls
+int32_t chamois_builtin_call_nested(ChVmState *vm, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet) {
+    ChCallFrame *fp = vm->fp;
+    if (__builtin_expect(fp == NULL || vm->hostCallDepth >= vm->hostCallDepthMax || !ch_is_closure(callee), 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t clOff = ch_as_ptr(callee);
+    if (__builtin_expect(clOff == 0 || argc > UINT16_MAX, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t fnId = ch_interp_prepare_closure_target(vm, NULL, NULL, clOff, CH_FLAG_CLASS_CTOR, 1);
+    if (__builtin_expect(fnId == UINT32_MAX, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t numRegs = vm->funcs[fnId].numRegs;
+    const uint32_t extra = argc > numRegs ? argc : 0u;
+    const uint64_t *base = fp->regs + vm->funcs[fp->fnId].numRegs;
+    if (__builtin_expect(fp + 1 >= vm->frameEnd || base + extra + numRegs > vm->regEnd, 0)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    return ch_interp_call_closure_nested(vm, clOff, fnId, thisVal, args, argc, outRet);
 }
 
 /* ============================================================================

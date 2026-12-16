@@ -1,9 +1,12 @@
 #include "ChamoisJSIBridge.h"
 #include "ChamoisJSIRuntime.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -349,6 +352,244 @@ TEST_P(JSITest, ChamoisHandlesInCheckedThreadModes) {
           keep[j].getObject(r).getProperty(r, "i").getNumber(),
           static_cast<double>((j % 15) * 100));
     }
+  }
+}
+
+// The debugger session of a runtime: breakpoints, steps, console messages, pause from a second
+// thread, and breakpoints that go to the next runtime (a reload).
+namespace {
+
+struct InspectorTestClient {
+  std::mutex mutex;
+  std::vector<std::string> messages;
+  // The requests to send at each `Debugger.paused` event, in order.
+  std::vector<std::vector<std::string>> onPause;
+  size_t pauseCount = 0;
+  chamois::jsi::InspectorClient* client = nullptr;
+  int nextId = 100;
+
+  std::string request(const std::string& method, const std::string& params = "{}") {
+    return "{\"id\":" + std::to_string(nextId++) + ",\"method\":\"" + method +
+        "\",\"params\":" + params + "}";
+  }
+
+  void onMessage(std::string_view json) {
+    std::vector<std::string> toSend;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      messages.emplace_back(json);
+      if (json.find("\"Debugger.paused\"") != std::string_view::npos) {
+        toSend = pauseCount < onPause.size()
+            ? onPause[pauseCount]
+            : std::vector<std::string>{request("Debugger.resume")};
+        pauseCount++;
+      }
+    }
+    for (const auto& r : toSend) {
+      client->dispatch(r);
+    }
+  }
+
+  std::vector<std::string> withText(const std::string& text) {
+    std::lock_guard<std::mutex> lock(mutex);
+    std::vector<std::string> out;
+    for (const auto& m : messages) {
+      if (m.find(text) != std::string::npos) {
+        out.push_back(m);
+      }
+    }
+    return out;
+  }
+};
+
+// The text of a string field of a JSON message, or "".
+std::string jsonStringField(const std::string& json, const std::string& key) {
+  const std::string needle = "\"" + key + "\":\"";
+  size_t at = json.find(needle);
+  if (at == std::string::npos) {
+    return "";
+  }
+  at += needle.size();
+  size_t end = json.find('"', at);
+  return end == std::string::npos ? "" : json.substr(at, end - at);
+}
+
+const char* kInspectorScript =
+    "function add(a, b) {\n"
+    "  const s = a + b;\n"
+    "  return s;\n"
+    "}\n"
+    "var total = 0;\n"
+    "for (var i = 0; i < 3; i++) { total = add(total, i); }\n"
+    "total;\n";
+
+} // namespace
+
+TEST_P(JSITest, ChamoisInspector) {
+  ChJsiRuntimeConfig cfg{};
+  cfg.debugStatements = 1;
+  if (const char* env = std::getenv("CHAMOIS_JSI_GC_STRESS")) {
+    cfg.gcStress = std::string(env) == "1" ? 1 : 0;
+  }
+  EXPECT_FALSE(chamois::jsi::makeChamoisJSIRuntime()->isInspectable());
+  EXPECT_TRUE(chamois::jsi::InspectorClient::handles("Debugger.pause"));
+  EXPECT_FALSE(chamois::jsi::InspectorClient::handles("Page.reload"));
+
+  std::string exported;
+  {
+    std::unique_ptr<Runtime> owned = chamois::jsi::makeChamoisJSIRuntime(cfg);
+    Runtime& r = *owned;
+    EXPECT_TRUE(r.isInspectable());
+
+    InspectorTestClient test;
+    chamois::jsi::InspectorClient::Options options;
+    options.executionContextId = 3;
+    options.executionContextName = "main";
+    auto client = chamois::jsi::InspectorClient::connect(
+        r, options, [&test](std::string_view json) { test.onMessage(json); });
+    EXPECT_TRUE(client != nullptr);
+    test.client = client.get();
+
+    EXPECT_FALSE(client->dispatch("not json"));
+    EXPECT_TRUE(client->dispatch(test.request("Runtime.enable")));
+    EXPECT_TRUE(client->dispatch(test.request("Debugger.enable")));
+    EXPECT_TRUE(client->dispatch(test.request(
+        "Debugger.setBreakpointByUrl", "{\"url\":\"app.js\",\"lineNumber\":1}")));
+    // Nothing runs before the JS thread drains.
+    EXPECT_EQ(test.messages.size(), 0u);
+    chamois::jsi::drainInspector(r);
+    EXPECT_EQ(test.withText("\"Runtime.executionContextCreated\"").size(), 1u);
+    EXPECT_TRUE(test.withText("\"Runtime.executionContextCreated\"")[0].find("\"name\":\"main\"") != std::string::npos);
+
+    // Pause 1: the breakpoint in add. Pause 2: the next statement. Then breakpoints off.
+    test.onPause = {
+        {test.request("Debugger.stepOver")},
+        {test.request("Debugger.setBreakpointsActive", "{\"active\":false}"),
+         test.request("Debugger.resume")},
+    };
+    Value result = r.evaluateJavaScript(std::make_unique<StringBuffer>(kInspectorScript), "app.js");
+    EXPECT_EQ(result.getNumber(), 3);
+    auto pauses = test.withText("\"Debugger.paused\"");
+    EXPECT_EQ(pauses.size(), 2u);
+    if (pauses.size() == 2) {
+      EXPECT_TRUE(pauses[0].find("\"reason\":\"breakpoint\"") != std::string::npos);
+      EXPECT_TRUE(pauses[0].find("\"functionName\":\"add\"") != std::string::npos);
+      EXPECT_TRUE(pauses[0].find("\"lineNumber\":1") != std::string::npos);
+      EXPECT_TRUE(pauses[1].find("\"reason\":\"step\"") != std::string::npos);
+      EXPECT_TRUE(pauses[1].find("\"lineNumber\":2") != std::string::npos);
+    }
+    EXPECT_EQ(test.withText("\"Debugger.breakpointResolved\"").size(), 1u);
+
+    // The client can read the source of the script.
+    auto parsed = test.withText("\"Debugger.scriptParsed\"");
+    EXPECT_EQ(parsed.size(), 1u);
+    if (!parsed.empty()) {
+      EXPECT_EQ(jsonStringField(parsed[0], "url"), std::string("app.js"));
+      client->dispatch(test.request(
+          "Debugger.getScriptSource", "{\"scriptId\":\"" + jsonStringField(parsed[0], "scriptId") + "\"}"));
+      chamois::jsi::drainInspector(r);
+      EXPECT_EQ(test.withText("function add(a, b)").size(), 1u);
+    }
+
+    // A console call with a string and an object.
+    {
+      Object obj(r);
+      obj.setProperty(r, "answer", 42);
+      Value args[2] = {Value(r, String::createFromAscii(r, "hello")), Value(r, obj)};
+      chamois::jsi::addInspectorConsoleMessage(r, "warning", args, 2, 1234.0);
+    }
+    r.instrumentation().collectGarbage("test");
+    auto consoleEvents = test.withText("\"Runtime.consoleAPICalled\"");
+    EXPECT_EQ(consoleEvents.size(), 1u);
+    if (!consoleEvents.empty()) {
+      EXPECT_TRUE(consoleEvents[0].find("\"type\":\"warning\"") != std::string::npos);
+      EXPECT_TRUE(consoleEvents[0].find("\"value\":\"hello\"") != std::string::npos);
+      EXPECT_TRUE(consoleEvents[0].find("\"executionContextId\":3") != std::string::npos);
+      std::string objectId = jsonStringField(consoleEvents[0], "objectId");
+      EXPECT_FALSE(objectId.empty());
+      client->dispatch(test.request("Runtime.getProperties", "{\"objectId\":\"" + objectId + "\"}"));
+      chamois::jsi::drainInspector(r);
+      EXPECT_EQ(test.withText("\"name\":\"answer\"").size(), 1u);
+    }
+
+    // Debugger.pause from a second thread stops JS that runs. At the pause, the client ends
+    // the loop with Runtime.evaluate.
+    client->dispatch(test.request("Debugger.setBreakpointsActive", "{\"active\":true}"));
+    chamois::jsi::drainInspector(r);
+    test.onPause = {{}, {},
+        {test.request("Runtime.evaluate", "{\"expression\":\"globalThis.stopLoop = true; 1\"}"),
+         test.request("Debugger.resume")}};
+    std::thread pauser([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      client->dispatch(test.request("Debugger.pause"));
+    });
+    Value loops = r.evaluateJavaScript(
+        std::make_unique<StringBuffer>(
+            "globalThis.stopLoop = false;\nvar n = 0;\nwhile (!globalThis.stopLoop && n < 2000000000) { n++; }\nn;\n"),
+        "loop.js");
+    pauser.join();
+    EXPECT_TRUE(loops.getNumber() > 0 && loops.getNumber() < 2000000000.0);
+    EXPECT_EQ(test.withText("\"Debugger.paused\"").size(), 3u);
+
+    exported = client->exportState();
+    EXPECT_TRUE(exported.find("app.js") != std::string::npos);
+
+    // A second client gets the events too. A client that leaves gets no more messages.
+    InspectorTestClient second;
+    auto secondClient = chamois::jsi::InspectorClient::connect(
+        r, {}, [&second](std::string_view json) { second.onMessage(json); });
+    second.client = secondClient.get();
+    secondClient->dispatch(second.request("Runtime.enable"));
+    chamois::jsi::drainInspector(r);
+    size_t secondCount = second.messages.size();
+    EXPECT_TRUE(secondCount >= 2u);
+    secondClient->disconnect();
+    Value none[1] = {Value(1)};
+    chamois::jsi::addInspectorConsoleMessage(r, "log", none, 1);
+    EXPECT_EQ(second.messages.size(), secondCount);
+    EXPECT_EQ(test.withText("\"Runtime.consoleAPICalled\"").size(), 2u);
+  }
+
+  // The next runtime (a reload): the domains and the breakpoints of the client come back with
+  // no request from the client.
+  {
+    std::unique_ptr<Runtime> owned = chamois::jsi::makeChamoisJSIRuntime(cfg);
+    Runtime& r = *owned;
+    InspectorTestClient test;
+    chamois::jsi::InspectorClient::Options options;
+    options.enableRuntimeDomain = true;
+    options.enableDebuggerDomain = true;
+    options.importedState = exported;
+    auto client = chamois::jsi::InspectorClient::connect(
+        r, options, [&test](std::string_view json) { test.onMessage(json); });
+    test.client = client.get();
+    chamois::jsi::drainInspector(r);
+    EXPECT_EQ(test.withText("\"Runtime.executionContextCreated\"").size(), 1u);
+    // Events only: no response message.
+    EXPECT_EQ(test.withText("\"result\":").size(), 0u);
+
+    Value result = r.evaluateJavaScript(std::make_unique<StringBuffer>(kInspectorScript), "app.js");
+    EXPECT_EQ(result.getNumber(), 3);
+    // One pause for each call of add.
+    EXPECT_EQ(test.withText("\"reason\":\"breakpoint\"").size(), 3u);
+
+    // A client can outlive its runtime. The session of a destroyed runtime refuses requests.
+    owned.reset();
+    EXPECT_FALSE(client->dispatch(test.request("Runtime.evaluate", "{\"expression\":\"1\"}")));
+    client->exportState();
+    client.reset();
+  }
+
+  // A runtime that is destroyed while a client is connected and has requests in its queue.
+  {
+    std::unique_ptr<Runtime> owned = chamois::jsi::makeChamoisJSIRuntime(cfg);
+    InspectorTestClient test;
+    auto client = chamois::jsi::InspectorClient::connect(
+        *owned, {}, [&test](std::string_view json) { test.onMessage(json); });
+    test.client = client.get();
+    client->dispatch(test.request("Runtime.enable"));
+    owned.reset();
+    EXPECT_EQ(test.messages.size(), 0u);
   }
 }
 

@@ -1,7 +1,7 @@
 {
   "name": "chamois",
   "version": "0.4.0",
-  "description": "Zero-JIT, Swift-native JavaScript & TypeScript engine with C11 native AOT compilation",
+  "description": "Swift-native JavaScript & TypeScript engine that runs without a JIT by default, with C11 native AOT compilation",
   "license": "MIT",
   "author": "Tomasz Sapeta",
   "repository": {

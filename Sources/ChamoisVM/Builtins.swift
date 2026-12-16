@@ -49,7 +49,7 @@ extension JSVM {
             throw VMError.jsException("RangeError: Invalid array length")
         }
         let len = Int(length)
-        if len > 65_536 {
+        if len > JSVM.denseArrayPreallocLimit {
             return try allocSparseArray(length: UInt32(len))
         }
         let arr = try allocArray(capacity: max(len, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
@@ -445,7 +445,8 @@ extension JSVM {
             return .bool(try vm.ordinaryHasInstance(ctor: thisVal, value: v))
         }, name: "[Symbol.hasInstance]", length: 1), attrs: [])
         let fnCtor = try registerNativeFunction({ _, _, _ in
-            throw VMError.jsException("EvalError: Dynamic Function constructor is not supported in zero-JIT mode")
+            // installDynamicCodeBuiltins replaces this constructor before any script runs.
+            throw VMError.jsException("EvalError: The Function constructor is not available")
         }, name: "Function", length: 1, isConstructor: true, prototype: functionProto)
         try defineBuiltin(fnProtoVal, name: "constructor", value: fnCtor, attrs: .builtinMethod)
         let throwTypeErrorFn = try registerNativeFunction({ _, _, _ in
@@ -1019,7 +1020,7 @@ extension JSVM {
                     throw VMError.jsException("RangeError: Invalid array length")
                 }
                 let len = Int(n)
-                if len > 65536 {
+                if len > JSVM.denseArrayPreallocLimit {
                     return try vm.allocSparseArray(length: UInt32(len))
                 }
                 let arr = try vm.allocArray(capacity: max(len, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
@@ -1116,7 +1117,7 @@ extension JSVM {
                 let fastOk = ac0.storage != 0
                     && ac0.proto == vm.arrayProto.raw
                     && (ac0.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) == 0
-                    && Int64(ac0.header.extra) + Int64(argCount) <= 65_536
+                    && (argCount == 0 || vm.arrayStoresDensely(ac0, index: Int(ac0.header.extra) + argCount - 1))
                     && !vm.arrayProtoChainHasIndex(Int(ac0.header.extra))
                 if fastOk {
                     for i in 0..<argCount {
@@ -1201,7 +1202,7 @@ extension JSVM {
             }
             let (outArr, isPlain) = try vm.arraySpeciesCreate(vm.tempRoot(at: mark), length: Double(len64))
             let outIdx = vm.pushTempRoot(outArr)
-            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64) {
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted()
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -1215,7 +1216,7 @@ extension JSVM {
                 }
                 return vm.tempRoot(at: outIdx)
             }
-            let len = Int(min(len64, Int64(1 << 20)))
+            let len = vm.indexLoopCount(vm.tempRoot(at: mark), length: len64)
             for i in 0..<len {
                 if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(i))) { continue }
                 let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
@@ -1224,7 +1225,7 @@ extension JSVM {
                     thisVal: vm.tempRoot(at: thisArgIdx),
                     args: [elem, .number(Double(i)), vm.tempRoot(at: mark)]
                 )
-                if isPlain {
+                if isPlain && vm.arrayStoresDensely(vm.tempRoot(at: outIdx), index: Int64(i)) {
                     try vm.arraySetDenseElement(arrayVal: vm.tempRoot(at: outIdx), index: i, value: mapped)
                 } else {
                     try vm.createDataPropertyOrThrow(vm.tempRoot(at: outIdx), key: String(i), value: mapped)
@@ -1242,7 +1243,7 @@ extension JSVM {
             guard cbIdx >= 0, vm.isCallable(vm.tempRoot(at: cbIdx)) else {
                 throw VMError.jsException("TypeError: Array.prototype.forEach callback is not a function")
             }
-            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64) {
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted()
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -1251,7 +1252,7 @@ extension JSVM {
                 }
                 return .undefined
             }
-            let len = Int(min(len64, Int64(1 << 20)))
+            let len = vm.indexLoopCount(vm.tempRoot(at: mark), length: len64)
             for i in 0..<len {
                 if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(i))) { continue }
                 let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
@@ -1276,7 +1277,7 @@ extension JSVM {
             let (outArr, isPlain) = try vm.arraySpeciesCreate(vm.tempRoot(at: mark), length: 0)
             let outIdx = vm.pushTempRoot(outArr)
             var toIdx = 0
-            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64) {
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted()
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -1295,7 +1296,7 @@ extension JSVM {
                 }
                 return vm.tempRoot(at: outIdx)
             }
-            let len = Int(min(len64, Int64(1 << 20)))
+            let len = vm.indexLoopCount(vm.tempRoot(at: mark), length: len64)
             for i in 0..<len {
                 if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(i))) { continue }
                 let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
@@ -1329,7 +1330,7 @@ extension JSVM {
             }
             var hasAcc = initIdx >= 0
             let accIdx = vm.pushTempRoot(hasAcc ? vm.tempRoot(at: initIdx) : .undefined)
-            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64) {
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted()
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -1345,7 +1346,7 @@ extension JSVM {
                 if !hasAcc { throw VMError.jsException("TypeError: Reduce of empty array with no initial value") }
                 return vm.tempRoot(at: accIdx)
             }
-            let len = Int(min(len64, Int64(1 << 20)))
+            let len = vm.indexLoopCount(vm.tempRoot(at: mark), length: len64)
             for i in 0..<len {
                 if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(i))) { continue }
                 let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
@@ -1376,7 +1377,7 @@ extension JSVM {
             guard cbIdx >= 0, vm.isCallable(vm.tempRoot(at: cbIdx)) else {
                 throw VMError.jsException("TypeError: Array.prototype.some callback is not a function")
             }
-            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64) {
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted()
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -1386,7 +1387,7 @@ extension JSVM {
                 }
                 return .bool(false)
             }
-            let len = Int(min(len64, Int64(1 << 20)))
+            let len = vm.indexLoopCount(vm.tempRoot(at: mark), length: len64)
             for i in 0..<len {
                 if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(i))) { continue }
                 let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
@@ -1409,7 +1410,7 @@ extension JSVM {
             guard cbIdx >= 0, vm.isCallable(vm.tempRoot(at: cbIdx)) else {
                 throw VMError.jsException("TypeError: Array.prototype.every callback is not a function")
             }
-            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64) {
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted()
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -1419,7 +1420,7 @@ extension JSVM {
                 }
                 return .bool(true)
             }
-            let len = Int(min(len64, Int64(1 << 20)))
+            let len = vm.indexLoopCount(vm.tempRoot(at: mark), length: len64)
             for i in 0..<len {
                 if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(i))) { continue }
                 let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
@@ -1490,7 +1491,7 @@ extension JSVM {
             let count64 = max(e64 - s64, 0)
             let (outArr, isPlain) = try vm.arraySpeciesCreate(vm.tempRoot(at: mark), length: Double(count64))
             let outIdx = vm.pushTempRoot(outArr)
-            if count64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: count64) {
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: s64, maxExclusive: e64).sorted()
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -1507,7 +1508,7 @@ extension JSVM {
             while k < e64 {
                 if try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k) {
                     let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: k)
-                    if isPlain && n < 65_536 {
+                    if isPlain && vm.arrayStoresDensely(vm.tempRoot(at: outIdx), index: n) {
                         try vm.arraySetDenseElement(arrayVal: vm.tempRoot(at: outIdx), index: Int(n), value: elem)
                     } else {
                         try vm.createDataPropertyOrThrow(vm.tempRoot(at: outIdx), key: String(n), value: elem)
@@ -1544,7 +1545,7 @@ extension JSVM {
             }
             if from64 >= len64 { return .number(-1) }
             let search = sIdx >= 0 ? vm.tempRoot(at: sIdx) : .undefined
-            if len64 - from64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64 - from64) {
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: from64, maxExclusive: len64).sorted()
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -1585,7 +1586,7 @@ extension JSVM {
                 }
             }
             if from64 >= len64 { return .bool(false) }
-            if len64 - from64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64 - from64) {
                 let search0 = sIdx >= 0 ? vm.tempRoot(at: sIdx) : .undefined
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: from64, maxExclusive: len64).sorted()
                 var prev = from64
@@ -1645,7 +1646,7 @@ extension JSVM {
                     if Double(outLen) + Double(n64) > 9_007_199_254_740_991.0 {
                         throw VMError.jsException("TypeError: Array length exceeds 2^53 - 1")
                     }
-                    if n64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: itemIdx)) {
+                    if vm.iteratesSparsely(vm.tempRoot(at: itemIdx), count: n64) {
                         let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: itemIdx), minInclusive: 0, maxExclusive: n64).sorted()
                         for k in keys {
                             if !(try vm.hasIndexedElement(vm.tempRoot(at: itemIdx), index: k)) { continue }
@@ -1658,7 +1659,7 @@ extension JSVM {
                         while k < n64 {
                             if try vm.hasIndexedElement(vm.tempRoot(at: itemIdx), index: k) {
                                 let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: itemIdx), index: k)
-                                if isPlain && outLen < 65_536 {
+                                if isPlain && vm.arrayStoresDensely(vm.tempRoot(at: outIdx), index: outLen) {
                                     try vm.arraySetDenseElement(arrayVal: vm.tempRoot(at: outIdx), index: Int(outLen), value: elem)
                                 } else {
                                     try vm.createDataPropertyOrThrow(vm.tempRoot(at: outIdx), key: String(outLen), value: elem)
@@ -1672,7 +1673,7 @@ extension JSVM {
                     if Double(outLen) + 1.0 > 9_007_199_254_740_991.0 {
                         throw VMError.jsException("TypeError: Array length exceeds 2^53 - 1")
                     }
-                    if isPlain && outLen < 65_536 {
+                    if isPlain && vm.arrayStoresDensely(vm.tempRoot(at: outIdx), index: outLen) {
                         try vm.arraySetDenseElement(arrayVal: vm.tempRoot(at: outIdx), index: Int(outLen), value: vm.tempRoot(at: itemIdx))
                     } else {
                         try vm.createDataPropertyOrThrow(vm.tempRoot(at: outIdx), key: String(outLen), value: vm.tempRoot(at: itemIdx))
@@ -2230,12 +2231,16 @@ extension JSVM {
         try defineBuiltin(strProtoVal, name: "concat", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.concat called on null or undefined") }
             let mark = vm.tempRoots.count
+            let accIdx = vm.pushTempRoot(thisVal)
             var argRoots: [Int] = []
             for a in args { argRoots.append(vm.pushTempRoot(a)) }
             defer { vm.popTempRoots(to: mark) }
-            var result = try vm.toJSString(thisVal)
-            for r in argRoots { result += try vm.toJSString(vm.tempRoot(at: r)) }
-            return try vm.allocString(result)
+            // The same path as `a + b`: no Swift `String`, and `s = s.concat(x)` uses an append buffer.
+            vm.tempRoots[accIdx] = try vm.toJSStringValue(vm.tempRoot(at: accIdx))
+            for r in argRoots {
+                vm.tempRoots[accIdx] = try vm.concatStringValues(vm.tempRoot(at: accIdx), vm.tempRoot(at: r))
+            }
+            return vm.tempRoot(at: accIdx)
         }, name: "concat", length: 1), attrs: .builtinMethod)
         let strReplaceFnVal = try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.replace called on null or undefined") }
@@ -2778,7 +2783,7 @@ extension JSVM {
                                     let oc = curRaw.load(as: ChObjectCell.self)
                                     if oc.overflow != 0 {
                                         let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
-                                        let ovfIdx = Int(slot - curHdr.aux)
+                                        let ovfIdx = (Int(slot) - Int(curHdr.aux))
                                         let ovfLen = Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len)
                                         val = ovfIdx < ovfLen
                                             ? vm.heap.unpackSmallValue(SmallValue(raw: ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)))
@@ -2845,7 +2850,7 @@ extension JSVM {
                         }
                     }
                     @inline(__always)
-                    func appendEntryForAtom(_ atom: UInt32, _ slot: UInt16, _ attrs: PropAttrs, outIdx: Int) throws {
+                    func appendEntryForAtom(_ atom: UInt32, _ slot: UInt32, _ attrs: PropAttrs, outIdx: Int) throws {
                         let curObj = vm.tempRoot(at: mark)
                         let curPtr = curObj.asPtr!
                         let curRaw = vm.heap.rawPtr(curPtr)
@@ -2861,7 +2866,7 @@ extension JSVM {
                                 let oc = curRaw.load(as: ChObjectCell.self)
                                 if oc.overflow != 0 {
                                     let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
-                                    let ovfIdx = Int(slot - curHdr.aux)
+                                    let ovfIdx = (Int(slot) - Int(curHdr.aux))
                                     let ovfLen = Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len)
                                     val = ovfIdx < ovfLen
                                         ? vm.heap.unpackSmallValue(SmallValue(raw: ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)))
@@ -2898,8 +2903,8 @@ extension JSVM {
                         try vm.recordPlainObjectEntriesShape(target: vm.tempRoot(at: mark), shapeId: shape0)
                         return vm.tempRoot(at: outIdx)
                     } else {
-                        var idxEntries: [(UInt32, UInt32, UInt16, PropAttrs)] = []
-                        var strEntries: [(UInt32, UInt16, PropAttrs)] = []
+                        var idxEntries: [(UInt32, UInt32, UInt32, PropAttrs)] = []
+                        var strEntries: [(UInt32, UInt32, PropAttrs)] = []
                         vm.shapes.forEachEntry(of: shape0, enumerableOnly: false) { atom, slot, attrs in
                             if vm.atomTable.isSpecialPrefixAtom(atom) { return }
                             if let idx = vm.atomTable.parseCanonicalArrayIndex(atom) {
@@ -3115,7 +3120,7 @@ extension JSVM {
                         if oc.overflow != 0 {
                             let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
                             let ovf = ovfRaw.load(as: ChSmallValueArrayCell.self)
-                            let ovfIdx = Int(slot - hdr.aux)
+                            let ovfIdx = (Int(slot) - Int(hdr.aux))
                             if ovfIdx < Int(ovf.len) {
                                 let sv = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)
                                 val = vm.heap.unpackSmallValue(SmallValue(raw: sv))
@@ -3207,7 +3212,7 @@ extension JSVM {
                             }
                         }
                         if !hasIndex {
-                            var symAtoms: [(atom: UInt32, slot: UInt16, attrs: PropAttrs)] = []
+                            var symAtoms: [(atom: UInt32, slot: UInt32, attrs: PropAttrs)] = []
                             try vm.shapes.forEachEntry(of: srcShape, enumerableOnly: false) { atom, slot, attrs in
                                 if vm.atomTable.isSymbolAtom(atom) {
                                     if hasSymbols { symAtoms.append((atom, slot, attrs)) }
@@ -3229,7 +3234,7 @@ extension JSVM {
                                         let oc = sRaw.load(as: ChObjectCell.self)
                                         if oc.overflow != 0 {
                                             let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
-                                            let ovfIdx = Int(slot - sHdr.aux)
+                                            let ovfIdx = (Int(slot) - Int(sHdr.aux))
                                             let ovfLen = Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len)
                                             rawVal = ovfIdx < ovfLen
                                                 ? vm.heap.unpackSmallValue(SmallValue(raw: ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)))
@@ -3265,7 +3270,7 @@ extension JSVM {
                                             let oc = sRaw.load(as: ChObjectCell.self)
                                             if oc.overflow != 0 {
                                                 let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
-                                                let ovfIdx = Int(slot - sHdr.aux)
+                                                let ovfIdx = (Int(slot) - Int(sHdr.aux))
                                                 let ovfLen = Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len)
                                                 rawVal = ovfIdx < ovfLen
                                                     ? vm.heap.unpackSmallValue(SmallValue(raw: ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)))
@@ -3477,7 +3482,7 @@ extension JSVM {
             try vm.defineOwnProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("raw"), value: vm.tempRoot(at: rawIdx), attrs: [])
             try vm.freezeObject(vm.tempRoot(at: mark))
             let site = vm.tempRoot(at: mark)
-            vm.templateSites[key] = site
+            vm.setTemplateSite(key, site)
             return site
         })
         try setGlobal("__ch_require_obj", try registerNativeFunction { _, _, args in
@@ -4187,7 +4192,7 @@ extension JSVM {
                     }
                     if exclOk {
                         let entries = vm.shapes.orderedEntries(of: srcHdr.extra, enumerableOnly: true)
-                        var kept: [(atomId: UInt32, slot: UInt16)] = []
+                        var kept: [(atomId: UInt32, slot: UInt32)] = []
                         kept.reserveCapacity(entries.count)
                         var fastOk = true
                         for e in entries {
@@ -4204,7 +4209,7 @@ extension JSVM {
                                 if oc.overflow != 0 {
                                     let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
                                     let ovf = ovfRaw.load(as: ChSmallValueArrayCell.self)
-                                    let ovfIdx = Int(e.slot - srcHdr.aux)
+                                    let ovfIdx = (Int(e.slot) - Int(srcHdr.aux))
                                     sv = ovfIdx < Int(ovf.len) ? ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self) : CH_SV_UNDEFINED
                                 } else {
                                     sv = CH_SV_UNDEFINED
@@ -4252,7 +4257,7 @@ extension JSVM {
                                     if oc.overflow != 0 {
                                         let ovfRaw = vm.heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
                                         let ovf = ovfRaw.load(as: ChSmallValueArrayCell.self)
-                                        let ovfIdx = Int(e.slot - curHdr.aux)
+                                        let ovfIdx = (Int(e.slot) - Int(curHdr.aux))
                                         sv = ovfIdx < Int(ovf.len) ? ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self) : CH_SV_UNDEFINED
                                     } else {
                                         sv = CH_SV_UNDEFINED
@@ -4264,7 +4269,9 @@ extension JSVM {
                             let outVal = vm.tempRoot(at: outIdx)
                             if canCacheRest, let finalOutPtr = outVal.asPtr, !finalOutPtr.isNull {
                                 let outHdr = vm.heap.rawPtr(finalOutPtr).load(as: ChCellHeader.self)
-                                if UInt32(outHdr.kind) == CH_CELL_OBJECT && Int(outHdr.aux) >= kept.count {
+                                // @ref LLP 0003#dictionary-shapes -- no cache gives a dictionary shape to a second object
+                                if UInt32(outHdr.kind) == CH_CELL_OBJECT && Int(outHdr.aux) >= kept.count,
+                                   !ShapeTable.isDictionary(srcShapeId), !ShapeTable.isDictionary(outHdr.extra) {
                                     var entry = ChObjRestEntry()
                                     entry.keyLo = cacheLo
                                     entry.keyHi = cacheHi
@@ -4906,6 +4913,10 @@ extension JSVM {
 
         // 18. Register constructor -> intrinsic prototype mapping for cross-realm GetPrototypeFromConstructor
         registerActiveRealmCtorProtoKinds()
+
+        // 19. eval and the Function constructors (DynamicCode.swift). Last: they replace the
+        // Function constructor and the direct-eval helpers that were defined above.
+        try installDynamicCodeBuiltins()
     }
 
     // MARK: - Comparison & Introspection Helpers
@@ -4953,8 +4964,11 @@ extension JSVM {
         }
         if !shapes.shapeHasArrayIndexKey(ap.header.extra, atoms: atomTable) &&
            !shapes.shapeHasArrayIndexKey(op.header.extra, atoms: atomTable) {
-            statePtr.pointee.safeArrayProtoShape = ap.header.extra
-            statePtr.pointee.safeObjectProtoShape = op.header.extra
+            // The VM state keeps these ids with no epoch, so they must not be dictionary shapes.
+            if !ShapeTable.isDictionary(ap.header.extra) && !ShapeTable.isDictionary(op.header.extra) {
+                statePtr.pointee.safeArrayProtoShape = ap.header.extra
+                statePtr.pointee.safeObjectProtoShape = op.header.extra
+            }
             return false
         }
         let key = String(idx)
@@ -5114,12 +5128,15 @@ extension JSVM {
             return tempRoot(at: mark)
         }
         if obj.isClosure, let ptr = obj.asPtr, !ptr.isNull {
-            let cl = heap.rawPtr(ptr).load(as: ChClosureCell.self)
-            let pad = cl.pad
-            let hasProtoProp = closureHasPrototypeProperty(cl)
+            // The array allocation can run a GC that moves the closure and its property object.
+            // Thus the closure is a root, and its cell is read after the allocation.
+            let objIdx = pushTempRoot(obj)
+            defer { popTempRoots(to: objIdx) }
             let arr = try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let mark = pushTempRoot(arr)
-            defer { popTempRoots(to: mark) }
+            let cl = heap.rawPtr(tempRoot(at: objIdx).asPtr ?? ptr).load(as: ChClosureCell.self)
+            let pad = cl.pad
+            let hasProtoProp = closureHasPrototypeProperty(cl)
             if pad != 0 {
                 let pShape = heap.rawPtr(HeapPtr32(unchecked: pad)).load(as: ChCellHeader.self).extra
                 try pushOrderedShapeKeys(shapeId: pShape, onlyEnumerable: onlyEnumerable, into: mark)
@@ -5147,10 +5164,12 @@ extension JSVM {
         case CH_CELL_OBJECT:
             let shapeId = hdr.extra
             let cap = min(max(shapes.liveCount(of: shapeId), 4), 4096)
+            // Read before the allocation: a GC can move the object, and `ptr` is not a root.
+            let isGlobal = isAnyRealmGlobalObject(ptr)
             let arr = try allocArray(capacity: cap, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let mark = pushTempRoot(arr)
             defer { popTempRoots(to: mark) }
-            try pushOrderedShapeKeys(shapeId: shapeId, onlyEnumerable: onlyEnumerable, into: mark, skipCompilerHelpers: isAnyRealmGlobalObject(ptr))
+            try pushOrderedShapeKeys(shapeId: shapeId, onlyEnumerable: onlyEnumerable, into: mark, skipCompilerHelpers: isGlobal)
             return tempRoot(at: mark)
         case CH_CELL_ARRAY:
             let len = Int(hdr.extra)

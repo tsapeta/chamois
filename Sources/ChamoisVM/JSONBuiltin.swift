@@ -36,6 +36,8 @@ extension JSVM {
             let (nextShape, slot) = vm.shapes.transitionAdd(
                 from: parentShapeId, atomId: atomId, inlineCap: UInt16(CH_JSON_OBJ_INLINE_MAX)
             )
+            // The parser keeps the shape of an object in a C local until the object is complete.
+            if ShapeTable.isDictionary(nextShape) { vm.shapes.pinDictionary(nextShape) }
             outNextShape?.pointee = nextShape
             outSlot?.pointee = slot
             return 0
@@ -52,8 +54,14 @@ extension JSVM {
                 return -1
             }
             let entries = vm.shapes.orderedEntries(of: shapeId, enumerableOnly: true)
-            var idxProps: [(UInt32, String, UInt16)] = []
-            var strProps: [(String, UInt16)] = []
+            // A descriptor has 16-bit slots. Only a dictionary shape can have a larger slot, and
+            // then the generic serializer takes the value.
+            if ShapeTable.isDictionary(shapeId), entries.contains(where: { $0.1 > UInt32(UInt16.max) }) {
+                vm.jsonSawBoxedPrimitive = true
+                return -1
+            }
+            var idxProps: [(UInt32, String, UInt32)] = []
+            var strProps: [(String, UInt32)] = []
             strProps.reserveCapacity(entries.count)
             for (atomId, slot) in entries {
                 let name = vm.atomName(atomId)
@@ -160,6 +168,7 @@ extension JSVM {
         var outRaw: UInt64 = CH_ETAG_UNDEFINED
         var errBuf = [CChar](repeating: 0, count: 256)
         var ops = Self.jsonHostOps
+        let pinMark = shapes.dictionaryPinCount
         let status = ch_json_parse(
             statePtr,
             tempRoot(at: mark).raw,
@@ -168,6 +177,8 @@ extension JSVM {
             &errBuf,
             UInt32(errBuf.count)
         )
+        // All the objects of the result have their shapes in their headers now.
+        shapes.unpinDictionaries(to: pinMark)
         syncFromC()
 
         if status != CH_JSON_OK {

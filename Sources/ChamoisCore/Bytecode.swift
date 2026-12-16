@@ -69,6 +69,10 @@ public struct FunctionBytecode: Sendable {
     public private(set) var code: [UInt32]
     public private(set) var consts: [Double]
     public let sourceText: String?
+    /// The source positions of the statements, as an encoded `SourcePositionTable`, or empty when
+    /// the function was compiled without them. They are not part of the module's content hash,
+    /// so a module has the same static AOT library with and without them.
+    public private(set) var positions: [UInt8]
     /// Optional TypeScript parameter type hints (parallel to `0..<numParams`, or empty for untyped JS).
     public let paramTypeHints: [TypeHint]
     /// Optional TypeScript return type hint (`.any` for untyped JS or unannotated functions).
@@ -96,6 +100,7 @@ public struct FunctionBytecode: Sendable {
         code: [UInt32],
         consts: [Double],
         sourceText: String? = nil,
+        positions: [UInt8] = [],
         paramTypeHints: [TypeHint] = [],
         returnTypeHint: TypeHint = .any,
         closureBase: UInt32 = 0
@@ -116,6 +121,7 @@ public struct FunctionBytecode: Sendable {
         self.code = code
         self.consts = consts
         self.sourceText = sourceText
+        self.positions = positions
         self.paramTypeHints = paramTypeHints
         self.returnTypeHint = returnTypeHint
         self.closureBase = closureBase
@@ -126,6 +132,13 @@ public struct FunctionBytecode: Sendable {
         var copy = self
         copy.code = []
         copy.consts = []
+        return copy
+    }
+
+    /// This function without its source positions (see `BytecodeModule.withoutSourcePositions`).
+    public func withoutSourcePositions() -> FunctionBytecode {
+        var copy = self
+        copy.positions = []
         return copy
     }
 
@@ -169,6 +182,15 @@ public struct BytecodeModule: Sendable {
         self.atoms = atoms
         self.entryFunctionId = entryFunctionId
         self.contentHash = contentHash
+    }
+
+    /// This module without the source positions of its functions. Its `.chbc` file has no debug
+    /// section, so it is smaller, and stack traces give function names without lines. The content
+    /// hash does not cover the positions, so it stays the same.
+    public func withoutSourcePositions() -> BytecodeModule {
+        BytecodeModule(
+            functions: functions.map { $0.withoutSourcePositions() }, strings: strings, atoms: atoms,
+            entryFunctionId: entryFunctionId, contentHash: contentHash)
     }
 
     /// This module without the code and constants of its functions. The rest (function names and

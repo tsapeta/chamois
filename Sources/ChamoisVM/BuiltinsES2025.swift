@@ -574,12 +574,13 @@ extension JSVM {
                     }
                     return .bool(false)
                 }
+                // The module evaluation and the export getter can run a GC, so the descriptor is a root first.
+                let dIdx = vm.pushTempRoot(descArg)
+                defer { vm.popTempRoots(to: dIdx) }
                 if let ensure = ensureEvaluated { try ensure(vm) }
                 guard exportSet.contains(kName) else { return .bool(false) }
                 let curVal = try evalExport(vm, kName)
                 let vIdx = vm.pushTempRoot(curVal)
-                let dIdx = vm.pushTempRoot(descArg)
-                defer { vm.popTempRoots(to: vIdx) }
                 let descObj = vm.tempRoot(at: dIdx)
                 if try vm.hasPropertyInThrowing(descObj, key: "get") || vm.hasPropertyInThrowing(descObj, key: "set") {
                     return .bool(false)
@@ -720,7 +721,7 @@ extension JSVM {
         }, name: "__ch_with_set", length: 4)
         try defineBuiltin(.object(globalObject), name: "__ch_with_set", value: withSetFn, attrs: .builtinMethod)
 
-        // Default direct eval fallback (overridden by host/test262 runner when dynamic eval is enabled)
+        // Plain-call forms of the direct eval helpers. installDynamicCodeBuiltins replaces them.
         let directEvalFallback = try registerNativeFunction({ vm, _, args in
             guard !args.isEmpty else { return .undefined }
             let fn = args[0]

@@ -20,6 +20,10 @@ extern "C" {
 
 /* Virtual memory (demand-paged zeroed RW pages, CoW remap, and CoW file overlay) */
 void *ch_vm_alloc(size_t size);
+/* Reserves address space without usable pages. ch_vm_commit makes a page-aligned sub-range
+ * readable and writable (zeroed on first use). Release the reservation with ch_vm_free. */
+void *ch_vm_reserve(size_t size);
+int ch_vm_commit(void *ptr, size_t size);
 void ch_vm_free(void *ptr, size_t size);
 size_t ch_page_size(void);
 int ch_vm_remap_cow(void *dstAddr, const void *srcAddr, size_t size);

@@ -8,17 +8,30 @@ import Foundation
 
 public extension JSVM {
     /// Convenience helper: compile JS, TypeScript, JSX, or TSX source to bytecode, load it, and run it in the interpreter.
+    /// `debugStatements` adds a debugger marker to each statement (see `JSCompiler.compile`).
     @discardableResult
     func evaluate(
         _ source: String,
         moduleName: String = "<eval>",
         language: SourceLanguage = .javaScript,
-        jsx: JSXOptions = .classic
+        jsx: JSXOptions = .classic,
+        debugStatements: Bool = false
     ) throws -> JSValue {
-        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language, jsx: jsx)
+        let bytecode = try JSCompiler.compile(
+            source, moduleName: moduleName, language: language, jsx: jsx, debugStatements: debugStatements)
         return try withBoundary {
+            attachDynamicCodeCompilerIfNeeded()
             let loaded = try loadModule(bytecode, sourceURL: moduleName)
             return try run(loaded)
+        }
+    }
+
+    /// Gives this VM the Chamois compiler for `eval` and `Function`, unless the host set one.
+    /// `evaluate` and `evaluateAOT` call it: a host that compiles source already links the
+    /// compiler. A VM with `JSVMConfiguration.allowsDynamicCode == false` still refuses both.
+    func attachDynamicCodeCompilerIfNeeded() {
+        if dynamicCodeCompiler == nil {
+            dynamicCodeCompiler = .javaScript
         }
     }
 
@@ -101,6 +114,7 @@ public extension JSVM {
             ubsan: ubsan
         )
         let res = try withBoundary {
+            attachDynamicCodeCompilerIfNeeded()
             let loaded = try loadModule(bytecode, sourceURL: moduleName)
             try registerAOTModule(lib.modulePointer, for: loaded)
             return try run(loaded)

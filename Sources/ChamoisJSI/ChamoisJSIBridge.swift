@@ -1,8 +1,218 @@
 import CChamoisABI
 import ChamoisCompile
 import ChamoisCore
+import ChamoisInspector
 import ChamoisVM
 import Foundation
+
+/// The state that the JSI bridge keeps with each VM (`JSVM.embedderData`).
+private final class JSIVMState {
+    /// Compile JavaScript source with a debugger marker at each statement.
+    var debugStatements = false
+    /// With `debugStatements`: the source text of each script by URL, for the debugger clients.
+    /// JS thread only.
+    var scriptSources: [String: String] = [:]
+    private let lock = NSLock()
+    private var inspectorStorage: JSIInspector?
+
+    /// The debugger session of the VM. Safe on all threads.
+    func inspector(create: Bool) -> JSIInspector? {
+        lock.lock()
+        defer { lock.unlock() }
+        if inspectorStorage == nil && create {
+            let inspector = JSIInspector()
+            // Runs on the JS thread.
+            inspector.session.scriptSourceProvider = { [weak self] url in self?.scriptSources[url] }
+            inspectorStorage = inspector
+        }
+        return inspectorStorage
+    }
+}
+
+/// One client of the debugger session of a VM (one debugger frontend). The object keeps `ctx`
+/// until its last reference goes away, so a send that started before `disconnect` stays valid.
+private final class JSIInspectorClient: @unchecked Sendable {
+    let inspector: JSIInspector
+    let id: Int64
+    let ctx: UnsafeMutableRawPointer?
+    let sendFn: ChJsiInspectorSendFn?
+    let releaseFn: ChJsiReleaseFn?
+
+    init(inspector: JSIInspector, id: Int64, ctx: UnsafeMutableRawPointer?,
+         sendFn: ChJsiInspectorSendFn?, releaseFn: ChJsiReleaseFn?) {
+        self.inspector = inspector
+        self.id = id
+        self.ctx = ctx
+        self.sendFn = sendFn
+        self.releaseFn = releaseFn
+    }
+
+    deinit {
+        if let release = releaseFn, let ctx { release(ctx) }
+    }
+}
+
+/// The debugger session of one VM and its clients.
+private final class JSIInspector: @unchecked Sendable {
+    let session = CDPSession(title: "Chamois", scriptURL: "")
+    /// Guards `clients`. No send runs with the lock held.
+    private let lock = NSLock()
+    private var clients: [Int64: JSIInspectorClient] = [:]
+    private var nextClientId: Int64 = 1
+    /// JS thread only.
+    var isAttached = false
+
+    init() {
+        session.evaluatesTypeScript = false
+        session.sendMessage = { [unowned self] clientId, data in
+            self.lock.lock()
+            let found = self.clients[clientId]
+            self.lock.unlock()
+            guard let client = found, let send = client.sendFn else { return }
+            data.withUnsafeBytes { raw in
+                send(client.ctx, raw.bindMemory(to: UInt8.self).baseAddress, raw.count)
+            }
+        }
+    }
+
+    func addClient(ctx: UnsafeMutableRawPointer?, sendFn: ChJsiInspectorSendFn?, releaseFn: ChJsiReleaseFn?) -> JSIInspectorClient {
+        lock.lock()
+        let client = JSIInspectorClient(inspector: self, id: nextClientId, ctx: ctx, sendFn: sendFn, releaseFn: releaseFn)
+        nextClientId += 1
+        clients[client.id] = client
+        lock.unlock()
+        session.clientConnected(client.id)
+        return client
+    }
+
+    func removeClient(_ client: JSIInspectorClient) {
+        lock.lock()
+        let known = clients.removeValue(forKey: client.id) != nil
+        lock.unlock()
+        guard known else { return }
+        session.clientDisconnected(client.id)
+    }
+
+    /// JS thread. Connects the session to the VM the first time, then runs the queued requests.
+    func drain(vm: JSVM) {
+        if !isAttached {
+            isAttached = true
+            // React Native has its own console, which reports with chamois_jsi_inspector_console.
+            session.attach(to: vm, hookConsole: false)
+        }
+        session.drainPendingCommands(vm: vm)
+    }
+
+    /// JS thread, when the VM is destroyed.
+    func shutDown() {
+        session.stop()
+        if isAttached {
+            session.detach()
+            isAttached = false
+        }
+    }
+}
+
+@inline(__always)
+private func jsiState(_ vm: JSVM) -> JSIVMState? {
+    vm.embedderData as? JSIVMState
+}
+
+/// With debug statements on: keeps the text of a JavaScript source buffer, so that a debugger
+/// client can show it (`Debugger.getScriptSource`). A `.chbc` buffer has no source text.
+private func rememberScriptSource(_ vm: JSVM, _ ptr: UnsafePointer<UInt8>?, _ len: Int, url: String) {
+    guard let state = jsiState(vm), state.debugStatements, !url.isEmpty, let ptr, len > 0 else { return }
+    if BytecodeModule.isSerialized(UnsafeRawBufferPointer(start: ptr, count: len)) { return }
+    state.scriptSources[url] = decodeUTF8String(ptr, len)
+}
+
+@_cdecl("chamois_jsi_inspector_connect")
+public func chamoisJsiInspectorConnect(
+    _ swiftVm: UnsafeMutableRawPointer?,
+    _ config: UnsafePointer<ChJsiInspectorClientConfig>?,
+    _ ctx: UnsafeMutableRawPointer?,
+    _ sendFn: ChJsiInspectorSendFn?,
+    _ releaseFn: ChJsiReleaseFn?
+) -> UnsafeMutableRawPointer? {
+    guard let swiftVm,
+          let inspector = jsiState(Unmanaged<JSVM>.fromOpaque(swiftVm).takeUnretainedValue())?.inspector(create: true)
+    else { return nil }
+    let cfg = config?.pointee ?? ChJsiInspectorClientConfig()
+    let session = inspector.session
+    let client = inspector.addClient(ctx: ctx, sendFn: sendFn, releaseFn: releaseFn)
+    // The VM thread applies these before the commands that follow.
+    session.queueExecutionContext(
+        id: cfg.executionContextId != 0 ? Int(cfg.executionContextId) : nil,
+        name: (cfg.executionContextName ?? cfg.title).map { String(cString: $0) },
+        origin: cfg.executionContextOrigin.map { String(cString: $0) },
+        for: client.id)
+    if cfg.enableRuntimeDomain != 0 { session.queueHostCommand("Runtime.enable", for: client.id) }
+    if cfg.enableDebuggerDomain != 0 { session.queueHostCommand("Debugger.enable", for: client.id) }
+    if let state = cfg.importedState, cfg.importedStateLen > 0 {
+        session.importState(Data(bytes: state, count: Int(cfg.importedStateLen)), for: client.id)
+    }
+    return Unmanaged.passRetained(client).toOpaque()
+}
+
+@_cdecl("chamois_jsi_inspector_dispatch")
+public func chamoisJsiInspectorDispatch(
+    _ clientPtr: UnsafeMutableRawPointer?, _ json: UnsafePointer<UInt8>?, _ len: Int
+) -> Int32 {
+    guard let clientPtr, let json, len > 0 else { return 0 }
+    let client = Unmanaged<JSIInspectorClient>.fromOpaque(clientPtr).takeUnretainedValue()
+    return client.inspector.session.receive(Data(bytes: json, count: len), from: client.id) ? 1 : 0
+}
+
+@_cdecl("chamois_jsi_inspector_drain")
+public func chamoisJsiInspectorDrain(_ swiftVm: UnsafeMutableRawPointer?) {
+    guard let swiftVm else { return }
+    let vm = Unmanaged<JSVM>.fromOpaque(swiftVm).takeUnretainedValue()
+    jsiState(vm)?.inspector(create: false)?.drain(vm: vm)
+}
+
+@_cdecl("chamois_jsi_inspector_console")
+public func chamoisJsiInspectorConsole(
+    _ swiftVm: UnsafeMutableRawPointer?,
+    _ type: UnsafePointer<CChar>?,
+    _ args: UnsafePointer<UInt64>?,
+    _ argc: Int,
+    _ timestampMs: Double
+) {
+    guard let swiftVm else { return }
+    let vm = Unmanaged<JSVM>.fromOpaque(swiftVm).takeUnretainedValue()
+    // With debug statements on (a development runtime), the session keeps the messages that come
+    // before the first debugger client connects.
+    guard let state = jsiState(vm), let inspector = state.inspector(create: state.debugStatements) else { return }
+    // A session that no client drained yet is connected here, so that it keeps the message.
+    if !inspector.isAttached { inspector.drain(vm: vm) }
+    var values: [JSValue] = []
+    if let args, argc > 0 {
+        values.reserveCapacity(argc)
+        for i in 0..<argc { values.append(JSValue(raw: args[i])) }
+    }
+    // The caller keeps the values alive (JSI handles); the session pins the objects it reports.
+    inspector.session.addConsoleMessage(
+        type: type.map { String(cString: $0) } ?? "log", args: values, timestampMs: timestampMs > 0 ? timestampMs : nil)
+}
+
+@_cdecl("chamois_jsi_inspector_export_state")
+public func chamoisJsiInspectorExportState(
+    _ clientPtr: UnsafeMutableRawPointer?, _ ctx: UnsafeMutableRawPointer?, _ sink: ChJsiUtf8SinkFn?
+) {
+    guard let clientPtr, let sink else { return }
+    let client = Unmanaged<JSIInspectorClient>.fromOpaque(clientPtr).takeUnretainedValue()
+    let data = client.inspector.session.exportedState
+    data.withUnsafeBytes { raw in
+        sink(ctx, raw.bindMemory(to: UInt8.self).baseAddress, raw.count)
+    }
+}
+
+@_cdecl("chamois_jsi_inspector_disconnect")
+public func chamoisJsiInspectorDisconnect(_ clientPtr: UnsafeMutableRawPointer?) {
+    guard let clientPtr else { return }
+    let client = Unmanaged<JSIInspectorClient>.fromOpaque(clientPtr).takeRetainedValue()
+    client.inspector.removeClient(client)
+}
 
 private enum PreparedBacking {
     case bytecode(BytecodeModule)
@@ -42,7 +252,8 @@ private func prepareScriptBacking(
     moduleName: String,
     bufferOwner: UnsafeMutableRawPointer?,
     bufferRelease: ChJsiReleaseFn?,
-    verifyChecksum: Bool
+    verifyChecksum: Bool,
+    debugStatements: Bool = false
 ) throws -> PreparedBacking {
     var ownershipTransferred = false
     defer {
@@ -70,7 +281,8 @@ private func prepareScriptBacking(
             return .bytecode(try BytecodeModule(serialized: bytes))
         }
     }
-    return .bytecode(try JSCompiler.compile(decodeUTF8String(ptr, len), moduleName: moduleName))
+    return .bytecode(try JSCompiler.compile(
+        decodeUTF8String(ptr, len), moduleName: moduleName, debugStatements: debugStatements))
 }
 
 private func loadPreparedBacking(_ backing: PreparedBacking, into vm: JSVM, sourceURL: String) throws -> LoadedModule {
@@ -125,40 +337,39 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         let cfg = configPtr?.pointee ?? ChJsiRuntimeConfig()
         let nursery = cfg.nurseryBytes > 0 ? cfg.nurseryBytes : 4 * 1024 * 1024
         let oldSpace = cfg.oldSemiSpaceBytes > 0 ? cfg.oldSemiSpaceBytes : 64 * 1024 * 1024
+        // The old generation starts at `oldSpace` and can grow to `maxOldSpace`.
+        let maxOldSpace = cfg.maxOldSemiSpaceBytes > 0
+            ? max(cfg.maxOldSemiSpaceBytes, oldSpace)
+            : max(oldSpace, 512 * 1024 * 1024)
         let mode = VMThreadSafetyMode(rawValue: cfg.threadSafetyMode) ?? .unchecked
         let vmConfig = JSVMConfiguration(
             threadSafety: mode,
             validateForeignValues: cfg.validateForeignValues != 0,
-            skipBytecodeChecksum: cfg.skipBytecodeChecksum != 0
+            skipBytecodeChecksum: cfg.skipBytecodeChecksum != 0,
+            allowsDynamicCode: cfg.disallowDynamicCode == 0
         )
         let vm = JSVM(
             nurseryBytes: nursery,
             oldSemiSpaceBytes: oldSpace,
+            maxOldSemiSpaceBytes: maxOldSpace,
             configuration: vmConfig
         )
-        // Install globalThis.eval using ChamoisCompile (kept out of core ChamoisVM for modularity)
-        if let evalFn = try? vm.registerNativeFunction({ innerVm, _, args in
-            guard let first = args.first else { return .undefined }
-            guard let code = innerVm.readString(first) else { return first }
-            let bc: BytecodeModule
-            do {
-                bc = try JSCompiler.compile(code, moduleName: "<eval>")
-            } catch {
-                throw VMError.jsException("SyntaxError: \(error)")
-            }
-            let loaded = try innerVm.loadModule(bc, sourceURL: "<eval>")
-            return try innerVm.run(loaded)
-        }, name: "eval", length: 1) {
-            try? vm.defineBuiltin(.object(vm.globalObject), name: "eval", value: evalFn, attrs: .builtinMethod)
-        }
+        // eval and Function compile with ChamoisCompile (JSVMConfiguration.allowsDynamicCode).
+        vm.dynamicCodeCompiler = .javaScript
         if cfg.gcStress != 0 {
             vm.heap.gcStress = true
         }
+        let state = JSIVMState()
+        state.debugStatements = cfg.debugStatements != 0
+        vm.embedderData = state
         return Unmanaged.passRetained(vm).toOpaque()
     }
 
     ops.vmDestroy = { swiftVm in
         guard let swiftVm else { return }
+        let vm = Unmanaged<JSVM>.fromOpaque(swiftVm).takeUnretainedValue()
+        // A debugger session must not keep the VM paused or call into it after this point.
+        jsiState(vm)?.inspector(create: false)?.shutDown()
         Unmanaged<JSVM>.fromOpaque(swiftVm).release()
     }
 
@@ -201,13 +412,16 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         let vm = unwrapVM(swiftVm)
         let url = decodeCStringLen(sourceUrl, Int(sourceUrlLen))
         do {
+            // Before the call below, which can release the buffer.
+            rememberScriptSource(vm, utf8, Int(len), url: url)
             let backing = try prepareScriptBacking(
                 utf8,
                 Int(len),
                 moduleName: url.isEmpty ? "<main>" : url,
                 bufferOwner: bufferOwner,
                 bufferRelease: bufferRelease,
-                verifyChecksum: !vm.configuration.skipBytecodeChecksum
+                verifyChecksum: !vm.configuration.skipBytecodeChecksum,
+                debugStatements: jsiState(vm)?.debugStatements ?? false
             )
             let box = PreparedScriptBox(backing: backing, sourceURL: url)
             outPrepared?.pointee = Unmanaged.passRetained(box).toOpaque()
@@ -227,13 +441,16 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         let vm = unwrapVM(swiftVm)
         let url = decodeCStringLen(sourceUrl, Int(sourceUrlLen))
         do {
+            // Before the call below, which can release the buffer.
+            rememberScriptSource(vm, utf8, Int(len), url: url)
             let backing = try prepareScriptBacking(
                 utf8,
                 Int(len),
                 moduleName: url.isEmpty ? "<main>" : url,
                 bufferOwner: bufferOwner,
                 bufferRelease: bufferRelease,
-                verifyChecksum: !vm.configuration.skipBytecodeChecksum
+                verifyChecksum: !vm.configuration.skipBytecodeChecksum,
+                debugStatements: jsiState(vm)?.debugStatements ?? false
             )
             let loaded = try loadPreparedBacking(backing, into: vm, sourceURL: url)
             let (st, res) = vm.jsiRunLoadedModule(loaded)

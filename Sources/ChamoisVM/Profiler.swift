@@ -257,6 +257,9 @@ public enum DebugEventKind: UInt32, Sendable {
     case call = 2
     case loop = 3
     case debuggerStmt = 4
+    /// The start of a statement. Only modules compiled with debug statements report it. The
+    /// reported pc is the pc that the source position table has for the statement.
+    case statement = 5
 }
 
 public struct DebugCallFrameInfo: Sendable {
@@ -426,14 +429,14 @@ extension JSVM {
             statePtr.pointee.profileTickAccum = 0
             statePtr.pointee.profileIntervalNs = UInt64(session.samplingIntervalUs) * 1_000
             statePtr.pointee.profileLastSampleNs = ChamoisPlatform.monotonicNanoseconds()
-            statePtr.pointee.debugFlags |= UInt32(CH_DEBUG_FLAG_PROFILE)
+            ch_vm_debug_flags_set(statePtr, UInt32(CH_DEBUG_FLAG_PROFILE))
         }
     }
 
     /// Stop CPU profiling and return a standard `.cpuprofile` + ranked hot-function PGO report.
     public func stopCPUProfile() -> CPUProfileReport {
         withBoundary {
-            statePtr.pointee.debugFlags &= ~UInt32(CH_DEBUG_FLAG_PROFILE)
+            ch_vm_debug_flags_clear(statePtr, UInt32(CH_DEBUG_FLAG_PROFILE))
             statePtr.pointee.profileCallCounts = nil
             statePtr.pointee.profileBackEdges = nil
             statePtr.pointee.profileFuncCap = 0
@@ -552,39 +555,43 @@ extension JSVM {
         withBoundary {
             if enabled {
                 statePtr.pointee.debugHook = chamoisDebugHookTrampoline
-                statePtr.pointee.debugFlags |= UInt32(CH_DEBUG_FLAG_DEBUGGER)
+                ch_vm_debug_flags_set(statePtr, UInt32(CH_DEBUG_FLAG_DEBUGGER))
             } else {
-                statePtr.pointee.debugFlags &= ~UInt32(CH_DEBUG_FLAG_DEBUGGER)
+                ch_vm_debug_flags_clear(statePtr, UInt32(CH_DEBUG_FLAG_DEBUGGER))
             }
         }
     }
 
-    /// Thread-safe async interrupt signal so a CDP server thread can request pause while JS runs.
+    /// Asks the interpreter to report its next debug event, so that a debugger can pause JS that
+    /// runs now. Safe on all threads while the VM is alive: it is one atomic update of the debug
+    /// flags (the hook of the VM is set when the VM is made, and it stays set).
     public func requestDebuggerPauseAsync() {
-        statePtr.pointee.debugHook = chamoisDebugHookTrampoline
-        statePtr.pointee.debugFlags |= UInt32(CH_DEBUG_FLAG_DEBUGGER)
+        ch_vm_debug_flags_set(statePtr, UInt32(CH_DEBUG_FLAG_DEBUGGER))
     }
 
     /// Capture live call stack frames from the active C call frame stack (top-of-stack first).
+    /// `lineNumber` and `columnNumber` are 0-based (Chrome DevTools Protocol). They give the
+    /// statement that the frame runs now, or the first statement of the function when the pc of
+    /// the frame is not known (see `framePc`).
     public func captureCallFrames() -> [DebugCallFrameInfo] {
         var result: [DebugCallFrameInfo] = []
         guard let topFp = statePtr.pointee.fp else { return result }
         var cur = topFp
+        var above: UnsafeMutablePointer<ChCallFrame>? = nil
         var idx = 0
         while cur >= frameStack && idx < 128 {
             let fnId = Int(cur.pointee.fnId)
             let cf = makeProfileCallFrame(fnId: fnId)
             var localId = fnId
-            if let (_, lid) = resolveFunctionOrigin(fnId) {
+            var line = max(0, cf.lineNumber)
+            var column = max(0, cf.columnNumber)
+            let pc = framePc(cur, above: above)
+            if let (mod, lid) = resolveFunctionOrigin(fnId) {
                 localId = lid
-            }
-            let pc: Int
-            if idx == 0, let curIp = statePtr.pointee.curIp, fnId < funcCount, let baseCode = funcMetaPtr[fnId].code, curIp >= baseCode {
-                pc = baseCode.distance(to: curIp)
-            } else if let savedIp = cur.pointee.savedIp, fnId < funcCount, let baseCode = funcMetaPtr[fnId].code, savedIp >= baseCode {
-                pc = baseCode.distance(to: savedIp)
-            } else {
-                pc = 0
+                if let pc, let pos = mod.sourcePosition(localId: lid, pc: pc) {
+                    line = max(0, pos.line - 1)
+                    column = max(0, pos.column - 1)
+                }
             }
             result.append(DebugCallFrameInfo(
                 frameIndex: idx,
@@ -593,11 +600,12 @@ extension JSVM {
                 functionName: cf.functionName,
                 sourceURL: cf.url,
                 scriptId: cf.scriptId,
-                pc: pc,
-                lineNumber: max(0, cf.lineNumber),
-                columnNumber: max(0, cf.columnNumber)
+                pc: pc ?? 0,
+                lineNumber: line,
+                columnNumber: column
             ))
             if cur == frameStack { break }
+            above = cur
             cur = cur.advanced(by: -1)
             idx += 1
         }
@@ -623,6 +631,7 @@ extension JSVM {
         var url = ""
         var scriptId = "0"
         var line = 0
+        var column = 0
         if let (mod, localId) = resolveFunctionOrigin(fnId) {
             url = mod.sourceURL
             if let modIdx = loadedModules.firstIndex(where: { $0.baseFnId == mod.baseFnId }) {
@@ -631,7 +640,14 @@ extension JSVM {
             if localId >= 0 && localId < mod.functionCount {
                 let raw = mod.functionName(localId: localId)
                 if !raw.isEmpty { fnName = raw }
-                line = localId
+                if let pos = mod.firstSourcePosition(localId: localId) {
+                    // 0-based position of the first statement of the function.
+                    line = max(0, pos.line - 1)
+                    column = max(0, pos.column - 1)
+                } else {
+                    // No position table: the function index keeps functions with one name apart.
+                    line = localId
+                }
             }
         }
         return CPUProfileCallFrame(
@@ -639,7 +655,7 @@ extension JSVM {
             scriptId: scriptId,
             url: url,
             lineNumber: line,
-            columnNumber: 0
+            columnNumber: column
         )
     }
 

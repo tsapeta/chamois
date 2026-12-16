@@ -234,7 +234,7 @@ final class REPLSession {
             print("""
             Mode:      \(tsMode ? "TypeScript" : "JavaScript") / \(aotMode ? "C11 AOT" : "Interpreter")
             Nursery:   \(nurseryUsed) / \(nurseryCap)
-            Old gen:   \(oldUsed) / \(oldCap)
+            Old gen:   \(oldUsed) / \(oldCap) (max \(formatBytes(vm.heap.oldMaxCapacityBytes)))
             External:  \(extBytes)
             AOT libs:  \(aotCount) loaded
             """)

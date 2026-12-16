@@ -1,12 +1,19 @@
 import CChamoisABI
 import Chamois
 import ChamoisNode
+import ChamoisInspector
 import Foundation
 
 let chamoisVersion = "0.4.0"
 
+struct CDPTargetConfig {
+    let host: String
+    let port: UInt16
+    let breakOnStart: Bool
+}
+
 private let usageText = """
-Chamois \(chamoisVersion) - Zero-JIT Swift-native JavaScript & TypeScript engine
+Chamois \(chamoisVersion) - Swift-native JavaScript & TypeScript engine (no JIT by default)
 
 Usage:
   chamois [options] <file.js|ts|chbc>       Run a JS, TypeScript, or .chbc file
@@ -28,6 +35,8 @@ Options:
   --bytecode <path>      Supply an external .chbc v2 file referenced by --snapshot
   --external-bytecode    In `snapshot`, link .chbc by hash instead of embedding it inside .chsnap
   --no-inline-ext-strings In `snapshot`, keep external .chbc strings as relocations instead of inlining
+  --disallow-code-generation-from-strings
+                         Make eval and the Function constructors throw an EvalError
   --aot-size             Optimize AOT output for smaller binaries (-Os, outlined inline PICs)
   --pgo <file.cpuprofile> Select only hot functions from a .cpuprofile for C11 AOT
   --static               Emit static auto-registration constructor in `emit-c`
@@ -48,8 +57,12 @@ Options:
   -p, --print            Print the completion value of evaluated code
   --fuel <n>             Abort execution after <n> fuel ticks
   --nursery-mb <n>       Nursery size in MiB (default: 16)
-  --old-mb <n>           Max old-gen semi-space size in MiB (default: 128)
+  --old-mb <n>           Initial old-gen semi-space size in MiB (default: 128)
+  --max-old-mb <n>       Max old-gen semi-space size in MiB (default: 1024)
   --module-name <name>   Module name metadata for compile / eval
+  --source-map <path>    With `compile`: write a source map from code addresses to source positions
+  --source-name <name>   With `compile`: the source file name in the source map (default: input file name)
+  --strip-debug          With `compile`: leave the source positions out of the .chbc file
   --stub <path>          Custom chamois binary stub for `build`
   --profile              Enable CPU profiler and print hot functions + PGO AOT recommendations
   --profile-out <path>   Write Chrome DevTools `.cpuprofile` JSON to <path>
@@ -72,6 +85,7 @@ struct CLIOptions {
     var aot = false
     var jit = false
     var jitThreshold: UInt32?
+    var allowsDynamicCode = true
     var aotSize = false
     var pgoProfilePath: String?
     var emitStatic = false
@@ -86,8 +100,12 @@ struct CLIOptions {
     var fuel: Int64?
     var nurseryMB = 16
     var oldMB = 128
+    var maxOldMB = 1024
     var moduleName: String?
     var outputPath: String?
+    var sourceMapPath: String?
+    var sourceName: String?
+    var stripDebug = false
     var stubPath: String?
     var profile = false
     var profileOutPath: String?
@@ -124,12 +142,16 @@ func resolveAOTEmitOptions(
 func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: JSVM, timers: JSTimerScheduler) {
     let vm = JSVM(
         nurseryBytes: max(1, options.nurseryMB) * 1024 * 1024,
-        oldSemiSpaceBytes: max(2, options.oldMB) * 1024 * 1024
+        oldSemiSpaceBytes: max(2, options.oldMB) * 1024 * 1024,
+        maxOldSemiSpaceBytes: max(2, options.oldMB, options.maxOldMB) * 1024 * 1024,
+        configuration: JSVMConfiguration(allowsDynamicCode: options.allowsDynamicCode)
     )
     if options.jit {
         if let th = options.jitThreshold { vm.jitThreshold = th }
         vm.jitEnabled = true
     }
+    // eval and the Function constructors compile with the compiler that the CLI links.
+    vm.dynamicCodeCompiler = .javaScript
     vm.onConsoleLog = { line in
         print(line)
         ChamoisPlatform.flushStdout()
@@ -276,10 +298,13 @@ private func makeOrRestoreVM(
         let loadOpts = SnapshotLoadOptions(
             verifyChecksum: true,
             oldSemiSpaceBytes: max(2, options.oldMB) * 1024 * 1024,
+            maxOldSemiSpaceBytes: max(2, options.oldMB, options.maxOldMB) * 1024 * 1024,
             mappedModules: mappedImages,
-            hostBinder: makeCLISnapshotHostBinder()
+            hostBinder: makeCLISnapshotHostBinder(),
+            configuration: JSVMConfiguration(allowsDynamicCode: options.allowsDynamicCode)
         )
         let vm = try JSVM(snapshotURL: URL(fileURLWithPath: snapPath), options: loadOpts)
+        vm.dynamicCodeCompiler = .javaScript
         try refreshCLIProcessGlobals(vm: vm, options: options, entryScriptName: entryScriptName)
         let timers = vm.ensureEventLoop().timers
         return (vm, timers, mappedImages)
@@ -560,7 +585,9 @@ final class CLIModuleLoader {
             languageOverride: options.languageOverride,
             jsx: options.jsxOptions,
             aot: options.aot,
-            isVirtualBundle: embeddedBundle != nil
+            isVirtualBundle: embeddedBundle != nil,
+            // With the inspector, each statement gets a debugger marker (line breakpoints, steps).
+            debugStatements: options.inspectConfig != nil
         )
         if let bundle = embeddedBundle {
             loaderOpts.customResolver = { referrer, specifier, _ in
@@ -718,9 +745,11 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
         let loadOpts = SnapshotLoadOptions(
             verifyChecksum: false,
             oldSemiSpaceBytes: max(2, options.oldMB) * 1024 * 1024,
+            maxOldSemiSpaceBytes: max(2, options.oldMB, options.maxOldMB) * 1024 * 1024,
             hostBinder: makeCLISnapshotHostBinder()
         )
         let vm = try JSVM(snapshotBytes: rawBuf, backingFilePath: nil, options: loadOpts)
+        vm.dynamicCodeCompiler = .javaScript
         try refreshCLIProcessGlobals(vm: vm, options: options, entryScriptName: entryPath)
         let timers = vm.ensureEventLoop().timers
         _ = try invokeSnapshotEntryIfPresent(vm: vm, timers: timers)
@@ -850,7 +879,10 @@ private func runSource(
         }
         return vm.getRoot(resPin)
     } else {
-        let res = try vm.evaluate(source, moduleName: moduleName, language: language, jsx: options.jsxOptions)
+        // With the inspector, each statement gets a debugger marker (line breakpoints, steps).
+        let res = try vm.evaluate(
+            source, moduleName: moduleName, language: language, jsx: options.jsxOptions,
+            debugStatements: options.inspectConfig != nil)
         let resPin = vm.pinRoot(res)
         defer { vm.unpinRoot(resPin) }
         try timers.drain(on: vm, onIdle: onIdle)
@@ -890,10 +922,18 @@ private func runFile(path: String, options: CLIOptions) throws {
             port: cfg.port,
             title: URL(fileURLWithPath: absPath).lastPathComponent,
             scriptURL: "file://\(absPath)",
-            breakOnStart: cfg.breakOnStart
+            breakOnStart: cfg.breakOnStart,
+            productVersion: chamoisVersion
         )
         if !isBytecode, let src = String(data: data, encoding: .utf8) {
             srv.registerScript(scriptId: "1", url: "file://\(absPath)", source: src)
+        }
+        // Imported modules: the debugger client gets their source from the file.
+        srv.session.scriptSourceProvider = { url in
+            let filePath = url.hasPrefix("file://") ? String(url.dropFirst("file://".count)) : url
+            guard let bytes = FileManager.default.contents(atPath: filePath),
+                  !bytes.withUnsafeBytes({ BytecodeModule.isSerialized($0) }) else { return nil }
+            return String(data: bytes, encoding: .utf8)
         }
         srv.attach(to: vm)
         try srv.start()
@@ -986,14 +1026,17 @@ private func runEval(code: String, options: CLIOptions) throws {
     defer { withExtendedLifetime(snapshotMappedImages) {} }
     let inspector: CDPInspectorServer?
     if let cfg = options.inspectConfig {
+        // The script URL is the module name of the code, so that breakpoints find the module.
+        let evalURL = options.moduleName ?? "<eval>"
         let srv = CDPInspectorServer(
             host: cfg.host,
             port: cfg.port,
             title: "<eval>",
-            scriptURL: "chamois://eval",
-            breakOnStart: cfg.breakOnStart
+            scriptURL: evalURL,
+            breakOnStart: cfg.breakOnStart,
+            productVersion: chamoisVersion
         )
-        srv.registerScript(scriptId: "1", url: "chamois://eval", source: code)
+        srv.registerScript(scriptId: "1", url: evalURL, source: code)
         srv.attach(to: vm)
         try srv.start()
         inspector = srv
@@ -1045,7 +1088,14 @@ private func runCompile(inputPath: String, outputPath: String, options: CLIOptio
         language: language,
         jsx: options.jsxOptions
     )
-    try Data(module.serialized()).write(to: URL(fileURLWithPath: outputPath))
+    if let sourceMapPath = options.sourceMapPath {
+        let map = module.sourceMapJSON(
+            file: URL(fileURLWithPath: outputPath).lastPathComponent,
+            source: options.sourceName ?? URL(fileURLWithPath: inputPath).lastPathComponent)
+        try Data(map.utf8).write(to: URL(fileURLWithPath: sourceMapPath))
+    }
+    let shipped = options.stripDebug ? module.withoutSourcePositions() : module
+    try Data(shipped.serialized()).write(to: URL(fileURLWithPath: outputPath))
 }
 
 private func loadOrCompileBytecode(inputPath: String, options: CLIOptions) throws -> BytecodeModule {
@@ -1203,6 +1253,8 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
             options.aot = true
         case "--jit":
             options.jit = true
+        case "--disallow-code-generation-from-strings":
+            options.allowsDynamicCode = false
         case "--jit-threshold":
             guard let raw = args.popFirst(), let th = UInt32(raw) else { fail("--jit-threshold requires an integer") }
             options.jitThreshold = th
@@ -1282,6 +1334,14 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
         case "--module-name":
             guard let name = args.popFirst() else { fail("--module-name requires a name") }
             options.moduleName = name
+        case "--source-map":
+            guard let path = args.popFirst() else { fail("--source-map requires a path") }
+            options.sourceMapPath = path
+        case "--source-name":
+            guard let name = args.popFirst() else { fail("--source-name requires a name") }
+            options.sourceName = name
+        case "--strip-debug":
+            options.stripDebug = true
         case "--stub":
             guard let path = args.popFirst() else { fail("--stub requires a path") }
             options.stubPath = path
@@ -1309,6 +1369,11 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
                 fail("--old-mb requires a positive integer")
             }
             options.oldMB = n
+        case "--max-old-mb":
+            guard let raw = args.popFirst(), let n = Int(raw), n > 0 else {
+                fail("--max-old-mb requires a positive integer")
+            }
+            options.maxOldMB = n
         case "--":
             afterDoubleDash.append(contentsOf: args)
             args.removeAll()

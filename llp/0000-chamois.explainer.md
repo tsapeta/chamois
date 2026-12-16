@@ -10,7 +10,7 @@
 
 ## Overview
 
-Chamois is a zero-JIT, Swift-native JavaScript and TypeScript engine targeting Swift 6 on macOS 14+, iOS 17+, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`) with zero external SwiftPM dependencies.
+Chamois is a Swift-native JavaScript and TypeScript engine that is designed to run without a JIT, targeting Swift 6 on macOS 14+, iOS 17+, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`) with zero external SwiftPM dependencies.
 
 It combines four layers:
 - Ahead-of-time register bytecode (`.chbc` v2, zero-copy file-mapped)
@@ -29,6 +29,7 @@ CChamoisABI (C11 ABI, interpreter, opt-in ARM64 JIT, GC, JSON, RegExp, locks, OS
       -> ChamoisSeam (JSRecord, JSClass, JSModule, ~Copyable zero-copy views)
       -> ChamoisAOT (AOTEmitter, LoopOpt/AllocLoopOpt/ArrayLoopOpt/FastLeaf, ClangAOTDriver)
     -> ChamoisCompile (JS/TS/JSX/TSX Lexer, Parser, AST, Bytecode Compiler, ModuleResolver)
+      -> ChamoisInspector (Chrome DevTools Protocol session and WebSocket server; needs ChamoisVM too)
   -> Chamois (umbrella re-export, JSModuleLoader, JSVM.evaluateModule / LockedJSVM.evaluateModuleAsync)
     -> ChamoisNode (opt-in Node.js built-ins: path, buffer, fs, fs/promises, crypto, events, url, util, os, process)
     -> ChamoisCLI (`chamois`), ChamoisCompilerCLI (`chamoisc`), ChamoisBench, ChamoisTest262
@@ -38,9 +39,19 @@ Optional React Native / Expo JSI integration (`ChamoisJSI` / `CChamoisJSI`) is g
 
 ## Key Decisions
 
-### Zero-JIT by default (with opt-in desktop ARM64 JIT)
+### No JIT by design, with an opt-in JIT variant
 
-iOS App Store binaries cannot allocate writable+executable JIT pages. Chamois stays zero-JIT by default across all platforms and compiles `JIT.c` out to zero-byte stubs on iOS, tvOS, visionOS, watchOS, and Windows, achieving near-JIT and above-JIT throughput through its C11 interpreter paired with ahead-of-time C11 compilation (`chamois compile-aot --target ios-arm64`). On macOS and Linux ARM64, an opt-in runtime JIT (`CH_ENABLE_JIT=1`, off unless `--jit` or `JSVM.jitEnabled = true`) can tier up warm functions directly from bytecode and live `ChPic4` caches; its soundness and lifecycle invariants live in `LLP 0004`.
+iOS App Store binaries cannot allocate writable+executable JIT pages. Chamois is designed to reach near-JIT and above-JIT throughput without a JIT: a tight C11 interpreter paired with ahead-of-time C11 compilation (`chamois compile-aot --target ios-arm64`), so hot functions compile to native machine code at build time with zero runtime code generation. This is the default on every platform, and the only mode on iOS and Windows.
+
+An ARM64 runtime JIT (`Sources/CChamoisABI/JIT.c`) is an opt-in variant for hosts that can map executable memory. It is compiled only on macOS and Linux `arm64` (`CH_ENABLE_JIT=1` in `Package.swift`); on iOS, tvOS, visionOS, watchOS, and Windows, `JIT.c` compiles to zero-byte stubs. It is off at run time unless the host sets `JSVM.jitEnabled = true` (CLI: `--jit`, `--jit-threshold <n>`). It compiles warm functions from bytecode and live inline caches to machine code with the `ChAotFn` ABI, so JIT code, AOT code, and the interpreter call each other through the same frames. Its soundness and lifecycle invariants live in `LLP 0004`. No design decision may depend on the JIT: every feature must work, and must be tested, with the JIT off.
+
+### Dynamic code is a configuration switch
+
+`eval`, `Function`, and the generator and async function constructors compile code at run time. `ChamoisVM` does not depend on `ChamoisCompile`, so a host attaches the compiler (`JSVM.dynamicCodeCompiler`; the `Chamois` umbrella module, the CLI, and the JSI runtime do this). `JSVMConfiguration.allowsDynamicCode` (default `true`) turns the feature off for a VM: each of the functions then throws an `EvalError`. `eval` is always an indirect (global) eval, because the compiler resolves local variables to registers and upvalues at compile time. Keep the switch: sandbox hosts rely on it.
+
+### Debug information stays cold, and the debugger is a library
+
+Source positions are a per-function table (`SourcePositionTable`, [LLP 0001](./0001-binary-abi-and-ieee754.spec.md#source-positions-and-debugger-markers)) that only stack traces, profiles, and debuggers read. `.chbc` files keep the tables in an optional section after all hot data, and `chamoisc --strip-debug` leaves it out. The Chrome DevTools Protocol code is the `ChamoisInspector` library, not part of the CLI, so the CLI (`--inspect`), Swift hosts, and the React Native JSI runtime use one `CDPSession`. The session has no transport: a host gives it the messages of its clients.
 
 ### Zero external SwiftPM dependencies
 

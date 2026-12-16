@@ -1051,9 +1051,11 @@ extension JSVM {
                 guard iterMethod.isClosure || vm.isNativeFunction(iterMethod) else {
                     throw VMError.jsException("TypeError: Source is not iterable")
                 }
+                // The method can be a closure in the nursery, and the array allocation can run a GC.
+                let iterMethodIdx = vm.pushTempRoot(iterMethod)
                 let collected = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
                 let colIdx = vm.pushTempRoot(collected)
-                let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: srcIdx), args: [])
+                let iter = try vm.call(vm.tempRoot(at: iterMethodIdx), thisVal: vm.tempRoot(at: srcIdx), args: [])
                 let iterIdx = vm.pushTempRoot(iter)
                 let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: vm.internAtom("next"))
                 let nextIdx = vm.pushTempRoot(nextFn)
@@ -1204,9 +1206,11 @@ extension JSVM {
                     guard iterMethod.isClosure || vm.isNativeFunction(iterMethod) else {
                         throw VMError.jsException("TypeError: Object is not iterable")
                     }
+                    // The method can be a closure in the nursery, and the array allocation can run a GC.
+                    let iterMethodIdx = vm.pushTempRoot(iterMethod)
                     let items = try vm.allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
                     let itemsIdx = vm.pushTempRoot(items)
-                    let iter = try vm.call(iterMethod, thisVal: vm.tempRoot(at: mark), args: [])
+                    let iter = try vm.call(vm.tempRoot(at: iterMethodIdx), thisVal: vm.tempRoot(at: mark), args: [])
                     let iterIdx = vm.pushTempRoot(iter)
                     let nextFn = try vm.getPropertyThrowing(vm.tempRoot(at: iterIdx), atomId: vm.internAtom("next"))
                     let nextIdx = vm.pushTempRoot(nextFn)
@@ -1955,74 +1959,51 @@ extension JSVM {
             return newTA
         }, name: "toReversed", length: 0), attrs: .builtinMethod)
 
-        func compareTypedArrayDefaults(_ a: Double, _ b: Double) -> Int {
-            if a.isNaN && b.isNaN { return 0 }
-            if a.isNaN { return 1 }
-            if b.isNaN { return -1 }
-            if a < b { return -1 }
-            if a > b { return 1 }
-            if a == 0.0 && b == 0.0 {
-                if a.sign == .minus && b.sign == .plus { return -1 }
-                if a.sign == .plus && b.sign == .minus { return 1 }
-            }
-            return 0
+        /// True when `a` comes before `b` in the default order of a typed array sort: numbers in
+        /// ascending order, -0 before +0, and NaN last.
+        @inline(__always)
+        func typedArrayDefaultLess(_ a: Double, _ b: Double) -> Bool {
+            if a < b { return true }
+            if a > b { return false }
+            if a == b { return a == 0.0 && a.sign == .minus && b.sign == .plus }
+            return !a.isNaN && b.isNaN
         }
 
-        func sortTypedArrayElements(_ vm: JSVM, taIdx: Int, kind: UInt16, len: Int, cmpIdx: Int) throws -> [JSValue] {
-            var elems: [JSValue] = []
-            elems.reserveCapacity(len)
-            let snapMark = vm.tempRoots.count
-            for i in 0..<len {
-                let el = try readTAElem(vm, vm.tempRoot(at: taIdx), kind: kind, index: i)
-                _ = vm.pushTempRoot(el)
-                elems.append(el)
-            }
-            let hasCmp = cmpIdx >= 0 && !vm.tempRoot(at: cmpIdx).isUndefined
-            let isBigInt = isBigIntTAKind(kind)
-            // Stable merge sort for spec-required stability & throwing comparator support
-            let indices = Array(0..<len)
-            func mergeSort(_ arr: [Int]) throws -> [Int] {
-                if arr.count <= 1 { return arr }
-                let mid = arr.count / 2
-                let left = try mergeSort(Array(arr[0..<mid]))
-                let right = try mergeSort(Array(arr[mid..<arr.count]))
-                var res: [Int] = []
-                res.reserveCapacity(arr.count)
-                var li = 0, ri = 0
-                while li < left.count && ri < right.count {
-                    let aVal = vm.tempRoot(at: snapMark + left[li])
-                    let bVal = vm.tempRoot(at: snapMark + right[ri])
-                    let cmp: Int
-                    if hasCmp {
-                        let r = try vm.call(vm.tempRoot(at: cmpIdx), thisVal: .undefined, args: [aVal, bVal])
-                        let d = try vm.toNumberThrowing(r)
-                        cmp = d.isNaN ? 0 : (d < 0 ? -1 : (d > 0 ? 1 : 0))
-                    } else if isBigInt {
-                        if UInt32(kind) == CH_TA_BIGINT64 {
-                            let av = vm.bigIntToInt64Truncating(aVal)
-                            let bv = vm.bigIntToInt64Truncating(bVal)
-                            cmp = av < bv ? -1 : (av > bv ? 1 : 0)
-                        } else {
-                            let av = vm.bigIntToUInt64Truncating(aVal)
-                            let bv = vm.bigIntToUInt64Truncating(bVal)
-                            cmp = av < bv ? -1 : (av > bv ? 1 : 0)
+        /// Reads the `len` elements of the typed array in temp root `taIdx`, sorts them (with the
+        /// comparator in temp root `cmpIdx` when `cmpIdx >= 0` and that value is not `undefined`),
+        /// and gives the sorted values to `body` in a buffer that the GC traces.
+        func withSortedTypedArrayValues<R>(_ vm: JSVM, taIdx: Int, kind: UInt16, len: Int, cmpIdx: Int, _ body: (RootedValueBuffer) throws -> R) throws -> R {
+            try vm.withRootedValueBuffer(capacity: len) { items in
+                for i in 0..<len {
+                    try items.append(try readTAElem(vm, vm.tempRoot(at: taIdx), kind: kind, index: i))
+                }
+                if len < 2 { return try body(items) }
+                if cmpIdx >= 0 && !vm.tempRoot(at: cmpIdx).isUndefined {
+                    try vm.sortValuesWithComparator(items, comparatorRoot: cmpIdx)
+                } else if isBigIntTAKind(kind) {
+                    // The comparison allocates nothing, so the merge area needs no GC root.
+                    let tmp = UnsafeMutablePointer<UInt64>.allocate(capacity: len / 2 + 1)
+                    defer { tmp.deallocate() }
+                    if UInt32(kind) == CH_TA_BIGINT64 {
+                        StableSort.sort(items.base, count: len, tmp: tmp, tmpLive: { _ in }) { x, y in
+                            vm.bigIntToInt64Truncating(JSValue(raw: x.pointee)) > vm.bigIntToInt64Truncating(JSValue(raw: y.pointee))
                         }
                     } else {
-                        cmp = compareTypedArrayDefaults(aVal.asNumber ?? 0.0, bVal.asNumber ?? 0.0)
+                        StableSort.sort(items.base, count: len, tmp: tmp, tmpLive: { _ in }) { x, y in
+                            vm.bigIntToUInt64Truncating(JSValue(raw: x.pointee)) > vm.bigIntToUInt64Truncating(JSValue(raw: y.pointee))
+                        }
                     }
-                    if cmp <= 0 { res.append(left[li]); li += 1 }
-                    else { res.append(right[ri]); ri += 1 }
+                } else {
+                    // Numbers that compare equal are the same value, so the sort need not be stable.
+                    var nums = [Double](unsafeUninitializedCapacity: len) { buf, count in
+                        for i in 0..<len { buf[i] = items[i].asNumber ?? 0.0 }
+                        count = len
+                    }
+                    nums.sort(by: typedArrayDefaultLess)
+                    for i in 0..<len { items.base[i] = JSValue.number(nums[i]).raw }
                 }
-                while li < left.count { res.append(left[li]); li += 1 }
-                while ri < right.count { res.append(right[ri]); ri += 1 }
-                return res
+                return try body(items)
             }
-            let sortedIdx = try mergeSort(indices)
-            var out: [JSValue] = []
-            out.reserveCapacity(len)
-            for idx in sortedIdx { out.append(vm.tempRoot(at: snapMark + idx)) }
-            vm.popTempRoots(to: snapMark)
-            return out
         }
 
         try defineBuiltin(taProtoVal, name: "sort", value: try registerNativeFunction({ vm, thisVal, args in
@@ -2037,15 +2018,13 @@ extension JSVM {
             }
             let (_, kind, len) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.sort", forWrite: true)
             if len > 1 {
-                let sorted = try sortTypedArrayElements(vm, taIdx: mark, kind: kind, len: len, cmpIdx: cmpIdx)
-                let snapMark = vm.tempRoots.count
-                for v in sorted { _ = vm.pushTempRoot(v) }
-                let curLen = Int(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, vm.tempRoot(at: mark).asPtr!.raw))
-                let writeCount = min(len, curLen)
-                for i in 0..<writeCount {
-                    try writeTAElem(vm, mark, kind: kind, index: i, value: vm.tempRoot(at: snapMark + i))
+                try withSortedTypedArrayValues(vm, taIdx: mark, kind: kind, len: len, cmpIdx: cmpIdx) { sorted in
+                    let curLen = Int(ch_typed_array_live_len(vm.statePtr.pointee.cageBase, vm.tempRoot(at: mark).asPtr!.raw))
+                    let writeCount = min(len, curLen)
+                    for i in 0..<writeCount {
+                        try writeTAElem(vm, mark, kind: kind, index: i, value: sorted[i])
+                    }
                 }
-                vm.popTempRoots(to: snapMark)
             }
             return vm.tempRoot(at: mark)
         }, name: "sort", length: 1), attrs: .builtinMethod)
@@ -2061,17 +2040,14 @@ extension JSVM {
                 }
             }
             let (_, kind, len) = try validateTypedArray(vm, vm.tempRoot(at: mark), method: "TypedArray.prototype.toSorted")
-            let sorted = try sortTypedArrayElements(vm, taIdx: mark, kind: kind, len: len, cmpIdx: cmpIdx)
-            let snapMark = vm.tempRoots.count
-            for v in sorted { _ = vm.pushTempRoot(v) }
-            let (newTA, _) = try vm.allocTypedArray(kind: kind, length: len)
-            let newIdx = vm.pushTempRoot(newTA)
-            for i in 0..<len {
-                try writeTAElem(vm, newIdx, kind: kind, index: i, value: vm.tempRoot(at: snapMark + i))
+            return try withSortedTypedArrayValues(vm, taIdx: mark, kind: kind, len: len, cmpIdx: cmpIdx) { sorted in
+                let (newTA, _) = try vm.allocTypedArray(kind: kind, length: len)
+                let newIdx = vm.pushTempRoot(newTA)
+                for i in 0..<len {
+                    try writeTAElem(vm, newIdx, kind: kind, index: i, value: sorted[i])
+                }
+                return vm.tempRoot(at: newIdx)
             }
-            let res = vm.tempRoot(at: newIdx)
-            vm.popTempRoots(to: snapMark)
-            return res
         }, name: "toSorted", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(taProtoVal, name: "with", value: try registerNativeFunction({ vm, thisVal, args in
@@ -2692,7 +2668,7 @@ extension JSVM {
         let raw = heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT else { return nil }
-        let slot: UInt16
+        let slot: UInt32
         if hdr.extra == collectionShape && collectionShape != 0 {
             slot = 0
         } else if hdr.extra == collectionSlotCache.shape {
@@ -2712,7 +2688,7 @@ extension JSVM {
             guard oc.overflow != 0 else { return nil }
             let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
             let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-            v = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+            v = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(hdr.aux))]))
         }
         guard let n = v.asNumber else { return nil }
         return UInt32(n)

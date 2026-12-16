@@ -5,7 +5,7 @@
 **Systems:** ChamoisCore, ChamoisVM, ChamoisNode, ChamoisCLI
 **Author:** Tomasz Sapeta
 **Date:** 2026-12-16
-**Related:** LLP 0000, LLP 0001, LLP 0002, LLP 0004, LLP 0007
+**Related:** LLP 0000, LLP 0001, LLP 0002, LLP 0003, LLP 0004, LLP 0007
 
 ## In-Memory Checkpoints, Rollback, and Fork
 
@@ -16,9 +16,13 @@
 
 ## Disk Snapshots (`.chsnap` v1)
 
-`Sources/ChamoisVM/SnapshotFormat.swift` serializes a quiescent, major-GC-compacted `JSVM` into a 128-byte-header + 9-section + page-aligned cage image file verified by `ch_sha256` and a deterministic 64-bit `abiFingerprint`:
+`Sources/ChamoisVM/SnapshotFormat.swift` serializes a quiescent, major-GC-compacted `JSVM` into a 128-byte-header + 9-section (plus one optional section) + page-aligned cage image file verified by `ch_sha256` and a deterministic 64-bit `abiFingerprint`:
 - **No process-local pointers on disk:** Before writing `[oldFromStart ..< oldPtr)`, `HeapCage.copyOldGenImageForDisk` scrubs `ChArrayBufferCell.data` and relocated `ChStringExternalCell.ptr` to zero. On restore, `HeapCage.restoreFromDiskSnapshot` rebinds inline and external `ArrayBuffer` pointers and patches `.chbc`-backed `CH_CELL_STRING_EXT` pointers against the restored `MappedBytecodeImage.utf8BlobBytesPtr`.
-- **External string promotion:** During `serializeSnapshot`, any `CH_CELL_STRING_EXT` cell at or below `inlineExternalStringsUpToBytes` (default 4 KiB) or not backed by a mapped `.chbc` image is flagged with `CH_FLAG_HOST_ARENA` and promoted inline by one `collectMajorGC()` pass (`GC.c`), keeping CoW pages clean on restore.
+- **External string promotion:** During `serializeSnapshot`, any `CH_CELL_STRING_EXT` cell at or below `inlineExternalStringsUpToBytes` (default 4 KiB) or not backed by a mapped `.chbc` image is flagged with `CH_FLAG_HOST_ARENA` and promoted inline by one `collectMajorGC()` pass (`GC.c`), keeping CoW pages clean on restore. This is the only case of an old-gen cell with that flag. Its bytes are not in the host arena (`arenaId` is 0), so when the inline copy does not fit, `GC.c` copies the cell unchanged and the writer reports `SnapshotError.unrelocatableExternalString`.
+- **Heap layout of a restored VM:** The writer runs one more major GC when the image is in semi-space B, so the image is always in semi-space A. `HeapCage.init(snapshotNurseryStart:oldFromStart:oldSemiSpaceBytes:maxOldSemiSpaceBytes:)` puts the nursery below the `oldFromStart` of the header and semi-space A at that offset, and it reserves `SnapshotLoadOptions.maxOldSemiSpaceBytes` for each semi-space. So a restored VM has the nursery size of the saved VM and an old generation that grows (`LLP 0002#old-generation-growth`). When `oldFromStart` is not on a page boundary of the host, the old generation has a fixed size.
+- **Dictionary shapes:** The shapes section ends with the dictionary shapes (`LLP 0003#dictionary-shapes`): the ids, the entries in insertion order, the free slots, and the size of the id table. `ShapeTable.Snapshot.decode` builds the hash index of each shape again and refuses ids that share an index of the id table.
+- **Source positions:** The optional section `secDebugInfo` holds the source positions and the code addresses of the in-memory modules. A mapped module has them in its `.chbc` image. A reader ignores a section tag that it does not know, and a file without the section restores with function names only in `Error.stack`.
+- **Dynamic code:** The file does not hold the `eval` compiler or the configuration. `SnapshotLoadOptions.configuration` gives `allowsDynamicCode`, and the host gives the compiler (`JSVM.dynamicCodeCompiler`; `evaluate` and `JSModuleLoader` set it).
 - **State-evolution rule:** Whenever adding a new persistent field, intrinsic root, shape cache, or side table to `JSVM`, update both `SnapshotState.swift` (`VMCheckpoint`) and `SnapshotFormat.swift` (`.chsnap` v1 + `abiFingerprint`) in the same commit so rollback, fork, and disk restore never drop or alias state.
 
 ## Stateless Snapshot Keys and Module Namespaces

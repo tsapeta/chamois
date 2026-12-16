@@ -258,6 +258,15 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_backedge_slow(CH_TC_PARAMS) {
 /* ---- Loads & moves ---- */
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_nop(CH_TC_PARAMS) {
+    if (__builtin_expect(A_OF(w) != 0u && (vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) != 0u, 0)) {
+        const ptrdiff_t dbgPc = ip - fm->code;
+        ch_sync_before_slow(vm, fp, ip);
+        CH_TC_HANDLE_STATUS(ch_handle_debug_marker(vm, fp, ip, A_OF(w)));
+        cage = vm->cageBase;
+        fm = &vm->funcs[fp->fnId];
+        ics = fm->ics;
+        ip = fm->code + dbgPc;
+    }
     CH_TC_DISPATCH();
 }
 
@@ -1502,8 +1511,7 @@ static CH_NOINLINE int32_t ch_tc_do_call_cold_impl(
         const uint32_t calleeRegs = cfm->numRegs;
         if (__builtin_expect(nxt >= vm->frameEnd || newRegs + calleeRegs > vm->regEnd, 0)) {
             vm->fp = fp;
-            vm->exception = CH_ETAG_UNDEFINED;
-            return CH_DISPATCH_THROW;
+            return vm->ops.stackOverflow(vm);
         }
         const uint32_t copyCount = argc < calleeRegs ? argc : calleeRegs;
         const uint64_t *argSrc = &regs[argStart];
@@ -1720,8 +1728,8 @@ L_have_callee:
     uint64_t *_newRegs = regs + fm->numRegs; \
     const uint32_t _calleeRegs = _cfm->numRegs; \
     if (__builtin_expect(_nxt >= vm->frameEnd || _newRegs + _calleeRegs > vm->regEnd, 0)) { \
-        vm->exception = CH_ETAG_UNDEFINED; \
-        CH_TC_TAIL(ch_tc_unwind_throw); \
+        ch_sync_before_slow(vm, fp, ip); \
+        CH_TC_HANDLE_STATUS(vm->ops.stackOverflow(vm)); \
     } \
     const uint32_t _copyCount = (ARGC) < _calleeRegs ? (ARGC) : _calleeRegs; \
     const uint64_t *_argSrc = &regs[(ARG_START)]; \

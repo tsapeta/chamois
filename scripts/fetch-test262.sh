@@ -9,8 +9,9 @@ if [ -d "$DEST/.git" ]; then
   exit 0
 fi
 
-git clone --depth 1 https://github.com/tc39/test262.git "$DEST"
-if [ "$(git -C "$DEST" rev-parse HEAD)" != "$PINNED_SHA" ]; then
-  git -C "$DEST" fetch --depth 1 origin "$PINNED_SHA" && git -C "$DEST" checkout "$PINNED_SHA"
-fi
+# Fetch the pinned commit alone (one shallow download), not the tip of the default branch.
+git init --quiet "$DEST"
+git -C "$DEST" remote add origin https://github.com/tc39/test262.git
+git -C "$DEST" fetch --quiet --depth 1 origin "$PINNED_SHA"
+git -C "$DEST" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
 echo "Fetched test262 at $(git -C "$DEST" rev-parse HEAD)"

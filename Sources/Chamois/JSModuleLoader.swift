@@ -33,6 +33,9 @@ public struct JSModuleLoaderOptions {
     public var precompiledModuleLoader: ((_ path: String, _ formatOverride: ModuleFormat?) throws -> JSPrecompiledModule?)?
     /// When `true`, paths passed to `loadAndEvaluate` are treated as virtual bundle paths rather than host filesystem paths.
     public var isVirtualBundle: Bool
+    /// Compile modules with a debugger marker at each statement (see `JSCompiler.compile`). A
+    /// debugger needs the markers for line breakpoints and statement steps.
+    public var debugStatements: Bool
 
     public init(
         languageOverride: SourceLanguage? = nil,
@@ -44,7 +47,8 @@ public struct JSModuleLoaderOptions {
         precompiledAOTLoader: ((_ path: String) throws -> CompiledAOTLibrary?)? = nil,
         customResolver: ((_ referrer: String, _ specifier: String, _ isRequire: Bool) throws -> ResolvedModule?)? = nil,
         precompiledModuleLoader: ((_ path: String, _ formatOverride: ModuleFormat?) throws -> JSPrecompiledModule?)? = nil,
-        isVirtualBundle: Bool = false
+        isVirtualBundle: Bool = false,
+        debugStatements: Bool = false
     ) {
         self.languageOverride = languageOverride
         self.jsx = jsx
@@ -56,6 +60,7 @@ public struct JSModuleLoaderOptions {
         self.customResolver = customResolver
         self.precompiledModuleLoader = precompiledModuleLoader
         self.isVirtualBundle = isVirtualBundle
+        self.debugStatements = debugStatements
     }
 }
 
@@ -141,7 +146,8 @@ public final class JSModuleLoader {
         source: String,
         moduleName: String,
         language: SourceLanguage = .javaScript,
-        jsx: JSXOptions = .classic
+        jsx: JSXOptions = .classic,
+        debugStatements: Bool = false
     ) throws -> BytecodeModule {
         var body = source
         if body.hasPrefix("#!") {
@@ -152,7 +158,8 @@ public final class JSModuleLoader {
             }
         }
         let wrapped = "(function(exports, require, module, __filename, __dirname) {\n\(body)\n});"
-        return try JSCompiler.compile(wrapped, moduleName: moduleName, language: language, jsx: jsx)
+        return try JSCompiler.compile(
+            wrapped, moduleName: moduleName, language: language, jsx: jsx, debugStatements: debugStatements)
     }
 
     /// Register an in-memory virtual module (accessible by exact specifier or virtual path).
@@ -311,6 +318,8 @@ public final class JSModuleLoader {
         } else {
             resolvedPath = URL(fileURLWithPath: path).standardizedFileURL.path
         }
+        // Module code can call `eval` and `Function`, as code from `JSVM.evaluate` can.
+        vm.attachDynamicCodeCompilerIfNeeded()
         let st = try loadState(vm: vm, path: resolvedPath, formatOverride: formatOverride)
         var vis: Set<String> = []
         try linkGraph(vm: vm, st, visited: &vis)
@@ -510,7 +519,8 @@ public final class JSModuleLoader {
                 source: st.source,
                 moduleName: st.path,
                 language: st.language,
-                jsx: options.jsx
+                jsx: options.jsx,
+                debugStatements: options.debugStatements
             )
             _ = try evaluateCommonJS(vm: vm, st)
         case .esm:
@@ -518,7 +528,8 @@ public final class JSModuleLoader {
                 st.source,
                 moduleName: st.path,
                 language: st.language,
-                jsx: options.jsx
+                jsx: options.jsx,
+                debugStatements: options.debugStatements
             )
         }
     }
@@ -905,7 +916,8 @@ public final class JSModuleLoader {
                 moduleName: st.path,
                 forceAsync: true,
                 language: st.language,
-                jsx: options.jsx
+                jsx: options.jsx,
+                debugStatements: options.debugStatements
             )
             st.compiled = compiled
         }

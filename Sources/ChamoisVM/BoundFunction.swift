@@ -105,7 +105,7 @@ extension JSVM {
         }
         let shapeId = heap.rawPtr(tempRoot(at: tIdx).asPtr!).load(as: ChCellHeader.self).extra
         for (i, (name, _)) in fields.enumerated() {
-            guard shapes.lookupSlot(shapeId: shapeId, atomId: internAtom(name)) == UInt16(i) else {
+            guard shapes.lookupSlot(shapeId: shapeId, atomId: internAtom(name)) == UInt32(i) else {
                 throw VMError.runtimeError("unexpected bound function slot layout")
             }
         }

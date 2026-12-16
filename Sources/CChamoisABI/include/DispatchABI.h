@@ -214,6 +214,12 @@ extern "C" {
 #define CH_ELEM_PACKED_DOUBLE  0u
 #define CH_ELEM_PACKED_SV      1u
 
+/* The largest number of elements in the dense storage of an array. A store at a larger index,
+ * or far after the dense elements, makes a property of the array's expando object instead
+ * (JSVM.arrayStoresDensely has the rule). The `length` of an array (header.extra) can be larger
+ * than the `len` of its storage: code that reads elements checks the index against `len`. */
+#define CH_ARRAY_DENSE_LIMIT   (1u << 26)
+
 /* Proxy capability bits in ChProxyCell.header.aux */
 #define CH_PROXY_CALLABLE      1u
 #define CH_PROXY_CONSTRUCTABLE 2u
@@ -264,6 +270,24 @@ typedef struct {
     uint32_t extra;
 } ChCellHeader;
 
+/* Dictionary shapes (ShapeTable.makeDictionary, LLP 0003 "Dictionary Shapes"): the private shape
+ * of one CH_CELL_OBJECT that is used as a map (more than 65,535 properties, or many deletes). As
+ * with a shared shape, one id identifies one layout: each add, delete, and attribute change gives
+ * the dictionary shape a new id. The rules for C code:
+ *   - Only one object has a dictionary shape id. C code never writes one to an object header, so
+ *     no cached transition (PIC add kinds, byValSet, byValDefine, longDefineCache, argsMapCache,
+ *     the JSON caches) starts or ends at a dictionary shape, and no copy path (assignShapes,
+ *     objRestCache, JSON templates) accepts one as a source shape.
+ *   - A PIC (ChPic4) never holds a dictionary shape id (ch_pic_fields_have_dict_shape), because
+ *     JIT code keeps the shapes of PIC entries. The global caches of ChVmState can hold one;
+ *     JSVM empties them before an id is used again.
+ * The slots of all other (shared) shapes are below 65,535; only a dictionary shape has larger
+ * slots. The ids are above every shared shape id and below the cache sentinels (0xFFFFFFF0 and
+ * up). */
+#define CH_SHAPE_DICT_BASE     0xC0000000u
+#define CH_SHAPE_DICT_END      0xF0000000u
+#define CH_SHAPE_IS_DICT(s)    ((uint32_t)((uint32_t)(s) - CH_SHAPE_DICT_BASE) < (CH_SHAPE_DICT_END - CH_SHAPE_DICT_BASE))
+
 typedef struct {
     ChCellHeader header;
     double value;
@@ -312,6 +336,19 @@ typedef struct {
     uint32_t arenaId;
     const uint8_t *ptr;
 } ChStringExternalCell;
+
+/* An append buffer is a block of the host string arena that holds the bytes of a string built
+ * with `s += x`. Each result of the chain is a nursery CH_CELL_STRING_EXT cell with
+ * CH_FLAG_HOST_ARENA and arenaId == CH_STRING_ARENA_APPEND. Its ptr is the first byte of the
+ * buffer, and its byteLen is a prefix of the used bytes. This header is in the 8 bytes before
+ * ptr. A cell whose byteLen is equal to `used` is the tail view: an append copies only the new
+ * bytes behind it. The bytes below `used` never change, so the older cells stay correct. */
+// @ref LLP 0002#string-append-buffers -- views are nursery cells; a GC copies each live view inline
+#define CH_STRING_ARENA_APPEND 1u
+typedef struct {
+    uint32_t used;
+    uint32_t cap;
+} ChAppendBufHeader;
 
 /* header.aux = upvalCount, header.extra = fnId; followed by upvalCount * uint32_t SmallValue */
 typedef struct {
@@ -842,6 +879,18 @@ typedef struct {
     ChPicEntry entries[4];
 } ChPic4;
 
+/* 1 when a PIC entry with these fields would hold a dictionary shape id. A PIC never holds one:
+ * JIT code keeps the shapes of PIC entries, and the ids of dictionary shapes are used again after
+ * JSVM empties the VM caches (LLP 0003, "Dictionary Shapes"). The global caches (megaGetCache and
+ * the others in ChVmState) can hold them. */
+static inline int ch_pic_fields_have_dict_shape(uint32_t shapeId, uint32_t kindEpoch, uint32_t slot, uint32_t aux) {
+    const uint32_t kind = kindEpoch & 0xffu;
+    if (CH_SHAPE_IS_DICT(shapeId)) return 1;
+    if (kind == 4u /* CH_PIC_ADD_INLINE */ && CH_SHAPE_IS_DICT(aux)) return 1;
+    if ((kind == 17u /* CH_PIC_PROTO_ABSENT */ || kind == 18u /* CH_PIC_HOLDER_ABSENT */) && CH_SHAPE_IS_DICT(slot)) return 1;
+    return 0;
+}
+
 #define CH_BYVAL_CACHE_SIZE   1024u
 #define CH_BYVAL_CACHE_MASK   1023u
 
@@ -880,8 +929,10 @@ typedef struct {
 
 /* Direct-mapped cache of own-property answers for `hasOwnProperty`, `Object.hasOwn`, and `in` on
  * CH_CELL_OBJECT receivers. The own properties of such an object are a function of its shape
- * (JSVM.getOwnPropertyAttrs), and shapes never change after creation, so an entry stays valid for
- * the life of the VM. Keys are ASCII strings of at most 16 bytes, stored by value. */
+ * (JSVM.getOwnPropertyAttrs), and a shape id is always the same layout, so an entry stays valid.
+ * The one exception is a dictionary shape id that the VM gives again after the id counter starts
+ * again: JSVM.dropDictionaryShapeIdsFromCaches empties the cache before that.
+ * Keys are ASCII strings of at most 16 bytes, stored by value. */
 #define CH_OWNKEY_CACHE_SIZE  512u
 #define CH_OWNKEY_CACHE_MASK  511u
 #define CH_OWNKEY_EMPTY       0u
@@ -1103,7 +1154,8 @@ typedef struct {
 /* Object shapes whose properties Object.assign can copy slot for slot (JSVM.noteAssignSource):
  * `count` (> 0) string-keyed, enumerable, default-attribute data properties in slots 0..count-1,
  * in enumeration order, with no symbol, private, internal, or `__proto__` keys and no deleted
- * slots. Shape ids never change meaning, so entries never go stale. */
+ * slots. Only shared shapes are stored (JSVM.noteAssignSource refuses a dictionary shape), and
+ * their ids never change meaning, so entries never go stale. */
 typedef struct {
     uint32_t shape;
     uint32_t count;
@@ -1176,6 +1228,10 @@ typedef struct {
 } ChTryHandler;
 
 struct ChCallFrame {
+    /* The interpreter ip of the frame below, where it continues after this call. The interpreter
+     * resumes through it only for the frames that it pushes itself. For an entry frame (pushed by
+     * Swift or a C helper) it is the caller's ip at the call when the caller runs in the
+     * interpreter, and stack traces alone read it. Native code (AOT, JIT) stores NULL. */
     const uint32_t *savedIp;
     uint64_t *savedRegs;
     ChPic4 *savedIcs;
@@ -1244,6 +1300,10 @@ typedef struct {
     /* Appends mappedVal (flattening 1 level if Array.isArray(mappedVal)) to plain outArr.
      * Used by C Array.prototype.flatMap only when mappedVal is a Proxy or non-dense/prop-having Array. */
     int32_t (*flatMapAppend)(ChVmState *vm, uint64_t outArr, uint64_t mappedVal);
+    /* Sets the exception for a JS call that does not fit in the frame stack or the register stack:
+     * `RangeError: Maximum call stack size exceeded`. The caller stores vm->fp (and vm->curIp in
+     * the interpreter) first. Returns CH_DISPATCH_THROW, or CH_DISPATCH_OOM. */
+    int32_t (*stackOverflow)(ChVmState *vm);
 } ChSlowOps;
 
 /* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
@@ -1268,6 +1328,14 @@ typedef void (*ChJsiVisitHandlesFn)(void *pool, void *ctx, uint8_t isMajor, ChJs
 #define CH_DEBUG_EVENT_CALL     2u
 #define CH_DEBUG_EVENT_LOOP     3u
 #define CH_DEBUG_EVENT_DEBUGGER 4u
+#define CH_DEBUG_EVENT_STATEMENT 5u
+
+/* Operand A of CH_OP_NOP. A NOP with A != 0 is a debugger marker: the interpreter reports it to
+ * `debugHook` when CH_DEBUG_FLAG_DEBUGGER is set, and does nothing in all other cases. AOT and
+ * JIT code ignore the operand. The compiler emits CH_NOP_STATEMENT at the start of each
+ * statement only for debuggable modules, and CH_NOP_DEBUGGER_STMT for each `debugger` statement. */
+#define CH_NOP_STATEMENT     1u
+#define CH_NOP_DEBUGGER_STMT 2u
 
 struct ChVmState {
     uint8_t *cageBase;
@@ -1361,7 +1429,7 @@ struct ChVmState {
     uint64_t argsValuesFn;
     uint32_t argsShapes[2u * (CH_ARGS_FAST_MAX + 1u)];
     /* Direct-mapped cache of mapped `arguments` bindings, indexed by CH_ARGS_MAP_CACHE_INDEX.
-     * Shapes never change, so entries stay valid in every realm. */
+     * Only shared shapes are stored, and they never change, so entries stay valid in every realm. */
     ChArgsMapEntry argsMapCache[CH_ARGS_MAP_CACHE_SIZE];
     /* for-in key lists, indexed by CH_FOR_IN_CACHE_INDEX (see ChForInCacheEntry) */
     ChForInCacheEntry forInCache[CH_FOR_IN_CACHE_SIZE];
@@ -1523,6 +1591,15 @@ struct ChVmState {
     uint32_t jitEnabled;
     uint32_t jitThreshold;
 };
+/* Sets or clears bits of ChVmState.debugFlags. A debugger can request a pause from a thread that
+ * does not run the VM (CH_DEBUG_FLAG_DEBUGGER), so each write is one atomic operation and no
+ * writer loses the bits of a different writer. The interpreter reads the field with a plain load. */
+static inline void ch_vm_debug_flags_set(ChVmState *vm, uint32_t mask) {
+    (void)__atomic_fetch_or(&vm->debugFlags, mask, __ATOMIC_RELAXED);
+}
+static inline void ch_vm_debug_flags_clear(ChVmState *vm, uint32_t mask) {
+    (void)__atomic_fetch_and(&vm->debugFlags, ~mask, __ATOMIC_RELAXED);
+}
 
 static inline uint32_t ch_long_define_hash(uint32_t shapeId, const uint8_t *bytes, uint32_t len) {
     uint32_t h = 2166136261u ^ shapeId ^ (len * 16777619u);
@@ -1561,6 +1638,8 @@ static inline void ch_long_define_store(
         return;
     }
     if (bytes == NULL) return;
+    /* No cached transition starts or ends at a dictionary shape. */
+    if (CH_SHAPE_IS_DICT(oldShape) || CH_SHAPE_IS_DICT(newShape)) return;
     uint32_t idx = ch_long_define_hash(oldShape, bytes, len);
     ChLongDefineEntry *e = &vm->longDefineCache[idx];
     memcpy(e->key, bytes, len);
@@ -1636,11 +1715,13 @@ static inline int ch_for_in_cache_lookup(const ChVmState *vm, uint64_t objVal, u
 }
 
 /* Native C11 JSON.parse / JSON.stringify host callbacks */
-typedef void (*ChJsonAddPropFn)(void *ctx, const uint8_t *keyBytes, uint32_t keyLen, uint16_t slot, uint8_t isToJson);
+typedef void (*ChJsonAddPropFn)(void *ctx, const uint8_t *keyBytes, uint32_t keyLen, uint32_t slot, uint8_t isToJson);
 
 typedef struct {
     uint32_t (*allocBytes)(ChVmState *vm, uint32_t byteSize, uint8_t *outIsOld);
-    int32_t (*shapeTransition)(ChVmState *vm, uint32_t parentShapeId, const uint8_t *keyBytes, uint32_t keyLen, uint32_t *outNextShapeId, uint16_t *outSlot);
+    /* A dictionary shape (CH_SHAPE_IS_DICT) as the result belongs to the object that the caller
+     * builds now: the caller must not cache the transition. */
+    int32_t (*shapeTransition)(ChVmState *vm, uint32_t parentShapeId, const uint8_t *keyBytes, uint32_t keyLen, uint32_t *outNextShapeId, uint32_t *outSlot);
     int32_t (*shapeDescribe)(ChVmState *vm, uint32_t shapeId, void *ctx, ChJsonAddPropFn addProp);
     int32_t (*callToJSON)(ChVmState *vm, uint64_t objVal, uint64_t fnVal, const uint8_t *keyBytes, uint32_t keyLen, uint64_t *outVal);
 } ChJsonHostOps;
@@ -1674,6 +1755,9 @@ int32_t ch_json_stringify(
 );
 
 void ch_json_cache_destroy(ChVmState *vm);
+/* Forgets the JSON.stringify descriptors of dictionary shapes. The VM calls it before a
+ * dictionary shape id is used again (JSVM.dropDictionaryShapeIdsFromCaches). */
+void ch_json_drop_dict_descs(ChVmState *vm);
 
 /* Fast ARM64 NEON UTF-8 -> UTF-16 code unit length (caches result in ChStringInlineCell.pad) */
 uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff);
@@ -1762,6 +1846,16 @@ int32_t chamois_verify_and_scan_atoms(
  * registers, depth limit, or stack overflow). Otherwise it returns the dispatch status: on
  * CH_DISPATCH_OK *outRet holds the result, and on CH_DISPATCH_THROW vm->exception holds the value. */
 int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
+
+/* Callback call for a Swift builtin that calls one function many times (a sort comparator). The
+ * caller is a native that the interpreter, AOT code, or JIT code called, and the VM state in C is
+ * current: the builtin ran JSVM.syncToC() and changed nothing in the VM after that. The call runs
+ * on a frame above vm->fp, as JSVM.callLocked does, and the arguments are in that frame's registers
+ * before anything can allocate. Returns CH_DISPATCH_FALLBACK, with no side effects, when the call
+ * needs JSVM.callLocked (no frame below, non-closure or class-constructor callee, other realm,
+ * depth limit, or stack overflow). Otherwise it returns the dispatch status, as
+ * chamois_jsi_call_fast does. After the call, Swift must run JSVM.syncFromC(). */
+int32_t chamois_builtin_call_nested(ChVmState *vm, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
 
 /* Populate vm->aot* C fast-path helpers so AOT dylibs share Dispatch.c and AotHelpers.c fast paths. */
 void chamois_init_aot_helpers(ChVmState *vm);
@@ -3093,7 +3187,7 @@ static inline int ch_global_cache_get_fast(const ChVmState *vm, const uint8_t *c
     } else {
         return 0;
     }
-    if (ic != NULL) {
+    if (ic != NULL && !CH_SHAPE_IS_DICT(e->shapeId)) {
         ic->entries[0].shapeId = e->shapeId;
         ic->entries[0].aux = 0u;
         ic->entries[0].slot = e->slot;
@@ -3135,6 +3229,7 @@ static inline void ch_mega_backfill_pic(ChPic4 *ic, uint32_t epoch, uint32_t sha
     if (ic == NULL || ((ic->entries[3].kindEpoch & 0xffu) != CH_PIC_EMPTY && (ic->entries[3].kindEpoch >> 8) == epoch)) {
         return;
     }
+    if (ch_pic_fields_have_dict_shape(shapeId, ke, slot, aux)) return;
     if ((ic->entries[0].kindEpoch >> 8) != epoch) {
         ic->entries[0].shapeId = shapeId;
         ic->entries[0].aux = aux;
@@ -3294,7 +3389,8 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
             } else {
                 return 0;
             }
-            if (ic != NULL && ((ic->entries[3].kindEpoch & 0xffu) == CH_PIC_EMPTY || (ic->entries[3].kindEpoch >> 8) != vm->picEpoch)) {
+            if (ic != NULL && !ch_pic_fields_have_dict_shape(e->shapeId, ke, e->slot, e->aux) &&
+                ((ic->entries[3].kindEpoch & 0xffu) == CH_PIC_EMPTY || (ic->entries[3].kindEpoch >> 8) != vm->picEpoch)) {
                 uint32_t epoch = vm->picEpoch;
                 if ((ic->entries[0].kindEpoch >> 8) != epoch) {
                     ic->entries[0].shapeId = e->shapeId;
@@ -3491,7 +3587,7 @@ static inline int ch_mega_set_fast(ChVmState *vm, uint64_t objVal, uint32_t glob
     } else {
         return 0;
     }
-    if (ic != NULL) {
+    if (ic != NULL && !ch_pic_fields_have_dict_shape(e->shapeId, ke, e->slot, e->aux)) {
         uint32_t epoch = vm->picEpoch;
         if ((ic->entries[0].kindEpoch >> 8) != epoch) {
             ic->entries[0].shapeId = e->shapeId;
@@ -4437,10 +4533,51 @@ static inline int ch_new_cell_fast(ChVmState *vm, uint64_t initVal, uint64_t *ou
 }
 
 #if !defined(CH_AOT_MODULE)
+/* `s + x` where s is the tail view of an append buffer with room for the bytes of x: copies only
+ * those bytes and makes a new 24-byte view. Returns 0 when s is not such a view, when the nursery
+ * is full, or when the two strings meet at a surrogate pair (the slow path merges the pair). */
+// @ref LLP 0002#string-append-buffers -- only the tail view can grow in place
+static __attribute__((noinline, unused)) int ch_append_tail_bytes(ChVmState *vm, uint32_t loff, const uint8_t *rsrc, uint32_t rlen, uint8_t rflags, uint64_t *outVal) {
+    uint8_t *cage = vm->cageBase;
+    ChStringExternalCell lext;
+    memcpy(&lext, cage + loff, sizeof(lext));
+    if (lext.header.kind != CH_CELL_STRING_EXT || (lext.header.flags & CH_FLAG_HOST_ARENA) == 0) return 0;
+    if (lext.arenaId != CH_STRING_ARENA_APPEND || lext.ptr == NULL) return 0;
+    const uint32_t llen = lext.header.extra;
+    uint8_t *buf = (uint8_t *)(uintptr_t)lext.ptr;
+    ChAppendBufHeader bh;
+    memcpy(&bh, buf - sizeof(bh), sizeof(bh));
+    if (bh.used != llen || bh.cap - bh.used < rlen) return 0;
+    if (((lext.header.flags | rflags) & CH_FLAG_ASCII) == 0 && llen >= 3u && rlen >= 3u
+        && buf[llen - 3u] == 0xEDu && buf[llen - 2u] >= 0xA0u && buf[llen - 2u] <= 0xAFu
+        && rsrc[0] == 0xEDu && rsrc[1] >= 0xB0u && rsrc[1] <= 0xBFu) {
+        return 0;
+    }
+    const uint32_t off = vm->nurseryPtr;
+    const uint32_t next = off + (uint32_t)sizeof(ChStringExternalCell);
+    if (__builtin_expect(next > vm->nurseryEnd || next < off, 0)) return 0;
+    vm->nurseryPtr = next;
+    memcpy(buf + llen, rsrc, rlen);
+    bh.used = llen + rlen;
+    memcpy(buf - sizeof(bh), &bh, sizeof(bh));
+    ChStringExternalCell out;
+    out.header.kind = (uint8_t)CH_CELL_STRING_EXT;
+    out.header.flags = (uint8_t)(CH_FLAG_HOST_ARENA | (lext.header.flags & rflags & CH_FLAG_ASCII));
+    out.header.aux = 0;
+    out.header.extra = llen + rlen;
+    out.hash = 0;
+    out.arenaId = CH_STRING_ARENA_APPEND;
+    out.ptr = buf;
+    memcpy(cage + off, &out, sizeof(out));
+    *outVal = CH_PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
 /* `s + n` and `n + s` for an inline string s and an integral number n of magnitude below 2^53:
  * the digits of n are its ToString (every such integer is exact, so its shortest round-trip form
  * is the integer itself, and -0 is "0"). The digits are ASCII, so the result keeps the ASCII flag
- * of s. Returns 0 for other values; the caller then takes the generic slow path. */
+ * of s. `s + n` also handles the tail view of an append buffer. Returns 0 for other values; the
+ * caller then takes the generic slow path. */
 static __attribute__((noinline, unused)) int ch_concat_str_int(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
     const int numLeft = ch_is_number(lhs);
     const uint64_t sv = numLeft ? rhs : lhs;
@@ -4453,7 +4590,7 @@ static __attribute__((noinline, unused)) int ch_concat_str_int(ChVmState *vm, ui
     if (soff == 0) return 0;
     ChCellHeader sh;
     memcpy(&sh, cage + soff, sizeof(sh));
-    if (sh.kind != CH_CELL_STRING_INLINE) return 0;
+    if (sh.kind != CH_CELL_STRING_INLINE && (numLeft || sh.kind != CH_CELL_STRING_EXT)) return 0;
     uint8_t num[20];
     uint32_t pos = sizeof(num);
     uint64_t u = iv < 0 ? (uint64_t)0 - (uint64_t)iv : (uint64_t)iv;
@@ -4463,6 +4600,9 @@ static __attribute__((noinline, unused)) int ch_concat_str_int(ChVmState *vm, ui
     } while (u != 0);
     if (iv < 0) num[--pos] = '-';
     const uint32_t nlen = (uint32_t)sizeof(num) - pos;
+    if (sh.kind == CH_CELL_STRING_EXT) {
+        return ch_append_tail_bytes(vm, soff, num + pos, nlen, (uint8_t)CH_FLAG_ASCII, outVal);
+    }
     const uint32_t slen = sh.extra;
     const uint32_t totalLen = slen + nlen;
     if (__builtin_expect(totalLen > 256u, 0)) return 0;
@@ -4486,6 +4626,26 @@ static __attribute__((noinline, unused)) int ch_concat_str_int(ChVmState *vm, ui
     return 1;
 }
 
+/* `s + x` for a string s that is not inline and a string x. */
+static __attribute__((noinline, unused)) int ch_concat_str_append(ChVmState *vm, uint32_t loff, uint32_t roff, uint64_t *outVal) {
+    uint8_t *cage = vm->cageBase;
+    ChCellHeader rhdr;
+    memcpy(&rhdr, cage + roff, sizeof(rhdr));
+    const uint8_t *rsrc;
+    if (rhdr.kind == CH_CELL_STRING_INLINE) {
+        rsrc = cage + roff + sizeof(ChStringInlineCell);
+    } else if (rhdr.kind == CH_CELL_STRING_EXT) {
+        ChStringExternalCell rext;
+        memcpy(&rext, cage + roff, sizeof(rext));
+        rsrc = rext.ptr;
+        if (rsrc == NULL) return 0;
+    } else {
+        return 0;
+    }
+    if (rhdr.extra == 0) return 0;
+    return ch_append_tail_bytes(vm, loff, rsrc, rhdr.extra, rhdr.flags, outVal);
+}
+
 static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
     if (__builtin_expect(vm->gcStress != 0, 0)) return 0;
     if (__builtin_expect(!ch_is_string(lhs) || !ch_is_string(rhs), 0)) {
@@ -4500,7 +4660,10 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
     ChCellHeader lhdr, rhdr;
     memcpy(&lhdr, cage + loff, sizeof(lhdr));
     memcpy(&rhdr, cage + roff, sizeof(rhdr));
-    if (__builtin_expect(lhdr.kind != CH_CELL_STRING_INLINE || rhdr.kind != CH_CELL_STRING_INLINE, 0)) return 0;
+    if (__builtin_expect(lhdr.kind != CH_CELL_STRING_INLINE || rhdr.kind != CH_CELL_STRING_INLINE, 0)) {
+        if (lhdr.kind == CH_CELL_STRING_EXT) return ch_concat_str_append(vm, loff, roff, outVal);
+        return 0;
+    }
     if (__builtin_expect(((lhdr.flags | rhdr.flags) & CH_FLAG_ASCII) == 0, 0)) return 0;
     uint32_t llen = lhdr.extra, rlen = rhdr.extra;
     uint32_t totalLen = llen + rlen;
@@ -4842,6 +5005,16 @@ typedef struct {
     uint32_t dstEnd;
     uint32_t isMajor;
     uint32_t poisoned;
+    /* Called for the shape id of each CH_CELL_OBJECT with a dictionary shape that the scan visits
+     * (major GC only; NULL in a minor GC). The shape table releases the dictionary shapes that
+     * get no call. The function must not allocate in the cage. */
+    void (*dictShapeSeen)(void *ctx, uint32_t shapeId);
+    void *dictShapeSeenCtx;
+    /* Called when the inline copy of a host arena string does not fit below dstEnd. The cell is
+     * 24 bytes in the nursery, so the worst case of the GC does not include its bytes. The
+     * function makes `needed` more bytes usable at dstPtr and moves dstEnd, or changes nothing. */
+    void (*growDst)(void *growCtx, void *gcCtx, uint64_t needed);
+    void *growDstCtx;
 } ChGcCtx;
 
 uint32_t ch_gc_evacuate_ptr(ChGcCtx *ctx, uint32_t off);
@@ -5872,8 +6045,12 @@ CH_AOT_INLINE int ch_aot_get_method_mega(
                     return ch_aot_mega_obj_miss(vm, fp, objVal, atomId, ic, outVal);
                 }
             found:;
-                uint32_t ke = e->kindEpoch;
-                uint32_t slot = e->slot;
+                /* No initializers here: `goto unpack_mm` above jumps past these declarations, and
+                 * C++ (CChamoisJSI includes this header) rejects a jump past an initialization. */
+                uint32_t ke;
+                uint32_t slot;
+                ke = e->kindEpoch;
+                slot = e->slot;
                 if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_PROTO_INLINE), 1)) {
                     uint32_t objProto;
                     memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);

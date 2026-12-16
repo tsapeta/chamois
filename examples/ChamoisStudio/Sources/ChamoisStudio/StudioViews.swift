@@ -89,7 +89,7 @@ private struct StudioHeaderBar: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(StudioTheme.textPrimary)
                         .lineLimit(1)
-                    Text("Zero-JIT TS + Swift Seam")
+                    Text("TS + Swift Seam, no JIT")
                         .font(.system(size: 10))
                         .foregroundColor(StudioTheme.textMuted)
                         .lineLimit(1)

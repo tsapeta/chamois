@@ -41,6 +41,9 @@ public final class LoadedModule {
     static public let defaultCodeSlabWords = 4096      // 4096 * 4 B = 16 KiB (1 ARM64 VM page)
 
     let backing: Backing
+    /// For an in-memory module: the code address of the first instruction of each function (see
+    /// `BytecodeModule.codeWordOffsets`). A mapped image has it in its function descriptors.
+    var codeWordOffsets: [UInt32] = []
     /// Raw canonical code slices for in-memory `BytecodeModule` functions not yet prepared.
     /// Each slot is cleared as soon as its function is copied and fused into `codeSlabs`, so no
     /// function ever holds two copies of its code in RAM simultaneously. Always empty for mapped images.
@@ -395,6 +398,11 @@ struct HostRootSlot {
 public final class JSVM: GCRootVisitor {
     public let vmId: UInt32
     public let configuration: JSVMConfiguration
+    /// The compiler for `eval` and the `Function` constructors, or nil when the host links none
+    /// (see `DynamicCodeCompiler`). `JSVMConfiguration.allowsDynamicCode` must also be true.
+    public var dynamicCodeCompiler: DynamicCodeCompiler?
+    /// Loaded modules of small `eval` and `Function` sources (see `compileDynamicCode`).
+    var dynamicCodeCache: [DynamicCodeCacheKey: LoadedModule] = [:]
     @usableFromInline let threadSafetyMode: VMThreadSafetyMode
     public let validateForeignValues: Bool
     @usableFromInline var ownerThreadId: UInt
@@ -576,7 +584,20 @@ public final class JSVM: GCRootVisitor {
     public var asyncIteratorProto: HeapPtr32 = .null
     public var asyncGeneratorProto: HeapPtr32 = .null
     public var asyncGeneratorFunctionProto: HeapPtr32 = .null
+    /// The shortest result of `a + b` that gets an append buffer (`concatStringValues`). Shorter
+    /// results are inline cells. Tests set a small value to put more strings in append buffers.
+    public var appendBufferMinBytes = 1024
     var templateSites: [UInt64: JSValue] = [:]
+    /// The keys of `templateSites` whose object can be in the nursery. A minor GC visits only these
+    /// entries; a major GC visits all entries.
+    var nurseryTemplateSiteKeys: [UInt64] = []
+
+    func setTemplateSite(_ key: UInt64, _ value: JSValue) {
+        templateSites[key] = value
+        if value.isHeapPtr, let ptr = value.asPtr, !ptr.isNull, heap.isInNursery(ptr.raw) {
+            nurseryTemplateSiteKeys.append(key)
+        }
+    }
     var nextPrivateKeyId: UInt64 = 1
     public var throwTypeErrorFn: JSValue = .undefined
     public var abstractModuleSourceCtor: JSValue = .undefined
@@ -602,7 +623,7 @@ public final class JSVM: GCRootVisitor {
     /// Final `arguments` object shapes, keyed by `argumentsShapeKey(realm:argc:unmapped:)`.
     var argumentsShapes: [UInt64: UInt32] = [:]
     /// Mapped `arguments` binding transitions, keyed by (from shape << 32) | argument index.
-    var mappedArgTransitions: [UInt64: (shape: UInt32, slot: UInt16)] = [:]
+    var mappedArgTransitions: [UInt64: (shape: UInt32, slot: UInt32)] = [:]
     /// Internal mapping atoms ("am_<i>") by argument index.
     var mappedArgAtoms: [UInt32] = []
     /// Object.assign eligibility per source shape (0 = not eligible), see noteAssignSource.
@@ -615,7 +636,12 @@ public final class JSVM: GCRootVisitor {
     }
     var regExpCache: [RegExpCacheKey: CompiledJSRegExp] = [:]
     var regExpShapeId: UInt32 = 0
-    var regExpFlagsStrings: [UInt8: JSValue] = [:]
+    var regExpFlagsStrings: [UInt8: JSValue] = [:] {
+        didSet { regExpEmptyStringOffset = regExpFlagsStrings[0]?.asPtr?.raw ?? 0 }
+    }
+    /// The cage offset of `regExpFlagsStrings[0]` (0 when there is none). `syncToC` reads this
+    /// copy, so that it does no dictionary lookup. The observer above keeps it current.
+    private(set) var regExpEmptyStringOffset: UInt32 = 0
     var reSourceAtomId: UInt32 = 0
     var reFlagsAtomId: UInt32 = 0
     var lastIndexAtomId: UInt32 = 0
@@ -765,6 +791,8 @@ public final class JSVM: GCRootVisitor {
     var nextIntlBackingId: UInt32 = 1
     var activeProfiler: VMProfilerSession? = nil
     public var onDebugEvent: ((JSVM, DebugEventKind, UInt32, UInt32) -> Bool)? = nil
+    /// An object that the host keeps with the VM. The VM does not use it.
+    public var embedderData: AnyObject? = nil
     // Active JSRecord slot-write tracking so writeInlineSlot stays sound if a slot allocation triggers GC.
     @_spi(ChamoisSeam) public var activeRecordRoot: HostRoot? = nil
     @_spi(ChamoisSeam) public var activeRecordContainerOff: UInt32 = 0
@@ -801,24 +829,25 @@ public final class JSVM: GCRootVisitor {
     var collectionIdAtomCached: UInt32 = .max
     /// Shape of a Map or Set object with only its collection id (slot 0), or 0 before the builtins exist.
     var collectionShape: UInt32 = 0
-    /// The last other shape seen by collectionIdOf with its collection-id slot (shapes never change),
-    /// or shape .max. Map objects built by `new Map` and subclass instances have such shapes.
-    var collectionSlotCache: (shape: UInt32, slot: UInt16) = (.max, 0)
+    /// The last other shape seen by collectionIdOf with its collection-id slot (a shape id is one
+    /// layout; `dropDictionaryShapeIdsFromCaches` resets it), or shape .max. Map objects built by `new Map` and subclass instances have such shapes.
+    var collectionSlotCache: (shape: UInt32, slot: UInt32) = (.max, 0)
     struct DescriptorFieldAtoms {
         var enumerable: UInt32, configurable: UInt32, value: UInt32, writable: UInt32, get: UInt32, set: UInt32
         var protoClean: Bool
     }
     var descriptorFieldAtomsCache: DescriptorFieldAtoms?
     /// Direct-mapped cache mapping a plain descriptor object's `shapeId` to its 6 field slot
-    /// indices (`0xFFFF` = absent). Shapes are immutable, so entries never go stale.
+    /// indices (`.max` = absent). A shape id is one layout, so an entry stays valid until
+    /// `dropDictionaryShapeIdsFromCaches` resets the cache.
     struct DescShapeLayout {
         var shapeId: UInt32 = .max
-        var enumerableSlot: UInt16 = .max
-        var configurableSlot: UInt16 = .max
-        var valueSlot: UInt16 = .max
-        var writableSlot: UInt16 = .max
-        var getSlot: UInt16 = .max
-        var setSlot: UInt16 = .max
+        var enumerableSlot: UInt32 = .max
+        var configurableSlot: UInt32 = .max
+        var valueSlot: UInt32 = .max
+        var writableSlot: UInt32 = .max
+        var getSlot: UInt32 = .max
+        var setSlot: UInt32 = .max
     }
     var descShapeCache = ContiguousArray<DescShapeLayout>(repeating: DescShapeLayout(), count: 16)
     /// Pre-built 4-slot shapes for `Object.getOwnPropertyDescriptor` results.
@@ -963,17 +992,17 @@ public final class JSVM: GCRootVisitor {
     }
 
     /// Enables or disables the opt-in runtime native JIT compiler for this VM (default `false`).
-    /// Ignored on zero-JIT builds (such as iOS/App Store targets).
+    /// Ignored on builds that do not include the JIT (such as iOS/App Store targets).
     public var jitEnabled: Bool {
         get { statePtr.pointee.jitEnabled != 0 }
         set {
             if newValue && chamois_jit_is_supported() != 0 {
                 chamois_jit_init(statePtr)
                 statePtr.pointee.jitEnabled = 1
-                statePtr.pointee.debugFlags |= UInt32(CH_DEBUG_FLAG_JIT)
+                ch_vm_debug_flags_set(statePtr, UInt32(CH_DEBUG_FLAG_JIT))
             } else {
                 statePtr.pointee.jitEnabled = 0
-                statePtr.pointee.debugFlags &= ~UInt32(CH_DEBUG_FLAG_JIT)
+                ch_vm_debug_flags_clear(statePtr, UInt32(CH_DEBUG_FLAG_JIT))
             }
         }
     }
@@ -1090,11 +1119,18 @@ public final class JSVM: GCRootVisitor {
     let vmStartUptimeNs: UInt64 = ChamoisPlatform.monotonicNanoseconds()
     let vmTimeOriginMs: Double = Date().timeIntervalSince1970 * 1000.0
 
+    /// - Parameters:
+    ///   - oldSemiSpaceBytes: Initial size of the old generation. The GC moves the limit to about
+    ///     two times the live bytes after each major GC.
+    ///   - maxOldSemiSpaceBytes: Largest size of the old generation. The VM reserves this much
+    ///     address space for each of the two semi-spaces at creation. `nil` uses
+    ///     `HeapCage.defaultMaxOldSemiSpaceBytes` (256 MiB), or `oldSemiSpaceBytes` when larger.
     public convenience init(
         nurseryBytes: Int = 2 * 1024 * 1024,
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
-        regStackCapacity: Int = 32_768,
-        frameStackCapacity: Int = 1024,
+        maxOldSemiSpaceBytes: Int? = nil,
+        regStackCapacity: Int = 262_144,
+        frameStackCapacity: Int = 8_192,
         configuration: JSVMConfiguration = .init()
     ) {
         let mintedId = allocateNextVMId()
@@ -1102,6 +1138,8 @@ public final class JSVM: GCRootVisitor {
         let heap = HeapCage(
             nurseryBytes: nurseryBytes,
             oldSemiSpaceBytes: oldSemiSpaceBytes,
+            maxOldSemiSpaceBytes: maxOldSemiSpaceBytes
+                ?? max(oldSemiSpaceBytes, HeapCage.defaultMaxOldSemiSpaceBytes),
             nurseryOffsetStagger: stagger
         )
         self.init(
@@ -1261,6 +1299,8 @@ public final class JSVM: GCRootVisitor {
         self.statePtr.pointee.collCache = collCacheBuf
         self.statePtr.pointee.ops = Self.makeSlowOps()
         chamois_init_aot_helpers(self.statePtr)
+
+        installDictionaryShapeSupport()
 
         // Wire GC finalizer callbacks using `unowned(unsafe)` so JSVM allocates zero Swift weak side tables.
         // All callbacks are explicitly cleared at the start of `JSVM.deinit`.
@@ -1488,6 +1528,7 @@ public final class JSVM: GCRootVisitor {
         heap.onReleaseJsiHostFunction = nil
         heap.onVisitEphemerons = nil
         heap.onUpdateWeakRefs = nil
+        removeDictionaryShapeSupport()
         for entry in jsiHostObjects {
             if let entry { entry.release(entry.context) }
         }
@@ -1613,7 +1654,7 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.regexpProto = regexpProto.raw
         statePtr.pointee.regExpShapeId = regExpShapeId
         statePtr.pointee.regExpResultExpandoShapeId = regExpResultExpandoShapeId
-        statePtr.pointee.regExpEmptyStrOff = regExpFlagsStrings[0]?.asPtr?.raw ?? 0
+        statePtr.pointee.regExpEmptyStrOff = regExpEmptyStringOffset
         statePtr.pointee.regExpProtoPristineShape = pristineRegExpProtoShape
         statePtr.pointee.regExpProtoExecSlot = pristineRegExpProtoExecSlot
         statePtr.pointee.regExpProtoReplaceSlot = pristineRegExpProtoReplaceSlot
@@ -2077,6 +2118,16 @@ public final class JSVM: GCRootVisitor {
             }
             nurseryNativeFnProtoKeys.removeAll(keepingCapacity: true)
         }
+        // A template object comes from compiled code, so it is in the nursery when the cache gets it.
+        if !isMajor && !nurseryTemplateSiteKeys.isEmpty {
+            for key in nurseryTemplateSiteKeys {
+                if var v = templateSites[key] {
+                    visitValue(&v)
+                    templateSites[key] = v
+                }
+            }
+            nurseryTemplateSiteKeys.removeAll(keepingCapacity: true)
+        }
 
         // Permanently old-gen roots only relocate on major GC (nursery refs stored into them use write barriers)
         guard isMajor else { return }
@@ -2188,6 +2239,7 @@ public final class JSVM: GCRootVisitor {
                 templateSites[key] = v
             }
         }
+        nurseryTemplateSiteKeys.removeAll(keepingCapacity: true)
         for i in boundNameCache.indices where boundNameCache[i].fnId != .max {
             visitValue(&boundNameCache[i].name)
         }
@@ -2579,6 +2631,7 @@ public final class JSVM: GCRootVisitor {
             pendingCode.append(fn.code)
         }
 
+        let codeWordOffsets = module.codeWordOffsets()
         let loaded = LoadedModule(
             backing: .bytecode(meta: module.withoutCode(), constCounts: constCounts),
             pendingBytecodeCode: pendingCode,
@@ -2599,6 +2652,7 @@ public final class JSVM: GCRootVisitor {
         )
         let modIndex = UInt32(loadedModules.count)
         loaded.moduleIndex = modIndex
+        loaded.codeWordOffsets = codeWordOffsets
         loadedModules.append(loaded)
 
         let prepStub = chamois_interp_prep_stub_ptr()
@@ -3366,7 +3420,9 @@ public final class JSVM: GCRootVisitor {
         let isDerivedCtor = (fm.pad0 & UInt8(CH_FUNC_FLAG_DERIVED_CTOR)) != 0
         let extraArgs = (args.count > Int(fm.numRegs) || (isDerivedCtor && args.count > 0)) ? args.count : 0
         let regs = baseRegs.advanced(by: extraArgs)
-        guard frame < statePtr.pointee.frameEnd && regs.advanced(by: Int(fm.numRegs)) <= statePtr.pointee.regEnd else {
+        // `ChCallFrame.argc` has 16 bits, so a call takes at most 65,535 arguments.
+        guard args.count <= Int(UInt16.max),
+              frame < statePtr.pointee.frameEnd && regs.advanced(by: Int(fm.numRegs)) <= statePtr.pointee.regEnd else {
             throw VMError.jsException("RangeError: Maximum call stack size exceeded")
         }
 
@@ -3377,7 +3433,11 @@ public final class JSVM: GCRootVisitor {
         for i in 0..<copyCount { regs[i] = args[i].raw }
         for i in copyCount..<Int(fm.numRegs) { regs[i] = CH_ETAG_UNDEFINED }
 
+        // The entry frame keeps the caller's ip for stack traces (see framePc). The nested run
+        // changes curIp, so it comes back afterwards for the caller's later calls and errors.
+        let callerIp = statePtr.pointee.curIp
         frame.pointee = ChCallFrame()
+        frame.pointee.savedIp = prevFp != nil ? callerIp : nil
         frame.pointee.regs = regs
         frame.pointee.argPtr = extraArgs > 0 ? UnsafePointer(baseRegs) : UnsafePointer(regs)
         frame.pointee.fnId = fnId
@@ -3402,20 +3462,28 @@ public final class JSVM: GCRootVisitor {
 
         syncFromC()
         statePtr.pointee.fp = prevFp
+        statePtr.pointee.curIp = callerIp
 
-        switch status {
-        case CH_DISPATCH_OK:
+        if status == CH_DISPATCH_OK {
             return JSValue(raw: retRaw)
+        }
+        throw dispatchFailure(status)
+    }
+
+    /// The Swift error for a dispatch status other than `CH_DISPATCH_OK`. For a JS exception, the
+    /// thrown value stays in `ChVmState.exception` (`hasPendingJSException`).
+    func dispatchFailure(_ status: Int32) -> VMError {
+        switch status {
         case CH_DISPATCH_THROW:
             let exc = JSValue(raw: statePtr.pointee.exception)
             hasPendingJSException = true
-            throw VMError.jsException(safeExceptionSummary(exc))
+            return VMError.jsException(safeExceptionSummary(exc))
         case CH_DISPATCH_OOM:
-            throw VMError.outOfMemory
+            return VMError.outOfMemory
         case CH_DISPATCH_BUDGET:
-            throw VMError.outOfFuel
+            return VMError.outOfFuel
         default:
-            throw VMError.runtimeError("Dispatch failed with status \(status)")
+            return VMError.runtimeError("Dispatch failed with status \(status)")
         }
     }
 
@@ -3467,7 +3535,8 @@ public final class JSVM: GCRootVisitor {
             kind: UInt8(CH_CELL_OBJECT),
             flags: isOld ? UInt8(CH_FLAG_OLD_GEN) : 0,
             aux: cap,
-            extra: shapeId
+            // @ref LLP 0003#dictionary-shapes -- a new object gets its own copy of a dictionary shape
+            extra: shapes.shapeForNewObject(shapeId)
         )
         obj.pointee.overflow = 0
         obj.pointee.proto = resolvedProto.raw
@@ -4092,8 +4161,34 @@ public final class JSVM: GCRootVisitor {
         syncToC()
     }
 
+    /// Gives an array that has no storage (`allocSparseArray`) an empty `PACKED_SV` storage. The
+    /// expando of the array, if it has one, moves from `arrayExpandos` to the storage cell.
+    private func materializeArrayStorage(arrIdx: Int, capacity: Int) throws {
+        let cap = max(capacity, 8)
+        let st = try heap.alloc(bytes: MemoryLayout<ChSmallValueArrayCell>.stride + cap * 4, roots: self)
+        let sa = heap.rawPtr(st).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+        sa.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_SV_ARRAY),
+            flags: !heap.isInNursery(st.raw) ? UInt8(CH_FLAG_OLD_GEN) : 0,
+            aux: 0,
+            extra: UInt32(cap)
+        )
+        sa.pointee.len = 0
+        sa.pointee.pad = 0
+        let arrPtr = tempRoot(at: arrIdx).asPtr!
+        let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+        arrCell.pointee.header.aux = UInt16(CH_ELEM_PACKED_SV)
+        arrCell.pointee.storage = st.raw
+        heap.writeBarrier(container: arrPtr.raw, stored: .object(st))
+        if let expVal = arrayExpandos.removeValue(forKey: arrPtr.raw), let expPtr = expVal.asPtr, !expPtr.isNull {
+            sa.pointee.pad = expPtr.raw
+            heap.writeBarrier(container: st.raw, stored: .object(expPtr))
+        }
+    }
+
     /// Sets `arrayVal[index] = value` in dense storage (converting `PackedDouble` -> `PackedSV` and
-    /// filling any intervening gap with `CH_SV_EMPTY` holes instead of `undefined`).
+    /// filling any intervening gap with `CH_SV_EMPTY` holes instead of `undefined`). The caller
+    /// makes sure that `arrayStoresDensely` is true for the index, so the gap is small.
     func arraySetDenseElement(arrayVal: JSValue, index: Int, value: JSValue) throws {
         guard arrayVal.isObject, let arrPtr0 = arrayVal.asPtr, !arrPtr0.isNull, index >= 0 else { return }
         let rootMark = tempRoots.count
@@ -4104,6 +4199,11 @@ public final class JSVM: GCRootVisitor {
         syncFromC()
         var arrPtr = tempRoot(at: arrIdx).asPtr!
         var arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+        if arrCell.pointee.storage == 0 {
+            try materializeArrayStorage(arrIdx: arrIdx, capacity: index + 1)
+            arrPtr = tempRoot(at: arrIdx).asPtr!
+            arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+        }
         let curLen = Int(arrCell.pointee.header.extra)
         if index >= curLen {
             if index > curLen {
@@ -4127,7 +4227,9 @@ public final class JSVM: GCRootVisitor {
         if kind == UInt16(CH_ELEM_PACKED_DOUBLE) {
             let oldStPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
             let oldDaLen = min(curLen, Int(heap.rawPtr(oldStPtr).load(as: ChDoubleArrayCell.self).len))
-            let newCap = max(curLen, 8)
+            // `length` can be much larger than the dense elements, so it does not set the capacity.
+            let neededCap = max(oldDaLen, index + 1)
+            let newCap = max(neededCap, min(curLen, neededCap * 2), 8)
             let newSt = try heap.alloc(bytes: MemoryLayout<ChSmallValueArrayCell>.stride + newCap * 4, roots: self)
             let newStIdx = pushTempRoot(.object(newSt))
             arrPtr = tempRoot(at: arrIdx).asPtr!
@@ -5054,7 +5156,7 @@ public final class JSVM: GCRootVisitor {
             slots[Int(slot)] = accSv.raw
             heap.writeBarrier(container: ptr.raw, stored: accSv)
         } else {
-            let ovfIdx = Int(slot - inlineCap)
+            let ovfIdx = (Int(slot) - Int(inlineCap))
             let objCell = raw.load(as: ChObjectCell.self)
             let ovfPtr = HeapPtr32(unchecked: objCell.overflow)
             let curCap = ovfPtr.isNull ? 0 : Int(heap.rawPtr(ovfPtr).load(as: ChCellHeader.self).extra)
@@ -5130,7 +5232,7 @@ public final class JSVM: GCRootVisitor {
             guard obj.overflow != 0 else { return nil }
             let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
             let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-            val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+            val = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(hdr.aux))]))
         }
         return asAccessorCell(val)
     }
@@ -5391,6 +5493,8 @@ public final class JSVM: GCRootVisitor {
         guard UInt32(hdr.kind) == CH_CELL_OBJECT,
               (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 else { return }
         let shapeId = hdr.extra
+        // @ref LLP 0003#dictionary-shapes -- no cache gives a dictionary shape to a second object
+        if ShapeTable.isDictionary(shapeId) { return }
         let count: UInt32
         if let known = assignShapeCounts[shapeId] {
             count = known
@@ -5408,9 +5512,9 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func plainAssignCount(shapeId: UInt32) -> UInt32 {
-        guard shapeId != shapes.rootShapeId, Int(shapeId) < shapes.shapes.count else { return 0 }
-        let s = shapes.shapes[Int(shapeId)]
-        let n = Int(s.propCount)
+        // A dictionary shape gives 0: the C copy path gives the source shape to the new object.
+        guard shapeId != shapes.rootShapeId, !ShapeTable.isDictionary(shapeId), shapes.isValidShapeId(shapeId) else { return 0 }
+        let n = Int(shapes.propCount(of: shapeId))
         guard n > 0, n <= 255, shapes.liveCount(of: shapeId) == n, shapes.hasDefaultAttrsOnly(shapeId) else { return 0 }
         let entries = shapes.orderedEntries(of: shapeId)
         guard entries.count == n else { return 0 }
@@ -5636,7 +5740,8 @@ public final class JSVM: GCRootVisitor {
         try defineOwnProperty(tempRoot(at: argsIdx), atomId: atom, value: tempRoot(at: cellIdx), attrs: [])
         guard isPlainArgs, let ptr = tempRoot(at: argsIdx).asPtr, !ptr.isNull else { return }
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-        guard hdr.extra != fromShape,
+        // @ref LLP 0003#dictionary-shapes -- no cached transition starts or ends at a dictionary shape
+        guard hdr.extra != fromShape, !ShapeTable.isDictionary(fromShape), !ShapeTable.isDictionary(hdr.extra),
               shapes.propCount(of: hdr.extra) == shapes.propCount(of: fromShape) &+ 1,
               let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) else { return }
         let t = (shape: hdr.extra, slot: slot)
@@ -5644,12 +5749,15 @@ public final class JSVM: GCRootVisitor {
         publishMappedArgTransition(fromShape: fromShape, index: index, to: t)
     }
 
-    private func publishMappedArgTransition(fromShape: UInt32, index: Int, to t: (shape: UInt32, slot: UInt16)) {
-        guard index <= Int(UInt16.max), let lenSlot = shapes.lookupSlot(shapeId: fromShape, atomId: internAtom("length")) else { return }
+    private func publishMappedArgTransition(fromShape: UInt32, index: Int, to t: (shape: UInt32, slot: UInt32)) {
+        // @ref LLP 0003#dictionary-shapes -- a dictionary shape is never a cache key or a cached target
+        guard index <= Int(UInt16.max), !ShapeTable.isDictionary(fromShape), !ShapeTable.isDictionary(t.shape),
+              let lenSlot32 = shapes.lookupSlot(shapeId: fromShape, atomId: internAtom("length")),
+              let lenSlot = UInt16(exactly: lenSlot32), let toSlot = UInt16(exactly: t.slot) else { return }
         let entryIdx = Int(((fromShape &* 7) &+ UInt32(index)) & (CH_ARGS_MAP_CACHE_SIZE - 1))
         withUnsafeMutablePointer(to: &statePtr.pointee.argsMapCache) { tuplePtr in
             tuplePtr.withMemoryRebound(to: ChArgsMapEntry.self, capacity: Int(CH_ARGS_MAP_CACHE_SIZE)) { buf in
-                buf[entryIdx] = ChArgsMapEntry(fromShape: fromShape, toShape: t.shape, idx: UInt16(index), slot: t.slot, lenSlot: lenSlot, pad: 0)
+                buf[entryIdx] = ChArgsMapEntry(fromShape: fromShape, toShape: t.shape, idx: UInt16(index), slot: toSlot, lenSlot: lenSlot, pad: 0)
             }
         }
     }
@@ -5861,28 +5969,57 @@ public final class JSVM: GCRootVisitor {
         return resolvedProps
     }
 
+    /// The text of `Error.stack`: `header`, then one line per JS frame, in the V8 format:
+    /// `    at name (url:line:column)`. Line and column are 1-based and the column counts UTF-8
+    /// bytes. A module without source positions (a `.chbc` file without a debug section) gives
+    /// `    at name (address at url:1:column)` as Hermes does: the column is the code address of
+    /// the instruction plus 1, and the source map from `BytecodeModule.sourceMapJSON` maps it to
+    /// the source. A frame that runs AOT or JIT code has no location after the URL (see `framePc`).
     func captureStackTrace(header: String) -> String {
         var lines: [String] = [header]
         if let topFp = statePtr.pointee.fp {
             var cur = topFp
+            var above: UnsafeMutablePointer<ChCallFrame>? = nil
             var count = 0
             while cur >= frameStack && count < 64 {
                 let fnId = Int(cur.pointee.fnId)
                 var fnName = "<anonymous>"
                 var url = ""
+                var position: SourcePosition? = nil
+                var codeAddress: Int? = nil
+                var isTopLevel = false
                 if let (mod, localId) = resolveFunctionOrigin(fnId) {
                     url = mod.sourceURL
                     if localId >= 0 && localId < mod.functionCount {
                         let raw = mod.functionName(localId: localId)
                         if !raw.isEmpty { fnName = raw }
+                        isTopLevel = localId == Int(mod.entryFunctionId)
+                        if let pc = framePc(cur, above: above) {
+                            if mod.hasSourcePositions {
+                                position = mod.sourcePosition(localId: localId, pc: pc)
+                            } else {
+                                codeAddress = mod.codeAddress(localId: localId, pc: pc)
+                            }
+                        }
                     }
                 }
-                if url.isEmpty {
+                var location = url
+                if let position {
+                    location = "\(url.isEmpty ? "<anonymous>" : url):\(position.line):\(position.column)"
+                } else if let codeAddress {
+                    location = "address at \(url.isEmpty ? "<anonymous>" : url):1:\(codeAddress + 1)"
+                }
+                if location.isEmpty {
                     lines.append("    at \(fnName)")
+                } else if isTopLevel {
+                    // Top-level code has the module's name. V8 prints its location alone, and
+                    // Hermes prints `global` before an address.
+                    lines.append(codeAddress != nil && position == nil ? "    at global (\(location))" : "    at \(location)")
                 } else {
-                    lines.append("    at \(fnName) (\(url))")
+                    lines.append("    at \(fnName) (\(location))")
                 }
                 if cur == frameStack { break }
+                above = cur
                 cur = cur.advanced(by: -1)
                 count += 1
             }
@@ -5891,6 +6028,8 @@ public final class JSVM: GCRootVisitor {
     }
 
     /// Returns the source URL of the active script or module on the call stack, skipping `<eval>` frames.
+    /// A module of `eval` code has no source URL, and the name of its entry function is the
+    /// script that called `eval` (`dynamicCodeReferrerName`).
     public func activeScriptOrModuleName() -> String? {
         guard let topFp = statePtr.pointee.fp else { return nil }
         var cur = topFp
@@ -5898,7 +6037,12 @@ public final class JSVM: GCRootVisitor {
         while cur >= frameStack && count < 128 {
             let fnId = Int(cur.pointee.fnId)
             if let (mod, _) = resolveFunctionOrigin(fnId) {
-                let url = mod.sourceURL
+                var url = mod.sourceURL
+                if url.isEmpty {
+                    // The entry function of a module has the module name.
+                    let name = mod.functionName(localId: Int(mod.entryFunctionId))
+                    if !name.hasPrefix("<") { url = name }
+                }
                 if !url.isEmpty && url != "<eval>" && url != "<ShadowRealm>" {
                     return url
                 }
@@ -5937,7 +6081,7 @@ public final class JSVM: GCRootVisitor {
         guard obj.overflow != 0 else { return nil }
         let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
         let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-        return heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+        return heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(hdr.aux))]))
     }
 
     func setterThatIgnoresPrototypeProperties(thisVal: JSValue, homePtr: HeapPtr32, key: String, value: JSValue) throws {
@@ -6077,7 +6221,7 @@ public final class JSVM: GCRootVisitor {
     /// is the constructor that made `obj`, later objects from that new.target get enough inline
     /// slots for it, so their property adds and reads stay on the inline PIC paths.
     @inline(never)
-    func noteConstructorOverflow(_ obj: JSValue, slot: UInt16) {
+    func noteConstructorOverflow(_ obj: JSValue, slot: UInt32) {
         guard let fp = statePtr.pointee.fp, fp.pointee.thisVal == obj.raw else { return }
         let nt = JSValue(raw: fp.pointee.newTarget)
         guard nt.isClosure, let p = nt.asPtr, !p.isNull else { return }
@@ -6194,7 +6338,7 @@ public final class JSVM: GCRootVisitor {
                         if let ic {
                             recordClosurePIC(ic: ic, holder: pPtr, atomId: atomId, kind: CH_PIC_FN_OWN_INLINE)
                         }
-                        if let (pShape, slot) = protoDataSlot(holder: pPtr, atomId: atomId) {
+                        if let (pShape, slot) = protoDataSlot(holder: pPtr, atomId: atomId), !ShapeTable.isDictionary(pShape) {
                             let isInline = slot < UInt32(pHdr.aux)
                             recordMegaGet(
                                 shapeId: pShape | CH_MEGA_NFN_PROPS_BIT,
@@ -6334,7 +6478,7 @@ public final class JSVM: GCRootVisitor {
                     return val
                 } else {
                     let obj = raw.load(as: ChObjectCell.self)
-                    let ovfIdx = Int(slot - hdr.aux)
+                    let ovfIdx = (Int(slot) - Int(hdr.aux))
                     if obj.overflow != 0 {
                         let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
                         let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
@@ -6388,7 +6532,7 @@ public final class JSVM: GCRootVisitor {
                         if expObj.overflow != 0 {
                             let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: expObj.overflow))
                             let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                            return heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - expHdr.aux)]))
+                            return heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(expHdr.aux))]))
                         }
                     }
                 }
@@ -6424,7 +6568,7 @@ public final class JSVM: GCRootVisitor {
                         if let ic {
                             recordClosurePIC(ic: ic, holder: pPtr, atomId: atomId, kind: CH_PIC_FN_OWN_INLINE)
                         }
-                        if let (pShape, slot) = protoDataSlot(holder: pPtr, atomId: atomId) {
+                        if let (pShape, slot) = protoDataSlot(holder: pPtr, atomId: atomId), !ShapeTable.isDictionary(pShape) {
                             let isInline = slot < UInt32(pHdr.aux)
                             recordMegaGet(
                                 shapeId: pShape | CH_MEGA_NFN_PROPS_BIT,
@@ -6480,7 +6624,7 @@ public final class JSVM: GCRootVisitor {
                         if expObj.overflow != 0 {
                             let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: expObj.overflow))
                             let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                            val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - expHdr.aux)]))
+                            val = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(expHdr.aux))]))
                         } else {
                             val = .undefined
                         }
@@ -6893,7 +7037,7 @@ public final class JSVM: GCRootVisitor {
                     if obj.overflow == 0 { break }
                     let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
                     let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                    val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+                    val = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(hdr.aux))]))
                 }
                 if let acc = asAccessorCell(val) {
                     return (acc, allOld, steps)
@@ -6986,7 +7130,7 @@ public final class JSVM: GCRootVisitor {
                             if pObj.overflow != 0 {
                                 let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: pObj.overflow))
                                 let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                                val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - pHdr.aux)]))
+                                val = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(pHdr.aux))]))
                             } else {
                                 val = .undefined
                             }
@@ -7029,7 +7173,7 @@ public final class JSVM: GCRootVisitor {
                             if pObj.overflow != 0 {
                                 let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: pObj.overflow))
                                 let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                                val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - pHdr.aux)]))
+                                val = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(pHdr.aux))]))
                             } else {
                                 val = .undefined
                             }
@@ -7187,7 +7331,7 @@ public final class JSVM: GCRootVisitor {
                 } else {
                     let obj = raw.load(as: ChObjectCell.self)
                     if obj.overflow != 0 {
-                        let ovfIdx = Int(slot - hdr.aux)
+                        let ovfIdx = (Int(slot) - Int(hdr.aux))
                         let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
                         let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
                         let val = heap.unpackSmallValue(SmallValue(raw: slots[ovfIdx]))
@@ -7610,8 +7754,7 @@ public final class JSVM: GCRootVisitor {
                 }
                 let curPtr2 = tempRoot(at: objIdx).asPtr!
                 let arrCell2 = heap.rawPtr(curPtr2).load(as: ChArrayCell.self)
-                let curLen2 = Int(arrCell2.header.extra)
-                if idx < 65_536 && (Int(idx) <= curLen2 || Int(idx) - curLen2 <= 4096) && arrCell2.storage != 0 && (arrCell2.header.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS)) == 0 {
+                if arrayStoresDensely(arrCell2, index: Int(idx)) {
                     try arraySetDenseElement(arrayVal: tempRoot(at: objIdx), index: Int(idx), value: tempRoot(at: valIdx))
                     return
                 }
@@ -7665,7 +7808,7 @@ public final class JSVM: GCRootVisitor {
                 if obj.overflow != 0 {
                     let ovRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
                     let ov = ovRaw.load(as: ChSmallValueArrayCell.self)
-                    let ovIdx = Int(existingSlot - hdr.aux)
+                    let ovIdx = (Int(existingSlot) - Int(hdr.aux))
                     if ovIdx < Int(ov.len) {
                         let ovSlots = ovRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
                         ownVal = heap.unpackSmallValue(SmallValue(raw: ovSlots[ovIdx]))
@@ -7775,7 +7918,7 @@ public final class JSVM: GCRootVisitor {
                             if pObj.overflow != 0 {
                                 let ovRaw = heap.rawPtr(HeapPtr32(unchecked: pObj.overflow))
                                 let ov = ovRaw.load(as: ChSmallValueArrayCell.self)
-                                let ovIdx = Int(pSlot - pHdr.aux)
+                                let ovIdx = (Int(pSlot) - Int(pHdr.aux))
                                 if ovIdx < Int(ov.len) {
                                     let ovSlots = ovRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
                                     pVal = heap.unpackSmallValue(SmallValue(raw: ovSlots[ovIdx]))
@@ -7898,7 +8041,7 @@ public final class JSVM: GCRootVisitor {
             }
             heap.writeBarrier(container: ptr.raw, stored: sv)
         } else {
-            let ovfIdx = Int(slot - hdr.aux)
+            let ovfIdx = (Int(slot) - Int(hdr.aux))
             let objCell = raw.assumingMemoryBound(to: ChObjectCell.self)
             var ovfPtr = HeapPtr32(unchecked: objCell.pointee.overflow)
             if ovfPtr.isNull || ovfIdx >= Int(heap.rawPtr(ovfPtr).load(as: ChCellHeader.self).extra) {
@@ -8286,7 +8429,7 @@ public final class JSVM: GCRootVisitor {
         // Shared shapes must agree on which slots hold accessor cells (see ShapeTable.otherTransitions).
         let newIsAccessor = valIdx.map { asAccessorCell(tempRoot(at: $0)) != nil }
         let targetShape: UInt32
-        let slot: UInt16
+        let slot: UInt32
         if existed {
             slot = shapes.lookupSlot(shapeId: oldShape, atomId: atomId)!
             let oldIsAccessor = lookupOwnAccessor(ptr, atomId: atomId) != nil
@@ -8312,7 +8455,7 @@ public final class JSVM: GCRootVisitor {
                 slots[Int(slot)] = sv.raw
                 heap.writeBarrier(container: ptr.raw, stored: sv)
             } else {
-                let ovfIdx = Int(slot - hdr.aux)
+                let ovfIdx = (Int(slot) - Int(hdr.aux))
                 let objCell = raw.assumingMemoryBound(to: ChObjectCell.self)
                 var ovfPtr = HeapPtr32(unchecked: objCell.pointee.overflow)
                 if ovfPtr.isNull || ovfIdx >= Int(heap.rawPtr(ovfPtr).load(as: ChCellHeader.self).extra) {
@@ -8571,7 +8714,7 @@ public final class JSVM: GCRootVisitor {
             guard oc.overflow != 0 else { return nil }
             let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
             let ovf = ovfRaw.load(as: ChSmallValueArrayCell.self)
-            let ovIdx = Int(slot - hdr.aux)
+            let ovIdx = (Int(slot) - Int(hdr.aux))
             guard ovIdx < Int(ovf.len) else { return nil }
             let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
             cellVal = heap.unpackSmallValue(SmallValue(raw: slots[ovIdx]))
@@ -8599,6 +8742,21 @@ public final class JSVM: GCRootVisitor {
             heap.writeBarrier(container: cp.raw, stored: sv)
         }
         syncToC()
+    }
+
+    /// Stores undefined in slot `slot` of the plain object at `ptr` (inline or overflow).
+    func clearObjectSlot(_ ptr: HeapPtr32, slot: UInt32) {
+        let raw = heap.rawPtr(ptr)
+        let obj = raw.load(as: ChObjectCell.self)
+        if slot < UInt32(obj.header.aux) {
+            raw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).storeBytes(of: CH_SV_UNDEFINED, as: UInt32.self)
+        } else if obj.overflow != 0 {
+            let ovRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
+            let ovIdx = Int(slot) - Int(obj.header.aux)
+            if ovIdx < Int(ovRaw.load(as: ChSmallValueArrayCell.self).len) {
+                ovRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovIdx * 4).storeBytes(of: CH_SV_UNDEFINED, as: UInt32.self)
+            }
+        }
     }
 
     func unmapArgumentIndex(objPtr: HeapPtr32, key: String) {
@@ -8681,7 +8839,7 @@ public final class JSVM: GCRootVisitor {
                 guard objCell.overflow != 0 else { return nil }
                 let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: objCell.overflow))
                 let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                slotVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+                slotVal = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(hdr.aux))]))
             }
             if let acc = asAccessorCell(slotVal) {
                 return .accessor(get: accessorGetterJSValue(acc), set: accessorSetterJSValue(acc), attrs: attrs)
@@ -8925,7 +9083,7 @@ public final class JSVM: GCRootVisitor {
             guard oc.overflow != 0 else { return }
             let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
             let ovf = ovfRaw.load(as: ChSmallValueArrayCell.self)
-            let ovIdx = Int(slot - hdr.aux)
+            let ovIdx = (Int(slot) - Int(hdr.aux))
             guard ovIdx < Int(ovf.len) else { return }
             let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
             let v = heap.unpackSmallValue(SmallValue(raw: slots[ovIdx]))
@@ -8949,6 +9107,8 @@ public final class JSVM: GCRootVisitor {
         guard shapes.attrs(of: newShape, atomId: atomId).contains(.writable) else { return }
         guard let slot = shapes.lookupSlot(shapeId: newShape, atomId: atomId) else { return }
         let isNew = newShape != oldShape
+        // @ref LLP 0003#dictionary-shapes -- no cached transition starts or ends at a dictionary shape
+        if isNew && (ShapeTable.isDictionary(oldShape) || ShapeTable.isDictionary(newShape)) { return }
         if slot >= hdr.aux {
             // Existing overflow slot update (CH_PIC_OWN_OVERFLOW)
             guard !isNew else { return }
@@ -8956,7 +9116,7 @@ public final class JSVM: GCRootVisitor {
             guard oc.overflow != 0 else { return }
             let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
             let ovf = ovfRaw.load(as: ChSmallValueArrayCell.self)
-            let ovIdx = Int(slot - hdr.aux)
+            let ovIdx = (Int(slot) - Int(hdr.aux))
             guard ovIdx < Int(ovf.len) else { return }
             let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
             let v = heap.unpackSmallValue(SmallValue(raw: slots[ovIdx]))
@@ -9046,6 +9206,7 @@ public final class JSVM: GCRootVisitor {
               (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE)) == 0,
               !shapes.hasSymPrim(oldShape) else { return }
         let newShape = hdr.extra
+        guard !ShapeTable.isDictionary(oldShape), !ShapeTable.isDictionary(newShape) else { return }
         // The data-property edge from oldShape for the key with these attributes leads to newShape,
         // so newShape is oldShape plus that one property.
         let attrs = shapes.attrs(of: newShape, atomId: atomId)
@@ -9066,7 +9227,7 @@ public final class JSVM: GCRootVisitor {
         guard desc.isObject, let dp = desc.asPtr, !dp.isNull, descriptorFieldsFast(desc) != nil else { return }
         let dc = heap.rawPtr(dp).load(as: ChObjectCell.self)
         let dShape = dc.header.extra
-        guard UInt32(dc.header.kind) == CH_CELL_OBJECT, dShape != 0 else { return }
+        guard UInt32(dc.header.kind) == CH_CELL_OBJECT, dShape != 0, !ShapeTable.isDictionary(dShape) else { return }
         let atoms = descriptorFieldAtoms
         var slots: [UInt8] = []
         var present = 0
@@ -9150,7 +9311,7 @@ public final class JSVM: GCRootVisitor {
         guard !globalLexEnv.isNull else { return }
         let obj = heap.rawPtr(globalLexEnv).load(as: ChObjectCell.self)
         let shapeId = obj.header.extra
-        guard let slotU16 = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) else { return }
+        guard !ShapeTable.isDictionary(shapeId), let slotU16 = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) else { return }
         let slot = Int(slotU16)
         let inlineCap = Int(obj.header.aux)
         let epoch = statePtr.pointee.picEpoch
@@ -9210,7 +9371,8 @@ public final class JSVM: GCRootVisitor {
         }
         // Key prototype lookups on plain objects by (shapeId ^ protoOff) so distinct subclasses with
         // identical instance shapes (e.g. Button vs Floater both having `{ num }`) never thrash.
-        let hashKey = (aux != 0 && isProtoKind && (shapeId & 0xC000_0000) == 0)
+        // The C probes use `shape ^ proto` for each object receiver, also with a dictionary shape.
+        let hashKey = (aux != 0 && isProtoKind && ((shapeId & 0xC000_0000) == 0 || ShapeTable.isDictionary(shapeId)))
             ? (shapeId ^ aux)
             : ((shapeId == 0 && aux != 0) ? aux : shapeId)
         let idx = Int((((hashKey &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_GET_MASK)
@@ -9222,6 +9384,11 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func recordMegaSet(shapeId: UInt32, atomId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, defaultAttrs: Bool) {
+        // @ref LLP 0003#dictionary-shapes -- no cached transition starts or ends at a dictionary shape
+        if kind == CH_PIC_ADD_INLINE || kind == CH_PIC_ADD_INLINE_PROTO {
+            if ShapeTable.isDictionary(shapeId) { return }
+            if kind == CH_PIC_ADD_INLINE && ShapeTable.isDictionary(aux) { return }
+        }
         if aux != 0 && kind == CH_PIC_ADD_INLINE_PROTO {
             markProtoChainInPIC(aux)
         }
@@ -9278,6 +9445,10 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func recordPIC(ic: UnsafeMutablePointer<ChPic4>, shapeId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32) {
+        // @ref LLP 0003#dictionary-shapes -- a PIC never holds a dictionary shape id (JIT code keeps PIC shapes)
+        if ShapeTable.isDictionary(shapeId) { return }
+        if kind == CH_PIC_ADD_INLINE && ShapeTable.isDictionary(aux) { return }
+        if (kind == CH_PIC_PROTO_ABSENT || kind == CH_PIC_HOLDER_ABSENT) && ShapeTable.isDictionary(slot) { return }
         let isProtoKeyed = (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_DEEP_INLINE || kind == CH_PIC_PROTO_OVERFLOW
             || kind == CH_PIC_PROTO_ACCESSOR || kind == CH_PIC_PROTO_SLOT_ACCESSOR
             || kind == CH_PIC_PROTO_ABSENT || kind == CH_PIC_ADD_INLINE_PROTO)
@@ -9458,7 +9629,7 @@ public final class JSVM: GCRootVisitor {
             let obj = raw.load(as: ChObjectCell.self)
             guard obj.overflow != 0 else { return nil }
             let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
-            let ovfIdx = Int(slot - hdr.aux)
+            let ovfIdx = (Int(slot) - Int(hdr.aux))
             guard ovfIdx < Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len) else { return nil }
             sv = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + ovfIdx * 4).load(as: UInt32.self)
         }
@@ -10148,9 +10319,17 @@ public final class JSVM: GCRootVisitor {
                     return false
                 }
             }
-            let newShape = shapes.transitionDelete(from: hdr.extra, atomId: atomId)
+            let deletedSlot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId)
+            // @ref LLP 0003#dictionary-shapes -- many deletes give the object a dictionary shape, which uses the slots again
+            let fromShape = deletedSlot == nil ? hdr.extra : shapeBeforeDelete(ptr, shapeId: hdr.extra)
+            let newShape = shapes.transitionDelete(from: fromShape, atomId: atomId)
             if newShape != hdr.extra {
                 raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = newShape
+                if let deletedSlot {
+                    // The slot has no property now: do not keep its value alive. A dictionary
+                    // shape gives the slot to a later property.
+                    clearObjectSlot(ptr, slot: deletedSlot)
+                }
                 // CH_PIC_PROTO_INLINE and CH_PIC_PROTO_ACCESSOR entries guard only the receiver's
                 // shape and prototype offset, not the holder's shape; Swift tracks every cached
                 // prototype holder in `picPrototypeHolders`.

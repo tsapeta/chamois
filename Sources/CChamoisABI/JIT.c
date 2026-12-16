@@ -432,10 +432,21 @@ static int32_t jit_h_new_closure(ChVmState *vm, ChCallFrame *fp, uint32_t bx, ui
     return ch_slow_new_closure(vm, gfn, outVal);
 }
 
+/* Boxes a double through the slow path, which can run a moving GC. `*container` is a root while the
+ * slow path runs, so that the caller reads the address of the cell from it after the call. */
+// @ref LLP 0002#jit-helper-arguments -- a helper argument is a copy that the GC does not update
+static int32_t jit_box_double_rooted(ChVmState *vm, double num, uint32_t *outSv, uint64_t *container) {
+    ChRootBlock block = { vm->cRootChain, container, 1u, 0 };
+    vm->cRootChain = &block;
+    int32_t st = ch_slow_box_double(vm, num, outSv);
+    vm->cRootChain = block.prev;
+    return st;
+}
+
 static int32_t jit_h_set_cl_upval(ChVmState *vm, uint64_t clVal, uint32_t idx, uint64_t val) {
     uint32_t sv = 0;
     if (!ch_try_pack_sv_fast(vm, val, &sv)) {
-        int32_t st = ch_slow_box_double(vm, ch_u64_to_f64(val), &sv);
+        int32_t st = jit_box_double_rooted(vm, ch_u64_to_f64(val), &sv, &clVal);
         if (st != CH_DISPATCH_OK) return st;
     }
     uint32_t off = ch_as_ptr(clVal);
@@ -450,10 +461,9 @@ static int32_t jit_h_new_cell(ChVmState *vm, uint64_t initVal, uint64_t *outVal)
 }
 
 static int32_t jit_h_store_cell(ChVmState *vm, uint64_t cellVal, uint64_t val, uint32_t checkTdz) {
-    uint32_t off = ch_as_ptr(cellVal);
     if (checkTdz) {
         uint32_t prev = 0;
-        memcpy(&prev, vm->cageBase + off + offsetof(ChUpvalCell, slot), 4);
+        memcpy(&prev, vm->cageBase + ch_as_ptr(cellVal) + offsetof(ChUpvalCell, slot), 4);
         if (__builtin_expect(prev == CH_SV_EMPTY, 0)) {
             uint64_t dummy = CH_ETAG_UNDEFINED;
             return ch_slow_get_global(vm, 0xffffffffu, NULL, &dummy);
@@ -461,10 +471,10 @@ static int32_t jit_h_store_cell(ChVmState *vm, uint64_t cellVal, uint64_t val, u
     }
     uint32_t sv = 0;
     if (!ch_try_pack_sv_fast(vm, val, &sv)) {
-        int32_t st = ch_slow_box_double(vm, ch_u64_to_f64(val), &sv);
+        int32_t st = jit_box_double_rooted(vm, ch_u64_to_f64(val), &sv, &cellVal);
         if (st != CH_DISPATCH_OK) return st;
-        off = ch_as_ptr(cellVal);
     }
+    uint32_t off = ch_as_ptr(cellVal);
     memcpy(vm->cageBase + off + offsetof(ChUpvalCell, slot), &sv, 4);
     ch_check_write_barrier(vm, off, sv);
     return CH_DISPATCH_OK;
@@ -502,7 +512,12 @@ static int32_t jit_h_call_method(
     uint32_t accFn = 0;
     int hit = ch_aot_get_method_mega(vm, fp, vm->cageBase, vm->picEpoch, thisVal, atomId, ic, &callee, &accFn);
     if (__builtin_expect(hit != 1, 0)) {
+        /* The slow lookup can run a getter or a proxy trap, and thus a GC that moves the receiver. */
+        // @ref LLP 0002#jit-helper-arguments -- a helper argument is a copy that the GC does not update
+        ChRootBlock block = { vm->cRootChain, &thisVal, 1u, 0 };
+        vm->cRootChain = &block;
         int32_t st = vm->aotHelpers->getPropSlow(vm, fp, hit, thisVal, atomId, ic, accFn, &callee);
+        vm->cRootChain = block.prev;
         if (st != CH_DISPATCH_OK) return st;
     }
     return vm->aotHelpers->callGeneric(vm, fp, nregs, callee, thisVal, args, argc, outRet);
@@ -1671,6 +1686,7 @@ static void e_emit_direct_call(JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t arg
     e_imm32(b, 9, argc);
     e_str16(b, 9, 12, (uint32_t)offsetof(ChCallFrame, argc));
     e_str8(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, tryDepth));
+    e_str64(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, savedIp)); /* no interpreter ip (JSVM.framePc) */
 
     /* vm->fp = nxt; vm->aotDepth++ */
     e_str64(b, 12, R_VM, (uint32_t)offsetof(ChVmState, fp));
@@ -6888,7 +6904,8 @@ static int jit_resolve_ctor_cand(
     if (jit_detect_apply_init_wrapper(vm, wfm, &initIc, &returnsInit, &fnProtoShape, &applySlot)) {
         ChObjectCell protoObj;
         memcpy(&protoObj, cage + cl.env, sizeof(protoObj));
-        if (protoObj.header.kind != CH_CELL_OBJECT || protoObj.header.extra == 0u) return 0;
+        /* The JIT code keeps this shape id, so it must not be a dictionary shape (see CH_SHAPE_IS_DICT). */
+        if (protoObj.header.kind != CH_CELL_OBJECT || protoObj.header.extra == 0u || CH_SHAPE_IS_DICT(protoObj.header.extra)) return 0;
         int foundInit = 0;
         uint8_t isOvf = 0;
         uint32_t initSlot = 0;
@@ -7004,7 +7021,7 @@ static uint32_t jit_resolve_method_cands(
                 if (curOff == 0u || (curOff & 7u) != 0u) { chainOk = 0; break; }
                 ChObjectCell po;
                 memcpy(&po, cage + curOff, sizeof(po));
-                if (po.header.kind != CH_CELL_OBJECT || po.header.extra == 0u) { chainOk = 0; break; }
+                if (po.header.kind != CH_CELL_OBJECT || po.header.extra == 0u || CH_SHAPE_IS_DICT(po.header.extra)) { chainOk = 0; break; }
                 cand.protoShapes[h] = po.header.extra;
                 if (h + 1u < cand.hops) {
                     curOff = po.proto;
@@ -8781,6 +8798,7 @@ static void jit_emit_baked_direct_call(
     e_imm32(b, 9, argc);
     e_str16(b, 9, 12, (uint32_t)offsetof(ChCallFrame, argc));
     e_str8(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, tryDepth));
+    e_str64(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, savedIp)); /* no interpreter ip (JSVM.framePc) */
 
     e_str64(b, 12, R_VM, (uint32_t)offsetof(ChVmState, fp));
     e_add32_imm(b, 14, 14, 1);
@@ -10002,6 +10020,7 @@ static void jit_emit_apply_arguments_fast(
     e_str64(b, R_UNDEF, 12, (uint32_t)offsetof(ChCallFrame, newTarget));
     e_str16(b, 6, 12, (uint32_t)offsetof(ChCallFrame, argc));
     e_str8(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, tryDepth));
+    e_str64(b, R_ZR, 12, (uint32_t)offsetof(ChCallFrame, savedIp)); /* no interpreter ip (JSVM.framePc) */
 
     e_str64(b, 12, R_VM, (uint32_t)offsetof(ChVmState, fp));
     e_add32_imm(b, 14, 14, 1);
@@ -13723,6 +13742,9 @@ void chamois_jit_reset(ChVmState *vm) {
 
 void chamois_jit_record_event(ChVmState *vm, uint32_t fnId, uint32_t eventKind) {
     if (!vm || !vm->jitEnabled || !vm->jitState || fnId >= vm->numFuncs) return;
+    /* JIT code does not report debugger events, so no function is compiled while a debugger is
+     * on. A function that was compiled before stays compiled. */
+    if ((vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) != 0u) return;
     ChJitState *st = (ChJitState *)vm->jitState;
     ChFuncMeta *fm = &vm->funcs[fnId];
     if (fm->aotFn != NULL) return;

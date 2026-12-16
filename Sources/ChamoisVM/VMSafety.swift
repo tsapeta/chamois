@@ -42,16 +42,31 @@ public struct JSVMConfiguration: Sendable, Equatable {
     /// are linked. Defaults to `true`.
     public var autoAttachStaticAOT: Bool
 
+    /// When `true`, script code can make code from strings: `eval`, `Function`, and the
+    /// generator and async function constructors. They also need a compiler
+    /// (`JSVM.dynamicCodeCompiler`). When `false`, each of them throws an `EvalError`, as a
+    /// browser does under a Content Security Policy without `unsafe-eval`. Set it to `false` for
+    /// a VM that runs code that you do not trust. Defaults to `true`.
+    public var allowsDynamicCode: Bool
+
+    /// The longest source, in UTF-8 bytes, that one `eval` or `Function` call can compile. A
+    /// longer source throws a `RangeError`. Defaults to 16 MiB.
+    public var maxDynamicCodeBytes: Int
+
     public init(
         threadSafety: VMThreadSafetyMode = .unchecked,
         validateForeignValues: Bool = false,
         skipBytecodeChecksum: Bool = false,
-        autoAttachStaticAOT: Bool = true
+        autoAttachStaticAOT: Bool = true,
+        allowsDynamicCode: Bool = true,
+        maxDynamicCodeBytes: Int = 16 * 1024 * 1024
     ) {
         self.threadSafety = threadSafety
         self.validateForeignValues = validateForeignValues
         self.skipBytecodeChecksum = skipBytecodeChecksum
         self.autoAttachStaticAOT = autoAttachStaticAOT
+        self.allowsDynamicCode = allowsDynamicCode
+        self.maxDynamicCodeBytes = maxDynamicCodeBytes
     }
 }
 
@@ -132,13 +147,15 @@ public struct LockedJSVM: @unchecked Sendable {
     public init(
         nurseryBytes: Int = 2 * 1024 * 1024,
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
-        regStackCapacity: Int = 32_768,
-        frameStackCapacity: Int = 1024,
+        maxOldSemiSpaceBytes: Int? = nil,
+        regStackCapacity: Int = 262_144,
+        frameStackCapacity: Int = 8_192,
         validateForeignValues: Bool = false
     ) {
         self.vm = JSVM(
             nurseryBytes: nurseryBytes,
             oldSemiSpaceBytes: oldSemiSpaceBytes,
+            maxOldSemiSpaceBytes: maxOldSemiSpaceBytes,
             regStackCapacity: regStackCapacity,
             frameStackCapacity: frameStackCapacity,
             configuration: JSVMConfiguration(
@@ -245,7 +262,7 @@ public extension JSVM {
         let hdr = raw.load(as: ChCellHeader.self)
         switch UInt32(hdr.kind) {
         case CH_CELL_OBJECT:
-            return Int(hdr.extra) < shapes.shapes.count
+            return shapes.isValidShapeId(hdr.extra)
         case CH_CELL_CLOSURE:
             return Int(hdr.extra) < registeredFunctionCount
         case CH_CELL_NATIVE_FN:
@@ -403,7 +420,7 @@ public extension JSVM {
                 } else if objCell.overflow != 0 {
                     let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: objCell.overflow))
                     let ovfSlots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                    slotVal = heap.unpackSmallValue(SmallValue(raw: ovfSlots[Int(slot - hdr.aux)]))
+                    slotVal = heap.unpackSmallValue(SmallValue(raw: ovfSlots[(Int(slot) - Int(hdr.aux))]))
                 } else {
                     slotVal = .undefined
                 }
@@ -709,7 +726,7 @@ public extension JSVM {
                 } else if srcObj.overflow != 0 {
                     let ovfRaw = source.heap.rawPtr(HeapPtr32(unchecked: srcObj.overflow))
                     let ovfSlots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                    srcVal = source.heap.unpackSmallValue(SmallValue(raw: ovfSlots[Int(slot - srcHdr.aux)]))
+                    srcVal = source.heap.unpackSmallValue(SmallValue(raw: ovfSlots[(Int(slot) - Int(srcHdr.aux))]))
                 } else {
                     srcVal = .undefined
                 }

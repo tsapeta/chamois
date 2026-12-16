@@ -72,7 +72,7 @@ enum GeneratorLowering {
             if let sc, containsSuspend(expr: sc) { return true }
             if methods.contains(where: { $0.keyExpr.map { containsSuspend(expr: $0) } ?? false }) { return true }
             return fields.contains(where: { $0.keyExpr.map { containsSuspend(expr: $0) } ?? false })
-        case .breakStmt, .continueStmt, .debuggerStmt, .funcDecl:
+        case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .funcDecl:
             return false
         }
     }
@@ -156,7 +156,7 @@ enum GeneratorLowering {
             return usesIdentifier(name, in: tb) || (cb.map { usesIdentifier(name, in: $0) } ?? false) || (fb.map { usesIdentifier(name, in: $0) } ?? false)
         case .withStmt(let obj, let b):
             return usesIdentifier(name, in: obj) || usesIdentifier(name, in: b)
-        case .breakStmt, .continueStmt, .debuggerStmt, .funcDecl, .classDecl: return false
+        case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .funcDecl, .classDecl: return false
         }
     }
 
@@ -441,9 +441,15 @@ enum GeneratorLowering {
             // Preserve leading directive prologue (e.g. `'use strict';`) on the outer generator function
             var directivePrologue: [Stmt] = []
             var bodyStart = 0
-            while bodyStart < body.count, case .expr(.string(_)) = body[bodyStart] {
-                directivePrologue.append(body[bodyStart])
-                bodyStart += 1
+            // A source position marker can stand before each directive. The markers of the
+            // directives are not kept: a directive has no code.
+            var scan = 0
+            while scan < body.count {
+                if case .sourcePos = body[scan] { scan += 1; continue }
+                guard case .expr(.string(_)) = body[scan] else { break }
+                directivePrologue.append(body[scan])
+                scan += 1
+                bodyStart = scan
             }
             let effectiveBody = bodyStart > 0 ? Array(body[bodyStart...]) : body
 
@@ -908,6 +914,10 @@ enum GeneratorLowering {
 
             case .debuggerStmt:
                 break
+
+            case .sourcePos:
+                // Keep the position with the code of the statement in its state.
+                emit(stmt)
 
             case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor, let hasNonSimple, let genKind, let hints):
                 let fnDisplayName = name.hasPrefix("__ch_def") ? "default" : name

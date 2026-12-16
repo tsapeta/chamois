@@ -16,6 +16,11 @@ typedef struct ChJsiRuntimeConfig {
     uint8_t validateForeignValues;  // 0 = off, 1 = on
     uint8_t gcStress;               // 0 = off, 1 = minor GC on every allocation
     uint8_t skipBytecodeChecksum;   // 0 = verify full .chbc checksum (default), 1 = header + lazy per-fn verify only
+    uint8_t debugStatements;        // 0 = off, 1 = compile JS source with a debugger marker at each statement
+                                    // (line breakpoints and statement steps; see chamois_jsi_inspector_connect)
+    uint8_t disallowDynamicCode;    // 0 = eval and the Function constructors compile code (default),
+                                    // 1 = they throw an EvalError (JSVMConfiguration.allowsDynamicCode = false)
+    size_t maxOldSemiSpaceBytes;    // 0 = default (512 MiB, or oldSemiSpaceBytes when larger)
 } ChJsiRuntimeConfig;
 
 typedef struct ChJsiHeapInfo {
@@ -243,6 +248,65 @@ extern void chamois_jsi_get_bridge_ops(ChJsiBridgeOps* outOps);
 // NUL-terminated error message in `*outBytes`. The caller frees the buffer with free().
 extern int32_t chamois_jsi_compile_bytecode(
     const uint8_t* src, size_t len, const char* moduleName, uint8_t** outBytes, size_t* outLen);
+
+// ---- Debugger (Chrome DevTools Protocol) ----
+//
+// Each VM has one debugger session with one or more clients (debugger frontends). The session
+// answers the CDP domains Runtime, Debugger, Profiler, and HeapProfiler. Implemented in Swift
+// (`ChamoisJSI` target) on top of `ChamoisInspector.CDPSession`.
+//
+// Threads: `connect`, `dispatch`, `export_state`, and `disconnect` are safe on all threads while the
+// VM is alive. `drain` and `console` run on the JS thread. The session calls `sendFn` on the JS thread.
+
+// Receives one CDP message (a response or an event) as UTF-8 JSON.
+typedef void (*ChJsiInspectorSendFn)(void* ctx, const uint8_t* json, size_t len);
+
+typedef struct ChJsiInspectorClientConfig {
+    const char* title;                // NUL-terminated UTF-8, or NULL
+    const char* scriptUrl;            // URL of the main script, or NULL
+    int32_t executionContextId;       // 0 = keep the value of the session (default 1)
+    const char* executionContextName; // NULL = the title
+    const char* executionContextOrigin; // NULL = default
+    uint8_t enableRuntimeDomain;      // 1 = the client had the Runtime domain enabled before (reload)
+    uint8_t enableDebuggerDomain;     // 1 = the client had the Debugger domain enabled before (reload)
+    const uint8_t* importedState;     // state from chamois_jsi_inspector_export_state, or NULL
+    size_t importedStateLen;
+} ChJsiInspectorClientConfig;
+
+// Adds a debugger client to the VM. Returns the client, or NULL. The session keeps `ctx` while
+// a `sendFn` call can still use it. It calls `releaseFn(ctx)` (when it is not NULL) one time,
+// after `chamois_jsi_inspector_disconnect` and after the last `sendFn` call returned. That can
+// be later than the return of `chamois_jsi_inspector_disconnect`, and on a different thread.
+extern void* chamois_jsi_inspector_connect(
+    void* swiftVm,
+    const ChJsiInspectorClientConfig* config,
+    void* ctx,
+    ChJsiInspectorSendFn sendFn,
+    ChJsiReleaseFn releaseFn);
+
+// Queues one CDP request of the client. Returns 1 when the text was a CDP request, else 0. The
+// host then makes the JS thread call `chamois_jsi_inspector_drain`. A VM that is paused at a
+// breakpoint runs the request without that call. A VM that runs interpreted JS runs the request
+// at its next call, loop iteration, or statement marker, so `Debugger.pause` stops that JS.
+extern int32_t chamois_jsi_inspector_dispatch(void* client, const uint8_t* json, size_t len);
+
+// JS thread. Runs the queued requests of all clients. Does not block.
+extern void chamois_jsi_inspector_drain(void* swiftVm);
+
+// JS thread. Reports one console call to the clients. `type` is a CDP console type ("log",
+// "warning", "error", ...). `args` are JS values (raw NaN-boxed bits).
+extern void chamois_jsi_inspector_console(
+    void* swiftVm, const char* type, const uint64_t* args, size_t argc, double timestampMs);
+
+// Gives the state of the session (the breakpoints) as UTF-8 JSON to `sink`. A host gives it to
+// the first client of the next VM (`ChJsiInspectorClientConfig.importedState`) after a reload.
+extern void chamois_jsi_inspector_export_state(void* client, void* ctx, ChJsiUtf8SinkFn sink);
+
+// Removes the client. After the call returns, the session starts no new `sendFn` call for it. A
+// `sendFn` call that runs on the JS thread at that moment can still complete, so the host must
+// keep `ctx` valid until `releaseFn`. A VM that is paused continues when its last client leaves,
+// and then the VM reports no debugger events until a client connects again.
+extern void chamois_jsi_inspector_disconnect(void* client);
 
 #ifdef __cplusplus
 }

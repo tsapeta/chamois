@@ -64,6 +64,15 @@ public struct Parser {
     var activeLabels: [(name: String, isLoop: Bool)] = []
     var invalidDestructSpreadPositions: [Int] = []
     var parenPatternPositions: [Int] = []
+    /// When true (the default), every statement list gets a `Stmt.sourcePos` marker before each
+    /// statement, from which the compiler builds the source position tables.
+    public var recordSourcePositions: Bool = true
+
+    /// The marker for a statement that starts at the current token.
+    @inline(__always)
+    var sourcePosMarker: Stmt {
+        .sourcePos(line: UInt32(clamping: current.line), col: UInt32(clamping: current.col))
+    }
     var coverInitPositions: [(pos: Int, line: Int, col: Int)] = []
     var dupProtoPositions: [(pos: Int, line: Int, col: Int)] = []
 
@@ -832,6 +841,7 @@ public struct Parser {
         }
         var stmts: [Stmt] = []
         while current.kind != .eof {
+            if recordSourcePositions { stmts.append(sourcePosMarker) }
             stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: isModule))
         }
         try checkCurrentLexError()
@@ -1259,6 +1269,7 @@ public struct Parser {
         let openTok = try expect(.lBrace, "'{'")
         var stmts: [Stmt] = []
         while current.kind != .rBrace && current.kind != .eof {
+            if recordSourcePositions { stmts.append(sourcePosMarker) }
             stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: true))
         }
         try expect(.rBrace, "'}'")
@@ -2352,6 +2363,7 @@ public struct Parser {
             }
             var body: [Stmt] = []
             while current.kind != .kwCase && current.kind != .kwDefault && current.kind != .rBrace && current.kind != .eof {
+                if recordSourcePositions { body.append(sourcePosMarker) }
                 let s = try parseStatement(allowLexDecl: true, allowFuncDecl: true)
                 body.append(s)
                 allCaseStmts.append(s)
@@ -3164,9 +3176,10 @@ public struct Parser {
                 isFunctionBody: true
             )
         } else {
+            let marker = sourcePosMarker
             let expr = try parseAssignment()
             try ensureNoUncoveredInits()
-            bodyStmts = [.returnStmt(expr)]
+            bodyStmts = recordSourcePositions ? [marker, .returnStmt(expr)] : [.returnStmt(expr)]
         }
         let body: [Stmt]
         if isAsync {

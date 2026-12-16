@@ -713,7 +713,7 @@ enum AsyncLowering {
             if methods.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false }) { return true }
             if fields.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false }) { return true }
             return false
-        case .breakStmt, .continueStmt, .debuggerStmt, .funcDecl:
+        case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .funcDecl:
             return false
         }
     }
@@ -1366,6 +1366,10 @@ enum AsyncLowering {
 
             case .debuggerStmt:
                 break
+
+            case .sourcePos:
+                // Keep the position with the code of the statement in its state.
+                emit(stmt)
 
             case .funcDecl(let name, let params, let fl, let rp, let body, let isNonCtor, let hasNonSimple, let genKind, let hints):
                 let fnDisplayName = name.hasPrefix("__ch_def") ? "default" : name

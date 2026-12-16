@@ -98,6 +98,14 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     public var utf8BlobBytesPtr: UnsafePointer<UInt8> {
         utf8BlobPtr
     }
+    /// The optional debug section (`BytecodeModule.debugSectionMagic`): `functionCount + 1` offsets
+    /// into `debugBlobPtr`, one encoded `SourcePositionTable` for each function. Nil when the file
+    /// has no debug section.
+    private let debugOffsetsPtr: UnsafeRawPointer?
+    private let debugBlobPtr: UnsafePointer<UInt8>?
+    private let debugBlobSize: Int
+    /// True when the file has source positions for its functions.
+    public var hasSourcePositions: Bool { debugOffsetsPtr != nil }
     private let cleanup: (() -> Void)?
 
     /// Maps a `.chbc` v2 file read-only via `mmap(PROT_READ, MAP_PRIVATE)` (POSIX) or
@@ -308,6 +316,40 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         self.stringTablePtr = rawBasePtr.advanced(by: Int(strTableOff))
         self.atomTablePtr = rawBasePtr.advanced(by: Int(atomTableOff))
         self.utf8BlobPtr = base.advanced(by: Int(utf8Off))
+
+        // Optional debug section, 8-byte aligned after the UTF-8 blob. A file without it ends
+        // there, and a reader that does not know the section ignores the bytes.
+        var dbgOffsets: UnsafeRawPointer? = nil
+        var dbgBlob: UnsafePointer<UInt8>? = nil
+        var dbgBlobSize = 0
+        let dbgOff = (utf8Off &+ utf8SizeU64 &+ 7) & ~UInt64(7)
+        if dbgOff >= utf8Off, dbgOff &+ 16 <= payloadEnd,
+           loadU64(Int(dbgOff)) == BytecodeModule.debugSectionMagic,
+           Int(loadU32(Int(dbgOff) + 8)) == fnCount {
+            let blobSize = UInt64(loadU32(Int(dbgOff) + 12))
+            let offsetsBytes = (UInt64(fnCount) + 1) * 4
+            let blobOff = dbgOff + 16 + offsetsBytes
+            if blobOff + blobSize <= payloadEnd {
+                // The offsets must ascend and stay inside the blob. A damaged section is dropped:
+                // the file then loads without positions.
+                var ok = true
+                var prev: UInt32 = 0
+                for i in 0...fnCount {
+                    let o = loadU32(Int(dbgOff) + 16 + i * 4)
+                    if o < prev || UInt64(o) > blobSize { ok = false; break }
+                    prev = o
+                }
+                if ok {
+                    dbgOffsets = rawBasePtr.advanced(by: Int(dbgOff) + 16)
+                    dbgBlob = base.advanced(by: Int(blobOff))
+                    dbgBlobSize = Int(blobSize)
+                }
+            }
+        }
+        self.debugOffsetsPtr = dbgOffsets
+        self.debugBlobPtr = dbgBlob
+        self.debugBlobSize = dbgBlobSize
+
         self.cleanup = cleanup
         committed = true
     }
@@ -427,6 +469,17 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         return funcDesc(at: localId).formalLength
     }
 
+    /// The encoded `SourcePositionTable` of the function at `localId`, in place in the image, or
+    /// nil when the file has no debug section or the function has no positions.
+    public func functionPositions(at localId: Int) -> UnsafeRawBufferPointer? {
+        guard localId >= 0 && localId < functionCount,
+              let offsets = debugOffsetsPtr, let blob = debugBlobPtr else { return nil }
+        let start = Int(UInt32(littleEndian: offsets.loadUnaligned(fromByteOffset: localId * 4, as: UInt32.self)))
+        let end = Int(UInt32(littleEndian: offsets.loadUnaligned(fromByteOffset: (localId + 1) * 4, as: UInt32.self)))
+        guard start < end, end <= debugBlobSize else { return nil }
+        return UnsafeRawBufferPointer(start: UnsafeRawPointer(blob.advanced(by: start)), count: end - start)
+    }
+
     public func functionGeneratorKind(at localId: Int) -> UInt8 {
         guard localId >= 0 && localId < functionCount else { return 0 }
         return funcDesc(at: localId).generatorKind
@@ -505,7 +558,8 @@ public final class MappedBytecodeImage: @unchecked Sendable {
                 numICs: d.numICs,
                 code: code,
                 consts: consts,
-                sourceText: sourceText
+                sourceText: sourceText,
+                positions: functionPositions(at: i).map { [UInt8]($0) } ?? []
             ).withClosureBase(d.closureBase))
         }
         let mod = BytecodeModule(
@@ -554,9 +608,20 @@ public final class MappedBytecodeImage: @unchecked Sendable {
 ///   Sections (each 8-byte aligned):
 ///     FuncTable, StringTable, AtomTable, ConstSection, CodeSection, Utf8Blob
 ///
+///   Optional DebugSection (8-byte aligned, after the Utf8Blob; absent when no function has
+///   source positions, and ignored by a reader that does not know it):
+///     0   8B   magic ("CHBCDBG\x01")
+///     8   u32  functionCount (the same value as in the header)
+///     12  u32  blobSize
+///     16  u32  blobOffsets[functionCount + 1]  (function i has blob bytes [i] ..< [i + 1])
+///     ..  blob (blobSize bytes: one encoded `SourcePositionTable` per function), padded to 8
+///
 ///   Trailer (8 bytes):
 ///     fileChecksum (chamois_chbc_checksum over all preceding bytes)
 extension BytecodeModule {
+    /// "CHBCDBG\x01" as a little-endian `u64`.
+    public static let debugSectionMagic: UInt64 = 0x0147_4244_4342_4843
+
     public static let fileMagic: [UInt8] = [0x43, 0x48, 0x42, 0x43, 0x00, 0x0D, 0x0A, 0x1A]  // "CHBC\0\r\n\x1A"
     public static let fileVersion: UInt32 = 2
     public static let fileVersionV1: UInt32 = 1
@@ -668,7 +733,16 @@ extension BytecodeModule {
         let codeSecPaddedBytes = Self.align8(totalCodeWords * 4)
         let utf8BlobOff = codeSecOff + codeSecPaddedBytes
         let utf8BlobPaddedBytes = Self.align8(utf8Blob.count)
-        let totalBytes = utf8BlobOff + utf8BlobPaddedBytes + 8
+
+        // Optional debug section: the source position tables, as cold data after the UTF-8 blob.
+        var debugBlobSize = 0
+        for fn in functions { debugBlobSize += fn.positions.count }
+        let hasDebugSection = debugBlobSize > 0 && debugBlobSize <= Int(UInt32.max)
+        let debugSecOff = utf8BlobOff + utf8BlobPaddedBytes
+        let debugSecBytes = hasDebugSection
+            ? Self.align8(16 + (functions.count + 1) * 4 + debugBlobSize)
+            : 0
+        let totalBytes = debugSecOff + debugSecBytes + 8
 
         return [UInt8](unsafeUninitializedCapacity: totalBytes) { buf, initialized in
             let raw = UnsafeMutableRawPointer(buf.baseAddress!)
@@ -780,6 +854,26 @@ extension BytecodeModule {
                 utf8Blob.withUnsafeBytes { src in
                     _ = memcpy(raw.advanced(by: utf8BlobOff), src.baseAddress!, src.count)
                 }
+            }
+
+            // DebugSection
+            if hasDebugSection {
+                putU64(debugSecOff, Self.debugSectionMagic)
+                putU32(debugSecOff + 8, UInt32(functions.count))
+                putU32(debugSecOff + 12, UInt32(debugBlobSize))
+                let offsetsOff = debugSecOff + 16
+                let blobOff = offsetsOff + (functions.count + 1) * 4
+                var cur = 0
+                for (i, fn) in functions.enumerated() {
+                    putU32(offsetsOff + i * 4, UInt32(cur))
+                    if !fn.positions.isEmpty {
+                        fn.positions.withUnsafeBytes { src in
+                            _ = memcpy(raw.advanced(by: blobOff + cur), src.baseAddress!, src.count)
+                        }
+                        cur += fn.positions.count
+                    }
+                }
+                putU32(offsetsOff + functions.count * 4, UInt32(cur))
             }
 
             // Trailing full-file checksum

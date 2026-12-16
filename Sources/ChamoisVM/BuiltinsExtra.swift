@@ -190,13 +190,13 @@ extension JSVM {
         }
         var bail = false
         @inline(__always)
-        func fieldAt(_ slot: UInt16) -> JSValue? {
+        func fieldAt(_ slot: UInt32) -> JSValue? {
             if slot == .max || bail { return nil }
             let sv: UInt32
             if slot < oc.header.aux {
                 sv = raw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
             } else {
-                let ovfIdx = Int(slot - oc.header.aux)
+                let ovfIdx = (Int(slot) - Int(oc.header.aux))
                 guard oc.overflow != 0 else { bail = true; return nil }
                 let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
                 guard ovfIdx < Int(ovfRaw.load(as: ChSmallValueArrayCell.self).len) else { bail = true; return nil }
@@ -1738,7 +1738,7 @@ extension JSVM {
             let search = sIdx >= 0 ? vm.tempRoot(at: sIdx) : .undefined
             let curTarget = vm.tempRoot(at: mark)
             let from = Int64(fromD)
-            if from > 65_536 && !vm.isProxyValue(curTarget) {
+            if vm.iteratesSparsely(curTarget, count: from + 1) {
                 let keys = try vm.collectSparseIntegerKeys(curTarget, minInclusive: 0, maxExclusive: from + 1).sorted(by: >)
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -1749,7 +1749,7 @@ extension JSVM {
                 }
                 return .number(-1)
             }
-            var i = min(from, Int64(1 << 20))
+            var i = min(from, Int64(vm.indexLoopCount(curTarget, length: from + 1)) - 1)
             while i >= 0 {
                 if try vm.hasIndexedElement(vm.tempRoot(at: mark), index: i) {
                     let elem = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: i)
@@ -1772,7 +1772,7 @@ extension JSVM {
             }
             var hasAcc = initIdx >= 0
             let accIdx = vm.pushTempRoot(hasAcc ? vm.tempRoot(at: initIdx) : .undefined)
-            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64) {
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted(by: >)
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -2088,7 +2088,7 @@ extension JSVM {
             let delIdx = vm.pushTempRoot(deleted)
             let start64 = Int64(actualStartD)
             let delCount64 = Int64(actualDeleteD)
-            if delCount64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
+            if vm.iteratesSparsely(vm.tempRoot(at: mark), count: delCount64) {
                 let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: start64, maxExclusive: start64 + delCount64).sorted()
                 for k in keys {
                     if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
@@ -2100,7 +2100,7 @@ extension JSVM {
                 while k < delCount64 {
                     if try vm.hasIndexedElement(vm.tempRoot(at: mark), index: start64 + k) {
                         let el = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: start64 + k)
-                        if isPlain && k < 65_536 {
+                        if isPlain && vm.arrayStoresDensely(vm.tempRoot(at: delIdx), index: k) {
                             try vm.arraySetDenseElement(arrayVal: vm.tempRoot(at: delIdx), index: Int(k), value: el)
                         } else {
                             try vm.createDataPropertyOrThrow(vm.tempRoot(at: delIdx), key: String(k), value: el)
@@ -2165,90 +2165,61 @@ extension JSVM {
             if len64 <= 1 { return vm.tempRoot(at: mark) }
 
             // Collect existing non-undefined elements (ES2019+ SortIndexedProperties skipHoles)
-            var itemRoots: [Int] = []
-            var undefinedCount: Int64 = 0
-            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
-                let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted()
-                for k in keys {
-                    if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
-                    let v = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: k)
-                    if v.isUndefined {
-                        undefinedCount += 1
-                    } else {
-                        itemRoots.append(vm.pushTempRoot(v))
+            let sparse = vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64)
+            let loopCount = sparse ? 0 : vm.indexLoopCount(vm.tempRoot(at: mark), length: len64)
+            return try vm.withRootedValueBuffer(capacity: min(loopCount, 4096)) { items in
+                var undefinedCount: Int64 = 0
+                if sparse {
+                    let keys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: 0, maxExclusive: len64).sorted()
+                    for k in keys {
+                        if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: k)) { continue }
+                        let v = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: k)
+                        if v.isUndefined {
+                            undefinedCount += 1
+                        } else {
+                            try items.append(v)
+                        }
+                    }
+                } else {
+                    for i in 0..<loopCount {
+                        let v: JSValue
+                        if let own = vm.ownDenseElement(vm.tempRoot(at: mark), index: i) {
+                            v = own
+                        } else {
+                            if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(i))) { continue }
+                            v = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
+                        }
+                        if v.isUndefined {
+                            undefinedCount += 1
+                        } else {
+                            try items.append(v)
+                        }
                     }
                 }
-            } else {
-                let len = Int(min(len64, Int64(1 << 20)))
-                itemRoots.reserveCapacity(min(len, 4096))
-                for i in 0..<len {
-                    if !(try vm.hasIndexedElement(vm.tempRoot(at: mark), index: Int64(i))) { continue }
-                    let v = try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
-                    if v.isUndefined {
-                        undefinedCount += 1
-                    } else {
-                        itemRoots.append(vm.pushTempRoot(v))
-                    }
-                }
-            }
 
-            // Stable merge sort calling comparefn(x, y) in spec (left, right) order
-            func compareLeftRight(_ xIdx: Int, _ yIdx: Int) throws -> Double {
-                let x = vm.tempRoot(at: xIdx)
-                let y = vm.tempRoot(at: yIdx)
-                let cmpFn = vm.tempRoot(at: cmpIdx)
-                if !cmpFn.isUndefined {
-                    let res = try vm.call(cmpFn, thisVal: .undefined, args: [x, y])
-                    let n = try vm.toNumberThrowing(res)
-                    return n.isNaN ? 0.0 : n
-                }
-                let sx = try vm.toJSString(x)
-                let sy = try vm.toJSString(vm.tempRoot(at: yIdx))
-                if sx.utf16.lexicographicallyPrecedes(sy.utf16) { return -1.0 }
-                if sy.utf16.lexicographicallyPrecedes(sx.utf16) { return 1.0 }
-                return 0.0
-            }
-            func mergeSort(_ arr: [Int]) throws -> [Int] {
-                if arr.count <= 1 { return arr }
-                let mid = arr.count / 2
-                let left = try mergeSort(Array(arr[0..<mid]))
-                let right = try mergeSort(Array(arr[mid..<arr.count]))
-                var merged: [Int] = []
-                merged.reserveCapacity(arr.count)
-                var li = 0, ri = 0
-                while li < left.count && ri < right.count {
-                    if try compareLeftRight(left[li], right[ri]) > 0.0 {
-                        merged.append(right[ri]); ri += 1
-                    } else {
-                        merged.append(left[li]); li += 1
-                    }
-                }
-                while li < left.count { merged.append(left[li]); li += 1 }
-                while ri < right.count { merged.append(right[ri]); ri += 1 }
-                return merged
-            }
-            let sorted = try mergeSort(itemRoots)
-            let itemCount = Int64(sorted.count)
-            for i in 0..<sorted.count {
-                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(String(i)), value: vm.tempRoot(at: sorted[i]), strict: true)
-            }
-            var j = itemCount
-            while j < itemCount + undefinedCount {
-                try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom(String(j)), value: .undefined, strict: true)
-                j += 1
-            }
-            if len64 > 65_536 && !vm.isProxyValue(vm.tempRoot(at: mark)) {
-                let tailKeys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: itemCount + undefinedCount, maxExclusive: len64).sorted()
-                for k in tailKeys {
-                    try vm.deletePropertyOrThrow(vm.tempRoot(at: mark), key: String(k))
-                }
-            } else {
-                while j < len64 {
-                    try vm.deletePropertyOrThrow(vm.tempRoot(at: mark), key: String(j))
+                // A stable sort. An error from the comparator leaves the array as it was.
+                try vm.sortValues(items, comparatorRoot: cmpIdx)
+
+                let itemCount = Int64(items.count)
+                try vm.setIndexedElementsStrict(objectRoot: mark, from: items)
+                var j = itemCount
+                while j < itemCount + undefinedCount {
+                    try vm.setIndexedElementStrict(vm.tempRoot(at: mark), index: j, value: .undefined)
                     j += 1
                 }
+                if vm.iteratesSparsely(vm.tempRoot(at: mark), count: len64) {
+                    let tailKeys = try vm.collectSparseIntegerKeys(vm.tempRoot(at: mark), minInclusive: itemCount + undefinedCount, maxExclusive: len64).sorted()
+                    for k in tailKeys {
+                        try vm.deletePropertyOrThrow(vm.tempRoot(at: mark), key: String(k))
+                    }
+                } else {
+                    while j < len64 {
+                        try vm.deletePropertyOrThrow(vm.tempRoot(at: mark), key: String(j))
+                        j += 1
+                    }
+                }
+                return vm.tempRoot(at: mark)
             }
-            return vm.tempRoot(at: mark)
         }, name: "sort", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(arrProtoVal, name: "toReversed", value: try registerNativeFunction({ vm, thisVal, _ in
@@ -2279,55 +2250,30 @@ extension JSVM {
             let len64 = try vm.getArrayLikeLength64Throwing(vm.tempRoot(at: mark))
             if len64 > Int64(UInt32.max) { throw VMError.jsException("RangeError: Invalid array length") }
             let len = Int(len64)
-            var elemRoots: [Int] = []
-            elemRoots.reserveCapacity(min(len, 4096))
-            for i in 0..<len {
-                elemRoots.append(vm.pushTempRoot(try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))))
-            }
-            func compareLeftRight(_ xIdx: Int, _ yIdx: Int) throws -> Double {
-                let x = vm.tempRoot(at: xIdx)
-                let y = vm.tempRoot(at: yIdx)
-                if x.isUndefined && y.isUndefined { return 0.0 }
-                if x.isUndefined { return 1.0 }
-                if y.isUndefined { return -1.0 }
-                let cmpFn = vm.tempRoot(at: cmpIdx)
-                if !cmpFn.isUndefined {
-                    let res = try vm.call(cmpFn, thisVal: .undefined, args: [x, y])
-                    let n = try vm.toNumberThrowing(res)
-                    return n.isNaN ? 0.0 : n
-                }
-                let sx = try vm.toJSString(x)
-                let sy = try vm.toJSString(vm.tempRoot(at: yIdx))
-                if sx.utf16.lexicographicallyPrecedes(sy.utf16) { return -1.0 }
-                if sy.utf16.lexicographicallyPrecedes(sx.utf16) { return 1.0 }
-                return 0.0
-            }
-            func mergeSort(_ arr: [Int]) throws -> [Int] {
-                if arr.count <= 1 { return arr }
-                let mid = arr.count / 2
-                let left = try mergeSort(Array(arr[0..<mid]))
-                let right = try mergeSort(Array(arr[mid..<arr.count]))
-                var merged: [Int] = []
-                merged.reserveCapacity(arr.count)
-                var li = 0, ri = 0
-                while li < left.count && ri < right.count {
-                    if try compareLeftRight(left[li], right[ri]) > 0.0 {
-                        merged.append(right[ri]); ri += 1
+            return try vm.withRootedValueBuffer(capacity: min(len, 4096)) { items in
+                // Holes are read as `undefined` (or as the value of the prototype), and all
+                // `undefined` values go to the end without a call of the comparator.
+                var undefinedCount = 0
+                for i in 0..<len {
+                    let v = try vm.ownDenseElement(vm.tempRoot(at: mark), index: i)
+                        ?? vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: Int64(i))
+                    if v.isUndefined {
+                        undefinedCount += 1
                     } else {
-                        merged.append(left[li]); li += 1
+                        try items.append(v)
                     }
                 }
-                while li < left.count { merged.append(left[li]); li += 1 }
-                while ri < right.count { merged.append(right[ri]); ri += 1 }
-                return merged
+                try vm.sortValues(items, comparatorRoot: cmpIdx)
+                let out = try vm.allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+                let outIdx = vm.pushTempRoot(out)
+                for i in 0..<items.count {
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: items[i])
+                }
+                for _ in 0..<undefinedCount {
+                    try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: .undefined)
+                }
+                return vm.tempRoot(at: outIdx)
             }
-            let sorted = try mergeSort(elemRoots)
-            let out = try vm.allocArray(capacity: min(len, 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
-            let outIdx = vm.pushTempRoot(out)
-            for idx in sorted {
-                try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: vm.tempRoot(at: idx))
-            }
-            return vm.tempRoot(at: outIdx)
         }, name: "toSorted", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(arrProtoVal, name: "toSpliced", value: try registerNativeFunction({ vm, thisVal, args in

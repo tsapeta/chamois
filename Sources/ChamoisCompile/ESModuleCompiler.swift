@@ -630,6 +630,7 @@ extension Parser {
                 continue
             }
 
+            if recordSourcePositions { stmts.append(sourcePosMarker) }
             stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: true))
         }
         try checkCurrentLexError()
@@ -755,10 +756,13 @@ extension JSCompiler {
         moduleName: String = "<module>",
         forceAsync: Bool = false,
         language: SourceLanguage = .javaScript,
-        jsx: JSXOptions = .classic
+        jsx: JSXOptions = .classic,
+        debugStatements: Bool = false
     ) throws -> CompiledESModule {
         try CompileStack.run { stack in
-            try compileModule(source, moduleName: moduleName, forceAsync: forceAsync, language: language, jsx: jsx, stackGuard: stack)
+            try compileModule(
+                source, moduleName: moduleName, forceAsync: forceAsync, language: language, jsx: jsx,
+                debugStatements: debugStatements, stackGuard: stack)
         }
     }
 
@@ -768,6 +772,7 @@ extension JSCompiler {
         forceAsync: Bool,
         language: SourceLanguage,
         jsx: JSXOptions,
+        debugStatements: Bool,
         stackGuard: StackGuard
     ) throws -> CompiledESModule {
         let isTS = language.isTypeScript
@@ -1031,6 +1036,7 @@ extension JSCompiler {
             isNonConstructor: true
         )
         let compiler = JSCompiler(stackGuard: stackGuard)
+        compiler.emitDebugStatements = debugStatements
         let bc = try compiler.compileProgram([.expr(wrapperFn)], moduleName: moduleName)
         return CompiledESModule(
             bytecode: bc,

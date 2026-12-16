@@ -37,6 +37,7 @@ var products: [Product] = [
     .library(name: "ChamoisNode", targets: ["ChamoisNode"]),
     .library(name: "ChamoisCompile", targets: ["ChamoisCompile"]),
     .library(name: "ChamoisAOT", targets: ["ChamoisAOT"]),
+    .library(name: "ChamoisInspector", targets: ["ChamoisInspector"]),
     .executable(name: "chamois", targets: ["ChamoisCLI"]),
     .executable(name: "chamois-bench", targets: ["ChamoisBench"]),
     .executable(name: "chamois-test262", targets: ["ChamoisTest262"]),
@@ -88,9 +89,14 @@ var targets: [Target] = [
         dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "Chamois"],
         swiftSettings: runtimeSwiftSettings
     ),
+    .target(
+        name: "ChamoisInspector",
+        dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisCompile"],
+        swiftSettings: runtimeSwiftSettings
+    ),
     .executableTarget(
         name: "ChamoisCLI",
-        dependencies: ["CChamoisABI", "Chamois", "ChamoisNode"],
+        dependencies: ["CChamoisABI", "Chamois", "ChamoisNode", "ChamoisInspector"],
         swiftSettings: runtimeSwiftSettings,
         linkerSettings: cliLinkerSettings
     ),
@@ -109,7 +115,7 @@ var targets: [Target] = [
     ),
     .testTarget(
         name: "ChamoisTests",
-        dependencies: ["CChamoisABI", "Chamois", "ChamoisNode"]
+        dependencies: ["CChamoisABI", "Chamois", "ChamoisNode", "ChamoisInspector"]
     ),
     .testTarget(
         name: "ChamoisBenchmarks",
@@ -125,7 +131,7 @@ if enableJSI {
     targets.append(contentsOf: [
         .target(
             name: "ChamoisJSI",
-            dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisCompile"],
+            dependencies: ["CChamoisABI", "ChamoisCore", "ChamoisVM", "ChamoisCompile", "ChamoisInspector"],
             swiftSettings: runtimeSwiftSettings
         ),
         .target(

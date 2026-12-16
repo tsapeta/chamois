@@ -26,6 +26,12 @@ private func handleSlowError(_ error: Error, vm: JSVM, state: UnsafeMutablePoint
         vm.syncToC()
         return CH_DISPATCH_OOM
     }
+    if case VMError.outOfFuel = error {
+        // The end of the fuel budget stops the script. It is not an exception that the script
+        // can catch (a nested run or `eval` in a native function reports it this way).
+        vm.syncToC()
+        return CH_DISPATCH_BUDGET
+    }
     if let s = try? vm.allocString(String(describing: error)) {
         state!.pointee.exception = s.raw
     }
@@ -414,15 +420,13 @@ extension JSVM {
                     return CH_DISPATCH_OK
                 }
                 // Handle Array growth / PackedDouble -> PackedSV transition on indexed write
-                if obj.isObject, let ptr = obj.asPtr, !ptr.isNull, let kd = key.asNumber, kd.isFinite, kd >= 0, kd < 65_536, trunc(kd) == kd {
+                if obj.isObject, let ptr = obj.asPtr, !ptr.isNull, let kd = key.asNumber, kd.isFinite, kd >= 0, kd < Double(JSVM.denseArrayLimit), trunc(kd) == kd {
                     let idx = Int(kd)
                     let arrCell = vm.heap.rawPtr(ptr).load(as: ChArrayCell.self)
                     let hdr = arrCell.header
-                    let curLen = Int(hdr.extra)
                     if UInt32(hdr.kind) == CH_CELL_ARRAY &&
-                       (idx <= curLen || idx - curLen <= 4096) &&
-                       (hdr.flags & UInt8(CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_NON_EXTENSIBLE)) == 0 &&
-                       arrCell.storage != 0 &&
+                       vm.arrayStoresDensely(arrCell, index: idx) &&
+                       (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE)) == 0 &&
                        arrCell.proto == vm.arrayProto.raw &&
                        !vm.arrayProtoChainHasIndex(idx) {
                         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
@@ -882,6 +886,13 @@ extension JSVM {
                 ? .jsException("ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
                 : .jsException("TypeError: Derived constructors may only return object or undefined")
             return handleSlowError(err, vm: vm, state: state)
+        }
+
+        ops.stackOverflow = { state in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            return handleSlowError(VMError.jsException("RangeError: Maximum call stack size exceeded"), vm: vm, state: state)
         }
 
         ops.prepareFunc = { state, fnId, warm in

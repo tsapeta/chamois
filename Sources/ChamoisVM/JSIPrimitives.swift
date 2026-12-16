@@ -2955,7 +2955,7 @@ extension JSVM {
                 guard oc.overflow != 0 else { return nil }
                 let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
                 let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                slotVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+                slotVal = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(hdr.aux))]))
             }
             guard slotVal.isObject, let nsPtr = slotVal.asPtr, !nsPtr.isNull else { return nil }
             let nsHdr = heap.rawPtr(nsPtr).load(as: ChCellHeader.self)
@@ -3009,7 +3009,7 @@ extension JSVM {
                         if oc.overflow != 0 {
                             let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
                             let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                            oldVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+                            oldVal = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(hdr.aux))]))
                         } else {
                             oldVal = .undefined
                         }
@@ -3311,7 +3311,7 @@ extension JSVM {
                         guard oc.overflow != 0 else { return nil }
                         let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: oc.overflow))
                         let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
-                        v = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot - hdr.aux)]))
+                        v = heap.unpackSmallValue(SmallValue(raw: slots[(Int(slot) - Int(hdr.aux))]))
                     }
                     return readString(v)
                 }
@@ -3331,7 +3331,7 @@ extension JSVM {
                                 guard pOc.overflow != 0 else { return nil }
                                 let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: pOc.overflow))
                                 let ovf = ovfRaw.load(as: ChSmallValueArrayCell.self)
-                                let ovIdx = Int(slot - pHdr.aux)
+                                let ovIdx = (Int(slot) - Int(pHdr.aux))
                                 guard ovIdx < Int(ovf.len) else { return nil }
                                 let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
                                 return heap.unpackSmallValue(SmallValue(raw: slots[ovIdx]))
@@ -4027,7 +4027,7 @@ extension JSVM {
             if length == 0 {
                 return try allocArray(capacity: 4, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             }
-            if length > 65_536 {
+            if length > JSVM.denseArrayPreallocLimit {
                 return try allocSparseArray(length: UInt32(min(length, Int(UInt32.max))))
             }
             let arr = try allocArray(capacity: length, elementsKind: UInt16(CH_ELEM_PACKED_SV))
@@ -4102,7 +4102,8 @@ extension JSVM {
                     let addCount = elemRoots.count
                     let newLen = curLen + addCount
                     let ac0 = heap.rawPtr(ptr).load(as: ChArrayCell.self)
-                    if newLen <= 65_536 && ac0.storage != 0 {
+                    // The fast path appends at `length`, so the dense storage must have no gap before it.
+                    if newLen <= JSVM.denseArrayLimit && ac0.storage != 0 && denseElementCount(ac0) == curLen {
                         if hdr.aux == UInt16(CH_ELEM_PACKED_SV) {
                             syncFromC()
                             var arrPtr = tempRoot(at: arrIdx).asPtr!
@@ -4380,7 +4381,7 @@ extension JSVM {
 
     public func jsiLookupShapeSlot(shapeId: UInt32, atomId: UInt32) -> (slot: Int32, writable: Bool) {
         withBoundary {
-            guard Int(shapeId) < shapes.shapes.count else { return (-1, false) }
+            guard shapes.isValidShapeId(shapeId) else { return (-1, false) }
             guard let slot = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) else {
                 return (-1, false)
             }
@@ -4391,7 +4392,7 @@ extension JSVM {
 
     public func jsiReadShapeEnumerableKeys(shapeId: UInt32) -> [UInt32] {
         withBoundary {
-            guard Int(shapeId) < shapes.shapes.count else { return [] }
+            guard shapes.isValidShapeId(shapeId) else { return [] }
             let entries = shapes.orderedEntries(of: shapeId, enumerableOnly: true)
             if entries.isEmpty { return [] }
             var idxKeys: [(UInt32, UInt32)] = []

@@ -63,6 +63,9 @@ public final class HeapSnapshotImage: @unchecked Sendable {
     public let oldUsedBytes: Int
     public let pageAlignedOldBytes: Int
     public let maxExternalBytes: Int
+    /// Reserved bytes per old semi-space and the initial soft limit of the source cage.
+    public let oldReservedBytes: Int
+    public let initialOldBytes: Int
     public let oldFinalizers: [UInt32]
     public let arrayBufferOffsets: [UInt32]
     public let externalBuffers: [ExternalBufferEntry]
@@ -84,6 +87,8 @@ public final class HeapSnapshotImage: @unchecked Sendable {
         oldUsedBytes: Int,
         pageAlignedOldBytes: Int,
         maxExternalBytes: Int,
+        oldReservedBytes: Int,
+        initialOldBytes: Int,
         oldFinalizers: [UInt32],
         arrayBufferOffsets: [UInt32],
         externalBuffers: [ExternalBufferEntry],
@@ -103,6 +108,8 @@ public final class HeapSnapshotImage: @unchecked Sendable {
         self.oldUsedBytes = oldUsedBytes
         self.pageAlignedOldBytes = pageAlignedOldBytes
         self.maxExternalBytes = maxExternalBytes
+        self.oldReservedBytes = oldReservedBytes
+        self.initialOldBytes = initialOldBytes
         self.oldFinalizers = oldFinalizers
         self.arrayBufferOffsets = arrayBufferOffsets
         self.externalBuffers = externalBuffers
@@ -269,12 +276,14 @@ public final class HostStringArena {
     private var curChunk: UnsafeMutablePointer<UInt8>?
     private var curPos: Int = 0
     private var curCap: Int = 0
+    /// Bytes given out since the last `clear()`. The VM starts a minor GC when this number is
+    /// large, because arena bytes do not fill the nursery.
+    public private(set) var allocatedBytes: Int = 0
 
     public init() {}
 
     @inline(__always)
-    public func pushCopy(_ bytes: UnsafeBufferPointer<UInt8>) -> UnsafePointer<UInt8> {
-        let count = max(bytes.count, 1)
+    private func bump(_ count: Int) -> UnsafeMutablePointer<UInt8> {
         if curPos &+ count > curCap {
             let allocCap = max(Self.defaultChunkBytes, count)
             let raw = UnsafeMutablePointer<UInt8>.allocate(capacity: allocCap)
@@ -285,6 +294,13 @@ public final class HostStringArena {
         }
         let dst = curChunk!.advanced(by: curPos)
         curPos &+= count
+        allocatedBytes &+= count
+        return dst
+    }
+
+    @inline(__always)
+    public func pushCopy(_ bytes: UnsafeBufferPointer<UInt8>) -> UnsafePointer<UInt8> {
+        let dst = bump(max(bytes.count, 1))
         if bytes.count > 0, let base = bytes.baseAddress {
             memcpy(dst, base, bytes.count)
         } else {
@@ -293,17 +309,36 @@ public final class HostStringArena {
         return UnsafePointer(dst)
     }
 
+    /// Starts an append buffer with room for `capacity` string bytes. Returns the address of the
+    /// first string byte. The `ChAppendBufHeader` (`used` = 0) is in the 8 bytes before it.
+    // @ref LLP 0002#string-append-buffers -- the header is in the arena, so C code can append without a table
+    public func allocAppendBuffer(capacity: UInt32) -> UnsafeMutablePointer<UInt8> {
+        let headerBytes = MemoryLayout<ChAppendBufHeader>.stride
+        // Keep the header aligned: the start of a chunk is aligned, and each buffer is a multiple of 8.
+        curPos = (curPos &+ 7) & ~7
+        let total = (headerBytes &+ Int(capacity) &+ 7) & ~7
+        let raw = bump(total)
+        UnsafeMutableRawPointer(raw).storeBytes(of: ChAppendBufHeader(used: 0, cap: capacity), as: ChAppendBufHeader.self)
+        return raw.advanced(by: headerBytes)
+    }
+
     public func clear() {
-        // Keep the first 64 KiB slab warm across minor GCs for O(1) reset with zero malloc/free churn
-        if chunks.count > 1 {
-            for i in 1..<chunks.count {
-                chunks[i].deallocate()
+        // Keep one 64 KiB slab warm across minor GCs for O(1) reset with zero malloc/free churn.
+        // Larger chunks (long strings, append buffers) go back to the system.
+        var kept: UnsafeMutableBufferPointer<UInt8>?
+        for chunk in chunks {
+            if kept == nil && chunk.count == Self.defaultChunkBytes {
+                kept = chunk
+            } else {
+                chunk.deallocate()
             }
-            chunks.removeSubrange(1..<chunks.count)
         }
-        if let first = chunks.first {
-            curChunk = first.baseAddress
-            curCap = first.count
+        chunks.removeAll(keepingCapacity: true)
+        allocatedBytes = 0
+        if let kept {
+            chunks.append(kept)
+            curChunk = kept.baseAddress
+            curCap = kept.count
             curPos = 0
         } else {
             curChunk = nil
@@ -321,9 +356,13 @@ public final class HostStringArena {
 }
 
 /// Contiguous 32-bit offset heap cage with a stop-the-world generational copying GC:
-///   [8 ..< nurseryEnd)       : bump-allocated nursery (young gen)
-///   [oldAStart ..< oldAEnd)  : old-gen semi-space A
-///   [oldBStart ..< oldBEnd)  : old-gen semi-space B
+///   [8 ..< nurseryEnd)                        : bump-allocated nursery (young gen)
+///   [oldAStart ..< oldAStart + reserved)      : old-gen semi-space A
+///   [oldBStart ..< oldBStart + reserved)      : old-gen semi-space B
+/// Each semi-space reserves `oldReservedBytes` of address space. Only the bytes below the soft
+/// limit (`oldFromEnd` / `oldToEnd`) are usable. The limit starts at `initialOldBytes` and a major
+/// GC moves it to about two times the live bytes, up to the reservation.
+// @ref LLP 0002#old-generation-growth -- soft limit below a fixed reservation; offsets never move
 public final class HeapCage {
     public let base: UnsafeMutableRawPointer
     public let totalBytes: Int
@@ -333,10 +372,23 @@ public final class HeapCage {
     public var nurseryPtr: UInt32
 
     private var oldFromStart: UInt32
-    public var oldFromEnd: UInt32
+    public private(set) var oldFromEnd: UInt32
     public var oldPtr: UInt32
     private var oldToStart: UInt32
     private var oldToEnd: UInt32
+
+    /// Address space reserved for each old semi-space (the hard limit of the old generation).
+    public let oldReservedBytes: Int
+    /// Soft limit of the old generation at creation. The limit never goes below this value.
+    public let initialOldBytes: Int
+    /// Start offsets of the two reservations and the bytes that are usable in each of them.
+    private let spaceAStart: UInt32
+    private let spaceBStart: UInt32
+    private var committedA: Int
+    private var committedB: Int
+    private let pageBytes: Int
+    /// Number of times the soft limit moved above its previous value.
+    public private(set) var oldGrowths: Int = 0
 
     /// Remembered old-gen cells that may hold pointers into the nursery.
     private var rememberedSet: [UInt32] = []
@@ -349,7 +401,11 @@ public final class HeapCage {
     private var externalBuffers: [UInt32: ExternalBufferBox] = [:]
     private var nextExternalId: UInt32 = 1
     public var externalBytes: Int = 0
+    /// Hard limit for external (`ArrayBuffer`) bytes: four times the old-gen reservation.
     public let maxExternalBytes: Int
+    /// External bytes that start a GC. Starts at four times `initialOldBytes` and follows the
+    /// live external bytes after each major GC, up to `maxExternalBytes`.
+    public private(set) var externalSoftLimitBytes: Int
 
     /// Host string arena for zero-copy borrowed nursery strings (copy-on-promotion).
     public let hostArena = HostStringArena()
@@ -383,12 +439,39 @@ public final class HeapCage {
     public var nurseryCapacityBytes: Int { Int(nurseryEnd &- nurseryStart) }
     public var oldUsedBytes: Int { Int(oldPtr &- oldFromStart) }
     public var oldCapacityBytes: Int { Int(oldFromEnd &- oldFromStart) }
+    public var oldMaxCapacityBytes: Int { oldReservedBytes }
+
+    /// Called after each GC with the pause time in nanoseconds. The cage reads the clock only
+    /// when this callback is set.
+    public var onGCPause: ((_ isMajor: Bool, _ nanoseconds: UInt64) -> Void)?
+
+    /// When true, the next minor GC is a major GC. The VM sets it when a major GC can release
+    /// memory outside the cage (dictionary shapes of dead objects).
+    public var majorGCRequested = false
+    /// Called at the start of a major GC, before the scan.
+    public var onMajorGCWillScan: (() -> Void)?
+    /// Called after the scan of a major GC. `complete` is false when the scan stopped early.
+    public var onMajorGCDidScan: ((_ complete: Bool) -> Void)?
+    /// Called in the scan of a major GC with the shape id of each live object that has a
+    /// dictionary shape (`ChGcCtx.dictShapeSeen`). It must not allocate in the cage.
+    public var dictionaryShapeSeen: (@convention(c) (UnsafeMutableRawPointer?, UInt32) -> Void)?
+    public var dictionaryShapeSeenContext: UnsafeMutableRawPointer?
     public var oldGenStart: UInt32 { oldFromStart }
+    /// True when the live old generation is in the first semi-space (the lower offsets).
+    public var oldGenIsFirstSpace: Bool { oldFromStart == spaceAStart }
     public var oldGenToStart: UInt32 { oldToStart }
 
+    /// The default reservation for each old semi-space when the caller gives no maximum.
+    public static let defaultMaxOldSemiSpaceBytes = 256 * 1024 * 1024
+
+    /// - Parameters:
+    ///   - oldSemiSpaceBytes: Initial soft limit of the old generation.
+    ///   - maxOldSemiSpaceBytes: Address space reserved for each old semi-space. The old generation
+    ///     cannot become larger than this value. `nil` keeps the size fixed at `oldSemiSpaceBytes`.
     public init(
         nurseryBytes: Int = 2 * 1024 * 1024,
         oldSemiSpaceBytes: Int = 6 * 1024 * 1024,
+        maxOldSemiSpaceBytes: Int? = nil,
         nurseryOffsetStagger: UInt32 = 0
     ) {
         let pageSize = max(Int(ch_page_size()), 4096)
@@ -399,50 +482,100 @@ public final class HeapCage {
         let rawNurseryEnd = 8 + Int(stagger) + nBytes
         let alignedOldFromStart = (rawNurseryEnd + pageSize - 1) & ~(pageSize - 1)
         let oBytes = (max(align8(oldSemiSpaceBytes), 16_384) + pageSize - 1) & ~(pageSize - 1)
-        let total = alignedOldFromStart + oBytes * 2
-        precondition(total < Int(UInt32.max), "HeapCage exceeds 4 GiB 32-bit offset limit")
+        // One spare page follows semi-space B, so that a read a few bytes past the last cell
+        // stays inside the cage.
+        precondition(
+            alignedOldFromStart + oBytes * 2 + pageSize < Int(UInt32.max),
+            "HeapCage exceeds 4 GiB 32-bit offset limit"
+        )
+        let maxReservable = ((Int(UInt32.max) - alignedOldFromStart - pageSize) / 2) & ~(pageSize - 1)
+        let requested = min(max(maxOldSemiSpaceBytes ?? 0, 0), Int(UInt32.max))
+        var rBytes = min(max(oBytes, (requested + pageSize - 1) & ~(pageSize - 1)), maxReservable)
+        var total = alignedOldFromStart + rBytes * 2 + pageSize
 
+        var reserved = ch_vm_reserve(total)
+        if reserved == nil && rBytes > oBytes {
+            // Not enough address space for the reservation: use a fixed-size old generation.
+            rBytes = oBytes
+            total = alignedOldFromStart + rBytes * 2 + pageSize
+            reserved = ch_vm_reserve(total)
+        }
         self.totalBytes = total
-        if let ptr = ch_vm_alloc(total) {
+        if let ptr = reserved {
             self.base = ptr
             self.isMmapBacked = true
+            let usable = min(oBytes + pageSize, rBytes + pageSize)
+            let ok = ch_vm_commit(ptr, alignedOldFromStart) != 0
+                && ch_vm_commit(ptr.advanced(by: alignedOldFromStart), usable) != 0
+                && ch_vm_commit(ptr.advanced(by: alignedOldFromStart + rBytes), usable) != 0
+            precondition(ok, "HeapCage cannot commit its initial pages")
+            self.committedA = usable
+            self.committedB = usable
         } else {
             self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: pageSize)
             self.isMmapBacked = false
+            self.committedA = rBytes + pageSize
+            self.committedB = rBytes + pageSize
         }
         self.base.initializeMemory(as: UInt8.self, repeating: 0, count: 8 + Int(stagger))
+        self.pageBytes = pageSize
 
         self.nurseryStart = 8 + stagger
         self.nurseryEnd = self.nurseryStart + UInt32(nBytes)
         self.nurseryPtr = self.nurseryStart
 
-        self.oldFromStart = UInt32(alignedOldFromStart)
+        self.oldReservedBytes = rBytes
+        self.initialOldBytes = oBytes
+        self.spaceAStart = UInt32(alignedOldFromStart)
+        self.spaceBStart = UInt32(alignedOldFromStart + rBytes)
+
+        self.oldFromStart = self.spaceAStart
         self.oldFromEnd = self.oldFromStart + UInt32(oBytes)
         self.oldPtr = self.oldFromStart
 
-        self.oldToStart = self.oldFromEnd
+        self.oldToStart = self.spaceBStart
         self.oldToEnd = self.oldToStart + UInt32(oBytes)
 
-        self.maxExternalBytes = oBytes * 4
+        self.maxExternalBytes = rBytes * 4
+        self.externalSoftLimitBytes = oBytes * 4
     }
 
     /// Creates a fresh `HeapCage` whose region offsets match `snapshot` identically so
     /// 32-bit cage pointers restore with zero relocation.
     public init(matchingLayoutOf snapshot: HeapSnapshotImage) {
         let pageSize = max(Int(ch_page_size()), 4096)
+        let rBytes = snapshot.oldReservedBytes
+        let spaceA = min(snapshot.oldFromStart, snapshot.oldToStart)
+        let spaceB = max(snapshot.oldFromStart, snapshot.oldToStart)
+        let limit = Int(snapshot.oldFromEnd &- snapshot.oldFromStart)
         self.totalBytes = snapshot.totalBytes
-        if let ptr = ch_vm_alloc(snapshot.totalBytes) {
+        if let ptr = ch_vm_reserve(snapshot.totalBytes) {
             self.base = ptr
             self.isMmapBacked = true
+            let usable = min(limit + pageSize, rBytes + pageSize)
+            let ok = ch_vm_commit(ptr, Int(spaceA)) != 0
+                && ch_vm_commit(ptr.advanced(by: Int(spaceA)), usable) != 0
+                && ch_vm_commit(ptr.advanced(by: Int(spaceB)), usable) != 0
+            precondition(ok, "HeapCage cannot commit its initial pages")
+            self.committedA = usable
+            self.committedB = usable
         } else {
             self.base = UnsafeMutableRawPointer.allocate(byteCount: snapshot.totalBytes, alignment: pageSize)
             self.isMmapBacked = false
+            self.committedA = rBytes + pageSize
+            self.committedB = rBytes + pageSize
         }
         self.base.initializeMemory(as: UInt8.self, repeating: 0, count: Int(snapshot.nurseryStart))
+        self.pageBytes = pageSize
 
         self.nurseryStart = snapshot.nurseryStart
         self.nurseryEnd = snapshot.nurseryEnd
         self.nurseryPtr = snapshot.nurseryStart
+
+        self.oldReservedBytes = rBytes
+        self.initialOldBytes = snapshot.initialOldBytes
+        self.spaceAStart = spaceA
+        self.spaceBStart = spaceB
 
         self.oldFromStart = snapshot.oldFromStart
         self.oldFromEnd = snapshot.oldFromEnd
@@ -452,46 +585,171 @@ public final class HeapCage {
         self.oldToEnd = snapshot.oldToEnd
 
         self.maxExternalBytes = snapshot.maxExternalBytes
+        self.externalSoftLimitBytes = min(
+            snapshot.maxExternalBytes,
+            max(snapshot.initialOldBytes * 4, snapshot.externalBytes * 2)
+        )
+    }
+
+    // MARK: - Old-generation limit
+
+    @inline(__always)
+    private func pageAlign(_ n: Int) -> Int {
+        (n + pageBytes - 1) & ~(pageBytes - 1)
+    }
+
+    /// Makes the first `bytes` of the semi-space at `start` usable, plus one spare page.
+    /// Returns the usable bytes, which are less than `bytes` only when the OS refuses the pages.
+    private func commitSpace(start: UInt32, bytes: Int) -> Int {
+        let isA = start == spaceAStart
+        let committed = isA ? committedA : committedB
+        let wanted = min(bytes, oldReservedBytes) + pageBytes
+        if wanted <= committed { return min(bytes, oldReservedBytes) }
+        if isMmapBacked {
+            let from = base.advanced(by: Int(start) + committed)
+            if ch_vm_commit(from, wanted - committed) == 0 {
+                return max(0, committed - pageBytes)
+            }
+        }
+        if isA { committedA = wanted } else { committedB = wanted }
+        return min(bytes, oldReservedBytes)
+    }
+
+    /// Moves the soft limit of the from-space to `bytes` (page aligned, at most the reservation).
+    private func setOldLimit(_ bytes: Int, previous: Int) {
+        let used = Int(oldPtr &- oldFromStart)
+        let wanted = min(max(pageAlign(bytes), pageAlign(used)), oldReservedBytes)
+        let usable = max(commitSpace(start: oldFromStart, bytes: wanted), used)
+        if usable > previous { oldGrowths += 1 }
+        oldFromEnd = oldFromStart &+ UInt32(usable)
+        // The to-space gets its pages at the start of the next major GC.
+        let toUsable = min(usable, (oldToStart == spaceAStart ? committedA : committedB) - pageBytes)
+        oldToEnd = oldToStart &+ UInt32(max(toUsable, 0))
+    }
+
+    /// `ChGcCtx.growDst`: the inline copy of a host arena string does not fit in the destination
+    /// of a running GC. Makes the semi-space that the GC copies into larger, when the reservation
+    /// permits it, and moves `dstEnd`. A minor GC copies into the from-space, a major GC into
+    /// the to-space.
+    // @ref LLP 0002#string-append-buffers -- arena string bytes are not in the worst case of a GC
+    private static let growGCDestination: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UInt64) -> Void = { cagePtr, ctxPtr, needed in
+        guard let cagePtr, let ctxPtr else { return }
+        let cage = Unmanaged<HeapCage>.fromOpaque(cagePtr).takeUnretainedValue()
+        let ctx = ctxPtr.assumingMemoryBound(to: ChGcCtx.self)
+        let start = ctx.pointee.dstStart
+        let used = UInt64(ctx.pointee.dstPtr &- start)
+        let wanted = used + needed
+        guard wanted <= UInt64(cage.oldReservedBytes) else { return }
+        // Grow by at least a quarter, so that many views do not make many small steps.
+        let target = min(cage.pageAlign(Int(wanted) + Int(wanted) / 4), cage.oldReservedBytes)
+        let usable = cage.commitSpace(start: start, bytes: target)
+        guard UInt64(usable) >= wanted else { return }
+        let newEnd = start &+ UInt32(usable)
+        guard newEnd > ctx.pointee.dstEnd else { return }
+        ctx.pointee.dstEnd = newEnd
+        if ctx.pointee.isMajor != 0 {
+            cage.oldToEnd = newEnd
+        } else {
+            cage.oldFromEnd = newEnd
+            cage.oldGrowths += 1
+        }
+    }
+
+    /// Makes room for `size` more old-gen bytes when the reservation permits it.
+    private func growOldLimit(toFit size: Int) -> Bool {
+        let used = Int(oldPtr &- oldFromStart)
+        let needed = used + size
+        if needed <= Int(oldFromEnd &- oldFromStart) { return true }
+        guard needed <= oldReservedBytes else { return false }
+        setOldLimit(max(initialOldBytes, needed * 2), previous: Int(oldFromEnd &- oldFromStart))
+        return needed <= Int(oldFromEnd &- oldFromStart)
     }
 
     /// Creates a fresh `HeapCage` whose `oldFromStart` matches a serialized `.chsnap` header so
     /// every 32-bit old-gen offset stays valid without pointer swizzling.
-    public init(
+    ///
+    /// The nursery is `[snapshotNurseryStart ..< oldFromStart)`. Semi-space A starts at
+    /// `oldFromStart`, and its soft limit is `oldSemiSpaceBytes`. `maxOldSemiSpaceBytes` is the
+    /// address space reserved for each semi-space (`nil` keeps the size fixed).
+    /// Returns `nil` when the layout does not fit in the 32-bit offsets of the cage.
+    // @ref LLP 0002#old-generation-growth -- a restored cage reserves and grows as a new cage does
+    public init?(
         snapshotNurseryStart: UInt32,
         oldFromStart: UInt32,
         oldSemiSpaceBytes: Int,
-        maxExternalBytes: Int = 256 * 1024 * 1024
+        maxOldSemiSpaceBytes: Int? = nil,
+        maxExternalBytes: Int = 0
     ) {
-        let hostPageSize = max(Int(ch_page_size()), 4096)
-        let snapPageAlign = max(hostPageSize, 16_384)
-        let oBytes = max(oldSemiSpaceBytes, snapPageAlign)
-        let alignedOldBytes = (oBytes + snapPageAlign - 1) & ~(snapPageAlign - 1)
-        let oldFromEnd = Int(oldFromStart) + alignedOldBytes
-        let oldToEnd = oldFromEnd + alignedOldBytes
-        let total = oldToEnd
+        let pageSize = max(Int(ch_page_size()), 4096)
+        let snapPageAlign = max(pageSize, 16_384)
+        let spaceA = Int(oldFromStart)
+        guard spaceA >= 16, oldSemiSpaceBytes >= 0, oldSemiSpaceBytes < Int(UInt32.max) else { return nil }
+        let oBytes = (max(oldSemiSpaceBytes, snapPageAlign) + snapPageAlign - 1) & ~(snapPageAlign - 1)
+        guard spaceA + oBytes * 2 + pageSize < Int(UInt32.max) else { return nil }
+        // The pages of a semi-space become usable in steps from its start. This needs a start
+        // on a page boundary of this host. A snapshot from a host with smaller pages can have
+        // another start: then the old generation keeps a fixed size.
+        let canGrow = spaceA & (pageSize - 1) == 0
+        let maxReservable = ((Int(UInt32.max) - spaceA - pageSize) / 2) & ~(snapPageAlign - 1)
+        let requested = min(max(maxOldSemiSpaceBytes ?? 0, 0), Int(UInt32.max))
+        var rBytes = canGrow
+            ? min(max(oBytes, (requested + snapPageAlign - 1) & ~(snapPageAlign - 1)), maxReservable)
+            : oBytes
+        var total = spaceA + rBytes * 2 + pageSize
+
+        var reserved = ch_vm_reserve(total)
+        if reserved == nil && rBytes > oBytes {
+            rBytes = oBytes
+            total = spaceA + rBytes * 2 + pageSize
+            reserved = ch_vm_reserve(total)
+        }
         self.totalBytes = total
-        if let ptr = ch_vm_alloc(total) {
+        if let ptr = reserved {
             self.base = ptr
             self.isMmapBacked = true
+            if canGrow {
+                let usable = min(oBytes + pageSize, rBytes + pageSize)
+                let ok = ch_vm_commit(ptr, spaceA) != 0
+                    && ch_vm_commit(ptr.advanced(by: spaceA), usable) != 0
+                    && ch_vm_commit(ptr.advanced(by: spaceA + rBytes), usable) != 0
+                precondition(ok, "HeapCage cannot commit its initial pages")
+                self.committedA = usable
+                self.committedB = usable
+            } else {
+                precondition(ch_vm_commit(ptr, total) != 0, "HeapCage cannot commit its initial pages")
+                self.committedA = rBytes + pageSize
+                self.committedB = rBytes + pageSize
+            }
         } else {
             self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: snapPageAlign)
             self.isMmapBacked = false
+            self.committedA = rBytes + pageSize
+            self.committedB = rBytes + pageSize
         }
-        let nStart = max(UInt32(8), min(snapshotNurseryStart, oldFromStart &- 8))
+        let nStart = max(UInt32(8), min(snapshotNurseryStart, oldFromStart &- 8)) & ~UInt32(7)
         self.base.initializeMemory(as: UInt8.self, repeating: 0, count: Int(nStart))
+        self.pageBytes = pageSize
 
         self.nurseryStart = nStart
         self.nurseryEnd = oldFromStart
         self.nurseryPtr = nStart
 
-        self.oldFromStart = oldFromStart
-        self.oldFromEnd = UInt32(oldFromEnd)
-        self.oldPtr = oldFromStart
+        self.oldReservedBytes = rBytes
+        self.initialOldBytes = oBytes
+        self.spaceAStart = oldFromStart
+        self.spaceBStart = oldFromStart + UInt32(rBytes)
 
-        self.oldToStart = UInt32(oldFromEnd)
-        self.oldToEnd = UInt32(oldToEnd)
+        self.oldFromStart = self.spaceAStart
+        self.oldFromEnd = self.oldFromStart + UInt32(oBytes)
+        self.oldPtr = self.oldFromStart
 
-        self.maxExternalBytes = maxExternalBytes
+        self.oldToStart = self.spaceBStart
+        self.oldToEnd = self.oldToStart + UInt32(oBytes)
+
+        // The limit of the snapshot is a minimum, so that a restored VM accepts the buffers
+        // that the saved VM accepted.
+        self.maxExternalBytes = max(rBytes * 4, maxExternalBytes)
+        self.externalSoftLimitBytes = oBytes * 4
     }
 
     /// Marks `CH_CELL_STRING_EXT` cells in compacted old-gen for copy-on-promotion into
@@ -768,6 +1026,7 @@ public final class HeapCage {
         oldFinalizers = newOldFinalizers
         nextExternalId = newNextExternalId
         externalBytes = newExternalBytes
+        externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, externalBytes * 2))
 
         let abHeaderStride = MemoryLayout<ChArrayBufferCell>.stride
         for off in arrayBufferOffsets {
@@ -873,6 +1132,8 @@ public final class HeapCage {
             oldUsedBytes: used,
             pageAlignedOldBytes: alignedBytes,
             maxExternalBytes: maxExternalBytes,
+            oldReservedBytes: oldReservedBytes,
+            initialOldBytes: initialOldBytes,
             oldFinalizers: oldFinalizers,
             arrayBufferOffsets: abOffsets,
             externalBuffers: extEntries,
@@ -889,8 +1150,15 @@ public final class HeapCage {
     public func restoreCompactedOldGenSnapshot(_ snapshot: HeapSnapshotImage) throws {
         guard totalBytes == snapshot.totalBytes,
               nurseryStart == snapshot.nurseryStart,
-              nurseryEnd == snapshot.nurseryEnd else {
+              nurseryEnd == snapshot.nurseryEnd,
+              oldReservedBytes == snapshot.oldReservedBytes,
+              initialOldBytes == snapshot.initialOldBytes else {
             throw HeapError.incompatibleSnapshotLayout
+        }
+        // The snapshot's soft limit can be above this cage's limit: make its pages usable first.
+        let snapshotLimit = Int(snapshot.oldFromEnd &- snapshot.oldFromStart)
+        guard commitSpace(start: snapshot.oldFromStart, bytes: snapshotLimit) >= snapshotLimit else {
+            throw HeapError.outOfMemory
         }
 
         // Release all currently owned non-shared external buffers before replacing the map.
@@ -907,7 +1175,7 @@ public final class HeapCage {
         oldFromStart = snapshot.oldFromStart
         oldFromEnd = snapshot.oldFromEnd
         oldToStart = snapshot.oldToStart
-        oldToEnd = snapshot.oldToEnd
+        oldToEnd = oldToStart &+ UInt32(commitSpace(start: snapshot.oldToStart, bytes: snapshotLimit))
         nurseryPtr = nurseryStart
         oldPtr = oldFromStart &+ UInt32(snapshot.oldUsedBytes)
 
@@ -947,6 +1215,7 @@ public final class HeapCage {
         oldFinalizers = snapshot.oldFinalizers
         nextExternalId = snapshot.nextExternalId
         externalBytes = snapshot.externalBytes
+        externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, externalBytes * 2))
 
         // Rebind ChArrayBufferCell.data pointers for both inline (cage-relative) and external buffers.
         let abHeaderStride = MemoryLayout<ChArrayBufferCell>.stride
@@ -1084,12 +1353,22 @@ public final class HeapCage {
         }
 
         // Large object (> nursery) or still full: allocate in old gen (major GC if needed)
-        if oldPtr &+ sz > oldFromEnd {
+        return try bumpOld(size: sz, roots: roots)
+    }
+
+    /// Bump-allocates `sz` bytes in old gen. Runs a major GC when the soft limit is reached,
+    /// then moves the limit up when the reservation permits it.
+    private func bumpOld(size sz: UInt32, roots: GCRootVisitor?) throws -> HeapPtr32 {
+        // 64-bit arithmetic: `oldPtr + sz` can be above 4 GiB for a very large request.
+        if UInt64(oldPtr) + UInt64(sz) > UInt64(oldFromEnd) {
             if let roots {
                 try collectMajor(roots: roots)
             }
+            if UInt64(oldPtr) + UInt64(sz) > UInt64(oldFromEnd) {
+                _ = growOldLimit(toFit: Int(sz))
+            }
         }
-        guard oldPtr &+ sz <= oldFromEnd else {
+        guard UInt64(oldPtr) + UInt64(sz) <= UInt64(oldFromEnd) else {
             isPoisoned = true
             throw HeapError.outOfMemory
         }
@@ -1106,31 +1385,15 @@ public final class HeapCage {
             throw HeapError.outOfMemory
         }
         let sz = UInt32(align8(max(bytes, 8)))
-        if oldPtr &+ sz > oldFromEnd {
-            if let roots {
-                try collectMajor(roots: roots)
-            }
-        }
-        guard oldPtr &+ sz <= oldFromEnd else {
-            isPoisoned = true
-            throw HeapError.outOfMemory
-        }
-        let off = oldPtr
-        oldPtr &+= sz
-        return HeapPtr32(unchecked: off)
+        return try bumpOld(size: sz, roots: roots)
     }
 
     /// Register an external byte buffer owned by an `ArrayBufferCell`.
-    /// When external memory exceeds `maxExternalBytes`, runs minor/major GC first to reclaim dead buffers.
+    /// When external memory exceeds `externalSoftLimitBytes`, runs minor/major GC first to reclaim
+    /// dead buffers, then moves the soft limit up. `maxExternalBytes` is the hard limit.
     public func registerExternalBuffer(_ box: ExternalBufferBox, roots: GCRootVisitor? = nil) throws -> UInt32 {
-        if externalBytes + box.byteLength > maxExternalBytes {
-            if let roots {
-                try collectMinor(roots: roots)
-                if externalBytes + box.byteLength > maxExternalBytes {
-                    try collectMajor(roots: roots)
-                }
-            }
-            if externalBytes + box.byteLength > maxExternalBytes {
+        if externalBytes + box.byteLength > externalSoftLimitBytes {
+            guard try reserveExternalBytes(box.byteLength, roots: roots) else {
                 isPoisoned = true
                 throw HeapError.outOfMemory
             }
@@ -1140,6 +1403,22 @@ public final class HeapCage {
         externalBuffers[id] = box
         externalBytes += box.byteLength
         return id
+    }
+
+    /// Runs GC to reclaim dead external buffers, then moves the soft limit up so that `bytes`
+    /// more external bytes fit. Returns false when the hard limit does not permit them.
+    private func reserveExternalBytes(_ bytes: Int, roots: GCRootVisitor?) throws -> Bool {
+        if let roots {
+            try collectMinor(roots: roots)
+            if externalBytes + bytes > externalSoftLimitBytes {
+                try collectMajor(roots: roots)
+            }
+        }
+        let needed = externalBytes + bytes
+        if needed <= externalSoftLimitBytes { return true }
+        guard needed <= maxExternalBytes else { return false }
+        externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, needed * 2))
+        return true
     }
 
     public func detachExternalBuffer(id: UInt32) {
@@ -1175,14 +1454,8 @@ public final class HeapCage {
     public func resizeExternalBuffer(id: UInt32, to newByteLength: Int, roots: GCRootVisitor? = nil) throws -> UnsafeMutablePointer<UInt8>? {
         guard let box = externalBuffers[id] else { return nil }
         let delta = newByteLength - box.byteLength
-        if delta > 0 && externalBytes + delta > maxExternalBytes {
-            if let roots {
-                try collectMinor(roots: roots)
-                if externalBytes + delta > maxExternalBytes {
-                    try collectMajor(roots: roots)
-                }
-            }
-            if externalBytes + delta > maxExternalBytes {
+        if delta > 0 && externalBytes + delta > externalSoftLimitBytes {
+            guard try reserveExternalBytes(delta, roots: roots) else {
                 throw HeapError.outOfMemory
             }
         }
@@ -1291,13 +1564,20 @@ public final class HeapCage {
 
     public func collectMinor(roots: GCRootVisitor) throws {
         // Ensure worst-case nursery evacuation fits in old gen; if not, run major GC.
+        // The bytes of the host arena are an estimate: the live arena strings become inline
+        // cells, and many views of one append buffer can need more (`ChGcCtx.growDst`).
         let nurseryUsed = nurseryPtr - nurseryStart
-        if oldPtr &+ nurseryUsed &+ 4096 > oldFromEnd {
+        let promoted = UInt64(oldPtr) + UInt64(nurseryUsed) + UInt64(hostArena.allocatedBytes) + 4096
+        if majorGCRequested || promoted > UInt64(oldFromEnd) {
             try collectMajor(roots: roots)
             return
         }
 
         minorGCs += 1
+        let pauseStart = onGCPause != nil ? ch_monotonic_ns() : 0
+        defer {
+            if let report = onGCPause { report(false, ch_monotonic_ns() &- pauseStart) }
+        }
         var scanPtr = oldPtr
         var ctx = ChGcCtx(
             base: base.assumingMemoryBound(to: UInt8.self),
@@ -1307,7 +1587,11 @@ public final class HeapCage {
             dstPtr: oldPtr,
             dstEnd: oldFromEnd,
             isMajor: 0,
-            poisoned: 0
+            poisoned: 0,
+            dictShapeSeen: nil,
+            dictShapeSeenCtx: nil,
+            growDst: HeapCage.growGCDestination,
+            growDstCtx: Unmanaged.passUnretained(self).toOpaque()
         )
 
         withUnsafeMutablePointer(to: &ctx) { ctxPtr in
@@ -1384,6 +1668,19 @@ public final class HeapCage {
 
     public func collectMajor(roots: GCRootVisitor) throws {
         majorGCs += 1
+        majorGCRequested = false
+        onMajorGCWillScan?()
+        let pauseStart = onGCPause != nil ? ch_monotonic_ns() : 0
+        defer {
+            if let report = onGCPause { report(true, ch_monotonic_ns() &- pauseStart) }
+        }
+        // Size the to-space for the worst case (every old and nursery byte is live), so that
+        // the copy cannot run out of space while the reservation still has room.
+        let previousLimit = Int(oldFromEnd &- oldFromStart)
+        let worstCase = pageAlign(
+            Int(oldPtr &- oldFromStart) + Int(nurseryPtr &- nurseryStart) + hostArena.allocatedBytes + 4096)
+        let toBytes = commitSpace(start: oldToStart, bytes: max(previousLimit, worstCase))
+        oldToEnd = oldToStart &+ UInt32(toBytes)
         var scanPtr = oldToStart
         var ctx = ChGcCtx(
             base: base.assumingMemoryBound(to: UInt8.self),
@@ -1393,7 +1690,11 @@ public final class HeapCage {
             dstPtr: oldToStart,
             dstEnd: oldToEnd,
             isMajor: 1,
-            poisoned: 0
+            poisoned: 0,
+            dictShapeSeen: dictionaryShapeSeen,
+            dictShapeSeenCtx: dictionaryShapeSeenContext,
+            growDst: HeapCage.growGCDestination,
+            growDstCtx: Unmanaged.passUnretained(self).toOpaque()
         )
 
         withUnsafeMutablePointer(to: &ctx) { ctxPtr in
@@ -1421,6 +1722,8 @@ public final class HeapCage {
 
         let toPtr = ctx.dstPtr
         if ctx.poisoned != 0 { isPoisoned = true }
+        // A poisoned scan did not visit all live cells, so it must not release anything.
+        onMajorGCDidScan?(ctx.poisoned == 0)
 
         // Sweep all finalizers (both nursery and old-gen)
         var survivingOldFinalizers: [UInt32] = []
@@ -1461,6 +1764,11 @@ public final class HeapCage {
         nurseryPtr = nurseryStart
         rememberedSet.removeAll(keepingCapacity: true)
         hostArena.clear()
+
+        // New soft limits: about two times the live bytes, never below the initial values.
+        let live = Int(oldPtr &- oldFromStart)
+        setOldLimit(max(initialOldBytes, live * 2), previous: previousLimit)
+        externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, externalBytes * 2))
 
         if isPoisoned {
             throw HeapError.outOfMemory

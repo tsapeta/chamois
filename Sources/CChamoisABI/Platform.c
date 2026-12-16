@@ -113,6 +113,35 @@ void *ch_vm_alloc(size_t size) {
 #endif
 }
 
+void *ch_vm_reserve(size_t size) {
+    if (size == 0) return NULL;
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    int flags = MAP_PRIVATE;
+#  if defined(MAP_ANON)
+    flags |= MAP_ANON;
+#  elif defined(MAP_ANONYMOUS)
+    flags |= MAP_ANONYMOUS;
+#  endif
+#  if defined(MAP_NORESERVE)
+    flags |= MAP_NORESERVE;
+#  endif
+    void *p = mmap(NULL, size, PROT_NONE, flags, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+#endif
+}
+
+int ch_vm_commit(void *ptr, size_t size) {
+    if (!ptr) return 0;
+    if (size == 0) return 1;
+#if defined(_WIN32)
+    return VirtualAlloc(ptr, size, MEM_COMMIT, PAGE_READWRITE) != NULL;
+#else
+    return mprotect(ptr, size, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
 void ch_vm_free(void *ptr, size_t size) {
     if (!ptr) return;
 #if defined(_WIN32)

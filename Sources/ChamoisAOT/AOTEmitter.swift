@@ -2809,7 +2809,7 @@ public enum AOTEmitter {
                     out += "                ch_fill_undefined_regs(_newRegs + \(argc)u, \(cRegs - argc)u);\n"
                 }
                 out += "                _nxt->regs = _newRegs; _nxt->argPtr = \(argExpr); _nxt->fnId = _calleeFnId; _nxt->closure = _clOff;\n"
-                out += "                _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0;\n"
+                out += "                _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0; _nxt->savedIp = NULL;\n"
                 out += "                vm->fp = _nxt; vm->aotDepth++;\n"
                 out += "                _st = \(prefix)_fn_\(cid)(vm, _nxt, &_ret);\n"
                 out += "                vm->aotDepth--; vm->fp = fp;\n"
@@ -2820,7 +2820,7 @@ public enum AOTEmitter {
                 }
                 out += "                if (_cfm->numRegs > \(argc)u) ch_fill_undefined_regs(_newRegs + \(argc)u, _cfm->numRegs - \(argc)u);\n"
                 out += "                _nxt->regs = _newRegs; _nxt->argPtr = \(argExpr); _nxt->fnId = _calleeFnId; _nxt->closure = _clOff;\n"
-                out += "                _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0;\n"
+                out += "                _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0; _nxt->savedIp = NULL;\n"
                 out += "                vm->fp = _nxt; vm->aotDepth++;\n"
                 out += "                _st = _cfm->aotFn(vm, _nxt, &_ret);\n"
                 out += "                vm->aotDepth--; vm->fp = fp;\n"
@@ -2833,7 +2833,7 @@ public enum AOTEmitter {
                 }
                 out += "                if (_cfm->numRegs > \(argc)u) ch_fill_undefined_regs(_newRegs + \(argc)u, _cfm->numRegs - \(argc)u);\n"
                 out += "                _nxt->regs = _newRegs; _nxt->argPtr = \(argExpr); _nxt->fnId = _calleeFnId; _nxt->closure = _clOff;\n"
-                out += "                _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0;\n"
+                out += "                _nxt->thisVal = _thisVal; _nxt->newTarget = CH_ETAG_UNDEFINED; _nxt->argc = \(argc)u; _nxt->tryDepth = 0; _nxt->savedIp = NULL;\n"
                 out += "                vm->fp = _nxt; vm->aotDepth++;\n"
                 if !arityFilteredDirect.isEmpty {
                     out += "                uint32_t _baseFn = fp->fnId - \(curFnId)u;\n"
@@ -2972,7 +2972,7 @@ public enum AOTEmitter {
             out += "                        if (_cRegs > \(argc)u) ch_fill_undefined_regs(_newRegs + \(argc)u, _cRegs - \(argc)u);\n"
             out += "                        _nxt->regs = _newRegs; _nxt->argPtr = _extra != 0 ? _base : \(argc > 0 ? "&fregs[\(calleeReg + 1)]" : "_newRegs");\n"
             out += "                        _nxt->fnId = _calleeFnId; _nxt->closure = _clOff; _nxt->thisVal = CH_PTAG_OBJECT | (uint64_t)_objOff;\n"
-            out += "                        _nxt->newTarget = _ctor; _nxt->argc = \(argc)u; _nxt->tryDepth = 0;\n"
+            out += "                        _nxt->newTarget = _ctor; _nxt->argc = \(argc)u; _nxt->tryDepth = 0; _nxt->savedIp = NULL;\n"
             out += "                        vm->fp = _nxt; vm->aotDepth++;\n"
             out += "                        uint64_t _ret = CH_ETAG_UNDEFINED;\n"
             if !devirtCtors.isEmpty {
@@ -3095,6 +3095,7 @@ public enum AOTEmitter {
         out += "                            _nxt->newTarget = CH_ETAG_UNDEFINED;\n"
         out += "                            _nxt->argc = (uint16_t)_fwdArgc;\n"
         out += "                            _nxt->tryDepth = 0;\n"
+        out += "                            _nxt->savedIp = NULL;\n"
         out += "                            vm->fp = _nxt;\n"
         out += "                            uint64_t _ret = CH_ETAG_UNDEFINED;\n"
         out += "                            int32_t _st;\n"

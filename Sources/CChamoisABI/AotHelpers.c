@@ -68,8 +68,8 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_call_generic_impl(
         ChCallFrame *nxt = fp + 1;
         uint64_t *newRegs = fp->regs + nregs;
         if (__builtin_expect(nxt >= vm->frameEnd || newRegs + cfm->numRegs > vm->regEnd, 0)) {
-            vm->exception = CH_ETAG_UNDEFINED;
-            return CH_DISPATCH_THROW;
+            vm->fp = fp;
+            return vm->ops.stackOverflow(vm);
         }
         uint32_t copyN = argc < cfm->numRegs ? argc : cfm->numRegs;
         for (uint32_t i = 0; i < copyN; i++) {
@@ -86,6 +86,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_call_generic_impl(
         nxt->newTarget = CH_ETAG_UNDEFINED;
         nxt->argc = (uint16_t)argc;
         nxt->tryDepth = 0;
+        nxt->savedIp = NULL;
         vm->fp = nxt;
         int32_t st;
         if (cfm->aotFn == NULL && __builtin_expect(vm->jitEnabled != 0u, 0)) {
@@ -161,6 +162,7 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
                         nxt->newTarget = ctor;
                         nxt->argc = (uint16_t)argc;
                         nxt->tryDepth = 0;
+                        nxt->savedIp = NULL;
                         vm->fp = nxt;
                         uint64_t ret = CH_ETAG_UNDEFINED;
                         int32_t st;

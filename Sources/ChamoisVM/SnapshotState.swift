@@ -57,7 +57,7 @@ public final class VMCheckpoint: @unchecked Sendable {
     let templateSites: [UInt64: JSValue]
     let nextPrivateKeyId: UInt64
     let argumentsShapes: [UInt64: UInt32]
-    let mappedArgTransitions: [UInt64: (shape: UInt32, slot: UInt16)]
+    let mappedArgTransitions: [UInt64: (shape: UInt32, slot: UInt32)]
     let mappedArgAtoms: [UInt32]
     let assignShapeCounts: [UInt32: UInt32]
     let regExpShapeId: UInt32
@@ -131,6 +131,7 @@ public final class VMCheckpoint: @unchecked Sendable {
     let derivedHostShapes: [UInt64: UInt32]
 
     // Native functions & bound function metadata
+    let dynamicCodeCompiler: DynamicCodeCompiler?
     let nativeFunctions: [NativeFunction]
     let nativeFnMeta: [(name: String, length: Int)]
     let nativeConstructors: [UInt32: NativeFunction]
@@ -367,6 +368,7 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.swiftClasses = vm.swiftClasses
         self.derivedHostShapes = vm.derivedHostShapes
 
+        self.dynamicCodeCompiler = vm.dynamicCodeCompiler
         self.nativeFunctions = vm.nativeFunctions
         self.nativeFnMeta = vm.nativeFnMeta
         self.nativeConstructors = vm.nativeConstructors
@@ -633,6 +635,7 @@ extension JSVM {
 
         // 6. Restore VM-wide registries & metadata.
         templateSites = cp.templateSites
+        nurseryTemplateSiteKeys.removeAll(keepingCapacity: true)
         nextPrivateKeyId = cp.nextPrivateKeyId
         argumentsShapes = cp.argumentsShapes
         mappedArgTransitions = cp.mappedArgTransitions
@@ -768,7 +771,10 @@ extension JSVM {
         swiftClasses = cp.swiftClasses
         derivedHostShapes = cp.derivedHostShapes
 
-        // 9. Restore native function & accessor tables.
+        // 9. Restore native function & accessor tables. A fork gets the compiler of the source
+        // VM; a rollback keeps the one that this VM has now. The cached modules are gone.
+        if isFork { dynamicCodeCompiler = cp.dynamicCodeCompiler }
+        dynamicCodeCache.removeAll()
         nativeFunctions = cp.nativeFunctions
         nativeFnMeta = cp.nativeFnMeta
         nativeConstructors = cp.nativeConstructors

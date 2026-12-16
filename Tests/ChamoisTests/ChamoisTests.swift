@@ -6563,6 +6563,693 @@ struct ChamoisTests {
         #expect(stressVm.heap.minorGCs > 10)
     }
 
+    @Test("Recursion past the frame stack throws a RangeError in the interpreter, AOT, JIT, and GC stress, and the VM stays usable")
+    func testDeepRecursionThrowsRangeError() throws {
+        // Plain calls, method calls, and closures take the frame-stack checks of the C interpreter
+        // (Dispatch.c, DispatchTail.h) and of the AOT call helper (AotHelpers.c). Each of them must
+        // throw `RangeError: Maximum call stack size exceeded`, not an `undefined` value.
+        let script = """
+            function plain(n) { return n ? plain(n - 1) + 1 : 0; }
+            class A { m(n) { return n ? this.m(n - 1) + 1 : 0; } }
+            const arrow = (n) => (n ? arrow(n - 1) + 1 : 0);
+            function mutualA(n) { return n ? mutualB(n - 1) + 1 : 0; }
+            function mutualB(n) { return n ? mutualA(n - 1) + 1 : 0; }
+            const cases = [plain, (n) => new A().m(n), arrow, mutualA];
+            let report = [];
+            for (let i = 0; i < cases.length; i++) {
+                // A depth that fits must return the depth.
+                if (cases[i](DEPTH_OK) !== DEPTH_OK) throw "depth " + i;
+                // A depth that does not fit must throw a RangeError, and `finally` blocks must run.
+                let kind = "none", ranFinally = false;
+                try {
+                    try { cases[i](DEPTH_OVERFLOW); } finally { ranFinally = true; }
+                } catch (e) {
+                    kind = (e instanceof RangeError) ? e.message : ("wrong:" + String(e));
+                }
+                if (!ranFinally) throw "finally " + i;
+                report.push(kind);
+                // The VM stays usable after the overflow.
+                if (cases[i](DEPTH_OK) !== DEPTH_OK) throw "after " + i;
+            }
+            report.join("|");
+            """
+        func source(ok: Int, overflow: Int) -> String {
+            script
+                .replacingOccurrences(of: "DEPTH_OK", with: String(ok))
+                .replacingOccurrences(of: "DEPTH_OVERFLOW", with: String(overflow))
+        }
+        let expected = Array(repeating: "Maximum call stack size exceeded", count: 4).joined(separator: "|")
+
+        // Default stacks: thousands of frames fit.
+        let interpVm = JSVM()
+        #expect(interpVm.readString(try interpVm.evaluate(source(ok: 4_000, overflow: 200_000))) == expected)
+
+        // A small frame stack and a small register stack reach both limits quickly.
+        let smallFrames = JSVM(regStackCapacity: 262_144, frameStackCapacity: 64)
+        #expect(smallFrames.readString(try smallFrames.evaluate(source(ok: 40, overflow: 5_000))) == expected)
+        let smallRegs = JSVM(regStackCapacity: 2_048, frameStackCapacity: 8_192)
+        #expect(smallRegs.readString(try smallRegs.evaluate(source(ok: 40, overflow: 5_000))) == expected)
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(source(ok: 4_000, overflow: 200_000), moduleName: "deep_recursion_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVm.readString(aotVal) == expected)
+
+        let jitVm = JSVM()
+        jitVm.jitEnabled = true
+        jitVm.jitThreshold = 2
+        #expect(jitVm.readString(try jitVm.evaluate(source(ok: 4_000, overflow: 200_000))) == expected)
+
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152, frameStackCapacity: 256)
+        stressVm.heap.gcStress = true
+        #expect(stressVm.readString(try stressVm.evaluate(source(ok: 100, overflow: 5_000))) == expected)
+
+        // An uncaught overflow reaches Swift as a RangeError too.
+        let uncaughtVm = JSVM()
+        #expect(throws: VMError.self) {
+            _ = try uncaughtVm.evaluate("function f(n) { return f(n + 1) + 1; } f(0);")
+        }
+        do {
+            _ = try uncaughtVm.evaluate("function g(n) { return g(n + 1) + 1; } g(0);")
+            Issue.record("expected a RangeError")
+        } catch {
+            #expect(String(describing: error).contains("Maximum call stack size exceeded"))
+        }
+    }
+
+    @Test("Error.stack has the line and column of each frame in the interpreter, .chbc files, JIT, AOT, and GC stress")
+    func testErrorStackSourcePositions() throws {
+        // The script returns the stacks of several errors. Each line of it is one statement, so
+        // the expected positions are easy to read: `line:column` of the statement, 1-based.
+        let script = """
+            const out = [];
+            function inner(x) {
+              const y = x + 1;
+              throw new Error("boom " + y);
+            }
+            function outer() {
+              let a = 1;
+              inner(a);
+            }
+            try {
+              outer();
+            } catch (e) {
+              out.push(e.stack);
+            }
+            [1, 2].forEach(function cb(v) {
+              out.push(new Error("cb" + v).stack);
+            });
+            function vmError(o) {
+              let n = 0;
+              n += 1;
+              return o.x.y;
+            }
+            try { vmError({}); } catch (e) { out.push(e.stack); }
+            class K {
+              constructor() {
+                this.s = new Error("ctor").stack;
+              }
+              get p() {
+                return new Error("getter").stack;
+              }
+            }
+            out.push(new K().s);
+            out.push(new K().p);
+            function* gen() {
+              yield 1;
+              yield new Error("gen").stack;
+            }
+            const g = gen();
+            g.next();
+            out.push(g.next().value);
+            async function af() {
+              return new Error("async").stack;
+            }
+            af().then(function (s) { globalThis.asyncStack = s; });
+            out.join("\\n--\\n");
+            """
+        let expected = """
+            Error: boom 2
+                at inner (pos.js:4:3)
+                at outer (pos.js:8:3)
+                at pos.js:11:3
+            --
+            Error: cb1
+                at cb (pos.js:16:3)
+                at pos.js:15:1
+            --
+            Error: cb2
+                at cb (pos.js:16:3)
+                at pos.js:15:1
+            --
+            TypeError: Cannot read properties of undefined (reading 'y')
+                at vmError (pos.js:21:3)
+                at pos.js:23:7
+            --
+            Error: ctor
+                at K (pos.js:26:5)
+                at pos.js:32:1
+            --
+            Error: getter
+                at get p (pos.js:29:5)
+                at pos.js:33:1
+            --
+            Error: gen
+                at gen (pos.js:36:3)
+                at pos.js:40:1
+            """
+        let expectedAsync = """
+            Error: async
+                at af (pos.js:42:3)
+            """
+
+        // Interpreter.
+        let interpVm = JSVM()
+        let interpStack = interpVm.readString(try interpVm.evaluate(script, moduleName: "pos.js")) ?? ""
+        #expect(interpStack == expected)
+        _ = try interpVm.drainMicrotasks()
+        let asyncStack = interpVm.readString(interpVm.getGlobal("asyncStack")) ?? ""
+        #expect(asyncStack.hasPrefix(expectedAsync))
+
+        // GC stress: the same text.
+        let stressVm = JSVM(nurseryBytes: 65_536, oldSemiSpaceBytes: 4_194_304)
+        stressVm.heap.gcStress = true
+        #expect(stressVm.readString(try stressVm.evaluate(script, moduleName: "pos.js")) == expected)
+
+        // A .chbc file keeps the positions in its debug section, for a decoded module and for a
+        // mapped image.
+        let module = try JSCompiler.compile(script, moduleName: "pos.js")
+        #expect(module.functions.contains { !$0.positions.isEmpty })
+        let bytes = module.serialized()
+        let decoded = try bytes.withUnsafeBytes { try BytecodeModule(serialized: $0) }
+        #expect(decoded.functions.map(\.positions) == module.functions.map(\.positions))
+        #expect(decoded.contentHash == module.contentHash)
+        let image = try bytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0) }
+        #expect(image.hasSourcePositions)
+        let mappedVm = JSVM()
+        let mapped = try mappedVm.loadMappedModule(image, sourceURL: "pos.js")
+        #expect(mappedVm.readString(try mappedVm.run(mapped)) == expected)
+
+        // A module without positions (`chamoisc --strip-debug`, or a file from an older compiler)
+        // gives code addresses as Hermes does: `address at url:1:column`. The module that has
+        // the positions and its source map both map each address back to the same statement.
+        let stripped = module.withoutSourcePositions()
+        #expect(stripped.contentHash == module.contentHash)
+        let strippedBytes = stripped.serialized()
+        #expect(strippedBytes.count < bytes.count)
+        let strippedImage = try strippedBytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0) }
+        #expect(!strippedImage.hasSourcePositions)
+        func withoutPositions(_ text: String) -> String {
+            text.replacingOccurrences(of: #"pos\.js:\d+:\d+"#, with: "pos.js", options: .regularExpression)
+        }
+        // The source map: one generated line, segments of (address, source, line, column) deltas.
+        let mapJSON = module.sourceMapJSON(file: "pos.chbc", source: "pos.js")
+        let mapObject = try JSONSerialization.jsonObject(with: Data(mapJSON.utf8)) as? [String: Any]
+        #expect(mapObject?["version"] as? Int == 3)
+        #expect(mapObject?["sources"] as? [String] == ["pos.js"])
+        let base64Digits = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+        var mapEntries: [(address: Int, line: Int, column: Int)] = []
+        var mapState = [0, 0, 0, 0]
+        for segment in (mapObject?["mappings"] as? String ?? "").split(separator: ",") {
+            var fields: [Int] = []
+            var value = 0, shift = 0
+            for ch in segment {
+                let digit = base64Digits.firstIndex(of: ch) ?? 0
+                value |= (digit & 31) << shift
+                shift += 5
+                if digit & 32 == 0 {
+                    fields.append(value & 1 == 1 ? -(value >> 1) : value >> 1)
+                    value = 0
+                    shift = 0
+                }
+            }
+            #expect(fields.count == 4)
+            for i in 0..<min(4, fields.count) { mapState[i] += fields[i] }
+            mapEntries.append((address: mapState[0], line: mapState[2] + 1, column: mapState[3] + 1))
+        }
+        #expect(!mapEntries.isEmpty)
+        #expect(zip(mapEntries, mapEntries.dropFirst()).allSatisfy { $0.address < $1.address })
+        func symbolicate(_ stack: String) -> String {
+            stack.split(separator: "\n", omittingEmptySubsequences: false).map { lineSub -> String in
+                var line = String(lineSub)
+                guard let range = line.range(of: #"address at pos\.js:1:\d+"#, options: .regularExpression) else { return line }
+                let address = (Int(line[range].split(separator: ":").last ?? "") ?? 0) - 1
+                guard let pos = module.sourcePosition(atCodeAddress: address) else { return line }
+                let fromMap = mapEntries.last { $0.address <= address }
+                #expect(fromMap?.line == pos.line && fromMap?.column == pos.column, "address \(address)")
+                line.replaceSubrange(range, with: "pos.js:\(pos.line):\(pos.column)")
+                if line.hasPrefix("    at global (") {
+                    line = "    at " + line.dropFirst("    at global (".count).dropLast()
+                }
+                return line
+            }.joined(separator: "\n")
+        }
+        for mappedImage in [true, false] {
+            let strippedVm = JSVM()
+            let strippedLoaded = mappedImage
+                ? try strippedVm.loadMappedModule(strippedImage, sourceURL: "pos.js")
+                : try strippedVm.loadModule(stripped, sourceURL: "pos.js")
+            let strippedStack = strippedVm.readString(try strippedVm.run(strippedLoaded)) ?? ""
+            #expect(strippedStack.contains("    at inner (address at pos.js:1:"))
+            #expect(strippedStack.contains("    at global (address at pos.js:1:"))
+            #expect(!strippedStack.contains("pos.js:4:3"))
+            #expect(symbolicate(strippedStack) == expected, "mapped image: \(mappedImage)")
+        }
+
+        // AOT and JIT frames have no interpreter pc. Each of their lines has the same function
+        // and either the correct position or no position: never a position of another statement.
+        func expectSubset(_ actual: String, _ label: String) {
+            let actualLines = actual.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let expectedLines = expected.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            #expect(actualLines.count == expectedLines.count, "\(label): \(actual)")
+            for (a, e) in zip(actualLines, expectedLines) {
+                #expect(a == e || a == withoutPositions(e), "\(label): got '\(a)', expected '\(e)'")
+            }
+        }
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "pos.js", ubsan: true)
+        expectSubset(aotVm.readString(aotVal) ?? "", "aot")
+        withExtendedLifetime(aotLib) {}
+
+        // The JIT compiles `thrower` and `hot` after two calls. The frames of compiled code have
+        // no position (not the position of an earlier interpreter call in the same function),
+        // and the interpreter frames around them keep theirs.
+        let jitScript = """
+            function thrower(i) {
+              const o = { a: i };
+              const s = String(i);
+              if (i === 50) {
+                throw new Error("hot");
+              }
+              return s.length + o.a;
+            }
+            function hot(i) {
+              const t = String(i);
+              const r = thrower(i) + 1;
+              return r + t.length;
+            }
+            let stack = "";
+            try {
+              for (let i = 0; i < 100; i++) hot(i);
+            } catch (e) {
+              stack = e.stack;
+            }
+            stack;
+            """
+        let plainVm = JSVM()
+        let plainStack = plainVm.readString(try plainVm.evaluate(jitScript, moduleName: "pos.js")) ?? ""
+        #expect(plainStack == "Error: hot\n    at thrower (pos.js:5:5)\n    at hot (pos.js:11:3)\n    at pos.js:16:3")
+        let jitVm = JSVM()
+        jitVm.jitEnabled = true
+        jitVm.jitThreshold = 2
+        let jitStack = jitVm.readString(try jitVm.evaluate(jitScript, moduleName: "pos.js")) ?? ""
+        let jitLines = jitStack.split(separator: "\n").map(String.init)
+        let plainLines = plainStack.split(separator: "\n").map(String.init)
+        #expect(jitLines.count == plainLines.count, "jit: \(jitStack)")
+        for (a, e) in zip(jitLines, plainLines) {
+            #expect(a == e || a == withoutPositions(e), "jit: got '\(a)', expected '\(e)'")
+        }
+
+        // The table itself: the last entry at or before a pc gives the position.
+        let table = SourcePositionTable.encode([
+            .init(pc: 0, line: 1, column: 1),
+            .init(pc: 4, line: 3, column: 9),
+            .init(pc: 4, line: 3, column: 20),
+            .init(pc: 90_000, line: 2, column: 70_000),
+        ])
+        #expect(SourcePositionTable.lookup(table, pc: 0) == SourcePosition(line: 1, column: 1))
+        #expect(SourcePositionTable.lookup(table, pc: 3) == SourcePosition(line: 1, column: 1))
+        #expect(SourcePositionTable.lookup(table, pc: 4) == SourcePosition(line: 3, column: 20))
+        #expect(SourcePositionTable.lookup(table, pc: 1_000_000) == SourcePosition(line: 2, column: 70_000))
+        #expect(SourcePositionTable.decode(table).count == 3)
+        #expect(SourcePositionTable.lookup([0x80, 0x80], pc: 5) == nil)
+    }
+
+    @Test("eval and the Function constructors run in the interpreter, AOT, JIT, and GC stress, and obey the configuration flag, the size limit, and the fuel budget")
+    func testDynamicCodeEvalAndFunction() throws {
+        let script = """
+            const out = [];
+            out.push(typeof eval, typeof Function);
+            // Indirect eval runs global code; direct eval reads and writes the caller's scope.
+            out.push(eval("1 + 2"), (0, eval)("var fromEval = 5; fromEval * 2"), typeof fromEval);
+            function direct() { var local = 7; eval("local += 1; var made = 3"); return local + made; }
+            out.push(direct());
+            function strictDirect() { "use strict"; eval("var hidden = 1"); return typeof hidden; }
+            out.push(strictDirect());
+            const add = new Function("a", "b", "return a + b");
+            out.push(add(2, 3), add.name, add.length, add instanceof Function);
+            out.push(Function("return this === globalThis")());
+            out.push(Function.prototype.constructor === Function, (function () {}).constructor === Function);
+            const GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor;
+            out.push([...GeneratorFunction("n", "for (let i = 0; i < n; i++) yield i * i")(4)].join("+"));
+            const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+            out.push(AsyncFunction("return 1")() instanceof Promise);
+            // Syntax errors are SyntaxError objects, and parameters cannot close the function.
+            let kinds = "";
+            try { eval("var x = ;"); } catch (e) { kinds += (e instanceof SyntaxError) ? "S" : "?"; }
+            try { new Function("a) { } function x(", "return 1"); } catch (e) { kinds += (e instanceof SyntaxError) ? "S" : "?"; }
+            try { Function("return }"); } catch (e) { kinds += (e instanceof SyntaxError) ? "S" : "?"; }
+            out.push(kinds);
+            // Non-string arguments come back unchanged.
+            const obj = {};
+            out.push(eval(obj) === obj, eval(42), eval());
+            // Closures from many calls stay independent, and objects survive collections.
+            let total = 0;
+            const made = [];
+            for (let i = 0; i < 300; i++) {
+              const f = new Function("x", "return { v: x * 2, tag: 'n' + x }");
+              made.push(f(i));
+              total += eval("i + made[i].v");
+            }
+            out.push(total, made[299].tag, made.length);
+            out.push(eval("(function (a) { return eval('a * 3'); })")(5));
+            // The cache of compiled sources: canonically equivalent texts are different programs,
+            // and each evaluation of a tagged template gives a new template object.
+            out.push(eval("'\u{212B}'").charCodeAt(0), eval("'\u{00C5}'").charCodeAt(0));
+            function tag(strings) { return strings; }
+            out.push(eval("tag`x`") !== eval("tag`x`"), eval("[1, 2]") !== eval("[1, 2]"));
+            out.join(",");
+            """
+        let expected = "function,function,3,10,number,11,undefined,5,anonymous,2,true,true,true,true,0+1+4+9,true,SSS,true,42,,134550,n299,300,15,8491,197,true,true"
+
+        let interpVm = JSVM()
+        #expect(interpVm.readString(try interpVm.evaluate(script)) == expected)
+
+        let aotVm = JSVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(script, moduleName: "dynamic_code_ubsan", ubsan: true)
+        #expect(aotVm.readString(aotVal) == expected)
+        withExtendedLifetime(aotLib) {}
+
+        let jitVm = JSVM()
+        jitVm.jitEnabled = true
+        jitVm.jitThreshold = 2
+        #expect(jitVm.readString(try jitVm.evaluate(script)) == expected)
+
+        let stressVm = JSVM(nurseryBytes: 65_536, oldSemiSpaceBytes: 8_388_608)
+        stressVm.heap.gcStress = true
+        #expect(stressVm.readString(try stressVm.evaluate(script)) == expected)
+
+        // One source evaluated many times loads one module, not one module for each call.
+        let cacheVm = JSVM()
+        _ = try cacheVm.evaluate("for (let i = 0; i < 50; i++) { eval('1 + 1'); new Function('return 2')(); }")
+        let modulesAfterLoop = cacheVm.loadedScriptsSummary().count
+        _ = try cacheVm.evaluate("for (let i = 0; i < 50; i++) { eval('1 + 1'); new Function('return 2')(); }")
+        // The second script is one more module; its eval and Function sources are in the cache.
+        #expect(cacheVm.loadedScriptsSummary().count == modulesAfterLoop + 1)
+
+        // The configuration flag: each entry point throws an EvalError that script can catch.
+        let probe = """
+            const names = [];
+            const GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor;
+            const tries = [
+              () => eval("1"), () => (0, eval)("1"), () => new Function("return 1"), () => Function("return 1"),
+              () => GeneratorFunction("yield 1"), () => (function () {}).constructor("return 1"),
+            ];
+            for (const t of tries) {
+              try { t(); names.push("ran"); } catch (e) { names.push(e.name + ":" + (e instanceof EvalError)); }
+            }
+            // A non-string argument compiles nothing, so it is not refused.
+            names.push(eval(7));
+            names.join(",");
+            """
+        let refused = Array(repeating: "EvalError:true", count: 6).joined(separator: ",") + ",7"
+        let lockedVm = JSVM(configuration: JSVMConfiguration(allowsDynamicCode: false))
+        #expect(lockedVm.readString(try lockedVm.evaluate(probe)) == refused)
+        #expect(throws: VMError.self) { _ = try lockedVm.evaluate("eval('1')") }
+
+        // A VM that only loads bytecode has no compiler: the same EvalError, with the reason.
+        let noCompilerVm = JSVM()
+        #expect(noCompilerVm.dynamicCodeCompiler == nil)
+        let probeModule = try JSCompiler.compile(probe)
+        #expect(noCompilerVm.readString(try noCompilerVm.run(try noCompilerVm.loadModule(probeModule))) == refused)
+        let reasonModule = try JSCompiler.compile("let m = ''; try { eval('1'); } catch (e) { m = e.message; } m;")
+        let reason = noCompilerVm.readString(try noCompilerVm.run(try noCompilerVm.loadModule(reasonModule))) ?? ""
+        #expect(reason.contains("dynamicCodeCompiler"))
+        noCompilerVm.dynamicCodeCompiler = .javaScript
+        #expect(try noCompilerVm.run(try noCompilerVm.loadModule(try JSCompiler.compile("eval('20 + 1')"))).asNumber == 21)
+
+        // The size limit.
+        let smallVm = JSVM(configuration: JSVMConfiguration(maxDynamicCodeBytes: 64))
+        let sizeResult = try smallVm.evaluate("""
+            let r = String(eval("1 + 1"));
+            try { eval("/*" + "x".repeat(100) + "*/ 1"); r += ",ran"; } catch (e) { r += "," + e.name; }
+            try { new Function("return '" + "y".repeat(100) + "'"); r += ",ran"; } catch (e) { r += "," + e.name; }
+            r;
+            """)
+        #expect(smallVm.readString(sizeResult) == "2,RangeError,RangeError")
+
+        // Fuel: the source bytes are paid before the compiler runs, and script cannot catch the
+        // end of the budget.
+        let fuelVm = JSVM()
+        fuelVm.setFuelBudget(1_000_000)
+        _ = try fuelVm.evaluate("eval('1 + 1')")
+        let spentSmall = fuelVm.fuelSpent
+        fuelVm.setFuelBudget(1_000_000)
+        _ = try fuelVm.evaluate("eval('1 + 1' + ' '.repeat(5000))")
+        #expect(fuelVm.fuelSpent >= spentSmall + 5_000)
+        fuelVm.setFuelBudget(20_000)
+        do {
+            _ = try fuelVm.evaluate("let n = 0; try { for (;;) { n++; eval('/*' + 'z'.repeat(3000) + n + '*/ 1'); } } catch (e) { n = -1; } n;")
+            Issue.record("expected the fuel budget to end the script")
+        } catch VMError.outOfFuel {
+        } catch {
+            Issue.record("expected outOfFuel, got \(error)")
+        }
+        fuelVm.setFuelBudget(nil)
+        #expect(try fuelVm.evaluate("eval('6 * 7')").asNumber == 42)
+
+        // Rollback removes the modules that eval loaded after the checkpoint, and eval works after
+        // it. A fork has the compiler of its source VM.
+        let snapVm = JSVM()
+        _ = try snapVm.evaluate("var counter = eval('40 + 1');")
+        let checkpoint = try snapVm.checkpoint()
+        #expect(try snapVm.evaluate("counter = eval('counter + 1'); new Function('return counter * 2')()").asNumber == 84)
+        try snapVm.rollback(to: checkpoint)
+        #expect(try snapVm.evaluate("counter").asNumber == 41)
+        #expect(try snapVm.evaluate("counter = eval('counter + 1'); new Function('return counter * 2')()").asNumber == 84)
+        let forked = try snapVm.fork()
+        #expect(forked.dynamicCodeCompiler != nil)
+        #expect(try forked.run(try forked.loadModule(try JSCompiler.compile("eval('counter + 100')"))).asNumber == 142)
+    }
+
+    @Test("import() in eval code resolves from the calling script, eval code matches no breakpoint of that script, and a generator function keeps its directive prologue")
+    func testEvalReferrerAndGeneratorDirectivePrologue() throws {
+        final class Log { var entries: [String] = [] }
+        let evalScript = #"""
+            var later;
+            eval('import("./a.js"); later = function () { return eval(\'import("./b.js")\'); }');
+            (0, eval)('import("./c.js")');
+            new Function('return import("./d.js")')();
+            0;
+            """#
+        for gcStress in [false, true] {
+            let vm = JSVM()
+            vm.heap.gcStress = gcStress
+            let log = Log()
+            vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
+                log.entries.append(referrer + " -> " + specifier)
+                return .object(try vm.allocObjectCell(inlineCap: 1, proto: .null))
+            }
+            _ = try vm.evaluate(evalScript, moduleName: "/app/main.js")
+            _ = try vm.drainMicrotasks()
+            #expect(log.entries == ["/app/main.js -> ./a.js", "/app/main.js -> ./c.js", "<Function> -> ./d.js"])
+            // A function from eval code that runs later, with no frame of the script on the stack.
+            _ = try vm.call(vm.getGlobal("later"), thisVal: .undefined, args: [])
+            _ = try vm.drainMicrotasks()
+            #expect(log.entries.last == "/app/main.js -> ./b.js")
+            // The lines of eval code are not lines of the script.
+            let locations = vm.resolveBreakpointLocations(url: "/app/main.js", lineNumber: 0)
+            #expect(locations.count == 1)
+            #expect(locations.allSatisfy { $0.url == "/app/main.js" })
+        }
+
+        // The directive is behind a source position marker in the function body.
+        let strictScript = """
+            var seen = [];
+            var method = { *method() { 'use strict'; seen.push(String(this)); } }.method;
+            method().next();
+            function* gen() {
+                'use strict';
+                seen.push(String(this));
+            }
+            gen().next();
+            async function* agen() { "use strict"; seen.push(String(this)); }
+            agen().next();
+            function* sloppy() { seen.push(typeof this); }
+            sloppy().next();
+            seen.join(" ");
+            """
+        let expected = "undefined undefined undefined object"
+        let plain = JSVM()
+        #expect(plain.readString(try plain.evaluate(strictScript)) == expected)
+        let stress = JSVM()
+        stress.heap.gcStress = true
+        #expect(stress.readString(try stress.evaluate(strictScript)) == expected)
+        let debug = JSVM()
+        #expect(debug.readString(try debug.evaluate(strictScript, debugStatements: true)) == expected)
+        let aot = JSVM()
+        let (value, lib) = try aot.evaluateAOT(strictScript, ubsan: true)
+        _ = lib
+        #expect(aot.readString(value) == expected)
+    }
+
+    @Test("The old generation grows past its initial size in the interpreter, AOT, JIT, GC stress, and after snapshot restore")
+    func testOldGenerationGrowth() throws {
+        // The script keeps COUNT objects alive, so the live bytes are far above the initial
+        // old-gen size. Without growth the major GC has no space for them and poisons the heap.
+        let script = """
+            function build(n) {
+                const out = [];
+                for (let i = 0; i < n; i++) out.push({ id: i, name: "item" + i, pair: [i, i * 2] });
+                return out;
+            }
+            function check(list) {
+                let sum = 0;
+                for (let i = 0; i < list.length; i++) {
+                    const it = list[i];
+                    if (it.id !== i || it.name !== "item" + i || it.pair[1] !== i * 2) throw "bad item " + i;
+                    sum += it.pair[0];
+                }
+                return sum;
+            }
+            globalThis.keep = build(COUNT);
+            // One allocation that is larger than the nursery and the initial old generation.
+            globalThis.big = new Array(BIG).fill(7);
+            check(globalThis.keep) + globalThis.big[BIG - 1];
+            """
+        func source(count: Int, big: Int) -> String {
+            script
+                .replacingOccurrences(of: "COUNT", with: String(count))
+                .replacingOccurrences(of: "BIG", with: String(big))
+        }
+        func expected(_ count: Int) -> Double { Double(count * (count - 1) / 2 + 7) }
+        let initialOld = 256 * 1024
+        let maxOld = 64 * 1024 * 1024
+        func makeVM() -> JSVM {
+            JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: initialOld, maxOldSemiSpaceBytes: maxOld)
+        }
+
+        // 1. Interpreter.
+        let vm = makeVM()
+        #expect(vm.heap.oldCapacityBytes == initialOld)
+        #expect(vm.heap.oldMaxCapacityBytes == maxOld)
+        #expect(try vm.evaluate(source(count: 60_000, big: 200_000)).asNumber == expected(60_000))
+        #expect(vm.heap.oldGrowths > 0)
+        #expect(vm.heap.oldCapacityBytes > initialOld)
+        #expect(vm.heap.oldCapacityBytes <= maxOld)
+        #expect(vm.heap.oldUsedBytes > initialOld)
+        #expect(!vm.heap.isPoisoned)
+
+        // The limit follows the live bytes: about two times them after a major GC.
+        try vm.collectMajorGC()
+        let live = vm.heap.oldUsedBytes
+        #expect(vm.heap.oldCapacityBytes >= live * 2)
+        #expect(vm.heap.oldCapacityBytes <= live * 2 + 64 * 1024)
+        #expect(try vm.evaluate("check(globalThis.keep)").asNumber == expected(60_000) - 7)
+
+        // The limit goes back to the initial size when the data is garbage.
+        _ = try vm.evaluate("globalThis.keep = null; globalThis.big = null; 0")
+        try vm.collectMajorGC()
+        #expect(vm.heap.oldCapacityBytes == initialOld)
+        #expect(try vm.evaluate(source(count: 30_000, big: 100_000)).asNumber == expected(30_000))
+
+        // 2. C11 AOT with UBSan gives the same result.
+        let aotVm = makeVM()
+        let (aotVal, aotLib) = try aotVm.evaluateAOT(source(count: 60_000, big: 200_000), moduleName: "old_gen_growth_ubsan", ubsan: true)
+        _ = aotLib
+        #expect(aotVal.asNumber == expected(60_000))
+        #expect(aotVm.heap.oldGrowths > 0)
+
+        // 3. JIT (the flag has no effect on hosts without the JIT).
+        let jitVm = makeVM()
+        jitVm.jitEnabled = true
+        jitVm.jitThreshold = 2
+        #expect(try jitVm.evaluate(source(count: 60_000, big: 200_000)).asNumber == expected(60_000))
+        #expect(jitVm.heap.oldGrowths > 0)
+
+        // 4. GC stress: a minor GC on each allocation.
+        let stressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 64 * 1024, maxOldSemiSpaceBytes: maxOld)
+        stressVm.heap.gcStress = true
+        #expect(try stressVm.evaluate(source(count: 6_000, big: 40_000)).asNumber == expected(6_000))
+        #expect(stressVm.heap.oldGrowths > 0)
+        #expect(stressVm.heap.oldCapacityBytes > 64 * 1024)
+
+        // 5. A fixed-size old generation (maximum == initial) reports out of memory as before.
+        let fixedVm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: initialOld, maxOldSemiSpaceBytes: initialOld)
+        #expect(fixedVm.heap.oldMaxCapacityBytes == initialOld)
+        #expect(throws: (any Error).self) {
+            _ = try fixedVm.evaluate(source(count: 60_000, big: 200_000))
+        }
+        #expect(fixedVm.heap.oldCapacityBytes == initialOld)
+
+        // 6. The maximum is a hard limit.
+        let cappedVm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: initialOld, maxOldSemiSpaceBytes: 2 * 1024 * 1024)
+        #expect(throws: (any Error).self) {
+            _ = try cappedVm.evaluate(source(count: 200_000, big: 200_000))
+        }
+        #expect(cappedVm.heap.oldCapacityBytes <= 2 * 1024 * 1024)
+
+        // 7. Checkpoint, rollback, and fork keep a grown heap, and the fork can grow more.
+        let parent = makeVM()
+        let small = try parent.checkpoint()
+        #expect(try parent.evaluate(source(count: 60_000, big: 200_000)).asNumber == expected(60_000))
+        let grown = try parent.checkpoint()
+        let grownCapacity = parent.heap.oldCapacityBytes
+        #expect(grownCapacity > initialOld)
+
+        let child = try grown.fork()
+        #expect(child.heap.oldMaxCapacityBytes == maxOld)
+        #expect(child.heap.oldCapacityBytes == grownCapacity)
+        #expect(try child.evaluate("check(globalThis.keep)").asNumber == expected(60_000) - 7)
+        #expect(try child.evaluate("globalThis.more = build(120000); check(globalThis.more) + check(globalThis.keep)").asNumber
+            == Double(120_000 * 119_999 / 2) + expected(60_000) - 7)
+        #expect(child.heap.oldCapacityBytes > grownCapacity)
+        // The parent does not see the data of the fork.
+        #expect(parent.readString(try parent.evaluate("typeof globalThis.more")) == "undefined")
+
+        // Rollback to the small checkpoint, then to the grown one (its limit is above the current one).
+        try parent.rollback(to: small)
+        #expect(parent.heap.oldCapacityBytes == initialOld)
+        #expect(parent.readString(try parent.evaluate("typeof globalThis.keep")) == "undefined")
+        try parent.rollback(to: grown)
+        #expect(parent.heap.oldCapacityBytes == grownCapacity)
+        #expect(try parent.evaluate("check(globalThis.keep)").asNumber == expected(60_000) - 7)
+        let smallChild = try small.fork()
+        #expect(smallChild.heap.oldCapacityBytes == initialOld)
+        #expect(try smallChild.evaluate(source(count: 60_000, big: 200_000)).asNumber == expected(60_000))
+
+        // 8. External (ArrayBuffer) bytes: live buffers can go above the first soft limit
+        // (4 x the initial old size = 1 MiB here). The hard limit is 4 x the maximum.
+        let extVm = makeVM()
+        #expect(extVm.heap.externalSoftLimitBytes == 4 * initialOld)
+        #expect(extVm.heap.maxExternalBytes == 4 * maxOld)
+        let extSum = try extVm.evaluate("""
+            globalThis.bufs = [];
+            let s = 0;
+            for (let i = 0; i < 12; i++) {
+                const u = new Uint8Array(512 * 1024);
+                u[u.length - 1] = i + 1;
+                globalThis.bufs.push(u);
+            }
+            for (const u of globalThis.bufs) s += u[u.length - 1];
+            s;
+            """)
+        #expect(extSum.asNumber == 78.0)
+        #expect(extVm.heap.externalBytes >= 12 * 512 * 1024)
+        #expect(extVm.heap.externalSoftLimitBytes > 4 * initialOld)
+
+        // 9. GC pause callback.
+        let pauseVm = makeVM()
+        var minorPauses = 0, majorPauses = 0
+        pauseVm.heap.onGCPause = { isMajor, _ in
+            if isMajor { majorPauses += 1 } else { minorPauses += 1 }
+        }
+        #expect(try pauseVm.evaluate(source(count: 60_000, big: 200_000)).asNumber == expected(60_000))
+        #expect(minorPauses == pauseVm.heap.minorGCs)
+        #expect(majorPauses == pauseVm.heap.majorGCs)
+        #expect(majorPauses > 0)
+    }
+
     @Test("ES2022 frontend (Unicode idents, private fields/methods, super.prop, labels, optional chaining, logical assign, RegExp) passes interpreter, AOT UBSan, and GC stress")
     func testFrontendES2022Features() throws {
         let script = """
@@ -12840,6 +13527,14 @@ struct ChamoisTests {
         errPipe.fileHandleForReading.readabilityHandler = { fh in errCapture.append(fh.availableData) }
 
         try proc.run()
+        #if !os(Windows)
+        // A CDP message that does not come must fail the test, not block it: the socket reads
+        // below have no time limit, and they end when the process ends.
+        let watchedPid = proc.processIdentifier
+        let watchdog = DispatchWorkItem { kill(watchedPid, SIGKILL) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: watchdog)
+        defer { watchdog.cancel() }
+        #endif
         defer {
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
@@ -13082,21 +13777,42 @@ struct ChamoisTests {
         #expect((((heapResp["result"] as? [String: Any])?["usedSize"] as? Int) ?? 0) > 0)
         _ = try await sendCDP("HeapProfiler.collectGarbage")
 
-        // Step into outer(), step into inner(), step out back to outer(), then resume to completion
-        _ = try await sendCDP("Debugger.stepInto")
-        let paused1 = try await nextEvent(named: "Debugger.paused")
-        let frames1 = try #require((paused1["params"] as? [String: Any])?["callFrames"] as? [[String: Any]])
-        #expect((frames1.first?["functionName"] as? String) == "outer")
+        // The CLI compiles with debug statements, so each step stops at the start of a statement.
+        func stepAndGetFrames(_ method: String) async throws -> [[String: Any]] {
+            _ = try await sendCDP(method)
+            let paused = try await nextEvent(named: "Debugger.paused")
+            let params = try #require(paused["params"] as? [String: Any])
+            #expect((params["reason"] as? String) == "step")
+            return try #require(params["callFrames"] as? [[String: Any]])
+        }
+        func line(_ frame: [String: Any]?) -> Int? {
+            (frame?["location"] as? [String: Any])?["lineNumber"] as? Int
+        }
 
-        _ = try await sendCDP("Debugger.stepInto")
-        let paused2 = try await nextEvent(named: "Debugger.paused")
-        let frames2 = try #require((paused2["params"] as? [String: Any])?["callFrames"] as? [[String: Any]])
-        #expect(frames2.prefix(2).compactMap { $0["functionName"] as? String } == ["inner", "outer"])
+        // 1. The first statement that runs: `globalThis.cdpFinal = outer(200);`. A step does not
+        // stop at the two function declarations before it.
+        let frames1 = try await stepAndGetFrames("Debugger.stepInto")
+        #expect(frames1.count == 1)
+        #expect(line(frames1.first) == 8)
 
-        _ = try await sendCDP("Debugger.stepOut")
-        let paused3 = try await nextEvent(named: "Debugger.paused")
-        let frames3 = try #require((paused3["params"] as? [String: Any])?["callFrames"] as? [[String: Any]])
-        #expect((frames3.first?["functionName"] as? String) == "outer")
+        // 2. Into outer(): its first statement, `let acc = 0;`.
+        let frames2 = try await stepAndGetFrames("Debugger.stepInto")
+        #expect(frames2.count == 2)
+        #expect((frames2.first?["functionName"] as? String) == "outer")
+        #expect(line(frames2.first) == 4)
+
+        // 3. Statement by statement until the first call of inner().
+        var frames3 = frames2
+        for _ in 0..<6 where (frames3.first?["functionName"] as? String) != "inner" {
+            frames3 = try await stepAndGetFrames("Debugger.stepInto")
+        }
+        #expect(frames3.prefix(2).compactMap { $0["functionName"] as? String } == ["inner", "outer"])
+        #expect(line(frames3.first) == 1)
+
+        // 4. Out of inner(): the next statement that outer() runs.
+        let frames4 = try await stepAndGetFrames("Debugger.stepOut")
+        #expect(frames4.count == 2)
+        #expect((frames4.first?["functionName"] as? String) == "outer")
 
         _ = try await sendCDP("Debugger.resume")
         try await Task.sleep(nanoseconds: 150_000_000)

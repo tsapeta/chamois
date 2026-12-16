@@ -169,6 +169,10 @@ do {
         try runJsonBenchSuite()
         ChamoisPlatform.exitProcess(0)
     }
+    if CommandLine.arguments.contains("--gc") {
+        try runGcBenchSuite()
+        ChamoisPlatform.exitProcess(0)
+    }
     if CommandLine.arguments.contains("--ts-aot") {
         try runTsAotBenchSuite()
         ChamoisPlatform.exitProcess(0)

@@ -454,7 +454,7 @@ private func srVisitStmt(_ s: Stmt, intoFunctions: Bool, onExpr: (Expr) -> Bool,
     case .forInStmt(_, _, let t, let it, let b), .forOfStmt(_, _, let t, let it, let b),
          .forAwaitOfStmt(_, _, let t, let it, let b):
         v(t); v(it); vs(b)
-    case .breakStmt, .continueStmt, .debuggerStmt:
+    case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
         break
     case .tryCatch(let tb, _, let cb, let fb, _):
         tb.forEach(vs)
@@ -546,7 +546,7 @@ private func srMapStmt(_ s: Stmt, _ f: (Expr) -> Expr?) -> Stmt {
         return .forOfStmt(isDecl: d, declKind: k, target: m(t), iterable: m(it), body: ms(b))
     case .forAwaitOfStmt(let d, let k, let t, let it, let b):
         return .forAwaitOfStmt(isDecl: d, declKind: k, target: m(t), iterable: m(it), body: ms(b))
-    case .breakStmt, .continueStmt, .debuggerStmt, .funcDecl, .classDecl:
+    case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .funcDecl, .classDecl:
         return s
     case .tryCatch(let tb, let cv, let cb, let fb, let keep):
         return .tryCatch(tryBody: tb.map(ms), catchVar: cv, catchBody: cb.map { $0.map(ms) }, finallyBody: fb.map { $0.map(ms) }, keepOuterScope: keep)

@@ -2,14 +2,195 @@
 
 #include "ChamoisJSIRuntime.h"
 
+#include <jsinspector-modern/InspectorFlags.h>
+#include <jsinspector-modern/ReactCdp.h>
 #include <react/runtime/JSRuntimeFactory.h>
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
 
 namespace {
 
-class ChamoisRuntimeFactory final : public facebook::react::JSRuntimeFactory {
+using namespace facebook;
+using namespace facebook::react;
+using namespace facebook::react::jsinspector_modern;
+
+/// The breakpoints of a debugger frontend, kept across a reload of the React Native instance.
+class ChamoisExportedState final : public RuntimeAgentDelegate::ExportedState {
  public:
-  std::unique_ptr<facebook::react::JSRuntime> createJSRuntime(
-      std::shared_ptr<facebook::react::MessageQueueThread> /*msgQueueThread*/) noexcept override {
+  explicit ChamoisExportedState(std::string state) : state(std::move(state)) {}
+  std::string state;
+};
+
+/// Connects one debugger frontend to the debugger session of the Chamois runtime.
+class ChamoisRuntimeAgentDelegate final : public RuntimeAgentDelegate {
+ public:
+  ChamoisRuntimeAgentDelegate(
+      jsi::Runtime &runtime,
+      FrontendChannel frontendChannel,
+      const SessionState &sessionState,
+      std::unique_ptr<RuntimeAgentDelegate::ExportedState> previouslyExportedState,
+      const ExecutionContextDescription &executionContextDescription,
+      RuntimeExecutor runtimeExecutor)
+      : runtimeExecutor_(std::move(runtimeExecutor)) {
+    chamois::jsi::InspectorClient::Options options;
+    options.executionContextId = executionContextDescription.id;
+    options.executionContextName = executionContextDescription.name;
+    options.executionContextOrigin = executionContextDescription.origin;
+    // After a reload, the frontend does not enable its domains again.
+    options.enableRuntimeDomain = sessionState.isRuntimeDomainEnabled;
+    options.enableDebuggerDomain = sessionState.isDebuggerDomainEnabled;
+    if (auto *previous = dynamic_cast<ChamoisExportedState *>(previouslyExportedState.get())) {
+      options.importedState = previous->state;
+    }
+    // The frontend channel is safe on all threads. The session calls it on the JS thread.
+    client_ = chamois::jsi::InspectorClient::connect(runtime, options, std::move(frontendChannel));
+    scheduleDrain();
+  }
+
+  bool handleRequest(const cdp::PreparsedRequest &req) override {
+    if (!client_ || !chamois::jsi::InspectorClient::handles(req.method)) {
+      // A different agent answers, or the host reports that the method is not known.
+      return false;
+    }
+    if (!client_->dispatch(req.toJson())) {
+      return false;
+    }
+    // A runtime that is paused at a breakpoint runs the request without this task.
+    scheduleDrain();
+    return true;
+  }
+
+  std::unique_ptr<RuntimeAgentDelegate::ExportedState> getExportedState() override {
+    return std::make_unique<ChamoisExportedState>(client_ ? client_->exportState() : std::string());
+  }
+
+ private:
+  void scheduleDrain() {
+    runtimeExecutor_([](jsi::Runtime &runtime) { chamois::jsi::drainInspector(runtime); });
+  }
+
+  RuntimeExecutor runtimeExecutor_;
+  std::unique_ptr<chamois::jsi::InspectorClient> client_;
+};
+
+const char *consoleTypeName(ConsoleAPIType type) {
+  switch (type) {
+    case ConsoleAPIType::kLog:
+      return "log";
+    case ConsoleAPIType::kDebug:
+      return "debug";
+    case ConsoleAPIType::kInfo:
+      return "info";
+    case ConsoleAPIType::kError:
+      return "error";
+    case ConsoleAPIType::kWarning:
+      return "warning";
+    case ConsoleAPIType::kDir:
+      return "dir";
+    case ConsoleAPIType::kDirXML:
+      return "dirxml";
+    case ConsoleAPIType::kTable:
+      return "table";
+    case ConsoleAPIType::kTrace:
+      return "trace";
+    case ConsoleAPIType::kStartGroup:
+      return "startGroup";
+    case ConsoleAPIType::kStartGroupCollapsed:
+      return "startGroupCollapsed";
+    case ConsoleAPIType::kEndGroup:
+      return "endGroup";
+    case ConsoleAPIType::kClear:
+      return "clear";
+    case ConsoleAPIType::kAssert:
+      return "assert";
+    case ConsoleAPIType::kTimeEnd:
+      return "timeEnd";
+    case ConsoleAPIType::kCount:
+      return "count";
+  }
+  return "log";
+}
+
+/// Gives React Native's debugger (Chrome DevTools Protocol) access to a Chamois runtime.
+class ChamoisRuntimeTargetDelegate final : public RuntimeTargetDelegate {
+ public:
+  explicit ChamoisRuntimeTargetDelegate(jsi::Runtime &runtime) : runtime_(runtime) {}
+
+  std::unique_ptr<RuntimeAgentDelegate> createAgentDelegate(
+      FrontendChannel channel,
+      SessionState &sessionState,
+      std::unique_ptr<RuntimeAgentDelegate::ExportedState> previouslyExportedState,
+      const ExecutionContextDescription &executionContextDescription,
+      RuntimeExecutor runtimeExecutor) override {
+    return std::make_unique<ChamoisRuntimeAgentDelegate>(
+        runtime_,
+        std::move(channel),
+        sessionState,
+        std::move(previouslyExportedState),
+        executionContextDescription,
+        std::move(runtimeExecutor));
+  }
+
+  void addConsoleMessage(jsi::Runtime &runtime, ConsoleMessage message) override {
+    // The session reads the JS call stack now, so `message.stackTrace` is not necessary.
+    chamois::jsi::addInspectorConsoleMessage(
+        runtime, consoleTypeName(message.type), message.args.data(), message.args.size(), message.timestamp);
+  }
+
+  bool supportsConsole() const override {
+    return true;
+  }
+
+  std::unique_ptr<StackTrace> captureStackTrace(jsi::Runtime & /*runtime*/, size_t /*framesToSkip*/) override {
+    return std::make_unique<StackTrace>();
+  }
+
+  // The CPU profile of the session comes from the CDP `Profiler` domain. React Native's
+  // performance trace gets no samples from Chamois.
+  void enableSamplingProfiler() override {}
+
+  void disableSamplingProfiler() override {}
+
+  tracing::RuntimeSamplingProfile collectSamplingProfile() override {
+    return tracing::RuntimeSamplingProfile("Chamois", 0, {}, nullptr);
+  }
+
+  std::optional<folly::dynamic> serializeStackTrace(const StackTrace & /*stackTrace*/) override {
+    return std::nullopt;
+  }
+
+ private:
+  jsi::Runtime &runtime_;
+};
+
+class ChamoisJSRuntime final : public JSRuntime {
+ public:
+  explicit ChamoisJSRuntime(std::unique_ptr<jsi::Runtime> runtime) : runtime_(std::move(runtime)) {}
+
+  jsi::Runtime &getRuntime() noexcept override {
+    return *runtime_;
+  }
+
+  RuntimeTargetDelegate &getRuntimeTargetDelegate() override {
+    if (!targetDelegate_) {
+      targetDelegate_.emplace(*runtime_);
+    }
+    return *targetDelegate_;
+  }
+
+ private:
+  // The delegate has a reference to the runtime, so the runtime is destroyed last.
+  std::unique_ptr<jsi::Runtime> runtime_;
+  std::optional<ChamoisRuntimeTargetDelegate> targetDelegate_;
+};
+
+class ChamoisRuntimeFactory final : public JSRuntimeFactory {
+ public:
+  std::unique_ptr<JSRuntime> createJSRuntime(
+      std::shared_ptr<MessageQueueThread> /*msgQueueThread*/) noexcept override {
     ChJsiRuntimeConfig config{};
     // 6 MB demand-paged nursery avoids a minor GC before first paint while keeping steady-state footprint low.
     config.nurseryBytes = 6 * 1024 * 1024;
@@ -18,8 +199,13 @@ class ChamoisRuntimeFactory final : public facebook::react::JSRuntimeFactory {
     // checksum verification, per-function bytecode/const rescans, and eager atom interning.
     config.skipBytecodeChecksum = 1;
 #endif
-    return std::make_unique<facebook::react::JSIRuntimeHolder>(
-        chamois::jsi::makeChamoisJSIRuntime(config));
+    // With the React Native debugger enabled, JavaScript source gets a debugger marker at each
+    // statement, for line breakpoints and statement steps. The markers make interpreted code
+    // slower, so builds without the debugger do not have them.
+    if (InspectorFlags::getInstance().getFuseboxEnabled()) {
+      config.debugStatements = 1;
+    }
+    return std::make_unique<ChamoisJSRuntime>(chamois::jsi::makeChamoisJSIRuntime(config));
   }
 };
 
@@ -27,5 +213,5 @@ class ChamoisRuntimeFactory final : public facebook::react::JSRuntimeFactory {
 
 extern "C" void *jsrt_create_chamois_factory(void) {
   // React Native casts the pointer back to `JSRuntimeFactory *`.
-  return static_cast<facebook::react::JSRuntimeFactory *>(new ChamoisRuntimeFactory());
+  return static_cast<JSRuntimeFactory *>(new ChamoisRuntimeFactory());
 }

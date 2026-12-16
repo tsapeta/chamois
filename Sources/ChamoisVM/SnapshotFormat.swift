@@ -117,6 +117,9 @@ public struct SnapshotLoadOptions: Sendable {
     public var verifyChecksum: Bool
     /// Optional minimum old-gen semi-space size override (must be `>= oldUsedBytes`).
     public var oldSemiSpaceBytes: Int?
+    /// Largest size of the old generation of the restored VM. `nil` uses
+    /// `HeapCage.defaultMaxOldSemiSpaceBytes`, or the initial size when that is larger.
+    public var maxOldSemiSpaceBytes: Int?
     /// External mapped `.chbc` v2 images matched by `contentHash` when not embedded in `.chsnap`.
     public var mappedModules: [MappedBytecodeImage]
     /// Optional host binder resolving symbolic `snapshotKey` native functions.
@@ -127,12 +130,14 @@ public struct SnapshotLoadOptions: Sendable {
     public init(
         verifyChecksum: Bool = true,
         oldSemiSpaceBytes: Int? = nil,
+        maxOldSemiSpaceBytes: Int? = nil,
         mappedModules: [MappedBytecodeImage] = [],
         hostBinder: (any SnapshotHostBinder)? = nil,
         configuration: JSVMConfiguration = .init()
     ) {
         self.verifyChecksum = verifyChecksum
         self.oldSemiSpaceBytes = oldSemiSpaceBytes
+        self.maxOldSemiSpaceBytes = maxOldSemiSpaceBytes
         self.mappedModules = mappedModules
         self.hostBinder = hostBinder
         self.configuration = configuration
@@ -311,6 +316,8 @@ private enum SnapFormat {
     static let secStringRelocs: UInt32 = 7
     static let secHostStubs: UInt32 = 8
     static let secIntl: UInt32 = 9
+    /// Optional: the source positions and code addresses of the in-memory modules.
+    static let secDebugInfo: UInt32 = 10
 }
 
 private struct SnapWriter {
@@ -1081,6 +1088,12 @@ public extension JSVM {
         if markedExt > 0 {
             try collectMajorGC()
         }
+        // A restored cage puts its nursery below the old generation of the image. Keep the
+        // image in the first semi-space, so that the restored nursery has the size of this one.
+        // @ref LLP 0002#old-generation-growth -- the second semi-space starts after the reservation
+        if !heap.oldGenIsFirstSpace {
+            try collectMajorGC()
+        }
 
         // 3. Audit every live cell in compacted old-gen.
         let audit = heap.collectSnapshotCellAudit(mappedBlobRanges: mappedBlobRanges)
@@ -1138,7 +1151,7 @@ public extension JSVM {
         let secStringRelocsData = encodeStringRelocsSection(audit.stringRelocs)
         let secIntlData = encodeIntlSection()
 
-        let sections: [(tag: UInt32, data: Data)] = [
+        var sections: [(tag: UInt32, data: Data)] = [
             (SnapFormat.secModules, secModulesData),
             (SnapFormat.secAtoms, secAtomsData),
             (SnapFormat.secShapes, secShapesData),
@@ -1149,6 +1162,9 @@ public extension JSVM {
             (SnapFormat.secHostStubs, secHostStubsData),
             (SnapFormat.secIntl, secIntlData),
         ]
+        if let secDebugInfoData = encodeDebugInfoSection() {
+            sections.append((SnapFormat.secDebugInfo, secDebugInfoData))
+        }
 
         // 5. Copy compacted old-gen image with raw 64-bit pointers scrubbed to 0.
         let pageSize = max(4096, Self.nextPowerOfTwo(options.pageSize))
@@ -1282,12 +1298,16 @@ public extension JSVM {
             options.oldSemiSpaceBytes ?? Int(hdr.oldSemiSpaceBytes),
             max(Int(hdr.oldUsedBytes) * 2, 1024 * 1024)
         )
-        let freshHeap = HeapCage(
+        guard let freshHeap = HeapCage(
             snapshotNurseryStart: hdr.nurseryStart,
             oldFromStart: hdr.oldFromStart,
             oldSemiSpaceBytes: reqOldSemi,
-            maxExternalBytes: Int(hdr.maxExternalBytes)
-        )
+            maxOldSemiSpaceBytes: options.maxOldSemiSpaceBytes
+                ?? max(reqOldSemi, HeapCage.defaultMaxOldSemiSpaceBytes),
+            maxExternalBytes: Int(clamping: hdr.maxExternalBytes)
+        ) else {
+            throw SnapshotError.incompatibleLayout("the heap layout does not fit in the cage")
+        }
         let mintedId = allocateNextVMId()
         self.init(
             vmId: mintedId,
@@ -1472,6 +1492,31 @@ private extension JSVM {
 
     // MARK: - Section Encoders
 
+    /// The source positions and code addresses of the in-memory modules, or nil when no module
+    /// has them. A mapped module has them in its `.chbc` image. Without this section,
+    /// `Error.stack` of a restored VM gives function names without lines.
+    func encodeDebugInfoSection() -> Data? {
+        var w = SnapWriter()
+        var count: UInt32 = 0
+        for (modIdx, mod) in loadedModules.enumerated() {
+            guard case .bytecode(let meta, _) = mod.backing else { continue }
+            let hasPositions = meta.functions.contains { !$0.positions.isEmpty }
+            guard hasPositions || !mod.codeWordOffsets.isEmpty else { continue }
+            count += 1
+            w.writeU32(UInt32(modIdx))
+            w.writeU32Array(mod.codeWordOffsets)
+            w.writeU32(UInt32(meta.functions.count))
+            for fn in meta.functions {
+                w.writeBytes(Data(fn.positions))
+            }
+        }
+        guard count > 0 else { return nil }
+        var out = SnapWriter()
+        out.writeU32(count)
+        out.data.append(w.data)
+        return out.data
+    }
+
     func encodeModulesSection(options: SnapshotSaveOptions) throws -> Data {
         var w = SnapWriter()
         let prepStub = chamois_interp_prep_stub_ptr()
@@ -1645,7 +1690,8 @@ private extension JSVM {
             let v = mappedArgTransitions[k]!
             w.writeU64(k)
             w.writeU32(v.shape)
-            w.writeU16(v.slot)
+            // A cached transition has a shared shape, so the slot is below 65,536.
+            w.writeU16(UInt16(truncatingIfNeeded: v.slot))
         }
         w.writeU32Array(mappedArgAtoms)
 
@@ -2083,7 +2129,11 @@ private extension JSVM {
             .assumingMemoryBound(to: UInt32.self)
 
         // 2. Restore Modules & Functions (must precede string relocation patching)
-        try restoreModulesSection(secModules, mappedModules: options.mappedModules)
+        try restoreModulesSection(
+            secModules,
+            mappedModules: options.mappedModules,
+            debugInfo: parsed.sections[SnapFormat.secDebugInfo]
+        )
 
         // 3. Decode String Relocations & ArrayBuffers, then restore compacted old-gen via CoW mmap or memcpy
         var srReader = SnapReader(secStringRelocs)
@@ -2174,7 +2224,29 @@ private extension JSVM {
         syncToC()
     }
 
-    func restoreModulesSection(_ sec: UnsafeRawBufferPointer, mappedModules providedMapped: [MappedBytecodeImage]) throws {
+    func restoreModulesSection(
+        _ sec: UnsafeRawBufferPointer,
+        mappedModules providedMapped: [MappedBytecodeImage],
+        debugInfo: UnsafeRawBufferPointer? = nil
+    ) throws {
+        // Source positions and code addresses of the in-memory modules, by module index.
+        var moduleDebugInfo: [Int: (codeWordOffsets: [UInt32], positions: [[UInt8]])] = [:]
+        if let debugInfo {
+            var dr = SnapReader(debugInfo)
+            let count = Int(try dr.readU32())
+            for _ in 0..<count {
+                let modIdx = Int(try dr.readU32())
+                let offsets = try dr.readU32Array()
+                let fnCount = Int(try dr.readU32())
+                var positions: [[UInt8]] = []
+                positions.reserveCapacity(min(fnCount, 65_536))
+                for _ in 0..<fnCount {
+                    positions.append([UInt8](try dr.readBytes()))
+                }
+                moduleDebugInfo[modIdx] = (offsets, positions)
+            }
+        }
+
         var r = SnapReader(sec)
         let modCount = Int(try r.readU32())
         var mappedByHash: [UInt64: MappedBytecodeImage] = [:]
@@ -2195,7 +2267,7 @@ private extension JSVM {
         var bcFnInfos: [[BytecodeFnInfo]] = []
         bcFnInfos.reserveCapacity(modCount)
 
-        for _ in 0..<modCount {
+        for modOrdinal in 0..<modCount {
             let sourceURL = try r.readString()
             let contentHash = try r.readU64()
             let baseFnId = try r.readU32()
@@ -2273,6 +2345,7 @@ private extension JSVM {
 
                 var constCursor = 0
                 modFnInfos.reserveCapacity(fnCount)
+                let fnPositions = moduleDebugInfo[modOrdinal]?.positions ?? []
 
                 for localId in 0..<fnCount {
                     let name = try r.readString()
@@ -2309,6 +2382,7 @@ private extension JSVM {
                         code: [],
                         consts: [],
                         sourceText: srcText,
+                        positions: fnPositions.count == fnCount ? fnPositions[localId] : [],
                         closureBase: closureBase
                     ))
 
@@ -2354,6 +2428,9 @@ private extension JSVM {
                     strPoolCount: strPoolCount,
                     atomMapBuf: atomMapBuf
                 )
+                if let offsets = moduleDebugInfo[modOrdinal]?.codeWordOffsets, offsets.count == fnCount {
+                    loaded.codeWordOffsets = offsets
+                }
 
                 for (localId, words) in fusedSlices {
                     let dst = try loaded.allocCode(max(words.count, 2))
@@ -2763,7 +2840,7 @@ private extension JSVM {
             let k = try r.readU64()
             let s = try r.readU32()
             let slot = try r.readU16()
-            mappedArgTransitions[k] = (s, slot)
+            mappedArgTransitions[k] = (s, UInt32(slot))
         }
         mappedArgAtoms = try r.readU32Array()
 

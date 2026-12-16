@@ -180,6 +180,10 @@ public enum Stmt: Sendable {
     indirect case tryCatch(tryBody: [Stmt], catchVar: String?, catchBody: [Stmt]?, finallyBody: [Stmt]?, keepOuterScope: Bool = false)
     indirect case withStmt(object: Expr, body: Stmt)
     case debuggerStmt
+    /// The source position of the statement that follows in the statement list. The parser adds
+    /// it and the compiler turns it into a `SourcePositionTable` entry; it emits no code and has
+    /// no completion value, like `debuggerStmt`.
+    case sourcePos(line: UInt32, col: UInt32)
     indirect case funcDecl(name: String, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isNonConstructor: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0, typeHints: FunctionTypeHints? = nil)
     indirect case classDecl(name: String, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])
 }

@@ -109,8 +109,28 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_core(ChGcCt
         ChStringExternalCell ext;
         memcpy(&ext, srcRaw, sizeof(ext));
         uint32_t byteLen = ext.header.extra;
-        uint32_t inlineSize = ch_gc_align8((uint32_t)sizeof(ChStringInlineCell) + byteLen);
-        if (ctx->dstPtr + inlineSize <= ctx->dstEnd) {
+        /* The inline copy can be much larger than the 24-byte nursery cell, and many cells can
+         * be views of one append buffer. The worst case that the collector reserved does not
+         * include these bytes, so the destination grows here when the copy does not fit. The
+         * arena is cleared after the GC: a cell that keeps its arena pointer must not survive. */
+        // @ref LLP 0002#string-append-buffers -- an arena string leaves the GC inline, or the heap is poisoned
+        uint64_t inlineSize64 = ((uint64_t)sizeof(ChStringInlineCell) + (uint64_t)byteLen + 7u) & ~(uint64_t)7u;
+        int fits = 1;
+        if (__builtin_expect((uint64_t)ctx->dstPtr + inlineSize64 > (uint64_t)ctx->dstEnd, 0)) {
+            if (ctx->growDst != NULL) ctx->growDst(ctx->growDstCtx, ctx, inlineSize64);
+            if ((uint64_t)ctx->dstPtr + inlineSize64 > (uint64_t)ctx->dstEnd) {
+                if (off >= ctx->nurseryStart && off < ctx->nurseryEnd) {
+                    ctx->poisoned = 1u;
+                    return off;
+                }
+                /* An old-gen cell has this flag only as the mark of the snapshot writer
+                 * (markExternalStringsForSnapshotInlining). Its bytes are not in the arena, so
+                 * the cell can stay external: copy it unchanged below. */
+                fits = 0;
+            }
+        }
+        if (fits) {
+            uint32_t inlineSize = (uint32_t)inlineSize64;
             uint32_t dstOff = ctx->dstPtr;
             ctx->dstPtr += inlineSize;
             uint8_t *dstRaw = base + dstOff;
@@ -202,6 +222,10 @@ static inline __attribute__((always_inline)) uint32_t ch_gc_evacuate_sv_major(Ch
         switch ((uint32_t)hdr.kind) {                                                          \
             case CH_CELL_OBJECT: {                                                             \
                 uint32_t ov = 0, pr = 0;                                                       \
+                if (__builtin_expect(hdr.extra >= CH_SHAPE_DICT_BASE, 0) &&                    \
+                    ctx->dictShapeSeen != NULL && CH_SHAPE_IS_DICT(hdr.extra)) {               \
+                    ctx->dictShapeSeen(ctx->dictShapeSeenCtx, hdr.extra);                      \
+                }                                                                              \
                 memcpy(&ov, raw + offsetof(ChObjectCell, overflow), 4u);                       \
                 memcpy(&pr, raw + offsetof(ChObjectCell, proto), 4u);                          \
                 if (ov != 0) {                                                                 \

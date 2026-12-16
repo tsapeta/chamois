@@ -6,7 +6,10 @@
 #ifdef __cplusplus
 
 #include <jsi/jsi.h>
+#include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 
 namespace chamois::jsi {
 
@@ -21,11 +24,78 @@ class IChamoisRuntime : public facebook::jsi::ICast {
 
   virtual ChVmState* chamoisVmState() noexcept = 0;
   virtual void* chamoisSwiftVm() noexcept = 0;
+  /// The NaN-boxed bits of a value of this runtime.
+  virtual uint64_t chamoisValueBits(const facebook::jsi::Value& value) noexcept = 0;
 };
 
 /// Create a Chamois runtime implementing React Native 0.86+ `facebook::jsi::Runtime`.
 std::unique_ptr<facebook::jsi::Runtime> makeChamoisJSIRuntime(
     const ChJsiRuntimeConfig& config = ChJsiRuntimeConfig{});
+
+/// One client (one debugger frontend) of the debugger session of a Chamois runtime. The session
+/// speaks the Chrome DevTools Protocol (domains Runtime, Debugger, Profiler, HeapProfiler).
+///
+/// Line breakpoints and statement steps need a runtime that was made with
+/// `ChJsiRuntimeConfig::debugStatements = 1`, and JavaScript source (not a `.chbc` file).
+///
+/// Threads: `connect`, `dispatch`, `exportState`, and `disconnect` are safe on all threads while
+/// the runtime is alive. After `dispatch`, make the JS thread call `drainInspector`. The session
+/// calls `send` on the JS thread. A call of `send` that started before `disconnect` can end after
+/// it; no call starts after `disconnect` returns.
+class InspectorClient {
+ public:
+  using SendFn = std::function<void(std::string_view messageJson)>;
+
+  struct Options {
+    /// The description of the execution context that the client sees.
+    int32_t executionContextId = 0;
+    std::string executionContextName;
+    std::string executionContextOrigin;
+    /// The client had these domains enabled on an earlier runtime (a reload): the session
+    /// enables them again and sends their events, with no response message.
+    bool enableRuntimeDomain = false;
+    bool enableDebuggerDomain = false;
+    /// The result of `exportState` of a client of an earlier runtime (breakpoints), or empty.
+    std::string importedState;
+  };
+
+  /// Returns nullptr when `runtime` is not a Chamois runtime.
+  static std::unique_ptr<InspectorClient> connect(
+      facebook::jsi::Runtime& runtime, const Options& options, SendFn send);
+
+  /// True when the session answers the CDP method (a host with more agents gives the other
+  /// methods to them).
+  static bool handles(std::string_view method) noexcept;
+
+  /// Queues one CDP request. Returns false when the text is not a CDP request.
+  bool dispatch(std::string_view requestJson);
+
+  /// The state of the session (the breakpoints) for `Options::importedState`.
+  std::string exportState();
+
+  void disconnect() noexcept;
+
+  ~InspectorClient();
+  InspectorClient(const InspectorClient&) = delete;
+  InspectorClient& operator=(const InspectorClient&) = delete;
+
+ private:
+  explicit InspectorClient(void* client) : client_(client) {}
+  void* client_;
+};
+
+/// JS thread. Runs the queued requests of all debugger clients of the runtime. Does not block.
+/// Does nothing when `runtime` is not a Chamois runtime or has no debugger client.
+void drainInspector(facebook::jsi::Runtime& runtime);
+
+/// JS thread. Reports one console call to the debugger clients of the runtime. `type` is a CDP
+/// console type ("log", "warning", "error", "info", "debug", ...). `timestampMs` 0 means now.
+void addInspectorConsoleMessage(
+    facebook::jsi::Runtime& runtime,
+    const char* type,
+    const facebook::jsi::Value* args,
+    size_t count,
+    double timestampMs = 0);
 
 } // namespace chamois::jsi
 

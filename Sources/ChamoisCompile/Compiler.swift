@@ -20,41 +20,16 @@ private struct RawUTF8Key: Hashable, Sendable {
     }
 }
 
-public struct EvalCompileContext: Sendable {
-    public var isDirect: Bool
-    public var isStrictCaller: Bool
-    public var isGlobalVarEnv: Bool
-    public var allowSuperProp: Bool
-    public var allowSuperCall: Bool
-    public var allowNewTarget: Bool
-    public var inClassField: Bool
-    public var isDerivedCtor: Bool
-    public var forbiddenVarNames: Set<String>
-    public var privateNames: Set<String>
-
-    public init(
-        isDirect: Bool = false,
-        isStrictCaller: Bool = false,
-        isGlobalVarEnv: Bool = true,
-        allowSuperProp: Bool = false,
-        allowSuperCall: Bool = false,
-        allowNewTarget: Bool = false,
-        inClassField: Bool = false,
-        isDerivedCtor: Bool = false,
-        forbiddenVarNames: Set<String> = [],
-        privateNames: Set<String> = []
-    ) {
-        self.isDirect = isDirect
-        self.isStrictCaller = isStrictCaller
-        self.isGlobalVarEnv = isGlobalVarEnv
-        self.allowSuperProp = allowSuperProp
-        self.allowSuperCall = allowSuperCall
-        self.allowNewTarget = allowNewTarget
-        self.inClassField = inClassField
-        self.isDerivedCtor = isDerivedCtor
-        self.forbiddenVarNames = forbiddenVarNames
-        self.privateNames = privateNames
-    }
+extension DynamicCodeCompiler {
+    /// The Chamois JavaScript compiler, for `JSVM.dynamicCodeCompiler` (`eval` and `Function`).
+    public static let javaScript = DynamicCodeCompiler(
+        compileScript: { source, moduleName in
+            try JSCompiler.compile(source, moduleName: moduleName)
+        },
+        compileEval: { source, moduleName, context in
+            try JSCompiler.compileEval(source, moduleName: moduleName, context: context)
+        }
+    )
 }
 
 /// Pure-Swift ahead-of-time compiler lowering JS source -> verified `BytecodeModule`.
@@ -73,6 +48,10 @@ public final class JSCompiler {
     private var scriptLexNames: Set<String> = []
     /// Created on the thread that runs the compile.
     private let stackGuard: StackGuard
+    /// When true, each statement starts with a debugger marker (`CH_OP_NOP` with operand
+    /// `CH_NOP_STATEMENT`), so that a debugger can stop on a line and step by statement.
+    /// The markers make the interpreter slower. Use them only for code that you debug.
+    var emitDebugStatements = false
 
     private func resolvePrivateKey(_ name: String) throws -> Expr {
         for scope in privateScopes.reversed() {
@@ -89,11 +68,15 @@ public final class JSCompiler {
         self.stackGuard = stackGuard
     }
 
+    /// - Parameter debugStatements: Emit a debugger marker at the start of each statement. A
+    ///   debugger needs the markers for line breakpoints and statement steps. They make the
+    ///   interpreter slower, so the default is `false`.
     public static func compile(
         _ source: String,
         moduleName: String = "<main>",
         language: SourceLanguage = .javaScript,
-        jsx: JSXOptions = .classic
+        jsx: JSXOptions = .classic,
+        debugStatements: Bool = false
     ) throws -> BytecodeModule {
         try CompileStack.run { stack in
             let isTS = language.isTypeScript
@@ -116,6 +99,7 @@ public final class JSCompiler {
             }
             let stmts = try parser.parseProgram()
             let compiler = JSCompiler(stackGuard: stack)
+            compiler.emitDebugStatements = debugStatements
             return try compiler.compileProgram(stmts, moduleName: moduleName)
         }
     }
@@ -564,6 +548,25 @@ public final class JSCompiler {
             return pc
         }
 
+        /// The source positions of the statements, in ascending pc order (the code only grows).
+        var positions: [SourcePositionTable.Entry] = []
+        /// The position of a `Stmt.sourcePos` that waits for the statement after it.
+        var pendingStatementPosition: (line: UInt32, column: UInt32)?
+
+        /// Records that the code of the statement at `line:column` starts at the current pc.
+        func notePosition(line: UInt32, column: UInt32) {
+            let pc = UInt32(clamping: code.count)
+            if let last = positions.last {
+                if last.line == line && last.column == column { return }
+                if last.pc == pc {
+                    // The previous statement emitted no code.
+                    positions[positions.count - 1] = .init(pc: pc, line: line, column: column)
+                    return
+                }
+            }
+            positions.append(.init(pc: pc, line: line, column: column))
+        }
+
         func patchJump(at pc: Int, target: Int) {
             let rel = target - (pc + 1)
             if rel < Int(Int16.min) || rel > Int(Int16.max) { operandOverflow = "instructions in one jump" }
@@ -795,7 +798,7 @@ public final class JSCompiler {
                     if let ie = f.initExpr { scanExpr(ie, inNested: true) }
                 }
                 staticBlocks.forEach { b in b.forEach { scanStmt($0, inNested: true) } }
-            case .breakStmt, .continueStmt, .debuggerStmt:
+            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
                 break
             }
         }
@@ -945,15 +948,31 @@ public final class JSCompiler {
                 if let superClass, scanExpr(superClass) { return true }
                 if methods.contains(where: { $0.keyExpr.map(scanExpr) ?? false }) { return true }
                 return fields.contains(where: { $0.keyExpr.map(scanExpr) ?? false })
-            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt:
+            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
                 return false
             }
         }
         return stmts.contains(where: scanStmt)
     }
 
+    /// The name that stack traces and profiles show for a function. The step function of a
+    /// lowered async function or generator (AsyncLowering, GeneratorLowering) gets the name of
+    /// the user's function that it implements. Script code cannot read the name of a step
+    /// function.
+    private static func traceName(_ name: String, params: [String], parent: FuncBuilder?) -> String {
+        guard name == "$ch_a_step" || params.first == "$ch_g_cmd" else { return name }
+        var p = parent
+        while let cur = p {
+            if cur.isTopLevel { break }
+            if !cur.name.isEmpty && !cur.name.hasPrefix("$ch_") && cur.name != "<anonymous>" { return cur.name }
+            p = cur.parent
+        }
+        return name
+    }
+
     private static func hasUseStrictDirective(_ stmts: [Stmt]) -> Bool {
         for s in stmts {
+            if case .sourcePos = s { continue }
             if case .expr(.string(let str)) = s {
                 if str == "use strict" { return true }
                 continue
@@ -1011,7 +1030,7 @@ public final class JSCompiler {
                 if let fb { for x in fb { visit(x) } }
             case .withStmt(_, let b):
                 visit(b)
-            case .funcDecl, .classDecl, .expr, .returnStmt, .throwStmt, .breakStmt, .continueStmt, .debuggerStmt:
+            case .funcDecl, .classDecl, .expr, .returnStmt, .throwStmt, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
                 break
             }
         }
@@ -1112,7 +1131,7 @@ public final class JSCompiler {
                 if let superClass, scanExpr(superClass, inArrow: inArrow) { return true }
                 if methods.contains(where: { $0.keyExpr.map { scanExpr($0, inArrow: inArrow) } ?? false }) { return true }
                 return fields.contains(where: { $0.keyExpr.map { scanExpr($0, inArrow: inArrow) } ?? false })
-            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt:
+            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
                 return false
             }
         }
@@ -1219,7 +1238,7 @@ public final class JSCompiler {
                 if let superClass { scanExpr(superClass, inLoop: inLoop) }
                 for m in methods { if let k = m.keyExpr { scanExpr(k, inLoop: inLoop) } }
                 for f in fields { if let k = f.keyExpr { scanExpr(k, inLoop: inLoop) } }
-            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt:
+            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
                 break
             }
         }
@@ -1340,7 +1359,7 @@ public final class JSCompiler {
                     if staticBlocks.contains(where: { $0.contains(where: scanStmt) }) { return true }
                 }
                 return false
-            case .breakStmt, .continueStmt, .debuggerStmt:
+            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
                 return false
             }
         }
@@ -1993,7 +2012,7 @@ public final class JSCompiler {
             throw CompileError.codegenError("Function '\(name)' has too many \(what) for the bytecode operands")
         }
         functions[fnId] = FunctionBytecode(
-            name: name,
+            name: Self.traceName(name, params: params, parent: parent),
             numRegs: max(UInt16(fb.maxRegs), UInt16(params.count) + 1),
             numParams: UInt16(params.count),
             formalLength: actualFormalLen,
@@ -2009,6 +2028,7 @@ public final class JSCompiler {
             code: fb.code,
             consts: fb.consts,
             sourceText: sourceText,
+            positions: SourcePositionTable.encode(fb.positions),
             paramTypeHints: typeHints?.params ?? [],
             returnTypeHint: typeHints?.returnType ?? .any
         )
@@ -2317,6 +2337,20 @@ public final class JSCompiler {
 
     private func emitStmt(_ stmt: Stmt, fb: FuncBuilder, completionReg: UInt8? = nil) throws {
         try stackGuard.check()
+        if let position = fb.pendingStatementPosition {
+            switch stmt {
+            case .sourcePos, .funcDecl:
+                break
+            default:
+                fb.pendingStatementPosition = nil
+                fb.notePosition(line: position.line, column: position.column)
+                if emitDebugStatements {
+                    // One marker for each statement, at the pc that the position table records.
+                    // @ref LLP 0001#source-positions-and-debugger-markers -- breakpoints find the marker at the pc of the table entry
+                    fb.emit(Insn.abc(CH_OP_NOP, a: UInt8(CH_NOP_STATEMENT)))
+                }
+            }
+        }
         let savedReg = fb.nextReg
         switch stmt {
         case .expr(let e):
@@ -2396,7 +2430,15 @@ public final class JSCompiler {
             fb.nextReg = savedReg
 
         case .debuggerStmt:
-            break
+            // The interpreter reports this marker to the debugger hook. Without a debugger it
+            // does nothing (see CH_NOP_DEBUGGER_STMT).
+            fb.emit(Insn.abc(CH_OP_NOP, a: UInt8(CH_NOP_DEBUGGER_STMT)))
+
+        case .sourcePos(let line, let col):
+            // The position goes to the next statement that emits code here. A function
+            // declaration is hoisted and emits its code at the start of its scope, so it gets
+            // no position and no marker: a debugger does not stop on it.
+            fb.pendingStatementPosition = (line, col)
 
         case .ifStmt(let cond, let thenBranch, let elseBranch):
             let condReg = try fb.allocReg()

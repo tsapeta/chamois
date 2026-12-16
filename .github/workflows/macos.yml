@@ -1,6 +1,7 @@
 name: macOS
 
-# Builds and tests Chamois on macOS and smoke-tests the release CLI, C11 AOT, and standalone builder.
+# Builds and tests Chamois on macOS, smoke-tests the release CLI, C11 AOT, and standalone builder,
+# and runs the Test262 conformance gate and the React Native JSI conformance tests.
 
 on:
   push:
@@ -65,3 +66,31 @@ jobs:
           "$bin" build "$tmp/app.ts" -o "$tmp/app" --aot
           test "$("$tmp/app")" = "2870"
           rm -rf "$tmp"
+
+      # Fails when a Test262 test fails that is not in Tests/test262-expected-failures.txt.
+      # After a fix, remove the tests that pass now from that file (the runner prints them).
+      - name: Test262 conformance
+        run: |
+          ./scripts/fetch-test262.sh
+          swift run -c release chamois-test262 \
+            --suite built-ins --suite language --exclude built-ins/Temporal/ \
+            --expect-failures Tests/test262-expected-failures.txt --failures 20
+
+      # ChamoisJSI builds against ReactCommon/jsi of a pinned React Native commit. The tests run a
+      # second time with a minor GC on every allocation.
+      - name: JSI conformance tests
+        env:
+          CHAMOIS_ENABLE_JSI: 1
+          RN_JSI_COMMIT: ceb408768113dac35fa0143cc1cb318c3e87b16d
+        run: |
+          rn="$RUNNER_TEMP/react-native"
+          git init --quiet "$rn"
+          git -C "$rn" remote add origin https://github.com/react/react-native.git
+          git -C "$rn" sparse-checkout set packages/react-native/ReactCommon/jsi
+          git -C "$rn" fetch --quiet --depth 1 --filter=blob:none origin "$RN_JSI_COMMIT"
+          git -C "$rn" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+          export CHAMOIS_RN_JSI_PATH="$rn/packages/react-native/ReactCommon/jsi"
+          swift build -c release --product chamois-jsi-tests
+          bin="$(swift build -c release --show-bin-path)/chamois-jsi-tests"
+          "$bin"
+          CHAMOIS_JSI_GC_STRESS=1 "$bin"

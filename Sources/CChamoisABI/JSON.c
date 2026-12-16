@@ -86,6 +86,17 @@ typedef struct {
     uint8_t pad[2];
 } ChJsonShapeDesc;
 
+/* Descriptors of dictionary shapes (CH_SHAPE_IS_DICT). A dictionary id is not an index, so
+ * these are in a small direct-mapped table. A dictionary shape gets a new id for each change
+ * (LLP 0003#dictionary-shapes), so an entry is correct while its id is in the table.
+ * @ref LLP 0003#dictionary-shapes -- ids come back after a wrap: ch_json_drop_dict_descs */
+#define CH_JSON_DICT_DESC_CAP   256u
+typedef struct {
+    uint32_t shapeId;      /* 0 when the entry has no descriptor that can be used */
+    uint32_t useEpoch;     /* the JSON.stringify call (ChJsonCache.dictDescEpoch) that last used it */
+    ChJsonShapeDesc desc;
+} ChJsonDictDesc;
+
 #define CH_JSON_VALSTR_CAP      64u
 #define CH_JSON_VALSTR_MASK     (CH_JSON_VALSTR_CAP - 1u)
 #define CH_JSON_TPL_MAX_KEYS    12u
@@ -135,7 +146,19 @@ typedef struct {
     uint8_t padBuf[6];
     uint64_t *parseRoots;
     uint32_t parseRootsCap;
+    /* An outermost JSON.stringify call adds 1. A call does not remove an entry that it (or a
+     * call inside one of its toJSON functions) uses, because a writer keeps the pointer. */
+    uint32_t dictDescEpoch;
+    ChJsonDictDesc *dictDescs; /* CH_JSON_DICT_DESC_CAP entries, or NULL before the first use */
 } ChJsonCache;
+
+static void ch_json_free_desc_props(ChJsonShapeDesc *desc) {
+    if (desc->props) {
+        for (uint32_t p = 0; p < desc->propCount; p++) free(desc->props[p].quotedKey);
+        free(desc->props);
+    }
+    memset(desc, 0, sizeof(*desc));
+}
 
 static ChJsonCache *ch_json_get_cache(ChVmState *vm) {
     if (__builtin_expect(vm->jsonCache != NULL, 1)) {
@@ -165,10 +188,25 @@ void ch_json_cache_destroy(ChVmState *vm) {
         }
         free(c->shapes);
     }
+    if (c->dictDescs) {
+        for (uint32_t d = 0; d < CH_JSON_DICT_DESC_CAP; d++) {
+            ch_json_free_desc_props(&c->dictDescs[d].desc);
+        }
+        free(c->dictDescs);
+    }
     free(c->strBuf);
     free(c->parseRoots);
     free(c);
     vm->jsonCache = NULL;
+}
+
+void ch_json_drop_dict_descs(ChVmState *vm) {
+    if (!vm || !vm->jsonCache) return;
+    ChJsonCache *c = (ChJsonCache *)vm->jsonCache;
+    if (!c->dictDescs) return;
+    /* The memory stays until the entry gets a new descriptor: a JSON.stringify call that is
+     * in progress can have a pointer to it. */
+    for (uint32_t d = 0; d < CH_JSON_DICT_DESC_CAP; d++) c->dictDescs[d].shapeId = 0;
 }
 
 static inline int ch_json_eq_small(const uint8_t *a, const uint8_t *b, uint32_t len) {
@@ -889,7 +927,7 @@ static inline int jp_lookup_transition(
     const uint8_t *keyBytes,
     uint32_t keyLen,
     uint32_t *outNextShape,
-    uint16_t *outSlot
+    uint32_t *outSlot
 ) {
     uint32_t h = ch_json_fnv1a(keyBytes, keyLen);
     uint32_t idx = (h ^ (parentShapeId * 2654435761u)) & CH_JSON_TRANS_MASK;
@@ -909,10 +947,17 @@ static inline int jp_lookup_transition(
     }
 
     uint32_t nextShape = 0;
-    uint16_t slot = 0;
+    uint32_t slot = 0;
     if (p->host->shapeTransition(p->vm, parentShapeId, keyBytes, keyLen, &nextShape, &slot) != 0) {
         jp_set_err(p, CH_JSON_ERR_OOM, "Shape transition failed");
         return 0;
+    }
+    if (__builtin_expect(CH_SHAPE_IS_DICT(parentShapeId) || CH_SHAPE_IS_DICT(nextShape), 0)) {
+        /* A dictionary shape belongs to the one object that is parsed now: the transition must
+         * not go to the cache, which gives the next shape to other objects (CH_SHAPE_IS_DICT). */
+        *outNextShape = nextShape;
+        *outSlot = slot;
+        return 1;
     }
 
     /* Populate / replace direct-mapped cache entry */
@@ -923,7 +968,7 @@ static inline int jp_lookup_transition(
     e->parentShapeId = parentShapeId;
     e->keyHash = h;
     e->nextShapeId = nextShape;
-    e->slot = slot;
+    e->slot = (uint16_t)slot; /* a slot of a shared shape is below 65,535 */
     e->keyLen = (uint16_t)(keyLen > 0xFFFFu ? 0xFFFFu : keyLen);
     if (keyLen <= CH_JSON_INLINE_KEY_MAX) {
         if (keyLen > 0) memcpy(e->key.inlineBytes, keyBytes, keyLen);
@@ -1409,7 +1454,7 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
 
             /* Predicted next-key fast path (depth-separated so nested objects don't thrash shape 0) */
             ChJsonKeyPred *pred = &p->cache->nextPred[(shapeId ^ (p->depth * 67u)) & CH_JSON_PRED_MASK];
-            uint16_t slot = 0;
+            uint32_t slot = 0;
             int predHit = 0;
             if (__builtin_expect(
                     pred->valid &&
@@ -1468,13 +1513,16 @@ static int jp_parse_object(JsonParser *p, uint64_t *outVal) {
                 }
                 p->pos++; /* skip ':' */
 
-                /* Train next-key predictor when key is raw and immediately followed by ':' */
-                if (isRaw && afterQuotePos + 1u == p->pos) {
+                /* Train next-key predictor when key is raw and immediately followed by ':'.
+                 * Never for a dictionary shape (see CH_SHAPE_IS_DICT). */
+                if (__builtin_expect(CH_SHAPE_IS_DICT(parentShape) || CH_SHAPE_IS_DICT(nextShape), 0)) {
+                    trainOk = 0;
+                } else if (isRaw && afterQuotePos + 1u == p->pos) {
                     uint32_t rawTotal = p->pos - keyQuotePos;
                     if (rawTotal <= CH_JSON_PRED_KEY_MAX) {
                         pred->parentShapeId = parentShape;
                         pred->nextShapeId = nextShape;
-                        pred->slot = slot;
+                        pred->slot = (uint16_t)slot;
                         pred->rawLen = (uint16_t)rawTotal;
                         memcpy(pred->rawBytes, p->src + keyQuotePos, rawTotal);
                         if (rawTotal <= 16u) {
@@ -2389,7 +2437,7 @@ static int js_write_quoted_bytes(JsonStringifier *s, const uint8_t *bytes, uint3
 }
 
 /* Build pre-quoted JSON key "\"<escaped>\":" once per shape property */
-static void ch_json_add_shape_prop(void *ctx, const uint8_t *keyBytes, uint32_t keyLen, uint16_t slot, uint8_t isToJson) {
+static void ch_json_add_shape_prop(void *ctx, const uint8_t *keyBytes, uint32_t keyLen, uint32_t slot, uint8_t isToJson) {
     ChJsonShapeDesc *desc = (ChJsonShapeDesc *)ctx;
     if (desc->propCount >= desc->propCap) {
         uint32_t newCap = desc->propCap == 0 ? 8u : desc->propCap * 2u;
@@ -2436,7 +2484,7 @@ static void ch_json_add_shape_prop(void *ctx, const uint8_t *keyBytes, uint32_t 
     ChJsonPropDesc *pd = &desc->props[desc->propCount++];
     pd->quotedKey = qbuf;
     pd->quotedLen = qi;
-    pd->slot = slot;
+    pd->slot = (uint16_t)slot; /* the host gives no descriptor to a shape with a slot above 65,535 */
     pd->isToJson = isToJson;
     pd->isAscii = isAscii;
     if (!isAscii) desc->allAsciiKeys = 0;
@@ -2448,6 +2496,40 @@ static void ch_json_add_shape_prop(void *ctx, const uint8_t *keyBytes, uint32_t 
 
 static __attribute__((noinline)) ChJsonShapeDesc *js_get_shape_desc_slow(JsonStringifier *s, uint32_t shapeId) {
     ChJsonCache *c = s->cache;
+    if (__builtin_expect(CH_SHAPE_IS_DICT(shapeId), 0)) {
+        if (!c->dictDescs) {
+            c->dictDescs = (ChJsonDictDesc *)calloc(CH_JSON_DICT_DESC_CAP, sizeof(ChJsonDictDesc));
+            if (!c->dictDescs) {
+                js_set_err(s, CH_JSON_ERR_OOM, "Out of memory");
+                return NULL;
+            }
+        }
+        ChJsonDictDesc *e = &c->dictDescs[(shapeId * 2654435761u) >> 24];
+        if (e->shapeId == shapeId && e->desc.populated) {
+            e->useEpoch = c->dictDescEpoch;
+            return &e->desc;
+        }
+        if (e->desc.populated && e->useEpoch == c->dictDescEpoch) {
+            /* This call uses the entry for a different dictionary shape, and a writer can have
+             * a pointer to it. The host serializes the value. */
+            js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
+            return NULL;
+        }
+        ch_json_free_desc_props(&e->desc);
+        e->shapeId = 0;
+        e->useEpoch = c->dictDescEpoch;
+        e->desc.toJsonSlot = -1;
+        e->desc.allAsciiKeys = 1;
+        e->desc.minKeyBytes = 2u;
+        if (s->host->shapeDescribe(s->vm, shapeId, &e->desc, ch_json_add_shape_prop) != 0) {
+            ch_json_free_desc_props(&e->desc);
+            js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
+            return NULL;
+        }
+        e->desc.populated = 1;
+        e->shapeId = shapeId;
+        return &e->desc;
+    }
     if (shapeId >= c->shapesCap) {
         uint32_t newCap = c->shapesCap == 0 ? 64u : c->shapesCap * 2u;
         while (newCap <= shapeId) newCap *= 2u;
@@ -2598,6 +2680,20 @@ static int js_resolve_tojson_idx(
         kl = (uint32_t)n;
     }
 
+    /* The toJSON function is script code. It can change an object that a writer is in the middle
+     * of. A shared shape keeps its slots, but a dictionary shape uses the slot of a deleted
+     * property again, and then the descriptor of the writer is wrong. So the host serializes a
+     * value that has a dictionary object above a toJSON call.
+     * @ref LLP 0003#dictionary-shapes -- slots of a dictionary shape are used again */
+    for (uint32_t i = 0; i < s->stackCount; i++) {
+        ChCellHeader ah;
+        memcpy(&ah, s->vm->cageBase + (uint32_t)s->stack[i], sizeof(ah));
+        if (ah.kind == CH_CELL_OBJECT && CH_SHAPE_IS_DICT(ah.extra)) {
+            js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
+            return 0;
+        }
+    }
+
     uint64_t replaced = CH_ETAG_UNDEFINED;
     s->toJsonCalls++;
     s->vm->cTempRoots = s->stack;
@@ -2715,8 +2811,20 @@ static int js_write_array(JsonStringifier *s, uint64_t arrVal) {
         js_pop_stack(s);
         return js_puts(s, "[]", 2u);
     }
+    if (__builtin_expect(arr.storage != 0, 1)) {
+        /* `length` can be larger than the dense storage (`arr.length = n`, a store after a gap).
+         * The loops below read `len` elements from the storage, so the generic serializer writes
+         * such an array. `len` has the same offset in both storage kinds. */
+        uint32_t stLen;
+        memcpy(&stLen, cage + arr.storage + offsetof(ChSmallValueArrayCell, len), 4);
+        if (__builtin_expect(stLen < len, 0)) {
+            js_set_err(s, CH_JSON_ERR_FALLBACK, "fallback");
+            js_pop_stack(s);
+            return 0;
+        }
+    }
     if (__builtin_expect(arr.storage == 0, 0)) {
-        if (len > 65536u) {
+        if (len > CH_ARRAY_DENSE_LIMIT) {
             js_set_err(s, CH_JSON_ERR_OOM, "Out of memory");
             js_pop_stack(s);
             return 0;
@@ -3348,6 +3456,7 @@ int32_t ch_json_stringify(
     if (!cache->strBufInUse) {
         cache->strBufInUse = 1;
         borrowedStrBuf = 1;
+        cache->dictDescEpoch++; /* an outermost call: see ChJsonCache.dictDescEpoch */
         if (cache->strBuf && cache->strBufCap > sizeof(s.inlineBuf)) {
             s.buf = cache->strBuf;
             s.cap = cache->strBufCap;

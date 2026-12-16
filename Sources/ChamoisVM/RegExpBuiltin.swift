@@ -95,6 +95,15 @@ extension JSVM {
         let rAscii = isAsciiString(tempRoot(at: rIdx))
         let isAscii = lAscii && rAscii
 
+        // A long result whose left operand is the longer one is probably a step of `s += x`.
+        // @ref LLP 0002#string-append-buffers -- an inline result copies the two operands in each step
+        if lLen >= rLen && totalLen >= appendBufferMinBytes && totalLen <= Self.appendBufferMaxBytes,
+           let view = try concatInAppendBuffer(
+               lIdx: mark, rIdx: rIdx, lLen: lLen, rLen: rLen, totalLen: totalLen,
+               mergedCP: mergeSurrogates ? mergedCP : nil, isAscii: isAscii) {
+            return view
+        }
+
         let cellBytes = MemoryLayout<ChStringInlineCell>.stride + totalLen
         syncFromC()
         let outPtr = try heap.alloc(bytes: cellBytes, roots: self)
@@ -138,6 +147,97 @@ extension JSVM {
             memcpy(dstBody.advanced(by: lLen), rBase, rLen)
         }
         return .string(outPtr)
+    }
+
+    /// The longest string that an append buffer holds (the capacity is a `UInt32` of two times this).
+    static let appendBufferMaxBytes = 0x3FFF_FFF0
+
+    /// The bytes of `val` when `val` is a view of an append buffer.
+    private func appendBufferBytes(_ val: JSValue) -> UnsafeMutablePointer<UInt8>? {
+        guard val.isString, let ptr = val.asPtr, !ptr.isNull else { return nil }
+        let ext = heap.rawPtr(ptr).load(as: ChStringExternalCell.self)
+        guard UInt32(ext.header.kind) == CH_CELL_STRING_EXT,
+              (ext.header.flags & UInt8(CH_FLAG_HOST_ARENA)) != 0,
+              ext.arenaId == UInt32(CH_STRING_ARENA_APPEND),
+              let bytes = ext.ptr else { return nil }
+        return UnsafeMutablePointer(mutating: bytes)
+    }
+
+    /// The append buffer of `val` when `val` is its tail view with room for `extra` more bytes.
+    private func appendBufferTail(_ val: JSValue, byteLen: Int, extra: Int) -> UnsafeMutablePointer<UInt8>? {
+        guard let buf = appendBufferBytes(val) else { return nil }
+        let bh = UnsafeRawPointer(buf).load(fromByteOffset: -MemoryLayout<ChAppendBufHeader>.stride, as: ChAppendBufHeader.self)
+        guard Int(bh.used) == byteLen, Int(bh.cap &- bh.used) >= extra else { return nil }
+        return buf
+    }
+
+    /// `lhs + rhs` (both strings, rooted at `lIdx` and `rIdx`) as a view of an append buffer in
+    /// the host arena. When `lhs` is the tail view of a buffer with room, only the bytes of
+    /// `rhs` are copied. If not, a new buffer with spare capacity gets the two strings.
+    /// Returns nil when the nursery cannot hold the view; the caller then makes an inline cell.
+    // @ref LLP 0002#string-append-buffers -- views are nursery cells; a GC copies each live view inline
+    private func concatInAppendBuffer(
+        lIdx: Int, rIdx: Int, lLen: Int, rLen: Int, totalLen: Int, mergedCP: UInt32?, isAscii: Bool
+    ) throws -> JSValue? {
+        let cellBytes = MemoryLayout<ChStringExternalCell>.stride
+        guard !heap.isPoisoned, heap.nurseryCapacityBytes >= cellBytes * 4 else { return nil }
+        syncFromC()
+        // Arena bytes do not fill the nursery, so a new buffer starts a minor GC when the arena
+        // holds more bytes than the nursery can. The GC copies the live views and clears the arena.
+        let canAppend = mergedCP == nil && appendBufferTail(tempRoot(at: lIdx), byteLen: lLen, extra: rLen) != nil
+        if !canAppend && heap.hostArena.allocatedBytes >= heap.nurseryCapacityBytes {
+            try heap.collectMinor(roots: self)
+        }
+        // The cell comes first: this allocation can run a GC, and a GC clears the arena.
+        let cellPtr = try heap.alloc(bytes: cellBytes, roots: self)
+        syncToC()
+        guard heap.isInNursery(cellPtr.raw) else { return nil }
+
+        // No allocation from here. Read the operands again: a GC can have moved them inline.
+        let buf: UnsafeMutablePointer<UInt8>
+        if mergedCP == nil, let tail = appendBufferTail(tempRoot(at: lIdx), byteLen: lLen, extra: rLen) {
+            guard let rBuf = readStringBytesLocked(tempRoot(at: rIdx)), let rBase = rBuf.baseAddress, rBuf.count == rLen else {
+                return nil
+            }
+            // `rhs` can be a view of the same buffer. Its bytes are below `lLen`, so there is no overlap.
+            memcpy(tail.advanced(by: lLen), rBase, rLen)
+            buf = tail
+        } else {
+            guard let lBuf = readStringBytesLocked(tempRoot(at: lIdx)), let lBase = lBuf.baseAddress, lBuf.count == lLen,
+                  let rBuf = readStringBytesLocked(tempRoot(at: rIdx)), let rBase = rBuf.baseAddress, rBuf.count == rLen else {
+                return nil
+            }
+            // A view on the left is a chain that got too long for its buffer: two times the
+            // capacity keeps the copies of a long chain linear. A first step can be the only
+            // step (`prefix + x`), so it gets less spare room.
+            let spare = appendBufferBytes(tempRoot(at: lIdx)) != nil ? totalLen : totalLen / 4
+            buf = heap.hostArena.allocAppendBuffer(capacity: UInt32(totalLen + spare))
+            if let cp = mergedCP {
+                let lPrefix = lLen - 3
+                memcpy(buf, lBase, lPrefix)
+                buf[lPrefix] = UInt8(0xF0 | (cp >> 18))
+                buf[lPrefix + 1] = UInt8(0x80 | ((cp >> 12) & 0x3F))
+                buf[lPrefix + 2] = UInt8(0x80 | ((cp >> 6) & 0x3F))
+                buf[lPrefix + 3] = UInt8(0x80 | (cp & 0x3F))
+                memcpy(buf.advanced(by: lPrefix + 4), rBase.advanced(by: 3), rLen - 3)
+            } else {
+                memcpy(buf, lBase, lLen)
+                memcpy(buf.advanced(by: lLen), rBase, rLen)
+            }
+        }
+        UnsafeMutableRawPointer(buf).storeBytes(
+            of: UInt32(totalLen), toByteOffset: -MemoryLayout<ChAppendBufHeader>.stride, as: UInt32.self)
+        let cell = heap.rawPtr(cellPtr).assumingMemoryBound(to: ChStringExternalCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_STRING_EXT),
+            flags: UInt8(CH_FLAG_HOST_ARENA) | (isAscii ? UInt8(CH_FLAG_ASCII) : 0),
+            aux: 0,
+            extra: UInt32(totalLen)
+        )
+        cell.pointee.hash = 0
+        cell.pointee.arenaId = UInt32(CH_STRING_ARENA_APPEND)
+        cell.pointee.ptr = UnsafePointer(buf)
+        return .string(cellPtr)
     }
 
     func allocStringFromNSString(_ ns: NSString, range: NSRange) throws -> JSValue {

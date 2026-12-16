@@ -615,6 +615,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
  public:
   explicit ChamoisJSIRuntime(const ChJsiRuntimeConfig& config)
       : gcStress_(config.gcStress != 0),
+        debugStatements_(config.debugStatements != 0),
         threadSafetyMode_(config.threadSafetyMode) {
     chamois_jsi_get_bridge_ops(&ops_);
     swiftVm_ = ops_.vmCreate(&config);
@@ -694,6 +695,10 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   void* chamoisSwiftVm() noexcept override {
     return swiftVm_;
+  }
+
+  uint64_t chamoisValueBits(const fjsi::Value& value) noexcept override {
+    return rawFromValue(value);
   }
 
   fjsi::ICast* castInterface(const fjsi::UUID& interfaceUUID) override {
@@ -809,7 +814,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   bool isInspectable() override {
-    return false;
+    // Line breakpoints and statement steps need code with debugger markers.
+    return debugStatements_;
   }
 
   fjsi::Instrumentation& instrumentation() override {
@@ -1367,7 +1373,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         const uint8_t* cage = vmState_->cageBase;
         ChObjectCell oc;
         std::memcpy(&oc, cage + afterOff, sizeof(oc));
-        if (oc.header.kind == CH_CELL_OBJECT) {
+        // The caches of this class do not hold dictionary shape ids (CH_SHAPE_IS_DICT): the
+        // shape table uses those ids again after the VM empties its own caches.
+        if (oc.header.kind == CH_CELL_OBJECT && !CH_SHAPE_IS_DICT(oc.header.extra)) {
           uint8_t writable = 0;
           int32_t slot = ops_.lookupShapeSlot(
               swiftVm_, oc.header.extra, atom, &writable);
@@ -1490,7 +1498,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         const uint8_t* cage = vmState_->cageBase;
         ChObjectCell oc;
         std::memcpy(&oc, cage + afterOff, sizeof(oc));
-        if (oc.header.kind == CH_CELL_OBJECT) {
+        // The caches of this class do not hold dictionary shape ids (CH_SHAPE_IS_DICT): the
+        // shape table uses those ids again after the VM empties its own caches.
+        if (oc.header.kind == CH_CELL_OBJECT && !CH_SHAPE_IS_DICT(oc.header.extra)) {
           uint8_t writable = 0;
           int32_t slot = ops_.lookupShapeSlot(
               swiftVm_, oc.header.extra, atom, &writable);
@@ -1634,7 +1644,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         const uint8_t* cage = vmState_->cageBase;
         ChObjectCell afterOc;
         std::memcpy(&afterOc, cage + afterOff, sizeof(afterOc));
-        if (afterOc.header.kind == CH_CELL_OBJECT) {
+        if (afterOc.header.kind == CH_CELL_OBJECT && !CH_SHAPE_IS_DICT(afterOc.header.extra)) {
           uint8_t writable = 0;
           int32_t slot = ops_.lookupShapeSlot(
               swiftVm_, afterOc.header.extra, atom, &writable);
@@ -1818,12 +1828,13 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint8_t* cage = vmState_->cageBase;
       ChObjectCell oc;
       std::memcpy(&oc, cage + off, sizeof(oc));
-      if (oc.header.kind == CH_CELL_OBJECT &&
+      if (oc.header.kind == CH_CELL_OBJECT && !CH_SHAPE_IS_DICT(oc.header.extra) &&
           (oc.proto == 0 || oc.proto == vmState_->objectProto)) {
         bool protoEmpty = true;
         if (oc.proto != 0) {
           uint32_t opShape = readCellShape(cage, vmState_->objectProto);
-          protoEmpty = getShapeKeys(opShape).empty();
+          // shapeKeysCache_ does not hold dictionary shape ids.
+          protoEmpty = !CH_SHAPE_IS_DICT(opShape) && getShapeKeys(opShape).empty();
         }
         if (protoEmpty) {
           const std::vector<uint32_t>& keys = getShapeKeys(oc.header.extra);
@@ -2118,7 +2129,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
           ac.storage != 0) {
         uint32_t curLen = ac.header.extra;
         uint64_t newLen64 = static_cast<uint64_t>(curLen) + count;
-        if (newLen64 <= 65536u) {
+        if (newLen64 <= CH_ARRAY_DENSE_LIMIT) {
           uint32_t newLen = static_cast<uint32_t>(newLen64);
           uint32_t stOff = ac.storage;
 
@@ -3424,6 +3435,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   void* swiftVm_ = nullptr;
   ChVmState* vmState_ = nullptr;
   bool gcStress_ = false;
+  bool debugStatements_ = false;
   uint8_t threadSafetyMode_ = 0;
   uint32_t jsErrorDepth_ = 0;
   ChJsiHandlePool* pool_ = nullptr;
@@ -3448,6 +3460,162 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 std::unique_ptr<facebook::jsi::Runtime> makeChamoisJSIRuntime(
     const ChJsiRuntimeConfig& config) {
   return std::make_unique<ChamoisJSIRuntime>(config);
+}
+
+// MARK: Debugger clients
+
+namespace {
+
+IChamoisRuntime* asChamoisRuntime(facebook::jsi::Runtime& runtime) {
+  return static_cast<IChamoisRuntime*>(runtime.castInterface(IChamoisRuntime::uuid));
+}
+
+/// The send function of one client. The Swift session keeps a reference until its client object
+/// goes away, so a message that is in flight when the client disconnects stays valid.
+struct InspectorSendState {
+  std::mutex mutex;
+  InspectorClient::SendFn send;
+  bool closed = false;
+};
+
+void inspectorSendTrampoline(void* ctx, const uint8_t* json, size_t len) {
+  auto& state = *static_cast<std::shared_ptr<InspectorSendState>*>(ctx);
+  InspectorClient::SendFn send;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->closed) {
+      return;
+    }
+    send = state->send;
+  }
+  // No lock is held here: the function can do work that waits for the thread of `disconnect`.
+  if (send) {
+    send(std::string_view(reinterpret_cast<const char*>(json), len));
+  }
+}
+
+void inspectorReleaseSendState(void* ctx) {
+  delete static_cast<std::shared_ptr<InspectorSendState>*>(ctx);
+}
+
+// One per process: the Swift client object does not give `ctx` back, so `disconnect` finds the
+// send state of a client here.
+std::mutex gInspectorClientsMutex;
+std::unordered_map<void*, std::shared_ptr<InspectorSendState>> gInspectorClients;
+
+} // namespace
+
+std::unique_ptr<InspectorClient> InspectorClient::connect(
+    facebook::jsi::Runtime& runtime, const Options& options, SendFn send) {
+  IChamoisRuntime* chamois = asChamoisRuntime(runtime);
+  if (chamois == nullptr || chamois->chamoisSwiftVm() == nullptr) {
+    return nullptr;
+  }
+  auto state = std::make_shared<InspectorSendState>();
+  state->send = std::move(send);
+
+  ChJsiInspectorClientConfig config{};
+  config.executionContextId = options.executionContextId;
+  config.executionContextName =
+      options.executionContextName.empty() ? nullptr : options.executionContextName.c_str();
+  config.executionContextOrigin =
+      options.executionContextOrigin.empty() ? nullptr : options.executionContextOrigin.c_str();
+  config.enableRuntimeDomain = options.enableRuntimeDomain ? 1 : 0;
+  config.enableDebuggerDomain = options.enableDebuggerDomain ? 1 : 0;
+  config.importedState = reinterpret_cast<const uint8_t*>(options.importedState.data());
+  config.importedStateLen = options.importedState.size();
+
+  auto* ctx = new std::shared_ptr<InspectorSendState>(state);
+  void* client = chamois_jsi_inspector_connect(
+      chamois->chamoisSwiftVm(), &config, ctx, &inspectorSendTrampoline, &inspectorReleaseSendState);
+  if (client == nullptr) {
+    delete ctx;
+    return nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> lock(gInspectorClientsMutex);
+    gInspectorClients[client] = std::move(state);
+  }
+  return std::unique_ptr<InspectorClient>(new InspectorClient(client));
+}
+
+bool InspectorClient::handles(std::string_view method) noexcept {
+  for (std::string_view domain : {"Runtime.", "Debugger.", "Profiler.", "HeapProfiler."}) {
+    if (method.substr(0, domain.size()) == domain) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool InspectorClient::dispatch(std::string_view requestJson) {
+  if (client_ == nullptr) {
+    return false;
+  }
+  return chamois_jsi_inspector_dispatch(
+             client_, reinterpret_cast<const uint8_t*>(requestJson.data()), requestJson.size()) != 0;
+}
+
+std::string InspectorClient::exportState() {
+  std::string out;
+  if (client_ != nullptr) {
+    chamois_jsi_inspector_export_state(
+        client_, &out, [](void* ctx, const uint8_t* bytes, size_t len) {
+          static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(bytes), len);
+        });
+  }
+  return out;
+}
+
+void InspectorClient::disconnect() noexcept {
+  if (client_ == nullptr) {
+    return;
+  }
+  std::shared_ptr<InspectorSendState> state;
+  {
+    std::lock_guard<std::mutex> lock(gInspectorClientsMutex);
+    auto it = gInspectorClients.find(client_);
+    if (it != gInspectorClients.end()) {
+      state = std::move(it->second);
+      gInspectorClients.erase(it);
+    }
+  }
+  if (state) {
+    // No call of `send` starts after this point.
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->closed = true;
+    state->send = nullptr;
+  }
+  chamois_jsi_inspector_disconnect(client_);
+  client_ = nullptr;
+}
+
+InspectorClient::~InspectorClient() {
+  disconnect();
+}
+
+void drainInspector(facebook::jsi::Runtime& runtime) {
+  if (IChamoisRuntime* chamois = asChamoisRuntime(runtime)) {
+    chamois_jsi_inspector_drain(chamois->chamoisSwiftVm());
+  }
+}
+
+void addInspectorConsoleMessage(
+    facebook::jsi::Runtime& runtime,
+    const char* type,
+    const facebook::jsi::Value* args,
+    size_t count,
+    double timestampMs) {
+  IChamoisRuntime* chamois = asChamoisRuntime(runtime);
+  if (chamois == nullptr) {
+    return;
+  }
+  std::vector<uint64_t> bits;
+  bits.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    bits.push_back(chamois->chamoisValueBits(args[i]));
+  }
+  chamois_jsi_inspector_console(chamois->chamoisSwiftVm(), type, bits.data(), bits.size(), timestampMs);
 }
 
 } // namespace chamois::jsi

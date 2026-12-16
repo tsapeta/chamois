@@ -12,6 +12,13 @@ import Musl
 import ucrt
 #endif
 
+/// `--debug-statements`: compile each test with debugger markers at each statement. The results
+/// must be the same as without them. `--debug-hook`: also turn on the debugger with a hook that
+/// continues at each event, so that each marker calls into Swift.
+let debugStatementsMode = CommandLine.arguments.contains("--debug-statements")
+    || CommandLine.arguments.contains("--debug-hook")
+let debugHookMode = CommandLine.arguments.contains("--debug-hook")
+
 struct Test262Metadata {
     var includes: [String] = []
     var flags: Set<String> = []
@@ -98,280 +105,6 @@ enum TestOutcome: Sendable {
 final class AsyncTestState: @unchecked Sendable {
     var done: Bool = false
     var error: String? = nil
-}
-
-func installTest262EvalAndFunction(on vm: JSVM) throws {
-    func readEvalSource(_ vm: JSVM, _ val: JSValue) -> String {
-        let units = vm.readStringUTF16(val)
-        var hasLoneSurrogate = false
-        var i = 0
-        while i < units.count {
-            let u = units[i]
-            if u >= 0xD800 && u <= 0xDBFF {
-                if i + 1 < units.count && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF {
-                    i += 2
-                    continue
-                }
-                hasLoneSurrogate = true
-                break
-            } else if u >= 0xDC00 && u <= 0xDFFF {
-                hasLoneSurrogate = true
-                break
-            }
-            i += 1
-        }
-        if !hasLoneSurrogate {
-            return vm.readString(val) ?? ""
-        }
-        var out = ""
-        out.reserveCapacity(units.count + 8)
-        i = 0
-        while i < units.count {
-            let u = units[i]
-            if u >= 0xD800 && u <= 0xDBFF && i + 1 < units.count && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF {
-                let cp = 0x10000 + ((UInt32(u) - 0xD800) << 10) + (UInt32(units[i + 1]) - 0xDC00)
-                if let sc = Unicode.Scalar(cp) { out.unicodeScalars.append(sc) }
-                i += 2
-            } else if u >= 0xD800 && u <= 0xDFFF {
-                out.append("\u{E004}")
-                out.append(String(format: "%04X", u))
-                i += 1
-            } else if let sc = Unicode.Scalar(u) {
-                out.unicodeScalars.append(sc)
-                i += 1
-            } else {
-                i += 1
-            }
-        }
-        return out
-    }
-
-    // Runner-only dynamic `eval(src)` (keeps core ChamoisVM zero-JIT)
-    let evalFn = try vm.registerNativeFunction({ vm, _, args in
-        guard !args.isEmpty else { return .undefined }
-        let arg = args[0]
-        guard arg.isString else { return arg }
-        let src = readEvalSource(vm, arg)
-        let callerModule = vm.activeScriptOrModuleName() ?? "<eval>"
-        let mod: BytecodeModule
-        do {
-            mod = try JSCompiler.compileEval(
-                src,
-                moduleName: callerModule,
-                context: EvalCompileContext(isDirect: false, isStrictCaller: false, isGlobalVarEnv: true)
-            )
-        } catch {
-            throw VMError.jsException("SyntaxError: \(error)")
-        }
-        let loaded = try vm.loadModule(mod, sourceURL: callerModule)
-        return try vm.runEval(loaded, thisVal: .object(vm.globalObject), envObj: .undefined)
-    }, name: "eval", length: 1)
-    let evalFnPin = vm.pinRoot(evalFn)
-    try vm.defineBuiltin(.object(vm.globalObject), name: "eval", value: evalFn, attrs: .builtinMethod)
-
-    let evalFlagsAtom = vm.internAtom("__flags")
-    let evalForbidAtom = vm.internAtom("__forbid")
-    let evalPrivAtom = vm.internAtom("__priv")
-    let evalThisAtom = vm.internAtom("__this")
-    let evalEvarsAtom = vm.internAtom("__evars")
-    let evalParentAtom = vm.internAtom("__parent")
-    let evalLenAtom = vm.internAtom("length")
-
-    func executeDirectEval(
-        vm: JSVM,
-        callee: JSValue,
-        nonEvalThis: JSValue,
-        envObj: JSValue,
-        callArgs: [JSValue]
-    ) throws -> JSValue {
-        if callee == vm.getRoot(evalFnPin) {
-            guard !callArgs.isEmpty else { return .undefined }
-            let arg = callArgs[0]
-            guard arg.isString else { return arg }
-            let envPin = vm.pinRoot(envObj)
-            defer { vm.unpinRoot(envPin) }
-            let src = readEvalSource(vm, arg)
-            let env = vm.getRoot(envPin)
-            let flags = env.isObject ? Int(vm.getProperty(env, atomId: evalFlagsAtom).asNumber ?? 0) : 0
-            var forbidSet: Set<String> = []
-            let baseEvars = env.isObject ? vm.getProperty(env, atomId: evalEvarsAtom) : .undefined
-            var curEnv = env
-            while curEnv.isObject {
-                if let fStr = vm.readString(vm.getProperty(curEnv, atomId: evalForbidAtom)), !fStr.isEmpty {
-                    for part in fStr.split(separator: ",") {
-                        forbidSet.insert(String(part))
-                    }
-                }
-                let pEnv = vm.getProperty(curEnv, atomId: evalParentAtom)
-                if pEnv.isObject && baseEvars.isObject && vm.getProperty(pEnv, atomId: evalEvarsAtom) == baseEvars {
-                    curEnv = pEnv
-                } else {
-                    break
-                }
-            }
-            var privSet: Set<String> = []
-            if env.isObject {
-                let privObj = vm.getProperty(env, atomId: evalPrivAtom)
-                if privObj.isObject {
-                    privSet = Set(try vm.ownEnumerableKeys(privObj))
-                }
-            }
-            let ctx = EvalCompileContext(
-                isDirect: true,
-                isStrictCaller: (flags & 1) != 0,
-                isGlobalVarEnv: (flags & 2) != 0,
-                allowSuperProp: (flags & 4) != 0,
-                allowSuperCall: (flags & 8) != 0,
-                allowNewTarget: (flags & 16) != 0,
-                inClassField: (flags & 32) != 0,
-                isDerivedCtor: (flags & 64) != 0,
-                forbiddenVarNames: forbidSet,
-                privateNames: privSet
-            )
-            let callerModule = vm.activeScriptOrModuleName() ?? "<eval>"
-            let mod: BytecodeModule
-            do {
-                mod = try JSCompiler.compileEval(src, moduleName: callerModule, context: ctx)
-            } catch {
-                throw VMError.jsException("SyntaxError: \(error)")
-            }
-            let loaded = try vm.loadModule(mod, sourceURL: callerModule)
-            let liveEnv = vm.getRoot(envPin)
-            let callerThis = liveEnv.isObject ? vm.getProperty(liveEnv, atomId: evalThisAtom) : .object(vm.globalObject)
-            return try vm.runEval(loaded, thisVal: callerThis, envObj: liveEnv)
-        }
-        return try vm.call(callee, thisVal: nonEvalThis, args: callArgs)
-    }
-
-    // Full ES 19.2.1.1 direct eval dispatcher
-    let directEvalFn = try vm.registerNativeFunction({ vm, _, args in
-        guard !args.isEmpty else { return .undefined }
-        let callee = args[0]
-        let nonEvalThis = args.count > 1 ? args[1] : .undefined
-        let envObj = args.count > 2 ? args[2] : .undefined
-        let callArgs = args.count > 3 ? Array(args[3...]) : []
-        return try executeDirectEval(vm: vm, callee: callee, nonEvalThis: nonEvalThis, envObj: envObj, callArgs: callArgs)
-    }, name: "__ch_direct_eval", length: 3)
-    try vm.defineBuiltin(.object(vm.globalObject), name: "__ch_direct_eval", value: directEvalFn, attrs: .builtinMethod)
-
-    let directEvalSpreadFn = try vm.registerNativeFunction({ vm, _, args in
-        guard args.count >= 4 else { return .undefined }
-        let calleePin = vm.pinRoot(args[0])
-        let thisPin = vm.pinRoot(args[1])
-        let envPin = vm.pinRoot(args[2])
-        let arrPin = vm.pinRoot(args[3])
-        defer {
-            vm.unpinRoot(arrPin)
-            vm.unpinRoot(envPin)
-            vm.unpinRoot(thisPin)
-            vm.unpinRoot(calleePin)
-        }
-        let arr = vm.getRoot(arrPin)
-        let len = Int(vm.getProperty(arr, atomId: evalLenAtom).asNumber ?? 0)
-        var callArgs: [JSValue] = []
-        callArgs.reserveCapacity(max(0, len))
-        for i in 0..<max(0, len) {
-            callArgs.append(vm.getProperty(vm.getRoot(arrPin), atomId: vm.internAtom(String(i))))
-        }
-        return try executeDirectEval(
-            vm: vm,
-            callee: vm.getRoot(calleePin),
-            nonEvalThis: vm.getRoot(thisPin),
-            envObj: vm.getRoot(envPin),
-            callArgs: callArgs
-        )
-    }, name: "__ch_direct_eval_spread", length: 4)
-    try vm.defineBuiltin(.object(vm.globalObject), name: "__ch_direct_eval_spread", value: directEvalSpreadFn, attrs: .builtinMethod)
-
-    // Runner-only dynamic `Function(...params, body)` (keeps core ChamoisVM zero-JIT)
-    func makeDynamicFnImpl(prefix: String) -> NativeFunction {
-        { vm, _, args in
-            var argRoots: [HostRoot] = []
-            argRoots.reserveCapacity(args.count)
-            for i in 0..<args.count {
-                argRoots.append(vm.pinRoot(args[i]))
-            }
-            defer {
-                for r in argRoots { vm.unpinRoot(r) }
-            }
-
-            var paramParts: [String] = []
-            var bodyStr = ""
-            if args.count >= 1 {
-                for i in 0..<(args.count - 1) {
-                    paramParts.append(try vm.toJSString(vm.getRoot(argRoots[i])))
-                }
-                bodyStr = try vm.toJSString(vm.getRoot(argRoots[args.count - 1]))
-            }
-            let paramsJoined = paramParts.joined(separator: ",")
-            let paramCheck = "(\(prefix) _(\(paramsJoined)\n) {})"
-            do {
-                _ = try JSCompiler.compile(paramCheck, moduleName: "<Function-params>")
-            } catch {
-                throw VMError.jsException("SyntaxError: \(error)")
-            }
-            let fullSrc = "(\(prefix) anonymous(\(paramsJoined)\n) {\n\(bodyStr)\n})"
-            let mod: BytecodeModule
-            do {
-                mod = try JSCompiler.compile(fullSrc, moduleName: "<Function>")
-            } catch {
-                throw VMError.jsException("SyntaxError: \(error)")
-            }
-            let loaded = try vm.loadModule(mod)
-            return try vm.run(loaded)
-        }
-    }
-    let dynamicFnImpl = makeDynamicFnImpl(prefix: "function")
-    let fnCtor = try vm.registerNativeFunction(
-        dynamicFnImpl,
-        name: "Function",
-        length: 1,
-        isConstructor: true,
-        constructor: dynamicFnImpl,
-        prototype: vm.functionProto
-    )
-    vm.registerCtorProtoKind(fnCtor, kind: .function)
-    try vm.defineBuiltin(.object(vm.functionProto), name: "constructor", value: fnCtor, attrs: .builtinMethod)
-    try vm.defineBuiltin(.object(vm.globalObject), name: "Function", value: fnCtor, attrs: .builtinMethod)
-
-    let dynamicGenFnImpl = makeDynamicFnImpl(prefix: "function*")
-    let genFnCtor = try vm.registerNativeFunction(
-        dynamicGenFnImpl,
-        name: "GeneratorFunction",
-        length: 1,
-        isConstructor: true,
-        constructor: dynamicGenFnImpl,
-        prototype: vm.generatorFunctionProto
-    )
-    vm.registerCtorProtoKind(genFnCtor, kind: .generatorFunction)
-    vm.setNativeFunctionProto(genFnCtor, proto: fnCtor)
-    try vm.defineBuiltin(.object(vm.generatorFunctionProto), name: "constructor", value: genFnCtor, attrs: .builtinMeta)
-
-    let dynamicAsyncFnImpl = makeDynamicFnImpl(prefix: "async function")
-    let asyncFnCtor = try vm.registerNativeFunction(
-        dynamicAsyncFnImpl,
-        name: "AsyncFunction",
-        length: 1,
-        isConstructor: true,
-        constructor: dynamicAsyncFnImpl,
-        prototype: vm.asyncFunctionProto
-    )
-    vm.registerCtorProtoKind(asyncFnCtor, kind: .asyncFunction)
-    vm.setNativeFunctionProto(asyncFnCtor, proto: fnCtor)
-    try vm.defineBuiltin(.object(vm.asyncFunctionProto), name: "constructor", value: asyncFnCtor, attrs: .builtinMeta)
-
-    let dynamicAsyncGenFnImpl = makeDynamicFnImpl(prefix: "async function*")
-    let asyncGenFnCtor = try vm.registerNativeFunction(
-        dynamicAsyncGenFnImpl,
-        name: "AsyncGeneratorFunction",
-        length: 1,
-        isConstructor: true,
-        constructor: dynamicAsyncGenFnImpl,
-        prototype: vm.asyncGeneratorFunctionProto
-    )
-    vm.registerCtorProtoKind(asyncGenFnCtor, kind: .asyncGeneratorFunction)
-    vm.setNativeFunctionProto(asyncGenFnCtor, proto: fnCtor)
-    try vm.defineBuiltin(.object(vm.asyncGeneratorFunctionProto), name: "constructor", value: asyncGenFnCtor, attrs: .builtinMeta)
 }
 
 final class Test262TimerQueue {
@@ -713,7 +446,8 @@ func installTest262RealmGlobals(
     onLeaving: (() -> Void)? = nil,
     onWaitBroadcast: (() -> (box: ExternalBufferBox, extra: Double?)?)? = nil
 ) throws -> JSValue {
-    try installTest262EvalAndFunction(on: vm)
+    // eval and the Function constructors are VM builtins; they use the attached compiler.
+    vm.dynamicCodeCompiler = .javaScript
 
     // Test262 `$262` host harness object
     let obj262 = try vm.allocObjectCell(inlineCap: 8, oldGen: true)
@@ -887,6 +621,19 @@ final class Test262ModuleLoader {
         return "js"
     }
 
+    /// Builds the namespace and the deferred namespace of an asset module (JSON, text, bytes)
+    /// whose value is `valPin`. Each allocation can run a GC, so the getter and the first
+    /// namespace are roots while the next object is built.
+    private func assetNamespaces(vm: JSVM, valPin: HostRoot) throws -> (ns: HostRoot, deferred: HostRoot) {
+        let getter = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(valPin) }, name: "", length: 0)
+        let getterPin = vm.pinRoot(getter)
+        defer { vm.unpinRoot(getterPin) }
+        let nsPin = vm.pinRoot(try vm.buildModuleNamespace(exports: [("default", vm.getRoot(getterPin))]))
+        let deferredPin = vm.pinRoot(
+            try vm.buildModuleNamespace(exports: [("default", vm.getRoot(getterPin))], isDeferred: true))
+        return (nsPin, deferredPin)
+    }
+
     private func parseGraph(vm: JSVM, path: String, moduleType: String) throws -> ModuleState {
         let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.path
         let cacheKey = moduleType == "js" ? canonicalPath : "\(moduleType):\(canonicalPath)"
@@ -929,12 +676,10 @@ final class Test262ModuleLoader {
                 try vm.arrayPush(arrayVal: vm.getRoot(argArrPin), element: vm.getRoot(immPin))
                 let view = try vm.call(vm.getRoot(rcPin), thisVal: vm.getRoot(refPin), args: [vm.getRoot(u8CtorPin), vm.getRoot(argArrPin)])
                 let valPin = vm.pinRoot(view)
-                let getter = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(valPin) }, name: "", length: 0)
-                let ns = try vm.buildModuleNamespace(exports: [("default", getter)])
-                let defNs = try vm.buildModuleNamespace(exports: [("default", getter)], isDeferred: true)
+                let namespaces = try assetNamespaces(vm: vm, valPin: valPin)
                 let st = ModuleState(cacheKey: cacheKey, path: path, moduleType: "bytes", source: "", compiled: nil)
-                st.nsRoot = vm.pinRoot(ns)
-                st.deferredNsRoot = vm.pinRoot(defNs)
+                st.nsRoot = namespaces.ns
+                st.deferredNsRoot = namespaces.deferred
                 st.linked = true
                 st.evaluated = true
                 states[cacheKey] = st
@@ -955,12 +700,10 @@ final class Test262ModuleLoader {
                 try vm.arrayPush(arrayVal: vm.getRoot(argArrPin), element: vm.getRoot(abPin))
                 let view = try vm.call(vm.getRoot(rcPin), thisVal: vm.getRoot(refPin), args: [vm.getRoot(u8CtorPin), vm.getRoot(argArrPin)])
                 let valPin = vm.pinRoot(view)
-                let getter = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(valPin) }, name: "", length: 0)
-                let ns = try vm.buildModuleNamespace(exports: [("default", getter)])
-                let defNs = try vm.buildModuleNamespace(exports: [("default", getter)], isDeferred: true)
+                let namespaces = try assetNamespaces(vm: vm, valPin: valPin)
                 let st = ModuleState(cacheKey: cacheKey, path: path, moduleType: "bytes", source: "", compiled: nil)
-                st.nsRoot = vm.pinRoot(ns)
-                st.deferredNsRoot = vm.pinRoot(defNs)
+                st.nsRoot = namespaces.ns
+                st.deferredNsRoot = namespaces.deferred
                 st.linked = true
                 st.evaluated = true
                 states[cacheKey] = st
@@ -979,14 +722,10 @@ final class Test262ModuleLoader {
                 val = try vm.allocString(src)
             }
             let valPin = vm.pinRoot(val)
-            let getter = try vm.registerNativeFunction({ vm, _, _ in
-                vm.getRoot(valPin)
-            }, name: "", length: 0)
-            let ns = try vm.buildModuleNamespace(exports: [("default", getter)])
-            let defNs = try vm.buildModuleNamespace(exports: [("default", getter)], isDeferred: true)
+            let namespaces = try assetNamespaces(vm: vm, valPin: valPin)
             let st = ModuleState(cacheKey: cacheKey, path: path, moduleType: moduleType, source: src, compiled: nil)
-            st.nsRoot = vm.pinRoot(ns)
-            st.deferredNsRoot = vm.pinRoot(defNs)
+            st.nsRoot = namespaces.ns
+            st.deferredNsRoot = namespaces.deferred
             st.linked = true
             st.evaluated = true
             states[cacheKey] = st
@@ -994,7 +733,7 @@ final class Test262ModuleLoader {
         }
         let compiled: CompiledESModule
         do {
-            compiled = try JSCompiler.compileModule(src, moduleName: path)
+            compiled = try JSCompiler.compileModule(src, moduleName: path, debugStatements: debugStatementsMode)
         } catch {
             throw VMError.jsException("SyntaxError: \(error)")
         }
@@ -1154,15 +893,19 @@ final class Test262ModuleLoader {
                 exportGetters.append((name: name, getter: vm.pinRoot(g)))
             }
         }
-        let pairs: [(name: String, getter: JSValue)] = exportGetters.map { ($0.name, vm.getRoot($0.getter)) }
-        let nsObj = try vm.buildModuleNamespace(exports: pairs)
-        let defNsObj = try vm.buildModuleNamespace(exports: pairs, isDeferred: true, ensureEvaluated: { [weak self] vm in
-            guard let self else { return }
-            try self.ensureSyncEvaluated(vm: vm, st)
-        })
-        for eg in exportGetters { vm.unpinRoot(eg.getter) }
+        // The first namespace is a root before the second one is built, and the second one reads
+        // the getters from their roots again: a GC can move all of them.
+        let nsObj = try vm.buildModuleNamespace(exports: exportGetters.map { ($0.name, vm.getRoot($0.getter)) })
         st.nsRoot = vm.pinRoot(nsObj)
+        let defNsObj = try vm.buildModuleNamespace(
+            exports: exportGetters.map { ($0.name, vm.getRoot($0.getter)) },
+            isDeferred: true,
+            ensureEvaluated: { [weak self] vm in
+                guard let self else { return }
+                try self.ensureSyncEvaluated(vm: vm, st)
+            })
         st.deferredNsRoot = vm.pinRoot(defNsObj)
+        for eg in exportGetters { vm.unpinRoot(eg.getter) }
         st.linked = true
     }
 
@@ -1255,7 +998,7 @@ final class Test262ModuleLoader {
         var asyncVis: Set<String> = []
         let needsAsync = !compiled.hasTopLevelAwait && hasAsyncSubgraph(st, visited: &asyncVis)
         if needsAsync {
-            compiled = try JSCompiler.compileModule(st.source, moduleName: st.path, forceAsync: true)
+            compiled = try JSCompiler.compileModule(st.source, moduleName: st.path, forceAsync: true, debugStatements: debugStatementsMode)
             st.compiled = compiled
         }
 
@@ -1495,7 +1238,7 @@ func runSingleTest(
         }
     } else {
         do {
-            bc = try JSCompiler.compile(testSource, moduleName: path)
+            bc = try JSCompiler.compile(testSource, moduleName: path, debugStatements: debugStatementsMode)
         } catch {
             if expectParseError {
                 return .pass
@@ -1509,6 +1252,10 @@ func runSingleTest(
     }
 
     let vm = JSVM(nurseryBytes: 4 * 1024 * 1024, oldSemiSpaceBytes: 32 * 1024 * 1024)
+    if debugHookMode {
+        vm.onDebugEvent = { _, _, _, _ in true }
+        vm.setDebuggerEnabled(true)
+    }
     if useJIT {
         vm.jitThreshold = 1
         vm.jitEnabled = true
@@ -1526,7 +1273,7 @@ func runSingleTest(
     }
     vm.canBlock = !meta.flags.contains("CanBlockIsFalse")
     vm.onRealmCreated = { vm in
-        try installTest262EvalAndFunction(on: vm)
+        vm.dynamicCodeCompiler = .javaScript
     }
     vm.evalSourceHandler = { vm, src in
         let mod: BytecodeModule
@@ -1684,6 +1431,11 @@ func normalizeReason(_ msg: String) -> String {
 
 // MARK: - CLI
 
+/// A test path with `/` separators on all platforms, so one expectation file serves all of them.
+func portableTestPath(_ rel: String) -> String {
+    rel.replacingOccurrences(of: "\\", with: "/")
+}
+
 var test262Root = ".test262"
 var suites: [String] = []
 var filterSubstr: String? = nil
@@ -1692,6 +1444,9 @@ var showSampleFails = 0
 var useAOT = false
 var useJIT = false
 var fuelLimit: Int64 = 80_000_000
+var excludeSubstrs: [String] = []
+var expectFailuresPath: String? = nil
+var writeFailuresPath: String? = nil
 
 let args = CommandLine.arguments
 var argIdx = 1
@@ -1713,6 +1468,18 @@ while argIdx < args.count {
         useJIT = true
     case "--fuel":
         argIdx += 1; if argIdx < args.count { fuelLimit = Int64(args[argIdx]) ?? 5_000_000 }
+    case "--debug-statements", "--debug-hook":
+        break
+    case "--exclude":
+        // Skips the tests whose path (relative to `test/`) contains the text. Repeatable.
+        argIdx += 1; if argIdx < args.count { excludeSubstrs.append(args[argIdx]) }
+    case "--expect-failures":
+        // A file with one test path per line (`#` starts a comment): the tests that are known to
+        // fail. The runner exits with status 1 when a test that is not in the file fails.
+        argIdx += 1; if argIdx < args.count { expectFailuresPath = args[argIdx] }
+    case "--write-failures":
+        // Writes the paths of the failed tests to a file, in the `--expect-failures` format.
+        argIdx += 1; if argIdx < args.count { writeFailuresPath = args[argIdx] }
     default:
         suites.append(args[argIdx])
     }
@@ -1722,6 +1489,10 @@ while argIdx < args.count {
 if suites.isEmpty {
     suites = ["built-ins/JSON", "language/types", "built-ins/Math"]
 }
+
+// An absolute root gives each module one path. With a relative root, a module that imports
+// itself gets a second path, and 28 module tests fail.
+test262Root = URL(fileURLWithPath: test262Root).standardizedFileURL.path
 
 let fm = FileManager.default
 let harnessDir = (test262Root as NSString).appendingPathComponent("harness")
@@ -1735,7 +1506,7 @@ if let hFiles = try? fm.contentsOfDirectory(atPath: harnessDir) {
     for f in hFiles where f.hasSuffix(".js") {
         let p = (harnessDir as NSString).appendingPathComponent(f)
         if let txt = try? String(contentsOfFile: p, encoding: .utf8),
-           let mod = try? JSCompiler.compile(txt, moduleName: "harness/\(f)") {
+           let mod = try? JSCompiler.compile(txt, moduleName: "harness/\(f)", debugStatements: debugStatementsMode) {
             compiledHarness[f] = mod
         }
     }
@@ -1753,6 +1524,8 @@ var grandSkip = 0
 var grandFail = 0
 var globalReasons: [String: Int] = [:]
 var sampleFailures: [(String, String)] = []
+var failedTests: [String] = []
+var passedTests: Set<String> = []
 
 let tStart = ChamoisPlatform.monotonicNanoseconds()
 
@@ -1764,6 +1537,7 @@ for suite in suites {
             guard rel.hasSuffix(".js"), !rel.contains("_FIXTURE") else { continue }
             let fullRel = (suite as NSString).appendingPathComponent(rel)
             if let filterSubstr, !fullRel.contains(filterSubstr) { continue }
+            if excludeSubstrs.contains(where: { fullRel.contains($0) }) { continue }
             files.append(((suiteDir as NSString).appendingPathComponent(rel), fullRel))
         }
     }
@@ -1799,10 +1573,12 @@ for suite in suites {
         switch results[i] {
         case .pass:
             pass += 1
+            passedTests.insert(portableTestPath(files[i].rel))
         case .skip:
             skip += 1
         case .fail(let reason):
             fail += 1
+            failedTests.append(portableTestPath(files[i].rel))
             let key = normalizeReason(reason)
             globalReasons[key, default: 0] += 1
             if sampleFailures.count < showSampleFails {
@@ -1839,4 +1615,49 @@ if !sampleFailures.isEmpty {
     for (rel, reason) in sampleFailures {
         print("  \(rel): \(reason)")
     }
+}
+
+failedTests.sort()
+
+if let writeFailuresPath {
+    let header = "# Test262 tests that are known to fail (one path per line, relative to test/).\n"
+        + "# Update: swift run -c release chamois-test262 <suites> --write-failures <this file>\n"
+    let body = failedTests.isEmpty ? "" : failedTests.joined(separator: "\n") + "\n"
+    do {
+        try Data((header + body).utf8).write(to: URL(fileURLWithPath: writeFailuresPath))
+        print("\nWrote \(failedTests.count) failing test paths to \(writeFailuresPath)")
+    } catch {
+        FileHandle.standardError.write(Data("Error: cannot write '\(writeFailuresPath)': \(error.localizedDescription)\n".utf8))
+        ChamoisPlatform.exitProcess(1)
+    }
+}
+
+if let expectFailuresPath {
+    guard let text = try? String(contentsOfFile: expectFailuresPath, encoding: .utf8) else {
+        FileHandle.standardError.write(Data("Error: cannot read '\(expectFailuresPath)'\n".utf8))
+        ChamoisPlatform.exitProcess(1)
+    }
+    var expected: Set<String> = []
+    for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }) {
+        let entry = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map {
+            $0.trimmingCharacters(in: .whitespaces)
+        } ?? ""
+        if !entry.isEmpty { expected.insert(entry) }
+    }
+    let unexpected = failedTests.filter { !expected.contains($0) }
+    let nowPassing = expected.filter { passedTests.contains($0) }.sorted()
+    if !nowPassing.isEmpty {
+        print("\nNote: \(nowPassing.count) tests in \(expectFailuresPath) pass now. Remove them from the file:")
+        for rel in nowPassing { print("  \(rel)") }
+    }
+    if grandExec == 0 {
+        FileHandle.standardError.write(Data("Error: no test ran\n".utf8))
+        ChamoisPlatform.exitProcess(1)
+    }
+    if !unexpected.isEmpty {
+        print("\nFAILED: \(unexpected.count) tests fail that are not in \(expectFailuresPath):")
+        for rel in unexpected { print("  \(rel)") }
+        ChamoisPlatform.exitProcess(1)
+    }
+    print("\nOK: no failures other than the \(expected.count) in \(expectFailuresPath)")
 }

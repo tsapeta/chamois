@@ -1179,6 +1179,7 @@ extension Parser {
                 }
                 continue
             }
+            if recordSourcePositions { stmts.append(sourcePosMarker) }
             stmts.append(try parseStatement(allowLexDecl: true, allowFuncDecl: true, allowUsingDecl: true))
         }
         return stmts
