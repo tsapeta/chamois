@@ -60,7 +60,8 @@ public struct NodeBuiltinsOptions: Sendable {
 }
 
 /// Entry point for Chamois's opt-in Node.js built-in module suite.
-// @ref LLP 0000#opt-in-nodejs-built-ins-chamoisnode -- Opt-in ChamoisNode target kept out of ChamoisRuntime for minimal sandboxed iOS embeddings
+// @ref LLP 0007#opt-in-nodejs-built-ins-chamoisnode -- Opt-in ChamoisNode target kept out of ChamoisRuntime for minimal sandboxed iOS embeddings
+// @ref LLP 0006#stateless-snapshot-keys-and-module-namespaces -- All registered native functions are stateless and carry symbolic snapshotKeys
 public enum NodeBuiltins {
     /// Canonical `node:*` built-in names supported by `ChamoisNode`.
     public static let allCanonicalNames: [String] = [

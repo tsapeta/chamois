@@ -69,7 +69,7 @@ public struct JSModuleLoaderOptions {
 /// - Full `node_modules` / `package.json` `"exports"` and `"imports"` resolution via `ModuleResolver`
 /// - Virtual in-memory modules registered via `registerVirtualModule`
 /// - Optional C11 AOT compilation per module
-// @ref LLP 0000#nodejs-module-resolution-and-commonjs-interop -- Public ESM/CJS/JSON module loader with canonical paths and live module.exports interop
+// @ref LLP 0007#nodejs-module-resolution-and-commonjs-interop -- Public ESM/CJS/JSON/builtin module loader with canonical paths, TLA cycleRoot, and live module.exports interop
 public final class JSModuleLoader {
     private final class ModuleState {
         let path: String

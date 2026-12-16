@@ -130,7 +130,7 @@ public struct JSXOptions: Equatable, Sendable {
     }
 }
 
-// @ref LLP 0000#jsxtsx-lazy-pull-lexing-and-pragma-lowering -- Lazy pull-lexing, deferred lookahead lex errors, braceFrames nesting, and 1-byte >> split spans
+// @ref LLP 0007#jsx-and-tsx-lazy-pull-lexing -- Lazy pull-lexing, deferred lookahead lex errors, braceFrames nesting, and 1-byte >> split spans
 /// Lazy on-demand token stream used exclusively when `isJSX == true` so JS/TS parsing can
 /// switch seamlessly into JSX tag/attribute/text scanning at exact byte positions and rewind
 /// speculative lookahead without choking on JSX text (apostrophes, slashes, entities).

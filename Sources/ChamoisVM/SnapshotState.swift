@@ -11,7 +11,7 @@ import Foundation
 /// A single `VMCheckpoint` can be used to:
 /// - Atomically rewind the owning VM with `try vm.rollback(to: checkpoint)` (as many times as needed).
 /// - Spawn independent isolated VMs in microseconds with `try checkpoint.fork()` or `try vm.fork()`.
-// @ref LLP 0002#moving-gc-model -- Relies on position-independent 32-bit cage offsets compacted into old-gen by major GC
+// @ref LLP 0006#in-memory-checkpoints-rollback-and-fork -- Microsecond CoW checkpoints, rollback, and isolated forks over 32-bit cage offsets
 public final class VMCheckpoint: @unchecked Sendable {
     let sourceVmId: UInt32
     let sourceConfiguration: JSVMConfiguration

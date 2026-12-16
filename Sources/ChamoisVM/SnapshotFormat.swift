@@ -1,4 +1,4 @@
-// @ref LLP 0002#disk-snapshots-chsnap-v1 -- Relocatable .chsnap v1 disk snapshots backed by 32-bit cage offsets, CoW mmap, and SnapshotHostBinder
+// @ref LLP 0006#disk-snapshots-chsnap-v1 -- Relocatable .chsnap v1 disk snapshots backed by 32-bit cage offsets, CoW mmap, and SnapshotHostBinder
 import CChamoisABI
 import ChamoisCore
 import Foundation

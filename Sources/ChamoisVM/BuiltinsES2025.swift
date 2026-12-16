@@ -2295,6 +2295,7 @@ extension JSVM {
             return try vm.makeErrorFromExceptionMessage("Error: \(err)")
         }
 
+        // @ref LLP 0007#es-module-graph-and-top-level-await -- import.meta has null prototype; dynamic import() snapshots options.with once and defers handler to a microtask
         // __ch_import_meta(moduleName) -> ordinary object distinct per module
         let importMetaFn = try registerNativeFunction({ vm, _, args in
             let modName = args.first.flatMap { vm.readString($0) } ?? "<module>"

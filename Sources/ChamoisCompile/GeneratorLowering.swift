@@ -722,6 +722,7 @@ enum GeneratorLowering {
                     emitJumpThroughFinally(to: cont, targetFinallyDepth: target.finallyDepth)
                 }
 
+            // @ref LLP 0007#async-generators-and-async-iteration -- Bare `return;` must not emit an extra await tick; yield* must not unwrap inner Promises
             case .returnStmt(let expr):
                 let val: Expr
                 if let expr {

@@ -48,7 +48,7 @@ public enum ModuleResolutionError: Error, CustomStringConvertible, Equatable {
     }
 }
 
-// @ref LLP 0000#nodejs-module-resolution-and-commonjs-interop -- Preserve JSON key order for Node exports/imports condition precedence
+// @ref LLP 0007#nodejs-module-resolution-and-commonjs-interop -- Preserve JSON key order for Node exports/imports condition precedence
 /// Order-preserving JSON AST so `package.json` conditional `"exports"` / `"imports"` objects
 /// honor declaration order exactly as required by the Node.js ESM specification.
 enum OrderedJSON: Equatable {

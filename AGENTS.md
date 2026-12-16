@@ -9,7 +9,7 @@ Chamois is a zero-JIT, cross-platform Swift 6 JavaScript and TypeScript engine (
 ## Linked Literate Programming (`llp/`)
 
 Chamois tracks enduring design invariants and architectural decisions in numbered markdown documents under `llp/`:
-- **`llp/foundation/`**: Symlinks to active kernel documents (`LLP 0000` through `LLP 0005`) covering architecture, ABI/IEEE-754, moving GC/rooting, shapes/PICs, AOT soundness/bailouts, and the Swift 6 seam/concurrency model.
+- **`llp/foundation/`**: Symlinks to active kernel documents (`LLP 0000` through `LLP 0007`) covering architecture, ABI/IEEE-754, moving GC/rooting, shapes/PICs, AOT/JIT soundness, Swift 6 seam/concurrency, snapshots/checkpoints/bundling, and compiler lowerings/modules/`ChamoisNode`.
 - **`llp/current/`**: Symlinks to active in-progress specs or plans (remove the link when work completes).
 - **`@ref` annotations**: Source files carry one-line pointers (`// @ref LLP NNNN#section -- short gloss`) strictly where an agent might otherwise simplify away a load-bearing invariant. Before editing a subsystem, read its governing LLP section via `llp/foundation/` or the `@ref`s in the files you touch.
 - **Co-evolution and validation**: Update the governing LLP in the same commit when changing a documented decision, prefer extending an existing LLP over creating a new one, and run `./scripts/ref-check` (also enforced in CI) to verify metadata, overlays, and anchors.
@@ -59,7 +59,8 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `FastLeaf.swift`: Speculative `always_inline` value, terminal-`SET_PROP` mutating, and constructor leaf analysis (with nursery watermark rollback) and deduplicated SMI `FusedPropLeaf` dispatch.
   - `UnboxedNum.swift` / `TypedArrayLoopOpt.swift`: TypeScript Level 2 unboxed `: number` multi-function helpers and SIMD-friendly `TypedArray` compute loops.
   - `ClangAOTDriver.swift`: Invokes Clang to compile emitted C11 to `.dylib`/`.so`/`.dll` or static `.o`/`.a` archives and loads `ChAotModule` (supports `ubsan: true` in tests).
-- `Sources/Chamois/Chamois.swift`: Umbrella re-export module.
+- `Sources/Chamois/Chamois.swift`: Umbrella re-export module (`JSModuleLoader`, `evaluateModule`).
+- `Sources/ChamoisNode/`: Opt-in Node.js built-in library (`node:path`, `node:buffer` + global `Buffer`, `node:fs`, `node:fs/promises`, `node:crypto`, `node:events`, `node:url`, `node:util`, `node:os`, `node:process` + global `process`), kept out of `ChamoisRuntime`.
 - `Sources/ChamoisBench/`:
   - `main.swift`: Core kernel and Swift seam microbenchmarks (`--ibex3`, `--app-seam`, `--json`).
   - `Ibex3Suite.swift`: Exact `expo/ibex3` benchmark workloads (`--ibex3 --median`, optional `--filter <id>` and `--profile`).

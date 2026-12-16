@@ -719,8 +719,7 @@ extension Parser {
             }
         }
 
-        // ES2025 16.2.1.7.1 ParseModule step 10.a.ii: re-exporting an imported binding produces
-        // an indirect export entry so `export *` ambiguity checks trace to the originating binding.
+        // @ref LLP 0007#es-module-graph-and-top-level-await -- Re-exporting an imported binding becomes an indirect reexport per ES2025 ParseModule step 10.a.ii
         var importBindingMap: [String: (specifier: String, importedName: String?, phase: String, attributes: [String: String])] = [:]
         for imp in imports {
             for b in imp.bindings {

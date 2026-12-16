@@ -2580,6 +2580,7 @@ public final class JSCompiler {
                     fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: undefR, b: 0))
                     fb.emit(Insn.abc(CH_OP_STRICT_EQ, a: isUndefR, b: r, c: undefR))
                     let jmpKeep = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: isUndefR, sbx: 0))
+                    // @ref LLP 0007#es2025-class-super-and-tryfinally-lowerings -- Peek boxed __ch_this without throwing in callee so caller realm throws ReferenceError
                     if let localThis = fb.lookupLocal("__ch_this"), localThis.isBoxed {
                         let peekBase = try fb.allocContiguous(2)
                         try emitExpr(.identifier("__ch_peek_this_cell"), into: peekBase, fb: fb)

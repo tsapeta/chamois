@@ -6,7 +6,7 @@ import Foundation
 import MachO
 #endif
 
-// @ref LLP 0000#cross-platform-standalone-bundling -- Mach-O __CHAMOIS,__bundle on macOS; 16-byte CHMBTAIL overlay on Linux/Windows
+// @ref LLP 0006#cross-platform-standalone-bundling -- Mach-O __CHAMOIS,__bundle on macOS; 16-byte CHMBTAIL overlay on Linux/Windows; external ChamoisNode built-ins
 // MARK: - Embedded Bundle Format ("CHBD" v1)
 
 struct BundledESMMeta: Codable, Sendable {
