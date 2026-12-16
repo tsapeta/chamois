@@ -314,6 +314,16 @@ extension JSVM {
         syncFromC()
     }
 
+    /// True when the current thread has less native stack left than a nested host call needs:
+    /// 256 KiB, or a quarter of a smaller stack. False when the platform does not give the
+    /// bounds of the stack.
+    func nativeStackIsLow() -> Bool {
+        guard let (low, size) = ChamoisPlatform.currentThreadStackBounds() else { return false }
+        var marker: UInt8 = 0
+        let current = withUnsafeMutablePointer(to: &marker) { UInt(bitPattern: $0) }
+        return current < low + min(256 << 10, size / 4)
+    }
+
     /// Sorts the values of `items` as `SortIndexedProperties` does: with the comparator in temp
     /// root `cmpIdx`, or with the default order when that value is `undefined`. No value of
     /// `items` is `undefined`.
@@ -347,6 +357,12 @@ extension JSVM {
     func sortValuesWithComparator(_ items: RootedValueBuffer, comparatorRoot cmpIdx: Int) throws {
         let n = items.count
         if n < 2 { return }
+        // A comparator can sort again. Each level of such a recursion uses much more native
+        // stack than other host calls (about 26 KiB in a debug build on Windows), so the depth
+        // limit of host calls alone does not keep a thread with a 1 MiB stack safe.
+        if statePtr.pointee.hostCallDepth >= 4 && nativeStackIsLow() {
+            throw VMError.jsException("RangeError: Maximum call stack size exceeded")
+        }
         try withRootedValueBuffer(capacity: n / 2 + 1) { tmp in
             try withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 2) { args in
                 let argv = args.baseAddress!

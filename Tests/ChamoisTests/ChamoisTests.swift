@@ -13527,13 +13527,37 @@ struct ChamoisTests {
         errPipe.fileHandleForReading.readabilityHandler = { fh in errCapture.append(fh.availableData) }
 
         try proc.run()
-        #if !os(Windows)
         // A CDP message that does not come must fail the test, not block it: the socket reads
-        // below have no time limit, and they end when the process ends.
+        // below have no time limit, and they end when the process ends. So a timer stops the
+        // process when one read blocks for 120 seconds. The limit counts only the time in a
+        // read. A limit for the full test is not correct: on a loaded machine the test can
+        // wait for minutes between two steps, with no fault in the process.
+        final class ReadWatchdog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var readStart: UInt64?
+            func recv(_ fd: Int64, _ buf: UnsafeMutableRawPointer?, _ count: Int) -> Int {
+                lock.lock(); readStart = DispatchTime.now().uptimeNanoseconds; lock.unlock()
+                defer { lock.lock(); readStart = nil; lock.unlock() }
+                return Int(ch_sock_recv(fd, buf, count))
+            }
+            func readIsBlocked(longerThanSeconds limit: UInt64) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard let start = readStart else { return false }
+                let now = DispatchTime.now().uptimeNanoseconds
+                return now > start && now - start > limit * 1_000_000_000
+            }
+        }
+        let readWatchdog = ReadWatchdog()
+        #if !os(Windows)
         let watchedPid = proc.processIdentifier
-        let watchdog = DispatchWorkItem { kill(watchedPid, SIGKILL) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: watchdog)
-        defer { watchdog.cancel() }
+        let watchdogTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+        watchdogTimer.schedule(deadline: .now() + 1, repeating: 1.0)
+        watchdogTimer.setEventHandler {
+            if readWatchdog.readIsBlocked(longerThanSeconds: 120) { kill(watchedPid, SIGKILL) }
+        }
+        watchdogTimer.resume()
+        defer { watchdogTimer.cancel() }
         #endif
         defer {
             outPipe.fileHandleForReading.readabilityHandler = nil
@@ -13590,7 +13614,7 @@ struct ChamoisTests {
             var resp = Data()
             var chunk = [UInt8](repeating: 0, count: 4096)
             while true {
-                let n = chunk.withUnsafeMutableBytes { ch_sock_recv(fd, $0.baseAddress, $0.count) }
+                let n = chunk.withUnsafeMutableBytes { readWatchdog.recv(fd, $0.baseAddress, $0.count) }
                 if n <= 0 { break }
                 resp.append(chunk, count: Int(n))
             }
@@ -13652,7 +13676,7 @@ struct ChamoisTests {
         var tmpRecv = [UInt8](repeating: 0, count: 4096)
         let crlf2 = Data([13, 10, 13, 10])
         while wsBuf.range(of: crlf2) == nil {
-            let n = tmpRecv.withUnsafeMutableBytes { ch_sock_recv(wsFd, $0.baseAddress, $0.count) }
+            let n = tmpRecv.withUnsafeMutableBytes { readWatchdog.recv(wsFd, $0.baseAddress, $0.count) }
             if n <= 0 { throw VMError.jsException("WebSocket handshake closed") }
             wsBuf.append(tmpRecv, count: Int(n))
         }
@@ -13666,7 +13690,7 @@ struct ChamoisTests {
 
         func wsEnsure(_ needed: Int) throws {
             while wsBuf.count < needed {
-                let n = tmpRecv.withUnsafeMutableBytes { ch_sock_recv(wsFd, $0.baseAddress, $0.count) }
+                let n = tmpRecv.withUnsafeMutableBytes { readWatchdog.recv(wsFd, $0.baseAddress, $0.count) }
                 if n <= 0 { throw VMError.jsException("WebSocket closed unexpectedly") }
                 wsBuf.append(tmpRecv, count: Int(n))
             }

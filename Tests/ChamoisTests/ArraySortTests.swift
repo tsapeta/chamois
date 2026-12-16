@@ -140,7 +140,7 @@ private let sortChecksScript = #"""
       nested.sort((x, y) => { x.sort(num); y.sort(num); return x[0] - y[0]; });
       log("nested sort", JSON.stringify(nested));
       let depth = 0;
-      const maxDeep = small ? 12 : 40;
+      const maxDeep = 12;
       function deep(n) { const b = [2, 1, 3]; let first = true; b.sort((x, y) => { if (first && n > 0) { first = false; deep(n - 1); } depth = Math.max(depth, maxDeep - n); return x - y; }); return b.join(); }
       log("recursive sort", (() => { try { return deep(maxDeep) + " " + depth; } catch (e) { return e.constructor.name; } })());
       function infinite() { return [2, 1].sort(() => infinite()); }
@@ -300,7 +300,7 @@ private let sortChecksExpected = #"""
     many locals: 1,2,3,4,9
     mutation in comparator: 1,2,3,5,7,8,9 len 7
     nested sort: [[0,4,5,6],[1,2,3],[8,9]]
-    recursive sort: 1,2,3 40
+    recursive sort: 1,2,3 12
     infinite recursion: RangeError
     after recursion error: 1,2,3
     allocating comparator: true 20000 true
@@ -553,5 +553,37 @@ struct ArraySortTests {
         bounded.setFuelBudget(nil)
         // The sort did not write to the array, and the VM runs the next script.
         #expect(bounded.readString(try bounded.evaluate("(fuelArr.join() === fuelCopy) + ':' + fuelArr.sort(function (x, y) { return x - y; })[19999];")) == "true:20010")
+    }
+
+    // Each level of a sort that sorts again uses much native stack, so the depth limit of host
+    // calls alone does not protect a thread with a small stack (the test threads on Windows
+    // have 1 MiB). The sort must throw before the stack ends.
+    @Test("a sort that sorts again without end throws a RangeError on a thread with a small stack")
+    func nestedSortOnSmallStack() throws {
+        final class Box: @unchecked Sendable {
+            let vm = JSVM()
+            var output: String?
+            var error: String?
+        }
+        let script = """
+            function infinite() { return [2, 1].sort(() => infinite()); }
+            let nestedResult = "";
+            try { infinite(); nestedResult = "no error"; } catch (e) { nestedResult = e.constructor.name; }
+            nestedResult + " " + [3, 1, 2].sort((x, y) => x - y).join();
+            """
+        for jit in [false, true] {
+            let box = Box()
+            if jit {
+                box.vm.jitEnabled = true
+                box.vm.jitThreshold = 2
+            }
+            // Only the script runs on the small stack. The VM is made on the test thread.
+            let ran = ChamoisPlatform.runOnLargeStack(stackBytes: 256 << 10) {
+                do { box.output = box.vm.readString(try box.vm.evaluate(script)) } catch { box.error = "\(error)" }
+            }
+            #expect(ran)
+            #expect(box.error == nil)
+            #expect(box.output == "RangeError 1,2,3")
+        }
     }
 }
