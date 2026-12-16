@@ -77,7 +77,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `JsonBenchSuite.swift`: Standalone `JSON.parse` and `JSON.stringify` benchmark suite (`--json`).
   - `AppSeamSuite.swift`: Real-world Swift <-> JS timeline hydration and 1 MiB binary frame seam benchmarks (`--app-seam`).
   - `GcBenchSuite.swift`: GC pause and old-generation growth benchmark (`--gc`, optional `--filter`, `--nursery-mb`, `--old-mb`, `--max-old-mb`, `--jit`).
-- `Sources/ChamoisTest262/main.swift`: Parallel Test262 conformance runner (`--suite`, `--filter`, `--exclude`, `--failures`, `--samples`, `--aot`, `--fuel`, `--expect-failures`, `--write-failures`, `--debug-statements`, `--debug-hook`).
+- `Sources/ChamoisTest262/main.swift`: Parallel Test262 conformance runner (`--suite`, `--filter`, `--exclude`, `--failures`, `--samples`, `--aot`, `--jit`, `--fuel`, `--nursery-kb`, `--expect-failures`, `--write-failures`, `--debug-statements`, `--debug-hook`).
 - `Tests/test262-expected-failures.txt`: The Test262 tests that fail now. The CI gate fails when a different test fails, or when a test of the list passes (then remove it from the list).
 - `scripts/fetch-test262.sh`: Clones pinned `tc39/test262` checkout into `.test262/` (git-ignored).
 - `Tests/ChamoisTests/ChamoisTests.swift`: Swift Testing suite covering interpreter, AOT parity, UBSan, `gcStress`, Swift classes, seam types, and JSON.
@@ -120,6 +120,9 @@ swift run -c release chamois-bench --gc
 # Test262 regression gate (CI runs the same command)
 swift run -c release chamois-test262 --suite built-ins --suite language --exclude built-ins/Temporal/ \
   --expect-failures Tests/test262-expected-failures.txt
+# The same gate with a small nursery and no fuel limit (CI runs 4, 8, and 16 KiB, with and without --jit)
+swift run -c release chamois-test262 --suite built-ins --suite language --exclude built-ins/Temporal/ \
+  --expect-failures Tests/test262-expected-failures.txt --nursery-kb 4 --fuel 0
 
 # JSI tests (need a React Native checkout for the JSI headers), also with GC stress
 CHAMOIS_ENABLE_JSI=1 CHAMOIS_RN_JSI_PATH=/path/to/react-native/packages/react-native/ReactCommon/jsi swift run chamois-jsi-tests

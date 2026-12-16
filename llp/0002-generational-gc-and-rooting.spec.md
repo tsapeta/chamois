@@ -60,7 +60,7 @@ JIT code gives JS values to the C helpers of `JIT.c` (`ChJitHelpers`) in machine
 
 - A helper that makes one slow call can give its arguments to that call. The slow path roots them.
 - A helper that uses a heap argument after a slow call must keep the argument in a `ChRootBlock` (linked into `vm->cRootChain`) during the call, and read it from the block after the call. `jit_box_double_rooted` does this for the cell of `STORE_CELL` and for the closure of `SET_CL_UPVAL`. `jit_h_call_method` does this for the receiver while the slow lookup runs a getter or a proxy trap.
-- `ch_try_pack_sv_fast` and the inline JIT code put a boxed double in the nursery without a GC, also when `gcStress` is on. Thus `gcStress` does not reach the slow box path. Tests of these helpers must also run with small nurseries (for example 4 KiB), so that the nursery becomes full at a store (`JITHelperRootingTests`).
+- `ch_try_pack_sv_fast` and the inline JIT code put a boxed double in the nursery without a GC, also when `gcStress` is on. Thus `gcStress` does not reach the slow box path. Tests of these helpers must also run with small nurseries (for example 4 KiB), so that the nursery becomes full at a store (`JITHelperRootingTests`). The Test262 runner has `--nursery-kb <n>` for the same purpose, and CI runs the Test262 gate with nurseries of 4, 8, and 16 KiB. These runs use `--fuel 0`, because many C fast paths are off while a VM has a fuel limit (`vm->hasFuelLimit`).
 
 ## String Append Buffers
 

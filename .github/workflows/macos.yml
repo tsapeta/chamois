@@ -22,7 +22,7 @@ jobs:
   macos:
     name: Build & test (macOS)
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         env:
@@ -75,6 +75,24 @@ jobs:
           swift run -c release chamois-test262 \
             --suite built-ins --suite language --exclude built-ins/Temporal/ \
             --expect-failures Tests/test262-expected-failures.txt --failures 20
+
+      # The same gate with small nurseries, with and without the JIT. A minor GC then runs at many
+      # more points of a test, which finds code that keeps a heap value across an allocation
+      # without a root. GC stress does not find all of this code: the fast paths put a boxed
+      # double in the nursery without a GC. `--fuel 0` gives no fuel limit, because many C fast
+      # paths are off while a VM has one. So a test that does not end stops at the time limit.
+      - name: Test262 conformance with small nurseries
+        timeout-minutes: 15
+        run: |
+          bin="$(swift build -c release --show-bin-path)/chamois-test262"
+          for kb in 4 8 16; do
+            for mode in "" "--jit"; do
+              echo "== nursery ${kb} KiB ${mode}"
+              "$bin" --suite built-ins --suite language --exclude built-ins/Temporal/ \
+                --expect-failures Tests/test262-expected-failures.txt --failures 20 \
+                --nursery-kb "$kb" --fuel 0 $mode
+            done
+          done
 
       # ChamoisJSI builds against ReactCommon/jsi of a pinned React Native commit. The tests run a
       # second time with a minor GC on every allocation.

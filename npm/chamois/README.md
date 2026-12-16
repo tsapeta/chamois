@@ -10,7 +10,7 @@ Embeddable JavaScript & TypeScript engine built for Swift 6 (macOS, iOS, Linux, 
 - **Web/WinterCG globals & zero-bloat `Intl`:** Built-in `fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.subtle`, `structuredClone`, timers, plus full ECMA-402 `Intl` with zero bundled ICU tables.
 - **CPU Profiler + Chrome DevTools (CDP):** Export V8 `.cpuprofile` flamegraphs and PGO AOT recommendations (`--profile`, `--profile-out`), or attach Chrome DevTools via `--inspect` / `--inspect-brk`.
 - **Interactive REPL:** Line editing, Tab completion, pretty inspection, top-level `await`, and `.aot` / `.c` commands.
-- **99.4% Test262 conformance:** 42,843 / 43,103 tests passing across 91 `built-ins/*` and `language/*` suites (85 at 100.0%), plus 941 / 1,221 across 16 `intl402/*` suites.
+- **99.8% Test262 conformance:** 43,021 / 43,103 tests passing across 91 `built-ins/*` and `language/*` suites (86 at 100.0%), plus 941 / 1,221 across 16 `intl402/*` suites.
 
 > Prebuilt npm binaries target **Apple Silicon macOS (`darwin-arm64`, macOS 14+)**, **Linux (`linux-x64` and `linux-arm64`, glibc 2.34+)**, and **Windows (`win32-x64` and `win32-arm64`)**. Archives are also published on [GitHub Releases](https://github.com/tsapeta/chamois/releases), or build from source with Swift 6. Using `--aot` or `compile-aot` requires Clang.
 

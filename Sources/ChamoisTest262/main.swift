@@ -19,6 +19,26 @@ let debugStatementsMode = CommandLine.arguments.contains("--debug-statements")
     || CommandLine.arguments.contains("--debug-hook")
 let debugHookMode = CommandLine.arguments.contains("--debug-hook")
 
+/// `--nursery-kb <n>`: the nursery size of each test VM, in KiB (the default is 4,096). A small
+/// nursery makes minor GCs run at many more points of a test. This finds code that keeps a heap
+/// value across an allocation without a root, also where GC stress does not: the fast paths put
+/// a boxed double in the nursery without a GC, so only a full nursery reaches their slow paths
+/// (`LLP 0002#jit-helper-arguments`). The results must be the same as with the default size.
+let nurseryKBOverride: Int? = {
+    let args = CommandLine.arguments
+    guard let i = args.firstIndex(of: "--nursery-kb") else { return nil }
+    guard i + 1 < args.count, let kb = Int(args[i + 1]), kb >= 4, kb <= 1_048_576 else {
+        FileHandle.standardError.write(Data("Error: --nursery-kb needs a number of KiB from 4 to 1048576\n".utf8))
+        exit(2)
+    }
+    return kb
+}()
+
+/// The nursery size of a test VM whose default size is `defaultBytes`.
+func testNurseryBytes(default defaultBytes: Int) -> Int {
+    nurseryKBOverride.map { $0 * 1024 } ?? defaultBytes
+}
+
 struct Test262Metadata {
     var includes: [String] = []
     var flags: Set<String> = []
@@ -292,8 +312,9 @@ final class Test262AgentCoordinator: @unchecked Sendable {
                 coord.workerDidFinish(token: abortToken)
                 coord.group.leave()
             }
-            let workerVM = JSVM(nurseryBytes: 1 * 1024 * 1024, oldSemiSpaceBytes: 8 * 1024 * 1024)
-            workerVM.setFuelBudget(coord.fuelLimit)
+            let workerVM = JSVM(nurseryBytes: testNurseryBytes(default: 1 * 1024 * 1024), oldSemiSpaceBytes: 8 * 1024 * 1024)
+            // `--fuel 0` runs with no fuel limit, as in the main VM of the test.
+            if coord.fuelLimit > 0 { workerVM.setFuelBudget(coord.fuelLimit) }
             workerVM.canBlock = true
             let workerTimers = Test262TimerQueue()
             defer { workerTimers.clearAll(on: workerVM) }
@@ -1251,7 +1272,7 @@ func runSingleTest(
         return .fail("Expected parse/early \(meta.negativeType ?? "Error"), but compiled cleanly")
     }
 
-    let vm = JSVM(nurseryBytes: 4 * 1024 * 1024, oldSemiSpaceBytes: 32 * 1024 * 1024)
+    let vm = JSVM(nurseryBytes: testNurseryBytes(default: 4 * 1024 * 1024), oldSemiSpaceBytes: 32 * 1024 * 1024)
     if debugHookMode {
         vm.onDebugEvent = { _, _, _, _ in true }
         vm.setDebuggerEnabled(true)
@@ -1467,9 +1488,14 @@ while argIdx < args.count {
     case "--jit":
         useJIT = true
     case "--fuel":
+        // 0 gives no fuel limit. Many C fast paths are off while a VM has a fuel limit (array
+        // callbacks, nested calls of builtins), so only a run with `--fuel 0` tests them.
         argIdx += 1; if argIdx < args.count { fuelLimit = Int64(args[argIdx]) ?? 5_000_000 }
     case "--debug-statements", "--debug-hook":
         break
+    case "--nursery-kb":
+        // Read by `nurseryKBOverride`.
+        argIdx += 1
     case "--exclude":
         // Skips the tests whose path (relative to `test/`) contains the text. Repeatable.
         argIdx += 1; if argIdx < args.count { excludeSubstrs.append(args[argIdx]) }
