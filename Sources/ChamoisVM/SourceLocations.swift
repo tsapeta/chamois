@@ -217,32 +217,77 @@ extension JSVM {
     /// no location.
     public func resolveBreakpointLocations(url: String, lineNumber: Int, maxLineSlide: Int = 64) -> [BreakpointLocation] {
         withBoundary {
-            var out: [BreakpointLocation] = []
             let wantedLine = lineNumber + 1
+            let prepStub = chamois_interp_prep_stub_ptr()
+            // 1. Lazily compile only the deferred function covering `wantedLine` (or, if none
+            // covers it directly, the single earliest deferred function within `maxLineSlide`).
+            let initialModCount = loadedModules.count
+            for modIdx in 0..<initialModCount {
+                let mod = loadedModules[modIdx]
+                guard Self.scriptURLMatches(mod.sourceURL, url) else { continue }
+                guard case .bytecode(let bc, _) = mod.backing, bc.lazySource != nil else { continue }
+                var exactMatch: Int? = nil
+                var slideMatch: (localId: Int, startLine: UInt32)? = nil
+                for localId in 0..<mod.functionCount {
+                    guard let ld = bc.functions[localId].lazyDesc else { continue }
+                    if Int(ld.startLine) <= wantedLine && Int(ld.endLine) >= wantedLine {
+                        exactMatch = localId
+                        break
+                    }
+                    if Int(ld.startLine) > wantedLine && Int(ld.startLine) <= wantedLine + maxLineSlide {
+                        if slideMatch == nil || ld.startLine < slideMatch!.startLine {
+                            slideMatch = (localId, ld.startLine)
+                        }
+                    }
+                }
+                if let targetLocal = exactMatch ?? slideMatch?.localId {
+                    let denseIdx = Int(mod.baseFnId &+ UInt32(targetLocal))
+                    if denseIdx < funcCount && funcMetaPtr[denseIdx].code == prepStub {
+                        try? prepareFunctionLocked(fnId: UInt32(denseIdx), warm: true)
+                    }
+                }
+            }
+
+            // 2. Group each lazily compiled child module with its parent script so each logical
+            // script resolves to a single closest breakpoint location.
+            var rootOrder: [Int] = []
+            var rootMembers: [Int: [LoadedModule]] = [:]
             for (modIdx, mod) in loadedModules.enumerated() {
                 guard Self.scriptURLMatches(mod.sourceURL, url) else { continue }
-                var best: (line: Int, column: Int, localId: Int, pc: Int)?
-                for localId in 0..<mod.functionCount {
-                    _ = mod.withFunctionPositions(localId: localId) { bytes -> Bool? in
-                        SourcePositionTable.forEach(bytes) { entry in
-                            let line = Int(entry.line)
-                            let column = Int(entry.column)
-                            guard line >= wantedLine && line <= wantedLine + maxLineSlide else { return true }
-                            if let b = best, (b.line, b.column) <= (line, column) { return true }
-                            best = (line, column, localId, Int(entry.pc))
-                            return true
+                let rootIdx = Int(mod.parentModuleIndex ?? UInt32(modIdx))
+                if rootMembers[rootIdx] == nil {
+                    rootOrder.append(rootIdx)
+                }
+                rootMembers[rootIdx, default: []].append(mod)
+            }
+
+            var out: [BreakpointLocation] = []
+            for rootIdx in rootOrder {
+                guard let members = rootMembers[rootIdx] else { continue }
+                var best: (line: Int, column: Int, mod: LoadedModule, localId: Int, pc: Int)?
+                for mod in members {
+                    for localId in 0..<mod.functionCount {
+                        _ = mod.withFunctionPositions(localId: localId) { bytes -> Bool? in
+                            SourcePositionTable.forEach(bytes) { entry in
+                                let line = Int(entry.line)
+                                let column = Int(entry.column)
+                                guard line >= wantedLine && line <= wantedLine + maxLineSlide else { return true }
+                                if let b = best, (b.line, b.column) <= (line, column) { return true }
+                                best = (line, column, mod, localId, Int(entry.pc))
+                                return true
+                            }
+                            return nil
                         }
-                        return nil
                     }
                 }
                 guard let b = best else { continue }
-                let fnId = Int(mod.baseFnId &+ UInt32(b.localId))
+                let fnId = Int(b.mod.baseFnId &+ UInt32(b.localId))
                 // CH_OP_NOP is opcode 0. Operand A (bits 8..<16) holds the marker kind.
-                let hasMarker = debugCodeWord(mod: mod, localId: b.localId, pc: b.pc)
+                let hasMarker = debugCodeWord(mod: b.mod, localId: b.localId, pc: b.pc)
                     .map { ($0 & 0xFFFF) == (UInt32(CH_NOP_STATEMENT) << 8) } ?? false
                 out.append(BreakpointLocation(
-                    scriptId: String(modIdx + 1),
-                    url: mod.sourceURL,
+                    scriptId: String(rootIdx + 1),
+                    url: loadedModules[rootIdx].sourceURL,
                     fnId: fnId,
                     pc: b.pc,
                     lineNumber: max(0, b.line - 1),

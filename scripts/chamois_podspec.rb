@@ -16,16 +16,19 @@ module ChamoisPodspec
     s.static_framework = true
   end
 
-  # Swift 6 modules of the runtime. Release builds skip the dynamic exclusivity checks, as in
-  # `Package.swift`.
-  def self.swift(s, name, summary, dependencies)
+  # Swift 6 modules of the runtime. Runtime pods optimize for speed (-O), while cold compiler and
+  # inspector pods pass optimize_for_size: true (-Osize) to keep Release iOS binaries smaller.
+  # Release builds skip the dynamic exclusivity checks, as in `Package.swift`.
+  def self.swift(s, name, summary, dependencies, optimize_for_size: false)
     common(s, name, summary)
     s.swift_version = '6.0'
     s.source_files = "Sources/#{name}/**/*.swift"
     dependencies.each { |d| s.dependency d }
-    s.pod_target_xcconfig = {
+    xcconfig = {
       'DEFINES_MODULE' => 'YES',
       'OTHER_SWIFT_FLAGS[config=Release]' => '$(inherited) -enforce-exclusivity=unchecked',
     }
+    xcconfig['SWIFT_OPTIMIZATION_LEVEL[config=Release]'] = '-Osize' if optimize_for_size
+    s.pod_target_xcconfig = xcconfig
   end
 end

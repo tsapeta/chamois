@@ -634,8 +634,9 @@ extension JSVM {
         var column = 0
         if let (mod, localId) = resolveFunctionOrigin(fnId) {
             url = mod.sourceURL
-            if let modIdx = loadedModules.firstIndex(where: { $0.baseFnId == mod.baseFnId }) {
-                scriptId = String(modIdx + 1)
+            let rootIdx = Int(mod.parentModuleIndex ?? mod.moduleIndex)
+            if rootIdx < loadedModules.count {
+                scriptId = String(rootIdx + 1)
             }
             if localId >= 0 && localId < mod.functionCount {
                 let raw = mod.functionName(localId: localId)

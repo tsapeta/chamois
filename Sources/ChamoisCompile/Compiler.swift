@@ -44,15 +44,17 @@ public final class JSCompiler {
     private var atomMap: [RawUTF8Key: UInt16] = [:]
     private var literalObjects: [LiteralObjectDesc] = []
     private var literalArrays: [LiteralArrayDesc] = []
-    private var literalEntries: [LiteralEntry] = []
+    private var literalObjEntries: [LiteralObjEntry] = []
+    private var literalArrEntries: [UInt32] = []
     private var literalDoubles: [Double] = []
+    private var litDoubleMap: [UInt64: UInt32] = [:]
     private struct LitObjKey: Hashable {
-        let inlineCap: UInt16
-        let entries: [LiteralEntry]
+        let inlineCap: UInt8
+        let entries: [LiteralObjEntry]
     }
     private struct LitArrKey: Hashable {
-        let elemKind: UInt16
-        let entries: [LiteralEntry]
+        let elemKind: UInt8
+        let packedEntries: [UInt32]
         let doubleBits: [UInt64]
     }
     private var litObjMap: [LitObjKey: UInt16] = [:]
@@ -105,7 +107,7 @@ public final class JSCompiler {
     ) throws -> BytecodeModule {
         try CompileStack.run { stack in
             let isTS = language.isTypeScript
-            let enableLazy = lazy && !debugStatements && !isTS && !language.isJSX
+            let enableLazy = lazy && !isTS && !language.isJSX
             var parser: Parser
             if language.isJSX {
                 let effectiveJSX = JSXOptions.resolvingPragmas(in: source, defaults: jsx)
@@ -197,6 +199,7 @@ public final class JSCompiler {
             parser.inStrictMode = desc.isStrictEnclosing
             let compiler = JSCompiler(stackGuard: stack)
             compiler.currentModuleName = moduleName
+            compiler.emitDebugStatements = desc.debugStatements
             let entryId: Int
             if desc.isFuncDecl {
                 let stmt = try parser.parseFuncDecl(isAsync: false)
@@ -375,7 +378,8 @@ public final class JSCompiler {
             entryFunctionId: 0,
             literalObjects: literalObjects,
             literalArrays: literalArrays,
-            literalEntries: literalEntries,
+            literalObjEntries: literalObjEntries,
+            literalArrEntries: literalArrEntries,
             literalDoubles: literalDoubles,
             lazySource: hasLazyFunctions ? lazySource : nil
         )
@@ -1567,12 +1571,24 @@ public final class JSCompiler {
     ) throws -> Int {
         if body.count == 1, case .lazyBody(let desc) = body[0] {
             let canDefer = (parent != nil && parent!.isTopLevel && parent!.scopeDepth == 0 &&
-                parent!.totalWithDepth == 0 && parent!.locals.isEmpty && !emitDebugStatements &&
+                parent!.totalWithDepth == 0 && parent!.locals.isEmpty &&
                 !isTopLevel && !isArrow && !isClassConstructor &&
                 generatorKind == 0 && evalContext == nil && lazySource != nil)
             if canDefer {
                 let fnId = functions.count
                 let stubRegs = UInt16(max(params.count, 1))
+                let effectiveDesc = LazyFunctionDesc(
+                    fnByteStart: desc.fnByteStart,
+                    fnByteEnd: desc.fnByteEnd,
+                    startLine: desc.startLine,
+                    startCol: desc.startCol,
+                    endLine: desc.endLine,
+                    isStrictEnclosing: desc.isStrictEnclosing,
+                    bodyHasUseStrict: desc.bodyHasUseStrict,
+                    isFuncDecl: desc.isFuncDecl,
+                    isTypeScript: desc.isTypeScript,
+                    debugStatements: emitDebugStatements
+                )
                 functions.append(FunctionBytecode(
                     name: name,
                     numRegs: stubRegs,
@@ -1593,7 +1609,7 @@ public final class JSCompiler {
                     positions: [],
                     paramTypeHints: typeHints?.params ?? [],
                     returnTypeHint: typeHints?.returnType ?? .any,
-                    lazyDesc: desc
+                    lazyDesc: effectiveDesc
                 ))
                 hasLazyFunctions = true
                 return fnId
@@ -3890,69 +3906,89 @@ public final class JSCompiler {
             !key.hasPrefix("__priv_")
     }
 
-    private func makeLiteralEntry(_ expr: Expr, atomIdx: UInt32) -> (entry: LiteralEntry, isDouble: Bool) {
+    private func internLiteralDouble(_ d: Double) -> UInt32? {
+        let bits = d.isNaN ? CH_CANONICAL_NAN_BITS : d.bitPattern
+        if let existing = litDoubleMap[bits] { return existing }
+        guard literalDoubles.count < (1 << 29) else { return nil }
+        let idx = UInt32(literalDoubles.count)
+        literalDoubles.append(Double(bitPattern: bits))
+        litDoubleMap[bits] = idx
+        return idx
+    }
+
+    private func packLiteralValue(_ expr: Expr) -> (packed: UInt32, isDouble: Bool)? {
         switch expr {
         case .undefined:
-            return (LiteralEntry(kind: UInt32(CH_LIT_UNDEFINED), atomIdx: atomIdx, payload: 0), false)
+            return (UInt32(CH_LIT_UNDEFINED), false)
         case .null:
-            return (LiteralEntry(kind: UInt32(CH_LIT_NULL), atomIdx: atomIdx, payload: 0), false)
+            return (UInt32(CH_LIT_NULL), false)
         case .bool(let b):
-            return (LiteralEntry(kind: UInt32(b ? CH_LIT_TRUE : CH_LIT_FALSE), atomIdx: atomIdx, payload: 0), false)
+            return (UInt32(b ? CH_LIT_TRUE : CH_LIT_FALSE), false)
         case .string(let s):
-            return (LiteralEntry(kind: UInt32(CH_LIT_STR_IDX), atomIdx: atomIdx, payload: UInt64(internString(s))), false)
+            let sIdx = UInt32(internString(s))
+            guard sIdx < (1 << 29) else { return nil }
+            return ((sIdx << 3) | UInt32(CH_LIT_STR_IDX), false)
         default:
             let d = Self.constantNumericValue(expr) ?? 0.0
             if Self.isSmiDouble(d) {
-                let sv = (UInt32(bitPattern: Int32(d)) << 3) | UInt32(CH_STAG_SMI)
-                return (LiteralEntry(kind: UInt32(CH_LIT_SMI), atomIdx: atomIdx, payload: UInt64(sv)), false)
+                let sv = (UInt32(bitPattern: Int32(d)) << 3) | UInt32(CH_LIT_SMI)
+                return (sv, false)
             }
-            let bits = d.isNaN ? CH_CANONICAL_NAN_BITS : d.bitPattern
-            return (LiteralEntry(kind: UInt32(CH_LIT_DOUBLE), atomIdx: atomIdx, payload: bits), true)
+            guard let dIdx = internLiteralDouble(d) else { return nil }
+            return ((dIdx << 3) | UInt32(CH_LIT_DOUBLE), true)
         }
     }
 
     private func internLiteralObjectTemplate(pairs: [(String, Expr)], inlineCap: UInt16) -> UInt16? {
-        var entries: [LiteralEntry] = []
+        guard inlineCap <= 255 else { return nil }
+        var entries: [LiteralObjEntry] = []
         entries.reserveCapacity(pairs.count)
         var hasDouble = false
         for (k, v) in pairs {
             let atom = UInt32(internAtom(k))
-            let (e, isD) = makeLiteralEntry(v, atomIdx: atom)
+            guard let (packed, isD) = packLiteralValue(v) else { return nil }
             if isD { hasDouble = true }
-            entries.append(e)
+            entries.append(LiteralObjEntry(atomIdx: atom, packed: packed))
         }
-        let key = LitObjKey(inlineCap: inlineCap, entries: entries)
+        let cap8 = UInt8(inlineCap)
+        let key = LitObjKey(inlineCap: cap8, entries: entries)
         if let existing = litObjMap[key] { return existing }
         guard literalObjects.count < 65_536 else { return nil }
         let idx = UInt16(literalObjects.count)
-        let entryOffset = UInt32(literalEntries.count)
-        literalEntries.append(contentsOf: entries)
+        let entryOffset = UInt32(literalObjEntries.count)
+        literalObjEntries.append(contentsOf: entries)
         literalObjects.append(LiteralObjectDesc(
             entryOffset: entryOffset,
             count: UInt16(entries.count),
-            inlineCap: inlineCap,
-            flags: hasDouble ? UInt32(CH_LIT_OBJ_HAS_DOUBLE) : 0
+            inlineCap: cap8,
+            flags: hasDouble ? UInt8(CH_LIT_OBJ_HAS_DOUBLE) : 0
         ))
         litObjMap[key] = idx
         return idx
     }
 
     private func internLiteralDoubleArrayTemplate(_ values: [Double]) -> UInt16? {
+        guard values.count <= 4096 else { return nil }
         var bits: [UInt64] = []
         bits.reserveCapacity(values.count)
         for d in values {
             bits.append(d.isNaN ? CH_CANONICAL_NAN_BITS : d.bitPattern)
         }
-        let key = LitArrKey(elemKind: UInt16(CH_ELEM_PACKED_DOUBLE), entries: [], doubleBits: bits)
+        let key = LitArrKey(elemKind: UInt8(CH_ELEM_PACKED_DOUBLE), packedEntries: [], doubleBits: bits)
         if let existing = litArrMap[key] { return existing }
         guard literalArrays.count < 65_536 else { return nil }
         let idx = UInt16(literalArrays.count)
         let entryOffset = UInt32(literalDoubles.count)
-        for b in bits { literalDoubles.append(Double(bitPattern: b)) }
+        for b in bits {
+            if litDoubleMap[b] == nil && literalDoubles.count < (1 << 29) {
+                litDoubleMap[b] = UInt32(literalDoubles.count)
+            }
+            literalDoubles.append(Double(bitPattern: b))
+        }
         literalArrays.append(LiteralArrayDesc(
             entryOffset: entryOffset,
-            count: UInt32(values.count),
-            elemKind: UInt16(CH_ELEM_PACKED_DOUBLE),
+            count: UInt16(values.count),
+            elemKind: UInt8(CH_ELEM_PACKED_DOUBLE),
             flags: 0
         ))
         litArrMap[key] = idx
@@ -3960,25 +3996,26 @@ public final class JSCompiler {
     }
 
     private func internLiteralSVArrayTemplate(_ elems: [Expr]) -> UInt16? {
-        var entries: [LiteralEntry] = []
-        entries.reserveCapacity(elems.count)
+        guard elems.count <= 4096 else { return nil }
+        var packedList: [UInt32] = []
+        packedList.reserveCapacity(elems.count)
         var hasDouble = false
         for e in elems {
-            let (le, isD) = makeLiteralEntry(e, atomIdx: 0)
+            guard let (packed, isD) = packLiteralValue(e) else { return nil }
             if isD { hasDouble = true }
-            entries.append(le)
+            packedList.append(packed)
         }
-        let key = LitArrKey(elemKind: UInt16(CH_ELEM_PACKED_SV), entries: entries, doubleBits: [])
+        let key = LitArrKey(elemKind: UInt8(CH_ELEM_PACKED_SV), packedEntries: packedList, doubleBits: [])
         if let existing = litArrMap[key] { return existing }
         guard literalArrays.count < 65_536 else { return nil }
         let idx = UInt16(literalArrays.count)
-        let entryOffset = UInt32(literalEntries.count)
-        literalEntries.append(contentsOf: entries)
+        let entryOffset = UInt32(literalArrEntries.count)
+        literalArrEntries.append(contentsOf: packedList)
         literalArrays.append(LiteralArrayDesc(
             entryOffset: entryOffset,
-            count: UInt32(entries.count),
-            elemKind: UInt16(CH_ELEM_PACKED_SV),
-            flags: hasDouble ? UInt16(CH_LIT_ARR_HAS_DOUBLE) : 0
+            count: UInt16(packedList.count),
+            elemKind: UInt8(CH_ELEM_PACKED_SV),
+            flags: hasDouble ? UInt8(CH_LIT_ARR_HAS_DOUBLE) : 0
         ))
         litArrMap[key] = idx
         return idx

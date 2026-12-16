@@ -347,6 +347,10 @@ public final class CDPSession: @unchecked Sendable {
         if let sid = scriptIdForVMScript[vmScriptId] {
             return (sid, scriptSources[sid]?.url ?? vmURL)
         }
+        if !vmURL.isEmpty, let match = scriptSources.first(where: { JSVM.scriptURLMatches($0.value.url, vmURL) }) {
+            scriptIdForVMScript[vmScriptId] = match.key
+            return (match.key, match.value.url)
+        }
         return (vmScriptId == "0" ? "1" : vmScriptId, vmURL)
     }
 

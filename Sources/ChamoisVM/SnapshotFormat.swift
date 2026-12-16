@@ -1560,21 +1560,24 @@ private extension JSVM {
                 for o in meta.literalObjects {
                     w.writeU32(o.entryOffset)
                     w.writeU16(o.count)
-                    w.writeU16(o.inlineCap)
-                    w.writeU32(o.flags)
+                    w.writeU8(o.inlineCap)
+                    w.writeU8(o.flags)
                 }
                 w.writeU32(UInt32(meta.literalArrays.count))
                 for a in meta.literalArrays {
                     w.writeU32(a.entryOffset)
-                    w.writeU32(a.count)
-                    w.writeU16(a.elemKind)
-                    w.writeU16(a.flags)
+                    w.writeU16(a.count)
+                    w.writeU8(a.elemKind)
+                    w.writeU8(a.flags)
                 }
-                w.writeU32(UInt32(meta.literalEntries.count))
-                for e in meta.literalEntries {
-                    w.writeU32(e.kind)
+                w.writeU32(UInt32(meta.literalObjEntries.count))
+                for e in meta.literalObjEntries {
                     w.writeU32(e.atomIdx)
-                    w.writeU64(e.payload)
+                    w.writeU32(e.packed)
+                }
+                w.writeU32(UInt32(meta.literalArrEntries.count))
+                for p in meta.literalArrEntries {
+                    w.writeU32(p)
                 }
                 w.writeU32(UInt32(meta.literalDoubles.count))
                 for d in meta.literalDoubles {
@@ -1612,11 +1615,13 @@ private extension JSVM {
                         w.writeU32(ld.fnByteEnd)
                         w.writeU32(ld.startLine)
                         w.writeU32(ld.startCol)
+                        w.writeU32(ld.endLine)
                         var lBits: UInt8 = 0
                         if ld.isStrictEnclosing { lBits |= 1 }
                         if ld.bodyHasUseStrict { lBits |= 2 }
                         if ld.isFuncDecl { lBits |= 4 }
                         if ld.isTypeScript { lBits |= 8 }
+                        if ld.debugStatements { lBits |= 16 }
                         w.writeU8(lBits)
                     } else {
                         w.writeBool(false)
@@ -2380,8 +2385,8 @@ private extension JSVM {
                     litObjs.append(LiteralObjectDesc(
                         entryOffset: try r.readU32(),
                         count: try r.readU16(),
-                        inlineCap: try r.readU16(),
-                        flags: try r.readU32()
+                        inlineCap: try r.readU8(),
+                        flags: try r.readU8()
                     ))
                 }
                 let laCount = Int(try r.readU32())
@@ -2390,20 +2395,25 @@ private extension JSVM {
                 for _ in 0..<laCount {
                     litArrs.append(LiteralArrayDesc(
                         entryOffset: try r.readU32(),
-                        count: try r.readU32(),
-                        elemKind: try r.readU16(),
-                        flags: try r.readU16()
+                        count: try r.readU16(),
+                        elemKind: try r.readU8(),
+                        flags: try r.readU8()
                     ))
                 }
-                let leCount = Int(try r.readU32())
-                var litEntries: [LiteralEntry] = []
-                litEntries.reserveCapacity(leCount)
-                for _ in 0..<leCount {
-                    litEntries.append(LiteralEntry(
-                        kind: try r.readU32(),
+                let loeCount = Int(try r.readU32())
+                var litObjEntries: [LiteralObjEntry] = []
+                litObjEntries.reserveCapacity(loeCount)
+                for _ in 0..<loeCount {
+                    litObjEntries.append(LiteralObjEntry(
                         atomIdx: try r.readU32(),
-                        payload: try r.readU64()
+                        packed: try r.readU32()
                     ))
+                }
+                let laeCount = Int(try r.readU32())
+                var litArrEntries: [UInt32] = []
+                litArrEntries.reserveCapacity(laeCount)
+                for _ in 0..<laeCount {
+                    litArrEntries.append(try r.readU32())
                 }
                 let ldCount = Int(try r.readU32())
                 var litDoubles: [Double] = []
@@ -2446,16 +2456,19 @@ private extension JSVM {
                         let e = try r.readU32()
                         let ln = try r.readU32()
                         let cl = try r.readU32()
+                        let el = try r.readU32()
                         let lb = try r.readU8()
                         lazyDesc = LazyFunctionDesc(
                             fnByteStart: s,
                             fnByteEnd: e,
                             startLine: ln,
                             startCol: cl,
+                            endLine: el,
                             isStrictEnclosing: (lb & 1) != 0,
                             bodyHasUseStrict: (lb & 2) != 0,
                             isFuncDecl: (lb & 4) != 0,
-                            isTypeScript: (lb & 8) != 0
+                            isTypeScript: (lb & 8) != 0,
+                            debugStatements: (lb & 16) != 0
                         )
                     } else {
                         lazyDesc = nil
@@ -2513,7 +2526,8 @@ private extension JSVM {
                     entryFunctionId: entryFunctionId,
                     literalObjects: litObjs,
                     literalArrays: litArrs,
-                    literalEntries: litEntries,
+                    literalObjEntries: litObjEntries,
+                    literalArrEntries: litArrEntries,
                     literalDoubles: litDoubles,
                     lazySource: lazySource
                 )
@@ -2729,6 +2743,8 @@ private extension JSVM {
             statePtr.pointee.mappedLitBuf = primary.litBufPtr.map { UnsafePointer($0) }
             statePtr.pointee.mappedStringTable = img.stringTableBytesPtr
             statePtr.pointee.mappedUtf8Blob = img.utf8BlobBytesPtr
+            statePtr.pointee.mappedFuncOverflow = img.funcOverflowBytesPtr
+            statePtr.pointee.mappedFuncOverflowCount = UInt32(img.funcOverflowCount)
             statePtr.pointee.mappedModIndex = primaryModIdx
             statePtr.pointee.mappedTotalCodeWords = UInt32(img.totalCodeWords)
             statePtr.pointee.mappedTotalConsts = UInt32(img.totalConsts)
@@ -2749,6 +2765,8 @@ private extension JSVM {
             statePtr.pointee.mappedLitBuf = nil
             statePtr.pointee.mappedStringTable = nil
             statePtr.pointee.mappedUtf8Blob = nil
+            statePtr.pointee.mappedFuncOverflow = nil
+            statePtr.pointee.mappedFuncOverflowCount = 0
             statePtr.pointee.mappedModIndex = 0
             statePtr.pointee.mappedTotalCodeWords = 0
             statePtr.pointee.mappedTotalConsts = 0

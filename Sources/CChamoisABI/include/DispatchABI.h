@@ -1214,41 +1214,39 @@ typedef struct {
     uint32_t localId;
 } ChFuncOrigin;
 
-/* Constant literal template value kinds inside CHBCLIT\x01 sections. */
+/* Constant literal template value kinds (low 3 bits of packed uint32_t) inside CHBCLIT\x02 sections.
+ * CH_LIT_SMI intentionally matches CH_STAG_SMI (3) so a packed SMI word is already a runtime SmallValue. */
 #define CH_LIT_UNDEFINED 0u
 #define CH_LIT_NULL      1u
 #define CH_LIT_FALSE     2u
-#define CH_LIT_TRUE      3u
-#define CH_LIT_SMI       4u  /* payload lo 32 bits = pre-encoded SmallValue (val << 3) | CH_STAG_SMI */
-#define CH_LIT_DOUBLE    5u  /* payload = canonical IEEE-754 double bits (allocates fresh owned box) */
-#define CH_LIT_STR_IDX   6u  /* payload lo 32 bits = strIdx into module's strPool */
+#define CH_LIT_SMI       3u  /* == CH_STAG_SMI: packed word IS the pre-encoded SmallValue */
+#define CH_LIT_TRUE      4u
+#define CH_LIT_DOUBLE    5u  /* (packed >> 3) = index into module's literal doubles table */
+#define CH_LIT_STR_IDX   6u  /* (packed >> 3) = strIdx into module's strPool */
 
 #define CH_LIT_OBJ_HAS_DOUBLE 1u
 #define CH_LIT_ARR_HAS_DOUBLE 1u
 
-/* 16-byte constant literal entry (identical layout in memory and in zero-copy .chbc v2 mmap). */
+/* 8-byte constant object literal entry (identical layout in memory and in zero-copy .chbc mmap). */
 typedef struct {
-    uint32_t kind;
-    uint32_t atomIdx;   /* module-local atom index for object keys; 0 for array elements */
-    uint64_t payload;
-} ChLitEntry;
+    uint32_t atomIdx;   /* module-local atom index for object property key */
+    uint32_t packed;    /* (payload << 3) | kind; for CH_LIT_SMI, equals SmallValue directly */
+} ChLitObjEntry;
 
-/* 16-byte constant object literal descriptor (zero-copy in .chbc v2 mmap). */
+/* 8-byte constant object literal descriptor (zero-copy in .chbc mmap). */
 typedef struct {
-    uint32_t entryOffset;
-    uint16_t count;     /* 2..255 constant own properties */
-    uint16_t inlineCap; /* exact ChObjectCell.header.aux (>= count, <= 255) */
-    uint32_t flags;     /* CH_LIT_OBJ_HAS_DOUBLE */
-    uint32_t pad;
+    uint32_t entryOffset; /* index into objEntries */
+    uint16_t count;       /* 2..255 constant own properties */
+    uint8_t  inlineCap;   /* exact ChObjectCell.header.aux (>= count, <= 255) */
+    uint8_t  flags;       /* CH_LIT_OBJ_HAS_DOUBLE */
 } ChLitObjDesc;
 
-/* 16-byte constant array literal descriptor (zero-copy in .chbc v2 mmap). */
+/* 8-byte constant array literal descriptor (zero-copy in .chbc mmap). */
 typedef struct {
-    uint32_t entryOffset; /* index into entries (PACKED_SV) or doubles (PACKED_DOUBLE) */
-    uint32_t count;       /* element count */
-    uint16_t elemKind;    /* CH_ELEM_PACKED_SV or CH_ELEM_PACKED_DOUBLE */
-    uint16_t flags;       /* CH_LIT_ARR_HAS_DOUBLE */
-    uint32_t pad;
+    uint32_t entryOffset; /* index into arrEntries (PACKED_SV) or doubles (PACKED_DOUBLE) */
+    uint16_t count;       /* 0..4096 elements */
+    uint8_t  elemKind;    /* CH_ELEM_PACKED_SV or CH_ELEM_PACKED_DOUBLE */
+    uint8_t  flags;       /* CH_LIT_ARR_HAS_DOUBLE */
 } ChLitArrDesc;
 
 /* VM-local per-object-template shape cache (zero heap pointers; zeroed on checkpoint/snapshot restore). */
@@ -1261,13 +1259,16 @@ typedef struct {
 typedef struct {
     const ChLitObjDesc *objs;
     const ChLitArrDesc *arrs;
-    const ChLitEntry *entries;
+    const ChLitObjEntry *objEntries;
+    const uint32_t *arrEntries;
     const double *doubles;
     ChLitObjCache *objCache;
     uint32_t objCount;
     uint32_t arrCount;
-    uint32_t entryCount;
+    uint32_t objEntryCount;
+    uint32_t arrEntryCount;
     uint32_t doubleCount;
+    uint32_t pad;
 } ChLitBufTable;
 
 typedef struct {
@@ -1657,6 +1658,8 @@ struct ChVmState {
     const ChLitBufTable *mappedLitBuf;
     const uint8_t *mappedStringTable;
     const uint8_t *mappedUtf8Blob;
+    const uint8_t *mappedFuncOverflow;
+    uint32_t mappedFuncOverflowCount;
     uint32_t mappedModIndex;
     uint32_t mappedTotalCodeWords;
     uint32_t mappedTotalConsts;
@@ -3320,6 +3323,39 @@ static inline uint32_t ch_resolve_dense_fn_id(const ChVmState *vm, uint32_t fnId
     return UINT32_MAX;
 }
 
+static inline int ch_mapped_is_plain_fn(const ChVmState *vm, uint32_t localId) {
+    const uint8_t *p = vm->mappedFuncTable + (size_t)localId * 16u;
+    uint32_t w0;
+    memcpy(&w0, p, 4);
+    if (__builtin_expect((w0 & 0x80000000u) == 0u, 1)) {
+        uint32_t w3;
+        memcpy(&w3, p + 12, 4);
+        return ((w3 >> 30) & 3u) == 0u;
+    }
+    const uint32_t ovIdx = w0 & 0x7FFFFFFFu;
+    if (vm->mappedFuncOverflow == NULL || ovIdx >= vm->mappedFuncOverflowCount) return 0;
+    return vm->mappedFuncOverflow[(size_t)ovIdx * 48u + 47u] == 0u;
+}
+
+static inline int ch_mapped_closure_info(const ChVmState *vm, uint32_t localId, uint16_t *outNuv, uint8_t *outFlags) {
+    const uint8_t *p = vm->mappedFuncTable + (size_t)localId * 16u;
+    uint32_t w0;
+    memcpy(&w0, p, 4);
+    if (__builtin_expect((w0 & 0x80000000u) == 0u, 1)) {
+        uint32_t w3;
+        memcpy(&w3, p + 12, 4);
+        *outNuv = (uint16_t)((w3 >> 24) & 0x3Fu);
+        *outFlags = (uint8_t)((w0 >> 24) & 0x7Fu);
+        return 1;
+    }
+    const uint32_t ovIdx = w0 & 0x7FFFFFFFu;
+    if (__builtin_expect(vm->mappedFuncOverflow == NULL || ovIdx >= vm->mappedFuncOverflowCount, 0)) return 0;
+    const uint8_t *lp = vm->mappedFuncOverflow + (size_t)ovIdx * 48u;
+    memcpy(outNuv, lp + 42u, sizeof(uint16_t));
+    *outFlags = lp[46u];
+    return 1;
+}
+
 /* Reads logical slot `slot` (inline < aux, else overflow[slot - aux]) from a CH_CELL_OBJECT. */
 static inline int ch_mega_read_obj_slot(const uint8_t *cage, uint32_t objOff, uint16_t aux, uint32_t slot, uint64_t *outVal) {
     uint32_t sv;
@@ -3629,8 +3665,7 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
                 vm->mappedRealmPad != vm->padFast) return 0;
             const uint32_t localId = rawFnId - vm->mappedBaseFnId;
             if (localId >= vm->mappedFuncCount) return 0;
-            /* byte 47 = generatorKind (0 = plain function -> %Function.prototype%) */
-            if (vm->mappedFuncTable[(size_t)localId * 48u + 47u] != 0u) return 0;
+            if (!ch_mapped_is_plain_fn(vm, localId)) return 0;
         }
         const ChMegaGetEntry *e = &vm->megaGetCache[CH_MEGA_GET_INDEX(CH_MEGA_SHAPE_CLOSURE_PROTO, globalAtom)];
         const uint32_t ke = e->kindEpoch;
@@ -4557,22 +4592,25 @@ static inline int ch_new_obj_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint3
     curPtr += objSz;
 
     uint8_t *cage = vm->cageBase;
-    const ChLitEntry *entries = tbl->entries + desc.entryOffset;
+    const ChLitObjEntry *entries = tbl->objEntries + desc.entryOffset;
     const uint64_t *strPool = fm->strPool;
     uint8_t *slots = cage + objOff + sizeof(ChObjectCell);
 
     for (uint32_t i = 0; i < count; i++) {
         uint32_t sv;
-        const uint32_t kind = entries[i].kind;
+        const uint32_t packed = entries[i].packed;
+        const uint32_t kind = packed & 7u;
         if (kind == CH_LIT_SMI) {
-            sv = (uint32_t)entries[i].payload;
+            sv = packed;
         } else if (kind == CH_LIT_STR_IDX) {
-            const uint32_t sIdx = (uint32_t)entries[i].payload;
+            const uint32_t sIdx = packed >> 3;
             if (__builtin_expect(sIdx >= fm->numStrings, 0)) return 0;
             const uint64_t sVal = strPool[sIdx];
             if (__builtin_expect(sVal == 0, 0)) return 0;
             sv = ch_as_ptr(sVal) | CH_STAG_STRING;
         } else if (kind == CH_LIT_DOUBLE) {
+            const uint32_t dIdx = packed >> 3;
+            if (__builtin_expect(dIdx >= tbl->doubleCount, 0)) return 0;
             const uint32_t dbSz = (uint32_t)((sizeof(ChBoxedDoubleCell) + 7u) & ~7u);
             if (__builtin_expect((uint64_t)curPtr + (uint64_t)dbSz > (uint64_t)vm->nurseryEnd, 0)) return 0;
             const uint32_t dbOff = curPtr;
@@ -4582,7 +4620,7 @@ static inline int ch_new_obj_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint3
             db.header.flags = CH_FLAG_BOXED_OWNED;
             db.header.aux = 0;
             db.header.extra = 0;
-            memcpy(&db.value, &entries[i].payload, sizeof(double));
+            memcpy(&db.value, &tbl->doubles[dIdx], sizeof(double));
             memcpy(cage + dbOff, &db, sizeof(db));
             sv = dbOff | CH_STAG_BOXED_DOUBLE;
         } else if (kind == CH_LIT_FALSE) {
@@ -4619,7 +4657,7 @@ static inline int ch_new_arr_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint3
     if (elemKind == CH_ELEM_PACKED_DOUBLE) {
         if (__builtin_expect((uint64_t)desc.entryOffset + (uint64_t)count > (uint64_t)tbl->doubleCount, 0)) return 0;
     } else if (elemKind == CH_ELEM_PACKED_SV) {
-        if (__builtin_expect((uint64_t)desc.entryOffset + (uint64_t)count > (uint64_t)tbl->entryCount, 0)) return 0;
+        if (__builtin_expect((uint64_t)desc.entryOffset + (uint64_t)count > (uint64_t)tbl->arrEntryCount, 0)) return 0;
     } else {
         return 0;
     }
@@ -4642,21 +4680,24 @@ static inline int ch_new_arr_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint3
             memcpy(cage + stOff + sizeof(ChDoubleArrayCell), tbl->doubles + desc.entryOffset, (size_t)count * sizeof(double));
         }
     } else {
-        const ChLitEntry *entries = tbl->entries + desc.entryOffset;
+        const uint32_t *entries = tbl->arrEntries + desc.entryOffset;
         const uint64_t *strPool = fm->strPool;
         uint8_t *dstElems = cage + stOff + sizeof(ChSmallValueArrayCell);
         for (uint32_t i = 0; i < count; i++) {
             uint32_t sv;
-            const uint32_t kind = entries[i].kind;
+            const uint32_t packed = entries[i];
+            const uint32_t kind = packed & 7u;
             if (kind == CH_LIT_SMI) {
-                sv = (uint32_t)entries[i].payload;
+                sv = packed;
             } else if (kind == CH_LIT_STR_IDX) {
-                const uint32_t sIdx = (uint32_t)entries[i].payload;
+                const uint32_t sIdx = packed >> 3;
                 if (__builtin_expect(sIdx >= fm->numStrings, 0)) return 0;
                 const uint64_t sVal = strPool[sIdx];
                 if (__builtin_expect(sVal == 0, 0)) return 0;
                 sv = ch_as_ptr(sVal) | CH_STAG_STRING;
             } else if (kind == CH_LIT_DOUBLE) {
+                const uint32_t dIdx = packed >> 3;
+                if (__builtin_expect(dIdx >= tbl->doubleCount, 0)) return 0;
                 const uint32_t dbSz = (uint32_t)((sizeof(ChBoxedDoubleCell) + 7u) & ~7u);
                 if (__builtin_expect((uint64_t)curPtr + (uint64_t)dbSz > (uint64_t)vm->nurseryEnd, 0)) return 0;
                 const uint32_t dbOff = curPtr;
@@ -4666,7 +4707,7 @@ static inline int ch_new_arr_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint3
                 db.header.flags = CH_FLAG_BOXED_OWNED;
                 db.header.aux = 0;
                 db.header.extra = 0;
-                memcpy(&db.value, &entries[i].payload, sizeof(double));
+                memcpy(&db.value, &tbl->doubles[dIdx], sizeof(double));
                 memcpy(cage + dbOff, &db, sizeof(db));
                 sv = dbOff | CH_STAG_BOXED_DOUBLE;
             } else if (kind == CH_LIT_FALSE) {
@@ -4853,14 +4894,13 @@ static inline int ch_new_closure_fast(ChVmState *vm, uint32_t fnId, uint64_t *ou
             nuv = vm->funcs[storedFnId].numUpvalues;
             cFlags = vm->funcs[storedFnId].closureFlags;
         } else {
-            /* Unmaterialized mapped .chbc v2 function: read numUpvalues and flags directly from
-             * the read-only mmap funcTable without materializing a dense ChFuncMeta entry. */
+            /* Unmaterialized mapped .chbc function: read numUpvalues and flags directly from
+             * the read-only mmap compact funcTable without materializing a dense ChFuncMeta entry. */
             if (__builtin_expect(vm->mappedFuncTable == NULL || fnId < vm->mappedBaseFnId, 0)) return 0;
             const uint32_t localId = fnId - vm->mappedBaseFnId;
             if (__builtin_expect(localId >= vm->mappedFuncCount, 0)) return 0;
-            const uint8_t *desc = vm->mappedFuncTable + (size_t)localId * 48u;
-            memcpy(&nuv, desc + 42u, sizeof(nuv));
-            const uint8_t dFlags = desc[46u];
+            uint8_t dFlags = 0;
+            if (__builtin_expect(!ch_mapped_closure_info(vm, localId, &nuv, &dFlags), 0)) return 0;
             if (__builtin_expect(nuv > 255u, 0)) return 0;
             cFlags = (uint8_t)(((dFlags & 2u) ? CH_FLAG_CLASS_CTOR : 0u) | ((dFlags & 16u) ? CH_FLAG_NON_CTOR : 0u));
         }
@@ -5563,7 +5603,7 @@ CH_AOT_INLINE int ch_get_prim_method_fast(
                 if (vm->mappedFuncTable == NULL || rawFnId < vm->mappedBaseFnId ||
                     vm->mappedRealmPad != vm->padFast) return 0;
                 const uint32_t localId = rawFnId - vm->mappedBaseFnId;
-                if (localId >= vm->mappedFuncCount || vm->mappedFuncTable[(size_t)localId * 48u + 47u] != 0u) return 0;
+                if (localId >= vm->mappedFuncCount || !ch_mapped_is_plain_fn(vm, localId)) return 0;
             }
             holder = vm->functionProto;
             kind = CH_PIC_CLOSURE_PROTO_INLINE;

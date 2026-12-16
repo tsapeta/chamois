@@ -1002,24 +1002,24 @@ extension JSVM {
         guard let tblPtr = mod.litBufPtr,
               Int(tplIdx) < Int(tblPtr.pointee.objCount),
               let objs = tblPtr.pointee.objs,
-              let entries = tblPtr.pointee.entries,
+              let entries = tblPtr.pointee.objEntries,
               let cache = tblPtr.pointee.objCache else {
             throw VMError.runtimeError("Literal object template \(tplIdx) out of range")
         }
         let desc = objs[Int(tplIdx)]
         let count = Int(desc.count)
-        let cap = desc.inlineCap
+        let cap = UInt16(desc.inlineCap)
         let entryBase = Int(desc.entryOffset)
         guard count >= 2, count <= 255, cap >= desc.count, cap <= 255,
-              UInt64(desc.entryOffset) + UInt64(desc.count) <= UInt64(tblPtr.pointee.entryCount) else {
+              UInt64(desc.entryOffset) + UInt64(desc.count) <= UInt64(tblPtr.pointee.objEntryCount) else {
             throw VMError.runtimeError("Invalid literal object template \(tplIdx)")
         }
 
         // Materialize all string literals in the template before allocating the object.
         for i in 0..<count {
-            let e = entries[entryBase + i]
-            if e.kind == UInt32(CH_LIT_STR_IDX) {
-                let sIdx = Int(UInt32(truncatingIfNeeded: e.payload))
+            let packed = entries[entryBase + i].packed
+            if (packed & 7) == UInt32(CH_LIT_STR_IDX) {
+                let sIdx = Int(packed >> 3)
                 guard sIdx >= 0 && sIdx < mod.stringCount else {
                     throw VMError.runtimeError("Literal object string index \(sIdx) out of range")
                 }
@@ -1054,9 +1054,9 @@ extension JSVM {
         defer { popTempRoots(to: mark) }
 
         for i in 0..<count {
-            let e = entries[entryBase + i]
+            let packed = entries[entryBase + i].packed
             let sv: SmallValue
-            switch e.kind {
+            switch packed & 7 {
             case UInt32(CH_LIT_UNDEFINED):
                 continue
             case UInt32(CH_LIT_NULL):
@@ -1066,17 +1066,20 @@ extension JSVM {
             case UInt32(CH_LIT_TRUE):
                 sv = .true
             case UInt32(CH_LIT_SMI):
-                sv = SmallValue(raw: UInt32(truncatingIfNeeded: e.payload))
+                sv = SmallValue(raw: packed)
             case UInt32(CH_LIT_STR_IDX):
-                let sIdx = Int(UInt32(truncatingIfNeeded: e.payload))
+                let sIdx = Int(packed >> 3)
                 let sRaw = mod.strPoolBuf[sIdx]
                 guard sRaw != 0, let sPtr = JSValue(raw: sRaw).asPtr else {
                     throw VMError.runtimeError("Unmaterialized literal string \(sIdx)")
                 }
                 sv = .string(sPtr)
             case UInt32(CH_LIT_DOUBLE):
-                let d = Double(bitPattern: e.payload)
-                sv = try heap.packSmallValue(.number(d), roots: self)
+                let dIdx = Int(packed >> 3)
+                guard let doubles = tblPtr.pointee.doubles, dIdx < Int(tblPtr.pointee.doubleCount) else {
+                    throw VMError.runtimeError("Literal double index \(dIdx) out of range")
+                }
+                sv = try heap.packSmallValue(.number(doubles[dIdx]), roots: self)
             default:
                 sv = .undefined
             }
@@ -1109,10 +1112,10 @@ extension JSVM {
             let arrVal = try allocArray(capacity: max(count, 4), elementsKind: UInt16(CH_ELEM_PACKED_DOUBLE))
             let arrPtr = arrVal.asPtr!
             let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
-            arrCell.pointee.header.extra = desc.count
+            arrCell.pointee.header.extra = UInt32(desc.count)
             let storPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
             let da = heap.rawPtr(storPtr).assumingMemoryBound(to: ChDoubleArrayCell.self)
-            da.pointee.len = desc.count
+            da.pointee.len = UInt32(desc.count)
             if count > 0 {
                 _ = memcpy(
                     heap.rawPtr(storPtr).advanced(by: MemoryLayout<ChDoubleArrayCell>.stride),
@@ -1124,15 +1127,15 @@ extension JSVM {
         }
 
         guard UInt32(desc.elemKind) == CH_ELEM_PACKED_SV,
-              let entries = tblPtr.pointee.entries,
-              UInt64(desc.entryOffset) + UInt64(desc.count) <= UInt64(tblPtr.pointee.entryCount) else {
+              let entries = tblPtr.pointee.arrEntries,
+              UInt64(desc.entryOffset) + UInt64(desc.count) <= UInt64(tblPtr.pointee.arrEntryCount) else {
             throw VMError.runtimeError("Invalid literal array template \(tplIdx)")
         }
         let entryBase = Int(desc.entryOffset)
         for i in 0..<count {
-            let e = entries[entryBase + i]
-            if e.kind == UInt32(CH_LIT_STR_IDX) {
-                let sIdx = Int(UInt32(truncatingIfNeeded: e.payload))
+            let packed = entries[entryBase + i]
+            if (packed & 7) == UInt32(CH_LIT_STR_IDX) {
+                let sIdx = Int(packed >> 3)
                 guard sIdx >= 0 && sIdx < mod.stringCount else {
                     throw VMError.runtimeError("Literal array string index \(sIdx) out of range")
                 }
@@ -1150,10 +1153,10 @@ extension JSVM {
         do {
             let arrPtr = tempRoot(at: arrRootIdx).asPtr!
             let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
-            arrCell.pointee.header.extra = desc.count
+            arrCell.pointee.header.extra = UInt32(desc.count)
             let storPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
             let sa = heap.rawPtr(storPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
-            sa.pointee.len = desc.count
+            sa.pointee.len = UInt32(desc.count)
             let elemsPtr = heap.rawPtr(storPtr)
                 .advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride)
                 .assumingMemoryBound(to: UInt32.self)
@@ -1161,9 +1164,9 @@ extension JSVM {
         }
 
         for i in 0..<count {
-            let e = entries[entryBase + i]
+            let packed = entries[entryBase + i]
             let sv: SmallValue
-            switch e.kind {
+            switch packed & 7 {
             case UInt32(CH_LIT_UNDEFINED):
                 continue
             case UInt32(CH_LIT_NULL):
@@ -1173,17 +1176,20 @@ extension JSVM {
             case UInt32(CH_LIT_TRUE):
                 sv = .true
             case UInt32(CH_LIT_SMI):
-                sv = SmallValue(raw: UInt32(truncatingIfNeeded: e.payload))
+                sv = SmallValue(raw: packed)
             case UInt32(CH_LIT_STR_IDX):
-                let sIdx = Int(UInt32(truncatingIfNeeded: e.payload))
+                let sIdx = Int(packed >> 3)
                 let sRaw = mod.strPoolBuf[sIdx]
                 guard sRaw != 0, let sPtr = JSValue(raw: sRaw).asPtr else {
                     throw VMError.runtimeError("Unmaterialized literal string \(sIdx)")
                 }
                 sv = .string(sPtr)
             case UInt32(CH_LIT_DOUBLE):
-                let d = Double(bitPattern: e.payload)
-                sv = try heap.packSmallValue(.number(d), roots: self)
+                let dIdx = Int(packed >> 3)
+                guard let doubles = tblPtr.pointee.doubles, dIdx < Int(tblPtr.pointee.doubleCount) else {
+                    throw VMError.runtimeError("Literal double index \(dIdx) out of range")
+                }
+                sv = try heap.packSmallValue(.number(doubles[dIdx]), roots: self)
             default:
                 sv = .undefined
             }

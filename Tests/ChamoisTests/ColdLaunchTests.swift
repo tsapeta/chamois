@@ -320,4 +320,129 @@ struct ColdLaunchTests {
         let out = try vm.evaluate(source, lazy: true)
         #expect(vm.readString(out) == "TypeError|true|7|val=ok}!")
     }
+
+    @Test("Lazy dev compilation works with debugStatements and resolves breakpoints inside deferred functions")
+    func testLazyWithDebugStatementsAndBreakpoints() throws {
+        let source = """
+            function untouched() {
+                const a = 1;
+                return a + 2;
+            }
+            function target(n) {
+                const x = n * 2;
+                const y = x + 3;
+                return y;
+            }
+            function caller() {
+                return target(10);
+            }
+            """
+        let bc = try JSCompiler.compile(source, moduleName: "app.js", debugStatements: true, lazy: true)
+        #expect(bc.lazySource != nil)
+        #expect(bc.functions.contains { $0.name == "untouched" && $0.lazyDesc?.debugStatements == true })
+        #expect(bc.functions.contains { $0.name == "target" && $0.lazyDesc?.debugStatements == true })
+
+        let vm = JSVM()
+        vm.dynamicCodeCompiler = .javaScript
+        let loaded = try vm.loadModule(bc, sourceURL: "app.js")
+        let appScriptId = String(vm.loadedModuleCount)
+        _ = try vm.run(loaded)
+        // Only the top-level script has run; none of the 3 deferred functions were compiled yet.
+        #expect(loaded.preparedFunctionCount == 1)
+
+        // Setting a breakpoint on line 7 (0-based 6: `const y = x + 3;`) materializes `target` only.
+        let locs = vm.resolveBreakpointLocations(url: "app.js", lineNumber: 6)
+        #expect(locs.count == 1)
+        #expect(locs[0].lineNumber == 6)
+        #expect(locs[0].hasStatementMarker)
+        #expect(locs[0].scriptId == appScriptId)
+        // `target` was materialized, `untouched` and `caller` remain deferred.
+        #expect(loaded.preparedFunctionCount == 2)
+
+        // Install a debug hook and verify the statement marker fires at the exact resolved (fnId, pc).
+        var hitLines: [Int] = []
+        vm.onDebugEvent = { vm, kind, fnId, pc in
+            if kind == .statement {
+                let canon = Int(vm.debugCanonicalFunctionId(fnId))
+                if canon == locs[0].fnId && Int(pc) == locs[0].pc {
+                    if let pos = vm.currentSourcePosition() {
+                        hitLines.append(pos.line)
+                    }
+                }
+            }
+            return true
+        }
+        vm.setDebuggerEnabled(true)
+        defer {
+            vm.setDebuggerEnabled(false)
+            vm.onDebugEvent = nil
+        }
+
+        let res = try vm.evaluate("caller()")
+        #expect(res.asNumber == 23)
+        #expect(hitLines == [7])
+        // `untouched` was still never compiled!
+        #expect(loaded.preparedFunctionCount == 3)
+    }
+
+    @Test("Compact .chbc v3 SmallFuncDesc, overflow LargeFuncDesc, unified UTF-8, and trusted C materialization")
+    func testCompactChbcV3SmallAndOverflowDescriptors() throws {
+        // Exercise both compact SmallFuncDesc (plain functions, closures with upvalues, generators)
+        // and overflow LargeFuncDesc (default parameter -> formalLength != numParams, plus sourceText).
+        let script = """
+            function plainAdd(a, b) {
+                return a + b;
+            }
+            function withDefault(a, b = 10, c = 20) {
+                return a + b + c;
+            }
+            function makeClosure(seed) {
+                let acc = seed;
+                return function step(delta) {
+                    acc += delta;
+                    return acc;
+                };
+            }
+            function* genNums() {
+                yield 1;
+                yield 2;
+            }
+            const step = makeClosure(5);
+            const g = genNums();
+            const obj = { alpha: 1, beta: 2.5, gamma: "plainAdd" };
+            const arr = [1, 2, "plainAdd", 3.5];
+            [
+                plainAdd(3, 4),
+                plainAdd.name,
+                withDefault(1),
+                withDefault.length,
+                withDefault.name,
+                step(4),
+                step(6),
+                g.next().value + g.next().value,
+                obj.beta,
+                arr[2] + ":" + arr[3]
+            ].join("|");
+            """
+        let bc = try JSCompiler.compile(script, moduleName: "compact.js")
+        let bytes = bc.serialized()
+
+        // Verify both verified and trusted (skipBytecodeChecksum = true) mapped execution match.
+        let expected = "7|plainAdd|31|1|withDefault|9|15|3|2.5|plainAdd:3.5"
+        for trusted in [false, true] {
+            let img = try bytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: !trusted) }
+            #expect(img.funcOverflowCount >= 1) // withDefault has formalLength != numParams
+            let cfg = JSVMConfiguration(skipBytecodeChecksum: trusted)
+            let vm = JSVM(configuration: cfg)
+            let loaded = try vm.loadMappedModule(img, sourceURL: "compact.js")
+            let out = try vm.run(loaded)
+            #expect(vm.readString(out) == expected)
+        }
+
+        // Verify full materializeBytecodeModule round-trip preserves everything identically.
+        let roundTripped = try bytes.withUnsafeBytes { try BytecodeModule(serialized: $0, verify: true) }
+        let rtVm = JSVM()
+        let rtOut = try rtVm.run(try rtVm.loadModule(roundTripped, sourceURL: "compact.js"))
+        #expect(rtVm.readString(rtOut) == expected)
+    }
 }

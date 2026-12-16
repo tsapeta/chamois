@@ -10532,7 +10532,7 @@ struct ChamoisTests {
         let script = parts.joined(separator: "\n")
         let compiled = try JSCompiler.compile(script, moduleName: "lazy_bundle.js")
         let chbcBytes = compiled.serialized()
-        #expect(BytecodeModule.serializedVersion(chbcBytes.withUnsafeBytes { $0 }) == 2)
+        #expect(BytecodeModule.serializedVersion(chbcBytes.withUnsafeBytes { $0 }) == BytecodeModule.fileVersion)
         var eagerICCount = 0
         for fn in compiled.functions { eagerICCount += Int(fn.numICs) }
         let eagerICBytes = eagerICCount * MemoryLayout<ChPic4>.stride
@@ -10726,11 +10726,9 @@ struct ChamoisTests {
                 Int(UInt64(littleEndian: $0.load(fromByteOffset: 56, as: UInt64.self)))
             }
             // Corrupt opcode byte of the entry function's first instruction to an invalid opcode 0xFE.
-            let funcTableOff = MappedBytecodeImage.headerSize
             let entryId = Int(smallBc.entryFunctionId)
-            let entryCodeWordOff = badOp.withUnsafeBytes {
-                Int(UInt32(littleEndian: $0.load(fromByteOffset: funcTableOff + entryId * MappedBytecodeImage.funcDescSize, as: UInt32.self)))
-            }
+            let goodImg = try badOp.withUnsafeBytes { try MappedBytecodeImage(copying: $0, verifyChecksum: true) }
+            let entryCodeWordOff = Int(goodImg.funcDesc(at: entryId).codeWordOffset)
             badOp[codeSecOff + entryCodeWordOff * 4] = 0xFE
             // With verifyChecksum: true it fails immediately on checksumMismatch.
             #expect(throws: BytecodeFileError.checksumMismatch) {

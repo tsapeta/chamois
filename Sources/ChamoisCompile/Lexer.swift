@@ -13,7 +13,7 @@ public enum TokenKind: Equatable, Sendable {
     case templateMiddle(cooked: String?, raw: String)
     case templateTail(cooked: String?, raw: String)
     /// Deferred top-level function body skipped during `lazy: true` lexing.
-    case lazyBody(fnStart: Int, fnEnd: Int, fnLine: Int, fnCol: Int, hasUseStrict: Bool)
+    case lazyBody(fnStart: Int, fnEnd: Int, fnLine: Int, fnCol: Int, fnEndLine: Int, hasUseStrict: Bool)
 
     // Keywords
     case kwLet, kwConst, kwVar, kwFunction, kwReturn
@@ -165,8 +165,8 @@ public enum TokenKind: Equatable, Sendable {
         case (.templateHead(let c1, let r1), .templateHead(let c2, let r2)): return c1 == c2 && r1 == r2
         case (.templateMiddle(let c1, let r1), .templateMiddle(let c2, let r2)): return c1 == c2 && r1 == r2
         case (.templateTail(let c1, let r1), .templateTail(let c2, let r2)): return c1 == c2 && r1 == r2
-        case (.lazyBody(let s1, let e1, let l1, let c1, let u1), .lazyBody(let s2, let e2, let l2, let c2, let u2)):
-            return s1 == s2 && e1 == e2 && l1 == l2 && c1 == c2 && u1 == u2
+        case (.lazyBody(let s1, let e1, let l1, let c1, let el1, let u1), .lazyBody(let s2, let e2, let l2, let c2, let el2, let u2)):
+            return s1 == s2 && e1 == e2 && l1 == l2 && c1 == c2 && el1 == el2 && u1 == u2
         default: return false
         }
     }
@@ -843,7 +843,7 @@ public struct Lexer {
                     let savedPos = position
                     if let hasUSD = skipLazyFunctionBody() {
                         tokens.append(Token(
-                            kind: .lazyBody(fnStart: fnStartIdx, fnEnd: idx, fnLine: fnStartLine, fnCol: fnStartCol, hasUseStrict: hasUSD),
+                            kind: .lazyBody(fnStart: fnStartIdx, fnEnd: idx, fnLine: fnStartLine, fnCol: fnStartCol, fnEndLine: line, hasUseStrict: hasUSD),
                             line: startLine,
                             col: startCol
                         ))

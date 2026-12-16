@@ -48,6 +48,8 @@ public final class VMCheckpoint: @unchecked Sendable {
     let mappedConstSection: UnsafePointer<Double>?
     let mappedStringTable: UnsafePointer<UInt8>?
     let mappedUtf8Blob: UnsafePointer<UInt8>?
+    let mappedFuncOverflow: UnsafePointer<UInt8>?
+    let mappedFuncOverflowCount: UInt32
 
     // Realms & active realm snapshot
     let activeRealm: JSRealmState
@@ -277,6 +279,8 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.mappedConstSection = st.mappedConstSection
         self.mappedStringTable = st.mappedStringTable
         self.mappedUtf8Blob = st.mappedUtf8Blob
+        self.mappedFuncOverflow = st.mappedFuncOverflow
+        self.mappedFuncOverflowCount = st.mappedFuncOverflowCount
 
         self.activeRealm = vm.captureActiveRealmState()
         self.realms = vm.realms
@@ -603,6 +607,8 @@ extension JSVM {
             statePtr.pointee.mappedLitBuf = primary.litBufPtr.map { UnsafePointer($0) }
             statePtr.pointee.mappedStringTable = cp.mappedStringTable
             statePtr.pointee.mappedUtf8Blob = cp.mappedUtf8Blob
+            statePtr.pointee.mappedFuncOverflow = cp.mappedFuncOverflow
+            statePtr.pointee.mappedFuncOverflowCount = cp.mappedFuncOverflowCount
             statePtr.pointee.mappedModIndex = cp.mappedModIndex
             statePtr.pointee.mappedTotalCodeWords = cp.mappedTotalCodeWords
             statePtr.pointee.mappedTotalConsts = cp.mappedTotalConsts
@@ -623,6 +629,8 @@ extension JSVM {
             statePtr.pointee.mappedLitBuf = nil
             statePtr.pointee.mappedStringTable = nil
             statePtr.pointee.mappedUtf8Blob = nil
+            statePtr.pointee.mappedFuncOverflow = nil
+            statePtr.pointee.mappedFuncOverflowCount = 0
             statePtr.pointee.mappedModIndex = 0
             statePtr.pointee.mappedTotalCodeWords = 0
             statePtr.pointee.mappedTotalConsts = 0

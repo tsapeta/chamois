@@ -1846,7 +1846,7 @@ public struct Parser {
             try expectSemicolonOrASI()
             return .block([])
         }
-        if !isAsync && !isGen, case .lazyBody(let fnStart, let fnEnd, let fnLine, let fnCol, let hasUSD) = current.kind {
+        if !isAsync && !isGen, case .lazyBody(let fnStart, let fnEnd, let fnLine, let fnCol, let fnEndLine, let hasUSD) = current.kind {
             if hasUSD && !paramRes.isSimple {
                 throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", fnTok.line, fnTok.col)
             }
@@ -1866,6 +1866,7 @@ public struct Parser {
                 fnByteEnd: UInt32(fnEnd),
                 startLine: UInt32(fnLine),
                 startCol: UInt32(fnCol),
+                endLine: UInt32(fnEndLine),
                 isStrictEnclosing: inStrictMode,
                 bodyHasUseStrict: hasUSD,
                 isFuncDecl: true,
@@ -4388,7 +4389,7 @@ public struct Parser {
         if isTypeScript && match(.colon) {
             returnHint = try parseTSReturnTypeHint(allowFunctionType: true)
         }
-        if !isAsync && !isGen, case .lazyBody(let fnStart, let fnEnd, let fnLine, let fnCol, let hasUSD) = current.kind {
+        if !isAsync && !isGen, case .lazyBody(let fnStart, let fnEnd, let fnLine, let fnCol, let fnEndLine, let hasUSD) = current.kind {
             if hasUSD && !paramRes.isSimple {
                 throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", fnTok.line, fnTok.col)
             }
@@ -4410,6 +4411,7 @@ public struct Parser {
                 fnByteEnd: UInt32(fnEnd),
                 startLine: UInt32(fnLine),
                 startCol: UInt32(fnCol),
+                endLine: UInt32(fnEndLine),
                 isStrictEnclosing: inStrictMode,
                 bodyHasUseStrict: hasUSD,
                 isFuncDecl: false,

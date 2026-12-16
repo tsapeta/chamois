@@ -57,29 +57,35 @@ public struct LazyFunctionDesc: Equatable, Sendable {
     public let fnByteEnd: UInt32
     public let startLine: UInt32
     public let startCol: UInt32
+    public let endLine: UInt32
     public let isStrictEnclosing: Bool
     public let bodyHasUseStrict: Bool
     public let isFuncDecl: Bool
     public let isTypeScript: Bool
+    public let debugStatements: Bool
 
     public init(
         fnByteStart: UInt32,
         fnByteEnd: UInt32,
         startLine: UInt32,
         startCol: UInt32,
+        endLine: UInt32 = 0,
         isStrictEnclosing: Bool,
         bodyHasUseStrict: Bool,
         isFuncDecl: Bool,
-        isTypeScript: Bool
+        isTypeScript: Bool,
+        debugStatements: Bool = false
     ) {
         self.fnByteStart = fnByteStart
         self.fnByteEnd = fnByteEnd
         self.startLine = startLine
         self.startCol = startCol
+        self.endLine = endLine >= startLine ? endLine : startLine
         self.isStrictEnclosing = isStrictEnclosing
         self.bodyHasUseStrict = bodyHasUseStrict
         self.isFuncDecl = isFuncDecl
         self.isTypeScript = isTypeScript
+        self.debugStatements = debugStatements
     }
 }
 
@@ -186,27 +192,26 @@ public struct FunctionBytecode: Sendable {
     }
 }
 
-/// Constant primitive entry inside a module's literal template table (`CHBCLIT\x01`).
-public struct LiteralEntry: Hashable, Sendable {
-    public let kind: UInt32
+/// 8-byte constant object literal entry inside a module's literal template table (`CHBCLIT\x02`).
+public struct LiteralObjEntry: Hashable, Sendable {
     public let atomIdx: UInt32
-    public let payload: UInt64
+    /// Low 3 bits = `CH_LIT_*` kind; upper 29 bits = payload. When kind == `CH_LIT_SMI`, equals `SmallValue`.
+    public let packed: UInt32
 
-    public init(kind: UInt32, atomIdx: UInt32 = 0, payload: UInt64 = 0) {
-        self.kind = kind
+    public init(atomIdx: UInt32, packed: UInt32) {
         self.atomIdx = atomIdx
-        self.payload = payload
+        self.packed = packed
     }
 }
 
-/// Constant object literal template descriptor (`CH_OP_NEW_OBJ_BUF`).
+/// 8-byte constant object literal template descriptor (`CH_OP_NEW_OBJ_BUF`).
 public struct LiteralObjectDesc: Hashable, Sendable {
     public let entryOffset: UInt32
     public let count: UInt16
-    public let inlineCap: UInt16
-    public let flags: UInt32
+    public let inlineCap: UInt8
+    public let flags: UInt8
 
-    public init(entryOffset: UInt32, count: UInt16, inlineCap: UInt16, flags: UInt32 = 0) {
+    public init(entryOffset: UInt32, count: UInt16, inlineCap: UInt8, flags: UInt8 = 0) {
         self.entryOffset = entryOffset
         self.count = count
         self.inlineCap = inlineCap
@@ -214,14 +219,14 @@ public struct LiteralObjectDesc: Hashable, Sendable {
     }
 }
 
-/// Constant array literal template descriptor (`CH_OP_NEW_ARR_BUF`).
+/// 8-byte constant array literal template descriptor (`CH_OP_NEW_ARR_BUF`).
 public struct LiteralArrayDesc: Hashable, Sendable {
     public let entryOffset: UInt32
-    public let count: UInt32
-    public let elemKind: UInt16
-    public let flags: UInt16
+    public let count: UInt16
+    public let elemKind: UInt8
+    public let flags: UInt8
 
-    public init(entryOffset: UInt32, count: UInt32, elemKind: UInt16, flags: UInt16 = 0) {
+    public init(entryOffset: UInt32, count: UInt16, elemKind: UInt8, flags: UInt8 = 0) {
         self.entryOffset = entryOffset
         self.count = count
         self.elemKind = elemKind
@@ -238,7 +243,8 @@ public struct BytecodeModule: Sendable {
     public let contentHash: UInt64
     public let literalObjects: [LiteralObjectDesc]
     public let literalArrays: [LiteralArrayDesc]
-    public let literalEntries: [LiteralEntry]
+    public let literalObjEntries: [LiteralObjEntry]
+    public let literalArrEntries: [UInt32]
     public let literalDoubles: [Double]
     /// Original UTF-8 source retained when one or more functions carry a `LazyFunctionDesc`.
     public let lazySource: String?
@@ -250,7 +256,8 @@ public struct BytecodeModule: Sendable {
         entryFunctionId: UInt32 = 0,
         literalObjects: [LiteralObjectDesc] = [],
         literalArrays: [LiteralArrayDesc] = [],
-        literalEntries: [LiteralEntry] = [],
+        literalObjEntries: [LiteralObjEntry] = [],
+        literalArrEntries: [UInt32] = [],
         literalDoubles: [Double] = [],
         lazySource: String? = nil
     ) {
@@ -260,7 +267,8 @@ public struct BytecodeModule: Sendable {
         self.entryFunctionId = entryFunctionId
         self.literalObjects = literalObjects
         self.literalArrays = literalArrays
-        self.literalEntries = literalEntries
+        self.literalObjEntries = literalObjEntries
+        self.literalArrEntries = literalArrEntries
         self.literalDoubles = literalDoubles
         self.lazySource = lazySource
         self.contentHash = BytecodeModule.computeHash(
@@ -270,7 +278,8 @@ public struct BytecodeModule: Sendable {
             entryFunctionId: entryFunctionId,
             literalObjects: literalObjects,
             literalArrays: literalArrays,
-            literalEntries: literalEntries,
+            literalObjEntries: literalObjEntries,
+            literalArrEntries: literalArrEntries,
             literalDoubles: literalDoubles
         )
     }
@@ -284,7 +293,8 @@ public struct BytecodeModule: Sendable {
         contentHash: UInt64,
         literalObjects: [LiteralObjectDesc] = [],
         literalArrays: [LiteralArrayDesc] = [],
-        literalEntries: [LiteralEntry] = [],
+        literalObjEntries: [LiteralObjEntry] = [],
+        literalArrEntries: [UInt32] = [],
         literalDoubles: [Double] = [],
         lazySource: String? = nil
     ) {
@@ -295,7 +305,8 @@ public struct BytecodeModule: Sendable {
         self.contentHash = contentHash
         self.literalObjects = literalObjects
         self.literalArrays = literalArrays
-        self.literalEntries = literalEntries
+        self.literalObjEntries = literalObjEntries
+        self.literalArrEntries = literalArrEntries
         self.literalDoubles = literalDoubles
         self.lazySource = lazySource
     }
@@ -308,7 +319,8 @@ public struct BytecodeModule: Sendable {
             functions: functions.map { $0.withoutSourcePositions() }, strings: strings, atoms: atoms,
             entryFunctionId: entryFunctionId, contentHash: contentHash,
             literalObjects: literalObjects, literalArrays: literalArrays,
-            literalEntries: literalEntries, literalDoubles: literalDoubles,
+            literalObjEntries: literalObjEntries, literalArrEntries: literalArrEntries,
+            literalDoubles: literalDoubles,
             lazySource: lazySource)
     }
 
@@ -321,7 +333,8 @@ public struct BytecodeModule: Sendable {
             functions: functions.map { $0.withoutCode() }, strings: strings, atoms: atoms,
             entryFunctionId: entryFunctionId, contentHash: contentHash,
             literalObjects: literalObjects, literalArrays: literalArrays,
-            literalEntries: literalEntries, literalDoubles: literalDoubles,
+            literalObjEntries: literalObjEntries, literalArrEntries: literalArrEntries,
+            literalDoubles: literalDoubles,
             lazySource: lazySource)
     }
 
@@ -590,7 +603,8 @@ public struct BytecodeModule: Sendable {
         entryFunctionId: UInt32,
         literalObjects: [LiteralObjectDesc],
         literalArrays: [LiteralArrayDesc],
-        literalEntries: [LiteralEntry],
+        literalObjEntries: [LiteralObjEntry],
+        literalArrEntries: [UInt32],
         literalDoubles: [Double]
     ) -> UInt64 {
         var bytes: [UInt8] = []
@@ -623,26 +637,26 @@ public struct BytecodeModule: Sendable {
         for s in strings { bytes.append(contentsOf: s.utf8); bytes.append(0) }
         for a in atoms { bytes.append(contentsOf: a.utf8); bytes.append(0) }
         if !literalObjects.isEmpty || !literalArrays.isEmpty {
-            appendU32(0x4C49_5431)
+            appendU32(0x4C49_5432)
             appendU32(UInt32(literalObjects.count))
             appendU32(UInt32(literalArrays.count))
-            appendU32(UInt32(literalEntries.count))
+            appendU32(UInt32(literalObjEntries.count))
+            appendU32(UInt32(literalArrEntries.count))
             appendU32(UInt32(literalDoubles.count))
             for o in literalObjects {
                 appendU32(o.entryOffset)
-                appendU32(UInt32(o.count) | (UInt32(o.inlineCap) << 16))
-                appendU32(o.flags)
+                appendU32(UInt32(o.count) | (UInt32(o.inlineCap) << 16) | (UInt32(o.flags) << 24))
             }
             for a in literalArrays {
                 appendU32(a.entryOffset)
-                appendU32(a.count)
-                appendU32(UInt32(a.elemKind) | (UInt32(a.flags) << 16))
+                appendU32(UInt32(a.count) | (UInt32(a.elemKind) << 16) | (UInt32(a.flags) << 24))
             }
-            for e in literalEntries {
-                appendU32(e.kind)
+            for e in literalObjEntries {
                 appendU32(e.atomIdx)
-                appendU32(UInt32(truncatingIfNeeded: e.payload))
-                appendU32(UInt32(truncatingIfNeeded: e.payload >> 32))
+                appendU32(e.packed)
+            }
+            for p in literalArrEntries {
+                appendU32(p)
             }
             for d in literalDoubles {
                 let bits = d.isNaN ? CH_CANONICAL_NAN_BITS : d.bitPattern

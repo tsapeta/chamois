@@ -99,6 +99,8 @@ public final class LoadedModule {
     public private(set) var allocatedCodeBytes: Int = 0
     public internal(set) var materializedStringCount: Int = 0
     public internal(set) var internedAtomCount: Int = 0
+    /// Parent module index when this module was compiled on demand for a deferred lazy function.
+    var parentModuleIndex: UInt32? = nil
 
     init(
         backing: Backing,
@@ -158,13 +160,16 @@ public final class LoadedModule {
         tbl.initialize(to: ChLitBufTable(
             objs: image.litObjsPtr,
             arrs: image.litArrsPtr,
-            entries: image.litEntriesPtr,
+            objEntries: image.litObjEntriesPtr,
+            arrEntries: image.litArrEntriesPtr,
             doubles: image.litDoublesPtr,
             objCache: cachePtr,
             objCount: UInt32(image.litObjCount),
             arrCount: UInt32(image.litArrCount),
-            entryCount: UInt32(image.litEntryCount),
-            doubleCount: UInt32(image.litDoubleCount)
+            objEntryCount: UInt32(image.litObjEntryCount),
+            arrEntryCount: UInt32(image.litArrEntryCount),
+            doubleCount: UInt32(image.litDoubleCount),
+            pad: 0
         ))
         return tbl
     }
@@ -173,14 +178,15 @@ public final class LoadedModule {
         guard !module.literalObjects.isEmpty || !module.literalArrays.isEmpty else { return nil }
         var objsPtr: UnsafeMutablePointer<ChLitObjDesc>? = nil
         var arrsPtr: UnsafeMutablePointer<ChLitArrDesc>? = nil
-        var entriesPtr: UnsafeMutablePointer<ChLitEntry>? = nil
+        var objEntriesPtr: UnsafeMutablePointer<ChLitObjEntry>? = nil
+        var arrEntriesPtr: UnsafeMutablePointer<UInt32>? = nil
         var doublesPtr: UnsafeMutablePointer<Double>? = nil
         var cachePtr: UnsafeMutablePointer<ChLitObjCache>? = nil
 
         if !module.literalObjects.isEmpty {
             let p = UnsafeMutablePointer<ChLitObjDesc>.allocate(capacity: module.literalObjects.count)
             for (i, d) in module.literalObjects.enumerated() {
-                p[i] = ChLitObjDesc(entryOffset: d.entryOffset, count: d.count, inlineCap: d.inlineCap, flags: d.flags, pad: 0)
+                p[i] = ChLitObjDesc(entryOffset: d.entryOffset, count: d.count, inlineCap: d.inlineCap, flags: d.flags)
             }
             objsPtr = p
             guard let raw = calloc(module.literalObjects.count, MemoryLayout<ChLitObjCache>.stride) else {
@@ -192,16 +198,23 @@ public final class LoadedModule {
         if !module.literalArrays.isEmpty {
             let p = UnsafeMutablePointer<ChLitArrDesc>.allocate(capacity: module.literalArrays.count)
             for (i, d) in module.literalArrays.enumerated() {
-                p[i] = ChLitArrDesc(entryOffset: d.entryOffset, count: d.count, elemKind: d.elemKind, flags: d.flags, pad: 0)
+                p[i] = ChLitArrDesc(entryOffset: d.entryOffset, count: d.count, elemKind: d.elemKind, flags: d.flags)
             }
             arrsPtr = p
         }
-        if !module.literalEntries.isEmpty {
-            let p = UnsafeMutablePointer<ChLitEntry>.allocate(capacity: module.literalEntries.count)
-            for (i, e) in module.literalEntries.enumerated() {
-                p[i] = ChLitEntry(kind: e.kind, atomIdx: e.atomIdx, payload: e.payload)
+        if !module.literalObjEntries.isEmpty {
+            let p = UnsafeMutablePointer<ChLitObjEntry>.allocate(capacity: module.literalObjEntries.count)
+            for (i, e) in module.literalObjEntries.enumerated() {
+                p[i] = ChLitObjEntry(atomIdx: e.atomIdx, packed: e.packed)
             }
-            entriesPtr = p
+            objEntriesPtr = p
+        }
+        if !module.literalArrEntries.isEmpty {
+            let p = UnsafeMutablePointer<UInt32>.allocate(capacity: module.literalArrEntries.count)
+            for (i, packed) in module.literalArrEntries.enumerated() {
+                p[i] = packed
+            }
+            arrEntriesPtr = p
         }
         if !module.literalDoubles.isEmpty {
             let p = UnsafeMutablePointer<Double>.allocate(capacity: module.literalDoubles.count)
@@ -214,13 +227,16 @@ public final class LoadedModule {
         tbl.initialize(to: ChLitBufTable(
             objs: UnsafePointer(objsPtr),
             arrs: UnsafePointer(arrsPtr),
-            entries: UnsafePointer(entriesPtr),
+            objEntries: UnsafePointer(objEntriesPtr),
+            arrEntries: UnsafePointer(arrEntriesPtr),
             doubles: UnsafePointer(doublesPtr),
             objCache: cachePtr,
             objCount: UInt32(module.literalObjects.count),
             arrCount: UInt32(module.literalArrays.count),
-            entryCount: UInt32(module.literalEntries.count),
-            doubleCount: UInt32(module.literalDoubles.count)
+            objEntryCount: UInt32(module.literalObjEntries.count),
+            arrEntryCount: UInt32(module.literalArrEntries.count),
+            doubleCount: UInt32(module.literalDoubles.count),
+            pad: 0
         ))
         return tbl
     }
@@ -240,19 +256,23 @@ public final class LoadedModule {
             tbl.initialize(to: ChLitBufTable(
                 objs: src.objs,
                 arrs: src.arrs,
-                entries: src.entries,
+                objEntries: src.objEntries,
+                arrEntries: src.arrEntries,
                 doubles: src.doubles,
                 objCache: newCache,
                 objCount: src.objCount,
                 arrCount: src.arrCount,
-                entryCount: src.entryCount,
-                doubleCount: src.doubleCount
+                objEntryCount: src.objEntryCount,
+                arrEntryCount: src.arrEntryCount,
+                doubleCount: src.doubleCount,
+                pad: 0
             ))
             return (tbl, false)
         }
         var objsPtr: UnsafeMutablePointer<ChLitObjDesc>? = nil
         var arrsPtr: UnsafeMutablePointer<ChLitArrDesc>? = nil
-        var entriesPtr: UnsafeMutablePointer<ChLitEntry>? = nil
+        var objEntriesPtr: UnsafeMutablePointer<ChLitObjEntry>? = nil
+        var arrEntriesPtr: UnsafeMutablePointer<UInt32>? = nil
         var doublesPtr: UnsafeMutablePointer<Double>? = nil
         if src.objCount > 0, let p = src.objs {
             let cp = UnsafeMutablePointer<ChLitObjDesc>.allocate(capacity: Int(src.objCount))
@@ -264,10 +284,15 @@ public final class LoadedModule {
             memcpy(cp, p, Int(src.arrCount) * MemoryLayout<ChLitArrDesc>.stride)
             arrsPtr = cp
         }
-        if src.entryCount > 0, let p = src.entries {
-            let cp = UnsafeMutablePointer<ChLitEntry>.allocate(capacity: Int(src.entryCount))
-            memcpy(cp, p, Int(src.entryCount) * MemoryLayout<ChLitEntry>.stride)
-            entriesPtr = cp
+        if src.objEntryCount > 0, let p = src.objEntries {
+            let cp = UnsafeMutablePointer<ChLitObjEntry>.allocate(capacity: Int(src.objEntryCount))
+            memcpy(cp, p, Int(src.objEntryCount) * MemoryLayout<ChLitObjEntry>.stride)
+            objEntriesPtr = cp
+        }
+        if src.arrEntryCount > 0, let p = src.arrEntries {
+            let cp = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(src.arrEntryCount))
+            memcpy(cp, p, Int(src.arrEntryCount) * MemoryLayout<UInt32>.stride)
+            arrEntriesPtr = cp
         }
         if src.doubleCount > 0, let p = src.doubles {
             let cp = UnsafeMutablePointer<Double>.allocate(capacity: Int(src.doubleCount))
@@ -278,13 +303,16 @@ public final class LoadedModule {
         tbl.initialize(to: ChLitBufTable(
             objs: UnsafePointer(objsPtr),
             arrs: UnsafePointer(arrsPtr),
-            entries: UnsafePointer(entriesPtr),
+            objEntries: UnsafePointer(objEntriesPtr),
+            arrEntries: UnsafePointer(arrEntriesPtr),
             doubles: UnsafePointer(doublesPtr),
             objCache: newCache,
             objCount: src.objCount,
             arrCount: src.arrCount,
-            entryCount: src.entryCount,
-            doubleCount: src.doubleCount
+            objEntryCount: src.objEntryCount,
+            arrEntryCount: src.arrEntryCount,
+            doubleCount: src.doubleCount,
+            pad: 0
         ))
         return (tbl, true)
     }
@@ -492,6 +520,7 @@ public final class LoadedModule {
             ownsLitBufData: newOwnsLitBuf
         )
         cloned.moduleIndex = moduleIndex
+        cloned.parentModuleIndex = parentModuleIndex
         cloned.minMaterializedStr = minMaterializedStr
         cloned.maxMaterializedStr = maxMaterializedStr
         cloned.preparedFunctionCount = preparedFunctionCount
@@ -547,7 +576,8 @@ public final class LoadedModule {
             if ownsLitBufData {
                 if let p = lb.pointee.objs { UnsafeMutablePointer(mutating: p).deallocate() }
                 if let p = lb.pointee.arrs { UnsafeMutablePointer(mutating: p).deallocate() }
-                if let p = lb.pointee.entries { UnsafeMutablePointer(mutating: p).deallocate() }
+                if let p = lb.pointee.objEntries { UnsafeMutablePointer(mutating: p).deallocate() }
+                if let p = lb.pointee.arrEntries { UnsafeMutablePointer(mutating: p).deallocate() }
                 if let p = lb.pointee.doubles { UnsafeMutablePointer(mutating: p).deallocate() }
             }
             lb.deallocate()
@@ -2965,6 +2995,8 @@ public final class JSVM: GCRootVisitor {
             statePtr.pointee.mappedLitBuf = loaded.litBufPtr.map { UnsafePointer($0) }
             statePtr.pointee.mappedStringTable = image.stringTableBytesPtr
             statePtr.pointee.mappedUtf8Blob = image.utf8BlobBytesPtr
+            statePtr.pointee.mappedFuncOverflow = image.funcOverflowBytesPtr
+            statePtr.pointee.mappedFuncOverflowCount = UInt32(image.funcOverflowCount)
             statePtr.pointee.mappedTotalCodeWords = UInt32(image.totalCodeWords)
             statePtr.pointee.mappedTotalConsts = UInt32(image.totalConsts)
             statePtr.pointee.mappedStringCount = UInt32(image.stringCount)
@@ -3252,6 +3284,7 @@ public final class JSVM: GCRootVisitor {
                 let oldNumRegs = funcMetaPtr[idx].numRegs
                 let savedNameVal = funcMetaPtr[idx].nameVal
                 let subMod = try loadModuleLocked(subBC, sourceURL: mod.sourceURL)
+                subMod.parentModuleIndex = mod.parentModuleIndex ?? mod.moduleIndex
                 let subFnId = subMod.baseFnId
                 try prepareFunctionLocked(fnId: subFnId, warm: true)
                 var compiledMeta = funcMetaPtr[Int(subFnId)]

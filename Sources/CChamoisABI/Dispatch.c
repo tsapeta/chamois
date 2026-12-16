@@ -4988,9 +4988,10 @@ enum {
     CH_XOP_COUNT
 };
 _Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
-_Static_assert(sizeof(ChLitEntry) == 16, "ChLitEntry must stay 16 bytes for zero-copy .chbc v2");
-_Static_assert(sizeof(ChLitObjDesc) == 16, "ChLitObjDesc must stay 16 bytes for zero-copy .chbc v2");
-_Static_assert(sizeof(ChLitArrDesc) == 16, "ChLitArrDesc must stay 16 bytes for zero-copy .chbc v2");
+_Static_assert(CH_LIT_SMI == CH_STAG_SMI, "CH_LIT_SMI must match CH_STAG_SMI");
+_Static_assert(sizeof(ChLitObjEntry) == 8, "ChLitObjEntry must stay 8 bytes for zero-copy .chbc");
+_Static_assert(sizeof(ChLitObjDesc) == 8, "ChLitObjDesc must stay 8 bytes for zero-copy .chbc");
+_Static_assert(sizeof(ChLitArrDesc) == 8, "ChLitArrDesc must stay 8 bytes for zero-copy .chbc");
 /* L_ret tells construct frames (newTarget = the closure) from call frames (newTarget = undefined)
  * by this one bit of the NaN-box tag. */
 #define CH_CONSTRUCT_FRAME_BIT (UINT64_C(1) << 50)
@@ -5063,20 +5064,46 @@ static __attribute__((noinline)) uint32_t ch_interp_materialize_cold_mapped(ChVm
     const uint32_t localId = mappedIdx - baseSlot;
     if (localId >= vm->mappedFuncCount) return UINT32_MAX;
 
-    const uint8_t *p = vm->mappedFuncTable + (size_t)localId * 48u;
+    const uint8_t *p = vm->mappedFuncTable + (size_t)localId * 16u;
+    uint32_t w0;
+    memcpy(&w0, p, 4);
     uint32_t codeWordOffset, codeLen, constOffset, constLen, closureBase;
     uint16_t numRegs, numParams, numUpvalues, numICs;
-    const uint8_t flags = p[46];
-    const uint8_t generatorKind = p[47];
-    memcpy(&codeWordOffset, p + 0, 4);
-    memcpy(&codeLen, p + 4, 4);
-    memcpy(&constOffset, p + 8, 4);
-    memcpy(&constLen, p + 12, 4);
-    memcpy(&closureBase, p + 32, 4);
-    memcpy(&numRegs, p + 36, 2);
-    memcpy(&numParams, p + 38, 2);
-    memcpy(&numUpvalues, p + 42, 2);
-    memcpy(&numICs, p + 44, 2);
+    uint8_t flags, generatorKind;
+    if (__builtin_expect((w0 & 0x80000000u) == 0u, 1)) {
+        uint32_t w1, w2, w3;
+        memcpy(&w1, p + 4, 4);
+        memcpy(&w2, p + 8, 4);
+        memcpy(&w3, p + 12, 4);
+        codeWordOffset = w0 & 0x00FFFFFFu;
+        flags          = (uint8_t)((w0 >> 24) & 0x7Fu);
+        codeLen        = w1 & 0xFFFFu;
+        numRegs        = (uint16_t)((w1 >> 16) & 0xFFu);
+        numICs         = (uint16_t)((w1 >> 24) & 0xFFu);
+        constOffset    = w2 & 0x000FFFFFu;
+        constLen       = (w2 >> 20) & 0x3Fu;
+        numParams      = (uint16_t)((w2 >> 26) & 0x3Fu);
+        closureBase    = w3 & 0x00FFFFFFu;
+        numUpvalues    = (uint16_t)((w3 >> 24) & 0x3Fu);
+        generatorKind  = (uint8_t)((w3 >> 30) & 0x3u);
+    } else {
+        const uint32_t ovIdx = w0 & 0x7FFFFFFFu;
+        if (__builtin_expect(vm->mappedFuncOverflow == NULL || ovIdx >= vm->mappedFuncOverflowCount, 0)) {
+            return UINT32_MAX;
+        }
+        const uint8_t *lp = vm->mappedFuncOverflow + (size_t)ovIdx * 48u;
+        flags = lp[46];
+        generatorKind = lp[47];
+        memcpy(&codeWordOffset, lp + 0, 4);
+        memcpy(&codeLen, lp + 4, 4);
+        memcpy(&constOffset, lp + 8, 4);
+        memcpy(&constLen, lp + 12, 4);
+        memcpy(&closureBase, lp + 32, 4);
+        memcpy(&numRegs, lp + 36, 2);
+        memcpy(&numParams, lp + 38, 2);
+        memcpy(&numUpvalues, lp + 42, 2);
+        memcpy(&numICs, lp + 44, 2);
+    }
     if (codeLen == 0u ||
         (uint64_t)codeWordOffset + (uint64_t)codeLen > (uint64_t)vm->mappedTotalCodeWords ||
         (uint64_t)constOffset + (uint64_t)constLen > (uint64_t)vm->mappedTotalConsts) {

@@ -33,7 +33,8 @@ public enum BytecodeFileError: Error, Equatable, CustomStringConvertible {
 /// of the UTF-8 blob so unused pages never fault in during startup.
 public final class MappedBytecodeImage: @unchecked Sendable {
     public static let headerSize = 128
-    public static let funcDescSize = 48
+    public static let funcDescSize = 16
+    public static let largeFuncDescSize = 48
     public static let strEntrySize = 8
 
     public struct FunctionFlags: OptionSet, Sendable {
@@ -87,6 +88,15 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     public var funcTableBytesPtr: UnsafePointer<UInt8> {
         funcTablePtr.assumingMemoryBound(to: UInt8.self)
     }
+    private let funcOverflowPtr: UnsafeRawPointer?
+    public let funcOverflowCount: Int
+    public var funcOverflowBytesPtr: UnsafePointer<UInt8>? {
+        funcOverflowPtr?.assumingMemoryBound(to: UInt8.self)
+    }
+    private let uniqueNamesPtr: UnsafeRawPointer?
+    private let uniqueNameCount: Int
+    private let fnNameIdxPtr: UnsafeRawPointer?
+    private let fnNameIdxIs32Bit: Bool
     public let codeSectionPtr: UnsafePointer<UInt32>
     public let constSectionPtr: UnsafePointer<Double>
     private let stringTablePtr: UnsafeRawPointer
@@ -109,11 +119,13 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     /// Optional constant literal buffer section (`BytecodeModule.litSectionMagic`), zero-copy in place.
     public let litObjCount: Int
     public let litArrCount: Int
-    public let litEntryCount: Int
+    public let litObjEntryCount: Int
+    public let litArrEntryCount: Int
     public let litDoubleCount: Int
     public let litObjsPtr: UnsafePointer<ChLitObjDesc>?
     public let litArrsPtr: UnsafePointer<ChLitArrDesc>?
-    public let litEntriesPtr: UnsafePointer<ChLitEntry>?
+    public let litObjEntriesPtr: UnsafePointer<ChLitObjEntry>?
+    public let litArrEntriesPtr: UnsafePointer<UInt32>?
     public let litDoublesPtr: UnsafePointer<Double>?
     private let cleanup: (() -> Void)?
 
@@ -327,12 +339,89 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         self.utf8BlobPtr = base.advanced(by: Int(utf8Off))
 
         // Optional trailing 8-byte-aligned sections after the UTF-8 blob:
-        // 1. Optional DebugSection ("CHBCDBG\x01")
-        // 2. Optional LitSection   ("CHBCLIT\x01")
+        // 1. Optional FuncExtSection ("CHBCFNX\x01"): 48-byte overflow descriptors + cold function names
+        // 2. Optional DebugSection   ("CHBCDBG\x01"): per-function SourcePositionTables
+        // 3. Optional LitSection     ("CHBCLIT\x02"): compact constant object/array literal templates
+        var fOverflowPtr: UnsafeRawPointer? = nil
+        var fOverflowCount = 0
+        var uNamesPtr: UnsafeRawPointer? = nil
+        var uNameCount = 0
+        var fNameIdxPtr: UnsafeRawPointer? = nil
+        var fNameIdx32 = false
+
+        var cursor = (utf8Off &+ utf8SizeU64 &+ 7) & ~UInt64(7)
+        if cursor >= utf8Off, cursor &+ 16 <= payloadEnd,
+           loadU64(Int(cursor)) == BytecodeModule.funcExtSectionMagic {
+            let lc = UInt64(loadU32(Int(cursor) + 8))
+            let rawUn = loadU32(Int(cursor) + 12)
+            let idx32 = (rawUn & 0x8000_0000) != 0
+            let unc = UInt64(rawUn & 0x7FFF_FFFF)
+            let (lBytes, lOv) = lc.multipliedReportingOverflow(by: UInt64(Self.largeFuncDescSize))
+            let (unBytes, unOv) = unc.multipliedReportingOverflow(by: 8)
+            let idxStride: UInt64 = idx32 ? 4 : 2
+            let (idxBytes, idxOv) = unc > 0 ? UInt64(fnCount).multipliedReportingOverflow(by: idxStride) : (0, false)
+            guard !lOv && !unOv && !idxOv else { throw BytecodeFileError.truncated }
+            let largeOff = cursor + 16
+            let (namesOff, ov1) = largeOff.addingReportingOverflow(lBytes)
+            let (idxOff, ov2) = namesOff.addingReportingOverflow(unBytes)
+            let (fnxEndRaw, ov3) = idxOff.addingReportingOverflow(idxBytes)
+            let fnxEnd = (fnxEndRaw &+ 7) & ~UInt64(7)
+            guard !ov1 && !ov2 && !ov3 && fnxEnd >= fnxEndRaw && fnxEnd <= payloadEnd else {
+                throw BytecodeFileError.truncated
+            }
+            if lc > 0 {
+                fOverflowPtr = rawBasePtr.advanced(by: Int(largeOff))
+                fOverflowCount = Int(lc)
+            }
+            if unc > 0 {
+                uNamesPtr = rawBasePtr.advanced(by: Int(namesOff))
+                uNameCount = Int(unc)
+                fNameIdxPtr = rawBasePtr.advanced(by: Int(idxOff))
+                fNameIdx32 = idx32
+                if verifyChecksum {
+                    for i in 0..<Int(unc) {
+                        let o = loadU32(Int(namesOff) + i * 8)
+                        let l = loadU32(Int(namesOff) + i * 8 + 4)
+                        guard UInt64(o) + UInt64(l) <= utf8SizeU64 else {
+                            throw BytecodeFileError.invalid("unique function name \(i) out of range")
+                        }
+                    }
+                    for i in 0..<fnCount {
+                        let nIdx: UInt32
+                        if idx32 {
+                            nIdx = loadU32(Int(idxOff) + i * 4)
+                        } else {
+                            nIdx = UInt32(UInt16(littleEndian: rawBuf.loadUnaligned(fromByteOffset: Int(idxOff) + i * 2, as: UInt16.self)))
+                        }
+                        guard UInt64(nIdx) <= unc else {
+                            throw BytecodeFileError.invalid("function name index \(nIdx) out of range")
+                        }
+                    }
+                }
+            }
+            cursor = fnxEnd
+        }
+        if verifyChecksum {
+            for i in 0..<fnCount {
+                let w0 = loadU32(Int(funcTableOff) + i * Self.funcDescSize)
+                if (w0 & 0x8000_0000) != 0 {
+                    let ovIdx = Int(w0 & 0x7FFF_FFFF)
+                    guard ovIdx < fOverflowCount else {
+                        throw BytecodeFileError.invalid("function overflow index \(ovIdx) out of range")
+                    }
+                }
+            }
+        }
+        self.funcOverflowPtr = fOverflowPtr
+        self.funcOverflowCount = fOverflowCount
+        self.uniqueNamesPtr = uNamesPtr
+        self.uniqueNameCount = uNameCount
+        self.fnNameIdxPtr = fNameIdxPtr
+        self.fnNameIdxIs32Bit = fNameIdx32
+
         var dbgOffsets: UnsafeRawPointer? = nil
         var dbgBlob: UnsafePointer<UInt8>? = nil
         var dbgBlobSize = 0
-        var cursor = (utf8Off &+ utf8SizeU64 &+ 7) & ~UInt64(7)
         if cursor >= utf8Off, cursor &+ 16 <= payloadEnd,
            loadU64(Int(cursor)) == BytecodeModule.debugSectionMagic,
            Int(loadU32(Int(cursor) + 8)) == fnCount {
@@ -363,60 +452,76 @@ public final class MappedBytecodeImage: @unchecked Sendable {
 
         var lObjCount = 0
         var lArrCount = 0
-        var lEntryCount = 0
+        var lObjEntryCount = 0
+        var lArrEntryCount = 0
         var lDoubleCount = 0
         var lObjsPtr: UnsafePointer<ChLitObjDesc>? = nil
         var lArrsPtr: UnsafePointer<ChLitArrDesc>? = nil
-        var lEntriesPtr: UnsafePointer<ChLitEntry>? = nil
+        var lObjEntriesPtr: UnsafePointer<ChLitObjEntry>? = nil
+        var lArrEntriesPtr: UnsafePointer<UInt32>? = nil
         var lDoublesPtr: UnsafePointer<Double>? = nil
 
-        if cursor >= utf8Off, cursor &+ 24 <= payloadEnd,
+        if cursor >= utf8Off, cursor &+ 32 <= payloadEnd,
            loadU64(Int(cursor)) == BytecodeModule.litSectionMagic {
             let oc = UInt64(loadU32(Int(cursor) + 8))
             let ac = UInt64(loadU32(Int(cursor) + 12))
-            let ec = UInt64(loadU32(Int(cursor) + 16))
-            let dc = UInt64(loadU32(Int(cursor) + 20))
-            let (oBytes, oOv) = oc.multipliedReportingOverflow(by: 16)
-            let (aBytes, aOv) = ac.multipliedReportingOverflow(by: 16)
-            let (eBytes, eOv) = ec.multipliedReportingOverflow(by: 16)
+            let oec = UInt64(loadU32(Int(cursor) + 16))
+            let aec = UInt64(loadU32(Int(cursor) + 20))
+            let dc = UInt64(loadU32(Int(cursor) + 24))
+            let (oBytes, oOv) = oc.multipliedReportingOverflow(by: 8)
+            let (aBytes, aOv) = ac.multipliedReportingOverflow(by: 8)
+            let (oeBytes, oeOv) = oec.multipliedReportingOverflow(by: 8)
             let (dBytes, dOv) = dc.multipliedReportingOverflow(by: 8)
-            guard !oOv && !aOv && !eOv && !dOv else { throw BytecodeFileError.truncated }
-            let objsOff = cursor + 24
+            let (aeBytes, aeOv) = aec.multipliedReportingOverflow(by: 4)
+            guard !oOv && !aOv && !oeOv && !dOv && !aeOv else { throw BytecodeFileError.truncated }
+            let objsOff = cursor + 32
             let (arrsOff, ov1) = objsOff.addingReportingOverflow(oBytes)
-            let (entriesOff, ov2) = arrsOff.addingReportingOverflow(aBytes)
-            let (doublesOff, ov3) = entriesOff.addingReportingOverflow(eBytes)
-            let (litEnd, ov4) = doublesOff.addingReportingOverflow(dBytes)
-            guard !ov1 && !ov2 && !ov3 && !ov4 && litEnd <= payloadEnd else {
+            let (objEntriesOff, ov2) = arrsOff.addingReportingOverflow(aBytes)
+            let (doublesOff, ov3) = objEntriesOff.addingReportingOverflow(oeBytes)
+            let (arrEntriesOff, ov4) = doublesOff.addingReportingOverflow(dBytes)
+            let (litEndRaw, ov5) = arrEntriesOff.addingReportingOverflow(aeBytes)
+            let litEnd = (litEndRaw &+ 7) & ~UInt64(7)
+            guard !ov1 && !ov2 && !ov3 && !ov4 && !ov5 && litEnd >= litEndRaw && litEnd <= payloadEnd else {
                 throw BytecodeFileError.truncated
             }
             let pObjs = rawBasePtr.advanced(by: Int(objsOff)).assumingMemoryBound(to: ChLitObjDesc.self)
             let pArrs = rawBasePtr.advanced(by: Int(arrsOff)).assumingMemoryBound(to: ChLitArrDesc.self)
-            let pEntries = rawBasePtr.advanced(by: Int(entriesOff)).assumingMemoryBound(to: ChLitEntry.self)
+            let pObjEntries = rawBasePtr.advanced(by: Int(objEntriesOff)).assumingMemoryBound(to: ChLitObjEntry.self)
             let pDoubles = rawBasePtr.advanced(by: Int(doublesOff)).assumingMemoryBound(to: Double.self)
+            let pArrEntries = rawBasePtr.advanced(by: Int(arrEntriesOff)).assumingMemoryBound(to: UInt32.self)
 
             if verifyChecksum {
+                func validatePacked(_ packed: UInt32, context: String) throws {
+                    let kind = packed & 7
+                    guard kind <= UInt32(CH_LIT_STR_IDX) else {
+                        throw BytecodeFileError.invalid("literal kind \(kind) in \(context)")
+                    }
+                    if kind == UInt32(CH_LIT_STR_IDX) {
+                        let sIdx = Int(packed >> 3)
+                        guard sIdx < strCount else {
+                            throw BytecodeFileError.invalid("literal string index \(sIdx) in \(context)")
+                        }
+                    } else if kind == UInt32(CH_LIT_DOUBLE) {
+                        let dIdx = UInt64(packed >> 3)
+                        guard dIdx < dc else {
+                            throw BytecodeFileError.invalid("literal double index \(dIdx) in \(context)")
+                        }
+                    }
+                }
                 for i in 0..<Int(oc) {
                     let d = pObjs[i]
-                    guard d.count >= 2 && d.count <= 255 && d.inlineCap >= d.count && d.inlineCap <= 255 else {
+                    guard d.count >= 2 && d.count <= 255 && UInt16(d.inlineCap) >= d.count else {
                         throw BytecodeFileError.invalid("literal object descriptor \(i)")
                     }
-                    guard UInt64(d.entryOffset) + UInt64(d.count) <= ec else {
+                    guard UInt64(d.entryOffset) + UInt64(d.count) <= oec else {
                         throw BytecodeFileError.invalid("literal object entry range \(i)")
                     }
                     for j in 0..<Int(d.count) {
-                        let e = pEntries[Int(d.entryOffset) + j]
-                        guard e.kind <= CH_LIT_STR_IDX && Int(e.atomIdx) < atCount else {
-                            throw BytecodeFileError.invalid("literal object entry \(i):\(j)")
+                        let e = pObjEntries[Int(d.entryOffset) + j]
+                        guard Int(e.atomIdx) < atCount else {
+                            throw BytecodeFileError.invalid("literal object atom \(e.atomIdx)")
                         }
-                        if e.kind == CH_LIT_STR_IDX {
-                            guard e.payload < UInt64(strCount) else {
-                                throw BytecodeFileError.invalid("literal string index \(e.payload)")
-                            }
-                        } else if e.kind == CH_LIT_DOUBLE {
-                            guard e.payload < CH_FIRST_TAG_BITS else {
-                                throw BytecodeFileError.invalid("non-canonical NaN in literal entry")
-                            }
-                        }
+                        try validatePacked(e.packed, context: "obj \(i):\(j)")
                     }
                 }
                 for i in 0..<Int(ac) {
@@ -429,23 +534,11 @@ public final class MappedBytecodeImage: @unchecked Sendable {
                             throw BytecodeFileError.invalid("literal double array range \(i)")
                         }
                     } else if UInt32(d.elemKind) == CH_ELEM_PACKED_SV {
-                        guard UInt64(d.entryOffset) + UInt64(d.count) <= ec else {
+                        guard UInt64(d.entryOffset) + UInt64(d.count) <= aec else {
                             throw BytecodeFileError.invalid("literal sv array range \(i)")
                         }
                         for j in 0..<Int(d.count) {
-                            let e = pEntries[Int(d.entryOffset) + j]
-                            guard e.kind <= CH_LIT_STR_IDX else {
-                                throw BytecodeFileError.invalid("literal array entry \(i):\(j)")
-                            }
-                            if e.kind == CH_LIT_STR_IDX {
-                                guard e.payload < UInt64(strCount) else {
-                                    throw BytecodeFileError.invalid("literal string index \(e.payload)")
-                                }
-                            } else if e.kind == CH_LIT_DOUBLE {
-                                guard e.payload < CH_FIRST_TAG_BITS else {
-                                    throw BytecodeFileError.invalid("non-canonical NaN in literal entry")
-                                }
-                            }
+                            try validatePacked(pArrEntries[Int(d.entryOffset) + j], context: "arr \(i):\(j)")
                         }
                     } else {
                         throw BytecodeFileError.invalid("literal array elemKind \(d.elemKind)")
@@ -460,20 +553,24 @@ public final class MappedBytecodeImage: @unchecked Sendable {
 
             lObjCount = Int(oc)
             lArrCount = Int(ac)
-            lEntryCount = Int(ec)
+            lObjEntryCount = Int(oec)
+            lArrEntryCount = Int(aec)
             lDoubleCount = Int(dc)
             if oc > 0 { lObjsPtr = pObjs }
             if ac > 0 { lArrsPtr = pArrs }
-            if ec > 0 { lEntriesPtr = pEntries }
+            if oec > 0 { lObjEntriesPtr = pObjEntries }
+            if aec > 0 { lArrEntriesPtr = pArrEntries }
             if dc > 0 { lDoublesPtr = pDoubles }
         }
         self.litObjCount = lObjCount
         self.litArrCount = lArrCount
-        self.litEntryCount = lEntryCount
+        self.litObjEntryCount = lObjEntryCount
+        self.litArrEntryCount = lArrEntryCount
         self.litDoubleCount = lDoubleCount
         self.litObjsPtr = lObjsPtr
         self.litArrsPtr = lArrsPtr
-        self.litEntriesPtr = lEntriesPtr
+        self.litObjEntriesPtr = lObjEntriesPtr
+        self.litArrEntriesPtr = lArrEntriesPtr
         self.litDoublesPtr = lDoublesPtr
 
         self.cleanup = cleanup
@@ -484,28 +581,81 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         cleanup?()
     }
 
-    /// Reads the 48-byte function descriptor at `localId` in O(1) without allocations.
+    @inline(__always)
+    private func coldFunctionNameSpan(at localId: Int) -> (UInt32, UInt32) {
+        guard let idxPtr = fnNameIdxPtr, let namesPtr = uniqueNamesPtr else { return (0, 0) }
+        let idx: Int
+        if fnNameIdxIs32Bit {
+            idx = Int(UInt32(littleEndian: idxPtr.loadUnaligned(fromByteOffset: localId * 4, as: UInt32.self)))
+        } else {
+            idx = Int(UInt16(littleEndian: idxPtr.loadUnaligned(fromByteOffset: localId * 2, as: UInt16.self)))
+        }
+        guard idx > 0 && idx <= uniqueNameCount else { return (0, 0) }
+        let np = namesPtr.advanced(by: (idx - 1) * 8)
+        let off = UInt32(littleEndian: np.load(fromByteOffset: 0, as: UInt32.self))
+        let len = UInt32(littleEndian: np.load(fromByteOffset: 4, as: UInt32.self))
+        return (off, len)
+    }
+
+    /// Reads the function descriptor at `localId` in O(1) from the compact 16-byte `SmallFuncDesc`
+    /// table (or the 48-byte overflow table when bit 31 of word 0 is set).
     @inline(__always)
     public func funcDesc(at localId: Int) -> FuncDesc {
         precondition(localId >= 0 && localId < functionCount)
         let p = funcTablePtr.advanced(by: localId * Self.funcDescSize)
+        let w0 = UInt32(littleEndian: p.load(fromByteOffset: 0, as: UInt32.self))
+        if (w0 & 0x8000_0000) != 0 {
+            let ovIdx = Int(w0 & 0x7FFF_FFFF)
+            guard let ovBase = funcOverflowPtr, ovIdx < funcOverflowCount else {
+                return FuncDesc(
+                    codeWordOffset: 0, codeLen: 0, constOffset: 0, constLen: 0,
+                    nameOff: 0, nameLen: 0, sourceOff: UInt32.max, sourceLen: 0,
+                    closureBase: 0, numRegs: 0, numParams: 0, formalLength: 0,
+                    numUpvalues: 0, numICs: 0, flags: [], generatorKind: 0
+                )
+            }
+            let lp = ovBase.advanced(by: ovIdx * Self.largeFuncDescSize)
+            return FuncDesc(
+                codeWordOffset: UInt32(littleEndian: lp.load(fromByteOffset: 0, as: UInt32.self)),
+                codeLen: UInt32(littleEndian: lp.load(fromByteOffset: 4, as: UInt32.self)),
+                constOffset: UInt32(littleEndian: lp.load(fromByteOffset: 8, as: UInt32.self)),
+                constLen: UInt32(littleEndian: lp.load(fromByteOffset: 12, as: UInt32.self)),
+                nameOff: UInt32(littleEndian: lp.load(fromByteOffset: 16, as: UInt32.self)),
+                nameLen: UInt32(littleEndian: lp.load(fromByteOffset: 20, as: UInt32.self)),
+                sourceOff: UInt32(littleEndian: lp.load(fromByteOffset: 24, as: UInt32.self)),
+                sourceLen: UInt32(littleEndian: lp.load(fromByteOffset: 28, as: UInt32.self)),
+                closureBase: UInt32(littleEndian: lp.load(fromByteOffset: 32, as: UInt32.self)),
+                numRegs: UInt16(littleEndian: lp.load(fromByteOffset: 36, as: UInt16.self)),
+                numParams: UInt16(littleEndian: lp.load(fromByteOffset: 38, as: UInt16.self)),
+                formalLength: UInt16(littleEndian: lp.load(fromByteOffset: 40, as: UInt16.self)),
+                numUpvalues: UInt16(littleEndian: lp.load(fromByteOffset: 42, as: UInt16.self)),
+                numICs: UInt16(littleEndian: lp.load(fromByteOffset: 44, as: UInt16.self)),
+                flags: FunctionFlags(rawValue: lp.load(fromByteOffset: 46, as: UInt8.self)),
+                generatorKind: lp.load(fromByteOffset: 47, as: UInt8.self)
+            )
+        }
+        let w1 = UInt32(littleEndian: p.load(fromByteOffset: 4, as: UInt32.self))
+        let w2 = UInt32(littleEndian: p.load(fromByteOffset: 8, as: UInt32.self))
+        let w3 = UInt32(littleEndian: p.load(fromByteOffset: 12, as: UInt32.self))
+        let (nameOff, nameLen) = coldFunctionNameSpan(at: localId)
+        let numParams = UInt16((w2 >> 26) & 0x3F)
         return FuncDesc(
-            codeWordOffset: UInt32(littleEndian: p.load(fromByteOffset: 0, as: UInt32.self)),
-            codeLen: UInt32(littleEndian: p.load(fromByteOffset: 4, as: UInt32.self)),
-            constOffset: UInt32(littleEndian: p.load(fromByteOffset: 8, as: UInt32.self)),
-            constLen: UInt32(littleEndian: p.load(fromByteOffset: 12, as: UInt32.self)),
-            nameOff: UInt32(littleEndian: p.load(fromByteOffset: 16, as: UInt32.self)),
-            nameLen: UInt32(littleEndian: p.load(fromByteOffset: 20, as: UInt32.self)),
-            sourceOff: UInt32(littleEndian: p.load(fromByteOffset: 24, as: UInt32.self)),
-            sourceLen: UInt32(littleEndian: p.load(fromByteOffset: 28, as: UInt32.self)),
-            closureBase: UInt32(littleEndian: p.load(fromByteOffset: 32, as: UInt32.self)),
-            numRegs: UInt16(littleEndian: p.load(fromByteOffset: 36, as: UInt16.self)),
-            numParams: UInt16(littleEndian: p.load(fromByteOffset: 38, as: UInt16.self)),
-            formalLength: UInt16(littleEndian: p.load(fromByteOffset: 40, as: UInt16.self)),
-            numUpvalues: UInt16(littleEndian: p.load(fromByteOffset: 42, as: UInt16.self)),
-            numICs: UInt16(littleEndian: p.load(fromByteOffset: 44, as: UInt16.self)),
-            flags: FunctionFlags(rawValue: p.load(fromByteOffset: 46, as: UInt8.self)),
-            generatorKind: p.load(fromByteOffset: 47, as: UInt8.self)
+            codeWordOffset: w0 & 0x00FF_FFFF,
+            codeLen: w1 & 0xFFFF,
+            constOffset: w2 & 0x000F_FFFF,
+            constLen: (w2 >> 20) & 0x3F,
+            nameOff: nameOff,
+            nameLen: nameLen,
+            sourceOff: UInt32.max,
+            sourceLen: 0,
+            closureBase: w3 & 0x00FF_FFFF,
+            numRegs: UInt16((w1 >> 16) & 0xFF),
+            numParams: numParams,
+            formalLength: numParams,
+            numUpvalues: UInt16((w3 >> 24) & 0x3F),
+            numICs: UInt16((w1 >> 24) & 0xFF),
+            flags: FunctionFlags(rawValue: UInt8((w0 >> 24) & 0x7F)),
+            generatorKind: UInt8((w3 >> 30) & 0x3)
         )
     }
 
@@ -572,11 +722,11 @@ public final class MappedBytecodeImage: @unchecked Sendable {
 
     public func functionName(at localId: Int) -> String {
         guard localId >= 0 && localId < functionCount else { return "" }
-        let d = funcDesc(at: localId)
-        guard d.nameLen > 0, UInt64(d.nameOff) + UInt64(d.nameLen) <= UInt64(utf8BlobSize) else {
+        let (off, len) = coldFunctionNameSpan(at: localId)
+        guard len > 0, UInt64(off) + UInt64(len) <= UInt64(utf8BlobSize) else {
             return ""
         }
-        let span = UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(d.nameOff)), count: Int(d.nameLen))
+        let span = UnsafeBufferPointer(start: utf8BlobPtr.advanced(by: Int(off)), count: Int(len))
         return String(decoding: span, as: UTF8.self)
     }
 
@@ -696,8 +846,8 @@ public final class MappedBytecodeImage: @unchecked Sendable {
                 litObjs.append(LiteralObjectDesc(
                     entryOffset: UInt32(littleEndian: d.entryOffset),
                     count: UInt16(littleEndian: d.count),
-                    inlineCap: UInt16(littleEndian: d.inlineCap),
-                    flags: UInt32(littleEndian: d.flags)
+                    inlineCap: d.inlineCap,
+                    flags: d.flags
                 ))
             }
         }
@@ -708,22 +858,28 @@ public final class MappedBytecodeImage: @unchecked Sendable {
                 let d = p[i]
                 litArrs.append(LiteralArrayDesc(
                     entryOffset: UInt32(littleEndian: d.entryOffset),
-                    count: UInt32(littleEndian: d.count),
-                    elemKind: UInt16(littleEndian: d.elemKind),
-                    flags: UInt16(littleEndian: d.flags)
+                    count: UInt16(littleEndian: d.count),
+                    elemKind: d.elemKind,
+                    flags: d.flags
                 ))
             }
         }
-        var litEntries: [LiteralEntry] = []
-        if litEntryCount > 0, let p = litEntriesPtr {
-            litEntries.reserveCapacity(litEntryCount)
-            for i in 0..<litEntryCount {
+        var litObjEntries: [LiteralObjEntry] = []
+        if litObjEntryCount > 0, let p = litObjEntriesPtr {
+            litObjEntries.reserveCapacity(litObjEntryCount)
+            for i in 0..<litObjEntryCount {
                 let e = p[i]
-                litEntries.append(LiteralEntry(
-                    kind: UInt32(littleEndian: e.kind),
+                litObjEntries.append(LiteralObjEntry(
                     atomIdx: UInt32(littleEndian: e.atomIdx),
-                    payload: UInt64(littleEndian: e.payload)
+                    packed: UInt32(littleEndian: e.packed)
                 ))
+            }
+        }
+        var litArrEntries: [UInt32] = []
+        if litArrEntryCount > 0, let p = litArrEntriesPtr {
+            litArrEntries.reserveCapacity(litArrEntryCount)
+            for i in 0..<litArrEntryCount {
+                litArrEntries.append(UInt32(littleEndian: p[i]))
             }
         }
         var litDoubles: [Double] = []
@@ -743,7 +899,8 @@ public final class MappedBytecodeImage: @unchecked Sendable {
             contentHash: contentHash,
             literalObjects: litObjs,
             literalArrays: litArrs,
-            literalEntries: litEntries,
+            literalObjEntries: litObjEntries,
+            literalArrEntries: litArrEntries,
             literalDoubles: litDoubles
         )
         if verify {
@@ -796,13 +953,15 @@ public final class MappedBytecodeImage: @unchecked Sendable {
 ///   Trailer (8 bytes):
 ///     fileChecksum (chamois_chbc_checksum over all preceding bytes)
 extension BytecodeModule {
+    /// "CHBCFNX\x01" as a little-endian `u64` (overflow 48-byte function descriptors + cold function names).
+    public static let funcExtSectionMagic: UInt64 = 0x0158_4E46_4342_4843
     /// "CHBCDBG\x01" as a little-endian `u64`.
     public static let debugSectionMagic: UInt64 = 0x0147_4244_4342_4843
-    /// "CHBCLIT\x01" as a little-endian `u64` (constant object/array literal template section).
-    public static let litSectionMagic: UInt64 = 0x0154_494C_4342_4843
+    /// "CHBCLIT\x02" as a little-endian `u64` (compact constant object/array literal template section).
+    public static let litSectionMagic: UInt64 = 0x0254_494C_4342_4843
 
     public static let fileMagic: [UInt8] = [0x43, 0x48, 0x42, 0x43, 0x00, 0x0D, 0x0A, 0x1A]  // "CHBC\0\r\n\x1A"
-    public static let fileVersion: UInt32 = 2
+    public static let fileVersion: UInt32 = 3
     public static let fileVersionV1: UInt32 = 1
 
     private struct FunctionFlagsV1: OptionSet {
@@ -860,26 +1019,47 @@ extension BytecodeModule {
             }
         }
 
+        // Unified UTF-8 interning across atoms, strings, and function names shrinks the UTF-8 blob
+        // and keeps hot pages dense, while cold `sourceText` stays appended at the tail.
+        var utf8Intern: [String: (UInt32, UInt32)] = [:]
+        utf8Intern.reserveCapacity(atoms.count + strings.count)
+        @inline(__always)
+        func internUTF8(_ s: String) -> (UInt32, UInt32) {
+            if s.isEmpty { return (0, 0) }
+            if let existing = utf8Intern[s] { return existing }
+            let entry = appendUTF8(s)
+            utf8Intern[s] = entry
+            return entry
+        }
+
         var atomEntries: [(UInt32, UInt32)] = []
         atomEntries.reserveCapacity(atoms.count)
-        for a in atoms { atomEntries.append(appendUTF8(a)) }
+        for a in atoms { atomEntries.append(internUTF8(a)) }
 
         var stringEntries: [(UInt32, UInt32)] = []
         stringEntries.reserveCapacity(strings.count)
-        for s in strings { stringEntries.append(appendUTF8(s)) }
+        for s in strings { stringEntries.append(internUTF8(s)) }
 
-        var nameIntern: [String: (UInt32, UInt32)] = [:]
+        var uniqueNames: [(UInt32, UInt32)] = []
+        var uniqueNameMap: [String: UInt32] = [:]
+        var fnNameIndices: [UInt32] = []
         var nameEntries: [(UInt32, UInt32)] = []
+        fnNameIndices.reserveCapacity(functions.count)
         nameEntries.reserveCapacity(functions.count)
         for fn in functions {
             if fn.name.isEmpty {
+                fnNameIndices.append(0)
                 nameEntries.append((0, 0))
-            } else if let existing = nameIntern[fn.name] {
-                nameEntries.append(existing)
+            } else if let idx = uniqueNameMap[fn.name] {
+                fnNameIndices.append(idx)
+                nameEntries.append(uniqueNames[Int(idx - 1)])
             } else {
-                let entry = appendUTF8(fn.name)
-                nameIntern[fn.name] = entry
-                nameEntries.append(entry)
+                let span = internUTF8(fn.name)
+                uniqueNames.append(span)
+                let idx = UInt32(uniqueNames.count)
+                uniqueNameMap[fn.name] = idx
+                fnNameIndices.append(idx)
+                nameEntries.append(span)
             }
         }
 
@@ -895,7 +1075,85 @@ extension BytecodeModule {
 
         var totalCodeWords = 0
         var totalConsts = 0
-        for fn in functions {
+        // Pre-classify each function into 16-byte SmallFuncDesc or 48-byte LargeFuncDesc overflow.
+        struct PreparedLargeDesc {
+            let codeWordOffset: UInt32
+            let codeLen: UInt32
+            let constOffset: UInt32
+            let constLen: UInt32
+            let nameOff: UInt32
+            let nameLen: UInt32
+            let sourceOff: UInt32
+            let sourceLen: UInt32
+            let closureBase: UInt32
+            let numRegs: UInt16
+            let numParams: UInt16
+            let formalLength: UInt16
+            let numUpvalues: UInt16
+            let numICs: UInt16
+            let flags: UInt8
+            let generatorKind: UInt8
+        }
+        var smallWords: [(UInt32, UInt32, UInt32, UInt32)] = []
+        smallWords.reserveCapacity(functions.count)
+        var largeDescs: [PreparedLargeDesc] = []
+        for (i, fn) in functions.enumerated() {
+            var flags: MappedBytecodeImage.FunctionFlags = []
+            if fn.isStrict { flags.insert(.isStrict) }
+            if fn.isClassConstructor { flags.insert(.isClassConstructor) }
+            if fn.isDerivedConstructor { flags.insert(.isDerivedConstructor) }
+            if fn.isTopLevel { flags.insert(.isTopLevel) }
+            if fn.isNonConstructor { flags.insert(.isNonConstructor) }
+            if fn.hasNonSimpleParams { flags.insert(.hasNonSimpleParams) }
+            if fn.sourceText != nil { flags.insert(.hasSourceText) }
+
+            let cwOff = UInt32(totalCodeWords)
+            let cLen = UInt32(fn.code.count)
+            let kOff = UInt32(totalConsts)
+            let kLen = UInt32(fn.consts.count)
+            let fitsSmall =
+                cwOff < (1 << 24) &&
+                cLen <= 0xFFFF &&
+                kOff < (1 << 20) &&
+                kLen < 64 &&
+                fn.closureBase < (1 << 24) &&
+                fn.numRegs <= 0xFF &&
+                fn.numParams < 64 &&
+                fn.formalLength == fn.numParams &&
+                fn.numUpvalues < 64 &&
+                fn.numICs <= 0xFF &&
+                fn.generatorKind < 4 &&
+                fn.sourceText == nil &&
+                (flags.rawValue & 0x80) == 0
+
+            if fitsSmall {
+                let w0 = cwOff | (UInt32(flags.rawValue) << 24)
+                let w1 = cLen | (UInt32(fn.numRegs) << 16) | (UInt32(fn.numICs) << 24)
+                let w2 = kOff | (kLen << 20) | (UInt32(fn.numParams) << 26)
+                let w3 = fn.closureBase | (UInt32(fn.numUpvalues) << 24) | (UInt32(fn.generatorKind) << 30)
+                smallWords.append((w0, w1, w2, w3))
+            } else {
+                let ovIdx = UInt32(largeDescs.count)
+                largeDescs.append(PreparedLargeDesc(
+                    codeWordOffset: cwOff,
+                    codeLen: cLen,
+                    constOffset: kOff,
+                    constLen: kLen,
+                    nameOff: nameEntries[i].0,
+                    nameLen: nameEntries[i].1,
+                    sourceOff: sourceEntries[i].0,
+                    sourceLen: sourceEntries[i].1,
+                    closureBase: fn.closureBase,
+                    numRegs: fn.numRegs,
+                    numParams: fn.numParams,
+                    formalLength: fn.formalLength,
+                    numUpvalues: fn.numUpvalues,
+                    numICs: fn.numICs,
+                    flags: flags.rawValue,
+                    generatorKind: fn.generatorKind
+                ))
+                smallWords.append((0x8000_0000 | ovIdx, 0, 0, 0))
+            }
             totalCodeWords += fn.code.count
             totalConsts += fn.consts.count
         }
@@ -913,18 +1171,38 @@ extension BytecodeModule {
         let utf8BlobOff = codeSecOff + codeSecPaddedBytes
         let utf8BlobPaddedBytes = Self.align8(utf8Blob.count)
 
+        let hasFuncExtSection = !largeDescs.isEmpty || !uniqueNames.isEmpty
+        let nameIdxIs32 = uniqueNames.count >= 65_535
+        let funcExtSecOff = utf8BlobOff + utf8BlobPaddedBytes
+        let funcExtSecBytes: Int
+        if hasFuncExtSection {
+            let lBytes = largeDescs.count * MappedBytecodeImage.largeFuncDescSize
+            let uBytes = uniqueNames.count * 8
+            let iBytes = uniqueNames.isEmpty ? 0 : functions.count * (nameIdxIs32 ? 4 : 2)
+            funcExtSecBytes = Self.align8(16 + lBytes + uBytes + iBytes)
+        } else {
+            funcExtSecBytes = 0
+        }
+
         // Optional debug section: the source position tables, as cold data after the UTF-8 blob.
         var debugBlobSize = 0
         for fn in functions { debugBlobSize += fn.positions.count }
         let hasDebugSection = debugBlobSize > 0 && debugBlobSize <= Int(UInt32.max)
-        let debugSecOff = utf8BlobOff + utf8BlobPaddedBytes
+        let debugSecOff = funcExtSecOff + funcExtSecBytes
         let debugSecBytes = hasDebugSection
             ? Self.align8(16 + (functions.count + 1) * 4 + debugBlobSize)
             : 0
         let hasLitSection = !literalObjects.isEmpty || !literalArrays.isEmpty
         let litSecOff = debugSecOff + debugSecBytes
         let litSecBytes = hasLitSection
-            ? (24 + literalObjects.count * 16 + literalArrays.count * 16 + literalEntries.count * 16 + literalDoubles.count * 8)
+            ? Self.align8(
+                32
+                + literalObjects.count * 8
+                + literalArrays.count * 8
+                + literalObjEntries.count * 8
+                + literalDoubles.count * 8
+                + literalArrEntries.count * 4
+            )
             : 0
         let totalBytes = litSecOff + litSecBytes + 8
 
@@ -972,36 +1250,16 @@ extension BytecodeModule {
             let hdrCheck = chamois_chbc_checksum(buf.baseAddress!, 120)
             putU64(120, hdrCheck)
 
-            // FuncTable + ConstSection + CodeSection
+            // Compact FuncTable (16 B/fn) + ConstSection + CodeSection
             var curCodeWord: UInt32 = 0
             var curConst: UInt32 = 0
             for (i, fn) in functions.enumerated() {
                 let fOff = funcTableOff + i * MappedBytecodeImage.funcDescSize
-                var flags: MappedBytecodeImage.FunctionFlags = []
-                if fn.isStrict { flags.insert(.isStrict) }
-                if fn.isClassConstructor { flags.insert(.isClassConstructor) }
-                if fn.isDerivedConstructor { flags.insert(.isDerivedConstructor) }
-                if fn.isTopLevel { flags.insert(.isTopLevel) }
-                if fn.isNonConstructor { flags.insert(.isNonConstructor) }
-                if fn.hasNonSimpleParams { flags.insert(.hasNonSimpleParams) }
-                if fn.sourceText != nil { flags.insert(.hasSourceText) }
-
-                putU32(fOff + 0, curCodeWord)
-                putU32(fOff + 4, UInt32(fn.code.count))
-                putU32(fOff + 8, curConst)
-                putU32(fOff + 12, UInt32(fn.consts.count))
-                putU32(fOff + 16, nameEntries[i].0)
-                putU32(fOff + 20, nameEntries[i].1)
-                putU32(fOff + 24, sourceEntries[i].0)
-                putU32(fOff + 28, sourceEntries[i].1)
-                putU32(fOff + 32, fn.closureBase)
-                putU16(fOff + 36, fn.numRegs)
-                putU16(fOff + 38, fn.numParams)
-                putU16(fOff + 40, fn.formalLength)
-                putU16(fOff + 42, fn.numUpvalues)
-                putU16(fOff + 44, fn.numICs)
-                putU8(fOff + 46, flags.rawValue)
-                putU8(fOff + 47, fn.generatorKind)
+                let sw = smallWords[i]
+                putU32(fOff + 0, sw.0)
+                putU32(fOff + 4, sw.1)
+                putU32(fOff + 8, sw.2)
+                putU32(fOff + 12, sw.3)
 
                 if !fn.consts.isEmpty {
                     let baseConstOff = constSecOff + Int(curConst) * 8
@@ -1040,6 +1298,52 @@ extension BytecodeModule {
                 }
             }
 
+            // Optional FuncExtSection ("CHBCFNX\x01")
+            if hasFuncExtSection {
+                putU64(funcExtSecOff, Self.funcExtSectionMagic)
+                putU32(funcExtSecOff + 8, UInt32(largeDescs.count))
+                let encodedUnique = UInt32(uniqueNames.count) | (nameIdxIs32 ? 0x8000_0000 : 0)
+                putU32(funcExtSecOff + 12, encodedUnique)
+                var off = funcExtSecOff + 16
+                for ld in largeDescs {
+                    putU32(off + 0, ld.codeWordOffset)
+                    putU32(off + 4, ld.codeLen)
+                    putU32(off + 8, ld.constOffset)
+                    putU32(off + 12, ld.constLen)
+                    putU32(off + 16, ld.nameOff)
+                    putU32(off + 20, ld.nameLen)
+                    putU32(off + 24, ld.sourceOff)
+                    putU32(off + 28, ld.sourceLen)
+                    putU32(off + 32, ld.closureBase)
+                    putU16(off + 36, ld.numRegs)
+                    putU16(off + 38, ld.numParams)
+                    putU16(off + 40, ld.formalLength)
+                    putU16(off + 42, ld.numUpvalues)
+                    putU16(off + 44, ld.numICs)
+                    putU8(off + 46, ld.flags)
+                    putU8(off + 47, ld.generatorKind)
+                    off += MappedBytecodeImage.largeFuncDescSize
+                }
+                for un in uniqueNames {
+                    putU32(off + 0, un.0)
+                    putU32(off + 4, un.1)
+                    off += 8
+                }
+                if !uniqueNames.isEmpty {
+                    if nameIdxIs32 {
+                        for idx in fnNameIndices {
+                            putU32(off, idx)
+                            off += 4
+                        }
+                    } else {
+                        for idx in fnNameIndices {
+                            putU16(off, UInt16(idx))
+                            off += 2
+                        }
+                    }
+                }
+            }
+
             // DebugSection
             if hasDebugSection {
                 putU64(debugSecOff, Self.debugSectionMagic)
@@ -1060,39 +1364,42 @@ extension BytecodeModule {
                 putU32(offsetsOff + functions.count * 4, UInt32(cur))
             }
 
-            // Optional LitSection ("CHBCLIT\x01")
+            // Optional LitSection ("CHBCLIT\x02")
             if hasLitSection {
                 putU64(litSecOff, Self.litSectionMagic)
                 putU32(litSecOff + 8, UInt32(literalObjects.count))
                 putU32(litSecOff + 12, UInt32(literalArrays.count))
-                putU32(litSecOff + 16, UInt32(literalEntries.count))
-                putU32(litSecOff + 20, UInt32(literalDoubles.count))
-                var off = litSecOff + 24
+                putU32(litSecOff + 16, UInt32(literalObjEntries.count))
+                putU32(litSecOff + 20, UInt32(literalArrEntries.count))
+                putU32(litSecOff + 24, UInt32(literalDoubles.count))
+                putU32(litSecOff + 28, 0)
+                var off = litSecOff + 32
                 for d in literalObjects {
                     putU32(off + 0, d.entryOffset)
                     putU16(off + 4, d.count)
-                    putU16(off + 6, d.inlineCap)
-                    putU32(off + 8, d.flags)
-                    putU32(off + 12, 0)
-                    off += 16
+                    putU8(off + 6, d.inlineCap)
+                    putU8(off + 7, d.flags)
+                    off += 8
                 }
                 for d in literalArrays {
                     putU32(off + 0, d.entryOffset)
-                    putU32(off + 4, d.count)
-                    putU16(off + 8, d.elemKind)
-                    putU16(off + 10, d.flags)
-                    putU32(off + 12, 0)
-                    off += 16
+                    putU16(off + 4, d.count)
+                    putU8(off + 6, d.elemKind)
+                    putU8(off + 7, d.flags)
+                    off += 8
                 }
-                for e in literalEntries {
-                    putU32(off + 0, e.kind)
-                    putU32(off + 4, e.atomIdx)
-                    putU64(off + 8, e.payload)
-                    off += 16
+                for e in literalObjEntries {
+                    putU32(off + 0, e.atomIdx)
+                    putU32(off + 4, e.packed)
+                    off += 8
                 }
                 for d in literalDoubles {
                     putU64(off, d.isNaN ? CH_CANONICAL_NAN_BITS : d.bitPattern)
                     off += 8
+                }
+                for p in literalArrEntries {
+                    putU32(off, p)
+                    off += 4
                 }
             }
 
