@@ -15,13 +15,18 @@ Usage:
   chamois eval [options] <code...>          Evaluate inline JS or TypeScript
   chamois compile <in.js|ts> -o <out.chbc>  Compile JS/TS source to .chbc bytecode
   chamois compile-aot <in> -o <out.o|.a>    Compile JS/TS/.chbc to static C11 AOT (.c/.h/.o/.a)
-  chamois build <entry.js|ts> [-o <out>]    Build a standalone native executable
+  chamois snapshot <in> -o <out.chsnap>     Pre-warm JS/TS/TSX/.chbc into a .chsnap heap snapshot
+  chamois build <entry.js|ts> [-o <out>]    Build a standalone native executable (--aot or --snapshot)
   chamois emit-c [options] <file.js|ts>     Emit generated C11 AOT source to stdout
   chamois repl [options]                    Start an interactive REPL (default with no args)
 
 Options:
   --aot                  Compile functions to native C11 AOT before execution (or embed in `build`)
   --jit                  Enable the opt-in runtime native JIT tier (macOS/Linux arm64)
+  --snapshot <path>      Boot from a .chsnap heap snapshot (in `build`, embeds a pre-warmed snapshot)
+  --bytecode <path>      Supply an external .chbc v2 file referenced by --snapshot
+  --external-bytecode    In `snapshot`, link .chbc by hash instead of embedding it inside .chsnap
+  --no-inline-ext-strings In `snapshot`, keep external .chbc strings as relocations instead of inlining
   --aot-size             Optimize AOT output for smaller binaries (-Os, outlined inline PICs)
   --pgo <file.cpuprofile> Select only hot functions from a .cpuprofile for C11 AOT
   --static               Emit static auto-registration constructor in `emit-c`
@@ -86,6 +91,11 @@ struct CLIOptions {
     var profile = false
     var profileOutPath: String?
     var inspectConfig: CDPTargetConfig?
+    var snapshotPath: String?
+    var bytecodePaths: [String] = []
+    var buildSnapshot = false
+    var externalBytecode = false
+    var noInlineExtStrings = false
     var scriptArgs: [String] = []
     var isStandalone = false
 }
@@ -135,7 +145,7 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: 
             print(line)
             ChamoisPlatform.flushStdout()
             return .undefined
-        }, name: "print", length: 1)
+        }, name: "print", length: 1, snapshotKey: "chamois.cli.print")
         try vm.setGlobal("print", printFn)
 
         try installCLIHostGlobals(vm: vm, options: options, entryScriptName: entryScriptName)
@@ -146,6 +156,245 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: 
         vm.setFuelBudget(fuel)
     }
     return (vm, timers)
+}
+
+func makeCLISnapshotHostBinder() -> DictionarySnapshotHostBinder {
+    DictionarySnapshotHostBinder(functions: [
+        "chamois.cli.print": { vm, _, args in
+            let line = args.map { vm.toDisplayString($0) }.joined(separator: " ")
+            print(line)
+            ChamoisPlatform.flushStdout()
+            return .undefined
+        },
+        "chamois.cli.exit": { _, _, args in
+            let code: Int32
+            if let first = args.first, let num = first.asNumber, num.isFinite {
+                code = Int32(truncatingIfNeeded: Int(num))
+            } else {
+                code = 0
+            }
+            ChamoisPlatform.flushStdout()
+            ChamoisPlatform.flushStderr()
+            ChamoisPlatform.exitProcess(code)
+        },
+        "chamois.cli.cwd": { vm, _, _ in
+            try vm.allocString(FileManager.default.currentDirectoryPath)
+        },
+    ])
+}
+
+func refreshCLIProcessGlobals(vm: JSVM, options: CLIOptions, entryScriptName: String?) throws {
+    if options.jit {
+        if let th = options.jitThreshold { vm.jitThreshold = th }
+        vm.jitEnabled = true
+    }
+    vm.onConsoleLog = { line in
+        print(line)
+        ChamoisPlatform.flushStdout()
+    }
+    vm.onConsoleWarn = { line in
+        writeStderr("\(line)\n")
+    }
+    vm.onConsoleError = { line in
+        writeStderr("\(line)\n")
+    }
+    try vm.withBoundary {
+        let exePath = CommandLine.arguments.first ?? "chamois"
+
+        let envObj = JSValue.object(try vm.allocObjectCell(inlineCap: 8))
+        let envPin = vm.pinRoot(envObj)
+        defer { vm.unpinRoot(envPin) }
+        for (k, v) in ProcessInfo.processInfo.environment {
+            let valStr = try vm.allocString(v)
+            let valPin = vm.pinRoot(valStr)
+            let atom = vm.internAtom(k)
+            try vm.setProperty(vm.getRoot(envPin), atomId: atom, value: vm.getRoot(valPin))
+            vm.unpinRoot(valPin)
+        }
+
+        let argsArr = try vm.allocSVArray(capacity: options.scriptArgs.count)
+        let argsPin = vm.pinRoot(argsArr)
+        defer { vm.unpinRoot(argsPin) }
+        for a in options.scriptArgs {
+            let s = try vm.allocString(a)
+            let sPin = vm.pinRoot(s)
+            try vm.arrayPush(arrayVal: vm.getRoot(argsPin), element: vm.getRoot(sPin))
+            vm.unpinRoot(sPin)
+        }
+
+        let argvList: [String] = [exePath, entryScriptName ?? exePath] + options.scriptArgs
+        let argvArr = try vm.allocSVArray(capacity: argvList.count)
+        let argvPin = vm.pinRoot(argvArr)
+        defer { vm.unpinRoot(argvPin) }
+        for a in argvList {
+            let s = try vm.allocString(a)
+            let sPin = vm.pinRoot(s)
+            try vm.arrayPush(arrayVal: vm.getRoot(argvPin), element: vm.getRoot(sPin))
+            vm.unpinRoot(sPin)
+        }
+
+        let chamoisVal = vm.getGlobal("Chamois")
+        if chamoisVal.isObject {
+            let cPin = vm.pinRoot(chamoisVal)
+            defer { vm.unpinRoot(cPin) }
+            try vm.setProperty(vm.getRoot(cPin), atomId: vm.internAtom("isStandalone"), value: .bool(options.isStandalone))
+            try vm.setProperty(vm.getRoot(cPin), atomId: vm.internAtom("args"), value: vm.getRoot(argsPin))
+            try vm.setProperty(vm.getRoot(cPin), atomId: vm.internAtom("env"), value: vm.getRoot(envPin))
+        }
+        let processVal = vm.getGlobal("process")
+        if processVal.isObject {
+            let pPin = vm.pinRoot(processVal)
+            defer { vm.unpinRoot(pPin) }
+            try vm.setProperty(vm.getRoot(pPin), atomId: vm.internAtom("argv"), value: vm.getRoot(argvPin))
+            try vm.setProperty(vm.getRoot(pPin), atomId: vm.internAtom("env"), value: vm.getRoot(envPin))
+        }
+    }
+    if let fuel = options.fuel {
+        vm.setFuelBudget(fuel)
+    }
+}
+
+private func makeOrRestoreVM(
+    options: CLIOptions,
+    entryScriptName: String? = nil
+) throws -> (vm: JSVM, timers: JSTimerScheduler, mappedImages: [MappedBytecodeImage]) {
+    if let snapPath = options.snapshotPath {
+        var mappedImages: [MappedBytecodeImage] = []
+        mappedImages.reserveCapacity(options.bytecodePaths.count)
+        for bcPath in options.bytecodePaths {
+            mappedImages.append(try MappedBytecodeImage(contentsOfFile: bcPath))
+        }
+        let loadOpts = SnapshotLoadOptions(
+            verifyChecksum: true,
+            oldSemiSpaceBytes: max(2, options.oldMB) * 1024 * 1024,
+            mappedModules: mappedImages,
+            hostBinder: makeCLISnapshotHostBinder()
+        )
+        let vm = try JSVM(snapshotURL: URL(fileURLWithPath: snapPath), options: loadOpts)
+        try refreshCLIProcessGlobals(vm: vm, options: options, entryScriptName: entryScriptName)
+        let timers = vm.ensureEventLoop().timers
+        return (vm, timers, mappedImages)
+    }
+    let (vm, timers) = try makeVM(options: options, entryScriptName: entryScriptName)
+    return (vm, timers, [])
+}
+
+private func captureModuleSnapshotEntryIfPresent(vm: JSVM, namespace ns: JSValue) throws {
+    guard ns.isObject else { return }
+    let existing = vm.getGlobal("__chamoisSnapshotMain")
+    if vm.isCallable(existing) { return }
+    let nsPin = vm.pinRoot(ns)
+    defer { vm.unpinRoot(nsPin) }
+    if let mainVal = try? vm.getPropertyThrowing(vm.getRoot(nsPin), atomId: vm.internAtom("main")),
+       vm.isCallable(mainVal) {
+        let fnPin = vm.pinRoot(mainVal)
+        defer { vm.unpinRoot(fnPin) }
+        try vm.setGlobal("__chamoisSnapshotMain", vm.getRoot(fnPin))
+        return
+    }
+    if let defVal = try? vm.getPropertyThrowing(vm.getRoot(nsPin), atomId: vm.internAtom("default")),
+       vm.isCallable(defVal) {
+        let fnPin = vm.pinRoot(defVal)
+        defer { vm.unpinRoot(fnPin) }
+        try vm.setGlobal("__chamoisSnapshotMain", vm.getRoot(fnPin))
+    }
+}
+
+@discardableResult
+private func invokeSnapshotEntryIfPresent(vm: JSVM, timers: JSTimerScheduler) throws -> JSValue {
+    try vm.withBoundary {
+        var entryFn = vm.getGlobal("__chamoisSnapshotMain")
+        if !vm.isCallable(entryFn) {
+            entryFn = vm.getGlobal("main")
+        }
+        guard vm.isCallable(entryFn) else {
+            try timers.drain(on: vm)
+            return .undefined
+        }
+        let fnPin = vm.pinRoot(entryFn)
+        defer { vm.unpinRoot(fnPin) }
+        let chamoisObj = vm.getGlobal("Chamois")
+        let argsVal: JSValue
+        if chamoisObj.isObject {
+            let cPin = vm.pinRoot(chamoisObj)
+            defer { vm.unpinRoot(cPin) }
+            argsVal = (try? vm.getPropertyThrowing(vm.getRoot(cPin), atomId: vm.internAtom("args"))) ?? .undefined
+        } else {
+            argsVal = try vm.allocSVArray(capacity: 0)
+        }
+        let argsPin = vm.pinRoot(argsVal)
+        defer { vm.unpinRoot(argsPin) }
+        let res = try vm.call(vm.getRoot(fnPin), thisVal: .undefined, args: [vm.getRoot(argsPin)])
+        return try drainModulePromiseAndMicrotasks(vm: vm, timers: timers, result: res)
+    }
+}
+
+func buildWarmedSnapshotVM(
+    inputPath: String,
+    options: CLIOptions,
+    routeConsoleToStderr: Bool = false
+) throws -> (vm: JSVM, isESModule: Bool) {
+    let data: Data
+    do {
+        data = try Data(contentsOf: URL(fileURLWithPath: inputPath))
+    } catch {
+        throw SnapshotError.ioError("cannot read '\(inputPath)': \(error.localizedDescription)")
+    }
+    let isBytecode = data.withUnsafeBytes { BytecodeModule.isSerialized($0) }
+    var warmOpts = options
+    warmOpts.aot = false
+    let (vm, timers) = try makeVM(options: warmOpts, entryScriptName: inputPath)
+    if routeConsoleToStderr {
+        vm.onConsoleLog = { line in
+            writeStderr("\(line)\n")
+        }
+    }
+
+    if isBytecode {
+        let image = try MappedBytecodeImage(contentsOfFile: inputPath)
+        _ = try vm.withBoundary {
+            let loaded = try vm.loadMappedModule(image, sourceURL: inputPath)
+            let res = try vm.run(loaded)
+            let resPin = vm.pinRoot(res)
+            defer { vm.unpinRoot(resPin) }
+            try timers.drain(on: vm)
+            return vm.getRoot(resPin)
+        }
+        return (vm, false)
+    }
+
+    guard let source = String(data: data, encoding: .utf8) else {
+        throw SnapshotError.ioError("'\(inputPath)' is not valid UTF-8")
+    }
+    let language = parseLanguage(path: inputPath, override: options.languageOverride)
+    let isESM = options.forceModule || looksLikeESModule(path: inputPath, source: source, language: language, jsxOptions: options.jsxOptions)
+    let isCJS = !isESM && looksLikeCommonJSEntry(path: inputPath)
+
+    if isESM || isCJS {
+        let loader = CLIModuleLoader(options: warmOpts)
+        vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
+            let resolved = try loader.resolveModule(referrer: referrer, specifier: specifier, isRequire: false)
+            return try loader.loadAndEvaluate(vm: vm, path: resolved.path, formatOverride: resolved.format)
+        }
+        try vm.withBoundary {
+            let res = try loader.loadAndEvaluate(vm: vm, path: inputPath, formatOverride: isESM ? .esm : .commonJS)
+            let settled = try drainModulePromiseAndMicrotasks(vm: vm, timers: timers, result: res)
+            try captureModuleSnapshotEntryIfPresent(vm: vm, namespace: settled)
+            loader.inner.clearCache(on: vm)
+        }
+        vm.dynamicImportHandler = nil
+        return (vm, true)
+    }
+
+    _ = try runSource(
+        source,
+        moduleName: options.moduleName ?? inputPath,
+        language: language,
+        options: warmOpts,
+        vm: vm,
+        timers: timers
+    )
+    return (vm, false)
 }
 
 private func installCLIHostGlobals(vm: JSVM, options: CLIOptions, entryScriptName: String?) throws {
@@ -162,13 +411,13 @@ private func installCLIHostGlobals(vm: JSVM, options: CLIOptions, entryScriptNam
         ChamoisPlatform.flushStdout()
         ChamoisPlatform.flushStderr()
         ChamoisPlatform.exitProcess(code)
-    }, name: "exit", length: 1)
+    }, name: "exit", length: 1, snapshotKey: "chamois.cli.exit")
     let exitPin = vm.pinRoot(exitFn)
     defer { vm.unpinRoot(exitPin) }
 
     let cwdFn = try vm.registerNativeFunction({ vm, _, _ in
         try vm.allocString(FileManager.default.currentDirectoryPath)
-    }, name: "cwd", length: 0)
+    }, name: "cwd", length: 0, snapshotKey: "chamois.cli.cwd")
     let cwdPin = vm.pinRoot(cwdFn)
     defer { vm.unpinRoot(cwdPin) }
 
@@ -449,6 +698,25 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
     options.isStandalone = true
 
     let entryPath = bundle.manifest.entryPath
+
+    if bundle.isSnapshot {
+        guard let entry = bundle.modulesByPath[entryPath],
+              let snapPtr = bundle.bytesPointer(offset: entry.payloadOffset, length: entry.payloadLength) else {
+            throw StandaloneBuildError.corruptBundle("missing embedded snapshot '\(entryPath)'")
+        }
+        let rawBuf = UnsafeRawBufferPointer(start: snapPtr, count: entry.payloadLength)
+        let loadOpts = SnapshotLoadOptions(
+            verifyChecksum: false,
+            oldSemiSpaceBytes: max(2, options.oldMB) * 1024 * 1024,
+            hostBinder: makeCLISnapshotHostBinder()
+        )
+        let vm = try JSVM(snapshotBytes: rawBuf, backingFilePath: nil, options: loadOpts)
+        try refreshCLIProcessGlobals(vm: vm, options: options, entryScriptName: entryPath)
+        let timers = vm.ensureEventLoop().timers
+        _ = try invokeSnapshotEntryIfPresent(vm: vm, timers: timers)
+        return
+    }
+
     let (vm, timers) = try makeVM(options: options, entryScriptName: entryPath)
     let loader = CLIModuleLoader(options: options, embeddedBundle: bundle)
     vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
@@ -512,9 +780,39 @@ private func runBuild(inputPath: String, outputPath: String, options: CLIOptions
     )
     let elapsedMs = Double(ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000_000.0
     let sizeMB = Double(info.outputBytes) / (1024.0 * 1024.0)
-    let modeLabel = info.hasAOT ? "C11 AOT + bytecode" : "bytecode"
-    let kindLabel = info.isESModule ? "\(info.moduleCount) module\(info.moduleCount == 1 ? "" : "s")" : "1 script"
-    print("Built \(outputPath) (\(String(format: "%.2f", sizeMB)) MiB, \(kindLabel), \(modeLabel), \(String(format: "%.0f", elapsedMs)) ms)")
+    if info.isSnapshot {
+        let heapKB = Double(info.heapBytes) / 1024.0
+        print("Built \(outputPath) (\(String(format: "%.2f", sizeMB)) MiB, snapshot heap \(String(format: "%.0f", heapKB)) KiB, \(String(format: "%.0f", elapsedMs)) ms)")
+    } else {
+        let modeLabel = info.hasAOT ? "C11 AOT + bytecode" : "bytecode"
+        let kindLabel = info.isESModule ? "\(info.moduleCount) module\(info.moduleCount == 1 ? "" : "s")" : "1 script"
+        print("Built \(outputPath) (\(String(format: "%.2f", sizeMB)) MiB, \(kindLabel), \(modeLabel), \(String(format: "%.0f", elapsedMs)) ms)")
+    }
+}
+
+private func runSnapshotSave(inputPath: String, outputPath: String, options: CLIOptions) throws {
+    let t0 = ChamoisPlatform.monotonicNanoseconds()
+    let (vm, _) = try buildWarmedSnapshotVM(inputPath: inputPath, options: options, routeConsoleToStderr: false)
+    let saveOpts = SnapshotSaveOptions(
+        drainMicrotasks: true,
+        inlineExternalStringsUpToBytes: options.noInlineExtStrings ? 0 : 4096,
+        embedInMemoryBytecode: true,
+        embedMappedBytecode: !options.externalBytecode
+    )
+    let outURL = URL(fileURLWithPath: outputPath)
+    try vm.saveSnapshot(to: outURL, options: saveOpts)
+    let elapsedMs = Double(ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000_000.0
+    let fileBytes = (try? FileManager.default.attributesOfItem(atPath: outputPath)[.size] as? NSNumber)?.intValue ?? 0
+    print("Saved snapshot \(outputPath) (heap: \(vm.heap.oldUsedBytes) B, file: \(fileBytes) B, \(String(format: "%.0f", elapsedMs)) ms)")
+}
+
+private func runSnapshotOnly(options: CLIOptions) throws {
+    let (vm, timers, mappedImages) = try makeOrRestoreVM(options: options, entryScriptName: options.snapshotPath)
+    defer { withExtendedLifetime(mappedImages) {} }
+    let result = try invokeSnapshotEntryIfPresent(vm: vm, timers: timers)
+    if options.printResult {
+        print(vm.toDisplayString(result))
+    }
 }
 
 private func runSource(
@@ -572,7 +870,8 @@ private func runFile(path: String, options: CLIOptions) throws {
     }
 
     let isBytecode = data.withUnsafeBytes { BytecodeModule.isSerialized($0) }
-    let (vm, timers) = try makeVM(options: options, entryScriptName: path)
+    let (vm, timers, snapshotMappedImages) = try makeOrRestoreVM(options: options, entryScriptName: path)
+    defer { withExtendedLifetime(snapshotMappedImages) {} }
     let absPath = URL(fileURLWithPath: path).standardizedFileURL.path
     let inspector: CDPInspectorServer?
     if let cfg = options.inspectConfig {
@@ -673,7 +972,8 @@ private func runFile(path: String, options: CLIOptions) throws {
 }
 
 private func runEval(code: String, options: CLIOptions) throws {
-    let (vm, timers) = try makeVM(options: options)
+    let (vm, timers, snapshotMappedImages) = try makeOrRestoreVM(options: options)
+    defer { withExtendedLifetime(snapshotMappedImages) {} }
     let inspector: CDPInspectorServer?
     if let cfg = options.inspectConfig {
         let srv = CDPInspectorServer(
@@ -836,8 +1136,10 @@ private func runREPL(options: CLIOptions) throws {
 private enum Command {
     case run(path: String)
     case eval(code: String)
+    case runSnapshot
     case compile(input: String, output: String)
     case compileAOT(input: String, output: String)
+    case snapshot(input: String, output: String)
     case build(input: String, output: String)
     case emitC(path: String)
     case repl
@@ -871,7 +1173,7 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
     }
 
     var subcommand: String?
-    if let first = args.first, ["run", "eval", "compile", "compile-aot", "build", "emit-c", "repl"].contains(first) {
+    if let first = args.first, ["run", "eval", "compile", "compile-aot", "snapshot", "build", "emit-c", "repl"].contains(first) {
         subcommand = args.removeFirst()
     }
 
@@ -894,6 +1196,20 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
         case "--jit-threshold":
             guard let raw = args.popFirst(), let th = UInt32(raw) else { fail("--jit-threshold requires an integer") }
             options.jitThreshold = th
+        case "--snapshot":
+            if subcommand == "build" {
+                options.buildSnapshot = true
+            } else {
+                guard let path = args.popFirst() else { fail("--snapshot requires a .chsnap path") }
+                options.snapshotPath = path
+            }
+        case "--bytecode":
+            guard let path = args.popFirst() else { fail("--bytecode requires a .chbc path") }
+            options.bytecodePaths.append(path)
+        case "--external-bytecode":
+            options.externalBytecode = true
+        case "--no-inline-ext-strings":
+            options.noInlineExtStrings = true
         case "--aot-size":
             options.aotSize = true
         case "--pgo":
@@ -1044,9 +1360,17 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
             fail("compile-aot requires -o <output.o|output.a>")
         }
         return (.compileAOT(input: input, output: output), options)
+    case "snapshot":
+        guard let input = positionals.first, positionals.count == 1 else {
+            fail("usage: chamois snapshot <input.js|ts|jsx|tsx|chbc> -o <output.chsnap>")
+        }
+        guard let output = options.outputPath else {
+            fail("snapshot requires -o <output.chsnap>")
+        }
+        return (.snapshot(input: input, output: output), options)
     case "build":
         guard let input = positionals.first, positionals.count == 1 else {
-            fail("usage: chamois build <entry.js|ts|chbc> [-o <output>] [--aot]")
+            fail("usage: chamois build <entry.js|ts|chbc> [-o <output>] [--aot | --snapshot]")
         }
         let output = options.outputPath ?? defaultBuildOutputPath(for: input)
         return (.build(input: input, output: output), options)
@@ -1056,6 +1380,10 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
         }
         return (.emitC(path: input), options)
     case "run", nil:
+        if options.snapshotPath != nil && positionals.isEmpty {
+            options.scriptArgs = afterDoubleDash
+            return (.runSnapshot, options)
+        }
         if positionals.isEmpty && afterDoubleDash.isEmpty && subcommand == nil {
             return (.repl, options)
         }
@@ -1087,10 +1415,14 @@ private func runCLI() {
             try runFile(path: path, options: options)
         case .eval(let code):
             try runEval(code: code, options: options)
+        case .runSnapshot:
+            try runSnapshotOnly(options: options)
         case .compile(let input, let output):
             try runCompile(inputPath: input, outputPath: output, options: options)
         case .compileAOT(let input, let output):
             try runCompileAOT(inputPath: input, outputPath: output, options: options)
+        case .snapshot(let input, let output):
+            try runSnapshotSave(inputPath: input, outputPath: output, options: options)
         case .build(let input, let output):
             try runBuild(inputPath: input, outputPath: output, options: options)
         case .emitC(let path):

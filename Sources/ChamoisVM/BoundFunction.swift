@@ -87,7 +87,7 @@ extension JSVM {
     }
 
     /// Registers the shared ids and builds `boundFnShape` on first use.
-    private func ensureBoundFunctionSupport() throws {
+    func ensureBoundFunctionSupport() throws {
         if boundFnShape != 0 { return }
         let mark = tempRoots.count
         defer { popTempRoots(to: mark) }

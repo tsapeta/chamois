@@ -97,7 +97,8 @@ public struct FunctionBytecode: Sendable {
         consts: [Double],
         sourceText: String? = nil,
         paramTypeHints: [TypeHint] = [],
-        returnTypeHint: TypeHint = .any
+        returnTypeHint: TypeHint = .any,
+        closureBase: UInt32 = 0
     ) {
         self.name = name
         self.numRegs = numRegs
@@ -117,6 +118,7 @@ public struct FunctionBytecode: Sendable {
         self.sourceText = sourceText
         self.paramTypeHints = paramTypeHints
         self.returnTypeHint = returnTypeHint
+        self.closureBase = closureBase
     }
 
     /// This function without its code and constants (see `BytecodeModule.withoutCode`).

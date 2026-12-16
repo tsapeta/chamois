@@ -36,9 +36,9 @@ public struct WebGlobalsOptions: @unchecked Sendable {
 
 // MARK: - Backing Host Boxes for Web Globals
 
-private final class JSTextEncoderBox {}
+final class JSTextEncoderBox {}
 
-private final class JSTextDecoderBox {
+final class JSTextDecoderBox {
     enum EncodingKind {
         case utf8
         case latin1
@@ -58,7 +58,7 @@ private final class JSTextDecoderBox {
     }
 }
 
-private final class JSURLSearchParamsBox {
+final class JSURLSearchParamsBox {
     var pairs: [(String, String)]
     weak var ownerURL: JSURLBox?
 
@@ -148,7 +148,7 @@ private final class JSURLSearchParamsBox {
     }
 }
 
-private final class JSURLBox {
+final class JSURLBox {
     var components: URLComponents
     var searchParamsBox: JSURLSearchParamsBox?
 
@@ -279,7 +279,7 @@ private final class JSURLBox {
     }
 }
 
-private final class JSHeadersBox {
+final class JSHeadersBox {
     // Preserve lowercase normalized key and comma-combined order
     var entries: [(name: String, value: String)] = []
 
@@ -397,6 +397,7 @@ public extension JSVM {
             if options.installTimers {
                 try loop.timers.install(on: self)
             }
+            let webStartId = nativeFunctions.count
             try installBase64Globals()
             try installTextEncoderDecoderGlobals()
             try installStructuredCloneGlobal()
@@ -410,6 +411,13 @@ public extension JSVM {
                     urlParamsShapeId: urlParamsShapeId
                 )
             }
+            for id in webStartId..<nativeFunctions.count {
+                let uid = UInt32(id)
+                if nativeFnSnapshotKeys[uid] == nil {
+                    nativeFnSnapshotKeys[uid] = "chamois.web.\(id - webStartId):\(nativeFnMeta[id].name)"
+                }
+            }
+            webGlobalsInstalled = true
             return loop
         }
     }
@@ -2359,7 +2367,7 @@ private extension JSVM {
 
         // --- fetch ---
         let fetchFn = try registerNativeFunction({ vm, _, args in
-            let (promise, handle) = try eventLoop.makeAsyncPromise(on: vm)
+            let (promise, handle) = try vm.ensureEventLoop().makeAsyncPromise(on: vm)
             let pMark = vm.pushTempRoot(promise)
             defer { vm.popTempRoots(to: pMark) }
 

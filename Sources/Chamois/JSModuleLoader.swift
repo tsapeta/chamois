@@ -83,7 +83,8 @@ public final class JSModuleLoader {
         var cjsExportNames: [String] = []
         var jsonValueRoot: HostRoot?
         var nsRoot: HostRoot?
-        var liveGetters: [String: HostRoot] = [:]
+        var liveGettersObjRoot: HostRoot?
+        var nsBoxObjRoot: HostRoot?
         var linked = false
         var evaluating = false
         var evaluated = false
@@ -308,8 +309,19 @@ public final class JSModuleLoader {
         if let r = st.cjsModuleRoot { vm.unpinRoot(r); st.cjsModuleRoot = nil }
         if let r = st.jsonValueRoot { vm.unpinRoot(r); st.jsonValueRoot = nil }
         if let r = st.evalPromiseRoot { vm.unpinRoot(r); st.evalPromiseRoot = nil }
-        for (_, r) in st.liveGetters { vm.unpinRoot(r) }
-        st.liveGetters.removeAll()
+        if let r = st.liveGettersObjRoot { vm.unpinRoot(r); st.liveGettersObjRoot = nil }
+        if let r = st.nsBoxObjRoot { vm.unpinRoot(r); st.nsBoxObjRoot = nil }
+    }
+
+    private func ensureESMContainers(vm: JSVM, _ st: ModuleState) throws {
+        if st.liveGettersObjRoot == nil {
+            let obj = JSValue.object(try vm.allocObjectCell(inlineCap: 8, proto: .null))
+            st.liveGettersObjRoot = vm.pinRoot(obj)
+        }
+        if st.nsBoxObjRoot == nil {
+            let box = JSValue.object(try vm.allocObjectCell(inlineCap: 2, proto: .null))
+            st.nsBoxObjRoot = vm.pinRoot(box)
+        }
     }
 
     // MARK: - Internal Loader Implementation
@@ -460,10 +472,7 @@ public final class JSModuleLoader {
         let parsed = try vm.call(vm.getRoot(parsePin), thisVal: vm.getRoot(jsonPin), args: [vm.getRoot(srcPin)])
         let valPin = vm.pinRoot(parsed)
         st.jsonValueRoot = valPin
-        let getter = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(valPin) }, name: "", length: 0)
-        let getterPin = vm.pinRoot(getter)
-        defer { vm.unpinRoot(getterPin) }
-        let ns = try vm.buildModuleNamespace(exports: [("default", vm.getRoot(getterPin))])
+        let ns = try vm.buildStaticModuleNamespace(exports: [("default", .value(vm.getRoot(valPin)))])
         st.nsRoot = vm.pinRoot(ns)
         st.linked = true
         st.evaluated = true
@@ -568,12 +577,6 @@ public final class JSModuleLoader {
         defer { vm.unpinRoot(finalPin) }
 
         var exportNames: [String] = ["default"]
-        var getterPins: [(name: String, getter: HostRoot)] = []
-        let defaultGetter = try vm.registerNativeFunction({ vm, _, _ in
-            try vm.getPropertyThrowing(vm.getRoot(modulePin), atomId: vm.internAtom("exports"))
-        }, name: "", length: 0)
-        getterPins.append((name: "default", getter: vm.pinRoot(defaultGetter)))
-
         let finalVal = vm.getRoot(finalPin)
         if finalVal.isObject || vm.isCallable(finalVal) {
             let objGlobal = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Object"))
@@ -592,19 +595,21 @@ public final class JSModuleLoader {
                 let item = try vm.getPropertyThrowing(vm.getRoot(keysArrPin), atomId: vm.internAtom("\(i)"))
                 if let propName = vm.readString(item), seenNames.insert(propName).inserted {
                     exportNames.append(propName)
-                    let propAtom = vm.internAtom(propName)
-                    let g = try vm.registerNativeFunction({ vm, _, _ in
-                        let exp = try vm.getPropertyThrowing(vm.getRoot(modulePin), atomId: vm.internAtom("exports"))
-                        return try vm.getPropertyThrowing(exp, atomId: propAtom)
-                    }, name: "", length: 0)
-                    getterPins.append((name: propName, getter: vm.pinRoot(g)))
                 }
             }
         }
 
-        let pairs = getterPins.map { ($0.name, vm.getRoot($0.getter)) }
-        let nsObj = try vm.buildModuleNamespace(exports: pairs)
-        for gp in getterPins { vm.unpinRoot(gp.getter) }
+        let modVal = vm.getRoot(modulePin)
+        var staticBindings: [(name: String, binding: ModuleNamespaceBinding)] = []
+        staticBindings.reserveCapacity(exportNames.count)
+        for name in exportNames {
+            if name == "default" {
+                staticBindings.append((name: "default", binding: .commonJSExport(moduleObject: modVal, propertyName: nil)))
+            } else {
+                staticBindings.append((name: name, binding: .commonJSExport(moduleObject: modVal, propertyName: name)))
+            }
+        }
+        let nsObj = try vm.buildStaticModuleNamespace(exports: staticBindings)
         st.cjsExportNames = exportNames
         st.nsRoot = vm.pinRoot(nsObj)
         st.linked = true
@@ -679,13 +684,21 @@ public final class JSModuleLoader {
     private func linkGraph(vm: JSVM, _ st: ModuleState, visited: inout Set<String>) throws {
         if st.linked || !visited.insert(st.cacheKey).inserted { return }
         guard let compiled = st.compiled else { return }
+        try ensureESMContainers(vm: vm, st)
         for req in compiled.requestedModules {
             let dep = try depState(vm: vm, for: st, specifier: req.specifier, attributes: req.attributes)
             try linkGraph(vm: vm, dep, visited: &visited)
         }
         var visNames: Set<String> = []
         let allNames = try collectExportedNames(vm: vm, st, visited: &visNames)
-        var exportGetters: [(name: String, getter: HostRoot)] = []
+        enum PendingBinding {
+            case value(HostRoot)
+            case liveGetter(HostRoot, String)
+            case commonJSExport(HostRoot, String?)
+            case slot(HostRoot, String)
+        }
+        var pendingBindings: [(name: String, binding: PendingBinding)] = []
+        pendingBindings.reserveCapacity(allNames.count)
         for name in allNames.sorted() {
             var rs: Set<String> = []
             let res = try resolveExport(vm: vm, st, exportName: name, resolveSet: &rs)
@@ -693,33 +706,45 @@ public final class JSModuleLoader {
             case .notFound, .ambiguous:
                 continue
             case .local(let targetKey, let targetExportName):
-                let g = try vm.registerNativeFunction({ [weak self] vm, _, _ in
-                    guard let target = self?.states[targetKey] else {
-                        throw VMError.jsException("ReferenceError: Module not linked")
+                guard let target = states[targetKey] else { continue }
+                switch target.format {
+                case .json:
+                    if let valRoot = target.jsonValueRoot {
+                        pendingBindings.append((name: name, binding: .value(valRoot)))
                     }
-                    if (target.format == .json || target.format == .commonJS), let nsR = target.nsRoot {
-                        return try vm.getPropertyThrowing(vm.getRoot(nsR), atomId: vm.internAtom(targetExportName))
+                case .commonJS:
+                    if let modRoot = target.cjsModuleRoot {
+                        let prop: String? = (targetExportName == "default") ? nil : targetExportName
+                        pendingBindings.append((name: name, binding: .commonJSExport(modRoot, prop)))
                     }
-                    guard let liveGetter = target.liveGetters[targetExportName] else {
-                        throw VMError.jsException("ReferenceError: Cannot access '\(name)' before initialization")
-                    }
-                    return try vm.call(vm.getRoot(liveGetter), thisVal: .undefined, args: [])
-                }, name: "", length: 0)
-                exportGetters.append((name: name, getter: vm.pinRoot(g)))
+                case .esm:
+                    try ensureESMContainers(vm: vm, target)
+                    pendingBindings.append((name: name, binding: .liveGetter(target.liveGettersObjRoot!, targetExportName)))
+                }
             case .namespace(let targetKey):
-                let g = try vm.registerNativeFunction({ [weak self] vm, _, _ in
-                    guard let target = self?.states[targetKey], let nsR = target.nsRoot else {
-                        throw VMError.jsException("ReferenceError: Module namespace not linked")
-                    }
-                    return vm.getRoot(nsR)
-                }, name: "", length: 0)
-                exportGetters.append((name: name, getter: vm.pinRoot(g)))
+                guard let target = states[targetKey] else { continue }
+                if let nsR = target.nsRoot {
+                    pendingBindings.append((name: name, binding: .value(nsR)))
+                } else {
+                    try ensureESMContainers(vm: vm, target)
+                    pendingBindings.append((name: name, binding: .slot(target.nsBoxObjRoot!, "ns")))
+                }
             }
         }
-        let pairs = exportGetters.map { ($0.name, vm.getRoot($0.getter)) }
-        let nsObj = try vm.buildModuleNamespace(exports: pairs)
-        for eg in exportGetters { vm.unpinRoot(eg.getter) }
-        st.nsRoot = vm.pinRoot(nsObj)
+        let staticBindings: [(name: String, binding: ModuleNamespaceBinding)] = pendingBindings.map { item in
+            switch item.binding {
+            case .value(let r): return (item.name, .value(vm.getRoot(r)))
+            case .liveGetter(let r, let k): return (item.name, .liveGetter(container: vm.getRoot(r), key: k))
+            case .commonJSExport(let r, let p): return (item.name, .commonJSExport(moduleObject: vm.getRoot(r), propertyName: p))
+            case .slot(let r, let k): return (item.name, .slot(container: vm.getRoot(r), key: k))
+            }
+        }
+        let nsObj = try vm.buildStaticModuleNamespace(exports: staticBindings)
+        let nsPin = vm.pinRoot(nsObj)
+        st.nsRoot = nsPin
+        if let boxRoot = st.nsBoxObjRoot {
+            try vm.setProperty(vm.getRoot(boxRoot), atomId: vm.internAtom("ns"), value: vm.getRoot(nsPin))
+        }
         st.linked = true
     }
 
@@ -778,9 +803,13 @@ public final class JSModuleLoader {
         let execPin = vm.pinRoot(execFn)
         defer { vm.unpinRoot(execPin) }
 
+        try ensureESMContainers(vm: vm, st)
+        let liveObjRoot = st.liveGettersObjRoot!
         let regExportFn = try vm.registerNativeFunction({ vm, _, args in
             guard args.count >= 2, let name = vm.readString(args[0]) else { return .undefined }
-            st.liveGetters[name] = vm.pinRoot(args[1])
+            let getterPin = vm.pinRoot(args[1])
+            defer { vm.unpinRoot(getterPin) }
+            try vm.setProperty(vm.getRoot(liveObjRoot), atomId: vm.internAtom(name), value: vm.getRoot(getterPin))
             return .undefined
         }, name: "__ch_mod_export", length: 2)
         let regPin = vm.pinRoot(regExportFn)

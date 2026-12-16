@@ -442,4 +442,391 @@ struct SnapshotTests {
         let afterRollback: String = try vm.evaluate("state")
         #expect(afterRollback == "clean")
     }
+
+    @Test("disk .chsnap v1 full round-trip (CoW mmap, Data, external .chbc relocations, collections, buffers, Intl, WebGlobals, HostBinder, gcStress, AOT UBSan)")
+    func diskSnapshotFullRoundTripAndGCStress() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("chamois_chsnap_\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let bigLiteral = String(repeating: "CHAMOIS_LONG_STR_", count: 400) // 6,800 bytes > 4 KiB
+        let src = """
+        const bigStr = "\(bigLiteral)";
+        let secret = 100;
+        function makeCounter(start) {
+            let n = start;
+            return (d) => { n += d; return n + secret; };
+        }
+        var counter = makeCounter(7);
+        var keyObj = { tag: "obj-key" };
+        var myMap = new Map([["a", 11], [keyObj, 99]]);
+        var mySet = new Set(["x", keyObj, 42]);
+        var myWM = new WeakMap();
+        myWM.set(keyObj, "weak-secret");
+        var myWS = new WeakSet();
+        myWS.add(keyObj);
+        var myWR = new WeakRef(keyObj);
+
+        var inlineBuf = new ArrayBuffer(16);
+        var inlineView = new Uint8Array(inlineBuf);
+        for (let i = 0; i < 16; i++) inlineView[i] = i * 3;
+
+        var extBuf = new ArrayBuffer(16384);
+        var extView = new Float64Array(extBuf);
+        extView[0] = 3.25;
+        extView[2047] = -7.5;
+
+        var sym = Symbol.for("chamois.disk.sym");
+        var rx = /chamois-(\\d+)/gi;
+        var dt = new Date(Date.UTC(2026, 5, 15, 12, 30, 0));
+        var nf = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2 });
+        function addBase(a, b) { return this.base + a + b; }
+        var boundAdd = addBase.bind({ base: 1000 }, 20);
+        var te = new TextEncoder();
+        var timerLog = [];
+        function scheduleCheck(v) { setTimeout(() => timerLog.push(v), 1); }
+
+        function snapshotReport(delta) {
+            const c = counter(delta);
+            const m1 = rx.exec("prefix chamois-777 suffix");
+            rx.lastIndex = 0;
+            const hostRes = hostDouble(21);
+            const encLen = te.encode("hello").length;
+            return [
+                c,
+                myMap.get("a"),
+                myMap.get(keyObj),
+                mySet.has(keyObj),
+                myWM.get(keyObj),
+                myWS.has(keyObj),
+                myWR.deref() === keyObj,
+                inlineView[5],
+                extView[0],
+                extView[2047],
+                Symbol.keyFor(sym),
+                m1 ? m1[1] : "none",
+                dt.getUTCFullYear(),
+                nf.format(1234.5),
+                boundAdd(5),
+                bigStr.length,
+                bigStr.slice(0, 17),
+                hostRes,
+                encLen
+            ].join("|");
+        }
+        """
+
+        // Compile to .chbc v2 so we exercise MappedBytecodeImage + large CH_CELL_STRING_EXT relocation too
+        let bc = try JSCompiler.compile(src, moduleName: "snap_full.js")
+        let chbcURL = tmpDir.appendingPathComponent("snap_full.chbc")
+        try Data(bc.serialized()).write(to: chbcURL)
+        let img = try MappedBytecodeImage(contentsOfFile: chbcURL.path)
+
+        let vm = JSVM(nurseryBytes: 512 * 1024, oldSemiSpaceBytes: 16 * 1024 * 1024)
+        _ = try vm.installWebGlobals()
+        let hostDoubleFn = try vm.registerNativeFunction({ _, _, args in
+            let n = args.first?.asNumber ?? 0
+            return .number(n * 2)
+        }, name: "hostDouble", length: 1, snapshotKey: "test.hostDouble")
+        try vm.setGlobal("hostDouble", hostDoubleFn)
+
+        try vm.withBoundary {
+            let loaded = try vm.loadMappedModule(img, sourceURL: "snap_full.js")
+            _ = try vm.run(loaded)
+        }
+
+        let binder = DictionarySnapshotHostBinder(functions: [
+            "test.hostDouble": { _, _, args in
+                let n = args.first?.asNumber ?? 0
+                return .number(n * 2)
+            }
+        ])
+
+        // 1. Self-contained snapshot (embedded .chbc + default 4 KiB inline threshold -> 6.8 KiB string relocated!)
+        let snapEmbeddedURL = tmpDir.appendingPathComponent("embedded.chsnap")
+        try vm.saveSnapshot(to: snapEmbeddedURL, options: SnapshotSaveOptions(
+            inlineExternalStringsUpToBytes: 4096,
+            embedMappedBytecode: true
+        ))
+
+        let hdr = try JSVM.inspectSnapshot(at: snapEmbeddedURL)
+        #expect(hdr.formatVersion == 1)
+        #expect(hdr.abiFingerprint == JSVM.snapshotABIFingerprint)
+        #expect(hdr.cageImageFileOffset % UInt64(hdr.pageSize) == 0)
+        #expect(hdr.webGlobalsInstalled == true)
+        #expect(hdr.hasEmbeddedBytecode == true)
+        #expect(hdr.oldUsedBytes > 0)
+
+        let expected1 = "110|11|99|true|weak-secret|true|true|15|3.25|-7.5|chamois.disk.sym|777|2026|1,234.50|1025|6800|CHAMOIS_LONG_STR_|42|5"
+        let expected2 = "114|11|99|true|weak-secret|true|true|15|3.25|-7.5|chamois.disk.sym|777|2026|1,234.50|1025|6800|CHAMOIS_LONG_STR_|42|5"
+
+        // Restore via CoW mmap from disk file, enable gcStress, mutate, major GC, timers, and AOT UBSan
+        let restoredA = try JSVM(
+            snapshotURL: snapEmbeddedURL,
+            options: SnapshotLoadOptions(verifyChecksum: true, hostBinder: binder)
+        )
+        restoredA.heap.gcStress = true
+        #expect(restoredA.readString(try restoredA.evaluate("snapshotReport(3)")) == expected1)
+        try restoredA.collectMajorGC()
+        #expect(restoredA.readString(try restoredA.evaluate("snapshotReport(4)")) == expected2)
+        try restoredA.evaluate("scheduleCheck('from-disk-snap')")
+        try restoredA.drainEventLoop()
+        #expect(restoredA.readString(try restoredA.evaluate("timerLog.join(',')")) == "from-disk-snap")
+
+        // Verify C11 AOT with UBSan running on the restored snapshot VM
+        let (aotRes, aotLib) = try restoredA.evaluateAOT(
+            "function sumTo(n) { let s = 0; for (let i = 1; i <= n; i++) s += i; return s + counter(0); } sumTo(10);",
+            ubsan: true
+        )
+        _ = aotLib
+        #expect(aotRes.asNumber == 169) // 55 + 114
+
+        // 2. External-linked .chbc snapshot (`embedMappedBytecode: false`, `inlineExternalStringsUpToBytes: 0`)
+        let snapExtURL = tmpDir.appendingPathComponent("linked.chsnap")
+        try vm.saveSnapshot(to: snapExtURL, options: SnapshotSaveOptions(
+            inlineExternalStringsUpToBytes: 0,
+            embedMappedBytecode: false
+        ))
+        // Re-map fresh copy of .chbc at a different address to simulate fresh process ASLR
+        let img2 = try MappedBytecodeImage(contentsOfFile: chbcURL.path)
+        let restoredB = try JSVM(
+            snapshotURL: snapExtURL,
+            options: SnapshotLoadOptions(verifyChecksum: true, mappedModules: [img2], hostBinder: binder)
+        )
+        #expect(restoredB.readString(try restoredB.evaluate("snapshotReport(3)")) == expected1)
+        withExtendedLifetime(img2) {}
+
+        // 3. In-memory Data restore (used by standalone embedded bundles)
+        let snapData = try Data(contentsOf: snapEmbeddedURL)
+        let restoredC = try JSVM(
+            snapshotData: snapData,
+            options: SnapshotLoadOptions(verifyChecksum: false, hostBinder: binder)
+        )
+        #expect(restoredC.readString(try restoredC.evaluate("snapshotReport(3)")) == expected1)
+    }
+
+    @Test("disk .chsnap rejects corruption, truncation, bad magic, ABI mismatch, missing bindings, and unserializable host objects")
+    func diskSnapshotCorruptionAndRejectionGuards() throws {
+        let vm = JSVM()
+        try vm.evaluate("globalThis.v = 123;")
+        let validData = try vm.serializeSnapshot()
+
+        // 1. Corrupt byte -> checksumMismatch
+        var badChecksum = validData
+        badChecksum[validData.count - 1] ^= 0xFF
+        #expect(throws: SnapshotError.self) {
+            _ = try JSVM(snapshotData: badChecksum, options: SnapshotLoadOptions(verifyChecksum: true))
+        }
+        do {
+            _ = try JSVM(snapshotData: badChecksum, options: SnapshotLoadOptions(verifyChecksum: true))
+            Issue.record("expected checksumMismatch")
+        } catch SnapshotError.checksumMismatch {
+            // ok
+        }
+
+        // 2. Truncated buffer -> truncated
+        let truncated = validData.prefix(64)
+        do {
+            _ = try JSVM(snapshotData: Data(truncated))
+            Issue.record("expected truncated")
+        } catch SnapshotError.truncated {
+            // ok
+        }
+
+        // 3. Bad magic -> corruptHeader
+        var badMagic = validData
+        badMagic[0] = 0x00
+        do {
+            _ = try JSVM(snapshotData: badMagic)
+            Issue.record("expected corruptHeader")
+        } catch SnapshotError.corruptHeader {
+            // ok
+        }
+
+        // 4. ABI mismatch -> abiMismatch
+        var badABI = validData
+        badABI[16] ^= 0x01
+        do {
+            _ = try JSVM(snapshotData: badABI, options: SnapshotLoadOptions(verifyChecksum: false))
+            Issue.record("expected abiMismatch")
+        } catch SnapshotError.abiMismatch {
+            // ok
+        }
+
+        // 5. Missing host binding -> missingHostBinding
+        let keyedVM = JSVM()
+        let keyedFn = try keyedVM.registerNativeFunction({ _, _, _ in .number(1) }, name: "k", snapshotKey: "app.only")
+        try keyedVM.setGlobal("k", keyedFn)
+        let keyedData = try keyedVM.serializeSnapshot()
+        do {
+            _ = try JSVM(snapshotData: keyedData)
+            Issue.record("expected missingHostBinding")
+        } catch SnapshotError.missingHostBinding(let key) {
+            #expect(key == "app.only")
+        }
+
+        // 6. Unkeyed live dynamic native function -> unsupportedDynamicNativeFunction
+        let unkeyedVM = JSVM()
+        let dynFn = try unkeyedVM.registerNativeFunction({ _, _, _ in .number(1) }, name: "unkeyedFn")
+        try unkeyedVM.setGlobal("dyn", dynFn)
+        do {
+            _ = try unkeyedVM.serializeSnapshot()
+            Issue.record("expected unsupportedDynamicNativeFunction")
+        } catch SnapshotError.unsupportedDynamicNativeFunction(_, let name) {
+            #expect(name == "unkeyedFn")
+        }
+
+        // 7. Live Swift HostObject -> unserializableHostCell
+        final class DummyHostObj {}
+        let hostVM = JSVM()
+        let hostVal = try hostVM.allocHostObject(DummyHostObj(), shapeId: 0)
+        try hostVM.setGlobal("hostObj", hostVal)
+        do {
+            _ = try hostVM.serializeSnapshot()
+            Issue.record("expected unserializableHostCell")
+        } catch SnapshotError.unserializableHostCell {
+            // ok
+        }
+
+        // 8. Missing external .chbc mapped module -> missingMappedModule
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chamois_miss_\(UUID().uuidString).chbc")
+        defer { try? fm.removeItem(at: tmp) }
+        let bc = try JSCompiler.compile("globalThis.x = 9;", moduleName: "m.js")
+        try Data(bc.serialized()).write(to: tmp)
+        let img = try MappedBytecodeImage(contentsOfFile: tmp.path)
+        let mVM = JSVM()
+        try mVM.withBoundary {
+            let loaded = try mVM.loadMappedModule(img, sourceURL: "m.js")
+            _ = try mVM.run(loaded)
+        }
+        let extSnap = try mVM.serializeSnapshot(options: SnapshotSaveOptions(embedMappedBytecode: false))
+        do {
+            _ = try JSVM(snapshotData: extSnap)
+            Issue.record("expected missingMappedModule")
+        } catch SnapshotError.missingMappedModule(let hash, _) {
+            #expect(hash == img.contentHash)
+        }
+    }
+
+    @Test("cross-process CLI chamois snapshot, --snapshot, external .chbc, and standalone chamois build --snapshot")
+    func diskSnapshotCLIAndStandaloneBuild() throws {
+        let chamoisBin = try #require(ChamoisTests.builtChamoisCLIURL())
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chamois_cli_snap_\(UUID().uuidString)")
+        let proj = tmp.appendingPathComponent("proj")
+        try fm.createDirectory(at: proj, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        func write(_ rel: String, _ content: String) throws -> URL {
+            let url = proj.appendingPathComponent(rel)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        }
+
+        // Multi-file TSX + node_modules + CJS + JSON app with build-time warmed Map
+        _ = try write("node_modules/mini-ui/package.json", """
+        { "name": "mini-ui", "type": "module", "exports": { ".": "./index.js", "./jsx-runtime": "./jsx-runtime.js" } }
+        """)
+        _ = try write("node_modules/mini-ui/jsx-runtime.js", """
+        export function jsx(type, props) {
+            return typeof type === 'function' ? type(props) : { type, props };
+        }
+        export const jsxs = jsx;
+        export const Fragment = ({ children }) => children;
+        """)
+        _ = try write("node_modules/mini-ui/index.js", """
+        export function render(node) {
+            if (Array.isArray(node)) return node.map(render).join('');
+            if (node == null) return '';
+            if (typeof node !== 'object') return String(node);
+            const ch = node.props && node.props.children !== undefined ? render(node.props.children) : '';
+            return `<${node.type}>${ch}</${node.type}>`;
+        }
+        """)
+        _ = try write("node_modules/cjs-kv/package.json", """
+        { "name": "cjs-kv", "main": "./index.js" }
+        """)
+        _ = try write("node_modules/cjs-kv/index.js", """
+        const lut = new Map();
+        for (let i = 0; i < 200; i++) lut.set("k" + i, i * i);
+        exports.lookup = (k) => lut.get(k);
+        """)
+        _ = try write("src/meta.json", #"{"app":"warm-cli"}"#)
+        let appTSX = try write("src/app.tsx", """
+        /** @jsxImportSource mini-ui */
+        import { render } from "mini-ui";
+        import { lookup } from "cjs-kv";
+        import meta from "./meta.json";
+
+        let bootRuns = 0;
+        bootRuns += 1;
+        globalThis.warmLookup = lookup;
+
+        export function main(args: string[]) {
+            const key = args[0] ?? "k12";
+            const html = render(<p>{meta.app}:{bootRuns}:{key}={lookup(key)}:{args.length}</p>);
+            console.log(html);
+        }
+        """)
+
+        // 1. Cross-process `chamois snapshot` -> `chamois --snapshot` (Process A saves, Process B & C run under fresh ASLR)
+        let snapFile = tmp.appendingPathComponent("app.chsnap")
+        let saveRes = try ChamoisTests.runCLI(chamoisBin, arguments: ["snapshot", appTSX.path, "-o", snapFile.path], cwd: proj)
+        #expect(saveRes.exitCode == 0, "stderr: \(saveRes.stderr)")
+
+        let runSnapMain = try ChamoisTests.runCLI(chamoisBin, arguments: ["--snapshot", snapFile.path, "--", "k15", "extra"], cwd: tmp)
+        #expect(runSnapMain.exitCode == 0, "stderr: \(runSnapMain.stderr)")
+        #expect(runSnapMain.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "<p>warm-cli:1:k15=225:2</p>")
+
+        let runSnapEval = try ChamoisTests.runCLI(
+            chamoisBin,
+            arguments: ["--snapshot", snapFile.path, "-e", "console.log('eval:' + warmLookup('k9'))"],
+            cwd: tmp
+        )
+        #expect(runSnapEval.exitCode == 0, "stderr: \(runSnapEval.stderr)")
+        #expect(runSnapEval.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "eval:81")
+
+        // 2. Cross-process `.chbc` external-linked snapshot with 10 KiB external string relocation
+        let bigStr = String(repeating: "EXT_RELOC_", count: 1024) // 10,240 bytes
+        let extScript = try write("ext.js", """
+        globalThis.bigPayload = "\(bigStr)";
+        globalThis.checkBig = () => bigPayload.length + ":" + bigPayload.slice(-10);
+        """)
+        let chbcFile = tmp.appendingPathComponent("ext.chbc")
+        let compRes = try ChamoisTests.runCLI(chamoisBin, arguments: ["compile", extScript.path, "-o", chbcFile.path], cwd: proj)
+        #expect(compRes.exitCode == 0, "stderr: \(compRes.stderr)")
+
+        let extSnapFile = tmp.appendingPathComponent("ext.chsnap")
+        let saveExtRes = try ChamoisTests.runCLI(
+            chamoisBin,
+            arguments: ["snapshot", chbcFile.path, "-o", extSnapFile.path, "--external-bytecode", "--no-inline-ext-strings"],
+            cwd: proj
+        )
+        #expect(saveExtRes.exitCode == 0, "stderr: \(saveExtRes.stderr)")
+
+        let runExtRes = try ChamoisTests.runCLI(
+            chamoisBin,
+            arguments: ["--snapshot", extSnapFile.path, "--bytecode", chbcFile.path, "-e", "console.log(checkBig())"],
+            cwd: tmp
+        )
+        #expect(runExtRes.exitCode == 0, "stderr: \(runExtRes.stderr)")
+        #expect(runExtRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "10240:EXT_RELOC_")
+
+        // 3. Standalone `chamois build --snapshot`: delete entire project & node_modules, run standalone binary
+        let outBin = tmp.appendingPathComponent("snap_standalone" + ChamoisTests.executableExtension)
+        let buildRes = try ChamoisTests.runCLI(
+            chamoisBin,
+            arguments: ["build", "--snapshot", appTSX.path, "-o", outBin.path],
+            cwd: proj
+        )
+        #expect(buildRes.exitCode == 0, "stderr: \(buildRes.stderr)")
+
+        try fm.removeItem(at: proj)
+        let runStandalone = try ChamoisTests.runCLI(outBin, arguments: ["k19", "z"], cwd: tmp)
+        #expect(runStandalone.exitCode == 0, "stderr: \(runStandalone.stderr)")
+        #expect(runStandalone.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "<p>warm-cli:1:k19=361:2</p>")
+    }
 }

@@ -329,6 +329,67 @@ public final class AtomTable {
         fileprivate let byteCount: Int
         fileprivate let metas: [Meta]
         fileprivate let buckets: [UInt32]
+
+        func encodeToData() -> Data {
+            var out = Data()
+            out.reserveCapacity(16 + byteCount + metas.count * 12 + buckets.count * 4)
+            func putU32(_ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+            putU32(UInt32(byteCount))
+            putU32(UInt32(metas.count))
+            putU32(UInt32(buckets.count))
+            if byteCount > 0 {
+                out.append(bytes.prefix(byteCount))
+            }
+            for m in metas {
+                putU32(m.off)
+                putU32(m.lenAndFlags)
+                putU32(m.hash)
+            }
+            for b in buckets {
+                putU32(b)
+            }
+            return out
+        }
+
+        static func decode(from data: UnsafeRawBufferPointer) -> Snapshot? {
+            guard data.count >= 12 else { return nil }
+            var off = 0
+            func readU32() -> UInt32? {
+                guard off + 4 <= data.count else { return nil }
+                let v = UInt32(littleEndian: data.loadUnaligned(fromByteOffset: off, as: UInt32.self))
+                off += 4
+                return v
+            }
+            guard let bCountU32 = readU32(),
+                  let mCountU32 = readU32(),
+                  let bkCountU32 = readU32() else { return nil }
+            let bCount = Int(bCountU32)
+            let mCount = Int(mCountU32)
+            let bkCount = Int(bkCountU32)
+            guard bkCount > 0 && (bkCount & (bkCount - 1)) == 0 else { return nil }
+            let needed = bCount + mCount * 12 + bkCount * 4
+            guard off + needed <= data.count else { return nil }
+            let rawBytes = bCount > 0
+                ? Data(bytes: data.baseAddress!.advanced(by: off), count: bCount)
+                : Data()
+            off += bCount
+            var metas: [Meta] = []
+            metas.reserveCapacity(mCount)
+            for _ in 0..<mCount {
+                guard let mo = readU32(), let ml = readU32(), let mh = readU32() else { return nil }
+                metas.append(Meta(off: mo, lenAndFlags: ml, hash: mh))
+            }
+            var buckets: [UInt32] = []
+            buckets.reserveCapacity(bkCount)
+            for _ in 0..<bkCount {
+                guard let b = readU32() else { return nil }
+                buckets.append(b)
+            }
+            return Snapshot(bytes: rawBytes, byteCount: bCount, metas: metas, buckets: buckets)
+        }
     }
 
     func captureSnapshot() -> Snapshot {
@@ -1040,6 +1101,160 @@ public final class ShapeTable {
         fileprivate let extraEdgeCount: Int
         let watchedAtom: UInt32
         let symPrimAtom: UInt32
+
+        func encodeToData() -> Data {
+            var out = Data()
+            func putU8(_ v: UInt8) { out.append(v) }
+            func putU16(_ v: UInt16) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+            func putU32(_ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+            putU32(watchedAtom)
+            putU32(symPrimAtom)
+            putU32(UInt32(shapes.count))
+            for s in shapes {
+                putU32(s.parent)
+                putU32(s.atomId)
+                putU16(s.slot)
+                putU16(s.propCount)
+                putU32(s.table)
+                putU32(s.tableCount)
+                putU32(s.firstEdgeAtom)
+                putU32(s.firstEdgeTarget)
+                putU8(s.firstEdgeMeta)
+                putU8(s.defaultAttrsOnly ? 1 : 0)
+                putU8(s.hasSymPrim ? 1 : 0)
+                putU8(0)
+            }
+            putU32(UInt32(tables.count))
+            for t in tables {
+                putU32(UInt32(t.entries.count))
+                putU32(UInt32(t.buckets.count))
+                for e in t.entries {
+                    putU32(e.atom)
+                    putU16(e.slot)
+                    putU8(e.attrs)
+                    putU8(0)
+                }
+                for b in t.buckets {
+                    putU32(b)
+                }
+            }
+            putU32(UInt32(extraEdges.count))
+            putU32(UInt32(extraEdgeCount))
+            for e in extraEdges {
+                putU32(e.shape)
+                putU32(e.atom)
+                putU32(e.target)
+                putU8(e.tag)
+                putU8(e.pad0)
+                putU16(e.pad1)
+            }
+            return out
+        }
+
+        static func decode(from data: UnsafeRawBufferPointer) -> Snapshot? {
+            var off = 0
+            func readU8() -> UInt8? {
+                guard off + 1 <= data.count else { return nil }
+                let v = data[off]
+                off += 1
+                return v
+            }
+            func readU16() -> UInt16? {
+                guard off + 2 <= data.count else { return nil }
+                let v = UInt16(littleEndian: data.loadUnaligned(fromByteOffset: off, as: UInt16.self))
+                off += 2
+                return v
+            }
+            func readU32() -> UInt32? {
+                guard off + 4 <= data.count else { return nil }
+                let v = UInt32(littleEndian: data.loadUnaligned(fromByteOffset: off, as: UInt32.self))
+                off += 4
+                return v
+            }
+            guard let watchedAtom = readU32(),
+                  let symPrimAtom = readU32(),
+                  let shapeCountU32 = readU32() else { return nil }
+            let shapeCount = Int(shapeCountU32)
+            guard shapeCount > 0 && off + shapeCount * 32 <= data.count else { return nil }
+            var shapes: [Shape] = []
+            shapes.reserveCapacity(shapeCount)
+            for _ in 0..<shapeCount {
+                guard let parent = readU32(),
+                      let atomId = readU32(),
+                      let slot = readU16(),
+                      let propCount = readU16(),
+                      let table = readU32(),
+                      let tableCount = readU32(),
+                      let firstEdgeAtom = readU32(),
+                      let firstEdgeTarget = readU32(),
+                      let firstEdgeMeta = readU8(),
+                      let defaultAttrs = readU8(),
+                      let hasSymPrim = readU8(),
+                      readU8() != nil else { return nil }
+                shapes.append(Shape(
+                    parent: parent,
+                    atomId: atomId,
+                    slot: slot,
+                    propCount: propCount,
+                    table: table,
+                    tableCount: tableCount,
+                    firstEdgeAtom: firstEdgeAtom,
+                    firstEdgeTarget: firstEdgeTarget,
+                    firstEdgeMeta: firstEdgeMeta,
+                    defaultAttrsOnly: defaultAttrs != 0,
+                    hasSymPrim: hasSymPrim != 0
+                ))
+            }
+            guard let tableCountU32 = readU32() else { return nil }
+            let tableCount = Int(tableCountU32)
+            guard tableCount > 0 else { return nil }
+            var tables: [(entries: [Entry], buckets: [UInt32])] = []
+            tables.reserveCapacity(tableCount)
+            for _ in 0..<tableCount {
+                guard let eCountU32 = readU32(), let bCountU32 = readU32() else { return nil }
+                let eCount = Int(eCountU32)
+                let bCount = Int(bCountU32)
+                guard off + eCount * 8 + bCount * 4 <= data.count else { return nil }
+                var entries: [Entry] = []
+                entries.reserveCapacity(eCount)
+                for _ in 0..<eCount {
+                    guard let atom = readU32(), let slot = readU16(), let attrs = readU8(), readU8() != nil else { return nil }
+                    entries.append(Entry(atom: atom, slot: slot, attrs: attrs))
+                }
+                var buckets: [UInt32] = []
+                buckets.reserveCapacity(bCount)
+                for _ in 0..<bCount {
+                    guard let b = readU32() else { return nil }
+                    buckets.append(b)
+                }
+                tables.append((entries: entries, buckets: buckets))
+            }
+            guard let extraCapU32 = readU32(), let extraCntU32 = readU32() else { return nil }
+            let extraCap = Int(extraCapU32)
+            let extraCnt = Int(extraCntU32)
+            guard off + extraCap * 16 <= data.count else { return nil }
+            var extraEdges: [ExtraEdgeEntry] = []
+            extraEdges.reserveCapacity(extraCap)
+            for _ in 0..<extraCap {
+                guard let s = readU32(), let a = readU32(), let t = readU32(),
+                      let tag = readU8(), let p0 = readU8(), let p1 = readU16() else { return nil }
+                extraEdges.append(ExtraEdgeEntry(shape: s, atom: a, target: t, tag: tag, pad0: p0, pad1: p1))
+            }
+            return Snapshot(
+                shapes: shapes,
+                tables: tables,
+                extraEdges: extraEdges,
+                extraEdgeCount: extraCnt,
+                watchedAtom: watchedAtom,
+                symPrimAtom: symPrimAtom
+            )
+        }
     }
 
     func captureSnapshot() -> Snapshot {

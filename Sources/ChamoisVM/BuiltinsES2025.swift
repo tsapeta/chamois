@@ -6,7 +6,371 @@ import Foundation
 // (`with` env, Explicit Resource Management, SuppressedError, DisposableStack, AsyncDisposableStack,
 //  encodeURI/decodeURI/encodeURIComponent/decodeURIComponent, WeakRef, FinalizationRegistry, dynamic import)
 
+/// Snapshot-safe binding kind for `JSVM.buildStaticModuleNamespace`.
+/// All references stay inside the JS heap cage with zero per-module Swift closures.
+public enum ModuleNamespaceBinding {
+    /// Constant JS value (such as JSON `default` export or re-exported namespace object).
+    case value(JSValue)
+    /// Live ESM export: calls `container[key]()` or throws a TDZ `ReferenceError` if uninitialized.
+    case liveGetter(container: JSValue, key: String)
+    /// Live CommonJS binding: reads `moduleObject.exports` (or `moduleObject.exports[propertyName]` if set).
+    case commonJSExport(moduleObject: JSValue, propertyName: String?)
+    /// Indirect slot read: returns `container[key]` (used for circular `export * as ns` bindings).
+    case slot(container: JSValue, key: String)
+}
+
 extension JSVM {
+    static let nsNamesAtomName = "\(internalPrefix)nsN"
+    static let nsLookupAtomName = "\(internalPrefix)nsL"
+    static let nsDeferredAtomName = "\(internalPrefix)nsD"
+
+    /// Registers the 8 shared builtin Proxy trap functions for snapshot-safe module namespaces once in main realm.
+    func installModuleNamespaceTraps() throws {
+        guard activeRealmId == 0 && modNsTrapsBaseIdx < 0 else { return }
+
+        func keyFromArg(_ vm: JSVM, _ arg: JSValue) -> (name: String, isSym: Bool) {
+            if let atom = vm.symbolAtomId(arg) {
+                return (vm.atomName(atom), true)
+            }
+            return (vm.readString(arg) ?? "", false)
+        }
+
+        func isDeferredHandler(_ vm: JSVM, _ handler: JSValue) -> Bool {
+            vm.getProperty(handler, atomId: vm.internAtom(JSVM.nsDeferredAtomName)).asBool == true
+        }
+
+        func lookupEntry(_ vm: JSVM, _ handler: JSValue, _ name: String) -> JSValue? {
+            let lookup = vm.getProperty(handler, atomId: vm.internAtom(JSVM.nsLookupAtomName))
+            guard lookup.isObject else { return nil }
+            let entry = vm.getProperty(lookup, atomId: vm.internAtom(name))
+            return entry.isObject ? entry : nil
+        }
+
+        func evalEntry(_ vm: JSVM, _ entry: JSValue, exportName: String) throws -> JSValue {
+            let kVal = vm.getProperty(entry, atomId: vm.internAtom("k"))
+            let tVal = vm.getProperty(entry, atomId: vm.internAtom("t"))
+            let pVal = vm.getProperty(entry, atomId: vm.internAtom("p"))
+            switch Int(kVal.asNumber ?? -1) {
+            case 0:
+                return tVal
+            case 1:
+                let keyName = vm.readString(pVal) ?? exportName
+                let fn = vm.getProperty(tVal, atomId: vm.internAtom(keyName))
+                guard vm.isCallable(fn) else {
+                    throw VMError.jsException("ReferenceError: Cannot access '\(exportName)' before initialization")
+                }
+                return try vm.call(fn, thisVal: .undefined, args: [])
+            case 2:
+                return try vm.getPropertyThrowing(tVal, atomId: vm.internAtom("exports"))
+            case 3:
+                let propName = vm.readString(pVal) ?? exportName
+                let exp = try vm.getPropertyThrowing(tVal, atomId: vm.internAtom("exports"))
+                return try vm.getPropertyThrowing(exp, atomId: vm.internAtom(propName))
+            case 4:
+                let slotKey = vm.readString(pVal) ?? exportName
+                return vm.getProperty(tVal, atomId: vm.internAtom(slotKey))
+            default:
+                return .undefined
+            }
+        }
+
+        let getTrap = try registerNativeFunction({ vm, thisVal, args in
+            let isDeferred = isDeferredHandler(vm, thisVal)
+            let tagKeyName = "\(JSVM.symPrefix)toStringTag"
+            let keyArg = args.count > 1 ? args[1] : .undefined
+            let (kName, isSym) = keyFromArg(vm, keyArg)
+            if isSym || (isDeferred && kName == "then") {
+                if isSym && kName == tagKeyName {
+                    return try vm.allocString(isDeferred ? "Deferred Module" : "Module")
+                }
+                return .undefined
+            }
+            guard let entry = lookupEntry(vm, thisVal, kName) else { return .undefined }
+            return try evalEntry(vm, entry, exportName: kName)
+        }, name: "get", length: 3)
+
+        let hasTrap = try registerNativeFunction({ vm, thisVal, args in
+            let isDeferred = isDeferredHandler(vm, thisVal)
+            let tagKeyName = "\(JSVM.symPrefix)toStringTag"
+            let keyArg = args.count > 1 ? args[1] : .undefined
+            let (kName, isSym) = keyFromArg(vm, keyArg)
+            if isSym || (isDeferred && kName == "then") {
+                return .bool(isSym && kName == tagKeyName)
+            }
+            return .bool(lookupEntry(vm, thisVal, kName) != nil)
+        }, name: "has", length: 2)
+
+        let gopdTrap = try registerNativeFunction({ vm, thisVal, args in
+            let isDeferred = isDeferredHandler(vm, thisVal)
+            let tagKeyName = "\(JSVM.symPrefix)toStringTag"
+            let keyArg = args.count > 1 ? args[1] : .undefined
+            let (kName, isSym) = keyFromArg(vm, keyArg)
+            if isSym || (isDeferred && kName == "then") {
+                if isSym && kName == tagKeyName {
+                    let dPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+                    let dIdx = vm.pushTempRoot(.object(dPtr))
+                    defer { vm.popTempRoots(to: dIdx) }
+                    let vStr = try vm.allocString(isDeferred ? "Deferred Module" : "Module")
+                    try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("value"), value: vStr, attrs: .defaultData)
+                    try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("writable"), value: .bool(false), attrs: .defaultData)
+                    try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("enumerable"), value: .bool(false), attrs: .defaultData)
+                    try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("configurable"), value: .bool(false), attrs: .defaultData)
+                    return vm.tempRoot(at: dIdx)
+                }
+                return .undefined
+            }
+            guard let entry = lookupEntry(vm, thisVal, kName) else { return .undefined }
+            let val = try evalEntry(vm, entry, exportName: kName)
+            let vIdx = vm.pushTempRoot(val)
+            defer { vm.popTempRoots(to: vIdx) }
+            let dPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+            let dIdx = vm.pushTempRoot(.object(dPtr))
+            try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("value"), value: vm.tempRoot(at: vIdx), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("writable"), value: .bool(true), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("enumerable"), value: .bool(true), attrs: .defaultData)
+            try vm.defineOwnProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("configurable"), value: .bool(false), attrs: .defaultData)
+            return vm.tempRoot(at: dIdx)
+        }, name: "getOwnPropertyDescriptor", length: 2)
+
+        let ownKeysTrap = try registerNativeFunction({ vm, thisVal, _ in
+            let isDeferred = isDeferredHandler(vm, thisVal)
+            let namesArr = vm.getProperty(thisVal, atomId: vm.internAtom(JSVM.nsNamesAtomName))
+            let namesIdx = vm.pushTempRoot(namesArr)
+            defer { vm.popTempRoots(to: namesIdx) }
+            let count = vm.isArrayValue(namesArr) ? Int(vm.getProperty(namesArr, atomId: vm.internAtom("length")).asNumber ?? 0) : 0
+            let arr = try vm.allocArray(capacity: count + 1, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let aIdx = vm.pushTempRoot(arr)
+            for i in 0..<count {
+                let nameVal = vm.getIndexedElement(vm.tempRoot(at: namesIdx), index: i)
+                if isDeferred, vm.readString(nameVal) == "then" { continue }
+                try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: nameVal)
+            }
+            let tagAtom = vm.internAtom("\(JSVM.symPrefix)toStringTag")
+            let tagSym = try vm.atomToJSPropertyKey(tagAtom)
+            try vm.arrayPush(arrayVal: vm.tempRoot(at: aIdx), element: tagSym)
+            return vm.tempRoot(at: aIdx)
+        }, name: "ownKeys", length: 1)
+
+        let setTrap = try registerNativeFunction({ _, _, _ in
+            return .bool(false)
+        }, name: "set", length: 4)
+
+        let defPropTrap = try registerNativeFunction({ vm, thisVal, args in
+            let isDeferred = isDeferredHandler(vm, thisVal)
+            let tagKeyName = "\(JSVM.symPrefix)toStringTag"
+            let keyArg = args.count > 1 ? args[1] : .undefined
+            let descArg = args.count > 2 ? args[2] : .undefined
+            let (kName, isSym) = keyFromArg(vm, keyArg)
+            if isSym || (isDeferred && kName == "then") {
+                if isSym && kName == tagKeyName {
+                    let dIdx = vm.pushTempRoot(descArg)
+                    defer { vm.popTempRoots(to: dIdx) }
+                    let descObj = vm.tempRoot(at: dIdx)
+                    if try vm.hasPropertyInThrowing(descObj, key: "get") || vm.hasPropertyInThrowing(descObj, key: "set") {
+                        return .bool(false)
+                    }
+                    if try vm.hasPropertyInThrowing(descObj, key: "configurable") {
+                        if vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("configurable"))) { return .bool(false) }
+                    }
+                    if try vm.hasPropertyInThrowing(descObj, key: "enumerable") {
+                        if vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("enumerable"))) { return .bool(false) }
+                    }
+                    if try vm.hasPropertyInThrowing(descObj, key: "writable") {
+                        if vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("writable"))) { return .bool(false) }
+                    }
+                    if try vm.hasPropertyInThrowing(descObj, key: "value") {
+                        let reqVal = try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("value"))
+                        let expected = isDeferred ? "Deferred Module" : "Module"
+                        return .bool(reqVal.isString && vm.readString(reqVal) == expected)
+                    }
+                    return .bool(true)
+                }
+                return .bool(false)
+            }
+            guard let entry = lookupEntry(vm, thisVal, kName) else { return .bool(false) }
+            let dIdx = vm.pushTempRoot(descArg)
+            defer { vm.popTempRoots(to: dIdx) }
+            let curVal = try evalEntry(vm, entry, exportName: kName)
+            let vIdx = vm.pushTempRoot(curVal)
+            let descObj = vm.tempRoot(at: dIdx)
+            if try vm.hasPropertyInThrowing(descObj, key: "get") || vm.hasPropertyInThrowing(descObj, key: "set") {
+                return .bool(false)
+            }
+            if try vm.hasPropertyInThrowing(descObj, key: "configurable") {
+                if vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("configurable"))) { return .bool(false) }
+            }
+            if try vm.hasPropertyInThrowing(descObj, key: "enumerable") {
+                if !vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("enumerable"))) { return .bool(false) }
+            }
+            if try vm.hasPropertyInThrowing(descObj, key: "writable") {
+                if !vm.isTruthy(try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("writable"))) { return .bool(false) }
+            }
+            if try vm.hasPropertyInThrowing(descObj, key: "value") {
+                let reqVal = try vm.getPropertyThrowing(descObj, atomId: vm.internAtom("value"))
+                return .bool(vm.sameValue(reqVal, vm.tempRoot(at: vIdx)))
+            }
+            return .bool(true)
+        }, name: "defineProperty", length: 3)
+
+        let delTrap = try registerNativeFunction({ vm, thisVal, args in
+            let isDeferred = isDeferredHandler(vm, thisVal)
+            let tagKeyName = "\(JSVM.symPrefix)toStringTag"
+            let keyArg = args.count > 1 ? args[1] : .undefined
+            let (kName, isSym) = keyFromArg(vm, keyArg)
+            if isSym || (isDeferred && kName == "then") {
+                return .bool(!(isSym && kName == tagKeyName))
+            }
+            return .bool(lookupEntry(vm, thisVal, kName) == nil)
+        }, name: "deleteProperty", length: 2)
+
+        let setProtoTrap = try registerNativeFunction({ _, _, args in
+            let p = args.count > 1 ? args[1] : .undefined
+            return .bool(p.isNull)
+        }, name: "setPrototypeOf", length: 2)
+
+        let base = pinOldIntrinsicRoot(getTrap)
+        _ = pinOldIntrinsicRoot(hasTrap)
+        _ = pinOldIntrinsicRoot(gopdTrap)
+        _ = pinOldIntrinsicRoot(ownKeysTrap)
+        _ = pinOldIntrinsicRoot(setTrap)
+        _ = pinOldIntrinsicRoot(defPropTrap)
+        _ = pinOldIntrinsicRoot(delTrap)
+        _ = pinOldIntrinsicRoot(setProtoTrap)
+        modNsTrapsBaseIdx = base
+    }
+
+    /// Build a snapshot-safe Module Namespace Exotic Object backed entirely by heap-allocated
+    /// descriptor objects and the 8 shared builtin Proxy trap functions (zero per-module Swift closures).
+    public func buildStaticModuleNamespace(
+        exports: [(name: String, binding: ModuleNamespaceBinding)],
+        isDeferred: Bool = false
+    ) throws -> JSValue {
+        return try withBoundary {
+            guard modNsTrapsBaseIdx >= 0 else {
+                throw VMError.runtimeError("Module namespace traps not initialized")
+            }
+            let sorted = exports.sorted { a, b in
+                let au = Array(a.name.utf16)
+                let bu = Array(b.name.utf16)
+                let n = min(au.count, bu.count)
+                for i in 0..<n {
+                    if au[i] != bu[i] { return au[i] < bu[i] }
+                }
+                return au.count < bu.count
+            }
+
+            let baseMark = tempRoots.count
+            defer { popTempRoots(to: baseMark) }
+            var bindingTargetRoots: [Int] = []
+            bindingTargetRoots.reserveCapacity(sorted.count)
+            for item in sorted {
+                switch item.binding {
+                case .value(let v):
+                    bindingTargetRoots.append(pushTempRoot(v))
+                case .liveGetter(let container, _):
+                    bindingTargetRoots.append(pushTempRoot(container))
+                case .commonJSExport(let moduleObject, _):
+                    bindingTargetRoots.append(pushTempRoot(moduleObject))
+                case .slot(let container, _):
+                    bindingTargetRoots.append(pushTempRoot(container))
+                }
+            }
+
+            var dedupedIndices: [Int] = []
+            var seen: Set<String> = []
+            for i in 0..<sorted.count {
+                if seen.insert(sorted[i].name).inserted {
+                    dedupedIndices.append(i)
+                }
+            }
+
+            let targetPtr = try allocObjectCell(inlineCap: UInt16(min(64, max(4, dedupedIndices.count + 2))), proto: .null)
+            let targetIdx = pushTempRoot(.object(targetPtr))
+            let namesArr = try allocArray(capacity: dedupedIndices.count, elementsKind: UInt16(CH_ELEM_PACKED_SV))
+            let namesArrIdx = pushTempRoot(namesArr)
+            let lookupPtr = try allocObjectCell(inlineCap: UInt16(min(64, max(4, dedupedIndices.count))), proto: .null)
+            let lookupIdx = pushTempRoot(.object(lookupPtr))
+
+            let kAtom = internAtom("k")
+            let tAtom = internAtom("t")
+            let pAtom = internAtom("p")
+
+            for i in dedupedIndices {
+                let item = sorted[i]
+                let name = item.name
+                let nameStr = try allocString(name)
+                let nameStrIdx = pushTempRoot(nameStr)
+                try arrayPush(arrayVal: tempRoot(at: namesArrIdx), element: tempRoot(at: nameStrIdx))
+                if !(isDeferred && name == "then") {
+                    try defineOwnProperty(tempRoot(at: targetIdx), atomId: internAtom(name), value: .undefined, attrs: [.writable, .enumerable])
+                }
+
+                let entryPtr = try allocObjectCell(inlineCap: 4, proto: .null)
+                let entryIdx = pushTempRoot(.object(entryPtr))
+                let tVal = tempRoot(at: bindingTargetRoots[i])
+                switch item.binding {
+                case .value:
+                    try defineOwnProperty(tempRoot(at: entryIdx), atomId: kAtom, value: .number(0), attrs: .defaultData)
+                    try defineOwnProperty(tempRoot(at: entryIdx), atomId: tAtom, value: tVal, attrs: .defaultData)
+                    try defineOwnProperty(tempRoot(at: entryIdx), atomId: pAtom, value: .undefined, attrs: .defaultData)
+                case .liveGetter(_, let key):
+                    try defineOwnProperty(tempRoot(at: entryIdx), atomId: kAtom, value: .number(1), attrs: .defaultData)
+                    try defineOwnProperty(tempRoot(at: entryIdx), atomId: tAtom, value: tVal, attrs: .defaultData)
+                    let keyStr = try allocString(key)
+                    try defineOwnProperty(tempRoot(at: entryIdx), atomId: pAtom, value: keyStr, attrs: .defaultData)
+                case .commonJSExport(_, let propName):
+                    if let propName {
+                        try defineOwnProperty(tempRoot(at: entryIdx), atomId: kAtom, value: .number(3), attrs: .defaultData)
+                        try defineOwnProperty(tempRoot(at: entryIdx), atomId: tAtom, value: tVal, attrs: .defaultData)
+                        let propStr = try allocString(propName)
+                        try defineOwnProperty(tempRoot(at: entryIdx), atomId: pAtom, value: propStr, attrs: .defaultData)
+                    } else {
+                        try defineOwnProperty(tempRoot(at: entryIdx), atomId: kAtom, value: .number(2), attrs: .defaultData)
+                        try defineOwnProperty(tempRoot(at: entryIdx), atomId: tAtom, value: tVal, attrs: .defaultData)
+                        try defineOwnProperty(tempRoot(at: entryIdx), atomId: pAtom, value: .undefined, attrs: .defaultData)
+                    }
+                case .slot(_, let key):
+                    try defineOwnProperty(tempRoot(at: entryIdx), atomId: kAtom, value: .number(4), attrs: .defaultData)
+                    try defineOwnProperty(tempRoot(at: entryIdx), atomId: tAtom, value: tVal, attrs: .defaultData)
+                    let keyStr = try allocString(key)
+                    try defineOwnProperty(tempRoot(at: entryIdx), atomId: pAtom, value: keyStr, attrs: .defaultData)
+                }
+                try defineOwnProperty(tempRoot(at: lookupIdx), atomId: internAtom(name), value: tempRoot(at: entryIdx), attrs: .defaultData)
+                popTempRoots(to: nameStrIdx)
+            }
+
+            let tagAtom = internAtom("\(JSVM.symPrefix)toStringTag")
+            let modStr = try allocString(isDeferred ? "Deferred Module" : "Module", oldGen: true)
+            try defineOwnProperty(tempRoot(at: targetIdx), atomId: tagAtom, value: modStr, attrs: [])
+            if let p = tempRoot(at: targetIdx).asPtr {
+                heap.rawPtr(p).assumingMemoryBound(to: ChCellHeader.self).pointee.flags |= UInt8(CH_FLAG_NON_EXTENSIBLE)
+            }
+
+            let handlerPtr = try allocObjectCell(inlineCap: 16, proto: objectProto)
+            let handlerIdx = pushTempRoot(.object(handlerPtr))
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom(JSVM.nsNamesAtomName), value: tempRoot(at: namesArrIdx), attrs: .defaultData)
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom(JSVM.nsLookupAtomName), value: tempRoot(at: lookupIdx), attrs: .defaultData)
+            try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom(JSVM.nsDeferredAtomName), value: .bool(isDeferred), attrs: .defaultData)
+
+            let trapNames = [
+                "get",
+                "has",
+                "getOwnPropertyDescriptor",
+                "ownKeys",
+                "set",
+                "defineProperty",
+                "deleteProperty",
+                "setPrototypeOf",
+            ]
+            for (offset, trapName) in trapNames.enumerated() {
+                let fnVal = getOldIntrinsicRoot(modNsTrapsBaseIdx + offset)
+                try defineOwnProperty(tempRoot(at: handlerIdx), atomId: internAtom(trapName), value: fnVal, attrs: .defaultData)
+            }
+
+            return try allocProxy(target: tempRoot(at: targetIdx), handler: tempRoot(at: handlerIdx))
+        }
+    }
+
     /// Clears objects kept alive by `WeakRef.prototype.deref()` for the current turn (called on explicit GC / turn end).
     public func clearKeptObjects() {
         withBoundary {
@@ -259,6 +623,7 @@ extension JSVM {
     }
 
     func installES2025AndRuntimeBuiltins() throws {
+        try installModuleNamespaceTraps()
         try installWithRuntimeHelpers()
         try installSuppressedErrorAndDisposableStacks()
         try installURIFunctions()

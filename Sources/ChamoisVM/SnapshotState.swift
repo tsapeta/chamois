@@ -141,6 +141,10 @@ public final class VMCheckpoint: @unchecked Sendable {
     let boundFnCallId: UInt32
     let boundFnCtorId: UInt32
     let boundFnShape: UInt32
+    let builtinNativeCount: Int
+    let webGlobalsInstalled: Bool
+    let nativeFnSnapshotKeys: [UInt32: String]
+    let modNsTrapsBaseIdx: Int
 
     // Host hooks
     let canBlock: Bool
@@ -373,6 +377,10 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.boundFnCallId = vm.boundFnCallId
         self.boundFnCtorId = vm.boundFnCtorId
         self.boundFnShape = vm.boundFnShape
+        self.builtinNativeCount = vm.builtinNativeCount
+        self.webGlobalsInstalled = vm.webGlobalsInstalled
+        self.nativeFnSnapshotKeys = vm.nativeFnSnapshotKeys
+        self.modNsTrapsBaseIdx = vm.modNsTrapsBaseIdx
 
         self.canBlock = vm.canBlock
         self.dynamicImportHandler = vm.dynamicImportHandler
@@ -773,6 +781,10 @@ extension JSVM {
         boundFnCallId = cp.boundFnCallId
         boundFnCtorId = cp.boundFnCtorId
         boundFnShape = cp.boundFnShape
+        builtinNativeCount = cp.builtinNativeCount
+        webGlobalsInstalled = cp.webGlobalsInstalled
+        nativeFnSnapshotKeys = cp.nativeFnSnapshotKeys
+        modNsTrapsBaseIdx = cp.modNsTrapsBaseIdx
 
         canBlock = cp.canBlock
         dynamicImportHandler = cp.dynamicImportHandler
@@ -844,7 +856,7 @@ extension JSVM {
         syncToC()
     }
 
-    private func resetEphemeralCachesForSnapshot() {
+    func resetEphemeralCachesForSnapshot() {
         ch_json_cache_destroy(statePtr)
         clearForInCache()
         clearObjectKeysCache()

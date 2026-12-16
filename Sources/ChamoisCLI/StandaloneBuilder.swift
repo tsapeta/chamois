@@ -69,6 +69,7 @@ struct LoadedEmbeddedBundle {
 
     var isESModule: Bool { (flags & 1) != 0 }
     var hasAOT: Bool { (flags & 2) != 0 }
+    var isSnapshot: Bool { (flags & 4) != 0 }
 
     func bytesPointer(offset: Int, length: Int) -> UnsafePointer<UInt8>? {
         guard offset >= 0, length >= 0, offset + length <= totalBytes else { return nil }
@@ -780,8 +781,59 @@ enum StandaloneBuilder {
         outputPath: String,
         options: CLIOptions,
         stubPath: String? = nil
-    ) throws -> (outputBytes: Int, moduleCount: Int, isESModule: Bool, hasAOT: Bool) {
+    ) throws -> (outputBytes: Int, moduleCount: Int, isESModule: Bool, hasAOT: Bool, isSnapshot: Bool, heapBytes: Int) {
         let absEntry = URL(fileURLWithPath: entryPath).standardizedFileURL.path
+
+        if options.buildSnapshot {
+            var snapOpts = options
+            snapOpts.isStandalone = true
+            snapOpts.scriptArgs = []
+            let (vm, wasESM) = try buildWarmedSnapshotVM(inputPath: absEntry, options: snapOpts, routeConsoleToStderr: true)
+            let snapData = try vm.serializeSnapshot(options: SnapshotSaveOptions(
+                drainMicrotasks: true,
+                inlineExternalStringsUpToBytes: options.noInlineExtStrings ? 0 : 4096,
+                embedInMemoryBytecode: true,
+                embedMappedBytecode: true
+            ))
+            let heapBytes = vm.heap.oldUsedBytes
+
+            var payload = Data(count: EmbeddedBundleReader.headerSize)
+            let snapSlice = appendAligned(&payload, bytes: snapData)
+            let entryVirtualPath = "/" + URL(fileURLWithPath: absEntry).lastPathComponent
+            let entry = BundledModuleEntry(
+                virtualPath: entryVirtualPath,
+                kind: "snapshot",
+                payloadOffset: snapSlice.offset,
+                payloadLength: snapSlice.length,
+                aotDylibOffset: 0,
+                aotDylibLength: 0,
+                aotSymbolPrefix: nil,
+                esmMeta: nil
+            )
+            let manifest = BundleManifest(
+                entryPath: entryVirtualPath,
+                isESModule: wasESM,
+                modules: [entry]
+            )
+            let manifestData = try JSONEncoder().encode(manifest)
+            let manifestSlice = appendAligned(&payload, bytes: manifestData)
+
+            var flags: UInt32 = 4 // isSnapshot
+            if wasESM { flags |= 1 }
+            writeHeader(
+                into: &payload,
+                flags: flags,
+                manifestOffset: UInt32(manifestSlice.offset),
+                manifestLength: UInt32(manifestSlice.length),
+                options: options
+            )
+
+            let resolvedStub = try stubPath ?? MachOBundleInjector.resolveCurrentExecutablePath()
+            try MachOBundleInjector.inject(stubPath: resolvedStub, payload: payload, outputPath: outputPath)
+            let outSize = (try? FileManager.default.attributesOfItem(atPath: outputPath)[.size] as? NSNumber)?.intValue ?? 0
+            return (outSize, 1, wasESM, false, true, heapBytes)
+        }
+
         let rawData: Data
         do {
             rawData = try Data(contentsOf: URL(fileURLWithPath: absEntry))
@@ -1154,6 +1206,6 @@ enum StandaloneBuilder {
         try MachOBundleInjector.inject(stubPath: resolvedStub, payload: payload, outputPath: outputPath)
 
         let outSize = (try? FileManager.default.attributesOfItem(atPath: outputPath)[.size] as? NSNumber)?.intValue ?? 0
-        return (outSize, entries.count, isESModule, options.aot)
+        return (outSize, entries.count, isESModule, options.aot, false, 0)
     }
 }

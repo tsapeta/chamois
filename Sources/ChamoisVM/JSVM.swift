@@ -1010,6 +1010,15 @@ public final class JSVM: GCRootVisitor {
     var boundFnCallId: UInt32 = .max
     var boundFnCtorId: UInt32 = .max
     var boundFnShape: UInt32 = 0
+    /// Number of deterministic standard builtins registered during initial `installBuiltins()`.
+    var builtinNativeCount: Int = 0
+    /// True once `installWebGlobals` has been invoked on this VM.
+    var webGlobalsInstalled: Bool = false
+    /// Symbolic snapshot keys for host/extension native functions (`nativeId >= builtinNativeCount`)
+    /// that can be rebound across processes during `.chsnap` restore.
+    var nativeFnSnapshotKeys: [UInt32: String] = [:]
+    /// Starting index in `oldIntrinsicRoots` for the 8 shared module-namespace Proxy trap functions.
+    var modNsTrapsBaseIdx: Int = -1
     /// "bound <name>" strings (old gen) for closure targets, direct-mapped by function id.
     var boundNameCache: [(fnId: UInt32, name: JSValue)] = Array(repeating: (UInt32.max, JSValue.undefined), count: 64)
     var nativeCtorProtoKind: [UInt32: RealmProtoKind] = [:]
@@ -1420,6 +1429,8 @@ public final class JSVM: GCRootVisitor {
             self.symPrimAtom = self.internAtom(JSVM.symPrim)
             self.shapes.symPrimAtom = self.symPrimAtom
             try installBuiltins()
+            try ensureBoundFunctionSupport()
+            self.builtinNativeCount = self.nativeFunctions.count
             // From here on, a new shape with @@hasInstance means user code defined one (see
             // ChVmState.hasInstanceDefined); Function.prototype's own one is already in place.
             self.statePtr.pointee.hasInstanceDefined = 0
@@ -2459,7 +2470,7 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.mappedFuncSlots = newBuf
     }
 
-    private func allocModuleTables(
+    func allocModuleTables(
         stringCount: Int,
         atomCount: Int,
         doneLocalAtom: UInt32,
@@ -4589,7 +4600,8 @@ public final class JSVM: GCRootVisitor {
         length: Int = 0,
         isConstructor: Bool = false,
         constructor: NativeFunction? = nil,
-        prototype: HeapPtr32 = .null
+        prototype: HeapPtr32 = .null,
+        snapshotKey: String? = nil
     ) throws -> JSValue {
         try withBoundary {
             try registerNativeFunctionLocked(
@@ -4598,7 +4610,8 @@ public final class JSVM: GCRootVisitor {
                 length: length,
                 isConstructor: isConstructor,
                 constructor: constructor,
-                prototype: prototype
+                prototype: prototype,
+                snapshotKey: snapshotKey
             )
         }
     }
@@ -4609,11 +4622,15 @@ public final class JSVM: GCRootVisitor {
         length: Int,
         isConstructor: Bool,
         constructor: NativeFunction?,
-        prototype: HeapPtr32
+        prototype: HeapPtr32,
+        snapshotKey: String?
     ) throws -> JSValue {
         let id = UInt32(nativeFunctions.count)
         nativeFunctions.append(fn)
         nativeFnMeta.append((name: name, length: length))
+        if let snapshotKey {
+            nativeFnSnapshotKeys[id] = snapshotKey
+        }
         if activeRealmId != 0 {
             nativeFnRealm[id] = activeRealmId
             setNativeFnCustomProto(id, .object(functionProto))
@@ -4654,6 +4671,7 @@ public final class JSVM: GCRootVisitor {
         }
         let id = registerNativeId(fn)
         if isConstructor { nativeConstructors[id] = fn }
+        nativeFnSnapshotKeys[id] = isConstructor ? "chamois.bound.ctor" : "chamois.bound.call"
         return id
     }
 

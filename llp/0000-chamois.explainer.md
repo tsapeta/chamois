@@ -68,7 +68,7 @@ Plain `.js` and `.ts` files pre-tokenize eagerly via `Lexer.tokenize()` with zer
 
 ### Cross-platform standalone bundling
 
-`chamois build` embeds compiled bytecode (scripts, ES modules, CommonJS wrappers, JSON, and resolved `node_modules` graphs with per-module `resolvedSpecifiers` maps) and optional AOT libraries directly into a copy of the `chamois` executable:
+`chamois build` embeds compiled bytecode (scripts, ES modules, CommonJS wrappers, JSON, and resolved `node_modules` graphs with per-module `resolvedSpecifiers` maps), optional AOT libraries (`--aot`), or a pre-warmed `.chsnap` v1 heap snapshot (`--snapshot`, bundle flag bit 2, restoring warmed heap state and invoking exported `main`/`default` or `globalThis.main` with live `Chamois.args`) directly into a copy of the `chamois` executable:
 - macOS injects a dedicated `__CHAMOIS,__bundle` Mach-O segment when the stub has enough header padding (such as under `CHAMOIS_FAST_BUILD=1` with `-headerpad 0x400`), or falls back cleanly to an 8-byte-aligned `CHMBTAIL` overlay inside `__LINKEDIT` right before `LC_CODE_SIGNATURE` when built without `-headerpad`, then strips local debug symbols and ad-hoc signs the binary.
 - Linux (ELF) and Windows (PE) append an 8-byte aligned payload followed by a 16-byte trailer (`[uint64_le payloadLen]["CHMBTAIL"]`), read directly from the executable on launch.
 

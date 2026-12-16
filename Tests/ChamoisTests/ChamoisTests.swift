@@ -12461,7 +12461,7 @@ struct ChamoisTests {
             .deletingLastPathComponent()
     }
 
-    private static var executableExtension: String {
+    static var executableExtension: String {
         #if os(Windows)
         return ".exe"
         #else
@@ -12469,7 +12469,7 @@ struct ChamoisTests {
         #endif
     }
 
-    private static func builtChamoisCLIURL() -> URL? {
+    static func builtChamoisCLIURL() -> URL? {
         let fm = FileManager.default
         let binName = "chamois" + executableExtension
         func isValidBin(_ url: URL) -> Bool {
@@ -12505,7 +12505,7 @@ struct ChamoisTests {
         return candidates.first { isValidBin($0) }
     }
 
-    private static func runCLI(
+    static func runCLI(
         _ executable: URL,
         arguments: [String],
         cwd: URL? = nil,

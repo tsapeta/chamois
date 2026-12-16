@@ -80,6 +80,9 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     public let utf8BlobSize: Int
 
     private let basePtr: UnsafePointer<UInt8>
+    public var rawBytes: UnsafeBufferPointer<UInt8> {
+        UnsafeBufferPointer(start: basePtr, count: byteCount)
+    }
     private let funcTablePtr: UnsafeRawPointer
     public var funcTableBytesPtr: UnsafePointer<UInt8> {
         funcTablePtr.assumingMemoryBound(to: UInt8.self)

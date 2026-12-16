@@ -7,6 +7,23 @@ public enum HeapError: Error, Equatable {
     case outOfMemory
     case externalBufferNotSnapshotable
     case incompatibleSnapshotLayout
+    case snapshotIOError(String)
+}
+
+/// Summary of a single linear pass over a major-GC-compacted old-gen cage during `.chsnap` export.
+public struct SnapshotCageAudit: Sendable {
+    public struct StringReloc: Sendable {
+        public let cellOffset: UInt32
+        public let modIndex: UInt32
+        public let byteOffset: UInt32
+    }
+
+    public let arrayBufferOffsets: [UInt32]
+    public let stringRelocs: [StringReloc]
+    public let liveNativeIds: Set<UInt32>
+    public let liveHostCells: [(offset: UInt32, hostId: UInt32)]
+    public let unserializableCell: (kind: UInt8, offset: UInt32)?
+    public let unrelocatableExtStringOff: UInt32?
 }
 
 /// Immutable, page-aligned snapshot of a compacted `HeapCage` old-gen image and its external buffers.
@@ -18,6 +35,22 @@ public final class HeapSnapshotImage: @unchecked Sendable {
         public let isShared: Bool
         public let sharedBox: ExternalBufferBox?
         public let bytes: Data?
+
+        public init(
+            id: UInt32,
+            byteLength: Int,
+            maxByteLength: Int?,
+            isShared: Bool,
+            sharedBox: ExternalBufferBox?,
+            bytes: Data?
+        ) {
+            self.id = id
+            self.byteLength = byteLength
+            self.maxByteLength = maxByteLength
+            self.isShared = isShared
+            self.sharedBox = sharedBox
+            self.bytes = bytes
+        }
     }
 
     public let totalBytes: Int
@@ -419,6 +452,342 @@ public final class HeapCage {
         self.oldToEnd = snapshot.oldToEnd
 
         self.maxExternalBytes = snapshot.maxExternalBytes
+    }
+
+    /// Creates a fresh `HeapCage` whose `oldFromStart` matches a serialized `.chsnap` header so
+    /// every 32-bit old-gen offset stays valid without pointer swizzling.
+    public init(
+        snapshotNurseryStart: UInt32,
+        oldFromStart: UInt32,
+        oldSemiSpaceBytes: Int,
+        maxExternalBytes: Int = 256 * 1024 * 1024
+    ) {
+        let hostPageSize = max(Int(ch_page_size()), 4096)
+        let snapPageAlign = max(hostPageSize, 16_384)
+        let oBytes = max(oldSemiSpaceBytes, snapPageAlign)
+        let alignedOldBytes = (oBytes + snapPageAlign - 1) & ~(snapPageAlign - 1)
+        let oldFromEnd = Int(oldFromStart) + alignedOldBytes
+        let oldToEnd = oldFromEnd + alignedOldBytes
+        let total = oldToEnd
+        self.totalBytes = total
+        if let ptr = ch_vm_alloc(total) {
+            self.base = ptr
+            self.isMmapBacked = true
+        } else {
+            self.base = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: snapPageAlign)
+            self.isMmapBacked = false
+        }
+        let nStart = max(UInt32(8), min(snapshotNurseryStart, oldFromStart &- 8))
+        self.base.initializeMemory(as: UInt8.self, repeating: 0, count: Int(nStart))
+
+        self.nurseryStart = nStart
+        self.nurseryEnd = oldFromStart
+        self.nurseryPtr = nStart
+
+        self.oldFromStart = oldFromStart
+        self.oldFromEnd = UInt32(oldFromEnd)
+        self.oldPtr = oldFromStart
+
+        self.oldToStart = UInt32(oldFromEnd)
+        self.oldToEnd = UInt32(oldToEnd)
+
+        self.maxExternalBytes = maxExternalBytes
+    }
+
+    /// Marks `CH_CELL_STRING_EXT` cells in compacted old-gen for copy-on-promotion into
+    /// `CH_CELL_STRING_INLINE` on the next `collectMajor` pass whenever their byte length is
+    /// `<= maxInlineBytes` or their backing pointer does not lie inside any mapped `.chbc` image.
+    /// Returns the number of cells marked.
+    public func markExternalStringsForSnapshotInlining(
+        maxInlineBytes: Int,
+        mappedBlobRanges: [(modIndex: Int, start: UInt, end: UInt)]
+    ) -> Int {
+        var marked = 0
+        var scan = oldFromStart
+        while scan < oldPtr {
+            let cellRaw = base.advanced(by: Int(scan))
+            var hdr = cellRaw.load(as: ChCellHeader.self)
+            if UInt32(hdr.kind) == CH_CELL_STRING_EXT {
+                let ext = cellRaw.load(as: ChStringExternalCell.self)
+                let byteLen = Int(ext.header.extra)
+                let ptrAddr = ext.ptr.map { UInt(bitPattern: $0) } ?? 0
+                var inMappedBlob = false
+                if byteLen > maxInlineBytes && ptrAddr != 0 {
+                    let ptrEnd = ptrAddr &+ UInt(byteLen)
+                    for r in mappedBlobRanges where ptrAddr >= r.start && ptrEnd <= r.end {
+                        inMappedBlob = true
+                        break
+                    }
+                }
+                if !inMappedBlob {
+                    hdr.flags |= UInt8(CH_FLAG_HOST_ARENA)
+                    cellRaw.storeBytes(of: hdr, as: ChCellHeader.self)
+                    marked += 1
+                }
+            }
+            let sz = Self.cellByteSize(at: cellRaw)
+            scan &+= UInt32(max(sz, 8))
+        }
+        return marked
+    }
+
+    /// Single linear pass over compacted old-gen collecting `ArrayBuffer` offsets, remaining
+    /// `.chbc`-backed `CH_CELL_STRING_EXT` relocations, live `CH_CELL_NATIVE_FN` IDs, and checking
+    /// for unserializable host/JSI cells.
+    public func collectSnapshotCellAudit(
+        mappedBlobRanges: [(modIndex: Int, start: UInt, end: UInt)]
+    ) -> SnapshotCageAudit {
+        var abOffsets: [UInt32] = []
+        var strRelocs: [SnapshotCageAudit.StringReloc] = []
+        var liveNativeIds: Set<UInt32> = []
+        var liveHostCells: [(offset: UInt32, hostId: UInt32)] = []
+        var unserializable: (kind: UInt8, offset: UInt32)? = nil
+        var unrelocatableStr: UInt32? = nil
+
+        var scan = oldFromStart
+        while scan < oldPtr {
+            let cellRaw = base.advanced(by: Int(scan))
+            let hdr = cellRaw.load(as: ChCellHeader.self)
+            switch UInt32(hdr.kind) {
+            case CH_CELL_ARRAY_BUFFER:
+                abOffsets.append(scan)
+            case CH_CELL_NATIVE_FN:
+                liveNativeIds.insert(hdr.extra)
+            case CH_CELL_ACCESSOR:
+                let acc = cellRaw.load(as: ChAccessorCell.self)
+                if (hdr.aux & UInt16(CH_ACC_AUX_JS_GETTER)) == 0 && acc.getterFnId != CH_NO_ACCESSOR_FN {
+                    liveNativeIds.insert(acc.getterFnId)
+                }
+                if (hdr.aux & UInt16(CH_ACC_AUX_JS_SETTER)) == 0 && acc.setterFnId != CH_NO_ACCESSOR_FN {
+                    liveNativeIds.insert(acc.setterFnId)
+                }
+                if acc.fastGetterId != UInt32.max || acc.fastSetterId != UInt32.max {
+                    if unserializable == nil {
+                        unserializable = (kind: hdr.kind, offset: scan)
+                    }
+                }
+            case CH_CELL_HOST_OBJECT:
+                let hc = cellRaw.load(as: ChHostObjectCell.self)
+                liveHostCells.append((offset: scan, hostId: hc.hostId))
+            case CH_CELL_JSI_HOST_OBJ, CH_CELL_NATIVE_STATE:
+                if unserializable == nil {
+                    unserializable = (kind: hdr.kind, offset: scan)
+                }
+            case CH_CELL_STRING_EXT:
+                let ext = cellRaw.load(as: ChStringExternalCell.self)
+                let byteLen = Int(ext.header.extra)
+                let ptrAddr = ext.ptr.map { UInt(bitPattern: $0) } ?? 0
+                var matched: (modIndex: Int, byteOffset: UInt32)? = nil
+                if ptrAddr != 0 {
+                    let ptrEnd = ptrAddr &+ UInt(byteLen)
+                    for r in mappedBlobRanges where ptrAddr >= r.start && ptrEnd <= r.end {
+                        matched = (r.modIndex, UInt32(ptrAddr &- r.start))
+                        break
+                    }
+                }
+                if let m = matched {
+                    strRelocs.append(.init(cellOffset: scan, modIndex: UInt32(m.modIndex), byteOffset: m.byteOffset))
+                } else if unrelocatableStr == nil {
+                    unrelocatableStr = scan
+                }
+            default:
+                break
+            }
+            let sz = Self.cellByteSize(at: cellRaw)
+            scan &+= UInt32(max(sz, 8))
+        }
+
+        return SnapshotCageAudit(
+            arrayBufferOffsets: abOffsets,
+            stringRelocs: strRelocs,
+            liveNativeIds: liveNativeIds,
+            liveHostCells: liveHostCells,
+            unserializableCell: unserializable,
+            unrelocatableExtStringOff: unrelocatableStr
+        )
+    }
+
+    /// Returns a page-padded copy of `[oldFromStart ..< oldPtr)` with raw 64-bit pointers
+    /// (`ChArrayBufferCell.data` and relocated `ChStringExternalCell.ptr`) zeroed out so no
+    /// process-local ASLR addresses are written to disk.
+    public func copyOldGenImageForDisk(
+        pageSize: Int,
+        arrayBufferOffsets: [UInt32],
+        stringRelocOffsets: [UInt32]
+    ) -> Data {
+        let used = Int(oldPtr &- oldFromStart)
+        let alignedLen = used > 0 ? ((used + pageSize - 1) & ~(pageSize - 1)) : 0
+        if alignedLen == 0 { return Data() }
+        var data = Data(count: alignedLen)
+        data.withUnsafeMutableBytes { dstRaw in
+            guard let dst = dstRaw.baseAddress else { return }
+            memcpy(dst, base.advanced(by: Int(oldFromStart)), used)
+            // Scrub process-local pointers before persisting to disk.
+            let abDataOff = MemoryLayout<ChArrayBufferCell>.offset(of: \ChArrayBufferCell.data)!
+            let extPtrOff = MemoryLayout<ChStringExternalCell>.offset(of: \ChStringExternalCell.ptr)!
+            let zeroPtr: UInt64 = 0
+            for off in arrayBufferOffsets {
+                let rel = Int(off &- oldFromStart) + abDataOff
+                if rel >= 0 && rel + 8 <= used {
+                    withUnsafeBytes(of: zeroPtr) { z in
+                        _ = memcpy(dst.advanced(by: rel), z.baseAddress!, 8)
+                    }
+                }
+            }
+            for off in stringRelocOffsets {
+                let rel = Int(off &- oldFromStart) + extPtrOff
+                if rel >= 0 && rel + 8 <= used {
+                    withUnsafeBytes(of: zeroPtr) { z in
+                        _ = memcpy(dst.advanced(by: rel), z.baseAddress!, 8)
+                    }
+                }
+            }
+        }
+        return data
+    }
+
+    /// Exports external `ArrayBuffer` / `SharedArrayBuffer` state for `.chsnap` disk serialization.
+    /// Throws `HeapError.externalBufferNotSnapshotable` if any buffer has a live Swift `externalOwner`.
+    public func exportExternalBuffersForSnapshot() throws -> (
+        nextExternalId: UInt32,
+        externalBytes: Int,
+        oldFinalizers: [UInt32],
+        entries: [HeapSnapshotImage.ExternalBufferEntry]
+    ) {
+        let ids = externalBuffers.keys.sorted()
+        var entries: [HeapSnapshotImage.ExternalBufferEntry] = []
+        entries.reserveCapacity(ids.count)
+        for id in ids {
+            let box = externalBuffers[id]!
+            if box.externalOwner != nil {
+                throw HeapError.externalBufferNotSnapshotable
+            }
+            let data: Data?
+            if box.byteLength > 0, let p = box.pointer {
+                data = Data(bytes: p, count: box.byteLength)
+            } else {
+                data = nil
+            }
+            entries.append(HeapSnapshotImage.ExternalBufferEntry(
+                id: id,
+                byteLength: box.byteLength,
+                maxByteLength: box.maxByteLength,
+                isShared: box.isShared,
+                sharedBox: nil,
+                bytes: data
+            ))
+        }
+        return (nextExternalId, externalBytes, oldFinalizers, entries)
+    }
+
+    /// Restores old-gen directly from either a disk `.chsnap` file via OS Copy-on-Write
+    /// (`ch_mmap_file_cow_into`) or an in-memory buffer (`inlineBytes`), then reconstructs
+    /// external `ArrayBuffer`s and rebinds `ChArrayBufferCell.data` and `CH_CELL_STRING_EXT.ptr`.
+    public func restoreFromDiskSnapshot(
+        filePath: String?,
+        fileOffset: UInt64,
+        inlineBytes: UnsafeRawBufferPointer?,
+        oldUsedBytes: Int,
+        cageImageByteLength: Int,
+        externalBuffers extEntries: [HeapSnapshotImage.ExternalBufferEntry],
+        oldFinalizers newOldFinalizers: [UInt32],
+        arrayBufferOffsets: [UInt32],
+        stringRelocs: [(cellOffset: UInt32, targetPtr: UnsafePointer<UInt8>)],
+        nextExternalId newNextExternalId: UInt32,
+        externalBytes newExternalBytes: Int
+    ) throws {
+        guard oldUsedBytes <= Int(oldFromEnd &- oldFromStart) else {
+            throw HeapError.incompatibleSnapshotLayout
+        }
+
+        for (_, box) in externalBuffers where !box.isShared {
+            box.detach()
+        }
+        externalBuffers.removeAll(keepingCapacity: true)
+        hostArena.clear()
+        rememberedSet.removeAll(keepingCapacity: true)
+        nurseryFinalizers.removeAll(keepingCapacity: true)
+        isPoisoned = false
+
+        nurseryPtr = nurseryStart
+        oldPtr = oldFromStart &+ UInt32(oldUsedBytes)
+
+        if oldUsedBytes > 0 {
+            let dst = base.advanced(by: Int(oldFromStart))
+            if let path = filePath {
+                let mapLen = (isMmapBacked && cageImageByteLength <= Int(oldFromEnd &- oldFromStart))
+                    ? cageImageByteLength
+                    : oldUsedBytes
+                var errBuf = [CChar](repeating: 0, count: 512)
+                let ok = errBuf.withUnsafeMutableBufferPointer { errPtr in
+                    ch_mmap_file_cow_into(path, fileOffset, dst, mapLen, errPtr.baseAddress, errPtr.count)
+                }
+                if ok == 0 {
+                    let msg = errBuf.withUnsafeBufferPointer { ptr -> String in
+                        ptr.baseAddress.map { String(cString: $0) } ?? "mmap failed"
+                    }
+                    throw HeapError.snapshotIOError(msg)
+                }
+            } else if let buf = inlineBytes, let src = buf.baseAddress, buf.count >= oldUsedBytes {
+                memcpy(dst, src, oldUsedBytes)
+            } else {
+                throw HeapError.snapshotIOError("missing snapshot cage image bytes")
+            }
+        }
+
+        for entry in extEntries {
+            if let data = entry.bytes, !data.isEmpty {
+                let box = data.withUnsafeBytes { raw in
+                    ExternalBufferBox(
+                        copying: raw.bindMemory(to: UInt8.self),
+                        maxByteLength: entry.maxByteLength
+                    )
+                }
+                if entry.isShared {
+                    let sabBox = ExternalBufferBox(
+                        byteLength: entry.byteLength,
+                        maxByteLength: entry.maxByteLength,
+                        isShared: true
+                    )
+                    if let dst = sabBox.pointer, let src = box.pointer {
+                        memcpy(dst, src, entry.byteLength)
+                    }
+                    box.detach()
+                    externalBuffers[entry.id] = sabBox
+                } else {
+                    externalBuffers[entry.id] = box
+                }
+            } else {
+                externalBuffers[entry.id] = ExternalBufferBox(
+                    byteLength: entry.byteLength,
+                    maxByteLength: entry.maxByteLength,
+                    isShared: entry.isShared
+                )
+            }
+        }
+        oldFinalizers = newOldFinalizers
+        nextExternalId = newNextExternalId
+        externalBytes = newExternalBytes
+
+        let abHeaderStride = MemoryLayout<ChArrayBufferCell>.stride
+        for off in arrayBufferOffsets {
+            guard off >= oldFromStart && off < oldPtr else { continue }
+            let cellPtr = base.advanced(by: Int(off)).assumingMemoryBound(to: ChArrayBufferCell.self)
+            let hdr = cellPtr.pointee.header
+            if (hdr.flags & UInt8(CH_FLAG_DETACHED)) != 0 {
+                cellPtr.pointee.data = nil
+            } else if (hdr.aux & UInt16(CH_AB_AUX_INLINE)) != 0 {
+                cellPtr.pointee.data = base.advanced(by: Int(off) + abHeaderStride).assumingMemoryBound(to: UInt8.self)
+            } else if cellPtr.pointee.externalId != 0 {
+                cellPtr.pointee.data = externalBuffers[cellPtr.pointee.externalId]?.pointer
+            }
+        }
+
+        for rel in stringRelocs {
+            guard rel.cellOffset >= oldFromStart && rel.cellOffset < oldPtr else { continue }
+            let cellPtr = base.advanced(by: Int(rel.cellOffset)).assumingMemoryBound(to: ChStringExternalCell.self)
+            cellPtr.pointee.ptr = rel.targetPtr
+        }
     }
 
     /// Captures a snapshot of a freshly major-GC-compacted cage (`nurseryPtr == nurseryStart`).

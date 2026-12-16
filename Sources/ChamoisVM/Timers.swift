@@ -61,7 +61,7 @@ public final class JSTimerScheduler {
         let setTimeoutFn = try vm.registerNativeFunction({ vm, _, args in
             guard let timers = vm._eventLoop?.timers else { return .number(0) }
             return try timers.schedule(on: vm, args: args, repeating: false)
-        }, name: "setTimeout", length: 1)
+        }, name: "setTimeout", length: 1, snapshotKey: "chamois.timer.setTimeout")
         let stPin = vm.pinRoot(setTimeoutFn)
         defer { vm.unpinRoot(stPin) }
         try vm.defineBuiltin(.object(vm.globalObject), name: "setTimeout", value: vm.getRoot(stPin), attrs: .builtinMethod)
@@ -70,7 +70,7 @@ public final class JSTimerScheduler {
             guard let timers = vm._eventLoop?.timers else { return .undefined }
             try timers.cancel(on: vm, args: args)
             return .undefined
-        }, name: "clearTimeout", length: 0)
+        }, name: "clearTimeout", length: 0, snapshotKey: "chamois.timer.clearTimeout")
         let ctPin = vm.pinRoot(clearTimeoutFn)
         defer { vm.unpinRoot(ctPin) }
         try vm.defineBuiltin(.object(vm.globalObject), name: "clearTimeout", value: vm.getRoot(ctPin), attrs: .builtinMethod)
@@ -78,7 +78,7 @@ public final class JSTimerScheduler {
         let setIntervalFn = try vm.registerNativeFunction({ vm, _, args in
             guard let timers = vm._eventLoop?.timers else { return .number(0) }
             return try timers.schedule(on: vm, args: args, repeating: true)
-        }, name: "setInterval", length: 1)
+        }, name: "setInterval", length: 1, snapshotKey: "chamois.timer.setInterval")
         let siPin = vm.pinRoot(setIntervalFn)
         defer { vm.unpinRoot(siPin) }
         try vm.defineBuiltin(.object(vm.globalObject), name: "setInterval", value: vm.getRoot(siPin), attrs: .builtinMethod)
@@ -87,7 +87,7 @@ public final class JSTimerScheduler {
             guard let timers = vm._eventLoop?.timers else { return .undefined }
             try timers.cancel(on: vm, args: args)
             return .undefined
-        }, name: "clearInterval", length: 0)
+        }, name: "clearInterval", length: 0, snapshotKey: "chamois.timer.clearInterval")
         let ciPin = vm.pinRoot(clearIntervalFn)
         defer { vm.unpinRoot(ciPin) }
         try vm.defineBuiltin(.object(vm.globalObject), name: "clearInterval", value: vm.getRoot(ciPin), attrs: .builtinMethod)
