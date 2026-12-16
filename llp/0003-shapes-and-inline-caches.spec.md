@@ -47,6 +47,7 @@ A dictionary shape is the private property table of one object (`DictionaryShape
 ## PIC Invalidation and Epochs
 
 - Property access sites use 4-entry `ChPic4` tables (shared between the C interpreter and C11 AOT) covering own data slots, prototype chains (including multi-hop, overflow, and absent chains), closures/native functions, globals, and direct `@convention(c)` Swift accessors (`CH_PIC_FAST_ACCESSOR`).
+- Once a warm `CH_OP_GET_PROP` or `CH_OP_CALL_METHOD` site saturates all 4 PIC slots for the current `picEpoch`, the slow path stamps `CH_PIC_MEGA_SENTINEL` and quickens the opcode in place to `CH_XOP_GET_PROP_MEGA` / `CH_XOP_CALL_METHOD_MEGA`, probing the shared `ChVmState.megaGetCache` directly without touching the 4-entry PIC. Prototype mutations still invalidate cached entries via `picEpoch`.
 - Dynamic keyed accesses use 2-way `ChByValEntry` caches storing up to two recent keys and updating in place.
 - Prototype mutations invalidate prototype PICs via `picEpoch`. `picPrototypeHolders` tracks shapes that actually participate in prototype chains so mutating unrelated old-gen objects (such as ES module namespace exports) does not needlessly flush `picEpoch` across the entire VM.
 - Defining an accessor, freezing, deleting a property, or shadowing a prototype property must transition the shape or bump `picEpoch` so neither the interpreter nor AOT can observe stale cached slots.

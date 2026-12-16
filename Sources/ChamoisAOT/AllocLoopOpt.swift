@@ -366,15 +366,17 @@ enum AllocLoopOpt {
                 defMask[i] = bit(ins.a)
             case UInt32(CH_OP_ENTER_TRY.rawValue):
                 if let ci = pcToIdx[ins.pc + ins.len + ins.sbx] { catchIndices.append(ci) }
-            case UInt32(CH_OP_INC_REG.rawValue):
+            case UInt32(CH_OP_INC_REG.rawValue), UInt32(CH_OP_DEC_REG.rawValue):
                 useMask[i] = bit(ins.a)
                 defMask[i] = bit(ins.a)
             case UInt32(CH_OP_SET_GLOBAL.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue),
                  UInt32(CH_OP_JMP_TRUE.rawValue), UInt32(CH_OP_RET.rawValue),
-                 UInt32(CH_OP_THROW.rawValue):
+                 UInt32(CH_OP_THROW.rawValue), UInt32(CH_OP_SWITCH_INT.rawValue),
+                 UInt32(CH_OP_SWITCH_STR.rawValue):
                 useMask[i] = bit(ins.a)
             case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue),
-                 UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_TYPEOF.rawValue),
+                 UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
+                 UInt32(CH_OP_TYPEOF.rawValue),
                  UInt32(CH_OP_GET_PROP.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue),
                  UInt32(CH_OP_NEW_CELL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue):
                 useMask[i] = bit(ins.b)
@@ -417,6 +419,10 @@ enum AllocLoopOpt {
                  UInt32(CH_OP_ENTER_TRY.rawValue):
                 if i + 1 < count { s.append(i + 1) }
                 if let ti = pcToIdx[ins.pc + ins.len + ins.sbx] { s.append(ti) }
+            case UInt32(CH_OP_SWITCH_INT.rawValue), UInt32(CH_OP_SWITCH_STR.rawValue):
+                for tPc in ins.switchTargets {
+                    if let ti = pcToIdx[tPc] { s.append(ti) }
+                }
             default:
                 if i + 1 < count { s.append(i + 1) }
             }

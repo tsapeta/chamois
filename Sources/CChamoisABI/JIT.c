@@ -188,6 +188,8 @@ typedef struct {
     int32_t (*toBool)(ChVmState *vm, uint64_t val);
     int32_t (*newObject)(ChVmState *vm, uint32_t inlineCap, uint64_t *outVal);
     int32_t (*newArray)(ChVmState *vm, uint32_t len, uint32_t elemKind, uint64_t *outVal);
+    uint32_t (*switchInt)(uint64_t val, int32_t minVal, uint32_t range);
+    int32_t (*switchStr)(ChVmState *vm, ChCallFrame *fp, uint64_t discVal, const uint32_t *payload, uint32_t log2Sz, uint32_t *outSlot);
     int32_t (*getProp)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal);
     int32_t (*setProp)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t rawAtom, uint64_t val, ChPic4 *ic);
     int32_t (*getElem)(ChVmState *vm, uint64_t obj, uint64_t key, uint64_t *outVal);
@@ -388,6 +390,32 @@ static int32_t jit_h_new_object(ChVmState *vm, uint32_t inlineCap, uint64_t *out
 static int32_t jit_h_new_array(ChVmState *vm, uint32_t len, uint32_t elemKind, uint64_t *outVal) {
     if (ch_new_array_fast(vm, len, elemKind, outVal)) return CH_DISPATCH_OK;
     return ch_slow_new_array(vm, len, elemKind, outVal);
+}
+
+static uint32_t jit_h_switch_int(uint64_t val, int32_t minVal, uint32_t range) {
+    return ch_switch_int_slot(val, minVal, range);
+}
+
+// @ref LLP 0002#jit-helper-arguments -- root discVal across loadStr slow path which can trigger GC
+static int32_t jit_h_switch_str(
+    ChVmState *vm, ChCallFrame *fp, uint64_t discVal,
+    const uint32_t *payload, uint32_t log2Sz, uint32_t *outSlot
+) {
+    while (1) {
+        ChFuncMeta *fm = &vm->funcs[fp->fnId];
+        uint32_t needIdx = 0;
+        int32_t slot = ch_switch_str_probe(vm->cageBase, fm->strPool, fm->numStrings, discVal, payload, log2Sz, &needIdx);
+        if (__builtin_expect(slot >= 0, 1)) {
+            *outSlot = (uint32_t)slot;
+            return CH_DISPATCH_OK;
+        }
+        uint64_t tmp = CH_ETAG_UNDEFINED;
+        ChRootBlock block = { vm->cRootChain, &discVal, 1u, 0 };
+        vm->cRootChain = &block;
+        int32_t st = ch_slow_load_str(vm, needIdx, &tmp);
+        vm->cRootChain = block.prev;
+        if (st != CH_DISPATCH_OK) return st;
+    }
 }
 
 static int32_t jit_h_get_prop(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal) {
@@ -593,6 +621,8 @@ static const ChJitHelpers g_jit_helpers = {
     .toBool              = jit_h_to_bool,
     .newObject           = jit_h_new_object,
     .newArray            = jit_h_new_array,
+    .switchInt           = jit_h_switch_int,
+    .switchStr           = jit_h_switch_str,
     .getProp             = jit_h_get_prop,
     .setProp             = jit_h_set_prop,
     .getElem             = jit_h_get_elem,
@@ -1238,6 +1268,14 @@ static inline void e_fcvtzu_x_d(JitBuf *b, uint32_t rd, uint32_t dn)        { jb
 static inline void e_fjcvtzs(JitBuf *b, uint32_t rd, uint32_t dn)           { jb_emit(b, 0x1E7E0000u | ((dn & 31u) << 5) | (rd & 31u)); }
 
 /* Branch & call emitters */
+static inline void e_adr(JitBuf *b, uint32_t rd, int32_t byteOff) {
+    uint32_t immlo = (uint32_t)byteOff & 3u;
+    uint32_t immhi = ((uint32_t)byteOff >> 2) & 0x7FFFFu;
+    jb_emit(b, 0x10000000u | (immlo << 29) | (immhi << 5) | (rd & 31u));
+}
+static inline void e_add64_lsl2(JitBuf *b, uint32_t rd, uint32_t rn, uint32_t rm) {
+    jb_emit(b, 0x8B000800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+}
 static inline void e_blr(JitBuf *b, uint32_t rn) { jb_emit(b, 0xD63F0000u | ((rn & 31u) << 5)); }
 static inline void e_br(JitBuf *b, uint32_t rn)  { jb_emit(b, 0xD61F0000u | ((rn & 31u) << 5)); }
 static inline void e_ret(JitBuf *b)              { jb_emit(b, 0xD65F03C0u); }
@@ -1728,17 +1766,8 @@ static void e_emit_direct_call(JitCtx *jc, JitBuf *b, uint32_t dst, uint32_t arg
  * Bytecode Analysis: Read Counts & Inner Numeric Loop Detection
  * ------------------------------------------------------------------------- */
 
-static uint32_t jit_insn_words(uint32_t op) {
-    switch (op) {
-        case CH_OP_GET_PROP:
-        case CH_OP_SET_PROP:
-        case CH_OP_CALL_METHOD:
-        case CH_OP_GET_GLOBAL:
-        case CH_OP_SET_GLOBAL:
-            return 2u;
-        default:
-            return 1u;
-    }
+static uint32_t jit_insn_words(uint32_t w) {
+    return ch_insn_word_count(w);
 }
 
 /* Exact per-instruction register read/write queries for CFG liveness */
@@ -1778,6 +1807,9 @@ static int jit_insn_reads_reg(uint32_t w, uint32_t reg) {
             return (reg >= b) && (reg <= b + c);
         case CH_OP_CALL_THIS:
             return (reg >= b) && (reg <= b + c + 1u);
+        case CH_OP_SWITCH_INT:
+        case CH_OP_SWITCH_STR:
+            return reg == a;
         default:
             return 1;
     }
@@ -1847,7 +1879,10 @@ static int jit_reg_is_dead_at(
                 p += 1u;
                 continue;
             }
-            p += jit_insn_words(op);
+            if (op == CH_OP_SWITCH_INT || op == CH_OP_SWITCH_STR) {
+                return 0;
+            }
+            p += jit_insn_words(w);
         }
     }
     return 1;
@@ -1897,7 +1932,7 @@ static uint32_t jit_find_promo_loops(
                                     if (ssbx < 0 && scan != backPc) { ok = 0; break; }
                                 }
                             }
-                            scan += jit_insn_words(sop);
+                            scan += jit_insn_words(sw);
                         }
                     }
 
@@ -2163,7 +2198,7 @@ static uint32_t jit_find_promo_loops(
                                     break;
                             }
                             if (!ok) break;
-                            p += jit_insn_words(lop);
+                            p += jit_insn_words(lw);
                         }
                     }
 
@@ -2260,7 +2295,7 @@ static uint32_t jit_find_promo_loops(
                                             isIntCand[qa] = 0; changed = 1;
                                         }
                                     }
-                                    q += jit_insn_words(qop);
+                                    q += jit_insn_words(qw);
                                 }
                                 if (!changed) break;
                             }
@@ -2308,7 +2343,7 @@ static uint32_t jit_find_promo_loops(
                                             break;
                                         default: break;
                                     }
-                                    q += jit_insn_words(qop);
+                                    q += jit_insn_words(qw);
                                 }
                                 /* Demand-propagate intUse backward through MOVE, int-only ADD/SUB/MUL, and CMP */
                                 for (int pass = 0; pass < 4; pass++) {
@@ -2334,7 +2369,7 @@ static uint32_t jit_find_promo_loops(
                                                 if (intUse[qc] > fltUse[qc] && intUse[qb] == 0u) intUse[qb] += 4;
                                             }
                                         }
-                                        qp += jit_insn_words(qop);
+                                        qp += jit_insn_words(qw);
                                     }
                                 }
                                 /* Score hoisted upvals from fused CMP + JMP and from their dst registers */
@@ -2415,7 +2450,7 @@ static uint32_t jit_find_promo_loops(
                                                 upvFltUse[ui] += fltUse[qa];
                                             }
                                         }
-                                        qp += jit_insn_words(qw & 0xFFu);
+                                        qp += jit_insn_words(qw);
                                     }
                                 }
                             }
@@ -2499,7 +2534,7 @@ static uint32_t jit_find_promo_loops(
                 }
             }
         }
-        backPc += jit_insn_words(op);
+        backPc += jit_insn_words(w);
     }
     return count;
 }
@@ -2915,7 +2950,7 @@ static void jit_emit_int_loop(
             qop != CH_OP_SET_ELEM && qop != CH_OP_NOP) {
             isLoopWritten[qa] = 1;
         }
-        q += jit_insn_words(qop);
+        q += jit_insn_words(qw);
     }
 
     int64_t invMin[256], invMax[256];
@@ -2964,7 +2999,7 @@ static void jit_emit_int_loop(
                        qop != CH_OP_NOP) {
                 pMin[qa] = -JIT_INT52_LIM; pMax[qa] = JIT_INT52_LIM - 1;
             }
-            q += jit_insn_words(qop);
+            q += jit_insn_words(qw);
         }
         for (uint32_t r = 0; r < 256u; r++) {
             if (!isLoopWritten[r]) { invMin[r] = pMin[r]; invMax[r] = pMax[r]; }
@@ -3727,7 +3762,7 @@ static void jit_emit_int_loop(
                 break;
             }
         }
-        p += jit_insn_words(op);
+        p += jit_insn_words(w);
     }
 
     jit_int_spill_all(b, L);
@@ -4041,7 +4076,7 @@ static void jit_emit_promoted_loop(
                 } else if (qop != CH_OP_SET_ELEM && qop != CH_OP_NOP) {
                     bodyWritten[qa] = 1; ivDisqual[qa] = 1;
                 }
-                q += jit_insn_words(qop);
+                q += jit_insn_words(qw);
             }
             /* Verify cmpL is live-in, has stride == +1, and if lim is a reg, it is invariant & live-in */
             int ivLive = 0, limOk = (limKind == 2 || cmpR >= 256u);
@@ -4143,7 +4178,7 @@ static void jit_emit_promoted_loop(
                     } else if (qop != CH_OP_NOP) {
                         symKind[qa] = 0u;
                     }
-                    q += jit_insn_words(qop);
+                    q += jit_insn_words(qw);
                 }
 
                 if (bceOk && bceCheckCount > 0u) {
@@ -5161,7 +5196,7 @@ static void jit_emit_promoted_loop(
                 break;
             }
         }
-        p += jit_insn_words(op);
+        p += jit_insn_words(w);
     }
 
     jit_loop_spill_all(b, L);
@@ -6377,7 +6412,7 @@ static int jit_ctor_returns_prim_only(const uint32_t *canon, uint32_t codeLen) {
             uint32_t tgt = p + 1u + (uint32_t)(int32_t)(int16_t)(w >> 16);
             if (tgt < codeLen) isTgt[tgt] = 1u;
         }
-        p += jit_insn_words(op);
+        p += jit_insn_words(w);
     }
     uint32_t primMask = 0u;
     for (uint32_t p = 0; p < codeLen; ) {
@@ -6404,7 +6439,7 @@ static int jit_ctor_returns_prim_only(const uint32_t *canon, uint32_t codeLen) {
                    op != CH_OP_SET_PROP && op != CH_OP_THROW && a < JIT_INL_MAX_REGS) {
             primMask &= ~(1u << a);
         }
-        p += jit_insn_words(op);
+        p += jit_insn_words(w);
     }
     return 1;
 }
@@ -6422,7 +6457,7 @@ static void jit_propagate_fresh_ctor(
     for (uint32_t p = 0; p < codeLen; ) {
         uint32_t w = canon[p];
         uint32_t op = w & 0xFFu;
-        uint32_t nextPc = p + jit_insn_words(op);
+        uint32_t nextPc = p + jit_insn_words(w);
         if (reached[p]) {
             uint32_t mask = outFreshAt[p];
             uint32_t a = (w >> 8) & 0xFFu;
@@ -6494,7 +6529,7 @@ static int jit_can_inline_leaf(
             if (tgt >= cfm->codeLen) return 0;
             isTgt[tgt] = 1u;
         }
-        p += jit_insn_words(op);
+        p += jit_insn_words(w);
     }
 
     /* Pass 1.25 (isCtor only): exact forward must-alias dataflow for `this` so SET_PROP only touches fresh nursery `this`! */
@@ -6512,7 +6547,7 @@ static int jit_can_inline_leaf(
             uint32_t op = w & 0xFFu;
             uint32_t a = (w >> 8) & 0xFFu;
             uint32_t rb = (w >> 16) & 0xFFu;
-            uint32_t nextPc = p + jit_insn_words(op);
+            uint32_t nextPc = p + jit_insn_words(w);
             if (op == CH_OP_LOAD_THIS && rb <= 1u && a < JIT_INL_MAX_REGS) {
                 mask |= (1u << a);
             } else if (op == CH_OP_MOVE && a < JIT_INL_MAX_REGS) {
@@ -6543,7 +6578,7 @@ static int jit_can_inline_leaf(
         uint32_t p = insnPcs[idx];
         uint32_t w = cCanonOut[p];
         uint32_t op = w & 0xFFu;
-        uint32_t nxt = p + jit_insn_words(op);
+        uint32_t nxt = p + jit_insn_words(w);
         if (op == CH_OP_RET) {
             canTailNoBail[p] = 1u;
             mustThrow[p] = 0u;
@@ -6580,7 +6615,7 @@ static int jit_can_inline_leaf(
         uint32_t op = w & 0xFFu;
         if (mustThrow[p]) {
             /* Cold guard block guaranteed to throw: emits a single `b bailColdIdx` with zero side effects! */
-            p += jit_insn_words(op);
+            p += jit_insn_words(w);
             continue;
         }
         uint32_t a = (w >> 8) & 0xFFu;
@@ -6783,7 +6818,7 @@ static int jit_can_inline_leaf(
             default:
                 return 0;
         }
-        p += jit_insn_words(op);
+        p += jit_insn_words(w);
     }
     if (outHasMut) *outHasMut = (hasExtMut || hasCtor) ? 1u : 0u;
     if (outHasNested) *outHasNested = hasNested;
@@ -6856,7 +6891,7 @@ static int jit_detect_apply_init_wrapper(
         } else {
             return 0;
         }
-        p += jit_insn_words(op);
+        p += jit_insn_words(w);
     }
     return 0;
 }
@@ -7254,13 +7289,13 @@ static void jit_emit_inlined_leaf(
             uint32_t tgt = p + 1u + (uint32_t)sbx;
             if (tgt < cLen) cIsTgt[tgt] = 1u;
         }
-        p += jit_insn_words(op);
+        p += jit_insn_words(w);
     }
     for (int32_t idx = (int32_t)cInsnCnt - 1; idx >= 0; idx--) {
         uint32_t p = cInsnPcs[idx];
         uint32_t w = cCanon[p];
         uint32_t op = w & 0xFFu;
-        uint32_t nxt = p + jit_insn_words(op);
+        uint32_t nxt = p + jit_insn_words(w);
         if (op == CH_OP_THROW) cMustThrow[p] = 1u;
         else if (op == CH_OP_RET) cMustThrow[p] = 0u;
         else if (op == CH_OP_JMP) {
@@ -7352,7 +7387,7 @@ static void jit_emit_inlined_leaf(
             }
             INL_CLEAR_BB();
             prevWasMustThrow = 1;
-            p += jit_insn_words(op);
+            p += jit_insn_words(w);
             continue;
         }
         prevWasMustThrow = 0;
@@ -8715,7 +8750,7 @@ static void jit_emit_inlined_leaf(
                 break;
             }
         }
-        p += jit_insn_words(op);
+        p += jit_insn_words(w);
     }
 
     for (uint32_t i = 0; i < inlBrCnt; i++) {
@@ -10313,7 +10348,8 @@ static int jit_reg_reused_as_obj_in_bb(
             else alias[a >> 6] &= ~bit;
         } else if (op == CH_OP_JMP || op == CH_OP_RET || op == CH_OP_THROW ||
                    op == CH_OP_CALL || op == CH_OP_CALL_THIS || op == CH_OP_CONSTRUCT ||
-                   op == CH_OP_SET_PROTO || op == CH_OP_SUPER_INIT) {
+                   op == CH_OP_SET_PROTO || op == CH_OP_SUPER_INIT ||
+                   op == CH_OP_SWITCH_INT || op == CH_OP_SWITCH_STR) {
             return 0;
         } else if (op != CH_OP_NOP && op != CH_OP_JMP_FALSE && op != CH_OP_JMP_TRUE &&
                    op != CH_OP_SET_ELEM && op != CH_OP_SET_GLOBAL &&
@@ -10321,7 +10357,7 @@ static int jit_reg_reused_as_obj_in_bb(
                    op != CH_OP_ENTER_TRY && op != CH_OP_LEAVE_TRY) {
             alias[a >> 6] &= ~(UINT64_C(1) << (a & 63u));
         }
-        p += jit_insn_words(op);
+        p += jit_insn_words(w);
     }
     return 0;
 }
@@ -10357,8 +10393,42 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 if (tgt < 0 || tgt >= (int64_t)codeLen) { free(canon); free(isTarget); return 0; }
                 isTarget[(uint32_t)tgt] |= (op == CH_OP_ENTER_TRY) ? 2u : 1u;
                 if (op == CH_OP_ENTER_TRY) hasTry = 1;
+            } else if (op == CH_OP_SWITCH_INT) {
+                uint32_t range = w >> 16;
+                uint32_t total = 3u + range;
+                if (range < 4u || range > 1024u || pc + total > codeLen) { free(canon); free(isTarget); return 0; }
+                int64_t base = (int64_t)(pc + total);
+                int32_t defRel; memcpy(&defRel, &canon[pc + 2u], 4);
+                int64_t defTgt = base + (int64_t)defRel;
+                if (defTgt < 0 || defTgt >= (int64_t)codeLen) { free(canon); free(isTarget); return 0; }
+                isTarget[(uint32_t)defTgt] |= 1u;
+                for (uint32_t si = 0; si < range; si++) {
+                    int32_t rel; memcpy(&rel, &canon[pc + 3u + si], 4);
+                    int64_t tgt = base + (int64_t)rel;
+                    if (tgt < 0 || tgt >= (int64_t)codeLen) { free(canon); free(isTarget); return 0; }
+                    isTarget[(uint32_t)tgt] |= 1u;
+                }
+            } else if (op == CH_OP_SWITCH_STR) {
+                uint32_t log2Sz = w >> 16;
+                if (log2Sz < 3u || log2Sz > 10u) { free(canon); free(isTarget); return 0; }
+                uint32_t sz = 1u << log2Sz;
+                uint32_t total = 2u + (sz << 1);
+                if (pc + total > codeLen) { free(canon); free(isTarget); return 0; }
+                int64_t base = (int64_t)(pc + total);
+                int32_t defRel; memcpy(&defRel, &canon[pc + 1u], 4);
+                int64_t defTgt = base + (int64_t)defRel;
+                if (defTgt < 0 || defTgt >= (int64_t)codeLen) { free(canon); free(isTarget); return 0; }
+                isTarget[(uint32_t)defTgt] |= 1u;
+                for (uint32_t si = 0; si < sz; si++) {
+                    if (canon[pc + 2u + (si << 1)] != 0xFFFFFFFFu) {
+                        int32_t rel; memcpy(&rel, &canon[pc + 3u + (si << 1)], 4);
+                        int64_t tgt = base + (int64_t)rel;
+                        if (tgt < 0 || tgt >= (int64_t)codeLen) { free(canon); free(isTarget); return 0; }
+                        isTarget[(uint32_t)tgt] |= 1u;
+                    }
+                }
             }
-            pc += jit_insn_words(op);
+            pc += jit_insn_words(w);
         }
     }
     int hasBbObjReuse = 0;
@@ -10370,7 +10440,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
             uint32_t op = w & 0xFFu;
             uint32_t ra = (w >> 8) & 0xFFu;
             uint32_t rbb = (w >> 16) & 0xFFu;
-            uint32_t nxt = p + jit_insn_words(op);
+            uint32_t nxt = p + jit_insn_words(w);
             if (op == CH_OP_LOAD_THIS && rbb <= 1u) {
                 scanThis[ra >> 6] |= (UINT64_C(1) << (ra & 63u));
             } else if (op == CH_OP_MOVE) {
@@ -10392,7 +10462,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                        op != CH_OP_SET_ELEM && op != CH_OP_SET_GLOBAL &&
                        op != CH_OP_STORE_CELL && op != CH_OP_SET_CL_UPVAL && op != CH_OP_ARRAY_PUSH &&
                        op != CH_OP_RET && op != CH_OP_THROW && op != CH_OP_ENTER_TRY && op != CH_OP_LEAVE_TRY &&
-                       op != CH_OP_SET_PROTO) {
+                       op != CH_OP_SET_PROTO && op != CH_OP_SWITCH_INT && op != CH_OP_SWITCH_STR) {
                 scanThis[ra >> 6] &= ~(UINT64_C(1) << (ra & 63u));
             }
             p = nxt;
@@ -10524,7 +10594,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 scanGlob[ra] = -1;
                 scanPeekValid[ra] = 0u;
             }
-            p += jit_insn_words(op);
+            p += jit_insn_words(w);
         }
     }
     if (!hasTry && (fm->numParams == 0u || (fm->pad0 & CH_FUNC_FLAG_STRICT) != 0u) && codeLen >= 3u) {
@@ -10542,7 +10612,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     break;
                 }
             }
-            p += jit_insn_words(op);
+            p += jit_insn_words(w);
         }
         if (ok && defPc != 0xFFFFFFFFu) {
             /* Ensure no jump targets <= defPc (defPc runs once in prologue) */
@@ -10582,7 +10652,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 } else if (ra == argsReg && jit_insn_kills_reg(w, argsReg, hasTry)) {
                     ok = 0; break;
                 }
-                p += jit_insn_words(op);
+                p += jit_insn_words(w);
             }
             if (ok && useCount == 1u && callPc != 0xFFFFFFFFu) {
                 jc.lazyArgsActive = 1;
@@ -10608,7 +10678,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                     op != CH_OP_SET_PROTO) {
                     if (writeCnt[ra] < 255u) writeCnt[ra]++;
                 }
-                p += jit_insn_words(op);
+                p += jit_insn_words(w);
             }
             if (writeCnt[argsReg] == 1u) {
                 uint64_t am[4] = {0, 0, 0, 0};
@@ -10648,7 +10718,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                                                qop != CH_OP_SET_PROTO) {
                                         bad = 1; break;
                                     }
-                                    q += jit_insn_words(qop);
+                                    q += jit_insn_words(qw);
                                 }
                                 if (!bad && sawLoadUndef == 1 && !isTarget[p]) aliasOk = 1;
                             }
@@ -10657,7 +10727,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                                 changed = 1;
                             }
                         }
-                        p += jit_insn_words(op);
+                        p += jit_insn_words(w);
                     }
                 }
                 int vOk = 1;
@@ -10686,7 +10756,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                             }
                         }
                     }
-                    p += jit_insn_words(op);
+                    p += jit_insn_words(w);
                 }
                 /* Ensure no promoted numeric loop body reads any virtual arguments register */
                 for (uint32_t li = 0; li < numLoops && vOk; li++) {
@@ -10698,7 +10768,7 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                                 vOk = 0; break;
                             }
                         }
-                        p += jit_insn_words(op);
+                        p += jit_insn_words(w);
                     }
                 }
                 if (vOk && vUses > 0u) {
@@ -13577,6 +13647,76 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 }
                 kn_clr(&jc, a);
                 break;
+
+            case CH_OP_SWITCH_INT: {
+                uint32_t range = bx;
+                uint32_t total = 3u + range;
+                uint32_t basePc = pc + total;
+                int32_t minVal = 0, defRel = 0;
+                memcpy(&minVal, &canon[pc + 1u], 4);
+                memcpy(&defRel, &canon[pc + 2u], 4);
+                e_load_reg(b, 0, a);
+                e_imm32(b, 1, (uint32_t)minVal);
+                e_imm32(b, 2, range);
+                e_call_helper(b, (uint32_t)offsetof(ChJitHelpers, switchInt));
+                /* x0 = slot in [0, range] (range = default); dispatch via 4-byte B jump table */
+                e_adr(b, 9, 12);
+                e_add64_lsl2(b, 9, 9, 0);
+                e_br(b, 9);
+                for (uint32_t si = 0; si < range; si++) {
+                    int32_t rel = 0;
+                    memcpy(&rel, &canon[pc + 3u + si], 4);
+                    uint32_t br = e_b_raw(b, 0);
+                    jc_add_fixup(&jc, 0, br, FIX_B26, TGT_PC, basePc + (uint32_t)rel);
+                }
+                {
+                    uint32_t brDef = e_b_raw(b, 0);
+                    jc_add_fixup(&jc, 0, brDef, FIX_B26, TGT_PC, basePc + (uint32_t)defRel);
+                }
+                kn_clear_all(&jc);
+                bb_obj_clear(&jc);
+                pc += total - 1u;
+                break;
+            }
+
+            case CH_OP_SWITCH_STR: {
+                uint32_t log2Sz = bx;
+                uint32_t sz = 1u << log2Sz;
+                uint32_t total = 2u + (sz << 1);
+                uint32_t basePc = pc + total;
+                int32_t defRel = 0;
+                memcpy(&defRel, &canon[pc + 1u], 4);
+                e_mov64(b, 0, R_VM);
+                e_mov64(b, 1, R_FP);
+                e_load_reg(b, 2, a);
+                e_imm64(b, 3, (uint64_t)(uintptr_t)&fm->code[pc + 1u]);
+                e_imm32(b, 4, log2Sz);
+                e_add64_imm(b, 5, R_SP, jc.scratch0Off);
+                e_call_helper(b, (uint32_t)offsetof(ChJitHelpers, switchStr));
+                e_check_status_cold(&jc, b, 0);
+                e_ldr32(b, 0, R_SP, jc.scratch0Off);
+                e_adr(b, 9, 12);
+                e_add64_lsl2(b, 9, 9, 0);
+                e_br(b, 9);
+                for (uint32_t si = 0; si < sz; si++) {
+                    uint32_t tgtPc = basePc + (uint32_t)defRel;
+                    if (canon[pc + 2u + (si << 1)] != 0xFFFFFFFFu) {
+                        int32_t rel = 0;
+                        memcpy(&rel, &canon[pc + 3u + (si << 1)], 4);
+                        tgtPc = basePc + (uint32_t)rel;
+                    }
+                    uint32_t br = e_b_raw(b, 0);
+                    jc_add_fixup(&jc, 0, br, FIX_B26, TGT_PC, tgtPc);
+                }
+                {
+                    uint32_t brDef = e_b_raw(b, 0);
+                    jc_add_fixup(&jc, 0, brDef, FIX_B26, TGT_PC, basePc + (uint32_t)defRel);
+                }
+                kn_clear_all(&jc);
+                bb_obj_clear(&jc);
+                pc += total - 1u;
+                break;
+            }
 
             default:
                 jc.fail = 1;

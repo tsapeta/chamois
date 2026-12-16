@@ -2919,17 +2919,17 @@ public final class JSVM: GCRootVisitor {
             // Single O(codeLen) scan for giant functions with > 64 newly-seen atoms.
             var pc = 0
             while pc < codeLen {
-                let op = rawCode[pc] & 0xff
+                let w = rawCode[pc]
+                let op = w & 0xff
                 if op == UInt32(CH_OP_GET_PROP.rawValue) || op == UInt32(CH_OP_SET_PROP.rawValue) ||
                     op == UInt32(CH_OP_CALL_METHOD.rawValue) || op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
                     op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
-                    pc += 1
-                    let atomIdx = Int(rawCode[pc] & 0xffff)
+                    let atomIdx = Int(rawCode[pc + 1] & 0xffff)
                     if mod.atomMapBuf[atomIdx] == UInt32.max {
                         _ = resolveModuleAtomLocked(mod, localAtomId: atomIdx)
                     }
                 }
-                pc += 1
+                pc += Int(ch_insn_word_count(w))
             }
         }
         return endsWithTerm != 0

@@ -14,6 +14,18 @@ struct DecodedInst {
     let sbx: Int
     let extAtom: UInt32
     let extIC: UInt32
+    let switchTargets: [Int]
+
+    init(
+        pc: Int, len: Int, op: UInt32, a: Int, b: Int, c: Int, bx: Int, sbx: Int,
+        extAtom: UInt32, extIC: UInt32,
+        switchTargets: [Int] = []
+    ) {
+        self.pc = pc; self.len = len; self.op = op
+        self.a = a; self.b = b; self.c = c; self.bx = bx; self.sbx = sbx
+        self.extAtom = extAtom; self.extIC = extIC
+        self.switchTargets = switchTargets
+    }
 }
 
 func decodeInstructions(_ code: [UInt32]) -> [DecodedInst] {
@@ -33,14 +45,51 @@ func decodeInstructions(_ code: [UInt32]) -> [DecodedInst] {
                      op == UInt32(CH_OP_CALL_METHOD.rawValue) ||
                      op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
                      op == UInt32(CH_OP_SET_GLOBAL.rawValue)
-        var extAtom: UInt32 = 0
-        var extIC: UInt32 = 0
         if hasExt && pc + 1 < code.count {
             let ext = code[pc + 1]
-            extAtom = ext & 0xffff
-            extIC = ext >> 16
+            let extAtom = ext & 0xffff
+            let extIC = ext >> 16
             out.append(DecodedInst(pc: pc, len: 2, op: op, a: a, b: b, c: c, bx: bx, sbx: sbx, extAtom: extAtom, extIC: extIC))
             pc += 2
+        } else if op == UInt32(CH_OP_SWITCH_INT.rawValue) {
+            let total = Int(ch_insn_word_count(w))
+            if pc + total <= code.count {
+                let basePc = pc + total
+                var targets: [Int] = []
+                let defRel = Int(Int32(bitPattern: code[pc + 2]))
+                targets.append(basePc + defRel)
+                for i in 0..<bx {
+                    let rel = Int(Int32(bitPattern: code[pc + 3 + i]))
+                    let t = basePc + rel
+                    if !targets.contains(t) { targets.append(t) }
+                }
+                out.append(DecodedInst(pc: pc, len: total, op: op, a: a, b: b, c: c, bx: bx, sbx: sbx, extAtom: 0, extIC: 0, switchTargets: targets))
+                pc += total
+            } else {
+                out.append(DecodedInst(pc: pc, len: 1, op: op, a: a, b: b, c: c, bx: bx, sbx: sbx, extAtom: 0, extIC: 0))
+                pc += 1
+            }
+        } else if op == UInt32(CH_OP_SWITCH_STR.rawValue) {
+            let total = Int(ch_insn_word_count(w))
+            if pc + total <= code.count {
+                let basePc = pc + total
+                let sz = 1 << bx
+                var targets: [Int] = []
+                let defRel = Int(Int32(bitPattern: code[pc + 1]))
+                targets.append(basePc + defRel)
+                for i in 0..<sz {
+                    if code[pc + 2 + 2 * i] != 0xFFFF_FFFF {
+                        let rel = Int(Int32(bitPattern: code[pc + 3 + 2 * i]))
+                        let t = basePc + rel
+                        if !targets.contains(t) { targets.append(t) }
+                    }
+                }
+                out.append(DecodedInst(pc: pc, len: total, op: op, a: a, b: b, c: c, bx: bx, sbx: sbx, extAtom: 0, extIC: 0, switchTargets: targets))
+                pc += total
+            } else {
+                out.append(DecodedInst(pc: pc, len: 1, op: op, a: a, b: b, c: c, bx: bx, sbx: sbx, extAtom: 0, extIC: 0))
+                pc += 1
+            }
         } else {
             out.append(DecodedInst(pc: pc, len: 1, op: op, a: a, b: b, c: c, bx: bx, sbx: sbx, extAtom: 0, extIC: 0))
             pc += 1

@@ -18773,4 +18773,193 @@ struct ChamoisTests {
         try checkModules(gcStress: false)
         try checkModules(gcStress: true)
     }
+
+    @Test("Switch jump/hash tables, megamorphic quickening, TypedArray SET_ELEM fast paths, and peephole/branch codegen match AOT UBSan, JIT, .chbc mmap, and gcStress")
+    func switchTablesMegaQuickeningTypedArrayAndPeepholeParity() throws {
+        let script = #"""
+            // 1. Dense Int32 switch (negative bounds, -0 === 0, duplicates, middle default, fallthrough, non-numbers)
+            function swInt(x) {
+                let out = "";
+                switch (x) {
+                    case -3: out += "m3"; break;
+                    case -1: out += "m1-"; // fallthrough into default
+                    default: out += "def"; break;
+                    case 0: out += "z1"; break;
+                    case -0: out += "z2"; break; // duplicate of 0: must never trigger
+                    case 2: out += "two-"; // fallthrough to next case
+                    case 4: out += "four"; break;
+                    case 5: out += "five"; break;
+                }
+                return out;
+            }
+            const intInputs = [-4, -3, -2, -1, -0, 0, 1, 2, 3, 4, 5, 6, 2.5, NaN, Infinity, "0", null, undefined, 0n];
+            const intRes = intInputs.map(swInt).join(",");
+
+            // 2. Open-addressed FNV-1a string switch (empty, UTF-8, concatenated uncached-hash strings, duplicates, middle default, fallthrough, non-strings)
+            function swStr(s) {
+                let out = "";
+                switch (s) {
+                    case "": out += "empty"; break;
+                    case "alpha": out += "a1"; break;
+                    case "alpha": out += "a2"; break; // duplicate: first wins
+                    case "beta": out += "b-"; // fallthrough into default
+                    default: out += "D"; break;
+                    case "gamma": out += "g-"; // fallthrough to next
+                    case "delta": out += "d"; break;
+                    case "café": out += "utf8"; break;
+                    case "long_identifier_name_0123456789": out += "long"; break;
+                    case "omega": out += "om"; break;
+                }
+                return out;
+            }
+            const dynLong = "long_identifier_" + "name_" + "0123456789";
+            const dynUtf8 = "caf" + "\u00e9";
+            const strInputs = ["", "alpha", "beta", "gamma", "delta", dynUtf8, dynLong, "omega", "miss", 0, null, undefined, true, {}];
+            const strRes = strInputs.map(swStr).join(",");
+
+            // 3. Megamorphic GET_PROP & CALL_METHOD across 10 distinct classes/shapes + prototype mutation
+            class Base {
+                compute(x) { return this.v + x; }
+            }
+            const objs = [];
+            for (let i = 0; i < 10; i++) {
+                class Sub extends Base {}
+                Sub.prototype.tag = i + 1;
+                if (i % 2 === 1) {
+                    Sub.prototype.compute = function(x) { return this.v * 2 + x + this.tag; };
+                }
+                const o = new Sub();
+                o["p" + i] = i;
+                o.v = i + 10;
+                objs.push(o);
+            }
+            function megaRead(o) { return o.v + o.tag; }
+            function megaCall(o, x) { return o.compute(x); }
+            let megaSum = 0;
+            for (let iter = 0; iter < 12; iter++) {
+                for (let i = 0; i < objs.length; i++) {
+                    megaSum += megaRead(objs[i]) + megaCall(objs[i], iter);
+                }
+            }
+            // Mutate Base.prototype after megamorphic quickening to verify epoch invalidation
+            Base.prototype.compute = function(x) { return this.v + x + 1000; };
+            const postMut = megaCall(objs[0], 5);
+
+            // 4. TypedArray SET_ELEM fast path (Uint8, Uint8Clamped, Int32, Float32, Float64)
+            const u8 = new Uint8Array(4);
+            const u8c = new Uint8ClampedArray(4);
+            const i32 = new Int32Array(4);
+            const f32 = new Float32Array(4);
+            const f64 = new Float64Array(4);
+            const vals = [-5, 12.6, 300, NaN];
+            for (let i = 0; i < 4; i++) {
+                u8[i] = vals[i];
+                u8c[i] = vals[i];
+                i32[i] = vals[i];
+                f32[i] = vals[i];
+                f64[i] = vals[i];
+            }
+            u8[10] = 99; // OOB no-op
+            const taRes = [
+                Array.from(u8).join(","),
+                Array.from(u8c).join(","),
+                Array.from(i32).join(","),
+                f32[0] + "," + Math.round(f32[1] * 10) + "," + f32[2] + "," + Number.isNaN(f32[3]),
+                f64[0] + "," + f64[1] + "," + f64[2] + "," + Number.isNaN(f64[3]),
+            ].join(";");
+
+            // 5. Branch elimination (emitBranchIf), direct return/typeof/store, peephole + try/catch
+            function branchTest(a, b, c) {
+                let r = 0;
+                if (!a && (b || c)) r += 1;
+                if (a && !b && c) r += 2;
+                let k = 0;
+                while (k < 4 && !a) { k++; r += 10; }
+                let m = 0;
+                do { m++; } while (m < 3 && (b || !c));
+                r += m * 100;
+                const t = typeof a === "boolean" ? (b ? 7 : 9) : 13;
+                const box = { v: 0 };
+                box.v = t;
+                try {
+                    if (c === 99) throw new Error("boom");
+                } catch (e) {
+                    return box.v + 500;
+                }
+                return r + box.v;
+            }
+            const brRes = [
+                branchTest(false, true, false),
+                branchTest(true, false, true),
+                branchTest(false, false, 99),
+            ].join(",");
+
+            [intRes, strRes, megaSum + ":" + postMut, taRes, brRes].join("|");
+            """#
+
+        let expected = [
+            "def,m3,def,m1-def,z1,z1,def,two-four,def,four,five,def,def,def,def,def,def,def,def",
+            "empty,a1,b-D,g-d,d,utf8,long,om,D,D,D,D,D,D",
+            "6060:1015",
+            "251,12,44,0;0,13,255,0;-5,12,300,0;-5,126,300,true;-5,12.6,300,true",
+            "348,111,509",
+        ].joined(separator: "|")
+
+        // Verify both switch opcodes are emitted by the compiler.
+        let bc = try JSCompiler.compile(script, moduleName: "switch_mega_peephole.js")
+        let allOps = bc.functions.flatMap { fn -> [UInt32] in
+            var ops: [UInt32] = []
+            var pc = 0
+            while pc < fn.code.count {
+                let w = fn.code[pc]
+                ops.append(w & 0xff)
+                pc += Int(ch_insn_word_count(w))
+            }
+            return ops
+        }
+        #expect(allOps.contains(UInt32(CH_OP_SWITCH_INT.rawValue)))
+        #expect(allOps.contains(UInt32(CH_OP_SWITCH_STR.rawValue)))
+
+        // Interpreter, AOT UBSan, gcStress, and fuel budget
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "switch_mega_peephole.js")
+
+        // Mapped .chbc v2 round-trip (exercises lazy strPool materialization inside CH_OP_SWITCH_STR + gcStress)
+        let chbcBytes = bc.serialized()
+        let img = try chbcBytes.withUnsafeBytes { try MappedBytecodeImage(copying: $0) }
+        for stress in [false, true] {
+            let mvm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+            mvm.heap.gcStress = stress
+            let loaded = try mvm.loadMappedModule(img, sourceURL: "switch_mega_peephole.js")
+            #expect(mvm.readString(try mvm.run(loaded)) == expected)
+        }
+
+        // Runtime ARM64 JIT (when supported on host)
+        if chamois_jit_is_supported() != 0 {
+            let jvm = JSVM()
+            jvm.jitEnabled = true
+            jvm.jitThreshold = 2
+            let loaded = try jvm.loadModule(bc, sourceURL: "switch_mega_peephole.js")
+            #expect(jvm.readString(try jvm.run(loaded)) == expected)
+        }
+
+        // Source-position parity with debugStatements: true across peepholeOptimize + switch tables
+        let dbgSrc = """
+            function boom(x) {
+                switch (x) {
+                    case 0: return 1;
+                    case 1: return 2;
+                    case 2: return 3;
+                    case 3:
+                        throw new Error("line7");
+                }
+                return 0;
+            }
+            try { boom(3); } catch (e) { e.stack; }
+            """
+        let dbgBc = try JSCompiler.compile(dbgSrc, moduleName: "dbg_switch.js", debugStatements: true)
+        let dbgVm = JSVM()
+        let dbgLoaded = try dbgVm.loadModule(dbgBc, sourceURL: "dbg_switch.js")
+        let stack = dbgVm.readString(try dbgVm.run(dbgLoaded)) ?? ""
+        #expect(stack.contains("dbg_switch.js:7:"))
+    }
 }

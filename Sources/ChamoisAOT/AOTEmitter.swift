@@ -274,14 +274,7 @@ public enum AOTEmitter {
                 let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
                 if sbx < 0 { return true }
             }
-            if op == UInt32(CH_OP_GET_PROP.rawValue) ||
-               op == UInt32(CH_OP_SET_PROP.rawValue) ||
-               op == UInt32(CH_OP_CALL_METHOD.rawValue) ||
-               op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
-               op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
-                pc += 1
-            }
-            pc += 1
+            pc += Int(ch_insn_word_count(w))
         }
         return false
     }
@@ -339,6 +332,8 @@ public enum AOTEmitter {
                        ins.op == UInt32(CH_OP_JMP_TRUE.rawValue) ||
                        ins.op == UInt32(CH_OP_ENTER_TRY.rawValue) {
                         labels.insert(ins.pc + 1 + ins.sbx)
+                    } else if !ins.switchTargets.isEmpty {
+                        for t in ins.switchTargets { labels.insert(t) }
                     }
                 }
                 var clRegToFnIds: [Int: [Int]] = [:]
@@ -428,7 +423,8 @@ public enum AOTEmitter {
                          UInt32(CH_OP_ENTER_TRY.rawValue), UInt32(CH_OP_LEAVE_TRY.rawValue),
                          UInt32(CH_OP_SET_ELEM.rawValue), UInt32(CH_OP_ARRAY_PUSH.rawValue),
                          UInt32(CH_OP_SET_PROTO.rawValue), UInt32(CH_OP_RET.rawValue),
-                         UInt32(CH_OP_THROW.rawValue):
+                         UInt32(CH_OP_THROW.rawValue), UInt32(CH_OP_SWITCH_INT.rawValue),
+                         UInt32(CH_OP_SWITCH_STR.rawValue):
                         break
                     default:
                         clRegToFnIds.removeValue(forKey: ins.a)
@@ -499,15 +495,33 @@ public enum AOTEmitter {
                 let target = scan + 1 + sbx
                 labelPcs.insert(target)
                 catchPcs.insert(target)
+            } else if op == UInt32(CH_OP_SWITCH_INT.rawValue) {
+                let range = Int(w >> 16)
+                let total = 3 + range
+                if scan + total <= fn.code.count {
+                    let basePc = scan + total
+                    labelPcs.insert(basePc + Int(Int32(bitPattern: fn.code[scan + 2])))
+                    for si in 0..<range {
+                        labelPcs.insert(basePc + Int(Int32(bitPattern: fn.code[scan + 3 + si])))
+                    }
+                }
+            } else if op == UInt32(CH_OP_SWITCH_STR.rawValue) {
+                let log2Sz = Int(w >> 16)
+                if log2Sz <= 12 {
+                    let sz = 1 << log2Sz
+                    let total = 2 + 2 * sz
+                    if scan + total <= fn.code.count {
+                        let basePc = scan + total
+                        labelPcs.insert(basePc + Int(Int32(bitPattern: fn.code[scan + 1])))
+                        for si in 0..<sz {
+                            if fn.code[scan + 2 + 2 * si] != 0xFFFF_FFFF {
+                                labelPcs.insert(basePc + Int(Int32(bitPattern: fn.code[scan + 3 + 2 * si])))
+                            }
+                        }
+                    }
+                }
             }
-            if op == UInt32(CH_OP_GET_PROP.rawValue) ||
-               op == UInt32(CH_OP_SET_PROP.rawValue) ||
-               op == UInt32(CH_OP_CALL_METHOD.rawValue) ||
-               op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
-               op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
-                scan += 1
-            }
-            scan += 1
+            scan += Int(ch_insn_word_count(w))
         }
         let decodedInsts = decodeInstructions(fn.code)
         var pcToInstIdx: [Int: Int] = [:]
@@ -521,7 +535,11 @@ public enum AOTEmitter {
             catchPcs: catchPcs
         )
         let stringSwitchSavedWords = rawStringSwitchChains.values.reduce(0) { $0 + ($1.endPc - $1.startPc) }
-        let effectiveCodeCount = fn.code.count - stringSwitchSavedWords
+        var switchTablePayloadWords = 0
+        for ins in decodedInsts where ins.op == UInt32(CH_OP_SWITCH_INT.rawValue) || ins.op == UInt32(CH_OP_SWITCH_STR.rawValue) {
+            switchTablePayloadWords += max(0, ins.len - 2)
+        }
+        let effectiveCodeCount = fn.code.count - stringSwitchSavedWords - switchTablePayloadWords
 
         // With liveness-filtered spills/reloads and compact inline AOT helpers, functions up to
         // 40 registers / 600 bytecode words (32 / 400 in large bundles) stay tight in Clang.
@@ -866,7 +884,8 @@ public enum AOTEmitter {
                  UInt32(CH_OP_ARRAY_PUSH.rawValue), UInt32(CH_OP_SET_CL_UPVAL.rawValue),
                  UInt32(CH_OP_STORE_CELL.rawValue), UInt32(CH_OP_SET_GLOBAL.rawValue),
                  UInt32(CH_OP_SET_PROTO.rawValue), UInt32(CH_OP_RET.rawValue),
-                 UInt32(CH_OP_THROW.rawValue):
+                 UInt32(CH_OP_THROW.rawValue), UInt32(CH_OP_SWITCH_INT.rawValue),
+                 UInt32(CH_OP_SWITCH_STR.rawValue):
                 break
             default:
                 regCalleeHint.removeValue(forKey: ins.a)
@@ -1534,6 +1553,49 @@ public enum AOTEmitter {
                 out += "        }\n"
                 out += "        r\(a) = _out;\n"
                 out += "    }\n"
+
+            case UInt32(CH_OP_SWITCH_INT.rawValue):
+                let range = bx
+                let total = 3 + range
+                let basePc = pc + total
+                let minVal = Int32(bitPattern: fn.code[pc + 1])
+                let defRel = Int(Int32(bitPattern: fn.code[pc + 2]))
+                let defTarget = basePc + defRel
+                out += "    switch (ch_switch_int_slot(r\(a), (int32_t)\(minVal), \(range)u)) {\n"
+                for si in 0..<range {
+                    let rel = Int(Int32(bitPattern: fn.code[pc + 3 + si]))
+                    let t = basePc + rel
+                    if t != defTarget {
+                        out += "        case \(si)u: goto L_pc_\(t);\n"
+                    }
+                }
+                out += "        default: goto L_pc_\(defTarget);\n"
+                out += "    }\n"
+                pc += total - 1
+
+            case UInt32(CH_OP_SWITCH_STR.rawValue):
+                let log2Sz = bx
+                let sz = 1 << log2Sz
+                let total = 2 + 2 * sz
+                let basePc = pc + total
+                let defRel = Int(Int32(bitPattern: fn.code[pc + 1]))
+                let defTarget = basePc + defRel
+                var swCases: [StringSwitchCase] = []
+                for si in 0..<sz {
+                    let sIdx = fn.code[pc + 2 + 2 * si]
+                    if sIdx != 0xFFFF_FFFF && Int(sIdx) < module.strings.count {
+                        let s = module.strings[Int(sIdx)]
+                        let bytes = Array(s.utf8)
+                        var h: UInt32 = 2166136261
+                        for bVal in bytes { h ^= UInt32(bVal); h &*= 16777619 }
+                        let rel = Int(Int32(bitPattern: fn.code[pc + 3 + 2 * si]))
+                        swCases.append(StringSwitchCase(bytes: bytes, hash: h, targetPc: basePc + rel))
+                    }
+                }
+                let swChain = StringSwitchChain(startPc: pc, endPc: basePc, discReg: a, tmpReg: 0, condReg: 0, cases: swCases)
+                emitStringSwitchChain(swChain, into: &out)
+                out += "    goto L_pc_\(defTarget);\n"
+                pc += total - 1
 
             case UInt32(CH_OP_GET_PROP.rawValue):
                 pc += 1
@@ -2262,6 +2324,8 @@ public enum AOTEmitter {
             case UInt32(CH_OP_CALL_THIS.rawValue):
                 for r in b..<min(b + 2 + c, nregs) { u.insert(r) }
                 d.insert(a)
+            case UInt32(CH_OP_SWITCH_INT.rawValue), UInt32(CH_OP_SWITCH_STR.rawValue):
+                u.insert(a)
             default:
                 u = RegSet.all(count: nregs)
             }
@@ -2277,6 +2341,10 @@ public enum AOTEmitter {
                  UInt32(CH_OP_ENTER_TRY.rawValue):
                 if i + 1 < count { succs[i].append(i + 1) }
                 if let t = pcToIdx[ins.pc + 1 + ins.sbx] { succs[i].append(t) }
+            case UInt32(CH_OP_SWITCH_INT.rawValue), UInt32(CH_OP_SWITCH_STR.rawValue):
+                for tPc in ins.switchTargets {
+                    if let t = pcToIdx[tPc] { succs[i].append(t) }
+                }
             default:
                 if i + 1 < count { succs[i].append(i + 1) }
             }
@@ -2404,7 +2472,8 @@ public enum AOTEmitter {
                  UInt32(CH_OP_ARRAY_PUSH.rawValue), UInt32(CH_OP_SET_CL_UPVAL.rawValue),
                  UInt32(CH_OP_STORE_CELL.rawValue), UInt32(CH_OP_SET_GLOBAL.rawValue),
                  UInt32(CH_OP_SET_PROTO.rawValue), UInt32(CH_OP_RET.rawValue),
-                 UInt32(CH_OP_THROW.rawValue):
+                 UInt32(CH_OP_THROW.rawValue), UInt32(CH_OP_SWITCH_INT.rawValue),
+                 UInt32(CH_OP_SWITCH_STR.rawValue):
                 break
             default:
                 out.remove(a)

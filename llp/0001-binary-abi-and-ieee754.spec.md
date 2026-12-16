@@ -13,7 +13,7 @@ Every binary layout shared across Swift, the C bytecode interpreter (`Dispatch.c
 - Value tags and encodings (`JSValue`, `SmallValue`)
 - Cell kinds, flags, and 8-byte-aligned cage cell structs
 - Inline cache structs (`ChPic4`, `ChByValEntry`)
-- VM execution state (`ChVmState`) and slow-path vtable (`ChSlowOps`)
+- VM execution state (`ChVmState`), slow-path vtable (`ChSlowOps`), and variable-length bytecode word-count decoding (`ch_insn_word_count` for `CH_OP_SWITCH_INT` / `CH_OP_SWITCH_STR` tables)
 
 `ChamoisAOT` emits `#include "DispatchABI.h"` directly rather than duplicating struct definitions. Any edit to `ChVmState` or a cage cell layout requires rebuilding `CChamoisABI` and running the full test suite (including AOT parity tests) so Swift, C, and generated AOT stay layout-identical.
 

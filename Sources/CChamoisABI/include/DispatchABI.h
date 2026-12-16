@@ -767,8 +767,34 @@ enum ChOpcode {
     CH_OP_BIT_NOT = 60,        /* a = ~b */
     CH_OP_DEC_REG = 61,        /* a = a - 1 (Number or BigInt) */
     CH_OP_CALL_THIS = 62,      /* a = call(callee=b, this=b+1, argc=c); args in regs[b+2..b+1+c] */
-    CH_OP_COUNT = 63
+    CH_OP_SWITCH_INT = 63,     /* dense int32 jump table on reg a; varlen 3 + range words */
+    CH_OP_SWITCH_STR = 64,     /* FNV-1a open-addressed string hash switch on reg a; varlen 2 + 2*(1<<log2Sz) words */
+    CH_OP_COUNT = 65
 };
+
+/* Total 32-bit word length of a canonical bytecode instruction from word 0 alone. */
+static inline uint32_t ch_insn_word_count(uint32_t w) {
+    uint32_t op = w & 0xffu;
+    switch (op) {
+        case CH_OP_GET_PROP:
+        case CH_OP_SET_PROP:
+        case CH_OP_CALL_METHOD:
+        case CH_OP_GET_GLOBAL:
+        case CH_OP_SET_GLOBAL:
+            return 2u;
+        case CH_OP_SWITCH_INT: {
+            uint32_t range = w >> 16;
+            return 3u + range;
+        }
+        case CH_OP_SWITCH_STR: {
+            uint32_t log2Sz = w >> 16;
+            if (log2Sz > 12u) return 2u;
+            return 2u + (2u << log2Sz);
+        }
+        default:
+            return 1u;
+    }
+}
 
 /* -------------------------------------------------------------------------
  * Inline Caches (4-entry Polymorphic Inline Cache)
@@ -1353,7 +1379,9 @@ struct ChVmState {
     uint64_t fuelSpent;
     uint64_t exception;
     uint32_t hasFuelLimit;
+    uint32_t debugFlags;
     uint32_t numFuncs;
+    uint32_t padHot0;
     ChFuncMeta *funcs;
     ChCallFrame *frames;
     ChCallFrame *fp;
@@ -1371,6 +1399,10 @@ struct ChVmState {
     ChFastSetterFn *fastSetters;
     uint32_t fastSetterCount;
     uint32_t padFast;
+    /* Shared fixed-size caches for Cold-tier (ics == NULL), megamorphic sites, and Symbol keys. */
+    ChGlobalCacheEntry *globalCache;
+    ChMegaGetEntry *megaGetCache;
+    ChMegaSetEntry *megaSetCache;
     /* Pre-interned canonical typeof strings in old gen (zero-alloc CH_OP_TYPEOF) */
     uint64_t typeofUndefined;
     uint64_t typeofBoolean;
@@ -1506,10 +1538,6 @@ struct ChVmState {
     uint32_t mappedBaseFnId;
     uint32_t mappedFuncCount;
     uint32_t mappedRealmPad;
-    /* Shared fixed-size caches for Cold-tier (ics == NULL), megamorphic sites, and Symbol keys. */
-    ChGlobalCacheEntry *globalCache;
-    ChMegaGetEntry *megaGetCache;
-    ChMegaSetEntry *megaSetCache;
     /* C-side fast helpers shared with AOT dylibs (initialized by chamois_init_aot_helpers) */
     int32_t (*aotCallNative)(ChVmState *vm, ChCallFrame *fp, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
     int32_t (*aotConstruct)(ChVmState *vm, ChCallFrame *fp, uint64_t callee, const uint64_t *args, uint32_t argc, uint64_t *outRet);
@@ -1532,9 +1560,9 @@ struct ChVmState {
     uint32_t hasUserNativeProto;
     uint32_t longDefinePad;
     ChLongDefineEntry longDefineCache[CH_LONG_DEFINE_CACHE_SIZE];
-    /* Optional CPU profiler & CDP debugger hooks (0 / NULL when disabled) */
-    uint32_t debugFlags;
+    /* Optional CPU profiler & CDP debugger hooks (0 / NULL when disabled; debugFlags lives hot near hasFuelLimit) */
     uint32_t profileTickStride;
+    uint32_t debugPad0;
     uint64_t profileTickAccum;
     uint64_t profileLastSampleNs;
     uint64_t profileIntervalNs;
@@ -4428,6 +4456,111 @@ static inline int ch_new_array_fast(ChVmState *vm, uint32_t reqCap, uint32_t ele
     memcpy(cage + arrOff, &ac, sizeof(ac));
     *outVal = CH_PTAG_OBJECT | (uint64_t)arrOff;
     return 1;
+}
+
+/* Dense int32 switch index helper (CH_OP_SWITCH_INT): returns idx in [0, range-1] on match
+ * (-0.0 matches 0 per ES2025 ===), or `range` for default. */
+static inline __attribute__((always_inline)) uint32_t ch_switch_int_slot(uint64_t val, int32_t minVal, uint32_t range) {
+    if (__builtin_expect(ch_is_number(val), 1)) {
+        double d = ch_u64_to_f64(val);
+        double diff = d - (double)minVal;
+        if (__builtin_expect(diff >= 0.0 && diff < (double)range, 1)) {
+            uint32_t idx = (uint32_t)diff;
+            if (__builtin_expect((double)idx == diff, 1)) {
+                return idx;
+            }
+        }
+    }
+    return range;
+}
+
+/* Call-free inline byte equality for hot preserve_none string switch probing (zero stack spills). */
+static inline __attribute__((always_inline)) int ch_switch_str_bytes_eq(const uint8_t *a, const uint8_t *b, uint32_t len) {
+    uint32_t i = 0;
+    while (i + 8u <= len) {
+        uint64_t wa, wb;
+        memcpy(&wa, a + i, 8u);
+        memcpy(&wb, b + i, 8u);
+        if (wa != wb) return 0;
+        i += 8u;
+    }
+    if (i + 4u <= len) {
+        uint32_t wa, wb;
+        memcpy(&wa, a + i, 4u);
+        memcpy(&wb, b + i, 4u);
+        if (wa != wb) return 0;
+        i += 4u;
+    }
+    while (i < len) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
+/* Open-addressed FNV-1a string switch probe (CH_OP_SWITCH_STR).
+ * `payload` points to word 1 (defaultRel), followed by `size = (1u << log2Sz)` pairs
+ * `(uint32_t strIdx, int32_t caseRel)`. Returns:
+ *   0 .. size-1 : matched hash slot index (offset at payload[2 + 2*slot])
+ *   size        : miss / non-string (take defaultRel at payload[0])
+ *   -1          : unmaterialized strPool[*outNeedStrIdx]; caller loads and retries. */
+static inline __attribute__((always_inline)) int32_t ch_switch_str_probe(
+    uint8_t *cage,
+    const uint64_t *strPool,
+    uint32_t numStrings,
+    uint64_t discVal,
+    const uint32_t *payload,
+    uint32_t log2Sz,
+    uint32_t *outNeedStrIdx
+) {
+    const uint32_t size = 1u << log2Sz;
+    uint32_t h = 0u, len = 0u;
+    const uint8_t *bytes = NULL;
+    if (__builtin_expect(!ch_str_hash_cached_bytes(cage, discVal, &h, &bytes, &len), 0)) {
+        return (int32_t)size;
+    }
+    const uint32_t mask = size - 1u;
+    const uint32_t *entries = payload + 1u;
+    uint32_t slot = h & mask;
+    for (uint32_t probe = 0; probe < size; probe++) {
+        const uint32_t strIdx = entries[slot << 1];
+        if (strIdx == 0xFFFFFFFFu) {
+            return (int32_t)size;
+        }
+        if (__builtin_expect(strPool == NULL || strIdx >= numStrings, 0)) {
+            *outNeedStrIdx = strIdx;
+            return -1;
+        }
+        const uint64_t caseVal = strPool[strIdx];
+        if (__builtin_expect(caseVal == 0u, 0)) {
+            *outNeedStrIdx = strIdx;
+            return -1;
+        }
+        if (caseVal == discVal) {
+            return (int32_t)slot;
+        }
+        if (__builtin_expect(ch_is_string(caseVal), 1)) {
+            const uint32_t cOff = ch_as_ptr(caseVal);
+            if (cOff != 0u) {
+                ChCellHeader chdr;
+                memcpy(&chdr, cage + cOff, sizeof(chdr));
+                if (chdr.extra == len) {
+                    if (len == 0u) return (int32_t)slot;
+                    const uint8_t *cBytes = NULL;
+                    if (__builtin_expect(chdr.kind == CH_CELL_STRING_INLINE, 1)) {
+                        cBytes = cage + cOff + sizeof(ChStringInlineCell);
+                    } else if (chdr.kind == CH_CELL_STRING_EXT) {
+                        memcpy(&cBytes, cage + cOff + offsetof(ChStringExternalCell, ptr), sizeof(cBytes));
+                    }
+                    if (cBytes != NULL && ch_switch_str_bytes_eq(bytes, cBytes, len)) {
+                        return (int32_t)slot;
+                    }
+                }
+            }
+        }
+        slot = (slot + 1u) & mask;
+    }
+    return (int32_t)size;
 }
 
 static inline int ch_array_push_fast(ChVmState *vm, uint64_t arrVal, uint64_t val) {

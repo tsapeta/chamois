@@ -362,6 +362,63 @@ public struct BytecodeModule: Sendable {
                 try checkReg(a)
                 try checkReg(b)
                 try checkReg(b + 1 + c)
+            case UInt32(CH_OP_SWITCH_INT.rawValue):
+                try checkReg(a)
+                let range = bx
+                guard range >= 4 && range <= 1024 else {
+                    throw BytecodeVerifyError.invalidOpcode(name(), pc, op)
+                }
+                let totalWords = 3 + range
+                guard pc + totalWords <= codeLen else {
+                    throw BytecodeVerifyError.truncatedInstruction(name(), pc)
+                }
+                let basePc = pc + totalWords
+                let defRel = Int(Int32(bitPattern: code[pc + 2]))
+                guard defRel >= 0 && basePc + defRel < codeLen else {
+                    throw BytecodeVerifyError.jumpOutOfBounds(name(), pc, basePc + defRel)
+                }
+                for i in 0..<range {
+                    let rel = Int(Int32(bitPattern: code[pc + 3 + i]))
+                    guard rel >= 0 && basePc + rel < codeLen else {
+                        throw BytecodeVerifyError.jumpOutOfBounds(name(), pc, basePc + rel)
+                    }
+                }
+                pc += totalWords - 1
+            case UInt32(CH_OP_SWITCH_STR.rawValue):
+                try checkReg(a)
+                let log2Sz = bx
+                guard log2Sz >= 3 && log2Sz <= 12 else {
+                    throw BytecodeVerifyError.invalidOpcode(name(), pc, op)
+                }
+                let size = 1 << log2Sz
+                let totalWords = 2 + 2 * size
+                guard pc + totalWords <= codeLen else {
+                    throw BytecodeVerifyError.truncatedInstruction(name(), pc)
+                }
+                let basePc = pc + totalWords
+                let defRel = Int(Int32(bitPattern: code[pc + 1]))
+                guard defRel >= 0 && basePc + defRel < codeLen else {
+                    throw BytecodeVerifyError.jumpOutOfBounds(name(), pc, basePc + defRel)
+                }
+                var hasEmpty = false
+                for i in 0..<size {
+                    let strIdx = code[pc + 2 + 2 * i]
+                    if strIdx == 0xFFFF_FFFF {
+                        hasEmpty = true
+                    } else {
+                        guard Int(strIdx) < stringCount else {
+                            throw BytecodeVerifyError.stringOutOfBounds(name(), pc, Int(strIdx))
+                        }
+                        let rel = Int(Int32(bitPattern: code[pc + 2 + 2 * i + 1]))
+                        guard rel >= 0 && basePc + rel < codeLen else {
+                            throw BytecodeVerifyError.jumpOutOfBounds(name(), pc, basePc + rel)
+                        }
+                    }
+                }
+                guard hasEmpty else {
+                    throw BytecodeVerifyError.invalidOpcode(name(), pc, op)
+                }
+                pc += totalWords - 1
             case UInt32(CH_OP_NEW_CLOSURE.rawValue):
                 try checkReg(a)
                 guard Int(closureBase) + bx < functionCount else {

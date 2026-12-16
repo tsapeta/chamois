@@ -2008,6 +2008,9 @@ public final class JSCompiler {
         }
         }
 
+        if fb.operandOverflow == nil && !fb.code.isEmpty {
+            Self.peepholeOptimize(fb: fb, numParams: params.count)
+        }
         if let what = fb.operandOverflow {
             throw CompileError.codegenError("Function '\(name)' has too many \(what) for the bytecode operands")
         }
@@ -2330,6 +2333,43 @@ public final class JSCompiler {
                 return
             }
         }
+        if case .assign(.member(let obj, let prop), .assign, let rhs) = e {
+            let objAllowDirect: Bool
+            if case .identifier(let objName) = obj {
+                objAllowDirect = Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(objName, in: rhs)
+            } else {
+                objAllowDirect = Self.isSideEffectFree(rhs)
+            }
+            let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: objAllowDirect)
+            let valReg = try emitExprRead(rhs, fb: fb, allowDirectLocal: true)
+            let atom = internAtom(prop)
+            let ic = fb.allocIC()
+            fb.emit(Insn.abc(CH_OP_SET_PROP, a: objReg, b: valReg))
+            fb.emit(Insn.propExt(atomId: atom, icIdx: ic))
+            fb.nextReg = savedReg
+            return
+        }
+        if case .assign(.index(let obj, let idx), .assign, let rhs) = e {
+            let objAllowDirect: Bool
+            if case .identifier(let objName) = obj {
+                objAllowDirect = (Self.isSideEffectFree(idx) || !Self.mayAssignLocal(objName, in: idx)) &&
+                                 (Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(objName, in: rhs))
+            } else {
+                objAllowDirect = Self.isSideEffectFree(idx) && Self.isSideEffectFree(rhs)
+            }
+            let idxAllowDirect: Bool
+            if case .identifier(let idxName) = idx {
+                idxAllowDirect = Self.isSideEffectFree(rhs) || !Self.mayAssignLocal(idxName, in: rhs)
+            } else {
+                idxAllowDirect = Self.isSideEffectFree(rhs)
+            }
+            let objReg = try emitExprRead(obj, fb: fb, allowDirectLocal: objAllowDirect)
+            let idxReg = try emitExprRead(idx, fb: fb, allowDirectLocal: idxAllowDirect)
+            let valReg = try emitExprRead(rhs, fb: fb, allowDirectLocal: true)
+            fb.emit(Insn.abc(CH_OP_SET_ELEM, a: objReg, b: idxReg, c: valReg))
+            fb.nextReg = savedReg
+            return
+        }
         let tmp = try fb.allocReg()
         try emitExpr(e, into: tmp, fb: fb)
         fb.nextReg = savedReg
@@ -2441,21 +2481,26 @@ public final class JSCompiler {
             fb.pendingStatementPosition = (line, col)
 
         case .ifStmt(let cond, let thenBranch, let elseBranch):
-            let condReg = try fb.allocReg()
-            try emitExpr(cond, into: condReg, fb: fb)
+            let falseJumps: [Int]
             if let cr = completionReg {
+                let condReg = try fb.allocReg()
+                try emitExpr(cond, into: condReg, fb: fb)
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
+                falseJumps = [fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: condReg, sbx: 0))]
+            } else {
+                falseJumps = try emitBranchIf(cond, jumpIfTrue: false, fb: fb)
             }
-            let jmpFalse = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: condReg, sbx: 0))
             fb.nextReg = savedReg
             try emitStmt(thenBranch, fb: fb, completionReg: completionReg)
             if let elseBranch {
                 let jmpEnd = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
-                fb.patchJump(at: jmpFalse, target: fb.code.count)
+                let elseStart = fb.code.count
+                for j in falseJumps { fb.patchJump(at: j, target: elseStart) }
                 try emitStmt(elseBranch, fb: fb, completionReg: completionReg)
                 fb.patchJump(at: jmpEnd, target: fb.code.count)
             } else {
-                fb.patchJump(at: jmpFalse, target: fb.code.count)
+                let afterIf = fb.code.count
+                for j in falseJumps { fb.patchJump(at: j, target: afterIf) }
             }
 
         case .whileStmt(let cond, let body):
@@ -2465,16 +2510,14 @@ public final class JSCompiler {
             }
             let loopStart = fb.code.count
             fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
-            let condReg = try fb.allocReg()
-            try emitExpr(cond, into: condReg, fb: fb)
-            let jmpExit = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: condReg, sbx: 0))
+            let exitJumps = try emitBranchIf(cond, jumpIfTrue: false, fb: fb)
             fb.nextReg = savedReg
             try emitStmt(body, fb: fb, completionReg: completionReg)
             let continueTarget = loopStart
             let backJmp = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
             fb.patchJump(at: backJmp, target: loopStart)
             let exitTarget = fb.code.count
-            fb.patchJump(at: jmpExit, target: exitTarget)
+            for j in exitJumps { fb.patchJump(at: j, target: exitTarget) }
             let patch = fb.loopStack.removeLast()
             for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
             for j in patch.continueJumps { fb.patchJump(at: j, target: continueTarget) }
@@ -2488,10 +2531,8 @@ public final class JSCompiler {
             fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
             try emitStmt(body, fb: fb, completionReg: completionReg)
             let continueTarget = fb.code.count
-            let condReg = try fb.allocReg()
-            try emitExpr(cond, into: condReg, fb: fb)
-            let backJmp = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: condReg, sbx: 0))
-            fb.patchJump(at: backJmp, target: loopStart)
+            let backJumps = try emitBranchIf(cond, jumpIfTrue: true, fb: fb)
+            for j in backJumps { fb.patchJump(at: j, target: loopStart) }
             fb.nextReg = savedReg
             let exitTarget = fb.code.count
             let patch = fb.loopStack.removeLast()
@@ -2532,12 +2573,9 @@ public final class JSCompiler {
             try emitPerIterationCopy(fb.forceBoxAllLocals ? perIterationCells : perIterationCells.filter { initCaptures.contains($0) })
             let loopStart = fb.code.count
             fb.loopStack.append(.init(isSwitch: false, isBlock: false, label: lbl))
-            var jmpExit: Int? = nil
+            var exitJumps: [Int] = []
             if let cond {
-                let condReg = try fb.allocReg()
-                try emitExpr(cond, into: condReg, fb: fb)
-                jmpExit = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: condReg, sbx: 0))
-                fb.nextReg -= 1
+                exitJumps = try emitBranchIf(cond, jumpIfTrue: false, fb: fb)
             }
             try emitStmt(body, fb: fb, completionReg: completionReg)
             let continueTarget = fb.code.count
@@ -2548,7 +2586,7 @@ public final class JSCompiler {
             let backJmp = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
             fb.patchJump(at: backJmp, target: loopStart)
             let exitTarget = fb.code.count
-            if let jmpExit { fb.patchJump(at: jmpExit, target: exitTarget) }
+            for j in exitJumps { fb.patchJump(at: j, target: exitTarget) }
             let patch = fb.loopStack.removeLast()
             for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
             for j in patch.continueJumps { fb.patchJump(at: j, target: continueTarget) }
@@ -2606,6 +2644,12 @@ public final class JSCompiler {
             fb.loopStack[targetIdx].continueJumps.append(j)
 
         case .returnStmt(let expr):
+            if fb.tryStack.isEmpty && fb.derivedThisReg == nil, let expr {
+                let r = try emitExprRead(expr, fb: fb, allowDirectLocal: true)
+                fb.emit(Insn.abc(CH_OP_RET, a: r))
+                fb.nextReg = savedReg
+                break
+            }
             let r = try fb.allocReg()
             if let expr {
                 try emitExpr(expr, into: r, fb: fb)
@@ -2647,8 +2691,7 @@ public final class JSCompiler {
             fb.nextReg = savedReg
 
         case .throwStmt(let expr):
-            let r = try fb.allocReg()
-            try emitExpr(expr, into: r, fb: fb)
+            let r = try emitExprRead(expr, fb: fb, allowDirectLocal: true)
             fb.emit(Insn.abc(CH_OP_THROW, a: r))
             fb.nextReg = savedReg
 
@@ -3724,6 +3767,439 @@ public final class JSCompiler {
         }
     }
 
+    /// Emits direct conditional branches for `if`, `while`, `do-while`, `for`, and ternary
+    /// conditions without materializing `!`, `&&`, `||`, or local copies into temporary registers.
+    /// Returns the PCs of jump instructions whose target should be patched to the branch destination.
+    private func emitBranchIf(_ expr: Expr, jumpIfTrue: Bool, fb: FuncBuilder) throws -> [Int] {
+        switch expr {
+        case .unary(.not, let inner):
+            return try emitBranchIf(inner, jumpIfTrue: !jumpIfTrue, fb: fb)
+        case .binary(.logicalAnd, let lhs, let rhs):
+            if !jumpIfTrue {
+                let j1 = try emitBranchIf(lhs, jumpIfTrue: false, fb: fb)
+                let j2 = try emitBranchIf(rhs, jumpIfTrue: false, fb: fb)
+                return j1 + j2
+            } else {
+                let jSkip = try emitBranchIf(lhs, jumpIfTrue: false, fb: fb)
+                let jHit = try emitBranchIf(rhs, jumpIfTrue: true, fb: fb)
+                let fallTarget = fb.code.count
+                for j in jSkip { fb.patchJump(at: j, target: fallTarget) }
+                return jHit
+            }
+        case .binary(.logicalOr, let lhs, let rhs):
+            if jumpIfTrue {
+                let j1 = try emitBranchIf(lhs, jumpIfTrue: true, fb: fb)
+                let j2 = try emitBranchIf(rhs, jumpIfTrue: true, fb: fb)
+                return j1 + j2
+            } else {
+                let jThen = try emitBranchIf(lhs, jumpIfTrue: true, fb: fb)
+                let jElse = try emitBranchIf(rhs, jumpIfTrue: false, fb: fb)
+                let thenStart = fb.code.count
+                for j in jThen { fb.patchJump(at: j, target: thenStart) }
+                return jElse
+            }
+        default:
+            let saved = fb.nextReg
+            let r = try emitExprRead(expr, fb: fb, allowDirectLocal: true)
+            let j = fb.emit(Insn.asbx(jumpIfTrue ? CH_OP_JMP_TRUE : CH_OP_JMP_FALSE, a: r, sbx: 0))
+            fb.nextReg = saved
+            return [j]
+        }
+    }
+
+    private static func peepholeInsnWords(_ w: UInt32) -> Int {
+        Int(ch_insn_word_count(w))
+    }
+
+    private static func peepholeInsnReadsReg(_ w: UInt32, _ reg: UInt32) -> Bool {
+        let op = w & 0xff
+        let a = (w >> 8) & 0xff
+        let b = (w >> 16) & 0xff
+        let c = (w >> 24) & 0xff
+        switch op {
+        case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_LOAD_CONST.rawValue),
+             UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
+             UInt32(CH_OP_LOAD_STR.rawValue), UInt32(CH_OP_JMP.rawValue),
+             UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_NEW_ARRAY.rawValue),
+             UInt32(CH_OP_NEW_CLOSURE.rawValue), UInt32(CH_OP_GET_UPVAL.rawValue),
+             UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_ENTER_TRY.rawValue),
+             UInt32(CH_OP_LEAVE_TRY.rawValue), UInt32(CH_OP_LOAD_THIS.rawValue),
+             UInt32(CH_OP_LOAD_ARGUMENTS.rawValue):
+            return false
+        case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue),
+             UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
+             UInt32(CH_OP_GET_PROP.rawValue), UInt32(CH_OP_GET_LENGTH.rawValue),
+             UInt32(CH_OP_NEW_CELL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
+             UInt32(CH_OP_TYPEOF.rawValue):
+            return reg == b
+        case UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+             UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
+             UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_BIT_AND.rawValue),
+             UInt32(CH_OP_BIT_OR.rawValue), UInt32(CH_OP_BIT_XOR.rawValue),
+             UInt32(CH_OP_SHL.rawValue), UInt32(CH_OP_SHR.rawValue),
+             UInt32(CH_OP_USHR.rawValue), UInt32(CH_OP_LT.rawValue),
+             UInt32(CH_OP_LE.rawValue), UInt32(CH_OP_GT.rawValue),
+             UInt32(CH_OP_GE.rawValue), UInt32(CH_OP_EQ.rawValue),
+             UInt32(CH_OP_NEQ.rawValue), UInt32(CH_OP_STRICT_EQ.rawValue),
+             UInt32(CH_OP_STRICT_NEQ.rawValue), UInt32(CH_OP_GET_ELEM.rawValue),
+             UInt32(CH_OP_INSTANCEOF.rawValue), UInt32(CH_OP_SUPER_INIT.rawValue):
+            return reg == b || reg == c
+        case UInt32(CH_OP_SET_ELEM.rawValue):
+            return reg == a || reg == b || reg == c
+        case UInt32(CH_OP_SET_PROP.rawValue), UInt32(CH_OP_ARRAY_PUSH.rawValue),
+             UInt32(CH_OP_STORE_CELL.rawValue), UInt32(CH_OP_SET_PROTO.rawValue):
+            return reg == a || reg == b
+        case UInt32(CH_OP_SET_CL_UPVAL.rawValue):
+            return reg == a || reg == c
+        case UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
+             UInt32(CH_OP_SET_GLOBAL.rawValue), UInt32(CH_OP_RET.rawValue),
+             UInt32(CH_OP_THROW.rawValue), UInt32(CH_OP_INC_REG.rawValue),
+             UInt32(CH_OP_DEC_REG.rawValue):
+            return reg == a
+        case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue),
+             UInt32(CH_OP_CONSTRUCT.rawValue):
+            return reg >= b && reg <= b &+ c
+        case UInt32(CH_OP_CALL_THIS.rawValue):
+            return reg >= b && reg <= b &+ c &+ 1
+        case UInt32(CH_OP_SWITCH_INT.rawValue), UInt32(CH_OP_SWITCH_STR.rawValue):
+            return reg == a
+        default:
+            return true
+        }
+    }
+
+    private static func peepholeIsDestinationLastProducer(_ op: UInt32) -> Bool {
+        switch op {
+        case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
+             UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
+             UInt32(CH_OP_MOVE.rawValue),
+             UInt32(CH_OP_ADD.rawValue), UInt32(CH_OP_SUB.rawValue),
+             UInt32(CH_OP_MUL.rawValue), UInt32(CH_OP_DIV.rawValue),
+             UInt32(CH_OP_MOD.rawValue), UInt32(CH_OP_NEG.rawValue),
+             UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
+             UInt32(CH_OP_BIT_AND.rawValue), UInt32(CH_OP_BIT_OR.rawValue),
+             UInt32(CH_OP_BIT_XOR.rawValue), UInt32(CH_OP_SHL.rawValue),
+             UInt32(CH_OP_SHR.rawValue), UInt32(CH_OP_USHR.rawValue),
+             UInt32(CH_OP_LT.rawValue), UInt32(CH_OP_LE.rawValue),
+             UInt32(CH_OP_GT.rawValue), UInt32(CH_OP_GE.rawValue),
+             UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue),
+             UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue),
+             UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_NEW_ARRAY.rawValue),
+             UInt32(CH_OP_GET_PROP.rawValue), UInt32(CH_OP_GET_ELEM.rawValue),
+             UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_NEW_CLOSURE.rawValue),
+             UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_NEW_CELL.rawValue),
+             UInt32(CH_OP_LOAD_CELL.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue),
+             UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue),
+             UInt32(CH_OP_CALL_THIS.rawValue), UInt32(CH_OP_CONSTRUCT.rawValue),
+             UInt32(CH_OP_TYPEOF.rawValue), UInt32(CH_OP_INSTANCEOF.rawValue),
+             UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_LOAD_ARGUMENTS.rawValue):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func peepholeIsPureKill(_ op: UInt32) -> Bool {
+        switch op {
+        case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
+             UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_MOVE.rawValue),
+             UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_LOAD_THIS.rawValue):
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Post-emission bytecode peephole pass: eliminates self-moves and coalesces trailing
+    /// `OP tmp, ...; MOVE dst, tmp` when `tmp` is provably dead, then compacts `numRegs`
+    /// while preserving all jump targets, `try` handlers, `SourcePositionTable` pcs, and
+    /// `CH_OP_NOP` debugger markers (`LLP 0001#source-positions-and-debugger-markers`).
+    @inline(never)
+    private static func peepholeOptimize(fb: FuncBuilder, numParams: Int) {
+        let codeLen = fb.code.count
+        guard codeLen > 1 else { return }
+
+        var pinned = [Bool](repeating: false, count: codeLen)
+        var hasTry = false
+        var pc = 0
+        while pc < codeLen {
+            let w = fb.code[pc]
+            let op = w & 0xff
+            switch op {
+            case UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_JMP_FALSE.rawValue),
+                 UInt32(CH_OP_JMP_TRUE.rawValue):
+                let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
+                let target = pc + 1 + sbx
+                if target >= 0 && target < codeLen { pinned[target] = true }
+            case UInt32(CH_OP_ENTER_TRY.rawValue):
+                hasTry = true
+                let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
+                let target = pc + 1 + sbx
+                if target >= 0 && target < codeLen { pinned[target] = true }
+            case UInt32(CH_OP_NOP.rawValue):
+                if ((w >> 8) & 0xff) != 0 { pinned[pc] = true }
+            case UInt32(CH_OP_SWITCH_INT.rawValue):
+                let range = Int(w >> 16)
+                let total = 3 + range
+                if pc + total <= codeLen {
+                    let basePc = pc + total
+                    let defT = basePc + Int(Int32(bitPattern: fb.code[pc + 2]))
+                    if defT >= 0 && defT < codeLen { pinned[defT] = true }
+                    for si in 0..<range {
+                        let t = basePc + Int(Int32(bitPattern: fb.code[pc + 3 + si]))
+                        if t >= 0 && t < codeLen { pinned[t] = true }
+                    }
+                }
+            case UInt32(CH_OP_SWITCH_STR.rawValue):
+                let log2Sz = Int(w >> 16)
+                if log2Sz <= 12 {
+                    let sz = 1 << log2Sz
+                    let total = 2 + 2 * sz
+                    if pc + total <= codeLen {
+                        let basePc = pc + total
+                        let defT = basePc + Int(Int32(bitPattern: fb.code[pc + 1]))
+                        if defT >= 0 && defT < codeLen { pinned[defT] = true }
+                        for si in 0..<sz {
+                            if fb.code[pc + 2 + 2 * si] != 0xFFFF_FFFF {
+                                let t = basePc + Int(Int32(bitPattern: fb.code[pc + 3 + 2 * si]))
+                                if t >= 0 && t < codeLen { pinned[t] = true }
+                            }
+                        }
+                    }
+                }
+            default:
+                break
+            }
+            pc += peepholeInsnWords(w)
+        }
+        for pos in fb.positions {
+            let p = Int(pos.pc)
+            if p >= 0 && p < codeLen { pinned[p] = true }
+        }
+
+        func isDeadInBlock(from startPc: Int, reg: UInt32) -> Bool {
+            var p = startPc
+            var steps = 0
+            while p < codeLen && steps < 32 {
+                let w = fb.code[p]
+                let op = w & 0xff
+                if peepholeInsnReadsReg(w, reg) { return false }
+                let a = (w >> 8) & 0xff
+                if a == reg && (peepholeIsPureKill(op) || (!hasTry && peepholeIsDestinationLastProducer(op))) {
+                    return true
+                }
+                if op == UInt32(CH_OP_RET.rawValue) { return true }
+                if op == UInt32(CH_OP_JMP.rawValue) {
+                    let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
+                    let target = p + 1 + sbx
+                    if target <= p || target >= codeLen { return false }
+                    p = target
+                    steps += 1
+                    continue
+                }
+                if op == UInt32(CH_OP_JMP_FALSE.rawValue) || op == UInt32(CH_OP_JMP_TRUE.rawValue) ||
+                   op == UInt32(CH_OP_ENTER_TRY.rawValue) || op == UInt32(CH_OP_THROW.rawValue) ||
+                   op == UInt32(CH_OP_SWITCH_INT.rawValue) || op == UInt32(CH_OP_SWITCH_STR.rawValue) {
+                    return false
+                }
+                if hasTry && !peepholeIsPureKill(op) && op != UInt32(CH_OP_NOP.rawValue) {
+                    return false
+                }
+                p += peepholeInsnWords(w)
+                steps += 1
+            }
+            return false
+        }
+
+        var deleted = [Bool](repeating: false, count: codeLen)
+        var anyDeleted = false
+        pc = 0
+        while pc < codeLen {
+            let w = fb.code[pc]
+            let op = w & 0xff
+            let words = peepholeInsnWords(w)
+            let nextPc = pc + words
+
+            // 1. Delete unpinned self-move `MOVE r, r`.
+            if op == UInt32(CH_OP_MOVE.rawValue) && !pinned[pc] && pc + 1 < codeLen {
+                let a = (w >> 8) & 0xff
+                let b = (w >> 16) & 0xff
+                if a == b {
+                    deleted[pc] = true
+                    anyDeleted = true
+                    pc = nextPc
+                    continue
+                }
+            }
+
+            // 2. Coalesce `OP tmp, ...; MOVE dst, tmp` -> `OP dst, ...` when `tmp` is dead.
+            if nextPc < codeLen && !pinned[nextPc] && peepholeIsDestinationLastProducer(op) {
+                let w2 = fb.code[nextPc]
+                if (w2 & 0xff) == UInt32(CH_OP_MOVE.rawValue) {
+                    let tmp = (w >> 8) & 0xff
+                    let dst = (w2 >> 8) & 0xff
+                    let src = (w2 >> 16) & 0xff
+                    if src == tmp && dst != tmp && isDeadInBlock(from: nextPc + 1, reg: tmp) {
+                        if op == UInt32(CH_OP_MOVE.rawValue) && ((w >> 16) & 0xff) == dst && !pinned[pc] && nextPc + 1 < codeLen {
+                            // `MOVE tmp, dst; MOVE dst, tmp` -> both dead.
+                            deleted[pc] = true
+                            deleted[nextPc] = true
+                            anyDeleted = true
+                            pc = nextPc + 1
+                            continue
+                        }
+                        fb.code[pc] = (w & ~UInt32(0xff00)) | (dst << 8)
+                        deleted[nextPc] = true
+                        anyDeleted = true
+                        pc = nextPc + 1
+                        continue
+                    }
+                }
+            }
+            pc = nextPc
+        }
+
+        if anyDeleted {
+            var oldToNew = [Int](repeating: 0, count: codeLen + 1)
+            var newCode: [UInt32] = []
+            newCode.reserveCapacity(codeLen)
+            var i = 0
+            while i < codeLen {
+                oldToNew[i] = newCode.count
+                let w = fb.code[i]
+                let words = peepholeInsnWords(w)
+                if !deleted[i] {
+                    for k in 0..<words {
+                        newCode.append(fb.code[i + k])
+                    }
+                }
+                for k in 1..<words where i + k < codeLen {
+                    oldToNew[i + k] = newCode.count
+                }
+                i += words
+            }
+            oldToNew[codeLen] = newCode.count
+
+            // Patch relative jump, switch-table, and try-handler offsets against the compacted PCs.
+            var oldPc = 0
+            while oldPc < codeLen {
+                let w = fb.code[oldPc]
+                let op = w & 0xff
+                let words = peepholeInsnWords(w)
+                if !deleted[oldPc] {
+                    let newPc = oldToNew[oldPc]
+                    if op == UInt32(CH_OP_JMP.rawValue) || op == UInt32(CH_OP_JMP_FALSE.rawValue) ||
+                       op == UInt32(CH_OP_JMP_TRUE.rawValue) || op == UInt32(CH_OP_ENTER_TRY.rawValue) {
+                        let sbx = Int(Int16(bitPattern: UInt16(w >> 16)))
+                        let oldTarget = oldPc + 1 + sbx
+                        let newTarget = oldToNew[oldTarget]
+                        let newRel = newTarget - (newPc + 1)
+                        let a = (w >> 8) & 0xff
+                        let encSbx = UInt32(UInt16(bitPattern: Int16(truncatingIfNeeded: newRel)))
+                        newCode[newPc] = op | (a << 8) | (encSbx << 16)
+                    } else if op == UInt32(CH_OP_SWITCH_INT.rawValue) {
+                        let range = Int(w >> 16)
+                        let oldBase = oldPc + words
+                        let newBase = newPc + words
+                        let oldDef = oldBase + Int(Int32(bitPattern: fb.code[oldPc + 2]))
+                        newCode[newPc + 2] = UInt32(bitPattern: Int32(oldToNew[oldDef] - newBase))
+                        for si in 0..<range {
+                            let oldT = oldBase + Int(Int32(bitPattern: fb.code[oldPc + 3 + si]))
+                            newCode[newPc + 3 + si] = UInt32(bitPattern: Int32(oldToNew[oldT] - newBase))
+                        }
+                    } else if op == UInt32(CH_OP_SWITCH_STR.rawValue) {
+                        let sz = 1 << Int(w >> 16)
+                        let oldBase = oldPc + words
+                        let newBase = newPc + words
+                        let oldDef = oldBase + Int(Int32(bitPattern: fb.code[oldPc + 1]))
+                        newCode[newPc + 1] = UInt32(bitPattern: Int32(oldToNew[oldDef] - newBase))
+                        for si in 0..<sz {
+                            if fb.code[oldPc + 2 + 2 * si] != 0xFFFF_FFFF {
+                                let oldT = oldBase + Int(Int32(bitPattern: fb.code[oldPc + 3 + 2 * si]))
+                                newCode[newPc + 3 + 2 * si] = UInt32(bitPattern: Int32(oldToNew[oldT] - newBase))
+                            }
+                        }
+                    }
+                }
+                oldPc += words
+            }
+
+            // Remap SourcePositionTable entries in ascending order (deduplicating collapsed pcs).
+            if !fb.positions.isEmpty {
+                var remapped: [SourcePositionTable.Entry] = []
+                remapped.reserveCapacity(fb.positions.count)
+                for entry in fb.positions {
+                    let oldIdx = min(Int(entry.pc), codeLen)
+                    let mappedPc = UInt32(clamping: oldToNew[oldIdx])
+                    if let last = remapped.last {
+                        if last.line == entry.line && last.column == entry.column { continue }
+                        if last.pc == mappedPc {
+                            remapped[remapped.count - 1] = .init(pc: mappedPc, line: entry.line, column: entry.column)
+                            continue
+                        }
+                    }
+                    remapped.append(.init(pc: mappedPc, line: entry.line, column: entry.column))
+                }
+                fb.positions = remapped
+            }
+            fb.code = newCode
+        }
+
+        // Tighten `fb.maxRegs` to the highest register operand actually referenced in `fb.code`.
+        var maxUsed = max(numParams, 0)
+        var scanPc = 0
+        let finalLen = fb.code.count
+        while scanPc < finalLen {
+            let w = fb.code[scanPc]
+            let op = w & 0xff
+            let a = Int((w >> 8) & 0xff)
+            let b = Int((w >> 16) & 0xff)
+            let c = Int((w >> 24) & 0xff)
+            switch op {
+            case UInt32(CH_OP_NOP.rawValue), UInt32(CH_OP_JMP.rawValue), UInt32(CH_OP_LEAVE_TRY.rawValue):
+                break
+            case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
+                 UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
+                 UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
+                 UInt32(CH_OP_ENTER_TRY.rawValue), UInt32(CH_OP_NEW_OBJECT.rawValue),
+                 UInt32(CH_OP_NEW_ARRAY.rawValue), UInt32(CH_OP_NEW_CLOSURE.rawValue),
+                 UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue),
+                 UInt32(CH_OP_SET_GLOBAL.rawValue), UInt32(CH_OP_RET.rawValue),
+                 UInt32(CH_OP_THROW.rawValue), UInt32(CH_OP_INC_REG.rawValue),
+                 UInt32(CH_OP_DEC_REG.rawValue), UInt32(CH_OP_LOAD_THIS.rawValue),
+                 UInt32(CH_OP_LOAD_ARGUMENTS.rawValue),
+                 UInt32(CH_OP_SWITCH_INT.rawValue), UInt32(CH_OP_SWITCH_STR.rawValue):
+                if a + 1 > maxUsed { maxUsed = a + 1 }
+            case UInt32(CH_OP_MOVE.rawValue), UInt32(CH_OP_NEG.rawValue),
+                 UInt32(CH_OP_NOT.rawValue), UInt32(CH_OP_BIT_NOT.rawValue),
+                 UInt32(CH_OP_GET_PROP.rawValue), UInt32(CH_OP_SET_PROP.rawValue),
+                 UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_ARRAY_PUSH.rawValue),
+                 UInt32(CH_OP_NEW_CELL.rawValue), UInt32(CH_OP_LOAD_CELL.rawValue),
+                 UInt32(CH_OP_STORE_CELL.rawValue), UInt32(CH_OP_TYPEOF.rawValue),
+                 UInt32(CH_OP_SET_PROTO.rawValue):
+                let hi = max(a, b) + 1
+                if hi > maxUsed { maxUsed = hi }
+            case UInt32(CH_OP_SET_CL_UPVAL.rawValue):
+                let hi = max(a, c) + 1
+                if hi > maxUsed { maxUsed = hi }
+            case UInt32(CH_OP_CALL.rawValue), UInt32(CH_OP_CALL_METHOD.rawValue),
+                 UInt32(CH_OP_CONSTRUCT.rawValue):
+                let hi = max(a, b + c) + 1
+                if hi > maxUsed { maxUsed = hi }
+            case UInt32(CH_OP_CALL_THIS.rawValue):
+                let hi = max(a, b + 1 + c) + 1
+                if hi > maxUsed { maxUsed = hi }
+            default:
+                let hi = max(a, max(b, c)) + 1
+                if hi > maxUsed { maxUsed = hi }
+            }
+            scanPc += peepholeInsnWords(w)
+        }
+        if maxUsed < Int(fb.maxRegs) {
+            fb.maxRegs = UInt8(min(maxUsed, Int(UInt8.max)))
+        }
+    }
+
     private func emitExprRead(_ expr: Expr, fb: FuncBuilder, allowDirectLocal: Bool) throws -> UInt8 {
         if case .this = expr, let tr = fb.cachedThisReg, fb.synthThisExpr == nil, !fb.isEvalDerivedCtorInScope() {
             return tr
@@ -4011,13 +4487,12 @@ public final class JSCompiler {
             fb.nextReg = savedReg
 
         case .ternary(let cond, let t, let f):
-            let condReg = try fb.allocReg()
-            try emitExpr(cond, into: condReg, fb: fb)
-            let jFalse = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: condReg, sbx: 0))
+            let falseJumps = try emitBranchIf(cond, jumpIfTrue: false, fb: fb)
             fb.nextReg = savedReg
             try emitExpr(t, into: dst, fb: fb)
             let jEnd = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
-            fb.patchJump(at: jFalse, target: fb.code.count)
+            let elseStart = fb.code.count
+            for j in falseJumps { fb.patchJump(at: j, target: elseStart) }
             try emitExpr(f, into: dst, fb: fb)
             fb.patchJump(at: jEnd, target: fb.code.count)
 
@@ -4257,6 +4732,24 @@ public final class JSCompiler {
         }
     }
 
+    private static func extractSwitchInt32(_ expr: Expr) -> Int32? {
+        let d: Double
+        switch expr {
+        case .number(let n):
+            d = n
+        case .unary(.neg, .number(let n)):
+            d = -n
+        case .unary(.pos, .number(let n)):
+            d = n
+        default:
+            return nil
+        }
+        guard d.isFinite && d == d.rounded(.towardZero) && d >= Double(Int32.min) && d <= Double(Int32.max) else {
+            return nil
+        }
+        return Int32(d)
+    }
+
     @inline(never)
     private func emitSwitchStmt(discriminant: Expr, cases: [SwitchCase], fb: FuncBuilder, completionReg: UInt8?, savedReg: UInt8) throws {
         let lbl = fb.pendingLabel; fb.pendingLabel = nil
@@ -4272,8 +4765,129 @@ public final class JSCompiler {
         try hoistBlockFuncDecls(in: allCaseStmts, fb: fb)
         let postLexReg = fb.nextReg
         fb.loopStack.append(.init(isSwitch: true, isBlock: false, label: lbl))
-        var caseBodyJumps: [(caseIdx: Int, jmpPc: Int)] = []
+
+        // Classify whether all non-default case expressions are pure Int32 or String literals.
         var defaultIdx: Int? = nil
+        var allInts = true
+        var allStrings = true
+        var intCases: [Int32: Int] = [:]
+        var minIntVal: Int32 = Int32.max
+        var maxIntVal: Int32 = Int32.min
+        var strSeen: Set<String> = []
+        var strCases: [(String, Int)] = []
+        for (idx, c) in cases.enumerated() {
+            if let test = c.test {
+                if allInts, let iv = Self.extractSwitchInt32(test) {
+                    if intCases[iv] == nil {
+                        intCases[iv] = idx
+                        if iv < minIntVal { minIntVal = iv }
+                        if iv > maxIntVal { maxIntVal = iv }
+                    }
+                } else {
+                    allInts = false
+                }
+                if allStrings, case .string(let sv) = test {
+                    if strSeen.insert(sv).inserted {
+                        strCases.append((sv, idx))
+                    }
+                } else {
+                    allStrings = false
+                }
+            } else {
+                defaultIdx = idx
+            }
+        }
+
+        let intSpan: Int64 = (allInts && intCases.count >= 4) ? (Int64(maxIntVal) - Int64(minIntVal) + 1) : 0
+        let useIntTable = allInts && intCases.count >= 4 && intSpan >= 4 && intSpan <= 1024 && intSpan <= Int64(intCases.count) * 4
+        let useStrTable = !useIntTable && allStrings && strCases.count >= 4 && strCases.count <= 2048
+
+        if useIntTable {
+            let range = Int(intSpan)
+            let switchPc = fb.emit(Insn.abx(CH_OP_SWITCH_INT, a: discReg, bx: UInt16(range)))
+            fb.emit(UInt32(bitPattern: minIntVal))
+            fb.emit(0) // defaultRel placeholder
+            for _ in 0..<range { fb.emit(0) }
+            fb.nextReg = postLexReg
+
+            var caseTargets: [Int] = Array(repeating: 0, count: cases.count)
+            for (idx, c) in cases.enumerated() {
+                caseTargets[idx] = fb.code.count
+                for stmt in c.body {
+                    if case .funcDecl = stmt { continue }
+                    try emitStmt(stmt, fb: fb, completionReg: completionReg)
+                }
+            }
+            let exitTarget = fb.code.count
+            let basePc = switchPc + 3 + range
+            let defTarget = defaultIdx.map { caseTargets[$0] } ?? exitTarget
+            fb.code[switchPc + 2] = UInt32(bitPattern: Int32(defTarget - basePc))
+            for i in 0..<range {
+                let v = Int32(Int64(minIntVal) + Int64(i))
+                let tgt = intCases[v].map { caseTargets[$0] } ?? defTarget
+                fb.code[switchPc + 3 + i] = UInt32(bitPattern: Int32(tgt - basePc))
+            }
+            let patch = fb.loopStack.removeLast()
+            for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
+            fb.locals.removeLast(fb.locals.count - switchLocalCount)
+            fb.scopeDepth -= 1
+            fb.nextReg = savedReg
+            return
+        }
+
+        if useStrTable {
+            var log2Sz = 3
+            while (1 << log2Sz) < strCases.count * 2 && log2Sz < 12 { log2Sz += 1 }
+            let tableSize = 1 << log2Sz
+            let mask = tableSize - 1
+            var slotStrIdx = [UInt32](repeating: 0xFFFF_FFFF, count: tableSize)
+            var slotCaseIdx = [Int](repeating: -1, count: tableSize)
+            for (s, cIdx) in strCases {
+                let sIdx = internString(s)
+                var h: UInt32 = 2166136261
+                for byte in s.utf8 {
+                    h ^= UInt32(byte)
+                    h &*= 16777619
+                }
+                var slot = Int(h) & mask
+                while slotStrIdx[slot] != 0xFFFF_FFFF { slot = (slot + 1) & mask }
+                slotStrIdx[slot] = UInt32(sIdx)
+                slotCaseIdx[slot] = cIdx
+            }
+            let switchPc = fb.emit(Insn.abx(CH_OP_SWITCH_STR, a: discReg, bx: UInt16(log2Sz)))
+            fb.emit(0) // defaultRel placeholder
+            for i in 0..<tableSize {
+                fb.emit(slotStrIdx[i])
+                fb.emit(0) // caseRel placeholder
+            }
+            fb.nextReg = postLexReg
+
+            var caseTargets: [Int] = Array(repeating: 0, count: cases.count)
+            for (idx, c) in cases.enumerated() {
+                caseTargets[idx] = fb.code.count
+                for stmt in c.body {
+                    if case .funcDecl = stmt { continue }
+                    try emitStmt(stmt, fb: fb, completionReg: completionReg)
+                }
+            }
+            let exitTarget = fb.code.count
+            let basePc = switchPc + 2 + 2 * tableSize
+            let defTarget = defaultIdx.map { caseTargets[$0] } ?? exitTarget
+            fb.code[switchPc + 1] = UInt32(bitPattern: Int32(defTarget - basePc))
+            for i in 0..<tableSize {
+                if slotCaseIdx[i] >= 0 {
+                    fb.code[switchPc + 3 + 2 * i] = UInt32(bitPattern: Int32(caseTargets[slotCaseIdx[i]] - basePc))
+                }
+            }
+            let patch = fb.loopStack.removeLast()
+            for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
+            fb.locals.removeLast(fb.locals.count - switchLocalCount)
+            fb.scopeDepth -= 1
+            fb.nextReg = savedReg
+            return
+        }
+
+        var caseBodyJumps: [(caseIdx: Int, jmpPc: Int)] = []
         let testReg = try fb.allocReg()
         let cmpReg = try fb.allocReg()
         for (idx, c) in cases.enumerated() {
@@ -4282,8 +4896,6 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_STRICT_EQ, a: cmpReg, b: discReg, c: testReg))
                 let j = fb.emit(Insn.asbx(CH_OP_JMP_TRUE, a: cmpReg, sbx: 0))
                 caseBodyJumps.append((idx, j))
-            } else {
-                defaultIdx = idx
             }
         }
         let jmpDefaultOrEnd = fb.emit(Insn.asbx(CH_OP_JMP, a: 0, sbx: 0))
@@ -4756,6 +5368,8 @@ public final class JSCompiler {
                         try emitExpr(.call(.identifier("__ch_typeof_global"), [.string(name)]), into: dst, fb: fb)
                     }
                     fb.patchJump(at: jDone, target: fb.code.count)
+                } else if let local = fb.lookupLocal(name), !local.isBoxed, !local.isUninitialized {
+                    fb.emit(Insn.abc(CH_OP_TYPEOF, a: dst, b: local.reg))
                 } else if fb.lookupLocal(name) != nil || fb.resolveUpvalue(name) != nil {
                     let valReg = try fb.allocReg()
                     try emitStaticOrGlobalIdentifierLoad(name, into: valReg, fb: fb, savedReg: fb.nextReg)
