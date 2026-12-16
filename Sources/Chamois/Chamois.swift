@@ -1,8 +1,10 @@
 @_exported import ChamoisCore
 @_exported import ChamoisVM
+@_spi(ChamoisInternal) import ChamoisVM
 @_exported import ChamoisSeam
 @_exported import ChamoisCompile
 @_exported import ChamoisAOT
+import Foundation
 
 public extension JSVM {
     /// Convenience helper: compile JS, TypeScript, JSX, or TSX source to bytecode, load it, and run it in the interpreter.
@@ -105,6 +107,115 @@ public extension JSVM {
         }
         return (res, lib)
     }
+
+    /// Shared default `JSModuleLoader` attached to this VM.
+    /// Reused across `evaluateModule(...)` calls when no custom `loader` or `options` is passed.
+    var defaultModuleLoader: JSModuleLoader {
+        if let existing = moduleLoaderStorage as? JSModuleLoader {
+            return existing
+        }
+        let created = JSModuleLoader()
+        moduleLoaderStorage = created
+        if dynamicImportHandler == nil {
+            created.attachDynamicImport(to: self, retainLoader: true)
+        }
+        return created
+    }
+
+    private func resolveActiveModuleLoader(
+        explicit: JSModuleLoader?,
+        options: JSModuleLoaderOptions?
+    ) -> JSModuleLoader {
+        if let explicit {
+            if dynamicImportHandler == nil {
+                explicit.attachDynamicImport(to: self, retainLoader: true)
+            }
+            return explicit
+        }
+        if let options {
+            let custom = JSModuleLoader(options: options)
+            retainedModuleLoaders.append(custom)
+            if dynamicImportHandler == nil {
+                custom.attachDynamicImport(to: self, retainLoader: true)
+            }
+            return custom
+        }
+        return defaultModuleLoader
+    }
+
+    /// Load, link, and evaluate an ES, CommonJS, or JSON module from a file URL (with full `node_modules`,
+    /// TypeScript, JSX/TSX, and CommonJS interop). Returns the module namespace `JSValue` (or a `Promise`
+    /// if the module graph uses top-level `await`).
+    @discardableResult
+    func evaluateModule(
+        at url: URL,
+        loader: JSModuleLoader? = nil,
+        options: JSModuleLoaderOptions? = nil,
+        formatOverride: ModuleFormat? = nil,
+        drainMicrotasks shouldDrain: Bool = true
+    ) throws -> JSValue {
+        try evaluateModule(
+            atPath: url.path,
+            loader: loader,
+            options: options,
+            formatOverride: formatOverride,
+            drainMicrotasks: shouldDrain
+        )
+    }
+
+    /// Load, link, and evaluate an ES, CommonJS, or JSON module at `path` (with full `node_modules`,
+    /// TypeScript, JSX/TSX, and CommonJS interop).
+    @discardableResult
+    func evaluateModule(
+        atPath path: String,
+        loader: JSModuleLoader? = nil,
+        options: JSModuleLoaderOptions? = nil,
+        formatOverride: ModuleFormat? = nil,
+        drainMicrotasks shouldDrain: Bool = true
+    ) throws -> JSValue {
+        let activeLoader = resolveActiveModuleLoader(explicit: loader, options: options)
+        return try withBoundary {
+            let ns = try activeLoader.loadAndEvaluate(on: self, at: path, formatOverride: formatOverride)
+            if shouldDrain {
+                let pin = pinRoot(ns)
+                defer { unpinRoot(pin) }
+                try drainMicrotasks()
+                return getRoot(pin)
+            }
+            return ns
+        }
+    }
+
+    /// Evaluate an in-memory ES, CommonJS, or JSON module source string at `virtualPath`.
+    /// Imports resolve against registered virtual modules, files relative to `virtualPath`, and `node_modules`.
+    @discardableResult
+    func evaluateModule(
+        _ source: String,
+        virtualPath: String = "<module>.ts",
+        language: SourceLanguage? = nil,
+        loader: JSModuleLoader? = nil,
+        options: JSModuleLoaderOptions? = nil,
+        format: ModuleFormat? = nil,
+        drainMicrotasks shouldDrain: Bool = true
+    ) throws -> JSValue {
+        let activeLoader = resolveActiveModuleLoader(explicit: loader, options: options)
+        return try withBoundary {
+            let ns = try activeLoader.evaluate(
+                source: source,
+                virtualPath: virtualPath,
+                on: self,
+                language: language,
+                format: format
+            )
+            if shouldDrain {
+                let pin = pinRoot(ns)
+                defer { unpinRoot(pin) }
+                try drainMicrotasks()
+                return getRoot(pin)
+            }
+            return ns
+        }
+    }
 }
 
 public extension LockedJSVM {
@@ -137,6 +248,31 @@ public extension LockedJSVM {
         try await awaitVoidPromise(eventLoop: eventLoop) { vm in
             let loaded = try vm.loadModule(bytecode, sourceURL: moduleName)
             return try vm.run(loaded)
+        }
+    }
+
+    /// Load, link, and evaluate a module graph (including top-level `await`) on a locked VM,
+    /// awaiting settlement asynchronously without blocking Swift's cooperative thread pool.
+    func evaluateModuleAsync(
+        at url: URL,
+        languageOverride: SourceLanguage? = nil,
+        jsx: JSXOptions = .classic,
+        resolverOptions: ModuleResolver.Options = ModuleResolver.Options(),
+        aot: Bool = false,
+        formatOverride: ModuleFormat? = nil,
+        eventLoop: JSEventLoop? = nil
+    ) async throws {
+        let path = url.path
+        try await awaitVoidPromise(eventLoop: eventLoop) { vm in
+            let loader = JSModuleLoader(options: JSModuleLoaderOptions(
+                languageOverride: languageOverride,
+                jsx: jsx,
+                resolverOptions: resolverOptions,
+                aot: aot
+            ))
+            vm.retainedModuleLoaders.append(loader)
+            loader.attachDynamicImport(to: vm, retainLoader: true)
+            return try loader.loadAndEvaluate(on: vm, at: path, formatOverride: formatOverride)
         }
     }
 }

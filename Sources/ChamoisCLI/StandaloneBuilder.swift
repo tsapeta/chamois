@@ -1025,7 +1025,7 @@ enum StandaloneBuilder {
                     ))
                 } else if mod.format == .commonJS {
                     let lang = parseLanguage(path: mod.absPath, override: options.languageOverride)
-                    let cjsBC = try CLIModuleLoader.compileCommonJSWrapper(
+                    let cjsBC = try JSModuleLoader.compileCommonJSWrapper(
                         source: mod.source,
                         moduleName: vPath,
                         language: lang,

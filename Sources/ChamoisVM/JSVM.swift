@@ -755,6 +755,8 @@ public final class JSVM: GCRootVisitor {
     /// Optional host callback for dynamic `import(specifier, options)`.
     /// Signature: `(vm, referrer, specifier, options, phase) throws -> JSValue` (returns Module Namespace Object or Promise).
     public var dynamicImportHandler: ((JSVM, String, String, JSValue, String) throws -> JSValue)? = nil
+    @_spi(ChamoisInternal) public var moduleLoaderStorage: AnyObject? = nil
+    @_spi(ChamoisInternal) public var retainedModuleLoaders: [AnyObject] = []
     public var evalSourceHandler: ((JSVM, String) throws -> JSValue)? = nil
     public var onRealmCreated: ((JSVM) throws -> Void)? = nil
     public var canBlock: Bool = true

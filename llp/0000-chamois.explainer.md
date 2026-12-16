@@ -29,7 +29,7 @@ CChamoisABI (C11 ABI, interpreter, opt-in ARM64 JIT, GC, JSON, RegExp, locks, OS
       -> ChamoisSeam (JSRecord, JSClass, JSModule, ~Copyable zero-copy views)
       -> ChamoisAOT (AOTEmitter, LoopOpt/AllocLoopOpt/ArrayLoopOpt/FastLeaf, ClangAOTDriver)
     -> ChamoisCompile (JS/TS/JSX/TSX Lexer, Parser, AST, Bytecode Compiler, ModuleResolver)
-  -> Chamois (umbrella re-export)
+  -> Chamois (umbrella re-export, JSModuleLoader, JSVM.evaluateModule / LockedJSVM.evaluateModuleAsync)
     -> ChamoisCLI (`chamois`), ChamoisCompilerCLI (`chamoisc`), ChamoisBench, ChamoisTest262
 ```
 
@@ -61,7 +61,8 @@ Plain `.js` and `.ts` files pre-tokenize eagerly via `Lexer.tokenize()` with zer
 
 `ModuleResolver` resolves relative paths, `file://` URLs, TS/JSX extension rewrites (`.js` -> `.ts`/`.tsx`, `.jsx` -> `.tsx`, `.mjs` -> `.mts`, `.cjs` -> `.cts`), `#` subpath `"imports"`, package self-references, and ancestor `node_modules` (plus `NODE_PATH`):
 - `package.json` `"exports"` and `"imports"` MUST be parsed with the order-preserving `OrderedJSON` parser (never Foundation `JSONSerialization`) because Node.js conditional resolution depends on JSON key declaration order; unordered dictionaries can let `"default"` beat `"import"` or `"require"`.
-- Resolved paths are canonicalized via `resolvingSymlinksInPath()` so symlinked packages (`pnpm`, npm workspaces) resolve their own transitive dependencies beside their real location and share a single module instance in `CLIModuleLoader`.
+- Resolved paths are canonicalized via `resolvingSymlinksInPath()` so symlinked packages (`pnpm`, npm workspaces) resolve their own transitive dependencies beside their real location and share a single module instance in `JSModuleLoader`.
+- `JSModuleLoader` (and convenience `JSVM.evaluateModule` / `LockedJSVM.evaluateModuleAsync`) is part of the public `Chamois` library API (with `CLIModuleLoader` in `ChamoisCLI` as a thin wrapper for CLI flags and embedded standalone bundles), supporting ESM, CommonJS, JSON, virtual in-memory modules, dynamic `import()`, top-level `await`, and optional C11 AOT per module.
 - `ModuleResolver.containsESModuleSyntax` performs a fast lexical top-level scan (skipping strings, templates, comments, and regexes) so minified single-line ESM bundles (such as Preact's `.module.js` without `"type": "module"`) are recognized as ESM rather than CommonJS.
 - CommonJS modules execute inside `(function(exports, require, module, __filename, __dirname) { ... })` with circular `require()` support (`module` rooted before body execution) and expose `default` plus live named getters for own enumerable `module.exports` keys to ESM importers.
 

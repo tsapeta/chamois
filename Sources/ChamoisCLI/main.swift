@@ -275,69 +275,18 @@ func looksLikeCommonJSEntry(path: String) -> Bool {
     return lower.hasSuffix(".cjs") || lower.hasSuffix(".cts")
 }
 
-// @ref LLP 0000#nodejs-module-resolution-and-commonjs-interop -- ESM/CJS/JSON module loader with canonical paths and live module.exports interop
+// Thin CLI adapter around the public `JSModuleLoader`, wiring CLI flags and embedded standalone bundles.
 final class CLIModuleLoader {
-    final class ModuleState {
-        let path: String
-        let cacheKey: String
-        let format: ModuleFormat
-        var source: String
-        var language: SourceLanguage
-        var compiled: CompiledESModule?
-        var cjsBytecode: BytecodeModule?
-        var cjsModuleRoot: HostRoot?
-        var cjsExportNames: [String] = []
-        var nsRoot: HostRoot?
-        var liveGetters: [String: HostRoot] = [:]
-        var linked = false
-        var evaluating = false
-        var evaluated = false
-        var evalPromiseRoot: HostRoot?
-
-        init(path: String, cacheKey: String, format: ModuleFormat, source: String, language: SourceLanguage) {
-            self.path = path
-            self.cacheKey = cacheKey
-            self.format = format
-            self.source = source
-            self.language = language
+    let inner: JSModuleLoader
+    var options: CLIOptions {
+        didSet {
+            inner.options.aot = options.aot
+            inner.options.languageOverride = options.languageOverride
+            inner.options.jsx = options.jsxOptions
         }
     }
 
-    private enum ResolvedExport: Equatable {
-        case notFound
-        case ambiguous
-        case local(cacheKey: String, exportName: String)
-        case namespace(cacheKey: String)
-    }
-
-    var options: CLIOptions
-    var embeddedBundle: LoadedEmbeddedBundle?
-    let resolver = ModuleResolver()
-    private var states: [String: ModuleState] = [:]
-    var keptAOTLibraries: [CompiledAOTLibrary] = []
-
-    init(options: CLIOptions, embeddedBundle: LoadedEmbeddedBundle? = nil) {
-        self.options = options
-        self.embeddedBundle = embeddedBundle
-    }
-
-    static func compileCommonJSWrapper(
-        source: String,
-        moduleName: String,
-        language: SourceLanguage,
-        jsx: JSXOptions
-    ) throws -> BytecodeModule {
-        var body = source
-        if body.hasPrefix("#!") {
-            if let nl = body.firstIndex(of: "\n") {
-                body = String(body[body.index(after: nl)...])
-            } else {
-                body = ""
-            }
-        }
-        let wrapped = "(function(exports, require, module, __filename, __dirname) {\n\(body)\n});"
-        return try JSCompiler.compile(wrapped, moduleName: moduleName, language: language, jsx: jsx)
-    }
+    var keptAOTLibraries: [CompiledAOTLibrary] { inner.keptAOTLibraries }
 
     private static func formatFromBundleKind(_ kind: String) -> ModuleFormat {
         switch kind {
@@ -347,590 +296,113 @@ final class CLIModuleLoader {
         }
     }
 
-    func resolveModule(referrer: String, specifier: String, isRequire: Bool = false) throws -> ResolvedModule {
+    init(options: CLIOptions, embeddedBundle: LoadedEmbeddedBundle? = nil) {
+        self.options = options
+        var loaderOpts = JSModuleLoaderOptions(
+            languageOverride: options.languageOverride,
+            jsx: options.jsxOptions,
+            aot: options.aot,
+            isVirtualBundle: embeddedBundle != nil
+        )
         if let bundle = embeddedBundle {
-            if let refEntry = bundle.modulesByPath[referrer],
-               let mapped = refEntry.resolvedSpecifiers?[specifier],
-               let targetEntry = bundle.modulesByPath[mapped] {
-                return ResolvedModule(
-                    path: mapped,
-                    format: Self.formatFromBundleKind(targetEntry.kind),
-                    language: .javaScript
-                )
-            }
-            let baseDir = referrer.isEmpty ? "/" : URL(fileURLWithPath: referrer).deletingLastPathComponent().path
-            let path = URL(fileURLWithPath: specifier, relativeTo: URL(fileURLWithPath: baseDir, isDirectory: true))
-                .standardizedFileURL.path
-            if let entry = bundle.modulesByPath[path] {
-                return ResolvedModule(path: path, format: Self.formatFromBundleKind(entry.kind), language: .javaScript)
-            }
-            if path.hasSuffix(".js") {
-                for ext in [".ts", ".tsx"] {
-                    let cand = String(path.dropLast(3)) + ext
+            loaderOpts.customResolver = { referrer, specifier, _ in
+                if let refEntry = bundle.modulesByPath[referrer],
+                   let mapped = refEntry.resolvedSpecifiers?[specifier],
+                   let targetEntry = bundle.modulesByPath[mapped] {
+                    return ResolvedModule(
+                        path: mapped,
+                        format: Self.formatFromBundleKind(targetEntry.kind),
+                        language: .javaScript
+                    )
+                }
+                let baseDir = referrer.isEmpty ? "/" : URL(fileURLWithPath: referrer).deletingLastPathComponent().path
+                let path = URL(fileURLWithPath: specifier, relativeTo: URL(fileURLWithPath: baseDir, isDirectory: true))
+                    .standardizedFileURL.path
+                if let entry = bundle.modulesByPath[path] {
+                    return ResolvedModule(path: path, format: Self.formatFromBundleKind(entry.kind), language: .javaScript)
+                }
+                if path.hasSuffix(".js") {
+                    for ext in [".ts", ".tsx"] {
+                        let cand = String(path.dropLast(3)) + ext
+                        if let entry = bundle.modulesByPath[cand] {
+                            return ResolvedModule(path: cand, format: Self.formatFromBundleKind(entry.kind), language: .javaScript)
+                        }
+                    }
+                } else if path.hasSuffix(".jsx") {
+                    let cand = String(path.dropLast(4)) + ".tsx"
+                    if let entry = bundle.modulesByPath[cand] {
+                        return ResolvedModule(path: cand, format: Self.formatFromBundleKind(entry.kind), language: .javaScript)
+                    }
+                } else if path.hasSuffix(".mjs") {
+                    let cand = String(path.dropLast(4)) + ".mts"
                     if let entry = bundle.modulesByPath[cand] {
                         return ResolvedModule(path: cand, format: Self.formatFromBundleKind(entry.kind), language: .javaScript)
                     }
                 }
-            } else if path.hasSuffix(".jsx") {
-                let cand = String(path.dropLast(4)) + ".tsx"
-                if let entry = bundle.modulesByPath[cand] {
-                    return ResolvedModule(path: cand, format: Self.formatFromBundleKind(entry.kind), language: .javaScript)
+                for ext in [".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"] {
+                    let cand = path + ext
+                    if let entry = bundle.modulesByPath[cand] {
+                        return ResolvedModule(path: cand, format: Self.formatFromBundleKind(entry.kind), language: .javaScript)
+                    }
                 }
-            } else if path.hasSuffix(".mjs") {
-                let cand = String(path.dropLast(4)) + ".mts"
-                if let entry = bundle.modulesByPath[cand] {
-                    return ResolvedModule(path: cand, format: Self.formatFromBundleKind(entry.kind), language: .javaScript)
-                }
+                throw VMError.jsException("SyntaxError: Cannot find bundled module '\(specifier)' imported from '\(referrer)'")
             }
-            for ext in [".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"] {
-                let cand = path + ext
-                if let entry = bundle.modulesByPath[cand] {
-                    return ResolvedModule(path: cand, format: Self.formatFromBundleKind(entry.kind), language: .javaScript)
+            loaderOpts.precompiledModuleLoader = { path, formatOverride in
+                guard let entry = bundle.modulesByPath[path] else {
+                    throw VMError.jsException("SyntaxError: Cannot find bundled module '\(path)'")
                 }
+                let fmt = formatOverride ?? Self.formatFromBundleKind(entry.kind)
+                if fmt == .json {
+                    guard let data = bundle.copyData(offset: entry.payloadOffset, length: entry.payloadLength),
+                          let src = String(data: data, encoding: .utf8) else {
+                        throw VMError.jsException("SyntaxError: Corrupt bundled JSON module '\(path)'")
+                    }
+                    return .json(src)
+                }
+                guard let ptr = bundle.bytesPointer(offset: entry.payloadOffset, length: entry.payloadLength) else {
+                    throw VMError.jsException("SyntaxError: Corrupt bundled module '\(path)'")
+                }
+                let rawBuf = UnsafeRawBufferPointer(start: ptr, count: entry.payloadLength)
+                let bytecode = try BytecodeModule(serialized: rawBuf)
+                if fmt == .commonJS {
+                    return .commonJS(bytecode)
+                }
+                guard let meta = entry.esmMeta else {
+                    throw VMError.jsException("SyntaxError: Corrupt bundled ES module '\(path)'")
+                }
+                return .esm(CompiledESModule(
+                    bytecode: bytecode,
+                    imports: meta.imports,
+                    localExports: meta.localExports,
+                    reexports: meta.reexports,
+                    requestedModules: meta.requestedModules,
+                    hasTopLevelAwait: meta.hasTopLevelAwait
+                ))
             }
-            throw VMError.jsException("SyntaxError: Cannot find bundled module '\(specifier)' imported from '\(referrer)'")
+            loaderOpts.precompiledAOTLoader = { path in
+                guard let entry = bundle.modulesByPath[path], entry.aotDylibLength > 0 else { return nil }
+                return try bundle.loadAOTLibrary(for: entry)
+            }
         }
+        self.inner = JSModuleLoader(options: loaderOpts)
+        if embeddedBundle == nil {
+            self.inner.options.aotEmitOptionsProvider = { [weak self] bytecode, sourceURL in
+                let opts = self?.options ?? options
+                return try resolveAOTEmitOptions(for: bytecode, sourceURL: sourceURL, options: opts)
+            }
+        }
+    }
 
-        do {
-            return try resolver.resolve(specifier: specifier, from: referrer, isRequire: isRequire)
-        } catch {
-            throw VMError.jsException("Error: \(error)")
-        }
+    func resolveModule(referrer: String, specifier: String, isRequire: Bool = false) throws -> ResolvedModule {
+        try inner.resolve(specifier: specifier, from: referrer, isRequire: isRequire)
     }
 
     func resolvePath(referrer: String, specifier: String) -> String {
-        if let res = try? resolveModule(referrer: referrer, specifier: specifier, isRequire: false) {
-            return res.path
-        }
-        let baseDir: String
-        if referrer.isEmpty {
-            baseDir = embeddedBundle != nil ? "/" : FileManager.default.currentDirectoryPath
-        } else {
-            baseDir = URL(fileURLWithPath: referrer).deletingLastPathComponent().path
-        }
-        return URL(fileURLWithPath: specifier, relativeTo: URL(fileURLWithPath: baseDir, isDirectory: true))
-            .standardizedFileURL.path
-    }
-
-    private func loadState(
-        vm: JSVM,
-        path: String,
-        formatOverride: ModuleFormat? = nil
-    ) throws -> ModuleState {
-        if let bundle = embeddedBundle {
-            guard let entry = bundle.modulesByPath[path] else {
-                throw VMError.jsException("SyntaxError: Cannot find bundled module '\(path)'")
-            }
-            let fmt = formatOverride ?? Self.formatFromBundleKind(entry.kind)
-            let key = "\(fmt.rawValue):\(path)"
-            if let existing = states[key] { return existing }
-
-            if fmt == .json {
-                guard let data = bundle.copyData(offset: entry.payloadOffset, length: entry.payloadLength),
-                      let src = String(data: data, encoding: .utf8) else {
-                    throw VMError.jsException("SyntaxError: Corrupt bundled JSON module '\(path)'")
-                }
-                let st = ModuleState(path: path, cacheKey: key, format: .json, source: src, language: .javaScript)
-                states[key] = st
-                try initializeJSONState(vm: vm, st: st, source: src)
-                return st
-            }
-
-            guard let ptr = bundle.bytesPointer(offset: entry.payloadOffset, length: entry.payloadLength) else {
-                throw VMError.jsException("SyntaxError: Corrupt bundled module '\(path)'")
-            }
-            let rawBuf = UnsafeRawBufferPointer(start: ptr, count: entry.payloadLength)
-            let bytecode = try BytecodeModule(serialized: rawBuf)
-
-            if fmt == .commonJS {
-                let st = ModuleState(path: path, cacheKey: key, format: .commonJS, source: "", language: .javaScript)
-                st.cjsBytecode = bytecode
-                states[key] = st
-                _ = try evaluateCommonJS(vm: vm, st)
-                return st
-            }
-
-            guard let meta = entry.esmMeta else {
-                throw VMError.jsException("SyntaxError: Corrupt bundled ES module '\(path)'")
-            }
-            let st = ModuleState(path: path, cacheKey: key, format: .esm, source: "", language: .javaScript)
-            st.compiled = CompiledESModule(
-                bytecode: bytecode,
-                imports: meta.imports,
-                localExports: meta.localExports,
-                reexports: meta.reexports,
-                requestedModules: meta.requestedModules,
-                hasTopLevelAwait: meta.hasTopLevelAwait
-            )
-            states[key] = st
-            return st
-        }
-
-        let canonicalPath: String
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        if FileManager.default.fileExists(atPath: url.path) {
-            canonicalPath = url.resolvingSymlinksInPath().path
-        } else {
-            canonicalPath = url.path
-        }
-
-        if let fmt = formatOverride {
-            let key = "\(fmt.rawValue):\(canonicalPath)"
-            if let existing = states[key] { return existing }
-        } else {
-            for candidateFmt in [ModuleFormat.esm, .commonJS, .json] {
-                if let existing = states["\(candidateFmt.rawValue):\(canonicalPath)"] {
-                    return existing
-                }
-            }
-        }
-
-        let src: String
-        do {
-            src = try String(contentsOfFile: canonicalPath, encoding: .utf8)
-        } catch {
-            throw VMError.jsException("SyntaxError: Cannot find module '\(canonicalPath)'")
-        }
-        let lang = parseLanguage(path: canonicalPath, override: options.languageOverride)
-        let fmt = formatOverride ?? resolver.detectFormat(
-            path: canonicalPath,
-            source: src,
-            language: lang,
-            jsxOptions: options.jsxOptions
-        )
-        let key = "\(fmt.rawValue):\(canonicalPath)"
-        if let existing = states[key] { return existing }
-
-        let st = ModuleState(path: canonicalPath, cacheKey: key, format: fmt, source: src, language: lang)
-        states[key] = st
-        switch fmt {
-        case .json:
-            try initializeJSONState(vm: vm, st: st, source: src)
-        case .commonJS:
-            st.cjsBytecode = try Self.compileCommonJSWrapper(
-                source: src,
-                moduleName: canonicalPath,
-                language: lang,
-                jsx: options.jsxOptions
-            )
-            _ = try evaluateCommonJS(vm: vm, st)
-        case .esm:
-            st.compiled = try JSCompiler.compileModule(src, moduleName: canonicalPath, language: lang, jsx: options.jsxOptions)
-        }
-        return st
-    }
-
-    private func initializeJSONState(vm: JSVM, st: ModuleState, source: String) throws {
-        let jsonObj = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("JSON"))
-        let jsonPin = vm.pinRoot(jsonObj)
-        defer { vm.unpinRoot(jsonPin) }
-        let parseFn = try vm.getPropertyThrowing(vm.getRoot(jsonPin), atomId: vm.internAtom("parse"))
-        let parsePin = vm.pinRoot(parseFn)
-        defer { vm.unpinRoot(parsePin) }
-        let srcVal = try vm.allocString(source)
-        let srcPin = vm.pinRoot(srcVal)
-        defer { vm.unpinRoot(srcPin) }
-        let parsed = try vm.call(vm.getRoot(parsePin), thisVal: vm.getRoot(jsonPin), args: [vm.getRoot(srcPin)])
-        let valPin = vm.pinRoot(parsed)
-        let getter = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(valPin) }, name: "", length: 0)
-        let getterPin = vm.pinRoot(getter)
-        defer { vm.unpinRoot(getterPin) }
-        let ns = try vm.buildModuleNamespace(exports: [("default", vm.getRoot(getterPin))])
-        st.nsRoot = vm.pinRoot(ns)
-        st.linked = true
-        st.evaluated = true
-    }
-
-    @discardableResult
-    private func evaluateCommonJS(vm: JSVM, _ st: ModuleState) throws -> JSValue {
-        if st.evaluated || st.evaluating {
-            if let modRoot = st.cjsModuleRoot {
-                return try vm.getPropertyThrowing(vm.getRoot(modRoot), atomId: vm.internAtom("exports"))
-            }
-            return .undefined
-        }
-        guard let bytecode = st.cjsBytecode else {
-            throw VMError.jsException("Error: Missing compiled CommonJS bytecode for '\(st.path)'")
-        }
-        st.evaluating = true
-        var succeeded = false
-        defer {
-            if !succeeded {
-                st.evaluating = false
-            }
-        }
-
-        let exportsObj = JSValue.object(try vm.allocObjectCell(inlineCap: 8))
-        let exportsPin = vm.pinRoot(exportsObj)
-        defer { vm.unpinRoot(exportsPin) }
-
-        let moduleObj = JSValue.object(try vm.allocObjectCell(inlineCap: 4))
-        let modulePin = vm.pinRoot(moduleObj)
-        st.cjsModuleRoot = modulePin
-        try vm.setProperty(vm.getRoot(modulePin), atomId: vm.internAtom("exports"), value: vm.getRoot(exportsPin))
-
-        let modIdVal = try vm.allocString(st.path)
-        let modIdPin = vm.pinRoot(modIdVal)
-        defer { vm.unpinRoot(modIdPin) }
-        try vm.setProperty(vm.getRoot(modulePin), atomId: vm.internAtom("id"), value: vm.getRoot(modIdPin))
-        try vm.setProperty(vm.getRoot(modulePin), atomId: vm.internAtom("filename"), value: vm.getRoot(modIdPin))
-        try vm.setProperty(vm.getRoot(modulePin), atomId: vm.internAtom("loaded"), value: .bool(false))
-
-        let referrerPath = st.path
-        let requireFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
-            guard let self else {
-                throw VMError.jsException("Error: Module loader deallocated")
-            }
-            guard let first = args.first, let spec = vm.readString(first), !spec.isEmpty else {
-                throw VMError.jsException("TypeError: require() expects a non-empty string specifier")
-            }
-            let resolved = try self.resolveModule(referrer: referrerPath, specifier: spec, isRequire: true)
-            let dep = try self.loadState(vm: vm, path: resolved.path, formatOverride: resolved.format)
-            switch dep.format {
-            case .json:
-                guard let nsR = dep.nsRoot else { return .undefined }
-                return try vm.getPropertyThrowing(vm.getRoot(nsR), atomId: vm.internAtom("default"))
-            case .commonJS:
-                return try self.evaluateCommonJS(vm: vm, dep)
-            case .esm:
-                var vis: Set<String> = []
-                try self.linkGraph(vm: vm, dep, visited: &vis)
-                let res = try self.evaluateModule(vm: vm, dep)
-                if dep.evalPromiseRoot != nil {
-                    throw VMError.jsException("Error: require() cannot load ES module '\(spec)' with top-level await")
-                }
-                return res
-            }
-        }, name: "require", length: 1)
-        let requirePin = vm.pinRoot(requireFn)
-        defer { vm.unpinRoot(requirePin) }
-
-        let resolveFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
-            guard let self else { return .undefined }
-            guard let first = args.first, let spec = vm.readString(first), !spec.isEmpty else {
-                throw VMError.jsException("TypeError: require.resolve() expects a non-empty string specifier")
-            }
-            let resolved = try self.resolveModule(referrer: referrerPath, specifier: spec, isRequire: true)
-            return try vm.allocString(resolved.path)
-        }, name: "resolve", length: 1)
-        let resolvePin = vm.pinRoot(resolveFn)
-        defer { vm.unpinRoot(resolvePin) }
-        try vm.setProperty(vm.getRoot(requirePin), atomId: vm.internAtom("resolve"), value: vm.getRoot(resolvePin))
-
-        let dirPath = URL(fileURLWithPath: st.path).deletingLastPathComponent().path
-        let dirnameVal = try vm.allocString(dirPath)
-        let dirnamePin = vm.pinRoot(dirnameVal)
-        defer { vm.unpinRoot(dirnamePin) }
-
-        let loaded = try vm.loadModule(bytecode, sourceURL: st.path)
-        if let bundle = embeddedBundle, let entry = bundle.modulesByPath[st.path], entry.aotDylibLength > 0 {
-            if let lib = try bundle.loadAOTLibrary(for: entry) {
-                try vm.registerAOTModule(lib.modulePointer, for: loaded)
-                keptAOTLibraries.append(lib)
-            }
-        } else if options.aot {
-            let emitOpts = try resolveAOTEmitOptions(for: bytecode, sourceURL: st.path, options: options)
-            if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
-                let lib = try ClangAOTDriver.compileAndLoad(bytecode, options: emitOpts)
-                try vm.registerAOTModule(lib.modulePointer, for: loaded)
-                keptAOTLibraries.append(lib)
-            }
-        }
-        let wrapperFn = try vm.run(loaded)
-        let wrapperPin = vm.pinRoot(wrapperFn)
-        defer { vm.unpinRoot(wrapperPin) }
-
-        _ = try vm.call(vm.getRoot(wrapperPin), thisVal: vm.getRoot(exportsPin), args: [
-            vm.getRoot(exportsPin),
-            vm.getRoot(requirePin),
-            vm.getRoot(modulePin),
-            vm.getRoot(modIdPin),
-            vm.getRoot(dirnamePin)
-        ])
-        try vm.setProperty(vm.getRoot(modulePin), atomId: vm.internAtom("loaded"), value: .bool(true))
-
-        let finalExports = try vm.getPropertyThrowing(vm.getRoot(modulePin), atomId: vm.internAtom("exports"))
-        let finalPin = vm.pinRoot(finalExports)
-        defer { vm.unpinRoot(finalPin) }
-
-        // Build ESM interop namespace: `default` = module.exports, plus named getters for own enumerable keys.
-        var exportNames: [String] = ["default"]
-        var getterPins: [(name: String, getter: HostRoot)] = []
-        let defaultGetter = try vm.registerNativeFunction({ vm, _, _ in
-            try vm.getPropertyThrowing(vm.getRoot(modulePin), atomId: vm.internAtom("exports"))
-        }, name: "", length: 0)
-        getterPins.append((name: "default", getter: vm.pinRoot(defaultGetter)))
-
-        let finalVal = vm.getRoot(finalPin)
-        if finalVal.isObject || vm.isCallable(finalVal) {
-            let objGlobal = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Object"))
-            let objPin = vm.pinRoot(objGlobal)
-            defer { vm.unpinRoot(objPin) }
-            let keysFn = try vm.getPropertyThrowing(vm.getRoot(objPin), atomId: vm.internAtom("keys"))
-            let keysFnPin = vm.pinRoot(keysFn)
-            defer { vm.unpinRoot(keysFnPin) }
-            let keysArr = try vm.call(vm.getRoot(keysFnPin), thisVal: vm.getRoot(objPin), args: [vm.getRoot(finalPin)])
-            let keysArrPin = vm.pinRoot(keysArr)
-            defer { vm.unpinRoot(keysArrPin) }
-            let lenVal = try vm.getPropertyThrowing(vm.getRoot(keysArrPin), atomId: vm.internAtom("length"))
-            let count = Int(lenVal.asNumber ?? 0)
-            var seenNames: Set<String> = ["default"]
-            for i in 0..<count {
-                let item = try vm.getPropertyThrowing(vm.getRoot(keysArrPin), atomId: vm.internAtom("\(i)"))
-                if let propName = vm.readString(item), seenNames.insert(propName).inserted {
-                    exportNames.append(propName)
-                    let propAtom = vm.internAtom(propName)
-                    let g = try vm.registerNativeFunction({ vm, _, _ in
-                        let exp = try vm.getPropertyThrowing(vm.getRoot(modulePin), atomId: vm.internAtom("exports"))
-                        return try vm.getPropertyThrowing(exp, atomId: propAtom)
-                    }, name: "", length: 0)
-                    getterPins.append((name: propName, getter: vm.pinRoot(g)))
-                }
-            }
-        }
-
-        let pairs = getterPins.map { ($0.name, vm.getRoot($0.getter)) }
-        let nsObj = try vm.buildModuleNamespace(exports: pairs)
-        for gp in getterPins { vm.unpinRoot(gp.getter) }
-        st.cjsExportNames = exportNames
-        st.nsRoot = vm.pinRoot(nsObj)
-        st.linked = true
-        st.evaluated = true
-        st.evaluating = false
-        succeeded = true
-        return vm.getRoot(finalPin)
-    }
-
-    private func depState(vm: JSVM, for st: ModuleState, specifier: String, attributes: [String: String]) throws -> ModuleState {
-        let resolved = try resolveModule(referrer: st.path, specifier: specifier, isRequire: false)
-        let formatOverride: ModuleFormat? = attributes["type"] == "json" ? .json : resolved.format
-        return try loadState(vm: vm, path: resolved.path, formatOverride: formatOverride)
-    }
-
-    private func collectExportedNames(vm: JSVM, _ st: ModuleState, visited: inout Set<String>) throws -> Set<String> {
-        if !visited.insert(st.cacheKey).inserted { return [] }
-        if st.format == .json { return ["default"] }
-        if st.format == .commonJS { return Set(st.cjsExportNames) }
-        guard let compiled = st.compiled else { return [] }
-        var names: Set<String> = []
-        for e in compiled.localExports { names.insert(e.exportedName) }
-        for re in compiled.reexports {
-            if let expName = re.exportedName {
-                names.insert(expName)
-            } else {
-                let dep = try depState(vm: vm, for: st, specifier: re.specifier, attributes: re.attributes)
-                for n in try collectExportedNames(vm: vm, dep, visited: &visited) where n != "default" {
-                    names.insert(n)
-                }
-            }
-        }
-        return names
-    }
-
-    private func resolveExport(vm: JSVM, _ st: ModuleState, exportName: String, resolveSet: inout Set<String>) throws -> ResolvedExport {
-        let rk = "\(st.cacheKey)#\(exportName)"
-        if !resolveSet.insert(rk).inserted { return .notFound }
-        if st.format == .json {
-            return exportName == "default" ? .local(cacheKey: st.cacheKey, exportName: "default") : .notFound
-        }
-        if st.format == .commonJS {
-            return st.cjsExportNames.contains(exportName)
-                ? .local(cacheKey: st.cacheKey, exportName: exportName)
-                : .notFound
-        }
-        guard let compiled = st.compiled else { return .notFound }
-        if compiled.localExports.contains(where: { $0.exportedName == exportName }) {
-            return .local(cacheKey: st.cacheKey, exportName: exportName)
-        }
-        for re in compiled.reexports where re.exportedName == exportName {
-            let dep = try depState(vm: vm, for: st, specifier: re.specifier, attributes: re.attributes)
-            if let impName = re.importedName {
-                return try resolveExport(vm: vm, dep, exportName: impName, resolveSet: &resolveSet)
-            }
-            return .namespace(cacheKey: dep.cacheKey)
-        }
-        if exportName == "default" { return .notFound }
-        var starRes: ResolvedExport?
-        for re in compiled.reexports where re.exportedName == nil {
-            let dep = try depState(vm: vm, for: st, specifier: re.specifier, attributes: re.attributes)
-            let res = try resolveExport(vm: vm, dep, exportName: exportName, resolveSet: &resolveSet)
-            if res == .ambiguous { return .ambiguous }
-            if res != .notFound {
-                if let prev = starRes, prev != res { return .ambiguous }
-                starRes = res
-            }
-        }
-        return starRes ?? .notFound
-    }
-
-    private func linkGraph(vm: JSVM, _ st: ModuleState, visited: inout Set<String>) throws {
-        if st.linked || !visited.insert(st.cacheKey).inserted { return }
-        guard let compiled = st.compiled else { return }
-        for req in compiled.requestedModules {
-            let dep = try depState(vm: vm, for: st, specifier: req.specifier, attributes: req.attributes)
-            try linkGraph(vm: vm, dep, visited: &visited)
-        }
-        var visNames: Set<String> = []
-        let allNames = try collectExportedNames(vm: vm, st, visited: &visNames)
-        var exportGetters: [(name: String, getter: HostRoot)] = []
-        for name in allNames.sorted() {
-            var rs: Set<String> = []
-            let res = try resolveExport(vm: vm, st, exportName: name, resolveSet: &rs)
-            switch res {
-            case .notFound, .ambiguous:
-                continue
-            case .local(let targetKey, let targetExportName):
-                let g = try vm.registerNativeFunction({ [weak self] vm, _, _ in
-                    guard let target = self?.states[targetKey] else {
-                        throw VMError.jsException("ReferenceError: Module not linked")
-                    }
-                    if (target.format == .json || target.format == .commonJS), let nsR = target.nsRoot {
-                        return try vm.getPropertyThrowing(vm.getRoot(nsR), atomId: vm.internAtom(targetExportName))
-                    }
-                    guard let liveGetter = target.liveGetters[targetExportName] else {
-                        throw VMError.jsException("ReferenceError: Cannot access '\(name)' before initialization")
-                    }
-                    return try vm.call(vm.getRoot(liveGetter), thisVal: .undefined, args: [])
-                }, name: "", length: 0)
-                exportGetters.append((name: name, getter: vm.pinRoot(g)))
-            case .namespace(let targetKey):
-                let g = try vm.registerNativeFunction({ [weak self] vm, _, _ in
-                    guard let target = self?.states[targetKey], let nsR = target.nsRoot else {
-                        throw VMError.jsException("ReferenceError: Module namespace not linked")
-                    }
-                    return vm.getRoot(nsR)
-                }, name: "", length: 0)
-                exportGetters.append((name: name, getter: vm.pinRoot(g)))
-            }
-        }
-        let pairs = exportGetters.map { ($0.name, vm.getRoot($0.getter)) }
-        let nsObj = try vm.buildModuleNamespace(exports: pairs)
-        for eg in exportGetters { vm.unpinRoot(eg.getter) }
-        st.nsRoot = vm.pinRoot(nsObj)
-        st.linked = true
-    }
-
-    private func hasAsyncSubgraph(vm: JSVM, _ st: ModuleState, visited: inout Set<String>) -> Bool {
-        if !visited.insert(st.cacheKey).inserted { return false }
-        guard let compiled = st.compiled else { return false }
-        if compiled.hasTopLevelAwait { return true }
-        for req in compiled.requestedModules {
-            if let dep = try? depState(vm: vm, for: st, specifier: req.specifier, attributes: req.attributes),
-               hasAsyncSubgraph(vm: vm, dep, visited: &visited) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private func evaluateModule(vm: JSVM, _ st: ModuleState) throws -> JSValue {
-        if st.evaluated || st.evaluating {
-            if let p = st.evalPromiseRoot { return vm.getRoot(p) }
-            return vm.getRoot(st.nsRoot!)
-        }
-        st.evaluating = true
-        guard var compiled = st.compiled else {
-            st.evaluated = true
-            return vm.getRoot(st.nsRoot!)
-        }
-        var asyncVis: Set<String> = []
-        if embeddedBundle == nil && !compiled.hasTopLevelAwait && hasAsyncSubgraph(vm: vm, st, visited: &asyncVis) {
-            compiled = try JSCompiler.compileModule(st.source, moduleName: st.path, forceAsync: true, language: st.language, jsx: options.jsxOptions)
-            st.compiled = compiled
-        }
-
-        let importsArr = try vm.allocSVArray(capacity: compiled.imports.count)
-        let impArrPin = vm.pinRoot(importsArr)
-        defer { vm.unpinRoot(impArrPin) }
-        for imp in compiled.imports {
-            let dep = try depState(vm: vm, for: st, specifier: imp.specifier, attributes: imp.attributes)
-            try vm.arrayPush(arrayVal: vm.getRoot(impArrPin), element: vm.getRoot(dep.nsRoot!))
-        }
-
-        let loaded = try vm.loadModule(compiled.bytecode, sourceURL: st.path)
-        if let bundle = embeddedBundle, let entry = bundle.modulesByPath[st.path], entry.aotDylibLength > 0 {
-            if let lib = try bundle.loadAOTLibrary(for: entry) {
-                try vm.registerAOTModule(lib.modulePointer, for: loaded)
-                keptAOTLibraries.append(lib)
-            }
-        } else if options.aot {
-            let emitOpts = try resolveAOTEmitOptions(for: compiled.bytecode, sourceURL: st.path, options: options)
-            if emitOpts.compileMask == nil || emitOpts.compileMask!.contains(true) {
-                let lib = try ClangAOTDriver.compileAndLoad(compiled.bytecode, options: emitOpts)
-                try vm.registerAOTModule(lib.modulePointer, for: loaded)
-                keptAOTLibraries.append(lib)
-            }
-        }
-        let execFn = try vm.run(loaded)
-        let execPin = vm.pinRoot(execFn)
-        defer { vm.unpinRoot(execPin) }
-
-        let regExportFn = try vm.registerNativeFunction({ vm, _, args in
-            guard args.count >= 2, let name = vm.readString(args[0]) else { return .undefined }
-            st.liveGetters[name] = vm.pinRoot(args[1])
-            return .undefined
-        }, name: "__ch_mod_export", length: 2)
-        let regPin = vm.pinRoot(regExportFn)
-        defer { vm.unpinRoot(regPin) }
-
-        let evalDepsFn = try vm.registerNativeFunction({ [weak self] vm, _, _ in
-            guard let self else { return .undefined }
-            var depPromises: [HostRoot] = []
-            for req in compiled.requestedModules {
-                let dep = try self.depState(vm: vm, for: st, specifier: req.specifier, attributes: req.attributes)
-                let r = try self.evaluateModule(vm: vm, dep)
-                if dep.evalPromiseRoot != nil {
-                    depPromises.append(vm.pinRoot(r))
-                }
-            }
-            if depPromises.isEmpty { return .undefined }
-            let pArr = try vm.allocSVArray(capacity: depPromises.count)
-            let pArrPin = vm.pinRoot(pArr)
-            defer {
-                vm.unpinRoot(pArrPin)
-                for p in depPromises { vm.unpinRoot(p) }
-            }
-            for p in depPromises {
-                try vm.arrayPush(arrayVal: vm.getRoot(pArrPin), element: vm.getRoot(p))
-            }
-            let promiseCtor = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Promise"))
-            let allFn = try vm.getPropertyThrowing(promiseCtor, atomId: vm.internAtom("all"))
-            return try vm.call(allFn, thisVal: promiseCtor, args: [vm.getRoot(pArrPin)])
-        }, name: "__ch_mod_eval_deps", length: 0)
-        let evalDepsPin = vm.pinRoot(evalDepsFn)
-        defer { vm.unpinRoot(evalDepsPin) }
-
-        let evalResult = try vm.call(vm.getRoot(execPin), thisVal: .undefined, args: [
-            vm.getRoot(impArrPin),
-            vm.getRoot(regPin),
-            vm.getRoot(evalDepsPin)
-        ])
-        let resPin = vm.pinRoot(evalResult)
-        defer { vm.unpinRoot(resPin) }
-        st.evaluated = true
-
-        if compiled.hasTopLevelAwait {
-            let curRes = vm.getRoot(resPin)
-            if curRes.isObject {
-                let thenFn = try vm.getPropertyThrowing(curRes, atomId: vm.internAtom("then"))
-                if vm.isCallable(thenFn), let nsPin = st.nsRoot {
-                    let returnNs = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(nsPin) }, name: "", length: 0)
-                    let chained = try vm.call(thenFn, thisVal: vm.getRoot(resPin), args: [returnNs])
-                    st.evalPromiseRoot = vm.pinRoot(chained)
-                    return chained
-                }
-            }
-        }
-        return vm.getRoot(st.nsRoot!)
+        inner.resolvePath(specifier: specifier, from: referrer)
     }
 
     func loadAndEvaluate(vm: JSVM, path: String, isJSON: Bool = false, formatOverride: ModuleFormat? = nil) throws -> JSValue {
-        let absPath = embeddedBundle != nil ? path : URL(fileURLWithPath: path).standardizedFileURL.path
-        let fmt = formatOverride ?? (isJSON ? .json : nil)
-        let st = try loadState(vm: vm, path: absPath, formatOverride: fmt)
-        var vis: Set<String> = []
-        try linkGraph(vm: vm, st, visited: &vis)
-        return try evaluateModule(vm: vm, st)
+        try inner.loadAndEvaluate(on: vm, at: path, formatOverride: formatOverride ?? (isJSON ? .json : nil))
     }
 }
 

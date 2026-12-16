@@ -17199,4 +17199,173 @@ struct ChamoisTests {
         #expect(runStandalone.exitCode == 0, "stderr: \(runStandalone.stderr)")
         #expect(runStandalone.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == expectedHTML)
     }
+
+    @Test("Public JSModuleLoader: Swift evaluateModule with TSX, node_modules, CJS, JSON, virtual modules, AOT UBSan, gcStress, and LockedJSVM async")
+    func testPublicJSModuleLoaderAPI() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chamois_public_loader_\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        func write(_ rel: String, _ content: String) throws -> URL {
+            let url = tmp.appendingPathComponent(rel)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        }
+
+        // Package with JSX automatic runtime
+        _ = try write("node_modules/ui-rt/package.json", """
+        { "name": "ui-rt", "type": "module", "exports": { ".": "./index.js", "./jsx-runtime": "./jsx-runtime.js" } }
+        """)
+        _ = try write("node_modules/ui-rt/jsx-runtime.js", """
+        export function jsx(type, props) {
+            return typeof type === 'function' ? type(props) : { type, props };
+        }
+        export const jsxs = jsx;
+        export const Fragment = ({ children }) => children;
+        """)
+        _ = try write("node_modules/ui-rt/index.js", """
+        export function render(node) {
+            if (Array.isArray(node)) return node.map(render).join('');
+            if (node == null) return '';
+            if (typeof node !== 'object') return String(node);
+            const children = node.props && node.props.children !== undefined ? render(node.props.children) : '';
+            return `<${node.type}>${children}</${node.type}>`;
+        }
+        """)
+
+        // CommonJS package
+        _ = try write("node_modules/cjs-calc/package.json", """
+        { "name": "cjs-calc", "main": "./index.js" }
+        """)
+        _ = try write("node_modules/cjs-calc/index.js", """
+        let bias = 5;
+        exports.addBias = (n) => n + bias;
+        exports.bumpBias = (d) => { bias += d; return bias; };
+        """)
+
+        // JSON module + dynamic import target + live-binding ESM helper
+        _ = try write("src/config.json", #"{"prefix":"ok"}"#)
+        _ = try write("src/counter.ts", """
+        export let count: number = 10;
+        export function inc(by: number): number {
+            count += by;
+            return count;
+        }
+        """)
+        _ = try write("src/lazy.ts", """
+        export const tag: string = "lazy-loaded";
+        """)
+        let entryURL = try write("src/main.tsx", """
+        /** @jsxImportSource ui-rt */
+        import { render } from "ui-rt";
+        import calc, { addBias } from "cjs-calc";
+        import cfg from "./config.json";
+        import { count, inc } from "./counter";
+
+        export let liveCount = count;
+        export function step(): number {
+            liveCount = inc(3);
+            return liveCount;
+        }
+        export function loadLazy(): Promise<string> {
+            return import("./lazy").then(m => m.tag);
+        }
+        export const rendered: string = render(
+            <div>{cfg.prefix}:{addBias(count)}:{calc.bumpBias(2)}</div>
+        );
+        """)
+
+        // 1. Interpreter + gcStress + live bindings + lazy dynamic import after evaluateModule returns
+        do {
+            let vm = JSVM()
+            vm.heap.gcStress = true
+            let ns = try vm.evaluateModule(at: entryURL)
+            let nsPin = vm.pinRoot(ns)
+            defer { vm.unpinRoot(nsPin) }
+
+            let rendered = try vm.withBoundary {
+                let v = try vm.getPropertyThrowing(vm.getRoot(nsPin), atomId: vm.internAtom("rendered"))
+                return vm.readString(v)
+            }
+            #expect(rendered == "<div>ok:15:7</div>")
+
+            // Exercise live binding getter and exported function after evaluateModule returned
+            let stepped: Int = try vm.withBoundary {
+                let stepFn = try vm.getPropertyThrowing(vm.getRoot(nsPin), atomId: vm.internAtom("step"))
+                let ret = try vm.call(stepFn, thisVal: .undefined, args: [])
+                let liveVal = try vm.getPropertyThrowing(vm.getRoot(nsPin), atomId: vm.internAtom("liveCount"))
+                #expect(ret.asNumber == 13)
+                return Int(liveVal.asNumber ?? -1)
+            }
+            #expect(stepped == 13)
+
+            // Exercise lazy dynamic import() via retained defaultModuleLoader
+            let lazyTag: String? = try vm.withBoundary {
+                let loadFn = try vm.getPropertyThrowing(vm.getRoot(nsPin), atomId: vm.internAtom("loadLazy"))
+                let p = try vm.call(loadFn, thisVal: .undefined, args: [])
+                let pPin = vm.pinRoot(p)
+                defer { vm.unpinRoot(pPin) }
+                var resolvedTag: String?
+                let onFulfilled = try vm.registerNativeFunction({ vm, _, args in
+                    resolvedTag = args.first.flatMap { vm.readString($0) }
+                    return .undefined
+                }, name: "", length: 1)
+                let onPin = vm.pinRoot(onFulfilled)
+                defer { vm.unpinRoot(onPin) }
+                let thenFn = try vm.getPropertyThrowing(vm.getRoot(pPin), atomId: vm.internAtom("then"))
+                let thenPin = vm.pinRoot(thenFn)
+                defer { vm.unpinRoot(thenPin) }
+                _ = try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(pPin), args: [vm.getRoot(onPin)])
+                try vm.drainMicrotasks()
+                return resolvedTag
+            }
+            #expect(lazyTag == "lazy-loaded")
+
+            // 2. Virtual modules registered on defaultModuleLoader + in-memory evaluateModule(_:virtualPath:)
+            vm.defaultModuleLoader.registerVirtualModule(
+                specifier: "host:env",
+                source: "export const env = 'embedded'; export const factor = 6;"
+            )
+            let virtNs = try vm.evaluateModule("""
+            import { env, factor } from "host:env";
+            export const summary: string = `${env}:${factor * 7}`;
+            """, virtualPath: "/virtual/entry.ts")
+            let summary = try vm.withBoundary {
+                let v = try vm.getPropertyThrowing(virtNs, atomId: vm.internAtom("summary"))
+                return vm.readString(v)
+            }
+            #expect(summary == "embedded:42")
+        }
+
+        // 3. Full C11 AOT with UBSan enabled across the module graph
+        do {
+            let vm = JSVM()
+            let ns = try vm.evaluateModule(
+                at: entryURL,
+                options: JSModuleLoaderOptions(aot: true, aotUBSan: true)
+            )
+            let rendered = try vm.withBoundary {
+                let v = try vm.getPropertyThrowing(ns, atomId: vm.internAtom("rendered"))
+                return vm.readString(v)
+            }
+            #expect(rendered == "<div>ok:15:7</div>")
+        }
+
+        // 4. LockedJSVM.evaluateModuleAsync with top-level await
+        let tlaURL = try write("src/tla.ts", """
+        import { inc } from "./counter";
+        const waited: number = await Promise.resolve(inc(9));
+        globalThis.__tlaTotal = waited;
+        """)
+        let locked = LockedJSVM()
+        try await locked.evaluateModuleAsync(at: tlaURL)
+        let tlaTotal: Int = locked.withVM { vm in
+            vm.withBoundary {
+                Int(vm.getGlobal("__tlaTotal").asNumber ?? -1)
+            }
+        }
+        #expect(tlaTotal == 19)
+    }
 }
