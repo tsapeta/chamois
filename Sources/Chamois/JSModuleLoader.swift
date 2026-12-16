@@ -88,7 +88,13 @@ public final class JSModuleLoader {
         var linked = false
         var evaluating = false
         var evaluated = false
+        var dfsIndex: Int = -1
+        var dfsAncestorIndex: Int = -1
+        var onStack = false
+        weak var cycleRoot: ModuleState?
         var evalPromiseRoot: HostRoot?
+        var evalError: Error?
+        var evalErrorRoot: HostRoot?
 
         init(path: String, cacheKey: String, format: ModuleFormat, source: String, language: SourceLanguage) {
             self.path = path
@@ -120,6 +126,8 @@ public final class JSModuleLoader {
 
     private var states: [String: ModuleState] = [:]
     private var virtualModules: [String: VirtualModuleRecord] = [:]
+    private var dfsStack: [ModuleState] = []
+    private var nextDfsIndex: Int = 0
 
     public init(options: JSModuleLoaderOptions = JSModuleLoaderOptions()) {
         self.options = options
@@ -273,7 +281,7 @@ public final class JSModuleLoader {
         let st = try loadState(vm: vm, path: resolvedPath, formatOverride: formatOverride)
         var vis: Set<String> = []
         try linkGraph(vm: vm, st, visited: &vis)
-        return try evaluateModule(vm: vm, st)
+        return try evaluateModuleEntry(vm: vm, st)
     }
 
     /// Evaluate an in-memory module source string at `virtualPath` (imports resolve relative to `virtualPath` and `node_modules`).
@@ -309,6 +317,7 @@ public final class JSModuleLoader {
         if let r = st.cjsModuleRoot { vm.unpinRoot(r); st.cjsModuleRoot = nil }
         if let r = st.jsonValueRoot { vm.unpinRoot(r); st.jsonValueRoot = nil }
         if let r = st.evalPromiseRoot { vm.unpinRoot(r); st.evalPromiseRoot = nil }
+        if let r = st.evalErrorRoot { vm.unpinRoot(r); st.evalErrorRoot = nil }
         if let r = st.liveGettersObjRoot { vm.unpinRoot(r); st.liveGettersObjRoot = nil }
         if let r = st.nsBoxObjRoot { vm.unpinRoot(r); st.nsBoxObjRoot = nil }
     }
@@ -530,8 +539,8 @@ public final class JSModuleLoader {
             case .esm:
                 var vis: Set<String> = []
                 try self.linkGraph(vm: vm, dep, visited: &vis)
-                let res = try self.evaluateModule(vm: vm, dep)
-                if dep.evalPromiseRoot != nil {
+                let res = try self.evaluateModuleEntry(vm: vm, dep)
+                if (dep.cycleRoot ?? dep).evalPromiseRoot != nil {
                     throw VMError.jsException("Error: require() cannot load ES module '\(spec)' with top-level await")
                 }
                 return res
@@ -761,20 +770,57 @@ public final class JSModuleLoader {
         return false
     }
 
+    private func rethrowRecordedError(vm: JSVM, _ st: ModuleState) throws -> Never {
+        if let errRoot = st.evalErrorRoot {
+            throw vm.throwJSValue(vm.getRoot(errRoot))
+        }
+        if let err = st.evalError {
+            throw err
+        }
+        throw VMError.jsException("Error: Module evaluation failed")
+    }
+
+    private func evaluateModuleEntry(vm: JSVM, _ st: ModuleState) throws -> JSValue {
+        let evalRes = try evaluateModule(vm: vm, st)
+        if evalRes.isObject {
+            let resPin = vm.pinRoot(evalRes)
+            defer { vm.unpinRoot(resPin) }
+            let thenFn = try vm.getPropertyThrowing(vm.getRoot(resPin), atomId: vm.internAtom("then"))
+            let thenPin = vm.pinRoot(thenFn)
+            defer { vm.unpinRoot(thenPin) }
+            if vm.isCallable(vm.getRoot(thenPin)), let nsPin = st.nsRoot {
+                let returnNs = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(nsPin) }, name: "", length: 0)
+                let retNsPin = vm.pinRoot(returnNs)
+                defer { vm.unpinRoot(retNsPin) }
+                return try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(resPin), args: [vm.getRoot(retNsPin)])
+            }
+        }
+        return vm.getRoot(st.nsRoot!)
+    }
+
     private func evaluateModule(vm: JSVM, _ st: ModuleState) throws -> JSValue {
         if st.evaluated || st.evaluating {
-            if let p = st.evalPromiseRoot { return vm.getRoot(p) }
-            return vm.getRoot(st.nsRoot!)
+            if st.onStack { return .undefined }
+            let target = st.cycleRoot ?? st
+            if target.evalError != nil || target.evalErrorRoot != nil {
+                try rethrowRecordedError(vm: vm, target)
+            }
+            if let p = target.evalPromiseRoot { return vm.getRoot(p) }
+            return .undefined
         }
         st.evaluating = true
-        var succeeded = false
-        defer {
-            if !succeeded { st.evaluating = false }
-        }
+        st.dfsIndex = nextDfsIndex
+        st.dfsAncestorIndex = nextDfsIndex
+        nextDfsIndex += 1
+        st.onStack = true
+        dfsStack.append(st)
         guard var compiled = st.compiled else {
             st.evaluated = true
-            succeeded = true
-            return vm.getRoot(st.nsRoot!)
+            st.onStack = false
+            st.cycleRoot = st
+            if let last = dfsStack.last, last === st { dfsStack.removeLast() }
+            if dfsStack.isEmpty { nextDfsIndex = 0 }
+            return .undefined
         }
         var asyncVis: Set<String> = []
         if options.precompiledModuleLoader == nil && !compiled.hasTopLevelAwait && hasAsyncSubgraph(vm: vm, st, visited: &asyncVis) {
@@ -818,20 +864,38 @@ public final class JSModuleLoader {
         let evalDepsFn = try vm.registerNativeFunction({ [weak self] vm, _, _ in
             guard let self else { return .undefined }
             var depPromises: [HostRoot] = []
+            var seenDepPromiseKeys: Set<String> = []
+            defer {
+                for p in depPromises { vm.unpinRoot(p) }
+            }
             for req in compiled.requestedModules {
                 let dep = try self.depState(vm: vm, for: st, specifier: req.specifier, attributes: req.attributes)
-                let r = try self.evaluateModule(vm: vm, dep)
-                if dep.evalPromiseRoot != nil {
-                    depPromises.append(vm.pinRoot(r))
+                if dep.evaluating && dep.onStack {
+                    st.dfsAncestorIndex = min(st.dfsAncestorIndex, dep.dfsAncestorIndex)
+                } else if dep.evaluated || dep.evaluating {
+                    let target = dep.cycleRoot ?? dep
+                    if target.evalError != nil || target.evalErrorRoot != nil {
+                        try self.rethrowRecordedError(vm: vm, target)
+                    }
+                    if let ep = target.evalPromiseRoot, seenDepPromiseKeys.insert(target.cacheKey).inserted {
+                        depPromises.append(vm.pinRoot(vm.getRoot(ep)))
+                    }
+                } else {
+                    _ = try self.evaluateModule(vm: vm, dep)
+                    if dep.onStack {
+                        st.dfsAncestorIndex = min(st.dfsAncestorIndex, dep.dfsAncestorIndex)
+                    }
+                    let target = dep.onStack ? dep : (dep.cycleRoot ?? dep)
+                    if let ep = target.evalPromiseRoot, seenDepPromiseKeys.insert(target.cacheKey).inserted {
+                        depPromises.append(vm.pinRoot(vm.getRoot(ep)))
+                    }
                 }
             }
             if depPromises.isEmpty { return .undefined }
+            if depPromises.count == 1 { return vm.getRoot(depPromises[0]) }
             let pArr = try vm.allocSVArray(capacity: depPromises.count)
             let pArrPin = vm.pinRoot(pArr)
-            defer {
-                vm.unpinRoot(pArrPin)
-                for p in depPromises { vm.unpinRoot(p) }
-            }
+            defer { vm.unpinRoot(pArrPin) }
             for p in depPromises {
                 try vm.arrayPush(arrayVal: vm.getRoot(pArrPin), element: vm.getRoot(p))
             }
@@ -846,32 +910,55 @@ public final class JSModuleLoader {
         let evalDepsPin = vm.pinRoot(evalDepsFn)
         defer { vm.unpinRoot(evalDepsPin) }
 
-        let evalResult = try vm.call(vm.getRoot(execPin), thisVal: .undefined, args: [
-            vm.getRoot(impArrPin),
-            vm.getRoot(regPin),
-            vm.getRoot(evalDepsPin)
-        ])
-        let resPin = vm.pinRoot(evalResult)
-        defer { vm.unpinRoot(resPin) }
-        st.evaluated = true
-        succeeded = true
+        do {
+            let evalResult = try vm.call(vm.getRoot(execPin), thisVal: .undefined, args: [
+                vm.getRoot(impArrPin),
+                vm.getRoot(regPin),
+                vm.getRoot(evalDepsPin)
+            ])
+            let resPin = vm.pinRoot(evalResult)
+            defer { vm.unpinRoot(resPin) }
+            st.evaluated = true
 
-        if compiled.hasTopLevelAwait {
-            let curRes = vm.getRoot(resPin)
-            if curRes.isObject {
-                let thenFn = try vm.getPropertyThrowing(curRes, atomId: vm.internAtom("then"))
-                let thenPin = vm.pinRoot(thenFn)
-                defer { vm.unpinRoot(thenPin) }
-                if vm.isCallable(vm.getRoot(thenPin)), let nsPin = st.nsRoot {
-                    let returnNs = try vm.registerNativeFunction({ vm, _, _ in vm.getRoot(nsPin) }, name: "", length: 0)
-                    let retNsPin = vm.pinRoot(returnNs)
-                    defer { vm.unpinRoot(retNsPin) }
-                    let chained = try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(resPin), args: [vm.getRoot(retNsPin)])
-                    st.evalPromiseRoot = vm.pinRoot(chained)
-                    return chained
+            if compiled.hasTopLevelAwait {
+                let curRes = vm.getRoot(resPin)
+                if curRes.isObject {
+                    st.evalPromiseRoot = vm.pinRoot(curRes)
                 }
             }
+
+            if st.dfsAncestorIndex == st.dfsIndex {
+                while let top = dfsStack.popLast() {
+                    top.onStack = false
+                    top.cycleRoot = st
+                    if top === st { break }
+                }
+                if dfsStack.isEmpty { nextDfsIndex = 0 }
+            }
+
+            if let ep = st.evalPromiseRoot {
+                return vm.getRoot(ep)
+            }
+            return .undefined
+        } catch {
+            let rawErrRoot: HostRoot? = vm.peekPendingExceptionValue().map { vm.pinRoot($0) }
+            st.evalError = error
+            st.evalErrorRoot = rawErrRoot
+            st.evaluated = true
+            if st.onStack {
+                while let top = dfsStack.popLast() {
+                    top.onStack = false
+                    top.evaluated = true
+                    top.cycleRoot = st
+                    if top.evalError == nil { top.evalError = error }
+                    if top.evalErrorRoot == nil, let r = rawErrRoot {
+                        top.evalErrorRoot = (top === st) ? r : vm.pinRoot(vm.getRoot(r))
+                    }
+                    if top === st { break }
+                }
+                if dfsStack.isEmpty { nextDfsIndex = 0 }
+            }
+            throw error
         }
-        return vm.getRoot(st.nsRoot!)
     }
 }

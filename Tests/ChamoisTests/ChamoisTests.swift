@@ -17787,4 +17787,244 @@ struct ChamoisTests {
             #expect(try vm.evaluate(cvNormal).asNumber == 39)
         }
     }
+
+    @Test("Test262 language conformance wave 4: async generators, ES modules, dynamic import, and TLA cycles")
+    func testLanguageConformanceWave4() throws {
+        let asyncGenJS = """
+        (function() {
+            const out = [];
+            async function run() {
+                // 1. Implicit vs explicit return undefined ticks in async generator
+                const ticks = [];
+                async function* gImplicit() { return; }
+                async function* gExplicit() { return undefined; }
+                let p1 = gImplicit().next().then(() => ticks.push("imp"));
+                let p2 = gExplicit().next().then(() => ticks.push("exp"));
+                Promise.resolve().then(() => ticks.push("t1")).then(() => ticks.push("t2"));
+                await Promise.all([p1, p2]);
+                out.push("ret:" + ticks.join(","));
+
+                // 2. yield* in async generator preserves inner Promise and awaits return arg when no .return()
+                const innerP = Promise.resolve(42);
+                const innerIter = {
+                    [Symbol.asyncIterator]() { return this; },
+                    next() { return { value: innerP, done: false }; }
+                };
+                async function* gStar() { yield* innerIter; }
+                const it = gStar();
+                const first = await it.next();
+                const retRes = await it.return(Promise.resolve(99));
+                out.push("ys:" + (first.value === innerP) + ":" + retRes.value + ":" + retRes.done);
+
+                // 3. for-await-of on sync iterator yielding Promise looks up constructor once (PromiseResolve), not twice (no species lookup)
+                let ctorLookups = 0;
+                const pVal = Promise.resolve(7);
+                Object.defineProperty(pVal, "constructor", {
+                    get() { ctorLookups++; return Promise; }
+                });
+                let got = 0;
+                for await (const v of [pVal]) { got = v; }
+                out.push("fao:" + got + ":" + ctorLookups);
+
+                return out.join("|");
+            }
+            return run();
+        })();
+        """
+
+        let expectedAsyncGen = "ret:imp,t1,exp,t2|ys:true:99:true|fao:7:1"
+
+        func checkAsyncGen(vm: JSVM, aot: Bool) throws {
+            let p: JSValue
+            var keepLib: CompiledAOTLibrary? = nil
+            if aot {
+                let (res, lib) = try vm.evaluateAOT(asyncGenJS, ubsan: true)
+                p = res
+                keepLib = lib
+            } else {
+                p = try vm.evaluate(asyncGenJS)
+            }
+            defer { withExtendedLifetime(keepLib) {} }
+            let pPin = vm.pinRoot(p)
+            defer { vm.unpinRoot(pPin) }
+            try vm.drainMicrotasks()
+            var settled: String? = nil
+            let thenFn = try vm.getPropertyThrowing(vm.getRoot(pPin), atomId: vm.internAtom("then"))
+            let thenPin = vm.pinRoot(thenFn)
+            defer { vm.unpinRoot(thenPin) }
+            let onFulfill = try vm.registerNativeFunction({ vm, _, args in
+                settled = vm.readString(args[0])
+                return .undefined
+            }, name: "", length: 1)
+            let onFPin = vm.pinRoot(onFulfill)
+            defer { vm.unpinRoot(onFPin) }
+            _ = try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(pPin), args: [vm.getRoot(onFPin)])
+            try vm.drainMicrotasks()
+            #expect(settled == expectedAsyncGen)
+        }
+
+        // 1. Interpreter
+        try checkAsyncGen(vm: JSVM(), aot: false)
+        // 2. AOT + UBSan
+        try checkAsyncGen(vm: JSVM(), aot: true)
+        // 3. gcStress = true
+        do {
+            let vm = JSVM()
+            vm.heap.gcStress = true
+            try checkAsyncGen(vm: vm, aot: false)
+        }
+
+        // 4. ES modules: hoisted default fn, re-export ambiguity, import.meta null proto, Proxy options.with, DFS, TLA cycles, raw thrown value
+        func checkModules(gcStress: Bool) throws {
+            let vm = JSVM()
+            vm.heap.gcStress = gcStress
+            let loader = JSModuleLoader()
+            loader.attachDynamicImport(to: vm)
+
+            // Hoisted anonymous export default function + self-import
+            loader.registerVirtualModule(specifier: "/mod/hoist.js", source: """
+            import defFn from "./hoist.js";
+            export const earlyName = defFn.name;
+            export const earlyVal = defFn();
+            export default function() { return 123; }
+            """)
+
+            // Re-exported import & namespace ambiguity propagation
+            loader.registerVirtualModule(specifier: "/mod/leaf.js", source: "export const foo = 2;")
+            loader.registerVirtualModule(specifier: "/mod/re1.js", source: """
+            export { foo } from "./leaf.js";
+            export * as ns from "./leaf.js";
+            """)
+            loader.registerVirtualModule(specifier: "/mod/re2.js", source: """
+            import { foo } from "./leaf.js";
+            import * as ns from "./leaf.js";
+            export { foo, ns };
+            """)
+            loader.registerVirtualModule(specifier: "/mod/merged.js", source: """
+            export * from "./re1.js";
+            export * from "./re2.js";
+            """)
+
+            // Poisoned module throwing a primitive string
+            loader.registerVirtualModule(specifier: "/mod/poison.js", source: "throw 'raw-boom';")
+
+            // TLA non-blocking sibling + async cycle root ordering
+            loader.registerVirtualModule(specifier: "/mod/tla_a.js", source: """
+            globalThis.__sibCheck = false;
+            await 0;
+            globalThis.__sibCheck = true;
+            """)
+            loader.registerVirtualModule(specifier: "/mod/tla_b.js", source: "export const seen = globalThis.__sibCheck;")
+            loader.registerVirtualModule(specifier: "/mod/cyc_root.js", source: """
+            import "./cyc_leaf.js";
+            globalThis.__cycLog.push("root-start");
+            await 1;
+            globalThis.__cycLog.push("root-end");
+            """)
+            loader.registerVirtualModule(specifier: "/mod/cyc_leaf.js", source: """
+            import "./cyc_root.js";
+            globalThis.__cycLog.push("leaf-start");
+            await 1;
+            globalThis.__cycLog.push("leaf-end");
+            """)
+            loader.registerVirtualModule(specifier: "/mod/cyc_imp.js", source: """
+            import "./cyc_leaf.js";
+            globalThis.__cycLog.push("imp");
+            """)
+            loader.registerVirtualModule(specifier: "/mod/cyc_setup.js", source: "globalThis.__cycLog = [];")
+
+            // Errored async cycle (B -> C -> A -> B where B throws after await)
+            loader.registerVirtualModule(specifier: "/mod/err_a.js", source: """
+            import "./err_b.js";
+            await Promise.resolve(0);
+            """)
+            loader.registerVirtualModule(specifier: "/mod/err_b.js", source: """
+            import "./err_c.js";
+            await Promise.resolve(0);
+            throw new Error("cycle-fail");
+            """)
+            loader.registerVirtualModule(specifier: "/mod/err_c.js", source: """
+            import "./err_a.js";
+            await Promise.resolve(0);
+            """)
+            loader.registerVirtualModule(specifier: "/mod/err_main.js", source: """
+            import "./err_b.js";
+            """)
+
+            // Entry module checking everything
+            loader.registerVirtualModule(specifier: "/mod/entry.js", source: """
+            import { earlyName, earlyVal } from "./hoist.js";
+            import { foo, ns } from "./merged.js";
+            import "./tla_a.js";
+            import { seen } from "./tla_b.js";
+            import "./cyc_setup.js";
+            import "./cyc_root.js";
+            import "./cyc_imp.js";
+
+            const metaNullProto = Object.getPrototypeOf(import.meta) === null;
+            let metaErrIsType = false;
+            try { await import(import.meta); } catch (e) { metaErrIsType = e instanceof TypeError; }
+
+            let proxyGetCalls = 0;
+            const sym = Symbol("s");
+            const opt = {
+                with: new Proxy({}, {
+                    ownKeys() { return [sym, "nonEnum"]; },
+                    getOwnPropertyDescriptor(_, k) {
+                        if (k === sym) return { configurable: true, enumerable: true };
+                        return { configurable: true, enumerable: false };
+                    },
+                    get() { proxyGetCalls++; return "bad"; }
+                })
+            };
+            const impLeaf = await import("./leaf.js", opt);
+
+            let pErr1 = null, pErr2 = null;
+            try { await import("./poison.js"); } catch (e) { pErr1 = e; }
+            try { await import("./poison.js"); } catch (e) { pErr2 = e; }
+
+            let cErrMain = null, cErrC = null;
+            try { await import("./err_main.js"); } catch (e) { cErrMain = e; }
+            try { await import("./err_c.js"); } catch (e) { cErrC = e; }
+
+            export const summary = [
+                earlyName + ":" + earlyVal,
+                foo + ":" + (ns.foo === 2),
+                "sib:" + seen,
+                "cyc:" + globalThis.__cycLog.join(","),
+                "meta:" + metaNullProto + ":" + metaErrIsType,
+                "proxy:" + proxyGetCalls + ":" + impLeaf.foo,
+                "poison:" + pErr1 + ":" + pErr2,
+                "errcyc:" + (cErrMain !== null && cErrMain === cErrC && cErrMain.message === "cycle-fail"),
+            ].join("|");
+            """)
+
+            let res = try vm.withBoundary {
+                try loader.loadAndEvaluate(on: vm, at: "/mod/entry.js")
+            }
+            let resPin = vm.pinRoot(res)
+            defer { vm.unpinRoot(resPin) }
+            try vm.drainMicrotasks()
+            var summary: String? = nil
+            try vm.withBoundary {
+                let thenFn = try vm.getPropertyThrowing(vm.getRoot(resPin), atomId: vm.internAtom("then"))
+                let thenPin = vm.pinRoot(thenFn)
+                defer { vm.unpinRoot(thenPin) }
+                let onF = try vm.registerNativeFunction({ vm, _, args in
+                    let s = try vm.getPropertyThrowing(args[0], atomId: vm.internAtom("summary"))
+                    summary = vm.readString(s)
+                    return .undefined
+                }, name: "", length: 1)
+                let onFPin = vm.pinRoot(onF)
+                defer { vm.unpinRoot(onFPin) }
+                _ = try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(resPin), args: [vm.getRoot(onFPin)])
+            }
+            try vm.drainMicrotasks()
+            #expect(summary == "default:123|2:true|sib:false|cyc:leaf-start,leaf-end,root-start,root-end,imp|meta:true:true|proxy:0:2|poison:raw-boom:raw-boom|errcyc:true")
+            loader.clearCache(on: vm)
+        }
+
+        try checkModules(gcStress: false)
+        try checkModules(gcStress: true)
+    }
 }

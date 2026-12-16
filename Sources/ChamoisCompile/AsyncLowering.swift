@@ -926,6 +926,12 @@ enum AsyncLowering {
         mutating func build(body: [Stmt], isArrow: Bool) -> [Stmt] {
             currentState = 0
             for s in body {
+                if case .funcDecl = s {
+                    lowerStmt(s)
+                }
+            }
+            for s in body {
+                if case .funcDecl = s { continue }
                 lowerStmt(s)
             }
             // Implicit return undefined at end of body
@@ -1362,11 +1368,12 @@ enum AsyncLowering {
                 break
 
             case .funcDecl(let name, let params, let fl, let rp, let body, let isNonCtor, let hasNonSimple, let genKind, let hints):
+                let fnDisplayName = name.hasPrefix("__ch_def") ? "default" : name
                 addHoistedVar(name)
                 emit(.expr(.assign(
                     .identifier(name),
                     .assign,
-                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, typeHints: hints)
+                    .functionExpr(name: fnDisplayName, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, typeHints: hints)
                 )))
 
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):
@@ -2137,11 +2144,12 @@ enum AsyncLowering {
             case .withStmt(let obj, let b):
                 return .withStmt(object: rewriteThis(obj), body: rewritePureStmt(b))
             case .funcDecl(let name, let params, let fl, let rp, let body, let isNC, let nonS, let genK, let hints):
+                let fnDisplayName = name.hasPrefix("__ch_def") ? "default" : name
                 addHoistedVar(name)
                 return .expr(.assign(
                     .identifier(name),
                     .assign,
-                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK, typeHints: hints)
+                    .functionExpr(name: fnDisplayName, params: params, formalLength: fl, restParam: rp, body: body, isArrow: false, isNonConstructor: isNC, hasNonSimpleParams: nonS, generatorKind: genK, typeHints: hints)
                 ))
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):
                 addHoistedVar(name)

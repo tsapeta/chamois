@@ -152,17 +152,18 @@ func installTest262EvalAndFunction(on vm: JSVM) throws {
         let arg = args[0]
         guard arg.isString else { return arg }
         let src = readEvalSource(vm, arg)
+        let callerModule = vm.activeScriptOrModuleName() ?? "<eval>"
         let mod: BytecodeModule
         do {
             mod = try JSCompiler.compileEval(
                 src,
-                moduleName: "<eval>",
+                moduleName: callerModule,
                 context: EvalCompileContext(isDirect: false, isStrictCaller: false, isGlobalVarEnv: true)
             )
         } catch {
             throw VMError.jsException("SyntaxError: \(error)")
         }
-        let loaded = try vm.loadModule(mod)
+        let loaded = try vm.loadModule(mod, sourceURL: callerModule)
         return try vm.runEval(loaded, thisVal: .object(vm.globalObject), envObj: .undefined)
     }, name: "eval", length: 1)
     let evalFnPin = vm.pinRoot(evalFn)
@@ -227,13 +228,14 @@ func installTest262EvalAndFunction(on vm: JSVM) throws {
                 forbiddenVarNames: forbidSet,
                 privateNames: privSet
             )
+            let callerModule = vm.activeScriptOrModuleName() ?? "<eval>"
             let mod: BytecodeModule
             do {
-                mod = try JSCompiler.compileEval(src, moduleName: "<eval>", context: ctx)
+                mod = try JSCompiler.compileEval(src, moduleName: callerModule, context: ctx)
             } catch {
                 throw VMError.jsException("SyntaxError: \(error)")
             }
-            let loaded = try vm.loadModule(mod)
+            let loaded = try vm.loadModule(mod, sourceURL: callerModule)
             let liveEnv = vm.getRoot(envPin)
             let callerThis = liveEnv.isObject ? vm.getProperty(liveEnv, atomId: evalThisAtom) : .object(vm.globalObject)
             return try vm.runEval(loaded, thisVal: callerThis, envObj: liveEnv)
@@ -835,8 +837,13 @@ final class Test262ModuleLoader {
         var linked: Bool = false
         var evaluating: Bool = false
         var evaluated: Bool = false
+        var dfsIndex: Int = -1
+        var dfsAncestorIndex: Int = -1
+        var onStack: Bool = false
+        weak var cycleRoot: ModuleState? = nil
         var evalPromiseRoot: HostRoot? = nil
         var evalError: Error? = nil
+        var evalErrorRoot: HostRoot? = nil
 
         var isAssetModule: Bool { moduleType != "js" }
 
@@ -850,6 +857,18 @@ final class Test262ModuleLoader {
     }
 
     private var states: [String: ModuleState] = [:]
+    private var dfsStack: [ModuleState] = []
+    private var nextDfsIndex: Int = 0
+
+    private func rethrowRecordedError(vm: JSVM, _ st: ModuleState) throws -> Never {
+        if let errRoot = st.evalErrorRoot {
+            throw vm.throwJSValue(vm.getRoot(errRoot))
+        }
+        if let err = st.evalError {
+            throw err
+        }
+        throw VMError.jsException("Error: Module evaluation failed")
+    }
 
     func resolvePath(referrer: String, specifier: String) -> String {
         if specifier.hasPrefix("/") {
@@ -869,10 +888,12 @@ final class Test262ModuleLoader {
     }
 
     private func parseGraph(vm: JSVM, path: String, moduleType: String) throws -> ModuleState {
-        let cacheKey = moduleType == "js" ? path : "\(moduleType):\(path)"
+        let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        let cacheKey = moduleType == "js" ? canonicalPath : "\(moduleType):\(canonicalPath)"
         if let existing = states[cacheKey] {
             return existing
         }
+        let path = canonicalPath
         if moduleType == "bytes" {
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
                 throw VMError.jsException("SyntaxError: Cannot find module '\(path)'")
@@ -1160,7 +1181,10 @@ final class Test262ModuleLoader {
     }
 
     private func ensureSyncEvaluated(vm: JSVM, _ st: ModuleState) throws {
-        if let err = st.evalError { throw err }
+        let target = st.cycleRoot ?? st
+        if target.evalError != nil || target.evalErrorRoot != nil {
+            try rethrowRecordedError(vm: vm, target)
+        }
         if st.evaluated { return }
         var vis: Set<String> = []
         guard isReadyForSyncExecution(st, visited: &vis) else {
@@ -1174,7 +1198,7 @@ final class Test262ModuleLoader {
         guard let compiled = st.compiled else { return }
         if compiled.hasTopLevelAwait {
             let r = try evaluateModule(vm: vm, st)
-            if st.evalPromiseRoot != nil {
+            if r.isObject {
                 outPromises.append(vm.pinRoot(r))
             }
             return
@@ -1197,20 +1221,36 @@ final class Test262ModuleLoader {
         return false
     }
 
+    /// Evaluates `st` and returns either its completion Promise (for async / async-dependent modules)
+    /// or `.undefined` (for synchronous completion).
     private func evaluateModule(vm: JSVM, _ st: ModuleState) throws -> JSValue {
-        if let err = st.evalError {
-            throw err
-        }
         if st.evaluated || st.evaluating {
-            if let ep = st.evalPromiseRoot {
+            if st.onStack {
+                return .undefined
+            }
+            let target = st.cycleRoot ?? st
+            if target.evalError != nil || target.evalErrorRoot != nil {
+                try rethrowRecordedError(vm: vm, target)
+            }
+            if let ep = target.evalPromiseRoot {
                 return vm.getRoot(ep)
             }
-            return vm.getRoot(st.nsRoot!)
+            return .undefined
         }
         st.evaluating = true
+        st.dfsIndex = nextDfsIndex
+        st.dfsAncestorIndex = nextDfsIndex
+        nextDfsIndex += 1
+        st.onStack = true
+        dfsStack.append(st)
+
         guard var compiled = st.compiled else {
             st.evaluated = true
-            return vm.getRoot(st.nsRoot!)
+            st.onStack = false
+            st.cycleRoot = st
+            if let last = dfsStack.last, last === st { dfsStack.removeLast() }
+            if dfsStack.isEmpty { nextDfsIndex = 0 }
+            return .undefined
         }
         var asyncVis: Set<String> = []
         let needsAsync = !compiled.hasTopLevelAwait && hasAsyncSubgraph(st, visited: &asyncVis)
@@ -1229,7 +1269,7 @@ final class Test262ModuleLoader {
             try vm.arrayPush(arrayVal: vm.getRoot(impArrPin), element: vm.getRoot(nsToPass))
         }
 
-        let loaded = try vm.loadModule(compiled.bytecode)
+        let loaded = try vm.loadModule(compiled.bytecode, sourceURL: st.path)
         let execFn = try vm.run(loaded)
         let execPin = vm.pinRoot(execFn)
         defer { vm.unpinRoot(execPin) }
@@ -1245,33 +1285,57 @@ final class Test262ModuleLoader {
         let evalDepsFn = try vm.registerNativeFunction({ [weak self] vm, _, _ in
             guard let self else { return .undefined }
             var depPromises: [HostRoot] = []
+            var seenDepPromiseKeys: Set<String> = []
+            defer {
+                for p in depPromises { vm.unpinRoot(p) }
+            }
             for req in compiled.requestedModules {
                 let dep = try self.depState(for: st, specifier: req.specifier, attributes: req.attributes)
                 if req.phase == "defer" {
                     var vis: Set<String> = []
                     try self.evaluateAsyncOnlyDeps(vm: vm, dep, visited: &vis, outPromises: &depPromises)
                 } else {
-                    let r = try self.evaluateModule(vm: vm, dep)
-                    if dep.evalPromiseRoot != nil {
-                        depPromises.append(vm.pinRoot(r))
+                    if dep.evaluating && dep.onStack {
+                        st.dfsAncestorIndex = min(st.dfsAncestorIndex, dep.dfsAncestorIndex)
+                    } else if dep.evaluated || dep.evaluating {
+                        let target = dep.cycleRoot ?? dep
+                        if target.evalError != nil || target.evalErrorRoot != nil {
+                            try self.rethrowRecordedError(vm: vm, target)
+                        }
+                        if let ep = target.evalPromiseRoot, seenDepPromiseKeys.insert(target.cacheKey).inserted {
+                            depPromises.append(vm.pinRoot(vm.getRoot(ep)))
+                        }
+                    } else {
+                        _ = try self.evaluateModule(vm: vm, dep)
+                        if dep.onStack {
+                            st.dfsAncestorIndex = min(st.dfsAncestorIndex, dep.dfsAncestorIndex)
+                        }
+                        let target = dep.onStack ? dep : (dep.cycleRoot ?? dep)
+                        if let ep = target.evalPromiseRoot, seenDepPromiseKeys.insert(target.cacheKey).inserted {
+                            depPromises.append(vm.pinRoot(vm.getRoot(ep)))
+                        }
                     }
                 }
             }
             if depPromises.isEmpty {
                 return .undefined
             }
+            if depPromises.count == 1 {
+                return vm.getRoot(depPromises[0])
+            }
             let pArr = try vm.allocSVArray(capacity: depPromises.count)
             let pArrPin = vm.pinRoot(pArr)
-            defer {
-                vm.unpinRoot(pArrPin)
-                for p in depPromises { vm.unpinRoot(p) }
-            }
+            defer { vm.unpinRoot(pArrPin) }
             for p in depPromises {
                 try vm.arrayPush(arrayVal: vm.getRoot(pArrPin), element: vm.getRoot(p))
             }
             let promiseCtor = try vm.getPropertyThrowing(.object(vm.globalObject), atomId: vm.internAtom("Promise"))
-            let allFn = try vm.getPropertyThrowing(promiseCtor, atomId: vm.internAtom("all"))
-            return try vm.call(allFn, thisVal: promiseCtor, args: [vm.getRoot(pArrPin)])
+            let pCtorPin = vm.pinRoot(promiseCtor)
+            defer { vm.unpinRoot(pCtorPin) }
+            let allFn = try vm.getPropertyThrowing(vm.getRoot(pCtorPin), atomId: vm.internAtom("all"))
+            let allPin = vm.pinRoot(allFn)
+            defer { vm.unpinRoot(allPin) }
+            return try vm.call(vm.getRoot(allPin), thisVal: vm.getRoot(pCtorPin), args: [vm.getRoot(pArrPin)])
         }, name: "__ch_mod_eval_deps", length: 0)
         let evalDepsPin = vm.pinRoot(evalDepsFn)
         defer { vm.unpinRoot(evalDepsPin) }
@@ -1289,23 +1353,41 @@ final class Test262ModuleLoader {
             if compiled.hasTopLevelAwait {
                 let curRes = vm.getRoot(resPin)
                 if curRes.isObject {
-                    let thenFn = try vm.getPropertyThrowing(curRes, atomId: vm.internAtom("then"))
-                    if vm.isCallable(thenFn), let nsPin = st.nsRoot {
-                        let returnNsFn = try vm.registerNativeFunction({ vm, _, _ in
-                            vm.getRoot(nsPin)
-                        }, name: "", length: 0)
-                        let rPin = vm.pinRoot(returnNsFn)
-                        defer { vm.unpinRoot(rPin) }
-                        let chained = try vm.call(thenFn, thisVal: curRes, args: [vm.getRoot(rPin)])
-                        st.evalPromiseRoot = vm.pinRoot(chained)
-                        return chained
-                    }
+                    st.evalPromiseRoot = vm.pinRoot(curRes)
                 }
             }
-            return vm.getRoot(st.nsRoot!)
+
+            if st.dfsAncestorIndex == st.dfsIndex {
+                while let top = dfsStack.popLast() {
+                    top.onStack = false
+                    top.cycleRoot = st
+                    if top === st { break }
+                }
+                if dfsStack.isEmpty { nextDfsIndex = 0 }
+            }
+
+            if let ep = st.evalPromiseRoot {
+                return vm.getRoot(ep)
+            }
+            return .undefined
         } catch {
+            let rawErrRoot: HostRoot? = vm.peekPendingExceptionValue().map { vm.pinRoot($0) }
             st.evalError = error
+            st.evalErrorRoot = rawErrRoot
             st.evaluated = true
+            if st.onStack {
+                while let top = dfsStack.popLast() {
+                    top.onStack = false
+                    top.evaluated = true
+                    top.cycleRoot = st
+                    if top.evalError == nil { top.evalError = error }
+                    if top.evalErrorRoot == nil, let r = rawErrRoot {
+                        top.evalErrorRoot = (top === st) ? r : vm.pinRoot(vm.getRoot(r))
+                    }
+                    if top === st { break }
+                }
+                if dfsStack.isEmpty { nextDfsIndex = 0 }
+            }
             throw error
         }
     }
@@ -1360,7 +1442,23 @@ final class Test262ModuleLoader {
             defer { vm.unpinRoot(retPin) }
             return try vm.call(thenFn, thisVal: vm.getRoot(allPin), args: [vm.getRoot(retPin)])
         }
-        return try evaluateModule(vm: vm, st)
+        let evalRes = try evaluateModule(vm: vm, st)
+        if evalRes.isObject {
+            let resPin = vm.pinRoot(evalRes)
+            defer { vm.unpinRoot(resPin) }
+            let thenFn = try vm.getPropertyThrowing(vm.getRoot(resPin), atomId: vm.internAtom("then"))
+            let thenPin = vm.pinRoot(thenFn)
+            defer { vm.unpinRoot(thenPin) }
+            if vm.isCallable(vm.getRoot(thenPin)), let nsPin = st.nsRoot {
+                let retNsFn = try vm.registerNativeFunction({ vm, _, _ in
+                    vm.getRoot(nsPin)
+                }, name: "", length: 0)
+                let rPin = vm.pinRoot(retNsFn)
+                defer { vm.unpinRoot(rPin) }
+                return try vm.call(vm.getRoot(thenPin), thisVal: vm.getRoot(resPin), args: [vm.getRoot(rPin)])
+            }
+        }
+        return vm.getRoot(st.nsRoot!)
     }
 }
 
@@ -1496,7 +1594,8 @@ func runSingleTest(
                 }
             }
         } else if let bc {
-            let loaded = try vm.loadModule(bc)
+            let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.path
+            let loaded = try vm.loadModule(bc, sourceURL: canonicalPath)
             if useAOT {
                 let sym = "t262_" + String(abs(relPath.hashValue))
                 let lib = try ClangAOTDriver.compileAndLoad(bc, options: AOTEmitOptions(symbolPrefix: sym))

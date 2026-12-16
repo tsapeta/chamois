@@ -2581,14 +2581,20 @@ public final class JSCompiler {
                     fb.emit(Insn.abc(CH_OP_STRICT_EQ, a: isUndefR, b: r, c: undefR))
                     let jmpKeep = fb.emit(Insn.asbx(CH_OP_JMP_FALSE, a: isUndefR, sbx: 0))
                     if let localThis = fb.lookupLocal("__ch_this"), localThis.isBoxed {
-                        fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: r, b: localThis.reg))
+                        let peekBase = try fb.allocContiguous(2)
+                        try emitExpr(.identifier("__ch_peek_this_cell"), into: peekBase, fb: fb)
+                        fb.emit(Insn.abc(CH_OP_MOVE, a: peekBase &+ 1, b: localThis.reg))
+                        fb.emit(Insn.abc(CH_OP_CALL, a: r, b: peekBase, c: 1))
                     } else if tr != r {
                         fb.emit(Insn.abc(CH_OP_MOVE, a: r, b: tr))
                     }
                     fb.patchJump(at: jmpKeep, target: fb.code.count)
                 } else {
                     if let localThis = fb.lookupLocal("__ch_this"), localThis.isBoxed {
-                        fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: r, b: localThis.reg))
+                        let peekBase = try fb.allocContiguous(2)
+                        try emitExpr(.identifier("__ch_peek_this_cell"), into: peekBase, fb: fb)
+                        fb.emit(Insn.abc(CH_OP_MOVE, a: peekBase &+ 1, b: localThis.reg))
+                        fb.emit(Insn.abc(CH_OP_CALL, a: r, b: peekBase, c: 1))
                     } else if tr != r {
                         fb.emit(Insn.abc(CH_OP_MOVE, a: r, b: tr))
                     }
@@ -2610,8 +2616,9 @@ public final class JSCompiler {
             if fb.isStrict && (name == "eval" || name == "arguments") {
                 throw CompileError.codegenError("SyntaxError: Unexpected eval or arguments in strict mode")
             }
+            let fnDisplayName = name.hasPrefix("__ch_def") ? "default" : name
             let fnId = try compileFunction(
-                name: name,
+                name: fnDisplayName,
                 params: params,
                 formalLength: formalLength,
                 restParam: restParam,

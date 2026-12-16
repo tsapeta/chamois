@@ -2301,7 +2301,7 @@ extension JSVM {
             if let existing = vm.moduleImportMetas[modName] {
                 return existing
             }
-            let metaPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.objectProto)
+            let metaPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
             let metaVal = JSValue.object(metaPtr)
             vm.moduleImportMetas[modName] = metaVal
             return metaVal
@@ -2337,6 +2337,7 @@ extension JSVM {
                 do {
                     let specStr = try vm.toJSString(vm.getRoot(specPin))
                     let curOpt = vm.getRoot(optPin)
+                    var cleanOptVal: JSValue = .undefined
                     if hasOptions && !curOpt.isUndefined {
                         guard curOpt.isObject || curOpt.isClosure else {
                             throw VMError.jsException("TypeError: import() options must be an object")
@@ -2349,6 +2350,8 @@ extension JSVM {
                             let wIdx = vm.pushTempRoot(withVal)
                             let keysArr = try vm.ownPropertyNamesArray(vm.tempRoot(at: wIdx), onlyEnumerable: true)
                             let kIdx = vm.pushTempRoot(keysArr)
+                            let cleanWith = JSValue.object(try vm.allocObjectCell(inlineCap: 4, proto: .null))
+                            let cwIdx = vm.pushTempRoot(cleanWith)
                             let kLen = vm.getArrayLikeLength(vm.tempRoot(at: kIdx))
                             for i in 0..<kLen {
                                 let kVal = vm.getIndexedElement(vm.tempRoot(at: kIdx), index: i)
@@ -2357,16 +2360,44 @@ extension JSVM {
                                     guard v.isString else {
                                         throw VMError.jsException("TypeError: import attribute value must be a string")
                                     }
+                                    let vIdx = vm.pushTempRoot(v)
+                                    try vm.setProperty(vm.tempRoot(at: cwIdx), atomId: vm.internAtom(k), value: vm.tempRoot(at: vIdx))
+                                    vm.popTempRoots(to: vIdx)
                                 }
                             }
+                            let cleanOptObj = JSValue.object(try vm.allocObjectCell(inlineCap: 2, proto: .null))
+                            let coIdx = vm.pushTempRoot(cleanOptObj)
+                            try vm.setProperty(vm.tempRoot(at: coIdx), atomId: withAtom, value: vm.tempRoot(at: cwIdx))
+                            cleanOptVal = vm.tempRoot(at: coIdx)
                         }
                     }
+                    let coFinalIdx = vm.pushTempRoot(cleanOptVal)
                     guard let handler = vm.dynamicImportHandler else {
                         throw VMError.jsException("TypeError: Dynamic import is not configured on this VM")
                     }
-                    let nsOrPromise = try handler(vm, referrer, specStr, curOpt, phase)
-                    let nsIdx = vm.pushTempRoot(nsOrPromise)
-                    _ = try vm.call(vm.tempRoot(at: rMark), thisVal: .undefined, args: [vm.tempRoot(at: nsIdx)])
+                    let resPin = vm.pinRoot(vm.tempRoot(at: rMark))
+                    let rejPin = vm.pinRoot(vm.tempRoot(at: rejIdx))
+                    let cleanOptPin = vm.pinRoot(vm.tempRoot(at: coFinalIdx))
+                    let jobFn = try vm.registerNativeFunction({ vm, _, _ in
+                        defer {
+                            vm.unpinRoot(resPin)
+                            vm.unpinRoot(rejPin)
+                            vm.unpinRoot(cleanOptPin)
+                        }
+                        do {
+                            let nsOrPromise = try handler(vm, referrer, specStr, vm.getRoot(cleanOptPin), phase)
+                            let nsIdx = vm.pushTempRoot(nsOrPromise)
+                            defer { vm.popTempRoots(to: nsIdx) }
+                            _ = try vm.call(vm.getRoot(resPin), thisVal: .undefined, args: [vm.tempRoot(at: nsIdx)])
+                        } catch {
+                            let errVal = try extractThrown(vm, error)
+                            let eIdx = vm.pushTempRoot(errVal)
+                            defer { vm.popTempRoots(to: eIdx) }
+                            _ = try vm.call(vm.getRoot(rejPin), thisVal: .undefined, args: [vm.tempRoot(at: eIdx)])
+                        }
+                        return .undefined
+                    }, name: "", length: 0)
+                    vm.queueMicrotask(jobFn)
                 } catch {
                     let errVal = try extractThrown(vm, error)
                     let eIdx = vm.pushTempRoot(errVal)

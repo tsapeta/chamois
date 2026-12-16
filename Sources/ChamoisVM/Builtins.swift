@@ -4772,6 +4772,10 @@ extension JSVM {
             try vm.writeUpvalCellValue(vm.tempRoot(at: mark), value: vm.tempRoot(at: instIdx))
             return vm.tempRoot(at: instIdx)
         })
+        try setGlobal("__ch_peek_this_cell", try registerNativeFunction { vm, _, args in
+            guard let thisCell = args.first else { return .empty }
+            return vm.readUpvalCellValue(thisCell)
+        })
         try setGlobal("__ch_super_get", try registerNativeFunction { vm, _, args in
             guard args.count >= 3 else { return .undefined }
             let mark = vm.pushTempRoot(args[0])
@@ -5376,6 +5380,7 @@ extension JSVM {
         let promiseRejectRoot = pinOldIntrinsicRoot(getProperty(promiseCtor, atomId: internAtom("reject")))
         let promiseWithResolversRoot = pinOldIntrinsicRoot(getProperty(promiseCtor, atomId: internAtom("withResolvers")))
         let promiseThenRoot = pinOldIntrinsicRoot(getProperty(.object(promiseProto), atomId: internAtom("then")))
+        let performPromiseThenRoot = pinOldIntrinsicRoot(getGlobal("__ch_perform_promise_then"))
 
         let asyncIterProtoVal = JSValue.object(asyncIteratorProto)
         try defineBuiltin(asyncIterProtoVal, name: "\(JSVM.symPrefix)asyncIterator", value: try registerNativeFunction({ _, thisVal, _ in
@@ -5852,9 +5857,9 @@ extension JSVM {
             if closeOnRejection && !isDone {
                 let onRej = try allocHelperClosure(vm, fnId: afsiRejFnId, upvalues: [vm.getOldIntrinsicRoot(afsiRejNativeRoot), vm.tempRoot(at: syncIterIdx), .bool(true)])
                 let onRejIdx = vm.pushTempRoot(onRej)
-                return try vm.call(vm.getOldIntrinsicRoot(promiseThenRoot), thisVal: vm.tempRoot(at: pIdx), args: [vm.tempRoot(at: onFulIdx), vm.tempRoot(at: onRejIdx)])
+                return try vm.call(vm.getOldIntrinsicRoot(performPromiseThenRoot), thisVal: .undefined, args: [vm.tempRoot(at: pIdx), vm.tempRoot(at: onFulIdx), vm.tempRoot(at: onRejIdx)])
             }
-            return try vm.call(vm.getOldIntrinsicRoot(promiseThenRoot), thisVal: vm.tempRoot(at: pIdx), args: [vm.tempRoot(at: onFulIdx), .undefined])
+            return try vm.call(vm.getOldIntrinsicRoot(performPromiseThenRoot), thisVal: .undefined, args: [vm.tempRoot(at: pIdx), vm.tempRoot(at: onFulIdx), .undefined])
         }
 
         let afsiProtoPtr = try allocObjectCell(inlineCap: 4, proto: asyncIteratorProto, oldGen: true)

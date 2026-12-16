@@ -455,11 +455,12 @@ enum GeneratorLowering {
             var hoistedFns: [Stmt] = []
             for s in effectiveBody {
                 if case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor, let hasNonSimple, let genKind, let hints) = s {
+                    let fnDisplayName = name.hasPrefix("__ch_def") ? "default" : name
                     addHoistedVar(name)
                     hoistedFns.append(.expr(.assign(
                         .identifier(name),
                         .assign,
-                        .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, typeHints: hints)
+                        .functionExpr(name: fnDisplayName, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, typeHints: hints)
                     )))
                 }
             }
@@ -722,8 +723,13 @@ enum GeneratorLowering {
                 }
 
             case .returnStmt(let expr):
-                let rawVal = expr.map { lowerExpr($0) } ?? .undefined
-                let val = isAsync ? emitAsyncAwait(rawVal) : rawVal
+                let val: Expr
+                if let expr {
+                    let rawVal = lowerExpr(expr)
+                    val = isAsync ? emitAsyncAwait(rawVal) : rawVal
+                } else {
+                    val = .undefined
+                }
                 let retTmp = freshTemp()
                 emit(.expr(.assign(.identifier(retTmp), .assign, val)))
                 if usesHandlers, let firstTarget = loopTargets.first, activeFinallyStates.count == firstTarget.finallyDepth, handlerDepth > firstTarget.handlerDepth {
@@ -903,11 +909,12 @@ enum GeneratorLowering {
                 break
 
             case .funcDecl(let name, let params, let fl, let rp, let fbody, let isNonCtor, let hasNonSimple, let genKind, let hints):
+                let fnDisplayName = name.hasPrefix("__ch_def") ? "default" : name
                 let targetName = declareLocal(kind: .varKind, name: name)
                 emit(.expr(.assign(
                     .identifier(targetName),
                     .assign,
-                    .functionExpr(name: name, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, typeHints: hints)
+                    .functionExpr(name: fnDisplayName, params: params, formalLength: fl, restParam: rp, body: fbody, isArrow: false, isNonConstructor: isNonCtor, hasNonSimpleParams: hasNonSimple, generatorKind: genKind, typeHints: hints)
                 )))
 
             case .classDecl(let name, let sc, let ctor, let methods, let fields, let sb):
@@ -1381,9 +1388,8 @@ enum GeneratorLowering {
                         elseBranch: nil
                     ))
                     emit(.expr(.assign(.identifier(valVar), .assign, .member(.identifier(stepVar), "value"))))
-                    let awaitedYield = emitAsyncAwait(.identifier(valVar))
                     emit(.expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(resumeState)))))
-                    emit(.returnStmt(iterResult(value: awaitedYield, done: false)))
+                    emit(.returnStmt(iterResult(value: .identifier(valVar), done: false)))
 
                     currentState = resumeState
                     emit(.ifStmt(
@@ -1456,12 +1462,12 @@ enum GeneratorLowering {
                     let awaitedRetArg = emitAsyncAwait(.identifier(argSaveVar))
                     emit(.expr(.assign(.identifier(argSaveVar), .assign, awaitedRetArg)))
                     emit(.expr(.assign(.identifier(methodVar), .assign, .call(.identifier("__ch_async_get_method"), [.identifier(iterVar), .string("return")]))))
+                    let retNoMethodState = newState()
                     let retCallState = newState()
                     emit(.ifStmt(
                         cond: .binary(.strictEq, .identifier(methodVar), .undefined),
                         thenBranch: .block([
-                            .expr(.assign(.identifier(resTmp), .assign, .identifier(argSaveVar))),
-                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(retFinishState)))),
+                            .expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(retNoMethodState)))),
                             .breakStmt(nil),
                         ]),
                         elseBranch: .block([
@@ -1469,6 +1475,11 @@ enum GeneratorLowering {
                             .breakStmt(nil),
                         ])
                     ))
+
+                    currentState = retNoMethodState
+                    let awaitedNoMethod = emitAsyncAwait(.identifier(argSaveVar))
+                    emit(.expr(.assign(.identifier(resTmp), .assign, awaitedNoMethod)))
+                    jumpTo(retFinishState)
 
                     currentState = retCallState
                     emit(.expr(.assign(.identifier(stepRawVar), .assign, .call(.identifier("__ch_async_call_method"), [.identifier(iterVar), .identifier(methodVar), .identifier(argSaveVar)]))))
@@ -1496,9 +1507,8 @@ enum GeneratorLowering {
 
                     currentState = retYieldState
                     emit(.expr(.assign(.identifier(valVar), .assign, .member(.identifier(stepVar), "value"))))
-                    let awaitedRetYield = emitAsyncAwait(.identifier(valVar))
                     emit(.expr(.assign(.identifier("$ch_g_st"), .assign, .number(Double(resumeState)))))
-                    emit(.returnStmt(iterResult(value: awaitedRetYield, done: false)))
+                    emit(.returnStmt(iterResult(value: .identifier(valVar), done: false)))
 
                     currentState = retFinishState
                     emitGenReturn(.identifier(resTmp))

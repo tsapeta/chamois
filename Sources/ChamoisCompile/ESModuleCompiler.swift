@@ -545,7 +545,21 @@ extension Parser {
                         } else {
                             let fnExpr = Self.inferName(try parseFuncExpr(isAsync: isAsync), name: "default")
                             let defTmp = freshTemp("__ch_def")
-                            stmts.append(.varDecl(kind: .constKind, name: defTmp, initExpr: fnExpr))
+                            if case .functionExpr(_, let params, let formalLength, let restParam, let body, _, let isNonConstructor, _, _, let hasNonSimpleParams, let generatorKind, _, let typeHints) = fnExpr {
+                                stmts.append(.funcDecl(
+                                    name: defTmp,
+                                    params: params,
+                                    formalLength: formalLength,
+                                    restParam: restParam,
+                                    body: body,
+                                    isNonConstructor: isNonConstructor,
+                                    hasNonSimpleParams: hasNonSimpleParams,
+                                    generatorKind: generatorKind,
+                                    typeHints: typeHints
+                                ))
+                            } else {
+                                stmts.append(.varDecl(kind: .constKind, name: defTmp, initExpr: fnExpr))
+                            }
                             localExports.append(ESModuleLocalExport(exportedName: "default", localName: defTmp))
                         }
                     } else if current.kind == .kwClass {
@@ -704,6 +718,30 @@ extension Parser {
                 throw CompileError.parseError("Export '\(ex.localName)' is not defined", 1, 1)
             }
         }
+
+        // ES2025 16.2.1.7.1 ParseModule step 10.a.ii: re-exporting an imported binding produces
+        // an indirect export entry so `export *` ambiguity checks trace to the originating binding.
+        var importBindingMap: [String: (specifier: String, importedName: String?, phase: String, attributes: [String: String])] = [:]
+        for imp in imports {
+            for b in imp.bindings {
+                importBindingMap[b.localName] = (imp.specifier, b.importedName, imp.phase, imp.attributes)
+            }
+        }
+        var filteredLocalExports: [ESModuleLocalExport] = []
+        filteredLocalExports.reserveCapacity(localExports.count)
+        for ex in localExports {
+            if let ib = importBindingMap[ex.localName], ib.phase != "defer" {
+                reexports.append(ESModuleReexport(
+                    specifier: ib.specifier,
+                    exportedName: ex.exportedName,
+                    importedName: ib.importedName,
+                    attributes: ib.attributes
+                ))
+            } else {
+                filteredLocalExports.append(ex)
+            }
+        }
+        localExports = filteredLocalExports
 
         let loweredStmts = lowerUsingBlock(stmts)
         return ParsedESModule(stmts: loweredStmts, imports: imports, localExports: localExports, reexports: reexports, requestedModules: requestedModules)
@@ -970,9 +1008,19 @@ extension JSCompiler {
 
         let rewrittenBody = parsed.stmts.map { rwStmt($0, shadowed: []) }
         let hasTLA = forceAsync || AsyncLowering.containsAwait(stmts: rewrittenBody)
-        let evalDepsStmt: Stmt = hasTLA
-            ? .expr(.awaitExpr(.call(.identifier("__ch_mod_eval_deps"), [])))
-            : .expr(.call(.identifier("__ch_mod_eval_deps"), []))
+        let evalDepsStmt: Stmt
+        if hasTLA {
+            evalDepsStmt = .seq([
+                .varDecl(kind: .varKind, name: "__ch_dp", initExpr: .call(.identifier("__ch_mod_eval_deps"), [])),
+                .ifStmt(
+                    cond: .binary(.strictNeq, .identifier("__ch_dp"), .undefined),
+                    thenBranch: .expr(.awaitExpr(.identifier("__ch_dp"))),
+                    elseBranch: nil
+                ),
+            ])
+        } else {
+            evalDepsStmt = .expr(.call(.identifier("__ch_mod_eval_deps"), []))
+        }
         let fullBody = [.expr(.string("use strict"))] + exportPreamble + [evalDepsStmt] + rewrittenBody
         let execBody: [Stmt] = hasTLA ? AsyncLowering.lower(body: fullBody, isArrow: false) : fullBody
 

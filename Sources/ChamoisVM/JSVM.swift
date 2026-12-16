@@ -5887,6 +5887,39 @@ public final class JSVM: GCRootVisitor {
         return lines.joined(separator: "\n")
     }
 
+    /// Returns the source URL of the active script or module on the call stack, skipping `<eval>` frames.
+    public func activeScriptOrModuleName() -> String? {
+        guard let topFp = statePtr.pointee.fp else { return nil }
+        var cur = topFp
+        var count = 0
+        while cur >= frameStack && count < 128 {
+            let fnId = Int(cur.pointee.fnId)
+            if let (mod, _) = resolveFunctionOrigin(fnId) {
+                let url = mod.sourceURL
+                if !url.isEmpty && url != "<eval>" && url != "<ShadowRealm>" {
+                    return url
+                }
+            }
+            if cur == frameStack { break }
+            cur = cur.advanced(by: -1)
+            count += 1
+        }
+        return nil
+    }
+
+    /// Returns the raw JS value currently pending as an exception, if any (without clearing it).
+    public func peekPendingExceptionValue() -> JSValue? {
+        guard hasPendingJSException else { return nil }
+        return JSValue(raw: statePtr.pointee.exception)
+    }
+
+    /// Sets `value` as the pending JS exception and returns a `VMError` to throw so callers catch the exact JS value.
+    public func throwJSValue(_ value: JSValue) -> VMError {
+        statePtr.pointee.exception = value.raw
+        hasPendingJSException = true
+        return VMError.jsException(safeExceptionSummary(value))
+    }
+
     func readOwnInternalSlot(_ val: JSValue, atomId: UInt32) -> JSValue? {
         guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
         let raw = heap.rawPtr(ptr)
