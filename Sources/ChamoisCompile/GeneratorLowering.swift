@@ -72,7 +72,7 @@ enum GeneratorLowering {
             if let sc, containsSuspend(expr: sc) { return true }
             if methods.contains(where: { $0.keyExpr.map { containsSuspend(expr: $0) } ?? false }) { return true }
             return fields.contains(where: { $0.keyExpr.map { containsSuspend(expr: $0) } ?? false })
-        case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .funcDecl:
+        case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody, .funcDecl:
             return false
         }
     }
@@ -156,7 +156,7 @@ enum GeneratorLowering {
             return usesIdentifier(name, in: tb) || (cb.map { usesIdentifier(name, in: $0) } ?? false) || (fb.map { usesIdentifier(name, in: $0) } ?? false)
         case .withStmt(let obj, let b):
             return usesIdentifier(name, in: obj) || usesIdentifier(name, in: b)
-        case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .funcDecl, .classDecl: return false
+        case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody, .funcDecl, .classDecl: return false
         }
     }
 
@@ -915,7 +915,7 @@ enum GeneratorLowering {
             case .debuggerStmt:
                 break
 
-            case .sourcePos:
+            case .sourcePos, .lazyBody:
                 // Keep the position with the code of the statement in its state.
                 emit(stmt)
 

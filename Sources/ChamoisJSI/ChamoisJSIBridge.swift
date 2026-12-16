@@ -282,7 +282,10 @@ private func prepareScriptBacking(
         }
     }
     return .bytecode(try JSCompiler.compile(
-        decodeUTF8String(ptr, len), moduleName: moduleName, debugStatements: debugStatements))
+        decodeUTF8String(ptr, len),
+        moduleName: moduleName,
+        debugStatements: debugStatements,
+        lazy: !debugStatements && len >= 16_384))
 }
 
 private func loadPreparedBacking(_ backing: PreparedBacking, into vm: JSVM, sourceURL: String) throws -> LoadedModule {

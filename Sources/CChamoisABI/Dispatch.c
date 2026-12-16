@@ -4988,6 +4988,9 @@ enum {
     CH_XOP_COUNT
 };
 _Static_assert(CH_XOP_COUNT <= 256, "fused opcodes must fit in the 8-bit opcode field");
+_Static_assert(sizeof(ChLitEntry) == 16, "ChLitEntry must stay 16 bytes for zero-copy .chbc v2");
+_Static_assert(sizeof(ChLitObjDesc) == 16, "ChLitObjDesc must stay 16 bytes for zero-copy .chbc v2");
+_Static_assert(sizeof(ChLitArrDesc) == 16, "ChLitArrDesc must stay 16 bytes for zero-copy .chbc v2");
 /* L_ret tells construct frames (newTarget = the closure) from call frames (newTarget = undefined)
  * by this one bit of the NaN-box tag. */
 #define CH_CONSTRUCT_FRAME_BIT (UINT64_C(1) << 50)
@@ -5116,6 +5119,8 @@ static __attribute__((noinline)) uint32_t ch_interp_materialize_cold_mapped(ChVm
     fm->pad1 = (uint16_t)(vm->mappedRealmPad | CH_FUNC_PAD1_COLD | (CH_FUNC_COLD_INIT_COUNT << CH_FUNC_PAD1_COUNT_SHIFT));
     fm->ctorInlineCap = 0;
     fm->closureBase = vm->mappedBaseFnId + closureBase;
+    fm->nameVal = 0;
+    fm->litBuf = vm->mappedLitBuf;
     vm->funcOrigins[denseIdx].modIndex = vm->mappedModIndex;
     vm->funcOrigins[denseIdx].localId = localId;
     vm->mappedFuncSlots[mappedIdx] = denseIdx + 1u;
@@ -5795,6 +5800,8 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_OP_CALL_THIS] = &&L_call_this,
         [CH_OP_SWITCH_INT] = &&L_switch_int,
         [CH_OP_SWITCH_STR] = &&L_switch_str,
+        [CH_OP_NEW_OBJ_BUF] = &&L_new_obj_buf,
+        [CH_OP_NEW_ARR_BUF] = &&L_new_arr_buf,
 
         /* Interpreter-only fused opcodes (see chamois_interp_fuse). */
         [CH_XOP_LT_JF] = &&L_x_lt_jf,
@@ -6671,6 +6678,40 @@ L_new_array: {
     }
     ch_sync_before_slow(vm, fp, ip);
     HANDLE_STATUS(vm->ops.newArray(vm, len, elemKind, &out));
+    regs[a] = out;
+    DISPATCH();
+}
+
+L_new_obj_buf: {
+    uint8_t a = A_OF(w);
+    uint32_t tplIdx = BX_OF(w);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(ch_new_obj_buf_fast(vm, fm, tplIdx, &out), 1)) {
+        regs[a] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.newObjBuf(vm, tplIdx, &out));
+    cage = vm->cageBase;
+    fm = &vm->funcs[fp->fnId];
+    ics = fm->ics;
+    regs[a] = out;
+    DISPATCH();
+}
+
+L_new_arr_buf: {
+    uint8_t a = A_OF(w);
+    uint32_t tplIdx = BX_OF(w);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(ch_new_arr_buf_fast(vm, fm, tplIdx, &out), 1)) {
+        regs[a] = out;
+        DISPATCH();
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    HANDLE_STATUS(vm->ops.newArrBuf(vm, tplIdx, &out));
+    cage = vm->cageBase;
+    fm = &vm->funcs[fp->fnId];
+    ics = fm->ics;
     regs[a] = out;
     DISPATCH();
 }
@@ -9011,6 +9052,8 @@ int32_t chamois_verify_and_scan_atoms(
     uint32_t functionCount,
     uint16_t numICs,
     uint32_t closureBase,
+    uint32_t litObjCount,
+    uint32_t litArrCount,
     const uint32_t *atomMap,
     uint32_t *missingAtoms,
     uint32_t missingCap,
@@ -9196,6 +9239,12 @@ int32_t chamois_verify_and_scan_atoms(
             }
             case CH_OP_NEW_CLOSURE:
                 if (__builtin_expect(a >= nr || (uint64_t)closureBase + (uint64_t)bx >= (uint64_t)functionCount, 0)) return 20;
+                break;
+            case CH_OP_NEW_OBJ_BUF:
+                if (__builtin_expect(a >= nr || bx >= litObjCount, 0)) return 39;
+                break;
+            case CH_OP_NEW_ARR_BUF:
+                if (__builtin_expect(a >= nr || bx >= litArrCount, 0)) return 40;
                 break;
             case CH_OP_GET_GLOBAL:
             case CH_OP_SET_GLOBAL: {

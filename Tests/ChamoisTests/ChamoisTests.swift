@@ -2095,14 +2095,13 @@ struct ChamoisTests {
         let bc = try JSCompiler.compile(script)
         func newObjects(_ name: String) -> Int {
             guard let fn = bc.functions.first(where: { $0.name == name }) else { return -1 }
-            // These opcodes take an extension word (see BytecodeModule.verifyFunction).
-            let extOps = Set([CH_OP_GET_PROP, CH_OP_SET_PROP, CH_OP_CALL_METHOD, CH_OP_GET_GLOBAL, CH_OP_SET_GLOBAL].map { UInt32($0.rawValue) })
             var count = 0
             var pc = 0
             while pc < fn.code.count {
-                let op = fn.code[pc] & 0xff
-                if op == UInt32(CH_OP_NEW_OBJECT.rawValue) { count += 1 }
-                pc += extOps.contains(op) ? 2 : 1
+                let w = fn.code[pc]
+                let op = w & 0xff
+                if op == UInt32(CH_OP_NEW_OBJECT.rawValue) || op == UInt32(CH_OP_NEW_OBJ_BUF.rawValue) { count += 1 }
+                pc += Int(ch_insn_word_count(w))
             }
             return count
         }

@@ -959,7 +959,242 @@ extension JSVM {
             }
         }
 
+        ops.newObjBuf = { state, tplIdx, outVal in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            guard let fp = state!.pointee.fp,
+                  let (mod, _) = vm.resolveFunctionOrigin(fp.pointee.fnId) else {
+                return CH_DISPATCH_THROW
+            }
+            do {
+                let obj = try vm.newObjBufSlowLocked(mod: mod, tplIdx: tplIdx)
+                vm.syncToC()
+                outVal!.pointee = obj.raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
+        }
+
+        ops.newArrBuf = { state, tplIdx, outVal in
+            let vm = recoverVM(state)
+            vm.syncFromC()
+            vm.hasPendingJSException = false
+            guard let fp = state!.pointee.fp,
+                  let (mod, _) = vm.resolveFunctionOrigin(fp.pointee.fnId) else {
+                return CH_DISPATCH_THROW
+            }
+            do {
+                let arr = try vm.newArrBufSlowLocked(mod: mod, tplIdx: tplIdx)
+                vm.syncToC()
+                outVal!.pointee = arr.raw
+                return CH_DISPATCH_OK
+            } catch {
+                return handleSlowError(error, vm: vm, state: state)
+            }
+        }
+
         return ops
+    }
+
+    func newObjBufSlowLocked(mod: LoadedModule, tplIdx: UInt32) throws -> JSValue {
+        guard let tblPtr = mod.litBufPtr,
+              Int(tplIdx) < Int(tblPtr.pointee.objCount),
+              let objs = tblPtr.pointee.objs,
+              let entries = tblPtr.pointee.entries,
+              let cache = tblPtr.pointee.objCache else {
+            throw VMError.runtimeError("Literal object template \(tplIdx) out of range")
+        }
+        let desc = objs[Int(tplIdx)]
+        let count = Int(desc.count)
+        let cap = desc.inlineCap
+        let entryBase = Int(desc.entryOffset)
+        guard count >= 2, count <= 255, cap >= desc.count, cap <= 255,
+              UInt64(desc.entryOffset) + UInt64(desc.count) <= UInt64(tblPtr.pointee.entryCount) else {
+            throw VMError.runtimeError("Invalid literal object template \(tplIdx)")
+        }
+
+        // Materialize all string literals in the template before allocating the object.
+        for i in 0..<count {
+            let e = entries[entryBase + i]
+            if e.kind == UInt32(CH_LIT_STR_IDX) {
+                let sIdx = Int(UInt32(truncatingIfNeeded: e.payload))
+                guard sIdx >= 0 && sIdx < mod.stringCount else {
+                    throw VMError.runtimeError("Literal object string index \(sIdx) out of range")
+                }
+                if mod.strPoolBuf[sIdx] == 0 {
+                    _ = try materializeModuleStringLocked(mod, index: sIdx)
+                }
+            }
+        }
+
+        // Lazily build and cache the shared ShapeId with the exact inlineCap of the object.
+        var shapeId = cache[Int(tplIdx)].shapeId
+        if shapeId == 0 {
+            var cur: UInt32 = 0
+            for i in 0..<count {
+                let localAtom = Int(entries[entryBase + i].atomIdx)
+                guard localAtom >= 0 && localAtom < mod.atomCount else {
+                    throw VMError.runtimeError("Literal object atom index \(localAtom) out of range")
+                }
+                let globalAtom = resolveModuleAtomLocked(mod, localAtomId: localAtom)
+                let (nextShape, _) = shapes.transitionAdd(from: cur, atomId: globalAtom, inlineCap: cap)
+                cur = nextShape
+            }
+            shapeId = cur
+            if !ShapeTable.isDictionary(shapeId) {
+                cache[Int(tplIdx)].shapeId = shapeId
+            }
+        }
+
+        let objPtr = try allocObjectCell(inlineCap: cap, shapeId: shapeId)
+        let mark = tempRoots.count
+        let objRootIdx = pushTempRoot(.object(objPtr))
+        defer { popTempRoots(to: mark) }
+
+        for i in 0..<count {
+            let e = entries[entryBase + i]
+            let sv: SmallValue
+            switch e.kind {
+            case UInt32(CH_LIT_UNDEFINED):
+                continue
+            case UInt32(CH_LIT_NULL):
+                sv = .null
+            case UInt32(CH_LIT_FALSE):
+                sv = .false
+            case UInt32(CH_LIT_TRUE):
+                sv = .true
+            case UInt32(CH_LIT_SMI):
+                sv = SmallValue(raw: UInt32(truncatingIfNeeded: e.payload))
+            case UInt32(CH_LIT_STR_IDX):
+                let sIdx = Int(UInt32(truncatingIfNeeded: e.payload))
+                let sRaw = mod.strPoolBuf[sIdx]
+                guard sRaw != 0, let sPtr = JSValue(raw: sRaw).asPtr else {
+                    throw VMError.runtimeError("Unmaterialized literal string \(sIdx)")
+                }
+                sv = .string(sPtr)
+            case UInt32(CH_LIT_DOUBLE):
+                let d = Double(bitPattern: e.payload)
+                sv = try heap.packSmallValue(.number(d), roots: self)
+            default:
+                sv = .undefined
+            }
+            let curObj = tempRoot(at: objRootIdx).asPtr!
+            heap.rawPtr(curObj)
+                .advanced(by: MemoryLayout<ChObjectCell>.stride + i * 4)
+                .storeBytes(of: sv.raw, as: UInt32.self)
+            heap.writeBarrier(container: curObj.raw, stored: sv)
+        }
+        return tempRoot(at: objRootIdx)
+    }
+
+    func newArrBufSlowLocked(mod: LoadedModule, tplIdx: UInt32) throws -> JSValue {
+        guard let tblPtr = mod.litBufPtr,
+              Int(tplIdx) < Int(tblPtr.pointee.arrCount),
+              let arrs = tblPtr.pointee.arrs else {
+            throw VMError.runtimeError("Literal array template \(tplIdx) out of range")
+        }
+        let desc = arrs[Int(tplIdx)]
+        let count = Int(desc.count)
+        guard count <= 4096 else {
+            throw VMError.runtimeError("Invalid literal array template \(tplIdx)")
+        }
+
+        if UInt32(desc.elemKind) == CH_ELEM_PACKED_DOUBLE {
+            guard let doubles = tblPtr.pointee.doubles,
+                  UInt64(desc.entryOffset) + UInt64(desc.count) <= UInt64(tblPtr.pointee.doubleCount) else {
+                throw VMError.runtimeError("Invalid literal double array template \(tplIdx)")
+            }
+            let arrVal = try allocArray(capacity: max(count, 4), elementsKind: UInt16(CH_ELEM_PACKED_DOUBLE))
+            let arrPtr = arrVal.asPtr!
+            let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+            arrCell.pointee.header.extra = desc.count
+            let storPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+            let da = heap.rawPtr(storPtr).assumingMemoryBound(to: ChDoubleArrayCell.self)
+            da.pointee.len = desc.count
+            if count > 0 {
+                _ = memcpy(
+                    heap.rawPtr(storPtr).advanced(by: MemoryLayout<ChDoubleArrayCell>.stride),
+                    doubles.advanced(by: Int(desc.entryOffset)),
+                    count * MemoryLayout<Double>.stride
+                )
+            }
+            return arrVal
+        }
+
+        guard UInt32(desc.elemKind) == CH_ELEM_PACKED_SV,
+              let entries = tblPtr.pointee.entries,
+              UInt64(desc.entryOffset) + UInt64(desc.count) <= UInt64(tblPtr.pointee.entryCount) else {
+            throw VMError.runtimeError("Invalid literal array template \(tplIdx)")
+        }
+        let entryBase = Int(desc.entryOffset)
+        for i in 0..<count {
+            let e = entries[entryBase + i]
+            if e.kind == UInt32(CH_LIT_STR_IDX) {
+                let sIdx = Int(UInt32(truncatingIfNeeded: e.payload))
+                guard sIdx >= 0 && sIdx < mod.stringCount else {
+                    throw VMError.runtimeError("Literal array string index \(sIdx) out of range")
+                }
+                if mod.strPoolBuf[sIdx] == 0 {
+                    _ = try materializeModuleStringLocked(mod, index: sIdx)
+                }
+            }
+        }
+
+        let arrVal = try allocArray(capacity: max(count, 4), elementsKind: UInt16(CH_ELEM_PACKED_SV))
+        let mark = tempRoots.count
+        let arrRootIdx = pushTempRoot(arrVal)
+        defer { popTempRoots(to: mark) }
+
+        do {
+            let arrPtr = tempRoot(at: arrRootIdx).asPtr!
+            let arrCell = heap.rawPtr(arrPtr).assumingMemoryBound(to: ChArrayCell.self)
+            arrCell.pointee.header.extra = desc.count
+            let storPtr = HeapPtr32(unchecked: arrCell.pointee.storage)
+            let sa = heap.rawPtr(storPtr).assumingMemoryBound(to: ChSmallValueArrayCell.self)
+            sa.pointee.len = desc.count
+            let elemsPtr = heap.rawPtr(storPtr)
+                .advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride)
+                .assumingMemoryBound(to: UInt32.self)
+            for i in 0..<count { elemsPtr[i] = CH_SV_UNDEFINED }
+        }
+
+        for i in 0..<count {
+            let e = entries[entryBase + i]
+            let sv: SmallValue
+            switch e.kind {
+            case UInt32(CH_LIT_UNDEFINED):
+                continue
+            case UInt32(CH_LIT_NULL):
+                sv = .null
+            case UInt32(CH_LIT_FALSE):
+                sv = .false
+            case UInt32(CH_LIT_TRUE):
+                sv = .true
+            case UInt32(CH_LIT_SMI):
+                sv = SmallValue(raw: UInt32(truncatingIfNeeded: e.payload))
+            case UInt32(CH_LIT_STR_IDX):
+                let sIdx = Int(UInt32(truncatingIfNeeded: e.payload))
+                let sRaw = mod.strPoolBuf[sIdx]
+                guard sRaw != 0, let sPtr = JSValue(raw: sRaw).asPtr else {
+                    throw VMError.runtimeError("Unmaterialized literal string \(sIdx)")
+                }
+                sv = .string(sPtr)
+            case UInt32(CH_LIT_DOUBLE):
+                let d = Double(bitPattern: e.payload)
+                sv = try heap.packSmallValue(.number(d), roots: self)
+            default:
+                sv = .undefined
+            }
+            let curArr = tempRoot(at: arrRootIdx).asPtr!
+            let curStor = HeapPtr32(unchecked: heap.rawPtr(curArr).load(as: ChArrayCell.self).storage)
+            heap.rawPtr(curStor)
+                .advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + i * 4)
+                .storeBytes(of: sv.raw, as: UInt32.self)
+            heap.writeBarrier(container: curStor.raw, stored: sv)
+        }
+        return tempRoot(at: arrRootIdx)
     }
 }
 

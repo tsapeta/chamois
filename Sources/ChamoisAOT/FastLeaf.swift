@@ -573,10 +573,14 @@ enum FastLeaf {
                 break
             case UInt32(CH_OP_MOVE.rawValue):
                 if freshObjRegs.contains(ins.b) { freshObjRegs.insert(ins.a) } else { freshObjRegs.remove(ins.a) }
-            case UInt32(CH_OP_NEW_OBJECT.rawValue):
+            case UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_NEW_OBJ_BUF.rawValue):
                 guard !mutatesExisting else { return nil }
                 allocates = true
                 freshObjRegs.insert(ins.a)
+            case UInt32(CH_OP_NEW_ARR_BUF.rawValue):
+                guard !mutatesExisting else { return nil }
+                allocates = true
+                freshObjRegs.remove(ins.a)
             case UInt32(CH_OP_SET_PROP.rawValue):
                 if freshObjRegs.contains(ins.a) {
                     guard !mutatesExisting else { return nil }
@@ -767,6 +771,7 @@ enum FastLeaf {
                 case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
                      UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
                      UInt32(CH_OP_LOAD_THIS.rawValue), UInt32(CH_OP_NEW_OBJECT.rawValue),
+                     UInt32(CH_OP_NEW_OBJ_BUF.rawValue), UInt32(CH_OP_NEW_ARR_BUF.rawValue),
                      UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue):
                     if ins.a < np { overwrittenParams.insert(ins.a) }
                 default:
@@ -959,9 +964,9 @@ enum FastLeaf {
                 }
             case UInt32(CH_OP_MOVE.rawValue):
                 if freshObjRegs.contains(ins.b) { freshObjRegs.insert(ins.a) } else { freshObjRegs.remove(ins.a) }
-            case UInt32(CH_OP_NEW_OBJECT.rawValue):
+            case UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_NEW_OBJ_BUF.rawValue):
                 freshObjRegs.insert(ins.a)
-            case UInt32(CH_OP_NEW_ARRAY.rawValue):
+            case UInt32(CH_OP_NEW_ARRAY.rawValue), UInt32(CH_OP_NEW_ARR_BUF.rawValue):
                 freshObjRegs.remove(ins.a)
             case UInt32(CH_OP_SET_PROP.rawValue):
                 guard freshObjRegs.contains(ins.a) else { return nil }
@@ -1273,6 +1278,10 @@ enum FastLeaf {
                 out += "    { uint64_t _no = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_object_fast(vm, \(b)u, &_no), 0)) \(bail) r\(a) = _no; }\n"
             case UInt32(CH_OP_NEW_ARRAY.rawValue):
                 out += "    { uint64_t _na = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_array_fast(vm, \(b)u, \(c)u, &_na), 0)) \(bail) r\(a) = _na; }\n"
+            case UInt32(CH_OP_NEW_OBJ_BUF.rawValue):
+                out += "    { uint64_t _no = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_obj_buf_fast(vm, fm, \(ins.bx)u, &_no), 0)) \(bail) r\(a) = _no; }\n"
+            case UInt32(CH_OP_NEW_ARR_BUF.rawValue):
+                out += "    { uint64_t _na = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_arr_buf_fast(vm, fm, \(ins.bx)u, &_na), 0)) \(bail) r\(a) = _na; }\n"
             case UInt32(CH_OP_GET_PROP.rawValue):
                 out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
                 out += "      if (__builtin_expect(ch_aot_get_prop(vm, cage, vm->picEpoch, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) \(bail)\n"
@@ -1535,6 +1544,10 @@ enum FastLeaf {
                 out += "    { uint64_t _no = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_object_fast(vm, \(b)u, &_no), 0)) \(bail) r\(a) = _no; }\n"
             case UInt32(CH_OP_NEW_ARRAY.rawValue):
                 out += "    { uint64_t _na = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_array_fast(vm, \(b)u, \(c)u, &_na), 0)) \(bail) r\(a) = _na; }\n"
+            case UInt32(CH_OP_NEW_OBJ_BUF.rawValue):
+                out += "    { uint64_t _no = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_obj_buf_fast(vm, fm, \(ins.bx)u, &_no), 0)) \(bail) r\(a) = _no; }\n"
+            case UInt32(CH_OP_NEW_ARR_BUF.rawValue):
+                out += "    { uint64_t _na = CH_ETAG_UNDEFINED; if (__builtin_expect(!ch_new_arr_buf_fast(vm, fm, \(ins.bx)u, &_na), 0)) \(bail) r\(a) = _na; }\n"
             case UInt32(CH_OP_GET_PROP.rawValue):
                 out += "    { uint64_t _p = CH_ETAG_UNDEFINED; uint32_t _ac = 0;\n"
                 out += "      if (__builtin_expect(ch_aot_get_prop(vm, cage, vm->picEpoch, r\(b), &ics[\(ins.extIC)], &_p, &_ac) != 1, 0)) \(bail)\n"

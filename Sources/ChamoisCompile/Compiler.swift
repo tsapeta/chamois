@@ -21,13 +21,16 @@ private struct RawUTF8Key: Hashable, Sendable {
 }
 
 extension DynamicCodeCompiler {
-    /// The Chamois JavaScript compiler, for `JSVM.dynamicCodeCompiler` (`eval` and `Function`).
+    /// The Chamois JavaScript compiler, for `JSVM.dynamicCodeCompiler` (`eval`, `Function`, and lazy dev functions).
     public static let javaScript = DynamicCodeCompiler(
         compileScript: { source, moduleName in
             try JSCompiler.compile(source, moduleName: moduleName)
         },
         compileEval: { source, moduleName, context in
             try JSCompiler.compileEval(source, moduleName: moduleName, context: context)
+        },
+        compileLazyFunction: { source, desc, name, moduleName in
+            try JSCompiler.compileLazyFunction(source: source, desc: desc, name: name, moduleName: moduleName)
         }
     )
 }
@@ -39,6 +42,21 @@ public final class JSCompiler {
     private var stringMap: [RawUTF8Key: UInt16] = [:]
     private var atoms: [String] = []
     private var atomMap: [RawUTF8Key: UInt16] = [:]
+    private var literalObjects: [LiteralObjectDesc] = []
+    private var literalArrays: [LiteralArrayDesc] = []
+    private var literalEntries: [LiteralEntry] = []
+    private var literalDoubles: [Double] = []
+    private struct LitObjKey: Hashable {
+        let inlineCap: UInt16
+        let entries: [LiteralEntry]
+    }
+    private struct LitArrKey: Hashable {
+        let elemKind: UInt16
+        let entries: [LiteralEntry]
+        let doubleBits: [UInt64]
+    }
+    private var litObjMap: [LitObjKey: UInt16] = [:]
+    private var litArrMap: [LitArrKey: UInt16] = [:]
     private var nextClassId: Int = 1
     private var privateScopes: [[String: Expr]] = []
     private var currentModuleName: String = "<main>"
@@ -52,6 +70,9 @@ public final class JSCompiler {
     /// `CH_NOP_STATEMENT`), so that a debugger can stop on a line and step by statement.
     /// The markers make the interpreter slower. Use them only for code that you debug.
     var emitDebugStatements = false
+    /// Retained original source string when `lazy: true` defers top-level function bodies.
+    private var lazySource: String? = nil
+    private var hasLazyFunctions = false
 
     private func resolvePrivateKey(_ name: String) throws -> Expr {
         for scope in privateScopes.reversed() {
@@ -71,15 +92,20 @@ public final class JSCompiler {
     /// - Parameter debugStatements: Emit a debugger marker at the start of each statement. A
     ///   debugger needs the markers for line breakpoints and statement steps. They make the
     ///   interpreter slower, so the default is `false`.
+    /// - Parameter lazy: Skip lexing, parsing, and compiling top-level plain function bodies until
+    ///   first invocation (ideal for large uncompiled dev bundles such as Metro `__d(...)` scripts).
+    ///   Requires `JSVM.dynamicCodeCompiler = .javaScript` at runtime. Default is `false`.
     public static func compile(
         _ source: String,
         moduleName: String = "<main>",
         language: SourceLanguage = .javaScript,
         jsx: JSXOptions = .classic,
-        debugStatements: Bool = false
+        debugStatements: Bool = false,
+        lazy: Bool = false
     ) throws -> BytecodeModule {
         try CompileStack.run { stack in
             let isTS = language.isTypeScript
+            let enableLazy = lazy && !debugStatements && !isTS && !language.isJSX
             var parser: Parser
             if language.isJSX {
                 let effectiveJSX = JSXOptions.resolvingPragmas(in: source, defaults: jsx)
@@ -93,14 +119,130 @@ public final class JSCompiler {
                     stackGuard: stack
                 )
             } else {
-                var lexer = Lexer(source, isTypeScript: isTS)
+                var lexer = Lexer(source, isTypeScript: isTS, lazySkipFunctions: enableLazy)
                 let tokens = try lexer.tokenize()
                 parser = Parser(tokens, isTypeScript: isTS, source: source, stackGuard: stack)
             }
             let stmts = try parser.parseProgram()
             let compiler = JSCompiler(stackGuard: stack)
             compiler.emitDebugStatements = debugStatements
+            if enableLazy {
+                compiler.lazySource = source
+            }
             return try compiler.compileProgram(stmts, moduleName: moduleName)
+        }
+    }
+
+    private static func sliceUTF8(_ source: String, start: Int, end: Int) -> String {
+        if let sliced: String = source.utf8.withContiguousStorageIfAvailable({ buf in
+            guard start >= 0, end >= start, end <= buf.count else { return "" }
+            return String(decoding: UnsafeBufferPointer(rebasing: buf[start..<end]), as: UTF8.self)
+        }) {
+            return sliced
+        }
+        let bytes = Array(source.utf8)
+        guard start >= 0, end >= start, end <= bytes.count else { return "" }
+        return String(decoding: bytes[start..<end], as: UTF8.self)
+    }
+
+    private static func eagerParseLazyBody(
+        source: String,
+        desc: LazyFunctionDesc,
+        stackGuard: StackGuard
+    ) throws -> [Stmt] {
+        let fnSlice = sliceUTF8(source, start: Int(desc.fnByteStart), end: Int(desc.fnByteEnd))
+        var lexer = Lexer(
+            fnSlice,
+            isTypeScript: desc.isTypeScript,
+            lazySkipFunctions: false,
+            initialLine: Int(desc.startLine),
+            initialCol: Int(desc.startCol)
+        )
+        let tokens = try lexer.tokenize()
+        var parser = Parser(tokens, isTypeScript: desc.isTypeScript, source: fnSlice, stackGuard: stackGuard)
+        parser.inStrictMode = desc.isStrictEnclosing
+        if desc.isFuncDecl {
+            let stmt = try parser.parseFuncDecl(isAsync: false)
+            guard case .funcDecl(_, _, _, _, let body, _, _, _, _) = stmt else {
+                throw CompileError.codegenError("Expected function declaration for lazy body")
+            }
+            return body
+        } else {
+            let expr = try parser.parseFuncExpr(isAsync: false)
+            guard case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _) = expr else {
+                throw CompileError.codegenError("Expected function expression for lazy body")
+            }
+            return body
+        }
+    }
+
+    /// Compiles a single deferred top-level function previously skipped during `compile(..., lazy: true)`.
+    public static func compileLazyFunction(
+        source: String,
+        desc: LazyFunctionDesc,
+        name: String,
+        moduleName: String = "<lazy>"
+    ) throws -> BytecodeModule {
+        try CompileStack.run { stack in
+            let fnSlice = sliceUTF8(source, start: Int(desc.fnByteStart), end: Int(desc.fnByteEnd))
+            var lexer = Lexer(
+                fnSlice,
+                isTypeScript: desc.isTypeScript,
+                lazySkipFunctions: false,
+                initialLine: Int(desc.startLine),
+                initialCol: Int(desc.startCol)
+            )
+            let tokens = try lexer.tokenize()
+            var parser = Parser(tokens, isTypeScript: desc.isTypeScript, source: fnSlice, stackGuard: stack)
+            parser.inStrictMode = desc.isStrictEnclosing
+            let compiler = JSCompiler(stackGuard: stack)
+            compiler.currentModuleName = moduleName
+            let entryId: Int
+            if desc.isFuncDecl {
+                let stmt = try parser.parseFuncDecl(isAsync: false)
+                guard case .funcDecl(let fnName, let params, let formalLength, let restParam, let body, let isNonCtor, let hasNonSimple, let genKind, let typeHints) = stmt else {
+                    throw CompileError.codegenError("Expected function declaration for lazy compilation")
+                }
+                entryId = try compiler.compileFunction(
+                    name: name.isEmpty ? fnName : name,
+                    params: params,
+                    formalLength: formalLength,
+                    restParam: restParam,
+                    body: body,
+                    parent: nil,
+                    isTopLevel: false,
+                    isNonConstructor: isNonCtor,
+                    hasNonSimpleParams: hasNonSimple,
+                    generatorKind: genKind,
+                    forceStrict: desc.isStrictEnclosing,
+                    sourceText: fnSlice,
+                    typeHints: typeHints
+                )
+            } else {
+                let expr = try parser.parseFuncExpr(isAsync: false)
+                guard case .functionExpr(let fnName, let params, let formalLength, let restParam, let body, let isArrow, let isNonCtor, let isMethod, let hasExplicitName, let hasNonSimple, let genKind, _, let typeHints) = expr else {
+                    throw CompileError.codegenError("Expected function expression for lazy compilation")
+                }
+                let effectiveName = name.isEmpty ? (fnName ?? "<anonymous>") : name
+                entryId = try compiler.compileFunction(
+                    name: effectiveName,
+                    params: params,
+                    formalLength: formalLength,
+                    restParam: restParam,
+                    body: body,
+                    parent: nil,
+                    isTopLevel: false,
+                    isArrow: isArrow,
+                    isNonConstructor: isNonCtor,
+                    hasNonSimpleParams: hasNonSimple,
+                    generatorKind: genKind,
+                    forceStrict: desc.isStrictEnclosing,
+                    selfBindingName: (!isMethod && !isArrow && hasExplicitName) ? fnName : nil,
+                    sourceText: fnSlice,
+                    typeHints: typeHints
+                )
+            }
+            return try compiler.finishModule(entryId: entryId)
         }
     }
 
@@ -230,7 +372,12 @@ public final class JSCompiler {
             functions: try orderFunctionsByCreator(entryId: entryId),
             strings: strings,
             atoms: atoms,
-            entryFunctionId: 0
+            entryFunctionId: 0,
+            literalObjects: literalObjects,
+            literalArrays: literalArrays,
+            literalEntries: literalEntries,
+            literalDoubles: literalDoubles,
+            lazySource: hasLazyFunctions ? lazySource : nil
         )
         for id in 0..<module.functions.count {
             try module.verifyFunction(id: id)
@@ -798,7 +945,7 @@ public final class JSCompiler {
                     if let ie = f.initExpr { scanExpr(ie, inNested: true) }
                 }
                 staticBlocks.forEach { b in b.forEach { scanStmt($0, inNested: true) } }
-            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
+            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody:
                 break
             }
         }
@@ -948,7 +1095,7 @@ public final class JSCompiler {
                 if let superClass, scanExpr(superClass) { return true }
                 if methods.contains(where: { $0.keyExpr.map(scanExpr) ?? false }) { return true }
                 return fields.contains(where: { $0.keyExpr.map(scanExpr) ?? false })
-            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
+            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody:
                 return false
             }
         }
@@ -1030,7 +1177,7 @@ public final class JSCompiler {
                 if let fb { for x in fb { visit(x) } }
             case .withStmt(_, let b):
                 visit(b)
-            case .funcDecl, .classDecl, .expr, .returnStmt, .throwStmt, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
+            case .funcDecl, .classDecl, .expr, .returnStmt, .throwStmt, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody:
                 break
             }
         }
@@ -1131,7 +1278,7 @@ public final class JSCompiler {
                 if let superClass, scanExpr(superClass, inArrow: inArrow) { return true }
                 if methods.contains(where: { $0.keyExpr.map { scanExpr($0, inArrow: inArrow) } ?? false }) { return true }
                 return fields.contains(where: { $0.keyExpr.map { scanExpr($0, inArrow: inArrow) } ?? false })
-            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
+            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody:
                 return false
             }
         }
@@ -1238,7 +1385,7 @@ public final class JSCompiler {
                 if let superClass { scanExpr(superClass, inLoop: inLoop) }
                 for m in methods { if let k = m.keyExpr { scanExpr(k, inLoop: inLoop) } }
                 for f in fields { if let k = f.keyExpr { scanExpr(k, inLoop: inLoop) } }
-            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
+            case .funcDecl, .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody:
                 break
             }
         }
@@ -1359,7 +1506,7 @@ public final class JSCompiler {
                     if staticBlocks.contains(where: { $0.contains(where: scanStmt) }) { return true }
                 }
                 return false
-            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos:
+            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody:
                 return false
             }
         }
@@ -1418,6 +1565,68 @@ public final class JSCompiler {
         sourceText: String? = nil,
         typeHints: FunctionTypeHints? = nil
     ) throws -> Int {
+        if body.count == 1, case .lazyBody(let desc) = body[0] {
+            let canDefer = (parent != nil && parent!.isTopLevel && parent!.scopeDepth == 0 &&
+                parent!.totalWithDepth == 0 && parent!.locals.isEmpty && !emitDebugStatements &&
+                !isTopLevel && !isArrow && !isClassConstructor &&
+                generatorKind == 0 && evalContext == nil && lazySource != nil)
+            if canDefer {
+                let fnId = functions.count
+                let stubRegs = UInt16(max(params.count, 1))
+                functions.append(FunctionBytecode(
+                    name: name,
+                    numRegs: stubRegs,
+                    numParams: UInt16(params.count),
+                    formalLength: UInt16(formalLength ?? params.count),
+                    isStrict: desc.isStrictEnclosing || desc.bodyHasUseStrict || forceStrict || (parent?.isStrict ?? false),
+                    isClassConstructor: false,
+                    isDerivedConstructor: false,
+                    isTopLevel: false,
+                    isNonConstructor: false,
+                    hasNonSimpleParams: hasNonSimpleParams,
+                    generatorKind: 0,
+                    numUpvalues: 0,
+                    numICs: 0,
+                    code: [],
+                    consts: [],
+                    sourceText: nil,
+                    positions: [],
+                    paramTypeHints: typeHints?.params ?? [],
+                    returnTypeHint: typeHints?.returnType ?? .any,
+                    lazyDesc: desc
+                ))
+                hasLazyFunctions = true
+                return fnId
+            }
+            if let fullSrc = lazySource {
+                let parsedBody = try Self.eagerParseLazyBody(source: fullSrc, desc: desc, stackGuard: stackGuard)
+                return try compileFunction(
+                    name: name,
+                    params: params,
+                    formalLength: formalLength,
+                    restParam: restParam,
+                    body: parsedBody,
+                    parent: parent,
+                    isTopLevel: isTopLevel,
+                    isArrow: isArrow,
+                    isClassConstructor: isClassConstructor,
+                    isNonConstructor: isNonConstructor,
+                    hasNonSimpleParams: hasNonSimpleParams,
+                    generatorKind: generatorKind,
+                    forceStrict: forceStrict,
+                    derivedClassName: derivedClassName,
+                    superClassExpr: superClassExpr,
+                    homeObjectExpr: homeObjectExpr,
+                    derivedFieldInitStmts: derivedFieldInitStmts,
+                    currentClassCtorName: currentClassCtorName,
+                    selfBindingName: selfBindingName,
+                    inClassField: inClassField,
+                    evalContext: evalContext,
+                    sourceText: sourceText,
+                    typeHints: typeHints
+                )
+            }
+        }
         let functionsAtStart = functions.count
         do {
             return try compileFunctionOnce(
@@ -2379,7 +2588,7 @@ public final class JSCompiler {
         try stackGuard.check()
         if let position = fb.pendingStatementPosition {
             switch stmt {
-            case .sourcePos, .funcDecl:
+            case .sourcePos, .lazyBody, .funcDecl:
                 break
             default:
                 fb.pendingStatementPosition = nil
@@ -2479,6 +2688,9 @@ public final class JSCompiler {
             // declaration is hoisted and emits its code at the start of its scope, so it gets
             // no position and no marker: a debugger does not stop on it.
             fb.pendingStatementPosition = (line, col)
+
+        case .lazyBody:
+            break
 
         case .ifStmt(let cond, let thenBranch, let elseBranch):
             let falseJumps: [Int]
@@ -3641,20 +3853,174 @@ public final class JSCompiler {
         }
     }
 
+    private static func constantNumericValue(_ expr: Expr) -> Double? {
+        switch expr {
+        case .number(let d):
+            return d
+        case .unary(.neg, .number(let d)):
+            return -d
+        case .unary(.pos, .number(let d)):
+            return d
+        default:
+            return nil
+        }
+    }
+
+    private static func isConstantLiteralExpr(_ expr: Expr) -> Bool {
+        switch expr {
+        case .undefined, .null, .bool, .number, .string:
+            return true
+        case .unary(.neg, .number), .unary(.pos, .number):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isSmiDouble(_ d: Double) -> Bool {
+        d.isFinite && d == d.rounded(.towardZero) &&
+            d >= -268_435_456.0 && d <= 268_435_455.0 &&
+            d.bitPattern != 0x8000_0000_0000_0000
+    }
+
+    private static func isSafeLiteralPropKey(_ key: String) -> Bool {
+        key != "__proto__" &&
+            !key.hasPrefix("__ch_") &&
+            !key.hasPrefix("__sym_") &&
+            !key.hasPrefix("__priv_")
+    }
+
+    private func makeLiteralEntry(_ expr: Expr, atomIdx: UInt32) -> (entry: LiteralEntry, isDouble: Bool) {
+        switch expr {
+        case .undefined:
+            return (LiteralEntry(kind: UInt32(CH_LIT_UNDEFINED), atomIdx: atomIdx, payload: 0), false)
+        case .null:
+            return (LiteralEntry(kind: UInt32(CH_LIT_NULL), atomIdx: atomIdx, payload: 0), false)
+        case .bool(let b):
+            return (LiteralEntry(kind: UInt32(b ? CH_LIT_TRUE : CH_LIT_FALSE), atomIdx: atomIdx, payload: 0), false)
+        case .string(let s):
+            return (LiteralEntry(kind: UInt32(CH_LIT_STR_IDX), atomIdx: atomIdx, payload: UInt64(internString(s))), false)
+        default:
+            let d = Self.constantNumericValue(expr) ?? 0.0
+            if Self.isSmiDouble(d) {
+                let sv = (UInt32(bitPattern: Int32(d)) << 3) | UInt32(CH_STAG_SMI)
+                return (LiteralEntry(kind: UInt32(CH_LIT_SMI), atomIdx: atomIdx, payload: UInt64(sv)), false)
+            }
+            let bits = d.isNaN ? CH_CANONICAL_NAN_BITS : d.bitPattern
+            return (LiteralEntry(kind: UInt32(CH_LIT_DOUBLE), atomIdx: atomIdx, payload: bits), true)
+        }
+    }
+
+    private func internLiteralObjectTemplate(pairs: [(String, Expr)], inlineCap: UInt16) -> UInt16? {
+        var entries: [LiteralEntry] = []
+        entries.reserveCapacity(pairs.count)
+        var hasDouble = false
+        for (k, v) in pairs {
+            let atom = UInt32(internAtom(k))
+            let (e, isD) = makeLiteralEntry(v, atomIdx: atom)
+            if isD { hasDouble = true }
+            entries.append(e)
+        }
+        let key = LitObjKey(inlineCap: inlineCap, entries: entries)
+        if let existing = litObjMap[key] { return existing }
+        guard literalObjects.count < 65_536 else { return nil }
+        let idx = UInt16(literalObjects.count)
+        let entryOffset = UInt32(literalEntries.count)
+        literalEntries.append(contentsOf: entries)
+        literalObjects.append(LiteralObjectDesc(
+            entryOffset: entryOffset,
+            count: UInt16(entries.count),
+            inlineCap: inlineCap,
+            flags: hasDouble ? UInt32(CH_LIT_OBJ_HAS_DOUBLE) : 0
+        ))
+        litObjMap[key] = idx
+        return idx
+    }
+
+    private func internLiteralDoubleArrayTemplate(_ values: [Double]) -> UInt16? {
+        var bits: [UInt64] = []
+        bits.reserveCapacity(values.count)
+        for d in values {
+            bits.append(d.isNaN ? CH_CANONICAL_NAN_BITS : d.bitPattern)
+        }
+        let key = LitArrKey(elemKind: UInt16(CH_ELEM_PACKED_DOUBLE), entries: [], doubleBits: bits)
+        if let existing = litArrMap[key] { return existing }
+        guard literalArrays.count < 65_536 else { return nil }
+        let idx = UInt16(literalArrays.count)
+        let entryOffset = UInt32(literalDoubles.count)
+        for b in bits { literalDoubles.append(Double(bitPattern: b)) }
+        literalArrays.append(LiteralArrayDesc(
+            entryOffset: entryOffset,
+            count: UInt32(values.count),
+            elemKind: UInt16(CH_ELEM_PACKED_DOUBLE),
+            flags: 0
+        ))
+        litArrMap[key] = idx
+        return idx
+    }
+
+    private func internLiteralSVArrayTemplate(_ elems: [Expr]) -> UInt16? {
+        var entries: [LiteralEntry] = []
+        entries.reserveCapacity(elems.count)
+        var hasDouble = false
+        for e in elems {
+            let (le, isD) = makeLiteralEntry(e, atomIdx: 0)
+            if isD { hasDouble = true }
+            entries.append(le)
+        }
+        let key = LitArrKey(elemKind: UInt16(CH_ELEM_PACKED_SV), entries: entries, doubleBits: [])
+        if let existing = litArrMap[key] { return existing }
+        guard literalArrays.count < 65_536 else { return nil }
+        let idx = UInt16(literalArrays.count)
+        let entryOffset = UInt32(literalEntries.count)
+        literalEntries.append(contentsOf: entries)
+        literalArrays.append(LiteralArrayDesc(
+            entryOffset: entryOffset,
+            count: UInt32(entries.count),
+            elemKind: UInt16(CH_ELEM_PACKED_SV),
+            flags: hasDouble ? UInt16(CH_LIT_ARR_HAS_DOUBLE) : 0
+        ))
+        litArrMap[key] = idx
+        return idx
+    }
+
     /// Emits an array literal. It is out of line to keep the frame of `emitExpr` small (see
     /// `emitLoadBoxedLocal`).
     @inline(never)
     private func emitArrayLiteral(_ elems: [Expr], into dst: UInt8, fb: FuncBuilder) throws {
+        if elems.count >= 3 && elems.count <= 4096 && elems.allSatisfy(Self.isConstantLiteralExpr) {
+            var numVals: [Double] = []
+            var allNum = true
+            var allSmi = true
+            numVals.reserveCapacity(elems.count)
+            for e in elems {
+                if let d = Self.constantNumericValue(e) {
+                    numVals.append(d)
+                    if !Self.isSmiDouble(d) { allSmi = false }
+                } else {
+                    allNum = false
+                    break
+                }
+            }
+            if allNum && !allSmi {
+                if let tplIdx = internLiteralDoubleArrayTemplate(numVals) {
+                    fb.emit(Insn.abx(CH_OP_NEW_ARR_BUF, a: dst, bx: tplIdx))
+                    return
+                }
+            } else {
+                if let tplIdx = internLiteralSVArrayTemplate(elems) {
+                    fb.emit(Insn.abx(CH_OP_NEW_ARR_BUF, a: dst, bx: tplIdx))
+                    return
+                }
+            }
+        }
         let hasSpread = elems.contains { if case .spread = $0 { return true }; return false }
         let allNumeric = !hasSpread && !elems.isEmpty && elems.allSatisfy {
-            if case .number = $0 { return true }
-            return false
+            Self.constantNumericValue($0) != nil
         }
         let allSmiInt = allNumeric && elems.allSatisfy {
-            if case .number(let d) = $0 {
-                return d.isFinite && d == d.rounded(.towardZero) &&
-                       d >= -268_435_456.0 && d <= 268_435_455.0 &&
-                       d.bitPattern != 0x8000_0000_0000_0000
+            if let d = Self.constantNumericValue($0) {
+                return Self.isSmiDouble(d)
             }
             return false
         }
@@ -3821,6 +4187,7 @@ public final class JSCompiler {
              UInt32(CH_OP_LOAD_INT.rawValue), UInt32(CH_OP_LOAD_IMM.rawValue),
              UInt32(CH_OP_LOAD_STR.rawValue), UInt32(CH_OP_JMP.rawValue),
              UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_NEW_ARRAY.rawValue),
+             UInt32(CH_OP_NEW_OBJ_BUF.rawValue), UInt32(CH_OP_NEW_ARR_BUF.rawValue),
              UInt32(CH_OP_NEW_CLOSURE.rawValue), UInt32(CH_OP_GET_UPVAL.rawValue),
              UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_ENTER_TRY.rawValue),
              UInt32(CH_OP_LEAVE_TRY.rawValue), UInt32(CH_OP_LOAD_THIS.rawValue),
@@ -3885,6 +4252,7 @@ public final class JSCompiler {
              UInt32(CH_OP_EQ.rawValue), UInt32(CH_OP_NEQ.rawValue),
              UInt32(CH_OP_STRICT_EQ.rawValue), UInt32(CH_OP_STRICT_NEQ.rawValue),
              UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_NEW_ARRAY.rawValue),
+             UInt32(CH_OP_NEW_OBJ_BUF.rawValue), UInt32(CH_OP_NEW_ARR_BUF.rawValue),
              UInt32(CH_OP_GET_PROP.rawValue), UInt32(CH_OP_GET_ELEM.rawValue),
              UInt32(CH_OP_GET_LENGTH.rawValue), UInt32(CH_OP_NEW_CLOSURE.rawValue),
              UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_NEW_CELL.rawValue),
@@ -4162,7 +4530,8 @@ public final class JSCompiler {
                  UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
                  UInt32(CH_OP_JMP_FALSE.rawValue), UInt32(CH_OP_JMP_TRUE.rawValue),
                  UInt32(CH_OP_ENTER_TRY.rawValue), UInt32(CH_OP_NEW_OBJECT.rawValue),
-                 UInt32(CH_OP_NEW_ARRAY.rawValue), UInt32(CH_OP_NEW_CLOSURE.rawValue),
+                 UInt32(CH_OP_NEW_ARRAY.rawValue), UInt32(CH_OP_NEW_OBJ_BUF.rawValue),
+                 UInt32(CH_OP_NEW_ARR_BUF.rawValue), UInt32(CH_OP_NEW_CLOSURE.rawValue),
                  UInt32(CH_OP_GET_UPVAL.rawValue), UInt32(CH_OP_GET_GLOBAL.rawValue),
                  UInt32(CH_OP_SET_GLOBAL.rawValue), UInt32(CH_OP_RET.rawValue),
                  UInt32(CH_OP_THROW.rawValue), UInt32(CH_OP_INC_REG.rawValue),
@@ -5124,9 +5493,38 @@ public final class JSCompiler {
 
     @inline(never)
     private func emitObjectExpr(entries: [(String, Expr)], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
-        let cap: UInt8 = (entries.count == 1 || entries.count == 2) ? 2 : UInt8(min(max(entries.count, 4), 64))
-        fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
-        let hasMethod = entries.contains {
+        var prefixCount = 0
+        if entries.count >= 2 {
+            var seenKeys = Set<RawUTF8Key>()
+            seenKeys.reserveCapacity(min(entries.count, 255))
+            for (k, v) in entries {
+                if prefixCount >= 255 { break }
+                guard Self.isSafeLiteralPropKey(k), Self.isConstantLiteralExpr(v) else { break }
+                let rk = RawUTF8Key(k)
+                if !seenKeys.insert(rk).inserted { break }
+                prefixCount += 1
+            }
+        }
+        var emittedStart = 0
+        if prefixCount >= 2 {
+            let tplCap: UInt16 = (entries.count == 2)
+                ? 2
+                : UInt16(min(max(entries.count, 4), 255))
+            if let tplIdx = internLiteralObjectTemplate(pairs: Array(entries[0..<prefixCount]), inlineCap: tplCap) {
+                fb.emit(Insn.abx(CH_OP_NEW_OBJ_BUF, a: dst, bx: tplIdx))
+                emittedStart = prefixCount
+            }
+        }
+        if emittedStart == 0 {
+            let cap: UInt8 = (entries.count == 1 || entries.count == 2) ? 2 : UInt8(min(max(entries.count, 4), 64))
+            fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
+        }
+        if emittedStart == entries.count {
+            fb.nextReg = savedReg
+            return
+        }
+        let tail = entries[emittedStart...]
+        let hasMethod = tail.contains {
             if case .functionExpr(_, _, _, _, _, _, _, true, _, _, _, _, _) = $0.1 { return true }
             return false
         }
@@ -5146,7 +5544,7 @@ public final class JSCompiler {
             }
         }
         let valReg = try fb.allocReg()
-        for (k, v) in entries {
+        for (k, v) in tail {
             try emitObjMethodOrExpr(v, into: valReg, homeObjExpr: homeObjExpr, fb: fb)
             let atom = internAtom(k)
             let ic = fb.allocIC()
@@ -5159,9 +5557,39 @@ public final class JSCompiler {
     @inline(never)
     private func emitObjectRichExpr(items: [ObjectPropItem], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
         let hasSpreadItem = items.contains { if case .spread = $0 { return true }; return false }
-        let cap: UInt8 = (!hasSpreadItem && (items.count == 1 || items.count == 2)) ? 2 : UInt8(min(max(items.count, 4), 64))
-        fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
-        let hasMethod = items.contains { item in
+        var prefixPairs: [(String, Expr)] = []
+        if items.count >= 2 {
+            var seenKeys = Set<RawUTF8Key>()
+            for item in items {
+                if prefixPairs.count >= 255 { break }
+                guard case .staticProp(let k, let v) = item,
+                      Self.isSafeLiteralPropKey(k),
+                      Self.isConstantLiteralExpr(v) else { break }
+                let rk = RawUTF8Key(k)
+                if !seenKeys.insert(rk).inserted { break }
+                prefixPairs.append((k, v))
+            }
+        }
+        var emittedStart = 0
+        if prefixPairs.count >= 2 {
+            let tplCap: UInt16 = (!hasSpreadItem && items.count == 2)
+                ? 2
+                : UInt16(min(max(items.count, 4), 255))
+            if let tplIdx = internLiteralObjectTemplate(pairs: prefixPairs, inlineCap: tplCap) {
+                fb.emit(Insn.abx(CH_OP_NEW_OBJ_BUF, a: dst, bx: tplIdx))
+                emittedStart = prefixPairs.count
+            }
+        }
+        if emittedStart == 0 {
+            let cap: UInt8 = (!hasSpreadItem && (items.count == 1 || items.count == 2)) ? 2 : UInt8(min(max(items.count, 4), 64))
+            fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
+        }
+        if emittedStart == items.count {
+            fb.nextReg = savedReg
+            return
+        }
+        let tail = items[emittedStart...]
+        let hasMethod = tail.contains { item in
             switch item {
             case .staticProp(_, let v), .computedProp(_, let v):
                 if case .functionExpr(_, _, _, _, _, _, _, true, _, _, _, _, _) = v { return true }
@@ -5188,7 +5616,7 @@ public final class JSCompiler {
             }
         }
         let valReg = try fb.allocReg()
-        for item in items {
+        for item in tail {
             switch item {
             case .staticProp(let k, let v):
                 try emitObjMethodOrExpr(v, into: valReg, homeObjExpr: homeObjExpr, fb: fb)

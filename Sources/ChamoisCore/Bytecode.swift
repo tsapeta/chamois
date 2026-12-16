@@ -50,6 +50,39 @@ public struct FunctionTypeHints: Equatable, Sendable {
     }
 }
 
+/// Metadata for a top-level function skipped during `JSCompiler.compile(..., lazy: true)` and
+/// compiled on first call inside `JSVM.prepareFunctionLocked`.
+public struct LazyFunctionDesc: Equatable, Sendable {
+    public let fnByteStart: UInt32
+    public let fnByteEnd: UInt32
+    public let startLine: UInt32
+    public let startCol: UInt32
+    public let isStrictEnclosing: Bool
+    public let bodyHasUseStrict: Bool
+    public let isFuncDecl: Bool
+    public let isTypeScript: Bool
+
+    public init(
+        fnByteStart: UInt32,
+        fnByteEnd: UInt32,
+        startLine: UInt32,
+        startCol: UInt32,
+        isStrictEnclosing: Bool,
+        bodyHasUseStrict: Bool,
+        isFuncDecl: Bool,
+        isTypeScript: Bool
+    ) {
+        self.fnByteStart = fnByteStart
+        self.fnByteEnd = fnByteEnd
+        self.startLine = startLine
+        self.startCol = startCol
+        self.isStrictEnclosing = isStrictEnclosing
+        self.bodyHasUseStrict = bodyHasUseStrict
+        self.isFuncDecl = isFuncDecl
+        self.isTypeScript = isTypeScript
+    }
+}
+
 /// Compiled function bytecode descriptor (immutable after compilation, executed in-place).
 public struct FunctionBytecode: Sendable {
     public let name: String
@@ -82,6 +115,8 @@ public struct FunctionBytecode: Sendable {
     /// functions. The compiler orders the functions so that the closures each function creates
     /// have adjacent ids (`JSCompiler.orderFunctionsByCreator`).
     public private(set) var closureBase: UInt32 = 0
+    /// Non-nil when this function's body was deferred during `lazy: true` compilation.
+    public let lazyDesc: LazyFunctionDesc?
 
     public init(
         name: String,
@@ -103,7 +138,8 @@ public struct FunctionBytecode: Sendable {
         positions: [UInt8] = [],
         paramTypeHints: [TypeHint] = [],
         returnTypeHint: TypeHint = .any,
-        closureBase: UInt32 = 0
+        closureBase: UInt32 = 0,
+        lazyDesc: LazyFunctionDesc? = nil
     ) {
         self.name = name
         self.numRegs = numRegs
@@ -125,6 +161,7 @@ public struct FunctionBytecode: Sendable {
         self.paramTypeHints = paramTypeHints
         self.returnTypeHint = returnTypeHint
         self.closureBase = closureBase
+        self.lazyDesc = lazyDesc
     }
 
     /// This function without its code and constants (see `BytecodeModule.withoutCode`).
@@ -149,6 +186,49 @@ public struct FunctionBytecode: Sendable {
     }
 }
 
+/// Constant primitive entry inside a module's literal template table (`CHBCLIT\x01`).
+public struct LiteralEntry: Hashable, Sendable {
+    public let kind: UInt32
+    public let atomIdx: UInt32
+    public let payload: UInt64
+
+    public init(kind: UInt32, atomIdx: UInt32 = 0, payload: UInt64 = 0) {
+        self.kind = kind
+        self.atomIdx = atomIdx
+        self.payload = payload
+    }
+}
+
+/// Constant object literal template descriptor (`CH_OP_NEW_OBJ_BUF`).
+public struct LiteralObjectDesc: Hashable, Sendable {
+    public let entryOffset: UInt32
+    public let count: UInt16
+    public let inlineCap: UInt16
+    public let flags: UInt32
+
+    public init(entryOffset: UInt32, count: UInt16, inlineCap: UInt16, flags: UInt32 = 0) {
+        self.entryOffset = entryOffset
+        self.count = count
+        self.inlineCap = inlineCap
+        self.flags = flags
+    }
+}
+
+/// Constant array literal template descriptor (`CH_OP_NEW_ARR_BUF`).
+public struct LiteralArrayDesc: Hashable, Sendable {
+    public let entryOffset: UInt32
+    public let count: UInt32
+    public let elemKind: UInt16
+    public let flags: UInt16
+
+    public init(entryOffset: UInt32, count: UInt32, elemKind: UInt16, flags: UInt16 = 0) {
+        self.entryOffset = entryOffset
+        self.count = count
+        self.elemKind = elemKind
+        self.flags = flags
+    }
+}
+
 /// Complete compiled bytecode module (`.chbc`), shippable AOT without any parser.
 public struct BytecodeModule: Sendable {
     public let functions: [FunctionBytecode]
@@ -156,32 +236,68 @@ public struct BytecodeModule: Sendable {
     public let atoms: [String]
     public let entryFunctionId: UInt32
     public let contentHash: UInt64
+    public let literalObjects: [LiteralObjectDesc]
+    public let literalArrays: [LiteralArrayDesc]
+    public let literalEntries: [LiteralEntry]
+    public let literalDoubles: [Double]
+    /// Original UTF-8 source retained when one or more functions carry a `LazyFunctionDesc`.
+    public let lazySource: String?
 
     public init(
         functions: [FunctionBytecode],
         strings: [String],
         atoms: [String],
-        entryFunctionId: UInt32 = 0
+        entryFunctionId: UInt32 = 0,
+        literalObjects: [LiteralObjectDesc] = [],
+        literalArrays: [LiteralArrayDesc] = [],
+        literalEntries: [LiteralEntry] = [],
+        literalDoubles: [Double] = [],
+        lazySource: String? = nil
     ) {
         self.functions = functions
         self.strings = strings
         self.atoms = atoms
         self.entryFunctionId = entryFunctionId
+        self.literalObjects = literalObjects
+        self.literalArrays = literalArrays
+        self.literalEntries = literalEntries
+        self.literalDoubles = literalDoubles
+        self.lazySource = lazySource
         self.contentHash = BytecodeModule.computeHash(
             functions: functions,
             strings: strings,
             atoms: atoms,
-            entryFunctionId: entryFunctionId
+            entryFunctionId: entryFunctionId,
+            literalObjects: literalObjects,
+            literalArrays: literalArrays,
+            literalEntries: literalEntries,
+            literalDoubles: literalDoubles
         )
     }
 
     /// For a module read from a `.chbc` file, which stores the hash that the compiler computed.
-    init(functions: [FunctionBytecode], strings: [String], atoms: [String], entryFunctionId: UInt32, contentHash: UInt64) {
+    init(
+        functions: [FunctionBytecode],
+        strings: [String],
+        atoms: [String],
+        entryFunctionId: UInt32,
+        contentHash: UInt64,
+        literalObjects: [LiteralObjectDesc] = [],
+        literalArrays: [LiteralArrayDesc] = [],
+        literalEntries: [LiteralEntry] = [],
+        literalDoubles: [Double] = [],
+        lazySource: String? = nil
+    ) {
         self.functions = functions
         self.strings = strings
         self.atoms = atoms
         self.entryFunctionId = entryFunctionId
         self.contentHash = contentHash
+        self.literalObjects = literalObjects
+        self.literalArrays = literalArrays
+        self.literalEntries = literalEntries
+        self.literalDoubles = literalDoubles
+        self.lazySource = lazySource
     }
 
     /// This module without the source positions of its functions. Its `.chbc` file has no debug
@@ -190,7 +306,10 @@ public struct BytecodeModule: Sendable {
     public func withoutSourcePositions() -> BytecodeModule {
         BytecodeModule(
             functions: functions.map { $0.withoutSourcePositions() }, strings: strings, atoms: atoms,
-            entryFunctionId: entryFunctionId, contentHash: contentHash)
+            entryFunctionId: entryFunctionId, contentHash: contentHash,
+            literalObjects: literalObjects, literalArrays: literalArrays,
+            literalEntries: literalEntries, literalDoubles: literalDoubles,
+            lazySource: lazySource)
     }
 
     /// This module without the code and constants of its functions. The rest (function names and
@@ -200,7 +319,10 @@ public struct BytecodeModule: Sendable {
     public func withoutCode() -> BytecodeModule {
         BytecodeModule(
             functions: functions.map { $0.withoutCode() }, strings: strings, atoms: atoms,
-            entryFunctionId: entryFunctionId, contentHash: contentHash)
+            entryFunctionId: entryFunctionId, contentHash: contentHash,
+            literalObjects: literalObjects, literalArrays: literalArrays,
+            literalEntries: literalEntries, literalDoubles: literalDoubles,
+            lazySource: lazySource)
     }
 
     /// Lightweight per-function verifier (can be called lazily on first invocation or ahead of AOT).
@@ -221,7 +343,9 @@ public struct BytecodeModule: Sendable {
                 atomCount: atoms.count,
                 functionCount: functions.count,
                 numICs: fn.numICs,
-                closureBase: fn.closureBase
+                closureBase: fn.closureBase,
+                litObjCount: literalObjects.count,
+                litArrCount: literalArrays.count
             )
         }
     }
@@ -241,6 +365,8 @@ public struct BytecodeModule: Sendable {
         functionCount: Int,
         numICs: UInt16,
         closureBase: UInt32,
+        litObjCount: Int = 0,
+        litArrCount: Int = 0,
         onAtom: ((Int) -> Void)? = nil
     ) throws {
         guard numRegs >= numParams else {
@@ -424,6 +550,16 @@ public struct BytecodeModule: Sendable {
                 guard Int(closureBase) + bx < functionCount else {
                     throw BytecodeVerifyError.invalidFunctionId(Int(closureBase) + bx)
                 }
+            case UInt32(CH_OP_NEW_OBJ_BUF.rawValue):
+                try checkReg(a)
+                guard bx < litObjCount else {
+                    throw BytecodeVerifyError.literalTemplateOutOfBounds(name(), pc, bx)
+                }
+            case UInt32(CH_OP_NEW_ARR_BUF.rawValue):
+                try checkReg(a)
+                guard bx < litArrCount else {
+                    throw BytecodeVerifyError.literalTemplateOutOfBounds(name(), pc, bx)
+                }
             case UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_SET_GLOBAL.rawValue):
                 try checkReg(a)
                 pc += 1
@@ -451,7 +587,11 @@ public struct BytecodeModule: Sendable {
         functions: [FunctionBytecode],
         strings: [String],
         atoms: [String],
-        entryFunctionId: UInt32
+        entryFunctionId: UInt32,
+        literalObjects: [LiteralObjectDesc],
+        literalArrays: [LiteralArrayDesc],
+        literalEntries: [LiteralEntry],
+        literalDoubles: [Double]
     ) -> UInt64 {
         var bytes: [UInt8] = []
         func appendU32(_ v: UInt32) {
@@ -482,6 +622,34 @@ public struct BytecodeModule: Sendable {
         }
         for s in strings { bytes.append(contentsOf: s.utf8); bytes.append(0) }
         for a in atoms { bytes.append(contentsOf: a.utf8); bytes.append(0) }
+        if !literalObjects.isEmpty || !literalArrays.isEmpty {
+            appendU32(0x4C49_5431)
+            appendU32(UInt32(literalObjects.count))
+            appendU32(UInt32(literalArrays.count))
+            appendU32(UInt32(literalEntries.count))
+            appendU32(UInt32(literalDoubles.count))
+            for o in literalObjects {
+                appendU32(o.entryOffset)
+                appendU32(UInt32(o.count) | (UInt32(o.inlineCap) << 16))
+                appendU32(o.flags)
+            }
+            for a in literalArrays {
+                appendU32(a.entryOffset)
+                appendU32(a.count)
+                appendU32(UInt32(a.elemKind) | (UInt32(a.flags) << 16))
+            }
+            for e in literalEntries {
+                appendU32(e.kind)
+                appendU32(e.atomIdx)
+                appendU32(UInt32(truncatingIfNeeded: e.payload))
+                appendU32(UInt32(truncatingIfNeeded: e.payload >> 32))
+            }
+            for d in literalDoubles {
+                let bits = d.isNaN ? CH_CANONICAL_NAN_BITS : d.bitPattern
+                appendU32(UInt32(truncatingIfNeeded: bits))
+                appendU32(UInt32(truncatingIfNeeded: bits >> 32))
+            }
+        }
         return fnv1a64(bytes)
     }
 }
@@ -497,6 +665,7 @@ public enum BytecodeVerifyError: Error, Equatable {
     case icOutOfBounds(String, Int, Int)
     case jumpOutOfBounds(String, Int, Int)
     case truncatedInstruction(String, Int)
+    case literalTemplateOutOfBounds(String, Int, Int)
 }
 
 /// Helper constructors for packing 32-bit Chamois bytecode instructions.

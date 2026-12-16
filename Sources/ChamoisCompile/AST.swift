@@ -184,6 +184,8 @@ public enum Stmt: Sendable {
     /// it and the compiler turns it into a `SourcePositionTable` entry; it emits no code and has
     /// no completion value, like `debuggerStmt`.
     case sourcePos(line: UInt32, col: UInt32)
+    /// Placeholder body emitted by the parser when `lazy: true` defers a top-level function body.
+    case lazyBody(LazyFunctionDesc)
     indirect case funcDecl(name: String, params: [String], formalLength: Int? = nil, restParam: String? = nil, body: [Stmt], isNonConstructor: Bool = false, hasNonSimpleParams: Bool = false, generatorKind: UInt8 = 0, typeHints: FunctionTypeHints? = nil)
     indirect case classDecl(name: String, superClass: Expr?, constructor: ClassMethod?, methods: [ClassMethod], fields: [ClassField] = [], staticBlocks: [[Stmt]] = [])
 }

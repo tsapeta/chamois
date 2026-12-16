@@ -246,6 +246,7 @@ public final class VMCheckpoint: @unchecked Sendable {
                 fm.ics = cr.rebaseICs(fm.ics)
                 fm.strPool = UnsafePointer(cr.module.strPoolBuf)
                 fm.atomMap = UnsafePointer(cr.module.atomMapBuf)
+                fm.litBuf = cr.module.litBufPtr.map { UnsafePointer($0) }
             }
             metas.append(fm)
         }
@@ -569,6 +570,7 @@ extension JSVM {
                 fm.ics = cr.rebaseICs(fm.ics)
                 fm.strPool = UnsafePointer(cr.module.strPoolBuf)
                 fm.atomMap = UnsafePointer(cr.module.atomMapBuf)
+                fm.litBuf = cr.module.litBufPtr.map { UnsafePointer($0) }
             }
             funcMetaPtr[i] = fm
         }
@@ -598,6 +600,7 @@ extension JSVM {
             statePtr.pointee.mappedConstSection = cp.mappedConstSection
             statePtr.pointee.mappedStrPool = primary.strPoolBuf
             statePtr.pointee.mappedAtomMap = UnsafePointer(primary.atomMapBuf)
+            statePtr.pointee.mappedLitBuf = primary.litBufPtr.map { UnsafePointer($0) }
             statePtr.pointee.mappedStringTable = cp.mappedStringTable
             statePtr.pointee.mappedUtf8Blob = cp.mappedUtf8Blob
             statePtr.pointee.mappedModIndex = cp.mappedModIndex
@@ -617,6 +620,7 @@ extension JSVM {
             statePtr.pointee.mappedConstSection = nil
             statePtr.pointee.mappedStrPool = nil
             statePtr.pointee.mappedAtomMap = nil
+            statePtr.pointee.mappedLitBuf = nil
             statePtr.pointee.mappedStringTable = nil
             statePtr.pointee.mappedUtf8Blob = nil
             statePtr.pointee.mappedModIndex = 0

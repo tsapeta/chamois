@@ -79,6 +79,12 @@ public final class LoadedModule {
     /// Module-local -> global atom map (`UInt32.max` = not yet interned), followed by 2 trailing
     /// words holding `doneLocalAtom` and `valueLocalAtom` for `chamois_interp_fuse`.
     let atomMapBuf: UnsafeMutablePointer<UInt32>
+    /// Constant literal template table (`CHBCLIT\x01`) for `CH_OP_NEW_OBJ_BUF` / `CH_OP_NEW_ARR_BUF`.
+    let litBufPtr: UnsafeMutablePointer<ChLitBufTable>?
+    private let ownsLitBufData: Bool
+
+    var litObjCount: Int { Int(litBufPtr?.pointee.objCount ?? 0) }
+    var litArrCount: Int { Int(litBufPtr?.pointee.arrCount ?? 0) }
 
     /// Chunked bump slabs for lazily allocated `ChPic4` inline caches (0 bytes at load time).
     private var icSlabs: [(ptr: UnsafeMutablePointer<ChPic4>, cap: Int)] = []
@@ -110,7 +116,9 @@ public final class LoadedModule {
         constBuf: UnsafeMutableBufferPointer<Double>?,
         strPoolBuf: UnsafeMutablePointer<UInt64>,
         strPoolCount: Int,
-        atomMapBuf: UnsafeMutablePointer<UInt32>
+        atomMapBuf: UnsafeMutablePointer<UInt32>,
+        litBufPtr: UnsafeMutablePointer<ChLitBufTable>? = nil,
+        ownsLitBufData: Bool = false
     ) {
         self.backing = backing
         self.pendingBytecodeCode = pendingBytecodeCode
@@ -133,6 +141,152 @@ public final class LoadedModule {
         self.strPoolBuf = strPoolBuf
         self.strPoolCount = strPoolCount
         self.atomMapBuf = atomMapBuf
+        self.litBufPtr = litBufPtr
+        self.ownsLitBufData = ownsLitBufData
+    }
+
+    static func makeLitBufTable(from image: MappedBytecodeImage) throws -> UnsafeMutablePointer<ChLitBufTable>? {
+        guard image.litObjCount > 0 || image.litArrCount > 0 else { return nil }
+        var cachePtr: UnsafeMutablePointer<ChLitObjCache>? = nil
+        if image.litObjCount > 0 {
+            guard let raw = calloc(image.litObjCount, MemoryLayout<ChLitObjCache>.stride) else {
+                throw VMError.outOfMemory
+            }
+            cachePtr = raw.bindMemory(to: ChLitObjCache.self, capacity: image.litObjCount)
+        }
+        let tbl = UnsafeMutablePointer<ChLitBufTable>.allocate(capacity: 1)
+        tbl.initialize(to: ChLitBufTable(
+            objs: image.litObjsPtr,
+            arrs: image.litArrsPtr,
+            entries: image.litEntriesPtr,
+            doubles: image.litDoublesPtr,
+            objCache: cachePtr,
+            objCount: UInt32(image.litObjCount),
+            arrCount: UInt32(image.litArrCount),
+            entryCount: UInt32(image.litEntryCount),
+            doubleCount: UInt32(image.litDoubleCount)
+        ))
+        return tbl
+    }
+
+    static func makeLitBufTable(from module: BytecodeModule) throws -> UnsafeMutablePointer<ChLitBufTable>? {
+        guard !module.literalObjects.isEmpty || !module.literalArrays.isEmpty else { return nil }
+        var objsPtr: UnsafeMutablePointer<ChLitObjDesc>? = nil
+        var arrsPtr: UnsafeMutablePointer<ChLitArrDesc>? = nil
+        var entriesPtr: UnsafeMutablePointer<ChLitEntry>? = nil
+        var doublesPtr: UnsafeMutablePointer<Double>? = nil
+        var cachePtr: UnsafeMutablePointer<ChLitObjCache>? = nil
+
+        if !module.literalObjects.isEmpty {
+            let p = UnsafeMutablePointer<ChLitObjDesc>.allocate(capacity: module.literalObjects.count)
+            for (i, d) in module.literalObjects.enumerated() {
+                p[i] = ChLitObjDesc(entryOffset: d.entryOffset, count: d.count, inlineCap: d.inlineCap, flags: d.flags, pad: 0)
+            }
+            objsPtr = p
+            guard let raw = calloc(module.literalObjects.count, MemoryLayout<ChLitObjCache>.stride) else {
+                p.deallocate()
+                throw VMError.outOfMemory
+            }
+            cachePtr = raw.bindMemory(to: ChLitObjCache.self, capacity: module.literalObjects.count)
+        }
+        if !module.literalArrays.isEmpty {
+            let p = UnsafeMutablePointer<ChLitArrDesc>.allocate(capacity: module.literalArrays.count)
+            for (i, d) in module.literalArrays.enumerated() {
+                p[i] = ChLitArrDesc(entryOffset: d.entryOffset, count: d.count, elemKind: d.elemKind, flags: d.flags, pad: 0)
+            }
+            arrsPtr = p
+        }
+        if !module.literalEntries.isEmpty {
+            let p = UnsafeMutablePointer<ChLitEntry>.allocate(capacity: module.literalEntries.count)
+            for (i, e) in module.literalEntries.enumerated() {
+                p[i] = ChLitEntry(kind: e.kind, atomIdx: e.atomIdx, payload: e.payload)
+            }
+            entriesPtr = p
+        }
+        if !module.literalDoubles.isEmpty {
+            let p = UnsafeMutablePointer<Double>.allocate(capacity: module.literalDoubles.count)
+            for (i, d) in module.literalDoubles.enumerated() {
+                p[i] = d.isNaN ? Double(bitPattern: CH_CANONICAL_NAN_BITS) : d
+            }
+            doublesPtr = p
+        }
+        let tbl = UnsafeMutablePointer<ChLitBufTable>.allocate(capacity: 1)
+        tbl.initialize(to: ChLitBufTable(
+            objs: UnsafePointer(objsPtr),
+            arrs: UnsafePointer(arrsPtr),
+            entries: UnsafePointer(entriesPtr),
+            doubles: UnsafePointer(doublesPtr),
+            objCache: cachePtr,
+            objCount: UInt32(module.literalObjects.count),
+            arrCount: UInt32(module.literalArrays.count),
+            entryCount: UInt32(module.literalEntries.count),
+            doubleCount: UInt32(module.literalDoubles.count)
+        ))
+        return tbl
+    }
+
+    private func cloneLitBufTable() throws -> (UnsafeMutablePointer<ChLitBufTable>?, Bool) {
+        guard let srcPtr = litBufPtr else { return (nil, false) }
+        let src = srcPtr.pointee
+        var newCache: UnsafeMutablePointer<ChLitObjCache>? = nil
+        if src.objCount > 0 {
+            guard let raw = calloc(Int(src.objCount), MemoryLayout<ChLitObjCache>.stride) else {
+                throw VMError.outOfMemory
+            }
+            newCache = raw.bindMemory(to: ChLitObjCache.self, capacity: Int(src.objCount))
+        }
+        if !ownsLitBufData {
+            let tbl = UnsafeMutablePointer<ChLitBufTable>.allocate(capacity: 1)
+            tbl.initialize(to: ChLitBufTable(
+                objs: src.objs,
+                arrs: src.arrs,
+                entries: src.entries,
+                doubles: src.doubles,
+                objCache: newCache,
+                objCount: src.objCount,
+                arrCount: src.arrCount,
+                entryCount: src.entryCount,
+                doubleCount: src.doubleCount
+            ))
+            return (tbl, false)
+        }
+        var objsPtr: UnsafeMutablePointer<ChLitObjDesc>? = nil
+        var arrsPtr: UnsafeMutablePointer<ChLitArrDesc>? = nil
+        var entriesPtr: UnsafeMutablePointer<ChLitEntry>? = nil
+        var doublesPtr: UnsafeMutablePointer<Double>? = nil
+        if src.objCount > 0, let p = src.objs {
+            let cp = UnsafeMutablePointer<ChLitObjDesc>.allocate(capacity: Int(src.objCount))
+            memcpy(cp, p, Int(src.objCount) * MemoryLayout<ChLitObjDesc>.stride)
+            objsPtr = cp
+        }
+        if src.arrCount > 0, let p = src.arrs {
+            let cp = UnsafeMutablePointer<ChLitArrDesc>.allocate(capacity: Int(src.arrCount))
+            memcpy(cp, p, Int(src.arrCount) * MemoryLayout<ChLitArrDesc>.stride)
+            arrsPtr = cp
+        }
+        if src.entryCount > 0, let p = src.entries {
+            let cp = UnsafeMutablePointer<ChLitEntry>.allocate(capacity: Int(src.entryCount))
+            memcpy(cp, p, Int(src.entryCount) * MemoryLayout<ChLitEntry>.stride)
+            entriesPtr = cp
+        }
+        if src.doubleCount > 0, let p = src.doubles {
+            let cp = UnsafeMutablePointer<Double>.allocate(capacity: Int(src.doubleCount))
+            memcpy(cp, p, Int(src.doubleCount) * MemoryLayout<Double>.stride)
+            doublesPtr = cp
+        }
+        let tbl = UnsafeMutablePointer<ChLitBufTable>.allocate(capacity: 1)
+        tbl.initialize(to: ChLitBufTable(
+            objs: UnsafePointer(objsPtr),
+            arrs: UnsafePointer(arrsPtr),
+            entries: UnsafePointer(entriesPtr),
+            doubles: UnsafePointer(doublesPtr),
+            objCache: newCache,
+            objCount: src.objCount,
+            arrCount: src.arrCount,
+            entryCount: src.entryCount,
+            doubleCount: src.doubleCount
+        ))
+        return (tbl, true)
     }
 
     func allocICs(_ count: Int) throws -> UnsafeMutablePointer<ChPic4> {
@@ -184,7 +338,23 @@ public final class LoadedModule {
     func functionSourceText(localId: Int) -> String? {
         guard localId >= 0 && localId < functionCount else { return nil }
         switch backing {
-        case .bytecode(let mod, _): return mod.functions[localId].sourceText
+        case .bytecode(let mod, _):
+            let fn = mod.functions[localId]
+            if let src = fn.sourceText { return src }
+            if let desc = fn.lazyDesc, let full = mod.lazySource {
+                let s = Int(desc.fnByteStart)
+                let e = Int(desc.fnByteEnd)
+                if let sliced: String? = full.utf8.withContiguousStorageIfAvailable({ buf in
+                    guard s >= 0, e >= s, e <= buf.count else { return nil }
+                    return String(decoding: UnsafeBufferPointer(rebasing: buf[s..<e]), as: UTF8.self)
+                }) {
+                    return sliced
+                }
+                let bytes = Array(full.utf8)
+                guard s >= 0, e >= s, e <= bytes.count else { return nil }
+                return String(decoding: bytes[s..<e], as: UTF8.self)
+            }
+            return nil
         case .mapped(let img): return img.functionSourceText(at: localId)
         }
     }
@@ -299,6 +469,8 @@ public final class LoadedModule {
         let newAtomBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: atomSlots)
         memcpy(newAtomBuf, atomMapBuf, atomSlots * MemoryLayout<UInt32>.stride)
 
+        let (newLitBuf, newOwnsLitBuf) = try cloneLitBufTable()
+
         let cloned = LoadedModule(
             backing: backing,
             pendingBytecodeCode: pendingBytecodeCode,
@@ -315,7 +487,9 @@ public final class LoadedModule {
             constBuf: newConstBuf,
             strPoolBuf: newStrBuf,
             strPoolCount: strPoolCount,
-            atomMapBuf: newAtomBuf
+            atomMapBuf: newAtomBuf,
+            litBufPtr: newLitBuf,
+            ownsLitBufData: newOwnsLitBuf
         )
         cloned.moduleIndex = moduleIndex
         cloned.minMaterializedStr = minMaterializedStr
@@ -368,6 +542,16 @@ public final class LoadedModule {
         constBuf?.deallocate()
         free(strPoolBuf)
         atomMapBuf.deallocate()
+        if let lb = litBufPtr {
+            if let cache = lb.pointee.objCache { free(cache) }
+            if ownsLitBufData {
+                if let p = lb.pointee.objs { UnsafeMutablePointer(mutating: p).deallocate() }
+                if let p = lb.pointee.arrs { UnsafeMutablePointer(mutating: p).deallocate() }
+                if let p = lb.pointee.entries { UnsafeMutablePointer(mutating: p).deallocate() }
+                if let p = lb.pointee.doubles { UnsafeMutablePointer(mutating: p).deallocate() }
+            }
+            lb.deallocate()
+        }
         for slab in icSlabs { free(slab.ptr) }
         for slab in codeSlabs { free(slab.ptr) }
     }
@@ -2631,6 +2815,7 @@ public final class JSVM: GCRootVisitor {
             pendingCode.append(fn.code)
         }
 
+        let litBufPtr = try LoadedModule.makeLitBufTable(from: module)
         let codeWordOffsets = module.codeWordOffsets()
         let loaded = LoadedModule(
             backing: .bytecode(meta: module.withoutCode(), constCounts: constCounts),
@@ -2648,7 +2833,9 @@ public final class JSVM: GCRootVisitor {
             constBuf: constBuf,
             strPoolBuf: strPoolBuf,
             strPoolCount: strPoolCount,
-            atomMapBuf: atomMapBuf
+            atomMapBuf: atomMapBuf,
+            litBufPtr: litBufPtr,
+            ownsLitBufData: litBufPtr != nil
         )
         let modIndex = UInt32(loadedModules.count)
         loaded.moduleIndex = modIndex
@@ -2673,7 +2860,7 @@ public final class JSVM: GCRootVisitor {
             if fn.isStrict || fn.hasNonSimpleParams { fFlags |= UInt8(CH_FUNC_FLAG_UNMAPPED_ARGS) }
             if fn.generatorKind == 0 { fFlags |= UInt8(CH_FUNC_FLAG_PLAIN_FN_PROTO) }
             funcMetaPtr[idx] = ChFuncMeta(
-                code: fn.code.isEmpty ? emptyCode : prepStub,
+                code: (fn.code.isEmpty && fn.lazyDesc == nil) ? emptyCode : prepStub,
                 ics: nil,
                 consts: UnsafePointer(constBuf.baseAddress! + constOffsets[i]),
                 strPool: UnsafePointer(strPoolBuf),
@@ -2691,7 +2878,8 @@ public final class JSVM: GCRootVisitor {
                 pad1: encodedRealm,
                 ctorInlineCap: 0,
                 closureBase: baseFnId + fn.closureBase,
-                nameVal: 0
+                nameVal: 0,
+                litBuf: loaded.litBufPtr.map { UnsafePointer($0) }
             )
         }
         statePtr.pointee.numFuncs = UInt32(funcCount)
@@ -2712,6 +2900,7 @@ public final class JSVM: GCRootVisitor {
             valueLocalAtom: image.valueLocalAtom
         )
 
+        let litBufPtr = try LoadedModule.makeLitBufTable(from: image)
         let loaded = LoadedModule(
             backing: .mapped(image),
             baseFnId: baseFnId,
@@ -2727,7 +2916,9 @@ public final class JSVM: GCRootVisitor {
             constBuf: nil,
             strPoolBuf: strPoolBuf,
             strPoolCount: strPoolCount,
-            atomMapBuf: atomMapBuf
+            atomMapBuf: atomMapBuf,
+            litBufPtr: litBufPtr,
+            ownsLitBufData: false
         )
         loaded.moduleIndex = UInt32(loadedModules.count)
         loadedModules.append(loaded)
@@ -2762,6 +2953,7 @@ public final class JSVM: GCRootVisitor {
             statePtr.pointee.mappedConstSection = image.constSectionPtr
             statePtr.pointee.mappedStrPool = strPoolBuf
             statePtr.pointee.mappedAtomMap = UnsafePointer(atomMapBuf)
+            statePtr.pointee.mappedLitBuf = loaded.litBufPtr.map { UnsafePointer($0) }
             statePtr.pointee.mappedStringTable = image.stringTableBytesPtr
             statePtr.pointee.mappedUtf8Blob = image.utf8BlobBytesPtr
             statePtr.pointee.mappedTotalCodeWords = UInt32(image.totalCodeWords)
@@ -2837,7 +3029,8 @@ public final class JSVM: GCRootVisitor {
             pad1: mod.realmId + 1,
             ctorInlineCap: 0,
             closureBase: mod.baseFnId + d.closureBase,
-            nameVal: 0
+            nameVal: 0,
+            litBuf: mod.litBufPtr.map { UnsafePointer($0) }
         )
         let denseId = UInt32(denseIdx)
         slots[mappedIdx] = denseId + 1
@@ -2882,6 +3075,8 @@ public final class JSVM: GCRootVisitor {
                 UInt32(mod.functionCount),
                 numICs,
                 closureBase,
+                UInt32(mod.litObjCount),
+                UInt32(mod.litArrCount),
                 mod.atomMapBuf,
                 ptr,
                 64,
@@ -2903,7 +3098,9 @@ public final class JSVM: GCRootVisitor {
                 atomCount: mod.atomCount,
                 functionCount: mod.functionCount,
                 numICs: numICs,
-                closureBase: closureBase
+                closureBase: closureBase,
+                litObjCount: mod.litObjCount,
+                litArrCount: mod.litArrCount
             )
             throw BytecodeVerifyError.invalidOpcode(mod.functionName(localId: localId), 0, 0)
         }
@@ -3027,6 +3224,49 @@ public final class JSVM: GCRootVisitor {
 
         case .bytecode(let bc, let constCounts):
             let fn = bc.functions[localId]
+            if let lazyDesc = fn.lazyDesc {
+                guard let fullSource = bc.lazySource else {
+                    throw VMError.runtimeError("Missing source text for lazy function '\(fn.name)'")
+                }
+                guard let compileLazy = dynamicCodeCompiler?.compileLazyFunction else {
+                    throw VMError.runtimeError("Lazy function compilation requires JSVM.dynamicCodeCompiler = .javaScript")
+                }
+                let subBC: BytecodeModule
+                do {
+                    subBC = try compileLazy(fullSource, lazyDesc, fn.name, mod.sourceURL)
+                } catch {
+                    throw VMError.jsException("SyntaxError: \(error)")
+                }
+                guard !subBC.functions.isEmpty else {
+                    throw VMError.runtimeError("Lazy compilation produced no functions for '\(fn.name)'")
+                }
+                let oldNumRegs = funcMetaPtr[idx].numRegs
+                let savedNameVal = funcMetaPtr[idx].nameVal
+                let subMod = try loadModuleLocked(subBC, sourceURL: mod.sourceURL)
+                let subFnId = subMod.baseFnId
+                try prepareFunctionLocked(fnId: subFnId, warm: true)
+                var compiledMeta = funcMetaPtr[Int(subFnId)]
+                compiledMeta.nameVal = savedNameVal
+                compiledMeta.pad1 = mod.realmId + 1
+                if let curFp = statePtr.pointee.fp, curFp.pointee.fnId == denseId {
+                    let newNumRegs = compiledMeta.numRegs
+                    if newNumRegs > oldNumRegs {
+                        guard let fpRegs = curFp.pointee.regs,
+                              let regEnd = statePtr.pointee.regEnd,
+                              fpRegs.advanced(by: Int(newNumRegs)) <= regEnd else {
+                            throw VMError.jsException("RangeError: Maximum call stack size exceeded")
+                        }
+                        for r in Int(oldNumRegs)..<Int(newNumRegs) {
+                            fpRegs[r] = CH_ETAG_UNDEFINED
+                        }
+                    }
+                }
+                funcMetaPtr[idx] = compiledMeta
+                funcOriginsPtr[idx] = ChFuncOrigin(modIndex: subMod.moduleIndex, localId: 0)
+                mod.preparedFunctionCount += 1
+                mod.warmFunctionCount += 1
+                return
+            }
             let rawCode = mod.pendingBytecodeCode[localId]
             let codeLen = rawCode.count
             let numICs = Int(fn.numICs)

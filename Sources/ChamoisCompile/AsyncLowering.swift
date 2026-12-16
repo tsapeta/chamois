@@ -713,7 +713,7 @@ enum AsyncLowering {
             if methods.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false }) { return true }
             if fields.contains(where: { $0.keyExpr.map { containsAwait(expr: $0) } ?? false }) { return true }
             return false
-        case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .funcDecl:
+        case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody, .funcDecl:
             return false
         }
     }
@@ -1367,7 +1367,7 @@ enum AsyncLowering {
             case .debuggerStmt:
                 break
 
-            case .sourcePos:
+            case .sourcePos, .lazyBody:
                 // Keep the position with the code of the statement in its state.
                 emit(stmt)
 

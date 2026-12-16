@@ -198,6 +198,8 @@ static CH_PRESERVE_NONE int32_t ch_tc_dec_reg(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_call_this(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_switch_int(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_switch_str(CH_TC_PARAMS);
+static CH_PRESERVE_NONE int32_t ch_tc_new_obj_buf(CH_TC_PARAMS);
+static CH_PRESERVE_NONE int32_t ch_tc_new_arr_buf(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_x_iter_step(CH_TC_PARAMS);
 
 /* ---- Shared cold exception unwind & backward-jump OSR/fuel/debug ---- */
@@ -867,6 +869,42 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_new_array(CH_TC_PARAMS) {
         CH_TC_DISPATCH();
     }
     CH_TC_TAIL(ch_tc_new_array_slow);
+}
+
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_new_obj_buf_slow(CH_TC_PARAMS) {
+    ch_sync_before_slow(vm, fp, ip);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    CH_TC_HANDLE_STATUS(vm->ops.newObjBuf(vm, BX_OF(w), &out));
+    CH_TC_RELOAD_SLOW();
+    regs[A_OF(w)] = out;
+    CH_TC_DISPATCH();
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_new_obj_buf(CH_TC_PARAMS) {
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(ch_new_obj_buf_fast(vm, fm, BX_OF(w), &out), 1)) {
+        regs[A_OF(w)] = out;
+        CH_TC_DISPATCH();
+    }
+    CH_TC_TAIL(ch_tc_new_obj_buf_slow);
+}
+
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_new_arr_buf_slow(CH_TC_PARAMS) {
+    ch_sync_before_slow(vm, fp, ip);
+    uint64_t out = CH_ETAG_UNDEFINED;
+    CH_TC_HANDLE_STATUS(vm->ops.newArrBuf(vm, BX_OF(w), &out));
+    CH_TC_RELOAD_SLOW();
+    regs[A_OF(w)] = out;
+    CH_TC_DISPATCH();
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_new_arr_buf(CH_TC_PARAMS) {
+    uint64_t out = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(ch_new_arr_buf_fast(vm, fm, BX_OF(w), &out), 1)) {
+        regs[A_OF(w)] = out;
+        CH_TC_DISPATCH();
+    }
+    CH_TC_TAIL(ch_tc_new_arr_buf_slow);
 }
 
 static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
@@ -3260,6 +3298,8 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_OP_CALL_THIS] = ch_tc_call_this,
     [CH_OP_SWITCH_INT] = ch_tc_switch_int,
     [CH_OP_SWITCH_STR] = ch_tc_switch_str,
+    [CH_OP_NEW_OBJ_BUF] = ch_tc_new_obj_buf,
+    [CH_OP_NEW_ARR_BUF] = ch_tc_new_arr_buf,
 
     [CH_XOP_LT_JF] = ch_tc_x_lt_jf,
     [CH_XOP_LE_JF] = ch_tc_x_le_jf,

@@ -31,6 +31,7 @@ Usage:
 Options:
   --aot                  Compile functions to native C11 AOT before execution (or embed in `build`)
   --jit                  Enable the opt-in runtime native JIT tier (macOS/Linux arm64)
+  --lazy                 Defer parsing/compiling top-level JS functions until first call (fast dev startup)
   --snapshot <path>      Boot from a .chsnap heap snapshot (in `build`, embeds a pre-warmed snapshot)
   --bytecode <path>      Supply an external .chbc v2 file referenced by --snapshot
   --external-bytecode    In `snapshot`, link .chbc by hash instead of embedding it inside .chsnap
@@ -84,6 +85,7 @@ private func fail(_ message: String) -> Never {
 struct CLIOptions {
     var aot = false
     var jit = false
+    var lazy = false
     var jitThreshold: UInt32?
     var allowsDynamicCode = true
     var aotSize = false
@@ -882,7 +884,8 @@ private func runSource(
         // With the inspector, each statement gets a debugger marker (line breakpoints, steps).
         let res = try vm.evaluate(
             source, moduleName: moduleName, language: language, jsx: options.jsxOptions,
-            debugStatements: options.inspectConfig != nil)
+            debugStatements: options.inspectConfig != nil,
+            lazy: options.lazy)
         let resPin = vm.pinRoot(res)
         defer { vm.unpinRoot(resPin) }
         try timers.drain(on: vm, onIdle: onIdle)
@@ -1253,6 +1256,8 @@ private func parseArguments(_ rawArgs: [String]) -> (Command, CLIOptions) {
             options.aot = true
         case "--jit":
             options.jit = true
+        case "--lazy":
+            options.lazy = true
         case "--disallow-code-generation-from-strings":
             options.allowsDynamicCode = false
         case "--jit-threshold":

@@ -106,6 +106,15 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     private let debugBlobSize: Int
     /// True when the file has source positions for its functions.
     public var hasSourcePositions: Bool { debugOffsetsPtr != nil }
+    /// Optional constant literal buffer section (`BytecodeModule.litSectionMagic`), zero-copy in place.
+    public let litObjCount: Int
+    public let litArrCount: Int
+    public let litEntryCount: Int
+    public let litDoubleCount: Int
+    public let litObjsPtr: UnsafePointer<ChLitObjDesc>?
+    public let litArrsPtr: UnsafePointer<ChLitArrDesc>?
+    public let litEntriesPtr: UnsafePointer<ChLitEntry>?
+    public let litDoublesPtr: UnsafePointer<Double>?
     private let cleanup: (() -> Void)?
 
     /// Maps a `.chbc` v2 file read-only via `mmap(PROT_READ, MAP_PRIVATE)` (POSIX) or
@@ -317,38 +326,155 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         self.atomTablePtr = rawBasePtr.advanced(by: Int(atomTableOff))
         self.utf8BlobPtr = base.advanced(by: Int(utf8Off))
 
-        // Optional debug section, 8-byte aligned after the UTF-8 blob. A file without it ends
-        // there, and a reader that does not know the section ignores the bytes.
+        // Optional trailing 8-byte-aligned sections after the UTF-8 blob:
+        // 1. Optional DebugSection ("CHBCDBG\x01")
+        // 2. Optional LitSection   ("CHBCLIT\x01")
         var dbgOffsets: UnsafeRawPointer? = nil
         var dbgBlob: UnsafePointer<UInt8>? = nil
         var dbgBlobSize = 0
-        let dbgOff = (utf8Off &+ utf8SizeU64 &+ 7) & ~UInt64(7)
-        if dbgOff >= utf8Off, dbgOff &+ 16 <= payloadEnd,
-           loadU64(Int(dbgOff)) == BytecodeModule.debugSectionMagic,
-           Int(loadU32(Int(dbgOff) + 8)) == fnCount {
-            let blobSize = UInt64(loadU32(Int(dbgOff) + 12))
+        var cursor = (utf8Off &+ utf8SizeU64 &+ 7) & ~UInt64(7)
+        if cursor >= utf8Off, cursor &+ 16 <= payloadEnd,
+           loadU64(Int(cursor)) == BytecodeModule.debugSectionMagic,
+           Int(loadU32(Int(cursor) + 8)) == fnCount {
+            let blobSize = UInt64(loadU32(Int(cursor) + 12))
             let offsetsBytes = (UInt64(fnCount) + 1) * 4
-            let blobOff = dbgOff + 16 + offsetsBytes
+            let blobOff = cursor + 16 + offsetsBytes
             if blobOff + blobSize <= payloadEnd {
                 // The offsets must ascend and stay inside the blob. A damaged section is dropped:
                 // the file then loads without positions.
                 var ok = true
                 var prev: UInt32 = 0
                 for i in 0...fnCount {
-                    let o = loadU32(Int(dbgOff) + 16 + i * 4)
+                    let o = loadU32(Int(cursor) + 16 + i * 4)
                     if o < prev || UInt64(o) > blobSize { ok = false; break }
                     prev = o
                 }
                 if ok {
-                    dbgOffsets = rawBasePtr.advanced(by: Int(dbgOff) + 16)
+                    dbgOffsets = rawBasePtr.advanced(by: Int(cursor) + 16)
                     dbgBlob = base.advanced(by: Int(blobOff))
                     dbgBlobSize = Int(blobSize)
                 }
+                cursor = (blobOff &+ blobSize &+ 7) & ~UInt64(7)
             }
         }
         self.debugOffsetsPtr = dbgOffsets
         self.debugBlobPtr = dbgBlob
         self.debugBlobSize = dbgBlobSize
+
+        var lObjCount = 0
+        var lArrCount = 0
+        var lEntryCount = 0
+        var lDoubleCount = 0
+        var lObjsPtr: UnsafePointer<ChLitObjDesc>? = nil
+        var lArrsPtr: UnsafePointer<ChLitArrDesc>? = nil
+        var lEntriesPtr: UnsafePointer<ChLitEntry>? = nil
+        var lDoublesPtr: UnsafePointer<Double>? = nil
+
+        if cursor >= utf8Off, cursor &+ 24 <= payloadEnd,
+           loadU64(Int(cursor)) == BytecodeModule.litSectionMagic {
+            let oc = UInt64(loadU32(Int(cursor) + 8))
+            let ac = UInt64(loadU32(Int(cursor) + 12))
+            let ec = UInt64(loadU32(Int(cursor) + 16))
+            let dc = UInt64(loadU32(Int(cursor) + 20))
+            let (oBytes, oOv) = oc.multipliedReportingOverflow(by: 16)
+            let (aBytes, aOv) = ac.multipliedReportingOverflow(by: 16)
+            let (eBytes, eOv) = ec.multipliedReportingOverflow(by: 16)
+            let (dBytes, dOv) = dc.multipliedReportingOverflow(by: 8)
+            guard !oOv && !aOv && !eOv && !dOv else { throw BytecodeFileError.truncated }
+            let objsOff = cursor + 24
+            let (arrsOff, ov1) = objsOff.addingReportingOverflow(oBytes)
+            let (entriesOff, ov2) = arrsOff.addingReportingOverflow(aBytes)
+            let (doublesOff, ov3) = entriesOff.addingReportingOverflow(eBytes)
+            let (litEnd, ov4) = doublesOff.addingReportingOverflow(dBytes)
+            guard !ov1 && !ov2 && !ov3 && !ov4 && litEnd <= payloadEnd else {
+                throw BytecodeFileError.truncated
+            }
+            let pObjs = rawBasePtr.advanced(by: Int(objsOff)).assumingMemoryBound(to: ChLitObjDesc.self)
+            let pArrs = rawBasePtr.advanced(by: Int(arrsOff)).assumingMemoryBound(to: ChLitArrDesc.self)
+            let pEntries = rawBasePtr.advanced(by: Int(entriesOff)).assumingMemoryBound(to: ChLitEntry.self)
+            let pDoubles = rawBasePtr.advanced(by: Int(doublesOff)).assumingMemoryBound(to: Double.self)
+
+            if verifyChecksum {
+                for i in 0..<Int(oc) {
+                    let d = pObjs[i]
+                    guard d.count >= 2 && d.count <= 255 && d.inlineCap >= d.count && d.inlineCap <= 255 else {
+                        throw BytecodeFileError.invalid("literal object descriptor \(i)")
+                    }
+                    guard UInt64(d.entryOffset) + UInt64(d.count) <= ec else {
+                        throw BytecodeFileError.invalid("literal object entry range \(i)")
+                    }
+                    for j in 0..<Int(d.count) {
+                        let e = pEntries[Int(d.entryOffset) + j]
+                        guard e.kind <= CH_LIT_STR_IDX && Int(e.atomIdx) < atCount else {
+                            throw BytecodeFileError.invalid("literal object entry \(i):\(j)")
+                        }
+                        if e.kind == CH_LIT_STR_IDX {
+                            guard e.payload < UInt64(strCount) else {
+                                throw BytecodeFileError.invalid("literal string index \(e.payload)")
+                            }
+                        } else if e.kind == CH_LIT_DOUBLE {
+                            guard e.payload < CH_FIRST_TAG_BITS else {
+                                throw BytecodeFileError.invalid("non-canonical NaN in literal entry")
+                            }
+                        }
+                    }
+                }
+                for i in 0..<Int(ac) {
+                    let d = pArrs[i]
+                    guard d.count <= 4096 else {
+                        throw BytecodeFileError.invalid("literal array descriptor \(i)")
+                    }
+                    if UInt32(d.elemKind) == CH_ELEM_PACKED_DOUBLE {
+                        guard UInt64(d.entryOffset) + UInt64(d.count) <= dc else {
+                            throw BytecodeFileError.invalid("literal double array range \(i)")
+                        }
+                    } else if UInt32(d.elemKind) == CH_ELEM_PACKED_SV {
+                        guard UInt64(d.entryOffset) + UInt64(d.count) <= ec else {
+                            throw BytecodeFileError.invalid("literal sv array range \(i)")
+                        }
+                        for j in 0..<Int(d.count) {
+                            let e = pEntries[Int(d.entryOffset) + j]
+                            guard e.kind <= CH_LIT_STR_IDX else {
+                                throw BytecodeFileError.invalid("literal array entry \(i):\(j)")
+                            }
+                            if e.kind == CH_LIT_STR_IDX {
+                                guard e.payload < UInt64(strCount) else {
+                                    throw BytecodeFileError.invalid("literal string index \(e.payload)")
+                                }
+                            } else if e.kind == CH_LIT_DOUBLE {
+                                guard e.payload < CH_FIRST_TAG_BITS else {
+                                    throw BytecodeFileError.invalid("non-canonical NaN in literal entry")
+                                }
+                            }
+                        }
+                    } else {
+                        throw BytecodeFileError.invalid("literal array elemKind \(d.elemKind)")
+                    }
+                }
+                for i in 0..<Int(dc) {
+                    if pDoubles[i].bitPattern >= CH_FIRST_TAG_BITS {
+                        throw BytecodeFileError.invalid("non-canonical NaN in literal doubles")
+                    }
+                }
+            }
+
+            lObjCount = Int(oc)
+            lArrCount = Int(ac)
+            lEntryCount = Int(ec)
+            lDoubleCount = Int(dc)
+            if oc > 0 { lObjsPtr = pObjs }
+            if ac > 0 { lArrsPtr = pArrs }
+            if ec > 0 { lEntriesPtr = pEntries }
+            if dc > 0 { lDoublesPtr = pDoubles }
+        }
+        self.litObjCount = lObjCount
+        self.litArrCount = lArrCount
+        self.litEntryCount = lEntryCount
+        self.litDoubleCount = lDoubleCount
+        self.litObjsPtr = lObjsPtr
+        self.litArrsPtr = lArrsPtr
+        self.litEntriesPtr = lEntriesPtr
+        self.litDoublesPtr = lDoublesPtr
 
         self.cleanup = cleanup
         committed = true
@@ -562,12 +688,63 @@ public final class MappedBytecodeImage: @unchecked Sendable {
                 positions: functionPositions(at: i).map { [UInt8]($0) } ?? []
             ).withClosureBase(d.closureBase))
         }
+        var litObjs: [LiteralObjectDesc] = []
+        if litObjCount > 0, let p = litObjsPtr {
+            litObjs.reserveCapacity(litObjCount)
+            for i in 0..<litObjCount {
+                let d = p[i]
+                litObjs.append(LiteralObjectDesc(
+                    entryOffset: UInt32(littleEndian: d.entryOffset),
+                    count: UInt16(littleEndian: d.count),
+                    inlineCap: UInt16(littleEndian: d.inlineCap),
+                    flags: UInt32(littleEndian: d.flags)
+                ))
+            }
+        }
+        var litArrs: [LiteralArrayDesc] = []
+        if litArrCount > 0, let p = litArrsPtr {
+            litArrs.reserveCapacity(litArrCount)
+            for i in 0..<litArrCount {
+                let d = p[i]
+                litArrs.append(LiteralArrayDesc(
+                    entryOffset: UInt32(littleEndian: d.entryOffset),
+                    count: UInt32(littleEndian: d.count),
+                    elemKind: UInt16(littleEndian: d.elemKind),
+                    flags: UInt16(littleEndian: d.flags)
+                ))
+            }
+        }
+        var litEntries: [LiteralEntry] = []
+        if litEntryCount > 0, let p = litEntriesPtr {
+            litEntries.reserveCapacity(litEntryCount)
+            for i in 0..<litEntryCount {
+                let e = p[i]
+                litEntries.append(LiteralEntry(
+                    kind: UInt32(littleEndian: e.kind),
+                    atomIdx: UInt32(littleEndian: e.atomIdx),
+                    payload: UInt64(littleEndian: e.payload)
+                ))
+            }
+        }
+        var litDoubles: [Double] = []
+        if litDoubleCount > 0, let p = litDoublesPtr {
+            litDoubles.reserveCapacity(litDoubleCount)
+            let rawD = UnsafeRawPointer(p)
+            for i in 0..<litDoubleCount {
+                let bits = UInt64(littleEndian: rawD.load(fromByteOffset: i * 8, as: UInt64.self))
+                litDoubles.append(Double(bitPattern: bits))
+            }
+        }
         let mod = BytecodeModule(
             functions: functions,
             strings: strings,
             atoms: atoms,
             entryFunctionId: entryFunctionId,
-            contentHash: contentHash
+            contentHash: contentHash,
+            literalObjects: litObjs,
+            literalArrays: litArrs,
+            literalEntries: litEntries,
+            literalDoubles: litDoubles
         )
         if verify {
             for id in 0..<functions.count {
@@ -621,6 +798,8 @@ public final class MappedBytecodeImage: @unchecked Sendable {
 extension BytecodeModule {
     /// "CHBCDBG\x01" as a little-endian `u64`.
     public static let debugSectionMagic: UInt64 = 0x0147_4244_4342_4843
+    /// "CHBCLIT\x01" as a little-endian `u64` (constant object/array literal template section).
+    public static let litSectionMagic: UInt64 = 0x0154_494C_4342_4843
 
     public static let fileMagic: [UInt8] = [0x43, 0x48, 0x42, 0x43, 0x00, 0x0D, 0x0A, 0x1A]  // "CHBC\0\r\n\x1A"
     public static let fileVersion: UInt32 = 2
@@ -742,7 +921,12 @@ extension BytecodeModule {
         let debugSecBytes = hasDebugSection
             ? Self.align8(16 + (functions.count + 1) * 4 + debugBlobSize)
             : 0
-        let totalBytes = debugSecOff + debugSecBytes + 8
+        let hasLitSection = !literalObjects.isEmpty || !literalArrays.isEmpty
+        let litSecOff = debugSecOff + debugSecBytes
+        let litSecBytes = hasLitSection
+            ? (24 + literalObjects.count * 16 + literalArrays.count * 16 + literalEntries.count * 16 + literalDoubles.count * 8)
+            : 0
+        let totalBytes = litSecOff + litSecBytes + 8
 
         return [UInt8](unsafeUninitializedCapacity: totalBytes) { buf, initialized in
             let raw = UnsafeMutableRawPointer(buf.baseAddress!)
@@ -874,6 +1058,42 @@ extension BytecodeModule {
                     }
                 }
                 putU32(offsetsOff + functions.count * 4, UInt32(cur))
+            }
+
+            // Optional LitSection ("CHBCLIT\x01")
+            if hasLitSection {
+                putU64(litSecOff, Self.litSectionMagic)
+                putU32(litSecOff + 8, UInt32(literalObjects.count))
+                putU32(litSecOff + 12, UInt32(literalArrays.count))
+                putU32(litSecOff + 16, UInt32(literalEntries.count))
+                putU32(litSecOff + 20, UInt32(literalDoubles.count))
+                var off = litSecOff + 24
+                for d in literalObjects {
+                    putU32(off + 0, d.entryOffset)
+                    putU16(off + 4, d.count)
+                    putU16(off + 6, d.inlineCap)
+                    putU32(off + 8, d.flags)
+                    putU32(off + 12, 0)
+                    off += 16
+                }
+                for d in literalArrays {
+                    putU32(off + 0, d.entryOffset)
+                    putU32(off + 4, d.count)
+                    putU16(off + 8, d.elemKind)
+                    putU16(off + 10, d.flags)
+                    putU32(off + 12, 0)
+                    off += 16
+                }
+                for e in literalEntries {
+                    putU32(off + 0, e.kind)
+                    putU32(off + 4, e.atomIdx)
+                    putU64(off + 8, e.payload)
+                    off += 16
+                }
+                for d in literalDoubles {
+                    putU64(off, d.isNaN ? CH_CANONICAL_NAN_BITS : d.bitPattern)
+                    off += 8
+                }
             }
 
             // Trailing full-file checksum

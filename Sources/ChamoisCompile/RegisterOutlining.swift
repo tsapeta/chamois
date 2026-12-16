@@ -57,7 +57,7 @@ enum RegisterOutlining {
                 return .tryCatch(tryBody: tb.map { stmt($0) }, catchVar: cv, catchBody: cb?.map { stmt($0) },
                                  finallyBody: fb?.map { stmt($0) }, keepOuterScope: keep)
             case .withStmt(let o, let b): return .withStmt(object: expr(o, 0), body: stmt(b))
-            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .funcDecl, .classDecl:
+            case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody, .funcDecl, .classDecl:
                 return s
             }
         }
@@ -193,7 +193,7 @@ enum RegisterOutlining {
                 case .tryCatch(let tb, _, let cb, let fb, _):
                     tb.forEach(visitStmt); cb?.forEach(visitStmt); fb?.forEach(visitStmt)
                 case .withStmt(let o, let b): visit(o); visitStmt(b)
-                case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .funcDecl:
+                case .breakStmt, .continueStmt, .debuggerStmt, .sourcePos, .lazyBody, .funcDecl:
                     break
                 case .classDecl:
                     ok = false

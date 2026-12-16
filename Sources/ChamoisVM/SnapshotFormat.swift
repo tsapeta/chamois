@@ -1556,6 +1556,31 @@ private extension JSVM {
                 for s in meta.strings { w.writeString(s) }
                 w.writeU32(UInt32(meta.atoms.count))
                 for a in meta.atoms { w.writeString(a) }
+                w.writeU32(UInt32(meta.literalObjects.count))
+                for o in meta.literalObjects {
+                    w.writeU32(o.entryOffset)
+                    w.writeU16(o.count)
+                    w.writeU16(o.inlineCap)
+                    w.writeU32(o.flags)
+                }
+                w.writeU32(UInt32(meta.literalArrays.count))
+                for a in meta.literalArrays {
+                    w.writeU32(a.entryOffset)
+                    w.writeU32(a.count)
+                    w.writeU16(a.elemKind)
+                    w.writeU16(a.flags)
+                }
+                w.writeU32(UInt32(meta.literalEntries.count))
+                for e in meta.literalEntries {
+                    w.writeU32(e.kind)
+                    w.writeU32(e.atomIdx)
+                    w.writeU64(e.payload)
+                }
+                w.writeU32(UInt32(meta.literalDoubles.count))
+                for d in meta.literalDoubles {
+                    w.writeDouble(d)
+                }
+                w.writeOptionalString(meta.lazySource)
                 let totalConsts = constCounts.reduce(0, +)
                 w.writeU32(UInt32(totalConsts))
                 if totalConsts > 0, let cb = mod.constBuf?.baseAddress {
@@ -1581,10 +1606,25 @@ private extension JSVM {
                     w.writeU8(fBits)
                     w.writeU8(fn.generatorKind)
                     w.writeU32(UInt32(constCounts[localId]))
+                    if let ld = fn.lazyDesc {
+                        w.writeBool(true)
+                        w.writeU32(ld.fnByteStart)
+                        w.writeU32(ld.fnByteEnd)
+                        w.writeU32(ld.startLine)
+                        w.writeU32(ld.startCol)
+                        var lBits: UInt8 = 0
+                        if ld.isStrictEnclosing { lBits |= 1 }
+                        if ld.bodyHasUseStrict { lBits |= 2 }
+                        if ld.isFuncDecl { lBits |= 4 }
+                        if ld.isTypeScript { lBits |= 8 }
+                        w.writeU8(lBits)
+                    } else {
+                        w.writeBool(false)
+                    }
 
                     let denseIdx = Int(mod.baseFnId) + localId
                     let fm = funcMetaPtr[denseIdx]
-                    if fm.codeLen == 0 || fm.code == emptyCode {
+                    if (fm.codeLen == 0 && fn.lazyDesc == nil) || fm.code == emptyCode {
                         w.writeU8(0)
                     } else if fm.code == prepStub {
                         w.writeU8(1)
@@ -2302,6 +2342,7 @@ private extension JSVM {
                 } else {
                     throw SnapshotError.missingMappedModule(contentHash: contentHash, sourceURL: sourceURL)
                 }
+                let litBufPtr = try LoadedModule.makeLitBufTable(from: img)
                 loaded = LoadedModule(
                     backing: .mapped(img),
                     baseFnId: baseFnId,
@@ -2317,7 +2358,9 @@ private extension JSVM {
                     constBuf: nil,
                     strPoolBuf: strPoolBuf,
                     strPoolCount: strPoolCount,
-                    atomMapBuf: atomMapBuf
+                    atomMapBuf: atomMapBuf,
+                    litBufPtr: litBufPtr,
+                    ownsLitBufData: false
                 )
             } else if kind == 1 {
                 let sCount = Int(try r.readU32())
@@ -2329,6 +2372,44 @@ private extension JSVM {
                 var atoms: [String] = []
                 atoms.reserveCapacity(aCount)
                 for _ in 0..<aCount { atoms.append(try r.readString()) }
+
+                let loCount = Int(try r.readU32())
+                var litObjs: [LiteralObjectDesc] = []
+                litObjs.reserveCapacity(loCount)
+                for _ in 0..<loCount {
+                    litObjs.append(LiteralObjectDesc(
+                        entryOffset: try r.readU32(),
+                        count: try r.readU16(),
+                        inlineCap: try r.readU16(),
+                        flags: try r.readU32()
+                    ))
+                }
+                let laCount = Int(try r.readU32())
+                var litArrs: [LiteralArrayDesc] = []
+                litArrs.reserveCapacity(laCount)
+                for _ in 0..<laCount {
+                    litArrs.append(LiteralArrayDesc(
+                        entryOffset: try r.readU32(),
+                        count: try r.readU32(),
+                        elemKind: try r.readU16(),
+                        flags: try r.readU16()
+                    ))
+                }
+                let leCount = Int(try r.readU32())
+                var litEntries: [LiteralEntry] = []
+                litEntries.reserveCapacity(leCount)
+                for _ in 0..<leCount {
+                    litEntries.append(LiteralEntry(
+                        kind: try r.readU32(),
+                        atomIdx: try r.readU32(),
+                        payload: try r.readU64()
+                    ))
+                }
+                let ldCount = Int(try r.readU32())
+                var litDoubles: [Double] = []
+                litDoubles.reserveCapacity(ldCount)
+                for _ in 0..<ldCount { litDoubles.append(try r.readDouble()) }
+                let lazySource = try r.readOptionalString()
 
                 let totalConsts = Int(try r.readU32())
                 let constBuf = UnsafeMutableBufferPointer<Double>.allocate(capacity: totalConsts + 1)
@@ -2359,6 +2440,26 @@ private extension JSVM {
                     let fBits = try r.readU8()
                     let genKind = try r.readU8()
                     let cCount = Int(try r.readU32())
+                    let lazyDesc: LazyFunctionDesc?
+                    if try r.readBool() {
+                        let s = try r.readU32()
+                        let e = try r.readU32()
+                        let ln = try r.readU32()
+                        let cl = try r.readU32()
+                        let lb = try r.readU8()
+                        lazyDesc = LazyFunctionDesc(
+                            fnByteStart: s,
+                            fnByteEnd: e,
+                            startLine: ln,
+                            startCol: cl,
+                            isStrictEnclosing: (lb & 1) != 0,
+                            bodyHasUseStrict: (lb & 2) != 0,
+                            isFuncDecl: (lb & 4) != 0,
+                            isTypeScript: (lb & 8) != 0
+                        )
+                    } else {
+                        lazyDesc = nil
+                    }
                     let codeState = try r.readU8()
 
                     let fnConstOff = constCursor
@@ -2383,7 +2484,8 @@ private extension JSVM {
                         consts: [],
                         sourceText: srcText,
                         positions: fnPositions.count == fnCount ? fnPositions[localId] : [],
-                        closureBase: closureBase
+                        closureBase: closureBase,
+                        lazyDesc: lazyDesc
                     ))
 
                     switch codeState {
@@ -2408,8 +2510,14 @@ private extension JSVM {
                     functions: functions,
                     strings: strings,
                     atoms: atoms,
-                    entryFunctionId: entryFunctionId
+                    entryFunctionId: entryFunctionId,
+                    literalObjects: litObjs,
+                    literalArrays: litArrs,
+                    literalEntries: litEntries,
+                    literalDoubles: litDoubles,
+                    lazySource: lazySource
                 )
+                let litBufPtr = try LoadedModule.makeLitBufTable(from: bcMeta)
                 loaded = LoadedModule(
                     backing: .bytecode(meta: bcMeta, constCounts: constCounts),
                     pendingBytecodeCode: pendingCode,
@@ -2426,7 +2534,9 @@ private extension JSVM {
                     constBuf: constBuf,
                     strPoolBuf: strPoolBuf,
                     strPoolCount: strPoolCount,
-                    atomMapBuf: atomMapBuf
+                    atomMapBuf: atomMapBuf,
+                    litBufPtr: litBufPtr,
+                    ownsLitBufData: litBufPtr != nil
                 )
                 if let offsets = moduleDebugInfo[modOrdinal]?.codeWordOffsets, offsets.count == fnCount {
                     loaded.codeWordOffsets = offsets
@@ -2579,7 +2689,8 @@ private extension JSVM {
                 pad1: pad1,
                 ctorInlineCap: ctorInlineCap,
                 closureBase: closureBase,
-                nameVal: nameVal
+                nameVal: nameVal,
+                litBuf: mod.litBufPtr.map { UnsafePointer($0) }
             )
         }
         funcCount = fCount
@@ -2615,6 +2726,7 @@ private extension JSVM {
             statePtr.pointee.mappedConstSection = img.constSectionPtr
             statePtr.pointee.mappedStrPool = primary.strPoolBuf
             statePtr.pointee.mappedAtomMap = UnsafePointer(primary.atomMapBuf)
+            statePtr.pointee.mappedLitBuf = primary.litBufPtr.map { UnsafePointer($0) }
             statePtr.pointee.mappedStringTable = img.stringTableBytesPtr
             statePtr.pointee.mappedUtf8Blob = img.utf8BlobBytesPtr
             statePtr.pointee.mappedModIndex = primaryModIdx
@@ -2634,6 +2746,7 @@ private extension JSVM {
             statePtr.pointee.mappedConstSection = nil
             statePtr.pointee.mappedStrPool = nil
             statePtr.pointee.mappedAtomMap = nil
+            statePtr.pointee.mappedLitBuf = nil
             statePtr.pointee.mappedStringTable = nil
             statePtr.pointee.mappedUtf8Blob = nil
             statePtr.pointee.mappedModIndex = 0

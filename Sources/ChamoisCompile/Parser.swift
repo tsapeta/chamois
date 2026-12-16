@@ -1846,6 +1846,43 @@ public struct Parser {
             try expectSemicolonOrASI()
             return .block([])
         }
+        if !isAsync && !isGen, case .lazyBody(let fnStart, let fnEnd, let fnLine, let fnCol, let hasUSD) = current.kind {
+            if hasUSD && !paramRes.isSimple {
+                throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", fnTok.line, fnTok.col)
+            }
+            let bodyStrict = inStrictMode || hasUSD
+            if bodyStrict {
+                if paramRes.hasDuplicates {
+                    throw CompileError.parseError("Duplicate parameter name not allowed in this context", fnTok.line, fnTok.col)
+                }
+                try validateStrictIdentifier(name, isBinding: true, line: nameTok.line, col: nameTok.col)
+                for p in paramRes.boundNames {
+                    try validateStrictIdentifier(p, isBinding: true, line: fnTok.line, col: fnTok.col)
+                }
+            }
+            advance()
+            let desc = LazyFunctionDesc(
+                fnByteStart: UInt32(fnStart),
+                fnByteEnd: UInt32(fnEnd),
+                startLine: UInt32(fnLine),
+                startCol: UInt32(fnCol),
+                isStrictEnclosing: inStrictMode,
+                bodyHasUseStrict: hasUSD,
+                isFuncDecl: true,
+                isTypeScript: isTypeScript
+            )
+            return .funcDecl(
+                name: name,
+                params: paramRes.params,
+                formalLength: paramRes.formalLength,
+                restParam: paramRes.restParam,
+                body: [.lazyBody(desc)],
+                isNonConstructor: false,
+                hasNonSimpleParams: !paramRes.isSimple,
+                generatorKind: 0,
+                typeHints: paramRes.makeTypeHints(returnType: returnHint)
+            )
+        }
         let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
         if bodyHasUSD && !paramRes.isSimple {
             throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", fnTok.line, fnTok.col)
@@ -4350,6 +4387,48 @@ public struct Parser {
         var returnHint: TypeHint = .any
         if isTypeScript && match(.colon) {
             returnHint = try parseTSReturnTypeHint(allowFunctionType: true)
+        }
+        if !isAsync && !isGen, case .lazyBody(let fnStart, let fnEnd, let fnLine, let fnCol, let hasUSD) = current.kind {
+            if hasUSD && !paramRes.isSimple {
+                throw CompileError.parseError("Illegal 'use strict' directive in function with non-simple parameter list", fnTok.line, fnTok.col)
+            }
+            let bodyStrict = inStrictMode || hasUSD
+            if bodyStrict {
+                if paramRes.hasDuplicates {
+                    throw CompileError.parseError("Duplicate parameter name not allowed in this context", fnTok.line, fnTok.col)
+                }
+                if let name {
+                    try validateStrictIdentifier(name, isBinding: true, line: nameTok?.line ?? fnTok.line, col: nameTok?.col ?? fnTok.col)
+                }
+                for p in paramRes.boundNames {
+                    try validateStrictIdentifier(p, isBinding: true, line: fnTok.line, col: fnTok.col)
+                }
+            }
+            advance()
+            let desc = LazyFunctionDesc(
+                fnByteStart: UInt32(fnStart),
+                fnByteEnd: UInt32(fnEnd),
+                startLine: UInt32(fnLine),
+                startCol: UInt32(fnCol),
+                isStrictEnclosing: inStrictMode,
+                bodyHasUseStrict: hasUSD,
+                isFuncDecl: false,
+                isTypeScript: isTypeScript
+            )
+            return .functionExpr(
+                name: name,
+                params: paramRes.params,
+                formalLength: paramRes.formalLength,
+                restParam: paramRes.restParam,
+                body: [.lazyBody(desc)],
+                isArrow: false,
+                isNonConstructor: false,
+                isMethod: false,
+                hasExplicitName: name != nil,
+                hasNonSimpleParams: !paramRes.isSimple,
+                generatorKind: 0,
+                typeHints: paramRes.makeTypeHints(returnType: returnHint)
+            )
         }
         let bodyHasUSD = current.kind == .lBrace && peekBodyHasUseStrict(at: pos + 1)
         if bodyHasUSD && !paramRes.isSimple {

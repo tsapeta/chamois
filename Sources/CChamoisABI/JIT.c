@@ -188,6 +188,8 @@ typedef struct {
     int32_t (*toBool)(ChVmState *vm, uint64_t val);
     int32_t (*newObject)(ChVmState *vm, uint32_t inlineCap, uint64_t *outVal);
     int32_t (*newArray)(ChVmState *vm, uint32_t len, uint32_t elemKind, uint64_t *outVal);
+    int32_t (*newObjBuf)(ChVmState *vm, ChCallFrame *fp, uint32_t tplIdx, uint64_t *outVal);
+    int32_t (*newArrBuf)(ChVmState *vm, ChCallFrame *fp, uint32_t tplIdx, uint64_t *outVal);
     uint32_t (*switchInt)(uint64_t val, int32_t minVal, uint32_t range);
     int32_t (*switchStr)(ChVmState *vm, ChCallFrame *fp, uint64_t discVal, const uint32_t *payload, uint32_t log2Sz, uint32_t *outSlot);
     int32_t (*getProp)(ChVmState *vm, ChCallFrame *fp, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal);
@@ -390,6 +392,18 @@ static int32_t jit_h_new_object(ChVmState *vm, uint32_t inlineCap, uint64_t *out
 static int32_t jit_h_new_array(ChVmState *vm, uint32_t len, uint32_t elemKind, uint64_t *outVal) {
     if (ch_new_array_fast(vm, len, elemKind, outVal)) return CH_DISPATCH_OK;
     return ch_slow_new_array(vm, len, elemKind, outVal);
+}
+
+static int32_t jit_h_new_obj_buf(ChVmState *vm, ChCallFrame *fp, uint32_t tplIdx, uint64_t *outVal) {
+    if (ch_new_obj_buf_fast(vm, &vm->funcs[fp->fnId], tplIdx, outVal)) return CH_DISPATCH_OK;
+    vm->fp = fp;
+    return ch_slow_new_obj_buf(vm, tplIdx, outVal);
+}
+
+static int32_t jit_h_new_arr_buf(ChVmState *vm, ChCallFrame *fp, uint32_t tplIdx, uint64_t *outVal) {
+    if (ch_new_arr_buf_fast(vm, &vm->funcs[fp->fnId], tplIdx, outVal)) return CH_DISPATCH_OK;
+    vm->fp = fp;
+    return ch_slow_new_arr_buf(vm, tplIdx, outVal);
 }
 
 static uint32_t jit_h_switch_int(uint64_t val, int32_t minVal, uint32_t range) {
@@ -621,6 +635,8 @@ static const ChJitHelpers g_jit_helpers = {
     .toBool              = jit_h_to_bool,
     .newObject           = jit_h_new_object,
     .newArray            = jit_h_new_array,
+    .newObjBuf           = jit_h_new_obj_buf,
+    .newArrBuf           = jit_h_new_arr_buf,
     .switchInt           = jit_h_switch_int,
     .switchStr           = jit_h_switch_str,
     .getProp             = jit_h_get_prop,
@@ -1779,6 +1795,7 @@ static int jit_insn_reads_reg(uint32_t w, uint32_t reg) {
     switch (op) {
         case CH_OP_NOP: case CH_OP_LOAD_CONST: case CH_OP_LOAD_INT: case CH_OP_LOAD_IMM:
         case CH_OP_LOAD_STR: case CH_OP_JMP: case CH_OP_NEW_OBJECT: case CH_OP_NEW_ARRAY:
+        case CH_OP_NEW_OBJ_BUF: case CH_OP_NEW_ARR_BUF:
         case CH_OP_NEW_CLOSURE: case CH_OP_GET_UPVAL: case CH_OP_GET_GLOBAL:
         case CH_OP_ENTER_TRY: case CH_OP_LEAVE_TRY: case CH_OP_LOAD_THIS:
         case CH_OP_LOAD_ARGUMENTS:
@@ -1830,7 +1847,7 @@ static int jit_insn_kills_reg(uint32_t w, uint32_t reg, int hasTry) {
         case CH_OP_SHL: case CH_OP_SHR: case CH_OP_USHR:
         case CH_OP_LT: case CH_OP_LE: case CH_OP_GT: case CH_OP_GE:
         case CH_OP_EQ: case CH_OP_NEQ: case CH_OP_STRICT_EQ: case CH_OP_STRICT_NEQ:
-        case CH_OP_NEW_OBJECT: case CH_OP_NEW_ARRAY: case CH_OP_GET_PROP:
+        case CH_OP_NEW_OBJECT: case CH_OP_NEW_ARRAY: case CH_OP_NEW_OBJ_BUF: case CH_OP_NEW_ARR_BUF: case CH_OP_GET_PROP:
         case CH_OP_GET_ELEM: case CH_OP_GET_LENGTH: case CH_OP_NEW_CLOSURE:
         case CH_OP_NEW_CELL: case CH_OP_LOAD_CELL: case CH_OP_GET_GLOBAL:
         case CH_OP_CALL: case CH_OP_CALL_THIS: case CH_OP_CALL_METHOD: case CH_OP_CONSTRUCT:
@@ -11908,6 +11925,34 @@ int32_t chamois_jit_compile_fn(ChVmState *vm, uint32_t fnId) {
                 }
                 jc_add_fixup(&jc, 1, brBack, FIX_B26, TGT_MAIN, b->len);
                 kn_clr(&jc, a);
+                break;
+            }
+
+            case CH_OP_NEW_OBJ_BUF: {
+                e_mov64(b, 0, R_VM);
+                e_mov64(b, 1, R_FP);
+                e_imm32(b, 2, bx);
+                e_add64_imm(b, 3, R_SP, jc.scratch0Off);
+                e_call_helper(b, (uint32_t)offsetof(ChJitHelpers, newObjBuf));
+                e_check_status_cold(&jc, b, 0);
+                e_ldr64(b, 0, R_SP, jc.scratch0Off);
+                e_store_reg(b, 0, a);
+                kn_clr(&jc, a);
+                bb_obj_clear(&jc);
+                break;
+            }
+
+            case CH_OP_NEW_ARR_BUF: {
+                e_mov64(b, 0, R_VM);
+                e_mov64(b, 1, R_FP);
+                e_imm32(b, 2, bx);
+                e_add64_imm(b, 3, R_SP, jc.scratch0Off);
+                e_call_helper(b, (uint32_t)offsetof(ChJitHelpers, newArrBuf));
+                e_check_status_cold(&jc, b, 0);
+                e_ldr64(b, 0, R_SP, jc.scratch0Off);
+                e_store_reg(b, 0, a);
+                kn_clr(&jc, a);
+                bb_obj_clear(&jc);
                 break;
             }
 

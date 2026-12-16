@@ -1554,6 +1554,30 @@ public enum AOTEmitter {
                 out += "        r\(a) = _out;\n"
                 out += "    }\n"
 
+            case UInt32(CH_OP_NEW_OBJ_BUF.rawValue):
+                out += "    {\n"
+                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                out += "        if (__builtin_expect(!ch_new_obj_buf_fast(vm, fm, \(bx)u, &_out), 0)) {\n"
+                emitSpillMask(spillMask, "            ")
+                out += "            int32_t _st = ch_slow_new_obj_buf(vm, \(bx)u, &_out);\n"
+                emitReloadMask(reloadEndMask, "            ")
+                emitCheckStatus("_st", indent: "            ")
+                out += "        }\n"
+                out += "        r\(a) = _out;\n"
+                out += "    }\n"
+
+            case UInt32(CH_OP_NEW_ARR_BUF.rawValue):
+                out += "    {\n"
+                out += "        uint64_t _out = CH_ETAG_UNDEFINED;\n"
+                out += "        if (__builtin_expect(!ch_new_arr_buf_fast(vm, fm, \(bx)u, &_out), 0)) {\n"
+                emitSpillMask(spillMask, "            ")
+                out += "            int32_t _st = ch_slow_new_arr_buf(vm, \(bx)u, &_out);\n"
+                emitReloadMask(reloadEndMask, "            ")
+                emitCheckStatus("_st", indent: "            ")
+                out += "        }\n"
+                out += "        r\(a) = _out;\n"
+                out += "    }\n"
+
             case UInt32(CH_OP_SWITCH_INT.rawValue):
                 let range = bx
                 let total = 3 + range
@@ -2280,6 +2304,7 @@ public enum AOTEmitter {
             case UInt32(CH_OP_LOAD_CONST.rawValue), UInt32(CH_OP_LOAD_INT.rawValue),
                  UInt32(CH_OP_LOAD_IMM.rawValue), UInt32(CH_OP_LOAD_STR.rawValue),
                  UInt32(CH_OP_NEW_OBJECT.rawValue), UInt32(CH_OP_NEW_ARRAY.rawValue),
+                 UInt32(CH_OP_NEW_OBJ_BUF.rawValue), UInt32(CH_OP_NEW_ARR_BUF.rawValue),
                  UInt32(CH_OP_NEW_CLOSURE.rawValue), UInt32(CH_OP_GET_UPVAL.rawValue),
                  UInt32(CH_OP_GET_GLOBAL.rawValue), UInt32(CH_OP_LOAD_THIS.rawValue):
                 d.insert(a)

@@ -9,16 +9,18 @@ import Foundation
 public extension JSVM {
     /// Convenience helper: compile JS, TypeScript, JSX, or TSX source to bytecode, load it, and run it in the interpreter.
     /// `debugStatements` adds a debugger marker to each statement (see `JSCompiler.compile`).
+    /// `lazy` defers lexing and compiling top-level plain function bodies until first invocation.
     @discardableResult
     func evaluate(
         _ source: String,
         moduleName: String = "<eval>",
         language: SourceLanguage = .javaScript,
         jsx: JSXOptions = .classic,
-        debugStatements: Bool = false
+        debugStatements: Bool = false,
+        lazy: Bool = false
     ) throws -> JSValue {
         let bytecode = try JSCompiler.compile(
-            source, moduleName: moduleName, language: language, jsx: jsx, debugStatements: debugStatements)
+            source, moduleName: moduleName, language: language, jsx: jsx, debugStatements: debugStatements, lazy: lazy)
         return try withBoundary {
             attachDynamicCodeCompilerIfNeeded()
             let loaded = try loadModule(bytecode, sourceURL: moduleName)

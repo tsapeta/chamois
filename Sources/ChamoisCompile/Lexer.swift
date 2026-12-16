@@ -12,6 +12,8 @@ public enum TokenKind: Equatable, Sendable {
     case templateHead(cooked: String?, raw: String)
     case templateMiddle(cooked: String?, raw: String)
     case templateTail(cooked: String?, raw: String)
+    /// Deferred top-level function body skipped during `lazy: true` lexing.
+    case lazyBody(fnStart: Int, fnEnd: Int, fnLine: Int, fnCol: Int, hasUseStrict: Bool)
 
     // Keywords
     case kwLet, kwConst, kwVar, kwFunction, kwReturn
@@ -144,6 +146,7 @@ public enum TokenKind: Equatable, Sendable {
         case .templateHead: return 122
         case .templateMiddle: return 123
         case .templateTail: return 124
+        case .lazyBody: return 125
         }
     }
 
@@ -162,6 +165,8 @@ public enum TokenKind: Equatable, Sendable {
         case (.templateHead(let c1, let r1), .templateHead(let c2, let r2)): return c1 == c2 && r1 == r2
         case (.templateMiddle(let c1, let r1), .templateMiddle(let c2, let r2)): return c1 == c2 && r1 == r2
         case (.templateTail(let c1, let r1), .templateTail(let c2, let r2)): return c1 == c2 && r1 == r2
+        case (.lazyBody(let s1, let e1, let l1, let c1, let u1), .lazyBody(let s2, let e2, let l2, let c2, let u2)):
+            return s1 == s2 && e1 == e2 && l1 == l2 && c1 == c2 && u1 == u2
         default: return false
         }
     }
@@ -212,6 +217,7 @@ public struct Lexer {
 
     private let bytes: [UInt8]
     private let isTypeScript: Bool
+    private let lazySkipFunctions: Bool
     private var idx: Int = 0
     private var line: Int = 1
     private var col: Int = 1
@@ -264,9 +270,32 @@ public struct Lexer {
         try skipWhitespaceAndComments()
     }
 
-    public init(_ source: String, isTypeScript: Bool = false) {
+    public init(
+        _ source: String,
+        isTypeScript: Bool = false,
+        lazySkipFunctions: Bool = false,
+        initialLine: Int = 1,
+        initialCol: Int = 1
+    ) {
         self.bytes = Array(source.utf8)
         self.isTypeScript = isTypeScript
+        self.lazySkipFunctions = lazySkipFunctions
+        self.line = initialLine
+        self.col = initialCol
+    }
+
+    init(
+        utf8Bytes: [UInt8],
+        isTypeScript: Bool = false,
+        lazySkipFunctions: Bool = false,
+        initialLine: Int = 1,
+        initialCol: Int = 1
+    ) {
+        self.bytes = utf8Bytes
+        self.isTypeScript = isTypeScript
+        self.lazySkipFunctions = lazySkipFunctions
+        self.line = initialLine
+        self.col = initialCol
     }
 
     private var isEOF: Bool { idx >= bytes.count }
@@ -378,12 +407,425 @@ public struct Lexer {
         return try tokenizeBody(stopAtRBrace: false, openLine: 1, openCol: 1)
     }
 
+    /// Fast byte-level scanner that skips a top-level `{ ... }` function body without allocating
+    /// tokens or AST nodes. Returns `hasUseStrict` on success, or `nil` if the body is malformed
+    /// (caller restores saved lexer position and falls back to eager lexing).
+    private mutating func skipLazyFunctionBody() -> Bool? {
+        guard idx < bytes.count, bytes[idx] == 123 /* '{' */ else { return nil }
+        advance() // consume '{'
+        var depth = 1
+        var prevAllowsRegex = true
+        var prevWasDot = false
+        var prevWasCondKeyword = false
+        var inPrologue = true
+        var hasUseStrict = false
+        var templateBraceDepths: [Int] = []
+        var condParenStack: [Bool] = []
+
+        @inline(__always)
+        func skipLineSepOrAdvance() {
+            if isLineSepAt(idx) {
+                idx &+= 3
+                line += 1
+                col = 1
+            } else {
+                advance()
+            }
+        }
+
+        func skipTemplateLiteralPart() -> Bool {
+            while idx < bytes.count {
+                let b = bytes[idx]
+                if b == 96 /* '`' */ {
+                    advance()
+                    prevAllowsRegex = false
+                    prevWasDot = false
+                    prevWasCondKeyword = false
+                    return true
+                }
+                if b == 92 /* '\' */ {
+                    advance()
+                    if idx >= bytes.count { return false }
+                    skipLineSepOrAdvance()
+                    continue
+                }
+                if b == 36 /* '$' */ && idx + 1 < bytes.count && bytes[idx + 1] == 123 /* '{' */ {
+                    advance(); advance()
+                    templateBraceDepths.append(depth)
+                    depth += 1
+                    prevAllowsRegex = true
+                    prevWasDot = false
+                    prevWasCondKeyword = false
+                    return true
+                }
+                skipLineSepOrAdvance()
+            }
+            return false
+        }
+
+        while idx < bytes.count {
+            let b = bytes[idx]
+
+            // Whitespace & line terminators
+            if b == 32 || b == 9 || b == 11 || b == 12 || b == 10 || b == 13 {
+                advance()
+                continue
+            }
+            if b == 0xC2 && idx + 1 < bytes.count && bytes[idx + 1] == 0xA0 {
+                advance(); advance()
+                continue
+            }
+            if isLineSepAt(idx) {
+                idx &+= 3; line += 1; col = 1
+                continue
+            }
+
+            // Comments & slash / regex
+            if b == 47 /* '/' */ {
+                if idx + 1 < bytes.count && bytes[idx + 1] == 47 /* '//' */ {
+                    advance(); advance()
+                    while idx < bytes.count && !isLineTerminatorAt(idx) { advance() }
+                    continue
+                }
+                if idx + 1 < bytes.count && bytes[idx + 1] == 42 /* block comment */ {
+                    advance(); advance()
+                    var closed = false
+                    while idx + 1 < bytes.count {
+                        if bytes[idx] == 42 && bytes[idx + 1] == 47 {
+                            advance(); advance()
+                            closed = true
+                            break
+                        }
+                        skipLineSepOrAdvance()
+                    }
+                    if !closed { return nil }
+                    continue
+                }
+                inPrologue = false
+                advance() // consume '/'
+                if prevAllowsRegex {
+                    let afterSlash = position
+                    var inClass = false
+                    var closed = false
+                    while idx < bytes.count {
+                        let rb = bytes[idx]
+                        if rb == 10 || rb == 13 || isLineSepAt(idx) { break }
+                        if rb == 92 /* '\' */ {
+                            advance()
+                            if idx >= bytes.count || isLineTerminatorAt(idx) { break }
+                            advance()
+                            continue
+                        }
+                        if rb == 91 /* '[' */ {
+                            inClass = true
+                            advance()
+                            continue
+                        }
+                        if rb == 93 /* ']' */ {
+                            inClass = false
+                            advance()
+                            continue
+                        }
+                        if rb == 47 /* '/' */ && !inClass {
+                            advance()
+                            while idx < bytes.count && isAsciiIdentPart(bytes[idx]) { advance() }
+                            closed = true
+                            break
+                        }
+                        advance()
+                    }
+                    if closed {
+                        prevAllowsRegex = false
+                        prevWasDot = false
+                        prevWasCondKeyword = false
+                        continue
+                    }
+                    // Not a valid regex literal on this line: treat as division operator.
+                    restore(afterSlash)
+                }
+                if idx < bytes.count && bytes[idx] == 61 /* '=' */ { advance() }
+                prevAllowsRegex = true
+                prevWasDot = false
+                prevWasCondKeyword = false
+                continue
+            }
+
+            // String literals (also inspect directive prologue for "use strict")
+            if b == 34 /* '"' */ || b == 39 /* '\'' */ {
+                let quote = b
+                let strStart = idx + 1
+                var hadEscape = false
+                advance()
+                var closed = false
+                while idx < bytes.count {
+                    let sb = bytes[idx]
+                    if sb == quote {
+                        let strEnd = idx
+                        advance()
+                        closed = true
+                        if inPrologue && depth == 1 && !hadEscape && (strEnd - strStart) == 10 {
+                            // Compare against "use strict" (10 ASCII bytes)
+                            if bytes[strStart] == 117 && bytes[strStart + 1] == 115 && bytes[strStart + 2] == 101 &&
+                               bytes[strStart + 3] == 32 && bytes[strStart + 4] == 115 && bytes[strStart + 5] == 116 &&
+                               bytes[strStart + 6] == 114 && bytes[strStart + 7] == 105 && bytes[strStart + 8] == 99 &&
+                               bytes[strStart + 9] == 116 {
+                                // Verify followed by ';', newline, or '}' (ignoring horizontal ws/comments)
+                                var k = idx
+                                var sawNewline = false
+                                while k < bytes.count {
+                                    let nb = bytes[k]
+                                    if nb == 32 || nb == 9 || nb == 11 || nb == 12 { k += 1; continue }
+                                    if nb == 10 || nb == 13 || isLineSepAt(k) { sawNewline = true; break }
+                                    if nb == 47 && k + 1 < bytes.count && bytes[k + 1] == 47 { sawNewline = true; break }
+                                    if nb == 47 && k + 1 < bytes.count && bytes[k + 1] == 42 {
+                                        k += 2
+                                        while k + 1 < bytes.count && !(bytes[k] == 42 && bytes[k + 1] == 47) {
+                                            if bytes[k] == 10 || bytes[k] == 13 || isLineSepAt(k) { sawNewline = true }
+                                            k += 1
+                                        }
+                                        k += 2
+                                        continue
+                                    }
+                                    break
+                                }
+                                if sawNewline || k >= bytes.count || bytes[k] == 59 /* ';' */ || bytes[k] == 125 /* '}' */ {
+                                    hasUseStrict = true
+                                }
+                            }
+                        }
+                        break
+                    }
+                    if sb == 92 /* '\' */ {
+                        hadEscape = true
+                        advance()
+                        if idx >= bytes.count { return nil }
+                        skipLineSepOrAdvance()
+                        continue
+                    }
+                    if sb == 10 || sb == 13 { return nil }
+                    advance()
+                }
+                if !closed { return nil }
+                if inPrologue {
+                    // Directive continues only if followed by ';' or newline; anything else ends prologue
+                    var k = idx
+                    var okDir = false
+                    while k < bytes.count {
+                        let nb = bytes[k]
+                        if nb == 32 || nb == 9 || nb == 11 || nb == 12 { k += 1; continue }
+                        if nb == 59 || nb == 10 || nb == 13 || nb == 125 || isLineSepAt(k) { okDir = true }
+                        break
+                    }
+                    if !okDir { inPrologue = false }
+                }
+                prevAllowsRegex = false
+                prevWasDot = false
+                prevWasCondKeyword = false
+                continue
+            }
+
+            // Template literals
+            if b == 96 /* '`' */ {
+                inPrologue = false
+                advance()
+                if !skipTemplateLiteralPart() { return nil }
+                continue
+            }
+
+            // Braces
+            if b == 123 /* '{' */ {
+                inPrologue = false
+                advance()
+                depth += 1
+                prevAllowsRegex = true
+                prevWasDot = false
+                prevWasCondKeyword = false
+                continue
+            }
+            if b == 125 /* '}' */ {
+                advance()
+                depth -= 1
+                if depth == 0 {
+                    return hasUseStrict
+                }
+                if let tDepth = templateBraceDepths.last, depth == tDepth {
+                    templateBraceDepths.removeLast()
+                    if !skipTemplateLiteralPart() { return nil }
+                    continue
+                }
+                inPrologue = false
+                prevAllowsRegex = true
+                prevWasDot = false
+                prevWasCondKeyword = false
+                continue
+            }
+
+            // Semicolon inside prologue does not end directive prologue
+            if b == 59 /* ';' */ {
+                advance()
+                prevAllowsRegex = true
+                prevWasDot = false
+                prevWasCondKeyword = false
+                continue
+            }
+
+            inPrologue = false
+
+            // Identifiers & keywords
+            if isAsciiIdentStart(b) || b == 92 || b >= 0x80 {
+                let idStart = idx
+                var isPlainAscii = true
+                while idx < bytes.count {
+                    let cb = bytes[idx]
+                    if isAsciiIdentPart(cb) {
+                        advance()
+                    } else if cb == 92 {
+                        isPlainAscii = false
+                        advance()
+                        if idx < bytes.count { advance() }
+                    } else if cb >= 0x80 {
+                        if isLineSepAt(idx) { break }
+                        isPlainAscii = false
+                        advance()
+                    } else {
+                        break
+                    }
+                }
+                let idLen = idx - idStart
+                var kwAllowsRegex = false
+                var kwIsCond = false
+                if isPlainAscii && !prevWasDot && idLen >= 2 && idLen <= 10 {
+                    let b0 = bytes[idStart]
+                    switch (idLen, b0) {
+                    case (2, 105): // "if" or "in"
+                        if bytes[idStart + 1] == 102 { kwIsCond = true }
+                        else if bytes[idStart + 1] == 110 { kwAllowsRegex = true }
+                    case (2, 111): // "of"
+                        if bytes[idStart + 1] == 102 { kwAllowsRegex = true }
+                    case (2, 100): // "do"
+                        if bytes[idStart + 1] == 111 { kwAllowsRegex = true }
+                    case (3, 102): // "for"
+                        if bytes[idStart + 1] == 111 && bytes[idStart + 2] == 114 { kwIsCond = true }
+                    case (3, 110): // "new"
+                        if bytes[idStart + 1] == 101 && bytes[idStart + 2] == 119 { kwAllowsRegex = true }
+                    case (4, 119): // "with"
+                        if bytes[idStart + 1] == 105 && bytes[idStart + 2] == 116 && bytes[idStart + 3] == 104 { kwIsCond = true }
+                    case (4, 99): // "case"
+                        if bytes[idStart + 1] == 97 && bytes[idStart + 2] == 115 && bytes[idStart + 3] == 101 { kwAllowsRegex = true }
+                    case (4, 101): // "else"
+                        if bytes[idStart + 1] == 108 && bytes[idStart + 2] == 115 && bytes[idStart + 3] == 101 { kwAllowsRegex = true }
+                    case (4, 118): // "void"
+                        if bytes[idStart + 1] == 111 && bytes[idStart + 2] == 105 && bytes[idStart + 3] == 100 { kwAllowsRegex = true }
+                    case (5, 119): // "while"
+                        if bytes[idStart + 1] == 104 && bytes[idStart + 2] == 105 && bytes[idStart + 3] == 108 && bytes[idStart + 4] == 101 { kwIsCond = true }
+                    case (5, 116): // "throw"
+                        if bytes[idStart + 1] == 104 && bytes[idStart + 2] == 114 && bytes[idStart + 3] == 111 && bytes[idStart + 4] == 119 { kwAllowsRegex = true }
+                    case (5, 121): // "yield"
+                        if bytes[idStart + 1] == 105 && bytes[idStart + 2] == 101 && bytes[idStart + 3] == 108 && bytes[idStart + 4] == 100 { kwAllowsRegex = true }
+                    case (5, 97): // "await"
+                        if bytes[idStart + 1] == 119 && bytes[idStart + 2] == 97 && bytes[idStart + 3] == 105 && bytes[idStart + 4] == 116 { kwAllowsRegex = true }
+                    case (6, 114): // "return"
+                        if bytes[idStart + 1] == 101 && bytes[idStart + 2] == 116 && bytes[idStart + 3] == 117 && bytes[idStart + 4] == 114 && bytes[idStart + 5] == 110 { kwAllowsRegex = true }
+                    case (6, 100): // "delete"
+                        if bytes[idStart + 1] == 101 && bytes[idStart + 2] == 108 && bytes[idStart + 3] == 101 && bytes[idStart + 4] == 116 && bytes[idStart + 5] == 101 { kwAllowsRegex = true }
+                    case (6, 116): // "typeof"
+                        if bytes[idStart + 1] == 121 && bytes[idStart + 2] == 112 && bytes[idStart + 3] == 101 && bytes[idStart + 4] == 111 && bytes[idStart + 5] == 102 { kwAllowsRegex = true }
+                    case (10, 105): // "instanceof"
+                        if bytes[idStart + 1] == 110 && bytes[idStart + 2] == 115 && bytes[idStart + 3] == 116 && bytes[idStart + 4] == 97 && bytes[idStart + 5] == 110 && bytes[idStart + 6] == 99 && bytes[idStart + 7] == 101 && bytes[idStart + 8] == 111 && bytes[idStart + 9] == 102 { kwAllowsRegex = true }
+                    default:
+                        break
+                    }
+                }
+                prevAllowsRegex = kwAllowsRegex
+                prevWasDot = false
+                prevWasCondKeyword = kwIsCond
+                continue
+            }
+
+            // Numbers
+            if isDigit(b) {
+                while idx < bytes.count {
+                    let nb = bytes[idx]
+                    if isAsciiIdentPart(nb) || nb == 46 /* '.' */ {
+                        if (nb == 101 || nb == 69) && idx + 1 < bytes.count && (bytes[idx + 1] == 43 || bytes[idx + 1] == 45) {
+                            advance(); advance()
+                        } else {
+                            advance()
+                        }
+                    } else {
+                        break
+                    }
+                }
+                prevAllowsRegex = false
+                prevWasDot = false
+                prevWasCondKeyword = false
+                continue
+            }
+
+            // Parentheses & brackets
+            if b == 40 /* '(' */ {
+                advance()
+                condParenStack.append(prevWasCondKeyword)
+                prevAllowsRegex = true
+                prevWasDot = false
+                prevWasCondKeyword = false
+                continue
+            }
+            if b == 41 /* ')' */ {
+                advance()
+                let wasCond = condParenStack.popLast() ?? false
+                prevAllowsRegex = wasCond
+                prevWasDot = false
+                prevWasCondKeyword = false
+                continue
+            }
+            if b == 93 /* ']' */ {
+                advance()
+                prevAllowsRegex = false
+                prevWasDot = false
+                prevWasCondKeyword = false
+                continue
+            }
+            if b == 46 /* '.' */ {
+                advance()
+                prevAllowsRegex = false
+                prevWasDot = true
+                prevWasCondKeyword = false
+                continue
+            }
+            if (b == 43 || b == 45) && idx + 1 < bytes.count && bytes[idx + 1] == b {
+                advance(); advance()
+                prevAllowsRegex = false
+                prevWasDot = false
+                prevWasCondKeyword = false
+                continue
+            }
+
+            // All other operators / punctuation
+            advance()
+            prevAllowsRegex = true
+            prevWasDot = false
+            prevWasCondKeyword = false
+        }
+        return nil
+    }
+
     private mutating func tokenizeBody(stopAtRBrace: Bool, openLine: Int, openCol: Int) throws -> [Token] {
         var tokens: [Token] = []
         var braceDepth = 0
+        // Lazy top-level function body skip state machine (only active when lazySkipFunctions && !stopAtRBrace):
+        // 0 = idle, 1 = saw `function` at braceDepth 0, 2 = saw name after `function`,
+        // 3 = inside `(...)` parameter list, 4 = right after `)` waiting for `{`.
+        var fnStage: UInt8 = 0
+        var fnStartIdx = 0
+        var fnStartLine = 1
+        var fnStartCol = 1
+        var fnParamParenDepth = 0
+        let allowLazy = lazySkipFunctions && !stopAtRBrace && !isTypeScript
 
         while true {
             try skipWhitespaceAndComments()
+            let startIdx = idx
             let startLine = line
             let startCol = col
             guard let ch = peek() else {
@@ -394,10 +836,28 @@ public struct Lexer {
                 return tokens
             }
 
+            // Fast byte-skip for top-level `function [name](...) { ... }` bodies.
+            if allowLazy && fnStage == 4 {
+                fnStage = 0
+                if ch == 123 /* '{' */ && braceDepth == 0 {
+                    let savedPos = position
+                    if let hasUSD = skipLazyFunctionBody() {
+                        tokens.append(Token(
+                            kind: .lazyBody(fnStart: fnStartIdx, fnEnd: idx, fnLine: fnStartLine, fnCol: fnStartCol, hasUseStrict: hasUSD),
+                            line: startLine,
+                            col: startCol
+                        ))
+                        continue
+                    }
+                    restore(savedPos)
+                }
+            }
+
             // Numbers & BigInt literals
             if isDigit(ch) || (ch == 46 /* '.' */ && peek(1).map(isDigit) == true) {
                 let (kind, legacyStrict) = try readNumberOrBigInt()
                 tokens.append(Token(kind: kind, line: startLine, col: startCol, legacyStrictError: legacyStrict))
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 continue
             }
 
@@ -405,11 +865,13 @@ public struct Lexer {
             if ch == 34 /* '"' */ || ch == 39 /* '\'' */ {
                 let (str, hadEscape, legacyStrict) = try readString(quote: ch)
                 tokens.append(Token(kind: .string(str), line: startLine, col: startCol, escaped: hadEscape, legacyStrictError: legacyStrict))
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 continue
             }
 
             // Template literals
             if ch == 96 /* '`' */ {
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 try readTemplateLiteral(into: &tokens, startLine: startLine, startCol: startCol)
                 continue
             }
@@ -423,6 +885,7 @@ public struct Lexer {
                 if isAsciiIdentStart(next) || next == 92 || (next >= 0x80 && decodeUTF8(at: idx).map({ isUnicodeIdentStart($0.0) }) == true) {
                     let (ident, escaped) = try readIdentifier(startLine: startLine, startCol: startCol)
                     tokens.append(Token(kind: .privateIdent("#" + ident), line: startLine, col: startCol, escaped: escaped))
+                    if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                     continue
                 }
                 throw CompileError.lexError("Unexpected character '#'", startLine, startCol)
@@ -431,29 +894,70 @@ public struct Lexer {
             // Identifiers & keywords (ASCII fast path + Unicode + `\u` escapes)
             if isAsciiIdentStart(ch) {
                 let (ident, escaped) = try readIdentifier(startLine: startLine, startCol: startCol)
-                if escaped {
-                    tokens.append(Token(kind: .identifier(ident), line: startLine, col: startCol, escaped: true))
-                } else {
-                    tokens.append(Token(kind: keywordOrIdent(ident), line: startLine, col: startCol))
+                let tokKind: TokenKind = escaped ? .identifier(ident) : keywordOrIdent(ident)
+                if allowLazy && braceDepth == 0 {
+                    if tokKind == .kwFunction {
+                        let prev = tokens.last
+                        let isAsyncFn = prev.map {
+                            if case .identifier("async") = $0.kind, !$0.escaped, $0.line == startLine { return true }
+                            return false
+                        } ?? false
+                        let isPropName = prev.map { $0.kind == .dot || $0.kind == .questionDot } ?? false
+                        if !isAsyncFn && !isPropName {
+                            fnStage = 1
+                            fnStartIdx = startIdx
+                            fnStartLine = startLine
+                            fnStartCol = startCol
+                        } else {
+                            fnStage = 0
+                        }
+                    } else if fnStage == 1 {
+                        if case .identifier = tokKind { fnStage = 2 }
+                        else if tokKind == .kwUndefined || tokKind == .kwLet { fnStage = 2 }
+                        else { fnStage = 0 }
+                    } else if fnStage == 2 {
+                        fnStage = 0
+                    }
                 }
+                tokens.append(Token(kind: tokKind, line: startLine, col: startCol, escaped: escaped))
                 continue
             }
             if ch == 92 /* '\' */ || (ch >= 0x80 && decodeUTF8(at: idx).map({ isUnicodeIdentStart($0.0) }) == true) {
                 let (ident, escaped) = try readIdentifier(startLine: startLine, startCol: startCol)
-                if escaped {
-                    tokens.append(Token(kind: .identifier(ident), line: startLine, col: startCol, escaped: true))
-                } else {
-                    tokens.append(Token(kind: keywordOrIdent(ident), line: startLine, col: startCol))
+                let tokKind: TokenKind = escaped ? .identifier(ident) : keywordOrIdent(ident)
+                if allowLazy && braceDepth == 0 {
+                    if fnStage == 1 {
+                        if case .identifier = tokKind { fnStage = 2 }
+                        else { fnStage = 0 }
+                    } else if fnStage == 2 {
+                        fnStage = 0
+                    }
                 }
+                tokens.append(Token(kind: tokKind, line: startLine, col: startCol, escaped: escaped))
                 continue
             }
 
             // Operators & punctuation
             advance()
             switch ch {
-            case 40: tokens.append(Token(kind: .lParen, line: startLine, col: startCol))
-            case 41: tokens.append(Token(kind: .rParen, line: startLine, col: startCol))
+            case 40:
+                if allowLazy && braceDepth == 0 {
+                    if fnStage == 1 || fnStage == 2 {
+                        fnStage = 3
+                        fnParamParenDepth = 1
+                    } else if fnStage == 3 {
+                        fnParamParenDepth += 1
+                    }
+                }
+                tokens.append(Token(kind: .lParen, line: startLine, col: startCol))
+            case 41:
+                if allowLazy && fnStage == 3 {
+                    fnParamParenDepth -= 1
+                    if fnParamParenDepth == 0 { fnStage = 4 }
+                }
+                tokens.append(Token(kind: .rParen, line: startLine, col: startCol))
             case 123:
+                if allowLazy { fnStage = 0 }
                 braceDepth += 1
                 tokens.append(Token(kind: .lBrace, line: startLine, col: startCol))
             case 125:
@@ -461,20 +965,33 @@ public struct Lexer {
                     return tokens
                 }
                 if braceDepth > 0 { braceDepth -= 1 }
+                if allowLazy { fnStage = 0 }
                 tokens.append(Token(kind: .rBrace, line: startLine, col: startCol))
-            case 91: tokens.append(Token(kind: .lBracket, line: startLine, col: startCol))
-            case 93: tokens.append(Token(kind: .rBracket, line: startLine, col: startCol))
-            case 44: tokens.append(Token(kind: .comma, line: startLine, col: startCol))
+            case 91:
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
+                tokens.append(Token(kind: .lBracket, line: startLine, col: startCol))
+            case 93:
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
+                tokens.append(Token(kind: .rBracket, line: startLine, col: startCol))
+            case 44:
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
+                tokens.append(Token(kind: .comma, line: startLine, col: startCol))
             case 46: // '.' or '...'
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 if peek() == 46 && peek(1) == 46 {
                     advance(); advance()
                     tokens.append(Token(kind: .ellipsis, line: startLine, col: startCol))
                 } else {
                     tokens.append(Token(kind: .dot, line: startLine, col: startCol))
                 }
-            case 59: tokens.append(Token(kind: .semicolon, line: startLine, col: startCol))
-            case 58: tokens.append(Token(kind: .colon, line: startLine, col: startCol))
+            case 59:
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
+                tokens.append(Token(kind: .semicolon, line: startLine, col: startCol))
+            case 58:
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
+                tokens.append(Token(kind: .colon, line: startLine, col: startCol))
             case 63: // '?', '??', '??=', '?.'
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 if peek() == 63 {
                     advance()
                     if peek() == 61 {
@@ -490,14 +1007,17 @@ public struct Lexer {
                     tokens.append(Token(kind: .question, line: startLine, col: startCol))
                 }
             case 43: // '+'
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 if peek() == 43 { advance(); tokens.append(Token(kind: .plusPlus, line: startLine, col: startCol)) }
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .plusAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .plus, line: startLine, col: startCol)) }
             case 45: // '-'
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 if peek() == 45 { advance(); tokens.append(Token(kind: .minusMinus, line: startLine, col: startCol)) }
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .minusAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .minus, line: startLine, col: startCol)) }
             case 42: // '*'
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 if peek() == 42 {
                     advance()
                     if peek() == 61 { advance(); tokens.append(Token(kind: .starStarAssign, line: startLine, col: startCol)) }
@@ -506,6 +1026,7 @@ public struct Lexer {
                 else if peek() == 61 { advance(); tokens.append(Token(kind: .starAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .star, line: startLine, col: startCol)) }
             case 47: // '/' or regex literal
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 if !Self.canFollowWithDivision(tokens, upTo: tokens.count - 1, isTypeScript: isTypeScript) {
                     let (pat, flags) = try readRegexLiteral(startLine: startLine, startCol: startCol)
                     tokens.append(Token(kind: .regex(pat, flags), line: startLine, col: startCol))
@@ -515,9 +1036,11 @@ public struct Lexer {
                     tokens.append(Token(kind: .slash, line: startLine, col: startCol))
                 }
             case 37: // '%'
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 if peek() == 61 { advance(); tokens.append(Token(kind: .percentAssign, line: startLine, col: startCol)) }
                 else { tokens.append(Token(kind: .percent, line: startLine, col: startCol)) }
             case 61: // '='
+                if fnStage == 1 || fnStage == 2 { fnStage = 0 }
                 if peek() == 62 { advance(); tokens.append(Token(kind: .arrow, line: startLine, col: startCol)) }
                 else if peek() == 61 {
                     advance()
@@ -932,15 +1455,21 @@ public struct Lexer {
             // Postfix non-null assertion `x! / 2` divides; prefix `!/re/` starts a regex literal.
             guard lastIdx > 0 && tokens[lastIdx - 1].line == last.line else { return false }
             return canFollowWithDivision(tokens, upTo: lastIdx - 1, isTypeScript: true)
-        case .rBrace:
+        case .rBrace, .lazyBody:
             // If matching '{' started an object literal / expression, '/' is division, not a regex
             var depth = 0
             var i = lastIdx
+            if case .lazyBody = last.kind {
+                depth = 1
+            }
             while i >= 0 {
-                if tokens[i].kind == .rBrace { depth += 1 }
+                if case .lazyBody = tokens[i].kind, i == lastIdx {
+                    depth = 0
+                } else if tokens[i].kind == .rBrace { depth += 1 }
                 else if tokens[i].kind == .lBrace {
                     depth -= 1
-                    if depth == 0 {
+                }
+                if depth == 0 {
                         if i == 0 { return false }
                         let prevIdx: Int
                         if tokens[i - 1].kind == .rParen {
@@ -986,7 +1515,6 @@ public struct Lexer {
                         default:
                             return false
                         }
-                    }
                 }
                 i -= 1
             }

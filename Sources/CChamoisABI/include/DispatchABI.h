@@ -769,7 +769,9 @@ enum ChOpcode {
     CH_OP_CALL_THIS = 62,      /* a = call(callee=b, this=b+1, argc=c); args in regs[b+2..b+1+c] */
     CH_OP_SWITCH_INT = 63,     /* dense int32 jump table on reg a; varlen 3 + range words */
     CH_OP_SWITCH_STR = 64,     /* FNV-1a open-addressed string hash switch on reg a; varlen 2 + 2*(1<<log2Sz) words */
-    CH_OP_COUNT = 65
+    CH_OP_NEW_OBJ_BUF = 65,    /* a = new Object from module constant template bx */
+    CH_OP_NEW_ARR_BUF = 66,    /* a = new Array from module constant template bx */
+    CH_OP_COUNT = 67
 };
 
 /* Total 32-bit word length of a canonical bytecode instruction from word 0 alone. */
@@ -1212,6 +1214,62 @@ typedef struct {
     uint32_t localId;
 } ChFuncOrigin;
 
+/* Constant literal template value kinds inside CHBCLIT\x01 sections. */
+#define CH_LIT_UNDEFINED 0u
+#define CH_LIT_NULL      1u
+#define CH_LIT_FALSE     2u
+#define CH_LIT_TRUE      3u
+#define CH_LIT_SMI       4u  /* payload lo 32 bits = pre-encoded SmallValue (val << 3) | CH_STAG_SMI */
+#define CH_LIT_DOUBLE    5u  /* payload = canonical IEEE-754 double bits (allocates fresh owned box) */
+#define CH_LIT_STR_IDX   6u  /* payload lo 32 bits = strIdx into module's strPool */
+
+#define CH_LIT_OBJ_HAS_DOUBLE 1u
+#define CH_LIT_ARR_HAS_DOUBLE 1u
+
+/* 16-byte constant literal entry (identical layout in memory and in zero-copy .chbc v2 mmap). */
+typedef struct {
+    uint32_t kind;
+    uint32_t atomIdx;   /* module-local atom index for object keys; 0 for array elements */
+    uint64_t payload;
+} ChLitEntry;
+
+/* 16-byte constant object literal descriptor (zero-copy in .chbc v2 mmap). */
+typedef struct {
+    uint32_t entryOffset;
+    uint16_t count;     /* 2..255 constant own properties */
+    uint16_t inlineCap; /* exact ChObjectCell.header.aux (>= count, <= 255) */
+    uint32_t flags;     /* CH_LIT_OBJ_HAS_DOUBLE */
+    uint32_t pad;
+} ChLitObjDesc;
+
+/* 16-byte constant array literal descriptor (zero-copy in .chbc v2 mmap). */
+typedef struct {
+    uint32_t entryOffset; /* index into entries (PACKED_SV) or doubles (PACKED_DOUBLE) */
+    uint32_t count;       /* element count */
+    uint16_t elemKind;    /* CH_ELEM_PACKED_SV or CH_ELEM_PACKED_DOUBLE */
+    uint16_t flags;       /* CH_LIT_ARR_HAS_DOUBLE */
+    uint32_t pad;
+} ChLitArrDesc;
+
+/* VM-local per-object-template shape cache (zero heap pointers; zeroed on checkpoint/snapshot restore). */
+typedef struct {
+    uint32_t shapeId; /* 0 = uncached; else shared ShapeId built with exact desc.inlineCap */
+    uint32_t pad;
+} ChLitObjCache;
+
+/* Module-wide constant literal template table referenced by ChFuncMeta.litBuf (NULL when empty). */
+typedef struct {
+    const ChLitObjDesc *objs;
+    const ChLitArrDesc *arrs;
+    const ChLitEntry *entries;
+    const double *doubles;
+    ChLitObjCache *objCache;
+    uint32_t objCount;
+    uint32_t arrCount;
+    uint32_t entryCount;
+    uint32_t doubleCount;
+} ChLitBufTable;
+
 typedef struct {
     const uint32_t *code;
     ChPic4 *ics;
@@ -1238,6 +1296,8 @@ typedef struct {
     uint32_t closureBase;
     /* Lazily cached old-gen string JSValue for `fn.name` (CH_PIC_CLOSURE_NAME; traced on major GC). */
     uint64_t nameVal;
+    /* Module-wide constant literal templates for CH_OP_NEW_OBJ_BUF / CH_OP_NEW_ARR_BUF, or NULL. */
+    const ChLitBufTable *litBuf;
 } ChFuncMeta;
 
 #define CH_CTOR_INLINE_DEFAULT 8u
@@ -1330,6 +1390,10 @@ typedef struct {
      * `RangeError: Maximum call stack size exceeded`. The caller stores vm->fp (and vm->curIp in
      * the interpreter) first. Returns CH_DISPATCH_THROW, or CH_DISPATCH_OOM. */
     int32_t (*stackOverflow)(ChVmState *vm);
+    /* Slow paths for CH_OP_NEW_OBJ_BUF and CH_OP_NEW_ARR_BUF (cold shape build, unloaded strings,
+     * nursery full, or gcStress). */
+    int32_t (*newObjBuf)(ChVmState *vm, uint32_t tplIdx, uint64_t *outVal);
+    int32_t (*newArrBuf)(ChVmState *vm, uint32_t tplIdx, uint64_t *outVal);
 } ChSlowOps;
 
 /* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
@@ -1587,6 +1651,7 @@ struct ChVmState {
     const double *mappedConstSection;
     uint64_t *mappedStrPool;
     const uint32_t *mappedAtomMap;
+    const ChLitBufTable *mappedLitBuf;
     const uint8_t *mappedStringTable;
     const uint8_t *mappedUtf8Blob;
     uint32_t mappedModIndex;
@@ -1859,6 +1924,8 @@ int32_t chamois_verify_and_scan_atoms(
     uint32_t functionCount,
     uint16_t numICs,
     uint32_t closureBase,
+    uint32_t litObjCount,
+    uint32_t litArrCount,
     const uint32_t *atomMap,
     uint32_t *missingAtoms,
     uint32_t missingCap,
@@ -2011,6 +2078,12 @@ static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_object
 }
 static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_array(ChVmState *vm, uint32_t len, uint32_t elemKind, uint64_t *outVal) {
     return vm->ops.newArray(vm, len, elemKind, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_obj_buf(ChVmState *vm, uint32_t tplIdx, uint64_t *outVal) {
+    return vm->ops.newObjBuf(vm, tplIdx, outVal);
+}
+static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_new_arr_buf(ChVmState *vm, uint32_t tplIdx, uint64_t *outVal) {
+    return vm->ops.newArrBuf(vm, tplIdx, outVal);
 }
 static CH_NOINLINE CH_COLD CH_UNUSED CH_PRESERVE_MOST int32_t ch_slow_get_prop(ChVmState *vm, uint64_t obj, uint32_t atomId, ChPic4 *ic, uint64_t *outVal) {
     return vm->aotGetPropSlow ? vm->aotGetPropSlow(vm, vm->fp, obj, atomId, ic, outVal) : vm->ops.getProp(vm, obj, atomId, ic, outVal);
@@ -4454,6 +4527,157 @@ static inline int ch_new_array_fast(ChVmState *vm, uint32_t reqCap, uint32_t ele
     }
     ChArrayCell ac = { { CH_CELL_ARRAY, 0, (uint16_t)elemKind, 0 }, stOff, vm->arrayProto };
     memcpy(cage + arrOff, &ac, sizeof(ac));
+    *outVal = CH_PTAG_OBJECT | (uint64_t)arrOff;
+    return 1;
+}
+
+static inline int ch_new_obj_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint32_t tplIdx, uint64_t *outVal) {
+    if (__builtin_expect(vm->gcStress != 0, 0)) return 0;
+    const ChLitBufTable *tbl = fm->litBuf;
+    if (__builtin_expect(tbl == NULL || tplIdx >= tbl->objCount, 0)) return 0;
+    const uint32_t shapeId = tbl->objCache[tplIdx].shapeId;
+    if (__builtin_expect(shapeId == 0u, 0)) return 0;
+
+    const ChLitObjDesc desc = tbl->objs[tplIdx];
+    const uint32_t count = desc.count;
+    const uint32_t cap = desc.inlineCap;
+    const uint32_t objSz = (uint32_t)(((sizeof(ChObjectCell) + (size_t)cap * 4u) + 7u) & ~7u);
+    uint32_t curPtr = vm->nurseryPtr;
+    if (__builtin_expect((uint64_t)curPtr + (uint64_t)objSz > (uint64_t)vm->nurseryEnd, 0)) return 0;
+    const uint32_t objOff = curPtr;
+    curPtr += objSz;
+
+    uint8_t *cage = vm->cageBase;
+    const ChLitEntry *entries = tbl->entries + desc.entryOffset;
+    const uint64_t *strPool = fm->strPool;
+    uint8_t *slots = cage + objOff + sizeof(ChObjectCell);
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t sv;
+        const uint32_t kind = entries[i].kind;
+        if (kind == CH_LIT_SMI) {
+            sv = (uint32_t)entries[i].payload;
+        } else if (kind == CH_LIT_STR_IDX) {
+            const uint32_t sIdx = (uint32_t)entries[i].payload;
+            if (__builtin_expect(sIdx >= fm->numStrings, 0)) return 0;
+            const uint64_t sVal = strPool[sIdx];
+            if (__builtin_expect(sVal == 0, 0)) return 0;
+            sv = ch_as_ptr(sVal) | CH_STAG_STRING;
+        } else if (kind == CH_LIT_DOUBLE) {
+            const uint32_t dbSz = (uint32_t)((sizeof(ChBoxedDoubleCell) + 7u) & ~7u);
+            if (__builtin_expect((uint64_t)curPtr + (uint64_t)dbSz > (uint64_t)vm->nurseryEnd, 0)) return 0;
+            const uint32_t dbOff = curPtr;
+            curPtr += dbSz;
+            ChBoxedDoubleCell db;
+            db.header.kind = CH_CELL_BOXED_DOUBLE;
+            db.header.flags = CH_FLAG_BOXED_OWNED;
+            db.header.aux = 0;
+            db.header.extra = 0;
+            memcpy(&db.value, &entries[i].payload, sizeof(double));
+            memcpy(cage + dbOff, &db, sizeof(db));
+            sv = dbOff | CH_STAG_BOXED_DOUBLE;
+        } else if (kind == CH_LIT_FALSE) {
+            sv = CH_SV_FALSE;
+        } else if (kind == CH_LIT_TRUE) {
+            sv = CH_SV_TRUE;
+        } else if (kind == CH_LIT_NULL) {
+            sv = CH_SV_NULL;
+        } else {
+            sv = CH_SV_UNDEFINED;
+        }
+        memcpy(slots + (size_t)i * 4u, &sv, 4u);
+    }
+
+    for (uint32_t i = count; i < cap; i++) {
+        const uint32_t undefSv = CH_SV_UNDEFINED;
+        memcpy(slots + (size_t)i * 4u, &undefSv, 4u);
+    }
+
+    ChObjectCell cell = { { CH_CELL_OBJECT, 0, (uint16_t)cap, shapeId }, 0, vm->objectProto };
+    memcpy(cage + objOff, &cell, sizeof(cell));
+    vm->nurseryPtr = curPtr;
+    *outVal = CH_PTAG_OBJECT | (uint64_t)objOff;
+    return 1;
+}
+
+static inline int ch_new_arr_buf_fast(ChVmState *vm, const ChFuncMeta *fm, uint32_t tplIdx, uint64_t *outVal) {
+    if (__builtin_expect(vm->gcStress != 0, 0)) return 0;
+    const ChLitBufTable *tbl = fm->litBuf;
+    if (__builtin_expect(tbl == NULL || tplIdx >= tbl->arrCount, 0)) return 0;
+    const ChLitArrDesc desc = tbl->arrs[tplIdx];
+    const uint32_t count = desc.count;
+    const uint32_t elemKind = desc.elemKind;
+    if (elemKind == CH_ELEM_PACKED_DOUBLE) {
+        if (__builtin_expect((uint64_t)desc.entryOffset + (uint64_t)count > (uint64_t)tbl->doubleCount, 0)) return 0;
+    } else if (elemKind == CH_ELEM_PACKED_SV) {
+        if (__builtin_expect((uint64_t)desc.entryOffset + (uint64_t)count > (uint64_t)tbl->entryCount, 0)) return 0;
+    } else {
+        return 0;
+    }
+    const uint32_t cap = count < 4u ? 4u : count;
+    const uint32_t stSz = (elemKind == CH_ELEM_PACKED_DOUBLE)
+        ? (uint32_t)(((sizeof(ChDoubleArrayCell) + (size_t)cap * 8u) + 7u) & ~7u)
+        : (uint32_t)(((sizeof(ChSmallValueArrayCell) + (size_t)cap * 4u) + 7u) & ~7u);
+    const uint32_t arrSz = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~7u);
+    uint32_t curPtr = vm->nurseryPtr;
+    if (__builtin_expect((uint64_t)curPtr + (uint64_t)stSz + (uint64_t)arrSz > (uint64_t)vm->nurseryEnd, 0)) return 0;
+    const uint32_t stOff = curPtr;
+    const uint32_t arrOff = stOff + stSz;
+    curPtr = arrOff + arrSz;
+
+    uint8_t *cage = vm->cageBase;
+    if (elemKind == CH_ELEM_PACKED_DOUBLE) {
+        ChDoubleArrayCell da = { { CH_CELL_DOUBLE_ARRAY, 0, 0, cap }, count, 0 };
+        memcpy(cage + stOff, &da, sizeof(da));
+        if (count > 0u) {
+            memcpy(cage + stOff + sizeof(ChDoubleArrayCell), tbl->doubles + desc.entryOffset, (size_t)count * sizeof(double));
+        }
+    } else {
+        const ChLitEntry *entries = tbl->entries + desc.entryOffset;
+        const uint64_t *strPool = fm->strPool;
+        uint8_t *dstElems = cage + stOff + sizeof(ChSmallValueArrayCell);
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t sv;
+            const uint32_t kind = entries[i].kind;
+            if (kind == CH_LIT_SMI) {
+                sv = (uint32_t)entries[i].payload;
+            } else if (kind == CH_LIT_STR_IDX) {
+                const uint32_t sIdx = (uint32_t)entries[i].payload;
+                if (__builtin_expect(sIdx >= fm->numStrings, 0)) return 0;
+                const uint64_t sVal = strPool[sIdx];
+                if (__builtin_expect(sVal == 0, 0)) return 0;
+                sv = ch_as_ptr(sVal) | CH_STAG_STRING;
+            } else if (kind == CH_LIT_DOUBLE) {
+                const uint32_t dbSz = (uint32_t)((sizeof(ChBoxedDoubleCell) + 7u) & ~7u);
+                if (__builtin_expect((uint64_t)curPtr + (uint64_t)dbSz > (uint64_t)vm->nurseryEnd, 0)) return 0;
+                const uint32_t dbOff = curPtr;
+                curPtr += dbSz;
+                ChBoxedDoubleCell db;
+                db.header.kind = CH_CELL_BOXED_DOUBLE;
+                db.header.flags = CH_FLAG_BOXED_OWNED;
+                db.header.aux = 0;
+                db.header.extra = 0;
+                memcpy(&db.value, &entries[i].payload, sizeof(double));
+                memcpy(cage + dbOff, &db, sizeof(db));
+                sv = dbOff | CH_STAG_BOXED_DOUBLE;
+            } else if (kind == CH_LIT_FALSE) {
+                sv = CH_SV_FALSE;
+            } else if (kind == CH_LIT_TRUE) {
+                sv = CH_SV_TRUE;
+            } else if (kind == CH_LIT_NULL) {
+                sv = CH_SV_NULL;
+            } else {
+                sv = CH_SV_UNDEFINED;
+            }
+            memcpy(dstElems + (size_t)i * 4u, &sv, 4u);
+        }
+        ChSmallValueArrayCell sa = { { CH_CELL_SV_ARRAY, 0, 0, cap }, count, 0 };
+        memcpy(cage + stOff, &sa, sizeof(sa));
+    }
+
+    ChArrayCell ac = { { CH_CELL_ARRAY, 0, (uint16_t)elemKind, count }, stOff, vm->arrayProto };
+    memcpy(cage + arrOff, &ac, sizeof(ac));
+    vm->nurseryPtr = curPtr;
     *outVal = CH_PTAG_OBJECT | (uint64_t)arrOff;
     return 1;
 }

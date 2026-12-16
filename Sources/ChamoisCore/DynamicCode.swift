@@ -47,12 +47,16 @@ public struct DynamicCodeCompiler: Sendable {
     public var compileScript: @Sendable (_ source: String, _ moduleName: String) throws -> BytecodeModule
     /// Compiles the source of a direct or indirect `eval` call.
     public var compileEval: @Sendable (_ source: String, _ moduleName: String, _ context: EvalCompileContext) throws -> BytecodeModule
+    /// Compiles a single deferred top-level function on first invocation (`JSCompiler.compile(..., lazy: true)`).
+    public var compileLazyFunction: (@Sendable (_ source: String, _ desc: LazyFunctionDesc, _ name: String, _ moduleName: String) throws -> BytecodeModule)?
 
     public init(
         compileScript: @escaping @Sendable (_ source: String, _ moduleName: String) throws -> BytecodeModule,
-        compileEval: @escaping @Sendable (_ source: String, _ moduleName: String, _ context: EvalCompileContext) throws -> BytecodeModule
+        compileEval: @escaping @Sendable (_ source: String, _ moduleName: String, _ context: EvalCompileContext) throws -> BytecodeModule,
+        compileLazyFunction: (@Sendable (_ source: String, _ desc: LazyFunctionDesc, _ name: String, _ moduleName: String) throws -> BytecodeModule)? = nil
     ) {
         self.compileScript = compileScript
         self.compileEval = compileEval
+        self.compileLazyFunction = compileLazyFunction
     }
 }
