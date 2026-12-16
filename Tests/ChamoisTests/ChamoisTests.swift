@@ -8291,7 +8291,8 @@ struct ChamoisTests {
                 const r2 = await g.next();
                 const r3 = await g.next();
                 const r4 = await g.next();
-                if (r1.value !== 3 || r2.value !== 5 || r3.value !== 10 || r4.value !== 102 || r4.done !== true) {
+                // Per ES2025 yield* on async iterators, inner Promise values are NOT unwrapped before yielding.
+                if (r1.value !== 3 || !(r2.value instanceof Promise) || (await r2.value) !== 5 || !(r3.value instanceof Promise) || (await r3.value) !== 10 || r4.value !== 102 || r4.done !== true) {
                     throw "ag-vals:" + r1.value + "," + r2.value + "," + r3.value + "," + r4.value + "," + r4.done;
                 }
 
@@ -11533,13 +11534,18 @@ struct ChamoisTests {
         #expect(compiled.imports[1].specifier == "./side-effect.ts")
         #expect(compiled.imports[1].bindings.isEmpty)
 
-        #expect(compiled.reexports.count == 1)
+        // Per ES2025 16.2.1.7.1 ParseModule step 10.a.ii, re-exporting an imported binding
+        // (`import { keptValue } from "./mixed.ts"; export { keptValue as exportedVal }`) produces an indirect reexport.
+        #expect(compiled.reexports.count == 2)
         #expect(compiled.reexports[0].specifier == "./mixed-reexport.ts")
         #expect(compiled.reexports[0].exportedName == "liveExport")
         #expect(compiled.reexports[0].importedName == "liveExport")
+        #expect(compiled.reexports[1].specifier == "./mixed.ts")
+        #expect(compiled.reexports[1].exportedName == "exportedVal")
+        #expect(compiled.reexports[1].importedName == "keptValue")
 
         let exportedNames = compiled.localExports.map(\.exportedName)
-        #expect(exportedNames == ["exportedVal", "helper", "Shape", "Status", "Kind", "Util", "default"])
+        #expect(exportedNames == ["helper", "Shape", "Status", "Kind", "Util", "default"])
     }
 
     @Test("TypeScript Level 2 AOT: guarded KnownNum seeding, unboxed double calls, Math.*, recursion, and sound fallbacks")
