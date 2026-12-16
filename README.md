@@ -24,11 +24,11 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch
 
 ## Why Chamois?
 
-- **#1 on V8-v7 among JS engines that run without a JIT &amp; 9/10 wins on Meta's Hermes Showcase (plus opt-in desktop ARM64 JIT):** Scores **19,579** in C11 AOT with the JIT off (1.72x Ibex AOT `361b8d4`, 2.39x Static Hermes `-O`, 3.07x Hermes, sweeping all 8/8 suites) and **8,670** in the pure bytecode interpreter (1.06x Static Hermes `-O`, 1.13x Ibex Interpreter, 1.36x Hermes, 1.39x V8 `--jitless`) on Apple M5 Pro, or **20,668** with the opt-in `--jit` tier on macOS/Linux ARM64 (compiled out completely on iOS and Windows). Beats Static Hermes `-O` on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements.
+- **#1 on unmodified V8-v7 among embeddable JIT-less JS engines &amp; 9/10 wins on Meta's Hermes Showcase (plus opt-in desktop ARM64 JIT):** Scores **19,041** in C11 AOT with the JIT off (1.67x Ibex AOT, 2.32x Static Hermes AOT, 2.98x Hermes, sweeping all 8/8 suites) and **8,576** in the pure bytecode interpreter (1.04x Static Hermes AOT, 1.11x Ibex Interpreter, 1.34x Hermes, 1.38x V8 `--jitless`) on Apple M5 Pro, or **20,911** with the opt-in `--jit` tier on macOS/Linux ARM64 (compiled out completely on iOS and Windows). Beats Static Hermes (`-O`) on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements.
 - **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`73,708 ns`, ~13,500 isolated sandboxes/sec), and rolls back (`28,417 ns`, ~35,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, no JIT (`MAP_JIT`) pages unless the host turns the JIT on, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
 - **Modern cross-platform Swift 6 alternative to `JavaScriptCore`:** Zero C++ runtime, zero bundled ICU tables, and zero external SwiftPM dependencies. Compiles out of the box with SwiftPM (`from: "0.4.0"`) on **macOS, iOS, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**. Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView`, `DetachedBufferScope` via Swift 6 `~Copyable` lifetimes, 9 ns property reads), and native Swift `async`/`await` <-> JS `Promise` calls (`LockedJSVM`, `JSEventLoop`, opt-in Web/WinterCG globals).
 - **Direct TypeScript, JSX/TSX, `node_modules` resolution &amp; standalone binaries:** Parses and runs `.ts`, `.jsx`, and `.tsx` directly (classic and React 17+ automatic JSX runtimes, `@jsx`/`@jsxImportSource` pragmas), resolves `node_modules` (`package.json` `exports`/`imports`, scoped packages, symlinks, CommonJS interop), and uses `: number` and `TypedArray` annotations in C11 AOT for SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT). Bundle JS/TS/TSX, ESM, CJS, and `node_modules` graphs into self-contained executables (`chamois build app.tsx -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
-- **Battle-tested compatibility (99.8% Test262 &amp; real React Native apps):** Passes **43,021 / 43,103** across 91 `built-ins/*` and `language/*` suites (86 at 100.0%, zero skips, 9.8 s full run) plus **941 / 1,221** ECMA-402 `intl402` tests using system Foundation APIs (zero ICU bloat). Already boots a full React Native (`BareExpo`) app on a physical iPhone 16 Pro via the optional `ChamoisJSI` adapter with **14.6% less startup memory** (`34,146,096 B` vs `39,995,184 B`) than Hermes, and averages **1.22x faster than Hermes** across the 176-benchmark `expo-modules-jsi` suite.
+- **Battle-tested compatibility (99.8% Test262 &amp; experimental React Native JSI):** Passes **43,021 / 43,103** across 91 `built-ins/*` and `language/*` suites (86 at 100.0%, zero skips, 8.9 s full run) plus **941 / 1,221** ECMA-402 `intl402` tests using system Foundation APIs (zero ICU bloat). An optional experimental `ChamoisJSI` adapter already boots a React Native iOS app on a physical iPhone 16 Pro with **14.6% less startup memory** (`34,146,096 B` vs `39,995,184 B`) than Hermes, and averages **1.22x faster than Hermes** across 176 JSI benchmarks.
 
 ## When to Use (and Not Use) Chamois
 
@@ -321,21 +321,21 @@ CHAMOIS_JSI_GC_STRESS=1 CHAMOIS_ENABLE_JSI=1 CHAMOIS_RN_JSI_PATH=/path/to/react-
 
 All macOS numbers below were measured on Apple Silicon (Apple M5 Pro, arm64 macOS) in `-c release` with interactive P-core QoS scheduling.
 
-### V8 Benchmark Suite v7 (JIT-less VMs &amp; Opt-In Chamois ARM64 JIT)
+### V8 Benchmark Suite v7 (Unmodified JS, Embeddable JIT-less Engines &amp; Opt-In Chamois ARM64 JIT)
 
-Standard 8-suite `v8-v7` composite score on Apple M5 Pro (higher is faster; median of 3 runs in `-c release` with `CHAMOIS_FAST_BUILD=1` for Chamois `0.4.0`; Ibex `361b8d4` compiled with `--script` and run with `--no-lockdown --max-heap-mb 512` so `Splay` does not hit its default heap cap):
+Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines on Apple M5 Pro (higher is faster; median of 3 runs in `-c release` with `CHAMOIS_FAST_BUILD=1`; Ibex compiled with `--script` and run with `--no-lockdown --max-heap-mb 512` so `Splay` does not hit its default heap cap):
 
 | Engine | Score | Richards | DeltaBlue | Crypto | RayTrace | EarleyBoyer | RegExp | Splay | NavierStokes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Chamois Opt-In JIT (`0.4.0`, `--jit`, ARM64)** | **20,668** | 9,366 | 14,625 | 26,461 | 39,811 | 30,158 | 9,508 | 22,663 | 35,509 |
-| **Chamois AOT (`0.4.0`, JIT off)** | **19,579** | 8,737 | 10,850 | 33,213 | 19,388 | 34,731 | 10,173 | 25,735 | 38,912 |
-| Ibex AOT (`361b8d4`) | 11,409 | 5,567 | 6,294 | 8,448 | 10,867 | 21,476 | 6,377 | 21,856 | 30,035 |
-| **Chamois Interpreter (`0.4.0`, JIT off)** | **8,670** | 4,007 | 5,713 | 5,231 | 10,941 | 18,521 | 10,011 | 18,507 | 7,102 |
-| Static Hermes (`-O`) | 8,207 | 5,532 | 5,296 | 8,394 | 14,623 | 17,684 | 2,338 | 13,642 | 10,148 |
-| Ibex Interpreter (`361b8d4`) | 7,697 | 4,317 | 5,429 | 4,007 | 10,392 | 14,984 | 6,513 | 19,322 | 6,523 |
-| Hermes | 6,385 | 3,287 | 3,749 | 5,645 | 11,384 | 13,703 | 2,375 | 12,260 | 8,738 |
-| V8 (Node.js `--jitless`) | 6,230 | 3,011 | 3,385 | 2,923 | 9,546 | 14,143 | 7,539 | 16,950 | 4,414 |
-| JSC (`jsc --useJIT=false`) | 5,214 | 3,498 | 3,016 | 4,077 | 7,407 | 10,304 | 2,073 | 16,510 | 4,858 |
+| **Chamois Opt-In JIT (`--jit`, ARM64)** | **20,911** | 9,570 | 14,348 | 25,979 | 41,661 | 31,237 | 9,418 | 23,355 | 35,805 |
+| **Chamois (AOT, JIT off)** | **19,041** | 8,268 | 10,744 | 32,743 | 18,648 | 32,771 | 10,011 | 25,457 | 38,139 |
+| Ibex (AOT) | 11,409 | 5,567 | 6,294 | 8,448 | 10,867 | 21,476 | 6,377 | 21,856 | 30,035 |
+| **Chamois (Interpreter, JIT off)** | **8,576** | 3,936 | 5,488 | 5,063 | 11,004 | 19,192 | 9,829 | 18,482 | 6,977 |
+| Static Hermes (AOT, `-O`) | 8,207 | 5,532 | 5,296 | 8,394 | 14,623 | 17,684 | 2,338 | 13,642 | 10,148 |
+| Ibex (Interpreter) | 7,697 | 4,317 | 5,429 | 4,007 | 10,392 | 14,984 | 6,513 | 19,322 | 6,523 |
+| Hermes (Interpreter) | 6,385 | 3,287 | 3,749 | 5,645 | 11,384 | 13,703 | 2,375 | 12,260 | 8,738 |
+| V8 (JIT off, Node.js `--jitless`) | 6,230 | 3,011 | 3,385 | 2,923 | 9,546 | 14,143 | 7,539 | 16,950 | 4,414 |
+| JSC (JIT off, `jsc --useJIT=false`) | 5,214 | 3,498 | 3,016 | 4,077 | 7,407 | 10,304 | 2,073 | 16,510 | 4,858 |
 
 ### Meta Hermes Showcase Suite (10 Workloads, JIT-less VMs)
 
@@ -380,9 +380,9 @@ Identical workloads compiled as untyped JavaScript vs TypeScript with `: number`
 | `rgba_gray_250k` | 250k-pixel `Uint8ClampedArray` RGBA -> luma | 3,391,209 ns | 4,269,500 ns | **310,250 ns** | 13.76x | 10.93x |
 | `shade_chain_200k` | 200k unboxed multi-function `: number` call chain | 8,807,958 ns | 7,558,292 ns | **884,125 ns** | 8.55x | 9.96x |
 
-### React Native `BareExpo` on iPhone 16 Pro (Release)
+### Experimental React Native iOS App on iPhone 16 Pro (Release)
 
-Measured on a physical iPhone 16 Pro running the Expo `BareExpo` Release app (median of 11 cold launches after 1 warmup), loading the full React Native bundle from zero-copy `mmap` bytecode (`.chbc` v2 via `ChamoisJSI` vs `.hbc` via Hermes):
+Measured on a physical iPhone 16 Pro running a React Native Release app (median of 11 cold launches after 1 warmup), loading the full React Native bundle from zero-copy `mmap` bytecode (`.chbc` v2 via the experimental `ChamoisJSI` adapter vs `.hbc` via Hermes):
 
 | Metric | Chamois (`.chbc` v2) | Hermes (`.hbc`) | Delta |
 | :--- | ---: | ---: | ---: |
