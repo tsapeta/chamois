@@ -12,31 +12,36 @@ public protocol JSSharedObject: AnyObject {}
 /// Builder for exposing a Swift `JSSharedObject` class's prototype methods & constructor to JS.
 public final class JSSharedObjectBuilder<T: JSSharedObject> {
     public let vm: JSVM
-    public let protoPtr: HeapPtr32
+    private let protoRoot: HostRoot
+    public var protoPtr: HeapPtr32 { vm.getRoot(protoRoot).asPtr ?? .null }
     public let instanceShapeId: UInt32
     var constructorFn: NativeFunction?
 
     init(vm: JSVM, protoPtr: HeapPtr32, instanceShapeId: UInt32) {
         self.vm = vm
-        self.protoPtr = protoPtr
+        self.protoRoot = vm.pinRoot(.object(protoPtr))
         self.instanceShapeId = instanceShapeId
     }
 
+    deinit {
+        vm.unpinRoot(protoRoot)
+    }
+
     public func constructor(_ body: @escaping () throws -> T) {
-        let proto = protoPtr
         let shape = instanceShapeId
         self.constructorFn = { vm, _, _ in
             let obj = try body()
+            let proto = vm.swiftClassMetadata(for: T.self)?.protoPtr ?? vm.objectProto
             return try vm.allocHostObject(obj, shapeId: shape, proto: proto)
         }
     }
 
     public func constructor<A: JSConvertible>(_ body: @escaping (A) throws -> T) {
-        let proto = protoPtr
         let shape = instanceShapeId
         self.constructorFn = { vm, _, args in
             let a = try A.fromJSValue(args.count > 0 ? args[0] : .undefined, in: vm)
             let obj = try body(a)
+            let proto = vm.swiftClassMetadata(for: T.self)?.protoPtr ?? vm.objectProto
             return try vm.allocHostObject(obj, shapeId: shape, proto: proto)
         }
     }
@@ -176,11 +181,16 @@ public extension JSSharedObjectBuilder where T: Sendable {
 /// Expo Modules v2-style module builder emitting direct-unboxing native thunks (zero `[Any]` boxing).
 public final class JSModuleBuilder {
     public let vm: JSVM
-    public let moduleObjPtr: HeapPtr32
+    private let moduleObjRoot: HostRoot
+    public var moduleObjPtr: HeapPtr32 { vm.getRoot(moduleObjRoot).asPtr ?? .null }
 
     init(vm: JSVM, moduleObjPtr: HeapPtr32) {
         self.vm = vm
-        self.moduleObjPtr = moduleObjPtr
+        self.moduleObjRoot = vm.pinRoot(.object(moduleObjPtr))
+    }
+
+    deinit {
+        vm.unpinRoot(moduleObjRoot)
     }
 
     public func constant<T: JSConvertible>(_ name: String, _ value: T) throws {
@@ -384,8 +394,11 @@ public final class JSModuleBuilder {
         let builder = JSSharedObjectBuilder<T>(vm: vm, protoPtr: protoPtr, instanceShapeId: classShapeId)
         try configure(builder)
         if let ctor = builder.constructorFn {
-            let ctorVal = try vm.registerNativeFunction(ctor, isConstructor: true)
-            try vm.setProperty(.object(moduleObjPtr), atomId: vm.internAtom(name), value: ctorVal)
+            let ctorVal = try vm.registerNativeFunction(ctor, isConstructor: true, prototype: builder.protoPtr)
+            let ctorRoot = vm.pinRoot(ctorVal)
+            defer { vm.unpinRoot(ctorRoot) }
+            vm.registerSwiftClassMetadata(for: T.self, name: name, protoPtr: builder.protoPtr, shapeId: classShapeId, ctorValue: vm.getRoot(ctorRoot))
+            try vm.setProperty(.object(moduleObjPtr), atomId: vm.internAtom(name), value: vm.getRoot(ctorRoot))
         }
     }
 }
@@ -447,9 +460,9 @@ public extension JSVM {
         let modPtr = try allocObjectCell(inlineCap: 16, proto: objectProto, oldGen: true)
         let builder = JSModuleBuilder(vm: self, moduleObjPtr: modPtr)
         try configure(builder)
-        let modVal = JSValue.object(modPtr)
+        let modVal = JSValue.object(builder.moduleObjPtr)
         try setGlobal(name, modVal)
-        return modVal
+        return JSValue.object(builder.moduleObjPtr)
     }
 
     func handle(_ value: JSValue) -> JSHandle {

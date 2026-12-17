@@ -25,56 +25,61 @@ public extension JSObjectBridgeable {
 /// (methods, KeyPath-backed live getters/setters, and `inherits:` superclass wiring).
 public final class JSClassBuilder<T: AnyObject> {
     public let vm: JSVM
-    public let protoPtr: HeapPtr32
+    private let protoRoot: HostRoot
+    public var protoPtr: HeapPtr32 { vm.getRoot(protoRoot).asPtr ?? .null }
     public let shapeId: UInt32
     var constructorFn: NativeFunction?
 
     init(vm: JSVM, protoPtr: HeapPtr32, shapeId: UInt32) {
         self.vm = vm
-        self.protoPtr = protoPtr
+        self.protoRoot = vm.pinRoot(.object(protoPtr))
         self.shapeId = shapeId
+    }
+
+    deinit {
+        vm.unpinRoot(protoRoot)
     }
 
     // MARK: - Constructors
 
     public func constructor(_ body: @escaping () throws -> T) {
-        let proto = protoPtr
         let shape = shapeId
         self.constructorFn = { vm, _, _ in
             let inst = try body()
+            let proto = vm.swiftClassMetadata(for: T.self)?.protoPtr ?? vm.objectProto
             return try vm.allocHostObject(inst, shapeId: shape, proto: proto)
         }
     }
 
     public func constructor<A: JSConvertible>(_ body: @escaping (A) throws -> T) {
-        let proto = protoPtr
         let shape = shapeId
         self.constructorFn = { vm, _, args in
             let a = try A.fromJSValue(args.count > 0 ? args[0] : .undefined, in: vm)
             let inst = try body(a)
+            let proto = vm.swiftClassMetadata(for: T.self)?.protoPtr ?? vm.objectProto
             return try vm.allocHostObject(inst, shapeId: shape, proto: proto)
         }
     }
 
     public func constructor<A: JSConvertible, B: JSConvertible>(_ body: @escaping (A, B) throws -> T) {
-        let proto = protoPtr
         let shape = shapeId
         self.constructorFn = { vm, _, args in
             let a = try A.fromJSValue(args.count > 0 ? args[0] : .undefined, in: vm)
             let b = try B.fromJSValue(args.count > 1 ? args[1] : .undefined, in: vm)
             let inst = try body(a, b)
+            let proto = vm.swiftClassMetadata(for: T.self)?.protoPtr ?? vm.objectProto
             return try vm.allocHostObject(inst, shapeId: shape, proto: proto)
         }
     }
 
     public func constructor<A: JSConvertible, B: JSConvertible, C: JSConvertible>(_ body: @escaping (A, B, C) throws -> T) {
-        let proto = protoPtr
         let shape = shapeId
         self.constructorFn = { vm, _, args in
             let a = try A.fromJSValue(args.count > 0 ? args[0] : .undefined, in: vm)
             let b = try B.fromJSValue(args.count > 1 ? args[1] : .undefined, in: vm)
             let c = try C.fromJSValue(args.count > 2 ? args[2] : .undefined, in: vm)
             let inst = try body(a, b, c)
+            let proto = vm.swiftClassMetadata(for: T.self)?.protoPtr ?? vm.objectProto
             return try vm.allocHostObject(inst, shapeId: shape, proto: proto)
         }
     }
@@ -382,11 +387,13 @@ public extension JSVM {
         let ctorFn: NativeFunction = builder.constructorFn ?? { _, _, _ in
             throw VMError.runtimeError("\(className) cannot be constructed directly from JS")
         }
-        let ctorVal = try registerNativeFunction(ctorFn, isConstructor: true, prototype: protoPtr)
-        registerSwiftClassMetadata(for: T.self, name: className, protoPtr: protoPtr, shapeId: classShapeId, ctorValue: ctorVal)
+        let ctorVal = try registerNativeFunction(ctorFn, isConstructor: true, prototype: builder.protoPtr)
+        let ctorRoot = pinRoot(ctorVal)
+        defer { unpinRoot(ctorRoot) }
+        registerSwiftClassMetadata(for: T.self, name: className, protoPtr: builder.protoPtr, shapeId: classShapeId, ctorValue: getRoot(ctorRoot))
         if installGlobal {
-            try setGlobal(className, ctorVal)
+            try setGlobal(className, getRoot(ctorRoot))
         }
-        return ctorVal
+        return getRoot(ctorRoot)
     }
 }
