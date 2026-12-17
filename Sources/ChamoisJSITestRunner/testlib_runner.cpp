@@ -903,7 +903,7 @@ TEST_P(JSITest, ChamoisNativeClass) {
   {
     auto baseState = std::make_shared<BoxState>();
     baseState->destroyedCount = &destroyedCount;
-    auto baseOpt = chamois::jsi::createNativeClass(
+    auto baseOpt = chamois::jsi::createClass(
         rt,
         PropNameID::forAscii(rt, "Point"),
         [baseState](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
@@ -913,7 +913,7 @@ TEST_P(JSITest, ChamoisNativeClass) {
           self.setProperty(r, "y", count > 1 ? args[1].asNumber() : 0.0);
           return Value::undefined();
         },
-        chamois::jsi::NativeClassOptions{nullptr, false, 2, false});
+        chamois::jsi::ClassOptions{nullptr, false, 2, false});
     EXPECT_TRUE(baseOpt.has_value());
     Function baseCls = std::move(*baseOpt);
     EXPECT_FALSE(baseCls.isHostFunction(rt));
@@ -944,10 +944,10 @@ TEST_P(JSITest, ChamoisNativeClass) {
         }));
 
     // Native child inheriting native base
-    chamois::jsi::NativeClassOptions childOpts;
+    chamois::jsi::ClassOptions childOpts;
     childOpts.superClass = &baseCls;
     childOpts.paramCount = 3;
-    auto childOpt = chamois::jsi::createNativeClass(
+    auto childOpt = chamois::jsi::createClass(
         rt,
         PropNameID::forAscii(rt, "Point3D"),
         [](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
@@ -962,7 +962,7 @@ TEST_P(JSITest, ChamoisNativeClass) {
     Function childCls = std::move(*childOpt);
 
     // Replacement-returning native class
-    auto replOpt = chamois::jsi::createNativeClass(
+    auto replOpt = chamois::jsi::createClass(
         rt,
         PropNameID::forAscii(rt, "Replaced"),
         [](Runtime& r, const Value&, const Value*, size_t) -> Value {
@@ -973,9 +973,9 @@ TEST_P(JSITest, ChamoisNativeClass) {
     EXPECT_TRUE(replOpt.has_value());
 
     // Null-prototype native class
-    chamois::jsi::NativeClassOptions nullOpts;
+    chamois::jsi::ClassOptions nullOpts;
     nullOpts.nullPrototype = true;
-    auto nullOpt = chamois::jsi::createNativeClass(
+    auto nullOpt = chamois::jsi::createClass(
         rt,
         PropNameID::forAscii(rt, "NullProto"),
         [](Runtime& r, const Value& thisVal, const Value*, size_t) -> Value {
@@ -986,9 +986,9 @@ TEST_P(JSITest, ChamoisNativeClass) {
     EXPECT_TRUE(nullOpt.has_value());
 
     // Callable without new
-    chamois::jsi::NativeClassOptions dualOpts;
+    chamois::jsi::ClassOptions dualOpts;
     dualOpts.allowCallWithoutNew = true;
-    auto dualOpt = chamois::jsi::createNativeClass(
+    auto dualOpt = chamois::jsi::createClass(
         rt,
         PropNameID::forAscii(rt, "Dual"),
         [](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
@@ -1063,9 +1063,9 @@ TEST_P(JSITest, ChamoisNativeClass) {
 
     // Native class inheriting JS class
     Object jsBase = eval("globalThis.JSBase = class JSBase { static s = 'from-js'; m() { return this.k * 2; } }").getObject(rt);
-    chamois::jsi::NativeClassOptions fromJsOpts;
+    chamois::jsi::ClassOptions fromJsOpts;
     fromJsOpts.superClass = &jsBase;
-    auto fromJsOpt = chamois::jsi::createNativeClass(
+    auto fromJsOpt = chamois::jsi::createClass(
         rt,
         PropNameID::forAscii(rt, "NativeFromJS"),
         [](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
@@ -1085,10 +1085,10 @@ TEST_P(JSITest, ChamoisNativeClass) {
       auto badState = std::make_shared<BoxState>();
       badState->destroyedCount = &invalidDestroyed;
       Object arrow = eval("(() => {})").getObject(rt);
-      chamois::jsi::NativeClassOptions badOpts;
+      chamois::jsi::ClassOptions badOpts;
       badOpts.superClass = &arrow;
       EXPECT_THROW(
-          chamois::jsi::createNativeClass(
+          chamois::jsi::createClass(
               rt,
               PropNameID::forAscii(rt, "Bad"),
               [badState](Runtime&, const Value&, const Value*, size_t) -> Value {

@@ -10,7 +10,7 @@ import Testing
 struct NativeClassTests {
     private func installTestClasses(in vm: JSVM) throws {
         // 1. Base native class `Point(x, y)`
-        let pointCls = try vm.createNativeClass(name: "Point", length: 2) { vm, thisVal, args in
+        let pointCls = try vm.createClass(name: "Point", length: 2) { vm, thisVal, args in
             let x = args.count > 0 ? args[0] : .number(0)
             let y = args.count > 1 ? args[1] : .number(0)
             let mark = vm.pushTempRoot(thisVal)
@@ -41,7 +41,7 @@ struct NativeClassTests {
         }
 
         // 2. Native subclass `Point3D extends Point`
-        let point3DCls = try vm.createNativeClass(
+        let point3DCls = try vm.createClass(
             name: "Point3D",
             length: 3,
             superClass: vm.tempRoot(at: pointIdx)
@@ -62,7 +62,7 @@ struct NativeClassTests {
         try vm.setGlobal("Point3D", point3DCls)
 
         // 3. Replacement-returning constructor
-        let replacedCls = try vm.createNativeClass(name: "Replaced", length: 1) { vm, _, args in
+        let replacedCls = try vm.createClass(name: "Replaced", length: 1) { vm, _, args in
             let tag = args.count > 0 ? args[0] : .number(0)
             let mark = vm.pushTempRoot(tag)
             defer { vm.popTempRoots(to: mark) }
@@ -74,7 +74,7 @@ struct NativeClassTests {
         try vm.setGlobal("Replaced", replacedCls)
 
         // 4. Null-prototype native class (`class extends null`)
-        let nullProtoCls = try vm.createNativeClass(name: "NullProto", nullPrototype: true) { vm, thisVal, _ in
+        let nullProtoCls = try vm.createClass(name: "NullProto", nullPrototype: true) { vm, thisVal, _ in
             let mark = vm.pushTempRoot(thisVal)
             defer { vm.popTempRoots(to: mark) }
             try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("ok"), value: .bool(true))
@@ -83,7 +83,7 @@ struct NativeClassTests {
         try vm.setGlobal("NullProto", nullProtoCls)
 
         // 5. Callable-without-new native class
-        let dualCls = try vm.createNativeClass(name: "Dual", allowCallWithoutNew: true) { vm, thisVal, args in
+        let dualCls = try vm.createClass(name: "Dual", allowCallWithoutNew: true) { vm, thisVal, args in
             let v = args.count > 0 ? args[0] : .number(0)
             if thisVal.isObject && thisVal != .object(vm.globalObject) {
                 let mark = vm.pushTempRoot(thisVal)
@@ -99,7 +99,7 @@ struct NativeClassTests {
         vm.popTempRoots(to: pointIdx)
     }
 
-    @Test("createNativeClass semantics, inheritance, JS extends, Reflect.construct, and AOT/GC-stress/JIT parity")
+    @Test("createClass semantics, inheritance, JS extends, Reflect.construct, and AOT/GC-stress/JIT parity")
     func nativeClassFullSemanticsAndParity() throws {
         let script = #"""
             const out = [];
@@ -261,7 +261,7 @@ struct NativeClassTests {
             """#)
 
         let jsBase = vm.getGlobal("JSBase")
-        let nativeSub = try vm.createNativeClass(name: "NativeSub", superClass: jsBase) { vm, thisVal, args in
+        let nativeSub = try vm.createClass(name: "NativeSub", superClass: jsBase) { vm, thisVal, args in
             let tag = args.count > 0 ? args[0] : .undefined
             let mark = vm.pushTempRoot(thisVal)
             let tagIdx = vm.pushTempRoot(tag)
@@ -280,7 +280,7 @@ struct NativeClassTests {
         // Non-constructor superclass throws TypeError
         let arrow = vm.getGlobal("arrow")
         #expect(throws: Error.self) {
-            _ = try vm.createNativeClass(name: "Bad", superClass: arrow) { _, _, _ in .undefined }
+            _ = try vm.createClass(name: "Bad", superClass: arrow) { _, _, _ in .undefined }
         }
 
         // VMCheckpoint rollback and fork preserve native classes and prototypes

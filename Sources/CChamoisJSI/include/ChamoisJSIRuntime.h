@@ -25,7 +25,7 @@ using LazyPropertyResolver = std::function<facebook::jsi::Value(
     const facebook::jsi::Object&,
     const facebook::jsi::PropNameID&)>;
 
-struct NativeClassOptions {
+struct ClassOptions {
   /// Optional superclass constructor (JS class, function, or another native class).
   /// Leave nullptr for no superclass (`Object.prototype` / `Function.prototype`).
   const facebook::jsi::Object* superClass = nullptr;
@@ -53,16 +53,16 @@ class IChamoisRuntime : public facebook::jsi::ICast {
   /// The NaN-boxed bits of a value of this runtime.
   virtual uint64_t chamoisValueBits(const facebook::jsi::Value& value) noexcept = 0;
   /// Define lazy properties on a normal JS object (`CH_CELL_OBJECT`).
-  virtual bool chamoisDefineLazyProperties(
+  virtual bool defineLazyProperties(
       const facebook::jsi::Object& object,
       const LazyPropertySpec* specs,
       size_t specCount,
       LazyPropertyResolver resolver) = 0;
   /// Create a native ES6-compatible class constructor without evaluating JS source.
-  virtual facebook::jsi::Function chamoisCreateNativeClass(
+  virtual facebook::jsi::Function createClass(
       const facebook::jsi::PropNameID& name,
       facebook::jsi::HostFunctionType constructor,
-      const NativeClassOptions& options) = 0;
+      const ClassOptions& options) = 0;
 };
 
 /// Define lazy properties on any normal `jsi::Object` (including prototypes and subclass instances).
@@ -83,11 +83,11 @@ bool defineLazyProperties(
 /// supporting `NativeState`, lazy properties, and inline PICs.
 /// Returns `std::nullopt` when `runtime` is not a Chamois runtime so callers can fall back to a
 /// JS factory on other engines.
-std::optional<facebook::jsi::Function> createNativeClass(
+std::optional<facebook::jsi::Function> createClass(
     facebook::jsi::Runtime& runtime,
     const facebook::jsi::PropNameID& name,
     facebook::jsi::HostFunctionType constructor,
-    const NativeClassOptions& options = {});
+    const ClassOptions& options = {});
 
 /// Create a Chamois runtime implementing React Native 0.86+ `facebook::jsi::Runtime`.
 std::unique_ptr<facebook::jsi::Runtime> makeChamoisJSIRuntime(

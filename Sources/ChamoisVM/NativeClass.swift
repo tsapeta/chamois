@@ -78,7 +78,7 @@ extension JSVM {
     ///     without `new` throws a `TypeError`.
     ///   - constructor: Invoked with `(vm, thisVal, args)` during construction (and on direct calls
     ///     when `allowCallWithoutNew` is `true`).
-    public func createNativeClass(
+    public func createClass(
         name: String,
         length: Int = 0,
         superClass: JSValue? = nil,
@@ -187,7 +187,7 @@ extension JSVM {
     /// Ownership of `context` is always taken by this function: if an error occurs before the
     /// constructor cell is registered with the GC finalizer, `release(context)` is invoked before
     /// throwing.
-    public func allocJsiNativeClass(
+    public func allocJsiClass(
         name: String,
         paramCount: Int,
         superClass: JSValue,

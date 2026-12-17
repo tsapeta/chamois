@@ -862,12 +862,12 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         return st
     }
 
-    ops.allocNativeClass = { swiftVm, nameAtomId, paramCount, superClassRaw, flags, ctx, ctorFn, releaseFn, outClassRaw in
+    ops.allocClass = { swiftVm, nameAtomId, paramCount, superClassRaw, flags, ctx, ctorFn, releaseFn, outClassRaw in
         guard let ctx, let ctorFn, let releaseFn else {
             outClassRaw?.pointee = CH_ETAG_UNDEFINED
             return CH_DISPATCH_THROW
         }
-        let (st, res) = unwrapVM(swiftVm).jsiAllocNativeClass(
+        let (st, res) = unwrapVM(swiftVm).jsiAllocClass(
             nameAtomId: nameAtomId,
             paramCount: Int(paramCount),
             superClass: JSValue(raw: superClassRaw),

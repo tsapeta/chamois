@@ -4323,7 +4323,7 @@ extension JSVM {
         return (st, val ?? .undefined)
     }
 
-    public func jsiAllocNativeClass(
+    public func jsiAllocClass(
         nameAtomId: UInt32,
         paramCount: Int,
         superClass: JSValue,
@@ -4335,11 +4335,11 @@ extension JSVM {
         var ownershipTaken = false
         let (st, val) = jsiCapture {
             ownershipTaken = true
-            return try allocJsiNativeClass(
+            return try allocJsiClass(
                 name: atomName(nameAtomId),
                 paramCount: paramCount,
                 superClass: superClass,
-                allowCallWithoutNew: (flags & UInt32(CH_NATIVE_CLASS_ALLOW_CALL.rawValue)) != 0,
+                allowCallWithoutNew: (flags & UInt32(CH_CLASS_ALLOW_CALL.rawValue)) != 0,
                 context: context,
                 constructor: constructor,
                 release: release

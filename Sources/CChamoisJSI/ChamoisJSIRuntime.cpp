@@ -741,7 +741,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     delete static_cast<LazyResolverBox*>(ctx);
   }
 
-  bool chamoisDefineLazyProperties(
+  bool defineLazyProperties(
       const fjsi::Object& object,
       const LazyPropertySpec* specs,
       size_t specCount,
@@ -776,10 +776,10 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return ok != 0;
   }
 
-  fjsi::Function chamoisCreateNativeClass(
+  fjsi::Function createClass(
       const fjsi::PropNameID& name,
       fjsi::HostFunctionType constructor,
-      const NativeClassOptions& options) override {
+      const ClassOptions& options) override {
     uint64_t superRaw = CH_ETAG_UNDEFINED;
     if (options.superClass != nullptr) {
       superRaw = rawOf(*options.superClass);
@@ -787,11 +787,11 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       superRaw = CH_ETAG_NULL;
     }
     uint32_t flags = options.allowCallWithoutNew
-        ? static_cast<uint32_t>(CH_NATIVE_CLASS_ALLOW_CALL)
-        : static_cast<uint32_t>(CH_NATIVE_CLASS_DEFAULT);
+        ? static_cast<uint32_t>(CH_CLASS_ALLOW_CALL)
+        : static_cast<uint32_t>(CH_CLASS_DEFAULT);
     auto* box = new HostFunctionBox{this, std::move(constructor)};
     uint64_t outCls = CH_ETAG_UNDEFINED;
-    int32_t st = ops_.allocNativeClass(
+    int32_t st = ops_.allocClass(
         swiftVm_,
         atomOf(name),
         options.paramCount,
@@ -3591,21 +3591,21 @@ bool defineLazyProperties(
   if (chamois == nullptr) {
     return false;
   }
-  return chamois->chamoisDefineLazyProperties(
+  return chamois->defineLazyProperties(
       object, specs, specCount, std::move(resolver));
 }
 
-std::optional<facebook::jsi::Function> createNativeClass(
+std::optional<facebook::jsi::Function> createClass(
     facebook::jsi::Runtime& runtime,
     const facebook::jsi::PropNameID& name,
     facebook::jsi::HostFunctionType constructor,
-    const NativeClassOptions& options) {
+    const ClassOptions& options) {
   auto* chamois = static_cast<IChamoisRuntime*>(
       runtime.castInterface(IChamoisRuntime::uuid));
   if (chamois == nullptr) {
     return std::nullopt;
   }
-  return chamois->chamoisCreateNativeClass(
+  return chamois->createClass(
       name, std::move(constructor), options);
 }
 
