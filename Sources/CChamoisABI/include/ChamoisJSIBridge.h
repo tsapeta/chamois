@@ -226,7 +226,7 @@ typedef struct ChJsiBridgeOps {
     int32_t (*defineProperties)(
         void* swiftVm,
         uint64_t objRaw,
-        const ChJsiPropSpec* specs,
+        ChJsiPropSpec* specs,
         size_t count,
         ChJsiHostFunctionCallCallback hostFnCall,
         ChJsiReleaseFn hostFnRelease,
@@ -238,7 +238,7 @@ typedef struct ChJsiBridgeOps {
     int32_t (*createObjectWithProperties)(
         void* swiftVm,
         uint64_t protoRaw,
-        const ChJsiPropSpec* specs,
+        ChJsiPropSpec* specs,
         size_t count,
         ChJsiHostFunctionCallCallback hostFnCall,
         ChJsiReleaseFn hostFnRelease,

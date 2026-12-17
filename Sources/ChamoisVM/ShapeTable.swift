@@ -1207,6 +1207,33 @@ public final class ShapeTable {
 
     /// Direct-mapped caches in front of the per-shape tables. A shape's slot map never changes and
     /// its transition edges are never removed, so an entry never goes stale. Keys are
+    /// Descriptor for one unique new property added via `transitionAddBatch`.
+    public struct BatchEntry {
+        public var atom: UInt32
+        public var attrs: UInt8
+        public var isAccessor: Bool
+
+        @inline(__always)
+        public init(atom: UInt32, attrs: UInt8, isAccessor: Bool) {
+            self.atom = atom
+            self.attrs = attrs
+            self.isAccessor = isAccessor
+        }
+    }
+
+    private struct BatchCacheSlot {
+        var hash: UInt64 = 0
+        var startShape: UInt32 = UInt32.max
+        var targetShape: UInt32 = 0
+        var inlineKey: UInt16 = 0
+        var addedCount: UInt16 = 0
+        var accMask: UInt64 = 0
+    }
+
+    private static let batchCacheSize = 512
+    private static let batchCacheMask = batchCacheSize - 1
+    private var batchCache: UnsafeMutablePointer<BatchCacheSlot>? = nil
+
     /// `(shape << 32) | atom`; `UInt64.max` marks an empty entry.
     private static let cacheBits: UInt64 = 13
     private static let cacheSize = 1 << Int(cacheBits)
@@ -1282,6 +1309,7 @@ public final class ShapeTable {
         slotVals.deallocate()
         addKeys.deallocate()
         addVals.deallocate()
+        batchCache?.deallocate()
         shapes.deallocateAll()
     }
 
@@ -1333,6 +1361,160 @@ public final class ShapeTable {
         }
         guard let e = entry(of: shapeId, atomId: atomId) else { return nil }
         return (UInt32(e.slot), PropAttrs(rawValue: e.attrs))
+    }
+
+    /// Resolve or create a single target shape adding `entries` (all unique atoms not yet in
+    /// `startShape`) in one shot without allocating intermediate shapes or transition edges.
+    /// Returns `nil` when `startShape` is a dictionary shape, contains deleted holes, exceeds the
+    /// shared slot limit, or already contains any atom in `entries` (caller falls back to
+    /// per-property transitions).
+    public func transitionAddBatch(
+        from startShape: UInt32,
+        inlineCap: UInt16,
+        entries: UnsafeBufferPointer<BatchEntry>
+    ) -> (nextShape: UInt32, firstSlot: UInt32)? {
+        let addCount = entries.count
+        if addCount == 0 {
+            return (startShape, propCount(of: startShape))
+        }
+        if Self.isDictionary(startShape) { return nil }
+        let parentIdx = Int(startShape)
+        let parent = shapes[parentIdx]
+        if parent.propCount != parent.tableCount { return nil }
+        let existingCount = Int(parent.propCount)
+        let totalCount = existingCount + addCount
+        if totalCount > Int(Self.sharedSlotLimit) { return nil }
+
+        // If the object already has properties, reject if any incoming atom overwrites an existing slot.
+        if existingCount > 0 {
+            let pt = tables[Int(parent.table)]
+            if existingCount <= 4 {
+                for k in 0..<addCount {
+                    let a = entries[k].atom
+                    for j in 0..<existingCount {
+                        if pt.entries[j].atom == a { return nil }
+                    }
+                }
+            } else {
+                for k in 0..<addCount {
+                    if pt.find(entries[k].atom, count: existingCount) != nil { return nil }
+                }
+            }
+        }
+
+        // @ref LLP 0003#inline-slot-invariance -- Preserve exact inline/overflow split across shared shapes
+        let effectiveInlineKey: UInt16 = (totalCount <= Int(inlineCap)) ? Self.allInline : inlineCap
+
+        var h: UInt64 = 14695981039346656037
+        h ^= UInt64(startShape)
+        h &*= 1099511628211
+        h ^= UInt64(effectiveInlineKey) | (UInt64(addCount) << 16)
+        h &*= 1099511628211
+
+        var accMask: UInt64 = 0
+        var hasHighAccessor = false
+        var allDefaultAttrs = true
+        var batchHasSymPrim = false
+        var batchHasLazy = false
+        let watch = watchedAtom
+        let symAtom = symPrimAtom
+        let lazyAtom = lazyPropsAtom
+
+        for k in 0..<addCount {
+            let e = entries[k]
+            let a = e.atom
+            let at = e.attrs
+            let isAcc = e.isAccessor
+            if at != PropAttrs.defaultData.rawValue { allDefaultAttrs = false }
+            if isAcc {
+                if k < 64 { accMask |= (1 &<< k) } else { hasHighAccessor = true }
+            }
+            if a == watch { watchedAtomFlag?.pointee = 1 }
+            if a == symAtom { batchHasSymPrim = true }
+            if a == lazyAtom { batchHasLazy = true }
+            let packed = UInt64(a) | (UInt64(at) << 32) | (isAcc ? (1 << 40) : 0)
+            h ^= packed
+            h &*= 1099511628211
+        }
+
+        let cacheable = !parent.hasLazyProps && !batchHasLazy && !hasHighAccessor && addCount <= Int(UInt16.max)
+        let cacheSlotIdx = Int(truncatingIfNeeded: (h ^ (h >> 32))) & Self.batchCacheMask
+        if cacheable, let cache = batchCache {
+            let c = cache[cacheSlotIdx]
+            if c.hash == h &&
+               c.startShape == startShape &&
+               c.inlineKey == effectiveInlineKey &&
+               Int(c.addedCount) == addCount &&
+               c.accMask == accMask {
+                let targetShape = shapes[Int(c.targetShape)]
+                let targetTable = tables[Int(targetShape.table)]
+                let te = targetTable.entries
+                var matched = true
+                for k in 0..<addCount {
+                    let existingE = te[existingCount + k]
+                    let wantE = entries[k]
+                    if existingE.atom != wantE.atom || existingE.attrs != wantE.attrs {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    return (c.targetShape, UInt32(existingCount))
+                }
+            }
+        }
+
+        var newEntries: [Entry] = []
+        newEntries.reserveCapacity(totalCount)
+        if existingCount > 0 {
+            let pt = tables[Int(parent.table)]
+            for j in 0..<existingCount {
+                newEntries.append(pt.entries[j])
+            }
+        }
+        for k in 0..<addCount {
+            let e = entries[k]
+            newEntries.append(Entry(atom: e.atom, slot: UInt16(existingCount + k), attrs: e.attrs))
+        }
+        let tableId = addTable(newEntries)
+        let newId = UInt32(shapes.count)
+        let lastEntry = entries[addCount - 1]
+        shapes.append(Shape(
+            parent: startShape,
+            atomId: lastEntry.atom,
+            slot: UInt16(totalCount - 1),
+            propCount: UInt16(totalCount),
+            table: tableId,
+            tableCount: UInt32(totalCount),
+            firstEdgeAtom: UInt32.max,
+            firstEdgeTarget: 0,
+            firstEdgeMeta: 0,
+            defaultAttrsOnly: parent.defaultAttrsOnly && allDefaultAttrs,
+            hasSymPrim: parent.hasSymPrim || batchHasSymPrim,
+            hasLazyProps: parent.hasLazyProps || batchHasLazy
+        ))
+
+        if cacheable {
+            let cache: UnsafeMutablePointer<BatchCacheSlot>
+            if let existing = batchCache {
+                cache = existing
+            } else {
+                let allocated = UnsafeMutablePointer<BatchCacheSlot>.allocate(capacity: Self.batchCacheSize)
+                allocated.initialize(repeating: BatchCacheSlot(), count: Self.batchCacheSize)
+                batchCache = allocated
+                cache = allocated
+            }
+            cache[cacheSlotIdx] = BatchCacheSlot(
+                hash: h,
+                startShape: startShape,
+                targetShape: newId,
+                inlineKey: effectiveInlineKey,
+                addedCount: UInt16(addCount),
+                accMask: accMask
+            )
+        }
+
+        return (newId, UInt32(existingCount))
     }
 
     /// Follow or create a transition edge adding `atomId` to `shapeId`.
@@ -1959,6 +2141,7 @@ public final class ShapeTable {
         // Invalidate direct-mapped lookup/add caches so no post-checkpoint shape edges leak across rollback.
         slotKeys.initialize(repeating: .max, count: Self.cacheSize)
         addKeys.initialize(repeating: .max, count: Self.cacheSize)
+        batchCache?.initialize(repeating: BatchCacheSlot(), count: Self.batchCacheSize)
     }
 
     /// True if any own property on `shapeId` is a canonical array index (`0 <= idx < 2^32 - 1`).

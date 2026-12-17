@@ -195,6 +195,7 @@ extension JSVM {
         on object: JSValue,
         atoms: UnsafeBufferPointer<UInt32>,
         attrs: UnsafeBufferPointer<UInt8>,
+        skipPicInvalidate: Bool = false,
         onRelease: (() -> Void)? = nil,
         resolve: @escaping LazyPropertyResolver
     ) throws -> Bool {
@@ -215,7 +216,11 @@ extension JSVM {
             }
             let objIdx = pushTempRoot(object)
             defer { popTempRoots(to: objIdx) }
-            let table = try ensureLazyPropertyTableLocked(for: tempRoot(at: objIdx), isHost: true)
+            let table = try ensureLazyPropertyTableLocked(
+                for: tempRoot(at: objIdx),
+                isHost: true,
+                skipPicInvalidate: skipPicInvalidate
+            )
             let resolverIndex = table.sharedResolvers.count
             table.sharedResolvers.append(resolve)
             if let onRelease {
@@ -331,7 +336,11 @@ extension JSVM {
         return lazyPropertyTables[idx]
     }
 
-    private func ensureLazyPropertyTableLocked(for objVal: JSValue, isHost: Bool) throws -> LazyPropertyTable {
+    private func ensureLazyPropertyTableLocked(
+        for objVal: JSValue,
+        isHost: Bool,
+        skipPicInvalidate: Bool = false
+    ) throws -> LazyPropertyTable {
         guard objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull else {
             throw VMError.runtimeError("defineLazyProperties requires an object target")
         }
@@ -343,7 +352,7 @@ extension JSVM {
         if let existing = lazyPropertyTable(for: ptr, shapeId: hdr.extra) {
             if isHost { existing.hasHostResolver = true }
             // Adding new lazy keys onto an existing object invalidates any absent/proto PICs.
-            if !isBootstrappingBuiltins {
+            if !isBootstrappingBuiltins && !skipPicInvalidate {
                 invalidatePICs()
             }
             return existing
@@ -401,7 +410,7 @@ extension JSVM {
             movedRaw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = nextShape
             table.owner = movedPtr
         }
-        if !isBootstrappingBuiltins {
+        if !isBootstrappingBuiltins && !skipPicInvalidate {
             invalidatePICs()
         }
         return table

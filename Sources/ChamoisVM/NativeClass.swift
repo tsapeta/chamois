@@ -196,6 +196,26 @@ extension JSVM {
         constructor: @escaping JsiHostFunctionCallFn,
         release: @escaping JsiHostFunctionReleaseFn
     ) throws -> JSValue {
+        try allocJsiClass(
+            nameAtomId: internAtom(name),
+            paramCount: paramCount,
+            superClass: superClass,
+            allowCallWithoutNew: allowCallWithoutNew,
+            context: context,
+            constructor: constructor,
+            release: release
+        )
+    }
+
+    func allocJsiClass(
+        nameAtomId: UInt32,
+        paramCount: Int,
+        superClass: JSValue,
+        allowCallWithoutNew: Bool,
+        context: UnsafeMutableRawPointer,
+        constructor: @escaping JsiHostFunctionCallFn,
+        release: @escaping JsiHostFunctionReleaseFn
+    ) throws -> JSValue {
         var ownershipTransferred = false
         defer {
             if !ownershipTransferred {
@@ -222,13 +242,13 @@ extension JSVM {
             syncToC()
 
             let entry = JsiHostFunctionEntry(
-                name: name,
+                nameAtomId: nameAtomId,
+                isClassConstructor: true,
+                allowCallWithoutNew: allowCallWithoutNew,
                 paramCount: paramCount,
                 context: context,
                 call: constructor,
-                release: release,
-                isClassConstructor: true,
-                allowCallWithoutNew: allowCallWithoutNew
+                release: release
             )
             let id: UInt32
             if let recycled = freeJsiHostFunctionIds.popLast() {

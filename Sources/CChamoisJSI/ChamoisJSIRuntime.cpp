@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -805,71 +806,146 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return make<fjsi::Function>(pool_->allocValue(outCls));
   }
 
-  void prepareBatchSpecs(
+  size_t prepareBatchSpecs(
       PropertyDescriptor* descriptors,
       size_t count,
       LazyPropertyResolver& lazyResolver,
       ChJsiPropSpec* outSpecs,
       LazyResolverBox*& outLazyBox) {
-    bool hasLazy = false;
+    bool anyLazy = false;
     for (size_t i = 0; i < count; ++i) {
       const auto& d = descriptors[i];
       if (d.kind == PropertyDescriptor::Kind::Lazy) {
-        hasLazy = true;
+        anyLazy = true;
       } else if (d.kind == PropertyDescriptor::Kind::HostFunction && !d.hostFunction) {
-        throw fjsi::JSINativeException("HostFunction property descriptor requires a callable hostFunction");
+        throw fjsi::JSINativeException(
+            "HostFunction property descriptor requires a callable hostFunction");
       }
     }
-    if (hasLazy && !lazyResolver) {
-      throw fjsi::JSINativeException("Lazy property descriptors require a LazyPropertyResolver");
+    if (anyLazy && !lazyResolver) {
+      throw fjsi::JSINativeException(
+          "Lazy property descriptors require a LazyPropertyResolver");
     }
 
     // Intern all atoms before allocating any C++ boxes so an early throw cannot leak.
+    constexpr size_t kInlineAtoms = 32;
+    uint32_t stackAtoms[kInlineAtoms];
+    std::vector<uint32_t> heapAtoms;
+    uint32_t* atoms = stackAtoms;
+    if (count > kInlineAtoms) {
+      heapAtoms.resize(count);
+      atoms = heapAtoms.data();
+    }
     for (size_t i = 0; i < count; ++i) {
       const auto& d = descriptors[i];
       const char* name = d.name ? d.name : "";
-      outSpecs[i].atomId = internAtomUtf8Fast(
+      atoms[i] = internAtomUtf8Fast(
           reinterpret_cast<const uint8_t*>(name), d.nameLen);
-      outSpecs[i].kind = static_cast<uint8_t>(d.kind);
-      outSpecs[i].attrs = d.attrs;
-      outSpecs[i].reserved = 0;
-      outSpecs[i].paramCount = d.paramCount;
-      outSpecs[i].valueRaw = CH_ETAG_UNDEFINED;
-      outSpecs[i].fnCtx = nullptr;
-      outSpecs[i].setterCtx = nullptr;
     }
 
+    // Deduplicate by last occurrence per atomId (preserving order of kept entries) without heap
+    // allocation for typical batch sizes (<= 128).
+    uint8_t stackKeep[128];
+    std::vector<uint8_t> heapKeep;
+    uint8_t* keep = stackKeep;
+    if (count > 128) {
+      heapKeep.resize(count);
+      keep = heapKeep.data();
+    }
+    if (count <= 24) {
+      for (size_t i = 0; i < count; ++i) {
+        uint32_t a = atoms[i];
+        bool dup = false;
+        for (size_t j = i + 1; j < count; ++j) {
+          if (atoms[j] == a) {
+            dup = true;
+            break;
+          }
+        }
+        keep[i] = dup ? 0 : 1;
+      }
+    } else if (count <= 128) {
+      // 256-slot stack open-addressing hash set (0 = empty; atomIds are always >= 1).
+      uint32_t seen[256] = {};
+      for (size_t idx = count; idx > 0; --idx) {
+        size_t i = idx - 1;
+        uint32_t a = atoms[i];
+        uint32_t slot = (a * 2654435761u) & 255u;
+        bool found = false;
+        while (seen[slot] != 0) {
+          if (seen[slot] == a) {
+            found = true;
+            break;
+          }
+          slot = (slot + 1u) & 255u;
+        }
+        if (found) {
+          keep[i] = 0;
+        } else {
+          seen[slot] = a;
+          keep[i] = 1;
+        }
+      }
+    } else {
+      std::unordered_set<uint32_t> seen;
+      seen.reserve(count);
+      for (size_t idx = count; idx > 0; --idx) {
+        size_t i = idx - 1;
+        keep[i] = seen.insert(atoms[i]).second ? 1 : 0;
+      }
+    }
+
+    size_t outCount = 0;
+    bool keptLazy = false;
     for (size_t i = 0; i < count; ++i) {
       auto& d = descriptors[i];
+      if (!keep[i]) {
+        // Release superseded callbacks immediately without allocating boxes.
+        d.hostFunction = nullptr;
+        d.getter = nullptr;
+        d.setter = nullptr;
+        continue;
+      }
+      ChJsiPropSpec& sp = outSpecs[outCount++];
+      sp.atomId = atoms[i];
+      sp.kind = static_cast<uint8_t>(d.kind);
+      sp.attrs = d.attrs;
+      sp.reserved = 0;
+      sp.paramCount = d.paramCount;
+      sp.valueRaw = CH_ETAG_UNDEFINED;
+      sp.fnCtx = nullptr;
+      sp.setterCtx = nullptr;
       switch (d.kind) {
         case PropertyDescriptor::Kind::Value:
-          outSpecs[i].valueRaw = rawFromValue(d.value);
+          sp.valueRaw = rawFromValue(d.value);
           break;
         case PropertyDescriptor::Kind::HostFunction:
-          outSpecs[i].fnCtx = new HostFunctionBox{this, std::move(d.hostFunction)};
+          sp.fnCtx = new HostFunctionBox{this, std::move(d.hostFunction)};
           d.hostFunction = nullptr;
           break;
         case PropertyDescriptor::Kind::Accessor:
           if (d.getter) {
-            outSpecs[i].fnCtx = new HostFunctionBox{this, std::move(d.getter)};
+            sp.fnCtx = new HostFunctionBox{this, std::move(d.getter)};
             d.getter = nullptr;
           }
           if (d.setter) {
-            outSpecs[i].setterCtx = new HostFunctionBox{this, std::move(d.setter)};
+            sp.setterCtx = new HostFunctionBox{this, std::move(d.setter)};
             d.setter = nullptr;
           }
           break;
         case PropertyDescriptor::Kind::Lazy:
+          keptLazy = true;
           break;
       }
     }
 
-    if (hasLazy) {
+    if (keptLazy) {
       outLazyBox = new LazyResolverBox{this, std::move(lazyResolver)};
-      lazyResolver = nullptr;
     } else {
       outLazyBox = nullptr;
     }
+    lazyResolver = nullptr;
+    return outCount;
   }
 
   bool defineProperties(
@@ -880,7 +956,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     if (descriptors == nullptr || count == 0) {
       return true;
     }
-    constexpr size_t kInlineSpecs = 16;
+    constexpr size_t kInlineSpecs = 32;
     ChJsiPropSpec stackSpecs[kInlineSpecs];
     std::vector<ChJsiPropSpec> heapSpecs;
     ChJsiPropSpec* specPtr = stackSpecs;
@@ -889,14 +965,15 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       specPtr = heapSpecs.data();
     }
     LazyResolverBox* lazyBox = nullptr;
-    prepareBatchSpecs(descriptors, count, lazyResolver, specPtr, lazyBox);
+    size_t outCount =
+        prepareBatchSpecs(descriptors, count, lazyResolver, specPtr, lazyBox);
 
     uint8_t ok = 0;
     int32_t st = ops_.defineProperties(
         swiftVm_,
         rawOf(object),
         specPtr,
-        count,
+        outCount,
         &hostFunctionCallTrampoline,
         &hostFunctionReleaseTrampoline,
         lazyBox,
@@ -912,19 +989,20 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       PropertyDescriptor* descriptors,
       size_t count,
       LazyPropertyResolver lazyResolver) override {
-    constexpr size_t kInlineSpecs = 16;
+    constexpr size_t kInlineSpecs = 32;
     ChJsiPropSpec stackSpecs[kInlineSpecs];
     std::vector<ChJsiPropSpec> heapSpecs;
     ChJsiPropSpec* specPtr = stackSpecs;
     LazyResolverBox* lazyBox = nullptr;
+    size_t outCount = 0;
     if (descriptors != nullptr && count > 0) {
       if (count > kInlineSpecs) {
         heapSpecs.resize(count);
         specPtr = heapSpecs.data();
       }
-      prepareBatchSpecs(descriptors, count, lazyResolver, specPtr, lazyBox);
+      outCount =
+          prepareBatchSpecs(descriptors, count, lazyResolver, specPtr, lazyBox);
     } else {
-      count = 0;
       specPtr = nullptr;
     }
 
@@ -933,7 +1011,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         swiftVm_,
         rawFromValue(prototype),
         specPtr,
-        count,
+        outCount,
         &hostFunctionCallTrampoline,
         &hostFunctionReleaseTrampoline,
         lazyBox,

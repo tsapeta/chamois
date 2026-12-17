@@ -6278,7 +6278,7 @@ public final class JSVM: GCRootVisitor {
         let meta: (name: String, length: Int)
         if (nf0.header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
             if id > 0 && id < jsiHostFunctions.count, let entry = jsiHostFunctions[id] {
-                meta = (name: entry.name, length: entry.paramCount)
+                meta = (name: jsiHostFnDisplayName(entry), length: entry.paramCount)
             } else {
                 meta = (name: "", length: 0)
             }
@@ -6943,7 +6943,7 @@ public final class JSVM: GCRootVisitor {
             if (nf.header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
                 let jid = Int(nf.header.extra)
                 if jid > 0 && jid < jsiHostFunctions.count, let entry = jsiHostFunctions[jid] {
-                    if propName == "name" { return try allocString(entry.name) }
+                    if propName == "name" { return try allocString(jsiHostFnDisplayName(entry)) }
                     if propName == "length" { return .number(Double(entry.paramCount)) }
                 }
                 return try lookupProtoProperty(receiver: objVal, proto: nfProtoPtr, atomId: atomId, receiverShape: nil, ic: nil)
@@ -9405,7 +9405,7 @@ public final class JSVM: GCRootVisitor {
             if (nf.header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
                 let jid = Int(nf.header.extra)
                 if jid > 0 && jid < jsiHostFunctions.count, let entry = jsiHostFunctions[jid] {
-                    if key == "name" { return .data(value: try allocString(entry.name), attrs: .builtinMeta) }
+                    if key == "name" { return .data(value: try allocString(jsiHostFnDisplayName(entry)), attrs: .builtinMeta) }
                     if key == "length" { return .data(value: .number(Double(entry.paramCount)), attrs: .builtinMeta) }
                 }
                 return nil

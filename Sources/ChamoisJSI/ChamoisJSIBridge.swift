@@ -755,7 +755,7 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
     }
 
     ops.defineProperties = { swiftVm, objRaw, specsPtr, count, hostFnCall, hostFnRelease, lazyCtx, lazyResolve, lazyRelease, outOk in
-        let specsBuf = UnsafeBufferPointer(start: specsPtr, count: Int(count))
+        let specsBuf = UnsafeMutableBufferPointer(start: specsPtr, count: Int(count))
         let callCb: JsiHostFunctionCallFn? = hostFnCall.map { unsafeBitCast($0, to: JsiHostFunctionCallFn.self) }
         let releaseCb: JsiHostFunctionReleaseFn? = hostFnRelease.map { unsafeBitCast($0, to: JsiHostFunctionReleaseFn.self) }
         let (st, ok) = unwrapVM(swiftVm).jsiDefineProperties(
@@ -772,7 +772,7 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
     }
 
     ops.createObjectWithProperties = { swiftVm, protoRaw, specsPtr, count, hostFnCall, hostFnRelease, lazyCtx, lazyResolve, lazyRelease, outObjRaw in
-        let specsBuf = UnsafeBufferPointer(start: specsPtr, count: Int(count))
+        let specsBuf = UnsafeMutableBufferPointer(start: specsPtr, count: Int(count))
         let callCb: JsiHostFunctionCallFn? = hostFnCall.map { unsafeBitCast($0, to: JsiHostFunctionCallFn.self) }
         let releaseCb: JsiHostFunctionReleaseFn? = hostFnRelease.map { unsafeBitCast($0, to: JsiHostFunctionReleaseFn.self) }
         let (st, res) = unwrapVM(swiftVm).jsiCreateObjectWithProperties(

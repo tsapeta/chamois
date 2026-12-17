@@ -53,13 +53,15 @@ struct NativeStateEntry {
 }
 
 struct JsiHostFunctionEntry {
-    var name: String
+    var nameAtomId: UInt32
+    /// 0 = bare atom name, 1 = "get " + atom name, 2 = "set " + atom name.
+    var namePrefix: UInt8 = 0
+    var isClassConstructor: Bool = false
+    var allowCallWithoutNew: Bool = true
     var paramCount: Int
     var context: UnsafeMutableRawPointer
     var call: JsiHostFunctionCallFn
     var release: JsiHostFunctionReleaseFn
-    var isClassConstructor: Bool = false
-    var allowCallWithoutNew: Bool = true
 }
 
 /// Stable generational handle for a JSI `WeakObject` slot in `JSVM`.
@@ -3070,6 +3072,16 @@ extension JSVM {
 
     // MARK: - GC-Collectible JSI HostFunction (CH_FLAG_JSI_HOST_FN)
 
+    @inline(__always)
+    func jsiHostFnDisplayName(_ entry: JsiHostFunctionEntry) -> String {
+        let base = atomName(entry.nameAtomId)
+        switch entry.namePrefix {
+        case 1: return "get \(base)"
+        case 2: return "set \(base)"
+        default: return base
+        }
+    }
+
     public func allocJsiHostFunction(
         name: String,
         paramCount: Int,
@@ -3078,38 +3090,54 @@ extension JSVM {
         release: @escaping JsiHostFunctionReleaseFn
     ) throws -> JSValue {
         try withBoundary {
-            let entry = JsiHostFunctionEntry(
-                name: name,
+            try allocJsiHostFunctionLocked(
+                nameAtomId: internAtom(name),
                 paramCount: paramCount,
                 context: context,
                 call: call,
                 release: release
             )
-            let id: UInt32
-            if let recycled = freeJsiHostFunctionIds.popLast() {
-                id = recycled
-                jsiHostFunctions[Int(id)] = entry
-            } else {
-                id = UInt32(jsiHostFunctions.count)
-                jsiHostFunctions.append(entry)
-            }
-            setJsiHostFnCtx(id: id, ctx: context)
-            syncFromC()
-            let ptr = try heap.alloc(bytes: MemoryLayout<ChNativeFnCell>.stride, roots: self)
-            syncToC()
-            let isOld = !heap.isInNursery(ptr.raw)
-            let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChNativeFnCell.self)
-            cell.pointee.header = ChCellHeader(
-                kind: UInt8(CH_CELL_NATIVE_FN),
-                flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | UInt8(CH_FLAG_JSI_HOST_FN),
-                aux: 0,
-                extra: id
-            )
-            cell.pointee.hostId = 0
-            cell.pointee.proto = 0
-            heap.registerFinalizer(ptr)
-            return .object(ptr)
         }
+    }
+
+    func allocJsiHostFunctionLocked(
+        nameAtomId: UInt32,
+        paramCount: Int,
+        context: UnsafeMutableRawPointer,
+        call: @escaping JsiHostFunctionCallFn,
+        release: @escaping JsiHostFunctionReleaseFn
+    ) throws -> JSValue {
+        let entry = JsiHostFunctionEntry(
+            nameAtomId: nameAtomId,
+            paramCount: paramCount,
+            context: context,
+            call: call,
+            release: release
+        )
+        let id: UInt32
+        if let recycled = freeJsiHostFunctionIds.popLast() {
+            id = recycled
+            jsiHostFunctions[Int(id)] = entry
+        } else {
+            id = UInt32(jsiHostFunctions.count)
+            jsiHostFunctions.append(entry)
+        }
+        setJsiHostFnCtx(id: id, ctx: context)
+        syncFromC()
+        let ptr = try heap.alloc(bytes: MemoryLayout<ChNativeFnCell>.stride, roots: self)
+        syncToC()
+        let isOld = !heap.isInNursery(ptr.raw)
+        let cell = heap.rawPtr(ptr).assumingMemoryBound(to: ChNativeFnCell.self)
+        cell.pointee.header = ChCellHeader(
+            kind: UInt8(CH_CELL_NATIVE_FN),
+            flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | UInt8(CH_FLAG_JSI_HOST_FN),
+            aux: 0,
+            extra: id
+        )
+        cell.pointee.hostId = 0
+        cell.pointee.proto = 0
+        heap.registerFinalizer(ptr)
+        return .object(ptr)
     }
 
     @inline(__always)
@@ -3149,7 +3177,7 @@ extension JSVM {
             throw VMError.jsException("TypeError: Invoked finalized HostFunction")
         }
         if !isConstruct && entry.isClassConstructor && !entry.allowCallWithoutNew {
-            throw VMError.jsException("TypeError: Class constructor \(entry.name) cannot be invoked without 'new'")
+            throw VMError.jsException("TypeError: Class constructor \(jsiHostFnDisplayName(entry)) cannot be invoked without 'new'")
         }
         // Root `thisVal` and all arguments across the C++ callback (which may allocate / trigger GC)
         let mark = tempRoots.count
@@ -4312,8 +4340,8 @@ extension JSVM {
         release: @escaping JsiHostFunctionReleaseFn
     ) -> (status: Int32, result: JSValue) {
         let (st, val) = jsiCapture {
-            try allocJsiHostFunction(
-                name: atomName(nameAtomId),
+            try allocJsiHostFunctionLocked(
+                nameAtomId: nameAtomId,
                 paramCount: paramCount,
                 context: context,
                 call: call,
@@ -4336,7 +4364,7 @@ extension JSVM {
         let (st, val) = jsiCapture {
             ownershipTaken = true
             return try allocJsiClass(
-                name: atomName(nameAtomId),
+                nameAtomId: nameAtomId,
                 paramCount: paramCount,
                 superClass: superClass,
                 allowCallWithoutNew: (flags & UInt32(CH_CLASS_ALLOW_CALL.rawValue)) != 0,
