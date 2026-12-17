@@ -982,7 +982,7 @@ extension JSVM {
         if hasLazy {
             for i in 0..<count {
                 let s = specs[i]
-                if UInt32(s.kind) == CH_JSI_PROP_LAZY.rawValue {
+                if UInt32(s.kind) == UInt32(CH_JSI_PROP_LAZY.rawValue) {
                     if isFreshObject || shapes.lookupSlot(shapeId: startShape, atomId: s.atomId) == nil {
                         lazyAtoms.append(s.atomId)
                         lazyAttrs.append(s.attrs & 0x07)
@@ -1003,8 +1003,8 @@ extension JSVM {
                 for i in 0..<count {
                     let s = specs[i]
                     let kind = UInt32(s.kind)
-                    if kind == CH_JSI_PROP_LAZY.rawValue { continue }
-                    let isAcc = (kind == CH_JSI_PROP_ACCESSOR.rawValue)
+                    if kind == UInt32(CH_JSI_PROP_LAZY.rawValue) { continue }
+                    let isAcc = (kind == UInt32(CH_JSI_PROP_ACCESSOR.rawValue))
                     let attrBits = isAcc ? (s.attrs & 0x06) : (s.attrs & 0x07)
                     buf[k] = ShapeTable.BatchEntry(atom: s.atomId, attrs: attrBits, isAccessor: isAcc)
                     k += 1
@@ -1025,7 +1025,7 @@ extension JSVM {
             var curObjPtr = tempRoot(at: objIdx).asPtr!
             if hadLazyBefore {
                 for i in 0..<count {
-                    if UInt32(specs[i].kind) == CH_JSI_PROP_LAZY.rawValue { continue }
+                    if UInt32(specs[i].kind) == UInt32(CH_JSI_PROP_LAZY.rawValue) { continue }
                     removePendingLazyEntryLocked(objPtr: curObjPtr, shapeId: startShape, atomId: specs[i].atomId)
                 }
             }
@@ -1033,14 +1033,14 @@ extension JSVM {
             for i in 0..<count {
                 let s = specs[i]
                 switch UInt32(s.kind) {
-                case CH_JSI_PROP_VALUE.rawValue:
+                case UInt32(CH_JSI_PROP_VALUE.rawValue):
                     let curVal = (s.paramCount == UInt32.max) ? JSValue(raw: s.valueRaw) : tempRoot(at: Int(s.paramCount))
                     let (sv, mayHaveGC) = try packSmallValueNoAllocOrBox(curVal)
                     if mayHaveGC { curObjPtr = tempRoot(at: objIdx).asPtr! }
                     writePreallocatedSlot(objPtr: curObjPtr, inlineCap: inlineCap, slot: slot, sv: sv)
                     slot &+= 1
 
-                case CH_JSI_PROP_HOST_FN.rawValue:
+                case UInt32(CH_JSI_PROP_HOST_FN.rawValue):
                     guard let ctx = s.fnCtx, let call = hostFnCall, let release = hostFnRelease else {
                         throw VMError.runtimeError("Missing HostFunction callback in defineProperties")
                     }
@@ -1057,7 +1057,7 @@ extension JSVM {
                     writePreallocatedSlot(objPtr: curObjPtr, inlineCap: inlineCap, slot: slot, sv: .object(fnPtr))
                     slot &+= 1
 
-                case CH_JSI_PROP_ACCESSOR.rawValue:
+                case UInt32(CH_JSI_PROP_ACCESSOR.rawValue):
                     guard let call = hostFnCall, let release = hostFnRelease else {
                         throw VMError.runtimeError("Missing Accessor callback in defineProperties")
                     }
@@ -1074,7 +1074,7 @@ extension JSVM {
                     writePreallocatedSlot(objPtr: curObjPtr, inlineCap: inlineCap, slot: slot, sv: .object(accPtr))
                     slot &+= 1
 
-                case CH_JSI_PROP_LAZY.rawValue:
+                case UInt32(CH_JSI_PROP_LAZY.rawValue):
                     continue
 
                 default:
@@ -1088,7 +1088,7 @@ extension JSVM {
             var newEagerCount = 0
             for i in 0..<count {
                 let s = specs[i]
-                if UInt32(s.kind) == CH_JSI_PROP_LAZY.rawValue { continue }
+                if UInt32(s.kind) == UInt32(CH_JSI_PROP_LAZY.rawValue) { continue }
                 if shapes.lookupSlot(shapeId: startShape, atomId: s.atomId) == nil {
                     newEagerCount += 1
                 }
@@ -1105,7 +1105,7 @@ extension JSVM {
                 defer { popTempRoots(to: entryMark) }
 
                 switch UInt32(s.kind) {
-                case CH_JSI_PROP_VALUE.rawValue:
+                case UInt32(CH_JSI_PROP_VALUE.rawValue):
                     let rootIdx = (s.paramCount == UInt32.max) ? -1 : Int(s.paramCount)
                     let res = try writeBatchedPropertyNoSyncLocked(
                         objIdx: objIdx,
@@ -1118,7 +1118,7 @@ extension JSVM {
                     if res.mutated { mutatedObject = true }
                     if res.mustInvalidateAll { mustInvalidateAllPICs = true }
 
-                case CH_JSI_PROP_HOST_FN.rawValue:
+                case UInt32(CH_JSI_PROP_HOST_FN.rawValue):
                     guard let ctx = s.fnCtx, let call = hostFnCall, let release = hostFnRelease else {
                         throw VMError.runtimeError("Missing HostFunction callback in defineProperties")
                     }
@@ -1143,7 +1143,7 @@ extension JSVM {
                     if res.mutated { mutatedObject = true }
                     if res.mustInvalidateAll { mustInvalidateAllPICs = true }
 
-                case CH_JSI_PROP_ACCESSOR.rawValue:
+                case UInt32(CH_JSI_PROP_ACCESSOR.rawValue):
                     guard let call = hostFnCall, let release = hostFnRelease else {
                         throw VMError.runtimeError("Missing Accessor callback in defineProperties")
                     }
@@ -1168,7 +1168,7 @@ extension JSVM {
                     if res.mutated { mutatedObject = true }
                     if res.mustInvalidateAll { mustInvalidateAllPICs = true }
 
-                case CH_JSI_PROP_LAZY.rawValue:
+                case UInt32(CH_JSI_PROP_LAZY.rawValue):
                     continue
 
                 default:
@@ -1258,11 +1258,11 @@ extension JSVM {
             var hasLazy = false
             for i in 0..<specs.count {
                 let k = UInt32(specs[i].kind)
-                if k == CH_JSI_PROP_VALUE.rawValue {
+                if k == UInt32(CH_JSI_PROP_VALUE.rawValue) {
                     let v = JSValue(raw: specs[i].valueRaw)
                     specs[i].paramCount = v.isHeapPtr ? UInt32(pushTempRoot(v)) : UInt32.max
                     eagerCount += 1
-                } else if k == CH_JSI_PROP_LAZY.rawValue {
+                } else if k == UInt32(CH_JSI_PROP_LAZY.rawValue) {
                     hasLazy = true
                 } else {
                     eagerCount += 1
@@ -1325,11 +1325,11 @@ extension JSVM {
             var hasLazy = false
             for i in 0..<specs.count {
                 let k = UInt32(specs[i].kind)
-                if k == CH_JSI_PROP_VALUE.rawValue {
+                if k == UInt32(CH_JSI_PROP_VALUE.rawValue) {
                     let v = JSValue(raw: specs[i].valueRaw)
                     specs[i].paramCount = v.isHeapPtr ? UInt32(pushTempRoot(v)) : UInt32.max
                     eagerCount += 1
-                } else if k == CH_JSI_PROP_LAZY.rawValue {
+                } else if k == UInt32(CH_JSI_PROP_LAZY.rawValue) {
                     hasLazy = true
                 } else {
                     eagerCount += 1

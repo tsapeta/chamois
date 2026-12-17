@@ -95,8 +95,8 @@ struct ColdLaunchTests {
             """#
 
         let bc = try JSCompiler.compile(source, moduleName: "lit_buf_test.js")
-        #expect(countOpcode(bc, CH_OP_NEW_OBJ_BUF.rawValue) >= 2)
-        #expect(countOpcode(bc, CH_OP_NEW_ARR_BUF.rawValue) >= 2)
+        #expect(countOpcode(bc, UInt32(CH_OP_NEW_OBJ_BUF.rawValue)) >= 2)
+        #expect(countOpcode(bc, UInt32(CH_OP_NEW_ARR_BUF.rawValue)) >= 2)
         #expect(!bc.literalObjects.isEmpty)
         #expect(!bc.literalArrays.isEmpty)
 

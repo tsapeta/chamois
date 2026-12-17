@@ -2741,8 +2741,10 @@ extension JSVM {
             if arg.isUndefined || arg.isNull {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
             }
-            let keys = try vm.ownPropertyNamesArray(arg, onlyEnumerable: true)
-            return try vm.recordObjectKeys(target: arg, keys: keys)
+            let argMark = vm.pushTempRoot(arg)
+            defer { vm.popTempRoots(to: argMark) }
+            let keys = try vm.ownPropertyNamesArray(vm.tempRoot(at: argMark), onlyEnumerable: true)
+            return try vm.recordObjectKeys(target: vm.tempRoot(at: argMark), keys: keys)
         }, name: "keys", length: 1), attrs: .builtinMethod)
         setNativeFastKind(getProperty(objCtor, atomId: internAtom("keys")), CH_NATIVE_FAST_OBJECT_KEYS)
         try defineBuiltin(objCtor, name: "values", value: try registerNativeFunction({ vm, _, args in

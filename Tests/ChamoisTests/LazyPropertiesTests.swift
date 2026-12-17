@@ -417,4 +417,20 @@ struct LazyPropertiesTests {
             }
         }
     }
+
+    @Test("Object.keys roots target across minor GC under 4 KiB nursery and gcStress")
+    func objectKeysRootsTargetAcrossSmallNurseryGC() throws {
+        let vm = JSVM(nurseryBytes: 4096, oldSemiSpaceBytes: 262_144)
+        vm.heap.gcStress = true
+        let res = try vm.evaluate(#"""
+            let total = 0;
+            for (let i = 0; i < 60; i++) {
+                const obj = { a: i, b: i + 1, c: i + 2, d: i + 3, e: i + 4 };
+                total += Object.keys(obj).length;
+            }
+            total;
+            """#)
+        #expect(res.asNumber == 300)
+        #expect(vm.heap.minorGCs > 100)
+    }
 }
