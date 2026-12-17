@@ -187,11 +187,16 @@ struct StringAppendBufferTests {
     }
 
     @Test func aotMatchesNode() throws {
-        for (nurseryBytes, gcStress, minBytes) in [(2 * 1024 * 1024, false, 1024), (4096, false, 1024), (8192, false, 16), (32_768, true, 1024)] {
-            let vm = makeVM(nurseryBytes: nurseryBytes, gcStress: gcStress, minBytes: minBytes, jit: false)
-            let (value, lib) = try vm.evaluateAOT(appendChecksScript, ubsan: true)
-            _ = lib
-            #expect(vm.readString(value) == appendChecksExpected)
+        let bytecode = try JSCompiler.compile(appendChecksScript, moduleName: "append_checks")
+        let lib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
+        try withExtendedLifetime(lib) {
+            for (nurseryBytes, gcStress, minBytes) in [(2 * 1024 * 1024, false, 1024), (4096, false, 1024), (8192, false, 16), (32_768, true, 1024)] {
+                let vm = makeVM(nurseryBytes: nurseryBytes, gcStress: gcStress, minBytes: minBytes, jit: false)
+                let loaded = try vm.loadModule(bytecode)
+                try vm.registerAOTModule(lib.modulePointer, for: loaded)
+                let value = try vm.run(loaded)
+                #expect(vm.readString(value) == appendChecksExpected)
+            }
         }
     }
 

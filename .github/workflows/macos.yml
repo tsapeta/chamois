@@ -1,7 +1,10 @@
 name: macOS
 
-# Builds and tests Chamois on macOS, smoke-tests the release CLI, C11 AOT, and standalone builder,
-# and runs the Test262 conformance gate and the React Native JSI conformance tests.
+# Builds and tests Chamois on macOS in parallel jobs:
+# - Swift tests sharded into 3 exact-partition shards (core 1/2, core 2/2, and all other suites)
+#   so each runner stays well below timeout headroom even under runner contention.
+# - Release CLI smoke test, C11 AOT, standalone builder, Test262 conformance (default + small
+#   nurseries), and React Native JSI conformance tests.
 
 on:
   push:
@@ -19,10 +22,23 @@ defaults:
     shell: bash
 
 jobs:
-  macos:
-    name: Build & test (macOS)
+  swift-tests:
+    name: Swift tests (${{ matrix.shard }}, macOS)
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core 1/2
+            filter_args: --filter '^ChamoisTests\.ChamoisTests/[^tT]'
+            check_refs: true
+          - shard: core 2/2
+            filter_args: --filter '^ChamoisTests\.ChamoisTests/[tT]'
+            check_refs: false
+          - shard: suites
+            filter_args: --skip '^ChamoisTests\.ChamoisTests/'
+            check_refs: false
     steps:
       - name: Checkout
         env:
@@ -34,6 +50,7 @@ jobs:
           git checkout --detach FETCH_HEAD
 
       - name: Validate LLP refs
+        if: matrix.check_refs
         run: python3 scripts/ref-check --verbose
 
       - name: Swift version
@@ -41,16 +58,37 @@ jobs:
           swift --version
           clang --version
 
-      - name: Build
-        run: swift build
+      - name: Build CLI
+        run: swift build --product chamois
 
       - name: Test
         env:
           CHAMOIS_AOT_CONCURRENCY: 3
-        run: swift test
+        run: swift test ${{ matrix.filter_args }}
 
-      - name: Build release
-        run: swift build -c release
+  release-test262-jsi:
+    name: Release CLI, Test262 & JSI (macOS)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch --depth 1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Swift version
+        run: |
+          swift --version
+          clang --version
+
+      - name: Build release CLI & Test262
+        run: |
+          swift build -c release --product chamois
+          swift build -c release --product chamois-test262
 
       - name: Smoke test CLI
         run: |

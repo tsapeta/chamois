@@ -214,12 +214,17 @@ struct JITHelperRootingTests {
     }
 
     @Test func aotMatchesNode() throws {
-        for (nurseryBytes, gcStress) in [(4 * 1024 * 1024, false), (4096, false), (32_768, true)] {
-            let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 4 * 1024 * 1024)
-            vm.heap.gcStress = gcStress
-            let (value, lib) = try vm.evaluateAOT(rootingChecksScript, ubsan: true)
-            _ = lib
-            #expect(vm.readString(value) == rootingChecksExpected)
+        let bytecode = try JSCompiler.compile(rootingChecksScript, moduleName: "rooting_checks")
+        let lib = try ClangAOTDriver.compileAndLoad(bytecode, ubsan: true)
+        try withExtendedLifetime(lib) {
+            for (nurseryBytes, gcStress) in [(4 * 1024 * 1024, false), (4096, false), (32_768, true)] {
+                let vm = JSVM(nurseryBytes: nurseryBytes, oldSemiSpaceBytes: 4 * 1024 * 1024)
+                vm.heap.gcStress = gcStress
+                let loaded = try vm.loadModule(bytecode)
+                try vm.registerAOTModule(lib.modulePointer, for: loaded)
+                let value = try vm.run(loaded)
+                #expect(vm.readString(value) == rootingChecksExpected)
+            }
         }
     }
 }
