@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include <jsi/decorator.h>
 #include <jsi/test/testlib.cpp>
 
 // Chamois-specific tests for the direct C++ -> JS call path (chamois_jsi_call_fast) and its
@@ -1400,6 +1401,421 @@ TEST_P(JSITest, ChamoisBatchedProperties) {
       f5.reset();
     }
     EXPECT_EQ(errorBoxesDestroyed, 5);
+  }
+}
+
+TEST_P(JSITest, ChamoisPropertyBatch) {
+  struct LifecycleCounter {
+    int* destroyed = nullptr;
+    int calls = 0;
+    ~LifecycleCounter() {
+      if (destroyed) (*destroyed)++;
+    }
+  };
+
+  // Explicit `IRuntime&` binding check (as used by React Native 0.86+ hosts such as ExpoModulesJSI).
+  facebook::jsi::IRuntime& ir = rt;
+  EXPECT_NE(chamois::jsi::asChamoisRuntime(ir), nullptr);
+
+  // 1. Accessors (`empty`, `size`, `hasLazy`), move semantics, temporary string_view lifetime,
+  //    empty name `""`, values, host functions, accessors (get-only, set-only, get+set), and
+  //    mixed `createObject` with custom prototype + duplicate keys.
+  int destroyedBoxes = 0;
+  {
+    auto methodState = std::make_shared<LifecycleCounter>();
+    methodState->destroyed = &destroyedBoxes;
+    auto supersededState = std::make_shared<LifecycleCounter>();
+    supersededState->destroyed = &destroyedBoxes;
+    auto getterState = std::make_shared<LifecycleCounter>();
+    getterState->destroyed = &destroyedBoxes;
+    auto setterState = std::make_shared<LifecycleCounter>();
+    setterState->destroyed = &destroyedBoxes;
+    auto lazyState = std::make_shared<LifecycleCounter>();
+    lazyState->destroyed = &destroyedBoxes;
+
+    chamois::jsi::PropertyBatch staged(8);
+    EXPECT_TRUE(staged.empty());
+    EXPECT_EQ(staged.size(), 0u);
+    EXPECT_FALSE(staged.hasLazy());
+
+    // Mutate temporary strings immediately after `add*` to verify names are copied into the batch.
+    {
+      std::string tmp = "num";
+      staged.addValue(tmp, Value(42));
+      tmp = "CORRUPTED_NUM";
+    }
+    {
+      std::string tmp = "ro";
+      staged.addValue(tmp, String::createFromUtf8(rt, "readonly"), CH_PROP_ATTR_ENUMERABLE);
+      tmp = "CORRUPTED_RO";
+    }
+    {
+      std::string tmp = "";
+      staged.addValue(tmp, Value(7));
+    }
+    {
+      std::string tmp = "dup";
+      staged.addHostFunction(
+          tmp,
+          0,
+          [supersededState](Runtime&, const Value&, const Value*, size_t) -> Value {
+            supersededState->calls++;
+            return Value(-1);
+          });
+      staged.addValue(tmp, Value(123));
+      tmp = "CORRUPTED_DUP";
+    }
+    {
+      std::string tmp = "add";
+      staged.addHostFunction(
+          tmp,
+          2,
+          [methodState](Runtime&, const Value&, const Value* args, size_t count) -> Value {
+            methodState->calls++;
+            double a = count > 0 ? args[0].getNumber() : 0.0;
+            double b = count > 1 ? args[1].getNumber() : 0.0;
+            return Value(a + b);
+          });
+      tmp = "CORRUPTED_ADD";
+    }
+    double backing = 10.0;
+    {
+      std::string tmp = "acc";
+      staged.addAccessor(
+          tmp,
+          [getterState, &backing](Runtime&, const Value&, const Value*, size_t) -> Value {
+            getterState->calls++;
+            return Value(backing);
+          },
+          [setterState, &backing](Runtime&, const Value&, const Value* args, size_t count) -> Value {
+            setterState->calls++;
+            if (count > 0) backing = args[0].getNumber();
+            return Value::undefined();
+          });
+      tmp = "CORRUPTED_ACC";
+    }
+    {
+      std::string tmp = "roAcc";
+      staged.addAccessor(
+          tmp,
+          [&backing](Runtime&, const Value&, const Value*, size_t) -> Value {
+            return Value(backing * 2.0);
+          });
+      tmp = "CORRUPTED_RO_ACC";
+    }
+    {
+      std::string tmp = "woAcc";
+      staged.addAccessor(
+          tmp,
+          nullptr,
+          [&backing](Runtime&, const Value&, const Value* args, size_t count) -> Value {
+            if (count > 0) backing = args[0].getNumber() + 1.0;
+            return Value::undefined();
+          });
+      tmp = "CORRUPTED_WO_ACC";
+    }
+    EXPECT_FALSE(staged.hasLazy());
+    {
+      std::string tmp = "lazyKey";
+      staged.addLazy(tmp);
+      tmp = "CORRUPTED_LAZY";
+    }
+    EXPECT_FALSE(staged.empty());
+    EXPECT_EQ(staged.size(), 10u);
+    EXPECT_TRUE(staged.hasLazy());
+
+    // Exercise move constructor and verify moved-from state is empty.
+    chamois::jsi::PropertyBatch batch = std::move(staged);
+    EXPECT_TRUE(staged.empty());
+    EXPECT_EQ(staged.size(), 0u);
+    EXPECT_FALSE(staged.hasLazy());
+    EXPECT_EQ(batch.size(), 10u);
+    EXPECT_TRUE(batch.hasLazy());
+
+    Object proto(rt);
+    proto.setProperty(rt, "inherited", "yes");
+
+    auto objOpt = batch.createObject(
+        ir,
+        Value(rt, proto),
+        [lazyState](Runtime& r, const Object&, const PropNameID& name) -> Value {
+          lazyState->calls++;
+          return String::createFromUtf8(r, "resolved:" + name.utf8(r));
+        });
+    EXPECT_TRUE(objOpt.has_value());
+
+    // Superseded duplicate host function was dropped immediately without allocating a box.
+    supersededState.reset();
+    EXPECT_EQ(destroyedBoxes, 1);
+
+    rt.global().setProperty(rt, "__pbObj", *objOpt);
+    std::string res = eval(R"(
+      const dRo = Object.getOwnPropertyDescriptor(__pbObj, 'ro');
+      const dWo = Object.getOwnPropertyDescriptor(__pbObj, 'woAcc');
+      const before = __pbObj.acc;
+      __pbObj.acc = 25;
+      const after = __pbObj.acc;
+      const doubled = __pbObj.roAcc;
+      __pbObj.woAcc = 99;
+      [
+        __pbObj.inherited,
+        __pbObj.num,
+        __pbObj.ro,
+        dRo.writable,
+        dRo.enumerable,
+        dRo.configurable,
+        __pbObj[''],
+        __pbObj.dup,
+        __pbObj.add(3, 4),
+        __pbObj.add.length,
+        before,
+        after,
+        doubled,
+        __pbObj.acc,
+        typeof dWo.get,
+        typeof dWo.set,
+        __pbObj.lazyKey
+      ].join('|');
+    )").getString(rt).utf8(rt);
+    EXPECT_EQ(
+        res,
+        "yes|42|readonly|false|true|false|7|123|7|2|10|25|50|100|undefined|function|resolved:lazyKey");
+    EXPECT_EQ(methodState->calls, 1);
+    EXPECT_EQ(getterState->calls, 3);
+    EXPECT_EQ(setterState->calls, 1);
+    EXPECT_EQ(lazyState->calls, 1);
+
+    rt.global().setProperty(rt, "__pbObj", Value::undefined());
+    methodState.reset();
+    getterState.reset();
+    setterState.reset();
+    lazyState.reset();
+  }
+  rt.instrumentation().collectGarbage("pb-mixed-release");
+  EXPECT_EQ(destroyedBoxes, 5);
+
+  // 2. `createObject` with default prototype, null prototype, empty batch, and lazy-only batch.
+  {
+    chamois::jsi::PropertyBatch emptyDefault;
+    auto oDef = emptyDefault.createObject(ir);
+    EXPECT_TRUE(oDef.has_value());
+    EXPECT_TRUE(Object::strictEquals(
+        rt,
+        rt.getPrototypeOf(*oDef).getObject(rt),
+        eval("Object.prototype").getObject(rt)));
+
+    chamois::jsi::PropertyBatch emptyNull;
+    auto oNull = emptyNull.createObject(ir, Value::null());
+    EXPECT_TRUE(oNull.has_value());
+    EXPECT_TRUE(rt.getPrototypeOf(*oNull).isNull());
+
+    Object customProto(rt);
+    customProto.setProperty(rt, "tag", "custom");
+    chamois::jsi::PropertyBatch emptyCustom;
+    auto oCustom = emptyCustom.createObject(ir, Value(rt, customProto));
+    EXPECT_TRUE(oCustom.has_value());
+    EXPECT_EQ(oCustom->getProperty(rt, "tag").getString(rt).utf8(rt), "custom");
+
+    int lazyOnlyCalls = 0;
+    chamois::jsi::PropertyBatch lazyOnlyCreate(2);
+    lazyOnlyCreate.addLazy("a").addLazy("b", CH_PROP_ATTR_ENUMERABLE);
+    auto oLazy = lazyOnlyCreate.createObject(
+        ir,
+        Value::undefined(),
+        [&lazyOnlyCalls](Runtime& r, const Object&, const PropNameID& name) -> Value {
+          lazyOnlyCalls++;
+          return String::createFromUtf8(r, "v:" + name.utf8(r));
+        });
+    EXPECT_TRUE(oLazy.has_value());
+    EXPECT_EQ(lazyOnlyCalls, 0);
+    EXPECT_EQ(oLazy->getProperty(rt, "a").getString(rt).utf8(rt), "v:a");
+    EXPECT_EQ(lazyOnlyCalls, 1);
+    EXPECT_EQ(oLazy->getProperty(rt, "a").getString(rt).utf8(rt), "v:a");
+    EXPECT_EQ(lazyOnlyCalls, 1);
+  }
+
+  // 3. Lazy-only `defineOn` routes to `defineLazyProperties` (both <= 32 inline buffer and
+  //    > 32 heap buffer, duplicate lazy keys, missing resolver throw, frozen target false).
+  {
+    Object smallTarget(rt);
+    int smallCalls = 0;
+    chamois::jsi::PropertyBatch smallLazy(4);
+    smallLazy
+        .addLazy("alpha", CH_PROP_ATTR_CONFIGURABLE)
+        .addLazy("alpha", CH_PROP_ATTR_ENUMERABLE) // duplicate: last attrs win
+        .addLazy("beta");
+    EXPECT_TRUE(smallLazy.defineOn(
+        ir,
+        smallTarget,
+        [&smallCalls](Runtime& r, const Object&, const PropNameID& name) -> Value {
+          smallCalls++;
+          return String::createFromUtf8(r, "small:" + name.utf8(r));
+        }));
+    rt.global().setProperty(rt, "__pbSmallLazy", smallTarget);
+    std::string smallCheck = eval(R"(
+      const keys = Object.keys(__pbSmallLazy).join(',');
+      const a = __pbSmallLazy.alpha;
+      const dA = Object.getOwnPropertyDescriptor(__pbSmallLazy, 'alpha');
+      [keys, a, dA.writable, dA.enumerable, dA.configurable].join('|');
+    )").getString(rt).utf8(rt);
+    EXPECT_EQ(smallCheck, "alpha,beta|small:alpha|false|true|false");
+    EXPECT_EQ(smallCalls, 1);
+    rt.global().setProperty(rt, "__pbSmallLazy", Value::undefined());
+
+    // > 32 lazy entries (40 entries -> exercises heapSpecs branch)
+    Object bigLazyTarget(rt);
+    int bigCalls = 0;
+    chamois::jsi::PropertyBatch bigLazy(40);
+    for (int i = 0; i < 40; ++i) {
+      std::string key = "lz" + std::to_string(i);
+      bigLazy.addLazy(key);
+    }
+    EXPECT_TRUE(bigLazy.defineOn(
+        ir,
+        bigLazyTarget,
+        [&bigCalls](Runtime& r, const Object&, const PropNameID& name) -> Value {
+          bigCalls++;
+          return Value(static_cast<int>(name.utf8(r).size()));
+        }));
+    EXPECT_EQ(bigCalls, 0);
+    EXPECT_EQ(bigLazyTarget.getProperty(rt, "lz0").getNumber(), 3.0);
+    EXPECT_EQ(bigLazyTarget.getProperty(rt, "lz39").getNumber(), 4.0);
+    EXPECT_EQ(bigCalls, 2);
+
+    // Lazy-only `defineOn` without resolver throws JSINativeException
+    chamois::jsi::PropertyBatch missingResolver;
+    missingResolver.addLazy("nope");
+    EXPECT_THROW(missingResolver.defineOn(ir, bigLazyTarget), JSINativeException);
+
+    // Lazy-only `defineOn` on frozen target returns false and frees resolver box immediately
+    int lazyFrozenDestroyed = 0;
+    {
+      auto box = std::make_shared<LifecycleCounter>();
+      box->destroyed = &lazyFrozenDestroyed;
+      Object frozen = eval("Object.freeze({ x: 1 })").getObject(rt);
+      chamois::jsi::PropertyBatch frozenLazy;
+      frozenLazy.addLazy("y");
+      EXPECT_FALSE(frozenLazy.defineOn(
+          ir,
+          frozen,
+          [box](Runtime&, const Object&, const PropNameID&) -> Value { return Value(1); }));
+      box.reset();
+    }
+    EXPECT_EQ(lazyFrozenDestroyed, 1);
+  }
+
+  // 4. Mixed `defineOn`, empty `defineOn`, frozen mixed target, and invalid prototype error cleanup.
+  {
+    Object target(rt);
+    target.setProperty(rt, "keep", 1);
+
+    chamois::jsi::PropertyBatch emptyBatch;
+    EXPECT_TRUE(emptyBatch.defineOn(ir, target));
+    EXPECT_EQ(target.getProperty(rt, "keep").getNumber(), 1.0);
+
+    chamois::jsi::PropertyBatch mixed(4);
+    mixed
+        .addValue("v", Value(9))
+        .addHostFunction(
+            "fn",
+            1,
+            [](Runtime&, const Value&, const Value* args, size_t count) -> Value {
+              return Value((count > 0 ? args[0].getNumber() : 0.0) + 1.0);
+            })
+        .addLazy("lz");
+    EXPECT_TRUE(mixed.defineOn(
+        ir,
+        target,
+        [](Runtime&, const Object&, const PropNameID&) -> Value { return Value(77); }));
+    EXPECT_EQ(target.getProperty(rt, "keep").getNumber(), 1.0);
+    EXPECT_EQ(target.getProperty(rt, "v").getNumber(), 9.0);
+    EXPECT_EQ(target.getPropertyAsFunction(rt, "fn").call(rt, Value(4)).getNumber(), 5.0);
+    EXPECT_EQ(target.getProperty(rt, "lz").getNumber(), 77.0);
+
+    int errDestroyed = 0;
+    Object frozen = eval("Object.freeze({ f: 1 })").getObject(rt);
+    {
+      auto b1 = std::make_shared<LifecycleCounter>();
+      b1->destroyed = &errDestroyed;
+      auto b2 = std::make_shared<LifecycleCounter>();
+      b2->destroyed = &errDestroyed;
+      chamois::jsi::PropertyBatch frozenMixed(2);
+      frozenMixed
+          .addHostFunction(
+              "m",
+              0,
+              [b1](Runtime&, const Value&, const Value*, size_t) -> Value { return Value(1); })
+          .addLazy("l");
+      EXPECT_FALSE(frozenMixed.defineOn(
+          ir,
+          frozen,
+          [b2](Runtime&, const Object&, const PropNameID&) -> Value { return Value(2); }));
+      b1.reset();
+      b2.reset();
+    }
+    EXPECT_EQ(errDestroyed, 2);
+
+    {
+      auto b3 = std::make_shared<LifecycleCounter>();
+      b3->destroyed = &errDestroyed;
+      chamois::jsi::PropertyBatch badProto(1);
+      badProto.addHostFunction(
+          "m",
+          0,
+          [b3](Runtime&, const Value&, const Value*, size_t) -> Value { return Value(1); });
+      EXPECT_THROW(badProto.createObject(ir, Value(42)), JSError);
+      b3.reset();
+    }
+    EXPECT_EQ(errDestroyed, 3);
+  }
+
+  // 5. Non-Chamois runtime fallback: `castInterface` returns nullptr for `IChamoisRuntime::uuid`.
+  {
+    class NonChamoisRuntime final : public facebook::jsi::RuntimeDecorator<facebook::jsi::Runtime> {
+     public:
+      explicit NonChamoisRuntime(facebook::jsi::Runtime& plain)
+          : RuntimeDecorator<facebook::jsi::Runtime>(plain) {}
+      facebook::jsi::ICast* castInterface(const facebook::jsi::UUID& interfaceUUID) override {
+        if (interfaceUUID == chamois::jsi::IChamoisRuntime::uuid) {
+          return nullptr;
+        }
+        return RuntimeDecorator<facebook::jsi::Runtime>::castInterface(interfaceUUID);
+      }
+    };
+
+    NonChamoisRuntime nonChamois(rt);
+    facebook::jsi::IRuntime& nonChamoisIR = nonChamois;
+    EXPECT_EQ(chamois::jsi::asChamoisRuntime(nonChamoisIR), nullptr);
+
+    Object target(rt);
+    chamois::jsi::PropertyBatch emptyBatch;
+    EXPECT_FALSE(emptyBatch.defineOn(nonChamoisIR, target));
+    EXPECT_FALSE(emptyBatch.createObject(nonChamoisIR).has_value());
+
+    chamois::jsi::PropertyBatch nonEmpty(1);
+    nonEmpty.addValue("x", Value(1));
+    EXPECT_FALSE(nonEmpty.defineOn(nonChamoisIR, target));
+    EXPECT_FALSE(nonEmpty.createObject(nonChamoisIR).has_value());
+
+    auto clsOpt = chamois::jsi::createClass(
+        nonChamoisIR,
+        PropNameID::forAscii(rt, "NoClass"),
+        [](Runtime&, const Value&, const Value*, size_t) -> Value { return Value::undefined(); });
+    EXPECT_FALSE(clsOpt.has_value());
+
+    chamois::jsi::LazyPropertySpec lspec{"k", 1, CH_LAZY_ATTR_DEFAULT};
+    EXPECT_FALSE(chamois::jsi::defineLazyProperties(
+        nonChamoisIR,
+        target,
+        &lspec,
+        1,
+        [](Runtime&, const Object&, const PropNameID&) -> Value { return Value(1); }));
+
+    chamois::jsi::PropertyDescriptor desc = chamois::jsi::PropertyDescriptor::data("x", Value(1));
+    EXPECT_FALSE(chamois::jsi::defineProperties(nonChamoisIR, target, &desc, 1));
+    EXPECT_FALSE(
+        chamois::jsi::createObjectWithProperties(nonChamoisIR, Value::undefined(), &desc, 1)
+            .has_value());
   }
 }
 

@@ -4266,72 +4266,9 @@ std::unique_ptr<facebook::jsi::Runtime> makeChamoisJSIRuntime(
   return std::make_unique<ChamoisJSIRuntime>(config);
 }
 
-bool defineLazyProperties(
-    facebook::jsi::Runtime& runtime,
-    const facebook::jsi::Object& object,
-    const LazyPropertySpec* specs,
-    size_t specCount,
-    LazyPropertyResolver resolver) {
-  auto* chamois = static_cast<IChamoisRuntime*>(
-      runtime.castInterface(IChamoisRuntime::uuid));
-  if (chamois == nullptr) {
-    return false;
-  }
-  return chamois->defineLazyProperties(
-      object, specs, specCount, std::move(resolver));
-}
-
-std::optional<facebook::jsi::Function> createClass(
-    facebook::jsi::Runtime& runtime,
-    const facebook::jsi::PropNameID& name,
-    facebook::jsi::HostFunctionType constructor,
-    const ClassOptions& options) {
-  auto* chamois = static_cast<IChamoisRuntime*>(
-      runtime.castInterface(IChamoisRuntime::uuid));
-  if (chamois == nullptr) {
-    return std::nullopt;
-  }
-  return chamois->createClass(
-      name, std::move(constructor), options);
-}
-
-bool defineProperties(
-    facebook::jsi::Runtime& runtime,
-    const facebook::jsi::Object& object,
-    PropertyDescriptor* descriptors,
-    size_t count,
-    LazyPropertyResolver lazyResolver) {
-  auto* chamois = static_cast<IChamoisRuntime*>(
-      runtime.castInterface(IChamoisRuntime::uuid));
-  if (chamois == nullptr) {
-    return false;
-  }
-  return chamois->defineProperties(
-      object, descriptors, count, std::move(lazyResolver));
-}
-
-std::optional<facebook::jsi::Object> createObjectWithProperties(
-    facebook::jsi::Runtime& runtime,
-    const facebook::jsi::Value& prototype,
-    PropertyDescriptor* descriptors,
-    size_t count,
-    LazyPropertyResolver lazyResolver) {
-  auto* chamois = static_cast<IChamoisRuntime*>(
-      runtime.castInterface(IChamoisRuntime::uuid));
-  if (chamois == nullptr) {
-    return std::nullopt;
-  }
-  return chamois->createObjectWithProperties(
-      prototype, descriptors, count, std::move(lazyResolver));
-}
-
 // MARK: Debugger clients
 
 namespace {
-
-IChamoisRuntime* asChamoisRuntime(facebook::jsi::Runtime& runtime) {
-  return static_cast<IChamoisRuntime*>(runtime.castInterface(IChamoisRuntime::uuid));
-}
 
 /// The send function of one client. The Swift session keeps a reference until its client object
 /// goes away, so a message that is in flight when the client disconnects stays valid.

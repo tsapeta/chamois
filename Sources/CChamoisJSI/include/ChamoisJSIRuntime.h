@@ -1,16 +1,24 @@
 #ifndef CHAMOIS_JSI_RUNTIME_H
 #define CHAMOIS_JSI_RUNTIME_H
 
+#if __has_include(<CChamoisABI/ChamoisJSIBridge.h>)
+#include <CChamoisABI/ChamoisJSIBridge.h>
+#else
 #include "ChamoisJSIBridge.h"
+#endif
 
 #ifdef __cplusplus
 
 #include <jsi/jsi.h>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace chamois::jsi {
 
@@ -152,17 +160,31 @@ class IChamoisRuntime : public facebook::jsi::ICast {
       LazyPropertyResolver lazyResolver = nullptr) = 0;
 };
 
+/// Cast `runtime` to `IChamoisRuntime` when it is a Chamois runtime, or return `nullptr` for
+/// any other JSI runtime (such as Hermes). Header-only with zero extra linker symbols.
+inline IChamoisRuntime* asChamoisRuntime(facebook::jsi::IRuntime& runtime) noexcept {
+  return static_cast<IChamoisRuntime*>(
+      runtime.castInterface(IChamoisRuntime::uuid));
+}
+
 /// Define lazy properties on any normal `jsi::Object` (including prototypes and subclass instances).
 /// Unlike a `HostObject`, the target remains a normal JS object that supports prototype
 /// inheritance, `NativeState`, and full PIC / JIT / AOT speed once each property materializes.
 /// Returns `false` when `runtime` is not a Chamois runtime or `object` is not an extensible plain
 /// JS object.
-bool defineLazyProperties(
-    facebook::jsi::Runtime& runtime,
+inline bool defineLazyProperties(
+    facebook::jsi::IRuntime& runtime,
     const facebook::jsi::Object& object,
     const LazyPropertySpec* specs,
     size_t specCount,
-    LazyPropertyResolver resolver);
+    LazyPropertyResolver resolver) {
+  auto* chamois = asChamoisRuntime(runtime);
+  if (chamois == nullptr) {
+    return false;
+  }
+  return chamois->defineLazyProperties(
+      object, specs, specCount, std::move(resolver));
+}
 
 /// Create a native ES6-compatible class constructor on a Chamois runtime without `eval()`.
 /// Instances constructed with `new` (including `class Sub extends Cls` and `Reflect.construct`)
@@ -170,31 +192,244 @@ bool defineLazyProperties(
 /// supporting `NativeState`, lazy properties, and inline PICs.
 /// Returns `std::nullopt` when `runtime` is not a Chamois runtime so callers can fall back to a
 /// JS factory on other engines.
-std::optional<facebook::jsi::Function> createClass(
-    facebook::jsi::Runtime& runtime,
+inline std::optional<facebook::jsi::Function> createClass(
+    facebook::jsi::IRuntime& runtime,
     const facebook::jsi::PropNameID& name,
     facebook::jsi::HostFunctionType constructor,
-    const ClassOptions& options = {});
+    const ClassOptions& options = {}) {
+  auto* chamois = asChamoisRuntime(runtime);
+  if (chamois == nullptr) {
+    return std::nullopt;
+  }
+  return chamois->createClass(name, std::move(constructor), options);
+}
 
 /// Install a batch of data properties, methods, accessors, and lazy entries onto an existing
 /// extensible plain `jsi::Object` in one call. Returns `false` when `runtime` is not a Chamois
 /// runtime or `object` is not an extensible plain JS object.
-bool defineProperties(
-    facebook::jsi::Runtime& runtime,
+inline bool defineProperties(
+    facebook::jsi::IRuntime& runtime,
     const facebook::jsi::Object& object,
     PropertyDescriptor* descriptors,
     size_t count,
-    LazyPropertyResolver lazyResolver = nullptr);
+    LazyPropertyResolver lazyResolver = nullptr) {
+  auto* chamois = asChamoisRuntime(runtime);
+  if (chamois == nullptr) {
+    return false;
+  }
+  return chamois->defineProperties(
+      object, descriptors, count, std::move(lazyResolver));
+}
 
 /// Create a right-sized plain `jsi::Object` with `prototype` (`undefined` -> `Object.prototype`,
 /// `null` -> null prototype, or any object/function) and all `descriptors` installed in one call.
 /// Returns `std::nullopt` when `runtime` is not a Chamois runtime so callers can fall back cleanly.
-std::optional<facebook::jsi::Object> createObjectWithProperties(
-    facebook::jsi::Runtime& runtime,
+inline std::optional<facebook::jsi::Object> createObjectWithProperties(
+    facebook::jsi::IRuntime& runtime,
     const facebook::jsi::Value& prototype,
     PropertyDescriptor* descriptors,
     size_t count,
-    LazyPropertyResolver lazyResolver = nullptr);
+    LazyPropertyResolver lazyResolver = nullptr) {
+  auto* chamois = asChamoisRuntime(runtime);
+  if (chamois == nullptr) {
+    return std::nullopt;
+  }
+  return chamois->createObjectWithProperties(
+      prototype, descriptors, count, std::move(lazyResolver));
+}
+
+/// Reusable C++ staging builder for batched Chamois property installation.
+///
+/// Property names passed as `std::string_view` are copied into a contiguous internal UTF-8 buffer
+/// and resolved immediately before invoking `IChamoisRuntime`, so caller strings do not need to
+/// outlive the `add*` call. Applying a batch on a Chamois runtime consumes its staged callbacks
+/// (single-use once applied).
+///
+/// Implemented inline via `IChamoisRuntime` virtual calls (zero extra linker symbols).
+class PropertyBatch final {
+ public:
+  explicit PropertyBatch(size_t capacity = 0) {
+    if (capacity > 0) {
+      descriptors_.reserve(capacity);
+      nameOffsets_.reserve(capacity);
+      nameBuffer_.reserve(capacity * 16);
+    }
+  }
+
+  ~PropertyBatch() = default;
+
+  PropertyBatch(const PropertyBatch&) = delete;
+  PropertyBatch& operator=(const PropertyBatch&) = delete;
+
+  PropertyBatch(PropertyBatch&& other) noexcept
+      : descriptors_(std::move(other.descriptors_)),
+        nameOffsets_(std::move(other.nameOffsets_)),
+        nameBuffer_(std::move(other.nameBuffer_)),
+        hasEager_(std::exchange(other.hasEager_, false)),
+        hasLazy_(std::exchange(other.hasLazy_, false)) {}
+
+  PropertyBatch& operator=(PropertyBatch&& other) noexcept {
+    if (this != &other) {
+      descriptors_ = std::move(other.descriptors_);
+      nameOffsets_ = std::move(other.nameOffsets_);
+      nameBuffer_ = std::move(other.nameBuffer_);
+      hasEager_ = std::exchange(other.hasEager_, false);
+      hasLazy_ = std::exchange(other.hasLazy_, false);
+    }
+    return *this;
+  }
+
+  PropertyBatch& addValue(
+      std::string_view name,
+      facebook::jsi::Value value,
+      uint8_t attrs = CH_PROP_ATTR_DEFAULT) {
+    hasEager_ = true;
+    auto& d = appendEntry(name, PropertyDescriptor::Kind::Value, attrs);
+    d.value = std::move(value);
+    return *this;
+  }
+
+  PropertyBatch& addHostFunction(
+      std::string_view name,
+      unsigned int paramCount,
+      facebook::jsi::HostFunctionType fn,
+      uint8_t attrs = CH_PROP_ATTR_DEFAULT) {
+    hasEager_ = true;
+    auto& d = appendEntry(name, PropertyDescriptor::Kind::HostFunction, attrs);
+    d.paramCount = paramCount;
+    d.hostFunction = std::move(fn);
+    return *this;
+  }
+
+  PropertyBatch& addAccessor(
+      std::string_view name,
+      facebook::jsi::HostFunctionType getter,
+      facebook::jsi::HostFunctionType setter = nullptr,
+      uint8_t attrs = CH_PROP_ATTR_ACCESSOR_DEFAULT) {
+    hasEager_ = true;
+    auto& d = appendEntry(name, PropertyDescriptor::Kind::Accessor, attrs);
+    d.getter = std::move(getter);
+    d.setter = std::move(setter);
+    return *this;
+  }
+
+  PropertyBatch& addLazy(
+      std::string_view name,
+      uint8_t attrs = CH_PROP_ATTR_DEFAULT) {
+    hasLazy_ = true;
+    (void)appendEntry(name, PropertyDescriptor::Kind::Lazy, attrs);
+    return *this;
+  }
+
+  bool empty() const noexcept {
+    return descriptors_.empty();
+  }
+
+  size_t size() const noexcept {
+    return descriptors_.size();
+  }
+
+  bool hasLazy() const noexcept {
+    return hasLazy_;
+  }
+
+  /// Install all staged properties onto an existing extensible plain `jsi::Object`.
+  ///
+  /// Returns `false` when `runtime` is not a Chamois runtime or `object` is not an extensible
+  /// plain JS object. Returns `true` without mutating `object` when the batch is empty on a
+  /// Chamois runtime. When every staged entry is lazy, routes directly to `defineLazyProperties`
+  /// (using a stack buffer for up to 32 entries); otherwise calls `defineProperties`.
+  bool defineOn(
+      facebook::jsi::IRuntime& runtime,
+      const facebook::jsi::Object& object,
+      LazyPropertyResolver lazyResolver = nullptr) {
+    auto* chamois = asChamoisRuntime(runtime);
+    if (chamois == nullptr) {
+      return false;
+    }
+    if (descriptors_.empty()) {
+      return true;
+    }
+    resolveNamePointers();
+    if (!hasEager_) {
+      if (!lazyResolver) {
+        throw facebook::jsi::JSINativeException(
+            "Lazy property descriptors require a LazyPropertyResolver");
+      }
+      constexpr size_t kInlineSpecs = 32;
+      LazyPropertySpec stackSpecs[kInlineSpecs];
+      std::vector<LazyPropertySpec> heapSpecs;
+      const size_t n = descriptors_.size();
+      LazyPropertySpec* specs = stackSpecs;
+      if (n > kInlineSpecs) {
+        heapSpecs.resize(n);
+        specs = heapSpecs.data();
+      }
+      for (size_t i = 0; i < n; ++i) {
+        specs[i].name = descriptors_[i].name;
+        specs[i].nameLen = descriptors_[i].nameLen;
+        specs[i].attrs = descriptors_[i].attrs;
+      }
+      return chamois->defineLazyProperties(
+          object, specs, n, std::move(lazyResolver));
+    }
+    return chamois->defineProperties(
+        object,
+        descriptors_.data(),
+        descriptors_.size(),
+        std::move(lazyResolver));
+  }
+
+  /// Create a right-sized plain `jsi::Object` with `prototype` (`undefined` -> `Object.prototype`,
+  /// `null` -> null prototype, or any object/function) and all staged properties installed in one
+  /// pass. Returns `std::nullopt` when `runtime` is not a Chamois runtime.
+  std::optional<facebook::jsi::Object> createObject(
+      facebook::jsi::IRuntime& runtime,
+      const facebook::jsi::Value& prototype = facebook::jsi::Value::undefined(),
+      LazyPropertyResolver lazyResolver = nullptr) {
+    auto* chamois = asChamoisRuntime(runtime);
+    if (chamois == nullptr) {
+      return std::nullopt;
+    }
+    resolveNamePointers();
+    return chamois->createObjectWithProperties(
+        prototype,
+        descriptors_.empty() ? nullptr : descriptors_.data(),
+        descriptors_.size(),
+        std::move(lazyResolver));
+  }
+
+ private:
+  PropertyDescriptor& appendEntry(
+      std::string_view name,
+      PropertyDescriptor::Kind kind,
+      uint8_t attrs) {
+    const size_t offset = nameBuffer_.size();
+    if (!name.empty()) {
+      nameBuffer_.append(name.data(), name.size());
+    }
+    nameOffsets_.push_back(offset);
+    auto& d = descriptors_.emplace_back();
+    d.nameLen = name.size();
+    d.kind = kind;
+    d.attrs = attrs;
+    return d;
+  }
+
+  void resolveNamePointers() noexcept {
+    const char* base = nameBuffer_.data();
+    const size_t n = descriptors_.size();
+    for (size_t i = 0; i < n; ++i) {
+      descriptors_[i].name = base + nameOffsets_[i];
+    }
+  }
+
+  std::vector<PropertyDescriptor> descriptors_;
+  std::vector<size_t> nameOffsets_;
+  std::string nameBuffer_;
+  bool hasEager_ = false;
+  bool hasLazy_ = false;
+};
 
 /// Create a Chamois runtime implementing React Native 0.86+ `facebook::jsi::Runtime`.
 std::unique_ptr<facebook::jsi::Runtime> makeChamoisJSIRuntime(

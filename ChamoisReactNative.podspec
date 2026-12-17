@@ -4,7 +4,10 @@ require_relative 'scripts/chamois_podspec'
 Pod::Spec.new do |s|
   ChamoisPodspec.common(s, 'ChamoisReactNative', 'Chamois as the JavaScript engine of a React Native app.')
   s.source_files = 'Sources/CChamoisJSI/**/*.{cpp,h}', 'ReactNative/**/*.{cpp,h}'
-  s.public_header_files = 'ReactNative/ChamoisRuntimeFactory.h'
+  s.public_header_files = [
+    'ReactNative/ChamoisRuntimeFactory.h',
+    'Sources/CChamoisJSI/include/ChamoisJSIRuntime.h',
+  ]
   s.dependency 'CChamoisABI'
   s.dependency 'ChamoisJSI'
   s.pod_target_xcconfig = {
