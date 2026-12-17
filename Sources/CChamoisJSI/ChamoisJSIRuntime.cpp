@@ -34,9 +34,7 @@ constexpr uint32_t kHandleChunkSize = 256;
 constexpr uint32_t kMaxJsErrorDepth = 4;
 
 inline bool isHeapPtrRaw(uint64_t v) noexcept {
-  uint64_t ptag = v & CH_PTAG_MASK;
-  return ptag == CH_PTAG_OBJECT || ptag == CH_PTAG_STRING ||
-      ptag == CH_PTAG_CLOSURE || ptag == CH_PTAG_CELL;
+  return v >= CH_FIRST_PTR_BITS;
 }
 
 // Decode WTF-8 bytes into UTF-16 code units (preserving lone surrogates).
@@ -192,33 +190,63 @@ enum class HandleKind : uint8_t {
   Value = 1,
   PropNameID = 2,
   WeakObject = 3,
+  BorrowedValue = 4,
+  BorrowedPropNameID = 5,
 };
 
 class ChJsiHandlePool;
 
-struct ChJsiHandle final : fjsi::Runtime::PointerValue {
+// Non-null on the JS thread while executing inside an unlocked (mode 0) runtime's JS entry point,
+// allowing single-owner handle destructors on the JS thread to recycle straight onto `pool->free_`
+// without any atomic RMW or memory barrier.
+thread_local ChJsiHandlePool* tlActiveFastPool = nullptr;
+
+struct ChJsiHandle : fjsi::Runtime::PointerValue {
   ChJsiHandlePool* pool = nullptr;
   uint64_t raw = CH_ETAG_UNDEFINED;
-  std::atomic<uint32_t> refCount{0};
   HandleKind kind = HandleKind::Free;
+  // 1 while owned by a live jsi::Pointer/jsi::Value, 0 once invalidated. Every pooled handle has
+  // a single owner (clone* allocates an independent slot), so invalidate() runs at most once per
+  // allocation lifetime and never races with another thread's invalidate().
+  std::atomic<uint8_t> alive{0};
   uint16_t chunkIdx = 0;
   // The next slot on ChJsiHandlePool::released_ or ChJsiHandlePool::free_ while this slot is on
   // one of those lists.
   ChJsiHandle* nextFree = nullptr;
 
+  ChJsiHandle() noexcept = default;
+  ChJsiHandle(ChJsiHandlePool* p, HandleKind k, uint64_t r) noexcept
+      : pool(p), raw(r), kind(k), alive(1) {}
+
   void invalidate() noexcept override;
 };
 
-// Handle slots for jsi::Value pointers, PropNameIDs, and WeakObjects. A slot whose reference count
-// drops to zero (on any thread) goes onto `released_`, a lock-free list: the thread pushes it with
-// one compare-and-swap and takes no lock. Allocation pops `free_`, and when `free_` is empty it
-// takes the whole `released_` list in one exchange. A released slot keeps its kind until
-// allocation reuses it (finishOne), so `liveSlots_` counts it until then. In thread-safety mode 0
-// (one thread uses the runtime) allocation takes no lock; the other modes allocate under `lock_`.
-// Teardown closes `released_` (releasedClosed()), so a later release takes the locked path, which
-// counts down `liveSlots_` and deletes the pool after the last slot.
+// Stack-allocated non-owning handle for const `thisVal`, `args[]`, and `PropNameID` parameters
+// passed into JSI callbacks. Registered on `ChJsiHandlePool::borrowedTop_` for GC rooting while
+// the callback is active; any clone* promotes it into a normal pooled ChJsiHandle.
+struct ChJsiBorrowedHandle final : ChJsiHandle {
+  ChJsiBorrowedHandle(ChJsiHandlePool* p, HandleKind k, uint64_t r) noexcept
+      : ChJsiHandle(p, k, r) {}
+
+  void invalidate() noexcept override {}
+};
+
+// Handle slots for jsi::Value pointers, PropNameIDs, and WeakObjects. Every pooled slot has a
+// single owner (clone* allocates a fresh slot). On the active JS thread in mode 0, invalidate()
+// pushes the slot directly onto `free_` with zero atomics or fences; from any other thread (or
+// outside an active JS entry), invalidate() pushes onto `released_`, a lock-free list drained
+// lazily by allocSlot(). A released slot keeps its kind until allocation reuses it (finishOne),
+// so `liveSlots_` counts it until then. Teardown closes `released_` (releasedClosed()), so any
+// handle that outlives the runtime takes releaseSlotLocked() and deletes the pool after the last
+// slot is released.
 class ChJsiHandlePool {
  public:
+  struct BorrowedFrame {
+    BorrowedFrame* prev = nullptr;
+    ChJsiBorrowedHandle* slots = nullptr;
+    uint32_t count = 0;
+  };
+
   ChJsiHandlePool(
       const ChJsiBridgeOps* ops,
       void* swiftVm,
@@ -229,6 +257,32 @@ class ChJsiHandlePool {
         lockedAlloc_(lockedAlloc),
         nurseryEnd_(nurseryEnd) {
     lock_ = OS_UNFAIR_LOCK_INIT;
+  }
+
+  bool lockedAlloc() const noexcept {
+    return lockedAlloc_;
+  }
+
+  void pushBorrowedFrame(BorrowedFrame* frame) noexcept {
+    if (__builtin_expect(lockedAlloc_, 0)) {
+      os_unfair_lock_lock(&lock_);
+      frame->prev = borrowedTop_;
+      borrowedTop_ = frame;
+      os_unfair_lock_unlock(&lock_);
+    } else {
+      frame->prev = borrowedTop_;
+      borrowedTop_ = frame;
+    }
+  }
+
+  void popBorrowedFrame(BorrowedFrame* frame) noexcept {
+    if (__builtin_expect(lockedAlloc_, 0)) {
+      os_unfair_lock_lock(&lock_);
+      borrowedTop_ = frame->prev;
+      os_unfair_lock_unlock(&lock_);
+    } else {
+      borrowedTop_ = frame->prev;
+    }
   }
 
   void setShuttingDown(bool v) noexcept {
@@ -261,26 +315,48 @@ class ChJsiHandlePool {
     }
   }
 
-  ChJsiHandle* allocValue(uint64_t rawVal) {
-    return allocSlot(HandleKind::Value, rawVal);
+  inline ChJsiHandle* allocValue(uint64_t rawVal) {
+    ChJsiHandle* slot = free_;
+    if (__builtin_expect(
+            !lockedAlloc_ && slot != nullptr &&
+                slot->kind == HandleKind::Value &&
+                slot->chunkIdx < 65535u &&
+                (chunkHasYoung_[slot->chunkIdx] != 0 ||
+                 ch_as_ptr(rawVal) >= nurseryEnd_),
+            1)) {
+      free_ = slot->nextFree;
+      slot->raw = rawVal;
+      slot->alive.store(1, std::memory_order_relaxed);
+      return slot;
+    }
+    return allocSlotSlow(HandleKind::Value, rawVal);
   }
 
-  ChJsiHandle* allocPropNameID(uint32_t atomId) {
-    return allocSlot(HandleKind::PropNameID, static_cast<uint64_t>(atomId));
+  inline ChJsiHandle* allocPropNameID(uint32_t atomId) {
+    ChJsiHandle* slot = free_;
+    if (__builtin_expect(
+            !lockedAlloc_ && slot != nullptr &&
+                slot->kind == HandleKind::PropNameID,
+            1)) {
+      free_ = slot->nextFree;
+      slot->raw = static_cast<uint64_t>(atomId);
+      slot->alive.store(1, std::memory_order_relaxed);
+      return slot;
+    }
+    return allocSlotSlow(HandleKind::PropNameID, static_cast<uint64_t>(atomId));
   }
 
   ChJsiHandle* allocWeakObject(uint64_t packedHandle) {
-    return allocSlot(HandleKind::WeakObject, packedHandle);
+    return allocSlotSlow(HandleKind::WeakObject, packedHandle);
   }
 
-  static fjsi::Runtime::PointerValue* clone(
-      const fjsi::Runtime::PointerValue* pv) noexcept {
-    auto* h = const_cast<ChJsiHandle*>(static_cast<const ChJsiHandle*>(pv));
-    h->refCount.fetch_add(1, std::memory_order_relaxed);
-    return h;
+  // Fast single-thread recycle onto `free_` (only called when tlActiveFastPool == this).
+  void recycleFast(ChJsiHandle* h) noexcept {
+    h->nextFree = free_;
+    free_ = h;
   }
 
-  // Called once when the reference count of `h` drops to zero, on any thread.
+  // Called once when a handle is invalidated from another thread or outside a fast JS scope.
   void release(ChJsiHandle* h) noexcept {
     ChJsiHandle* head = released_.load(std::memory_order_relaxed);
     while (head != releasedClosed()) {
@@ -300,15 +376,25 @@ class ChJsiHandlePool {
       ChJsiRootSlotVisitFn visitSlot) noexcept {
     auto* self = static_cast<ChJsiHandlePool*>(poolPtr);
     os_unfair_lock_lock(&self->lock_);
+    const uint32_t nurseryEnd = self->nurseryEnd_;
+    // Visit stack-borrowed handles from active JSI callback frames.
+    for (BorrowedFrame* f = self->borrowedTop_; f != nullptr; f = f->prev) {
+      for (uint32_t i = 0; i < f->count; ++i) {
+        ChJsiBorrowedHandle& h = f->slots[i];
+        if (h.kind == HandleKind::BorrowedValue && isHeapPtrRaw(h.raw) &&
+            (isMajor || ch_as_ptr(h.raw) < nurseryEnd)) {
+          visitSlot(ctx, &h.raw);
+        }
+      }
+    }
     if (!isMajor) {
-      const uint32_t nurseryEnd = self->nurseryEnd_;
       for (uint32_t cIdx : self->youngChunks_) {
         self->chunkHasYoung_[cIdx] = 0;
         Chunk& chunk = *self->chunks_[cIdx];
         for (uint32_t i = 0; i < kHandleChunkSize; ++i) {
           ChJsiHandle& h = chunk[i];
           if (h.kind == HandleKind::Value &&
-              h.refCount.load(std::memory_order_acquire) > 0 &&
+              h.alive.load(std::memory_order_acquire) != 0 &&
               isHeapPtrRaw(h.raw) && ch_as_ptr(h.raw) < nurseryEnd) {
             visitSlot(ctx, &h.raw);
           }
@@ -322,7 +408,7 @@ class ChJsiHandlePool {
           for (uint32_t i = 0; i < kHandleChunkSize; ++i) {
             ChJsiHandle& h = chunk[i];
             if (h.kind == HandleKind::Value &&
-                h.refCount.load(std::memory_order_acquire) > 0 &&
+                h.alive.load(std::memory_order_acquire) != 0 &&
                 isHeapPtrRaw(h.raw) && ch_as_ptr(h.raw) < nurseryEnd) {
               visitSlot(ctx, &h.raw);
             }
@@ -339,7 +425,7 @@ class ChJsiHandlePool {
         for (uint32_t i = 0; i < kHandleChunkSize; ++i) {
           ChJsiHandle& h = (*chunk)[i];
           if (h.kind == HandleKind::Value &&
-              h.refCount.load(std::memory_order_acquire) > 0 &&
+              h.alive.load(std::memory_order_acquire) != 0 &&
               isHeapPtrRaw(h.raw)) {
             visitSlot(ctx, &h.raw);
           }
@@ -400,14 +486,14 @@ class ChJsiHandlePool {
     }
   }
 
-  ChJsiHandle* allocSlot(HandleKind kind, uint64_t rawVal) {
-    if (lockedAlloc_) {
+  CH_NOINLINE ChJsiHandle* allocSlotSlow(HandleKind kind, uint64_t rawVal) {
+    if (__builtin_expect(lockedAlloc_, 0)) {
       os_unfair_lock_lock(&lock_);
     }
-    if (free_ == nullptr) {
+    if (__builtin_expect(free_ == nullptr, 0)) {
       free_ = released_.exchange(nullptr, std::memory_order_acquire);
     }
-    if (free_ == nullptr) {
+    if (__builtin_expect(free_ == nullptr, 0)) {
       auto chunk = std::make_unique<Chunk>();
       uint32_t newChunkIndex = static_cast<uint32_t>(chunks_.size());
       uint16_t encodedChunkIdx =
@@ -416,7 +502,7 @@ class ChJsiHandlePool {
         ChJsiHandle& slot = (*chunk)[i - 1];
         slot.pool = this;
         slot.raw = CH_ETAG_UNDEFINED;
-        slot.refCount.store(0, std::memory_order_relaxed);
+        slot.alive.store(0, std::memory_order_relaxed);
         slot.kind = HandleKind::Free;
         slot.chunkIdx = encodedChunkIdx;
         slot.nextFree = free_;
@@ -443,13 +529,13 @@ class ChJsiHandlePool {
     // release, after the pool lock is dropped (a GC holds the VM lock and then takes the pool lock).
     const bool weakReleased = slot->kind == HandleKind::WeakObject;
     const uint64_t weakPacked = slot->raw;
-    if (slot->kind == HandleKind::Free) {
+    if (__builtin_expect(slot->kind == HandleKind::Free, 0)) {
       ++liveSlots_;
     }
     slot->raw = rawVal;
     slot->kind = kind;
-    if (kind == HandleKind::Value && ch_as_ptr(rawVal) < nurseryEnd_ &&
-        isHeapPtrRaw(rawVal)) {
+    if (kind == HandleKind::Value && isHeapPtrRaw(rawVal) &&
+        ch_as_ptr(rawVal) < nurseryEnd_) {
       uint16_t cIdx = slot->chunkIdx;
       if (__builtin_expect(cIdx < 65535u, 1)) {
         if (__builtin_expect(chunkHasYoung_[cIdx] == 0, 0)) {
@@ -460,15 +546,13 @@ class ChJsiHandlePool {
         overflowChunksHaveYoung_ = true;
       }
     }
-    slot->refCount.store(
+    slot->alive.store(
         1,
-        (kind == HandleKind::Value || lockedAlloc_)
-            ? std::memory_order_release
-            : std::memory_order_relaxed);
-    if (lockedAlloc_) {
+        lockedAlloc_ ? std::memory_order_release : std::memory_order_relaxed);
+    if (__builtin_expect(lockedAlloc_, 0)) {
       os_unfair_lock_unlock(&lock_);
     }
-    if (weakReleased) {
+    if (__builtin_expect(weakReleased, 0)) {
       releaseWeak(weakPacked);
     }
     return slot;
@@ -486,17 +570,35 @@ class ChJsiHandlePool {
   std::atomic<ChJsiHandle*> released_{nullptr};
   // Slots ready for allocation: new ones (kind Free) and released ones (kind not Free).
   ChJsiHandle* free_ = nullptr;
+  // Linked stack of active borrowed-handle frames from JSI trampolines.
+  BorrowedFrame* borrowedTop_ = nullptr;
   std::vector<std::unique_ptr<Chunk>> chunks_;
   // Per-chunk dirty flag + list of chunks that received a nursery Value handle since the last GC.
   std::vector<uint8_t> chunkHasYoung_;
   std::vector<uint32_t> youngChunks_;
 };
 
-void ChJsiHandle::invalidate() noexcept {
-  if (refCount.fetch_sub(1, std::memory_order_release) == 1) {
-    std::atomic_thread_fence(std::memory_order_acquire);
-    pool->release(this);
+struct FastPoolThreadGuard {
+  ChJsiHandlePool* prev;
+  explicit FastPoolThreadGuard(ChJsiHandlePool* pool) noexcept
+      : prev(tlActiveFastPool) {
+    if (__builtin_expect(!pool->lockedAlloc(), 1)) {
+      tlActiveFastPool = pool;
+    }
   }
+  ~FastPoolThreadGuard() noexcept {
+    tlActiveFastPool = prev;
+  }
+};
+
+void ChJsiHandle::invalidate() noexcept {
+  if (__builtin_expect(tlActiveFastPool == pool, 1)) {
+    alive.store(0, std::memory_order_relaxed);
+    pool->recycleFast(this);
+    return;
+  }
+  alive.store(0, std::memory_order_release);
+  pool->release(this);
 }
 
 class ChamoisPreparedJavaScript final : public fjsi::PreparedJavaScript {
@@ -617,6 +719,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   explicit ChamoisJSIRuntime(const ChJsiRuntimeConfig& config)
       : gcStress_(config.gcStress != 0),
         debugStatements_(config.debugStatements != 0),
+        inlineFastPath_(config.gcStress == 0 && config.threadSafetyMode == 0),
         threadSafetyMode_(config.threadSafetyMode) {
     chamois_jsi_get_bridge_ops(&ops_);
     swiftVm_ = ops_.vmCreate(&config);
@@ -716,9 +819,20 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     auto* box = static_cast<LazyResolverBox*>(ctx);
     auto* rt = box->rt;
     try {
-      fjsi::Object obj = make<fjsi::Object>(rt->pool_->allocValue(objRaw));
-      fjsi::PropNameID name =
-          make<fjsi::PropNameID>(rt->pool_->allocPropNameID(atomId));
+      ChJsiBorrowedHandle objHandle(rt->pool_, HandleKind::BorrowedValue, objRaw);
+      ChJsiBorrowedHandle nameHandle(
+          rt->pool_, HandleKind::BorrowedPropNameID, static_cast<uint64_t>(atomId));
+      ChJsiHandlePool::BorrowedFrame borrowedFrame{nullptr, &objHandle, 1};
+      rt->pool_->pushBorrowedFrame(&borrowedFrame);
+      struct BorrowedPopGuard {
+        ChJsiHandlePool* pool;
+        ChJsiHandlePool::BorrowedFrame* frame;
+        ~BorrowedPopGuard() noexcept {
+          pool->popBorrowedFrame(frame);
+        }
+      } popGuard{rt->pool_, &borrowedFrame};
+      fjsi::Object obj = make<fjsi::Object>(&objHandle);
+      fjsi::PropNameID name = make<fjsi::PropNameID>(&nameHandle);
       fjsi::Value ret = box->fn(*rt, obj, name);
       *outVal = rt->rawFromValue(ret);
       return CH_DISPATCH_OK;
@@ -1054,6 +1168,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     if (!buffer) {
       return fjsi::Value::undefined();
     }
+    FastPoolThreadGuard fastPoolGuard(pool_);
     const uint8_t* data = buffer->data();
     const size_t size = buffer->size();
     void* owner = isChbcMagic(data, size) ? new JsiBufferPin{buffer} : nullptr;
@@ -1105,6 +1220,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       throw fjsi::JSINativeException(
           "PreparedJavaScript was not created by ChamoisJSIRuntime");
     }
+    FastPoolThreadGuard fastPoolGuard(pool_);
     uint64_t outRaw = CH_ETAG_UNDEFINED;
     int32_t st = ops_.evalPrepared(swiftVm_, chPrepared->prepared(), &outRaw);
     checkStatus(st);
@@ -1116,6 +1232,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   bool drainMicrotasks(int maxMicrotasksHint) override {
+    FastPoolThreadGuard fastPoolGuard(pool_);
     uint8_t done = 0;
     int32_t st = ops_.drainMicrotasks(
         swiftVm_, static_cast<int32_t>(maxMicrotasksHint), &done);
@@ -1173,22 +1290,23 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return it != runtimeData_.end() ? it->second.first : nullptr;
   }
 
-  // MARK: Clone PointerValues (Lock-Free Atomic Refcount)
+  // MARK: Clone PointerValues (Single-Owner Pool Allocation)
 
   PointerValue* cloneSymbol(const PointerValue* pv) override {
-    return ChJsiHandlePool::clone(pv);
+    return pool_->allocValue(static_cast<const ChJsiHandle*>(pv)->raw);
   }
   PointerValue* cloneBigInt(const PointerValue* pv) override {
-    return ChJsiHandlePool::clone(pv);
+    return pool_->allocValue(static_cast<const ChJsiHandle*>(pv)->raw);
   }
   PointerValue* cloneString(const PointerValue* pv) override {
-    return ChJsiHandlePool::clone(pv);
+    return pool_->allocValue(static_cast<const ChJsiHandle*>(pv)->raw);
   }
   PointerValue* cloneObject(const PointerValue* pv) override {
-    return ChJsiHandlePool::clone(pv);
+    return pool_->allocValue(static_cast<const ChJsiHandle*>(pv)->raw);
   }
   PointerValue* clonePropNameID(const PointerValue* pv) override {
-    return ChJsiHandlePool::clone(pv);
+    return pool_->allocPropNameID(
+        static_cast<uint32_t>(static_cast<const ChJsiHandle*>(pv)->raw));
   }
 
   // MARK: PropNameID
@@ -1393,20 +1511,26 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   // MARK: Strings & JSON
 
+  CH_NOINLINE fjsi::String createStringFromUtf8Slow(
+      const uint8_t* utf8,
+      size_t length) {
+    uint64_t outRaw = CH_ETAG_UNDEFINED;
+    checkStatus(ops_.allocStringUtf8(swiftVm_, utf8, length, &outRaw));
+    return make<fjsi::String>(pool_->allocValue(outRaw));
+  }
+
   fjsi::String createStringFromAscii(const char* str, size_t length) override {
     const auto* bytes = reinterpret_cast<const uint8_t*>(str);
     if (uint64_t fastRaw = tryAllocInlineStringFast(bytes, length, true)) {
       return make<fjsi::String>(pool_->allocValue(fastRaw));
     }
-    uint64_t outRaw = CH_ETAG_UNDEFINED;
-    checkStatus(ops_.allocStringUtf8(swiftVm_, bytes, length, &outRaw));
-    return make<fjsi::String>(pool_->allocValue(outRaw));
+    return createStringFromUtf8Slow(bytes, length);
   }
 
   fjsi::String createStringFromUtf8(
       const uint8_t* utf8,
       size_t length) override {
-    if (canUseInlineFastPath() && length <= 4096) {
+    if (__builtin_expect(canUseInlineFastPath() && length <= 4096, 1)) {
       bool isAscii = true;
       size_t i = 0;
       while (i + 8 <= length) {
@@ -1430,9 +1554,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         return make<fjsi::String>(pool_->allocValue(fastRaw));
       }
     }
-    uint64_t outRaw = CH_ETAG_UNDEFINED;
-    checkStatus(ops_.allocStringUtf8(swiftVm_, utf8, length, &outRaw));
-    return make<fjsi::String>(pool_->allocValue(outRaw));
+    return createStringFromUtf8Slow(utf8, length);
   }
 
   fjsi::String createStringFromUtf16(
@@ -1523,13 +1645,18 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   // MARK: Objects, HostObject, NativeState, Prototypes
 
-  fjsi::Object createObject() override {
+  CH_NOINLINE fjsi::Object createObjectSlow() {
     uint64_t outRaw = CH_ETAG_UNDEFINED;
-    if (canUseInlineFastPath() && ch_new_object_fast(vmState_, 8, &outRaw)) {
-      return make<fjsi::Object>(pool_->allocValue(outRaw));
-    }
     checkStatus(ops_.allocObject(swiftVm_, &outRaw));
     return make<fjsi::Object>(pool_->allocValue(outRaw));
+  }
+
+  fjsi::Object createObject() override {
+    uint64_t outRaw = CH_ETAG_UNDEFINED;
+    if (__builtin_expect(canUseInlineFastPath() && ch_new_object_fast(vmState_, 8, &outRaw), 1)) {
+      return make<fjsi::Object>(pool_->allocValue(outRaw));
+    }
+    return createObjectSlow();
   }
 
   fjsi::Object createObject(std::shared_ptr<fjsi::HostObject> ho) override {
@@ -1644,47 +1771,10 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   // MARK: Property Access
 
-  fjsi::Value getProperty(
+  CH_NOINLINE fjsi::Value getPropertyAtomSlow(
       const fjsi::Object& obj,
-      const fjsi::PropNameID& name) override {
-    uint64_t objRaw = rawOf(obj);
-    uint32_t atom = atomOf(name);
-    if (canUseInlineFastPath() && ch_is_object(objRaw)) {
-      uint32_t off = ch_as_ptr(objRaw);
-      const uint8_t* cage = vmState_->cageBase;
-      ChObjectCell oc;
-      std::memcpy(&oc, cage + off, sizeof(oc));
-      if (oc.header.kind == CH_CELL_OBJECT) {
-        uint32_t shapeId = oc.header.extra;
-        if (const PropGetCacheEntry* ce = lookupPropGet(shapeId, atom)) {
-          uint32_t sv = CH_SV_EMPTY;
-          if (ce->slot < oc.header.aux) {
-            std::memcpy(
-                &sv,
-                cage + off + sizeof(ChObjectCell) +
-                    static_cast<size_t>(ce->slot) * 4u,
-                4);
-          } else if (oc.overflow != 0) {
-            uint32_t ovIdx = static_cast<uint32_t>(ce->slot - oc.header.aux);
-            ChSmallValueArrayCell sa;
-            std::memcpy(&sa, cage + oc.overflow, sizeof(sa));
-            if (ovIdx < sa.len) {
-              std::memcpy(
-                  &sv,
-                  cage + oc.overflow + sizeof(ChSmallValueArrayCell) +
-                      static_cast<size_t>(ovIdx) * 4u,
-                  4);
-            }
-          }
-          if (sv != CH_SV_EMPTY) {
-            uint64_t valRaw = ch_unpack_sv(cage, sv);
-            if (!isAccessorRaw(cage, valRaw)) {
-              return valueFromRaw(valRaw);
-            }
-          }
-        }
-      }
-    }
+      uint64_t objRaw,
+      uint32_t atom) {
     uint64_t outRaw = CH_ETAG_UNDEFINED;
     checkStatus(ops_.getPropAtom(swiftVm_, objRaw, atom, &outRaw));
     if (canUseInlineFastPath()) {
@@ -1731,6 +1821,71 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       }
     }
     return valueFromRaw(outRaw);
+  }
+
+  fjsi::Value getProperty(
+      const fjsi::Object& obj,
+      const fjsi::PropNameID& name) override {
+    uint64_t objRaw = rawOf(obj);
+    uint32_t atom = atomOf(name);
+    if (__builtin_expect(canUseInlineFastPath() && ch_is_object(objRaw), 1)) {
+      uint32_t off = ch_as_ptr(objRaw);
+      const uint8_t* cage = vmState_->cageBase;
+      ChObjectCell oc;
+      std::memcpy(&oc, cage + off, sizeof(oc));
+      if (__builtin_expect(oc.header.kind == CH_CELL_OBJECT, 1)) {
+        if (const PropGetCacheEntry* ce = lookupPropGet(oc.header.extra, atom)) {
+          uint32_t sv = CH_SV_EMPTY;
+          if (__builtin_expect(ce->slot < oc.header.aux, 1)) {
+            std::memcpy(
+                &sv,
+                cage + off + sizeof(ChObjectCell) +
+                    static_cast<size_t>(ce->slot) * 4u,
+                4);
+          } else if (oc.overflow != 0) {
+            uint32_t ovIdx = static_cast<uint32_t>(ce->slot - oc.header.aux);
+            ChSmallValueArrayCell sa;
+            std::memcpy(&sa, cage + oc.overflow, sizeof(sa));
+            if (ovIdx < sa.len) {
+              std::memcpy(
+                  &sv,
+                  cage + oc.overflow + sizeof(ChSmallValueArrayCell) +
+                      static_cast<size_t>(ovIdx) * 4u,
+                  4);
+            }
+          }
+          if (__builtin_expect(sv != CH_SV_EMPTY, 1)) {
+            const uint32_t tag = sv & CH_STAG_MASK;
+            if (__builtin_expect(tag == CH_STAG_SMI, 1)) {
+              return fjsi::Value(static_cast<double>(static_cast<int32_t>(sv) >> 3));
+            }
+            if (tag == CH_STAG_BOXED_DOUBLE) {
+              double d = 0.0;
+              std::memcpy(&d, cage + (sv & ~7u) + 8u, 8);
+              return fjsi::Value(d);
+            }
+            if (tag == CH_STAG_STRING) {
+              return fjsi::Value(make<fjsi::String>(
+                  pool_->allocValue(CH_PTAG_STRING | static_cast<uint64_t>(sv & ~7u))));
+            }
+            if (tag == CH_STAG_OBJECT) {
+              uint32_t valOff = sv & ~7u;
+              if (valOff != 0) {
+                ChCellHeader vhdr;
+                std::memcpy(&vhdr, cage + valOff, sizeof(vhdr));
+                if (__builtin_expect(vhdr.kind != CH_CELL_ACCESSOR, 1)) {
+                  return fjsi::Value(make<fjsi::Object>(
+                      pool_->allocValue(CH_PTAG_OBJECT | static_cast<uint64_t>(valOff))));
+                }
+              }
+            } else {
+              return valueFromRaw(ch_unpack_sv(cage, sv));
+            }
+          }
+        }
+      }
+    }
+    return getPropertyAtomSlow(obj, objRaw, atom);
   }
 
   fjsi::Value getProperty(
@@ -1874,13 +2029,15 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return outHas != 0;
   }
 
-  void setPropertyValue(
+  CH_NOINLINE void writeBarrierSlow(uint32_t containerOff, uint32_t sv) noexcept {
+    ch_check_write_barrier(vmState_, containerOff, sv);
+  }
+
+  CH_NOINLINE void setPropertyAtomSlow(
       const fjsi::Object& obj,
-      const fjsi::PropNameID& name,
-      const fjsi::Value& value) override {
-    uint64_t objRaw = rawOf(obj);
-    uint32_t atom = atomOf(name);
-    uint64_t valRaw = rawFromValue(value);
+      uint64_t objRaw,
+      uint32_t atom,
+      const fjsi::Value& value) {
     bool trackedPlain = false;
     uint32_t beforeShape = 0;
     uint32_t beforeProto = 0;
@@ -1890,7 +2047,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
     if (canUseInlineFastPath() && ch_is_object(objRaw)) {
       uint32_t off = ch_as_ptr(objRaw);
-      uint8_t* cage = vmState_->cageBase;
+      const uint8_t* cage = vmState_->cageBase;
       ChObjectCell oc;
       std::memcpy(&oc, cage + off, sizeof(oc));
       if (oc.header.kind == CH_CELL_OBJECT) {
@@ -1903,59 +2060,10 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
             (beforeProto == vmState_->objectProto && vmState_->objectProto != 0)
             ? readCellShape(cage, vmState_->objectProto)
             : 0u;
-
-        if ((beforeFlags & CH_FLAG_FROZEN) == 0) {
-          // 1. Existing writable inline data slot hit
-          if (const PropGetCacheEntry* ce = lookupPropGet(beforeShape, atom)) {
-            if (ce->writable != 0 && ce->slot < oc.header.aux) {
-              uint32_t oldSv = CH_SV_EMPTY;
-              std::memcpy(
-                  &oldSv,
-                  cage + off + sizeof(ChObjectCell) +
-                      static_cast<size_t>(ce->slot) * 4u,
-                  4);
-              if (!isAccessorSv(cage, oldSv)) {
-                uint32_t newSv = 0;
-                if (ch_try_pack_sv_fast(vmState_, valRaw, &newSv)) {
-                  std::memcpy(
-                      cage + off + sizeof(ChObjectCell) +
-                          static_cast<size_t>(ce->slot) * 4u,
-                      &newSv,
-                      4);
-                  ch_check_write_barrier(vmState_, off, newSv);
-                  return;
-                }
-              }
-            }
-          }
-
-          // 2. Shape-transition inline add hit (plain extensible object with null or unmodified Object.prototype)
-          if ((beforeFlags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) == 0 &&
-              (beforeProto == 0 || beforeProto == vmState_->objectProto)) {
-            if (const PropTransCacheEntry* te = lookupPropTrans(
-                    beforeShape, atom, beforeEpoch, beforeObjProtoShape)) {
-              if (te->slot < oc.header.aux) {
-                uint32_t newSv = 0;
-                if (ch_try_pack_sv_fast(vmState_, valRaw, &newSv)) {
-                  std::memcpy(
-                      cage + off + sizeof(ChObjectCell) +
-                          static_cast<size_t>(te->slot) * 4u,
-                      &newSv,
-                      4);
-                  std::memcpy(
-                      cage + off + offsetof(ChCellHeader, extra),
-                      &te->toShape,
-                      4);
-                  ch_check_write_barrier(vmState_, off, newSv);
-                  return;
-                }
-              }
-            }
-          }
-        }
       }
     }
 
+    uint64_t valRaw = rawFromValue(value);
     checkStatus(ops_.setPropAtom(swiftVm_, objRaw, atom, valRaw));
 
     if (trackedPlain && canUseInlineFastPath()) {
@@ -2014,6 +2122,92 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         }
       }
     }
+  }
+
+  void setPropertyValue(
+      const fjsi::Object& obj,
+      const fjsi::PropNameID& name,
+      const fjsi::Value& value) override {
+    uint64_t objRaw = rawOf(obj);
+    uint32_t atom = atomOf(name);
+
+    if (__builtin_expect(canUseInlineFastPath() && ch_is_object(objRaw), 1)) {
+      uint32_t off = ch_as_ptr(objRaw);
+      uint8_t* cage = vmState_->cageBase;
+      ChObjectCell oc;
+      std::memcpy(&oc, cage + off, sizeof(oc));
+      if (__builtin_expect(oc.header.kind == CH_CELL_OBJECT && (oc.header.flags & CH_FLAG_FROZEN) == 0, 1)) {
+        const uint32_t beforeShape = oc.header.extra;
+        const size_t cacheIdx = propCacheHash(beforeShape, atom);
+
+        // 1. Existing writable inline data slot hit (shape 0 has no own properties).
+        if (beforeShape != 0) {
+          if (const PropGetCacheEntry* ce =
+                  lookupPropGetAt(cacheIdx, beforeShape, atom)) {
+            if (ce->writable != 0 && ce->slot < oc.header.aux) {
+              uint32_t oldSv = CH_SV_EMPTY;
+              std::memcpy(
+                  &oldSv,
+                  cage + off + sizeof(ChObjectCell) +
+                      static_cast<size_t>(ce->slot) * 4u,
+                  4);
+              if (!isAccessorSv(cage, oldSv)) {
+                uint32_t newSv = 0;
+                if (__builtin_expect(tryPackJsiValueToSv(value, newSv), 1)) {
+                  std::memcpy(
+                      cage + off + sizeof(ChObjectCell) +
+                          static_cast<size_t>(ce->slot) * 4u,
+                      &newSv,
+                      4);
+                  if (__builtin_expect(
+                          ch_sv_is_ptr(newSv) &&
+                              (oc.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN,
+                          0)) {
+                    return writeBarrierSlow(off, newSv);
+                  }
+                  return;
+                }
+              }
+            }
+          }
+        }
+
+        // 2. Shape-transition inline add hit (plain extensible object with null or unmodified Object.prototype).
+        if ((oc.header.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) == 0 &&
+            (oc.proto == 0 || oc.proto == vmState_->objectProto)) {
+          const uint32_t objProtoShape =
+              (oc.proto == vmState_->objectProto && vmState_->objectProto != 0)
+              ? readCellShape(cage, vmState_->objectProto)
+              : 0u;
+          if (const PropTransCacheEntry* te = lookupPropTransAt(
+                  cacheIdx, beforeShape, atom, vmState_->picEpoch, objProtoShape)) {
+            if (te->slot < oc.header.aux) {
+              uint32_t newSv = 0;
+              if (__builtin_expect(tryPackJsiValueToSv(value, newSv), 1)) {
+                std::memcpy(
+                    cage + off + sizeof(ChObjectCell) +
+                        static_cast<size_t>(te->slot) * 4u,
+                    &newSv,
+                    4);
+                std::memcpy(
+                    cage + off + offsetof(ChCellHeader, extra),
+                    &te->toShape,
+                    4);
+                if (__builtin_expect(
+                        ch_sv_is_ptr(newSv) &&
+                            (oc.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN,
+                        0)) {
+                  return writeBarrierSlow(off, newSv);
+                }
+                return;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return setPropertyAtomSlow(obj, objRaw, atom, value);
   }
 
   void setPropertyValue(
@@ -2267,8 +2461,14 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   // MARK: Arrays, ArrayBuffers, TypedArrays
 
+  CH_NOINLINE fjsi::Array createArraySlow(size_t length) {
+    uint64_t outArr = CH_ETAG_UNDEFINED;
+    checkStatus(ops_.allocArray(swiftVm_, length, &outArr));
+    return make<fjsi::Array>(pool_->allocValue(outArr));
+  }
+
   fjsi::Array createArray(size_t length) override {
-    if (canUseInlineFastPath() && length <= 1024) {
+    if (__builtin_expect(canUseInlineFastPath() && length <= 1024, 1)) {
       uint32_t cap = (length == 0) ? 16u : static_cast<uint32_t>(length);
       uint32_t stSz =
           static_cast<uint32_t>((sizeof(ChSmallValueArrayCell) +
@@ -2276,7 +2476,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
                                 ~size_t{7});
       uint32_t arrSz = static_cast<uint32_t>(sizeof(ChArrayCell));
       uint32_t ptr = vmState_->nurseryPtr;
-      if (static_cast<uint64_t>(ptr) + arrSz + stSz <= vmState_->nurseryEnd) {
+      if (__builtin_expect(
+              static_cast<uint64_t>(ptr) + arrSz + stSz <= vmState_->nurseryEnd, 1)) {
         vmState_->nurseryPtr = ptr + arrSz + stSz;
         // Place ChSmallValueArrayCell last so sequential push() calls can grow it in-place.
         uint32_t arrOff = ptr;
@@ -2308,9 +2509,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
             pool_->allocValue(CH_PTAG_OBJECT | static_cast<uint64_t>(arrOff)));
       }
     }
-    uint64_t outArr = CH_ETAG_UNDEFINED;
-    checkStatus(ops_.allocArray(swiftVm_, length, &outArr));
-    return make<fjsi::Array>(pool_->allocValue(outArr));
+    return createArraySlow(length);
   }
 
   fjsi::ArrayBuffer createArrayBuffer(
@@ -2398,26 +2597,72 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         (hdr.flags & CH_FLAG_DETACHED) != 0;
   }
 
-  fjsi::Value getValueAtIndex(const fjsi::Array& arr, size_t i) override {
-    uint64_t arrRaw = rawOf(arr);
+  CH_NOINLINE fjsi::Value getValueAtIndexSlow(uint64_t arrRaw, size_t i) {
     uint64_t outRaw = CH_ETAG_UNDEFINED;
-    if (canUseInlineFastPath() && ch_is_object(arrRaw)) {
-      uint32_t off = ch_as_ptr(arrRaw);
-      ChArrayCell ac;
-      std::memcpy(&ac, vmState_->cageBase + off, sizeof(ac));
-      if (ac.header.kind == CH_CELL_ARRAY &&
-          (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0 && ac.storage != 0 &&
-          ch_get_elem_fast(
-              vmState_,
-              vmState_->cageBase,
-              arrRaw,
-              ch_f64_to_u64(static_cast<double>(i)),
-              &outRaw)) {
-        return valueFromRaw(outRaw);
-      }
-    }
     checkStatus(ops_.arrayGetIndex(swiftVm_, arrRaw, i, &outRaw));
     return valueFromRaw(outRaw);
+  }
+
+  fjsi::Value getValueAtIndex(const fjsi::Array& arr, size_t i) override {
+    uint64_t arrRaw = rawOf(arr);
+    if (__builtin_expect(canUseInlineFastPath() && ch_is_object(arrRaw) && i < 2147483647u, 1)) {
+      uint32_t off = ch_as_ptr(arrRaw);
+      const uint8_t* cage = vmState_->cageBase;
+      ChArrayCell ac;
+      std::memcpy(&ac, cage + off, sizeof(ac));
+      uint32_t idx = static_cast<uint32_t>(i);
+      if (__builtin_expect(
+              ac.header.kind == CH_CELL_ARRAY &&
+                  (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0 &&
+                  idx < ac.header.extra && ac.storage != 0,
+              1)) {
+        if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+          uint32_t dlen = 0;
+          std::memcpy(&dlen, cage + ac.storage + offsetof(ChDoubleArrayCell, len), 4);
+          if (idx < dlen) {
+            double d = 0.0;
+            std::memcpy(&d, cage + ac.storage + sizeof(ChDoubleArrayCell) + static_cast<size_t>(idx) * 8u, 8);
+            return fjsi::Value(d);
+          }
+        } else {
+          uint32_t slen = 0;
+          std::memcpy(&slen, cage + ac.storage + offsetof(ChSmallValueArrayCell, len), 4);
+          if (__builtin_expect(idx < slen, 1)) {
+            uint32_t sv = CH_SV_EMPTY;
+            std::memcpy(&sv, cage + ac.storage + sizeof(ChSmallValueArrayCell) + static_cast<size_t>(idx) * 4u, 4);
+            if (__builtin_expect(sv != CH_SV_EMPTY, 1)) {
+              const uint32_t tag = sv & CH_STAG_MASK;
+              if (tag == CH_STAG_OBJECT) {
+                return fjsi::Value(make<fjsi::Object>(
+                    pool_->allocValue(CH_PTAG_OBJECT | static_cast<uint64_t>(sv & ~7u))));
+              }
+              if (tag == CH_STAG_SMI) {
+                return fjsi::Value(static_cast<double>(static_cast<int32_t>(sv) >> 3));
+              }
+              if (tag == CH_STAG_STRING) {
+                return fjsi::Value(make<fjsi::String>(
+                    pool_->allocValue(CH_PTAG_STRING | static_cast<uint64_t>(sv & ~7u))));
+              }
+              if (tag == CH_STAG_BOXED_DOUBLE) {
+                double d = 0.0;
+                std::memcpy(&d, cage + (sv & ~7u) + 8u, 8);
+                return fjsi::Value(d);
+              }
+              return valueFromRaw(ch_unpack_sv(cage, sv));
+            }
+          }
+        }
+      }
+    }
+    return getValueAtIndexSlow(arrRaw, i);
+  }
+
+  CH_NOINLINE void setValueAtIndexSlow(
+      uint64_t arrRaw,
+      size_t i,
+      const fjsi::Value& value) {
+    uint64_t valRaw = rawFromValue(value);
+    checkStatus(ops_.arraySetIndex(swiftVm_, arrRaw, i, valRaw));
   }
 
   void setValueAtIndexImpl(
@@ -2425,19 +2670,82 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       size_t i,
       const fjsi::Value& value) override {
     uint64_t arrRaw = rawOf(arr);
-    uint64_t valRaw = rawFromValue(value);
-    if (canUseInlineFastPath() && ch_is_object(arrRaw)) {
+    if (__builtin_expect(canUseInlineFastPath() && ch_is_object(arrRaw) && i < 2147483647u, 1)) {
       uint32_t off = ch_as_ptr(arrRaw);
+      uint8_t* cage = vmState_->cageBase;
       ChArrayCell ac;
-      std::memcpy(&ac, vmState_->cageBase + off, sizeof(ac));
-      if (ac.header.kind == CH_CELL_ARRAY &&
-          (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) == 0 && ac.storage != 0 &&
-          ch_set_elem_fast(
-              vmState_, arrRaw, ch_f64_to_u64(static_cast<double>(i)), valRaw)) {
-        return;
+      std::memcpy(&ac, cage + off, sizeof(ac));
+      uint32_t idx = static_cast<uint32_t>(i);
+      if (__builtin_expect(
+              ac.header.kind == CH_CELL_ARRAY &&
+                  (ac.header.flags & (CH_FLAG_ARRAY_HAS_PROPS | CH_FLAG_FROZEN)) == 0 &&
+                  idx < ac.header.extra && ac.storage != 0,
+              1)) {
+        if (ac.header.aux == CH_ELEM_PACKED_DOUBLE) {
+          if (value.isNumber()) {
+            uint32_t dlen = 0;
+            std::memcpy(
+                &dlen,
+                cage + ac.storage + offsetof(ChDoubleArrayCell, len),
+                4);
+            if (idx < dlen) {
+              double d = value.getNumber();
+              std::memcpy(
+                  cage + ac.storage + sizeof(ChDoubleArrayCell) +
+                      static_cast<size_t>(idx) * 8u,
+                  &d,
+                  8);
+              return;
+            }
+          }
+        } else {
+          ChSmallValueArrayCell sa;
+          std::memcpy(&sa, cage + ac.storage, sizeof(sa));
+          if (__builtin_expect(idx < sa.len, 1)) {
+            uint32_t curSv = CH_SV_EMPTY;
+            std::memcpy(
+                &curSv,
+                cage + ac.storage + sizeof(ChSmallValueArrayCell) +
+                    static_cast<size_t>(idx) * 4u,
+                4);
+            if (__builtin_expect(curSv != CH_SV_EMPTY, 1)) {
+              bool deferDoublePromo = false;
+              if (__builtin_expect(
+                      (ac.header.flags & CH_FLAG_ARRAY_NO_DOUBLE_PROMO) == 0 &&
+                          sa.len == ac.header.extra && sa.len >= 8u &&
+                          value.isNumber(),
+                      0)) {
+                double d = value.getNumber();
+                int32_t di = static_cast<int32_t>(d);
+                if (!(d >= -268435456.0 && d <= 268435455.0 &&
+                      static_cast<double>(di) == d &&
+                      !(d == 0.0 && std::signbit(d)))) {
+                  deferDoublePromo = true;
+                }
+              }
+              if (__builtin_expect(!deferDoublePromo, 1)) {
+                uint32_t sv = 0;
+                if (__builtin_expect(tryPackJsiValueToSv(value, sv), 1)) {
+                  std::memcpy(
+                      cage + ac.storage + sizeof(ChSmallValueArrayCell) +
+                          static_cast<size_t>(idx) * 4u,
+                      &sv,
+                      4);
+                  if (__builtin_expect(
+                          ch_sv_is_ptr(sv) &&
+                              (sa.header.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN,
+                          0)) {
+                    return writeBarrierSlow(ac.storage, sv);
+                  }
+                  return;
+                }
+              }
+            }
+          }
+        }
       }
     }
-    checkStatus(ops_.arraySetIndex(swiftVm_, arrRaw, i, valRaw));
+    return setValueAtIndexSlow(arrRaw, i, value);
   }
 
   size_t push(
@@ -2894,6 +3202,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       const fjsi::Value& jsThis,
       const fjsi::Value* args,
       size_t count) override {
+    FastPoolThreadGuard fastPoolGuard(pool_);
     uint64_t stackArgs[8];
     std::vector<uint64_t> heapArgs;
     const uint64_t* argPtr = nullptr;
@@ -2930,6 +3239,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       const fjsi::Function& fn,
       const fjsi::Value* args,
       size_t count) override {
+    FastPoolThreadGuard fastPoolGuard(pool_);
     const uint64_t fnRaw = rawOf(fn);
     if (canUseInlineFastPath() && count == 1 && args[0].isNumber() &&
         fnRaw == vmState_->dateCtor && vmState_->dateShapeId != 0 &&
@@ -3068,7 +3378,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   // MARK: Internal Helpers
 
   inline bool canUseInlineFastPath() const noexcept {
-    return !gcStress_ && threadSafetyMode_ == 0;
+    return inlineFastPath_;
   }
 
   static inline uint64_t rawOf(const fjsi::Pointer& p) noexcept {
@@ -3147,6 +3457,30 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   fjsi::Value valueFromRaw(uint64_t raw) {
+    if (raw < CH_FIRST_TAG_BITS) {
+      return fjsi::Value(ch_u64_to_f64(raw));
+    }
+    if (raw >= CH_FIRST_PTR_BITS) {
+      uint64_t ptag = raw & CH_PTAG_MASK;
+      if (ptag == CH_PTAG_OBJECT || ptag == CH_PTAG_CLOSURE) {
+        return fjsi::Value(make<fjsi::Object>(pool_->allocValue(raw)));
+      }
+      if (ptag == CH_PTAG_STRING) {
+        return fjsi::Value(make<fjsi::String>(pool_->allocValue(raw)));
+      }
+      uint32_t off = ch_as_ptr(raw);
+      if (off != 0) {
+        ChCellHeader hdr;
+        std::memcpy(&hdr, vmState_->cageBase + off, sizeof(hdr));
+        if (hdr.kind == CH_CELL_SYMBOL) {
+          return fjsi::Value(make<fjsi::Symbol>(pool_->allocValue(raw)));
+        }
+        if (hdr.kind == CH_CELL_BIGINT) {
+          return fjsi::Value(make<fjsi::BigInt>(pool_->allocValue(raw)));
+        }
+      }
+      return fjsi::Value::undefined();
+    }
     if (raw == CH_ETAG_UNDEFINED || raw == CH_ETAG_EMPTY) {
       return fjsi::Value::undefined();
     }
@@ -3159,27 +3493,55 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     if (raw == CH_ETAG_FALSE) {
       return fjsi::Value(false);
     }
-    if (ch_is_number(raw)) {
+    return fjsi::Value::undefined();
+  }
+
+  inline fjsi::Value borrowedValueFromRaw(
+      uint64_t raw,
+      ChJsiHandlePool::BorrowedFrame& frame) noexcept {
+    if (raw < CH_FIRST_TAG_BITS) {
       return fjsi::Value(ch_u64_to_f64(raw));
     }
-    if (ch_is_string(raw)) {
-      return fjsi::Value(make<fjsi::String>(pool_->allocValue(raw)));
-    }
-    if (ch_is_object(raw) || ch_is_closure(raw)) {
-      return fjsi::Value(make<fjsi::Object>(pool_->allocValue(raw)));
-    }
-    if (ch_is_cell(raw)) {
+    if (raw >= CH_FIRST_PTR_BITS) {
+      uint64_t ptag = raw & CH_PTAG_MASK;
+      if (ptag == CH_PTAG_OBJECT || ptag == CH_PTAG_CLOSURE) {
+        auto* slot = new (&frame.slots[frame.count++])
+            ChJsiBorrowedHandle(pool_, HandleKind::BorrowedValue, raw);
+        return fjsi::Value(make<fjsi::Object>(slot));
+      }
+      if (ptag == CH_PTAG_STRING) {
+        auto* slot = new (&frame.slots[frame.count++])
+            ChJsiBorrowedHandle(pool_, HandleKind::BorrowedValue, raw);
+        return fjsi::Value(make<fjsi::String>(slot));
+      }
       uint32_t off = ch_as_ptr(raw);
       if (off != 0) {
         ChCellHeader hdr;
         std::memcpy(&hdr, vmState_->cageBase + off, sizeof(hdr));
         if (hdr.kind == CH_CELL_SYMBOL) {
-          return fjsi::Value(make<fjsi::Symbol>(pool_->allocValue(raw)));
+          auto* slot = new (&frame.slots[frame.count++])
+              ChJsiBorrowedHandle(pool_, HandleKind::BorrowedValue, raw);
+          return fjsi::Value(make<fjsi::Symbol>(slot));
         }
         if (hdr.kind == CH_CELL_BIGINT) {
-          return fjsi::Value(make<fjsi::BigInt>(pool_->allocValue(raw)));
+          auto* slot = new (&frame.slots[frame.count++])
+              ChJsiBorrowedHandle(pool_, HandleKind::BorrowedValue, raw);
+          return fjsi::Value(make<fjsi::BigInt>(slot));
         }
       }
+      return fjsi::Value::undefined();
+    }
+    if (raw == CH_ETAG_UNDEFINED || raw == CH_ETAG_EMPTY) {
+      return fjsi::Value::undefined();
+    }
+    if (raw == CH_ETAG_NULL) {
+      return fjsi::Value::null();
+    }
+    if (raw == CH_ETAG_TRUE) {
+      return fjsi::Value(true);
+    }
+    if (raw == CH_ETAG_FALSE) {
+      return fjsi::Value(false);
     }
     return fjsi::Value::undefined();
   }
@@ -3318,32 +3680,37 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   static constexpr size_t kPropCacheSets = 512;
 
   struct PropGetCacheEntry {
-    uint32_t shapeId = UINT32_MAX;
-    uint32_t atomId = 0;
+    // Packed `(uint64_t(shapeId) << 32) | atomId`; UINT64_MAX denotes an empty entry (non-dict
+    // shapes never have shapeId == UINT32_MAX).
+    uint64_t key = UINT64_MAX;
     uint16_t slot = 0;
     uint8_t writable = 0;
-    uint8_t valid = 0;
+    uint8_t pad = 0;
+    uint32_t pad2 = 0;
   };
 
   struct PropGetCacheSet {
     PropGetCacheEntry ways[2];
-    uint8_t nextVictim = 0;
   };
+  static_assert(sizeof(PropGetCacheSet) == 32, "PropGetCacheSet must be 32 bytes for shift indexing");
 
   struct PropTransCacheEntry {
-    uint32_t fromShape = UINT32_MAX;
-    uint32_t atomId = 0;
+    uint64_t key = UINT64_MAX;
+    uint64_t epochProto = 0;
     uint32_t toShape = 0;
-    uint32_t epoch = 0;
-    uint32_t objProtoShape = 0;
     uint16_t slot = 0;
-    uint8_t valid = 0;
+    uint16_t pad = 0;
+    uint64_t pad2 = 0;
   };
 
   struct PropTransCacheSet {
     PropTransCacheEntry ways[2];
-    uint8_t nextVictim = 0;
   };
+  static_assert(sizeof(PropTransCacheSet) == 64, "PropTransCacheSet must be 64 bytes for shift indexing");
+
+  static inline uint64_t propCacheKey(uint32_t shapeId, uint32_t atomId) noexcept {
+    return (static_cast<uint64_t>(shapeId) << 32) | static_cast<uint64_t>(atomId);
+  }
 
   static inline size_t propCacheHash(uint32_t shapeId, uint32_t atomId) noexcept {
     uint32_t h = (shapeId * 2654435761u) ^ (atomId * 2246822519u);
@@ -3351,19 +3718,25 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return static_cast<size_t>(h) & (kPropCacheSets - 1u);
   }
 
-  inline const PropGetCacheEntry* lookupPropGet(
+  inline const PropGetCacheEntry* lookupPropGetAt(
+      size_t idx,
       uint32_t shapeId,
       uint32_t atomId) const noexcept {
-    const PropGetCacheSet& set = propGetCache_[propCacheHash(shapeId, atomId)];
-    if (set.ways[0].valid && set.ways[0].shapeId == shapeId &&
-        set.ways[0].atomId == atomId) {
+    const uint64_t k = propCacheKey(shapeId, atomId);
+    const PropGetCacheSet& set = propGetCache_[idx];
+    if (__builtin_expect(set.ways[0].key == k, 1)) {
       return &set.ways[0];
     }
-    if (set.ways[1].valid && set.ways[1].shapeId == shapeId &&
-        set.ways[1].atomId == atomId) {
+    if (set.ways[1].key == k) {
       return &set.ways[1];
     }
     return nullptr;
+  }
+
+  inline const PropGetCacheEntry* lookupPropGet(
+      uint32_t shapeId,
+      uint32_t atomId) const noexcept {
+    return lookupPropGetAt(propCacheHash(shapeId, atomId), shapeId, atomId);
   }
 
   inline void insertPropGet(
@@ -3371,25 +3744,41 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint32_t atomId,
       uint16_t slot,
       uint8_t writable) noexcept {
-    PropGetCacheSet& set = propGetCache_[propCacheHash(shapeId, atomId)];
+    const size_t idx = propCacheHash(shapeId, atomId);
+    const uint64_t k = propCacheKey(shapeId, atomId);
+    PropGetCacheSet& set = propGetCache_[idx];
     for (int i = 0; i < 2; i++) {
-      if (!set.ways[i].valid ||
-          (set.ways[i].shapeId == shapeId && set.ways[i].atomId == atomId)) {
-        set.ways[i].shapeId = shapeId;
-        set.ways[i].atomId = atomId;
+      if (set.ways[i].key == UINT64_MAX || set.ways[i].key == k) {
+        set.ways[i].key = k;
         set.ways[i].slot = slot;
         set.ways[i].writable = writable;
-        set.ways[i].valid = 1;
         return;
       }
     }
-    uint8_t v = set.nextVictim & 1u;
-    set.nextVictim = v ^ 1u;
-    set.ways[v].shapeId = shapeId;
-    set.ways[v].atomId = atomId;
+    uint8_t v = propGetVictim_[idx] & 1u;
+    propGetVictim_[idx] = v ^ 1u;
+    set.ways[v].key = k;
     set.ways[v].slot = slot;
     set.ways[v].writable = writable;
-    set.ways[v].valid = 1;
+  }
+
+  inline const PropTransCacheEntry* lookupPropTransAt(
+      size_t idx,
+      uint32_t fromShape,
+      uint32_t atomId,
+      uint32_t epoch,
+      uint32_t objProtoShape) const noexcept {
+    const uint64_t k = propCacheKey(fromShape, atomId);
+    const uint64_t ep =
+        (static_cast<uint64_t>(epoch) << 32) | static_cast<uint64_t>(objProtoShape);
+    const PropTransCacheSet& set = propTransCache_[idx];
+    if (__builtin_expect(set.ways[0].key == k && set.ways[0].epochProto == ep, 1)) {
+      return &set.ways[0];
+    }
+    if (set.ways[1].key == k && set.ways[1].epochProto == ep) {
+      return &set.ways[1];
+    }
+    return nullptr;
   }
 
   inline const PropTransCacheEntry* lookupPropTrans(
@@ -3397,19 +3786,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint32_t atomId,
       uint32_t epoch,
       uint32_t objProtoShape) const noexcept {
-    const PropTransCacheSet& set =
-        propTransCache_[propCacheHash(fromShape, atomId)];
-    if (set.ways[0].valid && set.ways[0].fromShape == fromShape &&
-        set.ways[0].atomId == atomId && set.ways[0].epoch == epoch &&
-        set.ways[0].objProtoShape == objProtoShape) {
-      return &set.ways[0];
-    }
-    if (set.ways[1].valid && set.ways[1].fromShape == fromShape &&
-        set.ways[1].atomId == atomId && set.ways[1].epoch == epoch &&
-        set.ways[1].objProtoShape == objProtoShape) {
-      return &set.ways[1];
-    }
-    return nullptr;
+    return lookupPropTransAt(
+        propCacheHash(fromShape, atomId), fromShape, atomId, epoch, objProtoShape);
   }
 
   inline void insertPropTrans(
@@ -3419,30 +3797,26 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint32_t epoch,
       uint32_t objProtoShape,
       uint16_t slot) noexcept {
-    PropTransCacheSet& set = propTransCache_[propCacheHash(fromShape, atomId)];
+    const size_t idx = propCacheHash(fromShape, atomId);
+    const uint64_t k = propCacheKey(fromShape, atomId);
+    const uint64_t ep =
+        (static_cast<uint64_t>(epoch) << 32) | static_cast<uint64_t>(objProtoShape);
+    PropTransCacheSet& set = propTransCache_[idx];
     for (int i = 0; i < 2; i++) {
-      if (!set.ways[i].valid ||
-          (set.ways[i].fromShape == fromShape &&
-           set.ways[i].atomId == atomId)) {
-        set.ways[i].fromShape = fromShape;
-        set.ways[i].atomId = atomId;
+      if (set.ways[i].key == UINT64_MAX || set.ways[i].key == k) {
+        set.ways[i].key = k;
+        set.ways[i].epochProto = ep;
         set.ways[i].toShape = toShape;
-        set.ways[i].epoch = epoch;
-        set.ways[i].objProtoShape = objProtoShape;
         set.ways[i].slot = slot;
-        set.ways[i].valid = 1;
         return;
       }
     }
-    uint8_t v = set.nextVictim & 1u;
-    set.nextVictim = v ^ 1u;
-    set.ways[v].fromShape = fromShape;
-    set.ways[v].atomId = atomId;
+    uint8_t v = propTransVictim_[idx] & 1u;
+    propTransVictim_[idx] = v ^ 1u;
+    set.ways[v].key = k;
+    set.ways[v].epochProto = ep;
     set.ways[v].toShape = toShape;
-    set.ways[v].epoch = epoch;
-    set.ways[v].objProtoShape = objProtoShape;
     set.ways[v].slot = slot;
-    set.ways[v].valid = 1;
   }
 
   static inline uint32_t readCellShape(
@@ -3594,8 +3968,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     auto* box = static_cast<HostObjectBox*>(ctx);
     auto* rt = box->rt;
     try {
-      fjsi::PropNameID prop =
-          make<fjsi::PropNameID>(rt->pool_->allocPropNameID(atomId));
+      ChJsiBorrowedHandle propHandle(
+          rt->pool_, HandleKind::BorrowedPropNameID, static_cast<uint64_t>(atomId));
+      fjsi::PropNameID prop = make<fjsi::PropNameID>(&propHandle);
       fjsi::Value res = box->ho->get(*rt, prop);
       *outVal = rt->rawFromValue(res);
       return CH_DISPATCH_OK;
@@ -3623,9 +3998,30 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     auto* box = static_cast<HostObjectBox*>(ctx);
     auto* rt = box->rt;
     try {
-      fjsi::PropNameID prop =
-          make<fjsi::PropNameID>(rt->pool_->allocPropNameID(atomId));
-      fjsi::Value val = rt->valueFromRaw(valRaw);
+      alignas(ChJsiBorrowedHandle) unsigned char valStorage[sizeof(ChJsiBorrowedHandle)];
+      auto* valSlots = reinterpret_cast<ChJsiBorrowedHandle*>(valStorage);
+      ChJsiHandlePool::BorrowedFrame borrowedFrame{nullptr, valSlots, 0};
+      struct BorrowedFrameGuard {
+        ChJsiHandlePool* pool;
+        ChJsiHandlePool::BorrowedFrame* frame;
+        bool pushed = false;
+        ~BorrowedFrameGuard() noexcept {
+          if (pushed) {
+            pool->popBorrowedFrame(frame);
+          }
+          for (uint32_t i = frame->count; i > 0; --i) {
+            frame->slots[i - 1].~ChJsiBorrowedHandle();
+          }
+        }
+      } borrowedGuard{rt->pool_, &borrowedFrame, false};
+      ChJsiBorrowedHandle propHandle(
+          rt->pool_, HandleKind::BorrowedPropNameID, static_cast<uint64_t>(atomId));
+      fjsi::PropNameID prop = make<fjsi::PropNameID>(&propHandle);
+      fjsi::Value val = rt->borrowedValueFromRaw(valRaw, borrowedFrame);
+      if (borrowedFrame.count > 0) {
+        rt->pool_->pushBorrowedFrame(&borrowedFrame);
+        borrowedGuard.pushed = true;
+      }
       box->ho->set(*rt, prop, val);
       return CH_DISPATCH_OK;
     } catch (const fjsi::JSError& err) {
@@ -3684,45 +4080,16 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     delete static_cast<HostObjectBox*>(ctx);
   }
 
-  static int32_t hostFunctionCallTrampoline(
+  static CH_NOINLINE int32_t hostFunctionCallManyArgs(
       ChVmState* vm,
-      void* ctx,
+      HostFunctionBox* box,
+      ChamoisJSIRuntime* rt,
       uint64_t thisRaw,
       const uint64_t* args,
       uint32_t argc,
       uint64_t* outVal) noexcept {
-    auto* box = static_cast<HostFunctionBox*>(ctx);
-    auto* rt = box->rt;
     try {
       fjsi::Value thisVal = rt->valueFromRaw(thisRaw);
-      constexpr uint32_t kInlineArgs = 8;
-      if (argc <= kInlineArgs) {
-        alignas(fjsi::Value) unsigned char storage[kInlineArgs * sizeof(fjsi::Value)];
-        auto* argPtr = reinterpret_cast<fjsi::Value*>(storage);
-        uint32_t constructed = 0;
-        struct StackArgsGuard {
-          fjsi::Value* ptr;
-          uint32_t& count;
-          ~StackArgsGuard() noexcept {
-            for (uint32_t i = count; i > 0; --i) {
-              ptr[i - 1].~Value();
-            }
-          }
-        } guard{argPtr, constructed};
-        if (args) {
-          for (uint32_t i = 0; i < argc; ++i) {
-            new (&argPtr[i]) fjsi::Value(rt->valueFromRaw(args[i]));
-            ++constructed;
-          }
-        }
-        fjsi::Value ret = box->fn(
-            *rt,
-            thisVal,
-            argc == 0 ? nullptr : argPtr,
-            static_cast<size_t>(argc));
-        *outVal = rt->rawFromValue(ret);
-        return CH_DISPATCH_OK;
-      }
       std::vector<fjsi::Value> argVals;
       argVals.reserve(argc);
       if (args) {
@@ -3734,6 +4101,100 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
           *rt,
           thisVal,
           argVals.empty() ? nullptr : argVals.data(),
+          static_cast<size_t>(argc));
+      *outVal = rt->rawFromValue(ret);
+      return CH_DISPATCH_OK;
+    } catch (const fjsi::JSError& err) {
+      vm->exception = rt->rawFromValue(err.value());
+      return CH_DISPATCH_THROW;
+    } catch (const std::exception& ex) {
+      rt->setCppExceptionAsJsError(
+          vm,
+          CH_JSI_ERR_ERROR,
+          std::string("Exception in HostFunction: ") + ex.what());
+      return CH_DISPATCH_THROW;
+    } catch (...) {
+      rt->setCppExceptionAsJsError(
+          vm, CH_JSI_ERR_ERROR, "Exception in HostFunction: <unknown>");
+      return CH_DISPATCH_THROW;
+    }
+  }
+
+  static int32_t hostFunctionCallTrampoline(
+      ChVmState* vm,
+      void* ctx,
+      uint64_t thisRaw,
+      const uint64_t* args,
+      uint32_t argc,
+      uint64_t* outVal) noexcept {
+    auto* box = static_cast<HostFunctionBox*>(ctx);
+    auto* rt = box->rt;
+    constexpr uint32_t kInlineArgs = 8;
+    if (__builtin_expect(argc > kInlineArgs, 0)) {
+      return hostFunctionCallManyArgs(vm, box, rt, thisRaw, args, argc, outVal);
+    }
+    try {
+      union BorrowedSlot {
+        ChJsiBorrowedHandle h;
+        BorrowedSlot() noexcept {}
+        ~BorrowedSlot() noexcept {}
+      } borrowedStorage[1 + kInlineArgs];
+      auto* borrowedSlots = &borrowedStorage[0].h;
+      ChJsiHandlePool::BorrowedFrame borrowedFrame{nullptr, borrowedSlots, 0};
+      struct BorrowedFrameGuard {
+        ChJsiHandlePool* pool;
+        ChJsiHandlePool::BorrowedFrame* frame;
+        bool pushed = false;
+        ~BorrowedFrameGuard() noexcept {
+          if (pushed) {
+            pool->popBorrowedFrame(frame);
+          }
+          for (uint32_t i = frame->count; i > 0; --i) {
+            frame->slots[i - 1].~ChJsiBorrowedHandle();
+          }
+        }
+      } borrowedGuard{rt->pool_, &borrowedFrame, false};
+
+      fjsi::Value thisVal = rt->borrowedValueFromRaw(thisRaw, borrowedFrame);
+      if (argc == 0) {
+        if (borrowedFrame.count > 0) {
+          rt->pool_->pushBorrowedFrame(&borrowedFrame);
+          borrowedGuard.pushed = true;
+        }
+        fjsi::Value ret = box->fn(*rt, thisVal, nullptr, 0);
+        *outVal = rt->rawFromValue(ret);
+        return CH_DISPATCH_OK;
+      }
+      union ArgSlot {
+        fjsi::Value v;
+        ArgSlot() noexcept {}
+        ~ArgSlot() noexcept {}
+      } argStorage[kInlineArgs];
+      auto* argPtr = &argStorage[0].v;
+      uint32_t constructed = 0;
+      struct StackArgsGuard {
+        fjsi::Value* ptr;
+        uint32_t& count;
+        ~StackArgsGuard() noexcept {
+          for (uint32_t i = count; i > 0; --i) {
+            ptr[i - 1].~Value();
+          }
+        }
+      } guard{argPtr, constructed};
+      if (args) {
+        for (uint32_t i = 0; i < argc; ++i) {
+          new (&argPtr[i]) fjsi::Value(rt->borrowedValueFromRaw(args[i], borrowedFrame));
+          ++constructed;
+        }
+      }
+      if (borrowedFrame.count > 0) {
+        rt->pool_->pushBorrowedFrame(&borrowedFrame);
+        borrowedGuard.pushed = true;
+      }
+      fjsi::Value ret = box->fn(
+          *rt,
+          thisVal,
+          constructed == 0 ? nullptr : argPtr,
           static_cast<size_t>(argc));
       *outVal = rt->rawFromValue(ret);
       return CH_DISPATCH_OK;
@@ -3770,6 +4231,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   ChVmState* vmState_ = nullptr;
   bool gcStress_ = false;
   bool debugStatements_ = false;
+  bool inlineFastPath_ = false;
   bool typedArraysReady_ = false;
   uint8_t threadSafetyMode_ = 0;
   uint32_t jsErrorDepth_ = 0;
@@ -3781,6 +4243,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   std::unordered_map<uint32_t, ShapeKeysCacheEntry> shapeKeysCache_;
   std::array<PropGetCacheSet, kPropCacheSets> propGetCache_{};
   std::array<PropTransCacheSet, kPropCacheSets> propTransCache_{};
+  std::array<uint8_t, kPropCacheSets> propGetVictim_{};
+  std::array<uint8_t, kPropCacheSets> propTransVictim_{};
   std::array<Utf8AtomCacheEntry, kUtf8AtomCacheSize> utf8AtomCache_{};
   std::mutex runtimeDataMutex_;
   std::unordered_map<

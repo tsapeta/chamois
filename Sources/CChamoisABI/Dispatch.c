@@ -359,6 +359,78 @@ found:;
     return 1;
 }
 
+/* Object-only variant of ch_interp_get_method_fast for quickened JSI HostFunction method calls
+ * (CH_XOP_CALL_METHOD_JSI): probes the 4-entry PIC once (supporting own-inline, own-overflow,
+ * proto-inline, proto-overflow, and deep-proto-inline) and returns the raw CH_STAG_OBJECT offset. */
+static inline __attribute__((always_inline)) int ch_interp_get_jsi_method_off(
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t objVal,
+    const ChPic4 *ic,
+    uint32_t *outObjOff
+) {
+    if (__builtin_expect(!ch_is_object(objVal), 0)) return 0;
+    const uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(off == 0, 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT, 0)) return 0;
+    const ChPicEntry *e0 = &ic->entries[0];
+    if (__builtin_expect(e0->shapeId != hdr.extra, 0)) {
+        const ChPicEntry *end = &ic->entries[4];
+        ++e0;
+#pragma clang loop unroll(disable)
+        while (e0 != end) {
+            if (e0->shapeId == hdr.extra) goto found;
+            if ((e0->kindEpoch & 0xffu) == CH_PIC_EMPTY) return 0;
+            ++e0;
+        }
+        return 0;
+    }
+found:;
+    const uint32_t ke = e0->kindEpoch;
+    uint32_t slot = e0->slot;
+    uint32_t sv;
+    if (__builtin_expect(ke == ((epoch << 8) | CH_PIC_OWN_INLINE), 1)) {
+        memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+    } else if (ke == ((epoch << 8) | CH_PIC_OWN_OVERFLOW)) {
+        uint32_t ovfOff;
+        memcpy(&ovfOff, cage + off + offsetof(ChObjectCell, overflow), 4);
+        if (__builtin_expect(ovfOff == 0, 0)) return 0;
+        memcpy(&sv, cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)slot * 4u, 4);
+    } else if (ke == ((epoch << 8) | CH_PIC_PROTO_INLINE)) {
+        uint32_t objProto;
+        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+        if (__builtin_expect(objProto == 0 || objProto != e0->aux, 0)) return 0;
+        memcpy(&sv, cage + objProto + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+    } else if (ke == ((epoch << 8) | CH_PIC_PROTO_OVERFLOW) && slot < 0x10000u) {
+        uint32_t objProto;
+        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+        if (__builtin_expect(objProto == 0 || objProto != e0->aux, 0)) return 0;
+        uint32_t ovfOff;
+        memcpy(&ovfOff, cage + objProto + offsetof(ChObjectCell, overflow), 4);
+        if (__builtin_expect(ovfOff == 0, 0)) return 0;
+        memcpy(&sv, cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)slot * 4u, 4);
+    } else if (ke == ((epoch << 8) | CH_PIC_PROTO_DEEP_INLINE)) {
+        uint32_t objProto;
+        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+        if (__builtin_expect(objProto == 0 || objProto != e0->aux, 0)) return 0;
+        uint32_t hops = slot >> 16;
+        slot &= 0xffffu;
+        uint32_t holder = objProto;
+        do {
+            memcpy(&holder, cage + holder + offsetof(ChObjectCell, proto), 4);
+            if (__builtin_expect(holder == 0, 0)) return 0;
+        } while (--hops > 0);
+        memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+    } else {
+        return 0;
+    }
+    if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_OBJECT, 0)) return 0;
+    *outObjOff = sv & ~7u;
+    return 1;
+}
+
 /* Shared PIC lookup for closure, native function, array, and string receivers (defined in DispatchABI.h). */
 static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const ChVmState *vm, const uint8_t *cage, uint32_t epoch, uint64_t recv, const ChPic4 *ic, uint64_t *outVal) {
     return ch_get_prim_method_fast(vm, cage, epoch, recv, ic, outVal);
@@ -4983,6 +5055,10 @@ enum {
      *   CALL_METHOD_MEGA: saturated (>4 shapes) CALL_METHOD probing vm->megaGetCache directly. */
     CH_XOP_GET_PROP_MEGA,
     CH_XOP_CALL_METHOD_MEGA,
+    /* Adaptive runtime-quickened JSI HostFunction method site (written only in warm code):
+     * probes the 4-entry PIC once and invokes vm->jsiHostCallFast without bouncing through
+     * ch_tc_call_method -> ch_tc_call_method_slow. */
+    CH_XOP_CALL_METHOD_JSI,
     /* Word 0 of a function that has not run yet (see chamois_interp_fuse_on_entry). */
     CH_XOP_FUSE_ENTRY,
     CH_XOP_COUNT
@@ -5930,6 +6006,7 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_THIS_CALL_METHOD] = &&L_x_this_call_method,
         [CH_XOP_GET_PROP_MEGA] = &&L_x_get_prop_mega,
         [CH_XOP_CALL_METHOD_MEGA] = &&L_x_call_method_mega,
+        [CH_XOP_CALL_METHOD_JSI] = &&L_x_call_method_jsi,
         [CH_XOP_UNDEF_PROLOGUE] = &&L_x_undef_prologue,
         [CH_XOP_FUSE_ENTRY] = &&L_x_fuse_entry,
     };
@@ -8096,6 +8173,10 @@ L_x_move_call:
 L_x_move_call_method:
     regs[A_OF(w)] = regs[B_OF(w)];
     w = *ip++;
+    if (__builtin_expect(OP_OF(w) != CH_OP_CALL_METHOD, 0)) {
+        if (OP_OF(w) == CH_XOP_CALL_METHOD_JSI) goto L_x_call_method_jsi;
+        goto L_x_call_method_mega;
+    }
     goto L_call_method;
 
 /* The first LOAD_IMM undefined of the run at pc 0 (CH_XOP_UNDEF_PROLOGUE). Every frame push fills
@@ -8857,7 +8938,10 @@ L_x_this_call_method: {
     if (__builtin_expect(!ch_is_object(tv), 0)) goto L_load_this;
     regs[A_OF(w)] = tv;
     w = *ip++;
-    if (__builtin_expect(OP_OF(w) == CH_XOP_CALL_METHOD_MEGA, 0)) goto L_x_call_method_mega;
+    if (__builtin_expect(OP_OF(w) != CH_OP_CALL_METHOD, 0)) {
+        if (OP_OF(w) == CH_XOP_CALL_METHOD_JSI) goto L_x_call_method_jsi;
+        goto L_x_call_method_mega;
+    }
     goto L_call_method;
 }
 
@@ -8882,6 +8966,38 @@ L_x_call_method_mega: {
         callCallee = CH_PTAG_CLOSURE | (uint64_t)clOff;
         ip++;
         goto L_do_call;
+    }
+    goto L_call_method;
+}
+
+L_x_call_method_jsi: {
+    if (__builtin_expect(ics != NULL && vm->jsiHostCallFast != NULL && vm->hasFuelLimit == 0u, 1)) {
+        const uint8_t reg = B_OF(w);
+        const uint64_t thisVal = regs[reg];
+        uint32_t fnOff;
+        if (__builtin_expect(ch_interp_get_jsi_method_off(cage, vm->picEpoch, thisVal, &ics[ip[0] >> 16], &fnOff) && fnOff != 0u, 1)) {
+            ChCellHeader hhdr;
+            memcpy(&hhdr, cage + fnOff, sizeof(hhdr));
+            if (__builtin_expect(hhdr.kind == CH_CELL_NATIVE_FN &&
+                    (hhdr.flags & CH_FLAG_JSI_HOST_FN) != 0u &&
+                    hhdr.aux != CH_JSI_FN_AUX_CLASS &&
+                    hhdr.extra < vm->jsiHostFnCount, 1)) {
+                void *hctx = vm->jsiHostFnCtxs[hhdr.extra];
+                if (__builtin_expect(hctx != NULL, 1)) {
+                    const uint8_t dst = A_OF(w);
+                    const uint8_t argc = C_OF(w);
+                    ip++;
+                    ch_sync_before_slow(vm, fp, ip);
+                    uint64_t hout = CH_ETAG_UNDEFINED;
+                    HANDLE_STATUS(vm->jsiHostCallFast(vm, hctx, thisVal, &regs[(uint8_t)(reg + 1u)], argc, &hout));
+                    cage = vm->cageBase;
+                    fm = &vm->funcs[fp->fnId];
+                    ics = fm->ics;
+                    regs[dst] = hout;
+                    DISPATCH();
+                }
+            }
+        }
     }
     goto L_call_method;
 }
@@ -9610,6 +9726,7 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
                     case CH_XOP_GET_PROP_MEGA:
                         canonOp = CH_OP_GET_PROP; break;
                     case CH_XOP_CALL_METHOD_MEGA:
+                    case CH_XOP_CALL_METHOD_JSI:
                         canonOp = CH_OP_CALL_METHOD; break;
                     case CH_XOP_ADD_MOVE: canonOp = CH_OP_ADD; break;
                     case CH_XOP_SUB_MOVE: canonOp = CH_OP_SUB; break;

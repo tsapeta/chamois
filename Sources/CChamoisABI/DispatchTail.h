@@ -1831,14 +1831,42 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_method_slow(CH_TC_PARAMS)
                     ic2->entries[0].slot = gAtom;
                     ic2->entries[0].kindEpoch = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
                 }
-                if (OP_OF(ip[-2]) == CH_OP_CALL_METHOD) {
+                if (OP_OF(ip[-2]) == CH_OP_CALL_METHOD || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_JSI) {
                     ((uint32_t *)(uintptr_t)ip)[-2] = (ip[-2] & ~0xffu) | CH_XOP_CALL_METHOD_MEGA;
                 }
             }
         }
     }
 L_have_callee:
-    CH_TC_TRY_JSI_HOST_CALL(calleeOut, thisVal, dst, (uint8_t)(reg + 1u), argc);
+    if (vm->hasFuelLimit == 0u && vm->jsiHostCallFast != NULL && ch_is_object(calleeOut)) {
+        const uint32_t _hoff = ch_as_ptr(calleeOut);
+        if (_hoff != 0u) {
+            ChCellHeader _hhdr;
+            memcpy(&_hhdr, cage + _hoff, sizeof(_hhdr));
+            if (_hhdr.kind == CH_CELL_NATIVE_FN && (_hhdr.flags & CH_FLAG_JSI_HOST_FN) != 0u &&
+                _hhdr.aux != CH_JSI_FN_AUX_CLASS &&
+                _hhdr.extra < vm->jsiHostFnCount) {
+                void *_hctx = vm->jsiHostFnCtxs[_hhdr.extra];
+                if (_hctx != NULL) {
+                    if (ic != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 &&
+                        OP_OF(ip[-2]) == CH_OP_CALL_METHOD) {
+                        const uint32_t _k0 = ic->entries[0].kindEpoch & 0xffu;
+                        if (_k0 == CH_PIC_OWN_INLINE || _k0 == CH_PIC_OWN_OVERFLOW ||
+                            _k0 == CH_PIC_PROTO_INLINE || _k0 == CH_PIC_PROTO_OVERFLOW ||
+                            _k0 == CH_PIC_PROTO_DEEP_INLINE) {
+                            ((uint32_t *)(uintptr_t)ip)[-2] = (ip[-2] & ~0xffu) | CH_XOP_CALL_METHOD_JSI;
+                        }
+                    }
+                    ch_sync_before_slow(vm, fp, ip);
+                    uint64_t _hout = CH_ETAG_UNDEFINED;
+                    CH_TC_HANDLE_STATUS(vm->jsiHostCallFast(vm, _hctx, thisVal, &regs[(uint8_t)(reg + 1u)], argc, &_hout));
+                    CH_TC_RELOAD_SLOW();
+                    regs[dst] = _hout;
+                    CH_TC_DISPATCH();
+                }
+            }
+        }
+    }
     if (__builtin_expect(!ch_is_closure(calleeOut) && vm->hasFuelLimit == 0u, 1)) {
         uint64_t out = CH_ETAG_UNDEFINED;
         const int32_t nativeSt = ch_interp_call_native(vm, fp, ip, ics, calleeOut, thisVal, &regs[reg + 1u], argc, dst, &out);
@@ -1942,6 +1970,42 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_mega(CH_TC_PARAM
         CH_TC_TAIL(ch_tc_call_method_slow);
     }
     CH_TC_PUSH_CLOSURE_OFF_FAST(clOff, thisVal, dst, (uint8_t)(reg + 1u), argc, ip + 1, ch_tc_call_method_slow);
+}
+
+static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_jsi(CH_TC_PARAMS) {
+    if (__builtin_expect(ics == NULL || vm->jsiHostCallFast == NULL || vm->hasFuelLimit != 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    const uint8_t dst = A_OF(w);
+    const uint8_t reg = B_OF(w);
+    const uint8_t argc = C_OF(w);
+    const uint64_t thisVal = regs[reg];
+    uint32_t fnOff;
+    if (__builtin_expect(!ch_interp_get_jsi_method_off(cage, vm->picEpoch, thisVal, &ics[ip[0] >> 16], &fnOff), 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    if (__builtin_expect(fnOff == 0u, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    ChCellHeader hhdr;
+    memcpy(&hhdr, cage + fnOff, sizeof(hhdr));
+    if (__builtin_expect(hhdr.kind != CH_CELL_NATIVE_FN ||
+            (hhdr.flags & CH_FLAG_JSI_HOST_FN) == 0u ||
+            hhdr.aux == CH_JSI_FN_AUX_CLASS ||
+            hhdr.extra >= vm->jsiHostFnCount, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    void *hctx = vm->jsiHostFnCtxs[hhdr.extra];
+    if (__builtin_expect(hctx == NULL, 0)) {
+        CH_TC_TAIL(ch_tc_call_method_slow);
+    }
+    ip++;
+    ch_sync_before_slow(vm, fp, ip);
+    uint64_t hout = CH_ETAG_UNDEFINED;
+    CH_TC_HANDLE_STATUS(vm->jsiHostCallFast(vm, hctx, thisVal, &regs[(uint8_t)(reg + 1u)], argc, &hout));
+    CH_TC_RELOAD_SLOW();
+    regs[dst] = hout;
+    CH_TC_DISPATCH();
 }
 #undef CH_TC_PUSH_CLOSURE_FAST
 #undef CH_TC_PUSH_CLOSURE_OFF_FAST
@@ -2439,7 +2503,10 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_move_call(CH_TC_PARAMS) {
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_move_call_method(CH_TC_PARAMS) {
     regs[A_OF(w)] = regs[B_OF(w)];
     w = *ip++;
-    if (__builtin_expect(OP_OF(w) == CH_XOP_CALL_METHOD_MEGA, 0)) {
+    if (__builtin_expect(OP_OF(w) != CH_OP_CALL_METHOD, 0)) {
+        if (OP_OF(w) == CH_XOP_CALL_METHOD_JSI) {
+            CH_TC_TAIL(ch_tc_x_call_method_jsi);
+        }
         CH_TC_TAIL(ch_tc_x_call_method_mega);
     }
     CH_TC_TAIL(ch_tc_call_method);
@@ -3165,7 +3232,10 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_this_call_method(CH_TC_PARAM
     if (__builtin_expect(!ch_is_object(tv), 0)) CH_TC_TAIL(ch_tc_load_this);
     regs[A_OF(w)] = tv;
     w = *ip++;
-    if (__builtin_expect(OP_OF(w) == CH_XOP_CALL_METHOD_MEGA, 0)) {
+    if (__builtin_expect(OP_OF(w) != CH_OP_CALL_METHOD, 0)) {
+        if (OP_OF(w) == CH_XOP_CALL_METHOD_JSI) {
+            CH_TC_TAIL(ch_tc_x_call_method_jsi);
+        }
         CH_TC_TAIL(ch_tc_x_call_method_mega);
     }
     CH_TC_TAIL(ch_tc_call_method);
@@ -3402,6 +3472,7 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_THIS_CALL_METHOD] = ch_tc_x_this_call_method,
     [CH_XOP_GET_PROP_MEGA] = ch_tc_x_get_prop_mega,
     [CH_XOP_CALL_METHOD_MEGA] = ch_tc_x_call_method_mega,
+    [CH_XOP_CALL_METHOD_JSI] = ch_tc_x_call_method_jsi,
     [CH_XOP_UNDEF_PROLOGUE] = ch_tc_x_undef_prologue,
     [CH_XOP_FUSE_ENTRY] = ch_tc_x_fuse_entry,
 };

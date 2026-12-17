@@ -1403,6 +1403,244 @@ TEST_P(JSITest, ChamoisBatchedProperties) {
   }
 }
 
+TEST_P(JSITest, ChamoisBorrowedHandlesGCAndCrossThreadEscape) {
+  // 1. Borrowed thisVal and args (object, string, symbol, bigint) survive nested calls + minor/major GC.
+  std::vector<Value> escapedValues;
+  std::vector<PropNameID> escapedNames;
+  Function inner = Function::createFromHostFunction(
+      rt,
+      PropNameID::forAscii(rt, "inner"),
+      4,
+      [&](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
+        EXPECT_EQ(count, 4u);
+        // Trigger allocations and major GC before reading borrowed handles.
+        for (int i = 0; i < 64; i++) {
+          Object tmp(r);
+          tmp.setProperty(r, "i", i);
+        }
+        r.instrumentation().collectGarbage("inner");
+        // Clone borrowed thisVal and all 4 borrowed args to escape this frame.
+        escapedValues.emplace_back(r, thisVal);
+        for (size_t i = 0; i < count; i++) {
+          escapedValues.emplace_back(r, args[i]);
+        }
+        Object receiver = thisVal.getObject(r);
+        Object obj = args[0].getObject(r);
+        String str = args[1].getString(r);
+        Symbol sym = args[2].getSymbol(r);
+        BigInt bi = args[3].getBigInt(r);
+        EXPECT_TRUE(sym.toString(r).find("tok") != std::string::npos);
+        return Value(
+            receiver.getProperty(r, "tag").getNumber() +
+            obj.getProperty(r, "v").getNumber() +
+            static_cast<double>(str.utf8(r).size()) +
+            static_cast<double>(bi.getInt64(r)));
+      });
+  Function outer = Function::createFromHostFunction(
+      rt,
+      PropNameID::forAscii(rt, "outer"),
+      4,
+      [&](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
+        // Re-enter JS which calls `inner`, forcing nested BorrowedFrame chains + GC.
+        Value res = inner.callWithThis(r, thisVal.getObject(r), args, count);
+        r.instrumentation().collectGarbage("outer");
+        // Original borrowed handles in `outer` must still be valid after inner + GC.
+        EXPECT_EQ(thisVal.getObject(r).getProperty(r, "tag").getNumber(), 10.0);
+        EXPECT_EQ(args[0].getObject(r).getProperty(r, "v").getNumber(), 20.0);
+        EXPECT_EQ(args[1].getString(r).utf8(r), "borrowed-str");
+        EXPECT_EQ(args[3].getBigInt(r).getInt64(r), 42);
+        return res;
+      });
+  // >8 args path (hostFunctionCallManyArgs)
+  Function manyArgs = Function::createFromHostFunction(
+      rt,
+      PropNameID::forAscii(rt, "manyArgs"),
+      10,
+      [](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
+        r.instrumentation().collectGarbage("many");
+        double sum = thisVal.getObject(r).getProperty(r, "tag").getNumber();
+        for (size_t i = 0; i < count; i++) {
+          sum += args[i].isObject()
+              ? args[i].getObject(r).getProperty(r, "v").getNumber()
+              : args[i].getNumber();
+        }
+        return Value(sum);
+      });
+
+  // HostObject & lazy resolver escaping borrowed PropNameID and Value
+  struct EscapeHostObject : HostObject {
+    std::vector<Value>& vals;
+    std::vector<PropNameID>& names;
+    EscapeHostObject(std::vector<Value>& v, std::vector<PropNameID>& n)
+        : vals(v), names(n) {}
+    Value get(Runtime& r, const PropNameID& name) override {
+      names.push_back(PropNameID::forUtf8(r, name.utf8(r)));
+      names.emplace_back(r, name);
+      r.instrumentation().collectGarbage("ho-get");
+      return String::createFromUtf8(r, name.utf8(r));
+    }
+    void set(Runtime& r, const PropNameID& name, const Value& value) override {
+      names.emplace_back(r, name);
+      r.instrumentation().collectGarbage("ho-set");
+      vals.emplace_back(r, value);
+    }
+  };
+
+  Object holder(rt);
+  holder.setProperty(rt, "tag", 10);
+  holder.setProperty(rt, "outer", outer);
+  holder.setProperty(rt, "manyArgs", manyArgs);
+  rt.global().setProperty(rt, "holder", holder);
+  rt.global().setProperty(
+      rt,
+      "escHo",
+      Object::createFromHostObject(
+          rt, std::make_shared<EscapeHostObject>(escapedValues, escapedNames)));
+
+  Object lazyHolder(rt);
+  chamois::jsi::LazyPropertySpec lspec{"prop", 4, CH_LAZY_ATTR_DEFAULT};
+  chamois::jsi::defineLazyProperties(
+      rt,
+      lazyHolder,
+      &lspec,
+      1,
+      [&](Runtime& r, const Object& obj, const PropNameID& name) -> Value {
+        escapedNames.emplace_back(r, name);
+        escapedValues.emplace_back(r, obj);
+        r.instrumentation().collectGarbage("lazy");
+        return Value(static_cast<double>(name.utf8(r).size()));
+      });
+  rt.global().setProperty(rt, "lazyHolder", lazyHolder);
+
+  Value r1 = eval(
+      "var total = 0;"
+      "for (var i = 0; i < 15; i++) {"
+      "  total += holder.outer({ v: 20 }, 'borrowed-str', Symbol('tok'), 42n);"
+      "}"
+      "escHo.alpha = { k: 99 };"
+      "var hoName = escHo.beta;"
+      "var mSum = holder.manyArgs(1, { v: 2 }, 3, 4, { v: 5 }, 6, 7, 8, 9, { v: 10 });"
+      "total + lazyHolder.prop + mSum + (hoName === 'beta' ? 1000 : 0);");
+  // 15 * (10 + 20 + 12 + 42) = 15 * 84 = 1260; lazy = 4; mSum = 10 + 55 = 65; + 1000 = 2329
+  EXPECT_EQ(r1.getNumber(), 2329.0);
+  EXPECT_TRUE(escapedValues.size() > 50u);
+  EXPECT_TRUE(escapedNames.size() > 3u);
+
+  // Release all cloned/escaped handles on a background thread while JS thread allocates + GCs.
+  std::thread bg(
+      [vals = std::move(escapedValues), names = std::move(escapedNames)]() mutable {
+        vals.clear();
+        names.clear();
+      });
+  for (int i = 0; i < 500; i++) {
+    Object o(rt);
+    o.setProperty(rt, "x", i);
+  }
+  rt.instrumentation().collectGarbage("after-escape");
+  bg.join();
+  rt.instrumentation().collectGarbage("after-join");
+}
+
+TEST_P(JSITest, ChamoisQuickenedJsiMethodDispatch) {
+  // Exercise CH_XOP_CALL_METHOD_JSI across:
+  //  - own inline slots (<= 8 properties)
+  //  - own overflow slots (> 8 properties, e.g. 16-method module)
+  //  - prototype inline & prototype overflow slots (createClass / Object.create)
+  //  - polymorphic site mixing JSI HostFunction and JS closure + live method overwrite
+  //  - JSError thrown from a quickened JSI method site with stack trace intact
+  Object mod(rt);
+  for (int i = 0; i < 16; i++) {
+    std::string name = "f" + std::to_string(i);
+    mod.setProperty(
+        rt,
+        name.c_str(),
+        Function::createFromHostFunction(
+            rt,
+            PropNameID::forAscii(rt, name),
+            1,
+            [i](Runtime&, const Value&, const Value* args, size_t count) -> Value {
+              double a = count > 0 ? args[0].getNumber() : 0.0;
+              return Value(a + static_cast<double>(i));
+            }));
+  }
+  mod.setProperty(
+      rt,
+      "boom",
+      Function::createFromHostFunction(
+          rt,
+          PropNameID::forAscii(rt, "boom"),
+          0,
+          [](Runtime& r, const Value&, const Value*, size_t) -> Value {
+            throw JSError(r, "quickened-boom");
+          }));
+  rt.global().setProperty(rt, "qMod", mod);
+
+  Object proto(rt);
+  for (int i = 0; i < 14; i++) {
+    std::string name = "p" + std::to_string(i);
+    proto.setProperty(
+        rt,
+        name.c_str(),
+        Function::createFromHostFunction(
+            rt,
+            PropNameID::forAscii(rt, name),
+            1,
+            [i](Runtime& r, const Value& thisVal, const Value* args, size_t) -> Value {
+              double base = thisVal.getObject(r).getProperty(r, "base").getNumber();
+              return Value(base + args[0].getNumber() + static_cast<double>(i));
+            }));
+  }
+  rt.global().setProperty(rt, "qProto", proto);
+
+  Value res = eval(
+      "function runAll() {"
+      "  var s = 0;"
+      "  var inst = Object.create(qProto);"
+      "  inst.base = 100;"
+      "  var deep = Object.create(inst);"
+      "  for (var i = 0; i < 20; i++) {"
+      "    s += qMod.f0(1);"    // own inline
+      "    s += qMod.f15(1);"   // own overflow
+      "    s += inst.p1(2);"    // proto inline
+      "    s += inst.p12(2);"   // proto overflow
+      "    s += deep.p1(2);"    // deep proto inline
+      "  }"
+      "  return s;"
+      "}"
+      "runAll();");
+  // Per iter: (1+0) + (1+15) + (100+2+1) + (100+2+12) + (100+2+1) = 1 + 16 + 103 + 114 + 103 = 337
+  EXPECT_EQ(res.getNumber(), 20.0 * 337.0);
+
+  // Polymorphic call site: starts as JSI HostFunction (quickens to CH_XOP_CALL_METHOD_JSI),
+  // then switches to JS closure, then overwrites method on original object with JS function.
+  Value poly = eval(
+      "function callF0(o, x) { return o.f0(x); }"
+      "var jsObj = { f0: function(x) { return x * 10; } };"
+      "var acc = 0;"
+      "for (var i = 0; i < 10; i++) acc += callF0(qMod, 3);"
+      "for (var i = 0; i < 10; i++) acc += callF0(jsObj, 3);"
+      "qMod.f0 = function(x) { return x + 100; };"
+      "for (var i = 0; i < 5; i++) acc += callF0(qMod, 3);"
+      "acc;");
+  // 10*3 + 10*30 + 5*103 = 30 + 300 + 515 = 845
+  EXPECT_EQ(poly.getNumber(), 845.0);
+
+  // Exception thrown from a quickened CH_XOP_CALL_METHOD_JSI site preserves stack line.
+  Value errMsg = eval(
+      "function triggerBoom(n) {\n"
+      "  for (var i = 0; i < n; i++) {\n"
+      "    if (i === 5) qMod.boom();\n"
+      "    else qMod.f1(i);\n"
+      "  }\n"
+      "}\n"
+      "var out = '';\n"
+      "try { triggerBoom(10); } catch (e) { out = e.message + '|' + String(e.stack); }\n"
+      "out;");
+  std::string errStr = errMsg.getString(rt).utf8(rt);
+  EXPECT_TRUE(errStr.find("quickened-boom") != std::string::npos);
+  EXPECT_TRUE(errStr.find("triggerBoom") != std::string::npos);
+}
+
 namespace facebook::jsi {
 
 std::vector<RuntimeFactory> runtimeGenerators() {
