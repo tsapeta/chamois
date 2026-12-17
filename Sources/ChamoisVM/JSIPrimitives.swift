@@ -3600,7 +3600,7 @@ extension JSVM {
     }
 
     @inline(__always)
-    private func jsiCapture<T>(_ body: () throws -> T) -> (status: Int32, value: T?) {
+    func jsiCapture<T>(_ body: () throws -> T) -> (status: Int32, value: T?) {
         withBoundary {
             syncFromC()
             hasPendingJSException = false

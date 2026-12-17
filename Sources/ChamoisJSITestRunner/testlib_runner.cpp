@@ -1114,6 +1114,295 @@ TEST_P(JSITest, ChamoisNativeClass) {
   EXPECT_GE(destroyedCount, 1);
 }
 
+TEST_P(JSITest, ChamoisBatchedProperties) {
+  struct LifecycleCounter {
+    int* destroyed = nullptr;
+    int calls = 0;
+    ~LifecycleCounter() {
+      if (destroyed) {
+        ++(*destroyed);
+      }
+    }
+  };
+
+  int destroyedBoxes = 0;
+
+  // 1. createObjectWithProperties with custom prototype, mixed value/method/accessor/lazy,
+  //    duplicate keys (superseded box freed immediately), and null prototype.
+  {
+    auto methodState = std::make_shared<LifecycleCounter>();
+    methodState->destroyed = &destroyedBoxes;
+    auto supersededState = std::make_shared<LifecycleCounter>();
+    supersededState->destroyed = &destroyedBoxes;
+    auto getterState = std::make_shared<LifecycleCounter>();
+    getterState->destroyed = &destroyedBoxes;
+    auto setterState = std::make_shared<LifecycleCounter>();
+    setterState->destroyed = &destroyedBoxes;
+    auto lazyState = std::make_shared<LifecycleCounter>();
+    lazyState->destroyed = &destroyedBoxes;
+
+    Object proto(rt);
+    proto.setProperty(rt, "inherited", String::createFromAscii(rt, "from-proto"));
+
+    auto backing = std::make_shared<double>(10.0);
+
+    std::vector<chamois::jsi::PropertyDescriptor> descs;
+    descs.push_back(chamois::jsi::PropertyDescriptor::data("num", Value(42)));
+    descs.push_back(chamois::jsi::PropertyDescriptor::data(
+        "str", String::createFromAscii(rt, "hello-jsi-batch")));
+    descs.push_back(chamois::jsi::PropertyDescriptor::data(
+        "ro", Value(99), CH_PROP_ATTR_ENUMERABLE));
+    // Duplicate key: superseded HostFunction box must be freed immediately without leak
+    descs.push_back(chamois::jsi::PropertyDescriptor::method(
+        "add",
+        1,
+        [supersededState](Runtime&, const Value&, const Value*, size_t) -> Value {
+          return Value(-1);
+        }));
+    descs.push_back(chamois::jsi::PropertyDescriptor::method(
+        "add",
+        2,
+        [methodState](Runtime&, const Value&, const Value* args, size_t count) -> Value {
+          methodState->calls++;
+          double a = count > 0 ? args[0].asNumber() : 0.0;
+          double b = count > 1 ? args[1].asNumber() : 0.0;
+          return Value(a + b);
+        }));
+    descs.push_back(chamois::jsi::PropertyDescriptor::accessor(
+        "val",
+        [getterState, backing](Runtime&, const Value&, const Value*, size_t) -> Value {
+          getterState->calls++;
+          return Value(*backing);
+        },
+        [setterState, backing](Runtime&, const Value&, const Value* args, size_t count) -> Value {
+          setterState->calls++;
+          if (count > 0) {
+            *backing = args[0].asNumber();
+          }
+          return Value::undefined();
+        }));
+    descs.push_back(chamois::jsi::PropertyDescriptor::accessor(
+        "roVal",
+        [backing](Runtime&, const Value&, const Value*, size_t) -> Value {
+          return Value(*backing * 2.0);
+        }));
+    descs.push_back(chamois::jsi::PropertyDescriptor::lazy("lazyProp"));
+    descs.push_back(chamois::jsi::PropertyDescriptor::lazy("untouchedLazy"));
+
+    auto objOpt = chamois::jsi::createObjectWithProperties(
+        rt,
+        Value(rt, proto),
+        descs.data(),
+        descs.size(),
+        [lazyState](Runtime& r, const Object&, const PropNameID& prop) -> Value {
+          lazyState->calls++;
+          return String::createFromUtf8(r, "lazy:" + prop.utf8(r));
+        });
+    EXPECT_TRUE(objOpt.has_value());
+    Object obj = std::move(*objOpt);
+
+    // The superseded method box was already destroyed even before GC.
+    supersededState.reset();
+    EXPECT_EQ(destroyedBoxes, 1);
+
+    // Verify method metadata + isHostFunction + direct C-to-C++ call fast path
+    Function addFn = obj.getPropertyAsFunction(rt, "add");
+    EXPECT_TRUE(addFn.isHostFunction(rt));
+    EXPECT_EQ(addFn.getProperty(rt, "name").getString(rt).utf8(rt), "add");
+    EXPECT_EQ(addFn.getProperty(rt, "length").getNumber(), 2.0);
+    EXPECT_EQ(addFn.call(rt, 17, 25).getNumber(), 42.0);
+
+    // getPropertyNames sees pending lazy keys without materializing them
+    Array names = obj.getPropertyNames(rt);
+    EXPECT_EQ(lazyState->calls, 0);
+    bool foundLazyProp = false;
+    bool foundUntouched = false;
+    for (size_t i = 0; i < names.size(rt); ++i) {
+      std::string k = names.getValueAtIndex(rt, i).getString(rt).utf8(rt);
+      if (k == "lazyProp") foundLazyProp = true;
+      if (k == "untouchedLazy") foundUntouched = true;
+    }
+    EXPECT_TRUE(foundLazyProp);
+    EXPECT_TRUE(foundUntouched);
+    EXPECT_EQ(lazyState->calls, 0);
+
+    // JS checks: data, prototype, descriptors, accessors, lazy materialization
+    rt.global().setProperty(rt, "__batchObj", obj);
+    std::string jsRes = eval(R"(
+      const roD = Object.getOwnPropertyDescriptor(__batchObj, "ro");
+      const accD = Object.getOwnPropertyDescriptor(__batchObj, "val");
+      const v0 = __batchObj.val;
+      __batchObj.val = 30;
+      const v1 = __batchObj.val;
+      const v2 = __batchObj.roVal;
+      let sum = 0;
+      for (let i = 0; i < 200; i++) sum += __batchObj.add(i, 1);
+      [
+        __batchObj.inherited,
+        __batchObj.num,
+        __batchObj.str,
+        roD.writable,
+        roD.enumerable,
+        roD.configurable,
+        typeof accD.get,
+        typeof accD.set,
+        v0,
+        v1,
+        v2,
+        __batchObj.lazyProp,
+        sum
+      ].join("|");
+    )").getString(rt).utf8(rt);
+    EXPECT_EQ(
+        jsRes,
+        "from-proto|42|hello-jsi-batch|false|true|false|function|function|10|30|60|lazy:lazyProp|20100");
+    EXPECT_EQ(lazyState->calls, 1);
+    EXPECT_EQ(methodState->calls, 201);
+    EXPECT_EQ(getterState->calls, 2);
+    EXPECT_EQ(setterState->calls, 1);
+
+    // Null prototype object
+    chamois::jsi::PropertyDescriptor nullDesc =
+        chamois::jsi::PropertyDescriptor::data("x", Value(7));
+    auto nullObjOpt = chamois::jsi::createObjectWithProperties(
+        rt, Value::null(), &nullDesc, 1);
+    EXPECT_TRUE(nullObjOpt.has_value());
+    EXPECT_TRUE(rt.getPrototypeOf(*nullObjOpt).isNull());
+    EXPECT_EQ(nullObjOpt->getProperty(rt, "x").getNumber(), 7.0);
+
+    rt.global().setProperty(rt, "__batchObj", Value::undefined());
+    methodState.reset();
+    getterState.reset();
+    setterState.reset();
+    lazyState.reset();
+  }
+
+  // Collecting the unreachable batched object must release all remaining 4 boxes
+  // (method + getter + setter + lazy resolver; total 5 including superseded box).
+  rt.instrumentation().collectGarbage("batch-obj-release");
+  EXPECT_EQ(destroyedBoxes, 5);
+
+  // 2. Large batch (>64 properties -> exercises >16 heap specs AND single pre-allocated overflow)
+  //    installed on a native class prototype via `defineProperties`.
+  {
+    auto clsOpt = chamois::jsi::createClass(
+        rt,
+        PropNameID::forAscii(rt, "BigProto"),
+        [](Runtime&, const Value&, const Value*, size_t) -> Value {
+          return Value::undefined();
+        });
+    EXPECT_TRUE(clsOpt.has_value());
+    Object clsProto = clsOpt->getPropertyAsObject(rt, "prototype");
+
+    // Pre-register a pending lazy key that the batch will overwrite with eager data
+    int oldLazyCalled = 0;
+    chamois::jsi::LazyPropertySpec preLazy{"overwrittenLazy", 15, CH_LAZY_ATTR_DEFAULT};
+    EXPECT_TRUE(chamois::jsi::defineLazyProperties(
+        rt,
+        clsProto,
+        &preLazy,
+        1,
+        [&oldLazyCalled](Runtime&, const Object&, const PropNameID&) -> Value {
+          oldLazyCalled++;
+          return Value(-1);
+        }));
+
+    std::vector<std::string> keyStorage;
+    keyStorage.reserve(72);
+    for (int i = 0; i < 70; ++i) {
+      keyStorage.push_back("k" + std::to_string(i));
+    }
+    std::vector<chamois::jsi::PropertyDescriptor> bigDescs;
+    bigDescs.reserve(72);
+    for (int i = 0; i < 70; ++i) {
+      bigDescs.push_back(chamois::jsi::PropertyDescriptor::data(keyStorage[i], Value(i * 2)));
+    }
+    bigDescs.push_back(chamois::jsi::PropertyDescriptor::data("overwrittenLazy", Value(888)));
+    bigDescs.push_back(chamois::jsi::PropertyDescriptor::lazy("tailLazy"));
+
+    EXPECT_TRUE(chamois::jsi::defineProperties(
+        rt,
+        clsProto,
+        bigDescs.data(),
+        bigDescs.size(),
+        [](Runtime&, const Object&, const PropNameID&) -> Value {
+          return Value(999);
+        }));
+
+    Object inst = clsOpt->callAsConstructor(rt).getObject(rt);
+    double sum = 0.0;
+    for (int i = 0; i < 70; ++i) {
+      sum += inst.getProperty(rt, keyStorage[i].c_str()).getNumber();
+    }
+    EXPECT_EQ(sum, 4830.0);
+    EXPECT_EQ(inst.getProperty(rt, "overwrittenLazy").getNumber(), 888.0);
+    EXPECT_EQ(oldLazyCalled, 0);
+    EXPECT_EQ(inst.getProperty(rt, "tailLazy").getNumber(), 999.0);
+  }
+
+  // 3. Frozen target returns false and releases every C++ box immediately;
+  //    invalid prototype / missing lazy resolver throw and release cleanly.
+  {
+    int errorBoxesDestroyed = 0;
+    auto makeBox = [&errorBoxesDestroyed]() {
+      auto s = std::make_shared<LifecycleCounter>();
+      s->destroyed = &errorBoxesDestroyed;
+      return s;
+    };
+
+    Object frozen = eval("Object.freeze({ fixed: 1 })").getObject(rt);
+    {
+      auto f1 = makeBox();
+      auto f2 = makeBox();
+      auto f3 = makeBox();
+      chamois::jsi::PropertyDescriptor specs[3] = {
+          chamois::jsi::PropertyDescriptor::method(
+              "m", 0, [f1](Runtime&, const Value&, const Value*, size_t) -> Value { return Value(1); }),
+          chamois::jsi::PropertyDescriptor::accessor(
+              "a", [f2](Runtime&, const Value&, const Value*, size_t) -> Value { return Value(2); }),
+          chamois::jsi::PropertyDescriptor::lazy("l"),
+      };
+      EXPECT_FALSE(chamois::jsi::defineProperties(
+          rt,
+          frozen,
+          specs,
+          3,
+          [f3](Runtime&, const Object&, const PropNameID&) -> Value { return Value(3); }));
+      f1.reset();
+      f2.reset();
+      f3.reset();
+    }
+    EXPECT_EQ(errorBoxesDestroyed, 3);
+
+    // Invalid primitive prototype throws JSError and frees boxes immediately
+    {
+      auto f4 = makeBox();
+      chamois::jsi::PropertyDescriptor spec = chamois::jsi::PropertyDescriptor::method(
+          "m", 0, [f4](Runtime&, const Value&, const Value*, size_t) -> Value { return Value(1); });
+      EXPECT_THROW(
+          chamois::jsi::createObjectWithProperties(rt, Value(123), &spec, 1),
+          JSError);
+      f4.reset();
+    }
+    EXPECT_EQ(errorBoxesDestroyed, 4);
+
+    // Lazy descriptor without resolver throws JSINativeException without leaking
+    {
+      auto f5 = makeBox();
+      chamois::jsi::PropertyDescriptor specs[2] = {
+          chamois::jsi::PropertyDescriptor::method(
+              "m", 0, [f5](Runtime&, const Value&, const Value*, size_t) -> Value { return Value(1); }),
+          chamois::jsi::PropertyDescriptor::lazy("l"),
+      };
+      EXPECT_THROW(
+          chamois::jsi::createObjectWithProperties(rt, Value::undefined(), specs, 2),
+          JSINativeException);
+      f5.reset();
+    }
+    EXPECT_EQ(errorBoxesDestroyed, 5);
+  }
+}
+
 namespace facebook::jsi {
 
 std::vector<RuntimeFactory> runtimeGenerators() {

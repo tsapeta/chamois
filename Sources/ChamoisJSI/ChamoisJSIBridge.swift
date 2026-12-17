@@ -754,6 +754,40 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
         return st
     }
 
+    ops.defineProperties = { swiftVm, objRaw, specsPtr, count, hostFnCall, hostFnRelease, lazyCtx, lazyResolve, lazyRelease, outOk in
+        let specsBuf = UnsafeBufferPointer(start: specsPtr, count: Int(count))
+        let callCb: JsiHostFunctionCallFn? = hostFnCall.map { unsafeBitCast($0, to: JsiHostFunctionCallFn.self) }
+        let releaseCb: JsiHostFunctionReleaseFn? = hostFnRelease.map { unsafeBitCast($0, to: JsiHostFunctionReleaseFn.self) }
+        let (st, ok) = unwrapVM(swiftVm).jsiDefineProperties(
+            JSValue(raw: objRaw),
+            specs: specsBuf,
+            hostFnCall: callCb,
+            hostFnRelease: releaseCb,
+            lazyCtx: lazyCtx,
+            lazyResolve: lazyResolve,
+            lazyRelease: lazyRelease
+        )
+        outOk?.pointee = ok ? 1 : 0
+        return st
+    }
+
+    ops.createObjectWithProperties = { swiftVm, protoRaw, specsPtr, count, hostFnCall, hostFnRelease, lazyCtx, lazyResolve, lazyRelease, outObjRaw in
+        let specsBuf = UnsafeBufferPointer(start: specsPtr, count: Int(count))
+        let callCb: JsiHostFunctionCallFn? = hostFnCall.map { unsafeBitCast($0, to: JsiHostFunctionCallFn.self) }
+        let releaseCb: JsiHostFunctionReleaseFn? = hostFnRelease.map { unsafeBitCast($0, to: JsiHostFunctionReleaseFn.self) }
+        let (st, res) = unwrapVM(swiftVm).jsiCreateObjectWithProperties(
+            prototype: JSValue(raw: protoRaw),
+            specs: specsBuf,
+            hostFnCall: callCb,
+            hostFnRelease: releaseCb,
+            lazyCtx: lazyCtx,
+            lazyResolve: lazyResolve,
+            lazyRelease: lazyRelease
+        )
+        outObjRaw?.pointee = res.raw
+        return st
+    }
+
     ops.allocWeakObject = { swiftVm, objRaw in
         let handle = unwrapVM(swiftVm).allocWeakObject(JSValue(raw: objRaw))
         return UInt64(handle.slot) | (UInt64(handle.generation) << 32)

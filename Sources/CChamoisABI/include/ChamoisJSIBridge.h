@@ -54,6 +54,32 @@ typedef enum ChJsiLazyPropAttr {
     CH_LAZY_ATTR_DEFAULT      = CH_LAZY_ATTR_WRITABLE | CH_LAZY_ATTR_ENUMERABLE | CH_LAZY_ATTR_CONFIGURABLE
 } ChJsiLazyPropAttr;
 
+typedef enum ChJsiPropAttr {
+    CH_PROP_ATTR_WRITABLE         = 1 << 0,
+    CH_PROP_ATTR_ENUMERABLE       = 1 << 1,
+    CH_PROP_ATTR_CONFIGURABLE     = 1 << 2,
+    CH_PROP_ATTR_DEFAULT          = CH_PROP_ATTR_WRITABLE | CH_PROP_ATTR_ENUMERABLE | CH_PROP_ATTR_CONFIGURABLE,
+    CH_PROP_ATTR_ACCESSOR_DEFAULT = CH_PROP_ATTR_ENUMERABLE | CH_PROP_ATTR_CONFIGURABLE
+} ChJsiPropAttr;
+
+typedef enum ChJsiPropKind {
+    CH_JSI_PROP_VALUE    = 0,
+    CH_JSI_PROP_HOST_FN  = 1,
+    CH_JSI_PROP_ACCESSOR = 2,
+    CH_JSI_PROP_LAZY     = 3
+} ChJsiPropKind;
+
+typedef struct ChJsiPropSpec {
+    uint32_t atomId;
+    uint8_t kind;        /* ChJsiPropKind */
+    uint8_t attrs;       /* ChJsiPropAttr */
+    uint16_t reserved;
+    uint32_t paramCount; /* for CH_JSI_PROP_HOST_FN */
+    uint64_t valueRaw;   /* for CH_JSI_PROP_VALUE */
+    void* fnCtx;         /* for CH_JSI_PROP_HOST_FN or getter of CH_JSI_PROP_ACCESSOR */
+    void* setterCtx;     /* optional setter for CH_JSI_PROP_ACCESSOR */
+} ChJsiPropSpec;
+
 typedef enum ChJsiClassFlag {
     CH_CLASS_DEFAULT    = 0,
     CH_CLASS_ALLOW_CALL = 1 << 0 /* allow invoking without `new` (default: throw TypeError) */
@@ -196,6 +222,30 @@ typedef struct ChJsiBridgeOps {
         ChJsiLazyResolveCallback resolveFn,
         ChJsiReleaseFn releaseFn,
         uint8_t* outOk
+    );
+    int32_t (*defineProperties)(
+        void* swiftVm,
+        uint64_t objRaw,
+        const ChJsiPropSpec* specs,
+        size_t count,
+        ChJsiHostFunctionCallCallback hostFnCall,
+        ChJsiReleaseFn hostFnRelease,
+        void* lazyCtx,
+        ChJsiLazyResolveCallback lazyResolve,
+        ChJsiReleaseFn lazyRelease,
+        uint8_t* outOk
+    );
+    int32_t (*createObjectWithProperties)(
+        void* swiftVm,
+        uint64_t protoRaw,
+        const ChJsiPropSpec* specs,
+        size_t count,
+        ChJsiHostFunctionCallCallback hostFnCall,
+        ChJsiReleaseFn hostFnRelease,
+        void* lazyCtx,
+        ChJsiLazyResolveCallback lazyResolve,
+        ChJsiReleaseFn lazyRelease,
+        uint64_t* outObjRaw
     );
     uint64_t (*allocWeakObject)(void* swiftVm, uint64_t objRaw);
     uint64_t (*lockWeakObject)(void* swiftVm, uint64_t packedHandle);

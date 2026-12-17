@@ -805,6 +805,145 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return make<fjsi::Function>(pool_->allocValue(outCls));
   }
 
+  void prepareBatchSpecs(
+      PropertyDescriptor* descriptors,
+      size_t count,
+      LazyPropertyResolver& lazyResolver,
+      ChJsiPropSpec* outSpecs,
+      LazyResolverBox*& outLazyBox) {
+    bool hasLazy = false;
+    for (size_t i = 0; i < count; ++i) {
+      const auto& d = descriptors[i];
+      if (d.kind == PropertyDescriptor::Kind::Lazy) {
+        hasLazy = true;
+      } else if (d.kind == PropertyDescriptor::Kind::HostFunction && !d.hostFunction) {
+        throw fjsi::JSINativeException("HostFunction property descriptor requires a callable hostFunction");
+      }
+    }
+    if (hasLazy && !lazyResolver) {
+      throw fjsi::JSINativeException("Lazy property descriptors require a LazyPropertyResolver");
+    }
+
+    // Intern all atoms before allocating any C++ boxes so an early throw cannot leak.
+    for (size_t i = 0; i < count; ++i) {
+      const auto& d = descriptors[i];
+      const char* name = d.name ? d.name : "";
+      outSpecs[i].atomId = internAtomUtf8Fast(
+          reinterpret_cast<const uint8_t*>(name), d.nameLen);
+      outSpecs[i].kind = static_cast<uint8_t>(d.kind);
+      outSpecs[i].attrs = d.attrs;
+      outSpecs[i].reserved = 0;
+      outSpecs[i].paramCount = d.paramCount;
+      outSpecs[i].valueRaw = CH_ETAG_UNDEFINED;
+      outSpecs[i].fnCtx = nullptr;
+      outSpecs[i].setterCtx = nullptr;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+      auto& d = descriptors[i];
+      switch (d.kind) {
+        case PropertyDescriptor::Kind::Value:
+          outSpecs[i].valueRaw = rawFromValue(d.value);
+          break;
+        case PropertyDescriptor::Kind::HostFunction:
+          outSpecs[i].fnCtx = new HostFunctionBox{this, std::move(d.hostFunction)};
+          d.hostFunction = nullptr;
+          break;
+        case PropertyDescriptor::Kind::Accessor:
+          if (d.getter) {
+            outSpecs[i].fnCtx = new HostFunctionBox{this, std::move(d.getter)};
+            d.getter = nullptr;
+          }
+          if (d.setter) {
+            outSpecs[i].setterCtx = new HostFunctionBox{this, std::move(d.setter)};
+            d.setter = nullptr;
+          }
+          break;
+        case PropertyDescriptor::Kind::Lazy:
+          break;
+      }
+    }
+
+    if (hasLazy) {
+      outLazyBox = new LazyResolverBox{this, std::move(lazyResolver)};
+      lazyResolver = nullptr;
+    } else {
+      outLazyBox = nullptr;
+    }
+  }
+
+  bool defineProperties(
+      const fjsi::Object& object,
+      PropertyDescriptor* descriptors,
+      size_t count,
+      LazyPropertyResolver lazyResolver) override {
+    if (descriptors == nullptr || count == 0) {
+      return true;
+    }
+    constexpr size_t kInlineSpecs = 16;
+    ChJsiPropSpec stackSpecs[kInlineSpecs];
+    std::vector<ChJsiPropSpec> heapSpecs;
+    ChJsiPropSpec* specPtr = stackSpecs;
+    if (count > kInlineSpecs) {
+      heapSpecs.resize(count);
+      specPtr = heapSpecs.data();
+    }
+    LazyResolverBox* lazyBox = nullptr;
+    prepareBatchSpecs(descriptors, count, lazyResolver, specPtr, lazyBox);
+
+    uint8_t ok = 0;
+    int32_t st = ops_.defineProperties(
+        swiftVm_,
+        rawOf(object),
+        specPtr,
+        count,
+        &hostFunctionCallTrampoline,
+        &hostFunctionReleaseTrampoline,
+        lazyBox,
+        lazyBox ? &lazyResolveTrampoline : nullptr,
+        lazyBox ? &lazyReleaseTrampoline : nullptr,
+        &ok);
+    checkStatus(st);
+    return ok != 0;
+  }
+
+  fjsi::Object createObjectWithProperties(
+      const fjsi::Value& prototype,
+      PropertyDescriptor* descriptors,
+      size_t count,
+      LazyPropertyResolver lazyResolver) override {
+    constexpr size_t kInlineSpecs = 16;
+    ChJsiPropSpec stackSpecs[kInlineSpecs];
+    std::vector<ChJsiPropSpec> heapSpecs;
+    ChJsiPropSpec* specPtr = stackSpecs;
+    LazyResolverBox* lazyBox = nullptr;
+    if (descriptors != nullptr && count > 0) {
+      if (count > kInlineSpecs) {
+        heapSpecs.resize(count);
+        specPtr = heapSpecs.data();
+      }
+      prepareBatchSpecs(descriptors, count, lazyResolver, specPtr, lazyBox);
+    } else {
+      count = 0;
+      specPtr = nullptr;
+    }
+
+    uint64_t outObj = CH_ETAG_UNDEFINED;
+    int32_t st = ops_.createObjectWithProperties(
+        swiftVm_,
+        rawFromValue(prototype),
+        specPtr,
+        count,
+        &hostFunctionCallTrampoline,
+        &hostFunctionReleaseTrampoline,
+        lazyBox,
+        lazyBox ? &lazyResolveTrampoline : nullptr,
+        lazyBox ? &lazyReleaseTrampoline : nullptr,
+        &outObj);
+    checkStatus(st);
+    return make<fjsi::Object>(pool_->allocValue(outObj));
+  }
+
   fjsi::ICast* castInterface(const fjsi::UUID& interfaceUUID) override {
     if (interfaceUUID == IChamoisRuntime::uuid) {
       return static_cast<IChamoisRuntime*>(this);
@@ -3607,6 +3746,36 @@ std::optional<facebook::jsi::Function> createClass(
   }
   return chamois->createClass(
       name, std::move(constructor), options);
+}
+
+bool defineProperties(
+    facebook::jsi::Runtime& runtime,
+    const facebook::jsi::Object& object,
+    PropertyDescriptor* descriptors,
+    size_t count,
+    LazyPropertyResolver lazyResolver) {
+  auto* chamois = static_cast<IChamoisRuntime*>(
+      runtime.castInterface(IChamoisRuntime::uuid));
+  if (chamois == nullptr) {
+    return false;
+  }
+  return chamois->defineProperties(
+      object, descriptors, count, std::move(lazyResolver));
+}
+
+std::optional<facebook::jsi::Object> createObjectWithProperties(
+    facebook::jsi::Runtime& runtime,
+    const facebook::jsi::Value& prototype,
+    PropertyDescriptor* descriptors,
+    size_t count,
+    LazyPropertyResolver lazyResolver) {
+  auto* chamois = static_cast<IChamoisRuntime*>(
+      runtime.castInterface(IChamoisRuntime::uuid));
+  if (chamois == nullptr) {
+    return std::nullopt;
+  }
+  return chamois->createObjectWithProperties(
+      prototype, descriptors, count, std::move(lazyResolver));
 }
 
 // MARK: Debugger clients

@@ -39,6 +39,79 @@ struct ClassOptions {
   bool allowCallWithoutNew = false;
 };
 
+struct PropertyDescriptor {
+  enum class Kind : uint8_t {
+    Value = 0,        ///< Eager data property (`value`).
+    HostFunction = 1, ///< Native method (`hostFunction`, `paramCount`).
+    Accessor = 2,     ///< Native getter and/or setter (`getter`, `setter`).
+    Lazy = 3          ///< Deferred property resolved by the batch's `lazyResolver`.
+  };
+
+  const char* name = nullptr;
+  size_t nameLen = 0;
+  Kind kind = Kind::Value;
+  uint8_t attrs = CH_PROP_ATTR_DEFAULT;
+  unsigned int paramCount = 0;
+  facebook::jsi::Value value;
+  facebook::jsi::HostFunctionType hostFunction;
+  facebook::jsi::HostFunctionType getter;
+  facebook::jsi::HostFunctionType setter;
+
+  static PropertyDescriptor data(
+      std::string_view name,
+      facebook::jsi::Value val,
+      uint8_t attrs = CH_PROP_ATTR_DEFAULT) {
+    PropertyDescriptor d;
+    d.name = name.data();
+    d.nameLen = name.size();
+    d.kind = Kind::Value;
+    d.attrs = attrs;
+    d.value = std::move(val);
+    return d;
+  }
+
+  static PropertyDescriptor method(
+      std::string_view name,
+      unsigned int paramCount,
+      facebook::jsi::HostFunctionType fn,
+      uint8_t attrs = CH_PROP_ATTR_DEFAULT) {
+    PropertyDescriptor d;
+    d.name = name.data();
+    d.nameLen = name.size();
+    d.kind = Kind::HostFunction;
+    d.attrs = attrs;
+    d.paramCount = paramCount;
+    d.hostFunction = std::move(fn);
+    return d;
+  }
+
+  static PropertyDescriptor accessor(
+      std::string_view name,
+      facebook::jsi::HostFunctionType get,
+      facebook::jsi::HostFunctionType set = nullptr,
+      uint8_t attrs = CH_PROP_ATTR_ACCESSOR_DEFAULT) {
+    PropertyDescriptor d;
+    d.name = name.data();
+    d.nameLen = name.size();
+    d.kind = Kind::Accessor;
+    d.attrs = attrs;
+    d.getter = std::move(get);
+    d.setter = std::move(set);
+    return d;
+  }
+
+  static PropertyDescriptor lazy(
+      std::string_view name,
+      uint8_t attrs = CH_PROP_ATTR_DEFAULT) {
+    PropertyDescriptor d;
+    d.name = name.data();
+    d.nameLen = name.size();
+    d.kind = Kind::Lazy;
+    d.attrs = attrs;
+    return d;
+  }
+};
+
 class IChamoisRuntime : public facebook::jsi::ICast {
  public:
   static constexpr facebook::jsi::UUID uuid{
@@ -63,6 +136,20 @@ class IChamoisRuntime : public facebook::jsi::ICast {
       const facebook::jsi::PropNameID& name,
       facebook::jsi::HostFunctionType constructor,
       const ClassOptions& options) = 0;
+  /// Install data properties, methods, accessors, and lazy entries onto an existing extensible
+  /// plain JS object in a single batched pass.
+  virtual bool defineProperties(
+      const facebook::jsi::Object& object,
+      PropertyDescriptor* descriptors,
+      size_t count,
+      LazyPropertyResolver lazyResolver = nullptr) = 0;
+  /// Create a right-sized plain JS object with `prototype` and all `descriptors` installed in a
+  /// single batched pass (zero intermediate JSI handles or overflow reallocations).
+  virtual facebook::jsi::Object createObjectWithProperties(
+      const facebook::jsi::Value& prototype,
+      PropertyDescriptor* descriptors,
+      size_t count,
+      LazyPropertyResolver lazyResolver = nullptr) = 0;
 };
 
 /// Define lazy properties on any normal `jsi::Object` (including prototypes and subclass instances).
@@ -88,6 +175,26 @@ std::optional<facebook::jsi::Function> createClass(
     const facebook::jsi::PropNameID& name,
     facebook::jsi::HostFunctionType constructor,
     const ClassOptions& options = {});
+
+/// Install a batch of data properties, methods, accessors, and lazy entries onto an existing
+/// extensible plain `jsi::Object` in one call. Returns `false` when `runtime` is not a Chamois
+/// runtime or `object` is not an extensible plain JS object.
+bool defineProperties(
+    facebook::jsi::Runtime& runtime,
+    const facebook::jsi::Object& object,
+    PropertyDescriptor* descriptors,
+    size_t count,
+    LazyPropertyResolver lazyResolver = nullptr);
+
+/// Create a right-sized plain `jsi::Object` with `prototype` (`undefined` -> `Object.prototype`,
+/// `null` -> null prototype, or any object/function) and all `descriptors` installed in one call.
+/// Returns `std::nullopt` when `runtime` is not a Chamois runtime so callers can fall back cleanly.
+std::optional<facebook::jsi::Object> createObjectWithProperties(
+    facebook::jsi::Runtime& runtime,
+    const facebook::jsi::Value& prototype,
+    PropertyDescriptor* descriptors,
+    size_t count,
+    LazyPropertyResolver lazyResolver = nullptr);
 
 /// Create a Chamois runtime implementing React Native 0.86+ `facebook::jsi::Runtime`.
 std::unique_ptr<facebook::jsi::Runtime> makeChamoisJSIRuntime(
