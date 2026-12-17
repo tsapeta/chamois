@@ -47,6 +47,21 @@ typedef void (*ChJsiUtf8SinkFn)(void* ctx, const uint8_t* bytes, size_t len);
 typedef void (*ChJsiUtf16SinkFn)(void* ctx, const uint16_t* units, size_t len);
 typedef void (*ChJsiReleaseFn)(void* ctx);
 
+typedef enum ChJsiLazyPropAttr {
+    CH_LAZY_ATTR_WRITABLE     = 1 << 0,
+    CH_LAZY_ATTR_ENUMERABLE   = 1 << 1,
+    CH_LAZY_ATTR_CONFIGURABLE = 1 << 2,
+    CH_LAZY_ATTR_DEFAULT      = CH_LAZY_ATTR_WRITABLE | CH_LAZY_ATTR_ENUMERABLE | CH_LAZY_ATTR_CONFIGURABLE
+} ChJsiLazyPropAttr;
+
+typedef int32_t (*ChJsiLazyResolveCallback)(
+    ChVmState* vm,
+    void* ctx,
+    uint64_t objRaw,
+    uint32_t atomId,
+    uint64_t* outVal
+);
+
 typedef int32_t (*ChJsiHostObjectGetCallback)(
     ChVmState* vm,
     void* ctx,
@@ -166,6 +181,17 @@ typedef struct ChJsiBridgeOps {
     int32_t (*getPropertyNames)(void* swiftVm, uint64_t objRaw, uint64_t* outArrRaw);
     int32_t (*lookupShapeSlot)(void* swiftVm, uint32_t shapeId, uint32_t atomId, uint8_t* outWritable);
     void (*readShapeEnumerableKeys)(void* swiftVm, uint32_t shapeId, void* ctx, ChJsiU32SinkFn sink);
+    int32_t (*defineLazyProperties)(
+        void* swiftVm,
+        uint64_t objRaw,
+        const uint32_t* atoms,
+        const uint8_t* attrs,
+        size_t count,
+        void* ctx,
+        ChJsiLazyResolveCallback resolveFn,
+        ChJsiReleaseFn releaseFn,
+        uint8_t* outOk
+    );
     uint64_t (*allocWeakObject)(void* swiftVm, uint64_t objRaw);
     uint64_t (*lockWeakObject)(void* swiftVm, uint64_t packedHandle);
     void (*releaseWeakObject)(void* swiftVm, uint64_t packedHandle);

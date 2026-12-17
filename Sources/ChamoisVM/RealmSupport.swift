@@ -140,6 +140,7 @@ struct JSRealmState {
     var defaultStringIterProtoShape: UInt32 = 0
     var errorCtors: [String: JSValue] = [:]
     var errorProtos: [String: HeapPtr32] = [:]
+    var typedArraysLazyGroup: LazyPropertyGroup? = nil
 
     mutating func visitRoots(_ visitValue: (inout JSValue) -> Void, _ visitPtr: (inout HeapPtr32) -> Void) {
         visitPtr(&globalObject)
@@ -375,6 +376,7 @@ extension JSVM {
         r.defaultStringIterProtoShape = defaultStringIterProtoShape
         r.errorCtors = errorCtors
         r.errorProtos = errorProtos
+        r.typedArraysLazyGroup = activeRealmTypedArraysGroup
         return r
     }
 
@@ -464,6 +466,7 @@ extension JSVM {
         defaultStringIterProtoShape = r.defaultStringIterProtoShape
         errorCtors = r.errorCtors
         errorProtos = r.errorProtos
+        activeRealmTypedArraysGroup = r.typedArraysLazyGroup
         statePtr.pointee.globalObj = globalObject.raw
         statePtr.pointee.objectProto = objectProto.raw
         statePtr.pointee.arrayProto = arrayProto.raw
@@ -628,6 +631,7 @@ extension JSVM {
                 self.intlDisplayNamesProto = .null
                 self.mapIterProto = .null
                 self.setIterProto = .null
+                self.activeRealmTypedArraysGroup = nil
 
                 self.statePtr.pointee.globalObj = self.globalObject.raw
                 self.statePtr.pointee.objectProto = self.objectProto.raw
@@ -676,58 +680,64 @@ extension JSVM {
         }
     }
 
-    /// Record `RealmProtoKind` for every standard constructor on the currently active realm's `globalObject`.
+    static let standardCtorProtoKinds: [String: RealmProtoKind] = [
+        "Object": .object,
+        "Function": .function,
+        "Array": .array,
+        "String": .string,
+        "Number": .number,
+        "Boolean": .boolean,
+        "Symbol": .symbol,
+        "BigInt": .bigint,
+        "RegExp": .regexp,
+        "Date": .date,
+        "Promise": .promise,
+        "Map": .map,
+        "Set": .set,
+        "WeakMap": .weakMap,
+        "WeakSet": .weakSet,
+        "WeakRef": .weakRef,
+        "FinalizationRegistry": .finalizationRegistry,
+        "DisposableStack": .disposableStack,
+        "AsyncDisposableStack": .asyncDisposableStack,
+        "ShadowRealm": .shadowRealm,
+        "ArrayBuffer": .arrayBuffer,
+        "SharedArrayBuffer": .sharedArrayBuffer,
+        "DataView": .dataView,
+        "Uint8Array": .uint8Array,
+        "Int8Array": .int8Array,
+        "Uint8ClampedArray": .uint8ClampedArray,
+        "Int16Array": .int16Array,
+        "Uint16Array": .uint16Array,
+        "Int32Array": .int32Array,
+        "Uint32Array": .uint32Array,
+        "Float32Array": .float32Array,
+        "Float64Array": .float64Array,
+        "BigInt64Array": .bigInt64Array,
+        "BigUint64Array": .bigUint64Array,
+        "Error": .error,
+        "TypeError": .typeError,
+        "RangeError": .rangeError,
+        "SyntaxError": .syntaxError,
+        "ReferenceError": .referenceError,
+        "URIError": .uriError,
+        "EvalError": .evalError,
+        "AggregateError": .aggregateError,
+        "SuppressedError": .suppressedError,
+        "Iterator": .iterator,
+    ]
+
+    /// Record `RealmProtoKind` for every eager standard constructor on the currently active realm's `globalObject`.
+    /// Lazy constructors are tagged automatically inside `defineBuiltin` when their group materializes.
     func registerActiveRealmCtorProtoKinds() {
         let g = JSValue.object(globalObject)
-        let mapping: [(String, RealmProtoKind)] = [
-            ("Object", .object),
-            ("Function", .function),
-            ("Array", .array),
-            ("String", .string),
-            ("Number", .number),
-            ("Boolean", .boolean),
-            ("Symbol", .symbol),
-            ("BigInt", .bigint),
-            ("RegExp", .regexp),
-            ("Date", .date),
-            ("Promise", .promise),
-            ("Map", .map),
-            ("Set", .set),
-            ("WeakMap", .weakMap),
-            ("WeakSet", .weakSet),
-            ("WeakRef", .weakRef),
-            ("FinalizationRegistry", .finalizationRegistry),
-            ("DisposableStack", .disposableStack),
-            ("AsyncDisposableStack", .asyncDisposableStack),
-            ("ShadowRealm", .shadowRealm),
-            ("ArrayBuffer", .arrayBuffer),
-            ("SharedArrayBuffer", .sharedArrayBuffer),
-            ("DataView", .dataView),
-            ("Uint8Array", .uint8Array),
-            ("Int8Array", .int8Array),
-            ("Uint8ClampedArray", .uint8ClampedArray),
-            ("Int16Array", .int16Array),
-            ("Uint16Array", .uint16Array),
-            ("Int32Array", .int32Array),
-            ("Uint32Array", .uint32Array),
-            ("Float32Array", .float32Array),
-            ("Float64Array", .float64Array),
-            ("BigInt64Array", .bigInt64Array),
-            ("BigUint64Array", .bigUint64Array),
-            ("Error", .error),
-            ("TypeError", .typeError),
-            ("RangeError", .rangeError),
-            ("SyntaxError", .syntaxError),
-            ("ReferenceError", .referenceError),
-            ("URIError", .uriError),
-            ("EvalError", .evalError),
-            ("AggregateError", .aggregateError),
-            ("SuppressedError", .suppressedError),
-            ("Iterator", .iterator),
-        ]
-        for (name, kind) in mapping {
-            let v = getProperty(g, atomId: internAtom(name))
-            registerCtorProtoKind(v, kind: kind)
+        let gShape = heap.rawPtr(globalObject).load(as: ChCellHeader.self).extra
+        for (name, kind) in Self.standardCtorProtoKinds {
+            let atom = internAtom(name)
+            if shapes.lookupSlot(shapeId: gShape, atomId: atom) != nil {
+                let v = getProperty(g, atomId: atom)
+                registerCtorProtoKind(v, kind: kind)
+            }
         }
     }
 
@@ -778,6 +788,72 @@ extension JSVM {
         return realms[idx].prototype(for: kind)
     }
 
+    /// Returns the intrinsic prototype for `kind` in `realmId`, materializing its lazy built-in
+    /// group first if that realm has not touched it yet (e.g. cross-realm `Reflect.construct`).
+    func ensureRealmPrototype(realmId: UInt32, kind: RealmProtoKind) throws -> HeapPtr32 {
+        func hasRealProto() -> HeapPtr32? {
+            if kind == .suppressedError {
+                let ptr = (realmId == activeRealmId || realms.isEmpty)
+                    ? errorProtos["SuppressedError"]
+                    : (Int(realmId) < realms.count ? realms[Int(realmId)].errorProtos["SuppressedError"] : nil)
+                if let ptr, !ptr.isNull { return ptr }
+                return nil
+            }
+            let p = realmPrototype(realmId: realmId, kind: kind)
+            return p.isNull ? nil : p
+        }
+        if let existing = hasRealProto() { return existing }
+
+        let targetGlobalPtr: HeapPtr32
+        if realmId == activeRealmId || realms.isEmpty {
+            targetGlobalPtr = globalObject
+        } else {
+            let idx = Int(realmId)
+            guard idx >= 0 && idx < realms.count else { return realmPrototype(realmId: realmId, kind: kind) }
+            targetGlobalPtr = realms[idx].globalObject
+        }
+        guard !targetGlobalPtr.isNull else { return realmPrototype(realmId: realmId, kind: kind) }
+
+        let targetGlobalIdx = pushTempRoot(.object(targetGlobalPtr))
+        defer { popTempRoots(to: targetGlobalIdx) }
+
+        let lazyGlobalKey: String? = switch kind {
+        case .bigint: "BigInt"
+        case .weakRef: "WeakRef"
+        case .finalizationRegistry: "FinalizationRegistry"
+        case .disposableStack: "DisposableStack"
+        case .asyncDisposableStack: "AsyncDisposableStack"
+        case .suppressedError: "SuppressedError"
+        case .shadowRealm: "ShadowRealm"
+        case .iterator: "Iterator"
+        case .arrayBuffer, .sharedArrayBuffer, .dataView,
+             .uint8Array, .int8Array, .uint8ClampedArray,
+             .int16Array, .uint16Array, .int32Array, .uint32Array,
+             .float32Array, .float64Array, .bigInt64Array, .bigUint64Array:
+            "ArrayBuffer"
+        default: nil
+        }
+
+        if let key = lazyGlobalKey {
+            _ = try resolveLazyPropertyIfPresent(tempRoot(at: targetGlobalIdx), atomId: internAtom(key))
+        }
+        if let resolved = hasRealProto() { return resolved }
+
+        // Fallback if the triggering global property was deleted before cross-realm construct:
+        // materialize any remaining lazy built-in groups in `realmId`.
+        let prevRealm = activeRealmId
+        if realmId != prevRealm && !realms.isEmpty && Int(realmId) < realms.count {
+            switchActiveRealm(to: realmId)
+        }
+        defer {
+            if realmId != prevRealm && !realms.isEmpty && Int(prevRealm) < realms.count {
+                switchActiveRealm(to: prevRealm)
+            }
+        }
+        try materializeAllLazyBuiltinsInActiveRealm()
+        return realmPrototype(realmId: realmId, kind: kind)
+    }
+
     func isAnyRealmObjectProto(_ ptr: HeapPtr32) -> Bool {
         if ptr == objectProto { return true }
         for r in realms {
@@ -813,13 +889,20 @@ extension JSVM {
         let mark = pushTempRoot(curNT)
         defer { popTempRoots(to: mark) }
         let ntProto = try getPropertyThrowing(tempRoot(at: mark), atomId: internAtom("prototype"))
-        let defaultProto = realmPrototype(realmId: activeRealmId, kind: defaultProtoKind)
         if (ntProto.isObject || ntProto.isClosure), let np = ntProto.asPtr, !np.isNull {
-            return np == defaultProto ? nil : np
+            let npIdx = pushTempRoot(ntProto)
+            let defaultProto = try ensureRealmPrototype(realmId: activeRealmId, kind: defaultProtoKind)
+            let curNp = tempRoot(at: npIdx).asPtr!
+            popTempRoots(to: npIdx)
+            return curNp == defaultProto ? nil : curNp
         }
         let ntRealm = try getFunctionRealm(tempRoot(at: mark))
-        let fallback = realmPrototype(realmId: ntRealm, kind: defaultProtoKind)
-        return fallback == defaultProto ? nil : fallback
+        let fallback = try ensureRealmPrototype(realmId: ntRealm, kind: defaultProtoKind)
+        let fbIdx = pushTempRoot(.object(fallback))
+        let defaultProto = try ensureRealmPrototype(realmId: activeRealmId, kind: defaultProtoKind)
+        let curFb = tempRoot(at: fbIdx).asPtr!
+        popTempRoots(to: fbIdx)
+        return curFb == defaultProto ? nil : curFb
     }
 
     /// Materialize a Swift `VMError.jsException` into the currently active realm's Error object

@@ -380,7 +380,28 @@ extension JSVM {
     // MARK: - Install All TypedArrays, DataView, Collections, & Proxy
 
     func installCollectionsAndTypedArrays() throws {
-        try installAllTypedArraysAndDataView()
+        self.activeRealmTypedArraysGroup = try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [
+                ("ArrayBuffer", .builtinMethod),
+                ("SharedArrayBuffer", .builtinMethod),
+                ("DataView", .builtinMethod),
+                ("Uint8Array", .builtinMethod),
+                ("Int8Array", .builtinMethod),
+                ("Uint8ClampedArray", .builtinMethod),
+                ("Int16Array", .builtinMethod),
+                ("Uint16Array", .builtinMethod),
+                ("Int32Array", .builtinMethod),
+                ("Uint32Array", .builtinMethod),
+                ("Float32Array", .builtinMethod),
+                ("Float64Array", .builtinMethod),
+                ("BigInt64Array", .builtinMethod),
+                ("BigUint64Array", .builtinMethod),
+            ],
+            keyPrefix: "chamois.lazy.typedarrays"
+        ) { vm, _ in
+            try vm.installAllTypedArraysAndDataView()
+        }
         try installMapAndSetBuiltins()
         try installWeakCollectionsBuiltins()
         try installProxyBuiltin()

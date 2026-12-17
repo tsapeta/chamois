@@ -741,6 +741,150 @@ TEST_P(JSITest, ChamoisFastPathParityAndGC) {
   }
 }
 
+TEST_P(JSITest, ChamoisDefineLazyProperties) {
+  struct ResolverState {
+    int countA = 0;
+    int countB = 0;
+    int countHidden = 0;
+    int countMethod = 0;
+    int countUntouched = 0;
+    int* destroyedCount = nullptr;
+    ~ResolverState() {
+      if (destroyedCount) {
+        (*destroyedCount)++;
+      }
+    }
+  };
+
+  struct TestNativeState : public NativeState {
+    int tag;
+    explicit TestNativeState(int t) : tag(t) {}
+  };
+
+  int destroyedCount = 0;
+
+  // 1. Plain object with NativeState + prototype inheritance + lazy properties.
+  {
+    auto state = std::make_shared<ResolverState>();
+    state->destroyedCount = &destroyedCount;
+
+    Function baseCtor = eval("function NativeMod() {} NativeMod;").getObject(rt).getFunction(rt);
+    Object baseProto = baseCtor.getPropertyAsObject(rt, "prototype");
+
+    chamois::jsi::LazyPropertySpec protoSpecs[] = {
+        {"lazyMethod", 10, CH_LAZY_ATTR_WRITABLE | CH_LAZY_ATTR_CONFIGURABLE},
+        {"roProp", 6, CH_LAZY_ATTR_ENUMERABLE | CH_LAZY_ATTR_CONFIGURABLE},
+        {"untouched", 9, CH_LAZY_ATTR_DEFAULT},
+    };
+    EXPECT_TRUE(chamois::jsi::defineLazyProperties(
+        rt,
+        baseProto,
+        protoSpecs,
+        3,
+        [state](Runtime& r, const Object&, const PropNameID& prop) -> Value {
+          std::string name = prop.utf8(r);
+          if (name == "lazyMethod") {
+            state->countMethod++;
+            return Function::createFromHostFunction(
+                r,
+                PropNameID::forAscii(r, "lazyMethod"),
+                1,
+                [](Runtime&, const Value&, const Value* args, size_t count) -> Value {
+                  double x = count > 0 ? args[0].getNumber() : 0.0;
+                  return Value(x + 10.0);
+                });
+          }
+          if (name == "roProp") {
+            state->countB++;
+            return String::createFromAscii(r, "inherited-ro");
+          }
+          state->countUntouched++;
+          return Value(999);
+        }));
+
+    Object mod = baseCtor.callAsConstructor(rt).getObject(rt);
+    mod.setNativeState(rt, std::make_shared<TestNativeState>(77));
+
+    chamois::jsi::LazyPropertySpec ownSpecs[] = {
+        {"answer", 6, CH_LAZY_ATTR_DEFAULT},
+        {"hidden", 6, CH_LAZY_ATTR_WRITABLE | CH_LAZY_ATTR_CONFIGURABLE},
+    };
+    EXPECT_TRUE(chamois::jsi::defineLazyProperties(
+        rt,
+        mod,
+        ownSpecs,
+        2,
+        [state](Runtime& r, const Object&, const PropNameID& prop) -> Value {
+          std::string name = prop.utf8(r);
+          if (name == "answer") {
+            state->countA++;
+            return Value(42);
+          }
+          state->countHidden++;
+          return String::createFromAscii(r, "secret");
+        }));
+
+    // Prototype inheritance + instanceof + NativeState all work normally.
+    EXPECT_TRUE(mod.instanceOf(rt, baseCtor));
+    EXPECT_TRUE(mod.hasNativeState(rt));
+    EXPECT_EQ(std::static_pointer_cast<TestNativeState>(mod.getNativeState(rt))->tag, 77);
+
+    // getPropertyNames (for..in semantics) sees own + inherited enumerable pending keys
+    // WITHOUT materializing any of them.
+    Array names = mod.getPropertyNames(rt);
+    EXPECT_EQ(names.size(rt), 3u);
+    EXPECT_EQ(names.getValueAtIndex(rt, 0).getString(rt).utf8(rt), "answer");
+    EXPECT_EQ(names.getValueAtIndex(rt, 1).getString(rt).utf8(rt), "roProp");
+    EXPECT_EQ(names.getValueAtIndex(rt, 2).getString(rt).utf8(rt), "untouched");
+    EXPECT_EQ(state->countA, 0);
+    EXPECT_EQ(state->countHidden, 0);
+    EXPECT_EQ(state->countMethod, 0);
+    EXPECT_EQ(state->countB, 0);
+    EXPECT_EQ(state->countUntouched, 0);
+
+    // Repeated JSI + JS reads resolve each property at most once.
+    rt.global().setProperty(rt, "__lazyMod", mod);
+    EXPECT_EQ(
+        eval("let s = 0; for (let i = 0; i < 2000; i++) s += __lazyMod.answer + __lazyMod.lazyMethod(i); s").getNumber(),
+        static_cast<double>(2000 * 42 + 2000 * 10 + (1999 * 2000) / 2));
+    EXPECT_EQ(mod.getProperty(rt, "answer").getNumber(), 42.0);
+    EXPECT_EQ(mod.getProperty(rt, "roProp").getString(rt).utf8(rt), "inherited-ro");
+    EXPECT_EQ(mod.getProperty(rt, "hidden").getString(rt).utf8(rt), "secret");
+    EXPECT_EQ(state->countA, 1);
+    EXPECT_EQ(state->countB, 1);
+    EXPECT_EQ(state->countHidden, 1);
+    EXPECT_EQ(state->countMethod, 1);
+    EXPECT_EQ(state->countUntouched, 0);
+
+    // Writing a new property after lazy registration still works (no stale add-transition cache).
+    mod.setProperty(rt, "extra", 123);
+    EXPECT_EQ(mod.getProperty(rt, "extra").getNumber(), 123.0);
+
+    rt.global().setProperty(rt, "__lazyMod", Value::undefined());
+  }
+
+  // 2. Dead object releases its C++ resolver closure on GC.
+  {
+    auto tmpState = std::make_shared<ResolverState>();
+    tmpState->destroyedCount = &destroyedCount;
+    {
+      Object dead(rt);
+      chamois::jsi::LazyPropertySpec spec{"k", 1, CH_LAZY_ATTR_DEFAULT};
+      EXPECT_TRUE(chamois::jsi::defineLazyProperties(
+          rt,
+          dead,
+          &spec,
+          1,
+          [tmpState](Runtime&, const Object&, const PropNameID&) -> Value {
+            return Value(1);
+          }));
+    }
+    tmpState.reset();
+    rt.instrumentation().collectGarbage("lazy-release");
+    EXPECT_GE(destroyedCount, 1);
+  }
+}
+
 namespace facebook::jsi {
 
 std::vector<RuntimeFactory> runtimeGenerators() {

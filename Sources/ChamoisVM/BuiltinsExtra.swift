@@ -723,7 +723,13 @@ extension JSVM {
 
     func installExtraBuiltins() throws {
         try installExtraObjectBuiltins()
-        try installReflectBuiltin()
+        try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [("Reflect", .builtinMethod)],
+            keyPrefix: "chamois.lazy.reflect"
+        ) { vm, _ in
+            try vm.installReflectBuiltin()
+        }
         try installExtraArrayBuiltins()
         try installExtraStringBuiltins()
         try installExtraNumberBuiltins()

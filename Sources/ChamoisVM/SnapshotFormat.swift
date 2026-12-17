@@ -233,6 +233,29 @@ private final class BuiltinNativeTable: @unchecked Sendable {
         return WebBindingsTable(map)
     }()
 
+    private final class LazyBuiltinBindingsTable: @unchecked Sendable {
+        let entries: [String: (fn: NativeFunction, ctor: NativeFunction?, protoKind: RealmProtoKind?)]
+        init(_ entries: [String: (fn: NativeFunction, ctor: NativeFunction?, protoKind: RealmProtoKind?)]) {
+            self.entries = entries
+        }
+    }
+
+    private static let lazyBuiltinTable: LazyBuiltinBindingsTable = {
+        let vm = JSVM(nurseryBytes: 64 * 1024, oldSemiSpaceBytes: 2 * 1024 * 1024)
+        try? vm.materializeAllLazyBuiltins()
+        var map: [String: (fn: NativeFunction, ctor: NativeFunction?, protoKind: RealmProtoKind?)] = [:]
+        for (id, key) in vm.nativeFnSnapshotKeys where key.hasPrefix("chamois.lazy.") {
+            let idx = Int(id)
+            guard idx < vm.nativeFunctions.count else { continue }
+            map[key] = (vm.nativeFunctions[idx], vm.nativeConstructors[id], vm.nativeCtorProtoKind[id])
+        }
+        return LazyBuiltinBindingsTable(map)
+    }()
+
+    static var lazyBuiltinBindings: [String: (fn: NativeFunction, ctor: NativeFunction?, protoKind: RealmProtoKind?)] {
+        lazyBuiltinTable.entries
+    }
+
     static var webAndTimerBindings: [String: (fn: NativeFunction, ctor: NativeFunction?)] {
         webAndTimerTable.entries
     }
@@ -1069,6 +1092,13 @@ public extension JSVM {
                 if prevMax > prevMod.maxMaterializedStr { prevMod.maxMaterializedStr = prevMax }
             }
         }
+
+        // 0. Reject live host lazy-property tables and materialize any remaining lazy built-ins so
+        // every built-in function carries a deterministic `chamois.lazy.*` snapshot key.
+        if hasUnserializableLazyHostTables() {
+            throw SnapshotError.unserializableHostCell(kind: UInt8(CH_CELL_OBJECT), offset: 0)
+        }
+        try materializeAllLazyBuiltins()
 
         // 1. First major GC empties the nursery and compacts live cells into old-gen.
         try collectMajorGC()
@@ -2810,6 +2840,8 @@ private extension JSVM {
         let stubCount = Int(try r.readU32())
         var webBindingsLoaded = false
         var webBindings: [String: (fn: NativeFunction, ctor: NativeFunction?)] = [:]
+        var lazyBindingsLoaded = false
+        var lazyBindings: [String: (fn: NativeFunction, ctor: NativeFunction?, protoKind: RealmProtoKind?)] = [:]
 
         for _ in 0..<stubCount {
             let id = try r.readU32()
@@ -2825,6 +2857,7 @@ private extension JSVM {
 
             var resolvedFn: NativeFunction? = hostBinder?.resolveNativeFunction(forKey: key)
             var resolvedCtor: NativeFunction? = hostBinder?.resolveNativeConstructor(forKey: key)
+            var resolvedProtoKind: RealmProtoKind? = nil
 
             if resolvedFn == nil && (key.hasPrefix("chamois.timer.") || key.hasPrefix("chamois.web.") || key.hasPrefix("chamois.bound.")) {
                 if !webBindingsLoaded {
@@ -2836,6 +2869,17 @@ private extension JSVM {
                     resolvedCtor = resolvedCtor ?? entry.ctor
                 }
             }
+            if resolvedFn == nil && key.hasPrefix("chamois.lazy.") {
+                if !lazyBindingsLoaded {
+                    lazyBindings = BuiltinNativeTable.lazyBuiltinBindings
+                    lazyBindingsLoaded = true
+                }
+                if let entry = lazyBindings[key] {
+                    resolvedFn = entry.fn
+                    resolvedCtor = resolvedCtor ?? entry.ctor
+                    resolvedProtoKind = entry.protoKind
+                }
+            }
 
             if let fn = resolvedFn {
                 nativeFunctions[idx] = fn
@@ -2843,6 +2887,9 @@ private extension JSVM {
                 nativeFnSnapshotKeys[id] = key
                 if isCtor {
                     nativeConstructors[id] = resolvedCtor ?? fn
+                }
+                if let resolvedProtoKind {
+                    nativeCtorProtoKind[id] = resolvedProtoKind
                 }
             } else if isLive {
                 throw SnapshotError.missingHostBinding(key: key)
@@ -3037,6 +3084,13 @@ private extension JSVM {
         regExpProtoAccessorsMutated = try r.readBool()
 
         symPrimAtom = try r.readU32()
+        lazyPropsAtom = internAtom(JSVM.lazyPropsAtomName)
+        shapes.lazyPropsAtom = lazyPropsAtom
+        for oldTable in lazyPropertyTables { oldTable?.releaseAll() }
+        lazyPropertyTables = [nil]
+        freeLazyPropertyIds.removeAll(keepingCapacity: true)
+        activeLazyTableCount = 0
+        activeRealmTypedArraysGroup = nil
         externalMemoryPressureBytes = Int(try r.readI64())
 
         let oirCount = Int(try r.readU32())

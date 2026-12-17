@@ -72,31 +72,12 @@ extension JSVM {
 
     func installIteratorHelpersBuiltins() throws {
         let nextAtom = internAtom("next")
-        let returnAtom = internAtom("return")
         let valueAtom = internAtom("value")
         let doneAtom = internAtom("done")
-        let symIterAtom = internAtom(JSVM.symIterator)
-        let symDisposeAtom = internAtom("\(JSVM.symPrefix)dispose")
 
         let arrIterTargetAtom = internAtom(JSVM.arrIterTargetAtomName)
         let arrIterIndexAtom = internAtom(JSVM.arrIterIndexAtomName)
         let arrIterKindAtom = internAtom(JSVM.arrIterKindAtomName)
-
-        let wrapIterAtom = internAtom(JSVM.wrapIterAtomName)
-        let wrapNextAtom = internAtom(JSVM.wrapNextAtomName)
-
-        let ihKindAtom = internAtom(JSVM.ihKindAtomName)
-        let ihStateAtom = internAtom(JSVM.ihStateAtomName)
-        let ihIterAtom = internAtom(JSVM.ihIterAtomName)
-        let ihNextAtom = internAtom(JSVM.ihNextAtomName)
-        let ihFnAtom = internAtom(JSVM.ihFnAtomName)
-        let ihCountAtom = internAtom(JSVM.ihCountAtomName)
-        let ihInnerIterAtom = internAtom(JSVM.ihInnerIterAtomName)
-        let ihInnerNextAtom = internAtom(JSVM.ihInnerNextAtomName)
-        let ihItemsAtom = internAtom(JSVM.ihItemsAtomName)
-        let ihMethodsAtom = internAtom(JSVM.ihMethodsAtomName)
-        let ihAuxAtom = internAtom(JSVM.ihAuxAtomName)
-        let ihAux2Atom = internAtom(JSVM.ihAux2AtomName)
 
         @inline(__always)
         func checkIterFuel(_ vm: JSVM) throws {
@@ -215,6 +196,87 @@ extension JSVM {
             return try makeResult(vm, value: outVal, done: false)
         }, name: "next", length: 0), attrs: .builtinMethod)
         setNativeFastKind(getProperty(arrIterProtoVal, atomId: nextAtom), CH_NATIVE_FAST_ARRAY_ITER_NEXT)
+
+        let iterGroup = try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [("Iterator", .builtinMethod)],
+            keyPrefix: "chamois.lazy.iterator"
+        ) { vm, _ in
+            try vm.installIteratorConstructorAndHelpers()
+        }
+        try defineLazyGroup(
+            on: .object(iteratorProto),
+            keys: [
+                ("constructor", [.configurable]),
+                (JSVM.symToStringTag, [.configurable]),
+                ("\(JSVM.symPrefix)dispose", .builtinMethod),
+                ("map", .builtinMethod),
+                ("filter", .builtinMethod),
+                ("take", .builtinMethod),
+                ("drop", .builtinMethod),
+                ("flatMap", .builtinMethod),
+                ("chunks", .builtinMethod),
+                ("windows", .builtinMethod),
+                ("reduce", .builtinMethod),
+                ("toArray", .builtinMethod),
+                ("forEach", .builtinMethod),
+                ("some", .builtinMethod),
+                ("every", .builtinMethod),
+                ("find", .builtinMethod),
+                ("join", .builtinMethod),
+                ("includes", .builtinMethod),
+            ],
+            keyPrefix: "chamois.lazy.iterator",
+            existingGroup: iterGroup
+        ) { vm, _ in
+            try vm.installIteratorConstructorAndHelpers()
+        }
+    }
+
+    private func installIteratorConstructorAndHelpers() throws {
+        let nextAtom = internAtom("next")
+        let returnAtom = internAtom("return")
+        let valueAtom = internAtom("value")
+        let doneAtom = internAtom("done")
+        let symIterAtom = internAtom(JSVM.symIterator)
+        let symDisposeAtom = internAtom("\(JSVM.symPrefix)dispose")
+
+        let wrapIterAtom = internAtom(JSVM.wrapIterAtomName)
+        let wrapNextAtom = internAtom(JSVM.wrapNextAtomName)
+
+        let ihKindAtom = internAtom(JSVM.ihKindAtomName)
+        let ihStateAtom = internAtom(JSVM.ihStateAtomName)
+        let ihIterAtom = internAtom(JSVM.ihIterAtomName)
+        let ihNextAtom = internAtom(JSVM.ihNextAtomName)
+        let ihFnAtom = internAtom(JSVM.ihFnAtomName)
+        let ihCountAtom = internAtom(JSVM.ihCountAtomName)
+        let ihInnerIterAtom = internAtom(JSVM.ihInnerIterAtomName)
+        let ihInnerNextAtom = internAtom(JSVM.ihInnerNextAtomName)
+        let ihItemsAtom = internAtom(JSVM.ihItemsAtomName)
+        let ihMethodsAtom = internAtom(JSVM.ihMethodsAtomName)
+        let ihAuxAtom = internAtom(JSVM.ihAuxAtomName)
+        let ihAux2Atom = internAtom(JSVM.ihAux2AtomName)
+
+        @inline(__always)
+        func checkIterFuel(_ vm: JSVM) throws {
+            if vm.statePtr.pointee.fuelBudgetLeft > 0 {
+                vm.statePtr.pointee.fuelBudgetLeft -= 1
+                if vm.statePtr.pointee.fuelBudgetLeft == 0 {
+                    throw VMError.outOfFuel
+                }
+            }
+        }
+
+        @inline(__always)
+        func makeResult(_ vm: JSVM, value: JSValue, done: Bool) throws -> JSValue {
+            let vIdx = vm.pushTempRoot(value)
+            let objPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.objectProto)
+            let objIdx = vm.pushTempRoot(.object(objPtr))
+            defer { vm.popTempRoots(to: vIdx) }
+            try vm.setProperty(vm.tempRoot(at: objIdx), atomId: valueAtom, value: vm.tempRoot(at: vIdx))
+            try vm.setProperty(vm.tempRoot(at: objIdx), atomId: doneAtom, value: .bool(done))
+            return vm.tempRoot(at: objIdx)
+        }
 
         // MARK: - ECMA-262 Iterator Abstract Operations
 
@@ -1691,5 +1753,12 @@ extension JSVM {
 
         _ = symDisposeAtom
         try defineBuiltin(.object(globalObject), name: "Iterator", value: iterCtor, attrs: .builtinMethod)
+        // Refresh the fast for-of shape guard on `%IteratorPrototype%` when `return` is still absent.
+        if activeRealmId == 0 && !iteratorProto.isNull {
+            let ipHdr = heap.rawPtr(iteratorProto).load(as: ChCellHeader.self)
+            if shapes.lookupSlot(shapeId: ipHdr.extra, atomId: returnAtom) == nil {
+                statePtr.pointee.pristineIteratorProtoShape = ipHdr.extra
+            }
+        }
     }
 }

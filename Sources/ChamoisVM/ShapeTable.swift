@@ -480,6 +480,9 @@ public final class ShapeTable {
         let defaultAttrsOnly: Bool
         /// True when the shape contains the internal boxed-primitive slot (`symPrimAtom`).
         let hasSymPrim: Bool
+        // @ref LLP 0003#lazy-properties -- Fits inside trailing 1-byte padding so Shape stride stays 32 bytes
+        /// True when the shape contains the internal lazy-property table slot (`lazyPropsAtom`).
+        let hasLazyProps: Bool
     }
 
     /// Fixed-slab chunked storage for trivial `Shape` values (2,048 shapes = 64 KB per slab),
@@ -683,6 +686,7 @@ public final class ShapeTable {
         var freeSlots: [UInt32] = []
         var nonDefaultAttrCount = 0
         var hasSymPrim = false
+        var hasLazyProps = false
         /// The shape id now. 0 while the table gives it a new id.
         var id: UInt32 = 0
         /// The id before the last change, or 0. It stays valid until the next change, because
@@ -704,6 +708,7 @@ public final class ShapeTable {
             c.freeSlots = freeSlots
             c.nonDefaultAttrCount = nonDefaultAttrCount
             c.hasSymPrim = hasSymPrim
+            c.hasLazyProps = hasLazyProps
             c.id = id
             c.prevId = prevId
             return c
@@ -928,6 +933,7 @@ public final class ShapeTable {
         d.buckets = [UInt32](repeating: 0, count: bucketCap)
         d.slotCount = UInt32(s.propCount)
         d.hasSymPrim = s.hasSymPrim
+        d.hasLazyProps = s.hasLazyProps
         var used = [Bool](repeating: false, count: Int(s.propCount))
         for i in 0..<count {
             let e = t.entries[i]
@@ -1222,6 +1228,8 @@ public final class ShapeTable {
     public var watchedAtomFlag: UnsafeMutablePointer<UInt32>?
     /// Internal boxed-primitive atom tracked in O(1) via `Shape.hasSymPrim`.
     public var symPrimAtom: UInt32 = UInt32.max
+    /// Internal lazy-property table atom tracked in O(1) via `Shape.hasLazyProps`.
+    public var lazyPropsAtom: UInt32 = UInt32.max
 
     public init() {
         slotKeys = .allocate(capacity: Self.cacheSize)
@@ -1243,7 +1251,8 @@ public final class ShapeTable {
             firstEdgeTarget: 0,
             firstEdgeMeta: 0,
             defaultAttrsOnly: true,
-            hasSymPrim: false
+            hasSymPrim: false,
+            hasLazyProps: false
         ))
     }
 
@@ -1259,6 +1268,12 @@ public final class ShapeTable {
     public func hasSymPrim(_ shapeId: UInt32) -> Bool {
         if Self.isDictionary(shapeId) { return dictionary(shapeId).hasSymPrim }
         return shapes[Int(shapeId)].hasSymPrim
+    }
+
+    @inline(__always)
+    public func hasLazyProps(_ shapeId: UInt32) -> Bool {
+        if Self.isDictionary(shapeId) { return dictionary(shapeId).hasLazyProps }
+        return shapes[Int(shapeId)].hasLazyProps
     }
 
     deinit {
@@ -1393,7 +1408,8 @@ public final class ShapeTable {
             firstEdgeTarget: 0,
             firstEdgeMeta: 0,
             defaultAttrsOnly: parent.defaultAttrsOnly && attrs == .defaultData,
-            hasSymPrim: parent.hasSymPrim || atomId == symPrimAtom
+            hasSymPrim: parent.hasSymPrim || atomId == symPrimAtom,
+            hasLazyProps: parent.hasLazyProps || atomId == lazyPropsAtom
         ))
         if !unique {
             recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
@@ -1412,6 +1428,7 @@ public final class ShapeTable {
     private func dictionaryInsert(_ d: DictionaryShape, atomId: UInt32, attrs: PropAttrs) -> UInt32 {
         let slot = d.insert(atom: atomId, attrs: attrs.rawValue)
         if atomId == symPrimAtom { d.hasSymPrim = true }
+        if atomId == lazyPropsAtom { d.hasLazyProps = true }
         if atomId == watchedAtom {
             watchedAtomFlag?.pointee = 1
         }
@@ -1475,7 +1492,8 @@ public final class ShapeTable {
             firstEdgeTarget: 0,
             firstEdgeMeta: 0,
             defaultAttrsOnly: entries.allSatisfy { $0.attrs == PropAttrs.defaultData.rawValue },
-            hasSymPrim: s.hasSymPrim
+            hasSymPrim: s.hasSymPrim,
+            hasLazyProps: s.hasLazyProps
         ))
         recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
         return newId
@@ -1488,6 +1506,7 @@ public final class ShapeTable {
             guard let i = d.find(atomId) else { return shapeId }
             d.remove(at: i)
             if atomId == symPrimAtom { d.hasSymPrim = false }
+            if atomId == lazyPropsAtom { d.hasLazyProps = false }
             return renewDictionaryId(d, from: shapeId)
         }
         let idx = Int(shapeId)
@@ -1510,7 +1529,8 @@ public final class ShapeTable {
             firstEdgeTarget: 0,
             firstEdgeMeta: 0,
             defaultAttrsOnly: entries.allSatisfy { $0.attrs == PropAttrs.defaultData.rawValue },
-            hasSymPrim: s.hasSymPrim && atomId != symPrimAtom
+            hasSymPrim: s.hasSymPrim && atomId != symPrimAtom,
+            hasLazyProps: s.hasLazyProps && atomId != lazyPropsAtom
         ))
         recordEdge(from: shapeId, atomId: atomId, tag: tag, target: newId)
         return newId
@@ -1615,7 +1635,7 @@ public final class ShapeTable {
                 putU8(s.firstEdgeMeta)
                 putU8(s.defaultAttrsOnly ? 1 : 0)
                 putU8(s.hasSymPrim ? 1 : 0)
-                putU8(0)
+                putU8(s.hasLazyProps ? 1 : 0)
             }
             putU32(UInt32(tables.count))
             for t in tables {
@@ -1654,7 +1674,7 @@ public final class ShapeTable {
                 putU32(d.prevId)
                 putU32(d.slotCount)
                 putU8(d.hasSymPrim ? 1 : 0)
-                putU8(0)
+                putU8(d.hasLazyProps ? 1 : 0)
                 putU16(0)
                 putU32(UInt32(d.entries.count))
                 for e in d.entries {
@@ -1714,7 +1734,7 @@ public final class ShapeTable {
                       let firstEdgeMeta = readU8(),
                       let defaultAttrs = readU8(),
                       let hasSymPrim = readU8(),
-                      readU8() != nil else { return nil }
+                      let hasLazyProps = readU8() else { return nil }
                 shapes.append(Shape(
                     parent: parent,
                     atomId: atomId,
@@ -1726,7 +1746,8 @@ public final class ShapeTable {
                     firstEdgeTarget: firstEdgeTarget,
                     firstEdgeMeta: firstEdgeMeta,
                     defaultAttrsOnly: defaultAttrs != 0,
-                    hasSymPrim: hasSymPrim != 0
+                    hasSymPrim: hasSymPrim != 0,
+                    hasLazyProps: hasLazyProps != 0
                 ))
             }
             guard let tableCountU32 = readU32() else { return nil }
@@ -1792,7 +1813,7 @@ public final class ShapeTable {
                           let prevId = readU32(),
                           let slotCount = readU32(),
                           let hasSymPrim = readU8(),
-                          readU8() != nil, readU16() != nil,
+                          let hasLazyProps = readU8(), readU16() != nil,
                           let entryCountU32 = readU32() else { return nil }
                     guard ShapeTable.isDictionary(id), prevId == 0 || ShapeTable.isDictionary(prevId),
                           usedIndexes.insert(Int(id) & (dictSlotCount - 1)).inserted,
@@ -1805,6 +1826,7 @@ public final class ShapeTable {
                     d.prevId = prevId
                     d.slotCount = slotCount
                     d.hasSymPrim = hasSymPrim != 0
+                    d.hasLazyProps = hasLazyProps != 0
                     d.entries.reserveCapacity(entryCount)
                     var usedSlots = Set<UInt32>()
                     var usedAtoms = Set<UInt32>()

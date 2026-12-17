@@ -48,7 +48,8 @@ extension JSVM {
             let vm = recoverJsonVM(state)
             let primAtom = vm.internAtom(JSVM.symPrim)
             let rawAtom = vm.internAtom(JSVM.symRawJSON)
-            if vm.shapes.lookupSlot(shapeId: shapeId, atomId: primAtom) != nil ||
+            if vm.shapes.hasLazyProps(shapeId) ||
+               vm.shapes.lookupSlot(shapeId: shapeId, atomId: primAtom) != nil ||
                vm.shapes.lookupSlot(shapeId: shapeId, atomId: rawAtom) != nil {
                 vm.jsonSawBoxedPrimitive = true
                 return -1

@@ -3231,6 +3231,7 @@ extension JSVM {
         dealloc: @escaping @convention(c) (UnsafeMutableRawPointer) -> Void
     ) throws -> JSValue {
         try withBoundary {
+            try ensureTypedArraysInstalled()
             let box = ExternalBufferBox(
                 externalPointer: data,
                 byteLength: byteLength,
@@ -3878,7 +3879,7 @@ extension JSVM {
             if objVal.isObject, let ptr = objVal.asPtr, !ptr.isNull {
                 let raw = heap.rawPtr(ptr)
                 let hdr = raw.load(as: ChCellHeader.self)
-                if UInt32(hdr.kind) == CH_CELL_OBJECT {
+                if UInt32(hdr.kind) == CH_CELL_OBJECT && !shapes.hasLazyProps(hdr.extra) {
                     let obj = raw.load(as: ChObjectCell.self)
                     let simpleProto: Bool
                     if obj.proto == 0 {
@@ -4195,6 +4196,7 @@ extension JSVM {
 
     public func jsiAllocUint8Array(buffer: JSValue, byteOffset: Int, length: Int) -> (status: Int32, result: JSValue) {
         let (st, val) = jsiCapture {
+            try ensureTypedArraysInstalled()
             guard buffer.isObject, let abPtr = buffer.asPtr, !abPtr.isNull else {
                 throw VMError.jsException("TypeError: Expected ArrayBuffer")
             }
@@ -4379,20 +4381,22 @@ extension JSVM {
         }
     }
 
-    public func jsiLookupShapeSlot(shapeId: UInt32, atomId: UInt32) -> (slot: Int32, writable: Bool) {
+    public func jsiLookupShapeSlot(shapeId: UInt32, atomId: UInt32) -> (slot: Int32, writable: Bool, hasLazyProps: Bool) {
         withBoundary {
-            guard shapes.isValidShapeId(shapeId) else { return (-1, false) }
+            guard shapes.isValidShapeId(shapeId) else { return (-1, false, false) }
+            let lazy = shapes.hasLazyProps(shapeId)
             guard let slot = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) else {
-                return (-1, false)
+                return (-1, false, lazy)
             }
             let attrs = shapes.attrs(of: shapeId, atomId: atomId)
-            return (Int32(slot), attrs.contains(.writable))
+            return (Int32(slot), attrs.contains(.writable), lazy)
         }
     }
 
-    public func jsiReadShapeEnumerableKeys(shapeId: UInt32) -> [UInt32] {
+    public func jsiReadShapeEnumerableKeys(shapeId: UInt32) -> [UInt32]? {
         withBoundary {
             guard shapes.isValidShapeId(shapeId) else { return [] }
+            if shapes.hasLazyProps(shapeId) { return nil }
             let entries = shapes.orderedEntries(of: shapeId, enumerableOnly: true)
             if entries.isEmpty { return [] }
             var idxKeys: [(UInt32, UInt32)] = []
@@ -4416,6 +4420,36 @@ extension JSVM {
             out.append(contentsOf: strKeys)
             return out
         }
+    }
+
+    public func jsiDefineLazyProperties(
+        _ objVal: JSValue,
+        atoms: UnsafeBufferPointer<UInt32>,
+        attrs: UnsafeBufferPointer<UInt8>,
+        context: UnsafeMutableRawPointer,
+        resolve: @escaping @convention(c) (UnsafeMutablePointer<ChVmState>?, UnsafeMutableRawPointer?, UInt64, UInt32, UnsafeMutablePointer<UInt64>?) -> Int32,
+        release: @escaping @convention(c) (UnsafeMutableRawPointer?) -> Void
+    ) -> (status: Int32, ok: Bool) {
+        let (st, ok) = jsiCapture {
+            try defineLazyPropertiesByAtoms(
+                on: objVal,
+                atoms: atoms,
+                attrs: attrs,
+                onRelease: { release(context) }
+            ) { vm, obj, atomId in
+                var outRaw: UInt64 = CH_ETAG_UNDEFINED
+                vm.syncToC()
+                let status = resolve(vm.statePtr, context, obj.raw, atomId, &outRaw)
+                vm.syncFromC()
+                if status != CH_DISPATCH_OK {
+                    if status == CH_DISPATCH_OOM { throw VMError.outOfMemory }
+                    vm.hasPendingJSException = true
+                    throw VMError.jsException(vm.safeExceptionSummary(JSValue(raw: vm.statePtr.pointee.exception)))
+                }
+                return JSValue(raw: outRaw)
+            }
+        }
+        return (st, ok ?? false)
     }
 
     public func jsiHeapInfo() -> ChJsiHeapInfo {

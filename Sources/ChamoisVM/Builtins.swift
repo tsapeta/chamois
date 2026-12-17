@@ -2566,6 +2566,7 @@ extension JSVM {
                 if UInt32(hdr.kind) == CH_CELL_OBJECT,
                    (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
                    !vm.shapes.hasSymPrim(hdr.extra),
+                   !vm.shapes.hasLazyProps(hdr.extra),
                    let atom = vm.internAtomFromAsciiString(args[0]) {
                     return .bool(vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) != nil)
                 }
@@ -2753,7 +2754,7 @@ extension JSVM {
             // Fast path for plain non-global, non-arguments objects whose own keys are all plain non-index strings.
             if arg.isObject, let ptr = arg.asPtr, !ptr.isNull, !vm.isAnyRealmGlobalObject(ptr) {
                 let hdr0 = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
-                if UInt32(hdr0.kind) == CH_CELL_OBJECT, (hdr0.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
+                if UInt32(hdr0.kind) == CH_CELL_OBJECT, (hdr0.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0, !vm.shapes.hasLazyProps(hdr0.extra) {
                     let shape0 = hdr0.extra
                     var allPlain = true
                     var enumCount = 0
@@ -2838,7 +2839,7 @@ extension JSVM {
             // and redundant getOwnPropertyDescriptorInfo / internAtom calls.
             if arg.isObject, let ptr = arg.asPtr, !ptr.isNull, !vm.isAnyRealmGlobalObject(ptr) {
                 let hdr0 = vm.heap.rawPtr(ptr).load(as: ChCellHeader.self)
-                if UInt32(hdr0.kind) == CH_CELL_OBJECT, (hdr0.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
+                if UInt32(hdr0.kind) == CH_CELL_OBJECT, (hdr0.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0, !vm.shapes.hasLazyProps(hdr0.extra) {
                     let shape0 = hdr0.extra
                     var allPlain = true
                     var enumCount = 0
@@ -3035,6 +3036,7 @@ extension JSVM {
                 if UInt32(tHdr.kind) == CH_CELL_OBJECT,
                    (tHdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS)) == 0,
                    !vm.shapes.hasSymPrim(tHdr.extra),
+                   !vm.shapes.hasLazyProps(tHdr.extra),
                    let atom = vm.internAtomFromAsciiString(keyArg),
                    vm.shapes.lookupSlot(shapeId: tHdr.extra, atomId: atom) == nil,
                    let f = vm.descriptorFieldsFast(descArg) {
@@ -3107,6 +3109,7 @@ extension JSVM {
                 if UInt32(hdr.kind) == CH_CELL_OBJECT,
                    (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
                    !vm.shapes.hasSymPrim(hdr.extra),
+                   !vm.shapes.hasLazyProps(hdr.extra),
                    let atom = vm.internAtomFromAsciiString(args[1]) {
                     guard let (slot, attrs) = vm.shapes.lookupSlotAndAttrs(shapeId: hdr.extra, atomId: atom) else {
                         return .undefined
@@ -3198,7 +3201,8 @@ extension JSVM {
                     let fHdr = vm.heap.rawPtr(fPtr).load(as: ChCellHeader.self)
                     if UInt32(fHdr.kind) == CH_CELL_OBJECT,
                        (fHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
-                       !vm.shapes.hasSymPrim(fHdr.extra) {
+                       !vm.shapes.hasSymPrim(fHdr.extra),
+                       !vm.shapes.hasLazyProps(fHdr.extra) {
                         let srcShape = fHdr.extra
                         var hasIndex = false
                         var hasSymbols = false
@@ -3701,7 +3705,7 @@ extension JSVM {
                 while !cur.isNull {
                     if chainSteps >= 64 { plainChainOk = false; break }
                     let oc = vm.heap.rawPtr(cur).load(as: ChObjectCell.self)
-                    if UInt32(oc.header.kind) != CH_CELL_OBJECT || (oc.header.flags & UInt8(CH_FLAG_ARGUMENTS)) != 0 {
+                    if UInt32(oc.header.kind) != CH_CELL_OBJECT || (oc.header.flags & UInt8(CH_FLAG_ARGUMENTS)) != 0 || vm.shapes.hasLazyProps(oc.header.extra) {
                         plainChainOk = false
                         break
                     }
@@ -3788,15 +3792,23 @@ extension JSVM {
                     let kIdx = vm.pushTempRoot(k)
                     if let ks = vm.readString(k), !seen.contains(ks) {
                         seen.insert(ks)
-                        if let desc = try vm.getOwnPropertyDescriptorInfo(vm.tempRoot(at: curIdx), key: ks) {
-                            let isEnum: Bool
-                            switch desc {
-                            case .data(_, let a), .accessor(_, _, let a): isEnum = a.contains(.enumerable)
+                        let isEnum: Bool
+                        if vm.isProxyValue(vm.tempRoot(at: curIdx)) {
+                            if let desc = try vm.getOwnPropertyDescriptorInfo(vm.tempRoot(at: curIdx), key: ks) {
+                                switch desc {
+                                case .data(_, let a), .accessor(_, _, let a): isEnum = a.contains(.enumerable)
+                                }
+                            } else {
+                                isEnum = false
                             }
-                            if isEnum {
-                                try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: vm.tempRoot(at: kIdx))
-                                if steps > 0 { keyFromProto = true }
-                            }
+                        } else if let attrs = vm.getOwnPropertyAttrs(vm.tempRoot(at: curIdx), key: ks) {
+                            isEnum = attrs.contains(.enumerable)
+                        } else {
+                            isEnum = false
+                        }
+                        if isEnum {
+                            try vm.arrayPush(arrayVal: vm.tempRoot(at: outIdx), element: vm.tempRoot(at: kIdx))
+                            if steps > 0 { keyFromProto = true }
                         }
                     }
                     vm.popTempRoots(to: kIdx)
@@ -4163,7 +4175,8 @@ extension JSVM {
                 let srcHdr = srcRaw.load(as: ChCellHeader.self)
                 if UInt32(srcHdr.kind) == CH_CELL_OBJECT,
                    (srcHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
-                   !vm.shapes.hasSymPrim(srcHdr.extra) {
+                   !vm.shapes.hasSymPrim(srcHdr.extra),
+                   !vm.shapes.hasLazyProps(srcHdr.extra) {
                     var exclAtoms: [UInt32] = []
                     var exclOk = true
                     if args.count > 1 {
@@ -4442,6 +4455,7 @@ extension JSVM {
                     if UInt32(tHdr.kind) == CH_CELL_OBJECT,
                        (tHdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS)) == 0,
                        !vm.shapes.hasSymPrim(tHdr.extra),
+                       !vm.shapes.hasLazyProps(tHdr.extra),
                        vm.shapes.lookupSlot(shapeId: tHdr.extra, atomId: atomId) == nil {
                         try vm.defineNewPlainObjectAccessor(
                             on: defTarget,
@@ -4891,9 +4905,33 @@ extension JSVM {
         })
         setNativeFastKind(getGlobal("__ch_construct_forward"), CH_NATIVE_FAST_CONSTRUCT_FORWARD)
 
-        // 13. Symbol, BigInt, Promise & Microtasks (JSIPrimitives.swift)
+        // 13. Symbol, BigInt (lazy), Promise & Microtasks (JSIPrimitives.swift)
         try installSymbolBuiltin()
-        try installBigIntBuiltin()
+        let bigIntGroup = try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [
+                ("BigInt", .builtinMethod),
+                ("__ch_bigint", .defaultData),
+                ("__ch_pow", .defaultData),
+            ],
+            keyPrefix: "chamois.lazy.bigint"
+        ) { vm, _ in
+            try vm.installBigIntBuiltin()
+        }
+        try defineLazyGroup(
+            on: .object(bigintProto),
+            keys: [
+                ("constructor", .builtinMethod),
+                (JSVM.symToStringTag, .builtinMeta),
+                ("valueOf", .builtinMethod),
+                ("toString", .builtinMethod),
+                ("toLocaleString", .builtinMethod),
+            ],
+            keyPrefix: "chamois.lazy.bigint",
+            existingGroup: bigIntGroup
+        ) { vm, _ in
+            try vm.installBigIntBuiltin()
+        }
         try installPromiseBuiltin()
         try installAsyncIterationRuntime()
         try installIteratorHelpersBuiltins()
@@ -4904,12 +4942,18 @@ extension JSVM {
         // 15. JSON (native C11 JSON.parse & JSON.stringify)
         try installJSONBuiltin()
 
-        // 16. Extended ES6-ES2025 built-in methods (Object, Reflect, Array, String, Number, Date)
+        // 16. Extended ES6-ES2025 built-in methods (Object, Reflect [lazy], Array, String, Number, Date)
         try installExtraBuiltins()
 
         // 17. ES2025 Explicit Resource Management, with-env, dynamic import, URI, WeakRef & FinalizationRegistry
         try installES2025AndRuntimeBuiltins()
-        try installIntlBuiltins()
+        try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [("Intl", [.writable, .configurable])],
+            keyPrefix: "chamois.lazy.intl"
+        ) { vm, _ in
+            try vm.installIntlBuiltins()
+        }
 
         // 18. Register constructor -> intrinsic prototype mapping for cross-realm GetPrototypeFromConstructor
         registerActiveRealmCtorProtoKinds()
@@ -5067,13 +5111,22 @@ extension JSVM {
         shapeId: UInt32,
         onlyEnumerable: Bool,
         into arrRootIdx: Int,
-        skipCompilerHelpers: Bool = false
+        skipCompilerHelpers: Bool = false,
+        extraAtoms: [UInt32] = []
     ) throws {
         var allPlainNonIndex = true
         shapes.forEachEntry(of: shapeId, enumerableOnly: onlyEnumerable) { atomId, _, _ in
             if !atomTable.isPlainNonIndexStringAtom(atomId) {
                 if !atomTable.isSpecialPrefixAtom(atomId) {
                     allPlainNonIndex = false
+                }
+            }
+        }
+        if allPlainNonIndex && !extraAtoms.isEmpty {
+            for atomId in extraAtoms {
+                if !atomTable.isPlainNonIndexStringAtom(atomId) && !atomTable.isSpecialPrefixAtom(atomId) {
+                    allPlainNonIndex = false
+                    break
                 }
             }
         }
@@ -5084,14 +5137,29 @@ extension JSVM {
                 let s = try allocStringFromAtom(atomId)
                 try arrayPush(arrayVal: tempRoot(at: arrRootIdx), element: s)
             }
+            for atomId in extraAtoms {
+                guard atomTable.isPlainNonIndexStringAtom(atomId) else { continue }
+                if skipCompilerHelpers && atomTable.isCompilerHelperAtom(atomId) { continue }
+                let s = try allocStringFromAtom(atomId)
+                try arrayPush(arrayVal: tempRoot(at: arrRootIdx), element: s)
+            }
             return
         }
         var indices: [(UInt32, UInt32)] = []
         var others: [UInt32] = []
-        others.reserveCapacity(shapes.liveCount(of: shapeId))
+        others.reserveCapacity(shapes.liveCount(of: shapeId) + extraAtoms.count)
         shapes.forEachEntry(of: shapeId, enumerableOnly: onlyEnumerable) { atomId, _, _ in
             if atomTable.isSpecialPrefixAtom(atomId) { return }
             if skipCompilerHelpers && atomTable.isCompilerHelperAtom(atomId) { return }
+            if let idx = atomTable.parseCanonicalArrayIndex(atomId) {
+                indices.append((idx, atomId))
+            } else {
+                others.append(atomId)
+            }
+        }
+        for atomId in extraAtoms {
+            if atomTable.isSpecialPrefixAtom(atomId) { continue }
+            if skipCompilerHelpers && atomTable.isCompilerHelperAtom(atomId) { continue }
             if let idx = atomTable.parseCanonicalArrayIndex(atomId) {
                 indices.append((idx, atomId))
             } else {
@@ -5163,13 +5231,22 @@ extension JSVM {
         switch UInt32(hdr.kind) {
         case CH_CELL_OBJECT:
             let shapeId = hdr.extra
-            let cap = min(max(shapes.liveCount(of: shapeId), 4), 4096)
+            let pending = shapes.hasLazyProps(shapeId)
+                ? pendingLazyAtoms(objPtr: ptr, shapeId: shapeId, onlyEnumerable: onlyEnumerable)
+                : []
+            let cap = min(max(shapes.liveCount(of: shapeId) + pending.count, 4), 4096)
             // Read before the allocation: a GC can move the object, and `ptr` is not a root.
             let isGlobal = isAnyRealmGlobalObject(ptr)
             let arr = try allocArray(capacity: cap, elementsKind: UInt16(CH_ELEM_PACKED_SV))
             let mark = pushTempRoot(arr)
             defer { popTempRoots(to: mark) }
-            try pushOrderedShapeKeys(shapeId: shapeId, onlyEnumerable: onlyEnumerable, into: mark, skipCompilerHelpers: isGlobal)
+            try pushOrderedShapeKeys(
+                shapeId: shapeId,
+                onlyEnumerable: onlyEnumerable,
+                into: mark,
+                skipCompilerHelpers: isGlobal,
+                extraAtoms: pending
+            )
             return tempRoot(at: mark)
         case CH_CELL_ARRAY:
             let len = Int(hdr.extra)
@@ -5338,7 +5415,16 @@ extension JSVM {
         func pushSymbolsFromObject(_ oPtr: HeapPtr32) throws {
             let oHdr = heap.rawPtr(oPtr).load(as: ChCellHeader.self)
             let entries = shapes.orderedEntries(of: oHdr.extra, enumerableOnly: false)
+            let pending = shapes.hasLazyProps(oHdr.extra)
+                ? pendingLazyAtoms(objPtr: oPtr, shapeId: oHdr.extra, onlyEnumerable: false)
+                : []
             for (atomId, _) in entries {
+                let name = atomName(atomId)
+                if name.hasPrefix(JSVM.symPrefix), let symVal = lookupSymbolByAtomId(atomId) {
+                    try arrayPush(arrayVal: tempRoot(at: arrIdx), element: symVal)
+                }
+            }
+            for atomId in pending {
                 let name = atomName(atomId)
                 if name.hasPrefix(JSVM.symPrefix), let symVal = lookupSymbolByAtomId(atomId) {
                     try arrayPush(arrayVal: tempRoot(at: arrIdx), element: symVal)

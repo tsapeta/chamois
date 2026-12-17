@@ -44,6 +44,23 @@ A dictionary shape is the private property table of one object (`DictionaryShape
 
 **JSON:** `JSON.parse` makes dictionary shapes without its caches. `JSON.stringify` keeps the pre-quoted keys of a dictionary shape in a small table with the id as key (`ChJsonDictDesc`). A descriptor has 16-bit slots, so the generic serializer writes an object that has a slot above 65,535. The generic serializer also writes a value that has a dictionary object above a `toJSON` call, because that function can change the object, and a dictionary shape uses slots again.
 
+## Lazy Properties
+
+Any normal `CH_CELL_OBJECT` (including realm globals, prototypes, and objects carrying `NativeState` or subclass prototypes) can defer property creation via `JSVM.defineLazyProperty`, `JSVM.defineLazyProperties`, `JSVM.defineLazyGroup`, or the C++/JSI helper `chamois::jsi::defineLazyProperties`. Unlike a `HostObject`, the target remains a regular plain object with full prototype inheritance, zero upfront `ChNativeFnCell` / `ChAccessorCell` / `HostFunction` allocations, and full C/AOT/JIT PIC speed once a property materializes.
+
+**Representation (`Sources/ChamoisVM/ShapeTable.swift`, `Sources/ChamoisVM/LazyProperties.swift`):**
+
+- Attaching a `LazyPropertyTable` adds the internal slot `JSVM.lazyPropsAtomName` (`"\u{E002}lazyProps"`, storing a 1-based table index as an inline SMI) with `unique: true`.
+- `ShapeTable.Shape` packs `hasLazyProps: Bool` into its trailing padding byte (keeping the 32-byte stride), and `DictionaryShape` carries the same flag. Every descendant transition inherits `hasLazyProps = true`, so a single shape check guards every slow path with zero overhead for ordinary objects.
+- `LazyPropertyTable.owner` is a weak `HeapPtr32` updated during GC (`JSVM.onUpdateWeakRefs`), releasing host resolver closures and recycling table slots deterministically when the owning object dies.
+
+**Invariants:**
+
+1. **Materialized slots hit normal PICs.** Once a lazy key resolves into a regular own slot, own-property PICs (`CH_PIC_OWN_INLINE`, `CH_PIC_OWN_OVERFLOW`, `megaGet`, `globalCache`, AOT, JIT, and C++ JSI `propGetCache_`) run unchanged at native speed.
+2. **No absent or add-transition cache may bypass pending lazy keys.** While `shapes.hasLazyProps(shapeId)` is true, caches that assume a missing slot stays absent or transitions directly without calling Swift (`recordProtoAbsentPIC`, `recordHolderAbsentPIC`, `addCacheProtoGuard`, `recordByValSet` add path, `recordMegaSet` add path, `noteDefinePropertyByAtom`, `recordObjectKeys`, `recordForInCache`, `plainAssignCount`, C++ JSI `propSetCache_` add transitions, and `shapeKeysCache_`) refuse to cache or mark the shape uncacheable.
+3. **Non-materializing inspection and suppression.** `in`, `hasOwnProperty`, `Object.keys`, `Object.getOwnPropertyNames`, `Object.getOwnPropertySymbols`, `Reflect.ownKeys`, `Object.isSealed`, `Object.isFrozen`, and `delete` inspect or remove pending entries without invoking resolvers. Writing to a writable pending property consumes it without materializing while preserving its declared `PropAttrs`; for grouped built-ins (`LazyPropertyGroup`), deleted or overwritten keys are recorded in `suppressedGlobalAtoms` / `suppressedNonGlobalAtoms` so materializing a sibling key never resurrects them.
+4. **Preventing extensions, sealing, freezing, and `JSON.stringify` / `Object.assign` / `structuredClone`** check `hasLazyProps` so pending properties are materialized or enumerated accurately.
+
 ## PIC Invalidation and Epochs
 
 - Property access sites use 4-entry `ChPic4` tables (shared between the C interpreter and C11 AOT) covering own data slots, prototype chains (including multi-hop, overflow, and absent chains), closures/native functions, globals, and direct `@convention(c)` Swift accessors (`CH_PIC_FAST_ACCESSOR`).

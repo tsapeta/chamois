@@ -13,6 +13,17 @@
 
 namespace chamois::jsi {
 
+struct LazyPropertySpec {
+  const char* name = nullptr;
+  size_t nameLen = 0;
+  uint8_t attrs = CH_LAZY_ATTR_DEFAULT;
+};
+
+using LazyPropertyResolver = std::function<facebook::jsi::Value(
+    facebook::jsi::Runtime&,
+    const facebook::jsi::Object&,
+    const facebook::jsi::PropNameID&)>;
+
 class IChamoisRuntime : public facebook::jsi::ICast {
  public:
   static constexpr facebook::jsi::UUID uuid{
@@ -26,7 +37,25 @@ class IChamoisRuntime : public facebook::jsi::ICast {
   virtual void* chamoisSwiftVm() noexcept = 0;
   /// The NaN-boxed bits of a value of this runtime.
   virtual uint64_t chamoisValueBits(const facebook::jsi::Value& value) noexcept = 0;
+  /// Define lazy properties on a normal JS object (`CH_CELL_OBJECT`).
+  virtual bool chamoisDefineLazyProperties(
+      const facebook::jsi::Object& object,
+      const LazyPropertySpec* specs,
+      size_t specCount,
+      LazyPropertyResolver resolver) = 0;
 };
+
+/// Define lazy properties on any normal `jsi::Object` (including prototypes and subclass instances).
+/// Unlike a `HostObject`, the target remains a normal JS object that supports prototype
+/// inheritance, `NativeState`, and full PIC / JIT / AOT speed once each property materializes.
+/// Returns `false` when `runtime` is not a Chamois runtime or `object` is not an extensible plain
+/// JS object.
+bool defineLazyProperties(
+    facebook::jsi::Runtime& runtime,
+    const facebook::jsi::Object& object,
+    const LazyPropertySpec* specs,
+    size_t specCount,
+    LazyPropertyResolver resolver);
 
 /// Create a Chamois runtime implementing React Native 0.86+ `facebook::jsi::Runtime`.
 std::unique_ptr<facebook::jsi::Runtime> makeChamoisJSIRuntime(

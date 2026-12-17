@@ -701,6 +701,81 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return rawFromValue(value);
   }
 
+  struct LazyResolverBox {
+    ChamoisJSIRuntime* rt;
+    LazyPropertyResolver fn;
+  };
+
+  static int32_t lazyResolveTrampoline(
+      ChVmState* vm,
+      void* ctx,
+      uint64_t objRaw,
+      uint32_t atomId,
+      uint64_t* outVal) noexcept {
+    auto* box = static_cast<LazyResolverBox*>(ctx);
+    auto* rt = box->rt;
+    try {
+      fjsi::Object obj = make<fjsi::Object>(rt->pool_->allocValue(objRaw));
+      fjsi::PropNameID name =
+          make<fjsi::PropNameID>(rt->pool_->allocPropNameID(atomId));
+      fjsi::Value ret = box->fn(*rt, obj, name);
+      *outVal = rt->rawFromValue(ret);
+      return CH_DISPATCH_OK;
+    } catch (const fjsi::JSError& err) {
+      vm->exception = rt->rawFromValue(err.value());
+      return CH_DISPATCH_THROW;
+    } catch (const std::exception& ex) {
+      rt->setCppExceptionAsJsError(
+          vm,
+          CH_JSI_ERR_ERROR,
+          std::string("Exception in LazyPropertyResolver: ") + ex.what());
+      return CH_DISPATCH_THROW;
+    } catch (...) {
+      rt->setCppExceptionAsJsError(
+          vm, CH_JSI_ERR_ERROR, "Exception in LazyPropertyResolver: <unknown>");
+      return CH_DISPATCH_THROW;
+    }
+  }
+
+  static void lazyReleaseTrampoline(void* ctx) noexcept {
+    delete static_cast<LazyResolverBox*>(ctx);
+  }
+
+  bool chamoisDefineLazyProperties(
+      const fjsi::Object& object,
+      const LazyPropertySpec* specs,
+      size_t specCount,
+      LazyPropertyResolver resolver) override {
+    if (specs == nullptr || specCount == 0 || !resolver) {
+      return true;
+    }
+    std::vector<uint32_t> atoms;
+    std::vector<uint8_t> attrs;
+    atoms.reserve(specCount);
+    attrs.reserve(specCount);
+    for (size_t i = 0; i < specCount; ++i) {
+      const char* name = specs[i].name ? specs[i].name : "";
+      size_t len = specs[i].nameLen;
+      atoms.push_back(internAtomUtf8Fast(
+          reinterpret_cast<const uint8_t*>(name), len));
+      attrs.push_back(specs[i].attrs);
+    }
+    auto* box = new LazyResolverBox{this, std::move(resolver)};
+    uint8_t ok = 0;
+    int32_t st = ops_.defineLazyProperties(
+        swiftVm_,
+        rawOf(object),
+        atoms.data(),
+        attrs.data(),
+        specCount,
+        box,
+        &lazyResolveTrampoline,
+        &lazyReleaseTrampoline,
+        &ok);
+    checkStatus(st);
+    return ok != 0;
+  }
+
   fjsi::ICast* castInterface(const fjsi::UUID& interfaceUUID) override {
     if (interfaceUUID == IChamoisRuntime::uuid) {
       return static_cast<IChamoisRuntime*>(this);
@@ -1403,7 +1478,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
             if (sv != CH_SV_EMPTY &&
                 !isAccessorRaw(cage, ch_unpack_sv(cage, sv))) {
               insertPropGet(
-                  oc.header.extra, atom, static_cast<uint16_t>(slot), writable);
+                  oc.header.extra, atom, static_cast<uint16_t>(slot), writable & 1u);
             }
           }
         }
@@ -1527,7 +1602,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
             if (sv != CH_SV_EMPTY &&
                 !isAccessorRaw(cage, ch_unpack_sv(cage, sv))) {
               insertPropGet(
-                  oc.header.extra, atom, static_cast<uint16_t>(slot), writable);
+                  oc.header.extra, atom, static_cast<uint16_t>(slot), writable & 1u);
             }
           }
         }
@@ -1645,9 +1720,11 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         ChObjectCell afterOc;
         std::memcpy(&afterOc, cage + afterOff, sizeof(afterOc));
         if (afterOc.header.kind == CH_CELL_OBJECT && !CH_SHAPE_IS_DICT(afterOc.header.extra)) {
-          uint8_t writable = 0;
+          uint8_t flags = 0;
           int32_t slot = ops_.lookupShapeSlot(
-              swiftVm_, afterOc.header.extra, atom, &writable);
+              swiftVm_, afterOc.header.extra, atom, &flags);
+          const uint8_t writable = flags & 1u;
+          const bool hasLazy = (flags & 2u) != 0;
           if (slot >= 0 && slot <= 0xFFFF && writable != 0) {
             if (afterOc.header.extra == beforeShape) {
               uint32_t sv = CH_SV_EMPTY;
@@ -1666,6 +1743,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
                     writable);
               }
             } else if (
+                !hasLazy &&
                 (beforeFlags & (CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE)) ==
                     0 &&
                 (beforeProto == 0 || beforeProto == vmState_->objectProto) &&
@@ -1834,10 +1912,12 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         if (oc.proto != 0) {
           uint32_t opShape = readCellShape(cage, vmState_->objectProto);
           // shapeKeysCache_ does not hold dictionary shape ids.
-          protoEmpty = !CH_SHAPE_IS_DICT(opShape) && getShapeKeys(opShape).empty();
+          const auto* opEntry = !CH_SHAPE_IS_DICT(opShape) ? getShapeKeysEntry(opShape) : nullptr;
+          protoEmpty = opEntry != nullptr && !opEntry->uncacheable && opEntry->atoms.empty();
         }
-        if (protoEmpty) {
-          const std::vector<uint32_t>& keys = getShapeKeys(oc.header.extra);
+        const auto* objEntry = protoEmpty ? getShapeKeysEntry(oc.header.extra) : nullptr;
+        if (objEntry != nullptr && !objEntry->uncacheable) {
+          const std::vector<uint32_t>& keys = objEntry->atoms;
           size_t count = keys.size();
           if (count <= 256) {
             // Ensure all atom cache entries are populated before bumping nursery
@@ -2487,7 +2567,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   fjsi::Uint8Array createUint8Array(size_t length) override {
-    if (canUseInlineFastPath() && length <= 256) {
+    if (typedArraysReady_ && canUseInlineFastPath() && length <= 256) {
       uint32_t abSz = static_cast<uint32_t>(
           (sizeof(ChArrayBufferCell) + length + 7u) & ~size_t{7});
       uint32_t taSz = static_cast<uint32_t>(sizeof(ChTypedArrayCell));
@@ -2524,6 +2604,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     }
     uint64_t outTa = CH_ETAG_UNDEFINED;
     checkStatus(ops_.allocUint8Array(swiftVm_, length, &outTa));
+    typedArraysReady_ = true;
     return make<fjsi::Uint8Array>(pool_->allocValue(outTa));
   }
 
@@ -2534,6 +2615,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     uint64_t outTa = CH_ETAG_UNDEFINED;
     checkStatus(ops_.allocUint8ArrayFromBuffer(
         swiftVm_, rawOf(buffer), offset, length, &outTa));
+    typedArraysReady_ = true;
     return make<fjsi::Uint8Array>(pool_->allocValue(outTa));
   }
 
@@ -2982,6 +3064,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   struct ShapeKeysCacheEntry {
     bool populated = false;
+    bool uncacheable = false;
     std::vector<uint32_t> atoms;
   };
 
@@ -3153,23 +3236,27 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return hdr.kind == CH_CELL_ACCESSOR;
   }
 
-  const std::vector<uint32_t>& getShapeKeys(uint32_t shapeId) {
+  const ShapeKeysCacheEntry* getShapeKeysEntry(uint32_t shapeId) {
     auto [it, inserted] = shapeKeysCache_.try_emplace(shapeId);
     ShapeKeysCacheEntry& entry = it->second;
     if (inserted || !entry.populated) {
       ops_.readShapeEnumerableKeys(
           swiftVm_,
           shapeId,
-          &entry.atoms,
+          &entry,
           [](void* ctx, const uint32_t* items, size_t count) {
+            auto* e = static_cast<ShapeKeysCacheEntry*>(ctx);
+            if (items == nullptr && count == static_cast<size_t>(INTPTR_MAX)) {
+              e->uncacheable = true;
+              return;
+            }
             if (items && count > 0) {
-              static_cast<std::vector<uint32_t>*>(ctx)->assign(
-                  items, items + count);
+              e->atoms.assign(items, items + count);
             }
           });
       entry.populated = true;
     }
-    return entry.atoms;
+    return &entry;
   }
 
   const AtomCacheEntry& getAtomCacheEntry(uint32_t atomId) {
@@ -3436,6 +3523,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   ChVmState* vmState_ = nullptr;
   bool gcStress_ = false;
   bool debugStatements_ = false;
+  bool typedArraysReady_ = false;
   uint8_t threadSafetyMode_ = 0;
   uint32_t jsErrorDepth_ = 0;
   ChJsiHandlePool* pool_ = nullptr;
@@ -3460,6 +3548,21 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 std::unique_ptr<facebook::jsi::Runtime> makeChamoisJSIRuntime(
     const ChJsiRuntimeConfig& config) {
   return std::make_unique<ChamoisJSIRuntime>(config);
+}
+
+bool defineLazyProperties(
+    facebook::jsi::Runtime& runtime,
+    const facebook::jsi::Object& object,
+    const LazyPropertySpec* specs,
+    size_t specCount,
+    LazyPropertyResolver resolver) {
+  auto* chamois = static_cast<IChamoisRuntime*>(
+      runtime.castInterface(IChamoisRuntime::uuid));
+  if (chamois == nullptr) {
+    return false;
+  }
+  return chamois->chamoisDefineLazyProperties(
+      object, specs, specCount, std::move(resolver));
 }
 
 // MARK: Debugger clients

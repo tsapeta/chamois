@@ -2731,24 +2731,35 @@ extension JSVM {
             return try vm.allocStringArray(list)
         }, name: "supportedValuesOf", length: 1), attrs: .builtinMethod)
 
-        // 1. Intl.Locale
-        try installIntlLocale(on: intlIdx, symToStringTag: symToStringTag)
-        // 2. Intl.NumberFormat
-        try installIntlNumberFormat(on: intlIdx, symToStringTag: symToStringTag)
-        // 3. Intl.DateTimeFormat
-        try installIntlDateTimeFormat(on: intlIdx, symToStringTag: symToStringTag)
-        // 4. Intl.Collator
-        try installIntlCollator(on: intlIdx, symToStringTag: symToStringTag)
-        // 5. Intl.PluralRules
-        try installIntlPluralRules(on: intlIdx, symToStringTag: symToStringTag)
-        // 6. Intl.Segmenter
-        try installIntlSegmenter(on: intlIdx, symToStringTag: symToStringTag, symIterator: symIterator)
-        // 7. Intl.ListFormat
-        try installIntlListFormat(on: intlIdx, symToStringTag: symToStringTag)
-        // 8. Intl.RelativeTimeFormat
-        try installIntlRelativeTimeFormat(on: intlIdx, symToStringTag: symToStringTag)
-        // 9. Intl.DisplayNames
-        try installIntlDisplayNames(on: intlIdx, symToStringTag: symToStringTag)
+        // Lazily install each of the 9 ECMA-402 Intl constructors on demand so touching one
+        // constructor (e.g. `Intl.DateTimeFormat`) does not materialize the other 8.
+        try defineLazyGroup(on: tempRoot(at: intlIdx), keys: [("Locale", .builtinMethod)], keyPrefix: "chamois.lazy.intl.locale") { vm, idx in
+            try vm.installIntlLocale(on: idx, symToStringTag: symToStringTag)
+        }
+        try defineLazyGroup(on: tempRoot(at: intlIdx), keys: [("NumberFormat", .builtinMethod)], keyPrefix: "chamois.lazy.intl.numberformat") { vm, idx in
+            try vm.installIntlNumberFormat(on: idx, symToStringTag: symToStringTag)
+        }
+        try defineLazyGroup(on: tempRoot(at: intlIdx), keys: [("DateTimeFormat", .builtinMethod)], keyPrefix: "chamois.lazy.intl.datetimeformat") { vm, idx in
+            try vm.installIntlDateTimeFormat(on: idx, symToStringTag: symToStringTag)
+        }
+        try defineLazyGroup(on: tempRoot(at: intlIdx), keys: [("Collator", .builtinMethod)], keyPrefix: "chamois.lazy.intl.collator") { vm, idx in
+            try vm.installIntlCollator(on: idx, symToStringTag: symToStringTag)
+        }
+        try defineLazyGroup(on: tempRoot(at: intlIdx), keys: [("PluralRules", .builtinMethod)], keyPrefix: "chamois.lazy.intl.pluralrules") { vm, idx in
+            try vm.installIntlPluralRules(on: idx, symToStringTag: symToStringTag)
+        }
+        try defineLazyGroup(on: tempRoot(at: intlIdx), keys: [("Segmenter", .builtinMethod)], keyPrefix: "chamois.lazy.intl.segmenter") { vm, idx in
+            try vm.installIntlSegmenter(on: idx, symToStringTag: symToStringTag, symIterator: symIterator)
+        }
+        try defineLazyGroup(on: tempRoot(at: intlIdx), keys: [("ListFormat", .builtinMethod)], keyPrefix: "chamois.lazy.intl.listformat") { vm, idx in
+            try vm.installIntlListFormat(on: idx, symToStringTag: symToStringTag)
+        }
+        try defineLazyGroup(on: tempRoot(at: intlIdx), keys: [("RelativeTimeFormat", .builtinMethod)], keyPrefix: "chamois.lazy.intl.relativetimeformat") { vm, idx in
+            try vm.installIntlRelativeTimeFormat(on: idx, symToStringTag: symToStringTag)
+        }
+        try defineLazyGroup(on: tempRoot(at: intlIdx), keys: [("DisplayNames", .builtinMethod)], keyPrefix: "chamois.lazy.intl.displaynames") { vm, idx in
+            try vm.installIntlDisplayNames(on: idx, symToStringTag: symToStringTag)
+        }
 
         // Register globalThis.Intl
         try defineBuiltin(.object(globalObject), name: "Intl", value: tempRoot(at: intlIdx), attrs: [.writable, .configurable])

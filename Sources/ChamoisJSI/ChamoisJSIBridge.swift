@@ -719,17 +719,39 @@ public func chamoisJsiGetBridgeOps(_ outOps: UnsafeMutablePointer<ChJsiBridgeOps
     }
 
     ops.lookupShapeSlot = { swiftVm, shapeId, atomId, outWritable in
-        let (slot, writable) = unwrapVM(swiftVm).jsiLookupShapeSlot(shapeId: shapeId, atomId: atomId)
-        outWritable?.pointee = writable ? 1 : 0
+        let (slot, writable, hasLazyProps) = unwrapVM(swiftVm).jsiLookupShapeSlot(shapeId: shapeId, atomId: atomId)
+        outWritable?.pointee = (writable ? 1 : 0) | (hasLazyProps ? 2 : 0)
         return slot
     }
 
     ops.readShapeEnumerableKeys = { swiftVm, shapeId, ctx, sink in
         guard let sink else { return }
-        let atoms = unwrapVM(swiftVm).jsiReadShapeEnumerableKeys(shapeId: shapeId)
+        guard let atoms = unwrapVM(swiftVm).jsiReadShapeEnumerableKeys(shapeId: shapeId) else {
+            sink(ctx, nil, Int.max)
+            return
+        }
         atoms.withUnsafeBufferPointer { buf in
             sink(ctx, buf.baseAddress, buf.count)
         }
+    }
+
+    ops.defineLazyProperties = { swiftVm, objRaw, atomsPtr, attrsPtr, count, ctx, resolveFn, releaseFn, outOk in
+        guard let ctx, let resolveFn, let releaseFn else {
+            outOk?.pointee = 0
+            return CH_DISPATCH_THROW
+        }
+        let atomsBuf = UnsafeBufferPointer(start: atomsPtr, count: Int(count))
+        let attrsBuf = UnsafeBufferPointer(start: attrsPtr, count: Int(count))
+        let (st, ok) = unwrapVM(swiftVm).jsiDefineLazyProperties(
+            JSValue(raw: objRaw),
+            atoms: atomsBuf,
+            attrs: attrsBuf,
+            context: ctx,
+            resolve: resolveFn,
+            release: releaseFn
+        )
+        outOk?.pointee = ok ? 1 : 0
+        return st
     }
 
     ops.allocWeakObject = { swiftVm, objRaw in

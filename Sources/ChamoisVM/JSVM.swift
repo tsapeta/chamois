@@ -1105,6 +1105,21 @@ public final class JSVM: GCRootVisitor {
     var hasNurseryProtoInPIC = false
     /// The atom of `JSVM.symPrim`, the internal property of primitive wrapper objects.
     var symPrimAtom: UInt32 = 0
+    /// The atom of `JSVM.lazyPropsAtomName`, the internal lazy-property table slot on `CH_CELL_OBJECT`.
+    var lazyPropsAtom: UInt32 = UInt32.max
+    /// Per-object lazy property tables indexed by 1-based SMI stored in `lazyPropsAtom`.
+    var lazyPropertyTables: [LazyPropertyTable?] = [nil] // 0 reserved
+    var freeLazyPropertyIds: [UInt32] = []
+    var activeLazyTableCount: Int = 0
+    /// Currently materializing lazy builtin group (for delete/overwrite suppression and snapshotKey tagging).
+    var activeLazyGroup: LazyPropertyGroup? = nil
+    var activeLazyGroupTargetRootIdx: Int = -1
+    var activeLazyGroupKeyPrefix: String? = nil
+    var activeLazyGroupFnIndex: Int = 0
+    /// True while initial `installBuiltins()` is running (suppresses redundant `invalidatePICs()`).
+    var isBootstrappingBuiltins: Bool = false
+    /// Lazily initialized TypedArray/ArrayBuffer/DataView group per active realm (for host/JSI allocation guards).
+    var activeRealmTypedArraysGroup: LazyPropertyGroup? = nil
     var externalMemoryPressureBytes: Int = 0
     /// Lazy expando objects for `CH_CELL_ARRAY` cells with custom properties, accessors, or sparse huge indices.
     /// Keyed by `arrayPtr.raw`, GC-traced as ephemerons and pruned/re-keyed on GC compaction.
@@ -1587,9 +1602,10 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             self.updateCollectionWeakRefs(resolveAlive: resolveAlive)
+            self.updateLazyPropertyWeakRefs(resolveAlive: resolveAlive)
             let hasEph = !self.mapBackings.isEmpty || !self.setBackings.isEmpty || !self.weakMapBackings.isEmpty || !self.arrayExpandos.isEmpty || !self.finalizationRegistryBackings.isEmpty
             self.heap.hasActiveEphemerons = hasEph
-            self.heap.hasActiveWeakRefs = hasEph || !self.weakSetBackings.isEmpty || !self.weakRefBackings.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0
+            self.heap.hasActiveWeakRefs = hasEph || !self.weakSetBackings.isEmpty || !self.weakRefBackings.isEmpty || !self.hostIdentityMap.isEmpty || self.activeWeakObjectCount > 0 || self.activeLazyTableCount > 0
         }
 
         guard bootstrapBuiltins else {
@@ -1686,7 +1702,11 @@ public final class JSVM: GCRootVisitor {
             self.statePtr.pointee.trustVerifiedBytecode = configuration.skipBytecodeChecksum ? 1 : 0
             self.symPrimAtom = self.internAtom(JSVM.symPrim)
             self.shapes.symPrimAtom = self.symPrimAtom
+            self.lazyPropsAtom = self.internAtom(JSVM.lazyPropsAtomName)
+            self.shapes.lazyPropsAtom = self.lazyPropsAtom
+            self.isBootstrappingBuiltins = true
             try installBuiltins()
+            self.isBootstrappingBuiltins = false
             try ensureBoundFunctionSupport()
             self.builtinNativeCount = self.nativeFunctions.count
             // From here on, a new shape with @@hasInstance means user code defined one (see
@@ -1759,6 +1779,12 @@ public final class JSVM: GCRootVisitor {
             if let entry { entry.release(entry.context) }
         }
         jsiHostFunctions.removeAll()
+        for table in lazyPropertyTables {
+            table?.releaseAll()
+        }
+        lazyPropertyTables.removeAll()
+        freeLazyPropertyIds.removeAll()
+        activeLazyTableCount = 0
         ch_json_cache_destroy(statePtr)
         hostObjects.removeAll()
         loadedModules.removeAll()
@@ -4713,6 +4739,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func allocArrayBufferLocked(byteLength: Int, maxByteLength: Int?, isShared: Bool, isImmutable: Bool) throws -> JSValue {
+        try ensureTypedArraysInstalled()
         let box = ExternalBufferBox(byteLength: byteLength, maxByteLength: maxByteLength, isShared: isShared)
         syncFromC()
         let extId = try heap.registerExternalBuffer(box, roots: self)
@@ -4831,6 +4858,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func allocArrayBufferCopyingLocked(bytes: UnsafeBufferPointer<UInt8>) throws -> JSValue {
+        try ensureTypedArraysInstalled()
         let box = ExternalBufferBox(copying: bytes)
         syncFromC()
         let extId = try heap.registerExternalBuffer(box, roots: self)
@@ -4941,6 +4969,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     private func allocBorrowedUint8ArrayLocked(borrowing bytes: UnsafeMutableBufferPointer<UInt8>) throws -> (typedArray: JSValue, arrayBuffer: JSValue) {
+        try ensureTypedArraysInstalled()
         syncFromC()
         let abPtr = try heap.alloc(bytes: MemoryLayout<ChArrayBufferCell>.stride, roots: self)
         syncToC()
@@ -5017,6 +5046,10 @@ public final class JSVM: GCRootVisitor {
         nativeFnMeta.append((name: name, length: length))
         if let snapshotKey {
             nativeFnSnapshotKeys[id] = snapshotKey
+        } else if let prefix = activeLazyGroupKeyPrefix {
+            let localIdx = activeLazyGroupFnIndex
+            activeLazyGroupFnIndex &+= 1
+            nativeFnSnapshotKeys[id] = "\(prefix)#\(localIdx)"
         }
         if activeRealmId != 0 {
             nativeFnRealm[id] = activeRealmId
@@ -5066,6 +5099,11 @@ public final class JSVM: GCRootVisitor {
         let id = UInt32(nativeFunctions.count)
         nativeFunctions.append(fn)
         nativeFnMeta.append((name: "", length: 0))
+        if let prefix = activeLazyGroupKeyPrefix {
+            let localIdx = activeLazyGroupFnIndex
+            activeLazyGroupFnIndex &+= 1
+            nativeFnSnapshotKeys[id] = "\(prefix)#\(localIdx)"
+        }
         if activeRealmId != 0 {
             nativeFnRealm[id] = activeRealmId
         }
@@ -5162,6 +5200,14 @@ public final class JSVM: GCRootVisitor {
         }
 
         let atom = internAtom(name)
+        if let g = activeLazyGroup, let ptr = target.asPtr, !ptr.isNull {
+            let suppressed = isAnyRealmGlobalObject(ptr)
+                ? g.suppressedGlobalAtoms.contains(atom)
+                : g.suppressedNonGlobalAtoms.contains(atom)
+            if suppressed {
+                return
+            }
+        }
         let rootMark = tempRoots.count
         let targetIdx = pushTempRoot(target)
         defer { popTempRoots(to: rootMark) }
@@ -5795,7 +5841,7 @@ public final class JSVM: GCRootVisitor {
 
     private func plainAssignCount(shapeId: UInt32) -> UInt32 {
         // A dictionary shape gives 0: the C copy path gives the source shape to the new object.
-        guard shapeId != shapes.rootShapeId, !ShapeTable.isDictionary(shapeId), shapes.isValidShapeId(shapeId) else { return 0 }
+        guard shapeId != shapes.rootShapeId, !ShapeTable.isDictionary(shapeId), shapes.isValidShapeId(shapeId), !shapes.hasLazyProps(shapeId) else { return 0 }
         let n = Int(shapes.propCount(of: shapeId))
         guard n > 0, n <= 255, shapes.liveCount(of: shapeId) == n, shapes.hasDefaultAttrsOnly(shapeId) else { return 0 }
         let entries = shapes.orderedEntries(of: shapeId)
@@ -5819,6 +5865,7 @@ public final class JSVM: GCRootVisitor {
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT,
               (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0,
+              !shapes.hasLazyProps(hdr.extra),
               !isAnyRealmGlobalObject(ptr) else { return keys }
         let kHdr = heap.rawPtr(keysPtr).load(as: ChCellHeader.self)
         guard UInt32(kHdr.kind) == CH_CELL_ARRAY, kHdr.aux == UInt16(CH_ELEM_PACKED_SV), kHdr.extra <= 1024 else { return keys }
@@ -5918,6 +5965,7 @@ public final class JSVM: GCRootVisitor {
         if UInt32(hdr.kind) == CH_CELL_OBJECT {
             guard (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
                   (hdr.extra & CH_FOR_IN_ARRAY_LEN_BIT) == 0,
+                  !shapes.hasLazyProps(hdr.extra),
                   !isAnyRealmGlobalObject(ptr) else { return }
             let obj = targetRaw.load(as: ChObjectCell.self)
             keyShape = obj.header.extra
@@ -5960,6 +6008,7 @@ public final class JSVM: GCRootVisitor {
             let p = heap.rawPtr(HeapPtr32(unchecked: cur)).load(as: ChObjectCell.self)
             guard UInt32(p.header.kind) == CH_CELL_OBJECT,
                   (p.header.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
+                  !shapes.hasLazyProps(p.header.extra),
                   !isAnyRealmGlobalObject(HeapPtr32(unchecked: cur)) else { return }
             protos.append(cur)
             protoShapes.append(p.header.extra)
@@ -6730,28 +6779,51 @@ public final class JSVM: GCRootVisitor {
         let hdr = raw.load(as: ChCellHeader.self)
         switch UInt32(hdr.kind) {
         case CH_CELL_OBJECT:
-            let shapeId = hdr.extra
-            if (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) != 0 {
-                if let cellVal = mappedArgCellValue(objPtr: ptr, key: atomName(atomId)) {
+            var curObjVal = objVal
+            var curPtr = ptr
+            var curRaw = raw
+            var curHdr = hdr
+            var shapeId = curHdr.extra
+            if (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) != 0 {
+                if let cellVal = mappedArgCellValue(objPtr: curPtr, key: atomName(atomId)) {
                     return readUpvalCellValue(cellVal)
                 }
             }
-            if let slot = shapes.lookupSlot(shapeId: shapeId, atomId: atomId) {
-                if slot < hdr.aux {
-                    let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            var slotOpt = shapes.lookupSlot(shapeId: shapeId, atomId: atomId)
+            if slotOpt == nil && shapes.hasLazyProps(shapeId) {
+                let objIdx = pushTempRoot(curObjVal)
+                defer { popTempRoots(to: objIdx) }
+                if try resolveLazyPropertyIfPresent(tempRoot(at: objIdx), atomId: atomId) {
+                    curObjVal = tempRoot(at: objIdx)
+                    curPtr = curObjVal.asPtr!
+                    curRaw = heap.rawPtr(curPtr)
+                    curHdr = curRaw.load(as: ChCellHeader.self)
+                    shapeId = curHdr.extra
+                    slotOpt = shapes.lookupSlot(shapeId: shapeId, atomId: atomId)
+                } else {
+                    curObjVal = tempRoot(at: objIdx)
+                    curPtr = curObjVal.asPtr!
+                    curRaw = heap.rawPtr(curPtr)
+                    curHdr = curRaw.load(as: ChCellHeader.self)
+                    shapeId = curHdr.extra
+                }
+            }
+            if let slot = slotOpt {
+                if slot < curHdr.aux {
+                    let slots = curRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
                     let val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
                     if let acc = asAccessorCell(val) {
-                        let cacheOwn = (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0
+                        let cacheOwn = (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0
                         return try invokeGetter(
                             acc,
-                            receiver: objVal,
+                            receiver: curObjVal,
                             receiverShape: cacheOwn ? shapeId : nil,
                             ic: cacheOwn ? ic : nil,
                             ownSlot: cacheOwn ? UInt32(slot) : nil,
                             ownAtomId: cacheOwn ? atomId : nil
                         )
                     }
-                    if (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
+                    if (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
                         recordMegaGet(shapeId: shapeId, atomId: atomId, kind: CH_PIC_OWN_INLINE, slot: UInt32(slot), aux: 0, holderShape: 0)
                         if let ic {
                             recordPIC(ic: ic, shapeId: shapeId, kind: CH_PIC_OWN_INLINE, slot: UInt32(slot), aux: 0)
@@ -6759,24 +6831,24 @@ public final class JSVM: GCRootVisitor {
                     }
                     return val
                 } else {
-                    let obj = raw.load(as: ChObjectCell.self)
-                    let ovfIdx = (Int(slot) - Int(hdr.aux))
+                    let obj = curRaw.load(as: ChObjectCell.self)
+                    let ovfIdx = (Int(slot) - Int(curHdr.aux))
                     if obj.overflow != 0 {
                         let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
                         let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
                         let val = heap.unpackSmallValue(SmallValue(raw: slots[ovfIdx]))
                         if let acc = asAccessorCell(val) {
-                            let cacheOwn = (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0
+                            let cacheOwn = (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0
                             return try invokeGetter(
                                 acc,
-                                receiver: objVal,
+                                receiver: curObjVal,
                                 receiverShape: cacheOwn ? shapeId : nil,
                                 ic: cacheOwn ? ic : nil,
                                 ownSlot: cacheOwn ? UInt32(slot) : nil,
                                 ownAtomId: cacheOwn ? atomId : nil
                             )
                         }
-                        if (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
+                        if (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
                             recordMegaGet(shapeId: shapeId, atomId: atomId, kind: CH_PIC_OWN_OVERFLOW, slot: UInt32(ovfIdx), aux: 0, holderShape: 0)
                             if let ic {
                                 recordPIC(ic: ic, shapeId: shapeId, kind: CH_PIC_OWN_OVERFLOW, slot: UInt32(ovfIdx), aux: 0)
@@ -6786,13 +6858,14 @@ public final class JSVM: GCRootVisitor {
                     }
                 }
             }
-            let obj = raw.load(as: ChObjectCell.self)
-            if obj.proto != 0, (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
+            let obj = curRaw.load(as: ChObjectCell.self)
+            if obj.proto != 0, (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
+               !shapes.hasLazyProps(shapeId),
                recordProtoAbsentPIC(ic: ic, receiverShape: shapeId, proto: obj.proto, atomId: atomId) {
                 return .undefined
             }
             return try lookupProtoProperty(
-                receiver: objVal,
+                receiver: curObjVal,
                 proto: HeapPtr32(unchecked: obj.proto),
                 atomId: atomId,
                 receiverShape: shapeId,
@@ -6966,20 +7039,45 @@ public final class JSVM: GCRootVisitor {
             if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr {
                 return try lookupProtoProperty(receiver: objVal, proto: expPtr, atomId: atomId, receiverShape: nil, ic: nil)
             }
-            return try lookupProtoProperty(receiver: objVal, proto: typedArraySubProto(for: hdr.aux), atomId: atomId, receiverShape: nil, ic: nil)
+            var curTaVal = objVal
+            var curTaAux = hdr.aux
+            if typedArrayProto.isNull {
+                let taIdx = pushTempRoot(curTaVal)
+                defer { popTempRoots(to: taIdx) }
+                try ensureTypedArraysInstalled()
+                curTaVal = tempRoot(at: taIdx)
+                curTaAux = heap.rawPtr(curTaVal.asPtr!).load(as: ChCellHeader.self).aux
+            }
+            return try lookupProtoProperty(receiver: curTaVal, proto: typedArraySubProto(for: curTaAux), atomId: atomId, receiverShape: nil, ic: nil)
 
         case CH_CELL_ARRAY_BUFFER:
             if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr {
                 return try lookupProtoProperty(receiver: objVal, proto: expPtr, atomId: atomId, receiverShape: nil, ic: nil)
             }
-            let abProto = (hdr.aux & UInt16(CH_AB_AUX_SHARED)) != 0 ? sharedArrayBufferProto : arrayBufferProto
-            return try lookupProtoProperty(receiver: objVal, proto: abProto, atomId: atomId, receiverShape: nil, ic: nil)
+            var curAbVal = objVal
+            var curAbAux = hdr.aux
+            if arrayBufferProto.isNull {
+                let abIdx = pushTempRoot(curAbVal)
+                defer { popTempRoots(to: abIdx) }
+                try ensureTypedArraysInstalled()
+                curAbVal = tempRoot(at: abIdx)
+                curAbAux = heap.rawPtr(curAbVal.asPtr!).load(as: ChCellHeader.self).aux
+            }
+            let abProto = (curAbAux & UInt16(CH_AB_AUX_SHARED)) != 0 ? sharedArrayBufferProto : arrayBufferProto
+            return try lookupProtoProperty(receiver: curAbVal, proto: abProto, atomId: atomId, receiverShape: nil, ic: nil)
 
         case CH_CELL_DATA_VIEW:
             if !arrayExpandos.isEmpty, let expVal = arrayExpandos[ptr.raw], let expPtr = expVal.asPtr {
                 return try lookupProtoProperty(receiver: objVal, proto: expPtr, atomId: atomId, receiverShape: nil, ic: nil)
             }
-            return try lookupProtoProperty(receiver: objVal, proto: dataViewProto, atomId: atomId, receiverShape: nil, ic: nil)
+            var curDvVal = objVal
+            if dataViewProto.isNull {
+                let dvIdx = pushTempRoot(curDvVal)
+                defer { popTempRoots(to: dvIdx) }
+                try ensureTypedArraysInstalled()
+                curDvVal = tempRoot(at: dvIdx)
+            }
+            return try lookupProtoProperty(receiver: curDvVal, proto: dataViewProto, atomId: atomId, receiverShape: nil, ic: nil)
 
         case CH_CELL_JSI_HOST_OBJ:
             return try jsiHostObjectGet(objVal, atomId: atomId)
@@ -7373,6 +7471,8 @@ public final class JSVM: GCRootVisitor {
             guard receiver.isObject, let rp = receiver.asPtr, !rp.isNull else { return false }
             return UInt32(heap.rawPtr(rp).load(as: ChCellHeader.self).kind) == CH_CELL_OBJECT
         }()
+        var curReceiver = receiver
+        var curProto = proto
         var cur = proto
         var steps = 0
         // Every object before `cur` on the chain is a plain CH_CELL_OBJECT (see
@@ -7564,88 +7664,111 @@ public final class JSVM: GCRootVisitor {
                 continue
             }
             guard UInt32(hdr.kind) == CH_CELL_OBJECT else { break }
-            if let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) {
-                if slot < hdr.aux {
-                    let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            var curRaw = raw
+            var curHdr = hdr
+            var slotOpt = shapes.lookupSlot(shapeId: curHdr.extra, atomId: atomId)
+            if slotOpt == nil && shapes.hasLazyProps(curHdr.extra) {
+                let mark = pushTempRoot(curReceiver)
+                let protoRootIdx = pushTempRoot(curProto.isNull ? .undefined : .object(curProto))
+                let curIdx = pushTempRoot(.object(cur))
+                defer { popTempRoots(to: mark) }
+                if try resolveLazyPropertyIfPresent(tempRoot(at: curIdx), atomId: atomId) {
+                    curReceiver = tempRoot(at: mark)
+                    curProto = tempRoot(at: protoRootIdx).asPtr ?? .null
+                    cur = tempRoot(at: curIdx).asPtr!
+                    curRaw = heap.rawPtr(cur)
+                    curHdr = curRaw.load(as: ChCellHeader.self)
+                    slotOpt = shapes.lookupSlot(shapeId: curHdr.extra, atomId: atomId)
+                } else {
+                    curReceiver = tempRoot(at: mark)
+                    curProto = tempRoot(at: protoRootIdx).asPtr ?? .null
+                    cur = tempRoot(at: curIdx).asPtr!
+                    curRaw = heap.rawPtr(cur)
+                    curHdr = curRaw.load(as: ChCellHeader.self)
+                }
+            }
+            if let slot = slotOpt {
+                if slot < curHdr.aux {
+                    let slots = curRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
                     let val = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
-                    let canCacheProto = interPlain && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 && (!isPlainObjReceiver || steps == 1)
+                    let canCacheProto = interPlain && (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 && (!isPlainObjReceiver || steps == 1)
                     if canCacheProto && receiverShape != nil {
-                        markProtoChainInPIC(proto.raw)
+                        markProtoChainInPIC(curProto.raw)
                     }
                     if let acc = asAccessorCell(val) {
                         let directPlain = isPlainObjReceiver && steps == 1 && canCacheProto
                         let notArgs = directPlain && {
-                            guard let rp = receiver.asPtr, !rp.isNull else { return false }
+                            guard let rp = curReceiver.asPtr, !rp.isNull else { return false }
                             return (heap.rawPtr(rp).load(as: ChCellHeader.self).flags & UInt8(CH_FLAG_ARGUMENTS)) == 0
                         }()
                         return try invokeGetter(
                             acc,
-                            receiver: receiver,
+                            receiver: curReceiver,
                             receiverShape: canCacheProto ? receiverShape : nil,
                             ic: canCacheProto ? ic : nil,
-                            protoGuard: isPlainObjReceiver ? proto.raw : 0,
+                            protoGuard: isPlainObjReceiver ? curProto.raw : 0,
                             ownAtomId: notArgs ? atomId : nil,
                             protoSlot: directPlain ? UInt32(slot) : nil,
-                            protoHolderShape: directPlain ? hdr.extra : 0
+                            protoHolderShape: directPlain ? curHdr.extra : 0
                         )
                     }
                     if let rShape = receiverShape, canCacheProto {
                         if isPlainObjReceiver && steps == 1,
-                           let rp = receiver.asPtr, !rp.isNull,
+                           let rp = curReceiver.asPtr, !rp.isNull,
                            (heap.rawPtr(rp).load(as: ChCellHeader.self).flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
-                            recordMegaGet(shapeId: rShape, atomId: atomId, kind: CH_PIC_PROTO_INLINE, slot: UInt32(slot), aux: cur.raw, holderShape: hdr.extra)
+                            recordMegaGet(shapeId: rShape, atomId: atomId, kind: CH_PIC_PROTO_INLINE, slot: UInt32(slot), aux: cur.raw, holderShape: curHdr.extra)
                         }
                         if let ic {
                             recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_INLINE, slot: UInt32(slot), aux: cur.raw)
                         }
-                    } else if let rShape = receiverShape, isPlainObjReceiver, interPlain && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 && steps >= 2 && steps <= 15 && slot < 65535 {
-                        markProtoChainInPIC(proto.raw)
+                    } else if let rShape = receiverShape, isPlainObjReceiver, interPlain && (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 && steps >= 2 && steps <= 15 && slot < 65535 {
+                        markProtoChainInPIC(curProto.raw)
                         let packedSlot = (UInt32(steps - 1) << 16) | UInt32(slot)
-                        if let rp = receiver.asPtr, !rp.isNull,
+                        if let rp = curReceiver.asPtr, !rp.isNull,
                            (heap.rawPtr(rp).load(as: ChCellHeader.self).flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
-                            recordMegaGet(shapeId: rShape, atomId: atomId, kind: CH_PIC_PROTO_DEEP_INLINE, slot: packedSlot, aux: proto.raw, holderShape: hdr.extra)
+                            recordMegaGet(shapeId: rShape, atomId: atomId, kind: CH_PIC_PROTO_DEEP_INLINE, slot: packedSlot, aux: curProto.raw, holderShape: curHdr.extra)
                         }
                         if let ic {
-                            recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_DEEP_INLINE, slot: packedSlot, aux: proto.raw)
+                            recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_DEEP_INLINE, slot: packedSlot, aux: curProto.raw)
                         }
                     }
                     return val
                 } else {
-                    let obj = raw.load(as: ChObjectCell.self)
+                    let obj = curRaw.load(as: ChObjectCell.self)
                     if obj.overflow != 0 {
-                        let ovfIdx = (Int(slot) - Int(hdr.aux))
+                        let ovfIdx = (Int(slot) - Int(curHdr.aux))
                         let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: obj.overflow))
                         let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
                         let val = heap.unpackSmallValue(SmallValue(raw: slots[ovfIdx]))
                         if let acc = asAccessorCell(val) {
-                            let canCacheProto = interPlain && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 && (!isPlainObjReceiver || steps == 1)
+                            let canCacheProto = interPlain && (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 && (!isPlainObjReceiver || steps == 1)
                             if canCacheProto && receiverShape != nil {
-                                markProtoChainInPIC(proto.raw)
+                                markProtoChainInPIC(curProto.raw)
                             }
                             return try invokeGetter(
                                 acc,
-                                receiver: receiver,
+                                receiver: curReceiver,
                                 receiverShape: canCacheProto ? receiverShape : nil,
                                 ic: canCacheProto ? ic : nil,
-                                protoGuard: isPlainObjReceiver ? proto.raw : 0
+                                protoGuard: isPlainObjReceiver ? curProto.raw : 0
                             )
                         }
-                        if let rShape = receiverShape, isPlainObjReceiver, interPlain && (hdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 && steps >= 1 && steps <= 15 && ovfIdx < 65535 {
-                            markProtoChainInPIC(proto.raw)
+                        if let rShape = receiverShape, isPlainObjReceiver, interPlain && (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0 && steps >= 1 && steps <= 15 && ovfIdx < 65535 {
+                            markProtoChainInPIC(curProto.raw)
                             let packedSlot = (UInt32(steps - 1) << 16) | UInt32(ovfIdx)
-                            if let rp = receiver.asPtr, !rp.isNull,
+                            if let rp = curReceiver.asPtr, !rp.isNull,
                                (heap.rawPtr(rp).load(as: ChCellHeader.self).flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 {
-                                recordMegaGet(shapeId: rShape, atomId: atomId, kind: CH_PIC_PROTO_OVERFLOW, slot: packedSlot, aux: proto.raw, holderShape: hdr.extra)
+                                recordMegaGet(shapeId: rShape, atomId: atomId, kind: CH_PIC_PROTO_OVERFLOW, slot: packedSlot, aux: curProto.raw, holderShape: curHdr.extra)
                             }
                             if let ic {
-                                recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_OVERFLOW, slot: packedSlot, aux: proto.raw)
+                                recordPIC(ic: ic, shapeId: rShape, kind: CH_PIC_PROTO_OVERFLOW, slot: packedSlot, aux: curProto.raw)
                             }
                         }
                         return val
                     }
                 }
             }
-            let obj = raw.load(as: ChObjectCell.self)
+            let obj = curRaw.load(as: ChObjectCell.self)
             cur = HeapPtr32(unchecked: obj.proto)
         }
         return .undefined
@@ -8118,6 +8241,33 @@ public final class JSVM: GCRootVisitor {
                 return
             }
         } else {
+            if shapes.hasLazyProps(oldShape) {
+                switch consumePendingLazyPropertyForSet(objPtr: ptr, shapeId: oldShape, atomId: atomId) {
+                case .notFound:
+                    break
+                case .readOnly:
+                    syncToC()
+                    if strict {
+                        throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
+                    }
+                    return
+                case .writable(let lazyAttrs):
+                    if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 {
+                        syncToC()
+                        if strict {
+                            throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
+                        }
+                        return
+                    }
+                    try defineOwnPropertyLocked(tempRoot(at: objIdx), atomId: atomId, value: tempRoot(at: valIdx), attrs: lazyAttrs, ic: nil)
+                    return
+                case .materializeFirst:
+                    if try resolveLazyPropertyIfPresent(tempRoot(at: objIdx), atomId: atomId) {
+                        try setPropertyLocked(tempRoot(at: objIdx), atomId: atomId, value: tempRoot(at: valIdx), ic: ic, strict: strict)
+                        return
+                    }
+                }
+            }
             // Single-pass prototype check for Proxy or inherited accessor setter
             let obj = raw.load(as: ChObjectCell.self)
             var pCur = obj.proto
@@ -8227,6 +8377,24 @@ public final class JSVM: GCRootVisitor {
                             return
                         }
                         if !shapes.attrs(of: pHdr.extra, atomId: atomId).contains(.writable) {
+                            if strict {
+                                syncToC()
+                                throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
+                            }
+                            syncToC()
+                            return
+                        }
+                        break
+                    }
+                    if shapes.hasLazyProps(pHdr.extra),
+                       let pLazyInfo = pendingLazyPropertyInfo(objPtr: pPtr, shapeId: pHdr.extra, atomId: atomId) {
+                        if !pLazyInfo.attrs.contains(.writable) {
+                            if pLazyInfo.isGroup {
+                                if try resolveLazyPropertyIfPresent(.object(pPtr), atomId: atomId) {
+                                    try setPropertyLocked(tempRoot(at: objIdx), atomId: atomId, value: tempRoot(at: valIdx), ic: ic, strict: strict)
+                                    return
+                                }
+                            }
                             if strict {
                                 syncToC()
                                 throw VMError.jsException("TypeError: Cannot assign to read only property '\(atomName(atomId))'")
@@ -8472,7 +8640,11 @@ public final class JSVM: GCRootVisitor {
         if let existing = arrayExpandos[ptr0.raw], let expPtr = existing.asPtr, !expPtr.isNull {
             return expPtr
         }
-        let hdr0 = heap.rawPtr(ptr0).load(as: ChCellHeader.self)
+        if typedArrayProto.isNull {
+            try ensureTypedArraysInstalled()
+        }
+        let movedPtr0 = tempRoot(at: mark).asPtr!
+        let hdr0 = heap.rawPtr(movedPtr0).load(as: ChCellHeader.self)
         let defaultProto: HeapPtr32
         switch UInt32(hdr0.kind) {
         case CH_CELL_TYPED_ARRAY:
@@ -8705,9 +8877,18 @@ public final class JSVM: GCRootVisitor {
         var ptr = tempRoot(at: objIdx).asPtr!
         var raw = heap.rawPtr(ptr)
         var hdr = raw.load(as: ChCellHeader.self)
-        let oldShape = hdr.extra
+        var oldShape = hdr.extra
 
-        let existed = shapes.lookupSlot(shapeId: oldShape, atomId: atomId) != nil
+        var existed = shapes.lookupSlot(shapeId: oldShape, atomId: atomId) != nil
+        if !existed && shapes.hasLazyProps(oldShape) && hasPendingLazyProperty(objPtr: ptr, shapeId: oldShape, atomId: atomId) {
+            if try resolveLazyPropertyIfPresent(tempRoot(at: objIdx), atomId: atomId) {
+                ptr = tempRoot(at: objIdx).asPtr!
+                raw = heap.rawPtr(ptr)
+                hdr = raw.load(as: ChCellHeader.self)
+                oldShape = hdr.extra
+                existed = shapes.lookupSlot(shapeId: oldShape, atomId: atomId) != nil
+            }
+        }
         // Shared shapes must agree on which slots hold accessor cells (see ShapeTable.otherTransitions).
         let newIsAccessor = valIdx.map { asAccessorCell(tempRoot(at: $0)) != nil }
         let targetShape: UInt32
@@ -8818,7 +8999,20 @@ public final class JSVM: GCRootVisitor {
     }
 
     public func defineBuiltin(_ objVal: JSValue, name: String, value: JSValue, attrs: PropAttrs) throws {
-        try defineOwnProperty(objVal, atomId: internAtom(name), value: value, attrs: attrs)
+        let atomId = internAtom(name)
+        if activeLazyGroup != nil, objVal == .object(globalObject),
+           let kind = Self.standardCtorProtoKinds[name] {
+            registerCtorProtoKind(value, kind: kind)
+        }
+        if let g = activeLazyGroup, let ptr = objVal.asPtr, !ptr.isNull {
+            let suppressed = isAnyRealmGlobalObject(ptr)
+                ? g.suppressedGlobalAtoms.contains(atomId)
+                : g.suppressedNonGlobalAtoms.contains(atomId)
+            if suppressed {
+                return
+            }
+        }
+        try defineOwnProperty(objVal, atomId: atomId, value: value, attrs: attrs)
     }
 
     /// ES6 OrdinarySetWithOwnDescriptor / `[[Set]](P, V, Receiver)` supporting `super.x = v` and `Reflect.set`.
@@ -9107,17 +9301,31 @@ public final class JSVM: GCRootVisitor {
         case CH_CELL_OBJECT:
             if key.hasPrefix(JSVM.internalPrefix) { return nil }
             let atom = internAtom(key)
-            guard let slot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) else { return nil }
-            let attrs = shapes.attrs(of: hdr.extra, atomId: atom)
-            if (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) != 0, let cellVal = mappedArgCellValue(objPtr: ptr, key: key) {
+            var curPtr = ptr
+            var curRaw = raw
+            var curHdr = hdr
+            var slotOpt = shapes.lookupSlot(shapeId: curHdr.extra, atomId: atom)
+            if slotOpt == nil && shapes.hasLazyProps(curHdr.extra) && hasPendingLazyProperty(objPtr: curPtr, shapeId: curHdr.extra, atomId: atom) {
+                let objIdx = pushTempRoot(obj)
+                defer { popTempRoots(to: objIdx) }
+                if try resolveLazyPropertyIfPresent(tempRoot(at: objIdx), atomId: atom) {
+                    curPtr = tempRoot(at: objIdx).asPtr!
+                    curRaw = heap.rawPtr(curPtr)
+                    curHdr = curRaw.load(as: ChCellHeader.self)
+                    slotOpt = shapes.lookupSlot(shapeId: curHdr.extra, atomId: atom)
+                }
+            }
+            guard let slot = slotOpt else { return nil }
+            let attrs = shapes.attrs(of: curHdr.extra, atomId: atom)
+            if (curHdr.flags & UInt8(CH_FLAG_ARGUMENTS)) != 0, let cellVal = mappedArgCellValue(objPtr: curPtr, key: key) {
                 return .data(value: readUpvalCellValue(cellVal), attrs: attrs)
             }
             let slotVal: JSValue
-            if slot < hdr.aux {
-                let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+            if slot < curHdr.aux {
+                let slots = curRaw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
                 slotVal = heap.unpackSmallValue(SmallValue(raw: slots[Int(slot)]))
             } else {
-                let objCell = raw.load(as: ChObjectCell.self)
+                let objCell = curRaw.load(as: ChObjectCell.self)
                 guard objCell.overflow != 0 else { return nil }
                 let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: objCell.overflow))
                 let slots = ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride).assumingMemoryBound(to: UInt32.self)
@@ -9257,6 +9465,9 @@ public final class JSVM: GCRootVisitor {
             if key.hasPrefix(JSVM.internalPrefix) { return nil }
             let atom = internAtom(key)
             guard shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) != nil else {
+                if shapes.hasLazyProps(hdr.extra) {
+                    return pendingLazyPropertyAttrs(objPtr: ptr, shapeId: hdr.extra, atomId: atom)
+                }
                 recordOwnKey(shapeId: hdr.extra, key: key, present: false)
                 return nil
             }
@@ -9390,7 +9601,7 @@ public final class JSVM: GCRootVisitor {
         guard let slot = shapes.lookupSlot(shapeId: newShape, atomId: atomId) else { return }
         let isNew = newShape != oldShape
         // @ref LLP 0003#dictionary-shapes -- no cached transition starts or ends at a dictionary shape
-        if isNew && (ShapeTable.isDictionary(oldShape) || ShapeTable.isDictionary(newShape)) { return }
+        if isNew && (ShapeTable.isDictionary(oldShape) || ShapeTable.isDictionary(newShape) || shapes.hasLazyProps(oldShape)) { return }
         if slot >= hdr.aux {
             // Existing overflow slot update (CH_PIC_OWN_OVERFLOW)
             guard !isNew else { return }
@@ -9448,7 +9659,8 @@ public final class JSVM: GCRootVisitor {
             let obj = raw.load(as: ChObjectCell.self)
             let flags = obj.header.flags
             guard UInt32(obj.header.kind) == CH_CELL_OBJECT,
-                  (flags & UInt8(CH_FLAG_ARGUMENTS)) == 0 else { return nil }
+                  (flags & UInt8(CH_FLAG_ARGUMENTS)) == 0,
+                  !shapes.hasLazyProps(obj.header.extra) else { return nil }
             if let slot = shapes.lookupSlot(shapeId: obj.header.extra, atomId: atomId) {
                 guard (flags & UInt8(CH_FLAG_FROZEN)) == 0,
                       shapes.attrs(of: obj.header.extra, atomId: atomId).contains(.writable) else { return nil }
@@ -9486,7 +9698,8 @@ public final class JSVM: GCRootVisitor {
         let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
         guard UInt32(hdr.kind) == CH_CELL_OBJECT, hdr.extra != oldShape,
               (hdr.flags & UInt8(CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS | CH_FLAG_NON_EXTENSIBLE)) == 0,
-              !shapes.hasSymPrim(oldShape) else { return }
+              !shapes.hasSymPrim(oldShape),
+              !shapes.hasLazyProps(oldShape) else { return }
         let newShape = hdr.extra
         guard !ShapeTable.isDictionary(oldShape), !ShapeTable.isDictionary(newShape) else { return }
         // The data-property edge from oldShape for the key with these attributes leads to newShape,
@@ -9668,7 +9881,7 @@ public final class JSVM: GCRootVisitor {
     func recordMegaSet(shapeId: UInt32, atomId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, defaultAttrs: Bool) {
         // @ref LLP 0003#dictionary-shapes -- no cached transition starts or ends at a dictionary shape
         if kind == CH_PIC_ADD_INLINE || kind == CH_PIC_ADD_INLINE_PROTO {
-            if ShapeTable.isDictionary(shapeId) { return }
+            if ShapeTable.isDictionary(shapeId) || shapes.hasLazyProps(shapeId) { return }
             if kind == CH_PIC_ADD_INLINE && ShapeTable.isDictionary(aux) { return }
         }
         if aux != 0 && kind == CH_PIC_ADD_INLINE_PROTO {
@@ -9692,6 +9905,7 @@ public final class JSVM: GCRootVisitor {
             let p = heap.rawPtr(HeapPtr32(unchecked: cur)).load(as: ChObjectCell.self)
             guard UInt32(p.header.kind) == CH_CELL_OBJECT,
                   (p.header.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) == 0,
+                  !shapes.hasLazyProps(p.header.extra),
                   shapes.lookupSlot(shapeId: p.header.extra, atomId: atomId) == nil else { return false }
             if hops == 0 { firstShape = p.header.extra }
             cur = p.proto
@@ -9717,9 +9931,11 @@ public final class JSVM: GCRootVisitor {
         guard !holder.isNull else { return false }
         let h = heap.rawPtr(holder).load(as: ChObjectCell.self)
         guard UInt32(h.header.kind) == CH_CELL_OBJECT, (h.header.flags & UInt8(CH_FLAG_ARGUMENTS)) == 0, h.proto != 0,
+              !shapes.hasLazyProps(h.header.extra),
               shapes.lookupSlot(shapeId: h.header.extra, atomId: atomId) == nil else { return false }
         let p = heap.rawPtr(HeapPtr32(unchecked: h.proto)).load(as: ChObjectCell.self)
         guard UInt32(p.header.kind) == CH_CELL_OBJECT, p.proto == 0,
+              !shapes.hasLazyProps(p.header.extra),
               shapes.lookupSlot(shapeId: p.header.extra, atomId: atomId) == nil else { return false }
         markProtoChainInPIC(holder.raw)
         recordPIC(ic: ic, shapeId: h.header.extra, kind: CH_PIC_HOLDER_ABSENT, slot: p.header.extra, aux: 0)
@@ -9729,6 +9945,7 @@ public final class JSVM: GCRootVisitor {
     private func recordPIC(ic: UnsafeMutablePointer<ChPic4>, shapeId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32) {
         // @ref LLP 0003#dictionary-shapes -- a PIC never holds a dictionary shape id (JIT code keeps PIC shapes)
         if ShapeTable.isDictionary(shapeId) { return }
+        if (kind == CH_PIC_ADD_INLINE || kind == CH_PIC_ADD_INLINE_PROTO) && shapes.hasLazyProps(shapeId) { return }
         if kind == CH_PIC_ADD_INLINE && ShapeTable.isDictionary(aux) { return }
         if (kind == CH_PIC_PROTO_ABSENT || kind == CH_PIC_HOLDER_ABSENT) && ShapeTable.isDictionary(slot) { return }
         let isProtoKeyed = (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_DEEP_INLINE || kind == CH_PIC_PROTO_OVERFLOW
@@ -10600,6 +10817,14 @@ public final class JSVM: GCRootVisitor {
                 if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 || !shapes.attrs(of: hdr.extra, atomId: atomId).contains(.configurable) {
                     return false
                 }
+            } else if shapes.hasLazyProps(hdr.extra) {
+                let res = deletePendingLazyProperty(objPtr: ptr, shapeId: hdr.extra, atomId: atomId)
+                if res.found {
+                    if res.deleted && !picPrototypeHolders.isEmpty && picPrototypeHolders.contains(ptr.raw) {
+                        invalidatePICs()
+                    }
+                    return res.deleted
+                }
             }
             let deletedSlot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId)
             // @ref LLP 0003#dictionary-shapes -- many deletes give the object a dictionary shape, which uses the slots again
@@ -10793,6 +11018,9 @@ public final class JSVM: GCRootVisitor {
                 let hdr = raw.load(as: ChCellHeader.self)
                 if UInt32(hdr.kind) == CH_CELL_OBJECT {
                     if shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) != nil { return true }
+                    if shapes.hasLazyProps(hdr.extra) && hasPendingLazyProperty(objPtr: ptr, shapeId: hdr.extra, atomId: atomId) {
+                        return true
+                    }
                     let p = raw.load(as: ChObjectCell.self).proto
                     if p == 0 { return false }
                     cur = .object(HeapPtr32(unchecked: p))
@@ -10961,10 +11189,18 @@ public final class JSVM: GCRootVisitor {
 
     @discardableResult
     func preventObjectExtensionsThrowing(_ val: JSValue) throws -> Bool {
-        guard (val.isObject || val.isClosure), let ptr = val.asPtr, !ptr.isNull else { return true }
-        let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        guard (val.isObject || val.isClosure), let ptr0 = val.asPtr, !ptr0.isNull else { return true }
+        let mark = pushTempRoot(val)
+        defer { popTempRoots(to: mark) }
+        var ptr = ptr0
+        var hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        if val.isObject && UInt32(hdr.kind) == CH_CELL_OBJECT && shapes.hasLazyProps(hdr.extra) {
+            try materializeAllLazyProperties(tempRoot(at: mark))
+            ptr = tempRoot(at: mark).asPtr!
+            hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
+        }
         if val.isObject && UInt32(hdr.kind) == CH_CELL_PROXY {
-            return try proxyPreventExtensions(proxy: val)
+            return try proxyPreventExtensions(proxy: tempRoot(at: mark))
         }
         if val.isObject && UInt32(hdr.kind) == CH_CELL_TYPED_ARRAY {
             let ta = heap.rawPtr(ptr).load(as: ChTypedArrayCell.self)
@@ -11164,7 +11400,11 @@ public final class JSVM: GCRootVisitor {
             return
         }
         if UInt32(hdr.kind) == CH_CELL_OBJECT {
-            let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: false)
+            if shapes.hasLazyProps(hdr.extra) {
+                try materializeAllLazyProperties(tempRoot(at: mark))
+            }
+            let curShape = heap.rawPtr(tempRoot(at: mark).asPtr!).load(as: ChCellHeader.self).extra
+            let entries = shapes.orderedEntries(of: curShape, enumerableOnly: false)
             for (atomId, _) in entries {
                 let oldAttrs = shapes.attrs(of: heap.rawPtr(tempRoot(at: mark).asPtr!).load(as: ChCellHeader.self).extra, atomId: atomId)
                 var newAttrs = oldAttrs
@@ -11253,7 +11493,11 @@ public final class JSVM: GCRootVisitor {
             return
         }
         if UInt32(hdr.kind) == CH_CELL_OBJECT {
-            let entries = shapes.orderedEntries(of: hdr.extra, enumerableOnly: false)
+            if shapes.hasLazyProps(hdr.extra) {
+                try materializeAllLazyProperties(tempRoot(at: mark))
+            }
+            let curShape = heap.rawPtr(tempRoot(at: mark).asPtr!).load(as: ChCellHeader.self).extra
+            let entries = shapes.orderedEntries(of: curShape, enumerableOnly: false)
             for (atomId, _) in entries {
                 let curPtr = tempRoot(at: mark).asPtr!
                 let oldAttrs = shapes.attrs(of: heap.rawPtr(curPtr).load(as: ChCellHeader.self).extra, atomId: atomId)
@@ -11348,6 +11592,9 @@ public final class JSVM: GCRootVisitor {
         }
         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 { return true }
         if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            if shapes.hasLazyProps(hdr.extra) && !pendingLazySatisfiesIntegrity(objPtr: ptr, shapeId: hdr.extra, checkWritable: false) {
+                return false
+            }
             for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) {
                 if shapes.attrs(of: hdr.extra, atomId: atomId).contains(.configurable) { return false }
             }
@@ -11446,6 +11693,9 @@ public final class JSVM: GCRootVisitor {
         }
         if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 { return true }
         if UInt32(hdr.kind) == CH_CELL_OBJECT {
+            if shapes.hasLazyProps(hdr.extra) && !pendingLazySatisfiesIntegrity(objPtr: ptr, shapeId: hdr.extra, checkWritable: true) {
+                return false
+            }
             for (atomId, _) in shapes.orderedEntries(of: hdr.extra, enumerableOnly: false) {
                 let a = shapes.attrs(of: hdr.extra, atomId: atomId)
                 if a.contains(.configurable) { return false }
@@ -11842,7 +12092,7 @@ public final class JSVM: GCRootVisitor {
                         } else if tempRoot(at: resIdx).isObject || tempRoot(at: resIdx).isClosure {
                             let ntRealm = try getFunctionRealm(tempRoot(at: ntIdx))
                             if ntRealm != activeRealmId, let protoKind = nativeCtorProtoKind[calleeFnId] {
-                                let fallbackProto = realmPrototype(realmId: ntRealm, kind: protoKind)
+                                let fallbackProto = try ensureRealmPrototype(realmId: ntRealm, kind: protoKind)
                                 _ = try setPrototypeOfThrowing(tempRoot(at: resIdx), .object(fallbackProto))
                             }
                         }

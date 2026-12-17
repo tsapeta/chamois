@@ -405,6 +405,25 @@ public extension JSVM {
                 throw VMError.foreignValue("Cyclic object cannot be exported as JSTransferValue")
             }
             defer { visited.remove(ptr.raw) }
+            if shapes.hasLazyProps(hdr.extra) {
+                let objIdx = pushTempRoot(val)
+                defer { popTempRoots(to: objIdx) }
+                try materializeAllLazyProperties(tempRoot(at: objIdx))
+                let curPtr = tempRoot(at: objIdx).asPtr!
+                let curRaw = heap.rawPtr(curPtr)
+                let curHdr = curRaw.load(as: ChCellHeader.self)
+                let ordered = shapes.orderedEntries(of: curHdr.extra, enumerableOnly: true)
+                var entries: [JSTransferValue.Entry] = []
+                entries.reserveCapacity(ordered.count)
+                for (atomId, _) in ordered {
+                    let key = atomName(atomId)
+                    if key.hasPrefix(JSVM.symPrefix) || key.hasPrefix(JSVM.privPrefix) || key.hasPrefix(JSVM.internalPrefix) { continue }
+                    let slotVal = try getPropertyThrowing(tempRoot(at: objIdx), atomId: atomId)
+                    let exported = try exportTransferValueInner(slotVal, visited: &visited, depth: depth + 1)
+                    entries.append(JSTransferValue.Entry(key: key, value: exported))
+                }
+                return .object(entries)
+            }
             let shapeId = hdr.extra
             let ordered = shapes.orderedEntries(of: shapeId, enumerableOnly: true)
             var entries: [JSTransferValue.Entry] = []
@@ -710,6 +729,26 @@ public extension JSVM {
                 throw VMError.foreignValue("Cyclic object cannot be cloned across runtimes")
             }
             defer { visited.remove(srcPtr.raw) }
+            if source.shapes.hasLazyProps(srcHdr.extra) {
+                let srcIdx = source.pushTempRoot(val)
+                defer { source.popTempRoots(to: srcIdx) }
+                try source.materializeAllLazyProperties(source.tempRoot(at: srcIdx))
+                let curSrcPtr = source.tempRoot(at: srcIdx).asPtr!
+                let curSrcHdr = source.heap.rawPtr(curSrcPtr).load(as: ChCellHeader.self)
+                let ordered = source.shapes.orderedEntries(of: curSrcHdr.extra, enumerableOnly: true)
+                let dstPtr = try allocObjectCell(inlineCap: UInt16(Swift.max(ordered.count, 4)))
+                let mark = tempRoots.count
+                let objIdx = pushTempRoot(.object(dstPtr))
+                defer { popTempRoots(to: mark) }
+                for (srcAtom, _) in ordered {
+                    let key = source.atomName(srcAtom)
+                    if key.hasPrefix(JSVM.symPrefix) || key.hasPrefix(JSVM.privPrefix) || key.hasPrefix(JSVM.internalPrefix) { continue }
+                    let srcVal = try source.getPropertyThrowing(source.tempRoot(at: srcIdx), atomId: srcAtom)
+                    let dstVal = try cloneDirectFromDistinctVM(srcVal, source: source, visited: &visited, depth: depth + 1)
+                    try setProperty(tempRoot(at: objIdx), atomId: internAtom(key), value: dstVal)
+                }
+                return tempRoot(at: objIdx)
+            }
             let ordered = source.shapes.orderedEntries(of: srcHdr.extra, enumerableOnly: true)
             let dstPtr = try allocObjectCell(inlineCap: UInt16(Swift.max(ordered.count, 4)))
             let mark = tempRoots.count

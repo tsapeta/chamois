@@ -626,14 +626,69 @@ extension JSVM {
     func installES2025AndRuntimeBuiltins() throws {
         try installModuleNamespaceTraps()
         try installWithRuntimeHelpers()
-        try installSuppressedErrorAndDisposableStacks()
-        try installURIFunctions()
-        try installBase64AndEscapeFunctions()
-        try installWeakRefAndFinalizationRegistry()
+        try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [
+                ("SuppressedError", .builtinMethod),
+                ("__ch_add_disposable", .builtinMethod),
+                ("__ch_dispose_sync", .builtinMethod),
+                ("DisposableStack", .builtinMethod),
+                ("AsyncDisposableStack", .builtinMethod),
+            ],
+            keyPrefix: "chamois.lazy.disposable"
+        ) { vm, _ in
+            try vm.installSuppressedErrorAndDisposableStacks()
+        }
+        try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [
+                ("encodeURI", .builtinMethod),
+                ("encodeURIComponent", .builtinMethod),
+                ("decodeURI", .builtinMethod),
+                ("decodeURIComponent", .builtinMethod),
+            ],
+            keyPrefix: "chamois.lazy.uri"
+        ) { vm, _ in
+            try vm.installURIFunctions()
+        }
+        try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [
+                ("btoa", .builtinMethod),
+                ("atob", .builtinMethod),
+                ("escape", .builtinMethod),
+                ("unescape", .builtinMethod),
+            ],
+            keyPrefix: "chamois.lazy.base64escape"
+        ) { vm, _ in
+            try vm.installBase64AndEscapeFunctions()
+        }
+        try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [
+                ("WeakRef", .builtinMethod),
+                ("FinalizationRegistry", .builtinMethod),
+            ],
+            keyPrefix: "chamois.lazy.weakref"
+        ) { vm, _ in
+            try vm.installWeakRefAndFinalizationRegistry()
+        }
         try installDynamicImportHelpers()
         try installAbstractModuleSource()
-        try installAtomicsBuiltin()
-        try installShadowRealmBuiltin()
+        try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [("Atomics", .builtinMethod)],
+            keyPrefix: "chamois.lazy.atomics"
+        ) { vm, _ in
+            try vm.installAtomicsBuiltin()
+        }
+        try defineLazyGroup(
+            on: .object(globalObject),
+            keys: [("ShadowRealm", .builtinMethod)],
+            keyPrefix: "chamois.lazy.shadowrealm"
+        ) { vm, _ in
+            try vm.installShadowRealmBuiltin()
+        }
     }
 
     private func installAbstractModuleSource() throws {

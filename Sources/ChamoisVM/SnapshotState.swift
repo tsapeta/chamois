@@ -110,6 +110,11 @@ public final class VMCheckpoint: @unchecked Sendable {
     let regExpProtoAccessorsMutated: Bool
 
     let symPrimAtom: UInt32
+    let lazyPropsAtom: UInt32
+    let lazyPropertyTables: [LazyPropertyTable?]
+    let freeLazyPropertyIds: [UInt32]
+    let activeLazyTableCount: Int
+    let activeRealmTypedArraysGroup: LazyPropertyGroup?
     let externalMemoryPressureBytes: Int
     let oldIntrinsicRoots: [JSValue]
     let moduleImportMetas: [String: JSValue]
@@ -282,8 +287,8 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.mappedFuncOverflow = st.mappedFuncOverflow
         self.mappedFuncOverflowCount = st.mappedFuncOverflowCount
 
-        self.activeRealm = vm.captureActiveRealmState()
-        self.realms = vm.realms
+        // Realms & active realm are cloned alongside lazyPropertyTables below so
+        // shared LazyPropertyGroup instances stay 1:1 with cloned tables.
 
         self.templateSites = vm.templateSites
         self.nextPrivateKeyId = vm.nextPrivateKeyId
@@ -349,6 +354,31 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.regExpProtoAccessorsMutated = vm.regExpProtoAccessorsMutated
 
         self.symPrimAtom = vm.symPrimAtom
+        self.lazyPropsAtom = vm.lazyPropsAtom
+        var cpGroupMap: [ObjectIdentifier: LazyPropertyGroup] = [:]
+        func cloneGroupForCheckpoint(_ g: LazyPropertyGroup?) -> LazyPropertyGroup? {
+            guard let g else { return nil }
+            let gid = ObjectIdentifier(g)
+            if let existing = cpGroupMap[gid] { return existing }
+            let c = g.clone()
+            cpGroupMap[gid] = c
+            return c
+        }
+        self.lazyPropertyTables = vm.lazyPropertyTables.map {
+            $0?.clone(groupMap: &cpGroupMap, includeReleaseHooks: false)
+        }
+        self.freeLazyPropertyIds = vm.freeLazyPropertyIds
+        self.activeLazyTableCount = vm.activeLazyTableCount
+        self.activeRealmTypedArraysGroup = cloneGroupForCheckpoint(vm.activeRealmTypedArraysGroup)
+
+        var activeRealmCopy = vm.captureActiveRealmState()
+        activeRealmCopy.typedArraysLazyGroup = cloneGroupForCheckpoint(activeRealmCopy.typedArraysLazyGroup)
+        self.activeRealm = activeRealmCopy
+        self.realms = vm.realms.map { r in
+            var copy = r
+            copy.typedArraysLazyGroup = cloneGroupForCheckpoint(r.typedArraysLazyGroup)
+            return copy
+        }
         self.externalMemoryPressureBytes = vm.externalMemoryPressureBytes
         self.oldIntrinsicRoots = vm.oldIntrinsicRoots
         self.moduleImportMetas = vm.moduleImportMetas
@@ -641,9 +671,40 @@ extension JSVM {
             statePtr.pointee.mappedStrMaxIdx = 0
         }
 
-        // 5. Restore realms & active realm roots.
-        realms = cp.realms
-        applyRealmState(cp.activeRealm)
+        // 5. Restore lazy property tables & realms (sharing one groupMap so per-realm
+        // typedArraysLazyGroup references match the cloned lazyPropertyTables).
+        symPrimAtom = cp.symPrimAtom
+        lazyPropsAtom = cp.lazyPropsAtom
+        shapes.lazyPropsAtom = cp.lazyPropsAtom
+        for oldTable in lazyPropertyTables {
+            oldTable?.releaseAll()
+        }
+        var restoreGroupMap: [ObjectIdentifier: LazyPropertyGroup] = [:]
+        func cloneGroupForRestore(_ g: LazyPropertyGroup?) -> LazyPropertyGroup? {
+            guard let g else { return nil }
+            let gid = ObjectIdentifier(g)
+            if let existing = restoreGroupMap[gid] { return existing }
+            let c = g.clone()
+            restoreGroupMap[gid] = c
+            return c
+        }
+        lazyPropertyTables = cp.lazyPropertyTables.map {
+            $0?.clone(groupMap: &restoreGroupMap, includeReleaseHooks: false)
+        }
+        freeLazyPropertyIds = cp.freeLazyPropertyIds
+        activeLazyTableCount = cp.activeLazyTableCount
+        var restoredActiveRealm = cp.activeRealm
+        restoredActiveRealm.typedArraysLazyGroup = cloneGroupForRestore(cp.activeRealm.typedArraysLazyGroup)
+        realms = cp.realms.map { r in
+            var copy = r
+            copy.typedArraysLazyGroup = cloneGroupForRestore(r.typedArraysLazyGroup)
+            return copy
+        }
+        applyRealmState(restoredActiveRealm)
+        activeRealmTypedArraysGroup = cloneGroupForRestore(cp.activeRealmTypedArraysGroup)
+        if activeLazyTableCount > 0 {
+            heap.hasActiveWeakRefs = true
+        }
 
         // 6. Restore VM-wide registries & metadata.
         templateSites = cp.templateSites
@@ -718,7 +779,7 @@ extension JSVM {
         regExpResultExpandoShapeId = cp.regExpResultExpandoShapeId
         regExpProtoAccessorsMutated = cp.regExpProtoAccessorsMutated
 
-        symPrimAtom = cp.symPrimAtom
+        // lazyPropertyTables and realms were restored together in step 5.
         externalMemoryPressureBytes = cp.externalMemoryPressureBytes
         oldIntrinsicRoots = cp.oldIntrinsicRoots
         moduleImportMetas = cp.moduleImportMetas

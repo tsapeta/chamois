@@ -1411,7 +1411,11 @@ private extension JSVM {
                 }
 
                 // 6. Plain object (own enumerable string properties)
-                let ordered = shapes.orderedEntries(of: hdr.extra, enumerableOnly: true)
+                if shapes.hasLazyProps(hdr.extra) {
+                    try materializeAllLazyProperties(tempRoot(at: srcMark))
+                }
+                let curSrcHdr = heap.rawPtr(tempRoot(at: srcMark).asPtr!).load(as: ChCellHeader.self)
+                let ordered = shapes.orderedEntries(of: curSrcHdr.extra, enumerableOnly: true)
                 let dstPtr = try allocObjectCell(inlineCap: UInt16(Swift.max(ordered.count, 4)))
                 let dstIdx = pushTempRoot(.object(dstPtr))
                 recordMemo(src: tempRoot(at: srcMark), dst: tempRoot(at: dstIdx))
