@@ -1805,6 +1805,7 @@ public struct Parser {
     }
 
     mutating func parseFuncDecl(isAsync: Bool = false) throws -> Stmt {
+        try checkStack()
         let fnTok = advance() // function
         let isGen = match(.star)
         let nameTok = current
@@ -1956,6 +1957,7 @@ public struct Parser {
         fields: [ClassField],
         staticBlocks: [[Stmt]]
     ) {
+        try checkStack()
         let prevStrict = inStrictMode
         inStrictMode = true
         defer { inStrictMode = prevStrict }
@@ -2428,6 +2430,7 @@ public struct Parser {
     }
 
     private mutating func parseForStmt() throws -> Stmt {
+        try checkStack()
         let forTok = advance() // for
         var isForAwait = false
         if case .identifier("await") = current.kind, !current.escaped {
@@ -3558,6 +3561,7 @@ public struct Parser {
     }
 
     private mutating func parseCallOrMember(allowCall: Bool) throws -> Expr {
+        try checkStack()
         var expr: Expr
         if case .identifier("import") = current.kind, !current.escaped {
             let impTok = current
@@ -3925,6 +3929,7 @@ public struct Parser {
     }
 
     private mutating func parsePrimary() throws -> Expr {
+        try checkStack()
         switch current.kind {
         case .number(let n):
             if inStrictMode && current.legacyStrictError {
@@ -4084,6 +4089,7 @@ public struct Parser {
 
     @inline(never)
     private mutating func parseArrayLiteral() throws -> Expr {
+        try checkStack()
         let lBracketPos = pos
         advance()
         let prevAllowIn = allowIn
@@ -4211,6 +4217,7 @@ public struct Parser {
 
     @inline(never)
     private mutating func parseObjectLiteral() throws -> Expr {
+        try checkStack()
         let lBracePos = pos
         advance()
         let prevAllowIn = allowIn
@@ -4373,6 +4380,7 @@ public struct Parser {
     }
 
     mutating func parseFuncExpr(isAsync: Bool) throws -> Expr {
+        try checkStack()
         let fnTok = advance() // function
         let isGen = match(.star)
         var name: String? = nil

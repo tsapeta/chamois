@@ -66,6 +66,47 @@ jobs:
           CHAMOIS_AOT_CONCURRENCY: 3
         run: swift test ${{ matrix.filter_args }}
 
+      - name: Dump macOS crash reports on failure
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, time
+          now = time.time()
+          paths = []
+          for root in ("~/Library/Logs/DiagnosticReports", "/Library/Logs/DiagnosticReports"):
+              for p in glob.glob(os.path.expanduser(os.path.join(root, "*.ips"))):
+                  try:
+                      if now - os.path.getmtime(p) <= 900:
+                          paths.append(p)
+                  except OSError:
+                      pass
+          if not paths:
+              print("No recent .ips crash reports found.")
+          for p in sorted(paths):
+              print("===", p, "===")
+              try:
+                  with open(p) as f:
+                      f.readline()
+                      d = json.load(f)
+                  print("Exception:", d.get("exception"))
+                  print("Termination:", d.get("termination"))
+                  ft = d.get("faultingThread")
+                  imgs = d.get("usedImages", [])
+                  if ft is not None and ft < len(d.get("threads", [])):
+                      t = d["threads"][ft]
+                      print("Faulting thread:", ft, t.get("name"), t.get("queue"))
+                      for i, fr in enumerate(t.get("frames", [])[:40]):
+                          img = imgs[fr["imageIndex"]]["name"] if "imageIndex" in fr else "?"
+                          sym = fr.get("symbol", hex(fr.get("imageOffset", 0)))
+                          loc = fr.get("symbolLocation", 0)
+                          sf = fr.get("sourceFile")
+                          sl = fr.get("sourceLine")
+                          src = f" ({sf}:{sl})" if sf else ""
+                          print(f"  #{i:2d} {img:30s} {sym}+{loc}{src}")
+              except Exception as e:
+                  print("Failed to parse report:", e)
+          PY
+
   release-test262-jsi:
     name: Release CLI, Test262 & JSI (macOS)
     runs-on: macos-26
@@ -150,3 +191,44 @@ jobs:
           bin="$(swift build -c release --show-bin-path)/chamois-jsi-tests"
           "$bin"
           CHAMOIS_JSI_GC_STRESS=1 "$bin"
+
+      - name: Dump macOS crash reports on failure
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, time
+          now = time.time()
+          paths = []
+          for root in ("~/Library/Logs/DiagnosticReports", "/Library/Logs/DiagnosticReports"):
+              for p in glob.glob(os.path.expanduser(os.path.join(root, "*.ips"))):
+                  try:
+                      if now - os.path.getmtime(p) <= 900:
+                          paths.append(p)
+                  except OSError:
+                      pass
+          if not paths:
+              print("No recent .ips crash reports found.")
+          for p in sorted(paths):
+              print("===", p, "===")
+              try:
+                  with open(p) as f:
+                      f.readline()
+                      d = json.load(f)
+                  print("Exception:", d.get("exception"))
+                  print("Termination:", d.get("termination"))
+                  ft = d.get("faultingThread")
+                  imgs = d.get("usedImages", [])
+                  if ft is not None and ft < len(d.get("threads", [])):
+                      t = d["threads"][ft]
+                      print("Faulting thread:", ft, t.get("name"), t.get("queue"))
+                      for i, fr in enumerate(t.get("frames", [])[:40]):
+                          img = imgs[fr["imageIndex"]]["name"] if "imageIndex" in fr else "?"
+                          sym = fr.get("symbol", hex(fr.get("imageOffset", 0)))
+                          loc = fr.get("symbolLocation", 0)
+                          sf = fr.get("sourceFile")
+                          sl = fr.get("sourceLine")
+                          src = f" ({sf}:{sl})" if sf else ""
+                          print(f"  #{i:2d} {img:30s} {sym}+{loc}{src}")
+              except Exception as e:
+                  print("Failed to parse report:", e)
+          PY

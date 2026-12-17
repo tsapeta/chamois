@@ -118,71 +118,80 @@ static CH_NOINLINE CH_PRESERVE_MOST int32_t ch_aot_construct_generic_impl(
     uint64_t *outRet
 ) {
     if (__builtin_expect(ch_is_closure(ctor) && vm->hasFuelLimit == 0 &&
-                         vm->gcStress == 0 && vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {
+                         vm->aotDepth < CH_AOT_MAX_DEPTH, 1)) {
         uint32_t clOff = ch_as_ptr(ctor);
         if (__builtin_expect(clOff != 0, 1)) {
             uint8_t *cage = vm->cageBase;
             ChClosureCell cl;
             memcpy(&cl, cage + clOff, sizeof(cl));
             if (__builtin_expect((cl.header.flags & CH_FLAG_NON_CTOR) == 0 &&
-                                 cl.env != 0 &&
                                  (cl.header.extra & CH_UNMAT_FN_BIT) == 0 &&
                                  cl.header.extra < vm->numFuncs, 1)) {
                 uint32_t calleeFnId = cl.header.extra;
                 const ChFuncMeta *cfm = &vm->funcs[calleeFnId];
-                if (__builtin_expect(cfm->pad1 == (uint16_t)vm->padFast &&
-                                     (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) == 0, 1)) {
-                    uint32_t cRegs = cfm->numRegs;
-                    uint32_t extra = argc > cRegs ? argc : 0u;
-                    ChCallFrame *nxt = fp + 1;
-                    uint64_t *base = fp->regs + nregs;
-                    uint64_t *newRegs = base + extra;
-                    uint32_t cap = ch_ctor_inline_cap(cfm);
-                    uint32_t objSize = (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
-                    uint32_t objOff = vm->nurseryPtr;
-                    if (__builtin_expect(nxt < vm->frameEnd &&
-                                         newRegs + cRegs <= vm->regEnd &&
-                                         objOff + objSize <= vm->nurseryEnd &&
-                                         objOff + objSize >= objOff, 1)) {
-                        vm->nurseryPtr = objOff + objSize;
-                        ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, cl.env };
-                        memcpy(cage + objOff, &oc, sizeof(oc));
-                        ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), cap);
-                        if (__builtin_expect(extra != 0, 0)) {
-                            for (uint32_t i = 0; i < argc; i++) base[i] = args[i];
+                if (__builtin_expect(cfm->pad1 == (uint16_t)vm->padFast, 1)) {
+                    const int isDerived = (cfm->pad0 & CH_FUNC_FLAG_DERIVED_CTOR) != 0;
+                    if (isDerived || (vm->gcStress == 0 && cl.env != 0)) {
+                        uint32_t cRegs = cfm->numRegs;
+                        uint32_t extra = argc > cRegs ? argc : 0u;
+                        ChCallFrame *nxt = fp + 1;
+                        uint64_t *base = fp->regs + nregs;
+                        uint64_t *newRegs = base + extra;
+                        uint32_t cap = isDerived ? 0u : ch_ctor_inline_cap(cfm);
+                        uint32_t objSize = isDerived ? 0u : (uint32_t)((sizeof(ChObjectCell) + (size_t)cap * 4u + 7u) & ~7u);
+                        uint32_t objOff = vm->nurseryPtr;
+                        if (__builtin_expect(nxt < vm->frameEnd &&
+                                             newRegs + cRegs <= vm->regEnd &&
+                                             (isDerived || (objOff + objSize <= vm->nurseryEnd &&
+                                                            objOff + objSize >= objOff)), 1)) {
+                            if (!isDerived) {
+                                vm->nurseryPtr = objOff + objSize;
+                                ChObjectCell oc = { { CH_CELL_OBJECT, 0, (uint16_t)cap, 0 }, 0, cl.env };
+                                memcpy(cage + objOff, &oc, sizeof(oc));
+                                ch_fill_undefined_slots(cage + objOff + sizeof(ChObjectCell), cap);
+                            }
+                            if (__builtin_expect(extra != 0, 0)) {
+                                for (uint32_t i = 0; i < argc; i++) base[i] = args[i];
+                            }
+                            uint32_t copyN = argc < cRegs ? argc : cRegs;
+                            for (uint32_t i = 0; i < copyN; i++) newRegs[i] = args[i];
+                            if (cRegs > copyN) ch_fill_undefined_regs(newRegs + copyN, cRegs - copyN);
+                            nxt->regs = newRegs;
+                            nxt->argPtr = extra != 0 ? base : (argc > 0 ? args : newRegs);
+                            nxt->fnId = calleeFnId;
+                            nxt->closure = clOff;
+                            nxt->thisVal = isDerived ? CH_ETAG_UNDEFINED : (CH_PTAG_OBJECT | (uint64_t)objOff);
+                            nxt->newTarget = ctor;
+                            nxt->argc = (uint16_t)argc;
+                            nxt->tryDepth = 0;
+                            nxt->savedIp = NULL;
+                            vm->fp = nxt;
+                            uint64_t ret = CH_ETAG_UNDEFINED;
+                            int32_t st;
+                            if (cfm->aotFn == NULL && __builtin_expect(vm->jitEnabled != 0u, 0)) {
+                                chamois_jit_record_event(vm, calleeFnId, CH_DEBUG_EVENT_CALL);
+                                cfm = &vm->funcs[calleeFnId];
+                            }
+                            if (cfm->aotFn != NULL) {
+                                vm->aotDepth++;
+                                st = cfm->aotFn(vm, nxt, &ret);
+                                vm->aotDepth--;
+                            } else {
+                                st = ch_slow_dispatch_interpreted(vm, nxt, &ret);
+                            }
+                            uint64_t instVal = nxt->thisVal;
+                            vm->fp = fp;
+                            if (__builtin_expect(st == CH_DISPATCH_OK, 1)) {
+                                if (ch_is_object(ret) || ch_is_closure(ret)) {
+                                    *outRet = ret;
+                                } else if (isDerived) {
+                                    return vm->ops.derivedCtorReturn(vm, ret);
+                                } else {
+                                    *outRet = instVal;
+                                }
+                            }
+                            return st;
                         }
-                        uint32_t copyN = argc < cRegs ? argc : cRegs;
-                        for (uint32_t i = 0; i < copyN; i++) newRegs[i] = args[i];
-                        if (cRegs > copyN) ch_fill_undefined_regs(newRegs + copyN, cRegs - copyN);
-                        nxt->regs = newRegs;
-                        nxt->argPtr = extra != 0 ? base : (argc > 0 ? args : newRegs);
-                        nxt->fnId = calleeFnId;
-                        nxt->closure = clOff;
-                        nxt->thisVal = CH_PTAG_OBJECT | (uint64_t)objOff;
-                        nxt->newTarget = ctor;
-                        nxt->argc = (uint16_t)argc;
-                        nxt->tryDepth = 0;
-                        nxt->savedIp = NULL;
-                        vm->fp = nxt;
-                        uint64_t ret = CH_ETAG_UNDEFINED;
-                        int32_t st;
-                        if (cfm->aotFn == NULL && __builtin_expect(vm->jitEnabled != 0u, 0)) {
-                            chamois_jit_record_event(vm, calleeFnId, CH_DEBUG_EVENT_CALL);
-                            cfm = &vm->funcs[calleeFnId];
-                        }
-                        if (cfm->aotFn != NULL) {
-                            vm->aotDepth++;
-                            st = cfm->aotFn(vm, nxt, &ret);
-                            vm->aotDepth--;
-                        } else {
-                            st = ch_slow_dispatch_interpreted(vm, nxt, &ret);
-                        }
-                        uint64_t instVal = nxt->thisVal;
-                        vm->fp = fp;
-                        if (__builtin_expect(st == CH_DISPATCH_OK, 1)) {
-                            *outRet = (ch_is_object(ret) || ch_is_closure(ret)) ? ret : instVal;
-                        }
-                        return st;
                     }
                 }
             }

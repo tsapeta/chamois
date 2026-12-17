@@ -5673,14 +5673,106 @@ struct ChamoisTests {
         // Nesting that would overflow even the compile thread's stack throws a compile error.
         for source in [String(repeating: "[", count: 1_000_000) + String(repeating: "]", count: 1_000_000),
                        String(repeating: "-", count: 1_000_000) + "1",
-                       String(repeating: "{", count: 1_000_000) + String(repeating: "}", count: 1_000_000)] {
+                       String(repeating: "{", count: 1_000_000) + String(repeating: "}", count: 1_000_000),
+                       String(repeating: "`${", count: 100_000) + "1" + String(repeating: "}`", count: 100_000)] {
             do {
                 _ = try JSCompiler.compile(source)
-                Issue.record("A source nested 1,000,000 levels deep compiled")
+                Issue.record("A deeply nested source compiled without throwing")
             } catch {
                 #expect("\(error)".contains("nested too deeply"))
             }
         }
+    }
+
+    @Test("Small-stack threads safely compile nested classes/loops/objects and guard derived constructors and host recursion")
+    func smallStackCompilationDerivedCtorAndHostRecursion() throws {
+        // Compile a nested class + for-loop + object-literal + template-literal script and an ES module
+        // on a 256 KiB thread (smaller than macOS's 512 KiB cooperative pool threads), then execute
+        // deep derived construction under fuel/gcStress/AOT and infinite native host-call recursion.
+        let compileScript = #"""
+            class Base {
+                constructor(n) { this.n = n; }
+            }
+            class Deep extends Base {
+                constructor(n) {
+                    super(n);
+                    for (let i = 0; i < 1; i++) {
+                        this.meta = { v: n, next: { tag: `d:${n}`, extra: { ok: true } } };
+                    }
+                    this.next = n > 0 ? new Deep(n - 1) : null;
+                }
+            }
+            let cur = new Deep(30), count = 0;
+            while (cur) { count++; cur = cur.next; }
+            String(count);
+            """#
+        let esmScript = #"""
+            export class Box {
+                constructor(x) {
+                    for (let i = 0; i < 1; i++) {
+                        this.payload = { a: { b: { c: x } } };
+                    }
+                }
+            }
+            """#
+        let hostRecScript = #"""
+            const p = new Proxy({}, { get(t, k) { return p[k]; } });
+            let msg = "none";
+            try { void p.x; } catch (e) { msg = e.constructor.name + ":" + e.message; }
+            msg;
+            """#
+
+        final class Box: @unchecked Sendable {
+            let interpVm = JSVM()
+            let fuelVm = JSVM()
+            let aotStressVm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 1_048_576)
+            let hostRecVm = JSVM()
+            var results: [String] = []
+            var error: String?
+        }
+
+        // Pre-compile AOT dylib on the test thread; run compilation, interpreter, fuel, gcStress,
+        // AOT+gcStress, and host-recursion tests inside a 256 KiB stack thread.
+        let precompiled = try JSCompiler.compile(compileScript, moduleName: "small_stack_deep_ctor")
+        let aotLib = try ClangAOTDriver.compileAndLoad(precompiled, ubsan: true)
+        defer { withExtendedLifetime(aotLib) {} }
+
+        let box = Box()
+        box.fuelVm.setFuelBudget(50_000_000)
+        box.aotStressVm.heap.gcStress = true
+
+        let ran = ChamoisPlatform.runOnLargeStack(stackBytes: 256 << 10) {
+            do {
+                let bc = try JSCompiler.compile(compileScript, moduleName: "small_stack_compile")
+                _ = try JSCompiler.compileModule(esmScript, moduleName: "small_stack.mjs")
+                let hbc = try JSCompiler.compile(hostRecScript, moduleName: "small_stack_host_rec")
+
+                let r1 = try box.interpVm.run(try box.interpVm.loadModule(bc, sourceURL: "small_stack_interp"))
+                let r2 = try box.fuelVm.run(try box.fuelVm.loadModule(bc, sourceURL: "small_stack_fuel"))
+                let aotLoaded = try box.aotStressVm.loadModule(precompiled, sourceURL: "small_stack_aot_stress")
+                try box.aotStressVm.registerAOTModule(aotLib.modulePointer, for: aotLoaded)
+                let r3 = try box.aotStressVm.run(aotLoaded)
+                let r4 = try box.hostRecVm.run(try box.hostRecVm.loadModule(hbc, sourceURL: "small_stack_host_rec"))
+
+                box.results = [
+                    box.interpVm.readString(r1) ?? "",
+                    box.fuelVm.readString(r2) ?? "",
+                    box.aotStressVm.readString(r3) ?? "",
+                    box.hostRecVm.readString(r4) ?? "",
+                ]
+            } catch {
+                box.error = "\(error)"
+            }
+        }
+        #expect(ran)
+        #expect(box.error == nil)
+        #expect(box.results.count == 4)
+        #expect(box.results[0] == "31")
+        #expect(box.results[1] == "31")
+        #expect(box.results[2] == "31")
+        #expect(box.results[3].hasPrefix("RangeError:"))
+        #expect(box.results[3].contains("Maximum call stack size exceeded"))
+        #expect(box.aotStressVm.heap.minorGCs > 10)
     }
 
     @Test("A module with more than 65,536 functions, and function ids above 65,536, match Node")

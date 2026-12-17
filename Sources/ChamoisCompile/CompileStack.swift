@@ -19,8 +19,10 @@ enum CompileStack {
     /// `body` must not have side effects that a second run would repeat.
     static func run<T: Sendable>(_ body: @escaping @Sendable (StackGuard) throws -> T) throws -> T {
         let stack = StackGuard()
-        let result = Result { try body(stack) }
-        if !stack.tripped { return try result.get() }
+        if !stack.isExhausted {
+            let result = Result { try body(stack) }
+            if !stack.tripped { return try result.get() }
+        }
         if StackGuard.stackSize() >= UInt(threadStackSize) { throw StackGuard.error }
 
         let box = ResultBox<T>()
@@ -56,9 +58,18 @@ final class StackGuard {
 
     init() {
         let (low, size) = Self.stackBounds()
-        // The largest debug frames are about 40 KiB, and a few of them can run between two
-        // checks. A small stack keeps a quarter as the reserve.
-        limit = low + min(1 << 20, size / 4)
+        // In debug builds, parser frames (parseModule, parseClassTail, parseForStmt,
+        // parseObjectLiteral) reach 28-72 KiB each, so a chain between two checks can exceed
+        // 128 KiB and overflow a 512 KiB secondary thread (GCD / Swift Testing). Require a full
+        // 1 MiB reserve in debug builds (sending small-stack threads straight to the large-stack
+        // worker), and half the stack (capped at 1 MiB) in release builds.
+        #if DEBUG
+        let reserve: UInt = 1 << 20
+        #else
+        let reserve: UInt = min(1 << 20, size / 2)
+        #endif
+        let (sum, overflow) = low.addingReportingOverflow(reserve)
+        limit = overflow ? UInt.max : sum
     }
 
     /// True when less than the reserve is left, or when an earlier check failed.

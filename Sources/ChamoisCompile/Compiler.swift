@@ -121,7 +121,7 @@ public final class JSCompiler {
                     stackGuard: stack
                 )
             } else {
-                var lexer = Lexer(source, isTypeScript: isTS, lazySkipFunctions: enableLazy)
+                var lexer = Lexer(source, isTypeScript: isTS, lazySkipFunctions: enableLazy, stackGuard: stack)
                 let tokens = try lexer.tokenize()
                 parser = Parser(tokens, isTypeScript: isTS, source: source, stackGuard: stack)
             }
@@ -158,7 +158,8 @@ public final class JSCompiler {
             isTypeScript: desc.isTypeScript,
             lazySkipFunctions: false,
             initialLine: Int(desc.startLine),
-            initialCol: Int(desc.startCol)
+            initialCol: Int(desc.startCol),
+            stackGuard: stackGuard
         )
         let tokens = try lexer.tokenize()
         var parser = Parser(tokens, isTypeScript: desc.isTypeScript, source: fnSlice, stackGuard: stackGuard)
@@ -192,7 +193,8 @@ public final class JSCompiler {
                 isTypeScript: desc.isTypeScript,
                 lazySkipFunctions: false,
                 initialLine: Int(desc.startLine),
-                initialCol: Int(desc.startCol)
+                initialCol: Int(desc.startCol),
+                stackGuard: stack
             )
             let tokens = try lexer.tokenize()
             var parser = Parser(tokens, isTypeScript: desc.isTypeScript, source: fnSlice, stackGuard: stack)
@@ -271,7 +273,7 @@ public final class JSCompiler {
                     stackGuard: stack
                 )
             } else {
-                var lexer = Lexer(source, isTypeScript: isTS)
+                var lexer = Lexer(source, isTypeScript: isTS, stackGuard: stack)
                 let tokens = try lexer.tokenize()
                 parser = Parser(tokens, isTypeScript: isTS, source: source, stackGuard: stack)
             }
@@ -1739,6 +1741,7 @@ public final class JSCompiler {
         sourceText: String? = nil,
         typeHints: FunctionTypeHints? = nil
     ) throws -> Int {
+        try stackGuard.check()
         // Scalar replacement of object literals that never escape (ScalarReplacement.swift). Not for
         // top-level code (its bindings are global), eval code, direct eval, generators and async
         // functions (lowered bodies), or constructors with field initializers.
@@ -3030,6 +3033,7 @@ public final class JSCompiler {
         into ctorReg: UInt8,
         fb: FuncBuilder
     ) throws {
+        try stackGuard.check()
         let saved = fb.nextReg
         let savedLocalCount = fb.locals.count
         let classId = nextClassId

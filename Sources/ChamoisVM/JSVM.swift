@@ -3637,7 +3637,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     func callLocked(_ callee: JSValue, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>, allowClassCtor: Bool = false, newTarget: JSValue = .undefined) throws -> JSValue {
-        guard swiftCallDepth < Self.maxHostCallDepth else {
+        guard swiftCallDepth < Self.maxHostCallDepth && (swiftCallDepth < 4 || !nativeStackIsLow()) else {
             throw VMError.jsException("RangeError: Maximum call stack size exceeded")
         }
         swiftCallDepth += 1

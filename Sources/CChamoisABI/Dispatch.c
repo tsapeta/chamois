@@ -5401,7 +5401,7 @@ static inline ChCallFrame *ch_interp_finish_arg_frame(ChVmState *vm, ChCallFrame
  * and its result goes to the first register after the caller's registers, which nothing uses once
  * the frame returns. Returns the new frame (not yet active), or NULL when the Swift path must run. */
 static __attribute__((noinline)) ChCallFrame *ch_interp_accessor_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t target, uint64_t recv, const uint64_t *val, uint32_t dst) {
-    if (vm->hasFuelLimit != 0) return NULL;
+    if (vm->hasFuelLimit != 0 && vm->fuelBudgetLeft <= 1) return NULL;
     const uint32_t calleeFnId = ch_interp_plain_call_target(vm, fp, ip, target);
     if (calleeFnId == UINT32_MAX) return NULL;
     const uint32_t numRegs = vm->funcs[fp->fnId].numRegs;
@@ -5414,7 +5414,12 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_accessor_frame(ChVmState
         n = 1;
         dst = numRegs;
     }
-    return ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, n, recv, dst);
+    ChCallFrame *nxt = ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, n, recv, dst);
+    if (nxt != NULL && __builtin_expect(vm->hasFuelLimit != 0, 0)) {
+        vm->fuelSpent++;
+        vm->fuelBudgetLeft--;
+    }
+    return nxt;
 }
 
 /* Frame push for Function.prototype.apply / call or Reflect.apply (`callee`, a native function
@@ -5423,7 +5428,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_accessor_frame(ChVmState
  * registers (see ch_interp_finish_arg_frame). Returns the new frame (not yet active), or NULL when
  * the Swift path must run. No allocation. */
 static __attribute__((noinline)) ChCallFrame *ch_interp_apply_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst) {
-    if (vm->hasFuelLimit != 0) return NULL;
+    if (vm->hasFuelLimit != 0 && vm->fuelBudgetLeft <= 1) return NULL;
     uint64_t target, thisArg, list;
     const uint64_t *raw;
     uint32_t rawN;
@@ -5443,7 +5448,12 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_apply_frame(ChVmState *v
     } else if (!ch_interp_list_elems(vm, list, base, cap, &n)) {
         return NULL;
     }
-    return ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, n, thisArg, dst);
+    ChCallFrame *nxt = ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, n, thisArg, dst);
+    if (nxt != NULL && __builtin_expect(vm->hasFuelLimit != 0, 0)) {
+        vm->fuelSpent++;
+        vm->fuelBudgetLeft--;
+    }
+    return nxt;
 }
 
 /* Frame push for a call of the bound function at fnOff (CH_NATIVE_FAST_BOUND) when its own-property
@@ -5453,7 +5463,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_apply_frame(ChVmState *v
  * registers, below that area. Returns the new frame (not yet active), or NULL when the Swift path
  * must run. No allocation. */
 static __attribute__((noinline)) ChCallFrame *ch_interp_bound_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint32_t fnOff, const uint64_t *args, uint32_t argc, uint32_t dst) {
-    if (vm->hasFuelLimit != 0 || vm->boundFnShape == 0) return NULL;
+    if ((vm->hasFuelLimit != 0 && vm->fuelBudgetLeft <= 1) || vm->boundFnShape == 0) return NULL;
     const uint8_t *cage = vm->cageBase;
     uint32_t propsOff;
     memcpy(&propsOff, cage + fnOff + offsetof(ChNativeFnCell, hostId), sizeof(propsOff));
@@ -5475,8 +5485,13 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_bound_frame(ChVmState *v
     if (!ch_interp_list_elems(vm, ch_unpack_sv(cage, sv[CH_BOUND_SLOT_ARGS]), base, cap, &nb)) return NULL;
     if (argc > cap - nb) return NULL;
     for (uint32_t i = 0; i < argc; i++) base[nb + i] = args[i];
-    return ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, nb + argc,
-                                      ch_unpack_sv(cage, sv[CH_BOUND_SLOT_THIS]), dst);
+    ChCallFrame *nxt = ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, nb + argc,
+                                                  ch_unpack_sv(cage, sv[CH_BOUND_SLOT_THIS]), dst);
+    if (nxt != NULL && __builtin_expect(vm->hasFuelLimit != 0, 0)) {
+        vm->fuelSpent++;
+        vm->fuelBudgetLeft--;
+    }
+    return nxt;
 }
 
 /* Frame push for `new F(...)` (CONSTRUCT, word `w`) when F is a constructor closure in the active
@@ -5486,7 +5501,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_bound_frame(ChVmState *v
  * code keeps its own `this` register, which super() fills in. The frame has the copied arguments
  * and newTarget = F. L_ret treats a non-entry frame with newTarget set as a construct frame (see
  * L_ret_construct). Returns the new frame (not yet active), or NULL when the Swift path must run:
- * other callees, a fuel limit, no stack space, or an allocation failure.
+ * other callees, an exhausted fuel limit, no stack space, or an allocation failure.
  * Out of line, so the code does not change register allocation in the dispatch loop. */
 static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmState *vm, ChCallFrame *fp, uint64_t *regs, const uint32_t *ip, ChPic4 *ics, uint32_t w) {
     const uint32_t dst = A_OF(w);
@@ -5494,7 +5509,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
     const uint32_t argc = C_OF(w);
     uint8_t *cage = vm->cageBase;
     uint64_t callee = regs[calleeReg];
-    if (!ch_is_closure(callee) || vm->hasFuelLimit != 0) return NULL;
+    if (!ch_is_closure(callee) || (vm->hasFuelLimit != 0 && vm->fuelBudgetLeft <= 1)) return NULL;
     uint32_t clOff = ch_as_ptr(callee);
     if (clOff == 0) return NULL;
     ChClosureCell cl;
@@ -5557,6 +5572,10 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
     nxt->newTarget = callee;
     ch_frame_store_ids(nxt, calleeFnId, clOff);
     ch_frame_store_argc_dst(nxt, argc, (uint8_t)dst);
+    if (__builtin_expect(vm->hasFuelLimit != 0, 0)) {
+        vm->fuelSpent++;
+        vm->fuelBudgetLeft--;
+    }
     return nxt;
 }
 
@@ -5572,7 +5591,7 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_construct_frame(ChVmStat
  * caller registers, so a GC keeps them current. Returns the new frame (not yet active), or NULL
  * when the Swift path must run. */
 static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, const uint64_t *args, uint32_t argc, uint32_t dst, int direct) {
-    if (vm->hasFuelLimit != 0 || argc < 2 || (!direct && !ch_is_object(args[1]))) return NULL;
+    if ((vm->hasFuelLimit != 0 && vm->fuelBudgetLeft <= 1) || argc < 2 || (!direct && !ch_is_object(args[1]))) return NULL;
     uint8_t *cage = vm->cageBase;
     uint64_t target = args[0];
     uint64_t newTarget = direct ? args[1] : (argc >= 3 ? args[2] : target);
@@ -5640,7 +5659,13 @@ static __attribute__((noinline)) ChCallFrame *ch_interp_reflect_construct_frame(
     }
     ChCallFrame *nxt = ch_interp_finish_arg_frame(vm, fp, ip, ics, ch_as_ptr(target), calleeFnId, base, n,
                                                   derived ? CH_ETAG_UNDEFINED : (CH_PTAG_OBJECT | (uint64_t)objOff), dst);
-    if (nxt != NULL) nxt->newTarget = newTarget;
+    if (nxt != NULL) {
+        nxt->newTarget = newTarget;
+        if (__builtin_expect(vm->hasFuelLimit != 0, 0)) {
+            vm->fuelSpent++;
+            vm->fuelBudgetLeft--;
+        }
+    }
     return nxt;
 }
 

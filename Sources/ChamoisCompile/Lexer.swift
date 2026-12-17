@@ -218,6 +218,7 @@ public struct Lexer {
     private let bytes: [UInt8]
     private let isTypeScript: Bool
     private let lazySkipFunctions: Bool
+    private let stackGuard: StackGuard?
     private var idx: Int = 0
     private var line: Int = 1
     private var col: Int = 1
@@ -277,9 +278,28 @@ public struct Lexer {
         initialLine: Int = 1,
         initialCol: Int = 1
     ) {
+        self.init(
+            source,
+            isTypeScript: isTypeScript,
+            lazySkipFunctions: lazySkipFunctions,
+            initialLine: initialLine,
+            initialCol: initialCol,
+            stackGuard: nil
+        )
+    }
+
+    init(
+        _ source: String,
+        isTypeScript: Bool = false,
+        lazySkipFunctions: Bool = false,
+        initialLine: Int = 1,
+        initialCol: Int = 1,
+        stackGuard: StackGuard?
+    ) {
         self.bytes = Array(source.utf8)
         self.isTypeScript = isTypeScript
         self.lazySkipFunctions = lazySkipFunctions
+        self.stackGuard = stackGuard
         self.line = initialLine
         self.col = initialCol
     }
@@ -289,11 +309,13 @@ public struct Lexer {
         isTypeScript: Bool = false,
         lazySkipFunctions: Bool = false,
         initialLine: Int = 1,
-        initialCol: Int = 1
+        initialCol: Int = 1,
+        stackGuard: StackGuard? = nil
     ) {
         self.bytes = utf8Bytes
         self.isTypeScript = isTypeScript
         self.lazySkipFunctions = lazySkipFunctions
+        self.stackGuard = stackGuard
         self.line = initialLine
         self.col = initialCol
     }
@@ -811,6 +833,9 @@ public struct Lexer {
     }
 
     private mutating func tokenizeBody(stopAtRBrace: Bool, openLine: Int, openCol: Int) throws -> [Token] {
+        if let stackGuard, stackGuard.isExhausted {
+            throw CompileError.lexError(StackGuard.message, openLine, openCol)
+        }
         var tokens: [Token] = []
         var braceDepth = 0
         // Lazy top-level function body skip state machine (only active when lazySkipFunctions && !stopAtRBrace):

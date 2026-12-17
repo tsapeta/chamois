@@ -337,6 +337,7 @@ extension Parser {
     }
 
     public mutating func parseModule() throws -> ParsedESModule {
+        try checkStack()
         isModule = true
         inStrictMode = true
         asyncDepth = 1
@@ -789,7 +790,7 @@ extension JSCompiler {
                 stackGuard: stackGuard
             )
         } else {
-            var lexer = Lexer(source, isTypeScript: isTS)
+            var lexer = Lexer(source, isTypeScript: isTS, stackGuard: stackGuard)
             let tokens = try lexer.tokenize()
             parser = Parser(tokens, isModule: true, isTypeScript: isTS, source: source, stackGuard: stackGuard)
         }
