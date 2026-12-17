@@ -284,6 +284,9 @@ extension Parser {
         guard let stream = jsxStream else {
             throw CompileError.parseError("JSX parsing requires JSX mode", current.line, current.col)
         }
+        let prevAllowIn = allowIn
+        allowIn = true
+        defer { allowIn = prevAllowIn }
         let ltPos = pos
         stream.rewindAfter(ltPos)
         let expr = try parseJSXElementOrFragmentBody()

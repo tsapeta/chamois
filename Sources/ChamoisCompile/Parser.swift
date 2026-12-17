@@ -1266,6 +1266,9 @@ public struct Parser {
         checkExtraAgainstVar: Bool = true,
         isFunctionBody: Bool = false
     ) throws -> [Stmt] {
+        let prevAllowIn = allowIn
+        allowIn = true
+        defer { allowIn = prevAllowIn }
         let openTok = try expect(.lBrace, "'{'")
         var stmts: [Stmt] = []
         while current.kind != .rBrace && current.kind != .eof {
@@ -1287,6 +1290,9 @@ public struct Parser {
     private mutating func parseBindingPattern(declKind: VarDeclKind?) throws -> BindingPattern {
         try checkStack()
         if match(.lBracket) {
+            let prevAllowIn = allowIn
+            allowIn = true
+            defer { allowIn = prevAllowIn }
             var elems: [(BindingPattern?, Expr?)] = []
             var rest: BindingPattern? = nil
             while current.kind != .rBracket && current.kind != .eof {
@@ -1313,6 +1319,9 @@ public struct Parser {
             return .array(elems, rest: rest)
         }
         if match(.lBrace) {
+            let prevAllowIn = allowIn
+            allowIn = true
+            defer { allowIn = prevAllowIn }
             var props: [(keyExpr: Expr, staticKey: String?, target: BindingPattern, defaultExpr: Expr?)] = []
             var rest: String? = nil
             while current.kind != .rBrace && current.kind != .eof {
@@ -1622,6 +1631,9 @@ public struct Parser {
     }
 
     private mutating func parseParamList(disallowDuplicates: Bool = false, allowParamProps: Bool = false) throws -> ParamListResult {
+        let prevAllowIn = allowIn
+        allowIn = true
+        defer { allowIn = prevAllowIn }
         let openTok = try expect(.lParen, "'('")
         var items: [ParamItem] = []
         var formalLength: Int? = nil
@@ -1974,8 +1986,13 @@ public struct Parser {
             try skipTSImplementsClause()
         }
         try expect(.lBrace, "'{'")
+        let prevAllowIn = allowIn
+        allowIn = true
         classDepth += 1
-        defer { classDepth -= 1 }
+        defer {
+            allowIn = prevAllowIn
+            classDepth -= 1
+        }
 
         var ctor: ClassMethod? = nil
         var methods: [ClassMethod] = []
@@ -2109,10 +2126,7 @@ public struct Parser {
                 staticName = pName
                 advance()
             } else if match(.lBracket) {
-                let prevAllowIn = allowIn
-                allowIn = true
                 keyExpr = try parseAssignment()
-                allowIn = prevAllowIn
                 try ensureNoUncoveredInits()
                 try expect(.rBracket, "']'")
             } else {
@@ -2482,7 +2496,13 @@ public struct Parser {
                 }
                 let prevAllowIn = allowIn
                 allowIn = false
-                let declStmt = try parseUsingDecl(isAwait: isAwaitUsingFor, consumeSemi: false)
+                let declStmt: Stmt
+                do {
+                    declStmt = try parseUsingDecl(isAwait: isAwaitUsingFor, consumeSemi: false)
+                } catch {
+                    allowIn = prevAllowIn
+                    throw error
+                }
                 allowIn = prevAllowIn
                 if current.kind == .kwIn || (current.kind == .identifier("of") && !current.escaped) {
                     throw CompileError.parseError("Invalid initializer in for-in/of loop", current.line, current.col)
@@ -2655,7 +2675,13 @@ public struct Parser {
                 }
                 let prevAllowIn = allowIn
                 allowIn = false
-                let declStmt = try parseVarDecl(consumeSemi: false)
+                let declStmt: Stmt
+                do {
+                    declStmt = try parseVarDecl(consumeSemi: false)
+                } catch {
+                    allowIn = prevAllowIn
+                    throw error
+                }
                 allowIn = prevAllowIn
                 if current.kind == .kwIn || (current.kind == .identifier("of") && !current.escaped) {
                     throw CompileError.parseError("Invalid initializer in for-in/of loop", current.line, current.col)
@@ -2685,7 +2711,13 @@ public struct Parser {
                 let lhsTok = current
                 let prevAllowIn = allowIn
                 allowIn = false
-                let initExpr = try parseExpression()
+                let initExpr: Expr
+                do {
+                    initExpr = try parseExpression()
+                } catch {
+                    allowIn = prevAllowIn
+                    throw error
+                }
                 allowIn = prevAllowIn
                 let lhsEnd = pos
                 if match(.kwIn) {
@@ -3270,7 +3302,13 @@ public struct Parser {
         if match(.question) {
             let prevAllowIn = allowIn
             allowIn = true
-            let t = try parseAssignment()
+            let t: Expr
+            do {
+                t = try parseAssignment()
+            } catch {
+                allowIn = prevAllowIn
+                throw error
+            }
             allowIn = prevAllowIn
             try expect(.colon, "':'")
             let f = try parseAssignment()
@@ -3444,6 +3482,8 @@ public struct Parser {
     }
 
     private mutating func parseCallArgs() throws -> [Expr] {
+        let prevAllowIn = allowIn
+        allowIn = true
         let savedCovers = coverInitPositions
         let savedDupProtos = dupProtoPositions
         let savedSpreads = invalidDestructSpreadPositions
@@ -3453,6 +3493,7 @@ public struct Parser {
         invalidDestructSpreadPositions = []
         parenPatternPositions = []
         defer {
+            allowIn = prevAllowIn
             coverInitPositions = savedCovers
             dupProtoPositions = savedDupProtos
             invalidDestructSpreadPositions = savedSpreads
@@ -3555,6 +3596,8 @@ public struct Parser {
             if match(.questionDot) {
                 if optOps == nil { optOps = [] }
                 if match(.lBracket) {
+                    let prevAllowIn = allowIn
+                    allowIn = true
                     let savedCovers = coverInitPositions; let savedDupProtos = dupProtoPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
                     coverInitPositions = []; dupProtoPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
                     let idx: Expr
@@ -3562,9 +3605,11 @@ public struct Parser {
                         idx = try parseExpression()
                         try ensureNoUncoveredInits()
                     } catch {
+                        allowIn = prevAllowIn
                         coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                         throw error
                     }
+                    allowIn = prevAllowIn
                     coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                     try expect(.rBracket, "']'")
                     optOps!.append(.index(idx, isOptional: true))
@@ -3599,6 +3644,8 @@ public struct Parser {
                     }
                 }
             } else if match(.lBracket) {
+                let prevAllowIn = allowIn
+                allowIn = true
                 let savedCovers = coverInitPositions; let savedDupProtos = dupProtoPositions; let savedSpreads = invalidDestructSpreadPositions; let savedParens = parenPatternPositions
                 coverInitPositions = []; dupProtoPositions = []; invalidDestructSpreadPositions = []; parenPatternPositions = []
                 let idx: Expr
@@ -3606,9 +3653,11 @@ public struct Parser {
                     idx = try parseExpression()
                     try ensureNoUncoveredInits()
                 } catch {
+                    allowIn = prevAllowIn
                     coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                     throw error
                 }
+                allowIn = prevAllowIn
                 coverInitPositions = savedCovers; dupProtoPositions = savedDupProtos; invalidDestructSpreadPositions = savedSpreads; parenPatternPositions = savedParens
                 try expect(.rBracket, "']'")
                 if optOps != nil {
@@ -3932,6 +3981,9 @@ public struct Parser {
         case .lParen:
             let lParenPos = pos
             advance()
+            let prevAllowIn = allowIn
+            allowIn = true
+            defer { allowIn = prevAllowIn }
             let e = try parseExpression()
             try expect(.rParen, "')'")
             switch e {
@@ -3975,6 +4027,9 @@ public struct Parser {
             guard allowSuperProp else {
                 throw CompileError.parseError("'super' property access is not allowed here", superTok.line, superTok.col)
             }
+            let prevAllowIn = allowIn
+            allowIn = true
+            defer { allowIn = prevAllowIn }
             let idx = try parseExpression()
             try expect(.rBracket, "']'")
             return .superIndex(idx)

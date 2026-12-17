@@ -18959,4 +18959,133 @@ struct ChamoisTests {
         let stack = dbgVm.readString(try dbgVm.run(dbgLoaded)) ?? ""
         #expect(stack.contains("dbg_switch.js:7:"))
     }
+
+    @Test("Parser restores [+In] inside nested for-init constructs and rejects invalid [~In] cases")
+    func forInitAllowInScoping() throws {
+        let script = #"""
+            const o = { a: 1, true: 42 };
+            const id = (v) => v;
+            class Box { constructor(v) { this.v = v; } }
+            class Base { constructor(v) { this.v = v; } }
+            Base.prototype.true = 99;
+            class Derived extends Base {
+                constructor() {
+                    for (var x = super("a" in o); ; ) { break; }
+                    this.superCall = x.v;
+                }
+                m() {
+                    for (var x = super["a" in o]; ; ) { return x; }
+                }
+            }
+
+            const results = [];
+
+            // 1. Function expression containing a for-loop with `in` in its condition (minified Metro pattern)
+            for (var j = function() {
+                var hits = 0;
+                for (var x = 0; "a" in o && x < 2; x++) { hits++; }
+                return hits;
+            }; ; ) { results.push(j()); break; }
+
+            // 2. Function default parameter
+            for (var f = function(p = "a" in o) { return p; }; ; ) { results.push(f()); break; }
+
+            // 3. Parenthesized expression, call arg, new arg, computed member, optional computed member
+            for (var p1 = ("a" in o), p2 = id("a" in o), p3 = new Box("a" in o).v, p4 = o["a" in o], p5 = o?.["a" in o]; ; ) {
+                results.push([p1, p2, p3, p4, p5].join(","));
+                break;
+            }
+
+            // 4. Arrow block body, arrow default param, nested block inside concise arrow, ternary consequent
+            for (
+                var a1 = () => { return "a" in o; },
+                    a2 = (p = "a" in o) => p,
+                    a3 = () => () => { return "a" in o; },
+                    a4 = () => true ? "a" in o : false,
+                    a5 = true ? "a" in o : false;
+                ;
+            ) {
+                results.push([a1(), a2(), a3()(), a4(), a5].join(","));
+                break;
+            }
+
+            // 5. Class expression: field init, private #x in field and method, method default param & body, static block
+            for (var C = class {
+                #secret = 1;
+                f = "a" in o;
+                pf = #secret in this;
+                static sb = false;
+                static { this.sb = "a" in o; }
+                m(p = "a" in o) { return p && ("a" in o) && (#secret in this); }
+            }; ; ) {
+                const inst = new C();
+                results.push([inst.f, inst.pf, C.sb, inst.m()].join(","));
+                break;
+            }
+
+            // 6. Binding pattern defaults and computed keys in var/let/const for-init
+            for (var [da = "a" in o] = [], { ["a" in o]: db = "a" in o, missing = "a" in o } = {}; ; ) {
+                results.push([da, db, missing].join(","));
+                break;
+            }
+
+            // 7. super() and super[expr] in for-init
+            const d = new Derived();
+            results.push(d.superCall + "," + d.m());
+
+            // 8. Async arrow block body inside for-init
+            for (var af = async () => { return "a" in o; }; ; ) {
+                results.push(typeof af);
+                break;
+            }
+
+            results.join("|");
+            """#
+
+        let expected = "2|true|true,true,true,42,42|true,true,true,true,true|true,true,true,true|true,true,true|true,99|function"
+        try expectInterpreterScriptMatches(script, expected: expected, moduleName: "for_init_allow_in.js")
+
+        // JSX expression containers inside for-init (spread attr, named attr, child expr)
+        let jsxSrc = #"""
+            const o = { a: 1 };
+            const mk = (t, p, ...c) => t + ":" + p.k + ":" + p.s + ":" + c.join(",");
+            let out = "";
+            for (var el = <box k={"a" in o} {...("a" in o ? { s: 7 } : { s: 0 })}>{"a" in o}</box>; ; ) {
+                out = el;
+                break;
+            }
+            out;
+            """#
+        let jsxVm = JSVM()
+        let jsxOpts = JSXOptions(runtime: .classic, factory: "mk", fragment: "F")
+        let jsxOut: String = try jsxVm.evaluate(jsxSrc, as: String.self, moduleName: "for_init_jsx.jsx", language: .jsx, jsx: jsxOpts)
+        #expect(jsxOut == "box:true:7:true")
+
+        // [~In] must still be enforced for concise arrow bodies, ternary alternates, outer destructuring RHS,
+        // direct private-in, and expressions following a nested [+In] construct.
+        let invalidCases: [String] = [
+            #"for (var f = () => "a" in o; ; ) break;"#,
+            #"for (var f = async () => "a" in o; ; ) break;"#,
+            #"for (var x = 1 ? 0 : "a" in o; ; ) break;"#,
+            #"for (var f = () => 1 ? 0 : "a" in o; ; ) break;"#,
+            #"for (var [a] = "a" in o; ; ) break;"#,
+            #"for (var f = () => { return "a" in o; }, g = "b" in o; ; ) break;"#,
+            #"for (x = "a" in o; ; ) break;"#,
+            #"class C { #x; m() { for (var y = #x in this; ; ) break; } }"#,
+        ]
+        for bad in invalidCases {
+            #expect(throws: Error.self) {
+                _ = try JSCompiler.compile(bad, moduleName: "for_init_invalid.js")
+            }
+        }
+        // JSX must restore allowIn = false on exit
+        #expect(throws: Error.self) {
+            _ = try JSCompiler.compile(
+                #"for (var el = <box k={"a" in o} />, bad = "b" in o; ; ) break;"#,
+                moduleName: "for_init_jsx_invalid.jsx",
+                language: .jsx,
+                jsx: jsxOpts
+            )
+        }
+    }
 }
