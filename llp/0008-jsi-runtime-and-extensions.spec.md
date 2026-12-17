@@ -1,0 +1,70 @@
+# LLP 0008: JSI Runtime Bridge, Handle Pool, and Host Extensions
+
+**Type:** Spec
+**Status:** Active
+**Systems:** ChamoisJSI, CChamoisJSI, ChamoisVM, CChamoisABI
+**Author:** Tomasz Sapeta
+**Date:** 2026-12-17
+**Related:** LLP 0000, LLP 0001, LLP 0002, LLP 0003, LLP 0005
+
+## Overview
+
+`Sources/CChamoisJSI/` and `Sources/ChamoisJSI/` expose Chamois as a `facebook::jsi::Runtime` (gated behind `CHAMOIS_ENABLE_JSI=1`) alongside Chamois-specific extensions via `IChamoisRuntime` (`chamois::jsi::defineLazyProperties`, `createClass`, `defineProperties`, and `createObjectWithProperties`). The C++ runtime calls into Swift through `ChJsiBridgeOps` for slow paths and touches `ChVmState` directly for inline fast paths when `!gcStress_ && threadSafetyMode_ == 0`.
+
+## Single-Owner Handle Pool and Teardown
+
+`ChJsiHandlePool` (`Sources/CChamoisJSI/ChamoisJSIRuntime.cpp`) backs all `jsi::Value` pointer types, `jsi::PropNameID`, and `jsi::WeakObject` handles in 256-slot chunks (`Chunk`).
+
+**Invariants:**
+
+1. **Single ownership per pooled slot.** Every `clone*` method (`cloneSymbol`, `cloneBigInt`, `cloneString`, `cloneObject`, `clonePropNameID`) allocates an independent `ChJsiHandle` slot rather than refcounting a shared slot. Consequently, `ChJsiHandle::invalidate()` runs at most once per allocation lifetime and never races with another thread's `invalidate()` on the same slot. Do not reintroduce shared atomic refcounting without re-proving cross-thread release safety.
+2. **Zero-atomic JS-thread recycle vs lock-free cross-thread release.** `thread_local ChJsiHandlePool* tlActiveFastPool` is scoped by `FastPoolThreadGuard` around JS entry points (`evaluateJavaScript`, `evaluatePreparedJavaScript`, `call`, `callAsConstructor`, `drainMicrotasks`) only when `!lockedAlloc_` (mode 0). When `invalidate()` runs with `tlActiveFastPool == pool`, it stores `alive = 0` (`memory_order_relaxed`) and pushes the slot onto `pool->free_` with zero atomics or fences; `allocValue` and `allocPropNameID` pop `free_` inline when `!lockedAlloc_`. From any other thread (or outside an active JS scope, or during runtime teardown), `invalidate()` stores `alive = 0` (`memory_order_release`) and pushes onto the lock-free `released_` stack via CAS (`pool->release`), which `allocSlotSlow` drains lazily with `released_.exchange(nullptr, memory_order_acquire)`.
+3. **WeakObject release happens outside `lock_`.** A released `HandleKind::WeakObject` slot stays counted in `liveSlots_` on `free_`/`released_` until `allocSlotSlow` reuses it or `detachRuntimeAndRelease` finishes it; Swift `releaseWeakObject` is called only after dropping `lock_` because GC holds the VM lock before taking `lock_`.
+4. **Deterministic 5-step runtime teardown (`~ChamoisJSIRuntime`).** Teardown must preserve this exact order so handles held by `HostObject`/`HostFunction`/`NativeState` destructors or outliving the runtime never touch a freed VM or pool:
+   1. Null `vmState_->visitJsiHandles`, `jsiHandlePool`, `jsiHostCallFast`, `jsiHostObjGetFast`, `jsiHostObjSetFast`.
+   2. Swap and release `runtimeData_` while `pool_` and `swiftVm_` are still live.
+   3. Call `pool_->setShuttingDown(true)` so `WeakObject` destructors inside host object finalizers do not re-enter a dying VM.
+   4. Call `ops_.vmDestroy(swiftVm_)` while `pool_` is still alive.
+   5. Call `pool_->detachRuntimeAndRelease()`, which swaps `released_` to `releasedClosed()` (sentinel `1`) under `lock_`, finishes `released_` and `free_`, and deletes `pool_` immediately if `liveSlots_ == 0` (otherwise the last surviving handle's `releaseSlotLocked` deletes `pool_` on whichever thread destroys it).
+
+## Stack-Borrowed Handles and GC Rooting
+
+JSI callback trampolines (`hostFunctionCallTrampoline` for `argc <= 8`, `hostObjectGetTrampoline`, `hostObjectSetTrampoline`, and `lazyResolveTrampoline`) wrap `const` `thisVal`, `args[]`, and `PropNameID` parameters in stack-allocated `ChJsiBorrowedHandle` instances (whose `invalidate()` is an empty no-op) instead of allocating pooled handles.
+
+**Invariants:**
+
+1. **GC rooting via `borrowedTop_`.** Active frames containing heap-pointer `BorrowedValue` slots are linked onto `ChJsiHandlePool::borrowedTop_` via `BorrowedFrame`. `ChJsiHandlePool::visitCallback` scans `borrowedTop_` before scanning pooled chunks in both minor and major GC, updating each borrowed slot's `raw` in place whenever the moving GC relocates a cell. `BorrowedPropNameID` holds an atom ID and does not need GC tracing.
+2. **Clone promotion.** Because `clone*` allocates a fresh pooled slot from `h->raw`, any borrowed handle copied or extracted via `getObject(rt)` / `getString(rt)` / `Value(rt, arg)` is promoted into a normal pooled `ChJsiHandle` that safely outlives the callback frame and can be released on another thread.
+3. **Stack destruction order.** `BorrowedFrameGuard` (which pops `borrowedTop_` and destroys placement-new `ChJsiBorrowedHandle` slots) must be declared before `thisVal` and `StackArgsGuard` so `Value::~Value()` runs while the borrowed slots are still live and rooted.
+4. **Dirty young-chunk tracking.** `allocSlotSlow` marks `chunkHasYoung_[cIdx] = 1` and appends `cIdx` to `youngChunks_` whenever a nursery `HandleKind::Value` enters a chunk; `allocValue`'s inline fast path only bypasses `allocSlotSlow` when `chunkHasYoung_[cIdx] != 0` or `ch_as_ptr(rawVal) >= nurseryEnd_`. Minor GC scans only `youngChunks_` (plus `overflowChunksHaveYoung_` beyond chunk 65,534); major GC scans every chunk.
+
+## C++ Inline Caches and Direct Call Paths
+
+When `inlineFastPath_` is true (`!gcStress_ && threadSafetyMode_ == 0`), `ChamoisJSIRuntime` executes common operations directly against `ChVmState`:
+
+- **Property and transition caches (`propGetCache_`, `propTransCache_`, `shapeKeysCache_`, `utf8AtomCache_`):**
+  - `PropGetCacheSet` (32 bytes, 2-way, 64-bit `(shapeId, atomId)` key, `UINT64_MAX` empty sentinel) and `PropTransCacheSet` (64 bytes, 2-way, 64-bit `(fromShape, atomId)` + `(picEpoch, objectProtoShape)` keys) use separate victim tables so indexing is a single bit shift.
+  - Never insert a dictionary shape ID (`CH_SHAPE_IS_DICT`), an accessor slot (`CH_CELL_ACCESSOR`), or an add-transition whose target shape has `hasLazyProps` (`LLP 0003#lazy-properties`).
+  - `setPropertyValue` add-transitions must verify the object is extensible, not a prototype holder, has `proto == 0 || proto == vmState_->objectProto`, and matches both `vmState_->picEpoch` and `objectProto`'s current shape.
+- **Direct array indexing (`getValueAtIndex`, `setValueAtIndexImpl`):**
+  - Always guard `CH_FLAG_ARRAY_HAS_PROPS`, `CH_FLAG_FROZEN`, `idx < ac.header.extra`, `idx < storage.len` (`LLP 0001#array-element-storage`), and `curSv != CH_SV_EMPTY`.
+  - When writing a non-SMI double to a dense `PACKED_SV` array of length `>= 8` without `CH_FLAG_ARRAY_NO_DOUBLE_PROMO`, fall back to Swift so dense numeric arrays still promote to `PACKED_DOUBLE`.
+  - Any pointer store into an old-gen object or array storage must invoke `writeBarrierSlow` (`ch_check_write_barrier`).
+- **Direct C <-> C++ dispatch:**
+  - JS -> C++ calls (`HostFunction` and `HostObject` get/set) invoke `vm->jsiHostCallFast`, `vm->jsiHostObjGetFast`, and `vm->jsiHostObjSetFast` directly from `Dispatch.c` / `DispatchTail.h` after `ch_sync_before_slow(vm, fp, ip)`. Warm `CH_OP_CALL_METHOD` sites targeting JSI `HostFunction`s quicken in place to `CH_XOP_CALL_METHOD_JSI` (`LLP 0003#pic-invalidation-and-epochs`).
+  - C++ -> JS calls (`ChamoisJSIRuntime::call`) try `chamois_jsi_call_fast` to enter the C interpreter directly for plain closures, returning `CH_DISPATCH_FALLBACK` with no side effects for anything requiring Swift.
+- **Zero-copy `.chbc` buffers:** `evaluateJavaScript` and `prepareJavaScript` detect the 8-byte `CHBC` magic header and pin the caller's `std::shared_ptr<const jsi::Buffer>` inside a `JsiBufferPin` released when the VM drops the mapped bytecode image.
+
+## Native Classes and Batched Property Extensions
+
+`IChamoisRuntime` adds two startup-oriented primitives shared by both the Swift `JSVM` API and C++ JSI:
+
+- **Native ES6 classes (`JSVM.createClass` / `chamois::jsi::createClass`, `Sources/ChamoisVM/NativeClass.swift`):**
+  - Allocates a `CH_CELL_NATIVE_FN` with `CH_FLAG_JSI_HOST_FN` and `header.aux` set to `CH_JSI_FN_AUX_CLASS` (`1`, throws `TypeError` when called without `new`) or `CH_JSI_FN_AUX_CLASS_CALLABLE` (`2`, allows call without `new`).
+  - `isHostFunction` returns `true` only when `header.aux == CH_JSI_FN_AUX_HOST_FN` (`0`), and `jsiHostCallFast` / `CH_XOP_CALL_METHOD_JSI` reject `CH_JSI_FN_AUX_CLASS` so direct non-`new` calls always route through Swift and throw `TypeError`.
+  - Supports `superClass` (`extends` static and prototype chains, `nullPrototype`, `Reflect.construct`, and `new.target` subclass prototype resolution via `newTarget.prototype`).
+- **Batched property installation (`JSVM.createObject(prototype:properties:)`, `JSVM.defineProperties(on:properties:)`, `IChamoisRuntime::createObjectWithProperties`, `IChamoisRuntime::defineProperties`, `Sources/ChamoisVM/BatchProperties.swift`):**
+  - Fresh objects size their inline capacity up to `maxBatchInlineCap` (64), allocate at most one overflow array for larger batches, and resolve the target shape in one shot via `ShapeTable.transitionAddBatch` (`LLP 0003#batch-shape-transitions`).
+  - `prepareBatchSpecs` interns all atoms and deduplicates duplicate keys by last occurrence before allocating any `HostFunctionBox` / `LazyResolverBox`, so validation errors never leak boxes. After moving a `std::function` into a box (or skipping a superseded entry), it explicitly assigns `nullptr` to the source `std::function` so Apple libc++ small-buffer moves release captured `std::shared_ptr`s immediately.
+  - JSI host functions and accessors store a zero-ARC `JsiHostFunctionEntry` (`nameAtomId` + `namePrefix` `0`/`1`/`2` for bare / `"get "` / `"set "` display names, avoiding per-method `String` heap allocations during registration).
+  - Native accessor cells created in batches register JS-callable getter/setter cells with `CH_ACC_AUX_JS_GETTER` / `CH_ACC_AUX_JS_SETTER` so `Object.getOwnPropertyDescriptor` returns callable `get` / `set` functions matching JavaScript semantics.

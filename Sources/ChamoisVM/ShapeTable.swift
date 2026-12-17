@@ -1368,6 +1368,7 @@ public final class ShapeTable {
     /// Returns `nil` when `startShape` is a dictionary shape, contains deleted holes, exceeds the
     /// shared slot limit, or already contains any atom in `entries` (caller falls back to
     /// per-property transitions).
+    // @ref LLP 0003#batch-shape-transitions -- Single-shot batch shape resolution with lazy 512-slot cache
     public func transitionAddBatch(
         from startShape: UInt32,
         inlineCap: UInt16,

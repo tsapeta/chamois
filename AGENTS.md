@@ -9,7 +9,7 @@ Chamois is a cross-platform Swift 6 JavaScript and TypeScript engine (macOS 14+,
 ## Linked Literate Programming (`llp/`)
 
 Chamois tracks enduring design invariants and architectural decisions in numbered markdown documents under `llp/`:
-- **`llp/foundation/`**: Symlinks to active kernel documents (`LLP 0000` through `LLP 0007`) covering architecture, ABI/IEEE-754, moving GC/rooting, shapes/PICs, AOT/JIT soundness, Swift 6 seam/concurrency, snapshots/checkpoints/bundling, and compiler lowerings/modules/`ChamoisNode`.
+- **`llp/foundation/`**: Symlinks to active kernel documents (`LLP 0000` through `LLP 0008`) covering architecture, ABI/IEEE-754, moving GC/rooting, shapes/PICs, AOT/JIT soundness, Swift 6 seam/concurrency, snapshots/checkpoints/bundling, compiler lowerings/modules/`ChamoisNode`, and JSI runtime/handle pool/host extensions.
 - **`llp/current/`**: Symlinks to active in-progress specs or plans (remove the link when work completes).
 - **`@ref` annotations**: Source files carry one-line pointers (`// @ref LLP NNNN#section -- short gloss`) strictly where an agent might otherwise simplify away a load-bearing invariant. Before editing a subsystem, read its governing LLP section via `llp/foundation/` or the `@ref`s in the files you touch.
 - **Co-evolution and validation**: Update the governing LLP in the same commit when changing a documented decision, prefer extending an existing LLP over creating a new one, and run `./scripts/ref-check` (also enforced in CI) to verify metadata, overlays, and anchors.

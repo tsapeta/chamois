@@ -201,6 +201,7 @@ class ChJsiHandlePool;
 // without any atomic RMW or memory barrier.
 thread_local ChJsiHandlePool* tlActiveFastPool = nullptr;
 
+// @ref LLP 0008#single-owner-handle-pool-and-teardown -- Single-owner slots, tlActiveFastPool recycle, and lock-free cross-thread released_
 struct ChJsiHandle : fjsi::Runtime::PointerValue {
   ChJsiHandlePool* pool = nullptr;
   uint64_t raw = CH_ETAG_UNDEFINED;
@@ -221,6 +222,7 @@ struct ChJsiHandle : fjsi::Runtime::PointerValue {
   void invalidate() noexcept override;
 };
 
+// @ref LLP 0008#stack-borrowed-handles-and-gc-rooting -- Stack-borrowed handles rooted via borrowedTop_ and promoted on clone
 // Stack-allocated non-owning handle for const `thisVal`, `args[]`, and `PropNameID` parameters
 // passed into JSI callbacks. Registered on `ChJsiHandlePool::borrowedTop_` for GC rooting while
 // the callback is active; any clone* promotes it into a normal pooled ChJsiHandle.
@@ -738,6 +740,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   }
 
   ~ChamoisJSIRuntime() override {
+    // @ref LLP 0008#single-owner-handle-pool-and-teardown -- 5-step teardown order so destructors and outliving handles stay safe
     // 1. Detach GC handle root & direct C++ dispatch callbacks before teardown.
     if (vmState_) {
       vmState_->visitJsiHandles = nullptr;
@@ -920,6 +923,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return make<fjsi::Function>(pool_->allocValue(outCls));
   }
 
+  // @ref LLP 0008#native-classes-and-batched-property-extensions -- Dedup before box alloc and clear moved std::function for Apple libc++
   size_t prepareBatchSpecs(
       PropertyDescriptor* descriptors,
       size_t count,
@@ -3679,6 +3683,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   static constexpr size_t kPropCacheSets = 512;
 
+  // @ref LLP 0008#c-inline-caches-and-direct-call-paths -- 32B/64B caches; never cache dict shapes, accessors, or lazy-prop add transitions
   struct PropGetCacheEntry {
     // Packed `(uint64_t(shapeId) << 32) | atomId`; UINT64_MAX denotes an empty entry (non-dict
     // shapes never have shapeId == UINT32_MAX).

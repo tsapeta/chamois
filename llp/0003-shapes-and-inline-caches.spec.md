@@ -4,8 +4,8 @@
 **Status:** Active
 **Systems:** ChamoisVM, CChamoisABI, ChamoisAOT
 **Author:** Tomasz Sapeta
-**Date:** 2026-12-14
-**Related:** LLP 0000, LLP 0001, LLP 0002, LLP 0004
+**Date:** 2026-12-17
+**Related:** LLP 0000, LLP 0001, LLP 0002, LLP 0004, LLP 0008
 
 ## Inline Slot Invariance
 
@@ -15,6 +15,14 @@ Own-property inline caches (`ChPic4`) compare only `obj->header.extra` (the `sha
 
 - Always call `ShapeTable.transitionAdd(from:atomId:inlineCap:)` with the target object's actual `header.aux`, or pass `ShapeTable.allInline` only when every object receiving that shape is guaranteed to store all slots inline.
 - Any path that assigns an existing shape directly (`Object.assign`, `JSON.parse` object templates, pre-built `JSRecord` shapes, class constructors) must uphold the same inline/overflow split.
+
+## Batch Shape Transitions
+
+`ShapeTable.transitionAddBatch(from:inlineCap:entries:)` (`Sources/ChamoisVM/ShapeTable.swift`) resolves or creates a single target shape adding an ordered list of unique new properties in one step, avoiding intermediate shapes and transition edges during batched object creation (`JSVM.createObject(prototype:properties:)` and `defineProperties`).
+
+- **Inline split preserved:** The cache key includes `effectiveInlineKey = (totalCount <= Int(inlineCap)) ? ShapeTable.allInline : inlineCap`, preserving inline slot invariance across objects with different inline capacities.
+- **Lazy 512-slot cache (`batchCache`):** Allocated only on first batch call, keyed by FNV-1a hash over `(startShape, effectiveInlineKey, addCount, (atom, attrs, isAccessor)...)` plus `accMask`, and verified entry-by-entry against the target shape's table on hit.
+- **Non-cacheable fallbacks:** Dictionary shapes, shapes with deleted holes (`propCount != tableCount`), batches exceeding `ShapeTable.sharedSlotLimit`, or batches overwriting an existing property return `nil` so the caller falls back to per-property transitions. Shapes with `hasLazyProps` (or batches adding `lazyPropsAtom`) or accessors at index `>= 64` skip `batchCache` while still creating the target shape directly.
 
 ## Unique Internal Shapes
 

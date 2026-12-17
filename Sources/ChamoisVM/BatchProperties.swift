@@ -65,6 +65,7 @@ public struct BatchPropertyDescriptor {
 }
 
 extension JSVM {
+    // @ref LLP 0008#native-classes-and-batched-property-extensions -- Batched object/property install, zero-ARC JsiHostFunctionEntry, and JS-callable accessor descriptors
     /// Maximum inline slot count chosen automatically for fresh batched objects so typical module
     /// objects and class prototypes stay completely inline with zero overflow allocations.
     private static let maxBatchInlineCap: Int = 64

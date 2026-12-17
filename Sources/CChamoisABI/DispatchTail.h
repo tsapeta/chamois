@@ -1972,6 +1972,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_mega(CH_TC_PARAM
     CH_TC_PUSH_CLOSURE_OFF_FAST(clOff, thisVal, dst, (uint8_t)(reg + 1u), argc, ip + 1, ch_tc_call_method_slow);
 }
 
+// @ref LLP 0003#pic-invalidation-and-epochs -- Quickened JSI HostFunction method dispatch without spills in ch_tc_call_method
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_jsi(CH_TC_PARAMS) {
     if (__builtin_expect(ics == NULL || vm->jsiHostCallFast == NULL || vm->hasFuelLimit != 0u, 0)) {
         CH_TC_TAIL(ch_tc_call_method_slow);

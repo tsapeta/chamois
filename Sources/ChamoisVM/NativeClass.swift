@@ -263,6 +263,7 @@ extension JSVM {
             let resolvedProto = tempRoot(at: protoIdx).asPtr!
             let isOld = !heap.isInNursery(fnPtr.raw)
             let cell = heap.rawPtr(fnPtr).assumingMemoryBound(to: ChNativeFnCell.self)
+            // @ref LLP 0008#native-classes-and-batched-property-extensions -- CH_JSI_FN_AUX_CLASS rejects call-without-new and excludes ctors from isHostFunction/CH_XOP_CALL_METHOD_JSI
             cell.pointee.header = ChCellHeader(
                 kind: UInt8(CH_CELL_NATIVE_FN),
                 flags: (isOld ? UInt8(CH_FLAG_OLD_GEN) : 0) | UInt8(CH_FLAG_JSI_HOST_FN),

@@ -2,11 +2,11 @@
 
 **Type:** Explainer
 **Status:** Active
-**Systems:** Core, VM, Compile, AOT, Seam, Node, CLI
+**Systems:** Core, VM, Compile, AOT, Seam, JSI, Node, CLI
 **Role:** Root
 **Author:** Tomasz Sapeta
-**Date:** 2026-12-16
-**Related:** LLP 0001, LLP 0002, LLP 0003, LLP 0004, LLP 0005, LLP 0006, LLP 0007
+**Date:** 2026-12-17
+**Related:** LLP 0001, LLP 0002, LLP 0003, LLP 0004, LLP 0005, LLP 0006, LLP 0007, LLP 0008
 
 ## Overview
 
@@ -70,3 +70,4 @@ Chamois links no C++ runtime, no bundled ICU tables, and no external Swift packa
 - [LLP 0005: Swift 6 Zero-Copy Seam and Concurrency Model](./0005-swift-seam-and-concurrency.decision.md)
 - [LLP 0006: Snapshots, Checkpoints, Fork, and Standalone Bundling](./0006-snapshots-checkpoints-and-bundling.spec.md)
 - [LLP 0007: Compiler Lowerings, Module Graph, and Opt-In Node Built-ins](./0007-compiler-lowerings-modules-and-node.spec.md)
+- [LLP 0008: JSI Runtime Bridge, Handle Pool, and Host Extensions](./0008-jsi-runtime-and-extensions.spec.md)
