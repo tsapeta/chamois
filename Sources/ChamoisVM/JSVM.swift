@@ -817,7 +817,9 @@ public final class JSVM: GCRootVisitor {
     public var abstractModuleSourceCtor: JSValue = .undefined
     var defaultIteratorCtor: JSValue = .undefined
     var activeNewTargetRootIdx: Int = -1
+    var activeConstructCalleeRootIdx: Int = -1
     var ctorResolvedNewTargetProto: Bool = false
+    var lastConstructResolvedNewTargetProto: Bool = false
     var allFunctionProtosBuf: UnsafeMutablePointer<UInt32>? = nil
     var allFunctionProtosCap: Int = 0
     @inline(__always)
@@ -3848,6 +3850,9 @@ public final class JSVM: GCRootVisitor {
         )
         obj.pointee.overflow = 0
         obj.pointee.proto = resolvedProto.raw
+        if isOld && !resolvedProto.isNull {
+            heap.writeBarrier(container: ptr.raw, stored: .object(resolvedProto))
+        }
         let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
         for i in 0..<Int(cap) { slots[i] = CH_SV_UNDEFINED }
         return ptr
@@ -6282,7 +6287,8 @@ public final class JSVM: GCRootVisitor {
         }
 
         let isOldFn = (nf0.header.flags & UInt8(CH_FLAG_OLD_GEN)) != 0
-        let propsPtr = try allocObjectCell(inlineCap: 4, proto: .null, oldGen: isOldFn)
+        let isJsiHostFn = (nf0.header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0
+        let propsPtr = try allocObjectCell(inlineCap: 4, proto: isJsiHostFn ? functionProto : .null, oldGen: isOldFn)
         let propsIdx = pushTempRoot(.object(propsPtr))
         try defineOwnProperty(tempRoot(at: propsIdx), atomId: internAtom("length"), value: .number(Double(meta.length)), attrs: .builtinMeta)
         let nameStr = try allocString(meta.name, oldGen: isOldFn)
@@ -6909,12 +6915,7 @@ public final class JSVM: GCRootVisitor {
                 }
                 return .object(HeapPtr32(unchecked: nf.proto))
             }
-            let nfProtoPtr: HeapPtr32 = {
-                if (nf.header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0, let custom = nativeFnCustomProto[nf.header.extra] {
-                    return custom.asPtr ?? .null
-                }
-                return functionProto
-            }()
+            let nfProtoPtr = nativeFnPrototypePtr(nf)
             if nf.hostId != 0 {
                 let pPtr = HeapPtr32(unchecked: nf.hostId)
                 let pHdr = heap.rawPtr(pPtr).load(as: ChCellHeader.self)
@@ -6945,7 +6946,7 @@ public final class JSVM: GCRootVisitor {
                     if propName == "name" { return try allocString(entry.name) }
                     if propName == "length" { return .number(Double(entry.paramCount)) }
                 }
-                return try lookupProtoProperty(receiver: objVal, proto: functionProto, atomId: atomId, receiverShape: nil, ic: nil)
+                return try lookupProtoProperty(receiver: objVal, proto: nfProtoPtr, atomId: atomId, receiverShape: nil, ic: nil)
             }
             let nfId = Int(nf.header.extra)
             if nfId < nativeFnMeta.count {
@@ -7523,11 +7524,7 @@ public final class JSVM: GCRootVisitor {
                         return val
                     }
                 }
-                if (nf.header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0, let custom = nativeFnCustomProto[nf.header.extra] {
-                    cur = custom.asPtr ?? .null
-                } else {
-                    cur = functionProto
-                }
+                cur = nativeFnPrototypePtr(nf)
                 continue
             }
             if UInt32(hdr.kind) == CH_CELL_CLOSURE {
@@ -7937,13 +7934,7 @@ public final class JSVM: GCRootVisitor {
                 return false
             }()
             if !hasOwnProp {
-                let protoPtr: HeapPtr32
-                if (curNf.header.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0,
-                   let custom = nativeFnCustomProto[curNf.header.extra] {
-                    protoPtr = custom.asPtr ?? .null
-                } else {
-                    protoPtr = functionProto
-                }
+                let protoPtr = nativeFnPrototypePtr(curNf)
                 if !protoPtr.isNull {
                     if try checkProtoForSet(proto: protoPtr, atomId: atomId, receiverIdx: fnIdx, valIdx: valIdx, strict: strict) {
                         return
@@ -7958,7 +7949,11 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             let propsPtr = try ensureNativeFnProps(tempRoot(at: fnIdx))
-            try setProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), strict: strict)
+            if !hasOwnProp {
+                try defineOwnProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), attrs: .defaultData)
+            } else {
+                try setProperty(.object(propsPtr), atomId: atomId, value: tempRoot(at: valIdx), strict: strict)
+            }
             return
         }
 
@@ -11851,11 +11846,7 @@ public final class JSVM: GCRootVisitor {
                 currentProto = dataViewProto.raw
             }
         case CH_CELL_NATIVE_FN:
-            if (hdr0.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0, let custom = nativeFnCustomProto[hdr0.extra] {
-                currentProto = custom.asPtr?.raw ?? 0
-            } else {
-                currentProto = functionProto.raw
-            }
+            currentProto = nativeFnPrototypePtr(raw0.load(as: ChNativeFnCell.self)).raw
         default:
             return true
         }
@@ -11903,11 +11894,7 @@ public final class JSVM: GCRootVisitor {
                     cur = dataViewProto.raw
                 }
             case CH_CELL_NATIVE_FN:
-                if (cHdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0, let custom = nativeFnCustomProto[cHdr.extra] {
-                    cur = custom.asPtr?.raw ?? 0
-                } else {
-                    cur = functionProto.raw
-                }
+                cur = nativeFnPrototypePtr(cRaw.load(as: ChNativeFnCell.self)).raw
             default:
                 cur = 0
             }
@@ -11953,7 +11940,15 @@ public final class JSVM: GCRootVisitor {
                 heap.writeBarrier(container: expPtr.raw, stored: .object(HeapPtr32(unchecked: pOff)))
             }
         case CH_CELL_NATIVE_FN:
-            if (hdr0.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0 {
+            if (hdr0.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
+                let propsPtr = try ensureNativeFnProps(tempRoot(at: mark))
+                let curProtoVal = tempRoot(at: protoIdx)
+                let pOff = curProtoVal.isNull ? 0 : (curProtoVal.asPtr?.raw ?? 0)
+                heap.rawPtr(propsPtr).assumingMemoryBound(to: ChObjectCell.self).pointee.proto = pOff
+                if pOff != 0 {
+                    heap.writeBarrier(container: propsPtr.raw, stored: .object(HeapPtr32(unchecked: pOff)))
+                }
+            } else {
                 let fnId = unshareBoundFunctionId(tempRoot(at: mark).asPtr!)
                 setNativeFnCustomProto(fnId, tempRoot(at: protoIdx))
                 statePtr.pointee.hasUserNativeProto = 1
@@ -12031,6 +12026,7 @@ public final class JSVM: GCRootVisitor {
 
     @_spi(ChamoisInternal)
     public func constructValue(_ callee: JSValue, args: UnsafeBufferPointer<JSValue>, newTarget: JSValue? = nil) throws -> JSValue {
+        lastConstructResolvedNewTargetProto = false
         if callee.isObject, let ptr = callee.asPtr, !ptr.isNull {
             let raw = heap.rawPtr(ptr)
             let hdr = raw.load(as: ChCellHeader.self)
@@ -12039,20 +12035,35 @@ public final class JSVM: GCRootVisitor {
             }
             if UInt32(hdr.kind) == CH_CELL_NATIVE_FN {
                 if (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 {
-                    let nf = raw.load(as: ChNativeFnCell.self)
                     let rootMark = tempRoots.count
                     let calleeIdx = pushTempRoot(callee)
+                    let ntIdx = pushTempRoot(newTarget ?? callee)
                     var argRoots: [Int] = []
+                    argRoots.reserveCapacity(args.count)
                     for a in args { argRoots.append(pushTempRoot(a)) }
                     defer { popTempRoots(to: rootMark) }
-                    let protoPtr: HeapPtr32 = nf.proto != 0 ? HeapPtr32(unchecked: nf.proto) : objectProto
-                    let instPtr = try allocObjectCell(inlineCap: 4, proto: protoPtr)
+
+                    let protoPtr: HeapPtr32
+                    if tempRoot(at: ntIdx) != tempRoot(at: calleeIdx) {
+                        let ntProto = try getPropertyThrowing(tempRoot(at: ntIdx), atomId: internAtom("prototype"))
+                        if (ntProto.isObject || ntProto.isClosure), let np = ntProto.asPtr, !np.isNull {
+                            protoPtr = np
+                        } else {
+                            let curNf = heap.rawPtr(tempRoot(at: calleeIdx).asPtr!).load(as: ChNativeFnCell.self)
+                            protoPtr = curNf.proto != 0 ? HeapPtr32(unchecked: curNf.proto) : objectProto
+                        }
+                    } else {
+                        let curNf = heap.rawPtr(tempRoot(at: calleeIdx).asPtr!).load(as: ChNativeFnCell.self)
+                        protoPtr = curNf.proto != 0 ? HeapPtr32(unchecked: curNf.proto) : objectProto
+                    }
+                    let instPtr = try allocObjectCell(inlineCap: 8, proto: protoPtr)
                     let instIdx = pushTempRoot(.object(instPtr))
                     let fnId = heap.rawPtr(tempRoot(at: calleeIdx).asPtr!).load(as: ChCellHeader.self).extra
                     let argVals = argRoots.map { tempRoot(at: $0) }
                     let ret = try argVals.withUnsafeBufferPointer { buf in
-                        try invokeJsiHostFunction(id: fnId, thisVal: tempRoot(at: instIdx), args: buf)
+                        try invokeJsiHostFunction(id: fnId, thisVal: tempRoot(at: instIdx), args: buf, isConstruct: true)
                     }
+                    lastConstructResolvedNewTargetProto = true
                     if ret.isObject || ret.isClosure { return ret }
                     return tempRoot(at: instIdx)
                 }
@@ -12062,11 +12073,13 @@ public final class JSVM: GCRootVisitor {
                 if let ctor = nativeConstructors[hdr.extra] {
                     let calleeFnId = hdr.extra
                     let prevNTIdx = activeNewTargetRootIdx
+                    let prevCalleeIdx = activeConstructCalleeRootIdx
                     let prevResolvedNTProto = ctorResolvedNewTargetProto
                     let rootMark = tempRoots.count
                     let ntIdx = pushTempRoot(newTarget ?? callee)
                     let calleeIdx = pushTempRoot(callee)
                     activeNewTargetRootIdx = ntIdx
+                    activeConstructCalleeRootIdx = calleeIdx
                     ctorResolvedNewTargetProto = false
                     let prevRealm = activeRealmId
                     let calleeRealm = realms.isEmpty ? prevRealm : (nativeFnRealm[calleeFnId] ?? 0)
@@ -12078,12 +12091,16 @@ public final class JSVM: GCRootVisitor {
                             switchActiveRealm(to: prevRealm)
                         }
                         activeNewTargetRootIdx = prevNTIdx
+                        activeConstructCalleeRootIdx = prevCalleeIdx
                         ctorResolvedNewTargetProto = prevResolvedNTProto
                         popTempRoots(to: rootMark)
                     }
                     let res = try ctor(self, .undefined, args)
                     let curNT = tempRoot(at: ntIdx)
                     let curCallee = tempRoot(at: calleeIdx)
+                    if ctorResolvedNewTargetProto {
+                        lastConstructResolvedNewTargetProto = true
+                    }
                     if !ctorResolvedNewTargetProto && curNT != curCallee {
                         let resIdx = pushTempRoot(res)
                         let ntProto = try getPropertyThrowing(tempRoot(at: ntIdx), atomId: internAtom("prototype"))
@@ -12125,6 +12142,7 @@ public final class JSVM: GCRootVisitor {
                 let ret = try argVals.withUnsafeBufferPointer { buf in
                     try callLocked(tempRoot(at: calleeIdx), thisVal: .undefined, args: buf, allowClassCtor: true, newTarget: tempRoot(at: ntIdx))
                 }
+                lastConstructResolvedNewTargetProto = true
                 if ret.isObject || ret.isClosure {
                     return ret
                 }
@@ -12166,6 +12184,7 @@ public final class JSVM: GCRootVisitor {
             let ret = try argVals.withUnsafeBufferPointer { buf in
                 try callLocked(tempRoot(at: calleeIdx), thisVal: tempRoot(at: instIdx), args: buf, allowClassCtor: true, newTarget: tempRoot(at: ntIdx))
             }
+            lastConstructResolvedNewTargetProto = true
             if ret.isObject || ret.isClosure {
                 return ret
             }

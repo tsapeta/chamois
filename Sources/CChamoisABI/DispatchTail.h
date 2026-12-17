@@ -1699,6 +1699,7 @@ static CH_NOINLINE int32_t ch_tc_do_call_cold_impl(
             ChCellHeader hdr;
             memcpy(&hdr, cage + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) != 0 &&
+                hdr.aux != CH_JSI_FN_AUX_CLASS &&
                 hdr.extra < vm->jsiHostFnCount) {
                 void *ctx = vm->jsiHostFnCtxs[hdr.extra];
                 if (ctx != NULL) {
@@ -1761,6 +1762,7 @@ L_native_slow:;
             ChCellHeader _hhdr; \
             memcpy(&_hhdr, cage + _hoff, sizeof(_hhdr)); \
             if (_hhdr.kind == CH_CELL_NATIVE_FN && (_hhdr.flags & CH_FLAG_JSI_HOST_FN) != 0u && \
+                _hhdr.aux != CH_JSI_FN_AUX_CLASS && \
                 _hhdr.extra < vm->jsiHostFnCount) { \
                 void *_hctx = vm->jsiHostFnCtxs[_hhdr.extra]; \
                 if (_hctx != NULL) { \

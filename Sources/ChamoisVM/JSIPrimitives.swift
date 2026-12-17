@@ -58,6 +58,8 @@ struct JsiHostFunctionEntry {
     var context: UnsafeMutableRawPointer
     var call: JsiHostFunctionCallFn
     var release: JsiHostFunctionReleaseFn
+    var isClassConstructor: Bool = false
+    var allowCallWithoutNew: Bool = true
 }
 
 /// Stable generational handle for a JSI `WeakObject` slot in `JSVM`.
@@ -3115,7 +3117,9 @@ extension JSVM {
         withBoundary {
             guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return false }
             let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-            return UInt32(hdr.kind) == CH_CELL_NATIVE_FN && (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0
+            return UInt32(hdr.kind) == CH_CELL_NATIVE_FN
+                && (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0
+                && hdr.aux == UInt16(CH_JSI_FN_AUX_HOST_FN)
         }
     }
 
@@ -3123,7 +3127,9 @@ extension JSVM {
         withBoundary {
             guard val.isObject, let ptr = val.asPtr, !ptr.isNull else { return nil }
             let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
-            guard UInt32(hdr.kind) == CH_CELL_NATIVE_FN && (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0 else {
+            guard UInt32(hdr.kind) == CH_CELL_NATIVE_FN
+                && (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) != 0
+                && hdr.aux == UInt16(CH_JSI_FN_AUX_HOST_FN) else {
                 return nil
             }
             let idx = Int(hdr.extra)
@@ -3132,10 +3138,18 @@ extension JSVM {
         }
     }
 
-    func invokeJsiHostFunction(id: UInt32, thisVal: JSValue, args: UnsafeBufferPointer<JSValue>) throws -> JSValue {
+    func invokeJsiHostFunction(
+        id: UInt32,
+        thisVal: JSValue,
+        args: UnsafeBufferPointer<JSValue>,
+        isConstruct: Bool = false
+    ) throws -> JSValue {
         let idx = Int(id)
         guard idx > 0 && idx < jsiHostFunctions.count, let entry = jsiHostFunctions[idx] else {
             throw VMError.jsException("TypeError: Invoked finalized HostFunction")
+        }
+        if !isConstruct && entry.isClassConstructor && !entry.allowCallWithoutNew {
+            throw VMError.jsException("TypeError: Class constructor \(entry.name) cannot be invoked without 'new'")
         }
         // Root `thisVal` and all arguments across the C++ callback (which may allocate / trigger GC)
         let mark = tempRoots.count
@@ -4305,6 +4319,34 @@ extension JSVM {
                 call: call,
                 release: release
             )
+        }
+        return (st, val ?? .undefined)
+    }
+
+    public func jsiAllocNativeClass(
+        nameAtomId: UInt32,
+        paramCount: Int,
+        superClass: JSValue,
+        flags: UInt32,
+        context: UnsafeMutableRawPointer,
+        constructor: @escaping JsiHostFunctionCallFn,
+        release: @escaping JsiHostFunctionReleaseFn
+    ) -> (status: Int32, result: JSValue) {
+        var ownershipTaken = false
+        let (st, val) = jsiCapture {
+            ownershipTaken = true
+            return try allocJsiNativeClass(
+                name: atomName(nameAtomId),
+                paramCount: paramCount,
+                superClass: superClass,
+                allowCallWithoutNew: (flags & UInt32(CH_NATIVE_CLASS_ALLOW_CALL.rawValue)) != 0,
+                context: context,
+                constructor: constructor,
+                release: release
+            )
+        }
+        if !ownershipTaken {
+            release(context)
         }
         return (st, val ?? .undefined)
     }

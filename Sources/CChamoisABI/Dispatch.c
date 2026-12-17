@@ -7561,6 +7561,7 @@ L_do_call: {
             ChCellHeader hdr;
             memcpy(&hdr, vm->cageBase + off, sizeof(hdr));
             if (hdr.kind == CH_CELL_NATIVE_FN && (hdr.flags & CH_FLAG_JSI_HOST_FN) != 0 &&
+                hdr.aux != CH_JSI_FN_AUX_CLASS &&
                 hdr.extra < vm->jsiHostFnCount) {
                 void *ctx = vm->jsiHostFnCtxs[hdr.extra];
                 if (ctx != NULL) {
@@ -9952,7 +9953,7 @@ static int32_t chamois_aot_call_native_c(ChVmState *vm, ChCallFrame *fp, uint64_
                         ch_try_array_push_1_fast(vm, vm->cageBase, callee, thisVal, args[0], outRet)) {
                         return CH_DISPATCH_OK;
                     }
-                } else if (vm->jsiHostCallFast != NULL && hdr.extra < vm->jsiHostFnCount) {
+                } else if (vm->jsiHostCallFast != NULL && hdr.aux != CH_JSI_FN_AUX_CLASS && hdr.extra < vm->jsiHostFnCount) {
                     void *ctx = vm->jsiHostFnCtxs[hdr.extra];
                     if (ctx != NULL) {
                         return vm->jsiHostCallFast(vm, ctx, thisVal, args, argc, outRet);

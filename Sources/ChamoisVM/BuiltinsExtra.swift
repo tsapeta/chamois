@@ -1076,9 +1076,9 @@ extension JSVM {
                 try vm.constructValue(vm.tempRoot(at: mark), args: buf, newTarget: vm.tempRoot(at: ntIdx))
             }
             let nt = vm.tempRoot(at: ntIdx)
-            // constructValue already gives a closure's new object newTarget.prototype, and an object
-            // that the closure returns keeps its own prototype.
-            if !isProxyTarget && !vm.tempRoot(at: mark).isClosure && nt != vm.tempRoot(at: mark) && inst.isObject {
+            // constructValue already sets newTarget.prototype on closures, native classes, and
+            // constructors that resolved newTarget themselves; replacement objects keep their own prototype.
+            if !isProxyTarget && !vm.lastConstructResolvedNewTargetProto && nt != vm.tempRoot(at: mark) && inst.isObject {
                 let instIdx = vm.pushTempRoot(inst)
                 let ntProto = try vm.getPropertyThrowing(nt, atomId: vm.internAtom("prototype"))
                 if ntProto.isObject {

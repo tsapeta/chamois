@@ -885,6 +885,235 @@ TEST_P(JSITest, ChamoisDefineLazyProperties) {
   }
 }
 
+TEST_P(JSITest, ChamoisNativeClass) {
+  struct BoxState {
+    int* destroyedCount = nullptr;
+    int ctorCalls = 0;
+    ~BoxState() {
+      if (destroyedCount) {
+        ++(*destroyedCount);
+      }
+    }
+  };
+
+  int destroyedCount = 0;
+
+  // 1. Construction, metadata, inheritance (native -> native -> JS), replacement return,
+  //    NativeState, lazy properties on prototype, null prototype, static inheritance.
+  {
+    auto baseState = std::make_shared<BoxState>();
+    baseState->destroyedCount = &destroyedCount;
+    auto baseOpt = chamois::jsi::createNativeClass(
+        rt,
+        PropNameID::forAscii(rt, "Point"),
+        [baseState](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
+          baseState->ctorCalls++;
+          Object self = thisVal.getObject(r);
+          self.setProperty(r, "x", count > 0 ? args[0].asNumber() : 0.0);
+          self.setProperty(r, "y", count > 1 ? args[1].asNumber() : 0.0);
+          return Value::undefined();
+        },
+        chamois::jsi::NativeClassOptions{nullptr, false, 2, false});
+    EXPECT_TRUE(baseOpt.has_value());
+    Function baseCls = std::move(*baseOpt);
+    EXPECT_FALSE(baseCls.isHostFunction(rt));
+    EXPECT_EQ(baseCls.getProperty(rt, "name").getString(rt).utf8(rt), "Point");
+    EXPECT_EQ(baseCls.getProperty(rt, "length").getNumber(), 2.0);
+    baseCls.setProperty(rt, "staticTag", String::createFromAscii(rt, "base-static"));
+
+    Object baseProto = baseCls.getPropertyAsObject(rt, "prototype");
+    baseProto.setProperty(
+        rt,
+        "sum",
+        Function::createFromHostFunction(
+            rt,
+            PropNameID::forAscii(rt, "sum"),
+            0,
+            [](Runtime& r, const Value& thisVal, const Value*, size_t) -> Value {
+              Object self = thisVal.getObject(r);
+              return Value(self.getProperty(r, "x").asNumber() + self.getProperty(r, "y").asNumber());
+            }));
+    chamois::jsi::LazyPropertySpec lazySpec{"lazyProto", 9, CH_LAZY_ATTR_DEFAULT};
+    EXPECT_TRUE(chamois::jsi::defineLazyProperties(
+        rt,
+        baseProto,
+        &lazySpec,
+        1,
+        [](Runtime& r, const Object&, const PropNameID&) -> Value {
+          return String::createFromAscii(r, "lazy-from-proto");
+        }));
+
+    // Native child inheriting native base
+    chamois::jsi::NativeClassOptions childOpts;
+    childOpts.superClass = &baseCls;
+    childOpts.paramCount = 3;
+    auto childOpt = chamois::jsi::createNativeClass(
+        rt,
+        PropNameID::forAscii(rt, "Point3D"),
+        [](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
+          Object self = thisVal.getObject(r);
+          self.setProperty(r, "x", count > 0 ? args[0].asNumber() : 0.0);
+          self.setProperty(r, "y", count > 1 ? args[1].asNumber() : 0.0);
+          self.setProperty(r, "z", count > 2 ? args[2].asNumber() : 0.0);
+          return Value::undefined();
+        },
+        childOpts);
+    EXPECT_TRUE(childOpt.has_value());
+    Function childCls = std::move(*childOpt);
+
+    // Replacement-returning native class
+    auto replOpt = chamois::jsi::createNativeClass(
+        rt,
+        PropNameID::forAscii(rt, "Replaced"),
+        [](Runtime& r, const Value&, const Value*, size_t) -> Value {
+          Object obj(r);
+          obj.setProperty(r, "isReplacement", true);
+          return obj;
+        });
+    EXPECT_TRUE(replOpt.has_value());
+
+    // Null-prototype native class
+    chamois::jsi::NativeClassOptions nullOpts;
+    nullOpts.nullPrototype = true;
+    auto nullOpt = chamois::jsi::createNativeClass(
+        rt,
+        PropNameID::forAscii(rt, "NullProto"),
+        [](Runtime& r, const Value& thisVal, const Value*, size_t) -> Value {
+          thisVal.getObject(r).setProperty(r, "flag", 1);
+          return Value::undefined();
+        },
+        nullOpts);
+    EXPECT_TRUE(nullOpt.has_value());
+
+    // Callable without new
+    chamois::jsi::NativeClassOptions dualOpts;
+    dualOpts.allowCallWithoutNew = true;
+    auto dualOpt = chamois::jsi::createNativeClass(
+        rt,
+        PropNameID::forAscii(rt, "Dual"),
+        [](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
+          double v = count > 0 ? args[0].asNumber() : 0.0;
+          if (thisVal.isObject() && !Object::strictEquals(r, thisVal.getObject(r), r.global())) {
+            thisVal.getObject(r).setProperty(r, "v", v);
+            return Value::undefined();
+          }
+          return Value(v + 1.0);
+        },
+        dualOpts);
+    EXPECT_TRUE(dualOpt.has_value());
+
+    rt.global().setProperty(rt, "Point", baseCls);
+    rt.global().setProperty(rt, "Point3D", childCls);
+    rt.global().setProperty(rt, "Replaced", *replOpt);
+    rt.global().setProperty(rt, "NullProto", *nullOpt);
+    rt.global().setProperty(rt, "Dual", *dualOpt);
+
+    // JSI callAsConstructor + NativeState on created instance
+    struct InstanceState : NativeState {
+      int value;
+      explicit InstanceState(int v) : value(v) {}
+    };
+    Object inst = baseCls.callAsConstructor(rt, 10, 20).getObject(rt);
+    inst.setNativeState(rt, std::make_shared<InstanceState>(55));
+    EXPECT_EQ(inst.getProperty(rt, "x").asNumber(), 10.0);
+    EXPECT_EQ(inst.getProperty(rt, "y").asNumber(), 20.0);
+    EXPECT_EQ(std::static_pointer_cast<InstanceState>(inst.getNativeState(rt))->value, 55);
+    EXPECT_TRUE(inst.instanceOf(rt, baseCls));
+
+    // JS checks: calling without `new`, static inheritance, 3-level JS `extends`, replacement, nullProto
+    std::string jsRes = eval(R"(
+      let threw = false;
+      try { Point(1, 2); } catch (e) { threw = e instanceof TypeError; }
+      class JSGrandChild extends Point3D {
+        constructor(x, y, z, tag) {
+          super(x, y, z);
+          this.tag = tag;
+        }
+      }
+      const g = new JSGrandChild(2, 3, 4, "hi");
+      const r = new Replaced();
+      const np = new NullProto();
+      const d1 = Dual(41);
+      const d2 = new Dual(9).v;
+      [
+        threw,
+        Point.prototype.constructor === Point,
+        Object.getPrototypeOf(Point3D) === Point,
+        Point3D.staticTag,
+        JSGrandChild.staticTag,
+        g.sum(),
+        g.z,
+        g.tag,
+        g.lazyProto,
+        g instanceof JSGrandChild,
+        g instanceof Point3D,
+        g instanceof Point,
+        Object.getPrototypeOf(g) === JSGrandChild.prototype,
+        r.isReplacement,
+        r instanceof Replaced,
+        np.flag,
+        Object.getPrototypeOf(NullProto.prototype) === null,
+        d1,
+        d2
+      ].join("|");
+    )").getString(rt).utf8(rt);
+    EXPECT_EQ(
+        jsRes,
+        "true|true|true|base-static|base-static|5|4|hi|lazy-from-proto|true|true|true|true|true|false|1|true|42|9");
+
+    // Native class inheriting JS class
+    Object jsBase = eval("globalThis.JSBase = class JSBase { static s = 'from-js'; m() { return this.k * 2; } }").getObject(rt);
+    chamois::jsi::NativeClassOptions fromJsOpts;
+    fromJsOpts.superClass = &jsBase;
+    auto fromJsOpt = chamois::jsi::createNativeClass(
+        rt,
+        PropNameID::forAscii(rt, "NativeFromJS"),
+        [](Runtime& r, const Value& thisVal, const Value* args, size_t count) -> Value {
+          thisVal.getObject(r).setProperty(r, "k", count > 0 ? args[0].asNumber() : 0.0);
+          return Value::undefined();
+        },
+        fromJsOpts);
+    EXPECT_TRUE(fromJsOpt.has_value());
+    rt.global().setProperty(rt, "NativeFromJS", *fromJsOpt);
+    EXPECT_EQ(
+        eval("const f = new NativeFromJS(21); f.m() + '|' + NativeFromJS.s + '|' + (f instanceof JSBase)").getString(rt).utf8(rt),
+        "42|from-js|true");
+
+    // Invalid superclass throws JSError and immediately releases C++ constructor closure
+    int invalidDestroyed = 0;
+    {
+      auto badState = std::make_shared<BoxState>();
+      badState->destroyedCount = &invalidDestroyed;
+      Object arrow = eval("(() => {})").getObject(rt);
+      chamois::jsi::NativeClassOptions badOpts;
+      badOpts.superClass = &arrow;
+      EXPECT_THROW(
+          chamois::jsi::createNativeClass(
+              rt,
+              PropNameID::forAscii(rt, "Bad"),
+              [badState](Runtime&, const Value&, const Value*, size_t) -> Value {
+                return Value::undefined();
+              },
+              badOpts),
+          JSError);
+      badState.reset();
+    }
+    EXPECT_EQ(invalidDestroyed, 1);
+
+    // Clear globals so baseCls becomes collectible
+    rt.global().setProperty(rt, "Point", Value::undefined());
+    rt.global().setProperty(rt, "Point3D", Value::undefined());
+    rt.global().setProperty(rt, "Replaced", Value::undefined());
+    rt.global().setProperty(rt, "NullProto", Value::undefined());
+    rt.global().setProperty(rt, "Dual", Value::undefined());
+    rt.global().setProperty(rt, "NativeFromJS", Value::undefined());
+  }
+
+  // 2. Unreachable native class releases its C++ constructor closure on GC
+  rt.instrumentation().collectGarbage("native-class-release");
+  EXPECT_GE(destroyedCount, 1);
+}
+
 namespace facebook::jsi {
 
 std::vector<RuntimeFactory> runtimeGenerators() {

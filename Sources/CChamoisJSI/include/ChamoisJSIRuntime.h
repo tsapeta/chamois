@@ -8,6 +8,7 @@
 #include <jsi/jsi.h>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -23,6 +24,20 @@ using LazyPropertyResolver = std::function<facebook::jsi::Value(
     facebook::jsi::Runtime&,
     const facebook::jsi::Object&,
     const facebook::jsi::PropNameID&)>;
+
+struct NativeClassOptions {
+  /// Optional superclass constructor (JS class, function, or another native class).
+  /// Leave nullptr for no superclass (`Object.prototype` / `Function.prototype`).
+  const facebook::jsi::Object* superClass = nullptr;
+  /// When true and `superClass == nullptr`, creates a `class extends null` hierarchy
+  /// (`Cls.prototype`'s `[[Prototype]]` is `null`).
+  bool nullPrototype = false;
+  /// Formal parameter count reported by `Cls.length` (default 0).
+  unsigned int paramCount = 0;
+  /// When false (default, ES6 `class` semantics), invoking `Cls()` without `new` throws TypeError.
+  /// When true, invoking `Cls()` without `new` calls `constructor` directly.
+  bool allowCallWithoutNew = false;
+};
 
 class IChamoisRuntime : public facebook::jsi::ICast {
  public:
@@ -43,6 +58,11 @@ class IChamoisRuntime : public facebook::jsi::ICast {
       const LazyPropertySpec* specs,
       size_t specCount,
       LazyPropertyResolver resolver) = 0;
+  /// Create a native ES6-compatible class constructor without evaluating JS source.
+  virtual facebook::jsi::Function chamoisCreateNativeClass(
+      const facebook::jsi::PropNameID& name,
+      facebook::jsi::HostFunctionType constructor,
+      const NativeClassOptions& options) = 0;
 };
 
 /// Define lazy properties on any normal `jsi::Object` (including prototypes and subclass instances).
@@ -56,6 +76,18 @@ bool defineLazyProperties(
     const LazyPropertySpec* specs,
     size_t specCount,
     LazyPropertyResolver resolver);
+
+/// Create a native ES6-compatible class constructor on a Chamois runtime without `eval()`.
+/// Instances constructed with `new` (including `class Sub extends Cls` and `Reflect.construct`)
+/// are normal JS objects (`CH_CELL_OBJECT`) with `newTarget.prototype` (or `Cls.prototype`),
+/// supporting `NativeState`, lazy properties, and inline PICs.
+/// Returns `std::nullopt` when `runtime` is not a Chamois runtime so callers can fall back to a
+/// JS factory on other engines.
+std::optional<facebook::jsi::Function> createNativeClass(
+    facebook::jsi::Runtime& runtime,
+    const facebook::jsi::PropNameID& name,
+    facebook::jsi::HostFunctionType constructor,
+    const NativeClassOptions& options = {});
 
 /// Create a Chamois runtime implementing React Native 0.86+ `facebook::jsi::Runtime`.
 std::unique_ptr<facebook::jsi::Runtime> makeChamoisJSIRuntime(

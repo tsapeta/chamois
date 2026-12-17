@@ -425,6 +425,11 @@ typedef struct {
     uint32_t proto;     /* `.prototype` HeapPtr32 for constructors, or 0 */
 } ChNativeFnCell;
 
+/* ChNativeFnCell header.aux when CH_FLAG_JSI_HOST_FN is set. */
+#define CH_JSI_FN_AUX_HOST_FN            0u
+#define CH_JSI_FN_AUX_CLASS              1u /* class constructor: calling without `new` throws TypeError */
+#define CH_JSI_FN_AUX_CLASS_CALLABLE     2u /* class constructor with CH_NATIVE_CLASS_ALLOW_CALL */
+
 /* ChNativeFnCell header.aux on builtins that the interpreter runs in C (ch_interp_call_builtin in
  * Dispatch.c) when their arguments need no conversion; 0 = always call the Swift builtin. The C code
  * must give the same result as the Swift builtin, and it returns "not handled" for any other case. */

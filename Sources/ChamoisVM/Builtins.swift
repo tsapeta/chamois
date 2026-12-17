@@ -5054,10 +5054,7 @@ extension JSVM {
         case CH_CELL_ARRAY:
             return wrapProtoPtr(raw.load(as: ChArrayCell.self).proto)
         case CH_CELL_NATIVE_FN:
-            if (hdr.flags & UInt8(CH_FLAG_JSI_HOST_FN)) == 0, let custom = nativeFnCustomProto[hdr.extra] {
-                return custom
-            }
-            return .object(functionProto)
+            return nativeFnPrototype(raw.load(as: ChNativeFnCell.self))
         case CH_CELL_HOST_OBJECT:
             return wrapProtoPtr(raw.load(as: ChHostObjectCell.self).proto)
         case CH_CELL_JSI_HOST_OBJ:

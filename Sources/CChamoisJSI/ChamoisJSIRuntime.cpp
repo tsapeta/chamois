@@ -776,6 +776,35 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return ok != 0;
   }
 
+  fjsi::Function chamoisCreateNativeClass(
+      const fjsi::PropNameID& name,
+      fjsi::HostFunctionType constructor,
+      const NativeClassOptions& options) override {
+    uint64_t superRaw = CH_ETAG_UNDEFINED;
+    if (options.superClass != nullptr) {
+      superRaw = rawOf(*options.superClass);
+    } else if (options.nullPrototype) {
+      superRaw = CH_ETAG_NULL;
+    }
+    uint32_t flags = options.allowCallWithoutNew
+        ? static_cast<uint32_t>(CH_NATIVE_CLASS_ALLOW_CALL)
+        : static_cast<uint32_t>(CH_NATIVE_CLASS_DEFAULT);
+    auto* box = new HostFunctionBox{this, std::move(constructor)};
+    uint64_t outCls = CH_ETAG_UNDEFINED;
+    int32_t st = ops_.allocNativeClass(
+        swiftVm_,
+        atomOf(name),
+        options.paramCount,
+        superRaw,
+        flags,
+        box,
+        &hostFunctionCallTrampoline,
+        &hostFunctionReleaseTrampoline,
+        &outCls);
+    checkStatus(st);
+    return make<fjsi::Function>(pool_->allocValue(outCls));
+  }
+
   fjsi::ICast* castInterface(const fjsi::UUID& interfaceUUID) override {
     if (interfaceUUID == IChamoisRuntime::uuid) {
       return static_cast<IChamoisRuntime*>(this);
@@ -1896,7 +1925,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     ChCellHeader hdr;
     std::memcpy(&hdr, vmState_->cageBase + off, sizeof(hdr));
     return hdr.kind == CH_CELL_NATIVE_FN &&
-        (hdr.flags & CH_FLAG_JSI_HOST_FN) != 0;
+        (hdr.flags & CH_FLAG_JSI_HOST_FN) != 0 &&
+        hdr.aux == CH_JSI_FN_AUX_HOST_FN;
   }
 
   fjsi::Array getPropertyNames(const fjsi::Object& obj) override {
@@ -3563,6 +3593,20 @@ bool defineLazyProperties(
   }
   return chamois->chamoisDefineLazyProperties(
       object, specs, specCount, std::move(resolver));
+}
+
+std::optional<facebook::jsi::Function> createNativeClass(
+    facebook::jsi::Runtime& runtime,
+    const facebook::jsi::PropNameID& name,
+    facebook::jsi::HostFunctionType constructor,
+    const NativeClassOptions& options) {
+  auto* chamois = static_cast<IChamoisRuntime*>(
+      runtime.castInterface(IChamoisRuntime::uuid));
+  if (chamois == nullptr) {
+    return std::nullopt;
+  }
+  return chamois->chamoisCreateNativeClass(
+      name, std::move(constructor), options);
 }
 
 // MARK: Debugger clients

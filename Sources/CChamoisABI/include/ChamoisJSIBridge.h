@@ -54,6 +54,11 @@ typedef enum ChJsiLazyPropAttr {
     CH_LAZY_ATTR_DEFAULT      = CH_LAZY_ATTR_WRITABLE | CH_LAZY_ATTR_ENUMERABLE | CH_LAZY_ATTR_CONFIGURABLE
 } ChJsiLazyPropAttr;
 
+typedef enum ChJsiNativeClassFlag {
+    CH_NATIVE_CLASS_DEFAULT    = 0,
+    CH_NATIVE_CLASS_ALLOW_CALL = 1 << 0 /* allow invoking without `new` (default: throw TypeError) */
+} ChJsiNativeClassFlag;
+
 typedef int32_t (*ChJsiLazyResolveCallback)(
     ChVmState* vm,
     void* ctx,
@@ -237,6 +242,17 @@ typedef struct ChJsiBridgeOps {
         ChJsiHostFunctionCallCallback callFn,
         ChJsiReleaseFn releaseFn,
         uint64_t* outFnRaw
+    );
+    int32_t (*allocNativeClass)(
+        void* swiftVm,
+        uint32_t nameAtomId,
+        uint32_t paramCount,
+        uint64_t superClassRaw,
+        uint32_t flags,
+        void* ctx,
+        ChJsiHostFunctionCallCallback ctorFn,
+        ChJsiReleaseFn releaseFn,
+        uint64_t* outClassRaw
     );
     void* (*getHostFunctionCtx)(void* swiftVm, uint64_t fnRaw);
     int32_t (*call)(
