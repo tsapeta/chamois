@@ -961,70 +961,84 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
           reinterpret_cast<const uint8_t*>(name), d.nameLen);
     }
 
-    // Deduplicate by last occurrence per atomId (preserving order of kept entries) without heap
-    // allocation for typical batch sizes (<= 128).
-    uint8_t stackKeep[128];
-    std::vector<uint8_t> heapKeep;
-    uint8_t* keep = stackKeep;
+    // Deduplicate preserving first-occurrence key order while applying the last occurrence's
+    // descriptor per atomId, releasing superseded callbacks immediately without heap allocation
+    // for typical batch sizes (<= 128).
+    uint32_t stackSrcIdx[128];
+    std::vector<uint32_t> heapSrcIdx;
+    uint32_t* outSrcIdx = stackSrcIdx;
     if (count > 128) {
-      heapKeep.resize(count);
-      keep = heapKeep.data();
+      heapSrcIdx.resize(count);
+      outSrcIdx = heapSrcIdx.data();
     }
+    size_t outCount = 0;
+    auto releaseSuperseded = [&](size_t oldIdx) {
+      auto& old = descriptors[oldIdx];
+      old.hostFunction = nullptr;
+      old.getter = nullptr;
+      old.setter = nullptr;
+    };
     if (count <= 24) {
       for (size_t i = 0; i < count; ++i) {
         uint32_t a = atoms[i];
-        bool dup = false;
-        for (size_t j = i + 1; j < count; ++j) {
-          if (atoms[j] == a) {
-            dup = true;
+        size_t pos = outCount;
+        for (size_t p = 0; p < outCount; ++p) {
+          if (atoms[outSrcIdx[p]] == a) {
+            pos = p;
             break;
           }
         }
-        keep[i] = dup ? 0 : 1;
+        if (pos < outCount) {
+          releaseSuperseded(outSrcIdx[pos]);
+          outSrcIdx[pos] = static_cast<uint32_t>(i);
+        } else {
+          outSrcIdx[outCount++] = static_cast<uint32_t>(i);
+        }
       }
     } else if (count <= 128) {
-      // 256-slot stack open-addressing hash set (0 = empty; atomIds are always >= 1).
-      uint32_t seen[256] = {};
-      for (size_t idx = count; idx > 0; --idx) {
-        size_t i = idx - 1;
+      // 256-slot stack open-addressing hash map (0 = empty; atomIds are always >= 1).
+      uint32_t seenAtom[256] = {};
+      uint8_t seenPos[256];
+      for (size_t i = 0; i < count; ++i) {
         uint32_t a = atoms[i];
         uint32_t slot = (a * 2654435761u) & 255u;
         bool found = false;
-        while (seen[slot] != 0) {
-          if (seen[slot] == a) {
+        while (seenAtom[slot] != 0) {
+          if (seenAtom[slot] == a) {
             found = true;
             break;
           }
           slot = (slot + 1u) & 255u;
         }
         if (found) {
-          keep[i] = 0;
+          size_t pos = seenPos[slot];
+          releaseSuperseded(outSrcIdx[pos]);
+          outSrcIdx[pos] = static_cast<uint32_t>(i);
         } else {
-          seen[slot] = a;
-          keep[i] = 1;
+          seenAtom[slot] = a;
+          seenPos[slot] = static_cast<uint8_t>(outCount);
+          outSrcIdx[outCount++] = static_cast<uint32_t>(i);
         }
       }
     } else {
-      std::unordered_set<uint32_t> seen;
-      seen.reserve(count);
-      for (size_t idx = count; idx > 0; --idx) {
-        size_t i = idx - 1;
-        keep[i] = seen.insert(atoms[i]).second ? 1 : 0;
+      std::unordered_map<uint32_t, size_t> seenPos;
+      seenPos.reserve(count);
+      for (size_t i = 0; i < count; ++i) {
+        auto [it, inserted] = seenPos.emplace(atoms[i], outCount);
+        if (inserted) {
+          outSrcIdx[outCount++] = static_cast<uint32_t>(i);
+        } else {
+          releaseSuperseded(outSrcIdx[it->second]);
+          outSrcIdx[it->second] = static_cast<uint32_t>(i);
+        }
       }
     }
 
-    size_t outCount = 0;
     bool keptLazy = false;
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t pos = 0; pos < outCount; ++pos) {
+      size_t i = outSrcIdx[pos];
       auto& d = descriptors[i];
-      if (!keep[i]) {
-        // Release superseded callbacks immediately without allocating boxes.
-        d.hostFunction = nullptr;
-        d.getter = nullptr;
-        d.setter = nullptr;
-        continue;
-      }
-      ChJsiPropSpec& sp = outSpecs[outCount++];
+      ChJsiPropSpec& sp = outSpecs[pos];
       sp.atomId = atoms[i];
       sp.kind = static_cast<uint8_t>(d.kind);
       sp.attrs = d.attrs;

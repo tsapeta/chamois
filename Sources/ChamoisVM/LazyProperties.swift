@@ -135,6 +135,71 @@ extension JSVM {
 
     // MARK: - Public Native Lazy Property API
 
+    /// Validates that every `atomId` in `atoms` can be registered as a lazy property on `objPtr`
+    /// without violating a non-configurable own or pending lazy property. Returns the first
+    /// conflicting `atomId`, or `nil` when all atoms are valid.
+    func firstNonConfigurableConflictForLazy(objPtr: HeapPtr32, atoms: UnsafeBufferPointer<UInt32>) -> UInt32? {
+        let hdr = heap.rawPtr(objPtr).load(as: ChCellHeader.self)
+        let shapeId = hdr.extra
+        let table = shapes.hasLazyProps(shapeId) ? lazyPropertyTable(for: objPtr, shapeId: shapeId) : nil
+        for atomId in atoms {
+            if shapes.lookupSlot(shapeId: shapeId, atomId: atomId) != nil {
+                if (hdr.flags & UInt8(CH_FLAG_FROZEN)) != 0 || !shapes.attrs(of: shapeId, atomId: atomId).contains(.configurable) {
+                    return atomId
+                }
+            } else if let table, let existing = table.entries[atomId], existing.isActive {
+                if !existing.attrs.contains(.configurable) {
+                    return atomId
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Removes an existing configurable own slot `atomId` from a plain `CH_CELL_OBJECT` before
+    /// installing a lazy entry for `atomId`, preventing the old own slot from shadowing the lazy
+    /// entry or resurrecting it on a subsequent `delete`. Caller must validate configurability first.
+    private func removeExistingOwnSlotForLazyLocked(objPtr: HeapPtr32, atomId: UInt32) {
+        let raw = heap.rawPtr(objPtr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard let deletedSlot = shapes.lookupSlot(shapeId: hdr.extra, atomId: atomId) else {
+            return
+        }
+        // @ref LLP 0003#dictionary-shapes -- many deletes give the object a dictionary shape
+        let fromShape = shapeBeforeDelete(objPtr, shapeId: hdr.extra)
+        let newShape = shapes.transitionDelete(from: fromShape, atomId: atomId)
+        if newShape != hdr.extra {
+            raw.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = newShape
+            clearObjectSlot(objPtr, slot: deletedSlot)
+            if !picPrototypeHolders.isEmpty && picPrototypeHolders.contains(objPtr.raw) {
+                invalidatePICs()
+            }
+            if pristineRegExpProtoShape != 0 && objPtr == regexpProto {
+                regExpProtoAccessorsMutated = true
+                statePtr.pointee.regExpProtoMutated = 1
+            }
+            if (hdr.flags & UInt8(CH_FLAG_ARGUMENTS)) != 0 {
+                unmapArgumentIndex(objPtr: objPtr, key: atomName(atomId))
+            }
+        }
+    }
+
+    /// Inserts or updates a pending lazy entry in `table`, preserving first-occurrence key order
+    /// for active keys while avoiding duplicate entries in `orderedAtoms` when a previously
+    /// materialized or deleted key is registered again.
+    @inline(__always)
+    private func registerLazyEntry(in table: LazyPropertyTable, atomId: UInt32, kind: LazyPropertyKind) {
+        if let existing = table.entries[atomId], existing.isActive {
+            table.entries[atomId] = kind
+            return
+        }
+        if let staleIdx = table.orderedAtoms.firstIndex(of: atomId) {
+            table.orderedAtoms.remove(at: staleIdx)
+        }
+        table.orderedAtoms.append(atomId)
+        table.entries[atomId] = kind
+    }
+
     /// Register a single lazy property on a normal JS object (`CH_CELL_OBJECT`).
     /// The `resolve` closure runs at most once on first read or descriptor inspection, and the
     /// returned value becomes a regular own property on `object` (full PIC / JIT / AOT speed).
@@ -145,14 +210,29 @@ extension JSVM {
         resolve: @escaping LazyPropertyResolver
     ) throws {
         try withBoundary {
+            guard object.isObject, let ptr0 = object.asPtr, !ptr0.isNull else {
+                throw VMError.runtimeError("defineLazyProperties requires an object target")
+            }
+            let hdr0 = heap.rawPtr(ptr0).load(as: ChCellHeader.self)
+            guard UInt32(hdr0.kind) == CH_CELL_OBJECT else {
+                throw VMError.runtimeError("defineLazyProperties requires a plain JS object (CH_CELL_OBJECT)")
+            }
+            guard (hdr0.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN)) == 0 else {
+                throw VMError.jsException("TypeError: Cannot define lazy property on a non-extensible object")
+            }
+            var atomId = internAtom(name)
+            let conflict = withUnsafePointer(to: &atomId) { ptr in
+                firstNonConfigurableConflictForLazy(objPtr: ptr0, atoms: UnsafeBufferPointer(start: ptr, count: 1))
+            }
+            if let conflict {
+                throw VMError.jsException("TypeError: Cannot redefine property: \(atomName(conflict))")
+            }
             let objIdx = pushTempRoot(object)
             defer { popTempRoots(to: objIdx) }
             let table = try ensureLazyPropertyTableLocked(for: tempRoot(at: objIdx), isHost: true)
-            let atomId = internAtom(name)
-            if table.entries[atomId] == nil {
-                table.orderedAtoms.append(atomId)
-            }
-            table.entries[atomId] = .single(attrs: attrs, resolver: resolve)
+            let curPtr = tempRoot(at: objIdx).asPtr!
+            removeExistingOwnSlotForLazyLocked(objPtr: curPtr, atomId: atomId)
+            registerLazyEntry(in: table, atomId: atomId, kind: .single(attrs: attrs, resolver: resolve))
         }
     }
 
@@ -166,25 +246,45 @@ extension JSVM {
         resolve: @escaping LazyPropertyResolver
     ) throws {
         try withBoundary {
-            guard !descriptors.isEmpty else {
-                onRelease?()
-                return
+            var releaseOwned = onRelease
+            defer { releaseOwned?() }
+            guard !descriptors.isEmpty else { return }
+            guard object.isObject, let ptr0 = object.asPtr, !ptr0.isNull else {
+                throw VMError.runtimeError("defineLazyProperties requires an object target")
+            }
+            let hdr0 = heap.rawPtr(ptr0).load(as: ChCellHeader.self)
+            guard UInt32(hdr0.kind) == CH_CELL_OBJECT else {
+                throw VMError.runtimeError("defineLazyProperties requires a plain JS object (CH_CELL_OBJECT)")
+            }
+            guard (hdr0.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN)) == 0 else {
+                throw VMError.jsException("TypeError: Cannot define lazy property on a non-extensible object")
+            }
+            var atoms: [UInt32] = []
+            atoms.reserveCapacity(descriptors.count)
+            for desc in descriptors {
+                atoms.append(internAtom(desc.name))
+            }
+            let conflict = atoms.withUnsafeBufferPointer { buf in
+                firstNonConfigurableConflictForLazy(objPtr: ptr0, atoms: buf)
+            }
+            if let conflict {
+                throw VMError.jsException("TypeError: Cannot redefine property: \(atomName(conflict))")
             }
             let objIdx = pushTempRoot(object)
             defer { popTempRoots(to: objIdx) }
             let table = try ensureLazyPropertyTableLocked(for: tempRoot(at: objIdx), isHost: true)
             let resolverIndex = table.sharedResolvers.count
             table.sharedResolvers.append(resolve)
-            if let onRelease {
-                table.onRelease.append(onRelease)
+            if let hook = releaseOwned {
+                table.onRelease.append(hook)
+                releaseOwned = nil
             }
+            let curPtr = tempRoot(at: objIdx).asPtr!
             table.orderedAtoms.reserveCapacity(table.orderedAtoms.count + descriptors.count)
-            for desc in descriptors {
-                let atomId = internAtom(desc.name)
-                if table.entries[atomId] == nil {
-                    table.orderedAtoms.append(atomId)
-                }
-                table.entries[atomId] = .shared(attrs: desc.attrs, resolverIndex: resolverIndex)
+            for i in 0..<descriptors.count {
+                let atomId = atoms[i]
+                removeExistingOwnSlotForLazyLocked(objPtr: curPtr, atomId: atomId)
+                registerLazyEntry(in: table, atomId: atomId, kind: .shared(attrs: descriptors[i].attrs, resolverIndex: resolverIndex))
             }
         }
     }
@@ -200,19 +300,23 @@ extension JSVM {
         resolve: @escaping LazyPropertyResolver
     ) throws -> Bool {
         try withBoundary {
+            var releaseOwned = onRelease
+            defer { releaseOwned?() }
             guard object.isObject, let ptr = object.asPtr, !ptr.isNull else {
-                onRelease?()
                 return false
             }
             let hdr = heap.rawPtr(ptr).load(as: ChCellHeader.self)
             guard UInt32(hdr.kind) == CH_CELL_OBJECT,
                   (hdr.flags & UInt8(CH_FLAG_NON_EXTENSIBLE | CH_FLAG_FROZEN)) == 0 else {
-                onRelease?()
                 return false
             }
-            if atoms.isEmpty {
-                onRelease?()
+            let count = min(atoms.count, attrs.count)
+            if count == 0 {
                 return true
+            }
+            let checkedAtoms = UnsafeBufferPointer(start: atoms.baseAddress, count: count)
+            if firstNonConfigurableConflictForLazy(objPtr: ptr, atoms: checkedAtoms) != nil {
+                return false
             }
             let objIdx = pushTempRoot(object)
             defer { popTempRoots(to: objIdx) }
@@ -223,18 +327,17 @@ extension JSVM {
             )
             let resolverIndex = table.sharedResolvers.count
             table.sharedResolvers.append(resolve)
-            if let onRelease {
-                table.onRelease.append(onRelease)
+            if let hook = releaseOwned {
+                table.onRelease.append(hook)
+                releaseOwned = nil
             }
-            let count = min(atoms.count, attrs.count)
+            let curPtr = tempRoot(at: objIdx).asPtr!
             table.orderedAtoms.reserveCapacity(table.orderedAtoms.count + count)
             for i in 0..<count {
                 let atomId = atoms[i]
                 let propAttrs = PropAttrs(rawValue: attrs[i] & 0x07)
-                if table.entries[atomId] == nil {
-                    table.orderedAtoms.append(atomId)
-                }
-                table.entries[atomId] = .shared(attrs: propAttrs, resolverIndex: resolverIndex)
+                removeExistingOwnSlotForLazyLocked(objPtr: curPtr, atomId: atomId)
+                registerLazyEntry(in: table, atomId: atomId, kind: .shared(attrs: propAttrs, resolverIndex: resolverIndex))
             }
             return true
         }
@@ -513,6 +616,9 @@ extension JSVM {
                 let valIdx = pushTempRoot(value)
                 defer { popTempRoots(to: valIdx) }
                 try defineOwnProperty(tempRoot(at: objIdx), atomId: atomId, value: tempRoot(at: valIdx), attrs: attrs)
+                if let idx = table.orderedAtoms.firstIndex(of: atomId) {
+                    table.orderedAtoms.remove(at: idx)
+                }
                 return true
             } catch {
                 table.entries[atomId] = entry
@@ -526,6 +632,9 @@ extension JSVM {
                 let valIdx = pushTempRoot(value)
                 defer { popTempRoots(to: valIdx) }
                 try defineOwnProperty(tempRoot(at: objIdx), atomId: atomId, value: tempRoot(at: valIdx), attrs: attrs)
+                if let idx = table.orderedAtoms.firstIndex(of: atomId) {
+                    table.orderedAtoms.remove(at: idx)
+                }
                 return true
             } catch {
                 table.entries[atomId] = entry
@@ -602,6 +711,9 @@ extension JSVM {
             return .readOnly
         }
         table.entries.removeValue(forKey: atomId)
+        if let idx = table.orderedAtoms.firstIndex(of: atomId) {
+            table.orderedAtoms.remove(at: idx)
+        }
         if case .group(_, let group) = entry {
             if isAnyRealmGlobalObject(objPtr) {
                 group.suppressedGlobalAtoms.insert(atomId)
@@ -630,6 +742,9 @@ extension JSVM {
             return (true, false)
         }
         table.entries.removeValue(forKey: atomId)
+        if let idx = table.orderedAtoms.firstIndex(of: atomId) {
+            table.orderedAtoms.remove(at: idx)
+        }
         if case .group(_, let group) = entry {
             if isAnyRealmGlobalObject(objPtr) {
                 group.suppressedGlobalAtoms.insert(atomId)

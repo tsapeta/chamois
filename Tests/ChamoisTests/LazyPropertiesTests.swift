@@ -433,4 +433,214 @@ struct LazyPropertiesTests {
         #expect(res.asNumber == 300)
         #expect(vm.heap.minorGCs > 100)
     }
+
+    @Test("Redefining lazy properties over configurable own slots replaces them cleanly without shadowing or zombie resurrection, and rejects non-configurable slots")
+    func lazyRedefinitionOverOwnPropertiesAndDuplicateBatchOrder() throws {
+        let vm = JSVM()
+
+        // 1. Warm up own + prototype PICs on configurable own data and accessor properties, then
+        //    redefine them as lazy via defineLazyProperty, defineLazyProperties,
+        //    defineLazyPropertiesByAtoms, and mixed defineProperties.
+        let obj = try vm.evaluate("""
+            const o = { a: "oldA", b: "oldB", c: "oldC", d: "oldD", keep: 1 };
+            Object.defineProperty(o, "acc", {
+                get() { return "oldAcc"; },
+                enumerable: true,
+                configurable: true
+            });
+            Object.defineProperty(o, "locked", {
+                value: "stayLocked",
+                writable: false,
+                enumerable: true,
+                configurable: false
+            });
+            globalThis.redefTarget = o;
+            globalThis.redefChild = Object.create(o);
+            function readAll(x) { return [x.a, x.b, x.c, x.d, x.acc].join("|"); }
+            for (let i = 0; i < 30; i++) {
+                readAll(redefTarget);
+                readAll(redefChild);
+            }
+            o;
+            """)
+
+        var resolveCounts: [String: Int] = [:]
+        try vm.defineLazyProperty(on: obj, name: "a") { vm, _, _ in
+            resolveCounts["a", default: 0] += 1
+            return try vm.allocString("lazyA")
+        }
+        try vm.defineLazyProperties(
+            on: obj,
+            descriptors: [
+                LazyPropertyDescriptor(name: "b"),
+                LazyPropertyDescriptor(name: "acc"),
+            ]
+        ) { vm, _, atomId in
+            let name = vm.atomName(atomId)
+            resolveCounts[name, default: 0] += 1
+            return try vm.allocString("lazy_" + name)
+        }
+        var cAtom = vm.internAtom("c")
+        var cAttr: UInt8 = PropAttrs.defaultData.rawValue
+        let byAtomsOk = try withUnsafePointer(to: &cAtom) { aPtr in
+            try withUnsafePointer(to: &cAttr) { attrPtr in
+                try vm.defineLazyPropertiesByAtoms(
+                    on: obj,
+                    atoms: UnsafeBufferPointer(start: aPtr, count: 1),
+                    attrs: UnsafeBufferPointer(start: attrPtr, count: 1)
+                ) { vm, _, _ in
+                    resolveCounts["c", default: 0] += 1
+                    return try vm.allocString("lazyC")
+                }
+            }
+        }
+        #expect(byAtomsOk)
+
+        try vm.defineProperties(
+            on: obj,
+            properties: [
+                .data("addedEager", value: .number(99)),
+                .lazy("d"),
+            ],
+            lazyResolver: { vm, _, _ in
+                resolveCounts["d", default: 0] += 1
+                return try vm.allocString("lazyD")
+            }
+        )
+
+        // No resolvers should have fired yet.
+        #expect(resolveCounts.isEmpty)
+
+        // Delete `c` BEFORE reading it: resolver must never run and subsequent read must stay undefined.
+        let preDeleteCheck = try vm.evaluate("""
+            const delC = delete redefTarget.c;
+            [delC, "c" in redefTarget, redefTarget.c === undefined].join("|");
+            """)
+        #expect(vm.readString(preDeleteCheck) == "true|false|true")
+        #expect(resolveCounts["c"] == nil)
+
+        // Reading via both own and prototype PICs must resolve the new lazy values (not old own slots).
+        let readCheck = try vm.evaluate("""
+            [
+                redefChild.a,
+                redefTarget.a,
+                redefTarget.b,
+                redefTarget.d,
+                redefTarget.acc,
+                redefTarget.addedEager,
+                redefTarget.keep,
+            ].join("|");
+            """)
+        #expect(vm.readString(readCheck) == "lazyA|lazyA|lazy_b|lazyD|lazy_acc|99|1")
+        #expect(resolveCounts["a"] == 1)
+        #expect(resolveCounts["b"] == 1)
+        #expect(resolveCounts["d"] == 1)
+        #expect(resolveCounts["acc"] == 1)
+
+        // Delete AFTER materialization: must not resurrect the lazy property on next read.
+        let postDeleteCheck = try vm.evaluate("""
+            const delA = delete redefTarget.a;
+            const delD = delete redefTarget.d;
+            [delA, delD, redefTarget.a === undefined, redefTarget.d === undefined, "a" in redefTarget, "d" in redefTarget].join("|");
+            """)
+        #expect(vm.readString(postDeleteCheck) == "true|true|true|true|false|false")
+        #expect(resolveCounts["a"] == 1)
+        #expect(resolveCounts["d"] == 1)
+
+        // Re-registering a previously materialized/deleted lazy key must not duplicate Object.keys.
+        try vm.defineLazyProperty(on: obj, name: "a") { vm, _, _ in
+            resolveCounts["a2", default: 0] += 1
+            return try vm.allocString("lazyA2")
+        }
+        let keysAfterRereg = vm.readString(try vm.evaluate("Object.keys(redefTarget).filter(k => k === 'a').length + '|' + redefTarget.a"))
+        #expect(keysAfterRereg == "1|lazyA2")
+        #expect(resolveCounts["a2"] == 1)
+
+        // 2. Non-configurable own property rejection across all 4 entry points (and onRelease cleanup).
+        #expect(throws: Error.self) {
+            try vm.defineLazyProperty(on: obj, name: "locked") { _, _, _ in .number(0) }
+        }
+        var releasedBatch = 0
+        #expect(throws: Error.self) {
+            try vm.defineLazyProperties(
+                on: obj,
+                descriptors: [
+                    LazyPropertyDescriptor(name: "freshShouldNotInstall"),
+                    LazyPropertyDescriptor(name: "locked"),
+                ],
+                onRelease: { releasedBatch += 1 }
+            ) { _, _, _ in .number(0) }
+        }
+        #expect(releasedBatch == 1)
+
+        var releasedAtoms = 0
+        let atomsWithLocked: [UInt32] = [vm.internAtom("fresh2"), vm.internAtom("locked")]
+        let attrsWithLocked: [UInt8] = [PropAttrs.defaultData.rawValue, PropAttrs.defaultData.rawValue]
+        let rejectedByAtoms = try atomsWithLocked.withUnsafeBufferPointer { aBuf in
+            try attrsWithLocked.withUnsafeBufferPointer { attrBuf in
+                try vm.defineLazyPropertiesByAtoms(
+                    on: obj,
+                    atoms: aBuf,
+                    attrs: attrBuf,
+                    onRelease: { releasedAtoms += 1 }
+                ) { _, _, _ in .number(0) }
+            }
+        }
+        #expect(!rejectedByAtoms)
+        #expect(releasedAtoms == 1)
+
+        var releasedMixed = 0
+        #expect(throws: Error.self) {
+            try vm.defineProperties(
+                on: obj,
+                properties: [
+                    .data("eagerShouldNotInstall", value: .number(123)),
+                    .lazy("locked"),
+                ],
+                onLazyRelease: { releasedMixed += 1 },
+                lazyResolver: { _, _, _ in .number(0) }
+            )
+        }
+        #expect(releasedMixed == 1)
+
+        // None of the rejected calls may mutate the object or leave shadowed entries behind.
+        let intactCheck = try vm.evaluate("""
+            [
+                redefTarget.locked,
+                "freshShouldNotInstall" in redefTarget,
+                "fresh2" in redefTarget,
+                "eagerShouldNotInstall" in redefTarget,
+            ].join("|");
+            """)
+        #expect(vm.readString(intactCheck) == "stayLocked|false|false|false")
+
+        // 3. Duplicate key order in Swift createObject and defineProperties: ["a", "b", "a"] -> ["a", "b"]
+        //    with second "a"'s value/attrs (both <= 24 and > 24 batch sizes).
+        let smallDupObj = try vm.createObject(properties: [
+            .data("a", value: .number(1), attrs: [.enumerable, .configurable]),
+            .data("b", value: .number(2)),
+            .data("a", value: .number(3), attrs: .defaultData),
+        ])
+        try vm.setGlobal("smallDupObj", smallDupObj)
+        let smallDupRes = try vm.evaluate("""
+            const d = Object.getOwnPropertyDescriptor(smallDupObj, "a");
+            [Object.keys(smallDupObj).join(","), smallDupObj.a, smallDupObj.b, d.writable].join("|");
+            """)
+        #expect(vm.readString(smallDupRes) == "a,b|3|2|true")
+
+        var bigProps: [BatchPropertyDescriptor] = [
+            .data("first", value: .number(10)),
+        ]
+        for i in 0..<30 {
+            bigProps.append(.data("k\(i)", value: .number(Double(i))))
+        }
+        bigProps.append(.data("first", value: .number(999)))
+        let bigDupObj = try vm.createObject(properties: bigProps)
+        try vm.setGlobal("bigDupObj", bigDupObj)
+        let bigDupRes = try vm.evaluate("""
+            const ks = Object.keys(bigDupObj);
+            [ks.length, ks[0], ks[1], ks[30], bigDupObj.first].join("|");
+            """)
+        #expect(vm.readString(bigDupRes) == "31|first|k0|k29|999")
+    }
 }

@@ -1769,6 +1769,189 @@ TEST_P(JSITest, ChamoisPropertyBatch) {
     EXPECT_EQ(errDestroyed, 3);
   }
 
+  // 4b. Lazy redefinition over configurable/non-configurable own properties (no shadowing or zombie
+  //     resurrection on `delete`) and duplicate key order consistency (`["a", "b", "a"]` -> `["a", "b"]`).
+  {
+    Object target = eval(R"JS(
+      (() => {
+        const o = { a: "oldA", b: "oldB", keep: 1 };
+        Object.defineProperty(o, "locked", {
+          value: "fixed",
+          writable: false,
+          enumerable: true,
+          configurable: false
+        });
+        return o;
+      })()
+    )JS").getObject(rt);
+    rt.global().setProperty(rt, "__pbRedef", target);
+
+    // Warm up PIC reads before redefining `a` and `b` as lazy.
+    eval("for (let i = 0; i < 20; i++) { __pbRedef.a; __pbRedef.b; }");
+
+    // Lazy-only `defineOn` redefining configurable own property `a`.
+    int lazyCallsA = 0;
+    chamois::jsi::PropertyBatch redefA(1);
+    redefA.addLazy("a");
+    EXPECT_TRUE(redefA.defineOn(
+        ir,
+        target,
+        [&lazyCallsA](Runtime& r, const Object&, const PropNameID&) -> Value {
+          lazyCallsA++;
+          return String::createFromAscii(r, "lazyA");
+        }));
+    EXPECT_EQ(lazyCallsA, 0);
+
+    // Mixed `defineOn` redefining configurable own property `b` alongside eager `e`.
+    int lazyCallsB = 0;
+    chamois::jsi::PropertyBatch redefB(2);
+    redefB.addValue("e", Value(55)).addLazy("b");
+    EXPECT_TRUE(redefB.defineOn(
+        ir,
+        target,
+        [&lazyCallsB](Runtime& r, const Object&, const PropNameID&) -> Value {
+          lazyCallsB++;
+          return String::createFromAscii(r, "lazyB");
+        }));
+    EXPECT_EQ(lazyCallsB, 0);
+
+    // Delete `b` BEFORE materialization: resolver must not run, next read must stay undefined.
+    EXPECT_EQ(
+        eval("const db = delete __pbRedef.b; [db, 'b' in __pbRedef, __pbRedef.b === undefined].join('|')")
+            .getString(rt)
+            .utf8(rt),
+        "true|false|true");
+    EXPECT_EQ(lazyCallsB, 0);
+
+    // Read `a` (must resolve lazy value, not old own value), then delete `a` (no resurrection).
+    EXPECT_EQ(target.getProperty(rt, "a").getString(rt).utf8(rt), "lazyA");
+    EXPECT_EQ(lazyCallsA, 1);
+    EXPECT_EQ(
+        eval("const da = delete __pbRedef.a; [da, 'a' in __pbRedef, __pbRedef.a === undefined].join('|')")
+            .getString(rt)
+            .utf8(rt),
+        "true|false|true");
+    EXPECT_EQ(lazyCallsA, 1);
+    EXPECT_EQ(target.getProperty(rt, "e").getNumber(), 55.0);
+
+    // Reject non-configurable own property `locked` in both lazy-only and mixed `defineOn`,
+    // releasing all boxes with zero partial mutation.
+    int rejectDestroyed = 0;
+    {
+      auto r1 = std::make_shared<LifecycleCounter>();
+      r1->destroyed = &rejectDestroyed;
+      chamois::jsi::PropertyBatch badLazy(2);
+      badLazy.addLazy("neverAdded1").addLazy("locked");
+      EXPECT_FALSE(badLazy.defineOn(
+          ir,
+          target,
+          [r1](Runtime&, const Object&, const PropNameID&) -> Value { return Value(0); }));
+      r1.reset();
+    }
+    EXPECT_EQ(rejectDestroyed, 1);
+
+    {
+      auto r2 = std::make_shared<LifecycleCounter>();
+      r2->destroyed = &rejectDestroyed;
+      auto r3 = std::make_shared<LifecycleCounter>();
+      r3->destroyed = &rejectDestroyed;
+      chamois::jsi::PropertyBatch badMixed(2);
+      badMixed
+          .addHostFunction(
+              "neverAdded2",
+              0,
+              [r2](Runtime&, const Value&, const Value*, size_t) -> Value { return Value(1); })
+          .addLazy("locked");
+      EXPECT_FALSE(badMixed.defineOn(
+          ir,
+          target,
+          [r3](Runtime&, const Object&, const PropNameID&) -> Value { return Value(2); }));
+      r2.reset();
+      r3.reset();
+    }
+    EXPECT_EQ(rejectDestroyed, 3);
+    EXPECT_EQ(
+        eval("[__pbRedef.locked, 'neverAdded1' in __pbRedef, 'neverAdded2' in __pbRedef].join('|')")
+            .getString(rt)
+            .utf8(rt),
+        "fixed|false|false");
+
+    // Duplicate key order consistency: ["a", "b", "a"] -> Object.keys is ["a", "b"] with the
+    // second "a"'s value/attrs across lazy-only defineOn, mixed defineOn, and createObject.
+    {
+      Object lazyDupObj(rt);
+      chamois::jsi::PropertyBatch lazyDup(3);
+      lazyDup
+          .addLazy("a", CH_PROP_ATTR_CONFIGURABLE)
+          .addLazy("b", CH_PROP_ATTR_DEFAULT)
+          .addLazy("a", CH_PROP_ATTR_DEFAULT);
+      EXPECT_TRUE(lazyDup.defineOn(
+          ir,
+          lazyDupObj,
+          [](Runtime& r, const Object&, const PropNameID& name) -> Value {
+            return Value(name.utf8(r) == "a" ? 11 : 22);
+          }));
+      rt.global().setProperty(rt, "__pbLazyDup", lazyDupObj);
+      EXPECT_EQ(
+          eval("[Object.keys(__pbLazyDup).join(','), __pbLazyDup.a, __pbLazyDup.b].join('|')")
+              .getString(rt)
+              .utf8(rt),
+          "a,b|11|22");
+    }
+
+    {
+      int supDestroyed = 0;
+      auto sup = std::make_shared<LifecycleCounter>();
+      sup->destroyed = &supDestroyed;
+      Object mixedDupObj(rt);
+      chamois::jsi::PropertyBatch mixedDup(4);
+      mixedDup
+          .addHostFunction(
+              "a",
+              0,
+              [sup](Runtime&, const Value&, const Value*, size_t) -> Value { return Value(-1); },
+              CH_PROP_ATTR_CONFIGURABLE)
+          .addValue("b", Value(2))
+          .addValue("a", Value(3), CH_PROP_ATTR_DEFAULT)
+          .addLazy("z");
+      EXPECT_TRUE(mixedDup.defineOn(
+          ir,
+          mixedDupObj,
+          [](Runtime&, const Object&, const PropNameID&) -> Value { return Value(9); }));
+      sup.reset();
+      EXPECT_EQ(supDestroyed, 1);
+      rt.global().setProperty(rt, "__pbMixedDup", mixedDupObj);
+      EXPECT_EQ(
+          eval("const d = Object.getOwnPropertyDescriptor(__pbMixedDup, 'a'); [Object.keys(__pbMixedDup).join(','), __pbMixedDup.a, __pbMixedDup.b, __pbMixedDup.z, d.writable, d.enumerable].join('|')")
+              .getString(rt)
+              .utf8(rt),
+          "a,b,z|3|2|9|true|true");
+    }
+
+    {
+      // createObject duplicate key order across all 3 dedup tiers (<= 24, 25..128, > 128).
+      for (int extra : {1, 30, 135}) {
+        chamois::jsi::PropertyBatch b(static_cast<size_t>(extra + 2));
+        b.addValue("first", Value(1), CH_PROP_ATTR_ENUMERABLE);
+        for (int i = 0; i < extra; ++i) {
+          b.addValue("k" + std::to_string(i), Value(i));
+        }
+        b.addValue("first", Value(777), CH_PROP_ATTR_DEFAULT);
+        auto objOpt = b.createObject(ir);
+        EXPECT_TRUE(objOpt.has_value());
+        if (!objOpt.has_value()) continue;
+        rt.global().setProperty(rt, "__pbTierDup", *objOpt);
+        std::string expected = std::to_string(extra + 1) + "|first|k0|k" +
+            std::to_string(extra - 1) + "|777|true";
+        EXPECT_EQ(
+            eval("const ks = Object.keys(__pbTierDup); const d = Object.getOwnPropertyDescriptor(__pbTierDup, 'first'); [ks.length, ks[0], ks[1], ks[ks.length - 1], __pbTierDup.first, d.writable].join('|')")
+                .getString(rt)
+                .utf8(rt),
+            expected);
+      }
+    }
+  }
+
   // 5. Non-Chamois runtime fallback: `castInterface` returns nullptr for `IChamoisRuntime::uuid`.
   {
     class NonChamoisRuntime final : public facebook::jsi::RuntimeDecorator<facebook::jsi::Runtime> {

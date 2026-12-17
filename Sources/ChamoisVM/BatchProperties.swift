@@ -559,31 +559,44 @@ extension JSVM {
         let count = properties.count
         guard count > 0 else { return false }
 
-        // Intern all atoms once and deduplicate by last occurrence per atom.
+        // Intern all atoms once and deduplicate preserving first-occurrence key order while
+        // applying the last descriptor for each atom.
         var atoms: [UInt32] = []
         atoms.reserveCapacity(count)
         for i in 0..<count {
             atoms.append(internAtom(properties[i].name))
         }
 
-        var keep = [Bool](repeating: true, count: count)
+        var orderedIndices: [Int] = []
+        orderedIndices.reserveCapacity(count)
         if count <= 24 {
             for i in 0..<count {
                 let a = atoms[i]
-                var j = i + 1
-                while j < count {
-                    if atoms[j] == a {
-                        keep[i] = false
+                var existingPos = -1
+                for p in 0..<orderedIndices.count {
+                    if atoms[orderedIndices[p]] == a {
+                        existingPos = p
                         break
                     }
-                    j += 1
+                }
+                if existingPos >= 0 {
+                    orderedIndices[existingPos] = i
+                } else {
+                    orderedIndices.append(i)
                 }
             }
         } else {
-            var lastIndexForAtom: [UInt32: Int] = [:]
-            lastIndexForAtom.reserveCapacity(count)
-            for i in 0..<count { lastIndexForAtom[atoms[i]] = i }
-            for i in 0..<count { keep[i] = (lastIndexForAtom[atoms[i]] == i) }
+            var posForAtom: [UInt32: Int] = [:]
+            posForAtom.reserveCapacity(count)
+            for i in 0..<count {
+                let a = atoms[i]
+                if let pos = posForAtom[a] {
+                    orderedIndices[pos] = i
+                } else {
+                    posForAtom[a] = orderedIndices.count
+                    orderedIndices.append(i)
+                }
+            }
         }
 
         let startPtr = tempRoot(at: objIdx).asPtr!
@@ -596,14 +609,20 @@ extension JSVM {
         var eagerCount = 0
         var lazyAtoms: [UInt32] = []
         var lazyAttrs: [UInt8] = []
-        for i in 0..<count where keep[i] {
+        for i in orderedIndices {
             if case .lazy = properties[i].kind {
-                if isFreshObject || shapes.lookupSlot(shapeId: startShape, atomId: atoms[i]) == nil {
-                    lazyAtoms.append(atoms[i])
-                    lazyAttrs.append(properties[i].attrs.rawValue)
-                }
+                lazyAtoms.append(atoms[i])
+                lazyAttrs.append(properties[i].attrs.rawValue)
             } else {
                 eagerCount += 1
+            }
+        }
+        if !isFreshObject && !lazyAtoms.isEmpty {
+            let conflict = lazyAtoms.withUnsafeBufferPointer { buf in
+                firstNonConfigurableConflictForLazy(objPtr: startPtr, atoms: buf)
+            }
+            if let conflict {
+                throw VMError.jsException("TypeError: Cannot redefine property: \(atomName(conflict))")
             }
         }
         let needsLazySlot = !lazyAtoms.isEmpty && !hadLazyBefore
@@ -616,7 +635,7 @@ extension JSVM {
         if eagerCount > 0 {
             batchShapeResult = withUnsafeTemporaryAllocation(of: ShapeTable.BatchEntry.self, capacity: eagerCount) { buf in
                 var k = 0
-                for i in 0..<count where keep[i] {
+                for i in orderedIndices {
                     let prop = properties[i]
                     switch prop.kind {
                     case .lazy:
@@ -652,13 +671,13 @@ extension JSVM {
             )
             var curObjPtr = tempRoot(at: objIdx).asPtr!
             if hadLazyBefore {
-                for i in 0..<count where keep[i] {
+                for i in orderedIndices {
                     if case .lazy = properties[i].kind { continue }
                     removePendingLazyEntryLocked(objPtr: curObjPtr, shapeId: startShape, atomId: atoms[i])
                 }
             }
             var slot = firstSlot
-            for i in 0..<count where keep[i] {
+            for i in orderedIndices {
                 let prop = properties[i]
                 switch prop.kind {
                 case .value(let origVal):
@@ -711,7 +730,7 @@ extension JSVM {
         } else if eagerCount > 0 {
             // General fallback when overwriting existing slots or targeting dictionary/holey shapes.
             var newEagerCount = 0
-            for i in 0..<count where keep[i] {
+            for i in orderedIndices {
                 if case .lazy = properties[i].kind { continue }
                 if shapes.lookupSlot(shapeId: startShape, atomId: atoms[i]) == nil {
                     newEagerCount += 1
@@ -721,7 +740,7 @@ extension JSVM {
                 objIdx: objIdx,
                 neededTotalSlots: existingCount + newEagerCount + (needsLazySlot ? 1 : 0)
             )
-            for i in 0..<count where keep[i] {
+            for i in orderedIndices {
                 let a = atoms[i]
                 let prop = properties[i]
                 let entryMark = tempRoots.count
@@ -955,6 +974,7 @@ extension JSVM {
     /// zeroing them once transferred to GC finalizers; caller frees any remaining non-nil pointers.
     /// For `CH_JSI_PROP_VALUE`, `specs[i].paramCount` holds either `UInt32(rootIdx)` (when the
     /// value is a heap pointer) or `UInt32.max` (when it is a non-pointer primitive).
+    @discardableResult
     private func applyJsiBatchLocked(
         objIdx: Int,
         isFreshObject: Bool,
@@ -967,9 +987,9 @@ extension JSVM {
         lazyResolve: (@convention(c) (UnsafeMutablePointer<ChVmState>?, UnsafeMutableRawPointer?, UInt64, UInt32, UnsafeMutablePointer<UInt64>?) -> Int32)?,
         lazyRelease: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?,
         lazyClaimed: inout Bool
-    ) throws {
+    ) throws -> Bool {
         let count = specs.count
-        guard count > 0 else { return }
+        guard count > 0 else { return true }
 
         let startPtr = tempRoot(at: objIdx).asPtr!
         let startHdr = heap.rawPtr(startPtr).load(as: ChCellHeader.self)
@@ -984,10 +1004,16 @@ extension JSVM {
             for i in 0..<count {
                 let s = specs[i]
                 if UInt32(s.kind) == UInt32(CH_JSI_PROP_LAZY.rawValue) {
-                    if isFreshObject || shapes.lookupSlot(shapeId: startShape, atomId: s.atomId) == nil {
-                        lazyAtoms.append(s.atomId)
-                        lazyAttrs.append(s.attrs & 0x07)
-                    }
+                    lazyAtoms.append(s.atomId)
+                    lazyAttrs.append(s.attrs & 0x07)
+                }
+            }
+            if !isFreshObject && !lazyAtoms.isEmpty {
+                let conflict = lazyAtoms.withUnsafeBufferPointer { buf in
+                    firstNonConfigurableConflictForLazy(objPtr: startPtr, atoms: buf)
+                }
+                if conflict != nil {
+                    return false
                 }
             }
         }
@@ -1218,6 +1244,7 @@ extension JSVM {
                 invalidatePICs()
             }
         }
+        return true
     }
 
     /// JSI bridge entry point for batched `defineProperties`. `specs` must have deduplicated
@@ -1271,7 +1298,7 @@ extension JSVM {
             }
             defer { popTempRoots(to: rootMark) }
 
-            try applyJsiBatchLocked(
+            return try applyJsiBatchLocked(
                 objIdx: objIdx,
                 isFreshObject: false,
                 specs: specs,
@@ -1284,7 +1311,6 @@ extension JSVM {
                 lazyRelease: lazyRelease,
                 lazyClaimed: &lazyClaimed
             )
-            return true
         }
         return (st, ok ?? false)
     }
