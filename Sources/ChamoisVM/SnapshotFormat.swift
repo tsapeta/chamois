@@ -2627,7 +2627,8 @@ private extension JSVM {
                 throw SnapshotError.corruptHeader("atomMap slot count mismatch")
             }
             for aIdx in 0..<atomSlots {
-                loaded.atomMapBuf[aIdx] = try r.readU32()
+                let v = try r.readU32()
+                loaded.atomMapBuf[aIdx] = (aIdx < atCount && v == UInt32.max) ? 0 : v
             }
             loaded.internedAtomCount = Int(try r.readU32())
 

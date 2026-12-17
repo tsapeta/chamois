@@ -142,6 +142,30 @@ int ch_vm_commit(void *ptr, size_t size) {
 #endif
 }
 
+void ch_vm_discard(void *ptr, size_t size) {
+    if (!ptr || size == 0) return;
+    size_t ps = ch_page_size();
+    uintptr_t start = ((uintptr_t)ptr + ps - 1u) & ~(ps - 1u);
+    uintptr_t end = ((uintptr_t)ptr + size) & ~(ps - 1u);
+    if (end <= start) return;
+    size_t aligned = (size_t)(end - start);
+#if defined(_WIN32)
+    (void)VirtualAlloc((void *)start, aligned, MEM_RESET, PAGE_READWRITE);
+#elif defined(__APPLE__)
+    int flags = MAP_PRIVATE | MAP_FIXED;
+#  if defined(MAP_ANON)
+    flags |= MAP_ANON;
+#  elif defined(MAP_ANONYMOUS)
+    flags |= MAP_ANONYMOUS;
+#  endif
+    /* Replacing the sub-range with a fresh demand-zero anonymous mapping immediately deducts the
+     * pages from Darwin phys_footprint (unlike MADV_FREE) without needing a paired MADV_FREE_REUSE. */
+    (void)mmap((void *)start, aligned, PROT_READ | PROT_WRITE, flags, -1, 0);
+#else
+    (void)madvise((void *)start, aligned, MADV_DONTNEED);
+#endif
+}
+
 void ch_vm_free(void *ptr, size_t size) {
     if (!ptr) return;
 #if defined(_WIN32)

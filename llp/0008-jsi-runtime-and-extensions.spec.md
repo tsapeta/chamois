@@ -42,8 +42,8 @@ JSI callback trampolines (`hostFunctionCallTrampoline` for `argc <= 8`, `hostObj
 
 When `inlineFastPath_` is true (`!gcStress_ && threadSafetyMode_ == 0`), `ChamoisJSIRuntime` executes common operations directly against `ChVmState`:
 
-- **Property and transition caches (`propGetCache_`, `propTransCache_`, `shapeKeysCache_`, `utf8AtomCache_`):**
-  - `PropGetCacheSet` (32 bytes, 2-way, 64-bit `(shapeId, atomId)` key, `UINT64_MAX` empty sentinel) and `PropTransCacheSet` (64 bytes, 2-way, 64-bit `(fromShape, atomId)` + `(picEpoch, objectProtoShape)` keys) use separate victim tables so indexing is a single bit shift.
+- **Property and transition caches (`propCaches_`, `utf8AtomCache_`):**
+  - `PropGetCacheSet` (32 bytes, 2-way, 64-bit `(shapeId, atomId)` key, `0` empty sentinel since atom ID `0` is reserved) and `PropTransCacheSet` (64 bytes, 2-way, 64-bit `(fromShape, atomId)` + `(picEpoch, objectProtoShape)` keys) use separate victim tables so indexing is a single bit shift. Both `propCaches_` (`propGetCache_`, `propTransCache_`, `shapeKeysCache_`) and `utf8AtomCache_` are lazily `calloc`-allocated on first use so cold JSI runtimes pay zero cache memory.
   - Never insert a dictionary shape ID (`CH_SHAPE_IS_DICT`), an accessor slot (`CH_CELL_ACCESSOR`), or an add-transition whose target shape has `hasLazyProps` (`LLP 0003#lazy-properties`).
   - `setPropertyValue` add-transitions must verify the object is extensible, not a prototype holder, has `proto == 0 || proto == vmState_->objectProto`, and matches both `vmState_->picEpoch` and `objectProto`'s current shape.
 - **Direct array indexing (`getValueAtIndex`, `setValueAtIndexImpl`):**

@@ -921,7 +921,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
                 void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                 if (ctx != NULL) {
                     uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-                    if (globalAtom != UINT32_MAX) {
+                    if (globalAtom != 0u) {
                         ch_sync_before_slow(vm, fp, ip);
                         CH_TC_HANDLE_STATUS(vm->jsiHostObjGetFast(vm, ctx, globalAtom, &out));
                         CH_TC_RELOAD_SLOW();
@@ -977,7 +977,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
                              (ic->entries[3].kindEpoch >> 8) == vm->picEpoch);
         const int mhit = ch_mega_get_fast(vm, cage, obj, globalAtom, &out, ic);
         if (mhit == 1) {
-            if (wasFull && ch_is_object(obj) && globalAtom != UINT32_MAX) {
+            if (wasFull && ch_is_object(obj) && globalAtom != 0u) {
                 if (ic->entries[0].shapeId != CH_PIC_MEGA_SENTINEL) {
                     ic->entries[0].shapeId = CH_PIC_MEGA_SENTINEL;
                     ic->entries[0].slot = globalAtom;
@@ -1015,11 +1015,11 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
         ch_sync_before_slow(vm, fp, ip);
         CH_TC_HANDLE_STATUS(vm->ops.getProp(vm, obj, atomId, ic, &out));
         CH_TC_RELOAD_SLOW();
-        if (wasFull && ics != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && ch_is_object(regs[B_OF(w)])) {
+        if (wasFull && ics != NULL && vm->megaGetCache != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && ch_is_object(regs[B_OF(w)])) {
             ChPic4 *ic2 = &ics[ext >> 16];
             const uint32_t prevOp = OP_OF(ip[-2]);
             const uint32_t gAtom2 = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-            if (gAtom2 != UINT32_MAX) {
+            if (gAtom2 != 0u) {
                 if (ic2->entries[0].shapeId != CH_PIC_MEGA_SENTINEL) {
                     ic2->entries[0].shapeId = CH_PIC_MEGA_SENTINEL;
                     ic2->entries[0].slot = gAtom2;
@@ -1075,7 +1075,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_prop_slow(CH_TC_PARAMS) {
                 void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                 if (ctx != NULL) {
                     uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-                    if (globalAtom != UINT32_MAX) {
+                    if (globalAtom != 0u) {
                         ch_sync_before_slow(vm, fp, ip);
                         CH_TC_HANDLE_STATUS(vm->jsiHostObjSetFast(vm, ctx, globalAtom, val));
                         CH_TC_RELOAD_SLOW();
@@ -1822,9 +1822,9 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_method_slow(CH_TC_PARAMS)
         CH_TC_HANDLE_STATUS(ch_interp_call_method_lookup_slow(vm, fp, ip, thisVal, atomId, ic, hit, accFnId, &calleeOut));
         CH_TC_RELOAD_SLOW();
         thisVal = regs[reg];
-        if (wasFull && ch_is_closure(calleeOut) && ch_is_object(thisVal) && ics != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0) {
+        if (wasFull && vm->megaGetCache != NULL && ch_is_closure(calleeOut) && ch_is_object(thisVal) && ics != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0) {
             const uint32_t gAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-            if (gAtom != UINT32_MAX) {
+            if (gAtom != 0u) {
                 ChPic4 *ic2 = &ics[icIdx];
                 if (ic2->entries[0].shapeId != CH_PIC_MEGA_SENTINEL) {
                     ic2->entries[0].shapeId = CH_PIC_MEGA_SENTINEL;

@@ -54,7 +54,9 @@ extension JSVM {
     /// ownKeyCache, objectKeysCache, and forInCache do not.
     func dropDictionaryShapeIdsFromCaches() {
         invalidatePICs()
-        ownKeyCacheBuf.initialize(repeating: ChOwnKeyEntry(), count: Int(CH_OWNKEY_CACHE_SIZE))
+        if let buf = ownKeyCacheBuf {
+            memset(buf, 0, Int(CH_OWNKEY_CACHE_SIZE) * MemoryLayout<ChOwnKeyEntry>.stride)
+        }
         clearObjectKeysCache()
         clearForInCache()
         for i in descShapeCache.indices { descShapeCache[i] = DescShapeLayout() }

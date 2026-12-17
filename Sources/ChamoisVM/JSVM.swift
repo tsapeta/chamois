@@ -494,7 +494,12 @@ public final class LoadedModule {
         }
 
         let atomSlots = atomCount + 2
-        let newAtomBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: atomSlots)
+        guard let newAtomRaw = calloc(atomSlots, MemoryLayout<UInt32>.stride) else {
+            newConstBuf?.deallocate()
+            free(newStrBuf)
+            throw VMError.outOfMemory
+        }
+        let newAtomBuf = newAtomRaw.bindMemory(to: UInt32.self, capacity: atomSlots)
         memcpy(newAtomBuf, atomMapBuf, atomSlots * MemoryLayout<UInt32>.stride)
 
         let (newLitBuf, newOwnsLitBuf) = try cloneLitBufTable()
@@ -570,7 +575,7 @@ public final class LoadedModule {
     deinit {
         constBuf?.deallocate()
         free(strPoolBuf)
-        atomMapBuf.deallocate()
+        free(atomMapBuf)
         if let lb = litBufPtr {
             if let cache = lb.pointee.objCache { free(cache) }
             if ownsLitBufData {
@@ -894,13 +899,15 @@ public final class JSVM: GCRootVisitor {
     /// ChVmState.asciiCharStrings: the one-character strings for code units 0 ..< 128 (old gen,
     /// rooted in visitRoots), or 0 before they exist.
     let asciiCharStringsBuf: UnsafeMutablePointer<UInt64>
-    let ownKeyCacheBuf: UnsafeMutablePointer<ChOwnKeyEntry>
+    /// ChVmState.ownKeyCache / absentCache / globalCache / megaGetCache / megaSetCache:
+    /// lazily calloc-allocated on first write so cold VMs pay 0 bytes.
+    var ownKeyCacheBuf: UnsafeMutablePointer<ChOwnKeyEntry>? = nil
     /// ChVmState.absentCache (see DispatchABI.h), filled by recordProtoAbsentPIC.
-    let absentCacheBuf: UnsafeMutablePointer<ChAbsentCacheEntry>
+    var absentCacheBuf: UnsafeMutablePointer<ChAbsentCacheEntry>? = nil
     /// Shared fixed-size caches for Cold tier (ics == NULL), megamorphic sites, and Symbol keys.
-    let globalCacheBuf: UnsafeMutablePointer<ChGlobalCacheEntry>
-    let megaGetCacheBuf: UnsafeMutablePointer<ChMegaGetEntry>
-    let megaSetCacheBuf: UnsafeMutablePointer<ChMegaSetEntry>
+    var globalCacheBuf: UnsafeMutablePointer<ChGlobalCacheEntry>? = nil
+    var megaGetCacheBuf: UnsafeMutablePointer<ChMegaGetEntry>? = nil
+    var megaSetCacheBuf: UnsafeMutablePointer<ChMegaSetEntry>? = nil
     var weakObjectSlots: ContiguousArray<WeakObjectSlot> = []
     var freeWeakObjectSlots: ContiguousArray<UInt32> = []
     var activeWeakObjectCount: Int = 0 {
@@ -965,10 +972,11 @@ public final class JSVM: GCRootVisitor {
     /// the C side never sees a freed table. Collection ids are never reused.
     @inline(__always)
     func publishCollTable(id: UInt32, owner: AnyObject, table: UnsafeMutablePointer<ChCollTable>) {
+        let buf = ensureCollCache()
         let i = Int(id & (CH_COLL_CACHE_SIZE - 1))
-        if collCacheBuf[i].id == id { return }
+        if buf[i].id == id { return }
         collCacheOwners[i] = owner
-        collCacheBuf[i] = ChCollCacheEntry(id: id, pad: 0, table: table)
+        buf[i] = ChCollCacheEntry(id: id, pad: 0, table: table)
     }
     var weakMapBackings: [UInt32: JSWeakMapBacking] = [:] {
         didSet {
@@ -1083,9 +1091,9 @@ public final class JSVM: GCRootVisitor {
     var pristineRegExpCtorShape: UInt32 = 0
     var regExpResultExpandoShapeId: UInt32 = 0
     var regExpProtoAccessorsMutated: Bool = false
-    /// 256-entry direct-mapped cache mapping old-gen `(patOff, flgOff)` string offsets to
-    /// `CompiledJSRegExp` with zero Swift `String` allocation on hit. Invalidated automatically
-    /// whenever `heap.majorGCs != oldGenRegExpCacheEpoch`.
+    /// 512-entry 2-way cache mapping old-gen `(patOff, flgOff)` string offsets to
+    /// `CompiledJSRegExp` with zero Swift `String` allocation on hit. Allocated lazily on first
+    /// regex compilation and invalidated automatically whenever `heap.majorGCs != oldGenRegExpCacheEpoch`.
     struct OldGenRegExpCacheEntry {
         var patOff: UInt32 = 0
         var flgOff: UInt32 = 0
@@ -1095,7 +1103,7 @@ public final class JSVM: GCRootVisitor {
         var nativeChecked: Bool = false
         var compiled: CompiledJSRegExp? = nil
     }
-    var oldGenRegExpCache = ContiguousArray<OldGenRegExpCacheEntry>(repeating: OldGenRegExpCacheEntry(), count: 4096)
+    var oldGenRegExpCache: ContiguousArray<OldGenRegExpCacheEntry> = []
     var oldGenRegExpCacheEpoch: Int = -1
     /// Old-gen `CH_CELL_OBJECT` offsets referenced as prototypes by any live PIC/cache entry in the
     /// current `picEpoch` (cleared in `invalidatePICs()`). Lets `defineJSAccessor`, non-writable
@@ -1206,16 +1214,155 @@ public final class JSVM: GCRootVisitor {
     var fastSetterCap: Int = 64
     var fastSetterBuf: UnsafeMutablePointer<ChFastSetterFn?>
     var fastSetterCount: Int = 0
-    let byValGetBuf: UnsafeMutablePointer<ChByValEntry>
-    let byValSetBuf: UnsafeMutablePointer<ChByValEntry>
-    let byValDefineBuf: UnsafeMutablePointer<ChByValEntry>
-    internal let objRestCacheBuf: UnsafeMutablePointer<ChObjRestEntry>
-    internal let regExpFastCacheBuf: UnsafeMutablePointer<ChRegExpFastEntry>
+    var byValGetBuf: UnsafeMutablePointer<ChByValEntry>? = nil
+    var byValSetBuf: UnsafeMutablePointer<ChByValEntry>? = nil
+    var byValDefineBuf: UnsafeMutablePointer<ChByValEntry>? = nil
+    internal var objRestCacheBuf: UnsafeMutablePointer<ChObjRestEntry>? = nil
+    internal var regExpFastCacheBuf: UnsafeMutablePointer<ChRegExpFastEntry>? = nil
     /// Dense function ids whose ChFuncMeta.nameVal holds an old-gen cached `.name` string (major-GC roots).
     var cachedFuncNameIds: [Int] = []
-    /// ChVmState.collCache (CH_COLL_CACHE_SIZE entries) and the backings its entries keep alive.
-    let collCacheBuf: UnsafeMutablePointer<ChCollCacheEntry>
-    var collCacheOwners = ContiguousArray<AnyObject?>(repeating: nil, count: Int(CH_COLL_CACHE_SIZE))
+    /// ChVmState.collCache (CH_COLL_CACHE_SIZE entries) and the backings its entries keep alive (allocated lazily).
+    var collCacheBuf: UnsafeMutablePointer<ChCollCacheEntry>? = nil
+    var collCacheOwners: ContiguousArray<AnyObject?> = []
+
+    @inline(never)
+    static func allocZeroedCache<T>(_ type: T.Type, count: Int) -> UnsafeMutablePointer<T> {
+        guard let raw = calloc(count, MemoryLayout<T>.stride) else {
+            fatalError("Out of memory allocating VM cache (\(count) x \(MemoryLayout<T>.stride) bytes)")
+        }
+        return raw.bindMemory(to: T.self, capacity: count)
+    }
+
+    @inline(never)
+    private func allocOwnKeyCache() -> UnsafeMutablePointer<ChOwnKeyEntry> {
+        let buf = Self.allocZeroedCache(ChOwnKeyEntry.self, count: Int(CH_OWNKEY_CACHE_SIZE))
+        ownKeyCacheBuf = buf
+        statePtr.pointee.ownKeyCache = buf
+        return buf
+    }
+
+    @inline(__always)
+    func ensureOwnKeyCache() -> UnsafeMutablePointer<ChOwnKeyEntry> {
+        ownKeyCacheBuf ?? allocOwnKeyCache()
+    }
+
+    @inline(never)
+    private func allocAbsentCache() -> UnsafeMutablePointer<ChAbsentCacheEntry> {
+        let buf = Self.allocZeroedCache(ChAbsentCacheEntry.self, count: Int(CH_ABSENT_CACHE_SIZE))
+        absentCacheBuf = buf
+        statePtr.pointee.absentCache = buf
+        return buf
+    }
+
+    @inline(__always)
+    func ensureAbsentCache() -> UnsafeMutablePointer<ChAbsentCacheEntry> {
+        absentCacheBuf ?? allocAbsentCache()
+    }
+
+    @inline(never)
+    private func allocGlobalCache() -> UnsafeMutablePointer<ChGlobalCacheEntry> {
+        let buf = Self.allocZeroedCache(ChGlobalCacheEntry.self, count: Int(CH_GLOBAL_CACHE_SIZE))
+        globalCacheBuf = buf
+        statePtr.pointee.globalCache = buf
+        return buf
+    }
+
+    @inline(__always)
+    func ensureGlobalCache() -> UnsafeMutablePointer<ChGlobalCacheEntry> {
+        globalCacheBuf ?? allocGlobalCache()
+    }
+
+    @inline(never)
+    private func allocMegaGetCache() -> UnsafeMutablePointer<ChMegaGetEntry> {
+        let buf = Self.allocZeroedCache(ChMegaGetEntry.self, count: Int(CH_MEGA_GET_SIZE))
+        megaGetCacheBuf = buf
+        statePtr.pointee.megaGetCache = buf
+        return buf
+    }
+
+    @inline(__always)
+    func ensureMegaGetCache() -> UnsafeMutablePointer<ChMegaGetEntry> {
+        megaGetCacheBuf ?? allocMegaGetCache()
+    }
+
+    @inline(never)
+    private func allocMegaSetCache() -> UnsafeMutablePointer<ChMegaSetEntry> {
+        let buf = Self.allocZeroedCache(ChMegaSetEntry.self, count: Int(CH_MEGA_SET_SIZE))
+        megaSetCacheBuf = buf
+        statePtr.pointee.megaSetCache = buf
+        return buf
+    }
+
+    @inline(__always)
+    func ensureMegaSetCache() -> UnsafeMutablePointer<ChMegaSetEntry> {
+        megaSetCacheBuf ?? allocMegaSetCache()
+    }
+
+    @inline(never)
+    private func allocByValGet() -> UnsafeMutablePointer<ChByValEntry> {
+        let buf = Self.allocZeroedCache(ChByValEntry.self, count: Int(CH_BYVAL_CACHE_SIZE))
+        byValGetBuf = buf
+        statePtr.pointee.byValGet = buf
+        return buf
+    }
+
+    @inline(__always)
+    func ensureByValGet() -> UnsafeMutablePointer<ChByValEntry> {
+        byValGetBuf ?? allocByValGet()
+    }
+
+    @inline(never)
+    private func allocByValSet() -> UnsafeMutablePointer<ChByValEntry> {
+        let buf = Self.allocZeroedCache(ChByValEntry.self, count: Int(CH_BYVAL_CACHE_SIZE))
+        byValSetBuf = buf
+        statePtr.pointee.byValSet = buf
+        return buf
+    }
+
+    @inline(__always)
+    func ensureByValSet() -> UnsafeMutablePointer<ChByValEntry> {
+        byValSetBuf ?? allocByValSet()
+    }
+
+    @inline(never)
+    private func allocByValDefine() -> UnsafeMutablePointer<ChByValEntry> {
+        let buf = Self.allocZeroedCache(ChByValEntry.self, count: Int(CH_BYVAL_CACHE_SIZE))
+        byValDefineBuf = buf
+        statePtr.pointee.byValDefine = buf
+        return buf
+    }
+
+    @inline(__always)
+    func ensureByValDefine() -> UnsafeMutablePointer<ChByValEntry> {
+        byValDefineBuf ?? allocByValDefine()
+    }
+
+    @inline(never)
+    private func allocObjRestCache() -> UnsafeMutablePointer<ChObjRestEntry> {
+        let buf = Self.allocZeroedCache(ChObjRestEntry.self, count: Int(CH_OBJ_REST_CACHE_SIZE))
+        objRestCacheBuf = buf
+        statePtr.pointee.objRestCache = buf
+        return buf
+    }
+
+    @inline(__always)
+    internal func ensureObjRestCache() -> UnsafeMutablePointer<ChObjRestEntry> {
+        objRestCacheBuf ?? allocObjRestCache()
+    }
+
+    @inline(never)
+    private func allocCollCache() -> UnsafeMutablePointer<ChCollCacheEntry> {
+        let buf = Self.allocZeroedCache(ChCollCacheEntry.self, count: Int(CH_COLL_CACHE_SIZE))
+        collCacheBuf = buf
+        collCacheOwners = ContiguousArray<AnyObject?>(repeating: nil, count: Int(CH_COLL_CACHE_SIZE))
+        statePtr.pointee.collCache = buf
+        return buf
+    }
+
+    @inline(__always)
+    func ensureCollCache() -> UnsafeMutablePointer<ChCollCacheEntry> {
+        collCacheBuf ?? allocCollCache()
+    }
 
     /// Returns `true` when the native runtime JIT is compiled into this build (macOS/Linux arm64).
     public static var isJITSupported: Bool {
@@ -1424,52 +1571,43 @@ public final class JSVM: GCRootVisitor {
             self.frameStack.initialize(repeating: ChCallFrame(), count: frameStackCapacity)
             self.frameStackMmapBytes = 0
         }
-        self.funcMetaPtr = UnsafeMutablePointer<ChFuncMeta>.allocate(capacity: funcMetaCap)
-        self.funcMetaPtr.initialize(repeating: ChFuncMeta(), count: funcMetaCap)
-        self.funcOriginsPtr = UnsafeMutablePointer<ChFuncOrigin>.allocate(capacity: funcMetaCap)
-        self.funcOriginsPtr.initialize(repeating: ChFuncOrigin(), count: funcMetaCap)
+        // Allocate demand-paged anonymous mmap directly at 32,768 entries (0 B physical until
+        // touched), avoiding both an eager 26 KiB malloc on VM init and a permanently retired
+        // 26 KiB buffer on first mapped .chbc load.
+        let funcMetaStride = MemoryLayout<ChFuncMeta>.stride
+        let funcMetaRawBytes = ((32_768 * funcMetaStride) + stackPageSize - 1) & ~(stackPageSize - 1)
+        if let rawMeta = ch_vm_alloc(funcMetaRawBytes) {
+            self.funcMetaCap = funcMetaRawBytes / funcMetaStride
+            self.funcMetaMmapBytes = funcMetaRawBytes
+            self.funcMetaPtr = rawMeta.assumingMemoryBound(to: ChFuncMeta.self)
+        } else {
+            self.funcMetaCap = 256
+            self.funcMetaMmapBytes = 0
+            self.funcMetaPtr = UnsafeMutablePointer<ChFuncMeta>.allocate(capacity: 256)
+            self.funcMetaPtr.initialize(repeating: ChFuncMeta(), count: 256)
+        }
+        let funcOrigStride = MemoryLayout<ChFuncOrigin>.stride
+        let funcOrigRawBytes = ((self.funcMetaCap * funcOrigStride) + stackPageSize - 1) & ~(stackPageSize - 1)
+        if let rawOrig = ch_vm_alloc(funcOrigRawBytes) {
+            self.funcOriginsMmapBytes = funcOrigRawBytes
+            self.funcOriginsPtr = rawOrig.assumingMemoryBound(to: ChFuncOrigin.self)
+        } else {
+            self.funcOriginsMmapBytes = 0
+            self.funcOriginsPtr = UnsafeMutablePointer<ChFuncOrigin>.allocate(capacity: self.funcMetaCap)
+            self.funcOriginsPtr.initialize(repeating: ChFuncOrigin(), count: self.funcMetaCap)
+        }
         self.hostPtrBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: hostPtrCap)
         self.hostPtrBuf.initialize(repeating: nil, count: hostPtrCap)
         self.jsiHostFnCtxBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: jsiHostFnCtxCap)
         self.jsiHostFnCtxBuf.initialize(repeating: nil, count: jsiHostFnCtxCap)
         self.asciiCharStringsBuf = UnsafeMutablePointer<UInt64>.allocate(capacity: 128)
         self.asciiCharStringsBuf.initialize(repeating: 0, count: 128)
-        self.ownKeyCacheBuf = UnsafeMutablePointer<ChOwnKeyEntry>.allocate(capacity: Int(CH_OWNKEY_CACHE_SIZE))
-        self.ownKeyCacheBuf.initialize(repeating: ChOwnKeyEntry(), count: Int(CH_OWNKEY_CACHE_SIZE))
-        self.absentCacheBuf = UnsafeMutablePointer<ChAbsentCacheEntry>.allocate(capacity: Int(CH_ABSENT_CACHE_SIZE))
-        self.absentCacheBuf.initialize(
-            repeating: ChAbsentCacheEntry(shapeId: 0, atomId: UInt32.max, protoOff: 0, protoShape: 0, epoch: 0, pad: 0),
-            count: Int(CH_ABSENT_CACHE_SIZE))
-        self.globalCacheBuf = UnsafeMutablePointer<ChGlobalCacheEntry>.allocate(capacity: Int(CH_GLOBAL_CACHE_SIZE))
-        self.globalCacheBuf.initialize(
-            repeating: ChGlobalCacheEntry(atomId: UInt32.max, shapeId: 0, slot: 0, kindEpoch: 0, targetOff: 0, pad: 0),
-            count: Int(CH_GLOBAL_CACHE_SIZE))
-        self.megaGetCacheBuf = UnsafeMutablePointer<ChMegaGetEntry>.allocate(capacity: Int(CH_MEGA_GET_SIZE))
-        self.megaGetCacheBuf.initialize(
-            repeating: ChMegaGetEntry(shapeId: 0, atomId: UInt32.max, aux: 0, slot: 0, kindEpoch: 0, holderShape: 0),
-            count: Int(CH_MEGA_GET_SIZE))
-        self.megaSetCacheBuf = UnsafeMutablePointer<ChMegaSetEntry>.allocate(capacity: Int(CH_MEGA_SET_SIZE))
-        self.megaSetCacheBuf.initialize(
-            repeating: ChMegaSetEntry(shapeId: 0, atomId: UInt32.max, aux: 0, slot: 0, kindEpoch: 0, pad: 0),
-            count: Int(CH_MEGA_SET_SIZE))
         self.jsiHostObjCtxBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: jsiHostObjCtxCap)
         self.jsiHostObjCtxBuf.initialize(repeating: nil, count: jsiHostObjCtxCap)
         self.fastGetterBuf = UnsafeMutablePointer<ChFastGetterFn?>.allocate(capacity: fastGetterCap)
         self.fastGetterBuf.initialize(repeating: nil, count: fastGetterCap)
         self.fastSetterBuf = UnsafeMutablePointer<ChFastSetterFn?>.allocate(capacity: fastSetterCap)
         self.fastSetterBuf.initialize(repeating: nil, count: fastSetterCap)
-        self.byValGetBuf = UnsafeMutablePointer<ChByValEntry>.allocate(capacity: Int(CH_BYVAL_CACHE_SIZE))
-        self.byValGetBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
-        self.byValSetBuf = UnsafeMutablePointer<ChByValEntry>.allocate(capacity: Int(CH_BYVAL_CACHE_SIZE))
-        self.byValSetBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
-        self.byValDefineBuf = UnsafeMutablePointer<ChByValEntry>.allocate(capacity: Int(CH_BYVAL_CACHE_SIZE))
-        self.byValDefineBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
-        self.objRestCacheBuf = UnsafeMutablePointer<ChObjRestEntry>.allocate(capacity: Int(CH_OBJ_REST_CACHE_SIZE))
-        self.objRestCacheBuf.initialize(repeating: ChObjRestEntry(), count: Int(CH_OBJ_REST_CACHE_SIZE))
-        self.regExpFastCacheBuf = UnsafeMutablePointer<ChRegExpFastEntry>.allocate(capacity: Int(CH_REGEXP_FAST_CACHE_SIZE))
-        self.regExpFastCacheBuf.initialize(repeating: ChRegExpFastEntry(), count: Int(CH_REGEXP_FAST_CACHE_SIZE))
-        self.collCacheBuf = UnsafeMutablePointer<ChCollCacheEntry>.allocate(capacity: Int(CH_COLL_CACHE_SIZE))
-        self.collCacheBuf.initialize(repeating: ChCollCacheEntry(), count: Int(CH_COLL_CACHE_SIZE))
 
         self.statePtr = UnsafeMutablePointer<ChVmState>.allocate(capacity: 1)
         self.statePtr.initialize(to: ChVmState())
@@ -1521,17 +1659,11 @@ public final class JSVM: GCRootVisitor {
         // value validation), so it is enabled only when that boundary does no work.
         self.statePtr.pointee.hostCallFastEnabled =
             (configuration.threadSafety == .unchecked && !configuration.validateForeignValues) ? 1 : 0
-        self.statePtr.pointee.byValGet = byValGetBuf
-        self.statePtr.pointee.byValSet = byValSetBuf
-        self.statePtr.pointee.byValDefine = byValDefineBuf
-        self.statePtr.pointee.objRestCache = objRestCacheBuf
-        self.statePtr.pointee.regExpFastCache = regExpFastCacheBuf
         self.statePtr.pointee.regExpCacheEpoch = UInt32.max
         self.statePtr.pointee.regExpProtoExecSlot = UInt32.max
         self.statePtr.pointee.regExpProtoReplaceSlot = UInt32.max
         self.statePtr.pointee.defaultRegExpExecNativeId = UInt32.max
         self.statePtr.pointee.defaultRegExpReplaceNativeId = UInt32.max
-        self.statePtr.pointee.collCache = collCacheBuf
         self.statePtr.pointee.ops = Self.makeSlowOps()
         chamois_init_aot_helpers(self.statePtr)
 
@@ -1612,11 +1744,6 @@ public final class JSVM: GCRootVisitor {
 
         guard bootstrapBuiltins else {
             self.statePtr.pointee.asciiCharStrings = self.asciiCharStringsBuf
-            self.statePtr.pointee.ownKeyCache = self.ownKeyCacheBuf
-            self.statePtr.pointee.absentCache = self.absentCacheBuf
-            self.statePtr.pointee.globalCache = self.globalCacheBuf
-            self.statePtr.pointee.megaGetCache = self.megaGetCacheBuf
-            self.statePtr.pointee.megaSetCache = self.megaSetCacheBuf
             self.statePtr.pointee.trustVerifiedBytecode = configuration.skipBytecodeChecksum ? 1 : 0
             self.shapes.watchedAtomFlag = (UnsafeMutableRawPointer(self.statePtr) + MemoryLayout<ChVmState>.offset(of: \ChVmState.hasInstanceDefined)!)
                 .assumingMemoryBound(to: UInt32.self)
@@ -1690,11 +1817,6 @@ public final class JSVM: GCRootVisitor {
                 }
             }
             self.statePtr.pointee.asciiCharStrings = self.asciiCharStringsBuf
-            self.statePtr.pointee.ownKeyCache = self.ownKeyCacheBuf
-            self.statePtr.pointee.absentCache = self.absentCacheBuf
-            self.statePtr.pointee.globalCache = self.globalCacheBuf
-            self.statePtr.pointee.megaGetCache = self.megaGetCacheBuf
-            self.statePtr.pointee.megaSetCache = self.megaSetCacheBuf
             self.statePtr.pointee.mappedFuncTable = nil
             self.statePtr.pointee.mappedFuncSlots = nil
             self.statePtr.pointee.mappedSlotCount = 0
@@ -1708,7 +1830,6 @@ public final class JSVM: GCRootVisitor {
             self.shapes.lazyPropsAtom = self.lazyPropsAtom
             self.isBootstrappingBuiltins = true
             try installBuiltins()
-            self.isBootstrappingBuiltins = false
             try ensureBoundFunctionSupport()
             self.builtinNativeCount = self.nativeFunctions.count
             // From here on, a new shape with @@hasInstance means user code defined one (see
@@ -1753,6 +1874,7 @@ public final class JSVM: GCRootVisitor {
                     self.statePtr.pointee.pristineArrayIterProtoNextSlot = UInt32(nextSlot)
                 }
             }
+            self.isBootstrappingBuiltins = false
         } catch {
             fatalError("Failed to initialize Chamois VM: \(error)")
         }
@@ -1790,25 +1912,33 @@ public final class JSVM: GCRootVisitor {
         ch_json_cache_destroy(statePtr)
         hostObjects.removeAll()
         loadedModules.removeAll()
-        byValGetBuf.deallocate()
-        byValSetBuf.deallocate()
-        byValDefineBuf.deallocate()
+        statePtr.pointee.byValGet = nil
+        if let buf = byValGetBuf { free(buf) }
+        statePtr.pointee.byValSet = nil
+        if let buf = byValSetBuf { free(buf) }
+        statePtr.pointee.byValDefine = nil
+        if let buf = byValDefineBuf { free(buf) }
         statePtr.pointee.objRestCache = nil
-        objRestCacheBuf.deallocate()
+        if let buf = objRestCacheBuf { free(buf) }
         statePtr.pointee.regExpFastCache = nil
-        regExpFastCacheBuf.deallocate()
+        if let buf = regExpFastCacheBuf { free(buf) }
         statePtr.pointee.collCache = nil
-        collCacheBuf.deallocate()
+        if let buf = collCacheBuf { free(buf) }
         hostPtrBuf.deallocate()
         jsiHostFnCtxBuf.deallocate()
         jsiHostObjCtxBuf.deallocate()
         asciiCharStringsBuf.deallocate()
-        ownKeyCacheBuf.deallocate()
-        absentCacheBuf.deallocate()
+        statePtr.pointee.ownKeyCache = nil
+        if let buf = ownKeyCacheBuf { free(buf) }
+        statePtr.pointee.absentCache = nil
+        if let buf = absentCacheBuf { free(buf) }
         tempRoots.deallocate()
-        globalCacheBuf.deallocate()
-        megaGetCacheBuf.deallocate()
-        megaSetCacheBuf.deallocate()
+        statePtr.pointee.globalCache = nil
+        if let buf = globalCacheBuf { free(buf) }
+        statePtr.pointee.megaGetCache = nil
+        if let buf = megaGetCacheBuf { free(buf) }
+        statePtr.pointee.megaSetCache = nil
+        if let buf = megaSetCacheBuf { free(buf) }
         fastGetterBuf.deallocate()
         fastSetterBuf.deallocate()
         if funcMetaMmapBytes > 0 {
@@ -2642,7 +2772,7 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     func resolveModuleAtomLocked(_ mod: LoadedModule, localAtomId: Int) -> UInt32 {
         let cached = mod.atomMapBuf[localAtomId]
-        if cached != UInt32.max {
+        if cached != 0 {
             return cached
         }
         let atomId: UInt32
@@ -2787,10 +2917,12 @@ public final class JSVM: GCRootVisitor {
             throw VMError.outOfMemory
         }
         let strPoolBuf = strRaw.bindMemory(to: UInt64.self, capacity: strPoolCount)
-        let atomMapBuf = UnsafeMutablePointer<UInt32>.allocate(capacity: atomCount + 2)
-        if atomCount > 0 {
-            memset(atomMapBuf, 0xFF, atomCount * MemoryLayout<UInt32>.stride)
+        let atomSlots = atomCount + 2
+        guard let atomRaw = calloc(atomSlots, MemoryLayout<UInt32>.stride) else {
+            free(strPoolBuf)
+            throw VMError.outOfMemory
         }
+        let atomMapBuf = atomRaw.bindMemory(to: UInt32.self, capacity: atomSlots)
         atomMapBuf[atomCount] = doneLocalAtom
         atomMapBuf[atomCount + 1] = valueLocalAtom
         return (strPoolBuf, strPoolCount, atomMapBuf)
@@ -3191,7 +3323,7 @@ public final class JSVM: GCRootVisitor {
                     op == UInt32(CH_OP_CALL_METHOD.rawValue) || op == UInt32(CH_OP_GET_GLOBAL.rawValue) ||
                     op == UInt32(CH_OP_SET_GLOBAL.rawValue) {
                     let atomIdx = Int(rawCode[pc + 1] & 0xffff)
-                    if mod.atomMapBuf[atomIdx] == UInt32.max {
+                    if mod.atomMapBuf[atomIdx] == 0 {
                         _ = resolveModuleAtomLocked(mod, localAtomId: atomIdx)
                     }
                 }
@@ -9555,7 +9687,7 @@ public final class JSVM: GCRootVisitor {
             var entry = ChByValEntry(
                 keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: shapeId, aux: oc.proto, slot: 0, kindEpoch: ke, keyLen: len, pad: protoShape
             )
-            ch_byval_store(byValGetBuf, cIdx, &entry)
+            ch_byval_store(ensureByValGet(), cIdx, &entry)
             return
         }
         let kind: UInt32
@@ -9583,7 +9715,7 @@ public final class JSVM: GCRootVisitor {
         var entry = ChByValEntry(
             keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: shapeId, aux: 0, slot: slotIdx, kindEpoch: ke, keyLen: len, pad: 0
         )
-        ch_byval_store(byValGetBuf, cIdx, &entry)
+        ch_byval_store(ensureByValGet(), cIdx, &entry)
     }
 
     func recordByValSet(oldShape: UInt32, newShape: UInt32, obj: JSValue, key: JSValue, atomId: UInt32) {
@@ -9615,7 +9747,7 @@ public final class JSVM: GCRootVisitor {
             var entry = ChByValEntry(
                 keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: oldShape, aux: 0, slot: UInt32(ovIdx), kindEpoch: ke, keyLen: len, pad: 0
             )
-            ch_byval_store(byValSetBuf, cIdx, &entry)
+            ch_byval_store(ensureByValSet(), cIdx, &entry)
             return
         }
         let slots = raw.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
@@ -9635,7 +9767,7 @@ public final class JSVM: GCRootVisitor {
             keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: oldShape, aux: isNew ? newShape : 0, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
             pad: protoGuard
         )
-        ch_byval_store(byValSetBuf, cIdx, &entry)
+        ch_byval_store(ensureByValSet(), cIdx, &entry)
     }
 
     /// The prototype guard for an add-property cache entry (CH_PIC_ADD_INLINE_PROTO, or a byValSet
@@ -9709,7 +9841,7 @@ public final class JSVM: GCRootVisitor {
                 keyLo: lo, keyHi: hi, keyHi2: hi2, keyHi3: hi3, shapeId: oldShape, aux: newShape, slot: UInt32(slot), kindEpoch: ke, keyLen: len,
                 pad: UInt32(attrs.rawValue)
             )
-            ch_byval_store(byValDefineBuf, cIdx, &entry)
+            ch_byval_store(ensureByValDefine(), cIdx, &entry)
         } else {
             ch_long_define_store(statePtr, oldShape, newShape, UInt32(slot), UInt32(attrs.rawValue), statePtr.pointee.picEpoch, key.raw)
         }
@@ -9815,6 +9947,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     func recordGlobalCache(atomId: UInt32, isLex: Bool) {
+        if isBootstrappingBuiltins { return }
         let targetPtr = isLex ? globalLexEnv : globalObject
         guard !targetPtr.isNull else { return }
         let raw = heap.rawPtr(targetPtr)
@@ -9847,7 +9980,7 @@ public final class JSVM: GCRootVisitor {
         }
         let idx = Int(((atomId &* 2_654_435_761) >> 24) & CH_GLOBAL_CACHE_MASK)
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
-        globalCacheBuf[idx] = ChGlobalCacheEntry(
+        ensureGlobalCache()[idx] = ChGlobalCacheEntry(
             atomId: atomId, shapeId: shapeId, slot: slotIdx, kindEpoch: ke,
             targetOff: targetPtr.raw, pad: statePtr.pointee.padFast
         )
@@ -9855,6 +9988,7 @@ public final class JSVM: GCRootVisitor {
 
     @inline(__always)
     func recordMegaGet(shapeId: UInt32, atomId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, holderShape: UInt32) {
+        if isBootstrappingBuiltins { return }
         let isProtoKind = (kind == CH_PIC_PROTO_INLINE || kind == CH_PIC_PROTO_DEEP_INLINE || kind == CH_PIC_PROTO_OVERFLOW || kind == CH_PIC_PROTO_SLOT_ACCESSOR)
         if aux != 0 && isProtoKind {
             markProtoChainInPIC(aux)
@@ -9867,13 +10001,14 @@ public final class JSVM: GCRootVisitor {
             : ((shapeId == 0 && aux != 0) ? aux : shapeId)
         let idx = Int((((hashKey &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_GET_MASK)
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
-        megaGetCacheBuf[idx] = ChMegaGetEntry(
+        ensureMegaGetCache()[idx] = ChMegaGetEntry(
             shapeId: shapeId, atomId: atomId, aux: aux, slot: slot, kindEpoch: ke, holderShape: holderShape
         )
     }
 
     @inline(__always)
     func recordMegaSet(shapeId: UInt32, atomId: UInt32, kind: UInt32, slot: UInt32, aux: UInt32, defaultAttrs: Bool) {
+        if isBootstrappingBuiltins { return }
         // @ref LLP 0003#dictionary-shapes -- no cached transition starts or ends at a dictionary shape
         if kind == CH_PIC_ADD_INLINE || kind == CH_PIC_ADD_INLINE_PROTO {
             if ShapeTable.isDictionary(shapeId) || shapes.hasLazyProps(shapeId) { return }
@@ -9884,7 +10019,7 @@ public final class JSVM: GCRootVisitor {
         }
         let idx = Int((((shapeId &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 21) & CH_MEGA_SET_MASK)
         let ke = (statePtr.pointee.picEpoch << 8) | (kind & 0xff)
-        megaSetCacheBuf[idx] = ChMegaSetEntry(
+        ensureMegaSetCache()[idx] = ChMegaSetEntry(
             shapeId: shapeId, atomId: atomId, aux: aux, slot: slot, kindEpoch: ke, pad: defaultAttrs ? 1 : 0
         )
     }
@@ -9893,6 +10028,7 @@ public final class JSVM: GCRootVisitor {
     /// property is on neither a plain object receiver (the caller's own lookup missed) nor its
     /// prototype `proto`, which must be a plain object with no prototype.
     private func recordProtoAbsentPIC(ic: UnsafeMutablePointer<ChPic4>?, receiverShape: UInt32, proto: UInt32, atomId: UInt32) -> Bool {
+        if isBootstrappingBuiltins { return false }
         var cur = proto
         var hops = 0
         var firstShape: UInt32 = 0
@@ -9912,7 +10048,7 @@ public final class JSVM: GCRootVisitor {
             recordPIC(ic: ic, shapeId: receiverShape, kind: CH_PIC_PROTO_ABSENT, slot: firstShape, aux: proto)
         }
         let idx = Int((((receiverShape &* 2_654_435_761) ^ (atomId &* 2_246_822_519)) >> 23) & (CH_ABSENT_CACHE_SIZE - 1))
-        absentCacheBuf[idx] = ChAbsentCacheEntry(
+        ensureAbsentCache()[idx] = ChAbsentCacheEntry(
             shapeId: receiverShape, atomId: atomId, protoOff: proto, protoShape: firstShape,
             epoch: statePtr.pointee.picEpoch, pad: 0)
         return true
@@ -10050,6 +10186,7 @@ public final class JSVM: GCRootVisitor {
     /// `key`. Only ASCII keys of at most 16 bytes fit; the C readers pack keys the same way.
     @inline(__always)
     func recordOwnKey(shapeId: UInt32, key: String, present: Bool) {
+        if isBootstrappingBuiltins { return }
         let utf8 = key.utf8
         guard utf8.count <= 16 else { return }
         _ = utf8.withContiguousStorageIfAvailable { buf in
@@ -10057,7 +10194,7 @@ public final class JSVM: GCRootVisitor {
             var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0
             guard ch_ownkey_pack_bytes(buf.baseAddress, UInt32(buf.count), &lo, &hi, &len) != 0 else { return }
             let idx = Int(ch_ownkey_index(lo, hi, len, shapeId))
-            ownKeyCacheBuf[idx] = ChOwnKeyEntry(
+            ensureOwnKeyCache()[idx] = ChOwnKeyEntry(
                 keyLo: lo, keyHi: hi, shapeId: shapeId, keyLen: len,
                 state: present ? CH_OWNKEY_PRESENT : CH_OWNKEY_ABSENT, pad: 0
             )

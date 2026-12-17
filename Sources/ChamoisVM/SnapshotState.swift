@@ -941,34 +941,40 @@ extension JSVM {
         clearObjectKeysCache()
         clearSymbolForCache()
 
-        for i in 0..<Int(CH_COLL_CACHE_SIZE) {
-            collCacheBuf[i] = ChCollCacheEntry()
-            collCacheOwners[i] = nil
+        if let buf = collCacheBuf {
+            memset(buf, 0, Int(CH_COLL_CACHE_SIZE) * MemoryLayout<ChCollCacheEntry>.stride)
+            for i in collCacheOwners.indices { collCacheOwners[i] = nil }
         }
         for i in mapBackingCache.indices { mapBackingCache[i] = (0, nil) }
         for i in setBackingCache.indices { setBackingCache[i] = (0, nil) }
 
-        byValGetBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
-        byValSetBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
-        byValDefineBuf.initialize(repeating: ChByValEntry(), count: Int(CH_BYVAL_CACHE_SIZE))
-        ownKeyCacheBuf.initialize(repeating: ChOwnKeyEntry(), count: Int(CH_OWNKEY_CACHE_SIZE))
-        absentCacheBuf.initialize(
-            repeating: ChAbsentCacheEntry(shapeId: 0, atomId: UInt32.max, protoOff: 0, protoShape: 0, epoch: 0, pad: 0),
-            count: Int(CH_ABSENT_CACHE_SIZE)
-        )
-        globalCacheBuf.initialize(
-            repeating: ChGlobalCacheEntry(atomId: UInt32.max, shapeId: 0, slot: 0, kindEpoch: 0, targetOff: 0, pad: 0),
-            count: Int(CH_GLOBAL_CACHE_SIZE)
-        )
-        megaGetCacheBuf.initialize(
-            repeating: ChMegaGetEntry(shapeId: 0, atomId: UInt32.max, aux: 0, slot: 0, kindEpoch: 0, holderShape: 0),
-            count: Int(CH_MEGA_GET_SIZE)
-        )
-        megaSetCacheBuf.initialize(
-            repeating: ChMegaSetEntry(shapeId: 0, atomId: UInt32.max, aux: 0, slot: 0, kindEpoch: 0, pad: 0),
-            count: Int(CH_MEGA_SET_SIZE)
-        )
-        objRestCacheBuf.initialize(repeating: ChObjRestEntry(), count: Int(CH_OBJ_REST_CACHE_SIZE))
+        if let buf = byValGetBuf {
+            memset(buf, 0, Int(CH_BYVAL_CACHE_SIZE) * MemoryLayout<ChByValEntry>.stride)
+        }
+        if let buf = byValSetBuf {
+            memset(buf, 0, Int(CH_BYVAL_CACHE_SIZE) * MemoryLayout<ChByValEntry>.stride)
+        }
+        if let buf = byValDefineBuf {
+            memset(buf, 0, Int(CH_BYVAL_CACHE_SIZE) * MemoryLayout<ChByValEntry>.stride)
+        }
+        if let buf = ownKeyCacheBuf {
+            memset(buf, 0, Int(CH_OWNKEY_CACHE_SIZE) * MemoryLayout<ChOwnKeyEntry>.stride)
+        }
+        if let buf = absentCacheBuf {
+            memset(buf, 0, Int(CH_ABSENT_CACHE_SIZE) * MemoryLayout<ChAbsentCacheEntry>.stride)
+        }
+        if let buf = globalCacheBuf {
+            memset(buf, 0, Int(CH_GLOBAL_CACHE_SIZE) * MemoryLayout<ChGlobalCacheEntry>.stride)
+        }
+        if let buf = megaGetCacheBuf {
+            memset(buf, 0, Int(CH_MEGA_GET_SIZE) * MemoryLayout<ChMegaGetEntry>.stride)
+        }
+        if let buf = megaSetCacheBuf {
+            memset(buf, 0, Int(CH_MEGA_SET_SIZE) * MemoryLayout<ChMegaSetEntry>.stride)
+        }
+        if let buf = objRestCacheBuf {
+            memset(buf, 0, Int(CH_OBJ_REST_CACHE_SIZE) * MemoryLayout<ChObjRestEntry>.stride)
+        }
 
         let zeroTuple: (UnsafeMutableRawPointer, Int) -> Void = { ptr, size in
             _ = memset(ptr, 0, size)
@@ -987,7 +993,9 @@ extension JSVM {
         }
 
         oldGenRegExpCacheEpoch = -1
-        regExpFastCacheBuf.initialize(repeating: ChRegExpFastEntry(), count: Int(CH_REGEXP_FAST_CACHE_SIZE))
+        if let buf = regExpFastCacheBuf {
+            memset(buf, 0, Int(CH_REGEXP_FAST_CACHE_SIZE) * MemoryLayout<ChRegExpFastEntry>.stride)
+        }
         statePtr.pointee.regExpCacheEpoch = UInt32.max
         // @ref LLP 0004#opt-in-arm64-runtime-jit -- Clear VM-private JIT pointers and hotness on checkpoint restore
         chamois_jit_reset(statePtr)

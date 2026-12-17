@@ -230,7 +230,9 @@ static inline __attribute__((always_inline)) int ch_interp_mega_get_own_fast(
     ChCellHeader hdr;
     memcpy(&hdr, cage + off, sizeof(hdr));
     if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_ARGUMENTS) != 0, 0)) return 0;
+    if (__builtin_expect(vm->megaGetCache == NULL, 0)) return 0;
     const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+    if (__builtin_expect(globalAtom == 0u, 0)) return 0;
     const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(hdr.extra, globalAtom)];
     const uint32_t ownKE = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
     if (__builtin_expect(me->shapeId == hdr.extra && me->atomId == globalAtom && me->kindEpoch == ownKE, 1)) {
@@ -261,7 +263,9 @@ static inline __attribute__((always_inline)) int ch_interp_mega_method_closure_o
     uint32_t objProto;
     memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
     if (__builtin_expect(objProto == 0, 0)) return 0;
+    if (__builtin_expect(vm->megaGetCache == NULL, 0)) return 0;
     const uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
+    if (__builtin_expect(globalAtom == 0u, 0)) return 0;
     const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(hdr.extra ^ objProto, globalAtom)];
     const uint32_t epoch = vm->picEpoch;
     if (__builtin_expect(me->shapeId != hdr.extra || me->atomId != globalAtom || me->aux != objProto, 0)) return 0;
@@ -439,7 +443,7 @@ static inline __attribute__((always_inline)) int ch_interp_get_prim_method(const
 /* 1 when vm->absentCache says that the plain object `obj` and its prototype have no property
  * `globalAtom` (see ChAbsentCacheEntry): the read gives undefined. */
 static inline int ch_interp_absent_cache_hit(const ChVmState *vm, const uint8_t *cage, uint64_t obj, uint32_t globalAtom) {
-    if (!ch_is_object(obj) || vm->absentCache == NULL || globalAtom == UINT32_MAX) return 0;
+    if (!ch_is_object(obj) || vm->absentCache == NULL || globalAtom == 0u) return 0;
     const uint32_t off = ch_as_ptr(obj);
     if (off == 0) return 0;
     ChObjectCell oc;
@@ -6931,7 +6935,7 @@ L_get_prop: {
                     void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                     if (ctx != NULL) {
                         uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-                        if (globalAtom != UINT32_MAX) {
+                        if (globalAtom != 0u) {
                             ch_sync_before_slow(vm, fp, ip);
                             HANDLE_STATUS(vm->jsiHostObjGetFast(vm, ctx, globalAtom, &out));
                             cage = vm->cageBase;
@@ -7045,7 +7049,7 @@ L_set_prop: {
                     void *ctx = vm->jsiHostObjCtxs[hdr.extra];
                     if (ctx != NULL) {
                         uint32_t globalAtom = (atomId < fm->atomMapCount) ? fm->atomMap[atomId] : atomId;
-                        if (globalAtom != UINT32_MAX) {
+                        if (globalAtom != 0u) {
                             ch_sync_before_slow(vm, fp, ip);
                             HANDLE_STATUS(vm->jsiHostObjSetFast(vm, ctx, globalAtom, val));
                             cage = vm->cageBase;
@@ -9332,7 +9336,7 @@ int32_t chamois_verify_and_scan_atoms(
                 const uint32_t atomIdx = ext & 0xffffu;
                 const uint32_t icIdx = ext >> 16;
                 if (__builtin_expect(atomIdx >= atomCount || icIdx >= nic, 0)) return 14;
-                if (atomMap != NULL && atomMap[atomIdx] == UINT32_MAX) {
+                if (atomMap != NULL && atomMap[atomIdx] == 0u) {
                     if (missingCount < missingCap) {
                         missingAtoms[missingCount++] = atomIdx;
                     } else {
@@ -9349,7 +9353,7 @@ int32_t chamois_verify_and_scan_atoms(
                 const uint32_t atomIdx = ext & 0xffffu;
                 const uint32_t icIdx = ext >> 16;
                 if (__builtin_expect(atomIdx >= atomCount || icIdx >= nic, 0)) return 17;
-                if (atomMap != NULL && atomMap[atomIdx] == UINT32_MAX) {
+                if (atomMap != NULL && atomMap[atomIdx] == 0u) {
                     if (missingCount < missingCap) {
                         missingAtoms[missingCount++] = atomIdx;
                     } else {
@@ -9424,7 +9428,7 @@ int32_t chamois_verify_and_scan_atoms(
                 const uint32_t atomIdx = ext & 0xffffu;
                 const uint32_t icIdx = ext >> 16;
                 if (__builtin_expect(atomIdx >= atomCount || icIdx >= nic, 0)) return 23;
-                if (atomMap != NULL && atomMap[atomIdx] == UINT32_MAX) {
+                if (atomMap != NULL && atomMap[atomIdx] == 0u) {
                     if (missingCount < missingCap) {
                         missingAtoms[missingCount++] = atomIdx;
                     } else {
@@ -10209,7 +10213,7 @@ static int32_t chamois_aot_get_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
     const uint8_t *cage = vm->cageBase;
     const uint32_t globalAtom = (fp != NULL && fp->fnId < vm->numFuncs && atomId < vm->funcs[fp->fnId].atomMapCount)
         ? vm->funcs[fp->fnId].atomMap[atomId] : atomId;
-    if (globalAtom != UINT32_MAX && ch_is_object(obj) && vm->jsiHostObjGetFast != NULL) {
+    if (globalAtom != 0u && ch_is_object(obj) && vm->jsiHostObjGetFast != NULL) {
         const uint32_t off = ch_as_ptr(obj);
         if (off != 0) {
             ChCellHeader hdr;
@@ -10256,7 +10260,7 @@ static int32_t chamois_aot_set_prop_slow_c(ChVmState *vm, ChCallFrame *fp, uint6
     const int isDefine = (rawAtom & 0x80000000u) != 0;
     const uint32_t globalAtom = (fp != NULL && fp->fnId < vm->numFuncs && localAtom < vm->funcs[fp->fnId].atomMapCount)
         ? vm->funcs[fp->fnId].atomMap[localAtom] : localAtom;
-    if (globalAtom != UINT32_MAX && ch_is_object(obj) && vm->jsiHostObjSetFast != NULL) {
+    if (globalAtom != 0u && ch_is_object(obj) && vm->jsiHostObjSetFast != NULL) {
         const uint32_t off = ch_as_ptr(obj);
         if (off != 0) {
             ChCellHeader hdr;

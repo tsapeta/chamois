@@ -388,6 +388,11 @@ public final class HeapCage {
     private var committedA: Int
     private var committedB: Int
     private let pageBytes: Int
+    /// Highest nursery offset reached since the last OS page discard.
+    private var nurseryDirtyHighWater: UInt32 = 0
+    /// Monotonic timestamp (ns) of the previous minor GC; gates nursery tail discard so tight
+    /// allocation loops do not pay repeated page-fault overhead.
+    private var lastMinorGcNs: UInt64 = 0
     /// Number of times the soft limit moved above its previous value.
     public private(set) var oldGrowths: Int = 0
 
@@ -585,6 +590,7 @@ public final class HeapCage {
         self.nurseryStart = 8 + stagger
         self.nurseryEnd = self.nurseryStart + UInt32(nBytes)
         self.nurseryPtr = self.nurseryStart
+        self.nurseryDirtyHighWater = self.nurseryStart
 
         self.oldReservedBytes = rBytes
         self.initialOldBytes = oBytes
@@ -637,6 +643,7 @@ public final class HeapCage {
         self.nurseryStart = snapshot.nurseryStart
         self.nurseryEnd = snapshot.nurseryEnd
         self.nurseryPtr = snapshot.nurseryStart
+        self.nurseryDirtyHighWater = snapshot.nurseryStart
 
         self.oldReservedBytes = rBytes
         self.initialOldBytes = snapshot.initialOldBytes
@@ -853,6 +860,7 @@ public final class HeapCage {
         self.nurseryStart = nStart
         self.nurseryEnd = oldFromStart
         self.nurseryPtr = nStart
+        self.nurseryDirtyHighWater = nStart
 
         self.oldReservedBytes = rBytes
         self.initialOldBytes = oBytes
@@ -1092,6 +1100,9 @@ public final class HeapCage {
         nurseryFinalizers.removeAll(keepingCapacity: true)
         isPoisoned = false
 
+        if nurseryPtr > nurseryDirtyHighWater {
+            nurseryDirtyHighWater = nurseryPtr
+        }
         nurseryPtr = nurseryStart
         oldPtr = oldFromStart &+ UInt32(oldUsedBytes)
         updateNextMarkTrigger(liveBytes: oldUsedBytes)
@@ -1303,6 +1314,9 @@ public final class HeapCage {
         oldFromEnd = snapshot.oldFromEnd
         oldToStart = snapshot.oldToStart
         oldToEnd = oldToStart &+ UInt32(commitSpace(start: snapshot.oldToStart, bytes: snapshotLimit))
+        if nurseryPtr > nurseryDirtyHighWater {
+            nurseryDirtyHighWater = nurseryPtr
+        }
         nurseryPtr = nurseryStart
         oldPtr = oldFromStart &+ UInt32(snapshot.oldUsedBytes)
         updateNextMarkTrigger(liveBytes: snapshot.oldUsedBytes)
@@ -2230,8 +2244,10 @@ public final class HeapCage {
         }
 
         // 5. Reset nursery & clear HostArena (all live arena strings were copied on promotion)
+        let prevNurseryPtr = nurseryPtr
         nurseryPtr = nurseryStart
         hostArena.clear()
+        discardNurseryTailIfQuiet(prevNurseryPtr: prevNurseryPtr)
         if isPoisoned {
             throw HeapError.outOfMemory
         }
@@ -2277,6 +2293,46 @@ public final class HeapCage {
                 finishMinorPauseTimer()
                 try finishIncrementalMarkRemark(roots: roots)
             }
+        }
+    }
+
+    /// Returns unused committed physical pages in the nursery tail and inactive old semi-space
+    /// back to the OS (`ch_vm_discard`) while keeping virtual reservations intact.
+    public func trimUnusedPages() {
+        guard isMmapBacked else { return }
+        let liveNurseryEnd = min(spaceAStart, UInt32(max(pageBytes, pageAlign(Int(nurseryPtr)))))
+        let nurseryHigh = min(spaceAStart, UInt32(pageAlign(Int(max(nurseryDirtyHighWater, nurseryPtr)))))
+        if nurseryHigh > liveNurseryEnd {
+            ch_vm_discard(base.advanced(by: Int(liveNurseryEnd)), Int(nurseryHigh &- liveNurseryEnd))
+            nurseryDirtyHighWater = liveNurseryEnd
+        }
+        let inactiveCommitted = min((oldToStart == spaceAStart) ? committedA : committedB, oldReservedBytes)
+        if inactiveCommitted > 0 {
+            ch_vm_discard(base.advanced(by: Int(oldToStart)), inactiveCommitted)
+        }
+        let activeCommitted = min((oldFromStart == spaceAStart) ? committedA : committedB, oldReservedBytes)
+        let liveOldAligned = pageAlign(Int(oldPtr &- oldFromStart))
+        if activeCommitted > liveOldAligned {
+            ch_vm_discard(base.advanced(by: Int(oldFromStart) + liveOldAligned), activeCommitted - liveOldAligned)
+        }
+    }
+
+    private func discardNurseryTailIfQuiet(prevNurseryPtr: UInt32) {
+        if prevNurseryPtr > nurseryDirtyHighWater {
+            nurseryDirtyHighWater = prevNurseryPtr
+        }
+        guard isMmapBacked, !gcStress else { return }
+        let warmBytes = 512 * 1024
+        guard nurseryCapacityBytes > warmBytes else { return }
+        let now = ch_monotonic_ns()
+        let quiet = lastMinorGcNs == 0 || (now &- lastMinorGcNs) >= 250_000_000
+        lastMinorGcNs = now
+        guard quiet else { return }
+        let keepEnd = min(spaceAStart, UInt32(pageAlign(Int(nurseryStart) + warmBytes)))
+        let highEnd = min(spaceAStart, UInt32(pageAlign(Int(nurseryDirtyHighWater))))
+        if highEnd > keepEnd {
+            ch_vm_discard(base.advanced(by: Int(keepEnd)), Int(highEnd &- keepEnd))
+            nurseryDirtyHighWater = keepEnd
         }
     }
 
@@ -2375,13 +2431,28 @@ public final class HeapCage {
             }
         }
 
-        // Swap old semi-spaces
+        // Swap old semi-spaces and return vacated physical pages to the OS so compacting GCs do
+        // not leave 2x old-gen dirty in phys_footprint.
+        let prevNurseryHigh = max(nurseryDirtyHighWater, nurseryPtr)
         swap(&oldFromStart, &oldToStart)
         swap(&oldFromEnd, &oldToEnd)
         oldPtr = toPtr
         nurseryPtr = nurseryStart
         rememberedSet.removeAll(keepingCapacity: true)
         hostArena.clear()
+
+        if isMmapBacked {
+            let vacatedCommitted = min((oldToStart == spaceAStart) ? committedA : committedB, oldReservedBytes)
+            if vacatedCommitted > 0 {
+                ch_vm_discard(base.advanced(by: Int(oldToStart)), vacatedCommitted)
+            }
+            let keepNurseryEnd = min(spaceAStart, UInt32(pageBytes))
+            let nurseryDiscardEnd = min(spaceAStart, UInt32(pageAlign(Int(prevNurseryHigh))))
+            if nurseryDiscardEnd > keepNurseryEnd {
+                ch_vm_discard(base.advanced(by: Int(keepNurseryEnd)), Int(nurseryDiscardEnd &- keepNurseryEnd))
+            }
+            nurseryDirtyHighWater = keepNurseryEnd
+        }
 
         // New soft limits: about two times the live bytes, never below the initial values.
         let live = Int(oldPtr &- oldFromStart)

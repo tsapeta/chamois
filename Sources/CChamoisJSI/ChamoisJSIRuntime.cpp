@@ -3640,29 +3640,45 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     return static_cast<size_t>(h ^ (h >> 8)) & (kUtf8AtomCacheSize - 1u);
   }
 
+  struct FreeDeleter {
+    void operator()(void* p) const noexcept {
+      std::free(p);
+    }
+  };
+
+  Utf8AtomCacheEntry* ensureUtf8AtomCache() noexcept {
+    if (__builtin_expect(!utf8AtomCache_, 0)) {
+      utf8AtomCache_.reset(static_cast<Utf8AtomCacheEntry*>(
+          std::calloc(kUtf8AtomCacheSize, sizeof(Utf8AtomCacheEntry))));
+    }
+    return utf8AtomCache_.get();
+  }
+
   uint32_t internAtomUtf8Fast(const uint8_t* bytes, size_t len) {
     if (canUseInlineFastPath() && len <= kUtf8AtomMaxLen) {
-      size_t idx = (len == 1)
-          ? (static_cast<size_t>(bytes[0]) & (kUtf8AtomCacheSize - 1u))
-          : hashBytes(bytes, len);
-      Utf8AtomCacheEntry& entry = utf8AtomCache_[idx];
-      if (entry.valid && entry.len == len) {
-        if (len == 1) {
-          if (entry.key[0] == bytes[0]) {
+      if (Utf8AtomCacheEntry* cache = ensureUtf8AtomCache()) {
+        size_t idx = (len == 1)
+            ? (static_cast<size_t>(bytes[0]) & (kUtf8AtomCacheSize - 1u))
+            : hashBytes(bytes, len);
+        Utf8AtomCacheEntry& entry = cache[idx];
+        if (entry.valid && entry.len == len) {
+          if (len == 1) {
+            if (entry.key[0] == bytes[0]) {
+              return entry.atomId;
+            }
+          } else if (len == 0 || std::memcmp(entry.key, bytes, len) == 0) {
             return entry.atomId;
           }
-        } else if (len == 0 || std::memcmp(entry.key, bytes, len) == 0) {
-          return entry.atomId;
         }
+        uint32_t atom = ops_.internAtomUtf8(swiftVm_, bytes, len);
+        entry.atomId = atom;
+        entry.len = static_cast<uint8_t>(len);
+        if (len > 0) {
+          std::memcpy(entry.key, bytes, len);
+        }
+        entry.valid = 1;
+        return atom;
       }
-      uint32_t atom = ops_.internAtomUtf8(swiftVm_, bytes, len);
-      entry.atomId = atom;
-      entry.len = static_cast<uint8_t>(len);
-      if (len > 0) {
-        std::memcpy(entry.key, bytes, len);
-      }
-      entry.valid = 1;
-      return atom;
     }
     return ops_.internAtomUtf8(swiftVm_, bytes, len);
   }
@@ -3685,9 +3701,9 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
 
   // @ref LLP 0008#c-inline-caches-and-direct-call-paths -- 32B/64B caches; never cache dict shapes, accessors, or lazy-prop add transitions
   struct PropGetCacheEntry {
-    // Packed `(uint64_t(shapeId) << 32) | atomId`; UINT64_MAX denotes an empty entry (non-dict
-    // shapes never have shapeId == UINT32_MAX).
-    uint64_t key = UINT64_MAX;
+    // Packed `(uint64_t(shapeId) << 32) | atomId`; 0 denotes an empty entry (atom 0 is reserved,
+    // so every real property key is non-zero).
+    uint64_t key = 0;
     uint16_t slot = 0;
     uint8_t writable = 0;
     uint8_t pad = 0;
@@ -3700,7 +3716,7 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   static_assert(sizeof(PropGetCacheSet) == 32, "PropGetCacheSet must be 32 bytes for shift indexing");
 
   struct PropTransCacheEntry {
-    uint64_t key = UINT64_MAX;
+    uint64_t key = 0;
     uint64_t epochProto = 0;
     uint32_t toShape = 0;
     uint16_t slot = 0;
@@ -3712,6 +3728,21 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
     PropTransCacheEntry ways[2];
   };
   static_assert(sizeof(PropTransCacheSet) == 64, "PropTransCacheSet must be 64 bytes for shift indexing");
+
+  struct PropCaches {
+    PropGetCacheSet get[kPropCacheSets];
+    PropTransCacheSet trans[kPropCacheSets];
+    uint8_t getVictim[kPropCacheSets];
+    uint8_t transVictim[kPropCacheSets];
+  };
+
+  PropCaches* ensurePropCaches() noexcept {
+    if (__builtin_expect(!propCaches_, 0)) {
+      propCaches_.reset(
+          static_cast<PropCaches*>(std::calloc(1, sizeof(PropCaches))));
+    }
+    return propCaches_.get();
+  }
 
   static inline uint64_t propCacheKey(uint32_t shapeId, uint32_t atomId) noexcept {
     return (static_cast<uint64_t>(shapeId) << 32) | static_cast<uint64_t>(atomId);
@@ -3727,8 +3758,11 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       size_t idx,
       uint32_t shapeId,
       uint32_t atomId) const noexcept {
+    if (__builtin_expect(!propCaches_ || atomId == 0u, 0)) {
+      return nullptr;
+    }
     const uint64_t k = propCacheKey(shapeId, atomId);
-    const PropGetCacheSet& set = propGetCache_[idx];
+    const PropGetCacheSet& set = propCaches_->get[idx];
     if (__builtin_expect(set.ways[0].key == k, 1)) {
       return &set.ways[0];
     }
@@ -3749,19 +3783,26 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint32_t atomId,
       uint16_t slot,
       uint8_t writable) noexcept {
+    if (__builtin_expect(atomId == 0u, 0)) {
+      return;
+    }
+    PropCaches* caches = ensurePropCaches();
+    if (__builtin_expect(!caches, 0)) {
+      return;
+    }
     const size_t idx = propCacheHash(shapeId, atomId);
     const uint64_t k = propCacheKey(shapeId, atomId);
-    PropGetCacheSet& set = propGetCache_[idx];
+    PropGetCacheSet& set = caches->get[idx];
     for (int i = 0; i < 2; i++) {
-      if (set.ways[i].key == UINT64_MAX || set.ways[i].key == k) {
+      if (set.ways[i].key == 0 || set.ways[i].key == k) {
         set.ways[i].key = k;
         set.ways[i].slot = slot;
         set.ways[i].writable = writable;
         return;
       }
     }
-    uint8_t v = propGetVictim_[idx] & 1u;
-    propGetVictim_[idx] = v ^ 1u;
+    uint8_t v = caches->getVictim[idx] & 1u;
+    caches->getVictim[idx] = v ^ 1u;
     set.ways[v].key = k;
     set.ways[v].slot = slot;
     set.ways[v].writable = writable;
@@ -3773,10 +3814,13 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint32_t atomId,
       uint32_t epoch,
       uint32_t objProtoShape) const noexcept {
+    if (__builtin_expect(!propCaches_ || atomId == 0u, 0)) {
+      return nullptr;
+    }
     const uint64_t k = propCacheKey(fromShape, atomId);
     const uint64_t ep =
         (static_cast<uint64_t>(epoch) << 32) | static_cast<uint64_t>(objProtoShape);
-    const PropTransCacheSet& set = propTransCache_[idx];
+    const PropTransCacheSet& set = propCaches_->trans[idx];
     if (__builtin_expect(set.ways[0].key == k && set.ways[0].epochProto == ep, 1)) {
       return &set.ways[0];
     }
@@ -3802,13 +3846,20 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
       uint32_t epoch,
       uint32_t objProtoShape,
       uint16_t slot) noexcept {
+    if (__builtin_expect(atomId == 0u, 0)) {
+      return;
+    }
+    PropCaches* caches = ensurePropCaches();
+    if (__builtin_expect(!caches, 0)) {
+      return;
+    }
     const size_t idx = propCacheHash(fromShape, atomId);
     const uint64_t k = propCacheKey(fromShape, atomId);
     const uint64_t ep =
         (static_cast<uint64_t>(epoch) << 32) | static_cast<uint64_t>(objProtoShape);
-    PropTransCacheSet& set = propTransCache_[idx];
+    PropTransCacheSet& set = caches->trans[idx];
     for (int i = 0; i < 2; i++) {
-      if (set.ways[i].key == UINT64_MAX || set.ways[i].key == k) {
+      if (set.ways[i].key == 0 || set.ways[i].key == k) {
         set.ways[i].key = k;
         set.ways[i].epochProto = ep;
         set.ways[i].toShape = toShape;
@@ -3816,8 +3867,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
         return;
       }
     }
-    uint8_t v = propTransVictim_[idx] & 1u;
-    propTransVictim_[idx] = v ^ 1u;
+    uint8_t v = caches->transVictim[idx] & 1u;
+    caches->transVictim[idx] = v ^ 1u;
     set.ways[v].key = k;
     set.ways[v].epochProto = ep;
     set.ways[v].toShape = toShape;
@@ -4246,11 +4297,8 @@ class ChamoisJSIRuntime final : public fjsi::Runtime, public IChamoisRuntime {
   // atoms and shapes, so dense vectors would waste megabytes on untouched slots.
   std::unordered_map<uint32_t, AtomCacheEntry> atomCache_;
   std::unordered_map<uint32_t, ShapeKeysCacheEntry> shapeKeysCache_;
-  std::array<PropGetCacheSet, kPropCacheSets> propGetCache_{};
-  std::array<PropTransCacheSet, kPropCacheSets> propTransCache_{};
-  std::array<uint8_t, kPropCacheSets> propGetVictim_{};
-  std::array<uint8_t, kPropCacheSets> propTransVictim_{};
-  std::array<Utf8AtomCacheEntry, kUtf8AtomCacheSize> utf8AtomCache_{};
+  std::unique_ptr<PropCaches, FreeDeleter> propCaches_;
+  std::unique_ptr<Utf8AtomCacheEntry, FreeDeleter> utf8AtomCache_;
   std::mutex runtimeDataMutex_;
   std::unordered_map<
       fjsi::UUID,

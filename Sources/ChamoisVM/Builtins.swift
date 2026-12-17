@@ -4303,7 +4303,7 @@ extension JSVM {
                                         }
                                     }
                                     let idx = Int(ch_obj_rest_hash(srcShapeId, cacheLo, cacheHi, cacheKeyLen))
-                                    vm.objRestCacheBuf[idx] = entry
+                                    vm.ensureObjRestCache()[idx] = entry
                                 }
                             }
                             return outVal

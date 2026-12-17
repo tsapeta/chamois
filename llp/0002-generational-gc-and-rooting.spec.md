@@ -4,7 +4,7 @@
 **Status:** Active
 **Systems:** CChamoisABI, ChamoisCore, ChamoisVM, ChamoisSeam
 **Author:** Tomasz Sapeta
-**Date:** 2026-12-16
+**Date:** 2026-12-17
 **Related:** LLP 0000, LLP 0001, LLP 0003, LLP 0005, LLP 0006
 
 ## Moving GC Model
@@ -41,7 +41,7 @@ The cage reserves address space for the largest old generation at creation and n
 - `maxOldSemiSpaceBytes == oldSemiSpaceBytes` gives a fixed-size old generation. `HeapCage` uses this when the maximum is `nil`. `JSVM` uses `HeapCage.defaultMaxOldSemiSpaceBytes` (256 MiB) when the maximum is `nil`.
 - `HeapSnapshotImage` records `oldReservedBytes`, `initialOldBytes`, and the soft limit. `HeapCage(matchingLayoutOf:)` makes the same reservation, and `restoreCompactedOldGenSnapshot` commits the pages of the snapshot limit before it copies or remaps them.
 - A cage for a disk snapshot (`.chsnap`) makes a new reservation from the load options. The file records only the start of the old generation and the soft limit of the saved VM, which is the first soft limit of the restored VM (see `LLP 0006#disk-snapshots-chsnap-v1`).
-- The cage does not return committed pages to the OS when the limit goes down.
+- Physical page reclamation (`ch_vm_discard` in `Sources/CChamoisABI/Platform.c` and `HeapCage.swift`): virtual reservations and page permissions stay intact, while unused committed physical pages can be returned to the OS (`mmap(..., PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0)` on Darwin so pages immediately deduct from `phys_footprint` without requiring a paired `MADV_FREE_REUSE`, `madvise(..., MADV_DONTNEED)` on Linux, `VirtualAlloc(..., MEM_RESET, PAGE_READWRITE)` on Windows). Compacting `collectMajor` discards the vacated old semi-space and nursery tail above page 0; `collectMinor` discards nursery tail pages above 512 KiB only when at least 250 ms has elapsed since the previous minor GC (skipped during hot allocation loops and `gcStress`); `HeapCage.trimUnusedPages()` explicitly discards unused nursery tail, inactive old semi-space, and committed pages above `oldPtr`.
 
 ## Swift Rooting and Sync
 

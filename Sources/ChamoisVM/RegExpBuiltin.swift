@@ -372,12 +372,30 @@ extension JSVM {
     /// Avoids all Swift `String` allocations on cache hits for regex literals and `RegExp` instances.
     /// Pass `resolveNative: true` on match paths so the native C regex is compiled lazily on first match
     /// and cached directly in `oldGenRegExpCache`.
+    @inline(never)
+    private func allocRegExpCaches() -> UnsafeMutablePointer<ChRegExpFastEntry> {
+        let count = Int(CH_REGEXP_FAST_CACHE_SIZE)
+        if oldGenRegExpCache.count != count {
+            oldGenRegExpCache = ContiguousArray<OldGenRegExpCacheEntry>(repeating: OldGenRegExpCacheEntry(), count: count)
+        }
+        let buf = Self.allocZeroedCache(ChRegExpFastEntry.self, count: count)
+        regExpFastCacheBuf = buf
+        statePtr.pointee.regExpFastCache = buf
+        return buf
+    }
+
+    @inline(__always)
+    private func ensureRegExpCaches() -> UnsafeMutablePointer<ChRegExpFastEntry> {
+        regExpFastCacheBuf ?? allocRegExpCaches()
+    }
+
     @inline(__always)
     private func syncRegExpFastCacheEntry(idx: Int, majorEpoch: Int) {
+        let buf = ensureRegExpCaches()
         let e = oldGenRegExpCache[idx]
         if let nr = e.nativeRegex, !e.hasNamedGroups, e.patOff != 0 {
             let numRanges = UInt32(max(1, Int(ch_re_capture_count(nr))))
-            regExpFastCacheBuf[idx] = ChRegExpFastEntry(
+            buf[idx] = ChRegExpFastEntry(
                 patOff: e.patOff,
                 flgOff: e.flgOff,
                 flagsRaw: UInt32(e.flagsRaw),
@@ -386,25 +404,26 @@ extension JSVM {
             )
             statePtr.pointee.regExpCacheEpoch = UInt32(truncatingIfNeeded: majorEpoch)
         } else {
-            regExpFastCacheBuf[idx] = ChRegExpFastEntry()
+            buf[idx] = ChRegExpFastEntry()
         }
     }
 
     func compileRegExpFromValues(patternVal: JSValue, flagsVal: JSValue?, resolveNative: Bool = false) throws -> CompiledJSRegExp {
-        let majorEpoch = heap.majorGCs
-        if oldGenRegExpCacheEpoch != majorEpoch {
-            oldGenRegExpCacheEpoch = majorEpoch
-            for i in 0..<oldGenRegExpCache.count {
-                oldGenRegExpCache[i] = OldGenRegExpCacheEntry()
-            }
-            regExpFastCacheBuf.initialize(repeating: ChRegExpFastEntry(), count: Int(CH_REGEXP_FAST_CACHE_SIZE))
-            statePtr.pointee.regExpCacheEpoch = UInt32(truncatingIfNeeded: majorEpoch)
-        }
         let patOff = patternVal.asPtr?.raw ?? 0
         let flgOff = flagsVal?.asPtr?.raw ?? 0
         let canCache = patOff != 0 && !heap.isInNursery(patOff) && (flgOff == 0 || !heap.isInNursery(flgOff))
         if canCache {
-            let base = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 20) & 4094
+            let majorEpoch = heap.majorGCs
+            let fastBuf = ensureRegExpCaches()
+            if oldGenRegExpCacheEpoch != majorEpoch {
+                oldGenRegExpCacheEpoch = majorEpoch
+                for i in 0..<oldGenRegExpCache.count {
+                    oldGenRegExpCache[i] = OldGenRegExpCacheEntry()
+                }
+                memset(fastBuf, 0, Int(CH_REGEXP_FAST_CACHE_SIZE) * MemoryLayout<ChRegExpFastEntry>.stride)
+                statePtr.pointee.regExpCacheEpoch = UInt32(truncatingIfNeeded: majorEpoch)
+            }
+            let base = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 20) & Int(CH_REGEXP_FAST_CACHE_MASK & ~1)
             for way in 0..<2 {
                 let idx = base | way
                 let entry = oldGenRegExpCache[idx]
@@ -478,11 +497,11 @@ extension JSVM {
     /// Caller must finish using the returned `OpaquePointer` before any operation that could trigger major GC.
     @inline(__always)
     func lookupFastNativeRegExp(patternVal: JSValue, flagsVal: JSValue?) -> (nativeRegex: OpaquePointer, flags: JSRegExpFlags)? {
-        guard oldGenRegExpCacheEpoch == heap.majorGCs else { return nil }
+        guard !oldGenRegExpCache.isEmpty, oldGenRegExpCacheEpoch == heap.majorGCs else { return nil }
         let patOff = patternVal.asPtr?.raw ?? 0
         let flgOff = flagsVal?.asPtr?.raw ?? 0
         guard patOff != 0, !heap.isInNursery(patOff), (flgOff == 0 || !heap.isInNursery(flgOff)) else { return nil }
-        let base = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 20) & 4094
+        let base = Int(((patOff &* 2_654_435_761) ^ (flgOff &* 2_246_822_519)) >> 20) & Int(CH_REGEXP_FAST_CACHE_MASK & ~1)
         var lazyIdx = -1
         let fastHit: (nativeRegex: OpaquePointer, flags: JSRegExpFlags)? = oldGenRegExpCache.withUnsafeBufferPointer { buf in
             for way in 0..<2 {

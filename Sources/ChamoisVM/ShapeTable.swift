@@ -485,12 +485,12 @@ public final class ShapeTable {
         let hasLazyProps: Bool
     }
 
-    /// Fixed-slab chunked storage for trivial `Shape` values (2,048 shapes = 64 KB per slab),
+    /// Fixed-slab chunked storage for trivial `Shape` values (512 shapes = 16 KiB = 1 ARM64 VM page per slab),
     /// eliminating Swift `Array` capacity-doubling slack (~1.4 MB saved on large RN bundles)
     /// and avoiding ever copying existing shapes on growth.
     public struct ShapeList {
-        private static let slabShift = 11
-        private static let slabSize = 1 << slabShift // 2048 shapes = 64 KB
+        private static let slabShift = 9
+        private static let slabSize = 1 << slabShift // 512 shapes = 16 KiB
         private static let slabMask = slabSize - 1
         private var slabs: [UnsafeMutablePointer<Shape>] = []
         public private(set) var count: Int = 0
@@ -874,7 +874,7 @@ public final class ShapeTable {
             if nextDictId >= dictionaryIdLimit {
                 nextDictId = Self.dictionaryBase
                 dictionaryIdWraps += 1
-                slotKeys.initialize(repeating: .max, count: Self.cacheSize)
+                memset(slotKeys, 0, Self.cacheSize * MemoryLayout<UInt64>.stride)
                 onDictionaryIdWrap?()
             }
             let id = nextDictId
@@ -1234,8 +1234,8 @@ public final class ShapeTable {
     private static let batchCacheMask = batchCacheSize - 1
     private var batchCache: UnsafeMutablePointer<BatchCacheSlot>? = nil
 
-    /// `(shape << 32) | atom`; `UInt64.max` marks an empty entry.
-    private static let cacheBits: UInt64 = 13
+    /// `(shape << 32) | atom`; `0` marks an empty entry (atom 0 is reserved, so every real key is non-zero).
+    private static let cacheBits: UInt64 = 11
     private static let cacheSize = 1 << Int(cacheBits)
     /// `lookupSlot` results: the slot, or `UInt32.max` when the shape has no such property.
     private let slotKeys: UnsafeMutablePointer<UInt64>
@@ -1259,14 +1259,11 @@ public final class ShapeTable {
     public var lazyPropsAtom: UInt32 = UInt32.max
 
     public init() {
-        slotKeys = .allocate(capacity: Self.cacheSize)
-        slotKeys.initialize(repeating: .max, count: Self.cacheSize)
-        slotVals = .allocate(capacity: Self.cacheSize)
-        slotVals.initialize(repeating: 0, count: Self.cacheSize)
-        addKeys = .allocate(capacity: Self.cacheSize)
-        addKeys.initialize(repeating: .max, count: Self.cacheSize)
-        addVals = .allocate(capacity: Self.cacheSize)
-        addVals.initialize(repeating: 0, count: Self.cacheSize)
+        // Use calloc so zero-sentinel cache pages stay clean until actually written.
+        slotKeys = calloc(Self.cacheSize, MemoryLayout<UInt64>.stride)!.assumingMemoryBound(to: UInt64.self)
+        slotVals = calloc(Self.cacheSize, MemoryLayout<UInt32>.stride)!.assumingMemoryBound(to: UInt32.self)
+        addKeys = calloc(Self.cacheSize, MemoryLayout<UInt64>.stride)!.assumingMemoryBound(to: UInt64.self)
+        addVals = calloc(Self.cacheSize, MemoryLayout<UInt64>.stride)!.assumingMemoryBound(to: UInt64.self)
         shapes.append(Shape(
             parent: 0,
             atomId: 0,
@@ -1305,10 +1302,10 @@ public final class ShapeTable {
 
     deinit {
         extraEdges?.deallocate()
-        slotKeys.deallocate()
-        slotVals.deallocate()
-        addKeys.deallocate()
-        addVals.deallocate()
+        free(slotKeys)
+        free(slotVals)
+        free(addKeys)
+        free(addVals)
         batchCache?.deallocate()
         shapes.deallocateAll()
     }
@@ -1317,6 +1314,7 @@ public final class ShapeTable {
     /// dictionary shape has larger slots.
     @inline(__always)
     public func lookupSlot(shapeId: UInt32, atomId: UInt32) -> UInt32? {
+        if atomId == 0 { return nil }
         let key = (UInt64(shapeId) << 32) | UInt64(atomId)
         let h = Self.cacheIndex(key)
         if slotKeys[h] == key {
@@ -1562,7 +1560,7 @@ public final class ShapeTable {
         let newSlot = shapes[idx].propCount
         let overflow = newSlot >= inlineCap
         let tag = Self.packEdgeTag(kind: .add, attrs: attrs.rawValue, accessor: accessor, overflow: overflow)
-        let plain = tag == Self.plainAddTag && !unique
+        let plain = tag == Self.plainAddTag && !unique && atomId != 0
         let addKey = (UInt64(shapeId) << 32) | UInt64(atomId)
         let addIdx = Self.cacheIndex(addKey)
         if plain && addKeys[addIdx] == addKey {
@@ -2140,8 +2138,8 @@ public final class ShapeTable {
         watchedAtom = snapshot.watchedAtom
         symPrimAtom = snapshot.symPrimAtom
         // Invalidate direct-mapped lookup/add caches so no post-checkpoint shape edges leak across rollback.
-        slotKeys.initialize(repeating: .max, count: Self.cacheSize)
-        addKeys.initialize(repeating: .max, count: Self.cacheSize)
+        memset(slotKeys, 0, Self.cacheSize * MemoryLayout<UInt64>.stride)
+        memset(addKeys, 0, Self.cacheSize * MemoryLayout<UInt64>.stride)
         batchCache?.initialize(repeating: BatchCacheSlot(), count: Self.batchCacheSize)
     }
 

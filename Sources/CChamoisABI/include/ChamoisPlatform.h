@@ -24,6 +24,9 @@ void *ch_vm_alloc(size_t size);
  * readable and writable (zeroed on first use). Release the reservation with ch_vm_free. */
 void *ch_vm_reserve(size_t size);
 int ch_vm_commit(void *ptr, size_t size);
+/* Returns physical pages in the inward page-aligned sub-range of [ptr, ptr + size) to the OS
+ * while keeping the virtual address mapping committed and writable (zero-filled on next access). */
+void ch_vm_discard(void *ptr, size_t size);
 void ch_vm_free(void *ptr, size_t size);
 size_t ch_page_size(void);
 int ch_vm_remap_cow(void *dstAddr, const void *srcAddr, size_t size);
