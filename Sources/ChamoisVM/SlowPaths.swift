@@ -620,22 +620,8 @@ extension JSVM {
                 vm.syncToC()
                 outRet!.pointee = ret.raw
                 return CH_DISPATCH_OK
-            } catch VMError.jsException(let msg) {
-                if vm.hasPendingJSException {
-                    vm.hasPendingJSException = false
-                } else if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
-                    state!.pointee.exception = errVal.raw
-                }
-                vm.syncToC()
-                return CH_DISPATCH_THROW
-            } catch VMError.outOfMemory, HeapError.outOfMemory {
-                return CH_DISPATCH_OOM
             } catch {
-                if let s = try? vm.allocString(String(describing: error)) {
-                    state!.pointee.exception = s.raw
-                }
-                vm.syncToC()
-                return CH_DISPATCH_THROW
+                return handleSlowError(error, vm: vm, state: state)
             }
         }
 
@@ -662,22 +648,8 @@ extension JSVM {
                 vm.syncToC()
                 outRet!.pointee = ret.raw
                 return CH_DISPATCH_OK
-            } catch VMError.jsException(let msg) {
-                if vm.hasPendingJSException {
-                    vm.hasPendingJSException = false
-                } else if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
-                    state!.pointee.exception = errVal.raw
-                }
-                vm.syncToC()
-                return CH_DISPATCH_THROW
-            } catch VMError.outOfMemory, HeapError.outOfMemory {
-                return CH_DISPATCH_OOM
             } catch {
-                if let s = try? vm.allocString(String(describing: error)) {
-                    state!.pointee.exception = s.raw
-                }
-                vm.syncToC()
-                return CH_DISPATCH_THROW
+                return handleSlowError(error, vm: vm, state: state)
             }
         }
 
@@ -711,20 +683,8 @@ extension JSVM {
                 vm.syncToC()
                 outRet!.pointee = ret.raw
                 return CH_DISPATCH_OK
-            } catch VMError.jsException(let msg) {
-                if vm.hasPendingJSException {
-                    vm.hasPendingJSException = false
-                } else if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
-                    state!.pointee.exception = errVal.raw
-                }
-                vm.syncToC()
-                return CH_DISPATCH_THROW
-            } catch VMError.outOfMemory, HeapError.outOfMemory {
-                return CH_DISPATCH_OOM
             } catch {
-                if let s = try? vm.allocString(String(describing: error)) { state!.pointee.exception = s.raw }
-                vm.syncToC()
-                return CH_DISPATCH_THROW
+                return handleSlowError(error, vm: vm, state: state)
             }
         }
 

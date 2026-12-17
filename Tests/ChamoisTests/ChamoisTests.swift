@@ -17669,16 +17669,19 @@ struct ChamoisTests {
         let refAfterMinor = try interpVm.evaluate("buildAll(4) + callGlob(6) + sumVirtArgs(1, 2, 3);").asNumber
         #expect(afterMinor == refAfterMinor)
 
-        // 5. Fuel limit inside inlined leaf/constructor calls
-        jitVm.setFuelBudget(50)
-        var fuelThrown = false
-        do {
-            _ = try jitVm.evaluate("for (let i = 0; i < 1000; i++) buildAll(i);")
-        } catch VMError.outOfFuel {
-            fuelThrown = true
+        // 5. Fuel limit inside inlined leaf/constructor calls (both JIT and pure interpreter paths,
+        // verifying OutOfFuel propagates as VMError.outOfFuel and cannot be caught by JS try/catch).
+        for fuelVm in [jitVm, interpVm] {
+            fuelVm.setFuelBudget(50)
+            var fuelThrown = false
+            do {
+                _ = try fuelVm.evaluate("try { for (let i = 0; i < 1000; i++) buildAll(i); } catch (e) {}")
+            } catch VMError.outOfFuel {
+                fuelThrown = true
+            }
+            #expect(fuelThrown)
+            fuelVm.setFuelBudget(nil)
         }
-        #expect(fuelThrown)
-        jitVm.setFuelBudget(nil)
         #expect(try jitVm.evaluate("buildAll(1);").asNumber == (try interpVm.evaluate("buildAll(1);").asNumber))
     }
 

@@ -24,13 +24,13 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `Sync.c` + `AotHelpers.c`: Allocation-free re-entrant locks (`os_unfair_lock` / `pthread_mutex_t` / `SRWLOCK`), shared AOT helpers, and process-wide static AOT registry.
   - `Dispatch.c` + `DispatchTail.h`: 32-byte-aligned `preserve_none` + `musttail` tail-call bytecode interpreter on Apple/Linux arm64/x86_64 with computed-goto fallback (`-DCH_HAVE_TAIL_DISPATCH=0`, default on Windows) and superinstruction fusion (`chamois_dispatch_run`, `chamois_interp_fuse`).
   - `JIT.c`: Opt-in ARM64 runtime JIT compiler (macOS/Linux ARM64 under `CH_ENABLE_JIT=1`, off unless `--jit` / `JSVM.jitEnabled = true`, compiled to zero-byte stubs on iOS and Windows).
-  - `GC.c`: Native C11 generational copying GC (`ch_gc_scavenge_minor`, `ch_gc_scavenge_major`, root scanning, Cheney loop, weak-set/expando updates).
+  - `GC.c`: Native C11 generational GC with nursery Cheney scavenging and incremental tri-color mark-sweep old generation (`ch_gc_scavenge_minor`, `ch_gc_mark_step`, `ch_gc_sweep_step`, `ch_gc_scavenge_major` compaction, segregated free lists, multi-LAB promotion, weak-set/expando updates).
   - `JSON.c`: Native C11 `JSON.parse` and `JSON.stringify` (ARM64 NEON string scanning/escaping, depth-separated next-key predictor, shape transition cache, pre-quoted key cache, 2-digit integer formatter).
   - `RegExp.c`: Native C backtracking/DFA RegExp engine (DFA leftmost-start accelerator, ARM64 NEON 2-byte literal search and `vqtbl1q_u8` 128-bit ASCII char-class scanning).
 - `Sources/ChamoisCore/`:
   - `JSValue.swift`: 64-bit NaN-boxed `JSValue`, 32-bit `SmallValue`, `HeapPtr32`, `fnv1a32`.
-  - `HeapCage.swift`: Contiguous 32-bit offset heap cage with stop-the-world generational copying GC (bump-allocated nursery, semi-space old gen, write barriers, `HostStringArena` copy-on-promotion and string append buffers, deterministic finalization for `HostObject` and `ArrayBuffer`).
-  - `Bytecode.swift` + `BytecodeFile.swift`: Register bytecode module representation (`.chbc` v2), verifier, and zero-copy file-mapped loader.
+  - `HeapCage.swift`: Contiguous 32-bit offset heap cage with generational nursery copying and incremental tri-color mark-sweep old generation (bump-allocated nursery, free-list + incremental mark-sweep old gen with optional major compaction, unified `barrierLimit` write barrier, `HostStringArena` copy-on-promotion and string append buffers, deterministic finalization for `HostObject` and `ArrayBuffer`).
+  - `Bytecode.swift` + `BytecodeFile.swift`: Register bytecode module representation (`.chbc` v3 with compact `SmallFuncDesc` and `CHBCLIT` constant literal buffers; v2/v1 backwards compatible), verifier, and zero-copy file-mapped loader.
   - `PlatformLock.swift`: `ChamoisLock` and `ChamoisPlatform` Swift wrappers over `CChamoisABI`.
   - `SourcePositions.swift`: `SourcePosition`, the per-function `SourcePositionTable` (pc -> line and column), code addresses, and Source Map output (`sourceMapJSON`).
   - `DynamicCode.swift`: `DynamicCodeCompiler`, the interface through which a host gives the VM a compiler for `eval` and `Function`.
@@ -38,6 +38,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `JSVM.swift`: VM lifecycle, `syncFromC()` / `syncToC()`, GC root visitor (`visitRoots`), atom table, allocation helpers, AOT module registration.
   - `ShapeTable.swift`: Hidden-class shape tree and slot maps (shared shapes), and dictionary shapes (the private property table of one object).
   - `DictionaryShapes.swift`: VM side of dictionary shapes: the delete rule, the GC sweep hooks, and the cache reset before a dictionary shape id is used again.
+  - `LazyProperties.swift`, `NativeClass.swift`, `BatchProperties.swift`: Native lazy properties on plain objects (`defineLazyProperties`, deferred built-in groups), native JS class constructors (`createClass`), and batched property/method installation (`createObjectWithProperties`, `defineProperties` with batch shape transitions).
   - `ArrayDenseStorage.swift`: The rules for array elements: dense storage or the expando object (`arrayStoresDensely`), and sparse or index iteration in builtins (`iteratesSparsely`).
   - `VMSafety.swift`, `SnapshotState.swift`, `EventLoop.swift`, `Timers.swift`, `WebGlobals.swift`: Opt-in thread safety (`LockedJSVM`), cross-VM value isolation, microsecond `VMCheckpoint` / `rollback` / `fork`, Swift `async`/`await` <-> JS `Promise` event loop, timers, and opt-in Web/WinterCG globals.
   - `SlowPaths.swift`: C-to-Swift slow-path callbacks (`ChSlowOps`).
@@ -59,7 +60,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `JSClass.swift`: Unified Swift class -> JS prototype chain, `instanceof`, JS `extends`, KeyPath and direct `@convention(c)` fast C-ABI properties (`CH_PIC_FAST_ACCESSOR`), weak identity map, lazy expandos.
   - `JSModule.swift`: Typed `JSModuleBuilder` for Expo-style native modules.
 - `Sources/ChamoisCompile/`:
-  - `Lexer.swift`, `Parser.swift`, `TypeScriptParser.swift`, `JSXParser.swift`, `AST.swift`, `Compiler.swift`, `ESModuleCompiler.swift`: Pure-Swift JS/TS/JSX/TSX frontend and bytecode emitter (read-only upvalues are unboxed; mutated upvalues use `ChUpvalCell`).
+  - `Lexer.swift`, `Parser.swift`, `TypeScriptParser.swift`, `JSXParser.swift`, `AST.swift`, `Compiler.swift`, `ESModuleCompiler.swift`, `CompileStack.swift`: Pure-Swift JS/TS/JSX/TSX frontend, stack-guarded compilation (`CompileStack` / `StackGuard`), lazy dev function compilation (`lazy: true`), constant literal buffers (`CHBCLIT`), and bytecode emitter (read-only upvalues are unboxed; mutated upvalues use `ChUpvalCell`).
   - `ModuleResolver.swift`: Cross-platform Node.js `node_modules` and `package.json` `exports`/`imports` resolver with order-preserving JSON parsing and lexical ESM detection.
 - `Sources/ChamoisAOT/`:
   - `AOTEmitter.swift`: Bytecode -> GNU C11 code generator (includes `DispatchABI.h` directly).
@@ -86,6 +87,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
 - `Tests/ChamoisTests/StringAppendBufferTests.swift`: Strings built with `s += x` in append buffers (`LLP 0002#string-append-buffers`): chains, older views, two chains, surrogate pairs, numbers, `concat`, many live views, and the growth of the old generation during a GC. The runs use nurseries of many sizes, `gcStress`, the JIT, and AOT code. The expected strings come from Node.js.
 - `Tests/ChamoisTests/JITHelperRootingTests.swift`: JIT helpers that use a heap argument after a call that can run a GC (writes to captured variables, closures that capture doubles, methods from getters), builtins that kept a value across an allocation (typed arrays from an iterable, the property names of a function), the template object cache after a GC, and the result array of `map` when a store runs a GC. The JIT runs use small nurseries. The expected strings come from Node.js.
 - `Tests/ChamoisTests/InspectorTests.swift`: `CDPSession` and `CDPInspectorServer` tests (breakpoints, steps, pause from a second thread, console, state export).
+- `Tests/ChamoisTests/IncrementalGCTests.swift`, `ColdLaunchTests.swift`, `LazyPropertiesTests.swift`, `NativeClassTests.swift`, `BatchPropertiesTests.swift`, `SnapshotTests.swift`, `ChamoisNodeTests.swift`: Focused suites for incremental mark-sweep GC, `.chbc` v3 / `CHBCLIT` / lazy dev compilation, native lazy properties, `createClass`, batched properties, `.chsnap` / `VMCheckpoint`, and `ChamoisNode`.
 
 ## Build, Test, and Benchmark Commands
 
@@ -140,8 +142,8 @@ Detailed contracts live in `llp/foundation/` (`LLP 0001` through `LLP 0005`).
 - Every struct layout, tag constant, cell kind, flag bit, and `ChVmState` field is defined once in `Sources/CChamoisABI/include/DispatchABI.h`.
 - `ChamoisAOT` emits `#include "DispatchABI.h"` directly from `Sources/CChamoisABI/include`. After editing `ChVmState` or any cell struct, always rebuild both `CChamoisABI` and `ChamoisTests` so Swift, `Dispatch.c`, `JSON.c`, and AOT modules stay layout-identical.
 
-### 2. Moving Copying GC & Rooting Discipline (`LLP 0002`)
-- Chamois uses a stop-the-world generational copying GC (`GC.c` + `HeapCage.swift`). Any allocation (`heap.alloc`, `allocString`, `allocObjectCell`, `packSmallValue`, C slow-path callbacks) can trigger minor or major GC and **relocate every cell in the nursery or old from-space**.
+### 2. Generational GC & Rooting Discipline (`LLP 0002`)
+- Chamois uses a generational GC (`GC.c` + `HeapCage.swift`): nursery allocations copy into the old generation on minor GC, and the old generation is collected by an incremental tri-color mark-sweep collector (with stop-the-world compaction only for snapshots or fallback). Any allocation (`heap.alloc`, `allocString`, `allocObjectCell`, `packSmallValue`, C slow-path callbacks) can trigger minor GC, an incremental mark/sweep slice, or major compaction and **relocate nursery cells (or old cells on compaction)**.
 - `CH_CELL_ARRAY` cells (`ChSmallValueArrayCell` / `ChDoubleArrayCell`) store an optional inline expando `ChObjectCell` offset in their `pad` field (offset 12), which is traced directly by `GC.c`; always initialize `pad = 0` on fresh array cells and call `ch_check_write_barrier` when attaching a nursery expando to an old-gen array.
 - **In Swift (`JSVM`, `Builtins`, `JSSeam`, `JSONBuiltin`):**
   - Pin any live `JSValue` across an allocating call using `pushTempRoot` / `tempRoot(at:)` / `popTempRoots(to:)` (or `RootScope` / `pinRoot`). Never hold a raw `HeapPtr32` or `UnsafeMutableRawPointer` into the cage across an allocation.
@@ -163,7 +165,7 @@ Detailed contracts live in `llp/foundation/` (`LLP 0001` through `LLP 0005`).
 ### Source Positions, Debugger Markers, and Call Depth (`LLP 0001`)
 - `Error.stack`, the profiler, and the debugger find the line of a frame from `ip - 1`. This is correct only while the interpreter calls `ch_sync_before_slow` before each call that can leave the interpreter. Compiler passes that move instructions must keep the `pc` values of the position table correct.
 - `CH_OP_NOP` with operand A != 0 is a debugger marker (`CH_NOP_STATEMENT`, `CH_NOP_DEBUGGER_STMT`). Do not let fusion or another pass rewrite or remove these instructions in code that was compiled with `debugStatements: true`.
-- A call that is too deep throws a catchable `RangeError` in the interpreter, AOT code, and JIT code. Test all three when you change frame or register stack code.
+- A call that is too deep throws a catchable `RangeError` in the interpreter, AOT code, and JIT code. Test all three when you change frame or register stack code. On secondary threads with small stacks (such as 512 KiB macOS GCD / Swift Testing worker threads), `CompileStack` routes debug compilation to a large-stack worker and `JSVM.callLocked` / `ArraySort` check `nativeStackIsLow()` so deep recursion throws `RangeError` instead of hitting the stack guard page (`SIGBUS`).
 - The old generation grows inside reserved address space (`LLP 0002#old-generation-growth`). Cells never move to a new cage, and C code reads only `vm->oldPtr` / `vm->oldEnd`.
 
 ### 3. Strict-Aliasing & Floating-Point Determinism in C11 (`LLP 0001`, `LLP 0004`)
