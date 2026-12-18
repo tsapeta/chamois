@@ -2374,7 +2374,11 @@ public final class HeapCage {
         let warmBytes = 512 * 1024
         guard nurseryCapacityBytes > warmBytes else { return }
         let now = ch_monotonic_ns()
-        let quiet = lastMinorGcNs == 0 || (now &- lastMinorGcNs) >= 250_000_000
+        if lastMinorGcNs == 0 {
+            lastMinorGcNs = now
+            return
+        }
+        let quiet = (now &- lastMinorGcNs) >= 250_000_000
         lastMinorGcNs = now
         guard quiet else { return }
         let keepEnd = min(spaceAStart, UInt32(pageAlign(Int(nurseryStart) + warmBytes)))
