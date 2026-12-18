@@ -289,11 +289,13 @@ struct ChamoisNodeTests {
         import { StringDecoder } from "node:string_decoder";
         import qs from "node:querystring";
         import mod from "node:module";
+        import zlib from "node:zlib";
 
         assert.strictEqual(path.posix.join("a", "b"), "a/b");
         const dec = new StringDecoder("utf8");
         const s = dec.write(Buffer.from("hi")) + dec.end();
         const parsed = qs.parse("k=v&k=2");
+        const zOut = zlib.gunzipSync(zlib.gzipSync(s)).toString("utf8");
         const req = mod.createRequire("/virtual/entry.mjs");
         const reqPath = req("node:path");
         let fsReqBlocked = false;
@@ -301,9 +303,10 @@ struct ChamoisNodeTests {
 
         export const summary = [
             path.posix.join("a", "b"),
-            createHash("sha1").update(s).digest("hex"),
+            createHash("sha1").update(zOut).digest("hex"),
             parsed.k.join(","),
             String(mod.isBuiltin("assert")),
+            String(mod.isBuiltin("zlib")),
             String(mod.isBuiltin("fs")),
             String(mod.isBuiltin("child_process")),
             String(reqPath === path),
@@ -311,7 +314,7 @@ struct ChamoisNodeTests {
         ].join(":");
         """
         let res = try evalModuleSummary(source: pureSrc, options: .sandboxed)
-        #expect(res == "a/b:c22b5f9178342609428d6f51b2c5af4c0bde6a42:v,2:true:false:false:true:true")
+        #expect(res == "a/b:c22b5f9178342609428d6f51b2c5af4c0bde6a42:v,2:true:true:false:false:true:true")
 
         // Attempting to import node:fs, node:child_process, or node:os in sandboxed mode must throw
         for blocked in ["node:fs", "node:child_process", "node:os", "node:process"] {
@@ -654,6 +657,144 @@ struct ChamoisNodeTests {
         #expect(vm.readString(evRes) == "before:0,exit:5")
     }
 
+    @Test("node:zlib gzip/deflate/raw/unzip/crc32/brotli + Node.js reference vectors (normal + gcStress)")
+    func testNodeZlib() throws {
+        #if canImport(Compression)
+        let testBrotli = "true"
+        #else
+        let testBrotli = "false"
+        #endif
+
+        let src = """
+        import zlib, {
+            gzipSync, gunzipSync, deflateSync, inflateSync,
+            deflateRawSync, inflateRawSync, unzipSync,
+            brotliCompressSync, brotliDecompressSync,
+            gzip, gunzip, deflate, inflate, crc32, constants
+        } from "node:zlib";
+        import { promisify } from "node:util";
+
+        const refPayload = "Chamois zlib interop test! ".repeat(20) + "😀€";
+        const nodeGzipHex = "1f8b080000000000001373ce48cccdcf2c56a8cac94c52c8cc2b492dca2f5028492d2e5154701e951ad9521fe6cf6878d4b4060066ce87ac23020000";
+        const nodeDeflateHex = "789c73ce48cccdcf2c56a8cac94c52c8cc2b492dca2f5028492d2e5154701e951ad9521fe6cf6878d4b40600c8f0c984";
+        const nodeRawHex = "73ce48cccdcf2c56a8cac94c52c8cc2b492dca2f5028492d2e5154701e951ad9521fe6cf6878d4b40600";
+        const nodeBrotliHex = "1b2202f89d0976ac2f40e70f2d8700c553f093b530e1759bd73bef5341705019b9ab9285c350617695efe6e02f067894af2f942383d306";
+
+        // 1. Decode real Node.js reference streams
+        const decGzip = gunzipSync(Buffer.from(nodeGzipHex, "hex")).toString("utf8") === refPayload;
+        const decDeflate = inflateSync(Buffer.from(nodeDeflateHex, "hex")).toString("utf8") === refPayload;
+        const decRaw = inflateRawSync(Buffer.from(nodeRawHex, "hex")).toString("utf8") === refPayload;
+        const decUnzipBoth = unzipSync(Buffer.from(nodeGzipHex, "hex")).toString("utf8") === refPayload
+            && unzipSync(Buffer.from(nodeDeflateHex, "hex")).toString("utf8") === refPayload;
+
+        // 2. Round-trip across levels 0, 1, 6, 9 + empty + RLE + incompressible + skewed Huffman (>15 bits) + multi-block
+        const levels = [0, 1, 6, 9];
+        let rtOk = true;
+        const prngBuf = Buffer.alloc(4096);
+        let seed = 0x12345678;
+        for (let i = 0; i < prngBuf.length; i++) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            prngBuf[i] = (seed >>> 24) & 0xFF;
+        }
+        // Fibonacci-skewed byte frequencies (forces Huffman tree depth > 15 -> exercises Kraft length-limiting)
+        const fibChunks = [];
+        let fa = 1, fb = 1;
+        for (let sym = 0; sym < 24; sym++) {
+            const count = Math.min(fa, 6000);
+            fibChunks.push(Buffer.alloc(count, sym));
+            const next = fa + fb; fa = fb; fb = next;
+        }
+        const fibBuf = Buffer.concat(fibChunks);
+        const multiBlock = Buffer.from(("{" + "\\"k\\":123,\\"v\\":\\"chamois-zlib-block\\"}\\n").repeat(3000), "utf8");
+
+        const inputs = [
+            Buffer.alloc(0),
+            Buffer.from("x"),
+            Buffer.from("A".repeat(8192)),
+            Buffer.from(refPayload, "utf8"),
+            prngBuf,
+            fibBuf,
+            multiBlock,
+        ];
+        for (const inp of inputs) {
+            for (const level of levels) {
+                const gz = gzipSync(inp, { level });
+                if (!gunzipSync(gz).equals(inp)) rtOk = false;
+                if (!unzipSync(gz).equals(inp)) rtOk = false;
+                const df = deflateSync(inp, { level });
+                if (!inflateSync(df).equals(inp)) rtOk = false;
+                if (!unzipSync(df).equals(inp)) rtOk = false;
+                const rw = deflateRawSync(inp, { level });
+                if (!inflateRawSync(rw).equals(inp)) rtOk = false;
+            }
+        }
+        const actuallyCompressed = gzipSync(multiBlock).length < multiBlock.length / 10;
+
+        // 3. Concatenated multi-member gzip
+        const multiGz = Buffer.concat([gzipSync("part-one|"), gzipSync("part-two")]);
+        const multiGzOut = gunzipSync(multiGz).toString("utf8");
+
+        // 4. CRC-32 (Node.js reference values)
+        const crcOk = crc32("hello") === 907060870
+            && crc32(" world", crc32("hello")) === 222957957
+            && crc32(Buffer.from("hello world")) === 222957957;
+
+        // 5. Options (info, maxOutputLength, invalid level) and error codes (Z_DATA_ERROR)
+        const infoRes = gzipSync("hello", { info: true });
+        const infoOk = Buffer.isBuffer(infoRes.buffer) && gunzipSync(infoRes.buffer).toString() === "hello" && typeof infoRes.engine === "object";
+        let limitCode = "";
+        try { gunzipSync(gzipSync("A".repeat(1000)), { maxOutputLength: 100 }); } catch (e) { limitCode = e.code; }
+        let badDataCode = "";
+        try { gunzipSync(Buffer.from([0x1f, 0x8b, 0x08, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])); } catch (e) { badDataCode = e.code; }
+        let badLvlCode = "";
+        try { gzipSync("hi", { level: 42 }); } catch (e) { badLvlCode = e.code; }
+
+        // 6. Async callback & util.promisify
+        const promGz = await promisify(gzip)("async-zlib-ok");
+        const promGunz = (await promisify(gunzip)(promGz)).toString("utf8");
+        const cbDef = await new Promise((resolve, reject) => {
+            deflate("cb-ok", (err, buf) => {
+                if (err) return reject(err);
+                inflate(buf, (err2, out) => err2 ? reject(err2) : resolve(out.toString("utf8")));
+            });
+        });
+
+        // 7. Brotli (on Apple platforms) + constants check
+        let brotliOk = true;
+        if (\(testBrotli)) {
+            const decNodeBr = brotliDecompressSync(Buffer.from(nodeBrotliHex, "hex")).toString("utf8") === refPayload;
+            const brRt = brotliDecompressSync(brotliCompressSync(refPayload)).toString("utf8") === refPayload;
+            const brEmpty = brotliDecompressSync(brotliCompressSync("")).length === 0;
+            const brAsync = (await promisify(zlib.brotliDecompress)(await promisify(zlib.brotliCompress)("br-async"))).toString("utf8") === "br-async";
+            let brLimit = "";
+            try { brotliDecompressSync(brotliCompressSync("B".repeat(1000)), { maxOutputLength: 50 }); } catch (e) { brLimit = e.code; }
+            brotliOk = decNodeBr && brRt && brEmpty && brAsync && brLimit === "ERR_BUFFER_TOO_LARGE";
+        }
+        const constOk = constants.Z_BEST_COMPRESSION === 9 && zlib.Z_NO_COMPRESSION === 0 && constants.BROTLI_MAX_QUALITY === 11;
+
+        export const summary = [
+            "ref:" + decGzip + ":" + decDeflate + ":" + decRaw + ":" + decUnzipBoth,
+            "rt:" + rtOk + ":" + actuallyCompressed + ":" + multiGzOut,
+            "crc:" + crcOk,
+            "opts:" + infoOk + ":" + limitCode + ":" + badDataCode + ":" + badLvlCode,
+            "async:" + promGunz + ":" + cbDef,
+            "br:" + brotliOk + ":" + constOk,
+        ].join("|");
+        """
+
+        let expected = [
+            "ref:true:true:true:true",
+            "rt:true:true:part-one|part-two",
+            "crc:true",
+            "opts:true:ERR_BUFFER_TOO_LARGE:Z_DATA_ERROR:ERR_OUT_OF_RANGE",
+            "async:async-zlib-ok:cb-ok",
+            "br:true:true",
+        ].joined(separator: "|")
+
+        #expect(try evalModuleSummary(source: src, gcStress: false) == expected)
+        #expect(try evalModuleSummary(source: src, gcStress: true) == expected)
+    }
+
     @Test("ChamoisNode AOT UBSan parity and .chsnap snapshot save/restore round-trip")
     func testNodeAOTUBSanAndSnapshotRoundTrip() throws {
         // 1. AOT UBSan with global Buffer & process
@@ -687,6 +828,7 @@ struct ChamoisNodeTests {
         import { StringDecoder } from "node:string_decoder";
         import { parseArgs, stripVTControlCharacters, styleText } from "node:util";
         import { createRequire, isBuiltin } from "node:module";
+        import zlib from "node:zlib";
 
         const ee = new EventEmitter();
         let count = 0;
@@ -697,14 +839,16 @@ struct ChamoisNodeTests {
         globalThis.afterRestore = function(input) {
             ee.emit("bump", 3);
             assert.strictEqual(isBuiltin("node:assert"), true);
+            assert.strictEqual(isBuiltin("node:zlib"), true);
             const h = createHash("sha256").update(Buffer.from(input, "utf8")).digest("hex").slice(0, 8);
             const dec = new StringDecoder("utf8");
             const s = dec.write(Buffer.from(input)) + dec.end();
             const q = qs.parse("k=" + s).k;
             const pa = parseArgs({ args: ["--tag", q], options: { tag: { type: "string" } } });
             const clean = stripVTControlCharacters(styleText("red", pa.values.tag, { validateStream: false }));
+            const zRt = zlib.gunzipSync(zlib.gzipSync(clean)).toString("utf8");
             const p = req("node:path");
-            return p.posix.join("/snap", clean) + ":" + h + ":" + count + ":" + process.env.SNAP + ":" + (process.memoryUsage().heapTotal > 0);
+            return p.posix.join("/snap", zRt) + ":" + h + ":" + count + ":" + process.env.SNAP + ":" + (process.memoryUsage().heapTotal > 0);
         };
         """, virtualPath: "/snap/entry.mjs", loader: loader1)
         loader1.clearCache(on: vm1)

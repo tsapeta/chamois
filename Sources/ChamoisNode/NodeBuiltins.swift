@@ -51,7 +51,7 @@ public struct NodeBuiltinsOptions: Sendable {
 
     /// Sandboxed preset: pure in-memory modules (`node:assert`, `node:assert/strict`, `node:path`,
     /// `node:buffer`, `node:url`, `node:events`, `node:util`, `node:crypto`, `node:module`,
-    /// `node:string_decoder`, `node:querystring`) with no host filesystem (`node:fs`),
+    /// `node:string_decoder`, `node:querystring`, `node:zlib`) with no host filesystem (`node:fs`),
     /// no `node:child_process`, no `node:os`, and no host `process.env`.
     public static let sandboxed = NodeBuiltinsOptions(
         enableFS: false,
@@ -90,6 +90,7 @@ public enum NodeBuiltins {
         "node:string_decoder",
         "node:url",
         "node:util",
+        "node:zlib",
     ]
 
     /// Maps a `node:*` or bare built-in specifier to its canonical `"node:*"` name, or `nil` if unknown.
@@ -193,6 +194,9 @@ public enum NodeBuiltins {
         loader.registerBuiltinModule(canonicalName: "node:util", aliases: aliases("util")) { vm in
             try NodeUtil.buildModule(on: vm)
         }
+        loader.registerBuiltinModule(canonicalName: "node:zlib", aliases: aliases("zlib")) { vm in
+            try NodeZlib.buildModule(on: vm)
+        }
         if options.enableOS {
             loader.registerBuiltinModule(canonicalName: "node:os", aliases: aliases("os")) { vm in
                 try NodeOS.buildModule(on: vm)
@@ -226,6 +230,7 @@ public enum NodeBuiltins {
         NodeModule.registerSnapshotFunctions(into: &map)
         NodeURL.registerSnapshotFunctions(into: &map)
         NodeUtil.registerSnapshotFunctions(into: &map)
+        NodeZlib.registerSnapshotFunctions(into: &map)
         NodeOS.registerSnapshotFunctions(into: &map)
         NodeProcess.registerSnapshotFunctions(into: &map, allowProcessExit: allowProcessExit)
         return map

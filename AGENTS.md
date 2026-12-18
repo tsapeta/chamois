@@ -71,7 +71,7 @@ Chamois tracks enduring design invariants and architectural decisions in numbere
   - `UnboxedNum.swift` / `TypedArrayLoopOpt.swift`: TypeScript Level 2 unboxed `: number` multi-function helpers and SIMD-friendly `TypedArray` compute loops.
   - `ClangAOTDriver.swift`: Invokes Clang to compile emitted C11 to `.dylib`/`.so`/`.dll` or static `.o`/`.a` archives and loads `ChAotModule` (supports `ubsan: true` in tests).
 - `Sources/Chamois/Chamois.swift`: Umbrella re-export module (`JSModuleLoader`, `evaluateModule`).
-- `Sources/ChamoisNode/`: Opt-in Node.js built-in library (`node:assert`, `node:assert/strict`, `node:path`, `node:buffer` + global `Buffer`, `node:child_process`, `node:fs`, `node:fs/promises`, `node:crypto`, `node:events`, `node:module`, `node:querystring`, `node:string_decoder`, `node:url`, `node:util`, `node:os`, `node:process` + global `process`), kept out of `ChamoisRuntime`.
+- `Sources/ChamoisNode/`: Opt-in Node.js built-in library (`node:assert`, `node:assert/strict`, `node:path`, `node:buffer` + global `Buffer`, `node:child_process`, `node:fs`, `node:fs/promises`, `node:crypto`, `node:events`, `node:module`, `node:querystring`, `node:string_decoder`, `node:url`, `node:util`, `node:zlib`, `node:os`, `node:process` + global `process`), kept out of `ChamoisRuntime`.
 - `Sources/ChamoisBench/`:
   - `main.swift`: Core kernel and Swift seam microbenchmarks (`--ibex3`, `--app-seam`, `--json`).
   - `Ibex3Suite.swift`: Exact `expo/ibex3` benchmark workloads (`--ibex3 --median`, optional `--filter <id>` and `--profile`).

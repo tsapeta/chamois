@@ -139,4 +139,6 @@ void ch_sock_shutdown_close(int64_t fd);
 }
 #endif
 
+#include "ChamoisZlib.h"
+
 #endif /* CHAMOIS_PLATFORM_H */

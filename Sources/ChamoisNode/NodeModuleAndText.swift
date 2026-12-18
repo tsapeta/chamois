@@ -67,6 +67,7 @@ enum NodeModule {
             "string_decoder",
             "url",
             "util",
+            "zlib",
         ]
         if options.enableChildProcess { names.append("child_process") }
         if options.enableFS {
