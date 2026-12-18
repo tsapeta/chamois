@@ -557,7 +557,8 @@ void ch_sleep_us(uint32_t microseconds) {
 int ch_random_bytes(void *buf, size_t len) {
     if (len == 0) return 1;
     if (!buf) return 0;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__ANDROID__)
+    /* Android: bionic declares getrandom only from API 28; arc4random_buf is in all API levels. */
     arc4random_buf(buf, len);
     return 1;
 #elif defined(_WIN32)

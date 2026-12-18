@@ -424,6 +424,8 @@ enum NodeOS {
     static var nodePlatform: String {
         #if os(macOS) || os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
         return "darwin"
+        #elseif os(Android)
+        return "android"
         #elseif os(Linux)
         return "linux"
         #elseif os(Windows)
@@ -506,7 +508,7 @@ enum NodeOS {
     private nonisolated(unsafe) static let osTypeFn: NativeFunction = { vm, _, _ in
         #if os(macOS) || os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
         return try vm.allocString("Darwin")
-        #elseif os(Linux)
+        #elseif os(Linux) || os(Android)
         return try vm.allocString("Linux")
         #elseif os(Windows)
         return try vm.allocString("Windows_NT")

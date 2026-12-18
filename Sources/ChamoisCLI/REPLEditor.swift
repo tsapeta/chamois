@@ -5,6 +5,8 @@ import Darwin
 import Glibc
 #elseif canImport(Musl)
 import Musl
+#elseif canImport(Android)
+import Android
 #endif
 
 enum REPLReadResult {
@@ -1383,7 +1385,8 @@ final class REPLEditor {
     }
 
     func terminalSize() -> (cols: Int, rows: Int) {
-        #if os(Windows)
+        // Android: Swift cannot call bionic's `ioctl`, because it is a variadic function.
+        #if os(Windows) || os(Android)
         return (80, 24)
         #else
         var ws = winsize()

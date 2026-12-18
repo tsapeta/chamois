@@ -50,7 +50,7 @@ var targets: [Target] = [
         publicHeadersPath: "include",
         cSettings: cAbiSettings,
         linkerSettings: [
-            .linkedLibrary("m", .when(platforms: [.linux])),
+            .linkedLibrary("m", .when(platforms: [.linux, .android])),
             .linkedLibrary("ws2_32", .when(platforms: [.windows])),
             .linkedLibrary("bcrypt", .when(platforms: [.windows])),
         ]
