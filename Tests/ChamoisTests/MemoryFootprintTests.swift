@@ -16,7 +16,7 @@ private final class DiscardSafeCounter: JSSharedObject {
 
 @Suite("Initial Memory Footprint, OS Page Discard, and Lazy Caches")
 struct MemoryFootprintTests {
-    @Test("Cold JSVM keeps all 11 C caches and regex/collection side tables unallocated until first use, then handles every fast path across rollback, fork, JIT, and gcStress")
+    @Test("Cold JSVM keeps all 12 C caches and regex/collection side tables unallocated until first use, then handles every fast path across rollback, fork, JIT, and gcStress")
     func testLazyVMCachesAndZeroSentinels() throws {
         let vm = JSVM()
         let st = vm.statePtr.pointee
@@ -29,6 +29,7 @@ struct MemoryFootprintTests {
         #expect(st.byValSet == nil)
         #expect(st.byValDefine == nil)
         #expect(st.objRestCache == nil)
+        #expect(st.assignMergeCache == nil)
         #expect(st.collCache == nil)
         #expect(st.regExpFastCache == nil)
         #expect(vm.oldGenRegExpCache.isEmpty)
@@ -92,6 +93,8 @@ struct MemoryFootprintTests {
                 sum += byKey(dyn, "k1", iter + 2);
                 sum += defineFast({}, "dk", iter);
                 sum += restCopy({ drop: 99, a: iter, b: iter + 1 });
+                const merged = Object.assign({}, { a: iter, b: 1 }, { b: iter + 2, c: 3 });
+                sum += merged.a + merged.b + merged.c;
             }
 
             // Collections cache (Map / Set).
@@ -136,6 +139,7 @@ struct MemoryFootprintTests {
         #expect(warmSt.byValSet != nil)
         #expect(warmSt.byValDefine != nil)
         #expect(warmSt.objRestCache != nil)
+        #expect(warmSt.assignMergeCache != nil)
         #expect(warmSt.collCache != nil)
         #expect(warmSt.regExpFastCache != nil)
         #expect(vm.oldGenRegExpCache.count == Int(CH_REGEXP_FAST_CACHE_SIZE))

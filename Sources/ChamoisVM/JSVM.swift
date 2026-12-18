@@ -1226,6 +1226,7 @@ public final class JSVM: GCRootVisitor {
     var byValSetBuf: UnsafeMutablePointer<ChByValEntry>? = nil
     var byValDefineBuf: UnsafeMutablePointer<ChByValEntry>? = nil
     internal var objRestCacheBuf: UnsafeMutablePointer<ChObjRestEntry>? = nil
+    internal var assignMergeCacheBuf: UnsafeMutablePointer<ChAssignMergeEntry>? = nil
     internal var regExpFastCacheBuf: UnsafeMutablePointer<ChRegExpFastEntry>? = nil
     /// Dense function ids whose ChFuncMeta.nameVal holds an old-gen cached `.name` string (major-GC roots).
     var cachedFuncNameIds: [Int] = []
@@ -1356,6 +1357,19 @@ public final class JSVM: GCRootVisitor {
     @inline(__always)
     internal func ensureObjRestCache() -> UnsafeMutablePointer<ChObjRestEntry> {
         objRestCacheBuf ?? allocObjRestCache()
+    }
+
+    @inline(never)
+    private func allocAssignMergeCache() -> UnsafeMutablePointer<ChAssignMergeEntry> {
+        let buf = Self.allocZeroedCache(ChAssignMergeEntry.self, count: Int(CH_ASSIGN_MERGE_CACHE_SIZE))
+        assignMergeCacheBuf = buf
+        statePtr.pointee.assignMergeCache = buf
+        return buf
+    }
+
+    @inline(__always)
+    internal func ensureAssignMergeCache() -> UnsafeMutablePointer<ChAssignMergeEntry> {
+        assignMergeCacheBuf ?? allocAssignMergeCache()
     }
 
     @inline(never)
@@ -1928,6 +1942,8 @@ public final class JSVM: GCRootVisitor {
         if let buf = byValDefineBuf { free(buf) }
         statePtr.pointee.objRestCache = nil
         if let buf = objRestCacheBuf { free(buf) }
+        statePtr.pointee.assignMergeCache = nil
+        if let buf = assignMergeCacheBuf { free(buf) }
         statePtr.pointee.regExpFastCache = nil
         if let buf = regExpFastCacheBuf { free(buf) }
         statePtr.pointee.collCache = nil
@@ -6032,6 +6048,71 @@ public final class JSVM: GCRootVisitor {
                 buf[idx] = ChAssignShapeEntry(shape: shapeId, count: count)
             }
         }
+    }
+
+    /// Records a plain-object merge `(targetShape, srcShape, targetInlineCap) -> resultShape` into
+    /// `ChVmState.assignMergeCache` so multi-source `Object.assign` stays 100% in C.
+    func recordAssignMerge(
+        targetShape: UInt32,
+        targetInlineCap: UInt16,
+        srcShape: UInt32,
+        resultShape: UInt32
+    ) {
+        guard targetShape != 0, srcShape != 0, resultShape != 0 else { return }
+        // @ref LLP 0003#dictionary-shapes -- no cache gives a dictionary shape to a second object
+        guard !ShapeTable.isDictionary(targetShape),
+              !ShapeTable.isDictionary(srcShape),
+              !ShapeTable.isDictionary(resultShape) else { return }
+        guard !shapes.hasLazyProps(targetShape),
+              !shapes.hasLazyProps(srcShape),
+              !shapes.hasLazyProps(resultShape) else { return }
+        let srcCount: UInt32
+        if let known = assignShapeCounts[srcShape] {
+            srcCount = known
+        } else {
+            srcCount = plainAssignCount(shapeId: srcShape)
+            assignShapeCounts[srcShape] = srcCount
+        }
+        guard srcCount > 0, srcCount <= CH_ASSIGN_MERGE_MAX_PROPS else { return }
+        let propSlots = Int(shapes.propCount(of: resultShape))
+        guard propSlots > 0, propSlots <= 255 else { return }
+        let srcEntries = shapes.orderedEntries(of: srcShape)
+        guard srcEntries.count == Int(srcCount) else { return }
+
+        var entry = ChAssignMergeEntry()
+        entry.targetShape = targetShape
+        entry.srcShape = srcShape
+        entry.resultShape = resultShape
+        entry.epoch = statePtr.pointee.picEpoch
+        entry.targetInlineCap = targetInlineCap
+        entry.srcCount = UInt8(srcCount)
+        entry.valid = 1
+
+        var maxSlotEnd = propSlots
+        var ok = true
+        withUnsafeMutableBytes(of: &entry.dstSlots) { rawDst in
+            for (i, se) in srcEntries.enumerated() {
+                if let (_, oldAttrs) = shapes.lookupSlotAndAttrs(shapeId: targetShape, atomId: se.atomId) {
+                    if !oldAttrs.contains(.writable) {
+                        ok = false
+                        break
+                    }
+                }
+                guard let (dstSlot, dstAttrs) = shapes.lookupSlotAndAttrs(shapeId: resultShape, atomId: se.atomId),
+                      dstSlot < 255, dstAttrs.contains(.writable) else {
+                    ok = false
+                    break
+                }
+                rawDst[i] = UInt8(dstSlot)
+                if Int(dstSlot) + 1 > maxSlotEnd {
+                    maxSlotEnd = Int(dstSlot) + 1
+                }
+            }
+        }
+        guard ok, maxSlotEnd <= 255 else { return }
+        entry.totalSlots = UInt8(maxSlotEnd)
+        let idx = Int(ch_assign_merge_hash(targetShape, srcShape, targetInlineCap))
+        ensureAssignMergeCache()[idx] = entry
     }
 
     private func plainAssignCount(shapeId: UInt32) -> UInt32 {
@@ -10305,6 +10386,18 @@ public final class JSVM: GCRootVisitor {
                 state: present ? CH_OWNKEY_PRESENT : CH_OWNKEY_ABSENT, pad: 0
             )
         }
+    }
+
+    @inline(__always)
+    func recordOwnKeyValue(shapeId: UInt32, keyVal: JSValue, present: Bool) {
+        if isBootstrappingBuiltins { return }
+        var lo: UInt64 = 0, hi: UInt64 = 0, len: UInt32 = 0
+        guard ch_ownkey_pack(statePtr.pointee.cageBase, keyVal.raw, &lo, &hi, &len) != 0 else { return }
+        let idx = Int(ch_ownkey_index(lo, hi, len, shapeId))
+        ensureOwnKeyCache()[idx] = ChOwnKeyEntry(
+            keyLo: lo, keyHi: hi, shapeId: shapeId, keyLen: len,
+            state: present ? CH_OWNKEY_PRESENT : CH_OWNKEY_ABSENT, pad: 0
+        )
     }
 
     /// Tags a builtin native function with a `CH_NATIVE_FAST_*` kind (`ChNativeFnCell` header.aux), so

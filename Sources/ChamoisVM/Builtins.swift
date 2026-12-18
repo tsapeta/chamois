@@ -2568,7 +2568,9 @@ extension JSVM {
                    !vm.shapes.hasSymPrim(hdr.extra),
                    !vm.shapes.hasLazyProps(hdr.extra),
                    let atom = vm.internAtomFromAsciiString(args[0]) {
-                    return .bool(vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) != nil)
+                    let found = vm.shapes.lookupSlot(shapeId: hdr.extra, atomId: atom) != nil
+                    vm.recordOwnKeyValue(shapeId: hdr.extra, keyVal: args[0], present: found)
+                    return .bool(found)
                 }
             }
             let mark = vm.pushTempRoot(thisVal)
@@ -2768,6 +2770,7 @@ extension JSVM {
                         }
                     }
                     if allPlain {
+                        vm.noteAssignSource(vm.tempRoot(at: mark))
                         let outArr = try vm.allocArray(capacity: min(max(enumCount, 1), 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
                         let outIdx = vm.pushTempRoot(outArr)
                         try vm.shapes.forEachEntry(of: shape0, enumerableOnly: false) { atom, slot, attrs in
@@ -2830,6 +2833,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: outIdx)
         }, name: "values", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("values")), CH_NATIVE_FAST_OBJECT_VALUES)
         try defineBuiltin(objCtor, name: "entries", value: try registerNativeFunction({ vm, _, args in
             guard let arg = args.first, !arg.isUndefined && !arg.isNull else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -2897,6 +2901,7 @@ extension JSVM {
                         vm.popTempRoots(to: valIdx)
                     }
                     if allPlain {
+                        vm.noteAssignSource(vm.tempRoot(at: mark))
                         let outArr = try vm.allocArray(capacity: min(max(enumCount, 1), 4096), elementsKind: UInt16(CH_ELEM_PACKED_SV))
                         let outIdx = vm.pushTempRoot(outArr)
                         try vm.shapes.forEachEntry(of: shape0, enumerableOnly: false) { atom, slot, attrs in
@@ -2997,6 +3002,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: objIdx)
         }, name: "create", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(objCtor, atomId: internAtom("create")), CH_NATIVE_FAST_OBJECT_CREATE)
         try defineBuiltin(objCtor, name: "getPrototypeOf", value: try registerNativeFunction({ vm, _, args in
             guard let arg = args.first, !arg.isUndefined && !arg.isNull else {
                 throw VMError.jsException("TypeError: Cannot convert undefined or null to object")
@@ -3218,6 +3224,23 @@ extension JSVM {
                             }
                         }
                         if !hasIndex {
+                            // Capture pre-merge target shape/inlineCap for ChVmState.assignMergeCache.
+                            var mergeTargetShape: UInt32 = 0
+                            var mergeTargetInlineCap: UInt16 = 0
+                            var canRecordMerge = false
+                            if !hasSymbols,
+                               let tPtr0 = vm.tempRoot(at: mark).asPtr, !tPtr0.isNull, tPtr0 != fPtr {
+                                let tOc0 = vm.heap.rawPtr(tPtr0).load(as: ChObjectCell.self)
+                                if UInt32(tOc0.header.kind) == CH_CELL_OBJECT,
+                                   tOc0.header.extra != 0,
+                                   tOc0.proto == vm.objectProto.raw,
+                                   (tOc0.header.flags & UInt8(CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE | CH_FLAG_FROZEN | CH_FLAG_NON_EXTENSIBLE | CH_FLAG_PROTO_HOLDER)) == 0 {
+                                    mergeTargetShape = tOc0.header.extra
+                                    mergeTargetInlineCap = tOc0.header.aux
+                                    canRecordMerge = true
+                                }
+                            }
+                            var sawAccessorOrShapeChange = false
                             var symAtoms: [(atom: UInt32, slot: UInt32, attrs: PropAttrs)] = []
                             try vm.shapes.forEachEntry(of: srcShape, enumerableOnly: false) { atom, slot, attrs in
                                 if vm.atomTable.isSymbolAtom(atom) {
@@ -3249,15 +3272,32 @@ extension JSVM {
                                             rawVal = .undefined
                                         }
                                     }
-                                    val = vm.asAccessorCell(rawVal) != nil
-                                        ? try vm.getPropertyThrowing(srcNow, atomId: atom)
-                                        : rawVal
+                                    if vm.asAccessorCell(rawVal) != nil {
+                                        sawAccessorOrShapeChange = true
+                                        val = try vm.getPropertyThrowing(srcNow, atomId: atom)
+                                    } else {
+                                        val = rawVal
+                                    }
                                 } else {
+                                    sawAccessorOrShapeChange = true
                                     guard let (_, curAttrs) = vm.shapes.lookupSlotAndAttrs(shapeId: sHdr.extra, atomId: atom),
                                           curAttrs.contains(.enumerable) else { return }
                                     val = try vm.getPropertyThrowing(srcNow, atomId: atom)
                                 }
                                 try vm.setProperty(vm.tempRoot(at: mark), atomId: atom, value: val, strict: true)
+                            }
+                            if canRecordMerge && !sawAccessorOrShapeChange,
+                               let tPtrAfter = vm.tempRoot(at: mark).asPtr, !tPtrAfter.isNull {
+                                let tOcAfter = vm.heap.rawPtr(tPtrAfter).load(as: ChObjectCell.self)
+                                if UInt32(tOcAfter.header.kind) == CH_CELL_OBJECT,
+                                   tOcAfter.header.aux == mergeTargetInlineCap {
+                                    vm.recordAssignMerge(
+                                        targetShape: mergeTargetShape,
+                                        targetInlineCap: mergeTargetInlineCap,
+                                        srcShape: srcShape,
+                                        resultShape: tOcAfter.header.extra
+                                    )
+                                }
                             }
                             if !symAtoms.isEmpty {
                                 for (atom, slot, attrs) in symAtoms {
@@ -4181,6 +4221,7 @@ extension JSVM {
                    !vm.shapes.hasLazyProps(srcHdr.extra) {
                     var exclAtoms: [UInt32] = []
                     var exclOk = true
+                    var allExclAsciiInline = true
                     if args.count > 1 {
                         let exclArr = args[1]
                         let elen = vm.getArrayLikeLength(exclArr)
@@ -4190,7 +4231,16 @@ extension JSVM {
                                 let k = vm.getIndexedElement(exclArr, index: i)
                                 if let a = vm.internAtomFromAsciiString(k) {
                                     exclAtoms.append(a)
+                                    if let kp = k.asPtr, !kp.isNull {
+                                        let kh = vm.heap.rawPtr(kp).load(as: ChCellHeader.self)
+                                        if UInt32(kh.kind) != CH_CELL_STRING_INLINE || kh.extra == 0 || a == 0 {
+                                            allExclAsciiInline = false
+                                        }
+                                    } else {
+                                        allExclAsciiInline = false
+                                    }
                                 } else if k.isCell, let kp = k.asPtr, !kp.isNull {
+                                    allExclAsciiInline = false
                                     let kh = vm.heap.rawPtr(kp).load(as: ChCellHeader.self)
                                     if UInt32(kh.kind) == CH_CELL_SYMBOL {
                                         exclAtoms.append(vm.heap.rawPtr(kp).load(as: ChSymbolCell.self).atomId)
@@ -4238,23 +4288,10 @@ extension JSVM {
                         }
                         if fastOk {
                             let srcShapeId = srcHdr.extra
-                            var cacheLo: UInt64 = 0, cacheHi: UInt64 = 0
-                            var cacheKeyLen: UInt16 = 0
-                            var canCacheRest = false
-                            if kept.count <= Int(CH_OBJ_REST_MAX_COPY), kept.allSatisfy({ $0.slot < srcHdr.aux }) {
-                                if exclAtoms.isEmpty {
-                                    cacheKeyLen = 0xFFFF
-                                    canCacheRest = true
-                                } else if exclAtoms.count == 1, args.count > 1 {
-                                    let k0 = vm.getIndexedElement(args[1], index: 0)
-                                    var klen: UInt32 = 0, dummyIdx: UInt32 = 0
-                                    if k0.isString,
-                                       ch_byval_pack_key16(vm.statePtr.pointee.cageBase, k0.raw, &cacheLo, &cacheHi, &klen, &dummyIdx, 0) != 0 {
-                                        cacheKeyLen = UInt16(klen)
-                                        canCacheRest = true
-                                    }
-                                }
-                            }
+                            let canCacheRest = allExclAsciiInline
+                                && exclAtoms.count <= Int(CH_OBJ_REST_MAX_EXCL)
+                                && kept.count <= Int(CH_OBJ_REST_MAX_COPY)
+                                && kept.allSatisfy({ $0.slot < 256 })
                             let mark = vm.pushTempRoot(src)
                             let outCap: UInt16 = kept.count <= 4 ? 4 : UInt16(min((kept.count + 3) & ~3, 32))
                             let outPtr = try vm.allocObjectCell(inlineCap: outCap, proto: vm.objectProto)
@@ -4288,21 +4325,27 @@ extension JSVM {
                                 if UInt32(outHdr.kind) == CH_CELL_OBJECT && Int(outHdr.aux) >= kept.count,
                                    !ShapeTable.isDictionary(srcShapeId), !ShapeTable.isDictionary(outHdr.extra) {
                                     var entry = ChObjRestEntry()
-                                    entry.keyLo = cacheLo
-                                    entry.keyHi = cacheHi
                                     entry.srcShapeId = srcShapeId
                                     entry.dstShapeId = outHdr.extra
                                     entry.epoch = vm.statePtr.pointee.picEpoch
-                                    entry.keyLen = cacheKeyLen
                                     entry.dstInlineCap = outHdr.aux
+                                    entry.exclCount = UInt8(exclAtoms.count)
                                     entry.numCopy = UInt8(kept.count)
                                     entry.valid = 1
+                                    withUnsafeMutableBytes(of: &entry.exclAtoms) { rawAtoms in
+                                        let dst = rawAtoms.bindMemory(to: UInt32.self)
+                                        for (i, a) in exclAtoms.enumerated() {
+                                            dst[i] = a
+                                        }
+                                    }
                                     withUnsafeMutableBytes(of: &entry.srcSlots) { rawSlots in
                                         for (i, e) in kept.enumerated() {
                                             rawSlots[i] = UInt8(e.slot)
                                         }
                                     }
-                                    let idx = Int(ch_obj_rest_hash(srcShapeId, cacheLo, cacheHi, cacheKeyLen))
+                                    let idx = exclAtoms.withUnsafeBufferPointer { buf in
+                                        Int(ch_obj_rest_hash(srcShapeId, buf.baseAddress, UInt32(buf.count)))
+                                    }
                                     vm.ensureObjRestCache()[idx] = entry
                                 }
                             }

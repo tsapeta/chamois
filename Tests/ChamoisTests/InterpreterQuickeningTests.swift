@@ -690,4 +690,75 @@ struct InterpreterQuickeningTests {
             #expect(out == expected)
         }
     }
+
+    @Test("Multi-key object rest, multi-source Object.assign, Object.values, Object.create, and hasOwnProperty.call fast paths")
+    func testRealWorldObjectFastPaths() throws {
+        let js = """
+        "use strict";
+        // 1. Multi-key object rest (4 excluded keys, >4 inline props with overflow + boxed doubles).
+        function splitProps(p) {
+            const { id, className, style, children, ...rest } = p;
+            return { id, rest };
+        }
+        let restSum = 0;
+        let boxedOk = true;
+        for (let i = 0; i < 40; i++) {
+            const src = {
+                id: i, className: "row", style: null, children: "hi",
+                a: i + 1, b: 300000000.25 + i, c: "v" + i, d: true, e: i * 2, f: i * 3
+            };
+            const out = splitProps(src);
+            out.rest.b = 999.5; // Must not mutate src.b (boxed double unshared).
+            if (src.b !== 300000000.25 + i) boxedOk = false;
+            restSum += out.id + out.rest.a + out.rest.e + out.rest.f;
+        }
+        // Getter on source must still execute.
+        let getterRan = 0;
+        const withGetter = { id: 1, className: "c", style: 0, children: 0, get x() { getterRan++; return 42; } };
+        const { id: _id, className: _cn, style: _st, children: _ch, ...fromGetter } = withGetter;
+
+        // 2. Multi-source Object.assign (3+ sources, overwrites, overflow growth, null/undefined).
+        let assignSum = 0;
+        for (let i = 0; i < 40; i++) {
+            const m = Object.assign(
+                {},
+                { a: i, b: 1, c: 2 },
+                null,
+                { b: i + 10, d: 300000000.5 + i, e: 4 },
+                undefined,
+                { e: 5, f: i + 20, g: 7 }
+            );
+            assignSum += m.a + m.b + m.c + m.e + m.f + m.g;
+        }
+        // Non-writable target property must still throw TypeError in strict mode.
+        const roTarget = {};
+        Object.defineProperty(roTarget, "k", { value: 1, writable: false, enumerable: true, configurable: true });
+        let roThrew = false;
+        try { Object.assign(roTarget, { a: 1 }, { k: 2 }); } catch (e) { roThrew = e instanceof TypeError; }
+
+        // 3. Object.values, Object.create, and Object.prototype.hasOwnProperty.call forwarding.
+        const hasOwn = Object.prototype.hasOwnProperty;
+        const proto = { inherited: 77 };
+        let ocSum = 0;
+        let hasOwnCount = 0;
+        for (let i = 0; i < 40; i++) {
+            const nul = Object.create(null);
+            nul.x = i;
+            const sub = Object.create(proto);
+            sub.own = i + 1;
+            if (Object.getPrototypeOf(nul) !== null || sub.inherited !== 77) throw new Error("bad create");
+            const vals = Object.values({ a: i, b: 2, c: 3, d: 4, e: 5 });
+            ocSum += vals[0] + vals[4] + nul.x + sub.own;
+            if (hasOwn.call(sub, "own") && !hasOwn.call(sub, "inherited") && hasOwn.call(nul, "x")) {
+                hasOwnCount++;
+            }
+        }
+
+        [restSum, boxedOk, getterRan, fromGetter.x, assignSum, roThrew, ocSum, hasOwnCount].join("|");
+        """
+        let expected = "5500|true|1|42|4100|true|2580|40"
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+    }
 }

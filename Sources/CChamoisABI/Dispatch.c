@@ -1124,6 +1124,299 @@ static int ch_interp_object_assign(ChVmState *vm, uint64_t target, uint64_t src)
     return 1;
 }
 
+/* Multi-source and non-empty-target Object.assign(target, s1, ..., sN) fast path for up to 8
+ * plain sources. Pre-validates all sources via assignShapes (for an initially empty target) and
+ * assignMergeCache (for non-empty target merges) before mutating target or allocating overflow. */
+static __attribute__((noinline)) int ch_interp_object_assign_multi(
+    ChVmState *vm,
+    uint64_t target,
+    const uint64_t *srcs,
+    uint32_t numSrcs
+) {
+    if (vm->gcStress != 0 || !ch_is_object(target) || vm->objectProto == 0 || numSrcs == 0u || numSrcs > 8u) return 0;
+    uint8_t *cage = vm->cageBase;
+    const uint32_t tOff = ch_as_ptr(target);
+    if (tOff == 0u) return 0;
+    ChObjectCell tc;
+    memcpy(&tc, cage + tOff, sizeof(tc));
+    if (tc.header.kind != CH_CELL_OBJECT || tc.proto != vm->objectProto ||
+        (tc.header.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE | CH_FLAG_FROZEN |
+                            CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) != 0u) {
+        return 0;
+    }
+    ChObjectCell op;
+    memcpy(&op, cage + vm->objectProto, sizeof(op));
+    if (op.header.extra != vm->pristineObjectProtoShape || op.proto != 0u) return 0;
+
+    const uint32_t tInline = tc.header.aux;
+    const uint32_t oldOvOff = tc.overflow;
+    uint32_t oldOvLen = 0u;
+    uint32_t oldOvCap = 0u;
+    if (oldOvOff != 0u) {
+        if (oldOvOff >= vm->nurseryEnd) return 0;
+        ChSmallValueArrayCell ov;
+        memcpy(&ov, cage + oldOvOff, sizeof(ov));
+        oldOvLen = ov.len;
+        oldOvCap = ov.header.extra;
+    }
+
+    uint32_t stepSrcOff[8];
+    uint16_t stepSrcInline[8];
+    uint32_t stepSrcOv[8];
+    uint8_t stepKind[8]; /* 0 = skip, 1 = empty-copy, 2 = merge */
+    uint8_t stepCount[8];
+    const ChAssignMergeEntry *stepMerge[8];
+
+    uint32_t curShape = tc.header.extra;
+    uint32_t maxOvNeeded = oldOvLen;
+    const uint32_t oldTotalCap = tInline + oldOvLen;
+    const int targetStartedNonEmpty = (tc.header.extra != 0u);
+    const uint32_t epoch = vm->picEpoch;
+
+    for (uint32_t k = 0u; k < numSrcs; k++) {
+        const uint64_t svSrc = srcs[k];
+        if (svSrc == CH_ETAG_UNDEFINED || svSrc == CH_ETAG_NULL) {
+            stepKind[k] = 0u;
+            continue;
+        }
+        if (!ch_is_object(svSrc)) return 0;
+        const uint32_t sOff = ch_as_ptr(svSrc);
+        if (sOff == 0u || sOff == tOff) return 0;
+        ChObjectCell sc;
+        memcpy(&sc, cage + sOff, sizeof(sc));
+        if (sc.header.kind != CH_CELL_OBJECT ||
+            (sc.header.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) != 0u) {
+            return 0;
+        }
+        const uint32_t srcShape = sc.header.extra;
+        if (srcShape == 0u) {
+            stepKind[k] = 0u;
+            continue;
+        }
+        const uint32_t sInline = sc.header.aux;
+        uint32_t sOvLen = 0u;
+        if (sc.overflow != 0u) {
+            memcpy(&sOvLen, cage + sc.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+        }
+        uint32_t n = 0u;
+        if (curShape == 0u) {
+            if (oldOvOff != 0u) return 0;
+            const ChAssignShapeEntry *ae = &vm->assignShapes[CH_ASSIGN_SHAPE_INDEX(srcShape)];
+            if (ae->shape != srcShape || ae->count == 0u) return 0;
+            n = ae->count;
+            if (tInline != sInline && (n > tInline || n > sInline)) return 0;
+            if (n > sInline && (sc.overflow == 0u || n - sInline > sOvLen)) return 0;
+            stepKind[k] = 1u;
+            stepMerge[k] = NULL;
+            curShape = srcShape;
+            if (n > tInline && (n - tInline) > maxOvNeeded) {
+                maxOvNeeded = n - tInline;
+            }
+        } else {
+            if (vm->assignMergeCache == NULL) return 0;
+            const ChAssignMergeEntry *me = &vm->assignMergeCache[ch_assign_merge_hash(curShape, srcShape, (uint16_t)tInline)];
+            if (me->valid == 0u || me->epoch != epoch ||
+                me->targetShape != curShape || me->srcShape != srcShape ||
+                me->targetInlineCap != tInline) {
+                return 0;
+            }
+            n = me->srcCount;
+            if (n == 0u || n > CH_ASSIGN_MERGE_MAX_PROPS) return 0;
+            if (n > sInline && (sc.overflow == 0u || n - sInline > sOvLen)) return 0;
+            if (targetStartedNonEmpty) {
+                for (uint32_t i = 0u; i < n; i++) {
+                    const uint32_t ds = me->dstSlots[i];
+                    if (ds < oldTotalCap) {
+                        uint32_t prevSv;
+                        if (ds < tInline) {
+                            memcpy(&prevSv, cage + tOff + sizeof(ChObjectCell) + (size_t)ds * 4u, 4);
+                        } else {
+                            memcpy(&prevSv, cage + oldOvOff + sizeof(ChSmallValueArrayCell) + (size_t)(ds - tInline) * 4u, 4);
+                        }
+                        if ((prevSv & CH_STAG_MASK) == CH_STAG_OBJECT && (prevSv & ~7u) != 0u) {
+                            ChCellHeader ph;
+                            memcpy(&ph, cage + (prevSv & ~7u), sizeof(ph));
+                            if (ph.kind == CH_CELL_ACCESSOR) return 0;
+                        }
+                    }
+                }
+            }
+            stepKind[k] = 2u;
+            stepMerge[k] = me;
+            curShape = me->resultShape;
+            if (me->totalSlots > tInline && (uint32_t)(me->totalSlots - tInline) > maxOvNeeded) {
+                maxOvNeeded = (uint32_t)(me->totalSlots - tInline);
+            }
+        }
+        /* Validate source slot values before mutating target. */
+        for (uint32_t i = 0u; i < n; i++) {
+            uint32_t sv;
+            if (i < sInline) {
+                memcpy(&sv, cage + sOff + sizeof(ChObjectCell) + (size_t)i * 4u, 4);
+            } else {
+                memcpy(&sv, cage + sc.overflow + sizeof(ChSmallValueArrayCell) + (size_t)(i - sInline) * 4u, 4);
+            }
+            if (sv == CH_SV_EMPTY) return 0;
+            if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0u) {
+                ChCellHeader vh;
+                memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+                if (vh.kind == CH_CELL_ACCESSOR) return 0;
+            }
+        }
+        stepSrcOff[k] = sOff;
+        stepSrcInline[k] = (uint16_t)sInline;
+        stepSrcOv[k] = sc.overflow;
+        stepCount[k] = (uint8_t)n;
+    }
+
+    uint32_t ovOff = oldOvOff;
+    if (maxOvNeeded > oldOvCap) {
+        const uint32_t ovCap = maxOvNeeded < 4u ? 4u : maxOvNeeded;
+        const uint32_t ovBytes = (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)ovCap * 4u + 7u) & ~(size_t)7u);
+        const uint32_t base = vm->nurseryPtr;
+        if (base + ovBytes > vm->nurseryEnd || base + ovBytes < base) return 0;
+        vm->nurseryPtr = base + ovBytes;
+        ovOff = base;
+        ChSmallValueArrayCell ov = { { CH_CELL_SV_ARRAY, 0u, 0u, ovCap }, maxOvNeeded, 0u };
+        memcpy(cage + ovOff, &ov, sizeof(ov));
+        if (oldOvOff != 0u && oldOvLen > 0u) {
+            memcpy(cage + ovOff + sizeof(ChSmallValueArrayCell),
+                   cage + oldOvOff + sizeof(ChSmallValueArrayCell),
+                   (size_t)oldOvLen * 4u);
+        }
+        for (uint32_t i = oldOvLen; i < ovCap; i++) {
+            const uint32_t undef = CH_SV_UNDEFINED;
+            memcpy(cage + ovOff + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, &undef, 4);
+        }
+    } else if (ovOff != 0u && maxOvNeeded > oldOvLen) {
+        for (uint32_t i = oldOvLen; i < maxOvNeeded; i++) {
+            const uint32_t undef = CH_SV_UNDEFINED;
+            memcpy(cage + ovOff + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, &undef, 4);
+        }
+        memcpy(cage + ovOff + offsetof(ChSmallValueArrayCell, len), &maxOvNeeded, 4);
+    }
+
+    for (uint32_t k = 0u; k < numSrcs; k++) {
+        if (stepKind[k] == 0u) continue;
+        const uint32_t sOff = stepSrcOff[k];
+        const uint32_t sInline = stepSrcInline[k];
+        const uint32_t sOv = stepSrcOv[k];
+        const uint32_t n = stepCount[k];
+        if (stepKind[k] == 1u) {
+            for (uint32_t i = 0u; i < n; i++) {
+                uint32_t sv;
+                if (i < sInline) {
+                    memcpy(&sv, cage + sOff + sizeof(ChObjectCell) + (size_t)i * 4u, 4);
+                } else {
+                    memcpy(&sv, cage + sOv + sizeof(ChSmallValueArrayCell) + (size_t)(i - sInline) * 4u, 4);
+                }
+                ch_unshare_boxed_double(cage, sv);
+                if (i < tInline) {
+                    memcpy(cage + tOff + sizeof(ChObjectCell) + (size_t)i * 4u, &sv, 4);
+                } else {
+                    memcpy(cage + ovOff + sizeof(ChSmallValueArrayCell) + (size_t)(i - tInline) * 4u, &sv, 4);
+                }
+            }
+        } else {
+            const ChAssignMergeEntry *me = stepMerge[k];
+            for (uint32_t i = 0u; i < n; i++) {
+                uint32_t sv;
+                if (i < sInline) {
+                    memcpy(&sv, cage + sOff + sizeof(ChObjectCell) + (size_t)i * 4u, 4);
+                } else {
+                    memcpy(&sv, cage + sOv + sizeof(ChSmallValueArrayCell) + (size_t)(i - sInline) * 4u, 4);
+                }
+                ch_unshare_boxed_double(cage, sv);
+                const uint32_t ds = me->dstSlots[i];
+                if (ds < tInline) {
+                    memcpy(cage + tOff + sizeof(ChObjectCell) + (size_t)ds * 4u, &sv, 4);
+                } else {
+                    memcpy(cage + ovOff + sizeof(ChSmallValueArrayCell) + (size_t)(ds - tInline) * 4u, &sv, 4);
+                }
+            }
+        }
+    }
+    if (ovOff != oldOvOff) {
+        memcpy(cage + tOff + offsetof(ChObjectCell, overflow), &ovOff, 4);
+    }
+    if (curShape != tc.header.extra) {
+        memcpy(cage + tOff + offsetof(ChCellHeader, extra), &curShape, 4);
+    }
+    return 1;
+}
+
+/* Fast Object.values(obj) for plain objects whose shape is in vm->assignShapes (proving default
+ * enumerable attrs, sequential slots 0..<n, no index/symbol/special keys). Single nursery bump. */
+static __attribute__((noinline)) int ch_interp_object_values(ChVmState *vm, uint64_t obj, uint64_t *out) {
+    if (vm->gcStress != 0 || !ch_is_object(obj) || vm->arrayProto == 0) return 0;
+    uint8_t *cage = vm->cageBase;
+    const uint32_t off = ch_as_ptr(obj);
+    if (off == 0u || off == vm->globalObj) return 0;
+    ChObjectCell oc;
+    memcpy(&oc, cage + off, sizeof(oc));
+    if (oc.header.kind != CH_CELL_OBJECT ||
+        (oc.header.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) != 0u) return 0;
+    const uint32_t shape = oc.header.extra;
+    if (shape == 0u) {
+        const uint32_t stSz = (uint32_t)((sizeof(ChSmallValueArrayCell) + 4u * 4u + 7u) & ~(size_t)7u);
+        const uint32_t arrSz = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~(size_t)7u);
+        const uint32_t stOff = vm->nurseryPtr;
+        const uint32_t arrOff = stOff + stSz;
+        if (arrOff + arrSz > vm->nurseryEnd || arrOff + arrSz < stOff) return 0;
+        vm->nurseryPtr = arrOff + arrSz;
+        ChSmallValueArrayCell sa = { { CH_CELL_SV_ARRAY, 0u, 0u, 4u }, 0u, 0u };
+        memcpy(cage + stOff, &sa, sizeof(sa));
+        ChArrayCell ac = { { CH_CELL_ARRAY, 0u, (uint16_t)CH_ELEM_PACKED_SV, 0u }, stOff, vm->arrayProto };
+        memcpy(cage + arrOff, &ac, sizeof(ac));
+        *out = CH_PTAG_OBJECT | (uint64_t)arrOff;
+        return 1;
+    }
+    const ChAssignShapeEntry *ae = &vm->assignShapes[CH_ASSIGN_SHAPE_INDEX(shape)];
+    if (ae->shape != shape || ae->count == 0u || ae->count > 255u) return 0;
+    const uint32_t n = ae->count;
+    const uint32_t inlineCap = oc.header.aux;
+    if (n > inlineCap) {
+        if (oc.overflow == 0u) return 0;
+        uint32_t ovLen;
+        memcpy(&ovLen, cage + oc.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+        if (ovLen < n - inlineCap) return 0;
+    }
+    uint32_t vsvs[255];
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t sv;
+        if (i < inlineCap) {
+            memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)i * 4u, 4);
+        } else {
+            memcpy(&sv, cage + oc.overflow + sizeof(ChSmallValueArrayCell) + (size_t)(i - inlineCap) * 4u, 4);
+        }
+        if (sv == CH_SV_EMPTY) return 0;
+        if ((sv & CH_STAG_MASK) == CH_STAG_OBJECT && (sv & ~7u) != 0u) {
+            ChCellHeader vh;
+            memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
+            if (vh.kind == CH_CELL_ACCESSOR) return 0;
+        }
+        vsvs[i] = sv;
+    }
+    const uint32_t cap = n < 4u ? 4u : n;
+    const uint32_t stSz = (uint32_t)((sizeof(ChSmallValueArrayCell) + (size_t)cap * 4u + 7u) & ~(size_t)7u);
+    const uint32_t arrSz = (uint32_t)((sizeof(ChArrayCell) + 7u) & ~(size_t)7u);
+    const uint32_t stOff = vm->nurseryPtr;
+    const uint32_t arrOff = stOff + stSz;
+    if (arrOff + arrSz > vm->nurseryEnd || arrOff + arrSz < stOff) return 0;
+    vm->nurseryPtr = arrOff + arrSz;
+    ChSmallValueArrayCell sa = { { CH_CELL_SV_ARRAY, 0u, 0u, cap }, n, 0u };
+    memcpy(cage + stOff, &sa, sizeof(sa));
+    uint8_t *dstSlots = cage + stOff + sizeof(ChSmallValueArrayCell);
+    for (uint32_t i = 0u; i < n; i++) {
+        ch_unshare_boxed_double(cage, vsvs[i]);
+        memcpy(dstSlots + (size_t)i * 4u, &vsvs[i], 4);
+    }
+    ChArrayCell ac = { { CH_CELL_ARRAY, 0u, (uint16_t)CH_ELEM_PACKED_SV, n }, stOff, vm->arrayProto };
+    memcpy(cage + arrOff, &ac, sizeof(ac));
+    *out = CH_PTAG_OBJECT | (uint64_t)arrOff;
+    return 1;
+}
+
 /* Interpreter-only Object.keys(obj) for a plain object whose shape has an entry in
  * vm->objectKeysCache: a new PACKED_SV array with a copy of the cached key strings, allocated with
  * one nursery bump (storage, then the array cell, as ch_new_array_fast does). */
@@ -3475,8 +3768,34 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     }
     case CH_NATIVE_FAST_OBJECT_KEYS:
         return argc >= 1 && ch_interp_object_keys(vm, args[0], out);
+    case CH_NATIVE_FAST_OBJECT_VALUES:
+        return argc >= 1 && ch_interp_object_values(vm, args[0], out);
     case CH_NATIVE_FAST_OBJECT_ENTRIES:
         return argc >= 1 && ch_interp_object_entries(vm, args[0], out);
+    case CH_NATIVE_FAST_OBJECT_CREATE: {
+        if (vm->gcStress != 0 || argc < 1u || argc > 2u) return 0;
+        if (argc == 2u && args[1] != CH_ETAG_UNDEFINED) return 0;
+        uint32_t protoOff = 0u;
+        if (args[0] == CH_ETAG_NULL) {
+            protoOff = 0u;
+        } else if (ch_is_object(args[0])) {
+            protoOff = ch_as_ptr(args[0]);
+            if (protoOff == 0u) return 0;
+        } else {
+            return 0;
+        }
+        const uint32_t sz = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
+        const uint32_t off = vm->nurseryPtr;
+        const uint32_t next = off + sz;
+        if (next > vm->nurseryEnd || next < off) return 0;
+        vm->nurseryPtr = next;
+        ChObjectCell oc = { { CH_CELL_OBJECT, 0u, 4u, 0u }, 0u, protoOff };
+        memcpy(vm->cageBase + off, &oc, sizeof(oc));
+        const uint32_t slots[4] = { CH_SV_UNDEFINED, CH_SV_UNDEFINED, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
+        memcpy(vm->cageBase + off + sizeof(ChObjectCell), slots, sizeof(slots));
+        *out = CH_PTAG_OBJECT | (uint64_t)off;
+        return 1;
+    }
     case CH_NATIVE_FAST_REGEXP_LITERAL: {
         /* Fast path for __ch_regexp(pattern, flags): runs either on trusted verified bytecode OR
          * whenever (patOff, flgOff) is already validated in vm->regExpFastCache (proving valid
@@ -3924,18 +4243,23 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         return 1;
     }
     case CH_NATIVE_FAST_OBJECT_ASSIGN: {
-        if (argc < 1) return 0;
-        if (argc == 1 && ch_is_object(args[0])) {
+        if (argc < 1u) return 0;
+        if (argc == 1u && ch_is_object(args[0])) {
             *out = args[0];
             return 1;
         }
-        if (argc == 2) {
+        if (argc == 2u) {
             if (args[1] == CH_ETAG_UNDEFINED || args[1] == CH_ETAG_NULL) {
                 if (!ch_is_object(args[0])) return 0;
                 *out = args[0];
                 return 1;
             }
-            if (!ch_interp_object_assign(vm, args[0], args[1])) return 0;
+            if (ch_interp_object_assign(vm, args[0], args[1])) {
+                *out = args[0];
+                return 1;
+            }
+        }
+        if (argc >= 2u && argc <= 9u && ch_interp_object_assign_multi(vm, args[0], args + 1, argc - 1u)) {
             *out = args[0];
             return 1;
         }

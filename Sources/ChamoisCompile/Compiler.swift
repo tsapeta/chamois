@@ -5654,7 +5654,12 @@ public final class JSCompiler {
 
     @inline(never)
     private func emitObjectRichExpr(items: [ObjectPropItem], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
-        let hasSpreadItem = items.contains { if case .spread = $0 { return true }; return false }
+        let spreadCount = items.reduce(0) { acc, item in
+            if case .spread = item { return acc + 1 }
+            return acc
+        }
+        let hasSpreadItem = spreadCount > 0
+        let spreadEstCap = hasSpreadItem ? min(max((items.count - spreadCount) + spreadCount * 8, 8), 32) : items.count
         var prefixPairs: [(String, Expr)] = []
         if items.count >= 2 {
             var seenKeys = Set<RawUTF8Key>()
@@ -5672,14 +5677,14 @@ public final class JSCompiler {
         if prefixPairs.count >= 2 {
             let tplCap: UInt16 = (!hasSpreadItem && items.count == 2)
                 ? 2
-                : UInt16(min(max(items.count, 4), 255))
+                : UInt16(min(max(spreadEstCap, 4), 255))
             if let tplIdx = internLiteralObjectTemplate(pairs: prefixPairs, inlineCap: tplCap) {
                 fb.emit(Insn.abx(CH_OP_NEW_OBJ_BUF, a: dst, bx: tplIdx))
                 emittedStart = prefixPairs.count
             }
         }
         if emittedStart == 0 {
-            let cap: UInt8 = (!hasSpreadItem && (items.count == 1 || items.count == 2)) ? 2 : UInt8(min(max(items.count, 4), 64))
+            let cap: UInt8 = (!hasSpreadItem && (items.count == 1 || items.count == 2)) ? 2 : UInt8(min(max(spreadEstCap, 4), 64))
             fb.emit(Insn.abc(CH_OP_NEW_OBJECT, a: dst, b: cap))
         }
         if emittedStart == items.count {

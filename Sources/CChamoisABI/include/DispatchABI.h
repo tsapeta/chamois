@@ -571,6 +571,9 @@ typedef struct {
 #define CH_NATIVE_FAST_SET_DELETE        86u
 #define CH_NATIVE_FAST_MAP_FOR_EACH      87u
 #define CH_NATIVE_FAST_SET_FOR_EACH      88u
+/* Object.values (reuses assignShapes) and 1-arg Object.create(null|obj) C fast paths. */
+#define CH_NATIVE_FAST_OBJECT_VALUES     89u
+#define CH_NATIVE_FAST_OBJECT_CREATE     90u
 
 #define CH_REGEXP_FAST_CACHE_SIZE        512u
 #define CH_REGEXP_FAST_CACHE_MASK        511u
@@ -583,29 +586,57 @@ typedef struct {
     void    *nativeRegex;
 } ChRegExpFastEntry;
 
-/* Direct-mapped cache for __ch_obj_rest(src, excludedKeys) (0 or 1 excluded string key <= 16 bytes,
- * 0..8 copied inline data slots). Value-copied key bytes and shape ids; zero GC pointers. */
+/* Direct-mapped cache for __ch_obj_rest(src, excludedKeys) (0..8 excluded ASCII keys matched by
+ * cached global atomId on ChStringInlineCell.pad, 0..12 copied data slots from inline or overflow
+ * storage). Value-copied atomIds and shape ids; zero GC pointers. */
 #define CH_OBJ_REST_CACHE_SIZE  256u
 #define CH_OBJ_REST_CACHE_MASK  255u
-#define CH_OBJ_REST_MAX_COPY    8u
+#define CH_OBJ_REST_MAX_EXCL    8u
+#define CH_OBJ_REST_MAX_COPY    12u
 typedef struct {
-    uint64_t keyLo;
-    uint64_t keyHi;
+    uint32_t exclAtoms[CH_OBJ_REST_MAX_EXCL];
     uint32_t srcShapeId;
     uint32_t dstShapeId;
     uint32_t epoch;
-    uint16_t keyLen;       /* 0..16 for 1 excluded string key, or 0xFFFF for 0 excluded keys */
-    uint16_t dstInlineCap; /* >= 4 */
+    uint16_t dstInlineCap; /* >= 4, >= numCopy */
+    uint8_t  exclCount;    /* 0..CH_OBJ_REST_MAX_EXCL */
     uint8_t  numCopy;      /* 0..CH_OBJ_REST_MAX_COPY */
     uint8_t  valid;        /* 1 = populated */
+    uint8_t  pad0[3];
     uint8_t  srcSlots[CH_OBJ_REST_MAX_COPY];
-    uint8_t  pad[6];
 } ChObjRestEntry;
 
-static inline uint32_t ch_obj_rest_hash(uint32_t srcShapeId, uint64_t lo, uint64_t hi, uint16_t keyLen) {
-    uint64_t f = lo ^ hi;
-    uint32_t h = (uint32_t)((f ^ (f >> 32)) * 2654435761u) ^ (srcShapeId * 2246822519u) ^ (uint32_t)keyLen;
+static inline uint32_t ch_obj_rest_hash(uint32_t srcShapeId, const uint32_t *exclAtoms, uint32_t exclCount) {
+    uint32_t h = (srcShapeId * 2246822519u) ^ (exclCount * 2654435761u);
+    for (uint32_t i = 0; i < exclCount; i++) {
+        h = (h ^ exclAtoms[i]) * 2654435761u;
+    }
     return (h ^ (h >> 16)) & CH_OBJ_REST_CACHE_MASK;
+}
+
+/* Direct-mapped merge cache for Object.assign(target, src) when target is already non-empty
+ * (e.g. Object.assign({}, s1, s2, s3) or Object.assign({ a: 1 }, patch)). Keyed by
+ * (targetShape, srcShape, targetInlineCap); stores final resultShape and destination slot indices.
+ * Zero GC pointers; invalidated via picEpoch. Never caches dictionary shapes. */
+#define CH_ASSIGN_MERGE_CACHE_SIZE 256u
+#define CH_ASSIGN_MERGE_CACHE_MASK 255u
+#define CH_ASSIGN_MERGE_MAX_PROPS  16u
+typedef struct {
+    uint32_t targetShape;
+    uint32_t srcShape;
+    uint32_t resultShape;
+    uint32_t epoch;
+    uint16_t targetInlineCap;
+    uint8_t  srcCount;    /* 1..CH_ASSIGN_MERGE_MAX_PROPS */
+    uint8_t  totalSlots;  /* total slots on resultShape (inline + overflow) */
+    uint8_t  valid;       /* 1 = populated */
+    uint8_t  pad0[3];
+    uint8_t  dstSlots[CH_ASSIGN_MERGE_MAX_PROPS];
+} ChAssignMergeEntry;
+
+static inline uint32_t ch_assign_merge_hash(uint32_t targetShape, uint32_t srcShape, uint16_t targetInlineCap) {
+    uint32_t h = (targetShape * 2654435761u) ^ (srcShape * 2246822519u) ^ ((uint32_t)targetInlineCap * 3266489917u);
+    return (h ^ (h >> 16)) & CH_ASSIGN_MERGE_CACHE_MASK;
 }
 
 /* Direct-mapped cache for Object.defineProperty / Reflect.defineProperty keys of 17..32 bytes
@@ -1702,6 +1733,8 @@ struct ChVmState {
     void *jitState;
     uint32_t jitEnabled;
     uint32_t jitThreshold;
+    /* Direct-mapped merge cache for multi-source Object.assign (lazy, owned by Swift). */
+    ChAssignMergeEntry *assignMergeCache;
 };
 /* Sets or clears bits of ChVmState.debugFlags. A debugger can request a pause from a thread that
  * does not run the VM (CH_DEBUG_FLAG_DEBUGGER), so each write is one atomic operation and no
@@ -7411,43 +7444,66 @@ static inline int ch_obj_rest_fast(ChVmState *vm, uint64_t srcVal, uint64_t excl
     uint32_t exclOff = ch_as_ptr(exclVal);
     if (__builtin_expect(srcOff == 0 || exclOff == 0, 0)) return 0;
     uint8_t *cage = vm->cageBase;
-    ChCellHeader srcHdr;
-    memcpy(&srcHdr, cage + srcOff, sizeof(srcHdr));
-    if (__builtin_expect(srcHdr.kind != CH_CELL_OBJECT || (srcHdr.flags & CH_FLAG_ARGUMENTS) != 0, 0)) return 0;
+    ChObjectCell srcOc;
+    memcpy(&srcOc, cage + srcOff, sizeof(srcOc));
+    if (__builtin_expect(srcOc.header.kind != CH_CELL_OBJECT ||
+            (srcOc.header.flags & (CH_FLAG_ARGUMENTS | CH_FLAG_NATIVE_STATE)) != 0, 0)) return 0;
     ChArrayCell exclAc;
     memcpy(&exclAc, cage + exclOff, sizeof(exclAc));
-    if (__builtin_expect(exclAc.header.kind != CH_CELL_ARRAY || (exclAc.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 || exclAc.header.aux != CH_ELEM_PACKED_SV, 0)) return 0;
-    uint64_t lo = 0, hi = 0;
-    uint16_t keyLen = 0xFFFFu;
-    if (exclAc.header.extra == 1u) {
-        if (__builtin_expect(exclAc.storage == 0, 0)) return 0;
+    if (__builtin_expect(exclAc.header.kind != CH_CELL_ARRAY ||
+            (exclAc.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0 ||
+            exclAc.header.aux != CH_ELEM_PACKED_SV, 0)) return 0;
+    uint32_t exclCount = exclAc.header.extra;
+    if (__builtin_expect(exclCount > CH_OBJ_REST_MAX_EXCL, 0)) return 0;
+    uint32_t exclAtoms[CH_OBJ_REST_MAX_EXCL];
+    if (exclCount > 0u) {
+        if (__builtin_expect(exclAc.storage == 0u, 0)) return 0;
         uint32_t slen;
         memcpy(&slen, cage + exclAc.storage + offsetof(ChSmallValueArrayCell, len), 4);
-        if (__builtin_expect(slen < 1u, 0)) return 0;
-        uint32_t ksv;
-        memcpy(&ksv, cage + exclAc.storage + sizeof(ChSmallValueArrayCell), 4);
-        if (__builtin_expect((ksv & CH_STAG_MASK) != CH_STAG_STRING, 0)) return 0;
-        uint32_t klen = 0, dummyIdx = 0;
-        if (__builtin_expect(!ch_byval_pack_key16(cage, CH_PTAG_STRING | (uint64_t)(ksv & ~7u), &lo, &hi, &klen, &dummyIdx, 0u), 0)) return 0;
-        keyLen = (uint16_t)klen;
-    } else if (exclAc.header.extra != 0u) {
+        if (__builtin_expect(slen < exclCount, 0)) return 0;
+        for (uint32_t i = 0u; i < exclCount; i++) {
+            uint32_t ksv;
+            memcpy(&ksv, cage + exclAc.storage + sizeof(ChSmallValueArrayCell) + (size_t)i * 4u, 4);
+            if (__builtin_expect((ksv & CH_STAG_MASK) != CH_STAG_STRING, 0)) return 0;
+            uint32_t kOff = ksv & ~7u;
+            if (__builtin_expect(kOff == 0u, 0)) return 0;
+            ChStringInlineCell ks;
+            memcpy(&ks, cage + kOff, sizeof(ks));
+            if (__builtin_expect(ks.header.kind != CH_CELL_STRING_INLINE ||
+                    (ks.header.flags & CH_FLAG_ASCII) == 0u ||
+                    ks.header.extra == 0u || ks.pad == 0u, 0)) return 0;
+            exclAtoms[i] = ks.pad;
+        }
+    }
+    uint32_t srcShape = srcOc.header.extra;
+    const ChObjRestEntry *e = &vm->objRestCache[ch_obj_rest_hash(srcShape, exclAtoms, exclCount)];
+    if (__builtin_expect(e->valid == 0 || e->srcShapeId != srcShape ||
+            e->exclCount != exclCount || e->epoch != vm->picEpoch, 0)) {
         return 0;
     }
-    uint32_t srcShape = srcHdr.extra;
-    const ChObjRestEntry *e = &vm->objRestCache[ch_obj_rest_hash(srcShape, lo, hi, keyLen)];
-    if (__builtin_expect(e->valid == 0 || e->srcShapeId != srcShape || e->keyLo != lo || e->keyHi != hi || e->keyLen != keyLen || e->epoch != vm->picEpoch, 0)) {
-        return 0;
+    for (uint32_t i = 0u; i < exclCount; i++) {
+        if (__builtin_expect(e->exclAtoms[i] != exclAtoms[i], 0)) return 0;
     }
     uint32_t numCopy = e->numCopy;
     uint32_t cap = e->dstInlineCap;
+    uint32_t srcInline = srcOc.header.aux;
+    uint32_t srcOvLen = 0u;
+    if (srcOc.overflow != 0u) {
+        memcpy(&srcOvLen, cage + srcOc.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+    }
     uint32_t copySvs[CH_OBJ_REST_MAX_COPY];
-    for (uint32_t i = 0; i < numCopy; i++) {
+    for (uint32_t i = 0u; i < numCopy; i++) {
         uint32_t sSlot = e->srcSlots[i];
-        if (__builtin_expect(sSlot >= srcHdr.aux, 0)) return 0;
         uint32_t sv;
-        memcpy(&sv, cage + srcOff + sizeof(ChObjectCell) + (size_t)sSlot * 4u, 4);
+        if (sSlot < srcInline) {
+            memcpy(&sv, cage + srcOff + sizeof(ChObjectCell) + (size_t)sSlot * 4u, 4);
+        } else {
+            uint32_t oi = sSlot - srcInline;
+            if (__builtin_expect(srcOc.overflow == 0u || oi >= srcOvLen, 0)) return 0;
+            memcpy(&sv, cage + srcOc.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+        }
         uint32_t tag = sv & CH_STAG_MASK;
-        if (__builtin_expect(sv == CH_SV_EMPTY || tag == CH_STAG_BOXED_DOUBLE, 0)) return 0;
+        if (__builtin_expect(sv == CH_SV_EMPTY, 0)) return 0;
         if (tag == CH_STAG_OBJECT && (sv & ~7u) != 0) {
             ChCellHeader vh;
             memcpy(&vh, cage + (sv & ~7u), sizeof(vh));
@@ -7463,8 +7519,18 @@ static inline int ch_obj_rest_fast(ChVmState *vm, uint64_t srcVal, uint64_t excl
     ChObjectCell dstCell = { { CH_CELL_OBJECT, 0, (uint16_t)cap, e->dstShapeId }, 0, vm->objectProto };
     memcpy(cage + dstOff, &dstCell, sizeof(dstCell));
     uint8_t *dstSlots = cage + dstOff + sizeof(ChObjectCell);
-    for (uint32_t i = 0; i < numCopy; i++) {
-        memcpy(dstSlots + (size_t)i * 4u, &copySvs[i], 4);
+    for (uint32_t i = 0u; i < numCopy; i++) {
+        uint32_t sv = copySvs[i];
+        if (__builtin_expect((sv & CH_STAG_MASK) == CH_STAG_BOXED_DOUBLE, 0)) {
+            uint32_t boff = sv & ~7u;
+            ChCellHeader bh;
+            memcpy(&bh, cage + boff, sizeof(bh));
+            if ((bh.flags & CH_FLAG_BOXED_OWNED) != 0) {
+                bh.flags &= (uint8_t)~CH_FLAG_BOXED_OWNED;
+                memcpy(cage + boff, &bh, sizeof(bh));
+            }
+        }
+        memcpy(dstSlots + (size_t)i * 4u, &sv, 4);
     }
     for (uint32_t i = numCopy; i < cap; i++) {
         uint32_t undef = CH_SV_UNDEFINED;
