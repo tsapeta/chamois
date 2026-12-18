@@ -346,6 +346,68 @@ public final class JSModuleLoader {
         return try loadAndEvaluate(on: vm, at: virtualPath, formatOverride: format)
     }
 
+    /// Synchronously loads a module via CommonJS `require()` semantics from `referrer`.
+    /// Supports `node:*` built-ins, `node_modules`, CommonJS, JSON, and synchronous ES modules.
+    public func requireModule(
+        on vm: JSVM,
+        specifier: String,
+        from referrer: String = ""
+    ) throws -> JSValue {
+        try vm.withBoundary {
+            let resolved = try self.resolve(specifier: specifier, from: referrer, isRequire: true)
+            let dep = try self.loadState(vm: vm, path: resolved.path, formatOverride: resolved.format)
+            switch dep.format {
+            case .json:
+                guard let nsR = dep.nsRoot else { return .undefined }
+                return try vm.getPropertyThrowing(vm.getRoot(nsR), atomId: vm.internAtom("default"))
+            case .commonJS:
+                return try self.evaluateCommonJS(vm: vm, dep)
+            case .esm:
+                var vis: Set<String> = []
+                try self.linkGraph(vm: vm, dep, visited: &vis)
+                let res = try self.evaluateModuleEntry(vm: vm, dep)
+                if (dep.cycleRoot ?? dep).evalPromiseRoot != nil {
+                    throw VMError.jsException("Error: require() cannot load ES module '\(specifier)' with top-level await")
+                }
+                return res
+            }
+        }
+    }
+
+    /// Creates a Node-compatible `require(specifier)` function (with `require.resolve(specifier)`)
+    /// anchored at `referrer`.
+    public func makeRequireFunction(
+        on vm: JSVM,
+        referrer: String = ""
+    ) throws -> JSValue {
+        try vm.withBoundary {
+            let requireFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
+                guard let self else {
+                    throw VMError.jsException("Error: Module loader deallocated")
+                }
+                guard let first = args.first, let spec = vm.readString(first), !spec.isEmpty else {
+                    throw VMError.jsException("TypeError: require() expects a non-empty string specifier")
+                }
+                return try self.requireModule(on: vm, specifier: spec, from: referrer)
+            }, name: "require", length: 1)
+            let requirePin = vm.pinRoot(requireFn)
+            defer { vm.unpinRoot(requirePin) }
+
+            let resolveFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
+                guard let self else { return .undefined }
+                guard let first = args.first, let spec = vm.readString(first), !spec.isEmpty else {
+                    throw VMError.jsException("TypeError: require.resolve() expects a non-empty string specifier")
+                }
+                let resolved = try self.resolve(specifier: spec, from: referrer, isRequire: true)
+                return try vm.allocString(resolved.path)
+            }, name: "resolve", length: 1)
+            let resolvePin = vm.pinRoot(resolveFn)
+            defer { vm.unpinRoot(resolvePin) }
+            try vm.setProperty(vm.getRoot(requirePin), atomId: vm.internAtom("resolve"), value: vm.getRoot(resolvePin))
+            return vm.getRoot(requirePin)
+        }
+    }
+
     /// Unpin all `HostRoot`s held by cached modules on `vm` and clear the module cache.
     public func clearCache(on vm: JSVM) {
         for (_, st) in states {
@@ -607,46 +669,9 @@ public final class JSModuleLoader {
         try vm.setProperty(vm.getRoot(modulePin), atomId: vm.internAtom("filename"), value: vm.getRoot(modIdPin))
         try vm.setProperty(vm.getRoot(modulePin), atomId: vm.internAtom("loaded"), value: .bool(false))
 
-        let referrerPath = st.path
-        let requireFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
-            guard let self else {
-                throw VMError.jsException("Error: Module loader deallocated")
-            }
-            guard let first = args.first, let spec = vm.readString(first), !spec.isEmpty else {
-                throw VMError.jsException("TypeError: require() expects a non-empty string specifier")
-            }
-            let resolved = try self.resolve(specifier: spec, from: referrerPath, isRequire: true)
-            let dep = try self.loadState(vm: vm, path: resolved.path, formatOverride: resolved.format)
-            switch dep.format {
-            case .json:
-                guard let nsR = dep.nsRoot else { return .undefined }
-                return try vm.getPropertyThrowing(vm.getRoot(nsR), atomId: vm.internAtom("default"))
-            case .commonJS:
-                return try self.evaluateCommonJS(vm: vm, dep)
-            case .esm:
-                var vis: Set<String> = []
-                try self.linkGraph(vm: vm, dep, visited: &vis)
-                let res = try self.evaluateModuleEntry(vm: vm, dep)
-                if (dep.cycleRoot ?? dep).evalPromiseRoot != nil {
-                    throw VMError.jsException("Error: require() cannot load ES module '\(spec)' with top-level await")
-                }
-                return res
-            }
-        }, name: "require", length: 1)
+        let requireFn = try makeRequireFunction(on: vm, referrer: st.path)
         let requirePin = vm.pinRoot(requireFn)
         defer { vm.unpinRoot(requirePin) }
-
-        let resolveFn = try vm.registerNativeFunction({ [weak self] vm, _, args in
-            guard let self else { return .undefined }
-            guard let first = args.first, let spec = vm.readString(first), !spec.isEmpty else {
-                throw VMError.jsException("TypeError: require.resolve() expects a non-empty string specifier")
-            }
-            let resolved = try self.resolve(specifier: spec, from: referrerPath, isRequire: true)
-            return try vm.allocString(resolved.path)
-        }, name: "resolve", length: 1)
-        let resolvePin = vm.pinRoot(resolveFn)
-        defer { vm.unpinRoot(resolvePin) }
-        try vm.setProperty(vm.getRoot(requirePin), atomId: vm.internAtom("resolve"), value: vm.getRoot(resolvePin))
 
         let dirPath = URL(fileURLWithPath: st.path).deletingLastPathComponent().path
         let dirnameVal = try vm.allocString(dirPath)

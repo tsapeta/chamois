@@ -15,6 +15,11 @@ final class REPLSession {
         let transcriptCount: Int
     }
 
+    private final class LoaderBox {
+        var loader: CLIModuleLoader
+        init(_ loader: CLIModuleLoader) { self.loader = loader }
+    }
+
     private let baseOptions: CLIOptions
     private var tsMode: Bool
     private var aotMode: Bool
@@ -23,7 +28,8 @@ final class REPLSession {
     private var showTiming: Bool
     private var vm: JSVM
     private var timers: JSTimerScheduler
-    private var moduleLoader: CLIModuleLoader
+    private var moduleLoaderBox: LoaderBox
+    private var moduleLoader: CLIModuleLoader { moduleLoaderBox.loader }
     private var inspector: REPLInspector
     private var keptAOTLibraries: [CompiledAOTLibrary] = []
     private let editor = REPLEditor()
@@ -86,31 +92,84 @@ final class REPLSession {
         let (vm, timers) = try makeVM(options: options)
         self.vm = vm
         self.timers = timers
-        self.moduleLoader = CLIModuleLoader(options: options)
+        self.moduleLoaderBox = LoaderBox(CLIModuleLoader(options: options))
         self.inspector = try REPLInspector(vm: self.vm)
-        wireDynamicImport()
+        try wireModuleSystem()
     }
 
-    private func wireDynamicImport() {
-        let loader = self.moduleLoader
-        vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
-            let resolved = try loader.resolveModule(referrer: referrer, specifier: specifier, isRequire: false)
-            return try loader.loadAndEvaluate(vm: vm, path: resolved.path, formatOverride: resolved.format)
-        }
+    private static func currentREPLReferrer() -> String {
+        URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("<repl>")
+            .path
     }
 
-    private func resetContext() throws {
+    private func currentLoaderOptions() -> CLIOptions {
         var opts = baseOptions
         opts.aot = aotMode
         opts.jit = jitMode
+        return opts
+    }
+
+    private func wireModuleSystem() throws {
+        let box = self.moduleLoaderBox
+        vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
+            let effectiveReferrer = (referrer.isEmpty || referrer.hasPrefix("<repl"))
+                ? Self.currentREPLReferrer()
+                : referrer
+            let resolved = try box.loader.resolveModule(referrer: effectiveReferrer, specifier: specifier, isRequire: false)
+            return try box.loader.loadAndEvaluate(vm: vm, path: resolved.path, formatOverride: resolved.format)
+        }
+
+        // Install global `require(specifier)` + `require.resolve(specifier)` anchored to cwd.
+        try vm.withBoundary {
+            let requireFn = try vm.registerNativeFunction({ vm, _, args in
+                guard let first = args.first, let spec = vm.readString(first), !spec.isEmpty else {
+                    throw VMError.jsException("TypeError: require() expects a non-empty string specifier")
+                }
+                return try box.loader.inner.requireModule(
+                    on: vm,
+                    specifier: spec,
+                    from: Self.currentREPLReferrer()
+                )
+            }, name: "require", length: 1)
+            let requirePin = vm.pinRoot(requireFn)
+            defer { vm.unpinRoot(requirePin) }
+
+            let resolveFn = try vm.registerNativeFunction({ vm, _, args in
+                guard let first = args.first, let spec = vm.readString(first), !spec.isEmpty else {
+                    throw VMError.jsException("TypeError: require.resolve() expects a non-empty string specifier")
+                }
+                let resolved = try box.loader.resolveModule(
+                    referrer: Self.currentREPLReferrer(),
+                    specifier: spec,
+                    isRequire: true
+                )
+                return try vm.allocString(resolved.path)
+            }, name: "resolve", length: 1)
+            let resolvePin = vm.pinRoot(resolveFn)
+            defer { vm.unpinRoot(resolvePin) }
+            try vm.setProperty(vm.getRoot(requirePin), atomId: vm.internAtom("resolve"), value: vm.getRoot(resolvePin))
+            try vm.setGlobal("require", vm.getRoot(requirePin))
+        }
+    }
+
+    /// Replaces the cached module loader after `vm.rollback(to:)` so no post-checkpoint `HostRoot`
+    /// cached inside `JSModuleLoader` can be dereferenced on the rewound VM.
+    private func resetModuleCacheAfterRollback() {
+        keptAOTLibraries.append(contentsOf: moduleLoaderBox.loader.keptAOTLibraries)
+        moduleLoaderBox.loader = CLIModuleLoader(options: currentLoaderOptions())
+    }
+
+    private func resetContext() throws {
+        let opts = currentLoaderOptions()
         let (newVM, newTimers) = try makeVM(options: opts)
-        let newLoader = CLIModuleLoader(options: opts)
+        let newBox = LoaderBox(CLIModuleLoader(options: opts))
         let newInspector = try REPLInspector(vm: newVM)
         self.timers.clearAll(on: self.vm)
         self.inspector = newInspector
         self.timers = newTimers
         self.vm = newVM
-        self.moduleLoader = newLoader
+        self.moduleLoaderBox = newBox
         self.keptAOTLibraries.removeAll()
         self.undoStack.removeAll()
         self.namedSnapshots.removeAll()
@@ -119,7 +178,7 @@ final class REPLSession {
         self.cachedBaseCheckpoint = nil
         self.lastCheckpointNs = 0
         self.lineNumber = 0
-        wireDynamicImport()
+        try wireModuleSystem()
     }
 
     private var currentLanguage: SourceLanguage {
@@ -598,6 +657,7 @@ final class REPLSession {
                 let t0 = ChamoisPlatform.monotonicNanoseconds()
                 try vm.rollback(to: prev.checkpoint)
                 let dtUs = (ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000
+                resetModuleCacheAfterRollback()
                 if sessionTranscript.count > prev.transcriptCount {
                     sessionTranscript.removeLast(sessionTranscript.count - prev.transcriptCount)
                 }
@@ -661,6 +721,7 @@ final class REPLSession {
                 let t0 = ChamoisPlatform.monotonicNanoseconds()
                 try vm.rollback(to: snap.checkpoint)
                 let dtUs = (ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000
+                resetModuleCacheAfterRollback()
                 if sessionTranscript.count > snap.transcriptCount {
                     sessionTranscript.removeLast(sessionTranscript.count - snap.transcriptCount)
                 }
@@ -822,6 +883,7 @@ final class REPLSession {
         let prevJitThresh = vm.jitThreshold
         defer {
             _ = try? vm.rollback(to: baseCP)
+            resetModuleCacheAfterRollback()
             vm.jitEnabled = prevJit
             vm.jitThreshold = prevJitThresh
         }
@@ -1086,6 +1148,25 @@ final class REPLSession {
     private func evaluateREPLSource(_ rawSource: String, moduleName: String, language: SourceLanguage) throws -> JSValue {
         let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // 0. Top-level static `import` declarations (`import path from 'node:path'`, `import { join } from '...'`).
+        if let rewritten = REPLImports.rewrite(trimmed) {
+            if rewritten.importStatements.isEmpty && rewritten.trailingCode.isEmpty {
+                // Pure `import type ...` erasure
+                return .undefined
+            }
+            var bodyParts = rewritten.importStatements
+            if !rewritten.trailingCode.isEmpty {
+                let exprCandidate = "(async () => { return (\(rewritten.trailingCode)); })()"
+                if (try? JSCompiler.compile(exprCandidate, moduleName: moduleName, language: language)) != nil {
+                    bodyParts.append("return (\(rewritten.trailingCode));")
+                } else {
+                    bodyParts.append(buildTopLevelAwaitBody(rewritten.trailingCode))
+                }
+            }
+            let body = bodyParts.joined(separator: "\n")
+            return try executeAsyncBody(body, moduleName: moduleName, language: language)
+        }
+
         // 1. Bare object literal `{ a: 1, b: 2 }` -> auto-wrap as `({ a: 1, b: 2 })` if valid expression.
         if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") && !containsTopLevelAwait(trimmed) {
             let wrapped = "(\(trimmed))"
@@ -1123,15 +1204,16 @@ final class REPLSession {
     }
 
     private func executeTopLevelAwait(_ source: String, moduleName: String, language: SourceLanguage) throws -> JSValue {
-        let wrapped: String
         let exprCandidate = "(async () => { return (\(source)); })()"
         if (try? JSCompiler.compile(exprCandidate, moduleName: moduleName, language: language)) != nil {
-            wrapped = exprCandidate
-        } else {
-            let hoisted = buildTopLevelAwaitBody(source)
-            wrapped = "(async () => { \(hoisted) })()"
+            return try executeAsyncBody("return (\(source));", moduleName: moduleName, language: language)
         }
+        let hoisted = buildTopLevelAwaitBody(source)
+        return try executeAsyncBody(hoisted, moduleName: moduleName, language: language)
+    }
 
+    private func executeAsyncBody(_ body: String, moduleName: String, language: SourceLanguage) throws -> JSValue {
+        let wrapped = "(async () => { \(body) })()"
         let promiseVal = try executeScript(wrapped, moduleName: moduleName, language: language)
         guard vm.inspectPromiseState(promiseVal) != nil else {
             return promiseVal
@@ -1272,6 +1354,15 @@ final class REPLSession {
             return true
         }
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rewritten = REPLImports.rewrite(trimmed) {
+            if rewritten.trailingCode.isEmpty {
+                return false
+            }
+            let body = (rewritten.importStatements + [rewritten.trailingCode]).joined(separator: "\n")
+            if (try? JSCompiler.compile("(async () => { \(body) })()", moduleName: "<repl:probe>", language: language)) != nil {
+                return false
+            }
+        }
         if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") {
             if (try? JSCompiler.compile("(\(trimmed))", moduleName: "<repl:probe>", language: language)) != nil {
                 return false

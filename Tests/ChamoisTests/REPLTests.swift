@@ -134,6 +134,90 @@ struct REPLTests {
         #expect(res.stdout.contains("'undefined'"))
     }
 
+    @Test("REPL require(), require.resolve(), and top-level static import (ESM, CJS, JSON, node:*, TS type erasure, and checkpoint rollback)")
+    func testREPLRequireAndStaticImport() throws {
+        let cli = try #require(ChamoisTests.builtChamoisCLIURL())
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chamois_repl_mod_\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        try """
+        module.exports = { answer: 42, greet(name) { return "hi " + name; } };
+        """.write(to: tmp.appendingPathComponent("helper.cjs"), atomically: true, encoding: .utf8)
+
+        try """
+        {"version": 5, "ok": true}
+        """.write(to: tmp.appendingPathComponent("data.json"), atomically: true, encoding: .utf8)
+
+        try """
+        export type HelperType = { n: number };
+        export function double(n: number): number { return n * 2; }
+        export function triple(n: number): number { return n * 3; }
+        export default "default-ts-export";
+        """.write(to: tmp.appendingPathComponent("mod.ts"), atomically: true, encoding: .utf8)
+
+        try """
+        globalThis.__sideEffectLoaded = "ran";
+        """.write(to: tmp.appendingPathComponent("side.js"), atomically: true, encoding: .utf8)
+
+        let res = try runREPLPiped(cli, commands: [
+            // 1. CommonJS require() + require.resolve() + node:* + JSON
+            "const p = require('node:path'); p.join('a', 'b')",
+            "require('./helper.cjs').greet('chamois')",
+            "require.resolve('./helper.cjs').endsWith('helper.cjs')",
+            "require('./data.json').version",
+            // 2. Checkpoint before static imports so we can test rollback + re-import safety
+            "/snap before_imports",
+            // 3. Default, named, aliased, namespace, combined, TS type-only, side-effect, and multi-line imports
+            "import pathMod from 'node:path'",
+            "pathMod.basename('/tmp/demo.ts')",
+            "import { join as pjoin } from 'node:path'",
+            "pjoin('x', 'y')",
+            "import * as modNS from './mod.ts'",
+            "modNS.double(21)",
+            "/ts",
+            "import type { HelperType } from './mod.ts'",
+            "import defVal, { double as dbl, type HelperType } from './mod.ts'",
+            "defVal + ':' + dbl(5)",
+            "import './side.js'",
+            "globalThis.__sideEffectLoaded",
+            "import {",
+            "  triple,",
+            "} from './mod.ts'",
+            "triple(7)",
+            // Trailing expression after static import on same line
+            "import { double as d2 } from './mod.ts'; d2(9)",
+            // Missing named export throws a clean SyntaxError
+            "import { doesNotExist } from './mod.ts'",
+            // Rollback past imports, then re-import cleanly (no stale HostRoot in module loader)
+            "/restore before_imports",
+            "typeof pathMod",
+            "import { triple as t2 } from './mod.ts'",
+            "t2(4)",
+            "require('./helper.cjs').answer",
+            "/exit",
+        ], cwd: tmp)
+
+        #expect(res.exitCode == 0)
+        #expect(res.stdout.contains("'a/b'"))
+        #expect(res.stdout.contains("'hi chamois'"))
+        #expect(res.stdout.contains("true"))
+        #expect(res.stdout.contains("\n5\n"))
+        #expect(res.stdout.contains("'demo.ts'"))
+        #expect(res.stdout.contains("'x/y'"))
+        #expect(res.stdout.contains("\n42\n"))
+        #expect(res.stdout.contains("'default-ts-export:10'"))
+        #expect(res.stdout.contains("'ran'"))
+        #expect(res.stdout.contains("\n21\n"))
+        #expect(res.stdout.contains("\n18\n"))
+        #expect(res.stderr.contains("does not provide an export named doesNotExist")
+            || res.stderr.contains("does not provide an export named"))
+        #expect(res.stdout.contains("'undefined'"))
+        #expect(res.stdout.contains("\n12\n"))
+        #expect(res.stdout.contains("Restored checkpoint 'before_imports'"))
+    }
+
     #if os(macOS)
     @Test("Interactive PTY REPL: top header, instant / palette, regex auto-dismiss, live preview rollback, Tab popup, multi-line, ghost accept, and Ctrl+R")
     func testInteractivePTYREPL() throws {
