@@ -9,7 +9,7 @@
       <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.16"/>
       <stop offset="100%" stop-color="#0b0e14" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="glowBR" cx="1120" cy="740" r="420" gradientUnits="userSpaceOnUse">
+    <radialGradient id="glowBR" cx="1124" cy="740" r="420" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ea580c" stop-opacity="0.10"/>
       <stop offset="100%" stop-color="#0b0e14" stop-opacity="0"/>
     </radialGradient>
@@ -111,7 +111,7 @@
 
   <rect x="422" y="114" width="356" height="106" rx="14" fill="#0f1520" fill-opacity="0.88" stroke="#94a3b8" stroke-opacity="0.16" stroke-width="1"/>
   <text x="444" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="33" font-weight="700" fill="#ffffff">8,576</text>
-  <text x="444" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e2e8f0">Chamois Pure Interpreter · #1 Interp</text>
+  <text x="444" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e2e8f0">Chamois · #1 Pure Interpreter</text>
   <text x="444" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">1.04x Static Hermes AOT · 1.34x Hermes · 1.38x V8</text>
 
   <rect x="796" y="114" width="356" height="106" rx="14" fill="#0f1520" fill-opacity="0.88" stroke="#94a3b8" stroke-opacity="0.16" stroke-width="1"/>
@@ -123,64 +123,64 @@
   <rect x="48" y="240" width="1104" height="476" rx="16" fill="#0d121c" fill-opacity="0.90" stroke="#94a3b8" stroke-opacity="0.14" stroke-width="1"/>
   <text x="274" y="270" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#64748b" letter-spacing="0.7">ENGINE</text>
   <text x="292" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#64748b" letter-spacing="0.7">COMPOSITE SCORE (HIGHER IS FASTER)</text>
-  <text x="988" y="270" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#fcd34d" letter-spacing="0.7">SCORE</text>
-  <text x="1120" y="270" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#64748b" letter-spacing="0.7">VS AOT</text>
+  <text x="982" y="270" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#fcd34d" letter-spacing="0.7">SCORE</text>
+  <text x="1124" y="270" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#64748b" letter-spacing="0.7">VS AOT</text>
   <line x1="72" y1="280" x2="1128" y2="280" stroke="#94a3b8" stroke-opacity="0.14" stroke-width="1"/>
   
     <text x="274" y="307" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#fde68a">Chamois (Opt-In JIT)</text>
-    <rect x="292" y="290" width="600" height="24" rx="6" fill="#161f30"/>
-    <rect x="292" y="290" width="600.0" height="24" rx="6" fill="url(#barJit)"/>
-    <text x="988" y="307" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="700" fill="#fde68a">20,911</text>
-    <rect x="1006" y="291" width="114" height="22" rx="6" fill="rgba(251,191,36,0.10)" stroke="rgba(251,191,36,0.28)" stroke-width="1"/>
-    <text x="1063.0" y="306" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#fde68a">Opt-in JIT</text>
+    <rect x="292" y="290" width="592" height="24" rx="6" fill="#161f30"/>
+    <rect x="292" y="290" width="592.0" height="24" rx="6" fill="url(#barJit)"/>
+    <text x="982" y="307" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="700" fill="#fde68a">20,911</text>
+    <rect x="1000" y="291" width="124" height="22" rx="6" fill="rgba(251,191,36,0.10)" stroke="rgba(251,191,36,0.28)" stroke-width="1"/>
+    <text x="1062.0" y="306" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#fde68a">Opt-in JIT</text>
     <text x="274" y="353" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#ffffff">Chamois (AOT)</text>
-    <rect x="292" y="336" width="600" height="24" rx="6" fill="#161f30"/>
-    <rect x="292" y="336" width="546.3" height="24" rx="6" fill="url(#barAot)"/>
-    <text x="988" y="353" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="700" fill="#fcd34d">19,041</text>
-    <rect x="1006" y="337" width="114" height="22" rx="6" fill="rgba(245,158,11,0.16)" stroke="rgba(251,191,36,0.38)" stroke-width="1"/>
-    <text x="1063.0" y="352" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#fcd34d">#1 JIT-less</text>
+    <rect x="292" y="336" width="592" height="24" rx="6" fill="#161f30"/>
+    <rect x="292" y="336" width="539.0" height="24" rx="6" fill="url(#barAot)"/>
+    <text x="982" y="353" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="700" fill="#fcd34d">19,041</text>
+    <rect x="1000" y="337" width="124" height="22" rx="6" fill="rgba(245,158,11,0.16)" stroke="rgba(251,191,36,0.38)" stroke-width="1"/>
+    <text x="1062.0" y="352" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#fcd34d">#1 JIT-less</text>
     <text x="274" y="399" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="500" fill="#cbd5e1">Ibex (AOT)</text>
-    <rect x="292" y="382" width="600" height="24" rx="6" fill="#161f30"/>
-    <rect x="292" y="382" width="327.3" height="24" rx="6" fill="url(#barMuted)"/>
-    <text x="988" y="399" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">11,409</text>
-    <rect x="1006" y="383" width="114" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
-    <text x="1063.0" y="398" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.60x</text>
+    <rect x="292" y="382" width="592" height="24" rx="6" fill="#161f30"/>
+    <rect x="292" y="382" width="322.9" height="24" rx="6" fill="url(#barMuted)"/>
+    <text x="982" y="399" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">11,409</text>
+    <rect x="1000" y="383" width="124" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
+    <text x="1062.0" y="398" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.60x</text>
     <text x="274" y="445" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#fcd34d">Chamois (Interpreter)</text>
-    <rect x="292" y="428" width="600" height="24" rx="6" fill="#161f30"/>
-    <rect x="292" y="428" width="246.1" height="24" rx="6" fill="url(#barInterp)"/>
-    <text x="988" y="445" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="700" fill="#fcd34d">8,576</text>
-    <rect x="1006" y="429" width="114" height="22" rx="6" fill="rgba(245,158,11,0.14)" stroke="rgba(251,191,36,0.34)" stroke-width="1"/>
-    <text x="1063.0" y="444" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#fcd34d">#1 Interp</text>
+    <rect x="292" y="428" width="592" height="24" rx="6" fill="#161f30"/>
+    <rect x="292" y="428" width="242.8" height="24" rx="6" fill="url(#barInterp)"/>
+    <text x="982" y="445" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="700" fill="#fcd34d">8,576</text>
+    <rect x="1000" y="429" width="124" height="22" rx="6" fill="rgba(245,158,11,0.14)" stroke="rgba(251,191,36,0.34)" stroke-width="1"/>
+    <text x="1062.0" y="444" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#fcd34d">#1 Interpreter</text>
     <text x="274" y="491" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="500" fill="#cbd5e1">Static Hermes (AOT)</text>
-    <rect x="292" y="474" width="600" height="24" rx="6" fill="#161f30"/>
-    <rect x="292" y="474" width="235.5" height="24" rx="6" fill="url(#barMuted)"/>
-    <text x="988" y="491" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">8,207</text>
-    <rect x="1006" y="475" width="114" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
-    <text x="1063.0" y="490" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.43x</text>
+    <rect x="292" y="474" width="592" height="24" rx="6" fill="#161f30"/>
+    <rect x="292" y="474" width="232.4" height="24" rx="6" fill="url(#barMuted)"/>
+    <text x="982" y="491" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">8,207</text>
+    <rect x="1000" y="475" width="124" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
+    <text x="1062.0" y="490" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.43x</text>
     <text x="274" y="537" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="500" fill="#cbd5e1">Ibex (Interpreter)</text>
-    <rect x="292" y="520" width="600" height="24" rx="6" fill="#161f30"/>
-    <rect x="292" y="520" width="220.8" height="24" rx="6" fill="url(#barMuted)"/>
-    <text x="988" y="537" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">7,697</text>
-    <rect x="1006" y="521" width="114" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
-    <text x="1063.0" y="536" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.40x</text>
+    <rect x="292" y="520" width="592" height="24" rx="6" fill="#161f30"/>
+    <rect x="292" y="520" width="217.9" height="24" rx="6" fill="url(#barMuted)"/>
+    <text x="982" y="537" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">7,697</text>
+    <rect x="1000" y="521" width="124" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
+    <text x="1062.0" y="536" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.40x</text>
     <text x="274" y="583" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="500" fill="#cbd5e1">Hermes (Interpreter)</text>
-    <rect x="292" y="566" width="600" height="24" rx="6" fill="#161f30"/>
-    <rect x="292" y="566" width="183.2" height="24" rx="6" fill="url(#barMuted)"/>
-    <text x="988" y="583" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">6,385</text>
-    <rect x="1006" y="567" width="114" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
-    <text x="1063.0" y="582" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.34x</text>
+    <rect x="292" y="566" width="592" height="24" rx="6" fill="#161f30"/>
+    <rect x="292" y="566" width="180.8" height="24" rx="6" fill="url(#barMuted)"/>
+    <text x="982" y="583" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">6,385</text>
+    <rect x="1000" y="567" width="124" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
+    <text x="1062.0" y="582" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.34x</text>
     <text x="274" y="629" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="500" fill="#cbd5e1">V8 (JIT off)</text>
-    <rect x="292" y="612" width="600" height="24" rx="6" fill="#161f30"/>
-    <rect x="292" y="612" width="178.7" height="24" rx="6" fill="url(#barMuted)"/>
-    <text x="988" y="629" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">6,230</text>
-    <rect x="1006" y="613" width="114" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
-    <text x="1063.0" y="628" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.33x</text>
+    <rect x="292" y="612" width="592" height="24" rx="6" fill="#161f30"/>
+    <rect x="292" y="612" width="176.3" height="24" rx="6" fill="url(#barMuted)"/>
+    <text x="982" y="629" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">6,230</text>
+    <rect x="1000" y="613" width="124" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
+    <text x="1062.0" y="628" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.33x</text>
     <text x="274" y="675" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="500" fill="#cbd5e1">JSC (JIT off)</text>
-    <rect x="292" y="658" width="600" height="24" rx="6" fill="#161f30"/>
-    <rect x="292" y="658" width="149.6" height="24" rx="6" fill="url(#barMuted)"/>
-    <text x="988" y="675" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">5,214</text>
-    <rect x="1006" y="659" width="114" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
-    <text x="1063.0" y="674" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.27x</text>
+    <rect x="292" y="658" width="592" height="24" rx="6" fill="#161f30"/>
+    <rect x="292" y="658" width="147.6" height="24" rx="6" fill="url(#barMuted)"/>
+    <text x="982" y="675" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="600" fill="#cbd5e1">5,214</text>
+    <rect x="1000" y="659" width="124" height="22" rx="6" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
+    <text x="1062.0" y="674" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#94a3b8">0.27x</text>
 
   <!-- Footer -->
   <text x="48" y="746" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#64748b">Apple M5 Pro · Median of 3 (-c release) · Chamois --jit · Static Hermes -O · Node --jitless · jsc --useJIT=false · Ibex --no-lockdown</text>
