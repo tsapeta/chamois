@@ -12,8 +12,11 @@ private func handleSlowError(_ error: Error, vm: JSVM, state: UnsafeMutablePoint
     if case VMError.jsException(let msg) = error {
         if vm.hasPendingJSException {
             vm.hasPendingJSException = false
-        } else if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
-            state!.pointee.exception = errVal.raw
+        } else {
+            state!.pointee.exceptionPauseReported = 0
+            if let errVal = try? vm.makeErrorFromExceptionMessage(msg) {
+                state!.pointee.exception = errVal.raw
+            }
         }
         vm.syncToC()
         return CH_DISPATCH_THROW
@@ -617,6 +620,7 @@ extension JSVM {
                         args: UnsafeBufferPointer(start: nil, count: 0)
                     )
                 }
+                state!.pointee.exceptionPauseReported = 0
                 vm.syncToC()
                 outRet!.pointee = ret.raw
                 return CH_DISPATCH_OK
@@ -645,6 +649,7 @@ extension JSVM {
                         args: UnsafeBufferPointer(start: nil, count: 0)
                     )
                 }
+                state!.pointee.exceptionPauseReported = 0
                 vm.syncToC()
                 outRet!.pointee = ret.raw
                 return CH_DISPATCH_OK

@@ -1038,6 +1038,7 @@ extension JSCompiler {
         )
         let compiler = JSCompiler(stackGuard: stackGuard)
         compiler.emitDebugStatements = debugStatements
+        compiler.emitDebugLocals = debugStatements
         let bc = try compiler.compileProgram([.expr(wrapperFn)], moduleName: moduleName)
         return CompiledESModule(
             bytecode: bc,

@@ -93,6 +93,50 @@ static __attribute__((noinline)) int32_t ch_handle_debug_marker(
         vm, fp, marker == CH_NOP_DEBUGGER_STMT ? CH_DEBUG_EVENT_DEBUGGER : CH_DEBUG_EVENT_STATEMENT, pc);
 }
 
+/* Reports a thrown JS exception to the debugger hook before unwinding `fp`.
+ * Roots `vm->exception` across the pause so evaluations and GC during the pause cannot
+ * clobber or relocate the thrown value. */
+static __attribute__((noinline)) void ch_handle_exception_debug_event(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    const uint32_t *ip
+) {
+    if (vm->debugHook == NULL || vm->exceptionPauseMode == CH_DEBUG_EXC_NONE || vm->exceptionPauseReported != 0u) {
+        return;
+    }
+    int caught = 0;
+    if (fp != NULL) {
+        const ChCallFrame *base = vm->frames;
+        for (const ChCallFrame *f = fp; ; f--) {
+            if (f->tryDepth > 0u) {
+                caught = 1;
+                break;
+            }
+            if (base == NULL || f <= base) break;
+        }
+    }
+    if (caught && vm->exceptionPauseMode != CH_DEBUG_EXC_ALL) {
+        return;
+    }
+    vm->exceptionPauseReported = 1u;
+    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
+    const uint32_t pc = (fm->code != NULL && ip > fm->code) ? (uint32_t)(ip - fm->code) - 1u : 0u;
+    uint64_t savedExc = vm->exception;
+    ChRootBlock rb = { vm->cRootChain, &savedExc, 1u, 0u };
+    vm->cRootChain = &rb;
+    vm->fp = fp;
+    vm->curIp = ip;
+    (void)vm->debugHook(
+        vm,
+        fp,
+        caught ? CH_DEBUG_EVENT_EXCEPTION_CAUGHT : CH_DEBUG_EVENT_EXCEPTION_UNCAUGHT,
+        pc
+    );
+    vm->cRootChain = rb.prev;
+    vm->exception = savedExc;
+    vm->exceptionPauseReported = 1u;
+}
+
 /* ---- Interpreter-only fast-path helpers (AOT code does not use them) ---- */
 
 /* ECMAScript ToInt32 for the interpreter's bitwise fast paths (delegates to shared ch_f64_to_i32
@@ -9896,10 +9940,21 @@ L_leave_try: {
 
 L_throw: {
     vm->exception = regs[A_OF(w)];
+    vm->exceptionPauseReported = 0u;
     goto L_unwind_throw;
 }
 
 L_unwind_throw: {
+    if (__builtin_expect((vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) != 0u &&
+            vm->exceptionPauseMode != CH_DEBUG_EXC_NONE &&
+            vm->exceptionPauseReported == 0u, 0)) {
+        const ptrdiff_t dbgPc = (fm->code != NULL && ip >= fm->code) ? (ip - fm->code) : 0;
+        ch_handle_exception_debug_event(vm, fp, ip);
+        cage = vm->cageBase;
+        fm = &vm->funcs[fp->fnId];
+        ics = fm->ics;
+        if (fm->code != NULL) ip = fm->code + dbgPc;
+    }
     while (1) {
         if (fp->tryDepth > 0) {
             if (__builtin_expect(vm->hasFuelLimit != 0, 0)) {
@@ -9912,6 +9967,7 @@ L_unwind_throw: {
             }
             ChTryHandler h = fp->tryStack[--fp->tryDepth];
             regs[h.excReg] = vm->exception;
+            vm->exceptionPauseReported = 0u;
             ip = fm->code + h.catchPc;
             DISPATCH();
         }

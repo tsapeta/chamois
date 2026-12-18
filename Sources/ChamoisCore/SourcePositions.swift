@@ -179,6 +179,166 @@ public enum SourcePositionTable {
     }
 }
 
+// MARK: - Cold per-function local and closure variable table
+
+/// Cold debug table describing the lexical locals and closure upvalues of one function, read only
+/// when a debugger inspects a paused call frame or evaluates an expression on a call frame.
+/// Stripped by `BytecodeModule.withoutSourcePositions()` and excluded from `contentHash`.
+public enum DebugScopeTable {
+    public static let flagBoxed: UInt8 = 1
+    public static let flagSpilled: UInt8 = 2
+    public static let flagConst: UInt8 = 4
+    public static let flagParam: UInt8 = 8
+
+    public struct LocalEntry: Equatable, Sendable {
+        public var name: String
+        public var reg: UInt8
+        public var startPc: UInt32
+        public var endPc: UInt32
+        public var flags: UInt8
+        public var spillSlot: UInt32
+
+        public init(
+            name: String,
+            reg: UInt8,
+            startPc: UInt32,
+            endPc: UInt32,
+            flags: UInt8 = 0,
+            spillSlot: UInt32 = 0
+        ) {
+            self.name = name
+            self.reg = reg
+            self.startPc = startPc
+            self.endPc = endPc
+            self.flags = flags
+            self.spillSlot = spillSlot
+        }
+    }
+
+    public struct UpvalEntry: Equatable, Sendable {
+        public var name: String
+        public var index: UInt16
+        public var flags: UInt8
+
+        public init(name: String, index: UInt16, flags: UInt8 = 0) {
+            self.name = name
+            self.index = index
+            self.flags = flags
+        }
+    }
+
+    @inline(__always)
+    private static func putUVarint(_ value: UInt64, into out: inout [UInt8]) {
+        var v = value
+        while v >= 0x80 {
+            out.append(UInt8(truncatingIfNeeded: v) | 0x80)
+            v >>= 7
+        }
+        out.append(UInt8(truncatingIfNeeded: v))
+    }
+
+    @inline(__always)
+    private static func readUVarint(_ bytes: UnsafeRawBufferPointer, _ idx: inout Int) -> UInt64? {
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        while idx < bytes.count {
+            let b = bytes[idx]
+            idx += 1
+            result |= UInt64(b & 0x7F) << shift
+            if b & 0x80 == 0 { return result }
+            shift += 7
+            if shift > 63 { return nil }
+        }
+        return nil
+    }
+
+    public static func encode(locals: [LocalEntry], upvalues: [UpvalEntry]) -> [UInt8] {
+        guard !locals.isEmpty || !upvalues.isEmpty else { return [] }
+        var out: [UInt8] = []
+        out.reserveCapacity(locals.count * 12 + upvalues.count * 10 + 4)
+        putUVarint(UInt64(locals.count), into: &out)
+        for l in locals {
+            let utf8 = l.name.utf8
+            putUVarint(UInt64(utf8.count), into: &out)
+            out.append(contentsOf: utf8)
+            out.append(l.reg)
+            out.append(l.flags)
+            putUVarint(UInt64(l.startPc), into: &out)
+            let span = l.endPc >= l.startPc ? (l.endPc - l.startPc) : 0
+            putUVarint(UInt64(span), into: &out)
+            if (l.flags & flagSpilled) != 0 {
+                putUVarint(UInt64(l.spillSlot), into: &out)
+            }
+        }
+        putUVarint(UInt64(upvalues.count), into: &out)
+        for u in upvalues {
+            let utf8 = u.name.utf8
+            putUVarint(UInt64(utf8.count), into: &out)
+            out.append(contentsOf: utf8)
+            putUVarint(UInt64(u.index), into: &out)
+            out.append(u.flags)
+        }
+        return out
+    }
+
+    public static func decode(_ bytes: UnsafeRawBufferPointer) -> (locals: [LocalEntry], upvalues: [UpvalEntry]) {
+        guard !bytes.isEmpty else { return ([], []) }
+        var idx = 0
+        guard let localCountU64 = readUVarint(bytes, &idx),
+              localCountU64 <= 65_536 else { return ([], []) }
+        let localCount = Int(localCountU64)
+        var locals: [LocalEntry] = []
+        locals.reserveCapacity(min(localCount, 256))
+        for _ in 0..<localCount {
+            guard let nameLenU64 = readUVarint(bytes, &idx),
+                  nameLenU64 <= UInt64(bytes.count - idx) else { return (locals, []) }
+            let nameLen = Int(nameLenU64)
+            let name = String(decoding: UnsafeRawBufferPointer(rebasing: bytes[idx..<(idx + nameLen)]), as: UTF8.self)
+            idx += nameLen
+            guard idx + 2 <= bytes.count else { return (locals, []) }
+            let reg = bytes[idx]
+            let flags = bytes[idx + 1]
+            idx += 2
+            guard let startU64 = readUVarint(bytes, &idx),
+                  let spanU64 = readUVarint(bytes, &idx),
+                  startU64 <= UInt64(UInt32.max),
+                  spanU64 <= UInt64(UInt32.max) else { return (locals, []) }
+            let startPc = UInt32(startU64)
+            let endPc = startPc &+ UInt32(min(spanU64, UInt64(UInt32.max - startPc)))
+            var spillSlot: UInt32 = 0
+            if (flags & flagSpilled) != 0 {
+                guard let slotU64 = readUVarint(bytes, &idx),
+                      slotU64 <= UInt64(UInt32.max) else { return (locals, []) }
+                spillSlot = UInt32(slotU64)
+            }
+            locals.append(LocalEntry(name: name, reg: reg, startPc: startPc, endPc: endPc, flags: flags, spillSlot: spillSlot))
+        }
+        guard let upvalCountU64 = readUVarint(bytes, &idx),
+              upvalCountU64 <= 65_536 else { return (locals, []) }
+        let upvalCount = Int(upvalCountU64)
+        var upvalues: [UpvalEntry] = []
+        upvalues.reserveCapacity(min(upvalCount, 64))
+        for _ in 0..<upvalCount {
+            guard let nameLenU64 = readUVarint(bytes, &idx),
+                  nameLenU64 <= UInt64(bytes.count - idx) else { return (locals, upvalues) }
+            let nameLen = Int(nameLenU64)
+            let name = String(decoding: UnsafeRawBufferPointer(rebasing: bytes[idx..<(idx + nameLen)]), as: UTF8.self)
+            idx += nameLen
+            guard let uIdxU64 = readUVarint(bytes, &idx),
+                  uIdxU64 <= UInt64(UInt16.max),
+                  idx < bytes.count else { return (locals, upvalues) }
+            let flags = bytes[idx]
+            idx += 1
+            upvalues.append(UpvalEntry(name: name, index: UInt16(uIdxU64), flags: flags))
+        }
+        return (locals, upvalues)
+    }
+
+    public static func decode(_ bytes: [UInt8]) -> (locals: [LocalEntry], upvalues: [UpvalEntry]) {
+        bytes.withUnsafeBytes { decode($0) }
+    }
+}
+
 // MARK: - Code addresses and source maps
 
 extension BytecodeModule {

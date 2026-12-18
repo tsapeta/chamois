@@ -947,6 +947,7 @@ extension JSVM {
         statePtr.pointee.genShapeId = cp.genShapeId
         statePtr.pointee.hasUserNativeProto = cp.hasUserNativeProto
         statePtr.pointee.exception = CH_ETAG_UNDEFINED
+        statePtr.pointee.exceptionPauseReported = 0
 
         let argsShapeCount = cp.argsShapes.count
         withUnsafeMutablePointer(to: &statePtr.pointee.argsShapes) { tuplePtr in

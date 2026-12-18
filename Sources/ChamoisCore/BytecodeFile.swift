@@ -116,6 +116,13 @@ public final class MappedBytecodeImage: @unchecked Sendable {
     private let debugBlobSize: Int
     /// True when the file has source positions for its functions.
     public var hasSourcePositions: Bool { debugOffsetsPtr != nil }
+    /// Optional cold local/upvalue debug section (`BytecodeModule.debugLocalsSectionMagic`):
+    /// `functionCount + 1` offsets into `debugLocalsBlobPtr`, one encoded `DebugScopeTable` per function.
+    private let debugLocalsOffsetsPtr: UnsafeRawPointer?
+    private let debugLocalsBlobPtr: UnsafePointer<UInt8>?
+    private let debugLocalsBlobSize: Int
+    /// True when the file has per-function local/upvalue debug tables.
+    public var hasDebugLocals: Bool { debugLocalsOffsetsPtr != nil }
     /// Optional constant literal buffer section (`BytecodeModule.litSectionMagic`), zero-copy in place.
     public let litObjCount: Int
     public let litArrCount: Int
@@ -342,6 +349,7 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         // 1. Optional FuncExtSection ("CHBCFNX\x01"): 48-byte overflow descriptors + cold function names
         // 2. Optional DebugSection   ("CHBCDBG\x01"): per-function SourcePositionTables
         // 3. Optional LitSection     ("CHBCLIT\x02"): compact constant object/array literal templates
+        // 4. Optional LocalsSection  ("CHBCLOC\x01"): per-function DebugScopeTables (locals + upvalues)
         var fOverflowPtr: UnsafeRawPointer? = nil
         var fOverflowCount = 0
         var uNamesPtr: UnsafeRawPointer? = nil
@@ -561,6 +569,7 @@ public final class MappedBytecodeImage: @unchecked Sendable {
             if oec > 0 { lObjEntriesPtr = pObjEntries }
             if aec > 0 { lArrEntriesPtr = pArrEntries }
             if dc > 0 { lDoublesPtr = pDoubles }
+            cursor = litEnd
         }
         self.litObjCount = lObjCount
         self.litArrCount = lArrCount
@@ -572,6 +581,34 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         self.litObjEntriesPtr = lObjEntriesPtr
         self.litArrEntriesPtr = lArrEntriesPtr
         self.litDoublesPtr = lDoublesPtr
+
+        var locOffsets: UnsafeRawPointer? = nil
+        var locBlob: UnsafePointer<UInt8>? = nil
+        var locBlobSize = 0
+        if cursor >= utf8Off, cursor &+ 16 <= payloadEnd,
+           loadU64(Int(cursor)) == BytecodeModule.debugLocalsSectionMagic,
+           Int(loadU32(Int(cursor) + 8)) == fnCount {
+            let blobSize = UInt64(loadU32(Int(cursor) + 12))
+            let offsetsBytes = (UInt64(fnCount) + 1) * 4
+            let blobOff = cursor + 16 + offsetsBytes
+            if blobOff + blobSize <= payloadEnd {
+                var ok = true
+                var prev: UInt32 = 0
+                for i in 0...fnCount {
+                    let o = loadU32(Int(cursor) + 16 + i * 4)
+                    if o < prev || UInt64(o) > blobSize { ok = false; break }
+                    prev = o
+                }
+                if ok {
+                    locOffsets = rawBasePtr.advanced(by: Int(cursor) + 16)
+                    locBlob = base.advanced(by: Int(blobOff))
+                    locBlobSize = Int(blobSize)
+                }
+            }
+        }
+        self.debugLocalsOffsetsPtr = locOffsets
+        self.debugLocalsBlobPtr = locBlob
+        self.debugLocalsBlobSize = locBlobSize
 
         self.cleanup = cleanup
         committed = true
@@ -756,6 +793,17 @@ public final class MappedBytecodeImage: @unchecked Sendable {
         return UnsafeRawBufferPointer(start: UnsafeRawPointer(blob.advanced(by: start)), count: end - start)
     }
 
+    /// The encoded `DebugScopeTable` (locals + upvalues) of the function at `localId`, in place
+    /// in the image, or nil when the file has no locals section or the function has no entries.
+    public func functionDebugLocals(at localId: Int) -> UnsafeRawBufferPointer? {
+        guard localId >= 0 && localId < functionCount,
+              let offsets = debugLocalsOffsetsPtr, let blob = debugLocalsBlobPtr else { return nil }
+        let start = Int(UInt32(littleEndian: offsets.loadUnaligned(fromByteOffset: localId * 4, as: UInt32.self)))
+        let end = Int(UInt32(littleEndian: offsets.loadUnaligned(fromByteOffset: (localId + 1) * 4, as: UInt32.self)))
+        guard start < end, end <= debugLocalsBlobSize else { return nil }
+        return UnsafeRawBufferPointer(start: UnsafeRawPointer(blob.advanced(by: start)), count: end - start)
+    }
+
     public func functionGeneratorKind(at localId: Int) -> UInt8 {
         guard localId >= 0 && localId < functionCount else { return 0 }
         return funcDesc(at: localId).generatorKind
@@ -835,7 +883,8 @@ public final class MappedBytecodeImage: @unchecked Sendable {
                 code: code,
                 consts: consts,
                 sourceText: sourceText,
-                positions: functionPositions(at: i).map { [UInt8]($0) } ?? []
+                positions: functionPositions(at: i).map { [UInt8]($0) } ?? [],
+                debugLocals: functionDebugLocals(at: i).map { [UInt8]($0) } ?? []
             ).withClosureBase(d.closureBase))
         }
         var litObjs: [LiteralObjectDesc] = []
@@ -957,6 +1006,8 @@ extension BytecodeModule {
     public static let funcExtSectionMagic: UInt64 = 0x0158_4E46_4342_4843
     /// "CHBCDBG\x01" as a little-endian `u64`.
     public static let debugSectionMagic: UInt64 = 0x0147_4244_4342_4843
+    /// "CHBCLOC\x01" as a little-endian `u64`.
+    public static let debugLocalsSectionMagic: UInt64 = 0x0143_4F4C_4342_4843
     /// "CHBCLIT\x02" as a little-endian `u64` (compact constant object/array literal template section).
     public static let litSectionMagic: UInt64 = 0x0254_494C_4342_4843
 
@@ -1204,7 +1255,14 @@ extension BytecodeModule {
                 + literalArrEntries.count * 4
             )
             : 0
-        let totalBytes = litSecOff + litSecBytes + 8
+        var debugLocalsBlobSize = 0
+        for fn in functions { debugLocalsBlobSize += fn.debugLocals.count }
+        let hasDebugLocalsSection = debugLocalsBlobSize > 0 && debugLocalsBlobSize <= Int(UInt32.max)
+        let debugLocalsSecOff = litSecOff + litSecBytes
+        let debugLocalsSecBytes = hasDebugLocalsSection
+            ? Self.align8(16 + (functions.count + 1) * 4 + debugLocalsBlobSize)
+            : 0
+        let totalBytes = debugLocalsSecOff + debugLocalsSecBytes + 8
 
         return [UInt8](unsafeUninitializedCapacity: totalBytes) { buf, initialized in
             let raw = UnsafeMutableRawPointer(buf.baseAddress!)
@@ -1401,6 +1459,26 @@ extension BytecodeModule {
                     putU32(off, p)
                     off += 4
                 }
+            }
+
+            // Optional DebugLocalsSection ("CHBCLOC\x01")
+            if hasDebugLocalsSection {
+                putU64(debugLocalsSecOff, Self.debugLocalsSectionMagic)
+                putU32(debugLocalsSecOff + 8, UInt32(functions.count))
+                putU32(debugLocalsSecOff + 12, UInt32(debugLocalsBlobSize))
+                let offsetsOff = debugLocalsSecOff + 16
+                let blobOff = offsetsOff + (functions.count + 1) * 4
+                var cur = 0
+                for (i, fn) in functions.enumerated() {
+                    putU32(offsetsOff + i * 4, UInt32(cur))
+                    if !fn.debugLocals.isEmpty {
+                        fn.debugLocals.withUnsafeBytes { src in
+                            _ = memcpy(raw.advanced(by: blobOff + cur), src.baseAddress!, src.count)
+                        }
+                        cur += fn.debugLocals.count
+                    }
+                }
+                putU32(offsetsOff + functions.count * 4, UInt32(cur))
             }
 
             // Trailing full-file checksum

@@ -198,6 +198,14 @@ static CH_PRESERVE_NONE int32_t ch_tc_x_iter_step(CH_TC_PARAMS);
 
 static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_unwind_throw(CH_TC_PARAMS) {
     CH_TC_RELOAD_SLOW();
+    if (__builtin_expect((vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) != 0u &&
+            vm->exceptionPauseMode != CH_DEBUG_EXC_NONE &&
+            vm->exceptionPauseReported == 0u, 0)) {
+        const ptrdiff_t dbgPc = (fm->code != NULL && ip >= fm->code) ? (ip - fm->code) : 0;
+        ch_handle_exception_debug_event(vm, fp, ip);
+        CH_TC_RELOAD_SLOW();
+        if (fm->code != NULL) ip = fm->code + dbgPc;
+    }
     while (1) {
         if (fp->tryDepth > 0) {
             if (__builtin_expect(vm->hasFuelLimit != 0, 0)) {
@@ -210,6 +218,7 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_unwind_throw(CH_TC_PAR
             }
             ChTryHandler h = fp->tryStack[--fp->tryDepth];
             regs[h.excReg] = vm->exception;
+            vm->exceptionPauseReported = 0u;
             ip = fm->code + h.catchPc;
             CH_TC_DISPATCH();
         }
@@ -2827,6 +2836,7 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_leave_try(CH_TC_PARAMS) {
 
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_throw(CH_TC_PARAMS) {
     vm->exception = regs[A_OF(w)];
+    vm->exceptionPauseReported = 0u;
     CH_TC_TAIL(ch_tc_unwind_throw);
 }
 

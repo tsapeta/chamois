@@ -19,15 +19,16 @@ import Foundation
 /// and while the VM is paused. `onCommandQueued` tells the host that a command waits, so that a
 /// host with an idle VM can schedule `drainPendingCommands`.
 ///
-/// Supported domains: `Runtime` (evaluate, getProperties, console events, heap usage),
-/// `Debugger` (scripts, line breakpoints, pause, resume, step into / over / out, `debugger`
-/// statements), `Profiler` (sampling CPU profile), and `HeapProfiler.collectGarbage`.
+/// Supported domains: `Runtime` (evaluate, getProperties, globalLexicalScopeNames, console
+/// events, heap usage), `Debugger` (scripts, line breakpoints, pause, resume, step into / over /
+/// out, `debugger` statements, local and closure scopes, `evaluateOnCallFrame` with live
+/// write-back, `setPauseOnExceptions`), `Profiler` (sampling CPU profile), and
+/// `HeapProfiler.collectGarbage`.
 ///
-/// Line breakpoints and statement steps need code that was compiled with debug statements
-/// (`JSCompiler.compile(..., debugStatements: true)`), and they apply to interpreted code. Code
-/// without the markers reports only function calls and loop back-edges, so a breakpoint there
-/// stops at the next call or loop iteration on its line. Local variables are not visible:
-/// `Debugger.evaluateOnCallFrame` evaluates in the global scope.
+/// Line breakpoints, statement steps, and local variable inspection need code compiled with debug
+/// statements (`JSCompiler.compile(..., debugStatements: true)`), and they apply to interpreted
+/// code. Code without the markers reports only function calls, loop back-edges, `debugger`
+/// statements, and thrown exceptions.
 public final class CDPSession: @unchecked Sendable {
     private struct QueuedCommand {
         let id: Int
@@ -118,6 +119,10 @@ public final class CDPSession: @unchecked Sendable {
     /// By the function id of debug events: does the function have statement markers.
     private var statementMarkerCache: [UInt32: Bool] = [:]
     private var breakpointsActive = true
+    private var pauseOnExceptions: DebugExceptionPauseMode = .none
+    /// Monotonic counter incremented when entering and leaving a pause so scope `objectId`s from
+    /// an earlier pause expire cleanly once the VM resumes.
+    private var pauseGeneration: UInt64 = 0
     /// The number of VM modules that `syncScripts` has seen.
     private var knownModuleCount = 0
     /// The CDP script id for each VM script id (`LoadedScriptInfo.scriptId`).
@@ -404,6 +409,9 @@ public final class CDPSession: @unchecked Sendable {
         cond.lock()
         attachedVM = nil
         cond.unlock()
+        pauseOnExceptions = .none
+        pauseGeneration &+= 1
+        vm.setExceptionPauseMode(.none)
         vm.setDebuggerEnabled(false)
         vm.onDebugEvent = nil
     }
@@ -541,6 +549,7 @@ public final class CDPSession: @unchecked Sendable {
         cond.unlock()
 
         if isStopped {
+            vm.setExceptionPauseMode(.none)
             vm.setDebuggerEnabled(false)
             return true
         }
@@ -549,6 +558,8 @@ public final class CDPSession: @unchecked Sendable {
                 // The last client left. Its breakpoints go with it (the exported state keeps
                 // them for the next session), and the VM stops its debugger events.
                 debuggerEnabled = false
+                pauseOnExceptions = .none
+                vm.setExceptionPauseMode(.none)
                 if !breakpoints.isEmpty {
                     breakpoints.removeAll()
                     rebuildBreakpointIndex(exportState: false)
@@ -557,7 +568,7 @@ public final class CDPSession: @unchecked Sendable {
             }
             return true
         }
-        if !debuggerEnabled && breakpoints.isEmpty && !wantPause && curStep == .none {
+        if !debuggerEnabled && breakpoints.isEmpty && !wantPause && curStep == .none && pauseOnExceptions == .none {
             // The event came only to run the queued commands (`wakeVMLocked`).
             stopDebugEventsIfIdle(vm: vm)
             return true
@@ -565,10 +576,19 @@ public final class CDPSession: @unchecked Sendable {
 
         var shouldBreak = false
         var reason = "other"
+        var pauseData: [String: Any]? = nil
         let pausedBefore = lastStatementPause
         lastStatementPause = nil
 
-        if wantPause {
+        if kind == .exceptionCaught || kind == .exceptionUncaught {
+            let wantsThis = (pauseOnExceptions == .all)
+                || (pauseOnExceptions == .uncaught && kind == .exceptionUncaught)
+            if wantsThis {
+                shouldBreak = true
+                reason = "exception"
+                pauseData = makeRemoteObject(vm.currentDebugException(), vm: vm)
+            }
+        } else if wantPause {
             shouldBreak = true
             reason = "other"
         } else if kind == .debuggerStmt {
@@ -637,7 +657,7 @@ public final class CDPSession: @unchecked Sendable {
             isPaused = true
             cond.unlock()
             if kind == .statement { lastStatementPause = (fnId, pc) }
-            pumpPausedLoop(vm: vm, reason: reason, isInitialBreak: false, hitBreakpoints: hitIds.sorted())
+            pumpPausedLoop(vm: vm, reason: reason, isInitialBreak: false, hitBreakpoints: hitIds.sorted(), data: pauseData)
         }
         return true
     }
@@ -651,9 +671,16 @@ public final class CDPSession: @unchecked Sendable {
         return has
     }
 
-    private func pumpPausedLoop(vm: JSVM, reason: String, isInitialBreak: Bool, hitBreakpoints: [String] = []) {
+    private func pumpPausedLoop(
+        vm: JSVM,
+        reason: String,
+        isInitialBreak: Bool,
+        hitBreakpoints: [String] = [],
+        data: [String: Any]? = nil
+    ) {
+        pauseGeneration &+= 1
         if !isInitialBreak {
-            emitDebuggerPaused(vm: vm, reason: reason, hitBreakpoints: hitBreakpoints)
+            emitDebuggerPaused(vm: vm, reason: reason, hitBreakpoints: hitBreakpoints, data: data)
         }
         while true {
             cond.lock()
@@ -668,6 +695,7 @@ public final class CDPSession: @unchecked Sendable {
             cond.unlock()
             executeCommandOnVMThread(cmd, vm: vm)
         }
+        pauseGeneration &+= 1
         if debuggerEnabled && !isInitialBreak {
             broadcastEvent(method: "Debugger.resumed", params: [:])
         }
@@ -736,6 +764,22 @@ public final class CDPSession: @unchecked Sendable {
         }
     }
 
+    private static func exceptionPauseStateString(_ mode: DebugExceptionPauseMode) -> String {
+        switch mode {
+        case .none: return "none"
+        case .uncaught: return "uncaught"
+        case .all: return "all"
+        }
+    }
+
+    private static func parseExceptionPauseState(_ state: String) -> DebugExceptionPauseMode {
+        switch state {
+        case "uncaught": return .uncaught
+        case "all": return .all
+        default: return .none
+        }
+    }
+
     /// Writes the breakpoints to `exportedStateData`, which other threads can read.
     private func updateExportedState() {
         let list: [[String: Any]] = breakpoints.values.sorted(by: { $0.id < $1.id }).map { bp in
@@ -743,7 +787,10 @@ public final class CDPSession: @unchecked Sendable {
             if let regex = bp.urlRegex { entry["urlRegex"] = regex.pattern }
             return entry
         }
-        let obj: [String: Any] = ["breakpoints": list, "breakpointsActive": breakpointsActive]
+        var obj: [String: Any] = ["breakpoints": list, "breakpointsActive": breakpointsActive]
+        if pauseOnExceptions != .none {
+            obj["pauseOnExceptions"] = Self.exceptionPauseStateString(pauseOnExceptions)
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
         cond.lock()
         exportedStateData = data
@@ -757,9 +804,17 @@ public final class CDPSession: @unchecked Sendable {
         let wasSilent = suppressResponse
         isRunningCommand = true
         suppressResponse = cmd.silent
+        // Suppress pause-on-exception while executing DevTools commands so throwing expressions in
+        // `Runtime.evaluate` or `Debugger.evaluateOnCallFrame` do not trigger recursive pauses.
+        if !wasRunning {
+            vm.setExceptionPauseMode(.none)
+        }
         defer {
             isRunningCommand = wasRunning
             suppressResponse = wasSilent
+            if !wasRunning {
+                vm.setExceptionPauseMode(pauseOnExceptions)
+            }
         }
 
         let result: [String: Any]
@@ -810,7 +865,11 @@ public final class CDPSession: @unchecked Sendable {
                 if parts.count > 1, let n = Int(parts[1]) { nextBreakpointNum = max(nextBreakpointNum, n + 1) }
             }
             if let active = cmd.params["breakpointsActive"] as? Bool { breakpointsActive = active }
-            if !breakpoints.isEmpty { vm.setDebuggerEnabled(true) }
+            if let excState = cmd.params["pauseOnExceptions"] as? String {
+                pauseOnExceptions = Self.parseExceptionPauseState(excState)
+                vm.setExceptionPauseMode(pauseOnExceptions)
+            }
+            if !breakpoints.isEmpty || pauseOnExceptions != .none { vm.setDebuggerEnabled(true) }
             rebuildBreakpointIndex()
             return
 
@@ -867,6 +926,8 @@ public final class CDPSession: @unchecked Sendable {
 
         case "Debugger.disable":
             debuggerEnabled = false
+            pauseOnExceptions = .none
+            vm.setExceptionPauseMode(.none)
             breakpoints.removeAll()
             rebuildBreakpointIndex()
             vm.setDebuggerEnabled(false)
@@ -930,6 +991,17 @@ public final class CDPSession: @unchecked Sendable {
             updateExportedState()
             result = [:]
 
+        case "Debugger.setPauseOnExceptions":
+            let stateStr = cmd.params["state"] as? String ?? "none"
+            let mode = Self.parseExceptionPauseState(stateStr)
+            pauseOnExceptions = mode
+            vm.setExceptionPauseMode(mode)
+            if mode != .none {
+                vm.setDebuggerEnabled(true)
+            }
+            updateExportedState()
+            result = [:]
+
         case "Debugger.pause":
             // `receive` set the pause request. A VM that is paused already has nothing to do.
             cond.lock()
@@ -977,8 +1049,9 @@ public final class CDPSession: @unchecked Sendable {
             result = [:]
 
         case "Debugger.evaluateOnCallFrame":
+            let callFrameId = cmd.params["callFrameId"] as? String ?? ""
             let expr = cmd.params["expression"] as? String ?? ""
-            result = evaluateForCDP(expr, vm: vm)
+            result = evaluateOnCallFrameForCDP(callFrameId: callFrameId, expression: expr, vm: vm)
 
         case "Profiler.enable":
             profilerEnabled = true
@@ -1015,7 +1088,7 @@ public final class CDPSession: @unchecked Sendable {
             result = [:]
 
         case "Runtime.globalLexicalScopeNames":
-            result = ["names": [String]()]
+            result = ["names": vm.globalLexicalNames()]
 
         default:
             // Settings that this session does not have get an empty result, so that a client
@@ -1029,6 +1102,114 @@ public final class CDPSession: @unchecked Sendable {
         }
 
         sendResponse(id: cmd.id, result: result, to: cmd.clientId)
+    }
+
+    private func evaluateOnCallFrameForCDP(callFrameId: String, expression: String, vm: JSVM) -> [String: Any] {
+        guard callFrameId.hasPrefix("cf:"),
+              let frameIndex = Int(callFrameId.dropFirst(3)),
+              let initialScope = vm.captureFrameScope(frameIndex: frameIndex) else {
+            return evaluateForCDP(expression, vm: vm)
+        }
+
+        // Collect unique, initialized, in-scope local and closure bindings (locals shadow closures).
+        var orderedNames: [String] = []
+        var constNames = Set<String>()
+        var seen = Set<String>()
+        let maxBindings = 180
+
+        func addCandidates(_ vars: [DebugScopeVariable]) {
+            for v in vars {
+                guard orderedNames.count < maxBindings else { break }
+                guard !v.isUninitialized, !v.name.isEmpty,
+                      !v.name.hasPrefix("__ch_"), !v.name.hasPrefix("$ch_") else { continue }
+                if seen.insert(v.name).inserted {
+                    orderedNames.append(v.name)
+                    if v.isConst { constNames.insert(v.name) }
+                }
+            }
+        }
+        addCandidates(initialScope.locals)
+        addCandidates(initialScope.closureVars)
+
+        do {
+            let bytecode = try JSCompiler.compileDebugEval(
+                expression,
+                paramNames: orderedNames,
+                constParams: constNames,
+                isStrict: initialScope.isStrict,
+                moduleName: Self.devtoolsModuleName,
+                language: evaluatesTypeScript ? .typeScript : .javaScript
+            )
+            let remoteResult: [String: Any] = try vm.withBoundary {
+                // Load module first so any string-pool allocation/GC completes before reading
+                // live frame values.
+                let loaded = try vm.loadModule(bytecode, sourceURL: Self.devtoolsModuleName)
+                guard let freshScope = vm.captureFrameScope(frameIndex: frameIndex) else {
+                    throw VMError.runtimeError("Call frame is no longer active")
+                }
+
+                var freshByName: [String: DebugScopeVariable] = [:]
+                for v in freshScope.closureVars where !v.isUninitialized {
+                    freshByName[v.name] = v
+                }
+                for v in freshScope.locals where !v.isUninitialized {
+                    freshByName[v.name] = v
+                }
+
+                var bindings: [DebugScopeVariable?] = []
+                var argVals: [JSValue] = []
+                var origPins: [HostRoot] = []
+                bindings.reserveCapacity(orderedNames.count)
+                argVals.reserveCapacity(orderedNames.count)
+                origPins.reserveCapacity(orderedNames.count)
+                defer {
+                    for p in origPins { vm.unpinRoot(p) }
+                }
+
+                for name in orderedNames {
+                    let binding = freshByName[name]
+                    let val = binding?.value ?? .undefined
+                    bindings.append(binding)
+                    argVals.append(val)
+                    origPins.append(vm.pinRoot(val))
+                }
+
+                let outArr = try vm.runWithArgs(loaded, thisVal: freshScope.thisValue, args: argVals)
+                let outPin = vm.pinRoot(outArr)
+                defer { vm.unpinRoot(outPin) }
+
+                let resultVal = try vm.getPropertyThrowing(vm.getRoot(outPin), atomId: vm.internAtom("0"))
+                let resPin = vm.pinRoot(resultVal)
+                defer { vm.unpinRoot(resPin) }
+
+                for i in 0..<bindings.count {
+                    guard let binding = bindings[i], !binding.isConst else { continue }
+                    let newVal = try vm.getPropertyThrowing(vm.getRoot(outPin), atomId: vm.internAtom(String(1 + i)))
+                    let origVal = vm.getRoot(origPins[i])
+                    if newVal.raw != origVal.raw {
+                        try vm.writeFrameVariable(frameIndex: frameIndex, variable: binding, value: newVal)
+                    }
+                }
+                return makeRemoteObject(vm.getRoot(resPin), vm: vm)
+            }
+            return ["result": remoteResult]
+        } catch {
+            let desc = "\(error)"
+            return [
+                "result": [
+                    "type": "object",
+                    "subtype": "error",
+                    "className": "Error",
+                    "description": desc,
+                ],
+                "exceptionDetails": [
+                    "exceptionId": 1,
+                    "text": desc,
+                    "lineNumber": 0,
+                    "columnNumber": 0,
+                ],
+            ]
+        }
     }
 
     private func evaluateForCDP(_ expression: String, vm: JSVM) -> [String: Any] {
@@ -1110,9 +1291,66 @@ public final class CDPSession: @unchecked Sendable {
     }
 
     private func getPropertiesForCDP(objectId: String, vm: JSVM) -> [String: Any] {
+        if objectId.hasPrefix("chamois-scope:") {
+            return getScopePropertiesForCDP(objectId: objectId, vm: vm)
+        }
         guard let root = pinnedObjects[objectId] else {
             return ["result": []]
         }
+        return getObjectPropertiesForCDP(root: root, vm: vm)
+    }
+
+    private func getScopePropertiesForCDP(objectId: String, vm: JSVM) -> [String: Any] {
+        let parts = objectId.split(separator: ":")
+        guard parts.count >= 3, let gen = UInt64(parts[1]), gen == pauseGeneration else {
+            return ["result": []]
+        }
+        cond.lock()
+        let pausedNow = isPaused
+        cond.unlock()
+        guard pausedNow else { return ["result": []] }
+
+        let kind = parts[2]
+        if kind == "global" {
+            let gRoot = vm.pinRoot(.object(vm.globalObject))
+            defer { vm.unpinRoot(gRoot) }
+            return getObjectPropertiesForCDP(root: gRoot, vm: vm)
+        }
+        guard parts.count >= 4, let frameIndex = Int(parts[3]),
+              let scope = vm.captureFrameScope(frameIndex: frameIndex) else {
+            return ["result": []]
+        }
+        let vars: [DebugScopeVariable]
+        if kind == "local" {
+            vars = scope.locals
+        } else if kind == "closure" {
+            vars = scope.closureVars
+        } else {
+            return ["result": []]
+        }
+
+        var propList: [[String: Any]] = []
+        propList.reserveCapacity(vars.count)
+        for v in vars {
+            let remoteVal: [String: Any]
+            if v.isUninitialized {
+                remoteVal = ["type": "undefined", "description": "<uninitialized>"]
+            } else {
+                remoteVal = makeRemoteObject(v.value, vm: vm)
+            }
+            propList.append([
+                "name": v.name,
+                "value": remoteVal,
+                "writable": !v.isConst,
+                "configurable": false,
+                "enumerable": true,
+                "isOwn": true,
+            ])
+        }
+        return ["result": propList]
+    }
+
+    private func getObjectPropertiesForCDP(root: HostRoot, vm: JSVM) -> [String: Any] {
         var propList: [[String: Any]] = []
         do {
             let keysFn = try JSCompiler.compile("Object.keys", moduleName: Self.devtoolsModuleName)
@@ -1171,9 +1409,21 @@ public final class CDPSession: @unchecked Sendable {
         return h
     }
 
-    private func emitDebuggerPaused(vm: JSVM, reason: String, hitBreakpoints: [String], onlyTo clientId: Int64? = nil) {
+    private func emitDebuggerPaused(
+        vm: JSVM,
+        reason: String,
+        hitBreakpoints: [String],
+        data: [String: Any]? = nil,
+        onlyTo clientId: Int64? = nil
+    ) {
         let rawFrames = vm.captureCallFrames()
         var cdpFrames: [[String: Any]] = []
+        let globalScopeObj: [String: Any] = [
+            "type": "object",
+            "className": "global",
+            "description": "global",
+            "objectId": "chamois-scope:\(pauseGeneration):global",
+        ]
         if rawFrames.isEmpty {
             let sid = scriptSources.keys.sorted().first ?? "1"
             let url = scriptSources[sid]?.url ?? scriptURL
@@ -1184,7 +1434,7 @@ public final class CDPSession: @unchecked Sendable {
                 "url": url,
                 "scopeChain": [[
                     "type": "global",
-                    "object": ["type": "object", "className": "global", "description": "global"],
+                    "object": globalScopeObj,
                 ]],
                 "this": ["type": "object", "className": "global", "description": "global"],
             ])
@@ -1192,6 +1442,40 @@ public final class CDPSession: @unchecked Sendable {
             syncScripts(vm: vm)
             for f in rawFrames {
                 let script = clientScript(vmScriptId: f.scriptId, vmURL: f.sourceURL)
+                let scope = vm.captureFrameScope(frameIndex: f.frameIndex)
+                var scopeChain: [[String: Any]] = []
+                if let scope, !scope.locals.isEmpty {
+                    scopeChain.append([
+                        "type": "local",
+                        "object": [
+                            "type": "object",
+                            "className": "Object",
+                            "description": "Object",
+                            "objectId": "chamois-scope:\(pauseGeneration):local:\(f.frameIndex)",
+                        ],
+                    ])
+                }
+                if let scope, !scope.closureVars.isEmpty {
+                    scopeChain.append([
+                        "type": "closure",
+                        "object": [
+                            "type": "object",
+                            "className": "Object",
+                            "description": "Object",
+                            "objectId": "chamois-scope:\(pauseGeneration):closure:\(f.frameIndex)",
+                        ],
+                    ])
+                }
+                scopeChain.append([
+                    "type": "global",
+                    "object": globalScopeObj,
+                ])
+                let thisRemote: [String: Any]
+                if let scope {
+                    thisRemote = makeRemoteObject(scope.thisValue, vm: vm)
+                } else {
+                    thisRemote = ["type": "undefined"]
+                }
                 cdpFrames.append([
                     "callFrameId": "cf:\(f.frameIndex)",
                     "functionName": f.functionName,
@@ -1201,11 +1485,8 @@ public final class CDPSession: @unchecked Sendable {
                         "columnNumber": f.columnNumber,
                     ],
                     "url": script.url,
-                    "scopeChain": [[
-                        "type": "global",
-                        "object": ["type": "object", "className": "global", "description": "global"],
-                    ]],
-                    "this": ["type": "undefined"],
+                    "scopeChain": scopeChain,
+                    "this": thisRemote,
                 ])
             }
         }
@@ -1215,6 +1496,9 @@ public final class CDPSession: @unchecked Sendable {
         ]
         if !hitBreakpoints.isEmpty {
             params["hitBreakpoints"] = hitBreakpoints
+        }
+        if let data {
+            params["data"] = data
         }
         if let clientId {
             sendEvent(method: "Debugger.paused", params: params, to: clientId)
@@ -1255,7 +1539,6 @@ public final class CDPSession: @unchecked Sendable {
         "Debugger.setBlackboxPatterns",
         "Debugger.setBlackboxExecutionContexts",
         "Debugger.setBlackboxedRanges",
-        "Debugger.setPauseOnExceptions",
         "Debugger.setSkipAllPauses",
         "Debugger.setInstrumentationBreakpoint",
         "Runtime.setAsyncCallStackDepth",

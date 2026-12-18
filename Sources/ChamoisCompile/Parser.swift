@@ -67,6 +67,8 @@ public struct Parser {
     /// When true (the default), every statement list gets a `Stmt.sourcePos` marker before each
     /// statement, from which the compiler builds the source position tables.
     public var recordSourcePositions: Bool = true
+    /// Set when the parser sees a `debugger;` statement so the compiler emits local debug info.
+    public var sawDebuggerStmt: Bool = false
 
     /// The marker for a statement that starts at the current token.
     @inline(__always)
@@ -955,6 +957,7 @@ public struct Parser {
         case .kwTry:
             return try parseTryStmt()
         case .kwDebugger:
+            sawDebuggerStmt = true
             advance()
             try expectSemicolonOrASI()
             return .debuggerStmt

@@ -112,6 +112,10 @@ public struct FunctionBytecode: Sendable {
     /// the function was compiled without them. They are not part of the module's content hash,
     /// so a module has the same static AOT library with and without them.
     public private(set) var positions: [UInt8]
+    /// Cold encoded `DebugScopeTable` (local registers + closure upvalues) emitted when compiling
+    /// with `debugStatements: true` or a `debugger` statement. Excluded from `contentHash` and
+    /// cleared by `withoutSourcePositions()`.
+    public private(set) var debugLocals: [UInt8]
     /// Optional TypeScript parameter type hints (parallel to `0..<numParams`, or empty for untyped JS).
     public let paramTypeHints: [TypeHint]
     /// Optional TypeScript return type hint (`.any` for untyped JS or unannotated functions).
@@ -142,6 +146,7 @@ public struct FunctionBytecode: Sendable {
         consts: [Double],
         sourceText: String? = nil,
         positions: [UInt8] = [],
+        debugLocals: [UInt8] = [],
         paramTypeHints: [TypeHint] = [],
         returnTypeHint: TypeHint = .any,
         closureBase: UInt32 = 0,
@@ -164,6 +169,7 @@ public struct FunctionBytecode: Sendable {
         self.consts = consts
         self.sourceText = sourceText
         self.positions = positions
+        self.debugLocals = debugLocals
         self.paramTypeHints = paramTypeHints
         self.returnTypeHint = returnTypeHint
         self.closureBase = closureBase
@@ -178,10 +184,12 @@ public struct FunctionBytecode: Sendable {
         return copy
     }
 
-    /// This function without its source positions (see `BytecodeModule.withoutSourcePositions`).
+    /// This function without its source positions or local-variable debug table (see
+    /// `BytecodeModule.withoutSourcePositions`).
     public func withoutSourcePositions() -> FunctionBytecode {
         var copy = self
         copy.positions = []
+        copy.debugLocals = []
         return copy
     }
 

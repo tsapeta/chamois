@@ -1499,6 +1499,13 @@ typedef void (*ChJsiVisitHandlesFn)(void *pool, void *ctx, uint8_t isMajor, ChJs
 #define CH_DEBUG_EVENT_LOOP     3u
 #define CH_DEBUG_EVENT_DEBUGGER 4u
 #define CH_DEBUG_EVENT_STATEMENT 5u
+#define CH_DEBUG_EVENT_EXCEPTION_CAUGHT   6u
+#define CH_DEBUG_EVENT_EXCEPTION_UNCAUGHT 7u
+
+/* ChVmState.exceptionPauseMode values (CDP Debugger.setPauseOnExceptions). */
+#define CH_DEBUG_EXC_NONE     0u
+#define CH_DEBUG_EXC_UNCAUGHT 1u
+#define CH_DEBUG_EXC_ALL      2u
 
 /* Operand A of CH_OP_NOP. A NOP with A != 0 is a debugger marker: the interpreter reports it to
  * `debugHook` when CH_DEBUG_FLAG_DEBUGGER is set, and does nothing in all other cases. AOT and
@@ -1782,6 +1789,9 @@ struct ChVmState {
     uint32_t microtaskCap;
     /* Lazily allocated FIFO microtask queue (NULL on cold JSVM). */
     ChMicrotaskEntry *microtasks;
+    /* Debugger pause-on-exception mode (CH_DEBUG_EXC_*) and unwind de-duplication flag. */
+    uint32_t exceptionPauseMode;
+    uint32_t exceptionPauseReported;
 };
 /* Sets or clears bits of ChVmState.debugFlags. A debugger can request a pause from a thread that
  * does not run the VM (CH_DEBUG_FLAG_DEBUGGER), so each write is one atomic operation and no

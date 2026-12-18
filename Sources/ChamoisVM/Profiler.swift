@@ -260,6 +260,17 @@ public enum DebugEventKind: UInt32, Sendable {
     /// The start of a statement. Only modules compiled with debug statements report it. The
     /// reported pc is the pc that the source position table has for the statement.
     case statement = 5
+    /// A JS exception is about to unwind into a JS `try/catch` handler.
+    case exceptionCaught = 6
+    /// A JS exception is about to unwind past all active JS `try/catch` handlers.
+    case exceptionUncaught = 7
+}
+
+/// Controls when the interpreter reports exception events to the debugger hook.
+public enum DebugExceptionPauseMode: UInt32, Sendable {
+    case none = 0
+    case uncaught = 1
+    case all = 2
 }
 
 public struct DebugCallFrameInfo: Sendable {
@@ -567,6 +578,30 @@ extension JSVM {
     /// flags (the hook of the VM is set when the VM is made, and it stays set).
     public func requestDebuggerPauseAsync() {
         ch_vm_debug_flags_set(statePtr, UInt32(CH_DEBUG_FLAG_DEBUGGER))
+    }
+
+    /// Configures pause-on-exception reporting (`none`, `uncaught`, or `all`).
+    public func setExceptionPauseMode(_ mode: DebugExceptionPauseMode) {
+        withBoundary {
+            statePtr.pointee.exceptionPauseMode = mode.rawValue
+            if mode == .none {
+                statePtr.pointee.exceptionPauseReported = 0
+            } else {
+                statePtr.pointee.debugHook = chamoisDebugHookTrampoline
+                ch_vm_debug_flags_set(statePtr, UInt32(CH_DEBUG_FLAG_DEBUGGER))
+            }
+        }
+    }
+
+    /// Current pause-on-exception mode configured on this VM.
+    public var exceptionPauseMode: DebugExceptionPauseMode {
+        DebugExceptionPauseMode(rawValue: statePtr.pointee.exceptionPauseMode) ?? .none
+    }
+
+    /// The JS exception value currently being unwound during an `.exceptionCaught` or
+    /// `.exceptionUncaught` debug callback.
+    public func currentDebugException() -> JSValue {
+        JSValue(raw: statePtr.pointee.exception)
     }
 
     /// Capture live call stack frames from the active C call frame stack (top-of-stack first).

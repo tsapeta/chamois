@@ -3909,6 +3909,32 @@ public final class JSVM: GCRootVisitor {
         }
     }
 
+    /// Run a loaded module's entry function with an explicit `thisVal` and positional `args`.
+    @discardableResult
+    public func runWithArgs(_ loaded: LoadedModule, thisVal: JSValue, args: [JSValue]) throws -> JSValue {
+        try withBoundary {
+            let entryFnId = loaded.baseFnId &+ loaded.entryFunctionId
+            guard resolveFunctionOrigin(entryFnId)?.mod === loaded else {
+                throw VMError.foreignValue("LoadedModule does not belong to this JSVM")
+            }
+            let mark = pushTempRoot(thisVal)
+            var argIndices: [Int] = []
+            argIndices.reserveCapacity(args.count)
+            for a in args {
+                argIndices.append(pushTempRoot(a))
+            }
+            defer { popTempRoots(to: mark) }
+            let clVal = try allocClosure(fnId: entryFnId)
+            let clIdx = pushTempRoot(clVal)
+            var rootedArgs: [JSValue] = []
+            rootedArgs.reserveCapacity(argIndices.count)
+            for idx in argIndices {
+                rootedArgs.append(tempRoot(at: idx))
+            }
+            return try call(tempRoot(at: clIdx), thisVal: tempRoot(at: mark), args: rootedArgs)
+        }
+    }
+
     /// Call any JS closure or native Swift function from Swift.
     public func call(_ callee: JSValue, thisVal: JSValue = .undefined, args: [JSValue] = []) throws -> JSValue {
         try args.withUnsafeBufferPointer { buf in
@@ -4064,6 +4090,9 @@ public final class JSVM: GCRootVisitor {
         syncFromC()
         statePtr.pointee.fp = prevFp
         statePtr.pointee.curIp = callerIp
+        if prevFp == nil {
+            statePtr.pointee.exceptionPauseReported = 0
+        }
 
         if status == CH_DISPATCH_OK {
             return JSValue(raw: retRaw)
@@ -6756,6 +6785,7 @@ public final class JSVM: GCRootVisitor {
     /// Sets `value` as the pending JS exception and returns a `VMError` to throw so callers catch the exact JS value.
     public func throwJSValue(_ value: JSValue) -> VMError {
         statePtr.pointee.exception = value.raw
+        statePtr.pointee.exceptionPauseReported = 0
         hasPendingJSException = true
         return VMError.jsException(safeExceptionSummary(value))
     }

@@ -21,6 +21,9 @@ private final class ScriptedCDPClient: @unchecked Sendable {
     private var pauseList: [Pause] = []
     /// The commands to send at each pause, in order. Each entry is a list of (method, params).
     var onPause: [[(String, [String: Any])]] = []
+    /// Optional dynamic pause handler invoked with `(pauseIndex, pausedParams)` so tests can
+    /// inspect `scopeChain` / `this` / `data` and issue `Runtime.getProperties` on live objectIds.
+    var onPauseHandler: ((_ index: Int, _ params: [String: Any]) -> [(String, [String: Any])])?
 
     init(session: CDPSession, clientId: Int64 = 1) {
         self.session = session
@@ -66,6 +69,9 @@ private final class ScriptedCDPClient: @unchecked Sendable {
         lock.lock()
         received.append(obj)
         var commands: [(String, [String: Any])] = []
+        var dynamicHandler: ((_ index: Int, _ params: [String: Any]) -> [(String, [String: Any])])? = nil
+        var dynamicIndex = 0
+        var dynamicParams: [String: Any] = [:]
         if (obj["method"] as? String) == "Debugger.paused", let params = obj["params"] as? [String: Any] {
             let frames = params["callFrames"] as? [[String: Any]] ?? []
             let top = frames.first ?? [:]
@@ -76,10 +82,19 @@ private final class ScriptedCDPClient: @unchecked Sendable {
                 line: location["lineNumber"] as? Int ?? -1,
                 function: top["functionName"] as? String ?? ""
             ))
-            // A pause that the script does not expect must not block the test.
-            commands = index < onPause.count ? onPause[index] : [("Debugger.resume", [:])]
+            if let handler = onPauseHandler {
+                dynamicHandler = handler
+                dynamicIndex = index
+                dynamicParams = params
+            } else {
+                // A pause that the script does not expect must not block the test.
+                commands = index < onPause.count ? onPause[index] : [("Debugger.resume", [:])]
+            }
         }
         lock.unlock()
+        if let dynamicHandler {
+            commands = dynamicHandler(dynamicIndex, dynamicParams)
+        }
         for (method, params) in commands {
             send(method, params)
         }
@@ -173,10 +188,12 @@ struct InspectorTests {
 
         // A setting that the session does not have gets an empty result. A method that the
         // session does not have gets an error.
-        let settingId = client.send("Debugger.setPauseOnExceptions", ["state": "none"])
+        let settingId = client.send("Debugger.setSkipAllPauses", ["skip": false])
+        let excSettingId = client.send("Debugger.setPauseOnExceptions", ["state": "none"])
         let unknownId = client.send("Runtime.compileScript", ["expression": "1"])
         session.drainPendingCommands(vm: vm)
         #expect(client.result(of: settingId)?.isEmpty == true)
+        #expect(client.result(of: excSettingId)?.isEmpty == true)
         let unknownReply = client.messages.first { ($0["id"] as? Int) == unknownId }
         #expect(unknownReply?["result"] == nil)
         #expect((unknownReply?["error"] as? [String: Any])?["code"] as? Int == -32601)
@@ -788,5 +805,390 @@ struct InspectorTests {
         #expect(json?["id"] as? Int == 7)
         #expect(((json?["result"] as? [String: Any])?["result"] as? [String: Any])?["value"] as? Double == 42)
         ch_sock_shutdown_close(ws)
+    }
+
+    @Test("Debugger scopes expose locals, block shadowing, closures, and lexical this (interpreter, GC stress, file-mapped .chbc, strip-debug)")
+    func localAndClosureScopesAndThis() throws {
+        let source = """
+            let topLex = 10;
+            function makeCounter(start) {
+              let count = start;
+              const label = "cnt";
+              const cfg = { step: 2 };
+              const obj = {
+                base: 100,
+                run(delta) {
+                  let x = delta + 1;
+                  {
+                    let x = 999;
+                    debugger;
+                  }
+                  const arrow = () => {
+                    debugger;
+                    return this.base + count + x + cfg.step;
+                  };
+                  return arrow();
+                }
+              };
+              return obj.run(5);
+            }
+            globalThis.scopeOut = makeCounter(10);
+            """
+
+        // Verify `withoutSourcePositions()` strips `CHBCLOC` metadata from `.chbc` images.
+        let withDebug = try JSCompiler.compile(source, moduleName: "/app/scopes.js", debugStatements: true)
+        let mappedWithDebug = try withDebug.serialized().withUnsafeBytes { try MappedBytecodeImage(copying: $0) }
+        #expect(mappedWithDebug.hasDebugLocals)
+        let stripped = withDebug.withoutSourcePositions()
+        let mappedStripped = try stripped.serialized().withUnsafeBytes { try MappedBytecodeImage(copying: $0) }
+        #expect(!mappedStripped.hasDebugLocals)
+        #expect(!mappedStripped.hasSourcePositions)
+
+        for (gcStress, mapped) in [(false, false), (true, false), (false, true)] {
+            let vm = gcStress ? JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152) : JSVM()
+            vm.heap.gcStress = gcStress
+            let session = CDPSession(title: "scopes.js", scriptURL: "file:///app/scopes.js")
+            session.attach(to: vm)
+            let client = ScriptedCDPClient(session: session)
+            session.registerScript(scriptId: "1", url: "file:///app/scopes.js", source: source)
+            client.send("Debugger.enable")
+            session.drainPendingCommands(vm: vm)
+
+            var pause0LocalPropsId = 0
+            var pause0ClosurePropsId = 0
+            var pause0CallerLocalPropsId = 0
+            var pause0ThisPropsId = 0
+            var pause0LexNamesId = 0
+            var pause1ClosurePropsId = 0
+            var pause1ThisPropsId = 0
+            var savedScopeId = ""
+
+            client.onPauseHandler = { index, params in
+                let frames = params["callFrames"] as? [[String: Any]] ?? []
+                func scopeObjId(frameIdx: Int, type: String) -> String? {
+                    guard frameIdx < frames.count else { return nil }
+                    let chain = frames[frameIdx]["scopeChain"] as? [[String: Any]] ?? []
+                    let match = chain.first { ($0["type"] as? String) == type }
+                    return (match?["object"] as? [String: Any])?["objectId"] as? String
+                }
+                if index == 0 {
+                    if let lid = scopeObjId(frameIdx: 0, type: "local") {
+                        savedScopeId = lid
+                        pause0LocalPropsId = client.send("Runtime.getProperties", ["objectId": lid])
+                    }
+                    if let cid = scopeObjId(frameIdx: 0, type: "closure") {
+                        pause0ClosurePropsId = client.send("Runtime.getProperties", ["objectId": cid])
+                    }
+                    if let callerLid = scopeObjId(frameIdx: 1, type: "local") {
+                        pause0CallerLocalPropsId = client.send("Runtime.getProperties", ["objectId": callerLid])
+                    }
+                    if let thisOid = (frames.first?["this"] as? [String: Any])?["objectId"] as? String {
+                        pause0ThisPropsId = client.send("Runtime.getProperties", ["objectId": thisOid])
+                    }
+                    pause0LexNamesId = client.send("Runtime.globalLexicalScopeNames")
+                    return [("Debugger.resume", [:])]
+                } else if index == 1 {
+                    if let cid = scopeObjId(frameIdx: 0, type: "closure") {
+                        pause1ClosurePropsId = client.send("Runtime.getProperties", ["objectId": cid])
+                    }
+                    if let thisOid = (frames.first?["this"] as? [String: Any])?["objectId"] as? String {
+                        pause1ThisPropsId = client.send("Runtime.getProperties", ["objectId": thisOid])
+                    }
+                    return [("Debugger.resume", [:])]
+                }
+                return [("Debugger.resume", [:])]
+            }
+
+            let bytecode = try JSCompiler.compile(source, moduleName: "/app/scopes.js", debugStatements: true)
+            if mapped {
+                let image = try bytecode.serialized().withUnsafeBytes { try MappedBytecodeImage(copying: $0) }
+                try vm.withBoundary {
+                    _ = try vm.run(try vm.loadMappedModule(image, sourceURL: "/app/scopes.js"))
+                }
+            } else {
+                try vm.withBoundary {
+                    _ = try vm.run(try vm.loadModule(bytecode, sourceURL: "/app/scopes.js"))
+                }
+            }
+
+            #expect(vm.getGlobal("scopeOut").asNumber == 118)
+            #expect(client.pauses.count == 2)
+
+            func propMap(_ reqId: Int) -> [String: [String: Any]] {
+                let list = client.result(of: reqId)?["result"] as? [[String: Any]] ?? []
+                var out: [String: [String: Any]] = [:]
+                for item in list {
+                    if let name = item["name"] as? String, let val = item["value"] as? [String: Any] {
+                        out[name] = val
+                    }
+                }
+                return out
+            }
+
+            // Pause 0: inside inner block of `run`
+            let p0Locals = propMap(pause0LocalPropsId)
+            #expect(p0Locals["delta"]?["value"] as? Double == 5)
+            #expect(p0Locals["x"]?["value"] as? Double == 999)
+            let p0Closure = propMap(pause0ClosurePropsId)
+            #expect(p0Closure["count"]?["value"] as? Double == 10)
+            #expect(p0Closure["cfg"]?["objectId"] as? String != nil)
+            let p0Caller = propMap(pause0CallerLocalPropsId)
+            #expect(p0Caller["start"]?["value"] as? Double == 10)
+            #expect(p0Caller["count"]?["value"] as? Double == 10)
+            #expect(p0Caller["label"]?["value"] as? String == "cnt")
+            #expect(p0Caller["cfg"]?["objectId"] as? String != nil)
+            let p0This = propMap(pause0ThisPropsId)
+            #expect(p0This["base"]?["value"] as? Double == 100)
+            let lexNames = client.result(of: pause0LexNamesId)?["names"] as? [String] ?? []
+            #expect(lexNames.contains("topLex"))
+
+            // Pause 1: inside arrow function (`x` is outer 6, `this` is lexical `obj`)
+            let p1Closure = propMap(pause1ClosurePropsId)
+            #expect(p1Closure["count"]?["value"] as? Double == 10)
+            #expect(p1Closure["x"]?["value"] as? Double == 6)
+            let p1This = propMap(pause1ThisPropsId)
+            #expect(p1This["base"]?["value"] as? Double == 100)
+
+            // Scope objectId from an ended pause returns empty properties after resume.
+            let staleId = client.send("Runtime.getProperties", ["objectId": savedScopeId])
+            session.drainPendingCommands(vm: vm)
+            #expect((client.result(of: staleId)?["result"] as? [[String: Any]])?.isEmpty == true)
+
+            session.stop()
+            session.detach()
+        }
+    }
+
+    @Test("Debugger.evaluateOnCallFrame reads and mutates locals, closures, and caller frames with live write-back")
+    func evaluateOnCallFrameWithWriteBack() throws {
+        let source = """
+            function outer(init) {
+              let shared = init;
+              let outerLocal = 50;
+              function inner(a, b) {
+                let local = a + b;
+                const fixed = 7;
+                debugger;
+                return local + shared + fixed + this.bias;
+              }
+              const receiver = { bias: 1000, go: inner };
+              const innerRes = receiver.go(3, 4);
+              return [innerRes, shared, outerLocal];
+            }
+            globalThis.evalOut = outer(10);
+            """
+
+        for (gcStress, mapped) in [(false, false), (true, false), (false, true)] {
+            let vm = gcStress ? JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152) : JSVM()
+            vm.heap.gcStress = gcStress
+            let session = CDPSession(title: "eval.js", scriptURL: "file:///app/eval.js")
+            session.attach(to: vm)
+            let client = ScriptedCDPClient(session: session)
+            session.registerScript(scriptId: "1", url: "file:///app/eval.js", source: source)
+            client.send("Debugger.enable")
+            session.drainPendingCommands(vm: vm)
+
+            var sumEvalId = 0
+            var objLitEvalId = 0
+            var mutateEvalId = 0
+            var constErrEvalId = 0
+            var refreshedLocalPropsId = 0
+            var callerReadId = 0
+            var callerMutateId = 0
+
+            client.onPauseHandler = { _, params in
+                let frames = params["callFrames"] as? [[String: Any]] ?? []
+                let chain0 = frames.first?["scopeChain"] as? [[String: Any]] ?? []
+                let localOid = (chain0.first { ($0["type"] as? String) == "local" }?["object"] as? [String: Any])?["objectId"] as? String
+
+                sumEvalId = client.send("Debugger.evaluateOnCallFrame", [
+                    "callFrameId": "cf:0",
+                    "expression": "a + b + local + shared + this.bias",
+                ])
+                objLitEvalId = client.send("Debugger.evaluateOnCallFrame", [
+                    "callFrameId": "cf:0",
+                    "expression": "{ sum: a + b, tag: 'ok' }",
+                ])
+                mutateEvalId = client.send("Debugger.evaluateOnCallFrame", [
+                    "callFrameId": "cf:0",
+                    "expression": "local = 200; shared = 30; local + shared",
+                ])
+                constErrEvalId = client.send("Debugger.evaluateOnCallFrame", [
+                    "callFrameId": "cf:0",
+                    "expression": "fixed = 99",
+                ])
+                if let localOid {
+                    refreshedLocalPropsId = client.send("Runtime.getProperties", ["objectId": localOid])
+                }
+                callerReadId = client.send("Debugger.evaluateOnCallFrame", [
+                    "callFrameId": "cf:1",
+                    "expression": "outerLocal + shared",
+                ])
+                callerMutateId = client.send("Debugger.evaluateOnCallFrame", [
+                    "callFrameId": "cf:1",
+                    "expression": "outerLocal = 75",
+                ])
+                return [("Debugger.resume", [:])]
+            }
+
+            let bytecode = try JSCompiler.compile(source, moduleName: "/app/eval.js", debugStatements: true)
+            if mapped {
+                let image = try bytecode.serialized().withUnsafeBytes { try MappedBytecodeImage(copying: $0) }
+                try vm.withBoundary {
+                    _ = try vm.run(try vm.loadMappedModule(image, sourceURL: "/app/eval.js"))
+                }
+            } else {
+                try vm.withBoundary {
+                    _ = try vm.run(try vm.loadModule(bytecode, sourceURL: "/app/eval.js"))
+                }
+            }
+
+            #expect((client.result(of: sumEvalId)?["result"] as? [String: Any])?["value"] as? Double == 1024)
+            #expect((client.result(of: objLitEvalId)?["result"] as? [String: Any])?["type"] as? String == "object")
+            #expect((client.result(of: mutateEvalId)?["result"] as? [String: Any])?["value"] as? Double == 230)
+            #expect(client.result(of: constErrEvalId)?["exceptionDetails"] != nil)
+
+            // Subsequent Runtime.getProperties on the same paused scope sees the written-back value.
+            let refreshed = client.result(of: refreshedLocalPropsId)?["result"] as? [[String: Any]] ?? []
+            let localEntry = refreshed.first { ($0["name"] as? String) == "local" }
+            let fixedEntry = refreshed.first { ($0["name"] as? String) == "fixed" }
+            #expect((localEntry?["value"] as? [String: Any])?["value"] as? Double == 200)
+            #expect((fixedEntry?["value"] as? [String: Any])?["value"] as? Double == 7)
+
+            #expect((client.result(of: callerReadId)?["result"] as? [String: Any])?["value"] as? Double == 80)
+            #expect((client.result(of: callerMutateId)?["result"] as? [String: Any])?["value"] as? Double == 75)
+
+            // Resumed JS saw every write-back: innerRes = 200 + 30 + 7 + 1000 = 1237, shared = 30, outerLocal = 75.
+            let out = try vm.evaluate("globalThis.evalOut.join(',')")
+            #expect(vm.readString(out) == "1237,30,75")
+
+            session.stop()
+            session.detach()
+        }
+    }
+
+    @Test("Debugger.setPauseOnExceptions supports none, uncaught, and all without double-pausing or corrupting exceptions")
+    func pauseOnExceptionsModes() throws {
+        for gcStress in [false, true] {
+            let vm = gcStress ? JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 2_097_152) : JSVM()
+            vm.heap.gcStress = gcStress
+            let session = CDPSession(title: "exc.js", scriptURL: "file:///app/exc.js")
+            session.attach(to: vm)
+            let client = ScriptedCDPClient(session: session)
+            client.send("Debugger.enable")
+            session.drainPendingCommands(vm: vm)
+
+            func runScript(_ src: String) throws {
+                let bc = try JSCompiler.compile(src, moduleName: "/app/exc.js", debugStatements: true)
+                try vm.withBoundary {
+                    _ = try vm.run(try vm.loadModule(bc, sourceURL: "/app/exc.js"))
+                }
+            }
+
+            // 1. Mode "none": neither caught nor uncaught throws pause.
+            client.send("Debugger.setPauseOnExceptions", ["state": "none"])
+            session.drainPendingCommands(vm: vm)
+            try runScript("try { throw new Error('c0'); } catch (e) {}")
+            #expect(throws: Error.self) {
+                try runScript("throw new Error('u0');")
+            }
+            #expect(client.pauses.isEmpty)
+
+            // 2. Mode "uncaught": caught throws (including across Array.map) do NOT pause;
+            // uncaught throw pauses once, exposes local variables, and survives a throwing eval.
+            client.send("Debugger.setPauseOnExceptions", ["state": "uncaught"])
+            session.drainPendingCommands(vm: vm)
+            try runScript("""
+                try { throw new Error('c1'); } catch (e) {}
+                try { [1].map(function cb() { throw new Error('c2'); }); } catch (e) {}
+                """)
+            #expect(client.pauses.isEmpty)
+
+            var uncaughtEvalX = 0
+            var uncaughtThrowingEval = 0
+            client.onPauseHandler = { _, _ in
+                uncaughtEvalX = client.send("Debugger.evaluateOnCallFrame", [
+                    "callFrameId": "cf:0",
+                    "expression": "x",
+                ])
+                // Throwing inside DevTools evaluation must not trigger a recursive pause or
+                // clobber the real exception being unwound.
+                uncaughtThrowingEval = client.send("Debugger.evaluateOnCallFrame", [
+                    "callFrameId": "cf:0",
+                    "expression": "throw new Error('evalBoom')",
+                ])
+                return [("Debugger.resume", [:])]
+            }
+            var caughtErrDesc = ""
+            do {
+                try runScript("""
+                    function boom(x) {
+                      throw new RangeError('boom:' + x);
+                    }
+                    boom(42);
+                    """)
+            } catch {
+                caughtErrDesc = "\(error)"
+            }
+            #expect(caughtErrDesc.contains("boom:42"))
+            #expect(client.pauses.count == 1)
+            #expect(client.pauses.first?.reason == "exception")
+            #expect(client.pauses.first?.function == "boom")
+            let excData = client.events("Debugger.paused").first?["data"] as? [String: Any]
+            #expect((excData?["description"] as? String)?.contains("boom:42") == true)
+            #expect((client.result(of: uncaughtEvalX)?["result"] as? [String: Any])?["value"] as? Double == 42)
+            #expect(client.result(of: uncaughtThrowingEval)?["exceptionDetails"] != nil)
+
+            // 3. Mode "all": native throw, throw inside Array.map (no double-pause), and explicit re-throw.
+            client.onPauseHandler = nil
+            client.onPause = []
+            let beforeAll = client.pauses.count
+            client.send("Debugger.setPauseOnExceptions", ["state": "all"])
+            session.drainPendingCommands(vm: vm)
+            try runScript("""
+                try { JSON.parse('{bad'); } catch (e) {}
+                try {
+                  [1].map(function mapThrow() {
+                    throw new TypeError('inMap');
+                  });
+                } catch (e) {}
+                try {
+                  try {
+                    throw new Error('first');
+                  } catch (e) {
+                    throw e;
+                  }
+                } catch (e2) {}
+                """)
+            let allPauses = Array(client.pauses.dropFirst(beforeAll))
+            // 1: JSON.parse, 2: mapThrow (once only, not twice), 3: 'first', 4: re-throw 'e'
+            #expect(allPauses.count == 4)
+            #expect(allPauses.allSatisfy { $0.reason == "exception" })
+            #expect(allPauses[1].function == "mapThrow")
+
+            // Exported state persists `pauseOnExceptions` across reload.
+            let exported = session.exportedState
+            #expect(String(decoding: exported, as: UTF8.self).contains("\"pauseOnExceptions\":\"all\""))
+            session.stop()
+            session.detach()
+
+            if !gcStress {
+                let vm2 = JSVM()
+                let session2 = CDPSession(title: "exc.js", scriptURL: "file:///app/exc.js")
+                session2.attach(to: vm2)
+                let client2 = ScriptedCDPClient(session: session2)
+                session2.queueHostCommand("Debugger.enable", for: 1)
+                session2.importState(exported, for: 1)
+                session2.drainPendingCommands(vm: vm2)
+                let bc2 = try JSCompiler.compile("try { throw new Error('reloaded'); } catch (e) {}", moduleName: "/app/exc.js", debugStatements: true)
+                try vm2.withBoundary {
+                    _ = try vm2.run(try vm2.loadModule(bc2, sourceURL: "/app/exc.js"))
+                }
+                #expect(client2.pauses.count == 1)
+                #expect(client2.pauses.first?.reason == "exception")
+                session2.stop()
+                session2.detach()
+            }
+        }
     }
 }

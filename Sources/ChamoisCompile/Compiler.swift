@@ -72,6 +72,12 @@ public final class JSCompiler {
     /// `CH_NOP_STATEMENT`), so that a debugger can stop on a line and step by statement.
     /// The markers make the interpreter slower. Use them only for code that you debug.
     var emitDebugStatements = false
+    /// When true, each function emits a cold `DebugScopeTable` (local registers + upvalue names)
+    /// into `FunctionBytecode.debugLocals`. Enabled when `debugStatements` is true or a `debugger`
+    /// statement is present; zero cost in production builds.
+    var emitDebugLocals = false
+    /// Parameter names that should be treated as `const` during `compileDebugEval`.
+    private var debugEvalConstParams: Set<String> = []
     /// Retained original source string when `lazy: true` defers top-level function bodies.
     private var lazySource: String? = nil
     private var hasLazyFunctions = false
@@ -128,6 +134,7 @@ public final class JSCompiler {
             let stmts = try parser.parseProgram()
             let compiler = JSCompiler(stackGuard: stack)
             compiler.emitDebugStatements = debugStatements
+            compiler.emitDebugLocals = debugStatements || parser.sawDebuggerStmt
             if enableLazy {
                 compiler.lazySource = source
             }
@@ -202,6 +209,7 @@ public final class JSCompiler {
             let compiler = JSCompiler(stackGuard: stack)
             compiler.currentModuleName = moduleName
             compiler.emitDebugStatements = desc.debugStatements
+            compiler.emitDebugLocals = desc.debugStatements || parser.sawDebuggerStmt
             let entryId: Int
             if desc.isFuncDecl {
                 let stmt = try parser.parseFuncDecl(isAsync: false)
@@ -287,6 +295,53 @@ public final class JSCompiler {
             let stmts = try parser.parseProgram(evalContext: parseCtx)
             let compiler = JSCompiler(stackGuard: stack)
             return try compiler.compileEvalProgram(stmts, moduleName: moduleName, context: context)
+        }
+    }
+
+    /// Compiles a debugger watch/console expression for `Debugger.evaluateOnCallFrame`.
+    /// The returned module's entry function takes `paramNames` (in-scope locals and closure
+    /// variables of the paused frame) and returns `[result, param0, param1, ...]` so the caller
+    /// can read the completion value and write back any mutated non-const bindings.
+    public static func compileDebugEval(
+        _ expression: String,
+        paramNames: [String],
+        constParams: Set<String> = [],
+        isStrict: Bool = false,
+        moduleName: String = "<devtools>",
+        language: SourceLanguage = .javaScript
+    ) throws -> BytecodeModule {
+        try CompileStack.run { stack in
+            let isTS = language.isTypeScript
+            func parseInput(_ text: String) throws -> [Stmt] {
+                var lexer = Lexer(text, isTypeScript: isTS, stackGuard: stack)
+                let tokens = try lexer.tokenize()
+                var parser = Parser(tokens, isTypeScript: isTS, source: text, stackGuard: stack)
+                parser.recordSourcePositions = false
+                return try parser.parseProgram()
+            }
+            // Prefer parenthesized expression parse (handles `{ a: 1 }` object literals and
+            // assignments like `x = 10` as expressions), falling back to full statement list.
+            let stmts: [Stmt]
+            if let exprStmts = try? parseInput("(\(expression))"),
+               exprStmts.count == 1,
+               case .expr = exprStmts[0] {
+                stmts = exprStmts
+            } else {
+                stmts = try parseInput(expression)
+            }
+            let compiler = JSCompiler(stackGuard: stack)
+            compiler.currentModuleName = moduleName
+            compiler.debugEvalConstParams = constParams
+            let entryId = try compiler.compileFunction(
+                name: moduleName,
+                params: paramNames,
+                body: stmts,
+                parent: nil,
+                isTopLevel: false,
+                forceStrict: isStrict,
+                debugEvalWriteback: true
+            )
+            return try compiler.finishModule(entryId: entryId)
         }
     }
 
@@ -448,6 +503,8 @@ public final class JSCompiler {
             var evalVarDepthAtDecl: Int = -1
             var isSelfFnName: Bool = false
             var isSimpleCatchParam: Bool = false
+            var isParam: Bool = false
+            var debugLocalIdx: Int = -1
         }
         struct UpvalueRef {
             let name: String
@@ -512,6 +569,8 @@ public final class JSCompiler {
         var numICs: UInt16 = 0
         var locals: [Local] = []
         var upvalues: [UpvalueRef] = []
+        var trackDebugLocals: Bool = false
+        var debugLocals: [DebugScopeTable.LocalEntry] = []
         var scopeDepth: Int = 0
         var nextReg: UInt8 = 0
         var maxRegs: UInt8 = 0
@@ -643,7 +702,42 @@ public final class JSCompiler {
             if copy.evalVarDepthAtDecl == -1 {
                 copy.evalVarDepthAtDecl = totalEvalVarDepth
             }
+            if trackDebugLocals && !copy.name.isEmpty && (copy.name == "__ch_this" || (!copy.name.hasPrefix("__ch_") && !copy.name.hasPrefix("$ch_"))) {
+                var flags: UInt8 = 0
+                if copy.isBoxed { flags |= DebugScopeTable.flagBoxed }
+                if copy.isConst { flags |= DebugScopeTable.flagConst }
+                if copy.isParam { flags |= DebugScopeTable.flagParam }
+                var spillIdx: UInt32 = 0
+                if let slot = self.spillSlot(of: copy) {
+                    flags |= DebugScopeTable.flagSpilled
+                    spillIdx = UInt32(clamping: slot)
+                }
+                let startPc = UInt32(clamping: code.count)
+                copy.debugLocalIdx = debugLocals.count
+                debugLocals.append(DebugScopeTable.LocalEntry(
+                    name: copy.name,
+                    reg: copy.reg,
+                    startPc: startPc,
+                    endPc: UInt32.max,
+                    flags: flags,
+                    spillSlot: spillIdx
+                ))
+            }
             locals.append(copy)
+        }
+
+        func popLocals(to count: Int) {
+            guard locals.count > count else { return }
+            if trackDebugLocals {
+                let endPc = UInt32(clamping: code.count)
+                for i in count..<locals.count {
+                    let idx = locals[i].debugLocalIdx
+                    if idx >= 0 && idx < debugLocals.count && debugLocals[idx].endPc == UInt32.max {
+                        debugLocals[idx].endPc = endPc
+                    }
+                }
+            }
+            locals.removeLast(locals.count - count)
         }
 
         func isTopLevelConst(_ name: String) -> Bool {
@@ -1624,7 +1718,8 @@ public final class JSCompiler {
         inClassField: Bool = false,
         evalContext: EvalCompileContext? = nil,
         sourceText: String? = nil,
-        typeHints: FunctionTypeHints? = nil
+        typeHints: FunctionTypeHints? = nil,
+        debugEvalWriteback: Bool = false
     ) throws -> Int {
         if body.count == 1, case .lazyBody(let desc) = body[0] {
             let canDefer = (parent != nil && parent!.isTopLevel && parent!.scopeDepth == 0 &&
@@ -1696,7 +1791,8 @@ public final class JSCompiler {
                     inClassField: inClassField,
                     evalContext: evalContext,
                     sourceText: sourceText,
-                    typeHints: typeHints
+                    typeHints: typeHints,
+                    debugEvalWriteback: debugEvalWriteback
                 )
             }
         }
@@ -1725,7 +1821,8 @@ public final class JSCompiler {
                 inClassField: inClassField,
                 evalContext: evalContext,
                 sourceText: sourceText,
-                typeHints: typeHints
+                typeHints: typeHints,
+                debugEvalWriteback: debugEvalWriteback
             )
         } catch CompileError.codegenError(let msg) where msg == "Register overflow in function '\(name)'" && evalContext == nil {
             var lastError: Error = CompileError.codegenError(msg)
@@ -1761,7 +1858,8 @@ public final class JSCompiler {
                         inClassField: inClassField,
                         evalContext: evalContext,
                         sourceText: sourceText,
-                        typeHints: typeHints
+                        typeHints: typeHints,
+                        debugEvalWriteback: debugEvalWriteback
                     )
                 } catch CompileError.codegenError(let m) where m == msg {
                     lastError = CompileError.codegenError(m)
@@ -1794,18 +1892,21 @@ public final class JSCompiler {
         inClassField: Bool = false,
         evalContext: EvalCompileContext? = nil,
         sourceText: String? = nil,
-        typeHints: FunctionTypeHints? = nil
+        typeHints: FunctionTypeHints? = nil,
+        debugEvalWriteback: Bool = false
     ) throws -> Int {
         try stackGuard.check()
         // Scalar replacement of object literals that never escape (ScalarReplacement.swift). Not for
         // top-level code (its bindings are global), eval code, direct eval, generators and async
-        // functions (lowered bodies), or constructors with field initializers.
+        // functions (lowered bodies), debug builds (keep local objects inspectable), or constructors
+        // with field initializers.
         let body = (isTopLevel || evalContext != nil || generatorKind != 0 || !derivedFieldInitStmts.isEmpty
+            || emitDebugLocals || debugEvalWriteback
             || Self.containsDirectEval(in: body, recurseIntoFunctions: true))
             ? body
             : Self.scalarReplaceObjectLiterals(in: body, params: params, restParam: restParam)
         let isStrict = forceStrict || (parent?.isStrict ?? false) || Self.hasUseStrictDirective(body)
-        if isStrict {
+        if isStrict && !debugEvalWriteback {
             var seenParams: Set<String> = []
             for p in params {
                 if !p.hasPrefix("__ch_") {
@@ -1854,6 +1955,7 @@ public final class JSCompiler {
             capturedNames: captured
         )
         fb.forceBoxAllLocals = hasDescendantEval
+        fb.trackDebugLocals = emitDebugLocals && !debugEvalWriteback
         fb.inClassFieldScope = inClassField
         if let ec = evalContext {
             fb.isDirectEval = ec.isDirect
@@ -1878,7 +1980,7 @@ public final class JSCompiler {
         fb.derivedFieldInitStmts = derivedFieldInitStmts
         fb.currentClassCtorName = currentClassCtorName
 
-        let needsArguments = !isTopLevel && evalContext == nil && !isArrow && !params.contains("arguments") && restParam != "arguments" && Self.usesArguments(in: body)
+        let needsArguments = !isTopLevel && evalContext == nil && !debugEvalWriteback && !isArrow && !params.contains("arguments") && restParam != "arguments" && Self.usesArguments(in: body)
         var mappedParamIndices: Set<Int> = []
         if needsArguments && !isStrict && !hasNonSimpleParams && restParam == nil && !params.isEmpty {
             var lastIdxByName: [String: Int] = [:]
@@ -1895,7 +1997,8 @@ public final class JSCompiler {
             let r = try fb.allocReg()
             paramRegs.append(r)
             let boxed = fb.shouldBox(p) || mappedParamIndices.contains(i)
-            fb.addLocal(.init(name: p, reg: r, isBoxed: boxed, isConst: false, declKind: .varKind, depth: 0))
+            let isConstParam = debugEvalWriteback && debugEvalConstParams.contains(p)
+            fb.addLocal(.init(name: p, reg: r, isBoxed: boxed, isConst: isConstParam, declKind: isConstParam ? .constKind : .varKind, depth: 0, isParam: true))
         }
         var argsReg: UInt8? = nil
         if needsArguments {
@@ -1918,7 +2021,7 @@ public final class JSCompiler {
                 fb.emit(Insn.abx(CH_OP_LOAD_ARGUMENTS, a: rr, bx: UInt16(params.count)))
             }
             let boxed = fb.shouldBox(restParam)
-            fb.addLocal(.init(name: restParam, reg: rr, isBoxed: boxed, isConst: false, declKind: .varKind, depth: 0))
+            fb.addLocal(.init(name: restParam, reg: rr, isBoxed: boxed, isConst: false, declKind: .varKind, depth: 0, isParam: true))
         }
         if isDerivedCtor {
             let tr = try fb.allocReg()
@@ -2258,7 +2361,7 @@ public final class JSCompiler {
             fb.cachedThisReg = tr
         }
 
-        let isCompletionMode = isTopLevel || (evalContext != nil)
+        let isCompletionMode = isTopLevel || (evalContext != nil) || debugEvalWriteback
         var lastExprReg: UInt8 = 0
         if isCompletionMode {
             lastExprReg = try fb.allocReg()
@@ -2284,7 +2387,23 @@ public final class JSCompiler {
             try emitStmt(stmt, fb: fb, completionReg: compReg)
         }
 
-        if isCompletionMode {
+        if debugEvalWriteback {
+            let arrReg = try fb.allocReg()
+            fb.emit(Insn.abx(CH_OP_NEW_ARRAY, a: arrReg, bx: UInt16(1 + params.count)))
+            fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: arrReg, b: lastExprReg))
+            for i in 0..<params.count {
+                let l = fb.locals[i]
+                if l.isBoxed {
+                    let pvReg = try fb.allocReg()
+                    fb.emit(Insn.abc(CH_OP_LOAD_CELL, a: pvReg, b: l.reg))
+                    fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: arrReg, b: pvReg))
+                    fb.nextReg -= 1
+                } else {
+                    fb.emit(Insn.abc(CH_OP_ARRAY_PUSH, a: arrReg, b: l.reg))
+                }
+            }
+            fb.emit(Insn.abc(CH_OP_RET, a: arrReg))
+        } else if isCompletionMode {
             fb.emit(Insn.abc(CH_OP_RET, a: lastExprReg))
         } else {
             let retUndef = try fb.allocReg()
@@ -2293,11 +2412,38 @@ public final class JSCompiler {
         }
         }
 
+        if fb.trackDebugLocals {
+            let endPc = UInt32(clamping: fb.code.count)
+            for i in 0..<fb.debugLocals.count where fb.debugLocals[i].endPc == UInt32.max {
+                fb.debugLocals[i].endPc = endPc
+            }
+        }
         if fb.operandOverflow == nil && !fb.code.isEmpty {
             Self.peepholeOptimize(fb: fb, numParams: params.count)
         }
         if let what = fb.operandOverflow {
             throw CompileError.codegenError("Function '\(name)' has too many \(what) for the bytecode operands")
+        }
+        var encodedDebugLocals: [UInt8] = []
+        if fb.trackDebugLocals {
+            var dbgUpvals: [DebugScopeTable.UpvalEntry] = []
+            dbgUpvals.reserveCapacity(fb.upvalues.count)
+            for (idx, u) in fb.upvalues.enumerated() {
+                if u.name.isEmpty { continue }
+                // Keep `__ch_this` so arrow functions resolve lexical `this`; skip other internals.
+                if (u.name.hasPrefix("__ch_") && u.name != "__ch_this") || u.name.hasPrefix("$ch_") {
+                    continue
+                }
+                var flags: UInt8 = 0
+                if u.isBoxed { flags |= DebugScopeTable.flagBoxed }
+                if u.isConst { flags |= DebugScopeTable.flagConst }
+                dbgUpvals.append(DebugScopeTable.UpvalEntry(
+                    name: u.name,
+                    index: UInt16(truncatingIfNeeded: idx),
+                    flags: flags
+                ))
+            }
+            encodedDebugLocals = DebugScopeTable.encode(locals: fb.debugLocals, upvalues: dbgUpvals)
         }
         functions[fnId] = FunctionBytecode(
             name: Self.traceName(name, params: params, parent: parent),
@@ -2317,6 +2463,7 @@ public final class JSCompiler {
             consts: fb.consts,
             sourceText: sourceText,
             positions: SourcePositionTable.encode(fb.positions),
+            debugLocals: encodedDebugLocals,
             paramTypeHints: typeHints?.params ?? [],
             returnTypeHint: typeHints?.returnType ?? .any
         )
@@ -2538,7 +2685,7 @@ public final class JSCompiler {
                 fb.scopeDepth += 1
                 let preFin = fb.locals.count
                 for s in fin { try emitStmt(s, fb: fb) }
-                fb.locals.removeLast(fb.locals.count - preFin)
+                fb.popLocals(to: preFin)
                 fb.scopeDepth -= 1
             }
             idx -= 1
@@ -2699,7 +2846,7 @@ public final class JSCompiler {
                 if case .funcDecl = s { continue }
                 try emitStmt(s, fb: fb, completionReg: completionReg)
             }
-            fb.locals.removeLast(fb.locals.count - localCount)
+            fb.popLocals(to: localCount)
             fb.scopeDepth -= 1
             fb.nextReg = savedReg
 
@@ -2749,7 +2896,7 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_LOAD_IMM, a: cr, b: 0))
             }
             try emitStmt(body, fb: fb, completionReg: completionReg)
-            fb.locals.removeLast(fb.locals.count - localCount)
+            fb.popLocals(to: localCount)
             fb.localWithDepth -= 1
             fb.scopeDepth -= 1
             fb.nextReg = savedReg
@@ -2878,7 +3025,7 @@ public final class JSCompiler {
             let patch = fb.loopStack.removeLast()
             for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
             for j in patch.continueJumps { fb.patchJump(at: j, target: continueTarget) }
-            fb.locals.removeLast(fb.locals.count - localCount)
+            fb.popLocals(to: localCount)
             fb.scopeDepth -= 1
             fb.nextReg = savedReg
 
@@ -3118,7 +3265,7 @@ public final class JSCompiler {
                 privateScopes.removeLast()
             }
             if fb.locals.count > savedLocalCount {
-                fb.locals.removeLast(fb.locals.count - savedLocalCount)
+                fb.popLocals(to: savedLocalCount)
             }
             fb.scopeDepth -= 1
             fb.isStrict = prevStrict
@@ -3553,7 +3700,7 @@ public final class JSCompiler {
             for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
             for j in patch.continueJumps { fb.patchJump(at: j, target: continueTarget) }
 
-            fb.locals.removeLast(fb.locals.count - localCount)
+            fb.popLocals(to: localCount)
             fb.scopeDepth -= 1
             fb.nextReg = savedReg
             return
@@ -3621,7 +3768,7 @@ public final class JSCompiler {
         for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
         for j in patch.continueJumps { fb.patchJump(at: j, target: continueTarget) }
 
-        fb.locals.removeLast(fb.locals.count - localCount)
+        fb.popLocals(to: localCount)
         fb.scopeDepth -= 1
         fb.nextReg = savedReg
     }
@@ -4608,11 +4755,22 @@ public final class JSCompiler {
                 }
                 fb.positions = remapped
             }
+            if !fb.debugLocals.isEmpty {
+                for j in 0..<fb.debugLocals.count {
+                    let sIdx = min(Int(fb.debugLocals[j].startPc), codeLen)
+                    let eIdx = min(Int(fb.debugLocals[j].endPc), codeLen)
+                    fb.debugLocals[j].startPc = UInt32(clamping: oldToNew[sIdx])
+                    fb.debugLocals[j].endPc = UInt32(clamping: oldToNew[eIdx])
+                }
+            }
             fb.code = newCode
         }
 
         // Tighten `fb.maxRegs` to the highest register operand actually referenced in `fb.code`.
         var maxUsed = max(numParams, 0)
+        for dl in fb.debugLocals {
+            if Int(dl.reg) + 1 > maxUsed { maxUsed = Int(dl.reg) + 1 }
+        }
         var scanPc = 0
         let finalLen = fb.code.count
         while scanPc < finalLen {
@@ -5296,7 +5454,7 @@ public final class JSCompiler {
             }
             let patch = fb.loopStack.removeLast()
             for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
-            fb.locals.removeLast(fb.locals.count - switchLocalCount)
+            fb.popLocals(to: switchLocalCount)
             fb.scopeDepth -= 1
             fb.nextReg = savedReg
             return
@@ -5348,7 +5506,7 @@ public final class JSCompiler {
             }
             let patch = fb.loopStack.removeLast()
             for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
-            fb.locals.removeLast(fb.locals.count - switchLocalCount)
+            fb.popLocals(to: switchLocalCount)
             fb.scopeDepth -= 1
             fb.nextReg = savedReg
             return
@@ -5387,7 +5545,7 @@ public final class JSCompiler {
         }
         let patch = fb.loopStack.removeLast()
         for j in patch.breakJumps { fb.patchJump(at: j, target: exitTarget) }
-        fb.locals.removeLast(fb.locals.count - switchLocalCount)
+        fb.popLocals(to: switchLocalCount)
         fb.scopeDepth -= 1
         fb.nextReg = savedReg
     }
@@ -5430,7 +5588,7 @@ public final class JSCompiler {
             if finCompReg != nil {
                 fb.finallyCompStack.removeLast()
             }
-            fb.locals.removeLast(fb.locals.count - preFin)
+            fb.popLocals(to: preFin)
             fb.scopeDepth -= 1
         }
         let localsAtStart = fb.locals.count
@@ -5452,7 +5610,7 @@ public final class JSCompiler {
                 try emitStmt(s, fb: fb, completionReg: completionReg)
             }
             if !keepOuterScope {
-                fb.locals.removeLast(fb.locals.count - preTryLocals)
+                fb.popLocals(to: preTryLocals)
                 fb.scopeDepth -= 1
             }
             fb.tryStack.removeLast()
@@ -5485,7 +5643,7 @@ public final class JSCompiler {
                 if case .funcDecl = s { continue }
                 try emitStmt(s, fb: fb, completionReg: completionReg)
             }
-            fb.locals.removeLast(fb.locals.count - preCatchLocals)
+            fb.popLocals(to: preCatchLocals)
             fb.scopeDepth -= 1
             fb.patchJump(at: jmpAfter, target: fb.code.count)
         } else if let finallyBody {
@@ -5506,7 +5664,7 @@ public final class JSCompiler {
                 try emitStmt(s, fb: fb, completionReg: completionReg)
             }
             if !keepOuterScope {
-                fb.locals.removeLast(fb.locals.count - preTry)
+                fb.popLocals(to: preTry)
                 fb.scopeDepth -= 1
             }
             fb.tryStack.removeLast()
@@ -5638,7 +5796,7 @@ public final class JSCompiler {
         }
         defer {
             if fb.locals.count > savedLocals {
-                fb.locals.removeLast(fb.locals.count - savedLocals)
+                fb.popLocals(to: savedLocals)
             }
         }
         let valReg = try fb.allocReg()
@@ -5715,7 +5873,7 @@ public final class JSCompiler {
         }
         defer {
             if fb.locals.count > savedLocals {
-                fb.locals.removeLast(fb.locals.count - savedLocals)
+                fb.popLocals(to: savedLocals)
             }
         }
         let valReg = try fb.allocReg()
