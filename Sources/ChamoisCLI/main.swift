@@ -4,7 +4,7 @@ import ChamoisNode
 import ChamoisInspector
 import Foundation
 
-let chamoisVersion = "0.5.0"
+let chamoisVersion = "0.6.0"
 
 struct CDPTargetConfig {
     let host: String
