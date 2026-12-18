@@ -1,0 +1,290 @@
+import Chamois
+import Foundation
+import Testing
+#if canImport(Darwin)
+import Darwin
+#endif
+
+@Suite("Interactive REPL, Time-Travel Checkpoints, Disassembler, and Inline Benchmarks")
+struct REPLTests {
+    private func runREPLPiped(
+        _ cli: URL,
+        commands: [String],
+        args: [String] = ["repl"],
+        cwd: URL? = nil
+    ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        let proc = Process()
+        proc.executableURL = cli
+        proc.arguments = args
+        if let cwd { proc.currentDirectoryURL = cwd }
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        try proc.run()
+        let payload = commands.joined(separator: "\n") + "\n"
+        inPipe.fileHandleForWriting.write(Data(payload.utf8))
+        inPipe.fileHandleForWriting.closeFile()
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+
+        return (
+            proc.terminationStatus,
+            String(decoding: outData, as: UTF8.self),
+            String(decoding: errData, as: UTF8.self)
+        )
+    }
+
+    @Test("REPL /commands, legacy .aliases, regex-literal safety, .save, /bc, /bench, and syntax error carets")
+    func testREPLCommandsAndSuperpowers() throws {
+        let cli = try #require(ChamoisTests.builtChamoisCLIURL())
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chamois_repl_\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let saveFile = tmp.appendingPathComponent("session.ts")
+
+        let res = try runREPLPiped(cli, commands: [
+            "let count = 10",
+            "count += 5",
+            "/snap base",
+            "count = 999",
+            "/undo",
+            "count",
+            "count = 777",
+            "/snaps",
+            "/restore base",
+            "count",
+            // Regex literals starting with `/` must still evaluate as normal JavaScript
+            "/help/.test('help')",
+            "/hello world/i.test('Hello World')",
+            "/^\\d+$/.test('42')",
+            "/ts",
+            "/bc function add(a: number, b: number): number { return a + b; }",
+            "/bench let s = 0; for (let i = 0; i < 150; i++) s += i; return s;",
+            "count",
+            "const bad = @;",
+            "/save \(saveFile.path)",
+            // Silent Node-compat dot alias still works
+            ".stats",
+            "/exit",
+        ], cwd: tmp)
+
+        #expect(res.exitCode == 0)
+        // Checkpoint capture, undo rollback, snaps listing, and named restore
+        #expect(res.stdout.contains("Saved checkpoint 'base'"))
+        #expect(res.stdout.contains("Rewound 1 step"))
+        #expect(res.stdout.contains("Saved checkpoints:"))
+        #expect(res.stdout.contains("Restored checkpoint 'base'"))
+        #expect(res.stdout.contains("\n15\n"))
+        // All 3 regex literals evaluated to true
+        let trueCount = res.stdout.components(separatedBy: "\ntrue\n").count - 1
+        #expect(trueCount >= 2) // 3 consecutive `true` lines produce 2+ matches (overlapping newlines)
+        #expect(res.stdout.contains("true\ntrue\ntrue"))
+        // TypeScript /bc disassembly shows function signature and ADD opcode
+        #expect(res.stdout.contains("TypeScript mode: on"))
+        #expect(res.stdout.contains("fn #1 add : (number, number) -> number"))
+        #expect(res.stdout.contains("ADD"))
+        // Inline /bench runs calibrated tiers and reports Result: 11175
+        #expect(res.stdout.contains("Benchmark (median of 7 calibrated runs, all times in ns)"))
+        #expect(res.stdout.contains("Interpreter"))
+        #expect(res.stdout.contains("Result: 11175"))
+        // Error caret on stderr for `const bad = @;`
+        #expect(res.stderr.contains("const bad = @;"))
+        #expect(res.stderr.contains("^"))
+        #expect(res.stderr.contains("SyntaxError"))
+        // /save keeps transcript synced with /undo and /restore (no `count = 999` or `count = 777`)
+        let saved = try String(contentsOf: saveFile, encoding: .utf8)
+        #expect(saved.contains("let count = 10"))
+        #expect(saved.contains("count += 5"))
+        #expect(!saved.contains("count = 999"))
+        #expect(!saved.contains("count = 777"))
+        // Legacy `.stats` alias reports checkpoints
+        #expect(res.stdout.contains("Checkpoints: 1 saved"))
+    }
+
+    @Test("REPL multi-line blocks, bare object literals, top-level await, and /reset")
+    func testREPLMultilineObjectAndAwait() throws {
+        let cli = try #require(ChamoisTests.builtChamoisCLIURL())
+        let res = try runREPLPiped(cli, commands: [
+            "{ a: 1, b: 2 }",
+            "function mul(x, y) {",
+            "  return x * y;",
+            "}",
+            "mul(6, 7)",
+            "await Promise.resolve(123)",
+            "/reset",
+            "typeof mul",
+            "/exit",
+        ])
+
+        #expect(res.exitCode == 0)
+        #expect(res.stderr.isEmpty)
+        #expect(res.stdout.contains("{ a: 1, b: 2 }"))
+        #expect(res.stdout.contains("42"))
+        #expect(res.stdout.contains("123"))
+        #expect(res.stdout.contains("VM context cleared."))
+        #expect(res.stdout.contains("'undefined'"))
+    }
+
+    #if os(macOS)
+    @Test("Interactive PTY REPL: top header, instant / palette, regex auto-dismiss, live preview rollback, Tab popup, multi-line, ghost accept, and Ctrl+R")
+    func testInteractivePTYREPL() throws {
+        let cli = try #require(ChamoisTests.builtChamoisCLIURL())
+        let fm = FileManager.default
+        let fakeHome = fm.temporaryDirectory.appendingPathComponent("chamois_pty_home_\(UUID().uuidString)")
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: fakeHome) }
+
+        var master: Int32 = -1
+        var slave: Int32 = -1
+        var ws = winsize(ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0)
+        guard openpty(&master, &slave, nil, nil, &ws) == 0 else {
+            Issue.record("openpty failed")
+            return
+        }
+        defer {
+            if master >= 0 { close(master) }
+        }
+
+        let slaveHandle = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+        let proc = Process()
+        proc.executableURL = cli
+        proc.arguments = ["repl"]
+        var env = ProcessInfo.processInfo.environment
+        env["TERM"] = "xterm-256color"
+        env["HOME"] = fakeHome.path
+        env.removeValue(forKey: "NO_COLOR")
+        proc.environment = env
+        proc.standardInput = slaveHandle
+        proc.standardOutput = slaveHandle
+        proc.standardError = slaveHandle
+
+        try proc.run()
+        try slaveHandle.close()
+
+        func readChunk(timeoutMs: Int32) -> String {
+            var collected: [UInt8] = []
+            var buf = [UInt8](repeating: 0, count: 8192)
+            let deadline = ChamoisPlatform.monotonicNanoseconds() &+ UInt64(timeoutMs) * 1_000_000
+            while ChamoisPlatform.monotonicNanoseconds() < deadline {
+                var pfd = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
+                let rc = poll(&pfd, 1, 30)
+                if rc > 0 {
+                    let n = read(master, &buf, buf.count)
+                    if n > 0 {
+                        collected.append(contentsOf: buf[0..<n])
+                    } else {
+                        break
+                    }
+                } else if !collected.isEmpty {
+                    break
+                }
+            }
+            return String(decoding: collected, as: UTF8.self)
+        }
+
+        func send(_ s: String, waitMs: Int32 = 250) -> String {
+            let bytes = Array(s.utf8)
+            bytes.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    _ = write(master, base, raw.count)
+                }
+            }
+            ChamoisPlatform.sleepMicroseconds(120_000)
+            return readChunk(timeoutMs: waitMs)
+        }
+
+        let banner = readChunk(timeoutMs: 1200)
+        #expect(banner.contains("Chamois v"))
+        #expect(banner.contains("JavaScript"))
+        #expect(banner.contains("Interpreter"))
+        #expect(banner.contains("\u{2500}\u{2500}"))
+        #expect(banner.contains("/ commands"))
+        // Pinned top header sets DECSTBM scroll region starting at row 3 (`\e[3;30r`)
+        #expect(banner.contains("\u{1B}[3;30r"))
+        if let titleRange = banner.range(of: "JavaScript"),
+           let ruleRange = banner.range(of: "\u{2500}\u{2500}"),
+           let promptRange = banner.range(of: ">\u{1B}[0m ") {
+            #expect(titleRange.lowerBound < ruleRange.lowerBound)
+            #expect(ruleRange.lowerBound < promptRange.lowerBound)
+        }
+
+        // 0. Toggling `/ts` updates the pinned top headline in place to `TypeScript`
+        let tsOut = send("/ts\r")
+        #expect(tsOut.contains("TypeScript mode:"))
+        #expect(tsOut.contains("\u{1B}[1;1H"))
+        #expect(tsOut.contains("TypeScript"))
+        _ = send("/ts\r")
+
+        // 1. Instant `/` command palette auto-opens without Tab; `/h` + Enter runs `/help` in one Enter
+        let slashOut = send("/")
+        #expect(slashOut.contains("[cmd]"))
+        #expect(slashOut.contains("/bench"))
+        let helpRun = send("h\r")
+        #expect(helpRun.contains("Time-Travel Checkpoints"))
+
+        // 2. Typing a JS regex literal `/foo/g.test('foo')` auto-dismisses the `/` palette and evaluates to true
+        let regexRun = send("/foo/g.test('foo')\r")
+        #expect(regexRun.contains("true"))
+
+        // 3. Live DevTools-style preview BEFORE pressing Enter
+        let prevOut = send("21 * 2")
+        #expect(prevOut.contains("=>"))
+        #expect(prevOut.contains("42"))
+        let evalOut = send("\r")
+        #expect(evalOut.contains("42"))
+
+        // 4. Interactive Tab completion popup (`[fn]` + `sqrt`) and rapid Esc + Ctrl+U
+        let tabOut = send("Math.s\t")
+        #expect(tabOut.contains("[fn]"))
+        #expect(tabOut.contains("sqrt"))
+        _ = send("\u{1B}\u{15}")
+
+        // 5. Multi-line auto-indent + auto-dedent `}` + live preview on `sq(9)`
+        _ = send("function sq(n) {\r")
+        _ = send("return n * n;\r")
+        _ = send("}\r")
+        let sqPrev = send("sq(9)")
+        #expect(sqPrev.contains("=>"))
+        #expect(sqPrev.contains("81"))
+        let sqEval = send("\r")
+        #expect(sqEval.contains("81"))
+
+        // 6. Fish-style ghost autosuggestion (`sq(` -> `9)`) accepted via Right arrow
+        let ghostOut = send("sq(")
+        #expect(ghostOut.contains("9)"))
+        let ghostEval = send("\u{1B}[C\r")
+        #expect(ghostEval.contains("81"))
+
+        // 7. Ctrl+R reverse history search for `21` -> Enter evaluates `21 * 2` -> 42
+        let searchOut = send("\u{12}21")
+        #expect(searchOut.contains("search:"))
+        #expect(searchOut.contains("21 * 2"))
+        let searchRun = send("\r")
+        #expect(searchRun.contains("42"))
+
+        // 8. Speculative preview rollback isolation: mutating function preview MUST NOT leak state
+        _ = send("let counter = 0\r")
+        _ = send("function bump() { return ++counter; }\r")
+        let bumpPrev = send("bump()")
+        #expect(bumpPrev.contains("=>"))
+        #expect(bumpPrev.contains("1"))
+        _ = send("\u{15}") // Ctrl+U without submitting
+        let checkCounter = send("counter\r")
+        #expect(checkCounter.contains("\u{1B}[33m0\u{1B}[0m"))
+
+        // 9. Clean Ctrl+D exit
+        _ = send("\u{04}")
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 0)
+    }
+    #endif
+}

@@ -2,9 +2,25 @@ import Chamois
 import Foundation
 
 final class REPLSession {
+    private struct UndoEntry {
+        let checkpoint: VMCheckpoint
+        let transcriptCount: Int
+    }
+
+    private struct NamedSnapshot {
+        let name: String
+        let checkpoint: VMCheckpoint
+        let heapBytes: Int
+        let captureUs: UInt64
+        let transcriptCount: Int
+    }
+
     private let baseOptions: CLIOptions
     private var tsMode: Bool
     private var aotMode: Bool
+    private var jitMode: Bool
+    private var previewEnabled: Bool
+    private var showTiming: Bool
     private var vm: JSVM
     private var timers: JSTimerScheduler
     private var moduleLoader: CLIModuleLoader
@@ -14,14 +30,59 @@ final class REPLSession {
     private var lineNumber = 0
     private var emptyCtrlCCount = 0
 
-    static let dotCommands: [String] = [
-        ".aot", ".c", ".clear", ".exit", ".gc", ".help", ".load", ".quit", ".reset", ".stats", ".ts",
+    // Time-travel checkpoints & transcript
+    private let maxUndoSteps = 20
+    private var undoStack: [UndoEntry] = []
+    private var namedSnapshots: [String: NamedSnapshot] = [:]
+    private var snapshotOrder: [String] = []
+    private var autoSnapCounter = 0
+    private var sessionTranscript: [String] = []
+
+    // Cached quiescent checkpoint captured before each interactive prompt (reused for both
+    // ~28 us live preview rollbacks and pre-eval .undo history with zero duplicate GC).
+    private var cachedBaseCheckpoint: VMCheckpoint? = nil
+    private var lastCheckpointNs: UInt64 = 0
+
+    static let commandSpecs: [REPLCommandSpec] = [
+        REPLCommandSpec(name: "aot",     takesArg: false, optionalArg: false, summary: "Toggle C11 native AOT execution"),
+        REPLCommandSpec(name: "bc",      takesArg: true,  optionalArg: false, summary: "Disassemble Chamois register bytecode"),
+        REPLCommandSpec(name: "bench",   takesArg: true,  optionalArg: false, summary: "Benchmark expression across Interp / JIT / AOT"),
+        REPLCommandSpec(name: "c",       takesArg: true,  optionalArg: false, summary: "Emit generated C11 AOT source"),
+        REPLCommandSpec(name: "clear",   takesArg: false, optionalArg: false, summary: "Reset the VM context and globals"),
+        REPLCommandSpec(name: "exit",    takesArg: false, optionalArg: false, summary: "Exit the REPL"),
+        REPLCommandSpec(name: "gc",      takesArg: false, optionalArg: false, summary: "Run minor + major GC and show heap stats"),
+        REPLCommandSpec(name: "help",    takesArg: false, optionalArg: false, summary: "Show commands and shortcuts"),
+        REPLCommandSpec(name: "jit",     takesArg: false, optionalArg: false, summary: "Toggle opt-in ARM64 runtime JIT"),
+        REPLCommandSpec(name: "load",    takesArg: true,  optionalArg: false, summary: "Load and run a JS, TS, ESM, or .chbc file"),
+        REPLCommandSpec(name: "preview", takesArg: false, optionalArg: false, summary: "Toggle live checkpoint-isolated result preview"),
+        REPLCommandSpec(name: "quit",    takesArg: false, optionalArg: false, summary: "Exit the REPL"),
+        REPLCommandSpec(name: "reset",   takesArg: false, optionalArg: false, summary: "Reset the VM context and globals"),
+        REPLCommandSpec(name: "restore", takesArg: true,  optionalArg: true,  summary: "Rollback heap to a saved /snap checkpoint"),
+        REPLCommandSpec(name: "save",    takesArg: true,  optionalArg: false, summary: "Save evaluated session code to a file"),
+        REPLCommandSpec(name: "snap",    takesArg: true,  optionalArg: true,  summary: "Capture a named VMCheckpoint snapshot"),
+        REPLCommandSpec(name: "snaps",   takesArg: false, optionalArg: false, summary: "List saved named checkpoints"),
+        REPLCommandSpec(name: "stats",   takesArg: false, optionalArg: false, summary: "Show heap usage, mode, and checkpoints"),
+        REPLCommandSpec(name: "time",    takesArg: false, optionalArg: false, summary: "Toggle per-eval execution timing"),
+        REPLCommandSpec(name: "ts",      takesArg: false, optionalArg: false, summary: "Toggle TypeScript mode"),
+        REPLCommandSpec(name: "undo",    takesArg: false, optionalArg: false, summary: "Rewind VM heap to before the last eval"),
+    ]
+
+    private static let knownCommandNames: Set<String> = Set(commandSpecs.map(\.name))
+
+    private static let previewBlockedIdents: Set<String> = [
+        "console", "print", "fetch", "setTimeout", "setInterval", "setImmediate",
+        "clearTimeout", "clearInterval", "process", "require", "import",
+        "Atomics", "eval", "Function", "WebSocket", "XMLHttpRequest",
+        "queueMicrotask", "Deno", "Bun",
     ]
 
     init(options: CLIOptions) throws {
         self.baseOptions = options
         self.tsMode = options.languageOverride == .typeScript
         self.aotMode = options.aot
+        self.jitMode = options.jit && JSVM.isJITSupported
+        self.previewEnabled = true
+        self.showTiming = true
         let (vm, timers) = try makeVM(options: options)
         self.vm = vm
         self.timers = timers
@@ -41,17 +102,22 @@ final class REPLSession {
     private func resetContext() throws {
         var opts = baseOptions
         opts.aot = aotMode
+        opts.jit = jitMode
         let (newVM, newTimers) = try makeVM(options: opts)
         let newLoader = CLIModuleLoader(options: opts)
         let newInspector = try REPLInspector(vm: newVM)
-        // Release pinned timer roots before swapping out the old VM.
         self.timers.clearAll(on: self.vm)
-        // Swap live references first so old VM tears down before its AOT dylibs close.
         self.inspector = newInspector
         self.timers = newTimers
         self.vm = newVM
         self.moduleLoader = newLoader
         self.keptAOTLibraries.removeAll()
+        self.undoStack.removeAll()
+        self.namedSnapshots.removeAll()
+        self.snapshotOrder.removeAll()
+        self.sessionTranscript.removeAll()
+        self.cachedBaseCheckpoint = nil
+        self.lastCheckpointNs = 0
         self.lineNumber = 0
         wireDynamicImport()
     }
@@ -60,150 +126,611 @@ final class REPLSession {
         tsMode ? .typeScript : .javaScript
     }
 
+    private var execTierLabel: String {
+        if aotMode { return "C11 AOT" }
+        if jitMode { return "ARM64 JIT" }
+        return "Interpreter"
+    }
+
     private func primaryPrompt() -> String {
-        let tag: String
-        switch (tsMode, aotMode) {
-        case (false, false): tag = "chamois> "
-        case (true, false):  tag = "chamois:ts> "
-        case (false, true):  tag = "chamois:aot> "
-        case (true, true):   tag = "chamois:ts:aot> "
-        }
         if editor.useColor {
-            return "\u{1B}[33m\(tag)\u{1B}[0m"
+            return "\u{1B}[90m>\u{1B}[0m "
         }
-        return tag
+        return "> "
     }
 
     private func continuationPrompt() -> String {
         if editor.useColor {
-            return "\u{1B}[90m... \u{1B}[0m"
+            return "\u{1B}[90m|\u{1B}[0m "
         }
-        return "... "
+        return "| "
     }
 
     private func color(_ code: String, _ text: String) -> String {
         editor.useColor ? "\u{1B}[\(code)m\(text)\u{1B}[0m" : text
     }
 
-    func run() throws {
-        defer { editor.saveHistory() }
+    private func formatHeaderLines(maxWidth: Int) -> [String] {
+        let lang = tsMode ? "TypeScript" : "JavaScript"
+        let tier = execTierLabel
+        let heapBytes = vm.heap.nurseryUsedBytes + vm.heap.oldUsedBytes
+        var metaParts = [formatBytes(heapBytes)]
+        if !undoStack.isEmpty {
+            metaParts.append("undo:\(undoStack.count)")
+        }
+        if !snapshotOrder.isEmpty {
+            metaParts.append("snaps:\(snapshotOrder.count)")
+        }
+        let metaText = metaParts.joined(separator: " \u{00B7} ")
+        let leftPlain = " Chamois v\(chamoisVersion) \u{00B7} \(lang) \u{00B7} \(tier) \u{00B7} \(metaText)"
 
-        if editor.isInteractive {
-            let langLabel = tsMode ? "TypeScript" : "JavaScript"
-            let execLabel = aotMode ? "C11 AOT" : "Interpreter"
-            let title = color("1;33", "Chamois REPL")
-            let meta = color("90", "(\(langLabel), \(execLabel))")
-            print("\(title) \(meta) - Type .help for commands, .exit or Ctrl+D to quit.")
+        let barWidth = max(20, maxWidth)
+        let rightCandidates = [
+            "/ commands  Tab  ^R  ^J  ^D quit ",
+            "/ cmds  Tab  ^R  ^J ",
+            "/help ",
+            "",
+        ]
+        let rightPlain = rightCandidates.first(where: { barWidth - leftPlain.count - $0.count >= 2 }) ?? ""
+
+        let styledLeft: String
+        if editor.useColor {
+            let dot = "\u{1B}[90m \u{00B7} \u{1B}[0m"
+            styledLeft = " \u{1B}[1;33mChamois v\(chamoisVersion)\u{1B}[0m\(dot)\u{1B}[36m\(lang)\u{1B}[0m\(dot)\u{1B}[33m\(tier)\u{1B}[0m\(dot)\u{1B}[90m\(metaText)\u{1B}[0m"
+        } else {
+            styledLeft = leftPlain
         }
 
-        var bufferLines: [String] = []
+        let statusLine: String
+        if !rightPlain.isEmpty {
+            let pad = String(repeating: " ", count: barWidth - leftPlain.count - rightPlain.count)
+            statusLine = styledLeft + pad + color("90", rightPlain)
+        } else {
+            statusLine = styledLeft
+        }
+
+        let rule = color("90", String(repeating: "\u{2500}", count: barWidth))
+        return [statusLine, rule]
+    }
+
+    /// Distinguishes REPL `/cmd` (and legacy `.cmd`) inputs from JS regex literals (`/foo/g`,
+    /// `/hello world/i`), comments (`//`, `/*`), and decimal literals (`.5`).
+    private func isREPLCommand(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\n") else { return false }
+        guard let first = trimmed.first, first == "/" || first == "." else { return false }
+
+        if first == "/" {
+            if trimmed.hasPrefix("//") || trimmed.hasPrefix("/*") { return false }
+            let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+            let tok = String(parts[0].dropFirst())
+            guard !tok.isEmpty, tok.allSatisfy({ $0.isASCII && $0.isLetter }) else { return false }
+            if Self.knownCommandNames.contains(tok) {
+                return true
+            }
+            // Unknown `/word ...`: if the line compiles as valid JS (e.g. `/hello world/i.test(s)`),
+            // execute it as JS rather than reporting an unknown command.
+            if (try? JSCompiler.compile(trimmed, moduleName: "<repl:probe>", language: currentLanguage)) != nil {
+                return false
+            }
+            return true
+        } else {
+            let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+            let tok = String(parts[0].dropFirst())
+            guard !tok.isEmpty, tok.allSatisfy({ $0.isASCII && $0.isLetter }) else { return false }
+            return Self.knownCommandNames.contains(tok)
+        }
+    }
+
+    private func refreshBaseCheckpoint() {
+        // Skip auto-checkpoint if the heap grew very large (> 16 MiB) so prompts stay instantaneous.
+        guard vm.heap.oldUsedBytes <= 16 * 1024 * 1024 else {
+            cachedBaseCheckpoint = nil
+            return
+        }
+        let t0 = ChamoisPlatform.monotonicNanoseconds()
+        if let cp = try? vm.checkpoint(drainMicrotasks: true) {
+            cachedBaseCheckpoint = cp
+            lastCheckpointNs = ChamoisPlatform.monotonicNanoseconds() &- t0
+        } else {
+            cachedBaseCheckpoint = nil
+        }
+    }
+
+    private func pushUndoCheckpoint(_ cp: VMCheckpoint, transcriptCount: Int) {
+        undoStack.append(UndoEntry(checkpoint: cp, transcriptCount: transcriptCount))
+        if undoStack.count > maxUndoSteps {
+            undoStack.removeFirst(undoStack.count - maxUndoSteps)
+        }
+    }
+
+    func run() throws {
+        defer {
+            editor.endPinnedHeader()
+            editor.saveHistory()
+        }
+
+        if editor.isInteractive {
+            editor.beginPinnedHeader(formatHeaderLines(maxWidth: editor.terminalSize().cols))
+        }
+
+        var pipedBufferLines: [String] = []
 
         while true {
-            let prompt = bufferLines.isEmpty ? primaryPrompt() : continuationPrompt()
-            let readResult = editor.readLine(prompt: prompt) { [weak self] line, cursor in
-                guard let self else {
-                    return REPLCompletionResult(replaceStart: cursor, candidates: [])
-                }
-                return self.inspector.complete(
-                    line: line,
-                    cursor: cursor,
-                    dotCommands: Self.dotCommands,
-                    tsMode: self.tsMode
-                )
-            }
+            if editor.isInteractive {
+                refreshBaseCheckpoint()
+                editor.updatePinnedHeader(formatHeaderLines(maxWidth: editor.terminalSize().cols))
 
-            switch readResult {
-            case .eof:
-                return
-            case .interrupted:
-                if !bufferLines.isEmpty {
-                    bufferLines.removeAll()
-                    emptyCtrlCCount = 0
-                } else {
+                let callbacks = REPLEditorCallbacks(
+                    isCommand: { [weak self] text in
+                        guard let self else { return false }
+                        return self.isREPLCommand(text)
+                    },
+                    isComplete: { [weak self] text in
+                        guard let self else { return true }
+                        return !self.needsMoreInput(text, language: self.currentLanguage)
+                    },
+                    highlight: { [weak self] text, cursor in
+                        guard let self else {
+                            return text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                        }
+                        return REPLHighlighter.highlight(
+                            text,
+                            cursor: cursor >= 0 ? cursor : nil,
+                            tsMode: self.tsMode,
+                            useColor: self.editor.useColor
+                        )
+                    },
+                    complete: { [weak self] text, cursor in
+                        guard let self else {
+                            return REPLCompletionResult(replaceStart: cursor, items: [])
+                        }
+                        return self.inspector.complete(
+                            line: text,
+                            cursor: cursor,
+                            commands: Self.commandSpecs,
+                            snapshotNames: self.snapshotOrder,
+                            tsMode: self.tsMode
+                        )
+                    },
+                    preview: { [weak self] text, maxWidth in
+                        guard let self else { return nil }
+                        return self.computeLivePreview(text, maxWidth: maxWidth)
+                    },
+                    headerLines: { [weak self] maxWidth in
+                        guard let self else { return [] }
+                        return self.formatHeaderLines(maxWidth: maxWidth)
+                    }
+                )
+
+                let readResult = editor.readInput(
+                    prompt: primaryPrompt(),
+                    continuationPrompt: continuationPrompt(),
+                    callbacks: callbacks
+                )
+
+                switch readResult {
+                case .eof:
+                    return
+                case .interrupted:
                     emptyCtrlCCount += 1
                     if emptyCtrlCCount >= 2 {
                         return
                     }
-                    print(color("90", "(To exit, press Ctrl+C again or Ctrl+D or type .exit)"))
-                }
-                continue
-            case .line(let line):
-                emptyCtrlCCount = 0
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-
-                if bufferLines.isEmpty {
+                    print(color("90", "(Press Ctrl+C again, Ctrl+D, or type /exit to quit)"))
+                    continue
+                case .line(let source):
+                    emptyCtrlCCount = 0
+                    let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmed.isEmpty { continue }
-                    if trimmed.hasPrefix(".") {
+                    if isREPLCommand(trimmed) {
                         editor.addHistory(trimmed)
-                        if handleDotCommand(trimmed) {
+                        if handleCommand(trimmed) {
                             return
                         }
                         continue
                     }
-                } else if trimmed.isEmpty {
-                    // Blank line inside multi-line input: if delimiters are balanced, evaluate now.
-                    let joined = bufferLines.joined(separator: "\n")
-                    if !hasUnclosedDelimiters(joined) {
-                        bufferLines.removeAll()
-                        editor.addHistory(joined)
-                        evaluateAndPrint(joined)
+                    editor.addHistory(source)
+                    evaluateAndPrint(source)
+                }
+            } else {
+                // Non-interactive / piped mode: read line-by-line and accumulate incomplete multi-line blocks.
+                let prompt = pipedBufferLines.isEmpty ? primaryPrompt() : continuationPrompt()
+                let readResult = editor.readInput(
+                    prompt: prompt,
+                    continuationPrompt: continuationPrompt(),
+                    callbacks: REPLEditorCallbacks()
+                )
+                switch readResult {
+                case .eof:
+                    if !pipedBufferLines.isEmpty {
+                        let leftover = pipedBufferLines.joined(separator: "\n")
+                        pipedBufferLines.removeAll()
+                        evaluateAndPrint(leftover)
+                    }
+                    return
+                case .interrupted:
+                    pipedBufferLines.removeAll()
+                    continue
+                case .line(let line):
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if pipedBufferLines.isEmpty {
+                        if trimmed.isEmpty { continue }
+                        if isREPLCommand(trimmed) {
+                            if handleCommand(trimmed) {
+                                return
+                            }
+                            continue
+                        }
+                    } else if trimmed.isEmpty {
+                        let joined = pipedBufferLines.joined(separator: "\n")
+                        if !hasUnclosedDelimiters(joined) {
+                            pipedBufferLines.removeAll()
+                            evaluateAndPrint(joined)
+                            continue
+                        }
+                    }
+                    pipedBufferLines.append(line)
+                    let candidate = pipedBufferLines.joined(separator: "\n")
+                    if needsMoreInput(candidate, language: currentLanguage) {
                         continue
                     }
+                    pipedBufferLines.removeAll()
+                    evaluateAndPrint(candidate)
                 }
-
-                bufferLines.append(line)
-                let candidate = bufferLines.joined(separator: "\n")
-                if needsMoreInput(candidate, language: currentLanguage) {
-                    continue
-                }
-
-                bufferLines.removeAll()
-                editor.addHistory(candidate)
-                evaluateAndPrint(candidate)
             }
         }
     }
 
+    // MARK: - Live Speculative Preview (VMCheckpoint-Isolated)
+
+    private func computeLivePreview(_ text: String, maxWidth: Int) -> String? {
+        guard previewEnabled,
+              editor.isInteractive,
+              let baseCP = cachedBaseCheckpoint,
+              lastCheckpointNs < 5_000_000 else {
+            return nil
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !isREPLCommand(trimmed),
+              !containsTopLevelAwait(trimmed),
+              isSafeForLivePreview(trimmed),
+              !needsMoreInput(trimmed, language: currentLanguage) else {
+            return nil
+        }
+
+        let evalSource: String
+        if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") {
+            evalSource = "(\(trimmed))"
+        } else {
+            evalSource = trimmed
+        }
+
+        // Verify it compiles as a valid expression before running.
+        guard (try? JSCompiler.compile(evalSource, moduleName: "<repl:preview>", language: currentLanguage)) != nil else {
+            return nil
+        }
+
+        let prevLog = vm.onConsoleLog
+        let prevWarn = vm.onConsoleWarn
+        let prevErr = vm.onConsoleError
+        let prevJit = vm.jitEnabled
+
+        vm.onConsoleLog = { _ in }
+        vm.onConsoleWarn = { _ in }
+        vm.onConsoleError = { _ in }
+        vm.jitEnabled = false
+        vm.setFuelBudget(25_000)
+
+        defer {
+            _ = try? vm.rollback(to: baseCP)
+            vm.jitEnabled = prevJit
+            vm.onConsoleLog = prevLog
+            vm.onConsoleWarn = prevWarn
+            vm.onConsoleError = prevErr
+            vm.setFuelBudget(baseOptions.fuel)
+        }
+
+        do {
+            let val = try vm.evaluate(evalSource, moduleName: "<repl:preview>", language: currentLanguage)
+            if val.isUndefined { return nil }
+            return inspector.formatCompact(val, maxWidth: maxWidth, useColor: editor.useColor)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Conservative syntactic guard so live preview only runs on side-effect-free expressions
+    /// (on top of the VMCheckpoint rollback + 25k fuel cap + silenced console).
+    private func isSafeForLivePreview(_ source: String) -> Bool {
+        let forbiddenPrefixes = [
+            "const ", "let ", "var ", "function ", "class ", "for ", "for(",
+            "while ", "while(", "do ", "do{", "switch ", "switch(",
+            "try ", "try{", "throw ", "import ", "export ", "return ",
+            "delete ", "debugger", "using ", "interface ", "type ", "enum ",
+        ]
+        for pfx in forbiddenPrefixes {
+            if source.hasPrefix(pfx) { return false }
+        }
+
+        let chars = Array(source)
+        let n = chars.count
+        var i = 0
+        while i < n {
+            let c = chars[i]
+            // Skip strings and comments
+            if c == "'" || c == "\"" || c == "`" {
+                let q = c
+                i += 1
+                while i < n {
+                    if chars[i] == "\\" { i += 2; continue }
+                    if chars[i] == q { i += 1; break }
+                    i += 1
+                }
+                continue
+            }
+            if c == "/" && i + 1 < n && chars[i + 1] == "/" {
+                while i < n && chars[i] != "\n" { i += 1 }
+                continue
+            }
+            if c == "/" && i + 1 < n && chars[i + 1] == "*" {
+                i += 2
+                while i + 1 < n && !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
+                i += 2
+                continue
+            }
+            // Reject ++ / --
+            if (c == "+" || c == "-") && i + 1 < n && chars[i + 1] == c {
+                return false
+            }
+            // Reject assignment `=` (allow `==`, `===`, `!=`, `!==`, `<=`, `>=`, `=>`)
+            if c == "=" {
+                let prev: Character? = i > 0 ? chars[i - 1] : nil
+                let next: Character? = i + 1 < n ? chars[i + 1] : nil
+                if next == "=" || next == ">" {
+                    i += 2
+                    continue
+                }
+                if prev == "=" || prev == "!" || prev == "<" || prev == ">" {
+                    i += 1
+                    continue
+                }
+                return false
+            }
+            // Reject host side-effect identifiers
+            if c.isLetter || c == "_" || c == "$" {
+                let start = i
+                while i < n && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_" || chars[i] == "$") {
+                    i += 1
+                }
+                let word = String(chars[start..<i])
+                if Self.previewBlockedIdents.contains(word) {
+                    return false
+                }
+                continue
+            }
+            i += 1
+        }
+        return true
+    }
+
+    // MARK: - Slash Commands (with silent legacy `.cmd` aliases)
+
     /// Returns `true` if the REPL should exit.
-    private func handleDotCommand(_ commandLine: String) -> Bool {
+    private func handleCommand(_ commandLine: String) -> Bool {
         let parts = commandLine.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
-        let cmd = String(parts[0])
+        let rawCmd = String(parts[0])
+        let cmd = String(rawCmd.dropFirst()) // normalize `/cmd` and `.cmd` to `cmd`
         let arg = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
 
         switch cmd {
-        case ".exit", ".quit":
+        case "exit", "quit":
             return true
 
-        case ".help":
+        case "help":
             print("""
-            \(color("1", "REPL commands:"))
-              .ts              Toggle TypeScript mode (currently \(tsMode ? "on" : "off"))
-              .aot             Toggle C11 native AOT mode (currently \(aotMode ? "on" : "off"))
-              .c <code|file>   Print generated C11 AOT source for code or a file
-              .load <file>     Load and run a JS, TS, ESM, or .chbc file in this session
-              .clear, .reset   Reset the VM context and globals
-              .gc              Run minor + major GC and show heap stats
-              .stats           Show heap usage, mode, and loaded AOT module count
-              .help            Show this help message
-              .exit, .quit     Exit the REPL
+            \(color("1;33", "Execution & Inspection:"))
+              /ts              Toggle TypeScript mode (currently \(tsMode ? "on" : "off"))
+              /aot             Toggle C11 native AOT mode (currently \(aotMode ? "on" : "off"))
+              /jit             Toggle opt-in ARM64 JIT (currently \(jitMode ? "on" : "off")\(JSVM.isJITSupported ? "" : ", unavailable on this host"))
+              /bench <expr>    Benchmark expression across Interpreter, JIT, and C11 AOT
+              /bc <code|file>  Disassemble Chamois register bytecode
+              /c <code|file>   Print generated C11 AOT source for code or a file
+              /load <file>     Load and run a JS, TS, ESM, or .chbc file
+              /save <file>     Save evaluated session code to a file
 
-            \(color("1", "Shortcuts & variables:"))
-              Tab              Complete globals, lexical bindings, properties, or .commands
-              Up / Down        Navigate persistent history (~/.chamois_history)
-              Ctrl+A / Ctrl+E  Move to start / end of line (Ctrl+K/U/W edit, Ctrl+L clear)
+            \(color("1;33", "Time-Travel Checkpoints & Session:"))
+              /undo            Rewind heap and globals to before the last eval (\(undoStack.count) available)
+              /snap [name]     Capture a named VMCheckpoint snapshot
+              /restore [name]  Restore a saved checkpoint (defaults to latest)
+              /snaps           List saved checkpoints
+              /preview         Toggle live checkpoint-isolated preview (currently \(previewEnabled ? "on" : "off"))
+              /time            Toggle eval duration output (currently \(showTiming ? "on" : "off"))
+              /gc              Run minor + major GC and show heap stats
+              /stats           Show heap usage, execution tier, and checkpoints
+              /clear, /reset   Reset the VM context and globals
+              /exit, /quit     Exit the REPL  \(color("90", "(dot aliases like .help / .exit also work)"))
+
+            \(color("1;33", "Shortcuts & Variables:"))
+              /                Open inline command palette (filter live as you type)
+              Tab / Shift+Tab  Interactive completion menu (arrows/Enter to accept, Esc to close)
+              Right / Ctrl+E   Accept inline ghost autosuggestion (Opt+Right accepts next word)
+              Ctrl+R           Interactive reverse history search (~/.chamois_history)
+              Ctrl+J / Opt+Ret Insert newline inside multi-line editor (Up/Down moves across lines)
+              Ctrl+A / E / K / U / W / L   Line editing and screen clear
               _ / _error       Last evaluated result / last thrown error
             """)
 
-        case ".ts":
+        case "ts":
             tsMode.toggle()
             print("TypeScript mode: \(color("33", tsMode ? "on" : "off"))")
 
-        case ".aot":
+        case "aot":
             aotMode.toggle()
             moduleLoader.options.aot = aotMode
             print("C11 AOT mode: \(color("33", aotMode ? "on" : "off"))")
 
-        case ".clear", ".reset":
+        case "jit":
+            if !JSVM.isJITSupported {
+                writeStderr("\(color("33", "JIT is not available on this platform/architecture (macOS/Linux arm64 only)."))\n")
+                return false
+            }
+            jitMode.toggle()
+            vm.jitEnabled = jitMode
+            print("ARM64 JIT mode: \(color("33", jitMode ? "on" : "off"))")
+
+        case "preview":
+            previewEnabled.toggle()
+            print("Live preview: \(color("33", previewEnabled ? "on" : "off"))")
+
+        case "time":
+            showTiming.toggle()
+            print("Eval timing: \(color("33", showTiming ? "on" : "off"))")
+
+        case "undo":
+            guard let prev = undoStack.popLast() else {
+                print(color("90", "Nothing to undo."))
+                return false
+            }
+            do {
+                timers.clearAll(on: vm)
+                let t0 = ChamoisPlatform.monotonicNanoseconds()
+                try vm.rollback(to: prev.checkpoint)
+                let dtUs = (ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000
+                if sessionTranscript.count > prev.transcriptCount {
+                    sessionTranscript.removeLast(sessionTranscript.count - prev.transcriptCount)
+                }
+                cachedBaseCheckpoint = nil
+                print("\(color("32", "Rewound 1 step")) in \(formatMicros(dtUs)) (\(undoStack.count) undo step\(undoStack.count == 1 ? "" : "s") remaining).")
+            } catch {
+                writeStderr("\(color("31", "Undo error")): \(error)\n")
+            }
+
+        case "snap":
+            let name: String
+            if arg.isEmpty {
+                autoSnapCounter += 1
+                name = "snap\(autoSnapCounter)"
+            } else {
+                name = arg
+            }
+            do {
+                let t0 = ChamoisPlatform.monotonicNanoseconds()
+                let cp = try vm.checkpoint(drainMicrotasks: true)
+                let dtUs = (ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000
+                let heapBytes = vm.heap.oldUsedBytes
+                let entry = NamedSnapshot(
+                    name: name,
+                    checkpoint: cp,
+                    heapBytes: heapBytes,
+                    captureUs: dtUs,
+                    transcriptCount: sessionTranscript.count
+                )
+                if namedSnapshots[name] == nil {
+                    snapshotOrder.append(name)
+                }
+                namedSnapshots[name] = entry
+                cachedBaseCheckpoint = cp
+                lastCheckpointNs = dtUs * 1_000
+                print("\(color("32", "Saved checkpoint")) '\(color("1;33", name))' in \(formatMicros(dtUs)) (\(formatBytes(heapBytes)) compacted heap).")
+            } catch {
+                writeStderr("\(color("31", "Checkpoint error")): \(error)\n")
+            }
+
+        case "restore":
+            let targetName: String
+            if arg.isEmpty {
+                guard let latest = snapshotOrder.last else {
+                    print(color("90", "No saved checkpoints. Use /snap [name] to create one."))
+                    return false
+                }
+                targetName = latest
+            } else {
+                targetName = arg
+            }
+            guard let snap = namedSnapshots[targetName] else {
+                writeStderr("\(color("31", "Unknown checkpoint")) '\(targetName)'. Use /snaps to list saved checkpoints.\n")
+                return false
+            }
+            do {
+                if let before = cachedBaseCheckpoint ?? (try? vm.checkpoint(drainMicrotasks: true)) {
+                    pushUndoCheckpoint(before, transcriptCount: sessionTranscript.count)
+                }
+                timers.clearAll(on: vm)
+                let t0 = ChamoisPlatform.monotonicNanoseconds()
+                try vm.rollback(to: snap.checkpoint)
+                let dtUs = (ChamoisPlatform.monotonicNanoseconds() &- t0) / 1_000
+                if sessionTranscript.count > snap.transcriptCount {
+                    sessionTranscript.removeLast(sessionTranscript.count - snap.transcriptCount)
+                }
+                cachedBaseCheckpoint = snap.checkpoint
+                print("\(color("32", "Restored checkpoint")) '\(color("1;33", targetName))' in \(formatMicros(dtUs)).")
+            } catch {
+                writeStderr("\(color("31", "Restore error")): \(error)\n")
+            }
+
+        case "snaps":
+            if snapshotOrder.isEmpty {
+                print(color("90", "No saved checkpoints. Use /snap [name] to create one."))
+                return false
+            }
+            print(color("1;33", "Saved checkpoints:"))
+            for name in snapshotOrder {
+                if let s = namedSnapshots[name] {
+                    print("  \(color("33", name.padding(toLength: 16, withPad: " ", startingAt: 0))) \(formatBytes(s.heapBytes))  \(color("90", "(captured in \(formatMicros(s.captureUs)))"))")
+                }
+            }
+
+        case "bench":
+            guard !arg.isEmpty else {
+                writeStderr("Usage: /bench <expression or statement>\n")
+                return false
+            }
+            runInlineBenchmark(arg)
+
+        case "bc":
+            guard !arg.isEmpty else {
+                writeStderr("Usage: /bc <code|file>\n")
+                return false
+            }
+            do {
+                let (src, lang, modName) = try resolveCodeOrFile(arg, defaultModuleName: "<repl:bc>")
+                let bc = try JSCompiler.compile(src, moduleName: modName, language: lang)
+                print(REPLBytecodeDisassembler.disassemble(bc, useColor: editor.useColor))
+            } catch {
+                writeStderr("\(REPLErrorFormatter.format(error, source: arg, moduleName: "<repl:bc>", tsMode: tsMode, useColor: editor.useColor))\n")
+            }
+
+        case "c":
+            guard !arg.isEmpty else {
+                writeStderr("Usage: /c <code|file>\n")
+                return false
+            }
+            do {
+                let (src, lang, modName) = try resolveCodeOrFile(arg, defaultModuleName: "<repl:emit-c>")
+                let bc = try JSCompiler.compile(src, moduleName: modName, language: lang)
+                let cSrc = try AOTEmitter.emitCModule(bc)
+                print(cSrc)
+            } catch {
+                writeStderr("\(REPLErrorFormatter.format(error, source: arg, moduleName: "<repl:emit-c>", tsMode: tsMode, useColor: editor.useColor))\n")
+            }
+
+        case "save":
+            guard !arg.isEmpty else {
+                writeStderr("Usage: /save <file>\n")
+                return false
+            }
+            let outPath = Self.expandTildePath(arg)
+            let body = sessionTranscript.joined(separator: "\n") + (sessionTranscript.isEmpty ? "" : "\n")
+            do {
+                try body.write(toFile: outPath, atomically: true, encoding: .utf8)
+                print("\(color("32", "Saved")) \(sessionTranscript.count) entr\(sessionTranscript.count == 1 ? "y" : "ies") to \(outPath)")
+            } catch {
+                writeStderr("\(color("31", "Save error")): \(error)\n")
+            }
+
+        case "clear", "reset":
             do {
                 try resetContext()
                 print(color("90", "VM context cleared."))
@@ -211,7 +738,7 @@ final class REPLSession {
                 writeStderr("\(color("31", "Error")): \(error)\n")
             }
 
-        case ".gc":
+        case "gc":
             do {
                 let beforeNursery = vm.heap.nurseryUsedBytes
                 let beforeOld = vm.heap.oldUsedBytes
@@ -224,7 +751,7 @@ final class REPLSession {
                 writeStderr("\(color("31", "GC error")): \(error)\n")
             }
 
-        case ".stats":
+        case "stats":
             let nurseryUsed = formatBytes(vm.heap.nurseryUsedBytes)
             let nurseryCap = formatBytes(vm.heap.nurseryCapacityBytes)
             let oldUsed = formatBytes(vm.heap.oldUsedBytes)
@@ -232,50 +759,207 @@ final class REPLSession {
             let extBytes = formatBytes(vm.heap.externalBytes)
             let aotCount = keptAOTLibraries.count + moduleLoader.keptAOTLibraries.count
             print("""
-            Mode:      \(tsMode ? "TypeScript" : "JavaScript") / \(aotMode ? "C11 AOT" : "Interpreter")
-            Nursery:   \(nurseryUsed) / \(nurseryCap)
-            Old gen:   \(oldUsed) / \(oldCap) (max \(formatBytes(vm.heap.oldMaxCapacityBytes)))
-            External:  \(extBytes)
-            AOT libs:  \(aotCount) loaded
+            Mode:        \(tsMode ? "TypeScript" : "JavaScript") / \(execTierLabel)
+            Nursery:     \(nurseryUsed) / \(nurseryCap)
+            Old gen:     \(oldUsed) / \(oldCap) (max \(formatBytes(vm.heap.oldMaxCapacityBytes)))
+            External:    \(extBytes)
+            AOT libs:    \(aotCount) loaded
+            Undo stack:  \(undoStack.count) / \(maxUndoSteps)
+            Checkpoints: \(snapshotOrder.count) saved
             """)
 
-        case ".c":
+        case "load":
             guard !arg.isEmpty else {
-                writeStderr("Usage: .c <code|file>\n")
-                return false
-            }
-            do {
-                let src: String
-                let lang: SourceLanguage
-                let modName: String
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: arg, isDirectory: &isDir), !isDir.boolValue {
-                    src = try String(contentsOfFile: arg, encoding: .utf8)
-                    lang = parseLanguage(path: arg, override: tsMode ? .typeScript : nil)
-                    modName = arg
-                } else {
-                    src = arg
-                    lang = currentLanguage
-                    modName = "<repl:emit-c>"
-                }
-                let bc = try JSCompiler.compile(src, moduleName: modName, language: lang)
-                let cSrc = try AOTEmitter.emitCModule(bc)
-                print(cSrc)
-            } catch {
-                writeStderr("\(color("31", "Error")): \(error)\n")
-            }
-
-        case ".load":
-            guard !arg.isEmpty else {
-                writeStderr("Usage: .load <file>\n")
+                writeStderr("Usage: /load <file>\n")
                 return false
             }
             loadFileIntoSession(path: arg)
 
         default:
-            writeStderr("Unknown REPL command '\(cmd)'. Type .help for available commands.\n")
+            writeStderr("Unknown REPL command '\(rawCmd)'. Type /help for available commands.\n")
         }
         return false
+    }
+
+    private func resolveCodeOrFile(_ arg: String, defaultModuleName: String) throws -> (source: String, lang: SourceLanguage, moduleName: String) {
+        let expanded = Self.expandTildePath(arg)
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue {
+            let src = try String(contentsOfFile: expanded, encoding: .utf8)
+            let lang = parseLanguage(path: expanded, override: tsMode ? .typeScript : nil)
+            return (src, lang, expanded)
+        }
+        return (arg, currentLanguage, defaultModuleName)
+    }
+
+    // MARK: - Inline Multi-Tier Benchmark (.bench)
+
+    private func runInlineBenchmark(_ rawSnippet: String) {
+        let lang = currentLanguage
+        let wrappedBody: String
+        let exprTest = "function __ch_repl_bench() { return (\(rawSnippet)); }\n__ch_repl_bench;"
+        let stmtTest = "function __ch_repl_bench() { \(rawSnippet)\n}\n__ch_repl_bench;"
+
+        if (try? JSCompiler.compile(exprTest, moduleName: "<repl:bench>", language: lang)) != nil {
+            wrappedBody = exprTest
+        } else if (try? JSCompiler.compile(stmtTest, moduleName: "<repl:bench>", language: lang)) != nil {
+            wrappedBody = stmtTest
+        } else {
+            do {
+                _ = try JSCompiler.compile(rawSnippet, moduleName: "<repl:bench>", language: lang)
+            } catch {
+                writeStderr("\(REPLErrorFormatter.format(error, source: rawSnippet, moduleName: "<repl:bench>", tsMode: tsMode, useColor: editor.useColor))\n")
+            }
+            return
+        }
+
+        guard let baseCP = cachedBaseCheckpoint ?? (try? vm.checkpoint(drainMicrotasks: true)) else {
+            writeStderr("\(color("31", "Benchmark error")): unable to capture VM checkpoint.\n")
+            return
+        }
+
+        let prevJit = vm.jitEnabled
+        let prevJitThresh = vm.jitThreshold
+        defer {
+            _ = try? vm.rollback(to: baseCP)
+            vm.jitEnabled = prevJit
+            vm.jitThreshold = prevJitThresh
+        }
+
+        struct BenchRow {
+            let tier: String
+            let medianNs: UInt64
+            let itersPerSample: Int
+        }
+
+        func measureCurrentVM(fnVal: JSValue) throws -> (medianNs: UInt64, iters: Int, sampleResult: JSValue) {
+            let fnPin = vm.pinRoot(fnVal)
+            defer { vm.unpinRoot(fnPin) }
+
+            // Warmup & calibrate iterations to ~20 ms per sample (clamped 1..200_000).
+            var lastVal = try vm.call(vm.getRoot(fnPin), thisVal: .undefined, args: [])
+            let firstPin = vm.pinRoot(lastVal)
+            defer { vm.unpinRoot(firstPin) }
+
+            let warmStart = ChamoisPlatform.monotonicNanoseconds()
+            var warmCount = 0
+            while warmCount < 10_000 && (ChamoisPlatform.monotonicNanoseconds() &- warmStart) < 30_000_000 {
+                lastVal = try vm.call(vm.getRoot(fnPin), thisVal: .undefined, args: [])
+                warmCount += 1
+            }
+            let warmElapsed = max(1, ChamoisPlatform.monotonicNanoseconds() &- warmStart)
+            let estPerIter = max(1, warmElapsed / UInt64(max(1, warmCount)))
+            let targetSampleNs: UInt64 = 20_000_000 // 20 ms
+            let iters = max(1, min(200_000, Int(targetSampleNs / estPerIter)))
+
+            var samples: [UInt64] = []
+            samples.reserveCapacity(7)
+            for _ in 0..<7 {
+                let s0 = ChamoisPlatform.monotonicNanoseconds()
+                for _ in 0..<iters {
+                    _ = try vm.call(vm.getRoot(fnPin), thisVal: .undefined, args: [])
+                }
+                let s1 = ChamoisPlatform.monotonicNanoseconds()
+                samples.append((s1 &- s0) / UInt64(iters))
+            }
+            samples.sort()
+            return (samples[samples.count / 2], iters, vm.getRoot(firstPin))
+        }
+
+        var rows: [BenchRow] = []
+        var sampleResultStr = ""
+
+        // 1. Interpreter
+        do {
+            try vm.rollback(to: baseCP)
+            vm.jitEnabled = false
+            let fn = try vm.evaluate(wrappedBody, moduleName: "<repl:bench:interp>", language: lang)
+            let m = try measureCurrentVM(fnVal: fn)
+            rows.append(BenchRow(tier: "Interpreter", medianNs: m.medianNs, itersPerSample: m.iters))
+            sampleResultStr = inspector.formatCompact(m.sampleResult, maxWidth: 60, useColor: editor.useColor)
+        } catch {
+            writeStderr("\(REPLErrorFormatter.format(error, source: rawSnippet, moduleName: "<repl:bench:interp>", tsMode: tsMode, useColor: editor.useColor))\n")
+            return
+        }
+
+        // 2. Opt-in ARM64 JIT (if supported)
+        if JSVM.isJITSupported {
+            do {
+                try vm.rollback(to: baseCP)
+                vm.jitEnabled = true
+                vm.jitThreshold = 2
+                let fn = try vm.evaluate(wrappedBody, moduleName: "<repl:bench:jit>", language: lang)
+                let m = try measureCurrentVM(fnVal: fn)
+                rows.append(BenchRow(tier: "ARM64 JIT", medianNs: m.medianNs, itersPerSample: m.iters))
+            } catch {
+                // Non-fatal; skip JIT row if unavailable
+            }
+        }
+
+        // 3. Native C11 AOT (if Clang is available)
+        do {
+            try vm.rollback(to: baseCP)
+            vm.jitEnabled = false
+            let out = try vm.evaluateAOT(wrappedBody, moduleName: "<repl:bench:aot>", language: lang)
+            defer { _ = out.library }
+            let m = try measureCurrentVM(fnVal: out.result)
+            rows.append(BenchRow(tier: "C11 AOT", medianNs: m.medianNs, itersPerSample: m.iters))
+        } catch {
+            // Clang may not be installed; skip AOT row quietly.
+        }
+
+        let baseNs = Double(max(1, rows.first?.medianNs ?? 1))
+        print("\(color("1;33", "Benchmark")) \(color("90", "(median of 7 calibrated runs, all times in ns)"))")
+        for row in rows {
+            let tierPad = row.tier.padding(toLength: 13, withPad: " ", startingAt: 0)
+            let nsStr = formatWithCommas(row.medianNs) + " ns"
+            let nsPad = String(repeating: " ", count: max(0, 16 - nsStr.count)) + nsStr
+            let ratio = baseNs / Double(max(1, row.medianNs))
+            let ratioStr: String
+            if row.tier == "Interpreter" {
+                ratioStr = color("90", "baseline")
+            } else {
+                let mult = String(format: "%.2fx", ratio)
+                ratioStr = ratio >= 1.05 ? color("1;32", "\(mult) vs Interp") : color("90", "\(mult) vs Interp")
+            }
+            print("  \(color("1", tierPad)) \(color("33", nsPad))   \(ratioStr)")
+        }
+        if !sampleResultStr.isEmpty {
+            print("  \(color("90", "Result:")) \(sampleResultStr)")
+        }
+    }
+
+    private func formatWithCommas(_ value: UInt64) -> String {
+        let s = String(value)
+        var out = ""
+        let count = s.count
+        for (idx, ch) in s.enumerated() {
+            if idx > 0 && (count - idx) % 3 == 0 {
+                out.append(",")
+            }
+            out.append(ch)
+        }
+        return out
+    }
+
+    private func formatMicros(_ us: UInt64) -> String {
+        if us >= 1_000 {
+            return String(format: "%.2f ms", Double(us) / 1_000.0)
+        }
+        return "\(us) us"
+    }
+
+    private func formatDuration(_ ns: UInt64) -> String {
+        if ns >= 1_000_000_000 {
+            return String(format: "%.2f s", Double(ns) / 1_000_000_000.0)
+        }
+        if ns >= 1_000_000 {
+            return String(format: "%.2f ms", Double(ns) / 1_000_000.0)
+        }
+        if ns >= 1_000 {
+            return "\(ns / 1_000) us"
+        }
+        return "\(ns) ns"
     }
 
     private static func expandTildePath(_ path: String) -> String {
@@ -292,6 +976,7 @@ final class REPLSession {
 
     private func loadFileIntoSession(path: String) {
         let resolvedPath = Self.expandTildePath(path)
+        let preCP = cachedBaseCheckpoint ?? (try? vm.checkpoint(drainMicrotasks: true))
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: resolvedPath))
             let isBytecode = data.withUnsafeBytes { BytecodeModule.isSerialized($0) }
@@ -342,11 +1027,15 @@ final class REPLSession {
                     result = try executeScript(source, moduleName: resolvedPath, language: lang)
                 }
             }
+            if let preCP {
+                pushUndoCheckpoint(preCP, transcriptCount: sessionTranscript.count)
+            }
+            cachedBaseCheckpoint = nil
             try? vm.setGlobal("_", result)
             print(inspector.format(result, useColor: editor.useColor))
         } catch {
             recordError(error)
-            writeStderr("\(formatError(error))\n")
+            writeStderr("\(REPLErrorFormatter.format(error, source: nil, moduleName: resolvedPath, tsMode: tsMode, useColor: editor.useColor))\n")
         }
     }
 
@@ -355,13 +1044,42 @@ final class REPLSession {
         let modName = "<repl:\(lineNumber)>"
         let lang = currentLanguage
 
+        // Capture/reuse pre-eval checkpoint for .undo
+        let preCP: VMCheckpoint?
+        if let cached = cachedBaseCheckpoint {
+            preCP = cached
+        } else if vm.heap.oldUsedBytes <= 16 * 1024 * 1024 {
+            preCP = try? vm.checkpoint(drainMicrotasks: true)
+        } else {
+            preCP = nil
+        }
+        cachedBaseCheckpoint = nil
+
+        let t0 = ChamoisPlatform.monotonicNanoseconds()
         do {
             let result = try evaluateREPLSource(rawSource, moduleName: modName, language: lang)
+            let elapsedNs = ChamoisPlatform.monotonicNanoseconds() &- t0
+            if let preCP {
+                pushUndoCheckpoint(preCP, transcriptCount: sessionTranscript.count)
+            }
+            sessionTranscript.append(rawSource)
             try? vm.setGlobal("_", result)
-            print(inspector.format(result, useColor: editor.useColor))
+
+            let formatted = inspector.format(result, useColor: editor.useColor)
+            if showTiming && editor.isInteractive {
+                let badge = color("90", " (\(formatDuration(elapsedNs)))")
+                if !formatted.contains("\n") {
+                    print("\(formatted)\(badge)")
+                } else {
+                    print(formatted)
+                    print(color("90", "  [\(formatDuration(elapsedNs))]"))
+                }
+            } else {
+                print(formatted)
+            }
         } catch {
             recordError(error)
-            writeStderr("\(formatError(error))\n")
+            writeStderr("\(REPLErrorFormatter.format(error, source: rawSource, moduleName: modName, tsMode: tsMode, useColor: editor.useColor))\n")
         }
     }
 
@@ -383,7 +1101,7 @@ final class REPLSession {
             }
         }
 
-        // 3. Standard JS/TS script execution (interpreter or C11 AOT with retained library).
+        // 3. Standard JS/TS script execution (interpreter, JIT, or C11 AOT with retained library).
         return try executeScript(rawSource, moduleName: moduleName, language: language)
     }
 
@@ -446,7 +1164,6 @@ final class REPLSession {
             let now = ChamoisPlatform.monotonicNanoseconds()
             let hasHostOps = loop?.hasPendingHostOps ?? false
             if (!vm.hasPendingAtomicAsyncWaiters && !timers.hasPending && !hasHostOps) || now >= deadline {
-                // Pending promise with no pending timers, host ops, or async waiters: return the Promise object itself.
                 return vm.getRoot(pPin)
             }
             let maxSleepNs: UInt64 = 1_000_000 // 1 ms
@@ -469,8 +1186,6 @@ final class REPLSession {
         }
     }
 
-    /// Rewrites top-level `const`/`let`/`var` declarations in an async-wrapped REPL snippet so
-    /// newly bound variables persist on `globalThis` for subsequent REPL lines.
     private func buildTopLevelAwaitBody(_ source: String) -> String {
         let names = extractTopLevelDeclaredNames(source)
         if names.isEmpty {
@@ -504,25 +1219,15 @@ final class REPLSession {
                 }
                 pattern.append(ch)
             }
-            if openCh == "{" {
-                let inner = pattern.dropFirst().dropLast()
-                for part in inner.split(separator: ",") {
-                    var item = part.trimmingCharacters(in: .whitespaces)
-                    if item.hasPrefix("...") { item = String(item.dropFirst(3)) }
-                    if let eq = item.firstIndex(of: "=") { item = String(item[..<eq]).trimmingCharacters(in: .whitespaces) }
-                    if let colon = item.firstIndex(of: ":") {
-                        item = String(item[item.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                    }
-                    if isValidIdent(item) { names.append(item) }
+            let inner = pattern.dropFirst().dropLast()
+            for part in inner.split(separator: ",") {
+                var item = part.trimmingCharacters(in: .whitespaces)
+                if item.hasPrefix("...") { item = String(item.dropFirst(3)) }
+                if let eq = item.firstIndex(of: "=") { item = String(item[..<eq]).trimmingCharacters(in: .whitespaces) }
+                if openCh == "{", let colon = item.firstIndex(of: ":") {
+                    item = String(item[item.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
                 }
-            } else {
-                let inner = pattern.dropFirst().dropLast()
-                for part in inner.split(separator: ",") {
-                    var item = part.trimmingCharacters(in: .whitespaces)
-                    if item.hasPrefix("...") { item = String(item.dropFirst(3)) }
-                    if let eq = item.firstIndex(of: "=") { item = String(item[..<eq]).trimmingCharacters(in: .whitespaces) }
-                    if isValidIdent(item) { names.append(item) }
-                }
+                if isValidIdent(item) { names.append(item) }
             }
             return names
         }
@@ -548,18 +1253,6 @@ final class REPLSession {
         if let str = try? vm.allocString(msg) {
             try? vm.setGlobal("_error", str)
         }
-    }
-
-    private func formatError(_ error: Error) -> String {
-        let raw = "\(error)"
-        if raw.hasPrefix("VMError.jsException(\"") && raw.hasSuffix("\")") {
-            let inner = String(raw.dropFirst("VMError.jsException(\"".count).dropLast(2))
-            return color("31", inner)
-        }
-        if case let VMError.jsException(msg) = error {
-            return color("31", "Uncaught \(msg)")
-        }
-        return color("31", raw)
     }
 
     private func formatBytes(_ bytes: Int) -> String {
@@ -640,13 +1333,11 @@ final class REPLSession {
                 continue
             }
 
-            // Line comment
             if c == "/" && i + 1 < n && chars[i + 1] == "/" {
                 i += 2
                 while i < n && chars[i] != "\n" { i += 1 }
                 continue
             }
-            // Block comment
             if c == "/" && i + 1 < n && chars[i + 1] == "*" {
                 i += 2
                 var closed = false
@@ -661,7 +1352,6 @@ final class REPLSession {
                 if !closed { return true }
                 continue
             }
-            // Single / double quoted string (only spans single line unless line-escaped)
             if c == "'" || c == "\"" {
                 let quote = c
                 i += 1
@@ -754,7 +1444,6 @@ final class REPLSession {
                 }
                 let word = String(chars[start..<i])
                 if braceDepth == 0 && word == "await" && prevNonSpace != "." {
-                    // Check not used as a property key (`await: 1`)
                     var j = i
                     while j < n && (chars[j] == " " || chars[j] == "\t") { j += 1 }
                     if j < n && chars[j] != ":" {

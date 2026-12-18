@@ -448,9 +448,23 @@ final class REPLInspector {
                 return [false, undefined];
             }
 
+            function classifyDescriptor(d) {
+                if (!d) return "prop";
+                if (!("value" in d)) return "get";
+                const v = d.value;
+                if (typeof v === "function") {
+                    try {
+                        const src = _fnToString.call(v);
+                        if (src.startsWith("class ")) return "cls";
+                    } catch (_) {}
+                    return "fn";
+                }
+                return "prop";
+            }
+
             function completeProps(chainStr, prefix) {
                 const segs = chainStr.split(".");
-                if (segs.length === 0) return [];
+                if (segs.length === 0) return "";
                 let cur;
                 const first = segs[0];
                 const lex = getLex(first);
@@ -458,23 +472,23 @@ final class REPLInspector {
                     cur = lex[0];
                 } else {
                     const g = safeGetProp(_globalThis, first);
-                    if (!g[0]) return [];
+                    if (!g[0]) return "";
                     cur = g[1];
                 }
                 for (let i = 1; i < segs.length; i++) {
-                    if (cur === null || cur === undefined) return [];
+                    if (cur === null || cur === undefined) return "";
                     const r = safeGetProp(cur, segs[i]);
-                    if (!r[0]) return [];
+                    if (!r[0]) return "";
                     cur = r[1];
                 }
-                if (cur === null || cur === undefined) return [];
-                const found = new _Set();
+                if (cur === null || cur === undefined) return "";
+                const found = new _Map();
                 let target = cur;
                 try {
                     if (typeof target !== "object" && typeof target !== "function") {
                         target = _getProto(Object(target));
                     }
-                } catch (_) { return []; }
+                } catch (_) { return ""; }
                 let hops = 0;
                 while (target !== null && target !== undefined && hops++ < 16) {
                     let names;
@@ -483,20 +497,22 @@ final class REPLInspector {
                         const n = names[i];
                         if (n.startsWith("__ch_") || n.startsWith("$ch_")) continue;
                         if (n === "__proto__" && prefix.length === 0) continue;
-                        if (_identRe.test(n) && n.startsWith(prefix)) {
-                            found.add(n);
+                        if (_identRe.test(n) && n.startsWith(prefix) && !found.has(n)) {
+                            let kind = "prop";
+                            try { kind = classifyDescriptor(_getOwnPropDesc(target, n)); } catch (_) {}
+                            found.set(n, kind);
                         }
                     }
                     try { target = _getProto(target); } catch (_) { break; }
                 }
                 const out = [];
-                for (const k of _setValues.call(found)) out.push(k);
+                for (const [k, kind] of _mapEntries.call(found)) out.push(k + "\t" + kind);
                 out.sort();
                 return out.join("\n");
             }
 
             function completeGlobals(prefix) {
-                const found = new _Set();
+                const found = new _Map();
                 let target = _globalThis;
                 let hops = 0;
                 while (target !== null && target !== undefined && hops++ < 8) {
@@ -505,14 +521,19 @@ final class REPLInspector {
                     for (let i = 0; i < names.length; i++) {
                         const n = names[i];
                         if (n.startsWith("__ch_") || n.startsWith("$ch_")) continue;
-                        if (_identRe.test(n) && n.startsWith(prefix)) {
-                            found.add(n);
+                        if (_identRe.test(n) && n.startsWith(prefix) && !found.has(n)) {
+                            let kind = "var";
+                            try {
+                                const k = classifyDescriptor(_getOwnPropDesc(target, n));
+                                kind = (k === "prop") ? "var" : k;
+                            } catch (_) {}
+                            found.set(n, kind);
                         }
                     }
                     try { target = _getProto(target); } catch (_) { break; }
                 }
                 const out = [];
-                for (const k of _setValues.call(found)) out.push(k);
+                for (const [k, kind] of _mapEntries.call(found)) out.push(k + "\t" + kind);
                 out.sort();
                 return out.join("\n");
             }
@@ -562,26 +583,93 @@ final class REPLInspector {
         }
     }
 
+    func formatCompact(_ value: JSValue, maxWidth: Int, useColor: Bool) -> String {
+        let full = format(value, useColor: false)
+        let flattened = full
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .joined(separator: " ")
+        let limit = max(16, maxWidth)
+        let clipped: String
+        if flattened.count > limit {
+            clipped = String(flattened.prefix(limit - 3)) + "..."
+        } else {
+            clipped = flattened
+        }
+        return useColor ? "\u{1B}[90m\(clipped)\u{1B}[0m" : clipped
+    }
+
     func complete(
         line: String,
         cursor: Int,
-        dotCommands: [String],
+        commands: [REPLCommandSpec],
+        snapshotNames: [String] = [],
         tsMode: Bool
     ) -> REPLCompletionResult {
         guard let vm else {
-            return REPLCompletionResult(replaceStart: cursor, candidates: [])
+            return REPLCompletionResult(replaceStart: cursor, items: [])
         }
         let chars = Array(line)
         let safeCursor = min(max(0, cursor), chars.count)
         let beforeCursor = String(chars[0..<safeCursor])
 
-        // 1. Dot-command completion at the start of a line
-        let trimmedLeft = beforeCursor.drop(while: { $0 == " " || $0 == "\t" })
-        if trimmedLeft.hasPrefix(".") && !trimmedLeft.contains(" ") {
-            let prefix = String(trimmedLeft)
-            let startIdx = safeCursor - prefix.count
-            let matches = dotCommands.filter { $0.hasPrefix(prefix) }.sorted()
-            return REPLCompletionResult(replaceStart: startIdx, candidates: matches)
+        // 1. Slash command palette (primary `/cmd`) and legacy dot-command alias (`.cmd`) on line 0
+        if !beforeCursor.contains("\n") {
+            let trimmedLeft = beforeCursor.drop(while: { $0 == " " || $0 == "\t" })
+            if let firstCh = trimmedLeft.first, (firstCh == "/" || firstCh == ".") {
+                let prefixChar = String(firstCh)
+                let afterPrefix = trimmedLeft.dropFirst()
+                // Ignore comments (`//`, `/*`), regex literals with a second `/` (`/foo/`), or decimal literals (`.5`).
+                let looksLikeCommentOrDecimal =
+                    (firstCh == "/" && (afterPrefix.hasPrefix("/") || afterPrefix.hasPrefix("*")))
+                    || (firstCh == "." && (afterPrefix.first?.isNumber == true))
+                if !looksLikeCommentOrDecimal {
+                    if !trimmedLeft.contains(" ") && !trimmedLeft.contains("\t") {
+                        // Reject regex patterns containing a closing `/` or regex metacharacters (`/^`, `/[`).
+                        let body = String(afterPrefix)
+                        let validCmdPrefix = body.allSatisfy { $0.isASCII && $0.isLetter }
+                        if validCmdPrefix {
+                            let prefix = String(trimmedLeft)
+                            let startIdx = safeCursor - prefix.count
+                            let matches = commands
+                                .filter { (prefixChar + $0.name).hasPrefix(prefix) }
+                                .sorted { $0.name < $1.name }
+                                .map {
+                                    REPLCompletionItem(
+                                        text: prefixChar + $0.name,
+                                        kind: .command,
+                                        detail: $0.summary,
+                                        takesArg: $0.takesArg,
+                                        optionalArg: $0.optionalArg
+                                    )
+                                }
+                            return REPLCompletionResult(replaceStart: startIdx, items: matches)
+                        }
+                    } else {
+                        // Command argument completion (`/restore <snap>`, `/load <file>`, `/c <file>`, `/bc <file>`, `/save <file>`)
+                        let parts = trimmedLeft.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: { $0 == " " || $0 == "\t" })
+                        if parts.count == 2 {
+                            let cmdName = String(parts[0].dropFirst())
+                            let rawArg = String(parts[1])
+                            let argTrimmed = String(rawArg.drop(while: { $0 == " " || $0 == "\t" }))
+                            let replaceStart = safeCursor - argTrimmed.count
+                            if cmdName == "restore" {
+                                let matches = snapshotNames
+                                    .filter { $0.hasPrefix(argTrimmed) }
+                                    .sorted()
+                                    .map { REPLCompletionItem(text: $0, kind: .snapshot, detail: "checkpoint") }
+                                return REPLCompletionResult(replaceStart: replaceStart, items: matches)
+                            }
+                            if cmdName == "load" || cmdName == "c" || cmdName == "bc" || cmdName == "save" {
+                                let files = completeFilePaths(prefix: argTrimmed)
+                                if !files.isEmpty {
+                                    return REPLCompletionResult(replaceStart: replaceStart, items: files)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 2. Scan backwards from cursor for an identifier / member chain (`a.b.c`)
@@ -601,28 +689,108 @@ final class REPLInspector {
             let memberPrefix = String(expr[expr.index(after: dotIdx)...])
             let replaceStart = safeCursor - memberPrefix.count
             guard !chain.isEmpty, !chain.hasPrefix("."), !chain.contains("..") else {
-                return REPLCompletionResult(replaceStart: replaceStart, candidates: [])
+                return REPLCompletionResult(replaceStart: replaceStart, items: [])
             }
             let props = queryPropertyCompletions(chain: chain, prefix: memberPrefix)
-            return REPLCompletionResult(replaceStart: replaceStart, candidates: props)
+            return REPLCompletionResult(replaceStart: replaceStart, items: props)
         }
 
         // 3. Bare identifier completion (globals + lexical bindings + keywords)
         let replaceStart = exprStart
         guard !expr.isEmpty else {
-            return REPLCompletionResult(replaceStart: safeCursor, candidates: [])
+            return REPLCompletionResult(replaceStart: safeCursor, items: [])
         }
-        var merged = Set<String>()
-        for g in queryGlobalCompletions(prefix: expr) { merged.insert(g) }
-        for lex in vm.globalLexicalNames() where lex.hasPrefix(expr) { merged.insert(lex) }
-        for kw in Self.jsKeywords where kw.hasPrefix(expr) { merged.insert(kw) }
+        var byName: [String: REPLCompletionItem] = [:]
+        for item in queryGlobalCompletions(prefix: expr) {
+            byName[item.text] = item
+        }
+        for lex in vm.globalLexicalNames() where lex.hasPrefix(expr) {
+            byName[lex] = REPLCompletionItem(text: lex, kind: .variable, detail: "local")
+        }
+        for kw in Self.jsKeywords where kw.hasPrefix(expr) {
+            if byName[kw] == nil {
+                byName[kw] = REPLCompletionItem(text: kw, kind: .keyword, detail: nil)
+            }
+        }
         if tsMode {
-            for kw in Self.tsKeywords where kw.hasPrefix(expr) { merged.insert(kw) }
+            for kw in Self.tsKeywords where kw.hasPrefix(expr) {
+                if byName[kw] == nil {
+                    byName[kw] = REPLCompletionItem(text: kw, kind: .keyword, detail: "ts")
+                }
+            }
         }
-        return REPLCompletionResult(replaceStart: replaceStart, candidates: merged.sorted())
+        let sorted = byName.values.sorted { $0.text < $1.text }
+        return REPLCompletionResult(replaceStart: replaceStart, items: sorted)
     }
 
-    private func queryPropertyCompletions(chain: String, prefix: String) -> [String] {
+    private func completeFilePaths(prefix: String) -> [REPLCompletionItem] {
+        let fm = FileManager.default
+        let expanded: String
+        let tildePrefix: String
+        if prefix.hasPrefix("~/") {
+            let env = ProcessInfo.processInfo.environment
+            let home = env["HOME"] ?? env["USERPROFILE"] ?? fm.homeDirectoryForCurrentUser.path
+            expanded = home + String(prefix.dropFirst())
+            tildePrefix = "~/"
+        } else {
+            expanded = prefix
+            tildePrefix = ""
+        }
+        let dirPath: String
+        let basePrefix: String
+        let displayDir: String
+        if let slash = expanded.lastIndex(of: "/") {
+            let rawDir = String(expanded[...slash])
+            dirPath = rawDir.isEmpty ? "/" : rawDir
+            basePrefix = String(expanded[expanded.index(after: slash)...])
+            if !tildePrefix.isEmpty, let origSlash = prefix.lastIndex(of: "/") {
+                displayDir = String(prefix[...origSlash])
+            } else {
+                displayDir = rawDir
+            }
+        } else {
+            dirPath = "."
+            basePrefix = expanded
+            displayDir = ""
+        }
+        guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else { return [] }
+        var out: [REPLCompletionItem] = []
+        for entry in entries.sorted() {
+            if entry.hasPrefix(".") && !basePrefix.hasPrefix(".") { continue }
+            guard entry.hasPrefix(basePrefix) else { continue }
+            let fullPath = (dirPath == ".") ? entry : (dirPath + entry)
+            var isDir: ObjCBool = false
+            let exists = fm.fileExists(atPath: fullPath, isDirectory: &isDir)
+            let suffix = (exists && isDir.boolValue) ? "/" : ""
+            out.append(REPLCompletionItem(
+                text: displayDir + entry + suffix,
+                kind: .file,
+                detail: (exists && isDir.boolValue) ? "dir" : "file"
+            ))
+            if out.count >= 40 { break }
+        }
+        return out
+    }
+
+    private static func parseTypedCompletionLines(_ joined: String, defaultKind: REPLCompletionKind) -> [REPLCompletionItem] {
+        joined.split(separator: "\n", omittingEmptySubsequences: true).map { line in
+            let parts = line.split(separator: "\t", maxSplits: 1)
+            let name = String(parts[0])
+            let kindStr = parts.count > 1 ? String(parts[1]) : ""
+            let kind: REPLCompletionKind
+            switch kindStr {
+            case "fn": kind = .function
+            case "cls": kind = .class
+            case "get": kind = .getter
+            case "var": kind = .variable
+            case "prop": kind = .property
+            default: kind = defaultKind
+            }
+            return REPLCompletionItem(text: name, kind: kind, detail: nil)
+        }
+    }
+
+    private func queryPropertyCompletions(chain: String, prefix: String) -> [REPLCompletionItem] {
         guard let vm, let boxRoot = completeFnRoot else { return [] }
         do {
             return try vm.withBoundary {
@@ -637,14 +805,14 @@ final class REPLInspector {
                 defer { vm.unpinRoot(s2Pin) }
                 let res = try vm.call(vm.getRoot(fnPin), thisVal: .undefined, args: [vm.getRoot(s1Pin), vm.getRoot(s2Pin)])
                 guard let joined = vm.readString(res), !joined.isEmpty else { return [] }
-                return joined.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+                return Self.parseTypedCompletionLines(joined, defaultKind: .property)
             }
         } catch {
             return []
         }
     }
 
-    private func queryGlobalCompletions(prefix: String) -> [String] {
+    private func queryGlobalCompletions(prefix: String) -> [REPLCompletionItem] {
         guard let vm, let boxRoot = completeFnRoot else { return [] }
         do {
             return try vm.withBoundary {
@@ -656,7 +824,7 @@ final class REPLInspector {
                 defer { vm.unpinRoot(s1Pin) }
                 let res = try vm.call(vm.getRoot(fnPin), thisVal: .undefined, args: [vm.getRoot(s1Pin)])
                 guard let joined = vm.readString(res), !joined.isEmpty else { return [] }
-                return joined.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+                return Self.parseTypedCompletionLines(joined, defaultKind: .variable)
             }
         } catch {
             return []
