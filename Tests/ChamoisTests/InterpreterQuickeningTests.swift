@@ -808,13 +808,48 @@ struct InterpreterQuickeningTests {
             } catch (e) {
                 caught = e.message;
             }
-            const thenableVal = await { then(res) { res(55); } };
-            log.push([p1Same, subOk, customCtorDiff, multiSum, sum, dVal, caught, thenableVal].join("|"));
+            const thenableVal = await { then(res) { res(55, true); } };
+            // 4. Multiple concurrent awaits + .then() on the same pending Promise (both resolve & reject).
+            let resShared;
+            const sharedOk = new Promise(r => { resShared = r; });
+            let sharedSum = 0;
+            const w1 = (async () => { const v = await sharedOk; sharedSum += v; })();
+            const w2 = (async () => { const v = await sharedOk; sharedSum += v * 10; })();
+            sharedOk.then(v => { sharedSum += v * 100; });
+            resShared(4);
+            await w1;
+            await w2;
+
+            let rejShared;
+            const sharedErr = new Promise((_, j) => { rejShared = j; });
+            let rejLog = [];
+            const r1 = (async () => { try { await sharedErr; } catch (e) { rejLog.push("a:" + e); } })();
+            const r2 = (async () => { try { await sharedErr; } catch (e) { rejLog.push("b:" + e); } })();
+            rejShared("E1");
+            await r1;
+            await r2;
+
+            // 5. Async method capturing `this` plus single-state local inside a loop.
+            const objThis = {
+                base: 100,
+                async compute(n) {
+                    let total = 0;
+                    for (let i = 0; i < n; i++) {
+                        const tmp = await Promise.resolve(i + 1);
+                        const doubled = tmp * 2;
+                        total += doubled;
+                    }
+                    return this.base + total;
+                }
+            };
+            const thisRes = await objThis.compute(5);
+
+            log.push([p1Same, subOk, customCtorDiff, multiSum, sum, dVal, caught, thenableVal, sharedSum, rejLog.join(","), thisRes].join("|"));
         }
         runAll();
         globalThis.__done = log;
         """
-        let expected = "true|true|true|333|1830|300000000.25|boom|55"
+        let expected = "true|true|true|333|1830|300000000.25|boom|55|444|a:E1,b:E1|130"
         for mode in 0..<4 {
             let vm: JSVM
             if mode == 0 {
@@ -833,6 +868,21 @@ struct InterpreterQuickeningTests {
             let res = try vm.evaluate("__done[0]")
             #expect(vm.readString(res) == expected)
         }
+
+        // Verify MicrotaskJob.flags (CH_MICROTASK_FLAG_ARG1_TRUE) survives checkpoint(drainMicrotasks: false) + fork().
+        let cpVm = JSVM()
+        _ = try cpVm.evaluate("""
+        globalThis.__cpCaught = "";
+        (async () => {
+            try { await Promise.reject("SNAP_ERR"); } catch (e) { globalThis.__cpCaught = e; }
+        })();
+        """)
+        let cp = try cpVm.checkpoint(drainMicrotasks: false)
+        let forked = try cp.fork()
+        try forked.drainMicrotasks()
+        #expect(forked.readString(try forked.evaluate("__cpCaught")) == "SNAP_ERR")
+        try cpVm.drainMicrotasks()
+        #expect(cpVm.readString(try cpVm.evaluate("__cpCaught")) == "SNAP_ERR")
     }
 
     @Test("Wave 3 C fast paths: trim, string replace, array shift/unshift/splice, parseInt/parseFloat/Number, Date.now, and WeakMap")

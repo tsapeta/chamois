@@ -5,8 +5,8 @@ import Foundation
 /// - When an `async` body contains no `await` expressions, lowers directly to a zero-overhead
 ///   `try { ... return Promise.resolve(...); } catch (e) { return Promise.reject(e); }` wrapper.
 /// - When `await` is present, lowers the function body into a flat `switch ($ch_a_st)` state
-///   machine driven by `Promise.resolve(v).then($ch_a_onF, $ch_a_onR)` so `await` loops execute
-///   with O(1) native stack depth.
+///   machine driven by `__ch_await_then(v, $ch_a_step)` so `await` loops execute with O(1)
+///   native stack depth and zero per-call wrapper closures.
 enum AsyncLowering {
     static func lower(preamble: [Stmt] = [], body: [Stmt], isArrow: Bool) -> [Stmt] {
         if !containsAwait(stmts: body) {
@@ -938,13 +938,19 @@ enum AsyncLowering {
             emit(.expr(.call(.identifier("__ch_async_resolve"), [.identifier("$ch_a_p"), .undefined])))
             emit(.returnStmt(nil))
 
+            // Partition hoisted vars: any `$ch_*` binding (alpha-renamed lexical var or temp)
+            // referenced in a single state and unconditionally assigned before read in that state
+            // (with no nested closure capture, `with`, or direct `eval`) stays a plain local inside
+            // `$ch_a_step` instead of allocating a boxed `ChUpvalCell` on every async call.
+            let (outerHoistedVars, stepLocalVars, usesAsyncThis) = partitionHoistedVars()
+
             var execBody: [Stmt] = []
             execBody.append(.varDecl(kind: .varKind, name: "$ch_a_st", initExpr: .number(0)))
             if usesCatchStack {
                 execBody.append(.varDecl(kind: .varKind, name: "$ch_a_cs", initExpr: .array([])))
                 execBody.append(.varDecl(kind: .varKind, name: "$ch_a_ev", initExpr: .undefined))
             }
-            for v in hoistedVars {
+            for v in outerHoistedVars {
                 // Keep initExpr nil for user vars so a hoisted `var p;` never clobbers a parameter `p`.
                 let initE: Expr? = v.hasPrefix("$ch_") ? .undefined : nil
                 execBody.append(.varDecl(kind: .varKind, name: v, initExpr: initE))
@@ -975,7 +981,12 @@ enum AsyncLowering {
                 ]
             }
 
-            let stepBody: [Stmt] = [
+            var stepBody: [Stmt] = []
+            stepBody.reserveCapacity(stepLocalVars.count + 1)
+            for v in stepLocalVars {
+                stepBody.append(.varDecl(kind: .varKind, name: v, initExpr: nil))
+            }
+            stepBody.append(
                 .whileStmt(
                     cond: .bool(true),
                     body: .block([
@@ -987,45 +998,244 @@ enum AsyncLowering {
                         )
                     ])
                 )
-            ]
+            )
 
-            // Declare $ch_a_onF / $ch_a_onR and assign via `.assign` so the compiler boxes them
-            // as UpvalCells visible to the hoisted `$ch_a_step` function declaration.
-            execBody.append(.varDecl(kind: .varKind, name: "$ch_a_onF", initExpr: .undefined))
-            execBody.append(.varDecl(kind: .varKind, name: "$ch_a_onR", initExpr: .undefined))
+            // Hoisted `$ch_a_step` is read-only inside the async function, so it stays unboxed;
+            // `__ch_await_then(awaited, $ch_a_step)` invokes `$ch_a_step(val)` on fulfillment and
+            // `$ch_a_step(reason, true)` on rejection without allocating wrapper closures.
             execBody.append(.funcDecl(name: "$ch_a_step", params: ["$ch_a_v", "$ch_a_throw"], formalLength: 2, restParam: nil, body: stepBody))
-            execBody.append(.expr(.assign(
-                .identifier("$ch_a_onF"),
-                .assign,
-                .functionExpr(
-                    name: nil,
-                    params: ["$ch_a_rv"],
-                    formalLength: 1,
-                    restParam: nil,
-                    body: [.expr(.call(.identifier("$ch_a_step"), [.identifier("$ch_a_rv"), .bool(false)]))],
-                    isArrow: false
-                )
-            )))
-            execBody.append(.expr(.assign(
-                .identifier("$ch_a_onR"),
-                .assign,
-                .functionExpr(
-                    name: nil,
-                    params: ["$ch_a_re"],
-                    formalLength: 1,
-                    restParam: nil,
-                    body: [.expr(.call(.identifier("$ch_a_step"), [.identifier("$ch_a_re"), .bool(true)]))],
-                    isArrow: false
-                )
-            )))
-            execBody.append(.expr(.call(.identifier("$ch_a_step"), [.undefined, .bool(false)])))
+            execBody.append(.expr(.call(.identifier("$ch_a_step"), [])))
 
             var outer: [Stmt] = []
-            outer.append(.varDecl(kind: .varKind, name: "$ch_a_this", initExpr: .this))
+            if usesAsyncThis {
+                outer.append(.varDecl(kind: .varKind, name: "$ch_a_this", initExpr: .this))
+            }
             outer.append(.varDecl(kind: .varKind, name: "$ch_a_p", initExpr: .call(.identifier("__ch_async_promise"), [])))
             outer.append(contentsOf: execBody)
             outer.append(.returnStmt(.identifier("$ch_a_p")))
             return outer
+        }
+
+        private func partitionHoistedVars() -> (outer: [String], stepLocal: [String], usesAsyncThis: Bool) {
+            var usedStates: [String: Set<Int>] = [:]
+            var escaped: Set<String> = []
+            var hasDirectEvalOrWith = false
+            var usesAsyncThis = false
+
+            func noteIdent(_ name: String, stateIdx: Int, inNested: Bool) {
+                if name == "$ch_a_this" { usesAsyncThis = true }
+                if inNested {
+                    escaped.insert(name)
+                }
+                usedStates[name, default: []].insert(stateIdx)
+            }
+            func scanExpr(_ e: Expr, stateIdx: Int, inNested: Bool) {
+                switch e {
+                case .identifier(let n):
+                    noteIdent(n, stateIdx: stateIdx, inNested: inNested)
+                case .this, .superMember:
+                    usesAsyncThis = true
+                case .superIndex(let x):
+                    usesAsyncThis = true
+                    scanExpr(x, stateIdx: stateIdx, inNested: inNested)
+                case .unary(_, let x), .spread(let x), .awaitExpr(let x), .member(let x, _),
+                     .privateMember(let x, _), .privateIn(_, let x):
+                    scanExpr(x, stateIdx: stateIdx, inNested: inNested)
+                case .yieldExpr(let x, _):
+                    if let x { scanExpr(x, stateIdx: stateIdx, inNested: inNested) }
+                case .binary(_, let l, let r), .assign(let l, _, let r), .index(let l, let r):
+                    scanExpr(l, stateIdx: stateIdx, inNested: inNested)
+                    scanExpr(r, stateIdx: stateIdx, inNested: inNested)
+                case .update(_, _, let t):
+                    scanExpr(t, stateIdx: stateIdx, inNested: inNested)
+                case .ternary(let c, let t, let f):
+                    scanExpr(c, stateIdx: stateIdx, inNested: inNested)
+                    scanExpr(t, stateIdx: stateIdx, inNested: inNested)
+                    scanExpr(f, stateIdx: stateIdx, inNested: inNested)
+                case .call(let c, let args):
+                    if case .identifier("eval") = c { hasDirectEvalOrWith = true }
+                    scanExpr(c, stateIdx: stateIdx, inNested: inNested)
+                    for a in args { scanExpr(a, stateIdx: stateIdx, inNested: inNested) }
+                case .newExpr(let c, let args):
+                    scanExpr(c, stateIdx: stateIdx, inNested: inNested)
+                    for a in args { scanExpr(a, stateIdx: stateIdx, inNested: inNested) }
+                case .superCall(let args):
+                    usesAsyncThis = true
+                    for a in args { scanExpr(a, stateIdx: stateIdx, inNested: inNested) }
+                case .array(let args), .sequence(let args):
+                    for a in args { scanExpr(a, stateIdx: stateIdx, inNested: inNested) }
+                case .object(let ps):
+                    for p in ps { scanExpr(p.1, stateIdx: stateIdx, inNested: inNested) }
+                case .objectRich(let items):
+                    for item in items {
+                        switch item {
+                        case .staticProp(_, let v), .setProto(let v), .spread(let v):
+                            scanExpr(v, stateIdx: stateIdx, inNested: inNested)
+                        case .computedProp(let k, let v):
+                            scanExpr(k, stateIdx: stateIdx, inNested: inNested)
+                            scanExpr(v, stateIdx: stateIdx, inNested: inNested)
+                        case .getter(let k, let fn), .setter(let k, let fn):
+                            scanExpr(k, stateIdx: stateIdx, inNested: inNested)
+                            scanExpr(fn, stateIdx: stateIdx, inNested: true)
+                        }
+                    }
+                case .optionalChain(let base, let ops):
+                    scanExpr(base, stateIdx: stateIdx, inNested: inNested)
+                    for op in ops {
+                        switch op {
+                        case .index(let k, _): scanExpr(k, stateIdx: stateIdx, inNested: inNested)
+                        case .call(let args, _): for a in args { scanExpr(a, stateIdx: stateIdx, inNested: inNested) }
+                        case .member, .privateMember: break
+                        }
+                    }
+                case .dynamicImport(let spec, let opts, _):
+                    scanExpr(spec, stateIdx: stateIdx, inNested: inNested)
+                    if let opts { scanExpr(opts, stateIdx: stateIdx, inNested: inNested) }
+                case .functionExpr(_, _, _, _, let body, _, _, _, _, _, _, _, _):
+                    for s in body { scanStmt(s, stateIdx: stateIdx, inNested: true) }
+                case .classExpr(_, let sc, let ctor, let methods, let fields, let sb):
+                    if let sc { scanExpr(sc, stateIdx: stateIdx, inNested: inNested) }
+                    if let ctor { for s in ctor.body { scanStmt(s, stateIdx: stateIdx, inNested: true) } }
+                    for m in methods {
+                        if let ke = m.keyExpr { scanExpr(ke, stateIdx: stateIdx, inNested: inNested) }
+                        for s in m.body { scanStmt(s, stateIdx: stateIdx, inNested: true) }
+                    }
+                    for f in fields {
+                        if let ke = f.keyExpr { scanExpr(ke, stateIdx: stateIdx, inNested: inNested) }
+                        if let ie = f.initExpr { scanExpr(ie, stateIdx: stateIdx, inNested: true) }
+                    }
+                    for block in sb { for s in block { scanStmt(s, stateIdx: stateIdx, inNested: true) } }
+                default:
+                    break
+                }
+            }
+            func scanStmt(_ s: Stmt, stateIdx: Int, inNested: Bool) {
+                switch s {
+                case .expr(let e): scanExpr(e, stateIdx: stateIdx, inNested: inNested)
+                case .varDecl(_, _, let ie): if let ie { scanExpr(ie, stateIdx: stateIdx, inNested: inNested) }
+                case .returnStmt(let e): if let e { scanExpr(e, stateIdx: stateIdx, inNested: inNested) }
+                case .throwStmt(let e): scanExpr(e, stateIdx: stateIdx, inNested: inNested)
+                case .seq(let list), .block(let list):
+                    for sub in list { scanStmt(sub, stateIdx: stateIdx, inNested: inNested) }
+                case .labeled(_, let b): scanStmt(b, stateIdx: stateIdx, inNested: inNested)
+                case .ifStmt(let c, let t, let e):
+                    scanExpr(c, stateIdx: stateIdx, inNested: inNested)
+                    scanStmt(t, stateIdx: stateIdx, inNested: inNested)
+                    if let e { scanStmt(e, stateIdx: stateIdx, inNested: inNested) }
+                case .whileStmt(let c, let b), .doWhileStmt(let b, let c):
+                    scanExpr(c, stateIdx: stateIdx, inNested: inNested)
+                    scanStmt(b, stateIdx: stateIdx, inNested: inNested)
+                case .forStmt(let i, let c, let u, let b):
+                    if let i { scanStmt(i, stateIdx: stateIdx, inNested: inNested) }
+                    if let c { scanExpr(c, stateIdx: stateIdx, inNested: inNested) }
+                    if let u { scanExpr(u, stateIdx: stateIdx, inNested: inNested) }
+                    scanStmt(b, stateIdx: stateIdx, inNested: inNested)
+                case .forInStmt(_, _, let t, let it, let b),
+                     .forOfStmt(_, _, let t, let it, let b),
+                     .forAwaitOfStmt(_, _, let t, let it, let b):
+                    scanExpr(t, stateIdx: stateIdx, inNested: inNested)
+                    scanExpr(it, stateIdx: stateIdx, inNested: inNested)
+                    scanStmt(b, stateIdx: stateIdx, inNested: inNested)
+                case .tryCatch(let tb, _, let cb, let fb, _):
+                    for sub in tb { scanStmt(sub, stateIdx: stateIdx, inNested: inNested) }
+                    if let cb { for sub in cb { scanStmt(sub, stateIdx: stateIdx, inNested: inNested) } }
+                    if let fb { for sub in fb { scanStmt(sub, stateIdx: stateIdx, inNested: inNested) } }
+                case .switchStmt(let d, let cs):
+                    scanExpr(d, stateIdx: stateIdx, inNested: inNested)
+                    for c in cs {
+                        if let t = c.test { scanExpr(t, stateIdx: stateIdx, inNested: inNested) }
+                        for sub in c.body { scanStmt(sub, stateIdx: stateIdx, inNested: inNested) }
+                    }
+                case .withStmt(let o, let b):
+                    hasDirectEvalOrWith = true
+                    scanExpr(o, stateIdx: stateIdx, inNested: inNested)
+                    scanStmt(b, stateIdx: stateIdx, inNested: inNested)
+                case .funcDecl(_, _, _, _, let body, _, _, _, _):
+                    for sub in body { scanStmt(sub, stateIdx: stateIdx, inNested: true) }
+                case .classDecl(_, let sc, let ctor, let methods, let fields, let sb):
+                    if let sc { scanExpr(sc, stateIdx: stateIdx, inNested: inNested) }
+                    if let ctor { for sub in ctor.body { scanStmt(sub, stateIdx: stateIdx, inNested: true) } }
+                    for m in methods {
+                        if let ke = m.keyExpr { scanExpr(ke, stateIdx: stateIdx, inNested: inNested) }
+                        for sub in m.body { scanStmt(sub, stateIdx: stateIdx, inNested: true) }
+                    }
+                    for f in fields {
+                        if let ke = f.keyExpr { scanExpr(ke, stateIdx: stateIdx, inNested: inNested) }
+                        if let ie = f.initExpr { scanExpr(ie, stateIdx: stateIdx, inNested: true) }
+                    }
+                    for block in sb { for sub in block { scanStmt(sub, stateIdx: stateIdx, inNested: true) } }
+                default:
+                    break
+                }
+            }
+            for (idx, stmts) in states.enumerated() {
+                for s in stmts { scanStmt(s, stateIdx: idx, inNested: false) }
+            }
+            if hasDirectEvalOrWith {
+                return (hoistedVars, [], true)
+            }
+
+            func exprMentions(_ e: Expr, _ target: String) -> Bool {
+                switch e {
+                case .number, .bigInt, .string, .bool, .null, .undefined, .hole, .this, .newTarget, .importMeta, .superMember:
+                    return false
+                case .identifier(let n): return n == target
+                case .unary(_, let x), .spread(let x), .awaitExpr(let x), .member(let x, _),
+                     .privateMember(let x, _), .privateIn(_, let x), .superIndex(let x):
+                    return exprMentions(x, target)
+                case .yieldExpr(let x, _): return x.map { exprMentions($0, target) } ?? false
+                case .binary(_, let l, let r), .assign(let l, _, let r), .index(let l, let r):
+                    return exprMentions(l, target) || exprMentions(r, target)
+                case .update(_, _, let t): return exprMentions(t, target)
+                case .ternary(let c, let t, let f):
+                    return exprMentions(c, target) || exprMentions(t, target) || exprMentions(f, target)
+                case .call(let c, let args), .newExpr(let c, let args):
+                    return exprMentions(c, target) || args.contains { exprMentions($0, target) }
+                case .superCall(let args), .array(let args), .sequence(let args):
+                    return args.contains { exprMentions($0, target) }
+                case .object(let ps): return ps.contains { exprMentions($0.1, target) }
+                default: return true
+                }
+            }
+            func stmtMentions(_ s: Stmt, _ target: String) -> Bool {
+                switch s {
+                case .expr(let e): return exprMentions(e, target)
+                case .returnStmt(let e): return e.map { exprMentions($0, target) } ?? false
+                case .throwStmt(let e): return exprMentions(e, target)
+                case .sourcePos, .breakStmt, .continueStmt, .debuggerStmt: return false
+                case .block(let list), .seq(let list): return list.contains { stmtMentions($0, target) }
+                case .ifStmt(let c, let t, let e):
+                    return exprMentions(c, target) || stmtMentions(t, target) || (e.map { stmtMentions($0, target) } ?? false)
+                default: return true
+                }
+            }
+            func isDefBeforeUse(_ target: String, in stmts: [Stmt]) -> Bool {
+                for s in stmts {
+                    if case .expr(.assign(.identifier(let n), .assign, let rhs)) = s, n == target {
+                        return !exprMentions(rhs, target)
+                    }
+                    if case .sourcePos = s { continue }
+                    if stmtMentions(s, target) { return false }
+                }
+                return false
+            }
+
+            var outerVars: [String] = []
+            var stepVars: [String] = []
+            outerVars.reserveCapacity(hoistedVars.count)
+            for v in hoistedVars {
+                if v.hasPrefix("$ch_"),
+                   !escaped.contains(v),
+                   let stSet = usedStates[v],
+                   stSet.count == 1,
+                   let onlyState = stSet.first,
+                   isDefBeforeUse(v, in: states[onlyState]) {
+                    stepVars.append(v)
+                } else {
+                    outerVars.append(v)
+                }
+            }
+            return (outerVars, stepVars, usesAsyncThis)
         }
 
         // MARK: - Statement Lowering
@@ -1033,14 +1243,32 @@ enum AsyncLowering {
         private mutating func lowerStmt(_ stmt: Stmt) {
             switch stmt {
             case .expr(let e):
+                if case .awaitExpr(let inner) = e {
+                    let awaited = lowerExpr(inner)
+                    _ = emitAwaitDirect(awaited)
+                    return
+                }
+                if case .assign(.identifier(let name), .assign, .awaitExpr(let inner)) = e,
+                   activeWithObjs.isEmpty && hoistedVarSet.contains(name) {
+                    let awaited = lowerExpr(inner)
+                    let v = emitAwaitDirect(awaited)
+                    emit(.expr(.assign(.identifier(name), .assign, v)))
+                    return
+                }
                 let lowered = lowerExpr(e)
                 emit(.expr(lowered))
 
             case .varDecl(_, let name, let initExpr):
                 addHoistedVar(name)
                 if let initExpr {
-                    let val = lowerExpr(initExpr)
-                    emit(.expr(.assign(.identifier(name), .assign, val)))
+                    if case .awaitExpr(let inner) = initExpr {
+                        let awaited = lowerExpr(inner)
+                        let v = emitAwaitDirect(awaited)
+                        emit(.expr(.assign(.identifier(name), .assign, v)))
+                    } else {
+                        let val = lowerExpr(initExpr)
+                        emit(.expr(.assign(.identifier(name), .assign, val)))
+                    }
                 }
 
             case .seq(let ss), .block(let ss):
@@ -1193,8 +1421,14 @@ enum AsyncLowering {
                 }
 
             case .returnStmt(let expr):
-                let val = expr.map { lowerExpr($0) } ?? .undefined
-                emitReturnValue(val)
+                if case .awaitExpr(let inner)? = expr {
+                    let awaited = lowerExpr(inner)
+                    let v = emitAwaitDirect(awaited)
+                    emitReturnValue(v)
+                } else {
+                    let val = expr.map { lowerExpr($0) } ?? .undefined
+                    emitReturnValue(val)
+                }
 
             case .throwStmt(let expr):
                 let val = lowerExpr(expr)
@@ -1460,13 +1694,12 @@ enum AsyncLowering {
             }
         }
 
-        private mutating func emitAwaitValue(_ awaited: Expr) -> Expr {
+        private mutating func emitAwaitDirect(_ awaited: Expr) -> Expr {
             let resumeState = newState()
-            let tmp = freshTemp()
             emit(.expr(.assign(.identifier("$ch_a_st"), .assign, .number(Double(resumeState)))))
             emit(.expr(.call(
                 .identifier("__ch_await_then"),
-                [awaited, .identifier("$ch_a_onF"), .identifier("$ch_a_onR")]
+                [awaited, .identifier("$ch_a_step")]
             )))
             emit(.returnStmt(nil))
             currentState = resumeState
@@ -1478,7 +1711,13 @@ enum AsyncLowering {
                 ]),
                 elseBranch: nil
             ))
-            emit(.expr(.assign(.identifier(tmp), .assign, .identifier("$ch_a_v"))))
+            return .identifier("$ch_a_v")
+        }
+
+        private mutating func emitAwaitValue(_ awaited: Expr) -> Expr {
+            let v = emitAwaitDirect(awaited)
+            let tmp = freshTemp()
+            emit(.expr(.assign(.identifier(tmp), .assign, v)))
             return .identifier(tmp)
         }
 

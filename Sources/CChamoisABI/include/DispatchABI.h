@@ -656,11 +656,12 @@ static inline uint32_t ch_obj_rest_hash(uint32_t srcShapeId, const uint32_t *exc
 }
 
 /* FIFO microtask queue entry shared by Swift queueMicrotask and C async/await fast paths. */
+#define CH_MICROTASK_FLAG_ARG1_TRUE 1u /* pass CH_ETAG_TRUE as 2nd arg (direct async rejection) */
 typedef struct {
     uint64_t callback;
     uint64_t arg0;              /* CH_ETAG_EMPTY = 0 args */
     uint32_t swallowJSException;
-    uint32_t pad;
+    uint32_t pad;               /* CH_MICROTASK_FLAG_* */
 } ChMicrotaskEntry;
 
 /* Direct-mapped merge cache for Object.assign(target, src) when target is already non-empty
@@ -1814,6 +1815,11 @@ struct ChVmState {
     uint32_t microtaskCap;
     /* Lazily allocated FIFO microtask queue (NULL on cold JSVM). */
     ChMicrotaskEntry *microtasks;
+    /* State for active in-interpreter tail-call microtask draining (when dispatchOutRet == NULL). */
+    int32_t  microtaskDrainLimit;
+    int32_t  microtaskDrainCount;
+    uint32_t microtaskCurSwallow;
+    uint32_t microtaskDrainPad;
     /* Debugger pause-on-exception mode (CH_DEBUG_EXC_*) and unwind de-duplication flag. */
     uint32_t exceptionPauseMode;
     uint32_t exceptionPauseReported;

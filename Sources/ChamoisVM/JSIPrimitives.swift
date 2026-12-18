@@ -87,6 +87,7 @@ struct MicrotaskJob {
     var callback: JSValue
     var arg0: JSValue
     var swallowJSException: Bool = false
+    var flags: UInt32 = 0
 }
 
 // MARK: - Dedicated Symbol Cell (CH_CELL_SYMBOL)
@@ -1257,12 +1258,16 @@ extension JSVM {
     // MARK: - Microtask Queue & ES6 Promise
 
     public func queueMicrotask(_ callback: JSValue, arg0: JSValue = .empty, swallowJSException: Bool = false) {
+        queueMicrotaskWithFlags(callback, arg0: arg0, swallowJSException: swallowJSException, flags: 0)
+    }
+
+    func queueMicrotaskWithFlags(_ callback: JSValue, arg0: JSValue = .empty, swallowJSException: Bool = false, flags: UInt32) {
         withBoundary {
             appendMicrotaskEntry(ChMicrotaskEntry(
                 callback: callback.raw,
                 arg0: arg0.raw,
                 swallowJSException: swallowJSException ? 1 : 0,
-                pad: 0
+                pad: flags
             ))
         }
     }
@@ -1312,9 +1317,17 @@ extension JSVM {
                         defer { popTempRoots(to: mark) }
                         do {
                             if argIdx >= 0 {
-                                var a0 = tempRoot(at: argIdx)
-                                _ = try withUnsafePointer(to: &a0) { ptr in
-                                    try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: ptr, count: 1))
+                                if (fallbackEntry.pad & CH_MICROTASK_FLAG_ARG1_TRUE) != 0 {
+                                    let args2: (JSValue, JSValue) = (tempRoot(at: argIdx), .bool(true))
+                                    _ = try withUnsafeBytes(of: args2) { raw in
+                                        let buf = raw.bindMemory(to: JSValue.self)
+                                        return try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: buf)
+                                    }
+                                } else {
+                                    var a0 = tempRoot(at: argIdx)
+                                    _ = try withUnsafePointer(to: &a0) { ptr in
+                                        try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: ptr, count: 1))
+                                    }
                                 }
                             } else {
                                 _ = try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: nil, count: 0))
@@ -1358,9 +1371,17 @@ extension JSVM {
                 defer { popTempRoots(to: mark) }
                 do {
                     if argIdx >= 0 {
-                        var a0 = tempRoot(at: argIdx)
-                        _ = try withUnsafePointer(to: &a0) { ptr in
-                            try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: ptr, count: 1))
+                        if (entry.pad & CH_MICROTASK_FLAG_ARG1_TRUE) != 0 {
+                            let args2: (JSValue, JSValue) = (tempRoot(at: argIdx), .bool(true))
+                            _ = try withUnsafeBytes(of: args2) { raw in
+                                let buf = raw.bindMemory(to: JSValue.self)
+                                return try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: buf)
+                            }
+                        } else {
+                            var a0 = tempRoot(at: argIdx)
+                            _ = try withUnsafePointer(to: &a0) { ptr in
+                                try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: ptr, count: 1))
+                            }
                         }
                     } else {
                         _ = try callLocked(tempRoot(at: cbIdx), thisVal: .undefined, args: UnsafeBufferPointer(start: nil, count: 0))
@@ -1751,7 +1772,7 @@ extension JSVM {
                 }
                 return
             }
-            if isSingleReactionRecord(vm, rx) {
+            if rx.isClosure || isSingleReactionRecord(vm, rx) {
                 let oldIdx = vm.pushTempRoot(rx)
                 let arr = try vm.allocArray(capacity: 2, elementsKind: UInt16(CH_ELEM_PACKED_SV))
                 let arrIdx = vm.pushTempRoot(arr)
@@ -1845,17 +1866,35 @@ extension JSVM {
 
             if reactions.isUndefined { return }
             let rxIdx = vm.pushTempRoot(reactions)
-            if isSingleReactionRecord(vm, vm.tempRoot(at: rxIdx)) {
-                let curRec = vm.tempRoot(at: rxIdx)
-                let onF = readInlineSlot(vm, curRec, expectedShape: recShapeId, slot: 0) ?? vm.getProperty(curRec, atomId: atomF)
-                let onR = readInlineSlot(vm, curRec, expectedShape: recShapeId, slot: 1) ?? vm.getProperty(curRec, atomId: atomR)
-                let child = readInlineSlot(vm, curRec, expectedShape: recShapeId, slot: 2) ?? vm.getProperty(curRec, atomId: atomChild)
+            let curRx = vm.tempRoot(at: rxIdx)
+            if curRx.isClosure {
+                vm.queueMicrotaskWithFlags(
+                    curRx,
+                    arg0: vm.tempRoot(at: valIdx),
+                    swallowJSException: true,
+                    flags: newState == 2 ? CH_MICROTASK_FLAG_ARG1_TRUE : 0
+                )
+                return
+            }
+            if isSingleReactionRecord(vm, curRx) {
+                let onF = readInlineSlot(vm, curRx, expectedShape: recShapeId, slot: 0) ?? vm.getProperty(curRx, atomId: atomF)
+                let onR = readInlineSlot(vm, curRx, expectedShape: recShapeId, slot: 1) ?? vm.getProperty(curRx, atomId: atomR)
+                let child = readInlineSlot(vm, curRx, expectedShape: recShapeId, slot: 2) ?? vm.getProperty(curRx, atomId: atomChild)
                 try scheduleReaction(vm, state: newState, result: vm.tempRoot(at: valIdx), onFulfilled: onF, onRejected: onR, child: child)
                 return
             }
             let len = vm.getArrayLikeLength(vm.tempRoot(at: rxIdx))
             for i in 0..<len {
                 let rec = vm.getIndexedElement(vm.tempRoot(at: rxIdx), index: i)
+                if rec.isClosure {
+                    vm.queueMicrotaskWithFlags(
+                        rec,
+                        arg0: vm.tempRoot(at: valIdx),
+                        swallowJSException: true,
+                        flags: newState == 2 ? CH_MICROTASK_FLAG_ARG1_TRUE : 0
+                    )
+                    continue
+                }
                 let recIdx = vm.pushTempRoot(rec)
                 let curRec = vm.tempRoot(at: recIdx)
                 let onF = readInlineSlot(vm, curRec, expectedShape: recShapeId, slot: 0) ?? vm.getProperty(curRec, atomId: atomF)
@@ -2511,6 +2550,7 @@ extension JSVM {
         let awaitThenFn = try registerNativeFunction({ vm, _, args in
             let awaited = args.isEmpty ? .undefined : args[0]
             let onFulfilled = args.count > 1 ? args[1] : .undefined
+            let isDirectStep = args.count == 2 && onFulfilled.isClosure
             let onRejected = args.count > 2 ? args[2] : .undefined
             // Fast path 1: primitive awaited value needs no intermediate Promise or reaction record.
             if !awaited.isObject && !awaited.isClosure {
@@ -2526,9 +2566,18 @@ extension JSVM {
                 let st = Int(stVal.asNumber ?? 0)
                 if st != 0 {
                     let resVal = readInlineSlot(vm, awaited, expectedShape: promiseShapeId, slot: 1) ?? .undefined
-                    let handler = (st == 1) ? onFulfilled : onRejected
-                    if vm.isCallable(handler) {
-                        vm.queueMicrotask(handler, arg0: resVal, swallowJSException: true)
+                    if isDirectStep {
+                        vm.queueMicrotaskWithFlags(
+                            onFulfilled,
+                            arg0: resVal,
+                            swallowJSException: true,
+                            flags: st == 2 ? CH_MICROTASK_FLAG_ARG1_TRUE : 0
+                        )
+                    } else {
+                        let handler = (st == 1) ? onFulfilled : onRejected
+                        if vm.isCallable(handler) {
+                            vm.queueMicrotask(handler, arg0: resVal, swallowJSException: true)
+                        }
                     }
                     return .undefined
                 }
@@ -2543,34 +2592,47 @@ extension JSVM {
                 ?? vm.getProperty(vm.tempRoot(at: pIdx), atomId: stateAtom)
             let st = Int(stVal.asNumber ?? 0)
             if st == 0 {
-                let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
-                let recIdx = vm.pushTempRoot(.object(recPtr))
-                vm.syncFromC()
-                let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
-                let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
-                let curRecPtr = vm.tempRoot(at: recIdx).asPtr!
-                let rawRec = vm.heap.rawPtr(curRecPtr)
-                rawRec.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = recShapeId
-                let slots = rawRec.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
-                slots[0] = svF.raw
-                slots[1] = svR.raw
-                slots[2] = CH_SV_UNDEFINED
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svF)
-                vm.heap.writeBarrier(container: curRecPtr.raw, stored: svR)
-                vm.syncToC()
+                if isDirectStep {
+                    try appendReaction(vm, promiseIdx: pIdx, recIdx: onFIdx)
+                } else {
+                    let recPtr = try vm.allocObjectCell(inlineCap: 4, proto: .null)
+                    let recIdx = vm.pushTempRoot(.object(recPtr))
+                    vm.syncFromC()
+                    let svF = try vm.heap.packSmallValue(vm.tempRoot(at: onFIdx), roots: vm)
+                    let svR = try vm.heap.packSmallValue(vm.tempRoot(at: onRIdx), roots: vm)
+                    let curRecPtr = vm.tempRoot(at: recIdx).asPtr!
+                    let rawRec = vm.heap.rawPtr(curRecPtr)
+                    rawRec.assumingMemoryBound(to: ChCellHeader.self).pointee.extra = recShapeId
+                    let slots = rawRec.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)
+                    slots[0] = svF.raw
+                    slots[1] = svR.raw
+                    slots[2] = CH_SV_UNDEFINED
+                    vm.heap.writeBarrier(container: curRecPtr.raw, stored: svF)
+                    vm.heap.writeBarrier(container: curRecPtr.raw, stored: svR)
+                    vm.syncToC()
 
-                try appendReaction(vm, promiseIdx: pIdx, recIdx: recIdx)
+                    try appendReaction(vm, promiseIdx: pIdx, recIdx: recIdx)
+                }
             } else {
                 let resVal = readInlineSlot(vm, vm.tempRoot(at: pIdx), expectedShape: promiseShapeId, slot: 1)
                     ?? vm.getProperty(vm.tempRoot(at: pIdx), atomId: resultAtom)
-                try scheduleReaction(
-                    vm,
-                    state: st,
-                    result: resVal,
-                    onFulfilled: vm.tempRoot(at: onFIdx),
-                    onRejected: vm.tempRoot(at: onRIdx),
-                    child: .undefined
-                )
+                if isDirectStep {
+                    vm.queueMicrotaskWithFlags(
+                        vm.tempRoot(at: onFIdx),
+                        arg0: resVal,
+                        swallowJSException: true,
+                        flags: st == 2 ? CH_MICROTASK_FLAG_ARG1_TRUE : 0
+                    )
+                } else {
+                    try scheduleReaction(
+                        vm,
+                        state: st,
+                        result: resVal,
+                        onFulfilled: vm.tempRoot(at: onFIdx),
+                        onRejected: vm.tempRoot(at: onRIdx),
+                        child: .undefined
+                    )
+                }
             }
             return .undefined
         }, name: "", length: 3)

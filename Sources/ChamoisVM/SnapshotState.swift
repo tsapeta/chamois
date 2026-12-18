@@ -328,7 +328,8 @@ public final class VMCheckpoint: @unchecked Sendable {
                 q.append(MicrotaskJob(
                     callback: JSValue(raw: mBuf[i].callback),
                     arg0: JSValue(raw: mBuf[i].arg0),
-                    swallowJSException: mBuf[i].swallowJSException != 0
+                    swallowJSException: mBuf[i].swallowJSException != 0,
+                    flags: mBuf[i].pad
                 ))
             }
             self.microtaskQueue = q
@@ -766,7 +767,7 @@ extension JSVM {
                     callback: job.callback.raw,
                     arg0: job.arg0.raw,
                     swallowJSException: job.swallowJSException ? 1 : 0,
-                    pad: 0
+                    pad: job.flags
                 ))
             }
         }

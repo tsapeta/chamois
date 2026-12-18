@@ -176,6 +176,7 @@ static CH_PRESERVE_NONE int32_t ch_tc_call_method(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_construct(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_typeof(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_ret(CH_TC_PARAMS);
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_microtask_next(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_throw(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_enter_try(CH_TC_PARAMS);
 static CH_PRESERVE_NONE int32_t ch_tc_leave_try(CH_TC_PARAMS);
@@ -228,6 +229,13 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_unwind_throw(CH_TC_PAR
             CH_TC_DISPATCH();
         }
         if (fp == vm->entryFp) {
+            if (__builtin_expect(vm->dispatchOutRet == NULL, 0)) {
+                if (vm->microtaskCurSwallow != 0u) {
+                    vm->exception = CH_ETAG_UNDEFINED;
+                    CH_TC_TAIL(ch_tc_microtask_next);
+                }
+                vm->microtaskDrainCount++;
+            }
             return CH_DISPATCH_THROW;
         }
         ip = fp->savedIp;
@@ -3011,11 +3019,79 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_ret_construct(CH_TC_PARAMS) {
     CH_TC_DISPATCH();
 }
 
+static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_microtask_next(CH_TC_PARAMS) {
+    vm->microtaskDrainCount++;
+    if (vm->microtaskDrainLimit >= 0 && vm->microtaskDrainCount >= vm->microtaskDrainLimit) {
+        return CH_DISPATCH_OK;
+    }
+    if (__builtin_expect(vm->microtasks == NULL || vm->microtaskHead >= vm->microtaskTail ||
+            vm->hasFuelLimit != 0u || vm->hostCallFastEnabled == 0u || vm->debugFlags != 0u, 0)) {
+        return CH_DISPATCH_OK;
+    }
+    const ChMicrotaskEntry entry = vm->microtasks[vm->microtaskHead];
+    if (__builtin_expect(!ch_is_closure(entry.callback), 0)) {
+        return CH_DISPATCH_OK;
+    }
+    const uint32_t clOff = ch_as_ptr(entry.callback);
+    if (__builtin_expect(clOff == 0u, 0)) {
+        return CH_DISPATCH_OK;
+    }
+    cage = vm->cageBase;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + clOff, sizeof(hdr));
+    const uint32_t fnId = hdr.extra;
+    if (__builtin_expect(hdr.kind != CH_CELL_CLOSURE ||
+            ((hdr.flags & CH_FLAG_CLASS_CTOR) | (fnId & CH_UNMAT_FN_BIT)) != 0u ||
+            fnId >= vm->numFuncs, 0)) {
+        return CH_DISPATCH_OK;
+    }
+    ChFuncMeta *cfm = &vm->funcs[fnId];
+    if (__builtin_expect((((uint64_t)(cfm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)cfm->aotFn) != 0u, 0)) {
+        return CH_DISPATCH_OK;
+    }
+    const uint32_t argc = (entry.arg0 == CH_ETAG_EMPTY)
+        ? 0u
+        : (((entry.pad & CH_MICROTASK_FLAG_ARG1_TRUE) != 0u) ? 2u : 1u);
+    const uint32_t numRegs = cfm->numRegs;
+    uint64_t *base = fp->regs;
+    if (__builtin_expect(argc > numRegs || base + numRegs > vm->regEnd, 0)) {
+        return CH_DISPATCH_OK;
+    }
+    vm->microtaskHead++;
+    if (vm->microtaskHead == vm->microtaskTail) {
+        vm->microtaskHead = 0u;
+        vm->microtaskTail = 0u;
+    } else if (vm->microtaskHead >= 256u) {
+        const uint32_t live = vm->microtaskTail - vm->microtaskHead;
+        memmove(vm->microtasks, vm->microtasks + vm->microtaskHead, (size_t)live * sizeof(ChMicrotaskEntry));
+        vm->microtaskHead = 0u;
+        vm->microtaskTail = live;
+    }
+    if (argc >= 1u) base[0] = entry.arg0;
+    if (argc >= 2u) base[1] = CH_ETAG_TRUE;
+    ch_fill_undefined_regs(base + argc, numRegs - argc);
+    fp->argPtr = base;
+    fp->thisVal = CH_ETAG_UNDEFINED;
+    fp->newTarget = CH_ETAG_UNDEFINED;
+    ch_frame_store_ids(fp, fnId, clOff);
+    ch_frame_store_argc_dst(fp, (uint16_t)argc, 0u);
+    fp->tryDepth = 0;
+    vm->microtaskCurSwallow = entry.swallowJSException;
+    fm = cfm;
+    ip = cfm->code;
+    regs = base;
+    ics = cfm->ics;
+    CH_TC_DISPATCH();
+}
+
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_ret(CH_TC_PARAMS) {
     uint64_t retVal = regs[A_OF(w)];
     if (__builtin_expect(fp == vm->entryFp, 0)) {
-        *vm->dispatchOutRet = retVal;
-        return CH_DISPATCH_OK;
+        if (__builtin_expect(vm->dispatchOutRet != NULL, 1)) {
+            *vm->dispatchOutRet = retVal;
+            return CH_DISPATCH_OK;
+        }
+        CH_TC_TAIL(ch_tc_microtask_next);
     }
     if (__builtin_expect((fp->newTarget & CH_CONSTRUCT_FRAME_BIT) != 0, 0)) {
         CH_TC_TAIL(ch_tc_ret_construct);
@@ -4357,6 +4433,110 @@ static const ChTcHandler ch_tc_dispatch[CH_XOP_COUNT] = {
     [CH_XOP_UNDEF_PROLOGUE] = ch_tc_x_undef_prologue,
     [CH_XOP_FUSE_ENTRY] = ch_tc_x_fuse_entry,
 };
+
+static CH_NOINLINE int32_t chamois_drain_c_microtasks_tail(ChVmState *vm, int32_t maxTasks, int32_t *outRan) {
+    *outRan = 0;
+    if (maxTasks == 0 || vm->microtasks == NULL || vm->microtaskHead >= vm->microtaskTail ||
+        vm->hasFuelLimit != 0u || vm->hostCallFastEnabled == 0u || vm->debugFlags != 0u ||
+        vm->hostCallDepth >= vm->hostCallDepthMax) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const ChMicrotaskEntry entry = vm->microtasks[vm->microtaskHead];
+    if (!ch_is_closure(entry.callback)) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t clOff = ch_as_ptr(entry.callback);
+    if (clOff == 0u) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    ChCellHeader hdr;
+    memcpy(&hdr, vm->cageBase + clOff, sizeof(hdr));
+    const uint32_t fnId = hdr.extra;
+    if (hdr.kind != CH_CELL_CLOSURE ||
+        ((hdr.flags & CH_FLAG_CLASS_CTOR) | (fnId & CH_UNMAT_FN_BIT)) != 0u ||
+        fnId >= vm->numFuncs) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    ChFuncMeta *fm = &vm->funcs[fnId];
+    if ((((uint64_t)(fm->pad1 ^ (uint16_t)vm->padFast)) | (uintptr_t)fm->aotFn) != 0u) {
+        return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t argc = (entry.arg0 == CH_ETAG_EMPTY)
+        ? 0u
+        : (((entry.pad & CH_MICROTASK_FLAG_ARG1_TRUE) != 0u) ? 2u : 1u);
+    const uint32_t numRegs = fm->numRegs;
+    ChCallFrame *prevFp = vm->fp;
+    ChCallFrame *frame;
+    uint64_t *base;
+    if (prevFp != NULL) {
+        frame = prevFp + 1;
+        base = prevFp->regs + vm->funcs[prevFp->fnId].numRegs;
+    } else {
+        frame = vm->frames;
+        base = vm->regStack;
+    }
+    if (argc > numRegs || frame >= vm->frameEnd || base + numRegs > vm->regEnd) {
+        return CH_DISPATCH_FALLBACK;
+    }
+
+    vm->microtaskHead++;
+    if (vm->microtaskHead == vm->microtaskTail) {
+        vm->microtaskHead = 0u;
+        vm->microtaskTail = 0u;
+    } else if (vm->microtaskHead >= 256u) {
+        const uint32_t live = vm->microtaskTail - vm->microtaskHead;
+        memmove(vm->microtasks, vm->microtasks + vm->microtaskHead, (size_t)live * sizeof(ChMicrotaskEntry));
+        vm->microtaskHead = 0u;
+        vm->microtaskTail = live;
+    }
+
+    if (argc >= 1u) base[0] = entry.arg0;
+    if (argc >= 2u) base[1] = CH_ETAG_TRUE;
+    ch_fill_undefined_regs(base + argc, numRegs - argc);
+    frame->savedIp = NULL;
+    frame->savedRegs = NULL;
+    frame->savedIcs = NULL;
+    frame->savedFm = NULL;
+    frame->regs = base;
+    frame->argPtr = base;
+    frame->fnId = fnId;
+    frame->closure = clOff;
+    frame->thisVal = CH_ETAG_UNDEFINED;
+    frame->newTarget = CH_ETAG_UNDEFINED;
+    frame->argc = (uint16_t)argc;
+    frame->dstReg = 0;
+    frame->tryDepth = 0;
+
+    ChCallFrame *prevEntry = vm->entryFp;
+    uint64_t *prevOutRet = vm->dispatchOutRet;
+    const int32_t prevLimit = vm->microtaskDrainLimit;
+    const int32_t prevCount = vm->microtaskDrainCount;
+    const uint32_t prevSwallow = vm->microtaskCurSwallow;
+    vm->entryFp = frame;
+    vm->dispatchOutRet = NULL;
+    vm->microtaskDrainLimit = maxTasks;
+    vm->microtaskDrainCount = 0;
+    vm->microtaskCurSwallow = entry.swallowJSException;
+    vm->fp = frame;
+    vm->hostCallDepth++;
+
+    const uint32_t *ip = fm->code;
+    uint32_t w = *ip++;
+    int32_t st = ch_tc_dispatch[OP_OF(w)](
+        vm, frame, fm, ip, base, fm->ics, vm->cageBase,
+        (const void *)ch_tc_dispatch, w
+    );
+
+    *outRan = vm->microtaskDrainCount;
+    vm->hostCallDepth--;
+    vm->fp = prevFp;
+    vm->entryFp = prevEntry;
+    vm->dispatchOutRet = prevOutRet;
+    vm->microtaskDrainLimit = prevLimit;
+    vm->microtaskDrainCount = prevCount;
+    vm->microtaskCurSwallow = prevSwallow;
+    return st;
+}
 
 static CH_NOINLINE int32_t chamois_dispatch_run_tail(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outRet) {
     ChCallFrame *prevEntry = vm->entryFp;
