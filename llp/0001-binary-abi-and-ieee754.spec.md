@@ -4,7 +4,7 @@
 **Status:** Active
 **Systems:** CChamoisABI, ChamoisCore, ChamoisAOT
 **Author:** Tomasz Sapeta
-**Date:** 2026-12-14
+**Date:** 2026-12-18
 **Related:** LLP 0000, LLP 0002, LLP 0004
 
 ## Single Source of Truth
@@ -22,6 +22,13 @@ Every binary layout shared across Swift, the C bytecode interpreter (`Dispatch.c
 - **Registers (`JSValue`, 64-bit):** IEEE-754 doubles live unboxed; non-double values (SMIs, booleans, `null`, `undefined`, symbols, and 32-bit cage pointers) use quiet-NaN tag space. Canonical NaN is enforced so JS NaN bit patterns never collide with tagged pointers.
 - **Heap slots (`SmallValue`, 32-bit):** Object slots, `PACKED_SV` arrays, and upvalue cells store compressed 32-bit `SmallValue` words holding 29-bit signed SMIs, immediates, or 8-byte-aligned 32-bit `HeapPtr32` cage offsets (box-on-demand `ChDoubleCell` for non-SMI doubles).
 - **Zero-bit preservation:** `-0.0` and `NaN` must round-trip faithfully between `JSValue` and `SmallValue` (for example `-0.0` must box rather than collapse into integer `0`).
+
+## String Inline Pad
+
+`ChStringInlineCell` carries a 32-bit `pad` field at offset 12, initialized to `0` at every allocation site in Swift, C, C++ JSI, GC string-inlining promotion, and AOT codegen:
+- **Non-ASCII strings (`(flags & CH_FLAG_ASCII) == 0`):** `ch_string_utf16_len` lazily caches the UTF-16 code-unit length in `pad`.
+- **Non-empty ASCII strings (`(flags & CH_FLAG_ASCII) != 0 && header.extra > 0`):** `ch_string_utf16_len` returns `header.extra` immediately without reading or writing `pad`, so `pad` caches the string's global `AtomTable` ID (`>= 1`, `0` = uncached). `JSVM.allocStringFromAtom`, `JSVM.internAtomFromAsciiString`, and `JSVM.cacheAsciiInlineAtom` stamp `pad`, allowing dynamic `obj[key]` / `obj[key] = val` paths (`ch_interp_byval_get_fast`, `ch_interp_byval_set_fast`, `ch_tc_get_elem_slow`, `ch_tc_set_elem_slow`) to probe `megaGetCache`, `absentCache`, and `megaSetCache` in O(1) for ASCII keys of any length.
+- **Snapshot and checkpoint coherence:** Minor and major GC copy `pad` with the cell; `VMCheckpoint.rollback`, `fork`, and `.chsnap` restore the compacted old-gen heap cage and `AtomTable` together, so cached atom IDs in `pad` never outlive an `AtomTable` rewind.
 
 ## Strict Aliasing and UBSan
 

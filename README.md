@@ -339,20 +339,20 @@ Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines
 
 ### Meta Hermes Showcase Suite (10 Workloads, JIT-less VMs)
 
-Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (median of 3 runs in `ms`, lower is faster). Chamois AOT beats Static Hermes (`-O`) on **9 of 10**, Hermes on **9 of 10**, V8 (`--jitless`) on **9 of 10**, and sweeps JSC (`--useJIT=false`) **10 of 10**; the pure interpreter beats Hermes on **7 of 10**, V8 (`--jitless`) on **9 of 10**, and sweeps JSC **10 of 10**:
+Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (median of 3 runs in `ms`, lower is faster). Chamois AOT beats Static Hermes (`-O`) on **9 of 10**, Hermes on **9 of 10**, V8 (`--jitless`) on **9 of 10**, and sweeps JSC (`--useJIT=false`) **10 of 10**; the pure interpreter beats Hermes on **8 of 10**, V8 (`--jitless`) on **9 of 10**, and sweeps JSC **10 of 10**:
 
 | Benchmark | Chamois AOT | Chamois Interp | Static Hermes (`-O`) | Hermes | V8 (`--jitless`) | JSC (`--useJIT=false`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nbody` | **60 ms** | 282 ms | 155 ms | 220 ms | 609 ms | 491 ms |
-| `raytracer` | **245 ms** | 448 ms | 356 ms | 473 ms | 636 ms | 589 ms |
-| `widgets` | 489 ms | 466 ms | 459 ms | 523 ms | **445 ms** | 835 ms |
-| `widgets-classes` | **400 ms** | 449 ms | 451 ms | 490 ms | 450 ms | 843 ms |
-| `MiniReact` | **848 ms** | 929 ms | 906 ms | 1,184 ms | 1,620 ms | 1,990 ms |
-| `richards` | **195 ms** | 358 ms | 214 ms | 376 ms | 467 ms | 395 ms |
-| `many-subclasses` | **3,093 ms** | 5,486 ms | 4,803 ms | 7,480 ms | 8,319 ms | 14,594 ms |
-| `map-objects` | **216 ms** | 329 ms | 276 ms | 277 ms | 529 ms | 335 ms |
-| `map-strings` | **271 ms** | 281 ms | 366 ms | 373 ms | 514 ms | 385 ms |
-| `string-switch` | 377 ms | 487 ms | 1,390 ms | **204 ms** | 1,460 ms | 612 ms |
+| `nbody` | **60 ms** | 273 ms | 155 ms | 220 ms | 609 ms | 491 ms |
+| `raytracer` | **245 ms** | 442 ms | 356 ms | 473 ms | 636 ms | 589 ms |
+| `widgets` | 489 ms | 472 ms | 459 ms | 523 ms | **445 ms** | 835 ms |
+| `widgets-classes` | **400 ms** | 452 ms | 451 ms | 490 ms | 450 ms | 843 ms |
+| `MiniReact` | **848 ms** | 952 ms | 906 ms | 1,184 ms | 1,620 ms | 1,990 ms |
+| `richards` | **195 ms** | 356 ms | 214 ms | 376 ms | 467 ms | 395 ms |
+| `many-subclasses` | **3,093 ms** | 5,579 ms | 4,803 ms | 7,480 ms | 8,319 ms | 14,594 ms |
+| `map-objects` | 216 ms | **196 ms** | 276 ms | 277 ms | 529 ms | 335 ms |
+| `map-strings` | 271 ms | **210 ms** | 366 ms | 373 ms | 514 ms | 385 ms |
+| `string-switch` | 377 ms | 355 ms | 1,390 ms | **204 ms** | 1,460 ms | 612 ms |
 
 ### VM Checkpoint, Rollback &amp; Fork (`chamois-bench --snapshots`)
 

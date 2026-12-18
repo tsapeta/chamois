@@ -4152,7 +4152,7 @@ public final class JSVM: GCRootVisitor {
             extra: UInt32(len)
         )
         cell.pointee.hash = 0
-        cell.pointee.pad = 0
+        cell.pointee.pad = (info.isAscii && len > 0) ? atomId : 0
         if len > 0 {
             memcpy(raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride), info.ptr, len)
         }
@@ -6722,9 +6722,46 @@ public final class JSVM: GCRootVisitor {
         return fFlags
     }
 
+    // @ref LLP 0001#string-inline-pad -- ASCII ChStringInlineCell.pad (len > 0) caches its global atomId
+    @inline(__always)
+    func cacheAsciiInlineAtom(_ val: JSValue, atomId: UInt32) {
+        guard atomId != 0, val.isString, let ptr = val.asPtr, !ptr.isNull else { return }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        if UInt32(hdr.kind) == CH_CELL_STRING_INLINE,
+           (hdr.flags & UInt8(CH_FLAG_ASCII)) != 0,
+           hdr.extra > 0 {
+            let cell = raw.assumingMemoryBound(to: ChStringInlineCell.self)
+            if cell.pointee.pad == 0 {
+                cell.pointee.pad = atomId
+            }
+        }
+    }
+
     @inline(__always)
     func internAtomFromAsciiString(_ val: JSValue) -> UInt32? {
-        guard isAsciiString(val), let bytes = readStringBytes(val) else { return nil }
+        guard val.isString, let ptr = val.asPtr, !ptr.isNull else { return nil }
+        let raw = heap.rawPtr(ptr)
+        let hdr = raw.load(as: ChCellHeader.self)
+        guard (hdr.flags & UInt8(CH_FLAG_ASCII)) != 0 else { return nil }
+        if UInt32(hdr.kind) == CH_CELL_STRING_INLINE {
+            let cell = raw.assumingMemoryBound(to: ChStringInlineCell.self)
+            let len = Int(hdr.extra)
+            if len > 0 {
+                let cached = cell.pointee.pad
+                if cached != 0 { return cached }
+            }
+            let bytes = UnsafeBufferPointer(
+                start: raw.advanced(by: MemoryLayout<ChStringInlineCell>.stride).assumingMemoryBound(to: UInt8.self),
+                count: len
+            )
+            let atom = atomTable.internUTF8(bytes)
+            if len > 0 && atom != 0 {
+                cell.pointee.pad = atom
+            }
+            return atom
+        }
+        guard let bytes = readStringBytes(val) else { return nil }
         return atomTable.internUTF8(bytes)
     }
 
@@ -9675,6 +9712,7 @@ public final class JSVM: GCRootVisitor {
 
     /// Populate the 2-way ByVal string-key cache for dynamic `obj[keyStr]` reads & writes.
     func recordByValGet(obj: JSValue, key: JSValue, atomId: UInt32) {
+        cacheAsciiInlineAtom(key, atomId: atomId)
         guard obj.isObject, key.isString, let ptr = obj.asPtr, !ptr.isNull else { return }
         let raw = heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)
@@ -9728,6 +9766,7 @@ public final class JSVM: GCRootVisitor {
     }
 
     func recordByValSet(oldShape: UInt32, newShape: UInt32, obj: JSValue, key: JSValue, atomId: UInt32) {
+        cacheAsciiInlineAtom(key, atomId: atomId)
         guard obj.isObject, key.isString, let ptr = obj.asPtr, !ptr.isNull, !isAnyRealmArrayProto(ptr) else { return }
         let raw = heap.rawPtr(ptr)
         let hdr = raw.load(as: ChCellHeader.self)

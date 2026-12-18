@@ -407,4 +407,287 @@ struct InterpreterQuickeningTests {
         }
         #expect(hitBudget)
     }
+
+    @Test("Quickened CALL_METHOD_MAP_GET / MAP_SET: growth without rehash, GC refresh, string/number/object/special keys, monkey-patch, and receiver switch")
+    func testQuickenedMapGetSetEdgeCases() throws {
+        let js = """
+        "use strict";
+        function mset(m, k, v) { return m.set(k, v); }
+        function mget(m, k) { return m.get(k); }
+
+        // 1. Growth across multiple power-of-2 rebuilds with objects, closures, numbers (-0/+0/NaN),
+        //    and fresh/long strings (> 64 bytes -> external string fallback + inline string hashing).
+        const m = new Map();
+        const objs = [];
+        const fns = [];
+        for (let i = 0; i < 120; i++) {
+            const o = { id: i };
+            const f = () => i;
+            objs.push(o);
+            fns.push(f);
+            if (mset(m, o, i + 1) !== m) throw new Error("set return");
+            mset(m, f, i * 10);
+            mset(m, "k_" + i, i * 2);
+            mset(m, i + 1000, i * 3);
+        }
+        // Long string (> 64 bytes) and external-like concat, plus -0 / +0 / NaN / Symbol / BigInt.
+        const longKey = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_extra";
+        const longKeyCopy = ("_" + longKey).slice(1);
+        mset(m, longKey, 777);
+        mset(m, +0, "firstZero");
+        mset(m, -0, "zero");
+        mset(m, NaN, "nanVal");
+        const sym = Symbol("s");
+        mset(m, sym, "symVal");
+        mset(m, 123n, "biVal");
+
+        // Trigger allocation churn to force minor GC relocation of nursery object/closure keys.
+        const churn = [];
+        for (let i = 0; i < 300; i++) churn.push({ a: i, s: "churn" + i });
+
+        let objAcc = 0, fnAcc = 0, strAcc = 0, numAcc = 0;
+        for (let i = 0; i < 120; i++) {
+            objAcc += mget(m, objs[i]);
+            fnAcc += mget(m, fns[i]);
+            strAcc += mget(m, ("x" + "k_" + i).slice(1));
+            numAcc += mget(m, i + 1000);
+        }
+        // Update existing keys & delete + reinsert tombstones through quickened sites.
+        mset(m, objs[5], 9999);
+        const updated = mget(m, objs[5]);
+        m.delete(objs[6]);
+        const afterDel = mget(m, objs[6]);
+        mset(m, objs[6], 8888);
+        const reinserted = mget(m, objs[6]);
+
+        const specials = [
+            mget(m, longKeyCopy),
+            mget(m, +0),
+            mget(m, -0),
+            mget(m, NaN),
+            mget(m, sym),
+            mget(m, 123n),
+            mget(m, "absent") === undefined
+        ].join(",");
+
+        // 2. Monkey-patch Map.prototype.get and Map.prototype.set after quickening.
+        const origGet = Map.prototype.get;
+        const origSet = Map.prototype.set;
+        Map.prototype.get = function(k) { return "patched:" + origGet.call(this, k); };
+        const patchedGet = mget(m, objs[0]);
+        let setPatched = 0;
+        Map.prototype.set = function(k, v) { setPatched++; return origSet.call(this, k, v); };
+        mset(m, objs[0], 42);
+        Map.prototype.get = origGet;
+        Map.prototype.set = origSet;
+        const restoredGet = mget(m, objs[0]);
+
+        // 3. Receiver switch at quickened Map site (custom object with get/set methods).
+        const fake = { d: {}, set(k, v) { this.d[k] = v; return this; }, get(k) { return this.d[k]; } };
+        mset(fake, "z", 123);
+        const fakeVal = mget(fake, "z");
+
+        [objAcc, fnAcc, strAcc, numAcc, updated, afterDel === undefined, reinserted, specials, patchedGet, setPatched, restoredGet, fakeVal].join("|");
+        """
+        let expected = "7260|71400|14280|21420|9999|true|8888|777,zero,zero,nanVal,symVal,biVal,true|patched:1|1|42|123"
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+    }
+
+    @Test("Inline 1-arg Math.* in CALL_METHOD_BUILTIN: -0, negative sqrt, NaN, coercion, and monkey-patch")
+    func testInlineMathUnaryMethods() throws {
+        let js = """
+        "use strict";
+        function runMath(x) {
+            return Math.sqrt(x) + Math.floor(x) + Math.ceil(x) + Math.abs(x) + Math.trunc(x);
+        }
+        let acc = 0;
+        for (let i = 0; i < 60; i++) acc += runMath(6.25);
+
+        function sq(x) { return Math.sqrt(x); }
+        function fl(x) { return Math.floor(x); }
+        function ab(x) { return Math.abs(x); }
+        for (let i = 0; i < 40; i++) { sq(9); fl(3.7); ab(-2.5); }
+
+        const negZeroSqrt = Object.is(sq(-0), -0);
+        const negSqrtNan = Number.isNaN(sq(-1));
+        const nanSqrt = Number.isNaN(sq(NaN));
+        const infSqrt = sq(Infinity) === Infinity;
+        const coerced = sq({ valueOf() { return 16; } });
+        const noArgNan = Number.isNaN(sq());
+        const negZeroFloor = Object.is(fl(-0), -0);
+        const posZeroAbs = Object.is(ab(-0), 0);
+
+        const origSqrt = Math.sqrt;
+        Math.sqrt = (x) => x * 2;
+        const patched = sq(5);
+        Math.sqrt = origSqrt;
+        const restored = sq(25);
+
+        [acc, negZeroSqrt, negSqrtNan, nanSqrt, infSqrt, coerced, noArgNan, negZeroFloor, posZeroAbs, patched, restored].join("|");
+        """
+        let expected = "1665|true|true|true|true|4|true|true|true|10|5"
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+    }
+
+    @Test("ASCII ChStringInlineCell.pad cached atomId: >32B keys, prototype setters, lazy props, non-ASCII UTF-16 length, and checkpoint rollback")
+    func testCachedAsciiAtomDynamicElementPaths() throws {
+        let js = """
+        "use strict";
+        function getE(o, k) { return o[k]; }
+        function setE(o, k, v) { o[k] = v; }
+
+        // Long ASCII keys (> 32 bytes, beyond ChByValEntry's 32-byte limit) across inline and overflow slots.
+        const k1 = "very_long_property_key_name_exceeding_32_bytes_alpha_001";
+        const k2 = "very_long_property_key_name_exceeding_32_bytes_beta_002";
+        const k3 = "very_long_property_key_name_exceeding_32_bytes_gamma_003";
+        const k4 = "very_long_property_key_name_exceeding_32_bytes_delta_004";
+        const k5 = "very_long_property_key_name_exceeding_32_bytes_epsilon_005";
+        const kMissing = "very_long_property_key_name_exceeding_32_bytes_missing_999";
+
+        const obj = {};
+        setE(obj, k1, 1); setE(obj, k2, 2); setE(obj, k3, 3); setE(obj, k4, 4); setE(obj, k5, 5);
+        let sum = 0;
+        for (let i = 0; i < 60; i++) {
+            setE(obj, k5, i);
+            sum += getE(obj, k1) + getE(obj, k5) + (getE(obj, kMissing) === undefined ? 1 : 0);
+        }
+
+        // Prototype data property read + prototype setter must NOT be bypassed by CH_PIC_ADD_INLINE_PROTO.
+        const setterLog = [];
+        const proto = {
+            [k1]: 100,
+            set [k2](v) { setterLog.push(v); }
+        };
+        function makeAndSet(p, k, v) {
+            const o = Object.create(p);
+            o[k] = v;
+            return o;
+        }
+        // Warm add-property cache on plain Object.prototype first, then test proto with setter.
+        for (let i = 0; i < 40; i++) makeAndSet(Object.prototype, k2, i);
+        const withSetter = makeAndSet(proto, k2, 42);
+        const protoRead = getE(Object.create(proto), k1);
+        const ownAfterSetter = Object.prototype.hasOwnProperty.call(withSetter, k2);
+
+        // Non-ASCII strings must still cache UTF-16 length in pad accurately (unrelated to ASCII atom cache).
+        const nonAscii = "caf\\u00e9\\uD83D\\uDE80";
+        const nonAsciiObj = { [nonAscii]: 88 };
+        const nonAsciiLen1 = nonAscii.length;
+        const nonAsciiVal = getE(nonAsciiObj, nonAscii);
+        const nonAsciiLen2 = nonAscii.length;
+
+        // Object.keys produces strings via allocStringFromAtom (pre-stamped pad) that must read accurately.
+        const src = { alpha: 10, beta: 20, gamma: 30, delta: 40, epsilon: 50 };
+        const ks = Object.keys(src);
+        let keySum = 0;
+        for (let i = 0; i < 40; i++) {
+            for (let j = 0; j < ks.length; j++) keySum += getE(src, ks[j]);
+        }
+
+        [sum, setterLog.join(","), protoRead, ownAfterSetter, nonAsciiLen1, nonAsciiVal, nonAsciiLen2, keySum].join("|");
+        """
+        let expected = "1890|42|100|false|6|88|6|6000"
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+
+        // Checkpoint / rollback coherence: an old-gen ASCII string stamped with a post-checkpoint atomId
+        // must have its pad reverted alongside AtomTable rollback so a new post-rollback atom cannot collide.
+        let vm = JSVM()
+        _ = try vm.evaluate("""
+        globalThis.preKey = "post_checkpoint_only_ascii_key_long_enough_for_test";
+        globalThis.target = {};
+        """)
+        let cp = try vm.checkpoint()
+        // Intern preKey after checkpoint (stamps pad on old-gen preKey cell).
+        let afterFirst = try vm.evaluate("""
+        target[preKey] = 111;
+        target[preKey];
+        """)
+        #expect(afterFirst.asNumber == 111)
+
+        try vm.rollback(to: cp)
+        // After rollback, intern a DIFFERENT key first so it takes the atomId that preKey used to hold.
+        let afterRollback = try vm.evaluate("""
+        const other = "different_key_reusing_atom_id_slot_after_rollback";
+        target[other] = 222;
+        const vOther = target[other];
+        const vPreBefore = target[preKey];
+        target[preKey] = 333;
+        [vOther, vPreBefore === undefined, target[preKey], target[other]].join("|");
+        """)
+        #expect(vm.readString(afterRollback) == "222|true|333|222")
+    }
+
+    @Test("Unboxing non-mutated hoisted function captures preserves recursion, mutation, destructuring, duplicates, and TDZ")
+    func testHoistedFuncDeclCaptureUnboxing() throws {
+        let js = """
+        "use strict";
+        // 1. Read-only leaf helper captured by later hoisted functions (unboxed).
+        function caseReadOnly() {
+            function leaf(x) { return x * 3; }
+            function caller(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += leaf(i);
+                return s;
+            }
+            return caller(10);
+        }
+
+        // 2. Mutual recursion (forward reference must keep second function boxed).
+        function caseMutual() {
+            function isEven(n) { return n === 0 ? true : isOdd(n - 1); }
+            function isOdd(n) { return n === 0 ? false : isEven(n - 1); }
+            return isEven(10) + ":" + isOdd(11);
+        }
+
+        // 3. Self recursion (must stay boxed).
+        function caseSelf() {
+            function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); }
+            return fact(6);
+        }
+
+        // 4. Reassignment via direct assignment and array/object destructuring (must stay boxed).
+        function caseReassign() {
+            function f() { return 1; }
+            function g() { return 2; }
+            function h() { return 3; }
+            function callAll() { return f() + g() + h(); }
+            const before = callAll();
+            f = () => 10;
+            [g] = [() => 20];
+            ({ h } = { h: () => 30 });
+            return before + ":" + callAll();
+        }
+
+        // 5. Duplicate function declaration and parameter shadowing (must stay boxed).
+        function caseDupAndParam(p) {
+            function d() { return 1; }
+            function callD() { return d(); }
+            function d() { return 2; }
+            function p() { return 9; }
+            function callP() { return p(); }
+            return callD() + ":" + callP();
+        }
+
+        // 6. Hoisted function capturing later const/let preserves TDZ before initialization.
+        function caseTdz() {
+            function readC() { return laterConst; }
+            let threw = false;
+            try { readC(); } catch (e) { threw = e instanceof ReferenceError; }
+            const laterConst = 77;
+            return threw + ":" + readC();
+        }
+
+        [caseReadOnly(), caseMutual(), caseSelf(), caseReassign(), caseDupAndParam(0), caseTdz()].join("|");
+        """
+        let expected = "135|true:true|720|6:60|2:9|true:77"
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+    }
 }

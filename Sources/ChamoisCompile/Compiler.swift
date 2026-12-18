@@ -773,14 +773,41 @@ public final class JSCompiler {
     }
 
     // Collect identifiers that are BOTH referenced inside nested functions AND mutated anywhere,
-    // so read-only captures (e.g. `min`, `max`, `shape`, `keys` in validators) are stored directly
-    // in `ChClosureCell` slots without `ChUpvalCell` heap allocation or `LOAD_CELL` indirection!
-    private static func findCapturedNames(in stmts: [Stmt]) -> Set<String> {
+    // so read-only captures (e.g. `min`, `max`, `shape`, `keys` in validators, and single
+    // non-mutated hoisted helper functions) are stored directly in `ChClosureCell` slots
+    // without `ChUpvalCell` heap allocation or `LOAD_CELL` indirection!
+    private static func findCapturedNames(in stmts: [Stmt], paramNames: Set<String> = []) -> Set<String> {
         var nestedIdents: Set<String> = []
         var mutatedIdents: Set<String> = []
         // Loop head bindings whose writes in the loop head do not count as mutations (see the
         // `.forStmt` and `.forInStmt` / `.forOfStmt` cases).
         var perIterationWrites: Set<String> = []
+
+        func markAssignTarget(_ e: Expr) {
+            switch e {
+            case .identifier(let n):
+                if !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
+            case .array(let xs):
+                for x in xs { markAssignTarget(x) }
+            case .object(let ps):
+                for (_, v) in ps { markAssignTarget(v) }
+            case .objectRich(let items):
+                for it in items {
+                    switch it {
+                    case .staticProp(_, let v), .computedProp(_, let v), .spread(let v):
+                        markAssignTarget(v)
+                    default:
+                        break
+                    }
+                }
+            case .spread(let inner):
+                markAssignTarget(inner)
+            case .assign(let subL, _, _):
+                markAssignTarget(subL)
+            default:
+                break
+            }
+        }
 
         func scanExpr(_ e: Expr, inNested: Bool) {
             switch e {
@@ -810,7 +837,7 @@ public final class JSCompiler {
             case .ternary(let c, let t, let f):
                 scanExpr(c, inNested: inNested); scanExpr(t, inNested: inNested); scanExpr(f, inNested: inNested)
             case .assign(let l, _, let r):
-                if case .identifier(let n) = l, !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
+                markAssignTarget(l)
                 scanExpr(l, inNested: inNested); scanExpr(r, inNested: inNested)
             case .update(_, _, let t):
                 if case .identifier(let n) = t, !perIterationWrites.contains(n) { mutatedIdents.insert(n) }
@@ -920,6 +947,8 @@ public final class JSCompiler {
                     let fresh = isDecl && declKind.isLexical
                         && !namesInNestedFunctions { scanExpr(iterable, inNested: false) }.contains(n)
                     if !fresh { mutatedIdents.insert(n) }
+                } else if !isDecl {
+                    markAssignTarget(target)
                 }
                 scanExpr(target, inNested: inNested)
                 scanExpr(iterable, inNested: inNested)
@@ -978,15 +1007,38 @@ public final class JSCompiler {
             }
         }
 
-        // Pre-scan hoisted function declarations first so lexical bindings declared later
-        // and captured by hoisted functions are boxed into UpvalCells.
-        func prescanHoistedFuncs(_ list: [Stmt]) {
+        let hasParamSplit = stmts.contains {
+            if case .varDecl(.varKind, "__ch_param_body_split", nil) = $0 { return true }
+            return false
+        }
+        var seenTopFuncDecls: Set<String> = []
+        // 1. Pre-scan direct top-level hoisted function declarations in exact hoisting order.
+        // A top-level `funcDecl` that is declared once, does not shadow a parameter, and is not
+        // referenced by itself or any earlier hoisted function (nor reassigned anywhere) is
+        // already initialized before every closure that captures it, so it needs no UpvalCell.
+        for s in stmts {
+            if case .funcDecl(let fname, _, _, _, let body, _, _, _, _) = s {
+                body.forEach { scanStmt($0, inNested: true) }
+                let canUnbox = !hasParamSplit
+                    && !paramNames.contains(fname)
+                    && seenTopFuncDecls.insert(fname).inserted
+                    && !nestedIdents.contains(fname)
+                if !canUnbox {
+                    mutatedIdents.insert(fname)
+                }
+            }
+        }
+        // 2. Pre-scan nested hoisted function declarations inside blocks/control flow so lexical
+        // bindings declared later in those scopes stay boxed.
+        func prescanHoistedFuncs(_ list: [Stmt], skipTopFuncDecls: Bool) {
             func visit(_ s: Stmt) {
                 switch s {
-                case .funcDecl(_, _, _, _, let body, _, _, _, _):
+                case .funcDecl(let fname, _, _, _, let body, _, _, _, _):
+                    if skipTopFuncDecls { return }
+                    mutatedIdents.insert(fname)
                     body.forEach { scanStmt($0, inNested: true) }
                 case .block(let sub), .seq(let sub):
-                    prescanHoistedFuncs(sub)
+                    prescanHoistedFuncs(sub, skipTopFuncDecls: false)
                 case .labeled(_, let body), .withStmt(_, let body):
                     visit(body)
                 case .ifStmt(_, let t, let e):
@@ -998,19 +1050,22 @@ public final class JSCompiler {
                      .forOfStmt(_, _, _, _, let b), .forAwaitOfStmt(_, _, _, _, let b):
                     visit(b)
                 case .switchStmt(_, let cases):
-                    for c in cases { prescanHoistedFuncs(c.body) }
+                    for c in cases { prescanHoistedFuncs(c.body, skipTopFuncDecls: false) }
                 case .tryCatch(let tb, _, let cb, let fb, _):
-                    prescanHoistedFuncs(tb)
-                    if let cb { prescanHoistedFuncs(cb) }
-                    if let fb { prescanHoistedFuncs(fb) }
+                    prescanHoistedFuncs(tb, skipTopFuncDecls: false)
+                    if let cb { prescanHoistedFuncs(cb, skipTopFuncDecls: false) }
+                    if let fb { prescanHoistedFuncs(fb, skipTopFuncDecls: false) }
                 default:
                     break
                 }
             }
             for s in list { visit(s) }
         }
-        prescanHoistedFuncs(stmts)
-        stmts.forEach { scanStmt($0, inNested: false) }
+        prescanHoistedFuncs(stmts, skipTopFuncDecls: true)
+        for s in stmts {
+            if case .funcDecl = s { continue }
+            scanStmt(s, inNested: false)
+        }
         return nestedIdents.intersection(mutatedIdents)
     }
 
@@ -1787,7 +1842,9 @@ public final class JSCompiler {
         let hasDescendantEval = Self.containsDirectEval(in: body, recurseIntoFunctions: true)
             || Self.containsDirectEval(in: derivedFieldInitStmts, recurseIntoFunctions: true)
         let hasLocalEval = Self.containsDirectEval(in: body, recurseIntoFunctions: false)
-        let captured = Self.findCapturedNames(in: body)
+        var allParamNames = Set(params)
+        if let restParam { allParamNames.insert(restParam) }
+        let captured = Self.findCapturedNames(in: body, paramNames: allParamNames)
         let fb = FuncBuilder(
             name: name,
             parent: parent,
