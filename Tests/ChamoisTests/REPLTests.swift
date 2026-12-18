@@ -36,8 +36,8 @@ struct REPLTests {
 
         return (
             proc.terminationStatus,
-            String(decoding: outData, as: UTF8.self),
-            String(decoding: errData, as: UTF8.self)
+            String(decoding: outData, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n"),
+            String(decoding: errData, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
         )
     }
 
@@ -200,12 +200,12 @@ struct REPLTests {
         ], cwd: tmp)
 
         #expect(res.exitCode == 0)
-        #expect(res.stdout.contains("'a/b'"))
+        #expect(res.stdout.contains("'a/b'") || res.stdout.contains("'a\\\\b'"))
         #expect(res.stdout.contains("'hi chamois'"))
         #expect(res.stdout.contains("true"))
         #expect(res.stdout.contains("\n5\n"))
         #expect(res.stdout.contains("'demo.ts'"))
-        #expect(res.stdout.contains("'x/y'"))
+        #expect(res.stdout.contains("'x/y'") || res.stdout.contains("'x\\\\y'"))
         #expect(res.stdout.contains("\n42\n"))
         #expect(res.stdout.contains("'default-ts-export:10'"))
         #expect(res.stdout.contains("'ran'"))
@@ -308,11 +308,11 @@ struct REPLTests {
         #expect(tsOut.contains("TypeScript"))
         _ = send("/ts\r")
 
-        // 1. Instant `/` command palette auto-opens without Tab; `/h` + Enter runs `/help` in one Enter
+        // 1. Instant `/` command palette auto-opens without Tab; `/hel` + Enter runs `/help` in one Enter
         let slashOut = send("/")
         #expect(slashOut.contains("[cmd]"))
         #expect(slashOut.contains("/bench"))
-        let helpRun = send("h\r")
+        let helpRun = send("hel\r")
         #expect(helpRun.contains("Time-Travel Checkpoints"))
 
         // 2. Typing a JS regex literal `/foo/g.test('foo')` auto-dismisses the `/` palette and evaluates to true
@@ -424,5 +424,35 @@ struct REPLTests {
         #expect(res.stderr.contains("Usage: /fuel <n|10k|1m|off>"))
         #expect(res.stdout.contains("Fuel limit: off (unlimited)"))
         #expect(res.stdout.contains("12497500"))
+    }
+
+    @Test("REPL /heap-limit enforces managed and external limits and rolls back cleanly on OOM")
+    func testREPLHeapLimitCommand() throws {
+        let cli = try #require(ChamoisTests.builtChamoisCLIURL())
+        let res = try runREPLPiped(cli, commands: [
+            "/heap-limit",
+            "/heap-limit 1m",
+            "/stats",
+            "const kept = 123",
+            "const big = []; while (true) big.push(new Array(500));",
+            "kept",
+            "21 + 37",
+            "new Uint8Array(2 * 1024 * 1024).byteLength",
+            "/heap-limit nope",
+            "/heap-limit off",
+            "new Uint8Array(2 * 1024 * 1024).byteLength",
+            "/exit",
+        ])
+
+        #expect(res.exitCode == 0)
+        #expect(res.stdout.contains("default reservation"))
+        #expect(res.stdout.contains("Heap limit: 1.00 MiB"))
+        #expect(res.stdout.contains("(limit 1.00 MiB)"))
+        #expect(res.stderr.contains("OutOfMemory: Heap limit reached"))
+        #expect(res.stderr.contains("rolled back to pre-eval state"))
+        #expect(res.stdout.contains("\n123\n"))
+        #expect(res.stdout.contains("\n58\n"))
+        #expect(res.stderr.contains("Usage: /heap-limit <512k|4m|64m|off>"))
+        #expect(res.stdout.contains("\n2097152\n"))
     }
 }

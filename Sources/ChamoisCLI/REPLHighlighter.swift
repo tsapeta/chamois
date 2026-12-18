@@ -24,9 +24,9 @@ enum REPLHighlighter {
     ]
 
     static let knownCommandNames: Set<String> = [
-        "aot", "bc", "bench", "c", "clear", "exit", "gc", "help", "jit",
-        "load", "preview", "quit", "reset", "restore", "save", "snap",
-        "snaps", "stats", "time", "ts", "undo",
+        "aot", "bc", "bench", "c", "clear", "exit", "fuel", "gc",
+        "heap-limit", "help", "jit", "load", "preview", "quit", "reset",
+        "restore", "save", "snap", "snaps", "stats", "time", "ts", "undo",
     ]
 
     private static let reset = "\u{1B}[0m"
@@ -288,7 +288,7 @@ enum REPLHighlighter {
                 i = j
                 regexAllowed = true
             } else if j < n && chars[j].isASCII && chars[j].isLetter {
-                while j < n && chars[j].isASCII && chars[j].isLetter { j += 1 }
+                while j < n && chars[j].isASCII && (chars[j].isLetter || chars[j] == "-") { j += 1 }
                 if j == n || chars[j] == " " || chars[j] == "\t" {
                     // For `/word ...`, avoid coloring as command if a later `/` closes a regex literal on a non-command word.
                     let word = String(chars[(firstNonSpace + 1)..<j])

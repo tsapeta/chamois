@@ -378,9 +378,13 @@ public final class HeapCage {
     private var oldToStart: UInt32
     private var oldToEnd: UInt32
 
-    /// Address space reserved for each old semi-space (the hard limit of the old generation).
+    /// Address space reserved for each old semi-space (virtual layout upper bound).
     public let oldReservedBytes: Int
-    /// Soft limit of the old generation at creation. The limit never goes below this value.
+    /// Active runtime hard limit for each old semi-space (`<= oldReservedBytes`).
+    // @ref LLP 0002#old-generation-growth -- runtime ceiling inside the fixed virtual reservation
+    public private(set) var oldHardLimitBytes: Int
+    /// Soft limit of the old generation at creation. The limit never goes below this value
+    /// unless `oldHardLimitBytes` is lowered via `setHeapLimit(_:)`.
     public let initialOldBytes: Int
     /// Start offsets of the two reservations and the bytes that are usable in each of them.
     private let spaceAStart: UInt32
@@ -409,8 +413,10 @@ public final class HeapCage {
     public var externalBytes: Int = 0
     /// Hard limit for external (`ArrayBuffer`) bytes: four times the old-gen reservation.
     public let maxExternalBytes: Int
+    /// Active runtime hard limit for external (`ArrayBuffer`) bytes (`<= maxExternalBytes`).
+    public private(set) var externalHardLimitBytes: Int
     /// External bytes that start a GC. Starts at four times `initialOldBytes` and follows the
-    /// live external bytes after each major GC, up to `maxExternalBytes`.
+    /// live external bytes after each major GC, up to `externalHardLimitBytes`.
     public private(set) var externalSoftLimitBytes: Int
 
     /// Host string arena for zero-copy borrowed nursery strings (copy-on-promotion).
@@ -506,7 +512,7 @@ public final class HeapCage {
     }
     public var oldFreeListBytes: Int { Int(freeListBytes) }
     public var oldCapacityBytes: Int { Int(oldFromEnd &- oldFromStart) }
-    public var oldMaxCapacityBytes: Int { oldReservedBytes }
+    public var oldMaxCapacityBytes: Int { oldHardLimitBytes }
 
     /// Called after each GC with the pause time in nanoseconds. The cage reads the clock only
     /// when this callback is set.
@@ -593,6 +599,7 @@ public final class HeapCage {
         self.nurseryDirtyHighWater = self.nurseryStart
 
         self.oldReservedBytes = rBytes
+        self.oldHardLimitBytes = rBytes
         self.initialOldBytes = oBytes
         self.spaceAStart = UInt32(alignedOldFromStart)
         self.spaceBStart = UInt32(alignedOldFromStart + rBytes)
@@ -605,6 +612,7 @@ public final class HeapCage {
         self.oldToEnd = self.oldToStart + UInt32(oBytes)
 
         self.maxExternalBytes = rBytes * 4
+        self.externalHardLimitBytes = rBytes * 4
         self.externalSoftLimitBytes = oBytes * 4
         self.freeListHeads = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(CH_GC_NUM_FREE_CLASSES))
         self.freeListHeads.initialize(repeating: 0, count: Int(CH_GC_NUM_FREE_CLASSES))
@@ -646,6 +654,7 @@ public final class HeapCage {
         self.nurseryDirtyHighWater = snapshot.nurseryStart
 
         self.oldReservedBytes = rBytes
+        self.oldHardLimitBytes = rBytes
         self.initialOldBytes = snapshot.initialOldBytes
         self.spaceAStart = spaceA
         self.spaceBStart = spaceB
@@ -658,6 +667,7 @@ public final class HeapCage {
         self.oldToEnd = snapshot.oldToEnd
 
         self.maxExternalBytes = snapshot.maxExternalBytes
+        self.externalHardLimitBytes = snapshot.maxExternalBytes
         self.externalSoftLimitBytes = min(
             snapshot.maxExternalBytes,
             max(snapshot.initialOldBytes * 4, snapshot.externalBytes * 2)
@@ -692,16 +702,44 @@ public final class HeapCage {
         return min(bytes, oldReservedBytes)
     }
 
-    /// Moves the soft limit of the from-space to `bytes` (page aligned, at most the reservation).
+    /// Moves the soft limit of the from-space to `bytes` (page aligned, at most `oldHardLimitBytes`).
     private func setOldLimit(_ bytes: Int, previous: Int) {
         let used = Int(oldPtr &- oldFromStart)
-        let wanted = min(max(pageAlign(bytes), pageAlign(used)), oldReservedBytes)
+        let wanted = min(max(pageAlign(bytes), pageAlign(used)), oldHardLimitBytes)
         let usable = max(commitSpace(start: oldFromStart, bytes: wanted), used)
         if usable > previous { oldGrowths += 1 }
         oldFromEnd = oldFromStart &+ UInt32(usable)
         // The to-space gets its pages at the start of the next major GC.
         let toUsable = min(usable, (oldToStart == spaceAStart ? committedA : committedB) - pageBytes)
         oldToEnd = oldToStart &+ UInt32(max(toUsable, 0))
+    }
+
+    /// Sets a runtime hard ceiling on old-generation and external (`ArrayBuffer`) bytes inside the
+    /// fixed virtual reservation (`nil` restores the full reservation). Returns `false` if the
+    /// requested ceiling is below current live old-gen or external usage or exceeds `oldReservedBytes`.
+    @discardableResult
+    public func setHeapLimit(_ bytes: Int?) -> Bool {
+        guard let bytes else {
+            oldHardLimitBytes = oldReservedBytes
+            externalHardLimitBytes = maxExternalBytes
+            externalSoftLimitBytes = min(externalHardLimitBytes, max(initialOldBytes * 4, externalBytes * 2))
+            return true
+        }
+        guard bytes > 0, bytes <= oldReservedBytes else { return false }
+        let aligned = min(max(pageAlign(bytes), pageBytes), oldReservedBytes)
+        let usedOld = Int(oldPtr &- oldFromStart)
+        guard aligned >= usedOld, aligned >= externalBytes else { return false }
+        if Int(oldFromEnd &- oldFromStart) > aligned {
+            abortIncrementalGC()
+            oldFromEnd = oldFromStart &+ UInt32(aligned)
+            let toLimit = min(Int(oldToEnd &- oldToStart), aligned)
+            oldToEnd = oldToStart &+ UInt32(max(toLimit, 0))
+            updateNextMarkTrigger(liveBytes: usedOld)
+        }
+        oldHardLimitBytes = aligned
+        externalHardLimitBytes = min(maxExternalBytes, aligned)
+        externalSoftLimitBytes = min(externalHardLimitBytes, max(min(initialOldBytes * 4, externalHardLimitBytes), externalBytes * 2))
+        return true
     }
 
     /// `ChGcCtx.growDst`: the inline copy of a host arena string does not fit in the destination
@@ -713,13 +751,14 @@ public final class HeapCage {
         guard let cagePtr, let ctxPtr else { return }
         let cage = Unmanaged<HeapCage>.fromOpaque(cagePtr).takeUnretainedValue()
         let ctx = ctxPtr.assumingMemoryBound(to: ChGcCtx.self)
+        let hardLimit = cage.oldHardLimitBytes
         if ctx.pointee.isMajor != 0 {
             let start = ctx.pointee.dstStart
             let used = UInt64(ctx.pointee.dstPtr &- start)
             let wanted = used + needed
-            guard wanted <= UInt64(cage.oldReservedBytes) else { return }
+            guard wanted <= UInt64(hardLimit) else { return }
             // Grow by at least a quarter, so that many views do not make many small steps.
-            let target = min(cage.pageAlign(Int(wanted) + Int(wanted) / 4), cage.oldReservedBytes)
+            let target = min(cage.pageAlign(Int(wanted) + Int(wanted) / 4), hardLimit)
             let usable = cage.commitSpace(start: start, bytes: target)
             guard UInt64(usable) >= wanted else { return }
             let newEnd = start &+ UInt32(usable)
@@ -731,8 +770,8 @@ public final class HeapCage {
             let curFrontier = ctx.pointee.curLabIsFrontier != 0 ? ctx.pointee.dstPtr : ctx.pointee.frontierPtr
             let used = UInt64(curFrontier &- start)
             let wanted = used + needed
-            guard wanted <= UInt64(cage.oldReservedBytes) else { return }
-            let target = min(cage.pageAlign(Int(wanted) + Int(wanted) / 4), cage.oldReservedBytes)
+            guard wanted <= UInt64(hardLimit) else { return }
+            let target = min(cage.pageAlign(Int(wanted) + Int(wanted) / 4), hardLimit)
             let usable = cage.commitSpace(start: start, bytes: target)
             guard UInt64(usable) >= wanted else { return }
             let newEnd = start &+ UInt32(usable)
@@ -782,12 +821,12 @@ public final class HeapCage {
         ctx.pointee.labCap = newCap
     }
 
-    /// Makes room for `size` more old-gen bytes when the reservation permits it.
+    /// Makes room for `size` more old-gen bytes when `oldHardLimitBytes` permits it.
     private func growOldLimit(toFit size: Int) -> Bool {
         let used = Int(oldPtr &- oldFromStart)
         let needed = used + size
         if needed <= Int(oldFromEnd &- oldFromStart) { return true }
-        guard needed <= oldReservedBytes else { return false }
+        guard needed <= oldHardLimitBytes else { return false }
         setOldLimit(max(initialOldBytes, needed * 2), previous: Int(oldFromEnd &- oldFromStart))
         return needed <= Int(oldFromEnd &- oldFromStart)
     }
@@ -863,6 +902,7 @@ public final class HeapCage {
         self.nurseryDirtyHighWater = nStart
 
         self.oldReservedBytes = rBytes
+        self.oldHardLimitBytes = rBytes
         self.initialOldBytes = oBytes
         self.spaceAStart = oldFromStart
         self.spaceBStart = oldFromStart + UInt32(rBytes)
@@ -877,6 +917,7 @@ public final class HeapCage {
         // The limit of the snapshot is a minimum, so that a restored VM accepts the buffers
         // that the saved VM accepted.
         self.maxExternalBytes = max(rBytes * 4, maxExternalBytes)
+        self.externalHardLimitBytes = self.maxExternalBytes
         self.externalSoftLimitBytes = oBytes * 4
         self.freeListHeads = UnsafeMutablePointer<UInt32>.allocate(capacity: Int(CH_GC_NUM_FREE_CLASSES))
         self.freeListHeads.initialize(repeating: 0, count: Int(CH_GC_NUM_FREE_CLASSES))
@@ -1163,7 +1204,7 @@ public final class HeapCage {
         oldFinalizers = newOldFinalizers
         nextExternalId = newNextExternalId
         externalBytes = newExternalBytes
-        externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, externalBytes * 2))
+        externalSoftLimitBytes = min(externalHardLimitBytes, max(initialOldBytes * 4, externalBytes * 2))
 
         let abHeaderStride = MemoryLayout<ChArrayBufferCell>.stride
         for off in arrayBufferOffsets {
@@ -1292,9 +1333,14 @@ public final class HeapCage {
               initialOldBytes == snapshot.initialOldBytes else {
             throw HeapError.incompatibleSnapshotLayout
         }
-        // The snapshot's soft limit can be above this cage's limit: make its pages usable first.
+        // The snapshot's soft limit can be above this cage's limit: make its pages usable first,
+        // while still respecting any active runtime hard limit when the snapshot's live bytes fit.
         let snapshotLimit = Int(snapshot.oldFromEnd &- snapshot.oldFromStart)
-        guard commitSpace(start: snapshot.oldFromStart, bytes: snapshotLimit) >= snapshotLimit else {
+        let effectiveLimit = max(snapshot.pageAlignedOldBytes, min(snapshotLimit, oldHardLimitBytes))
+        if effectiveLimit > oldHardLimitBytes {
+            oldHardLimitBytes = min(effectiveLimit, oldReservedBytes)
+        }
+        guard commitSpace(start: snapshot.oldFromStart, bytes: effectiveLimit) >= effectiveLimit else {
             throw HeapError.outOfMemory
         }
 
@@ -1311,9 +1357,9 @@ public final class HeapCage {
 
         // Match semi-space orientation identically so every 32-bit old-gen offset stays valid.
         oldFromStart = snapshot.oldFromStart
-        oldFromEnd = snapshot.oldFromEnd
+        oldFromEnd = snapshot.oldFromStart &+ UInt32(effectiveLimit)
         oldToStart = snapshot.oldToStart
-        oldToEnd = oldToStart &+ UInt32(commitSpace(start: snapshot.oldToStart, bytes: snapshotLimit))
+        oldToEnd = oldToStart &+ UInt32(commitSpace(start: snapshot.oldToStart, bytes: effectiveLimit))
         if nurseryPtr > nurseryDirtyHighWater {
             nurseryDirtyHighWater = nurseryPtr
         }
@@ -1357,7 +1403,10 @@ public final class HeapCage {
         oldFinalizers = snapshot.oldFinalizers
         nextExternalId = snapshot.nextExternalId
         externalBytes = snapshot.externalBytes
-        externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, externalBytes * 2))
+        if externalBytes > externalHardLimitBytes {
+            externalHardLimitBytes = min(max(externalBytes, externalHardLimitBytes), maxExternalBytes)
+        }
+        externalSoftLimitBytes = min(externalHardLimitBytes, max(min(initialOldBytes * 4, externalHardLimitBytes), externalBytes * 2))
 
         // Rebind ChArrayBufferCell.data pointers for both inline (cage-relative) and external buffers.
         let abHeaderStride = MemoryLayout<ChArrayBufferCell>.stride
@@ -1601,8 +1650,8 @@ public final class HeapCage {
         }
         let needed = externalBytes + bytes
         if needed <= externalSoftLimitBytes { return true }
-        guard needed <= maxExternalBytes else { return false }
-        externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, needed * 2))
+        guard needed <= externalHardLimitBytes else { return false }
+        externalSoftLimitBytes = min(externalHardLimitBytes, max(min(initialOldBytes * 4, externalHardLimitBytes), needed * 2))
         return true
     }
 
@@ -1617,10 +1666,10 @@ public final class HeapCage {
         }
     }
 
-    /// Check whether registering `byteLength` external bytes would stay within `maxExternalBytes`.
+    /// Check whether registering `byteLength` external bytes would stay within `externalHardLimitBytes`.
     @inline(__always)
     public func canAcceptExternalBytes(_ byteLength: Int) -> Bool {
-        externalBytes + byteLength <= maxExternalBytes
+        externalBytes + byteLength <= externalHardLimitBytes
     }
 
     /// Remove ownership of an external buffer box without freeing its memory (used by zero-copy cross-VM transfer).
@@ -2009,7 +2058,7 @@ public final class HeapCage {
         if desiredLimit > previousLimit {
             setOldLimit(desiredLimit, previous: previousLimit)
         }
-        externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, externalBytes * 2))
+        externalSoftLimitBytes = min(externalHardLimitBytes, max(min(initialOldBytes * 4, externalHardLimitBytes), externalBytes * 2))
 
         // Transition to incremental sweep of [markBase ..< markCeiling).
         // Skip sweep completely when there were no prior free blocks and > 90% of old gen survived
@@ -2357,7 +2406,8 @@ public final class HeapCage {
         let previousLimit = Int(oldFromEnd &- oldFromStart)
         let worstCase = pageAlign(
             Int(oldPtr &- oldFromStart) + Int(nurseryPtr &- nurseryStart) + hostArena.allocatedBytes + 4096)
-        let toBytes = commitSpace(start: oldToStart, bytes: max(previousLimit, worstCase))
+        let toTarget = min(max(previousLimit, worstCase), oldHardLimitBytes)
+        let toBytes = commitSpace(start: oldToStart, bytes: toTarget)
         oldToEnd = oldToStart &+ UInt32(toBytes)
         var scanPtr = oldToStart
         var ctx = makeEmptyGcCtx()
@@ -2457,7 +2507,7 @@ public final class HeapCage {
         // New soft limits: about two times the live bytes, never below the initial values.
         let live = Int(oldPtr &- oldFromStart)
         setOldLimit(max(initialOldBytes, live * 2), previous: previousLimit)
-        externalSoftLimitBytes = min(maxExternalBytes, max(initialOldBytes * 4, externalBytes * 2))
+        externalSoftLimitBytes = min(externalHardLimitBytes, max(min(initialOldBytes * 4, externalHardLimitBytes), externalBytes * 2))
         updateNextMarkTrigger(liveBytes: live)
 
         if isPoisoned {

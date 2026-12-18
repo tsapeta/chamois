@@ -627,7 +627,7 @@ final class REPLInspector {
                     if !trimmedLeft.contains(" ") && !trimmedLeft.contains("\t") {
                         // Reject regex patterns containing a closing `/` or regex metacharacters (`/^`, `/[`).
                         let body = String(afterPrefix)
-                        let validCmdPrefix = body.allSatisfy { $0.isASCII && $0.isLetter }
+                        let validCmdPrefix = body.allSatisfy { $0.isASCII && ($0.isLetter || $0 == "-") }
                         if validCmdPrefix {
                             let prefix = String(trimmedLeft)
                             let startIdx = safeCursor - prefix.count

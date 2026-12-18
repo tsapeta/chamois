@@ -2177,6 +2177,32 @@ public final class JSVM: GCRootVisitor {
         withBoundary { statePtr.pointee.fuelSpent }
     }
 
+    /// Sets a runtime ceiling on old-generation and external (`ArrayBuffer`) heap bytes within
+    /// the VM's reserved address space (`nil` restores the full reservation). Runs a compacting
+    /// major GC first if needed so dead objects do not block lowering the ceiling.
+    /// Returns `false` if the requested ceiling exceeds `heap.oldReservedBytes` or is below
+    /// current live usage even after GC.
+    @discardableResult
+    public func setHeapLimit(_ bytes: Int?) -> Bool {
+        withBoundary {
+            syncFromC()
+            if let bytes {
+                guard bytes > 0, bytes <= heap.oldReservedBytes else { return false }
+                if !heap.setHeapLimit(bytes) {
+                    _ = try? heap.collectMajor(roots: self)
+                    guard heap.setHeapLimit(bytes) else {
+                        syncToC()
+                        return false
+                    }
+                }
+            } else {
+                _ = heap.setHeapLimit(nil)
+            }
+            syncToC()
+            return true
+        }
+    }
+
     @inline(__always)
     public func pinRoot(_ val: JSValue) -> HostRoot {
         withBoundary {

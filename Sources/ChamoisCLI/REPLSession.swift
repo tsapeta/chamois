@@ -41,6 +41,7 @@ final class REPLSession {
     private var showTiming: Bool
     private var fuelLimit: Int64?
     private var lastFuelSpent: UInt64 = 0
+    private var heapLimitBytes: Int? = nil
     private var vm: JSVM
     private var timers: JSTimerScheduler
     private var moduleLoaderBox: LoaderBox
@@ -73,9 +74,10 @@ final class REPLSession {
         REPLCommandSpec(name: "c",       takesArg: true,  optionalArg: false, summary: "Emit generated C11 AOT source"),
         REPLCommandSpec(name: "clear",   takesArg: false, optionalArg: false, summary: "Reset the VM context and globals"),
         REPLCommandSpec(name: "exit",    takesArg: false, optionalArg: false, summary: "Exit the REPL"),
-        REPLCommandSpec(name: "fuel",    takesArg: true,  optionalArg: true,  summary: "Set per-eval fuel limit (<n|10k|1m|off>)"),
-        REPLCommandSpec(name: "gc",      takesArg: false, optionalArg: false, summary: "Run minor + major GC and show heap stats"),
-        REPLCommandSpec(name: "help",    takesArg: false, optionalArg: false, summary: "Show commands and shortcuts"),
+        REPLCommandSpec(name: "fuel",       takesArg: true,  optionalArg: true,  summary: "Set per-eval fuel limit (<n|10k|1m|off>)"),
+        REPLCommandSpec(name: "gc",         takesArg: false, optionalArg: false, summary: "Run minor + major GC and show heap stats"),
+        REPLCommandSpec(name: "heap-limit", takesArg: true,  optionalArg: true,  summary: "Set runtime heap limit (<512k|4m|off>)"),
+        REPLCommandSpec(name: "help",       takesArg: false, optionalArg: false, summary: "Show commands and shortcuts"),
         REPLCommandSpec(name: "jit",     takesArg: false, optionalArg: false, summary: "Toggle opt-in ARM64 runtime JIT"),
         REPLCommandSpec(name: "load",    takesArg: true,  optionalArg: false, summary: "Load and run a JS, TS, ESM, or .chbc file"),
         REPLCommandSpec(name: "preview", takesArg: false, optionalArg: false, summary: "Toggle live checkpoint-isolated result preview"),
@@ -187,6 +189,9 @@ final class REPLSession {
         let opts = currentLoaderOptions()
         let (newVM, newTimers) = try makeVM(options: opts)
         newVM.setFuelBudget(nil)
+        if let limit = heapLimitBytes {
+            _ = newVM.setHeapLimit(limit)
+        }
         let newBox = LoaderBox(CLIModuleLoader(options: opts))
         let newInspector = try REPLInspector(vm: newVM)
         self.timers.clearAll(on: self.vm)
@@ -239,7 +244,8 @@ final class REPLSession {
         let lang = tsMode ? "TypeScript" : "JavaScript"
         let tier = execTierLabel
         let heapBytes = vm.heap.nurseryUsedBytes + vm.heap.oldUsedBytes
-        var metaParts = [formatBytes(heapBytes)]
+        let heapText = heapLimitBytes.map { "\(formatBytes(heapBytes)) / \(formatBytes($0))" } ?? formatBytes(heapBytes)
+        var metaParts = [heapText]
         if let limit = fuelLimit {
             metaParts.append("fuel:\(formatCompactCount(UInt64(limit)))")
         }
@@ -292,7 +298,7 @@ final class REPLSession {
             if trimmed.hasPrefix("//") || trimmed.hasPrefix("/*") { return false }
             let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
             let tok = String(parts[0].dropFirst())
-            guard !tok.isEmpty, tok.allSatisfy({ $0.isASCII && $0.isLetter }) else { return false }
+            guard !tok.isEmpty, tok.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "-") }) else { return false }
             if Self.knownCommandNames.contains(tok) {
                 return true
             }
@@ -305,7 +311,7 @@ final class REPLSession {
         } else {
             let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
             let tok = String(parts[0].dropFirst())
-            guard !tok.isEmpty, tok.allSatisfy({ $0.isASCII && $0.isLetter }) else { return false }
+            guard !tok.isEmpty, tok.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "-") }) else { return false }
             return Self.knownCommandNames.contains(tok)
         }
     }
@@ -627,6 +633,7 @@ final class REPLSession {
               /aot             Toggle C11 native AOT mode (currently \(aotMode ? "on" : "off"))
               /jit             Toggle opt-in ARM64 JIT (currently \(jitMode ? "on" : "off")\(JSVM.isJITSupported ? "" : ", unavailable on this host"))
               /fuel [n|off]    Set per-eval fuel limit (currently \(fuelLimit.map { "\(formatWithCommas(UInt64($0)))" } ?? "unlimited"))
+              /heap-limit [n]  Set runtime heap ceiling (currently \(heapLimitBytes.map { formatBytes($0) } ?? "\(formatBytes(vm.heap.oldReservedBytes)) default"))
               /bench <expr>    Benchmark expression across Interpreter, JIT, and C11 AOT
               /bc <code|file>  Disassemble Chamois register bytecode
               /c <code|file>   Print generated C11 AOT source for code or a file
@@ -695,6 +702,37 @@ final class REPLSession {
                 }
             } else {
                 writeStderr("Usage: /fuel <n|10k|1m|off>\n")
+            }
+
+        case "heap-limit":
+            if arg.isEmpty {
+                let usedOld = formatBytes(vm.heap.oldUsedBytes)
+                let usedExt = formatBytes(vm.heap.externalBytes)
+                if let limit = heapLimitBytes {
+                    print("Heap limit: \(color("33", formatBytes(limit))) \(color("90", "(old used: \(usedOld), external: \(usedExt))"))")
+                } else {
+                    print("Heap limit: \(color("90", "\(formatBytes(vm.heap.oldReservedBytes)) (default reservation; use /heap-limit <512k|4m|off> to change)"))")
+                }
+            } else if let parsed = Self.parseByteLimit(arg) {
+                switch parsed {
+                case .defaultReservation:
+                    _ = vm.setHeapLimit(nil)
+                    heapLimitBytes = nil
+                    cachedBaseCheckpoint = nil
+                    print("Heap limit: \(color("33", formatBytes(vm.heap.oldReservedBytes))) (default reservation)")
+                case .bytes(let requested):
+                    if requested > vm.heap.oldReservedBytes {
+                        writeStderr("Heap limit cannot exceed VM reservation (\(formatBytes(vm.heap.oldReservedBytes))). Start with --max-old-mb to reserve more.\n")
+                    } else if vm.setHeapLimit(requested) {
+                        heapLimitBytes = vm.heap.oldHardLimitBytes
+                        cachedBaseCheckpoint = nil
+                        print("Heap limit: \(color("33", formatBytes(vm.heap.oldHardLimitBytes)))")
+                    } else {
+                        writeStderr("Cannot set heap limit to \(formatBytes(requested)): live usage is \(formatBytes(vm.heap.oldUsedBytes)) (external: \(formatBytes(vm.heap.externalBytes))).\n")
+                    }
+                }
+            } else {
+                writeStderr("Usage: /heap-limit <512k|4m|64m|off>\n")
             }
 
         case "preview":
@@ -882,8 +920,8 @@ final class REPLSession {
             Mode:        \(tsMode ? "TypeScript" : "JavaScript") / \(execTierLabel)
             Fuel limit:  \(fuelText)
             Nursery:     \(nurseryUsed) / \(nurseryCap)
-            Old gen:     \(oldUsed) / \(oldCap) (max \(formatBytes(vm.heap.oldMaxCapacityBytes)))
-            External:    \(extBytes)
+            Old gen:     \(oldUsed) / \(oldCap) (limit \(formatBytes(vm.heap.oldMaxCapacityBytes)))
+            External:    \(extBytes) (limit \(formatBytes(vm.heap.externalHardLimitBytes)))
             AOT libs:    \(aotCount) loaded
             Undo stack:  \(undoStack.count) / \(maxUndoSteps)
             Checkpoints: \(snapshotOrder.count) saved
@@ -1124,6 +1162,54 @@ final class REPLSession {
         return nil
     }
 
+    private enum ParsedByteLimit {
+        case defaultReservation
+        case bytes(Int)
+    }
+
+    private static func parseByteLimit(_ raw: String) -> ParsedByteLimit? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: ",", with: "")
+        guard !s.isEmpty else { return nil }
+        if s == "off" || s == "none" || s == "unlimited" || s == "default" || s == "0" {
+            return .defaultReservation
+        }
+        let suffixes: [(String, Int)] = [
+            ("gib", 1024 * 1024 * 1024),
+            ("gb",  1024 * 1024 * 1024),
+            ("g",   1024 * 1024 * 1024),
+            ("mib", 1024 * 1024),
+            ("mb",  1024 * 1024),
+            ("m",   1024 * 1024),
+            ("kib", 1024),
+            ("kb",  1024),
+            ("k",   1024),
+            ("b",   1),
+        ]
+        var multiplier = 1
+        var numStr = s
+        for (sfx, mult) in suffixes where s.hasSuffix(sfx) {
+            multiplier = mult
+            numStr = String(s.dropLast(sfx.count))
+            break
+        }
+        guard !numStr.isEmpty else { return nil }
+        if let whole = Int(numStr) {
+            guard whole > 0 else { return nil }
+            let (prod, overflow) = whole.multipliedReportingOverflow(by: multiplier)
+            guard !overflow, prod > 0 else { return nil }
+            return .bytes(prod)
+        }
+        if multiplier > 1, let frac = Double(numStr), frac.isFinite, frac > 0 {
+            let scaled = frac * Double(multiplier)
+            guard scaled.isFinite, scaled >= 1.0, scaled < Double(Int.max) else { return nil }
+            return .bytes(Int(scaled.rounded()))
+        }
+        return nil
+    }
+
     private func formatMicros(_ us: UInt64) -> String {
         if us >= 1_000 {
             return String(format: "%.2f ms", Double(us) / 1_000.0)
@@ -1221,8 +1307,22 @@ final class REPLSession {
             try? vm.setGlobal("_", result)
             print(inspector.format(result, useColor: editor.useColor))
         } catch {
-            recordError(error)
-            writeStderr("\(REPLErrorFormatter.format(error, source: nil, moduleName: resolvedPath, tsMode: tsMode, useColor: editor.useColor))\n")
+            var recoveredOOM = false
+            if vm.heap.isPoisoned, let preCP {
+                timers.clearAll(on: vm)
+                if (try? vm.rollback(to: preCP)) != nil {
+                    resetModuleCacheAfterRollback()
+                    if let limit = heapLimitBytes {
+                        _ = vm.setHeapLimit(limit)
+                    }
+                    recoveredOOM = true
+                }
+            }
+            if !vm.heap.isPoisoned {
+                recordError(error)
+            }
+            let suffix = recoveredOOM ? " \(color("90", "(rolled back to pre-eval state)"))" : ""
+            writeStderr("\(REPLErrorFormatter.format(error, source: nil, moduleName: resolvedPath, tsMode: tsMode, useColor: editor.useColor))\(suffix)\n")
         }
     }
 
@@ -1280,8 +1380,22 @@ final class REPLSession {
                 print(formatted)
             }
         } catch {
-            recordError(error)
-            writeStderr("\(REPLErrorFormatter.format(error, source: rawSource, moduleName: modName, tsMode: tsMode, useColor: editor.useColor))\n")
+            var recoveredOOM = false
+            if vm.heap.isPoisoned, let preCP {
+                timers.clearAll(on: vm)
+                if (try? vm.rollback(to: preCP)) != nil {
+                    resetModuleCacheAfterRollback()
+                    if let limit = heapLimitBytes {
+                        _ = vm.setHeapLimit(limit)
+                    }
+                    recoveredOOM = true
+                }
+            }
+            if !vm.heap.isPoisoned {
+                recordError(error)
+            }
+            let suffix = recoveredOOM ? " \(color("90", "(rolled back to pre-eval state)"))" : ""
+            writeStderr("\(REPLErrorFormatter.format(error, source: rawSource, moduleName: modName, tsMode: tsMode, useColor: editor.useColor))\(suffix)\n")
         }
     }
 
