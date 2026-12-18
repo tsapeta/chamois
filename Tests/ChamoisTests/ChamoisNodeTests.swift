@@ -445,9 +445,9 @@ struct ChamoisNodeTests {
 
         // Create a real CJS module and JSON file on disk for createRequire(import.meta.url)
         let helperCjs = tmpRoot.appendingPathComponent("helper.cjs")
-        try "module.exports = { greet(n) { return 'hi ' + n; } };\n".write(to: helperCjs, atomically: true, encoding: .utf8)
+        try "module.exports = { greet(n) { return 'hi ' + n; } };\n".write(to: helperCjs, atomically: false, encoding: .utf8)
         let dataJson = tmpRoot.appendingPathComponent("cfg.json")
-        try "{\"ver\":6}\n".write(to: dataJson, atomically: true, encoding: .utf8)
+        try "{\"ver\":6}\n".write(to: dataJson, atomically: false, encoding: .utf8)
 
         let dirEsc = tmpRoot.path.replacingOccurrences(of: "\\", with: "\\\\")
 
@@ -554,13 +554,13 @@ struct ChamoisNodeTests {
         #if os(Windows)
         let echoCmd = "echo hello-chamois"
         let errExitCmd = "exit 7"
-        let stdinCatCmd = "findstr \"^\""
-        let sleepCmd = "ping -n 5 127.0.0.1 >nul"
+        let stdinCatCmd = "findstr /R ."
+        let sleepCmd = "ping -n 4 127.0.0.1 >nul"
         #else
         let echoCmd = "echo hello-chamois"
         let errExitCmd = "exit 7"
         let stdinCatCmd = "cat"
-        let sleepCmd = "sleep 5"
+        let sleepCmd = "exec sleep 5"
         #endif
 
         let src = """
@@ -636,6 +636,24 @@ struct ChamoisNodeTests {
 
         #expect(try evalModuleSummary(source: src, gcStress: false) == expected)
         #expect(try evalModuleSummary(source: src, gcStress: true) == expected)
+
+        #if !os(Windows)
+        // Regression test for Linux /bin/sh (bash) deferring SIGTERM while waiting on a child:
+        // timeout must escalate to SIGKILL and never trap on Process.terminationReason.
+        let stubbornSrc = """
+        import { spawnSync, exec } from "node:child_process";
+
+        const syncRes = spawnSync("trap '' TERM; sleep 2", { shell: true, timeout: 80 });
+        const asyncRes = await new Promise((resolve) => {
+            exec("trap '' TERM; sleep 2", { timeout: 80 }, (err) => {
+                resolve(err ? (err.code + ":" + err.signal) : "NONE");
+            });
+        });
+
+        export const summary = (syncRes.error ? syncRes.error.code : "NONE") + ":" + syncRes.signal + "|" + asyncRes;
+        """
+        #expect(try evalModuleSummary(source: stubbornSrc, gcStress: false) == "ETIMEDOUT:SIGKILL|ETIMEDOUT:SIGKILL")
+        #endif
 
         // Verify NodeBuiltins.finishProcess emits beforeExit -> exit and returns process.exitCode
         let vm = JSVM()

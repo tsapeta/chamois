@@ -1154,7 +1154,11 @@ private func runEmitC(inputPath: String, options: CLIOptions) throws {
     )
     let cSource = try AOTEmitter.emitCModule(module, options: emitOpts)
     if let outPath = options.outputPath {
+        #if os(Windows)
+        try cSource.write(toFile: outPath, atomically: false, encoding: .utf8)
+        #else
         try cSource.write(toFile: outPath, atomically: true, encoding: .utf8)
+        #endif
     } else {
         print(cSource)
     }

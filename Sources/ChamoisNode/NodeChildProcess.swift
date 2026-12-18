@@ -479,7 +479,7 @@ enum NodeChildProcess {
                     ioGroup.leave()
                 }
                 if let inputData, !inputData.isEmpty {
-                    stdinPipe.fileHandleForWriting.write(Data(inputData))
+                    try? stdinPipe.fileHandleForWriting.write(contentsOf: Data(inputData))
                 }
             }
         }
@@ -518,6 +518,7 @@ enum NodeChildProcess {
             }
         }
 
+        var processExited = true
         if let timeoutMs = cfg.timeoutMs {
             let waitSem = DispatchSemaphore(value: 0)
             DispatchQueue.global(qos: .userInitiated).async {
@@ -529,13 +530,24 @@ enum NodeChildProcess {
                 stateLock.withLock { $0.timedOut = true }
                 var errNo: Int32 = 0
                 _ = ch_process_kill(pidForKill, killSig, &errNo)
-                _ = waitSem.wait(timeout: .now() + .seconds(2))
+                if waitSem.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
+                    // Escalate to SIGKILL if a child (for example /bin/sh waiting on a foreground job)
+                    // defers or ignores the configured killSignal.
+                    _ = ch_process_kill(pidForKill, 9, &errNo)
+                    processExited = (waitSem.wait(timeout: .now() + .seconds(2)) == .success)
+                }
             }
         } else {
             proc.waitUntilExit()
         }
 
-        ioGroup.wait()
+        let killedEarly = stateLock.withLock { $0.timedOut || $0.overflowed }
+        if killedEarly {
+            // Bound pipe drain so orphaned grandchildren inheriting stdio cannot hang sync callers.
+            _ = ioGroup.wait(timeout: .now() + .milliseconds(500))
+        } else {
+            ioGroup.wait()
+        }
 
         let finalIO = stateLock.withLock { $0 }
         if cfg.stdoutMode == .pipe { res.stdout = finalIO.stdout }
@@ -549,12 +561,19 @@ enum NodeChildProcess {
             res.errorMessage = "stdout/stderr maxBuffer length exceeded"
         }
 
-        if proc.terminationReason == .uncaughtSignal {
-            res.status = nil
-            res.signal = signalName(from: proc.terminationStatus)
+        // Guard terminationReason/terminationStatus because swift-corelibs-foundation on Linux
+        // traps if queried while proc.isRunning is still true.
+        if processExited && !proc.isRunning {
+            if proc.terminationReason == .uncaughtSignal {
+                res.status = nil
+                res.signal = signalName(from: proc.terminationStatus)
+            } else {
+                res.status = proc.terminationStatus
+                res.signal = nil
+            }
         } else {
-            res.status = proc.terminationStatus
-            res.signal = nil
+            res.status = nil
+            res.signal = signalName(from: killSig)
         }
         return res
     }
@@ -916,7 +935,7 @@ enum NodeChildProcess {
             bytes = NodeHelper.encodeString(s, encoding: enc)
         }
         if !bytes.isEmpty {
-            handle.write(Data(bytes))
+            try? handle.write(contentsOf: Data(bytes))
         }
         return .bool(true)
         #else
@@ -1121,8 +1140,8 @@ enum NodeChildProcess {
         let cbPin = vm.isCallable(vm.tempRoot(at: cbIdx)) ? vm.pinRoot(vm.tempRoot(at: cbIdx)) : nil
 
         let ioGroup = DispatchGroup()
-        let accLock = ChamoisLock<(stdout: [UInt8], stderr: [UInt8], overflowed: Bool, timedOut: Bool)>(
-            initialState: ([], [], false, false)
+        let accLock = ChamoisLock<(stdout: [UInt8], stderr: [UInt8], overflowed: Bool, timedOut: Bool, closed: Bool)>(
+            initialState: ([], [], false, false, false)
         )
         let maxBuf = cfg.maxBuffer
         let killSig = cfg.killSignal
@@ -1154,29 +1173,35 @@ enum NodeChildProcess {
                         }
                     }
                     if let outPin {
-                        loop.post { vm in
-                            let sObj = vm.getRoot(outPin)
-                            let sMark = vm.pushTempRoot(sObj)
-                            defer { vm.popTempRoots(to: sMark) }
-                            let encVal = try vm.getPropertyThrowing(vm.tempRoot(at: sMark), atomId: vm.internAtom("_encoding"))
-                            let payload: JSValue
-                            if encVal.isString, let es = vm.readString(encVal), let enc = NodeEncoding.parse(es) {
-                                let str = bytes.withUnsafeBufferPointer { NodeHelper.decodeBytes($0, encoding: enc) }
-                                payload = try vm.allocString(str)
-                            } else {
-                                payload = try NodeBuffer.makeBuffer(copying: bytes, vm: vm)
+                        accLock.withLock { s in
+                            guard !s.closed else { return }
+                            loop.post { vm in
+                                let sObj = vm.getRoot(outPin)
+                                let sMark = vm.pushTempRoot(sObj)
+                                defer { vm.popTempRoots(to: sMark) }
+                                let encVal = try vm.getPropertyThrowing(vm.tempRoot(at: sMark), atomId: vm.internAtom("_encoding"))
+                                let payload: JSValue
+                                if encVal.isString, let es = vm.readString(encVal), let enc = NodeEncoding.parse(es) {
+                                    let str = bytes.withUnsafeBufferPointer { NodeHelper.decodeBytes($0, encoding: enc) }
+                                    payload = try vm.allocString(str)
+                                } else {
+                                    payload = try NodeBuffer.makeBuffer(copying: bytes, vm: vm)
+                                }
+                                try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "data", args: [payload])
                             }
-                            try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "data", args: [payload])
                         }
                     }
                 }
                 if let outPin {
-                    loop.post { vm in
-                        let sObj = vm.getRoot(outPin)
-                        let sMark = vm.pushTempRoot(sObj)
-                        defer { vm.popTempRoots(to: sMark) }
-                        try NodeHelper.setProp(on: vm.tempRoot(at: sMark), name: "_ended", value: .bool(true), vm: vm)
-                        try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "end", args: [])
+                    accLock.withLock { s in
+                        guard !s.closed else { return }
+                        loop.post { vm in
+                            let sObj = vm.getRoot(outPin)
+                            let sMark = vm.pushTempRoot(sObj)
+                            defer { vm.popTempRoots(to: sMark) }
+                            try NodeHelper.setProp(on: vm.tempRoot(at: sMark), name: "_ended", value: .bool(true), vm: vm)
+                            try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "end", args: [])
+                        }
                     }
                 }
             }
@@ -1209,29 +1234,35 @@ enum NodeChildProcess {
                         }
                     }
                     if let errPin {
-                        loop.post { vm in
-                            let sObj = vm.getRoot(errPin)
-                            let sMark = vm.pushTempRoot(sObj)
-                            defer { vm.popTempRoots(to: sMark) }
-                            let encVal = try vm.getPropertyThrowing(vm.tempRoot(at: sMark), atomId: vm.internAtom("_encoding"))
-                            let payload: JSValue
-                            if encVal.isString, let es = vm.readString(encVal), let enc = NodeEncoding.parse(es) {
-                                let str = bytes.withUnsafeBufferPointer { NodeHelper.decodeBytes($0, encoding: enc) }
-                                payload = try vm.allocString(str)
-                            } else {
-                                payload = try NodeBuffer.makeBuffer(copying: bytes, vm: vm)
+                        accLock.withLock { s in
+                            guard !s.closed else { return }
+                            loop.post { vm in
+                                let sObj = vm.getRoot(errPin)
+                                let sMark = vm.pushTempRoot(sObj)
+                                defer { vm.popTempRoots(to: sMark) }
+                                let encVal = try vm.getPropertyThrowing(vm.tempRoot(at: sMark), atomId: vm.internAtom("_encoding"))
+                                let payload: JSValue
+                                if encVal.isString, let es = vm.readString(encVal), let enc = NodeEncoding.parse(es) {
+                                    let str = bytes.withUnsafeBufferPointer { NodeHelper.decodeBytes($0, encoding: enc) }
+                                    payload = try vm.allocString(str)
+                                } else {
+                                    payload = try NodeBuffer.makeBuffer(copying: bytes, vm: vm)
+                                }
+                                try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "data", args: [payload])
                             }
-                            try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "data", args: [payload])
                         }
                     }
                 }
                 if let errPin {
-                    loop.post { vm in
-                        let sObj = vm.getRoot(errPin)
-                        let sMark = vm.pushTempRoot(sObj)
-                        defer { vm.popTempRoots(to: sMark) }
-                        try NodeHelper.setProp(on: vm.tempRoot(at: sMark), name: "_ended", value: .bool(true), vm: vm)
-                        try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "end", args: [])
+                    accLock.withLock { s in
+                        guard !s.closed else { return }
+                        loop.post { vm in
+                            let sObj = vm.getRoot(errPin)
+                            let sMark = vm.pushTempRoot(sObj)
+                            defer { vm.popTempRoots(to: sMark) }
+                            try NodeHelper.setProp(on: vm.tempRoot(at: sMark), name: "_ended", value: .bool(true), vm: vm)
+                            try emitOnObject(vm: vm, target: vm.tempRoot(at: sMark), event: "end", args: [])
+                        }
                     }
                 }
             }
@@ -1239,6 +1270,7 @@ enum NodeChildProcess {
 
         // Wait for process exit (+ optional timeout) and pipe completion on a background thread.
         DispatchQueue.global(qos: .userInitiated).async {
+            var processExited = true
             if let timeoutMs = cfg.timeoutMs {
                 let sem = DispatchSemaphore(value: 0)
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -1249,116 +1281,141 @@ enum NodeChildProcess {
                     accLock.withLock { $0.timedOut = true }
                     var errNo: Int32 = 0
                     _ = ch_process_kill(pid, killSig, &errNo)
-                    _ = sem.wait(timeout: .now() + .seconds(2))
+                    if sem.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
+                        _ = ch_process_kill(pid, 9, &errNo)
+                        processExited = (sem.wait(timeout: .now() + .seconds(2)) == .success)
+                    }
                 }
             } else {
                 proc.waitUntilExit()
             }
-            ioGroup.wait()
 
-            let exitStatus: Int32? = (proc.terminationReason == .uncaughtSignal) ? nil : proc.terminationStatus
-            let exitSignal: String? = (proc.terminationReason == .uncaughtSignal) ? signalName(from: proc.terminationStatus) : nil
-            let finalAcc = accLock.withLock { $0 }
+            let killedEarly = accLock.withLock { $0.timedOut || $0.overflowed }
+            if killedEarly {
+                _ = ioGroup.wait(timeout: .now() + .milliseconds(500))
+            } else {
+                ioGroup.wait()
+            }
+
+            let exitStatus: Int32?
+            let exitSignal: String?
+            if processExited && !proc.isRunning {
+                if proc.terminationReason == .uncaughtSignal {
+                    exitStatus = nil
+                    exitSignal = signalName(from: proc.terminationStatus)
+                } else {
+                    exitStatus = proc.terminationStatus
+                    exitSignal = nil
+                }
+            } else {
+                exitStatus = nil
+                exitSignal = signalName(from: killSig)
+            }
             unregisterActiveChild(procId)
 
-            loop.post { vm in
-                defer {
-                    vm.unpinRoot(childPin)
-                    if let outPin { vm.unpinRoot(outPin) }
-                    if let errPin { vm.unpinRoot(errPin) }
-                    if let cbPin { vm.unpinRoot(cbPin) }
-                    loop.endAsyncOp()
-                }
-                let childVal = vm.getRoot(childPin)
-                let cm = vm.pushTempRoot(childVal)
-                defer { vm.popTempRoots(to: cm) }
-
-                let codeVal: JSValue = exitStatus.map { .number(Double($0)) } ?? .null
-                let sigVal: JSValue
-                if let exitSignal {
-                    sigVal = try vm.allocString(exitSignal)
-                } else {
-                    sigVal = .null
-                }
-                let sigIdx = vm.pushTempRoot(sigVal)
-                try NodeHelper.setProp(on: vm.tempRoot(at: cm), name: "exitCode", value: codeVal, vm: vm)
-                try NodeHelper.setProp(on: vm.tempRoot(at: cm), name: "signalCode", value: vm.tempRoot(at: sigIdx), vm: vm)
-
-                try emitOnObject(vm: vm, target: vm.tempRoot(at: cm), event: "exit", args: [codeVal, vm.tempRoot(at: sigIdx)])
-                try emitOnObject(vm: vm, target: vm.tempRoot(at: cm), event: "close", args: [codeVal, vm.tempRoot(at: sigIdx)])
-
-                if isExecBuffered {
-                    let outVal = try formatOutputBytes(finalAcc.stdout, cfg: cfg, vm: vm)
-                    let oIdx = vm.pushTempRoot(outVal)
-                    let errVal = try formatOutputBytes(finalAcc.stderr, cfg: cfg, vm: vm)
-                    let eIdx = vm.pushTempRoot(errVal)
-
-                    let errCode: String?
-                    let errMsg: String?
-                    if finalAcc.timedOut {
-                        errCode = "ETIMEDOUT"
-                        errMsg = "Command timed out: \(cfg.command)"
-                    } else if finalAcc.overflowed {
-                        errCode = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
-                        errMsg = "stdout/stderr maxBuffer length exceeded"
-                    } else if let exitSignal {
-                        errCode = "ERR_CHILD_PROCESS_SIGNAL"
-                        errMsg = "Command failed with signal \(exitSignal): \(cfg.command)"
-                    } else if let exitStatus, exitStatus != 0 {
-                        errCode = "ERR_CHILD_PROCESS_EXIT"
-                        errMsg = "Command failed with exit code \(exitStatus): \(cfg.command)"
-                    } else {
-                        errCode = nil
-                        errMsg = nil
+            // Mark closed and enqueue the final close/unpin callback under accLock so late
+            // reader chunks (if an orphaned grandchild kept a pipe open) cannot use unpinned roots.
+            accLock.withLock { s in
+                s.closed = true
+                let finalStdout = s.stdout
+                let finalStderr = s.stderr
+                let finalTimedOut = s.timedOut
+                let finalOverflowed = s.overflowed
+                loop.post { vm in
+                    defer {
+                        vm.unpinRoot(childPin)
+                        if let outPin { vm.unpinRoot(outPin) }
+                        if let errPin { vm.unpinRoot(errPin) }
+                        if let cbPin { vm.unpinRoot(cbPin) }
+                        loop.endAsyncOp()
                     }
+                    let childVal = vm.getRoot(childPin)
+                    let cm = vm.pushTempRoot(childVal)
+                    defer { vm.popTempRoots(to: cm) }
 
-                    if let promiseHandle {
-                        if let errCode, let errMsg {
-                            let bytesOut = finalAcc.stdout
-                            let bytesErr = finalAcc.stderr
-                            promiseHandle.reject { vm in
-                                let ov = try formatOutputBytes(bytesOut, cfg: cfg, vm: vm)
-                                let o1 = vm.pushTempRoot(ov)
-                                let ev = try formatOutputBytes(bytesErr, cfg: cfg, vm: vm)
-                                let e1 = vm.pushTempRoot(ev)
-                                defer { vm.popTempRoots(to: o1) }
-                                return try buildErrorObject(
+                    let codeVal: JSValue = exitStatus.map { .number(Double($0)) } ?? .null
+                    let sigVal: JSValue
+                    if let exitSignal {
+                        sigVal = try vm.allocString(exitSignal)
+                    } else {
+                        sigVal = .null
+                    }
+                    let sigIdx = vm.pushTempRoot(sigVal)
+                    try NodeHelper.setProp(on: vm.tempRoot(at: cm), name: "exitCode", value: codeVal, vm: vm)
+                    try NodeHelper.setProp(on: vm.tempRoot(at: cm), name: "signalCode", value: vm.tempRoot(at: sigIdx), vm: vm)
+
+                    try emitOnObject(vm: vm, target: vm.tempRoot(at: cm), event: "exit", args: [codeVal, vm.tempRoot(at: sigIdx)])
+                    try emitOnObject(vm: vm, target: vm.tempRoot(at: cm), event: "close", args: [codeVal, vm.tempRoot(at: sigIdx)])
+
+                    if isExecBuffered {
+                        let outVal = try formatOutputBytes(finalStdout, cfg: cfg, vm: vm)
+                        let oIdx = vm.pushTempRoot(outVal)
+                        let errVal = try formatOutputBytes(finalStderr, cfg: cfg, vm: vm)
+                        let eIdx = vm.pushTempRoot(errVal)
+
+                        let errCode: String?
+                        let errMsg: String?
+                        if finalTimedOut {
+                            errCode = "ETIMEDOUT"
+                            errMsg = "Command timed out: \(cfg.command)"
+                        } else if finalOverflowed {
+                            errCode = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+                            errMsg = "stdout/stderr maxBuffer length exceeded"
+                        } else if let exitSignal {
+                            errCode = "ERR_CHILD_PROCESS_SIGNAL"
+                            errMsg = "Command failed with signal \(exitSignal): \(cfg.command)"
+                        } else if let exitStatus, exitStatus != 0 {
+                            errCode = "ERR_CHILD_PROCESS_EXIT"
+                            errMsg = "Command failed with exit code \(exitStatus): \(cfg.command)"
+                        } else {
+                            errCode = nil
+                            errMsg = nil
+                        }
+
+                        if let promiseHandle {
+                            if let errCode, let errMsg {
+                                promiseHandle.reject { vm in
+                                    let ov = try formatOutputBytes(finalStdout, cfg: cfg, vm: vm)
+                                    let o1 = vm.pushTempRoot(ov)
+                                    let ev = try formatOutputBytes(finalStderr, cfg: cfg, vm: vm)
+                                    let e1 = vm.pushTempRoot(ev)
+                                    defer { vm.popTempRoots(to: o1) }
+                                    return try buildErrorObject(
+                                        code: errCode, message: errMsg, status: exitStatus, signal: exitSignal,
+                                        pid: pid, stdoutVal: vm.tempRoot(at: o1), stderrVal: vm.tempRoot(at: e1), vm: vm
+                                    )
+                                }
+                            } else {
+                                promiseHandle.resolve { vm in
+                                    let resObj = JSValue.object(try vm.allocObjectCell(inlineCap: 4))
+                                    let rMark = vm.pushTempRoot(resObj)
+                                    defer { vm.popTempRoots(to: rMark) }
+                                    let ov = try formatOutputBytes(finalStdout, cfg: cfg, vm: vm)
+                                    try NodeHelper.setProp(on: vm.tempRoot(at: rMark), name: "stdout", value: ov, vm: vm)
+                                    let ev = try formatOutputBytes(finalStderr, cfg: cfg, vm: vm)
+                                    try NodeHelper.setProp(on: vm.tempRoot(at: rMark), name: "stderr", value: ev, vm: vm)
+                                    return vm.tempRoot(at: rMark)
+                                }
+                            }
+                        } else if let cbPin {
+                            if let errCode, let errMsg {
+                                let errObj = try buildErrorObject(
                                     code: errCode, message: errMsg, status: exitStatus, signal: exitSignal,
-                                    pid: pid, stdoutVal: vm.tempRoot(at: o1), stderrVal: vm.tempRoot(at: e1), vm: vm
+                                    pid: pid, stdoutVal: vm.tempRoot(at: oIdx), stderrVal: vm.tempRoot(at: eIdx), vm: vm
+                                )
+                                let eoIdx = vm.pushTempRoot(errObj)
+                                _ = try vm.call(
+                                    vm.getRoot(cbPin),
+                                    thisVal: .undefined,
+                                    args: [vm.tempRoot(at: eoIdx), vm.tempRoot(at: oIdx), vm.tempRoot(at: eIdx)]
+                                )
+                            } else {
+                                _ = try vm.call(
+                                    vm.getRoot(cbPin),
+                                    thisVal: .undefined,
+                                    args: [.null, vm.tempRoot(at: oIdx), vm.tempRoot(at: eIdx)]
                                 )
                             }
-                        } else {
-                            let bytesOut = finalAcc.stdout
-                            let bytesErr = finalAcc.stderr
-                            promiseHandle.resolve { vm in
-                                let resObj = JSValue.object(try vm.allocObjectCell(inlineCap: 4))
-                                let rMark = vm.pushTempRoot(resObj)
-                                defer { vm.popTempRoots(to: rMark) }
-                                let ov = try formatOutputBytes(bytesOut, cfg: cfg, vm: vm)
-                                try NodeHelper.setProp(on: vm.tempRoot(at: rMark), name: "stdout", value: ov, vm: vm)
-                                let ev = try formatOutputBytes(bytesErr, cfg: cfg, vm: vm)
-                                try NodeHelper.setProp(on: vm.tempRoot(at: rMark), name: "stderr", value: ev, vm: vm)
-                                return vm.tempRoot(at: rMark)
-                            }
-                        }
-                    } else if let cbPin {
-                        if let errCode, let errMsg {
-                            let errObj = try buildErrorObject(
-                                code: errCode, message: errMsg, status: exitStatus, signal: exitSignal,
-                                pid: pid, stdoutVal: vm.tempRoot(at: oIdx), stderrVal: vm.tempRoot(at: eIdx), vm: vm
-                            )
-                            let eoIdx = vm.pushTempRoot(errObj)
-                            _ = try vm.call(
-                                vm.getRoot(cbPin),
-                                thisVal: .undefined,
-                                args: [vm.tempRoot(at: eoIdx), vm.tempRoot(at: oIdx), vm.tempRoot(at: eIdx)]
-                            )
-                        } else {
-                            _ = try vm.call(
-                                vm.getRoot(cbPin),
-                                thisVal: .undefined,
-                                args: [.null, vm.tempRoot(at: oIdx), vm.tempRoot(at: eIdx)]
-                            )
                         }
                     }
                 }

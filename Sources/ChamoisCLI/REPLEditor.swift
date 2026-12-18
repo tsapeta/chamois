@@ -153,7 +153,11 @@ final class REPLEditor {
                 .replacingOccurrences(of: "\n", with: "\\n")
         }
         let content = encoded.joined(separator: "\n") + (encoded.isEmpty ? "" : "\n")
+        #if os(Windows)
+        try? content.write(toFile: historyPath, atomically: false, encoding: .utf8)
+        #else
         try? content.write(toFile: historyPath, atomically: true, encoding: .utf8)
+        #endif
     }
 
     private func loadHistory() {

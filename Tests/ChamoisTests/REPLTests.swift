@@ -144,22 +144,22 @@ struct REPLTests {
 
         try """
         module.exports = { answer: 42, greet(name) { return "hi " + name; } };
-        """.write(to: tmp.appendingPathComponent("helper.cjs"), atomically: true, encoding: .utf8)
+        """.write(to: tmp.appendingPathComponent("helper.cjs"), atomically: false, encoding: .utf8)
 
         try """
         {"version": 5, "ok": true}
-        """.write(to: tmp.appendingPathComponent("data.json"), atomically: true, encoding: .utf8)
+        """.write(to: tmp.appendingPathComponent("data.json"), atomically: false, encoding: .utf8)
 
         try """
         export type HelperType = { n: number };
         export function double(n: number): number { return n * 2; }
         export function triple(n: number): number { return n * 3; }
         export default "default-ts-export";
-        """.write(to: tmp.appendingPathComponent("mod.ts"), atomically: true, encoding: .utf8)
+        """.write(to: tmp.appendingPathComponent("mod.ts"), atomically: false, encoding: .utf8)
 
         try """
         globalThis.__sideEffectLoaded = "ran";
-        """.write(to: tmp.appendingPathComponent("side.js"), atomically: true, encoding: .utf8)
+        """.write(to: tmp.appendingPathComponent("side.js"), atomically: false, encoding: .utf8)
 
         let res = try runREPLPiped(cli, commands: [
             // 1. CommonJS require() + require.resolve() + node:* + JSON

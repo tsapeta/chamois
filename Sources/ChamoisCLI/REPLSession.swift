@@ -881,7 +881,11 @@ final class REPLSession {
             let outPath = Self.expandTildePath(arg)
             let body = sessionTranscript.joined(separator: "\n") + (sessionTranscript.isEmpty ? "" : "\n")
             do {
+                #if os(Windows)
+                try body.write(toFile: outPath, atomically: false, encoding: .utf8)
+                #else
                 try body.write(toFile: outPath, atomically: true, encoding: .utf8)
+                #endif
                 print("\(color("32", "Saved")) \(sessionTranscript.count) entr\(sessionTranscript.count == 1 ? "y" : "ies") to \(outPath)")
             } catch {
                 writeStderr("\(color("31", "Save error")): \(error)\n")
