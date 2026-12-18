@@ -860,6 +860,11 @@ extension JSVM {
             return handleSlowError(VMError.jsException("RangeError: Maximum call stack size exceeded"), vm: vm, state: state)
         }
 
+        ops.rawCodePc = { state, fnId, ip in
+            guard let ip else { return 0 }
+            return UInt32(recoverVM(state).rawCodePc(fnId: Int(fnId), ip: ip) ?? 0)
+        }
+
         ops.prepareFunc = { state, fnId, warm in
             let vm = recoverVM(state)
             vm.syncFromC()

@@ -79,13 +79,14 @@ JIT code gives JS values to the C helpers of `JIT.c` (`ChJitHelpers`) in machine
 
 A string is flat: an inline cell, or a `CH_CELL_STRING_EXT` cell that points to bytes outside the cage. There are no ropes, so no reader of a string has a flatten step. A result of `a + b` that is an inline cell copies the two operands. A loop with `s += x` then copies the full string in each step, and the time is quadratic.
 
-An append buffer makes such a loop linear. It is a block of the host string arena (`HostStringArena.allocAppendBuffer`) with a `ChAppendBufHeader` (`used`, `cap`) in the 8 bytes before the string bytes:
+An append buffer makes such a loop linear. It is a block of the host string arena (`HostStringArena.allocAppendBuffer`) with a `ChAppendBufHeader` (`used`, `cap`, and the UTF-16 length of one prefix) in the 16 bytes before the string bytes:
 
 - A view is a nursery `CH_CELL_STRING_EXT` cell with `CH_FLAG_HOST_ARENA` and `arenaId == CH_STRING_ARENA_APPEND`. Its `ptr` is the first byte of the buffer, and its length is a prefix of the used bytes. All readers of strings accept this cell kind.
 - The tail view is the view whose length is equal to `used`. `tail + x` copies only the bytes of `x` behind the tail and makes a new 24-byte view (`ch_append_tail_bytes` in C, `concatInAppendBuffer` in Swift). The bytes below `used` never change, so the older, shorter views stay correct.
 - All other cases copy the two operands into a new buffer: a view that is not the tail, a buffer without room, and two operands that meet at a surrogate pair (the merge changes the last bytes of the left operand). When the left operand is a view, the new buffer has two times the capacity. This keeps the copies of a long chain linear.
 - A result gets an append buffer only when it has `JSVM.appendBufferMinBytes` bytes or more (1,024 by default) and the left operand is not shorter than the right operand. Shorter results are inline cells as before.
 - `String.prototype.concat` uses the same path as `+`.
+- A view has no field for its UTF-16 length (an inline cell keeps it in `pad`, `LLP 0001#string-inline-pad`). So `ch_string_utf16_len` keeps the length of one prefix of the buffer in the header (`utf16Bytes`, `utf16Len`). The length of a longer view is that length plus the length of the bytes after the prefix, because the bytes below `used` never change and each view ends at a character. Without this, `i < s.length` in a loop over a non-ASCII view counts all its bytes in each step.
 
 The buffers have the lifetime of the host arena: each minor and major GC copies the live views into inline cells and then clears the arena. These rules keep that correct:
 
@@ -108,6 +109,15 @@ Dictionary shapes (`LLP 0003#dictionary-shapes`) are Swift objects outside the c
 - At Initial Mark (or the start of compacting `collectMajor`), `HeapCage` calls `onMajorGCWillScan` (`ShapeTable.beginDictionarySweep`), passes `dictShapeSeen` in `ChGcCtx` (including during minor GCs while incremental marking is active), and calls `onMajorGCDidScan` at Final Remark (or compaction end). If an incremental cycle is aborted early, `onMajorGCDidScan(false)` calls `ShapeTable.cancelDictionarySweep()` without releasing shapes.
 - While `ShapeTable.dictionarySweepActive` is true, any dictionary shape newly created (`registerDictionary`) or mutated (`renewDictionaryId`) is immediately marked live so objects promoted or modified mid-marking never lose their dictionary shape.
 - `HeapCage.majorGCRequested` triggers an incremental mark-sweep cycle on the next minor GC (or a compacting major GC if incremental GC is disabled). The shape table sets it when the number of dictionary shapes is large.
+
+## Collection Table Memory
+
+The entries and the hash index of a Map or Set are C heap memory (`ChCollTable`, `LLP 0003`), owned by a Swift backing object (`JSMapBacking`, `JSSetBacking`). The cell in the cage is small and holds only the collection id. The GC frees the table of a dead Map or Set when `onUpdateWeakRefs` drops the backing (`JSVM.updateCollectionWeakRefs`), so a dead table stays until a GC runs. A loop that makes many Maps fills the nursery slowly, and without a count of the table memory no GC runs.
+
+- **Count:** `ChVmState.collYoungBytes` is the table memory that tables got since the last GC: `CH_COLL_BYTES_PER_ENTRY` (32) bytes for each entry of new capacity. Each place that grows the entries adds to it: `ch_interp_coll_append` in C (AOT and JIT code call it for growth) and `JSVM.noteCollectionTableGrowth` in Swift. It is an estimate, and the count of a table that is freed before a GC is not removed. Each GC sets it to 0.
+- **Minor GC:** Before a new Map or Set gets its cell, `JSVM.collectForCollectionTablePressure` runs a minor GC when the count is above `nurseryCapacityBytes`. So table bytes fill the nursery budget as nursery bytes do. The check is only at these constructors, because a GC is permitted there and a new Map or Set is the sign of a loop that drops tables.
+- **Major GC:** A minor GC keeps the table of each Map and Set in the old generation, dead or not. `updateCollectionWeakRefs` records the bytes of the tables that stay (`collectionTableLiveBytes`). When they are above `max(initialOldBytes, collectionTableSoftLimitBytes)` after that minor GC, a compacting major GC frees the dead tables, and the limit becomes two times the live bytes. This is the policy of the old generation and of `ArrayBuffer` bytes (Old-Generation Growth).
+- WeakMap, WeakSet, and FinalizationRegistry entries are Swift arrays and have no count.
 
 ## Host Finalization and Verification
 

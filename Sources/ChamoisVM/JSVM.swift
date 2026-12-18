@@ -989,6 +989,16 @@ public final class JSVM: GCRootVisitor {
             }
         }
     }
+    /// The strings that `readStringUTF16` decoded last, newest first: the raw value of the string
+    /// and its UTF-16 code units. Key 0 marks an empty entry (no string has the raw value 0).
+    var utf16DecodeCache: ((key: UInt64, units: [UInt16]), (key: UInt64, units: [UInt16])) = ((0, []), (0, []))
+    static let utf16DecodeCacheMinBytes = 64
+
+    /// The C heap bytes of the Map and Set tables that were alive after the last GC (an estimate,
+    /// `CH_COLL_BYTES_PER_ENTRY` for each entry of capacity), and the bytes above which
+    /// `collectForCollectionTablePressure` runs a major GC (not less than `heap.initialOldBytes`).
+    var collectionTableLiveBytes = 0
+    var collectionTableSoftLimitBytes = 0
     /// Direct-mapped caches of mapBackings / setBackings lookups (collection id & 7), cleared on
     /// every change of the dictionary. Collection ids start at 1, so id 0 marks an empty entry.
     var mapBackingCache = ContiguousArray<(UInt32, JSMapBacking?)>(repeating: (0, nil), count: 8)
@@ -2412,6 +2422,7 @@ public final class JSVM: GCRootVisitor {
         if (!skipPicInvalidate && isMajor) || hasNurseryProtoInPIC { invalidatePICs() }
         clearObjectKeysCache()
         clearSymbolForCache()
+        clearUTF16DecodeCache()
 
         // 1. Active call frames & live register stack (100% in C, zero closure calls)
         if let topFp = statePtr.pointee.fp {
@@ -2463,6 +2474,7 @@ public final class JSVM: GCRootVisitor {
         if isMajor || hasNurseryProtoInPIC { invalidatePICs() }
         clearObjectKeysCache()
         clearSymbolForCache()
+        clearUTF16DecodeCache()
         // 1. Active call frames & live register stack (can always hold nursery pointers)
         if let topFp = statePtr.pointee.fp {
             var cur = frameStack

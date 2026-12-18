@@ -201,10 +201,12 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_unwind_throw(CH_TC_PAR
     if (__builtin_expect((vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) != 0u &&
             vm->exceptionPauseMode != CH_DEBUG_EXC_NONE &&
             vm->exceptionPauseReported == 0u, 0)) {
-        const ptrdiff_t dbgPc = (fm->code != NULL && ip >= fm->code) ? (ip - fm->code) : 0;
+        /* A frame that stays in raw code keeps its ip (see ch_ip_in_code). */
+        const int dbgInCode = fm->code != NULL && ch_ip_in_code(fm, ip);
+        const ptrdiff_t dbgPc = dbgInCode ? (ip - fm->code) : 0;
         ch_handle_exception_debug_event(vm, fp, ip);
         CH_TC_RELOAD_SLOW();
-        if (fm->code != NULL) ip = fm->code + dbgPc;
+        if (dbgInCode && fm->code != NULL) ip = fm->code + dbgPc;
     }
     while (1) {
         if (fp->tryDepth > 0) {
@@ -219,7 +221,10 @@ static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_unwind_throw(CH_TC_PAR
             ChTryHandler h = fp->tryStack[--fp->tryDepth];
             regs[h.excReg] = vm->exception;
             vm->exceptionPauseReported = 0u;
+            /* The catch block runs in the code that the function has now, so it needs the ICs of
+             * that code. `ics` is NULL here when the frame started in the cold tier. */
             ip = fm->code + h.catchPc;
+            ics = fm->ics;
             CH_TC_DISPATCH();
         }
         if (fp == vm->entryFp) {
@@ -986,7 +991,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
                 }
                 const uint32_t prevOp = OP_OF(ip[-2]);
                 if (prevOp == CH_OP_GET_PROP || prevOp == CH_XOP_GET_PROP2) {
-                    ((uint32_t *)(uintptr_t)ip)[-2] = (ip[-2] & ~0xffu) | CH_XOP_GET_PROP_MEGA;
+                    ch_interp_quicken(fm, ip - 2, CH_XOP_GET_PROP_MEGA);
                 }
             }
             regs[A_OF(w)] = out;
@@ -1027,7 +1032,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_prop_slow(CH_TC_PARAMS) {
                     ic2->entries[0].kindEpoch = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
                 }
                 if (prevOp == CH_OP_GET_PROP || prevOp == CH_XOP_GET_PROP2) {
-                    ((uint32_t *)(uintptr_t)ip)[-2] = (ip[-2] & ~0xffu) | CH_XOP_GET_PROP_MEGA;
+                    ch_interp_quicken(fm, ip - 2, CH_XOP_GET_PROP_MEGA);
                 }
             }
         }
@@ -1140,10 +1145,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
             OP_OF(ip[-1]) == CH_OP_GET_ELEM) {
             const uint32_t _off = ch_as_ptr(obj);
             if (_off != 0u && cage[_off] == CH_CELL_OBJECT) {
-                ((uint32_t *)(uintptr_t)ip)[-1] = (ip[-1] & ~0xffu) | CH_XOP_GET_ELEM_BYVAL;
+                ch_interp_quicken(fm, ip - 1, CH_XOP_GET_ELEM_BYVAL);
             }
         } else if (ch_is_number(key) && OP_OF(ip[-1]) == CH_XOP_GET_ELEM_BYVAL) {
-            ((uint32_t *)(uintptr_t)ip)[-1] = (ip[-1] & ~0xffu) | CH_OP_GET_ELEM;
+            ch_interp_quicken(fm, ip - 1, CH_OP_GET_ELEM);
         }
         regs[A_OF(w)] = hitVal;
         CH_TC_DISPATCH();
@@ -1165,7 +1170,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
                 const int mhit = ch_mega_get_fast(vm, cage, obj, cachedAtom, &hitVal, NULL);
                 if (mhit == 1) {
                     if ((fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && OP_OF(ip[-1]) == CH_OP_GET_ELEM) {
-                        ((uint32_t *)(uintptr_t)ip)[-1] = (ip[-1] & ~0xffu) | CH_XOP_GET_ELEM_BYVAL;
+                        ch_interp_quicken(fm, ip - 1, CH_XOP_GET_ELEM_BYVAL);
                     }
                     regs[A_OF(w)] = hitVal;
                     CH_TC_DISPATCH();
@@ -1184,7 +1189,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_get_elem_slow(CH_TC_PARAMS) {
                 }
                 if (ch_interp_absent_cache_hit(vm, cage, obj, cachedAtom)) {
                     if ((fm->pad0 & CH_FUNC_FLAG_COLD) == 0 && OP_OF(ip[-1]) == CH_OP_GET_ELEM) {
-                        ((uint32_t *)(uintptr_t)ip)[-1] = (ip[-1] & ~0xffu) | CH_XOP_GET_ELEM_BYVAL;
+                        ch_interp_quicken(fm, ip - 1, CH_XOP_GET_ELEM_BYVAL);
                     }
                     regs[A_OF(w)] = CH_ETAG_UNDEFINED;
                     CH_TC_DISPATCH();
@@ -1258,10 +1263,10 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_elem_slow(CH_TC_PARAMS) {
             OP_OF(ip[-1]) == CH_OP_SET_ELEM) {
             const uint32_t _off = ch_as_ptr(obj);
             if (_off != 0u && cage[_off] == CH_CELL_OBJECT) {
-                ((uint32_t *)(uintptr_t)ip)[-1] = (ip[-1] & ~0xffu) | CH_XOP_SET_ELEM_BYVAL;
+                ch_interp_quicken(fm, ip - 1, CH_XOP_SET_ELEM_BYVAL);
             }
         } else if (ch_is_number(key) && OP_OF(ip[-1]) == CH_XOP_SET_ELEM_BYVAL) {
-            ((uint32_t *)(uintptr_t)ip)[-1] = (ip[-1] & ~0xffu) | CH_OP_SET_ELEM;
+            ch_interp_quicken(fm, ip - 1, CH_OP_SET_ELEM);
         }
         CH_TC_DISPATCH();
     }
@@ -1281,7 +1286,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_set_elem_slow(CH_TC_PARAMS) {
                     OP_OF(ip[-1]) == CH_OP_SET_ELEM) {
                     const uint32_t _off = ch_as_ptr(obj);
                     if (_off != 0u && cage[_off] == CH_CELL_OBJECT) {
-                        ((uint32_t *)(uintptr_t)ip)[-1] = (ip[-1] & ~0xffu) | CH_XOP_SET_ELEM_BYVAL;
+                        ch_interp_quicken(fm, ip - 1, CH_XOP_SET_ELEM_BYVAL);
                     }
                 }
                 CH_TC_DISPATCH();
@@ -1917,7 +1922,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_slow(CH_TC_PARAMS) {
                 if (_bhdr.kind == CH_CELL_NATIVE_FN &&
                     (_bhdr.flags & CH_FLAG_JSI_HOST_FN) == 0u &&
                     ch_is_call_builtin_quicken_kind(_bhdr.aux)) {
-                    ((uint32_t *)(uintptr_t)ip)[-1] = (ip[-1] & ~0xffu) | CH_XOP_CALL_BUILTIN;
+                    ch_interp_quicken(fm, ip - 1, CH_XOP_CALL_BUILTIN);
                 }
             }
         }
@@ -1987,7 +1992,7 @@ static CH_NOINLINE CH_PRESERVE_NONE int32_t ch_tc_call_method_slow(CH_TC_PARAMS)
                 if (OP_OF(ip[-2]) == CH_OP_CALL_METHOD || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_JSI ||
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_BUILTIN || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_MAP_GET ||
                     OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_MAP_SET || OP_OF(ip[-2]) == CH_XOP_CALL_METHOD_STATIC) {
-                    ((uint32_t *)(uintptr_t)ip)[-2] = (ip[-2] & ~0xffu) | CH_XOP_CALL_METHOD_MEGA;
+                    ch_interp_quicken(fm, ip - 2, CH_XOP_CALL_METHOD_MEGA);
                 }
             }
         }
@@ -2009,7 +2014,7 @@ L_have_callee:
                         if (_k0 == CH_PIC_OWN_INLINE || _k0 == CH_PIC_OWN_OVERFLOW ||
                             _k0 == CH_PIC_PROTO_INLINE || _k0 == CH_PIC_PROTO_OVERFLOW ||
                             _k0 == CH_PIC_PROTO_DEEP_INLINE) {
-                            ((uint32_t *)(uintptr_t)ip)[-2] = (ip[-2] & ~0xffu) | CH_XOP_CALL_METHOD_JSI;
+                            ch_interp_quicken(fm, ip - 2, CH_XOP_CALL_METHOD_JSI);
                         }
                     }
                     ch_sync_before_slow(vm, fp, ip);
@@ -2037,10 +2042,10 @@ L_have_callee:
                         ic->entries[0].kindEpoch == ((vm->picEpoch << 8) | CH_PIC_PROTO_INLINE)) {
                         const uint32_t mop = (_bhdr.aux == CH_NATIVE_FAST_MAP_GET)
                             ? CH_XOP_CALL_METHOD_MAP_GET : CH_XOP_CALL_METHOD_MAP_SET;
-                        ((uint32_t *)(uintptr_t)ip)[-2] = (ip[-2] & ~0xffu) | mop;
+                        ch_interp_quicken(fm, ip - 2, mop);
                     } else if (ch_is_builtin_quicken_kind(_bhdr.aux) &&
                                ch_is_builtin_quicken_pic_entry(&ic->entries[0], vm->picEpoch)) {
-                        ((uint32_t *)(uintptr_t)ip)[-2] = (ip[-2] & ~0xffu) | CH_XOP_CALL_METHOD_BUILTIN;
+                        ch_interp_quicken(fm, ip - 2, CH_XOP_CALL_METHOD_BUILTIN);
                     }
                 }
             }
@@ -2064,7 +2069,7 @@ L_have_callee:
     if (ch_is_closure(calleeOut) && ic != NULL && (fm->pad0 & CH_FUNC_FLAG_COLD) == 0 &&
         OP_OF(ip[-2]) == CH_OP_CALL_METHOD &&
         ic->entries[0].kindEpoch == ((vm->picEpoch << 8) | CH_PIC_FN_OWN_INLINE)) {
-        ((uint32_t *)(uintptr_t)ip)[-2] = (ip[-2] & ~0xffu) | CH_XOP_CALL_METHOD_STATIC;
+        ch_interp_quicken(fm, ip - 2, CH_XOP_CALL_METHOD_STATIC);
     }
     CH_TC_FINISH_COLD_CALL(ch_tc_do_call_cold_impl(vm, fp, fm, ip, regs, ics, dst, (uint8_t)(reg + 1u), argc, calleeOut, thisVal));
 }
@@ -2818,8 +2823,20 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_ret(CH_TC_PARAMS) {
     CH_TC_DISPATCH();
 }
 
+/* ENTER_TRY in a frame that runs raw code after its function became warm (see ch_ip_in_code):
+ * catchPc is an index in the code of the function, so Swift finds it from the raw code. */
+static CH_NOINLINE CH_COLD CH_PRESERVE_NONE int32_t ch_tc_enter_try_raw(CH_TC_PARAMS) {
+    ChTryHandler *h = &fp->tryStack[fp->tryDepth++];
+    h->excReg = A_OF(w);
+    h->catchPc = vm->ops.rawCodePc(vm, fp->fnId, ip) + (uint32_t)(int32_t)SBX_OF(w);
+    CH_TC_DISPATCH();
+}
+
 static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_enter_try(CH_TC_PARAMS) {
     if (fp->tryDepth < CH_MAX_TRY_DEPTH) {
+        if (__builtin_expect(!ch_ip_in_code(fm, ip), 0)) {
+            CH_TC_TAIL(ch_tc_enter_try_raw);
+        }
         ChTryHandler *h = &fp->tryStack[fp->tryDepth++];
         h->excReg = A_OF(w);
         h->catchPc = (uint32_t)((ip - fm->code) + SBX_OF(w));

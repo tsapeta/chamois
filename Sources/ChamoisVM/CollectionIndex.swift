@@ -393,9 +393,22 @@ extension JSVM {
         mapAppend(b, key: key, value: value)
     }
 
+    /// Counts the growth of the entries capacity of `t` since `capBefore` in
+    /// `ChVmState.collYoungBytes`. Call it after each Swift operation that can grow the entries.
+    // @ref LLP 0002#collection-table-memory -- count each growth, or dead Maps keep their tables until an unrelated GC
+    @inline(__always)
+    func noteCollectionTableGrowth(_ t: UnsafeMutablePointer<ChCollTable>, capBefore: UInt32) {
+        let cap = t.pointee.cap
+        if cap > capBefore {
+            statePtr.pointee.collYoungBytes &+= UInt64(cap - capBefore) * UInt64(CH_COLL_BYTES_PER_ENTRY)
+        }
+    }
+
     /// Appends an entry for `key`, which must not be in the map (after `collectionIndexRefresh`).
     func mapAppend(_ b: JSMapBacking, key: JSCollectionKey, value: JSValue) {
+        let capBefore = b.table.pointee.cap
         b.entries.append(JSMapEntry(key: key.value, value: value, alive: true, hash: key.hash, byAddress: key.byAddress))
+        noteCollectionTableGrowth(b.table, capBefore: capBefore)
         b.liveCount += 1
         collectionIndexInsert(b, position: b.entries.count - 1, key: key)
     }
@@ -427,7 +440,9 @@ extension JSVM {
         collectionIndexRefresh(b)
         let key = collectionKey(rawValue)
         if collectionIndexFind(b, key) != nil { return }
+        let capBefore = b.table.pointee.cap
         b.entries.append(JSSetEntry(value: key.value, alive: true, hash: key.hash, byAddress: key.byAddress))
+        noteCollectionTableGrowth(b.table, capBefore: capBefore)
         b.liveCount += 1
         collectionIndexInsert(b, position: b.entries.count - 1, key: key)
     }

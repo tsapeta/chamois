@@ -311,7 +311,7 @@ public final class HostStringArena {
     }
 
     /// Starts an append buffer with room for `capacity` string bytes. Returns the address of the
-    /// first string byte. The `ChAppendBufHeader` (`used` = 0) is in the 8 bytes before it.
+    /// first string byte. The `ChAppendBufHeader` (`used` = 0) is in the bytes before it.
     // @ref LLP 0002#string-append-buffers -- the header is in the arena, so C code can append without a table
     public func allocAppendBuffer(capacity: UInt32) -> UnsafeMutablePointer<UInt8> {
         let headerBytes = MemoryLayout<ChAppendBufHeader>.stride
@@ -319,7 +319,8 @@ public final class HostStringArena {
         curPos = (curPos &+ 7) & ~7
         let total = (headerBytes &+ Int(capacity) &+ 7) & ~7
         let raw = bump(total)
-        UnsafeMutableRawPointer(raw).storeBytes(of: ChAppendBufHeader(used: 0, cap: capacity), as: ChAppendBufHeader.self)
+        UnsafeMutableRawPointer(raw).storeBytes(
+            of: ChAppendBufHeader(used: 0, cap: capacity, utf16Bytes: 0, utf16Len: 0), as: ChAppendBufHeader.self)
         return raw.advanced(by: headerBytes)
     }
 

@@ -24,6 +24,28 @@
 #include <arm_acle.h>
 #endif
 
+/* 1 when `ip` is in the code that `fm` has now (the end of the code included).
+ *
+ * A function that becomes warm gets new code: a writable, fused copy (JSVM.prepareFunctionLocked).
+ * A frame of that function that is already active does not move. It keeps its ip in the raw code
+ * of the file-mapped .chbc module, which is read-only, until it returns or catches an exception.
+ * For such a frame the cold flag of `fm` is clear, `ics` can be NULL or not, and this is 0. So:
+ *   - Rewrite an instruction only through ch_interp_quicken.
+ *   - Do not subtract fm->code from the ip of a frame without this check (see ch_frame_pc). */
+// @ref LLP 0003#pic-invalidation-and-epochs -- a warm function can have frames that run read-only raw code
+static inline __attribute__((always_inline)) int ch_ip_in_code(const ChFuncMeta *fm, const uint32_t *ip) {
+    return (uintptr_t)ip - (uintptr_t)fm->code <= (uintptr_t)fm->codeLen * sizeof(uint32_t);
+}
+
+/* The index of `ip` in the code of the function of frame `fp`, also for a frame that stays in
+ * raw code, or 0 for a function without code. Only for cold paths: the raw-code case calls Swift. */
+static uint32_t ch_frame_pc(ChVmState *vm, const ChCallFrame *fp, const uint32_t *ip) {
+    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
+    if (fm->code == NULL) return 0u;
+    if (__builtin_expect(ch_ip_in_code(fm, ip), 1)) return (uint32_t)(ip - fm->code);
+    return vm->ops.rawCodePc(vm, fp->fnId, ip);
+}
+
 static __attribute__((noinline)) int32_t ch_handle_debug_event(
     ChVmState *vm,
     ChCallFrame *fp,
@@ -38,9 +60,6 @@ static __attribute__((noinline)) int32_t ch_handle_debug_event(
             return CH_DISPATCH_OK;
         }
     }
-    const ChFuncMeta *fm = &vm->funcs[fnId];
-    const uint32_t pc = (fm->code != NULL && ip >= fm->code) ? (uint32_t)(ip - fm->code) : 0u;
-
     if ((flags & CH_DEBUG_FLAG_PROFILE) != 0u) {
         if (eventKind == CH_DEBUG_EVENT_CALL) {
             if (vm->profileCallCounts != NULL && fnId < vm->profileFuncCap) {
@@ -60,7 +79,7 @@ static __attribute__((noinline)) int32_t ch_handle_debug_event(
                 vm->profileLastSampleNs = now;
                 vm->fp = fp;
                 vm->curIp = ip;
-                int32_t st = vm->debugHook(vm, fp, CH_DEBUG_EVENT_SAMPLE, pc);
+                int32_t st = vm->debugHook(vm, fp, CH_DEBUG_EVENT_SAMPLE, ch_frame_pc(vm, fp, ip));
                 if (st != CH_DISPATCH_OK) return st;
             }
         }
@@ -69,7 +88,7 @@ static __attribute__((noinline)) int32_t ch_handle_debug_event(
     if ((flags & CH_DEBUG_FLAG_DEBUGGER) != 0u && vm->debugHook != NULL) {
         vm->fp = fp;
         vm->curIp = ip;
-        return vm->debugHook(vm, fp, eventKind, pc);
+        return vm->debugHook(vm, fp, eventKind, ch_frame_pc(vm, fp, ip));
     }
 
     return CH_DISPATCH_OK;
@@ -85,8 +104,8 @@ static __attribute__((noinline)) int32_t ch_handle_debug_marker(
     uint32_t marker
 ) {
     if (vm->debugHook == NULL) return CH_DISPATCH_OK;
-    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
-    const uint32_t pc = (fm->code != NULL && ip > fm->code) ? (uint32_t)(ip - fm->code) - 1u : 0u;
+    const uint32_t ipPc = ch_frame_pc(vm, fp, ip);
+    const uint32_t pc = ipPc != 0u ? ipPc - 1u : 0u;
     vm->fp = fp;
     vm->curIp = ip;
     return vm->debugHook(
@@ -119,8 +138,8 @@ static __attribute__((noinline)) void ch_handle_exception_debug_event(
         return;
     }
     vm->exceptionPauseReported = 1u;
-    const ChFuncMeta *fm = &vm->funcs[fp->fnId];
-    const uint32_t pc = (fm->code != NULL && ip > fm->code) ? (uint32_t)(ip - fm->code) - 1u : 0u;
+    const uint32_t ipPc = ch_frame_pc(vm, fp, ip);
+    const uint32_t pc = ipPc != 0u ? ipPc - 1u : 0u;
     uint64_t savedExc = vm->exception;
     ChRootBlock rb = { vm->cRootChain, &savedExc, 1u, 0u };
     vm->cRootChain = &rb;
@@ -2727,7 +2746,7 @@ static inline int ch_interp_coll_refresh(const ChVmState *vm, ChCollTable *t) {
  * growing entries via realloc and rebuilding slots in C when needed. Never allocates in the GC cage.
  * When `insertSlot != UINT32_MAX` and no rebuild is needed, writes directly into `t->slots[insertSlot]`
  * (found during the preceding ch_interp_coll_find_slot probe) without scanning `t->slots` again. */
-static int ch_interp_coll_append(const ChVmState *vm, ChCollTable *t, uint64_t key, uint32_t hash, int byAddress, uint64_t val, uint32_t insertSlot) {
+static int ch_interp_coll_append(ChVmState *vm, ChCollTable *t, uint64_t key, uint32_t hash, int byAddress, uint64_t val, uint32_t insertSlot) {
     if (t->count >= t->cap) {
         if (t->count >= (1u << 30) || t->cap >= (1u << 30)) return 0;
         uint32_t newCap = t->cap * 2u;
@@ -2735,6 +2754,8 @@ static int ch_interp_coll_append(const ChVmState *vm, ChCollTable *t, uint64_t k
         if (newCap <= t->count) newCap = t->count + 1u;
         ChCollEntry *p = (ChCollEntry *)realloc(t->entries, (size_t)newCap * sizeof(ChCollEntry));
         if (p == NULL) return 0;
+        // @ref LLP 0002#collection-table-memory -- count each growth, or dead Maps keep their tables until an unrelated GC
+        vm->collYoungBytes += (uint64_t)(newCap - t->cap) * CH_COLL_BYTES_PER_ENTRY;
         t->entries = p;
         t->cap = newCap;
     }
@@ -6885,28 +6906,8 @@ static inline __attribute__((always_inline)) int ch_interp_set_elem_array_fast(u
     return 1;
 }
 
-uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff) {
-    ChCellHeader hdr;
-    memcpy(&hdr, cage + strOff, sizeof(hdr));
-    uint32_t byteLen = hdr.extra;
-    if (byteLen == 0 || (hdr.flags & CH_FLAG_ASCII)) {
-        return byteLen;
-    }
-    const uint8_t *bytes = NULL;
-    if (hdr.kind == CH_CELL_STRING_INLINE) {
-        uint32_t cached = 0;
-        memcpy(&cached, cage + strOff + offsetof(ChStringInlineCell, pad), sizeof(cached));
-        if (cached != 0) return cached;
-        bytes = cage + strOff + sizeof(ChStringInlineCell);
-    } else if (hdr.kind == CH_CELL_STRING_EXT) {
-        ChStringExternalCell ext;
-        memcpy(&ext, cage + strOff, sizeof(ext));
-        bytes = ext.ptr;
-    } else {
-        return 0;
-    }
-    if (!bytes) return 0;
-
+/* The number of UTF-16 code units of `byteLen` WTF-8 bytes that start and end at a character. */
+static uint32_t ch_wtf8_utf16_len(const uint8_t *bytes, uint32_t byteLen) {
     uint32_t i = 0;
     uint32_t cont = 0;
     uint32_t four = 0;
@@ -6936,11 +6937,48 @@ uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff) {
         if ((int8_t)b < -64) cont++;
         else if (b >= 0xF0u) four++;
     }
-    uint32_t utf16Len = byteLen - cont + four;
-    if (hdr.kind == CH_CELL_STRING_INLINE) {
-        memcpy(cage + strOff + offsetof(ChStringInlineCell, pad), &utf16Len, sizeof(utf16Len));
+    return byteLen - cont + four;
+}
+
+uint32_t ch_string_utf16_len(uint8_t *cage, uint32_t strOff) {
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + strOff, sizeof(hdr));
+    uint32_t byteLen = hdr.extra;
+    if (byteLen == 0 || (hdr.flags & CH_FLAG_ASCII)) {
+        return byteLen;
     }
-    return utf16Len;
+    if (hdr.kind == CH_CELL_STRING_INLINE) {
+        uint32_t cached = 0;
+        memcpy(&cached, cage + strOff + offsetof(ChStringInlineCell, pad), sizeof(cached));
+        if (cached != 0) return cached;
+        uint32_t utf16Len = ch_wtf8_utf16_len(cage + strOff + sizeof(ChStringInlineCell), byteLen);
+        memcpy(cage + strOff + offsetof(ChStringInlineCell, pad), &utf16Len, sizeof(utf16Len));
+        return utf16Len;
+    }
+    if (hdr.kind != CH_CELL_STRING_EXT) return 0;
+    ChStringExternalCell ext;
+    memcpy(&ext, cage + strOff, sizeof(ext));
+    if (!ext.ptr) return 0;
+    if ((hdr.flags & CH_FLAG_HOST_ARENA) != 0 && ext.arenaId == CH_STRING_ARENA_APPEND) {
+        /* A view of an append buffer: the header of the buffer keeps the length of one prefix.
+         * The bytes below `used` never change and a view ends at a character, so the length of
+         * a longer view is the length of that prefix plus the length of the bytes after it. */
+        // @ref LLP 0002#string-append-buffers -- the UTF-16 length of a view is in the buffer header, not in the cell
+        uint8_t *hdrPtr = (uint8_t *)(uintptr_t)ext.ptr - sizeof(ChAppendBufHeader);
+        ChAppendBufHeader bh;
+        memcpy(&bh, hdrPtr, sizeof(bh));
+        if (bh.utf16Bytes != byteLen) {
+            if (bh.utf16Bytes < byteLen) {
+                bh.utf16Len += ch_wtf8_utf16_len(ext.ptr + bh.utf16Bytes, byteLen - bh.utf16Bytes);
+            } else {
+                bh.utf16Len = ch_wtf8_utf16_len(ext.ptr, byteLen);
+            }
+            bh.utf16Bytes = byteLen;
+            memcpy(hdrPtr + offsetof(ChAppendBufHeader, utf16Bytes), &bh.utf16Bytes, sizeof(uint32_t) * 2u);
+        }
+        return bh.utf16Len;
+    }
+    return ch_wtf8_utf16_len(ext.ptr, byteLen);
 }
 
 #define OP_OF(w)   ((uint8_t)((w) & 0xffu))
@@ -7202,6 +7240,15 @@ static inline void ch_frame_store_argc_dst(ChCallFrame *f, uint32_t argc, uint8_
 static inline void ch_sync_before_slow(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip) {
     vm->fp = fp;
     vm->curIp = ip;
+}
+
+/* Changes the opcode of the instruction word at `insn` to `op` (quickening), but only when the
+ * word is in the writable code of the warm function `fm` (see ch_ip_in_code). */
+static inline __attribute__((always_inline)) void ch_interp_quicken(const ChFuncMeta *fm, const uint32_t *insn, uint32_t op) {
+    if ((fm->pad0 & CH_FUNC_FLAG_COLD) == 0u &&
+        (uintptr_t)insn - (uintptr_t)fm->code < (uintptr_t)fm->codeLen * sizeof(uint32_t)) {
+        *(uint32_t *)(uintptr_t)insn = (*insn & ~0xffu) | op;
+    }
 }
 
 /* Resolves and prepares a closure at `clOff` for direct C call or construct dispatch.
@@ -9926,7 +9973,10 @@ L_enter_try: {
     if (fp->tryDepth < CH_MAX_TRY_DEPTH) {
         ChTryHandler *h = &fp->tryStack[fp->tryDepth++];
         h->excReg = A_OF(w);
-        h->catchPc = (uint32_t)((ip - fm->code) + SBX_OF(w));
+        /* catchPc is an index in the code of the function, also for a frame that runs raw code. */
+        const uint32_t pc = __builtin_expect(ch_ip_in_code(fm, ip), 1)
+            ? (uint32_t)(ip - fm->code) : vm->ops.rawCodePc(vm, fp->fnId, ip);
+        h->catchPc = pc + (uint32_t)(int32_t)SBX_OF(w);
     }
     DISPATCH();
 }
@@ -9948,12 +9998,14 @@ L_unwind_throw: {
     if (__builtin_expect((vm->debugFlags & CH_DEBUG_FLAG_DEBUGGER) != 0u &&
             vm->exceptionPauseMode != CH_DEBUG_EXC_NONE &&
             vm->exceptionPauseReported == 0u, 0)) {
-        const ptrdiff_t dbgPc = (fm->code != NULL && ip >= fm->code) ? (ip - fm->code) : 0;
+        /* A frame that stays in raw code keeps its ip (see ch_ip_in_code). */
+        const int dbgInCode = fm->code != NULL && ch_ip_in_code(fm, ip);
+        const ptrdiff_t dbgPc = dbgInCode ? (ip - fm->code) : 0;
         ch_handle_exception_debug_event(vm, fp, ip);
         cage = vm->cageBase;
         fm = &vm->funcs[fp->fnId];
         ics = fm->ics;
-        if (fm->code != NULL) ip = fm->code + dbgPc;
+        if (dbgInCode && fm->code != NULL) ip = fm->code + dbgPc;
     }
     while (1) {
         if (fp->tryDepth > 0) {
@@ -9968,7 +10020,10 @@ L_unwind_throw: {
             ChTryHandler h = fp->tryStack[--fp->tryDepth];
             regs[h.excReg] = vm->exception;
             vm->exceptionPauseReported = 0u;
+            /* The catch block runs in the code that the function has now, so it needs the ICs of
+             * that code. `ics` is NULL here when the frame started in the cold tier. */
             ip = fm->code + h.catchPc;
+            ics = fm->ics;
             DISPATCH();
         }
         if (fp == entryFp) {

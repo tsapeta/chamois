@@ -983,6 +983,7 @@ extension JSVM {
         clearForInCache()
         clearObjectKeysCache()
         clearSymbolForCache()
+        clearUTF16DecodeCache()
 
         if let buf = collCacheBuf {
             memset(buf, 0, Int(CH_COLL_CACHE_SIZE) * MemoryLayout<ChCollCacheEntry>.stride)

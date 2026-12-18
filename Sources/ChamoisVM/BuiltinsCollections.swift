@@ -207,7 +207,35 @@ extension JSVM {
         return visitedAny
     }
 
+    /// Starts a GC when the Map and Set tables got more C heap memory since the last GC than the
+    /// nursery holds. Call it before a new Map or Set gets its object, where a GC is permitted.
+    ///
+    /// The table of a Map or Set is C heap memory that the GC does not count, and the GC frees the
+    /// table of a dead owner only when it runs. A loop that makes many Maps fills the nursery
+    /// slowly (one small object for each Map), so without this the dead tables stay.
+    // @ref LLP 0002#collection-table-memory -- table bytes count as nursery bytes for the minor GC and as old bytes for the major GC
+    func collectForCollectionTablePressure() throws {
+        guard statePtr.pointee.collYoungBytes > UInt64(heap.nurseryCapacityBytes), !heap.isPoisoned else { return }
+        syncFromC()
+        defer { syncToC() }
+        try heap.collectMinor(roots: self)
+        // A minor GC keeps the table of each Map in the old generation, dead or not. When the
+        // tables that stay are above the limit, a major GC frees the dead ones, and the limit
+        // follows the live bytes.
+        if collectionTableLiveBytes > max(heap.initialOldBytes, collectionTableSoftLimitBytes) {
+            try heap.collectMajor(roots: self)
+            collectionTableSoftLimitBytes = collectionTableLiveBytes * 2
+        }
+        statePtr.pointee.collYoungBytes = 0
+    }
+
     func updateCollectionWeakRefs(resolveAlive: (UInt32) -> UInt32?) {
+        // Each GC frees the tables of the dead Maps and Sets here, so the count starts again.
+        var liveTableBytes = 0
+        defer {
+            collectionTableLiveBytes = liveTableBytes
+            statePtr.pointee.collYoungBytes = 0
+        }
         if !arrayExpandos.isEmpty {
             var next: [UInt32: JSValue] = [:]
             next.reserveCapacity(arrayExpandos.count)
@@ -225,6 +253,7 @@ extension JSVM {
                 if let newOwner = resolveAlive(b.ownerPtr.raw) {
                     b.ownerPtr = HeapPtr32(unchecked: newOwner)
                     next[id] = b
+                    liveTableBytes += Int(b.table.pointee.cap) * Int(CH_COLL_BYTES_PER_ENTRY)
                 }
             }
             mapBackings = next
@@ -236,6 +265,7 @@ extension JSVM {
                 if let newOwner = resolveAlive(b.ownerPtr.raw) {
                     b.ownerPtr = HeapPtr32(unchecked: newOwner)
                     next[id] = b
+                    liveTableBytes += Int(b.table.pointee.cap) * Int(CH_COLL_BYTES_PER_ENTRY)
                 }
             }
             setBackings = next
@@ -2931,6 +2961,7 @@ extension JSVM {
             let mark = vm.tempRoots.count
             let iterIdx = (args.count > 0 && !args[0].isUndefined && !args[0].isNull) ? vm.pushTempRoot(args[0]) : -1
             defer { vm.popTempRoots(to: mark) }
+            try vm.collectForCollectionTablePressure()
             let objPtr = try vm.allocObjectCell(inlineCap: 4, proto: vm.mapProto)
             let objIdx = vm.pushTempRoot(.object(objPtr))
             let id = vm.nextCollectionId
@@ -3237,6 +3268,7 @@ extension JSVM {
         let symIterAtom = internAtom(JSVM.symIterator)
 
         func allocFreshSet(_ vm: JSVM) throws -> (obj: JSValue, id: UInt32, backing: JSSetBacking) {
+            try vm.collectForCollectionTablePressure()
             let id = vm.nextCollectionId
             vm.nextCollectionId &+= 1
             if id <= 0x0FFF_FFFF {
@@ -3269,6 +3301,7 @@ extension JSVM {
             let (outObj, outId, outBacking) = try allocFreshSet(vm)
             if let src = vm.setBacking(srcId) {
                 outBacking.entries.reserveCapacity(src.liveCount)
+                vm.noteCollectionTableGrowth(outBacking.table, capBefore: 0)
                 for e in src.entries where e.alive {
                     setAddFast(vm, backing: outBacking, rawVal: e.value)
                 }
@@ -3408,7 +3441,9 @@ extension JSVM {
                             if isDefaultArrIter && ac.storage != 0 {
                                 let len = Int(hdr.extra)
                                 if len > 0 {
+                                    let capBefore = backing.table.pointee.cap
                                     backing.entries.reserveCapacity(len)
+                                    vm.noteCollectionTableGrowth(backing.table, capBefore: capBefore)
                                     var slotCap = 8
                                     while slotCap < (len + 1) * 2 { slotCap <<= 1 }
                                     JSCollTables.resetSlots(backing.table, count: slotCap)

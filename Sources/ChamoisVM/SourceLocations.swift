@@ -82,7 +82,9 @@ extension JSVM {
     /// more words past the start of its instruction, and `ip - 1` is in that instruction. The ip
     /// of the top frame is `ChVmState.curIp` (the interpreter stores it before each slow call);
     /// the ip of a lower frame is the `savedIp` of the frame above it. Frames that run AOT or JIT
-    /// code have no ip. An ip outside the code of the function is ignored.
+    /// code have no ip. A frame that started in the cold tier keeps its ip in the raw code of the
+    /// file-mapped module after its function becomes warm (`rawCodePc`). An ip outside the two
+    /// is ignored.
     // @ref LLP 0001#source-positions-and-debugger-markers -- `ip - 1` is in the running instruction only while slow calls sync curIp
     func framePc(_ frame: UnsafeMutablePointer<ChCallFrame>, above: UnsafeMutablePointer<ChCallFrame>?) -> Int? {
         let fnId = Int(frame.pointee.fnId)
@@ -95,9 +97,29 @@ extension JSVM {
         }
         let fm = funcMetaPtr[fnId]
         guard let ip, let code = fm.code else { return nil }
-        let words = code.distance(to: ip)
-        guard words >= 1 && words <= Int(fm.codeLen) else { return nil }
+        var words = code.distance(to: ip)
+        if words < 0 || words > Int(fm.codeLen) {
+            guard let rawWords = rawCodePc(fnId: fnId, ip: ip) else { return nil }
+            words = rawWords
+        }
+        guard words >= 1 else { return nil }
         return words - 1
+    }
+
+    /// The index of `ip` in the raw code of the function `fnId` in its file-mapped module, or nil
+    /// when the function has no such code or `ip` is not in it (the end of the code is in it).
+    ///
+    /// A function that becomes warm gets a writable copy of its code, but a frame that is already
+    /// active keeps its ip in the raw code (`ch_ip_in_code` in `Dispatch.c`). The copy has the
+    /// same length and the same instruction starts, so the index is valid for the two.
+    func rawCodePc(fnId: Int, ip: UnsafePointer<UInt32>) -> Int? {
+        guard let (mod, localId) = resolveFunctionOrigin(fnId),
+              case .mapped(let img) = mod.backing,
+              localId >= 0 && localId < mod.functionCount else { return nil }
+        let d = img.funcDesc(at: localId)
+        let words = img.codePointer(for: d).distance(to: ip)
+        guard words >= 0 && words <= Int(d.codeLen) else { return nil }
+        return words
     }
 
     /// The source position of the statement that `frame` runs now, or nil when it is not known

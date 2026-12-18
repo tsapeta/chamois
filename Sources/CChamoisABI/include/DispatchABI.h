@@ -340,7 +340,7 @@ typedef struct {
 /* An append buffer is a block of the host string arena that holds the bytes of a string built
  * with `s += x`. Each result of the chain is a nursery CH_CELL_STRING_EXT cell with
  * CH_FLAG_HOST_ARENA and arenaId == CH_STRING_ARENA_APPEND. Its ptr is the first byte of the
- * buffer, and its byteLen is a prefix of the used bytes. This header is in the 8 bytes before
+ * buffer, and its byteLen is a prefix of the used bytes. This header is in the bytes before
  * ptr. A cell whose byteLen is equal to `used` is the tail view: an append copies only the new
  * bytes behind it. The bytes below `used` never change, so the older cells stay correct. */
 // @ref LLP 0002#string-append-buffers -- views are nursery cells; a GC copies each live view inline
@@ -348,6 +348,11 @@ typedef struct {
 typedef struct {
     uint32_t used;
     uint32_t cap;
+    /* The UTF-16 length of the first utf16Bytes bytes of the buffer (0 and 0 until
+     * ch_string_utf16_len fills them). A view has no field for its UTF-16 length, so without
+     * this each `s.length` of a non-ASCII view counts all its bytes. */
+    uint32_t utf16Bytes;
+    uint32_t utf16Len;
 } ChAppendBufHeader;
 
 /* header.aux = upvalCount, header.extra = fnId; followed by upvalCount * uint32_t SmallValue */
@@ -1182,6 +1187,9 @@ typedef struct {
 #define CH_COLL_EMPTY_SLOT   0u
 #define CH_COLL_DELETED_SLOT 0xffffffffu
 #define CH_COLL_CACHE_SIZE   64u
+/* The C heap bytes that ChVmState.collYoungBytes counts for one entry of new capacity: the entry
+ * (24 bytes) and its share of the slots (2 slots of 4 bytes at the largest load). An estimate. */
+#define CH_COLL_BYTES_PER_ENTRY 32u
 
 typedef struct {
     uint32_t id;
@@ -1474,6 +1482,10 @@ typedef struct {
      * nursery full, or gcStress). */
     int32_t (*newObjBuf)(ChVmState *vm, uint32_t tplIdx, uint64_t *outVal);
     int32_t (*newArrBuf)(ChVmState *vm, uint32_t tplIdx, uint64_t *outVal);
+    /* The index of `ip` in the code of function `fnId`, for an `ip` that is not in
+     * funcs[fnId].code: a frame that started in the cold tier keeps its ip in the raw code of
+     * the file-mapped .chbc module after its function becomes warm (see ch_ip_in_code). */
+    uint32_t (*rawCodePc)(ChVmState *vm, uint32_t fnId, const uint32_t *ip);
 } ChSlowOps;
 
 /* Heap values that C code keeps across a call back into JS (which can run a moving GC). The block
@@ -1792,6 +1804,11 @@ struct ChVmState {
     /* Debugger pause-on-exception mode (CH_DEBUG_EXC_*) and unwind de-duplication flag. */
     uint32_t exceptionPauseMode;
     uint32_t exceptionPauseReported;
+    /* Bytes of Map and Set table memory (ChCollTable, C heap) that tables got since the last GC:
+     * CH_COLL_BYTES_PER_ENTRY for each entry of new capacity. The GC does not see this memory, and
+     * it frees the table of a dead Map or Set only when it runs. So JSVM starts a GC when a new Map
+     * or Set finds this count above its budget (JSVM.collectForCollectionTablePressure). */
+    uint64_t collYoungBytes;
 };
 /* Sets or clears bits of ChVmState.debugFlags. A debugger can request a pause from a thread that
  * does not run the VM (CH_DEBUG_FLAG_DEBUGGER), so each write is one atomic operation and no

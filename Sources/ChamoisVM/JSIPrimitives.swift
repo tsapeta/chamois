@@ -3835,10 +3835,35 @@ extension JSVM {
         }
     }
 
+    /// The UTF-16 code units of the string `val`, or an empty array for a value that is not a string.
+    ///
+    /// A string is WTF-8 bytes, so this decodes all of it. The two strings that were decoded last
+    /// stay in `utf16DecodeCache`, by the raw value of the string (its cage offset): a loop that
+    /// reads one code unit of a non-ASCII string in each step (`s.charCodeAt(i)`, `s[i]`) then
+    /// decodes the string one time, not one time for each step.
+    // @ref LLP 0001#string-utf-16-decode-cache -- the key is a cage offset, so each GC must drop the entries
     public func readStringUTF16(_ val: JSValue) -> [UInt16] {
         withBoundary {
+            let raw = val.raw
+            if raw == utf16DecodeCache.0.key { return utf16DecodeCache.0.units }
+            if raw == utf16DecodeCache.1.key { return utf16DecodeCache.1.units }
             guard let bytes = readStringBytes(val) else { return [] }
-            return Self.decodeWTF8ToUTF16(bytes)
+            let units = Self.decodeWTF8ToUTF16(bytes)
+            // A short string costs less to decode again than to keep.
+            if bytes.count >= JSVM.utf16DecodeCacheMinBytes {
+                utf16DecodeCache.1 = utf16DecodeCache.0
+                utf16DecodeCache.0 = (raw, units)
+            }
+            return units
+        }
+    }
+
+    /// Drops the entries of `utf16DecodeCache`. Each GC calls this, because a GC can move or free
+    /// the string of an entry and give its cage offset to a different string.
+    @inline(__always)
+    func clearUTF16DecodeCache() {
+        if utf16DecodeCache.0.key != 0 {
+            utf16DecodeCache = ((0, []), (0, []))
         }
     }
 
