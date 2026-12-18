@@ -2157,6 +2157,9 @@ extension JSVM {
             try vm.setProperty(vm.tempRoot(at: mark), atomId: vm.internAtom("length"), value: .number(newLen), strict: true)
             return vm.tempRoot(at: delIdx)
         }, name: "splice", length: 2), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("shift")), CH_NATIVE_FAST_ARRAY_SHIFT)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("unshift")), CH_NATIVE_FAST_ARRAY_UNSHIFT)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("splice")), CH_NATIVE_FAST_ARRAY_SPLICE)
 
         try defineBuiltin(arrProtoVal, name: "sort", value: try registerNativeFunction({ vm, thisVal, args in
             let cmp = args.count > 0 ? args[0] : .undefined
@@ -3513,6 +3516,7 @@ extension JSVM {
         try defineBuiltin(dateCtor, name: "now", value: try registerNativeFunction({ _, _, _ in
             .number(floor(Date().timeIntervalSince1970 * 1000.0))
         }, name: "now", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(dateCtor, atomId: internAtom("now")), CH_NATIVE_FAST_DATE_NOW)
         try defineBuiltin(dateCtor, name: "UTC", value: try registerNativeFunction({ vm, _, args in
             if args.isEmpty { return .nan }
             let mark = vm.tempRoots.count

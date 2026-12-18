@@ -580,6 +580,23 @@ typedef struct {
 #define CH_NATIVE_FAST_ASYNC_RESOLVE         93u
 #define CH_NATIVE_FAST_AWAIT_THEN            94u
 #define CH_NATIVE_FAST_ASYNC_PROMISE_RESOLVE 95u
+/* Real-world string, array, number, Date.now, and WeakMap C fast paths. */
+#define CH_NATIVE_FAST_STR_TRIM              96u
+#define CH_NATIVE_FAST_ARRAY_SHIFT           97u
+#define CH_NATIVE_FAST_ARRAY_UNSHIFT         98u
+#define CH_NATIVE_FAST_ARRAY_SPLICE          99u
+#define CH_NATIVE_FAST_DATE_NOW              100u
+#define CH_NATIVE_FAST_NUMBER_IS_NAN         101u
+#define CH_NATIVE_FAST_NUMBER_IS_FINITE      102u
+#define CH_NATIVE_FAST_NUMBER_IS_INTEGER     103u
+#define CH_NATIVE_FAST_NUMBER_IS_SAFE_INTEGER 104u
+#define CH_NATIVE_FAST_PARSE_INT             105u
+#define CH_NATIVE_FAST_PARSE_FLOAT           106u
+#define CH_NATIVE_FAST_NUMBER_CTOR           107u
+#define CH_NATIVE_FAST_WEAKMAP_GET           108u
+#define CH_NATIVE_FAST_WEAKMAP_HAS           109u
+#define CH_NATIVE_FAST_WEAKMAP_SET           110u
+#define CH_NATIVE_FAST_WEAKMAP_DELETE        111u
 
 #define CH_REGEXP_FAST_CACHE_SIZE        512u
 #define CH_REGEXP_FAST_CACHE_MASK        511u
@@ -1154,9 +1171,13 @@ typedef struct {
     uint32_t minorGCs;   /* HeapCage GC counts when Swift computed the address hashes */
     uint32_t majorGCs;
     uint32_t validEpoch;
-    uint32_t isSet;
+    uint32_t isSet;      /* 0 = Map, 1 = Set, 2 = WeakMap */
     uint32_t pad;
 } ChCollTable;
+
+#define CH_COLL_KIND_MAP     0u
+#define CH_COLL_KIND_SET     1u
+#define CH_COLL_KIND_WEAKMAP 2u
 
 #define CH_COLL_EMPTY_SLOT   0u
 #define CH_COLL_DELETED_SLOT 0xffffffffu

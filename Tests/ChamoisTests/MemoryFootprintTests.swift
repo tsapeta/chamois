@@ -98,15 +98,19 @@ struct MemoryFootprintTests {
                 sum += merged.a + merged.b + merged.c;
             }
 
-            // Collections cache (Map / Set).
+            // Collections cache (Map / Set / WeakMap).
             const m = new Map();
             const s = new Set();
+            const wm = new WeakMap();
             for (let i = 0; i < 20; i++) {
                 m.set("k" + i, i * 2);
                 s.add(i);
+                const k = objs[i % objs.length];
+                wm.set(k, i);
             }
             for (let i = 0; i < 20; i++) {
-                sum += m.get("k" + i) + (s.has(i) ? 1 : 0);
+                const k = objs[i % objs.length];
+                sum += m.get("k" + i) + (s.has(i) ? 1 : 0) + (wm.has(k) ? wm.get(k) : 0);
             }
 
             // Exercise regex literals (old-gen patterns) plus > 600 promoted old-gen patterns

@@ -517,6 +517,25 @@ uint64_t ch_monotonic_ns(void) {
 #endif
 }
 
+int64_t ch_epoch_ms(void) {
+#if defined(_WIN32)
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t t100ns = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epochDiff = UINT64_C(116444736000000000);
+    if (t100ns >= epochDiff) {
+        return (int64_t)((t100ns - epochDiff) / 10000ULL);
+    }
+    return -(int64_t)((epochDiff - t100ns + 9999ULL) / 10000ULL);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+    }
+    return 0;
+#endif
+}
+
 void ch_sleep_us(uint32_t microseconds) {
     if (microseconds == 0) return;
 #if defined(_WIN32)

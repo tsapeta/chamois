@@ -2235,7 +2235,8 @@ static CH_TC_ALIGN CH_PRESERVE_NONE int32_t ch_tc_x_call_method_builtin(CH_TC_PA
         CH_TC_TAIL(ch_tc_call_method_slow);
     }
     if ((bKind >= CH_NATIVE_FAST_MAP_GET && bKind <= CH_NATIVE_FAST_SET_ADD) ||
-        bKind == CH_NATIVE_FAST_MAP_DELETE || bKind == CH_NATIVE_FAST_SET_DELETE) {
+        bKind == CH_NATIVE_FAST_MAP_DELETE || bKind == CH_NATIVE_FAST_SET_DELETE ||
+        (bKind >= CH_NATIVE_FAST_WEAKMAP_GET && bKind <= CH_NATIVE_FAST_WEAKMAP_DELETE)) {
         if (__builtin_expect(ch_interp_coll_op(vm, bKind, thisVal, &regs[reg + 1u], argc, &out), 1)) {
             ip++;
             regs[dst] = out;

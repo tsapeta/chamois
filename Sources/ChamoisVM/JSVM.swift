@@ -1036,11 +1036,28 @@ public final class JSVM: GCRootVisitor {
     }
     var weakMapBackings: [UInt32: JSWeakMapBacking] = [:] {
         didSet {
+            for i in weakMapBackingCache.indices { weakMapBackingCache[i] = (0, nil) }
             if !weakMapBackings.isEmpty {
                 heap.hasActiveEphemerons = true
                 heap.hasActiveWeakRefs = true
             }
         }
+    }
+    var weakMapBackingCache = ContiguousArray<(UInt32, JSWeakMapBacking?)>(repeating: (0, nil), count: 8)
+
+    /// weakMapBackings[id] through a small cache (also publishes into ChVmState.collCache).
+    @inline(__always)
+    func weakMapBacking(_ id: UInt32) -> JSWeakMapBacking? {
+        let slot = Int(id & 7)
+        let e = weakMapBackingCache[slot]
+        if e.0 == id, let b = e.1 {
+            publishCollTable(id: id, owner: b, table: b.table)
+            return b
+        }
+        guard let b = weakMapBackings[id] else { return nil }
+        weakMapBackingCache[slot] = (id, b)
+        publishCollTable(id: id, owner: b, table: b.table)
+        return b
     }
     var weakSetBackings: [UInt32: JSWeakSetBacking] = [:] {
         didSet { if !weakSetBackings.isEmpty { heap.hasActiveWeakRefs = true } }

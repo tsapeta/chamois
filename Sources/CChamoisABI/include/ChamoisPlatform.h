@@ -47,8 +47,9 @@ void ch_munmap_file(void *ptr, size_t size);
 int ch_thread_stack_bounds(uintptr_t *outLow, size_t *outSize);
 int ch_run_on_large_stack(size_t stackBytes, void (*fn)(void *), void *ctx);
 
-/* Monotonic clock (nanoseconds) and microsecond sleep */
+/* Monotonic clock (nanoseconds), wall-clock Unix epoch (milliseconds), and microsecond sleep */
 uint64_t ch_monotonic_ns(void);
+int64_t ch_epoch_ms(void);
 void ch_sleep_us(uint32_t microseconds);
 
 /* OS cryptographic random bytes and RFC 3174 / FIPS 180-4 SHA digests */

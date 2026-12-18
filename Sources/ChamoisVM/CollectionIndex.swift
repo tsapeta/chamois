@@ -13,11 +13,15 @@ import Foundation
 /// and symbols hash by their cage offset, which the moving GC changes, so `collectionIndexRefresh`
 /// rebuilds the table after a GC that may have moved one of those keys.
 enum JSCollTables {
-    static func make(isSet: Bool) -> UnsafeMutablePointer<ChCollTable> {
+    static func make(kind: UInt32) -> UnsafeMutablePointer<ChCollTable> {
         let t = UnsafeMutablePointer<ChCollTable>.allocate(capacity: 1)
         t.initialize(to: ChCollTable())
-        t.pointee.isSet = isSet ? 1 : 0
+        t.pointee.isSet = kind
         return t
+    }
+
+    static func make(isSet: Bool) -> UnsafeMutablePointer<ChCollTable> {
+        make(kind: isSet ? CH_COLL_KIND_SET : CH_COLL_KIND_MAP)
     }
 
     static func destroy(_ t: UnsafeMutablePointer<ChCollTable>) {
@@ -28,7 +32,7 @@ enum JSCollTables {
     }
 
     static func clone(_ src: UnsafeMutablePointer<ChCollTable>) -> UnsafeMutablePointer<ChCollTable> {
-        let dst = make(isSet: src.pointee.isSet != 0)
+        let dst = make(kind: src.pointee.isSet)
         let count = Int(src.pointee.count)
         if count > 0, let srcEntries = src.pointee.entries {
             reserve(dst, count)
@@ -162,6 +166,7 @@ extension JSIndexedCollection {
 
 extension JSMapBacking: JSIndexedCollection {}
 extension JSSetBacking: JSIndexedCollection {}
+extension JSWeakMapBacking: JSIndexedCollection {}
 
 /// A key prepared for an index operation: normalized (-0 becomes +0) and hashed.
 struct JSCollectionKey {
@@ -236,8 +241,18 @@ extension JSVM {
         let mask = cap - 1
         var addressKeys: UInt32 = 0
         var young = false
-        let n = Int(t.pointee.count)
+        var n = Int(t.pointee.count)
         if n > 0, let ents = t.pointee.entries {
+            if t.pointee.isSet == CH_COLL_KIND_WEAKMAP && Int(t.pointee.liveCount) < n {
+                var w = 0
+                for pos in 0..<n where ents[pos].alive != 0 {
+                    if w != pos { ents[w] = ents[pos] }
+                    w += 1
+                }
+                t.pointee.count = UInt32(w)
+                t.pointee.liveCount = UInt32(w)
+                n = w
+            }
             for pos in 0..<n where ents[pos].alive != 0 {
                 var h = ents[pos].hash
                 if ents[pos].byAddress != 0 {
@@ -432,5 +447,47 @@ extension JSVM {
         b.entries.removeAll(keepingCapacity: true)
         b.liveCount = 0
         collectionIndexClear(b)
+    }
+
+    /// The position of the live WeakMap entry for `rawKey` (already validated as a weak key), or nil.
+    @inline(__always)
+    func weakMapKey(_ rawKey: JSValue) -> JSCollectionKey {
+        JSCollectionKey(value: rawKey, hash: Self.collectionMix(rawKey.raw), byAddress: true)
+    }
+
+    func weakMapFind(_ b: JSWeakMapBacking, _ rawKey: JSValue) -> Int? {
+        collectionIndexRefresh(b)
+        return collectionIndexFind(b, weakMapKey(rawKey))
+    }
+
+    func weakMapSet(_ b: JSWeakMapBacking, key rawKey: JSValue, value: JSValue) {
+        collectionIndexRefresh(b)
+        let key = weakMapKey(rawKey)
+        if let pos = collectionIndexFind(b, key) {
+            b.table.pointee.entries[pos].value = value.raw
+            return
+        }
+        weakMapAppend(b, key: key, value: value)
+    }
+
+    func weakMapAppend(_ b: JSWeakMapBacking, key: JSCollectionKey, value: JSValue) {
+        let t = b.table
+        let pos = Int(t.pointee.count)
+        JSCollTables.reserve(t, pos + 1)
+        t.pointee.entries[pos] = ChCollEntry(key: key.value.raw, value: value.raw, hash: key.hash, alive: 1, byAddress: 1, pad: 0)
+        t.pointee.count = UInt32(pos + 1)
+        t.pointee.liveCount += 1
+        collectionIndexInsert(b, position: pos, key: key)
+    }
+
+    func weakMapDelete(_ b: JSWeakMapBacking, key rawKey: JSValue) -> Bool {
+        guard let pos = weakMapFind(b, rawKey) else { return false }
+        collectionIndexRemove(b, position: pos)
+        let ents = b.table.pointee.entries!
+        ents[pos].alive = 0
+        ents[pos].key = JSValue.undefined.raw
+        ents[pos].value = JSValue.undefined.raw
+        b.liveCount -= 1
+        return true
     }
 }

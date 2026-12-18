@@ -1957,13 +1957,18 @@ private extension JSVM {
         w.writeU32(UInt32(weakMapBackings.count))
         for id in weakMapBackings.keys.sorted() {
             let b = weakMapBackings[id]!
+            let t = b.table
+            let n = Int(t.pointee.count)
             w.writeU32(id)
             w.writePtr(b.ownerPtr)
-            w.writeU32(UInt32(b.entries.count))
-            for e in b.entries {
-                w.writePtr(e.keyPtr)
-                w.writeU64(e.keyTag)
-                w.writeJSValue(e.value)
+            w.writeU32(t.pointee.liveCount)
+            if n > 0, let ents = t.pointee.entries {
+                for i in 0..<n where ents[i].alive != 0 {
+                    let rawKey = ents[i].key
+                    w.writePtr(HeapPtr32(unchecked: UInt32(truncatingIfNeeded: rawKey)))
+                    w.writeU64(rawKey & CH_PTAG_MASK)
+                    w.writeJSValue(JSValue(raw: ents[i].value))
+                }
             }
         }
 
@@ -3273,16 +3278,27 @@ private extension JSVM {
             let id = try r.readU32()
             let owner = try r.readPtr()
             let ec = Int(try r.readU32())
-            var ents: [JSWeakMapEntry] = []
-            ents.reserveCapacity(ec)
-            for _ in 0..<ec {
-                ents.append(JSWeakMapEntry(
-                    keyPtr: try r.readPtr(),
-                    keyTag: try r.readU64(),
-                    value: try r.readJSValue()
-                ))
+            let backing = JSWeakMapBacking(ownerPtr: owner)
+            if ec > 0 {
+                let t = backing.table
+                JSCollTables.reserve(t, ec)
+                let ents = t.pointee.entries!
+                for i in 0..<ec {
+                    let kp = try r.readPtr()
+                    let kt = try r.readU64()
+                    let val = try r.readJSValue()
+                    let rawKey = kt | UInt64(kp.raw)
+                    ents[i] = ChCollEntry(key: rawKey, value: val.raw, hash: Self.collectionMix(rawKey), alive: 1, byAddress: 1, pad: 0)
+                }
+                t.pointee.count = UInt32(ec)
+                t.pointee.liveCount = UInt32(ec)
+                t.pointee.addressKeys = UInt32(ec)
+                t.pointee.youngAddressKeys = 1
+                t.pointee.minorGCs = UInt32.max
+                t.pointee.majorGCs = UInt32.max
+                t.pointee.validEpoch = 0
             }
-            weakMapBackings[id] = JSWeakMapBacking(ownerPtr: owner, entries: ents)
+            weakMapBackings[id] = backing
         }
 
         weakSetBackings.removeAll(keepingCapacity: true)

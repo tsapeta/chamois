@@ -349,7 +349,10 @@ public final class VMCheckpoint: @unchecked Sendable {
         for (id, b) in vm.setBackings { setsCopy[id] = b.clone() }
         self.setBackings = setsCopy
 
-        self.weakMapBackings = vm.weakMapBackings
+        var weakMapsCopy: [UInt32: JSWeakMapBacking] = [:]
+        weakMapsCopy.reserveCapacity(vm.weakMapBackings.count)
+        for (id, b) in vm.weakMapBackings { weakMapsCopy[id] = b.clone() }
+        self.weakMapBackings = weakMapsCopy
         self.weakSetBackings = vm.weakSetBackings
         self.weakRefBackings = vm.weakRefBackings
         self.finalizationRegistryBackings = vm.finalizationRegistryBackings
@@ -790,7 +793,10 @@ extension JSVM {
         for (id, b) in cp.setBackings { restoredSets[id] = b.clone() }
         setBackings = restoredSets
 
-        weakMapBackings = cp.weakMapBackings
+        var restoredWeakMaps: [UInt32: JSWeakMapBacking] = [:]
+        restoredWeakMaps.reserveCapacity(cp.weakMapBackings.count)
+        for (id, b) in cp.weakMapBackings { restoredWeakMaps[id] = b.clone() }
+        weakMapBackings = restoredWeakMaps
         weakSetBackings = cp.weakSetBackings
         weakRefBackings = cp.weakRefBackings
         finalizationRegistryBackings = cp.finalizationRegistryBackings
@@ -983,6 +989,7 @@ extension JSVM {
         }
         for i in mapBackingCache.indices { mapBackingCache[i] = (0, nil) }
         for i in setBackingCache.indices { setBackingCache[i] = (0, nil) }
+        for i in weakMapBackingCache.indices { weakMapBackingCache[i] = (0, nil) }
 
         if let buf = byValGetBuf {
             memset(buf, 0, Int(CH_BYVAL_CACHE_SIZE) * MemoryLayout<ChByValEntry>.stride)

@@ -72,15 +72,27 @@ final class JSSetBacking {
     @inline(__always) var entries: JSCollEntries<JSSetEntry> { JSCollEntries(table: table) }
 }
 
-struct JSWeakMapEntry {
-    var keyPtr: HeapPtr32
-    var keyTag: UInt64
-    var value: JSValue
-}
-
-struct JSWeakMapBacking {
+/// The entries and hash index of a WeakMap live in `table` (isSet == CH_COLL_KIND_WEAKMAP) so the
+/// interpreter can run WeakMap.prototype.get/has/set/delete directly in C (ch_interp_coll_op).
+final class JSWeakMapBacking {
     var ownerPtr: HeapPtr32
-    var entries: [JSWeakMapEntry]
+    let table: UnsafeMutablePointer<ChCollTable>
+
+    init(ownerPtr: HeapPtr32) {
+        self.ownerPtr = ownerPtr
+        self.table = JSCollTables.make(kind: CH_COLL_KIND_WEAKMAP)
+    }
+
+    init(ownerPtr: HeapPtr32, table: UnsafeMutablePointer<ChCollTable>) {
+        self.ownerPtr = ownerPtr
+        self.table = table
+    }
+
+    func clone() -> JSWeakMapBacking {
+        JSWeakMapBacking(ownerPtr: ownerPtr, table: JSCollTables.clone(table))
+    }
+
+    deinit { JSCollTables.destroy(table) }
 }
 
 struct JSWeakSetEntry {
@@ -165,15 +177,20 @@ extension JSVM {
             }
         }
         if !weakMapBackings.isEmpty {
-            for id in weakMapBackings.keys {
-                guard var backing = weakMapBackings[id], resolveAlive(backing.ownerPtr.raw) != nil else { continue }
-                for i in 0..<backing.entries.count {
-                    if resolveAlive(backing.entries[i].keyPtr.raw) != nil {
-                        visitValue(&backing.entries[i].value)
+            for (_, backing) in weakMapBackings {
+                guard resolveAlive(backing.ownerPtr.raw) != nil else { continue }
+                let t = backing.table
+                let n = Int(t.pointee.count)
+                guard n > 0, let ents = t.pointee.entries else { continue }
+                for i in 0..<n where ents[i].alive != 0 {
+                    let keyOff = UInt32(truncatingIfNeeded: ents[i].key)
+                    if resolveAlive(keyOff) != nil {
+                        var v = JSValue(raw: ents[i].value)
+                        visitValue(&v)
+                        ents[i].value = v.raw
                         visitedAny = true
                     }
                 }
-                weakMapBackings[id] = backing
             }
         }
         if !finalizationRegistryBackings.isEmpty {
@@ -226,18 +243,56 @@ extension JSVM {
         if !weakMapBackings.isEmpty {
             var next: [UInt32: JSWeakMapBacking] = [:]
             next.reserveCapacity(weakMapBackings.count)
-            for (id, var b) in weakMapBackings {
+            for (id, b) in weakMapBackings {
                 if let newOwner = resolveAlive(b.ownerPtr.raw) {
                     b.ownerPtr = HeapPtr32(unchecked: newOwner)
-                    var liveEntries: [JSWeakMapEntry] = []
-                    liveEntries.reserveCapacity(b.entries.count)
-                    for var e in b.entries {
-                        if let newKey = resolveAlive(e.keyPtr.raw) {
-                            e.keyPtr = HeapPtr32(unchecked: newKey)
-                            liveEntries.append(e)
+                    let t = b.table
+                    let n = Int(t.pointee.count)
+                    if n > 0, let ents = t.pointee.entries {
+                        var w = 0
+                        var anyChanged = false
+                        var anyYoung = false
+                        for i in 0..<n {
+                            if ents[i].alive == 0 {
+                                anyChanged = true
+                                continue
+                            }
+                            let oldRaw = ents[i].key
+                            let oldOff = UInt32(truncatingIfNeeded: oldRaw)
+                            if let newOff = resolveAlive(oldOff) {
+                                var e = ents[i]
+                                if newOff != oldOff {
+                                    e.key = (oldRaw & CH_PTAG_MASK) | UInt64(newOff)
+                                    anyChanged = true
+                                }
+                                if heap.isInNursery(newOff) { anyYoung = true }
+                                if w != i {
+                                    ents[w] = e
+                                    anyChanged = true
+                                } else if newOff != oldOff {
+                                    ents[w] = e
+                                }
+                                w += 1
+                            } else {
+                                anyChanged = true
+                            }
+                        }
+                        t.pointee.count = UInt32(w)
+                        t.pointee.liveCount = UInt32(w)
+                        t.pointee.addressKeys = UInt32(w)
+                        t.pointee.youngAddressKeys = anyYoung ? 1 : 0
+                        if w == 0 {
+                            JSCollTables.resetSlots(t, count: 0)
+                            t.pointee.minorGCs = 0
+                            t.pointee.majorGCs = 0
+                            t.pointee.validEpoch = 0
+                        } else if anyChanged {
+                            JSCollTables.resetSlots(t, count: 0)
+                            t.pointee.minorGCs = UInt32.max
+                            t.pointee.majorGCs = UInt32.max
+                            t.pointee.validEpoch = 0
                         }
                     }
-                    b.entries = liveEntries
                     next[id] = b
                 }
             }
@@ -3777,8 +3832,10 @@ extension JSVM {
             let objIdx = vm.pushTempRoot(.object(objPtr))
             let id = vm.nextCollectionId
             vm.nextCollectionId &+= 1
-            try vm.defineOwnProperty(vm.tempRoot(at: objIdx), atomId: cidAtom, value: .number(Double(id)), attrs: [])
-            vm.weakMapBackings[id] = JSWeakMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!, entries: [])
+            try vm.setCollectionId(objIdx: objIdx, id: id, cidAtom: cidAtom)
+            let backing = JSWeakMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!)
+            vm.weakMapBackings[id] = backing
+            vm.publishCollTable(id: id, owner: backing, table: backing.table)
             if iterIdx >= 0 {
                 let setFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("set"))
                 guard vm.isCallable(setFn) else {
@@ -3835,85 +3892,77 @@ extension JSVM {
         try defineBuiltin(wmProtoVal, name: JSVM.symToStringTag, value: try allocString("WeakMap", oldGen: true), attrs: .builtinMeta)
 
         try defineBuiltin(wmProtoVal, name: "get", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.get called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else { return .undefined }
-            for e in b.entries where e.keyPtr == kp && e.keyTag == kt { return e.value }
-            return .undefined
+            guard let first = args.first, weakKeyPtr(vm, first) != nil else { return .undefined }
+            guard let pos = vm.weakMapFind(b, first) else { return .undefined }
+            return JSValue(raw: b.table.pointee.entries[pos].value)
         }, name: "get", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(wmProtoVal, name: "has", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.has called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else { return .bool(false) }
-            for e in b.entries where e.keyPtr == kp && e.keyTag == kt { return .bool(true) }
-            return .bool(false)
+            guard let first = args.first, weakKeyPtr(vm, first) != nil else { return .bool(false) }
+            return .bool(vm.weakMapFind(b, first) != nil)
         }, name: "has", length: 1), attrs: .builtinMethod)
 
         try defineBuiltin(wmProtoVal, name: "set", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), var b = vm.weakMapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.set called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else {
+            guard let first = args.first, weakKeyPtr(vm, first) != nil else {
                 throw VMError.jsException("TypeError: Invalid value used as weak map key")
             }
             let val = args.count > 1 ? args[1] : .undefined
-            for i in 0..<b.entries.count where b.entries[i].keyPtr == kp && b.entries[i].keyTag == kt {
-                b.entries[i].value = val
-                vm.weakMapBackings[id] = b
-                return thisVal
-            }
-            b.entries.append(JSWeakMapEntry(keyPtr: kp, keyTag: kt, value: val))
-            vm.weakMapBackings[id] = b
+            vm.weakMapSet(b, key: first, value: val)
             return thisVal
         }, name: "set", length: 2), attrs: .builtinMethod)
 
         try defineBuiltin(wmProtoVal, name: "delete", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), var b = vm.weakMapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.delete called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else { return .bool(false) }
-            if let idx = b.entries.firstIndex(where: { $0.keyPtr == kp && $0.keyTag == kt }) {
-                b.entries.remove(at: idx)
-                vm.weakMapBackings[id] = b
-                return .bool(true)
-            }
-            return .bool(false)
+            guard let first = args.first, weakKeyPtr(vm, first) != nil else { return .bool(false) }
+            return .bool(vm.weakMapDelete(b, key: first))
         }, name: "delete", length: 1), attrs: .builtinMethod)
+
+        setNativeFastKind(getProperty(wmProtoVal, atomId: internAtom("get")), CH_NATIVE_FAST_WEAKMAP_GET)
+        setNativeFastKind(getProperty(wmProtoVal, atomId: internAtom("has")), CH_NATIVE_FAST_WEAKMAP_HAS)
+        setNativeFastKind(getProperty(wmProtoVal, atomId: internAtom("set")), CH_NATIVE_FAST_WEAKMAP_SET)
+        setNativeFastKind(getProperty(wmProtoVal, atomId: internAtom("delete")), CH_NATIVE_FAST_WEAKMAP_DELETE)
 
         // ES2026 WeakMap.prototype.getOrInsert(key, value)
         try defineBuiltin(wmProtoVal, name: "getOrInsert", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), var b = vm.weakMapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.getOrInsert called on incompatible receiver")
             }
-            guard let first = args.first, let (kp, kt) = weakKeyPtr(vm, first) else {
+            guard let first = args.first, weakKeyPtr(vm, first) != nil else {
                 throw VMError.jsException("TypeError: Invalid value used as weak map key")
             }
-            for e in b.entries where e.keyPtr == kp && e.keyTag == kt {
-                return e.value
+            if let pos = vm.weakMapFind(b, first) {
+                return JSValue(raw: b.table.pointee.entries[pos].value)
             }
             let val = args.count > 1 ? args[1] : .undefined
-            b.entries.append(JSWeakMapEntry(keyPtr: kp, keyTag: kt, value: val))
-            vm.weakMapBackings[id] = b
+            vm.weakMapAppend(b, key: vm.weakMapKey(first), value: val)
             return val
         }, name: "getOrInsert", length: 2), attrs: .builtinMethod)
 
         // ES2026 WeakMap.prototype.getOrInsertComputed(key, callbackfn)
         try defineBuiltin(wmProtoVal, name: "getOrInsertComputed", value: try registerNativeFunction({ vm, thisVal, args in
-            guard let id = vm.collectionIdOf(thisVal), let b0 = vm.weakMapBackings[id] else {
+            guard let id = vm.collectionIdOf(thisVal), let b0 = vm.weakMapBacking(id) else {
                 throw VMError.jsException("TypeError: Method WeakMap.prototype.getOrInsertComputed called on incompatible receiver")
             }
-            guard let first = args.first, let (kp0, kt0) = weakKeyPtr(vm, first) else {
+            guard let first = args.first, weakKeyPtr(vm, first) != nil else {
                 throw VMError.jsException("TypeError: Invalid value used as weak map key")
             }
             let cb = args.count > 1 ? args[1] : .undefined
             guard vm.isCallable(cb) else {
                 throw VMError.jsException("TypeError: WeakMap.prototype.getOrInsertComputed callback is not a function")
             }
-            for e in b0.entries where e.keyPtr == kp0 && e.keyTag == kt0 {
-                return e.value
+            if let pos = vm.weakMapFind(b0, first) {
+                return JSValue(raw: b0.table.pointee.entries[pos].value)
             }
             let mark = vm.pushTempRoot(thisVal)
             let keyIdx = vm.pushTempRoot(first)
@@ -3923,13 +3972,8 @@ extension JSVM {
             let valIdx = vm.pushTempRoot(computed)
             let curKey = vm.tempRoot(at: keyIdx)
             let curVal = vm.tempRoot(at: valIdx)
-            if var b = vm.weakMapBackings[id], let (kp, kt) = weakKeyPtr(vm, curKey) {
-                if let idx = b.entries.firstIndex(where: { $0.keyPtr == kp && $0.keyTag == kt }) {
-                    b.entries[idx].value = curVal
-                } else {
-                    b.entries.append(JSWeakMapEntry(keyPtr: kp, keyTag: kt, value: curVal))
-                }
-                vm.weakMapBackings[id] = b
+            if let b = vm.weakMapBacking(id), weakKeyPtr(vm, curKey) != nil {
+                vm.weakMapSet(b, key: curKey, value: curVal)
             }
             return curVal
         }, name: "getOrInsertComputed", length: 2), attrs: .builtinMethod)

@@ -356,7 +356,7 @@ extension JSVM {
         try defineBuiltin(.object(globalObject), name: "isFinite", value: try registerNativeFunction({ vm, _, args in
             .bool((args.isEmpty ? Double.nan : try vm.toNumberThrowing(args[0])).isFinite)
         }, name: "isFinite", length: 1), attrs: .builtinMethod)
-        try defineBuiltin(.object(globalObject), name: "parseInt", value: try registerNativeFunction({ vm, _, args in
+        let parseIntFn = try registerNativeFunction({ vm, _, args in
             guard !args.isEmpty else { return .nan }
             let mark = vm.tempRoots.count
             let rIdx = args.count > 1 ? vm.pushTempRoot(args[1]) : -1
@@ -364,12 +364,16 @@ extension JSVM {
             let rawStr = try vm.toJSString(args[0])
             let radixArg = rIdx >= 0 ? try vm.toNumberThrowing(vm.tempRoot(at: rIdx)) : 0.0
             return .number(jsParseInt(rawStr, radixArg: radixArg))
-        }, name: "parseInt", length: 2), attrs: .builtinMethod)
-        try defineBuiltin(.object(globalObject), name: "parseFloat", value: try registerNativeFunction({ vm, _, args in
+        }, name: "parseInt", length: 2)
+        setNativeFastKind(parseIntFn, CH_NATIVE_FAST_PARSE_INT)
+        try defineBuiltin(.object(globalObject), name: "parseInt", value: parseIntFn, attrs: .builtinMethod)
+        let parseFloatFn = try registerNativeFunction({ vm, _, args in
             guard !args.isEmpty else { return .nan }
             let rawStr = try vm.toJSString(args[0])
             return .number(jsParseFloat(rawStr))
-        }, name: "parseFloat", length: 1), attrs: .builtinMethod)
+        }, name: "parseFloat", length: 1)
+        setNativeFastKind(parseFloatFn, CH_NATIVE_FAST_PARSE_FLOAT)
+        try defineBuiltin(.object(globalObject), name: "parseFloat", value: parseFloatFn, attrs: .builtinMethod)
 
         // 1. Function & Function.prototype
         let fnProtoVal = JSValue.object(functionProto)
@@ -2136,6 +2140,7 @@ extension JSVM {
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.trim called on null or undefined") }
             return try vm.allocString(JSVM.trimJSWhitespace(try vm.toJSString(thisVal)))
         }, name: "trim", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("trim")), CH_NATIVE_FAST_STR_TRIM)
         let strIterProtoVal = JSValue.object(stringIterProto)
         let strIterStrAtom = internAtom("\(JSVM.internalPrefix)str")
         let strIterPosAtom = internAtom("\(JSVM.internalPrefix)pos")
@@ -2444,6 +2449,11 @@ extension JSVM {
             guard let n = args.first?.asNumber else { return .bool(false) }
             return .bool(n.isFinite && trunc(n) == n && fabs(n) <= 9007199254740991.0)
         }, name: "isSafeInteger", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(numCtor, CH_NATIVE_FAST_NUMBER_CTOR)
+        setNativeFastKind(getProperty(numCtor, atomId: internAtom("isNaN")), CH_NATIVE_FAST_NUMBER_IS_NAN)
+        setNativeFastKind(getProperty(numCtor, atomId: internAtom("isFinite")), CH_NATIVE_FAST_NUMBER_IS_FINITE)
+        setNativeFastKind(getProperty(numCtor, atomId: internAtom("isInteger")), CH_NATIVE_FAST_NUMBER_IS_INTEGER)
+        setNativeFastKind(getProperty(numCtor, atomId: internAtom("isSafeInteger")), CH_NATIVE_FAST_NUMBER_IS_SAFE_INTEGER)
         try defineBuiltin(numCtor, name: "parseInt", value: getGlobal("parseInt"), attrs: .builtinMethod)
         try defineBuiltin(numCtor, name: "parseFloat", value: getGlobal("parseFloat"), attrs: .builtinMethod)
         try defineBuiltin(.object(globalObject), name: "Number", value: numCtor, attrs: .builtinMethod)

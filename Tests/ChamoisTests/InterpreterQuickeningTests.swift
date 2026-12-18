@@ -834,4 +834,108 @@ struct InterpreterQuickeningTests {
             #expect(vm.readString(res) == expected)
         }
     }
+
+    @Test("Wave 3 C fast paths: trim, string replace, array shift/unshift/splice, parseInt/parseFloat/Number, Date.now, and WeakMap")
+    func testWave3StringsArraysNumbersAndWeakMap() throws {
+        let js = """
+        "use strict";
+        // 1. String.prototype.trim & string-search String.prototype.replace.
+        let strRes = [];
+        for (let i = 0; i < 30; i++) {
+            const t1 = "  \\t\\nhello\\r\\v ".trim();
+            const t2 = "already".trim();
+            const t3 = "   ".trim();
+            const t4 = " x ".trim();
+            const t5 = "\\u00A0uni\\uFEFF".trim();
+            const r1 = "foo-bar-baz".replace("bar", "QUX");
+            const r2 = "foo-bar".replace("zzz", "NO");
+            const r3 = "abc".replace("", "!");
+            const r4 = "a-b".replace("b", "$&$&");
+            const r5 = "cafe".replace("a", "A");
+            if (i === 29) strRes = [t1, t2, t3.length, t4, t5, r1, r2, r3, r4, r5];
+        }
+
+        // 2. Array shift / unshift / splice (PACKED_SV, PACKED_DOUBLE, growth, boxed doubles, holes, species).
+        const svArr = ["a", "b", "c", "d"];
+        let arrLog = [];
+        for (let i = 0; i < 30; i++) {
+            const first = svArr.shift();
+            svArr.unshift(first + "!");
+            const rem = svArr.splice(1, 2, "x" + i, 300000000.25 + i);
+            if (i === 29) arrLog.push(rem.length, svArr.length, svArr[2]);
+        }
+        const dblArr = [1.5, 2.5, 3.5];
+        for (let i = 0; i < 20; i++) {
+            const d0 = dblArr.shift();
+            dblArr.unshift(d0 + 1.0, 0.5);
+            const r = dblArr.splice(1, 1);
+            if (i === 19) arrLog.push(r[0], dblArr.length, dblArr[0]);
+        }
+        // Prototype index setter must still be invoked on unshift.
+        let setterHit = 0;
+        const subArr = [1];
+        const protoWithSetter = Object.create(Array.prototype);
+        Object.defineProperty(protoWithSetter, "1", { set(v) { setterHit += v; }, configurable: true });
+        Object.setPrototypeOf(subArr, protoWithSetter);
+        subArr.unshift(9);
+        // Custom Symbol.species must still be invoked on splice.
+        class CustomArr extends Array {}
+        const ca = new CustomArr(1, 2, 3);
+        const caRem = ca.splice(1, 1);
+        arrLog.push(setterHit, caRem instanceof CustomArr, ca.length);
+
+        // 3. Date.now, Number predicates, Number(x), parseInt, parseFloat edge cases.
+        let numLog = [];
+        const t0 = Date.now();
+        for (let i = 0; i < 30; i++) {
+            const a = parseInt("  -128px", 10);
+            const b = parseInt("0xff");
+            const c = parseInt("0x10", 10);
+            const d = Object.is(parseInt("-0"), -0);
+            const e = Object.is(parseInt(-0), 0);
+            const f = parseInt(1e-7, 10);
+            const g = parseFloat("  3.14159px");
+            const h = Object.is(parseFloat(-0), 0);
+            const k = Object.is(parseFloat("-0"), -0);
+            const l = parseFloat("1.5e2");
+            const m = Number(" 42.25 ") + Number(true) + Number(null) + Number("");
+            const p = Number.isNaN(NaN) && !Number.isNaN("NaN") && Number.isFinite(42) && !Number.isFinite("42") &&
+                      Number.isInteger(5.0) && !Number.isInteger(5.5) &&
+                      Number.isSafeInteger(9007199254740991) && !Number.isSafeInteger(9007199254740992);
+            if (i === 29) numLog = [a, b, c, d, e, f, g, h, k, l, m, p, t0 > 1700000000000];
+        }
+
+        // 4. WeakMap C fast paths (get/has/set/delete, symbols, non-weak keys, growth, churn, GC).
+        const wm = new WeakMap();
+        const keys = [];
+        for (let i = 0; i < 60; i++) {
+            const k = { id: i };
+            keys.push(k);
+            wm.set(k, i * 3);
+        }
+        // Delete half, re-insert, verify compaction & non-weak keys.
+        for (let i = 0; i < 30; i++) {
+            if (!wm.delete(keys[i])) throw new Error("delete failed");
+        }
+        const symLocal = Symbol("local");
+        const symReg = Symbol.for("reg_wm_test");
+        wm.set(symLocal, 777);
+        let regThrew = false;
+        try { wm.set(symReg, 1); } catch (e) { regThrew = e instanceof TypeError; }
+        let wmSum = 0;
+        for (let i = 0; i < 60; i++) {
+            const k = keys[i];
+            if (wm.has(k)) wmSum += wm.get(k);
+        }
+        // Allocate garbage to force nursery promotion & GC refresh of WeakMap hash table.
+        for (let g = 0; g < 500; g++) { const tmp = { g, s: "x" + g }; }
+        let wmAfterGC = wm.get(symLocal) + (wm.get(keys[59]) || 0) + (wm.get(123) === undefined ? 1 : 0) + (wm.has("str") ? 10 : 0) + (wm.delete(null) ? 100 : 0);
+
+        [strRes.join(","), arrLog.join(","), numLog.join(","), wmSum, wmAfterGC, regThrew].join(" | ");
+        """
+        let expected = "hello,already,0,x,uni,foo-QUX-baz,foo-bar,!abc,a-bb,cAfe | 2,4,300000029.25,0.5,3,21.5,1,true,2 | -128,255,0,true,true,1,3.14159,true,true,150,43.25,true,true | 4005 | 955 | true"
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+    }
 }
