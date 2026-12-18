@@ -6370,7 +6370,7 @@ public final class JSVM: GCRootVisitor {
             let pk = UInt32(heap.rawPtr(protoPtr).load(as: ChCellHeader.self).kind)
             return pk == CH_CELL_CLOSURE ? .closure(protoPtr) : .object(protoPtr)
         }()) : -1
-        let propsPtr = try allocObjectCell(inlineCap: 4, proto: defaultProto)
+        let propsPtr = try allocObjectCell(inlineCap: hasProtoProp ? 8 : 4, proto: defaultProto)
         let propsIdx = pushTempRoot(.object(propsPtr))
         try defineOwnProperty(tempRoot(at: propsIdx), atomId: internAtom("length"), value: .number(Double(paramLen)), attrs: .builtinMeta)
         let nameStr = try allocString(fnName)
@@ -7981,15 +7981,24 @@ public final class JSVM: GCRootVisitor {
                     let latestCl = heap.rawPtr(latestFnPtr).load(as: ChClosureCell.self)
                     if (latestCl.header.flags & UInt8(CH_FLAG_FROZEN)) == 0 && latestCl.pad != 0 {
                         let pRaw = heap.rawPtr(HeapPtr32(unchecked: latestCl.pad))
-                        let pHdr = pRaw.load(as: ChCellHeader.self)
-                        if UInt32(pHdr.kind) == CH_CELL_OBJECT,
-                           (pHdr.flags & UInt8(CH_FLAG_FROZEN)) == 0,
-                           shapes.attrs(of: pHdr.extra, atomId: atomId).contains(.writable),
-                           let slot = shapes.lookupSlot(shapeId: pHdr.extra, atomId: atomId),
-                           slot < pHdr.aux {
-                            let sv = pRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
-                            if asAccessorCell(heap.unpackSmallValue(SmallValue(raw: sv))) == nil {
-                                recordPIC(ic: ic, shapeId: pHdr.extra, kind: CH_PIC_FN_OWN_INLINE, slot: UInt32(slot), aux: 0)
+                        let pObj = pRaw.load(as: ChObjectCell.self)
+                        if UInt32(pObj.header.kind) == CH_CELL_OBJECT,
+                           (pObj.header.flags & UInt8(CH_FLAG_FROZEN)) == 0,
+                           shapes.attrs(of: pObj.header.extra, atomId: atomId).contains(.writable),
+                           let slot = shapes.lookupSlot(shapeId: pObj.header.extra, atomId: atomId) {
+                            let sv: UInt32?
+                            if slot < pObj.header.aux {
+                                sv = pRaw.advanced(by: MemoryLayout<ChObjectCell>.stride + Int(slot) * 4).load(as: UInt32.self)
+                            } else if pObj.overflow != 0 {
+                                let ovfRaw = heap.rawPtr(HeapPtr32(unchecked: pObj.overflow))
+                                let oi = Int(slot) - Int(pObj.header.aux)
+                                let ovf = ovfRaw.load(as: ChSmallValueArrayCell.self)
+                                sv = oi < Int(ovf.len) ? ovfRaw.advanced(by: MemoryLayout<ChSmallValueArrayCell>.stride + oi * 4).load(as: UInt32.self) : nil
+                            } else {
+                                sv = nil
+                            }
+                            if let sv, asAccessorCell(heap.unpackSmallValue(SmallValue(raw: sv))) == nil {
+                                recordPIC(ic: ic, shapeId: pObj.header.extra, kind: CH_PIC_FN_OWN_INLINE, slot: UInt32(slot), aux: 0)
                             }
                         }
                     }

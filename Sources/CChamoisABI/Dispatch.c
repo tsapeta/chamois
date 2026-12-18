@@ -235,7 +235,7 @@ static inline __attribute__((always_inline)) int ch_interp_mega_get_own_fast(
     if (__builtin_expect(globalAtom == 0u, 0)) return 0;
     const ChMegaGetEntry *me = &vm->megaGetCache[CH_MEGA_GET_INDEX(hdr.extra, globalAtom)];
     const uint32_t ownKE = (vm->picEpoch << 8) | CH_PIC_OWN_INLINE;
-    if (__builtin_expect(me->shapeId == hdr.extra && me->atomId == globalAtom && me->kindEpoch == ownKE, 1)) {
+    if (__builtin_expect(((me->shapeId ^ hdr.extra) | (me->atomId ^ globalAtom) | (me->kindEpoch ^ ownKE)) == 0u, 1)) {
         uint32_t sv;
         memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)me->slot * 4u, 4);
         *outVal = ch_unpack_sv_hot(cage, sv);
@@ -432,6 +432,370 @@ found:;
     }
     if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_OBJECT, 0)) return 0;
     *outObjOff = sv & ~7u;
+    return 1;
+}
+
+/* Predicate for CH_CELL_NATIVE_FN fast kinds eligible for adaptive CH_XOP_CALL_BUILTIN
+ * quickening on CH_OP_CALL: pure C builtins plus Reflect.construct / super() construct helpers. */
+static inline int ch_is_call_builtin_quicken_kind(uint16_t aux) {
+    if (aux == CH_NATIVE_FAST_NONE) return 0;
+    switch (aux) {
+    case CH_NATIVE_FAST_BOUND:
+    case CH_NATIVE_FAST_GEN_NEXT:
+    case CH_NATIVE_FAST_FN_CALL:
+    case CH_NATIVE_FAST_FN_APPLY:
+    case CH_NATIVE_FAST_REFLECT_APPLY:
+    case CH_NATIVE_FAST_ARRAY_FOR_EACH:
+    case CH_NATIVE_FAST_ARRAY_MAP:
+    case CH_NATIVE_FAST_ARRAY_FILTER:
+    case CH_NATIVE_FAST_ARRAY_SOME:
+    case CH_NATIVE_FAST_ARRAY_EVERY:
+    case CH_NATIVE_FAST_ARRAY_FIND:
+    case CH_NATIVE_FAST_ARRAY_FIND_INDEX:
+    case CH_NATIVE_FAST_ARRAY_REDUCE:
+    case CH_NATIVE_FAST_ARRAY_FLAT_MAP:
+    case CH_NATIVE_FAST_MAP_FOR_EACH:
+    case CH_NATIVE_FAST_SET_FOR_EACH:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+/* Interpreter-only SmallValue pack with no allocation: SMI-range integers (not -0), the pointer
+ * tags, and the immediates. Returns 0 for every other number (those need a heap double), so the
+ * caller takes the general path. For the values it accepts, it produces the same SmallValue as
+ * ch_try_pack_sv_fast. */
+static inline __attribute__((always_inline)) int ch_interp_pack_sv_noalloc(uint64_t v, uint32_t *outSv) {
+    if (v < CH_FIRST_TAG_BITS) {
+#if defined(__aarch64__)
+        /* FCVTZS saturates and maps NaN to 0, so the round trip rejects every non-integral, NaN,
+         * or out-of-range value; the unsigned compare applies the 29-bit SMI range, and the bit
+         * compare rejects -0 (which round-trips through 0). */
+        const double d = ch_u64_to_f64(v);
+        const int64_t i = vcvtd_s64_f64(d);
+        if ((double)i != d || (uint64_t)i + 268435456u >= 536870912u || v == UINT64_C(0x8000000000000000)) {
+            return 0;
+        }
+        *outSv = ((uint32_t)i << 3) | CH_STAG_SMI;
+        return 1;
+#else
+        return ch_try_pack_sv_noalloc(v, outSv);
+#endif
+    }
+    return ch_try_pack_sv_noalloc(v, outSv);
+}
+
+/* Interpreter-only ByVal string-keyed object property read for quickened CH_XOP_GET_ELEM_BYVAL.
+ * Zero function calls on the hot path so preserve_none tail-call handlers stay spill-free. */
+static inline __attribute__((always_inline)) int ch_interp_byval_get_fast(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t *outVal
+) {
+    if (__builtin_expect(!ch_is_object(objVal) || !ch_is_string(keyVal) || vm->byValGet == NULL, 0)) return 0;
+    const uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(off == 0u, 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & CH_FLAG_ARGUMENTS) != 0u, 0)) return 0;
+    const uint32_t shapeId = hdr.extra;
+    uint64_t lo, hi, hi2, hi3;
+    uint32_t len, cIdx;
+    if (__builtin_expect(!ch_byval_pack_key(cage, keyVal, &lo, &hi, &hi2, &hi3, &len, &cIdx, shapeId), 0)) return 0;
+    const ChByValEntry *e = ch_byval_find(vm->byValGet, cIdx, shapeId, lo, hi, hi2, hi3, len, vm->picEpoch);
+    if (__builtin_expect(e == NULL, 0)) return 0;
+    const uint32_t kind = e->kindEpoch & 0xffu;
+    if (kind == CH_PIC_OWN_INLINE) {
+        uint32_t sv;
+        memcpy(&sv, cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, 4);
+        *outVal = ch_unpack_sv_hot(cage, sv);
+        return 1;
+    }
+    if (kind == CH_PIC_OWN_OVERFLOW) {
+        uint32_t ovfOff;
+        memcpy(&ovfOff, cage + off + offsetof(ChObjectCell, overflow), 4);
+        if (__builtin_expect(ovfOff == 0u, 0)) return 0;
+        uint32_t sv;
+        memcpy(&sv, cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)e->slot * 4u, 4);
+        *outVal = ch_unpack_sv_hot(cage, sv);
+        return 1;
+    }
+    if (kind == CH_PIC_PROTO_ABSENT) {
+        uint32_t objProto;
+        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+        if (objProto == e->aux) {
+            if (objProto == 0u) {
+                *outVal = CH_ETAG_UNDEFINED;
+                return 1;
+            }
+            ChObjectCell po;
+            memcpy(&po, cage + objProto, sizeof(po));
+            if (po.header.kind == CH_CELL_OBJECT && po.header.extra == e->pad && po.proto == 0u) {
+                *outVal = CH_ETAG_UNDEFINED;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Interpreter-only ByVal string-keyed object property write for quickened CH_XOP_SET_ELEM_BYVAL.
+ * Handles inline/overflow overwrite and inline add transitions without allocations or write
+ * barriers; boxed doubles and old-gen barriers fall back to ch_tc_set_elem_slow. */
+static inline __attribute__((always_inline)) int ch_interp_byval_set_fast(
+    const ChVmState *vm,
+    uint8_t *cage,
+    uint64_t objVal,
+    uint64_t keyVal,
+    uint64_t val
+) {
+    if (__builtin_expect(!ch_is_object(objVal) || !ch_is_string(keyVal) || vm->byValSet == NULL, 0)) return 0;
+    const uint32_t off = ch_as_ptr(objVal);
+    if (__builtin_expect(off == 0u, 0)) return 0;
+    ChCellHeader hdr;
+    memcpy(&hdr, cage + off, sizeof(hdr));
+    if (__builtin_expect(hdr.kind != CH_CELL_OBJECT || (hdr.flags & (CH_FLAG_FROZEN | CH_FLAG_ARGUMENTS)) != 0u, 0)) return 0;
+    uint32_t sv;
+    if (__builtin_expect(!ch_interp_pack_sv_noalloc(val, &sv), 0)) return 0;
+    const uint32_t shapeId = hdr.extra;
+    uint64_t lo, hi, hi2, hi3;
+    uint32_t len, cIdx;
+    if (__builtin_expect(!ch_byval_pack_key(cage, keyVal, &lo, &hi, &hi2, &hi3, &len, &cIdx, shapeId), 0)) return 0;
+    const ChByValEntry *e = ch_byval_find(vm->byValSet, cIdx, shapeId, lo, hi, hi2, hi3, len, vm->picEpoch);
+    if (__builtin_expect(e == NULL, 0)) return 0;
+    const uint32_t kind = e->kindEpoch & 0xffu;
+    if (kind == CH_PIC_OWN_INLINE) {
+        if (__builtin_expect((hdr.flags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) return 0;
+        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
+        return 1;
+    }
+    if (kind == CH_PIC_OWN_OVERFLOW) {
+        uint32_t ovfOff;
+        memcpy(&ovfOff, cage + off + offsetof(ChObjectCell, overflow), 4);
+        if (__builtin_expect(ovfOff == 0u, 0)) return 0;
+        uint8_t ovfFlags = cage[ovfOff + 1u];
+        if (__builtin_expect((ovfFlags & (CH_FLAG_OLD_GEN | CH_FLAG_REMEMBERED)) == CH_FLAG_OLD_GEN && ch_sv_is_barrier_ptr(vm->barrierLimit, sv), 0)) return 0;
+        memcpy(cage + ovfOff + sizeof(ChSmallValueArrayCell) + (size_t)e->slot * 4u, &sv, 4);
+        return 1;
+    }
+    if (kind == CH_PIC_ADD_INLINE && e->slot < hdr.aux &&
+        (hdr.flags & (CH_FLAG_NON_EXTENSIBLE | CH_FLAG_OLD_GEN | CH_FLAG_PROTO_HOLDER)) == 0u) {
+        uint32_t objProto;
+        memcpy(&objProto, cage + off + offsetof(ChObjectCell, proto), 4);
+        if (__builtin_expect(objProto != e->pad, 0)) return 0;
+        memcpy(cage + off + sizeof(ChObjectCell) + (size_t)e->slot * 4u, &sv, 4);
+        hdr.extra = e->aux;
+        memcpy(cage + off, &hdr, sizeof(hdr));
+        return 1;
+    }
+    return 0;
+}
+
+/* Predicate for CH_CELL_NATIVE_FN fast kinds eligible for adaptive CH_XOP_CALL_METHOD_BUILTIN
+ * quickening: pure C builtins (ch_interp_call_builtin, 1-arg Array.push, Map/Set ops) plus C
+ * array iteration helpers (ch_interp_array_iter). Excludes frame-pushing helpers (call/apply/
+ * Reflect.construct/bound/generator.next). */
+static inline int ch_is_builtin_quicken_kind(uint16_t aux) {
+    if (aux == CH_NATIVE_FAST_NONE) return 0;
+    switch (aux) {
+    case CH_NATIVE_FAST_BOUND:
+    case CH_NATIVE_FAST_GEN_NEXT:
+    case CH_NATIVE_FAST_FN_CALL:
+    case CH_NATIVE_FAST_FN_APPLY:
+    case CH_NATIVE_FAST_REFLECT_APPLY:
+    case CH_NATIVE_FAST_REFLECT_CONSTRUCT:
+    case CH_NATIVE_FAST_CONSTRUCT_ARGS:
+    case CH_NATIVE_FAST_CONSTRUCT_FORWARD:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+/* PIC kind predicate for adaptive CH_XOP_CALL_METHOD_BUILTIN quickening. */
+static inline int ch_is_builtin_quicken_pic_entry(const ChPicEntry *e0, uint32_t epoch) {
+    const uint32_t ke = e0->kindEpoch;
+    if ((ke >> 8) != epoch) return 0;
+    const uint32_t k = ke & 0xffu;
+    return k == CH_PIC_ARRAY_PROTO_INLINE || k == CH_PIC_PROTO_INLINE ||
+           k == CH_PIC_OWN_INLINE || k == CH_PIC_OWN_OVERFLOW ||
+           (k == CH_PIC_PROTO_OVERFLOW && e0->slot < 0x10000u) ||
+           k == CH_PIC_PROTO_DEEP_INLINE || k == CH_PIC_STRING_PROTO_INLINE ||
+           k == CH_PIC_FN_OWN_INLINE;
+}
+
+/* Single-probe receiver + PIC lookup for quickened builtin method calls
+ * (CH_XOP_CALL_METHOD_BUILTIN): resolves array-proto, object-proto/own, string-proto, and
+ * native/closure static-method PIC entries to a raw CH_STAG_OBJECT offset in one pass. */
+static inline __attribute__((always_inline)) int ch_interp_get_builtin_method_off(
+    const ChVmState *vm,
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t recv,
+    const ChPic4 *ic,
+    uint32_t *outFnOff
+) {
+    const ChPicEntry *e0 = &ic->entries[0];
+    const uint32_t ke0 = e0->kindEpoch;
+    if (__builtin_expect((ke0 >> 8) != epoch, 0)) return 0;
+    const uint32_t k0 = ke0 & 0xffu;
+    uint32_t sv;
+    if (k0 == CH_PIC_ARRAY_PROTO_INLINE) {
+        if (__builtin_expect(!ch_is_object(recv), 0)) return 0;
+        const uint32_t off = ch_as_ptr(recv);
+        if (__builtin_expect(off == 0u, 0)) return 0;
+        ChArrayCell ac;
+        memcpy(&ac, cage + off, sizeof(ac));
+        const uint32_t holder = e0->aux;
+        if (__builtin_expect(ac.header.kind != CH_CELL_ARRAY ||
+                (ac.header.flags & CH_FLAG_ARRAY_HAS_PROPS) != 0u ||
+                holder == 0u || ac.proto != holder, 0)) {
+            return 0;
+        }
+        ChObjectCell ho;
+        memcpy(&ho, cage + holder, sizeof(ho));
+        if (__builtin_expect(ho.header.kind != CH_CELL_OBJECT || ho.header.extra != e0->shapeId, 0)) return 0;
+        const uint32_t slot = e0->slot;
+        if (__builtin_expect(slot < ho.header.aux, 1)) {
+            memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+        } else {
+            if (__builtin_expect(ho.overflow == 0u, 0)) return 0;
+            const uint32_t oi = slot - ho.header.aux;
+            uint32_t olen;
+            memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+            if (__builtin_expect(oi >= olen, 0)) return 0;
+            memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+        }
+    } else if (k0 == CH_PIC_PROTO_INLINE) {
+        if (__builtin_expect(!ch_is_object(recv), 0)) return 0;
+        const uint32_t off = ch_as_ptr(recv);
+        if (__builtin_expect(off == 0u, 0)) return 0;
+        ChObjectCell oc;
+        memcpy(&oc, cage + off, sizeof(oc));
+        if (__builtin_expect(oc.header.kind == CH_CELL_OBJECT &&
+                oc.header.extra == e0->shapeId &&
+                e0->aux != 0u && oc.proto == e0->aux, 1)) {
+            memcpy(&sv, cage + e0->aux + sizeof(ChObjectCell) + (size_t)e0->slot * 4u, 4);
+        } else {
+            return ch_interp_get_jsi_method_off(cage, epoch, recv, ic, outFnOff);
+        }
+    } else if (k0 == CH_PIC_FN_OWN_INLINE) {
+        uint32_t holder = 0u;
+        if (ch_is_object(recv)) {
+            const uint32_t off = ch_as_ptr(recv);
+            if (__builtin_expect(off == 0u, 0)) return 0;
+            ChNativeFnCell nf;
+            memcpy(&nf, cage + off, sizeof(nf));
+            if (__builtin_expect(nf.header.kind != CH_CELL_NATIVE_FN ||
+                    (nf.header.flags & CH_FLAG_JSI_HOST_FN) != 0u ||
+                    nf.hostId == 0u, 0)) {
+                return 0;
+            }
+            holder = nf.hostId;
+        } else if (ch_is_closure(recv)) {
+            const uint32_t off = ch_as_ptr(recv);
+            if (__builtin_expect(off == 0u, 0)) return 0;
+            uint32_t pad;
+            memcpy(&pad, cage + off + offsetof(ChClosureCell, pad), 4);
+            if (__builtin_expect(pad == 0u, 0)) return 0;
+            holder = pad;
+        } else {
+            return 0;
+        }
+        ChObjectCell ho;
+        memcpy(&ho, cage + holder, sizeof(ho));
+        if (__builtin_expect(ho.header.kind != CH_CELL_OBJECT || ho.header.extra != e0->shapeId, 0)) return 0;
+        const uint32_t slot = e0->slot;
+        if (__builtin_expect(slot < ho.header.aux, 1)) {
+            memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+        } else {
+            if (__builtin_expect(ho.overflow == 0u, 0)) return 0;
+            const uint32_t oi = slot - ho.header.aux;
+            uint32_t olen;
+            memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+            if (__builtin_expect(oi >= olen, 0)) return 0;
+            memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+        }
+    } else if (k0 == CH_PIC_STRING_PROTO_INLINE) {
+        const uint32_t holder = vm->stringProto;
+        if (__builtin_expect(!ch_is_string(recv) || holder == 0u || holder != e0->aux, 0)) return 0;
+        ChObjectCell ho;
+        memcpy(&ho, cage + holder, sizeof(ho));
+        if (__builtin_expect(ho.header.kind != CH_CELL_OBJECT || ho.header.extra != e0->shapeId, 0)) return 0;
+        const uint32_t slot = e0->slot;
+        if (__builtin_expect(slot < ho.header.aux, 1)) {
+            memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+        } else {
+            if (__builtin_expect(ho.overflow == 0u, 0)) return 0;
+            const uint32_t oi = slot - ho.header.aux;
+            uint32_t olen;
+            memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+            if (__builtin_expect(oi >= olen, 0)) return 0;
+            memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+        }
+    } else {
+        return ch_interp_get_jsi_method_off(cage, epoch, recv, ic, outFnOff);
+    }
+    if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_OBJECT, 0)) return 0;
+    const uint32_t fnOff = sv & ~7u;
+    if (__builtin_expect(fnOff == 0u, 0)) return 0;
+    *outFnOff = fnOff;
+    return 1;
+}
+
+/* Single-probe receiver + PIC lookup for quickened static closure method calls
+ * (CH_XOP_CALL_METHOD_STATIC, e.g. RenderNode.create / Context.createForChild):
+ * resolves CH_PIC_FN_OWN_INLINE on a CH_CELL_CLOSURE (or non-JSI CH_CELL_NATIVE_FN) receiver
+ * directly to the raw CH_STAG_CLOSURE offset. */
+static inline __attribute__((always_inline)) int ch_interp_get_static_closure_off(
+    const uint8_t *cage,
+    uint32_t epoch,
+    uint64_t recv,
+    const ChPic4 *ic,
+    uint32_t *outClOff
+) {
+    const ChPicEntry *e0 = &ic->entries[0];
+    if (__builtin_expect(e0->kindEpoch != ((epoch << 8) | CH_PIC_FN_OWN_INLINE), 0)) return 0;
+    uint32_t holder = 0u;
+    if (__builtin_expect(ch_is_closure(recv), 1)) {
+        const uint32_t off = ch_as_ptr(recv);
+        if (__builtin_expect(off == 0u, 0)) return 0;
+        memcpy(&holder, cage + off + offsetof(ChClosureCell, pad), 4);
+    } else if (ch_is_object(recv)) {
+        const uint32_t off = ch_as_ptr(recv);
+        if (__builtin_expect(off == 0u, 0)) return 0;
+        ChNativeFnCell nf;
+        memcpy(&nf, cage + off, sizeof(nf));
+        if (__builtin_expect(nf.header.kind != CH_CELL_NATIVE_FN || (nf.header.flags & CH_FLAG_JSI_HOST_FN) != 0u, 0)) {
+            return 0;
+        }
+        holder = nf.hostId;
+    } else {
+        return 0;
+    }
+    if (__builtin_expect(holder == 0u, 0)) return 0;
+    ChObjectCell ho;
+    memcpy(&ho, cage + holder, sizeof(ho));
+    if (__builtin_expect(ho.header.kind != CH_CELL_OBJECT || ho.header.extra != e0->shapeId, 0)) return 0;
+    const uint32_t slot = e0->slot;
+    uint32_t sv;
+    if (__builtin_expect(slot < ho.header.aux, 1)) {
+        memcpy(&sv, cage + holder + sizeof(ChObjectCell) + (size_t)slot * 4u, 4);
+    } else {
+        if (__builtin_expect(ho.overflow == 0u, 0)) return 0;
+        const uint32_t oi = slot - ho.header.aux;
+        uint32_t olen;
+        memcpy(&olen, cage + ho.overflow + offsetof(ChSmallValueArrayCell, len), 4);
+        if (__builtin_expect(oi >= olen, 0)) return 0;
+        memcpy(&sv, cage + ho.overflow + sizeof(ChSmallValueArrayCell) + (size_t)oi * 4u, 4);
+    }
+    if (__builtin_expect((sv & CH_STAG_MASK) != CH_STAG_CLOSURE, 0)) return 0;
+    const uint32_t clOff = sv & ~7u;
+    if (__builtin_expect(clOff == 0u, 0)) return 0;
+    *outClOff = clOff;
     return 1;
 }
 
@@ -1696,31 +2060,83 @@ static int ch_interp_coll_key(uint8_t *cage, uint64_t raw, uint64_t *key, uint32
 /* JSVM.collectionKeysEqual for a lookup key from ch_interp_coll_key (never a BigInt). */
 static inline int ch_interp_coll_keys_equal(const uint8_t *cage, uint64_t a, uint64_t b) {
     if (a == b) return 1;
-    if (ch_is_number(a) && ch_is_number(b)) {
-        const double x = ch_u64_to_f64(a), y = ch_u64_to_f64(b);
-        return x == y || (x != x && y != y);
-    }
     if (ch_is_string(a) && ch_is_string(b)) {
+        const uint32_t oa = ch_as_ptr(a);
+        const uint32_t ob = ch_as_ptr(b);
+        if (__builtin_expect(oa == 0u || ob == 0u, 0)) return 0;
+        ChCellHeader ha, hb;
+        memcpy(&ha, cage + oa, sizeof(ha));
+        memcpy(&hb, cage + ob, sizeof(hb));
+        const uint32_t len = ha.extra;
+        if (len != hb.extra) return 0;
+        if (len == 0u) return 1;
+        if (__builtin_expect(ha.kind == CH_CELL_STRING_INLINE && hb.kind == CH_CELL_STRING_INLINE, 1)) {
+            const uint8_t *pa = cage + oa + sizeof(ChStringInlineCell);
+            const uint8_t *pb = cage + ob + sizeof(ChStringInlineCell);
+            if (len <= 8u) {
+                uint64_t wa, wb;
+                memcpy(&wa, pa, 8u);
+                memcpy(&wb, pb, 8u);
+                if (len == 8u) return wa == wb;
+                const uint64_t mask = (UINT64_C(1) << (len * 8u)) - 1u;
+                return ((wa ^ wb) & mask) == 0u;
+            }
+            if (len <= 16u) {
+                uint64_t wa0, wb0, wa1, wb1;
+                memcpy(&wa0, pa, 8u);
+                memcpy(&wb0, pb, 8u);
+                if (wa0 != wb0) return 0;
+                memcpy(&wa1, pa + 8u, 8u);
+                memcpy(&wb1, pb + 8u, 8u);
+                const uint32_t rem = len - 8u;
+                if (rem == 8u) return wa1 == wb1;
+                const uint64_t mask = (UINT64_C(1) << (rem * 8u)) - 1u;
+                return ((wa1 ^ wb1) & mask) == 0u;
+            }
+            return memcmp(pa, pb, len) == 0;
+        }
         const uint8_t *pa, *pb;
         uint32_t la, lb;
         uint8_t fa, fb;
         if (!ch_interp_str_bytes(cage, a, &pa, &la, &fa) || !ch_interp_str_bytes(cage, b, &pb, &lb, &fb) || la != lb) return 0;
-        return la == 0 || memcmp(pa, pb, la) == 0;
+        return memcmp(pa, pb, la) == 0;
+    }
+    if (ch_is_number(a) && ch_is_number(b)) {
+        const double x = ch_u64_to_f64(a), y = ch_u64_to_f64(b);
+        return x == y || (x != x && y != y);
     }
     return 0;
 }
 
-/* JSVM.collectionIndexFind: the position of the live entry for key, or -1. */
-static int64_t ch_interp_coll_find(const uint8_t *cage, const ChCollTable *t, uint64_t key, uint32_t hash) {
-    if (t->slotCount == 0) return -1;
+/* JSVM.collectionIndexFind: returns the position of the live entry for key, or -1.
+ * When `outSlot` is non-NULL:
+ *   - on hit (>= 0), `*outSlot` receives the slot index holding the found entry;
+ *   - on miss (-1) with `t->slotCount != 0`, `*outSlot` receives the first CH_COLL_DELETED_SLOT
+ *     seen during probing, or the terminating CH_COLL_EMPTY_SLOT, so append needs no second probe. */
+static inline int64_t ch_interp_coll_find_slot(const uint8_t *cage, const ChCollTable *t, uint64_t key, uint32_t hash, uint32_t *outSlot) {
+    if (t->slotCount == 0u) {
+        if (outSlot != NULL) *outSlot = UINT32_MAX;
+        return -1;
+    }
     const uint32_t mask = t->slotCount - 1u;
+    const uint32_t *slots = t->slots;
+    const ChCollEntry *entries = t->entries;
     uint32_t i = hash & mask;
+    uint32_t firstDeleted = UINT32_MAX;
     for (;;) {
-        const uint32_t s = t->slots[i];
-        if (s == CH_COLL_EMPTY_SLOT) return -1;
+        const uint32_t s = slots[i];
+        if (s == CH_COLL_EMPTY_SLOT) {
+            if (outSlot != NULL) *outSlot = (firstDeleted != UINT32_MAX) ? firstDeleted : i;
+            return -1;
+        }
         if (s != CH_COLL_DELETED_SLOT) {
-            const ChCollEntry *e = &t->entries[s - 1u];
-            if (e->hash == hash && ch_interp_coll_keys_equal(cage, e->key, key)) return (int64_t)(s - 1u);
+            const ChCollEntry *e = &entries[s - 1u];
+            if (e->hash == hash && ch_interp_coll_keys_equal(cage, e->key, key)) {
+                if (outSlot != NULL) *outSlot = i;
+                return (int64_t)(s - 1u);
+            }
+        } else if (firstDeleted == UINT32_MAX) {
+            firstDeleted = i;
         }
         i = (i + 1u) & mask;
     }
@@ -1779,8 +2195,10 @@ static inline int ch_interp_coll_refresh(const ChVmState *vm, ChCollTable *t) {
 }
 
 /* JSVM.mapAppend / setAdd for any key (including address-hashed keys) not already in the table,
- * growing entries via realloc and rebuilding slots in C when needed. Never allocates in the GC cage. */
-static int ch_interp_coll_append(const ChVmState *vm, ChCollTable *t, uint64_t key, uint32_t hash, int byAddress, uint64_t val) {
+ * growing entries via realloc and rebuilding slots in C when needed. Never allocates in the GC cage.
+ * When `insertSlot != UINT32_MAX` and no rebuild is needed, writes directly into `t->slots[insertSlot]`
+ * (found during the preceding ch_interp_coll_find_slot probe) without scanning `t->slots` again. */
+static int ch_interp_coll_append(const ChVmState *vm, ChCollTable *t, uint64_t key, uint32_t hash, int byAddress, uint64_t val, uint32_t insertSlot) {
     if (t->count >= t->cap) {
         if (t->count >= (1u << 30) || t->cap >= (1u << 30)) return 0;
         uint32_t newCap = t->cap * 2u;
@@ -1828,27 +2246,34 @@ static int ch_interp_coll_append(const ChVmState *vm, ChCollTable *t, uint64_t k
         }
         return 1;
     }
-    const uint32_t mask = t->slotCount - 1u;
-    uint32_t i = hash & mask;
-    for (;;) {
-        const uint32_t s = t->slots[i];
-        if (s == CH_COLL_EMPTY_SLOT) {
+    uint32_t i = insertSlot;
+    if (i < t->slotCount) {
+        if (t->slots[i] == CH_COLL_EMPTY_SLOT) {
             t->used++;
-            break;
         }
-        if (s == CH_COLL_DELETED_SLOT) break;
-        i = (i + 1u) & mask;
+    } else {
+        const uint32_t mask = t->slotCount - 1u;
+        i = hash & mask;
+        for (;;) {
+            const uint32_t s = t->slots[i];
+            if (s == CH_COLL_EMPTY_SLOT) {
+                t->used++;
+                break;
+            }
+            if (s == CH_COLL_DELETED_SLOT) break;
+            i = (i + 1u) & mask;
+        }
     }
     t->slots[i] = pos + 1u;
     return 1;
 }
 
-/* Map.prototype.get / has / set and Set.prototype.has / add (CH_NATIVE_FAST_MAP_* / SET_*) on a
- * receiver from ch_interp_coll_table. They give the results of the Swift builtins and change the
- * table as they do, including address-hashed keys, entry growth, and post-GC index rebuilds.
+/* Map.prototype.get / has / set / delete and Set.prototype.has / add / delete on a receiver from
+ * ch_interp_coll_table. They give the results of the Swift builtins and change the table as they
+ * do, including address-hashed keys, entry growth, and post-GC index rebuilds.
  * Only BigInt keys or C heap OOM fall back to Swift. Never allocates in the GC cage. */
 static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
-    const uint32_t isSet = (kind == CH_NATIVE_FAST_SET_HAS || kind == CH_NATIVE_FAST_SET_ADD) ? 1u : 0u;
+    const uint32_t isSet = (kind == CH_NATIVE_FAST_SET_HAS || kind == CH_NATIVE_FAST_SET_ADD || kind == CH_NATIVE_FAST_SET_DELETE) ? 1u : 0u;
     ChCollTable *t = ch_interp_coll_table(vm, thisVal, isSet);
     if (t == NULL) return 0;
     uint8_t *cage = vm->cageBase;
@@ -1857,7 +2282,8 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
     int byAddress;
     if (!ch_interp_coll_key(cage, argc > 0 ? args[0] : CH_ETAG_UNDEFINED, &key, &hash, &byAddress)) return 0;
     if (byAddress && !ch_interp_coll_refresh(vm, t)) return 0;
-    const int64_t pos = ch_interp_coll_find(cage, t, key, hash);
+    uint32_t slotIdx = UINT32_MAX;
+    const int64_t pos = ch_interp_coll_find_slot(cage, t, key, hash, &slotIdx);
     switch (kind) {
     case CH_NATIVE_FAST_MAP_GET:
         *out = pos >= 0 ? t->entries[pos].value : CH_ETAG_UNDEFINED;
@@ -1870,16 +2296,34 @@ static int ch_interp_coll_op(ChVmState *vm, uint32_t kind, uint64_t thisVal, con
         const uint64_t val = argc > 1 ? args[1] : CH_ETAG_UNDEFINED;
         if (pos >= 0) {
             t->entries[pos].value = val;
-        } else if (!ch_interp_coll_append(vm, t, key, hash, byAddress, val)) {
+        } else if (!ch_interp_coll_append(vm, t, key, hash, byAddress, val, slotIdx)) {
             return 0;
         }
         *out = thisVal;
         return 1;
     }
     case CH_NATIVE_FAST_SET_ADD:
-        if (pos < 0 && !ch_interp_coll_append(vm, t, key, hash, byAddress, CH_ETAG_UNDEFINED)) return 0;
+        if (pos < 0 && !ch_interp_coll_append(vm, t, key, hash, byAddress, CH_ETAG_UNDEFINED, slotIdx)) return 0;
         *out = thisVal;
         return 1;
+    case CH_NATIVE_FAST_MAP_DELETE:
+    case CH_NATIVE_FAST_SET_DELETE: {
+        if (pos < 0) {
+            *out = CH_ETAG_FALSE;
+            return 1;
+        }
+        t->slots[slotIdx] = CH_COLL_DELETED_SLOT;
+        ChCollEntry *e = &t->entries[pos];
+        if (e->byAddress != 0u && t->addressKeys > 0u) {
+            t->addressKeys--;
+        }
+        e->alive = 0u;
+        e->key = CH_ETAG_UNDEFINED;
+        e->value = CH_ETAG_UNDEFINED;
+        t->liveCount--;
+        *out = CH_ETAG_TRUE;
+        return 1;
+    }
     default:
         return 0;
     }
@@ -2268,7 +2712,7 @@ static __attribute__((noinline)) int ch_interp_array_join_ascii(
     if (!src.isDouble) {
         for (uint32_t i = 0u; i < src.len; i++) {
             if (i > 0u && sepLen > 0u) {
-                memcpy(dst + pos, sep, sepLen);
+                ch_copy_small_bytes(dst + pos, sep, sepLen);
                 pos += sepLen;
             }
             uint32_t sv;
@@ -2285,7 +2729,7 @@ static __attribute__((noinline)) int ch_interp_array_join_ascii(
                     } else {
                         memcpy(&p, cage + sOff + offsetof(ChStringExternalCell, ptr), sizeof(p));
                     }
-                    memcpy(dst + pos, p, sh.extra);
+                    ch_copy_small_bytes(dst + pos, p, sh.extra);
                     pos += sh.extra;
                 }
             } else if (tag == CH_STAG_SMI) {
@@ -2709,6 +3153,8 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
     case CH_NATIVE_FAST_MAP_SET:
     case CH_NATIVE_FAST_SET_HAS:
     case CH_NATIVE_FAST_SET_ADD:
+    case CH_NATIVE_FAST_MAP_DELETE:
+    case CH_NATIVE_FAST_SET_DELETE:
         return ch_interp_coll_op(vm, kind, thisVal, args, argc, out);
     case CH_NATIVE_FAST_STR_TO_UPPER:
     case CH_NATIVE_FAST_STR_TO_LOWER:
@@ -2817,6 +3263,37 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
             return 1;
         }
         return 0;
+    case CH_NATIVE_FAST_BIND_THIS_CELL: {
+        /* __ch_bind_this_cell(thisCell, inst): bind an uninitialized derived-ctor `this` cell. */
+        if (argc < 2u || !ch_is_cell(args[0])) return 0;
+        const uint32_t off = ch_as_ptr(args[0]);
+        if (off == 0u) return 0;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        if (hdr.kind != CH_CELL_UPVAL_CELL) return 0;
+        uint32_t prevSv;
+        memcpy(&prevSv, cage + off + offsetof(ChUpvalCell, slot), 4);
+        if (__builtin_expect(prevSv != CH_SV_EMPTY, 0)) return 0; /* Swift throws ReferenceError */
+        uint32_t sv;
+        if (!ch_try_pack_sv_fast(vm, args[1], &sv)) return 0;
+        memcpy(vm->cageBase + off + offsetof(ChUpvalCell, slot), &sv, 4);
+        ch_check_write_barrier(vm, off, sv);
+        *out = args[1];
+        return 1;
+    }
+    case CH_NATIVE_FAST_PEEK_THIS_CELL: {
+        /* __ch_peek_this_cell(thisCell): read derived-ctor `this` cell without TDZ throw. */
+        if (argc < 1u || !ch_is_cell(args[0])) return 0;
+        const uint32_t off = ch_as_ptr(args[0]);
+        if (off == 0u) return 0;
+        ChCellHeader hdr;
+        memcpy(&hdr, cage + off, sizeof(hdr));
+        if (hdr.kind != CH_CELL_UPVAL_CELL) return 0;
+        uint32_t sv;
+        memcpy(&sv, cage + off + offsetof(ChUpvalCell, slot), 4);
+        *out = ch_unpack_sv(cage, sv);
+        return 1;
+    }
     case CH_NATIVE_FAST_OBJECT_KEYS:
         return argc >= 1 && ch_interp_object_keys(vm, args[0], out);
     case CH_NATIVE_FAST_OBJECT_ENTRIES:
@@ -4222,6 +4699,58 @@ static __attribute__((noinline)) int32_t ch_interp_gen_next(
     return CH_DISPATCH_OK;
 }
 
+/* Map.prototype.forEach and Set.prototype.forEach on a plain Map/Set receiver with a plain closure
+ * callback of the active realm. Runs each live entry through ch_interp_call_closure_nested,
+ * re-reading t->count and t->entries on every step so mutations (set/add/delete/clear) during
+ * iteration observe ES spec semantics. */
+static __attribute__((noinline)) int32_t ch_interp_coll_for_each(
+    ChVmState *vm,
+    ChCallFrame *fp,
+    const uint32_t *ip,
+    uint32_t kind,
+    uint64_t thisVal,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out
+) {
+    if (argc < 1u || vm->hasFuelLimit != 0 || vm->hostCallDepth >= vm->hostCallDepthMax) return CH_DISPATCH_FALLBACK;
+    const uint32_t isSet = (kind == CH_NATIVE_FAST_SET_FOR_EACH) ? 1u : 0u;
+    ChCollTable *t = ch_interp_coll_table(vm, thisVal, isSet);
+    if (t == NULL) return CH_DISPATCH_FALLBACK;
+    const uint64_t cb = args[0];
+    if (!ch_is_closure(cb) || ch_as_ptr(cb) == 0u) return CH_DISPATCH_FALLBACK;
+    const uint32_t fnId = ch_interp_prepare_closure_target(vm, fp, ip, ch_as_ptr(cb), CH_FLAG_CLASS_CTOR, 1);
+    if (fnId == UINT32_MAX) return CH_DISPATCH_FALLBACK;
+    if ((vm->funcs[fnId].pad0 & CH_FUNC_FLAG_COLD) != 0u && t->liveCount >= 4u) {
+        ch_sync_before_slow(vm, fp, ip);
+        if (vm->ops.prepareFunc(vm, fnId, 1u) != CH_DISPATCH_OK) return CH_DISPATCH_FALLBACK;
+    }
+    const uint32_t numRegs = vm->funcs[fnId].numRegs;
+    if (fp + 1 >= vm->frameEnd || fp->regs + vm->funcs[fp->fnId].numRegs + 3u + numRegs > vm->regEnd) return CH_DISPATCH_FALLBACK;
+    if (t->count == 0u) {
+        *out = CH_ETAG_UNDEFINED;
+        return CH_DISPATCH_OK;
+    }
+    ch_sync_before_slow(vm, fp, ip);
+    enum { R_O, R_CB, R_THIS, R_COUNT };
+    uint64_t roots[R_COUNT] = { thisVal, cb, argc > 1u ? args[1] : CH_ETAG_UNDEFINED };
+    ChRootBlock block = { vm->cRootChain, roots, R_COUNT, 0 };
+    vm->cRootChain = &block;
+    int32_t st = CH_DISPATCH_OK;
+    uint32_t i = 0u;
+    while (i < t->count && st == CH_DISPATCH_OK) {
+        const ChCollEntry e = t->entries[i];
+        i++;
+        if (e.alive == 0u) continue;
+        const uint64_t cbArgs[3] = { isSet ? e.key : e.value, e.key, roots[R_O] };
+        uint64_t ignored = CH_ETAG_UNDEFINED;
+        st = ch_interp_call_closure_nested(vm, ch_as_ptr(roots[R_CB]), fnId, roots[R_THIS], cbArgs, 3u, &ignored);
+    }
+    vm->cRootChain = block.prev;
+    if (st == CH_DISPATCH_OK) *out = CH_ETAG_UNDEFINED;
+    return st;
+}
+
 static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, ChCallFrame *fp, const uint32_t *ip, ChPic4 *ics, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint32_t dst, uint64_t *out) {
     if (ch_is_object(callee)) {
         const uint32_t off = ch_as_ptr(callee);
@@ -4237,6 +4766,9 @@ static __attribute__((noinline)) int32_t ch_interp_call_native(ChVmState *vm, Ch
                 } else if ((hdr.aux >= CH_NATIVE_FAST_ARRAY_FOR_EACH && hdr.aux <= CH_NATIVE_FAST_ARRAY_FIND_INDEX) ||
                            hdr.aux == CH_NATIVE_FAST_ARRAY_REDUCE || hdr.aux == CH_NATIVE_FAST_ARRAY_FLAT_MAP) {
                     const int32_t st = ch_interp_array_iter(vm, fp, ip, hdr.aux, thisVal, args, argc, out);
+                    if (st != CH_DISPATCH_FALLBACK) return st;
+                } else if (hdr.aux == CH_NATIVE_FAST_MAP_FOR_EACH || hdr.aux == CH_NATIVE_FAST_SET_FOR_EACH) {
+                    const int32_t st = ch_interp_coll_for_each(vm, fp, ip, hdr.aux, thisVal, args, argc, out);
                     if (st != CH_DISPATCH_FALLBACK) return st;
                 } else if (hdr.aux != CH_NATIVE_FAST_NONE && ch_interp_call_builtin(vm, hdr.aux, thisVal, args, argc, out)) {
                     return CH_DISPATCH_OK;
@@ -4339,30 +4871,6 @@ static inline __attribute__((always_inline)) int ch_pic_get_prop_own4(const uint
         if (kind == CH_PIC_EMPTY) return 0;
     }
     return 0;
-}
-
-/* Interpreter-only SmallValue pack with no allocation: SMI-range integers (not -0), the pointer
- * tags, and the immediates. Returns 0 for every other number (those need a heap double), so the
- * caller takes the general path. For the values it accepts, it produces the same SmallValue as
- * ch_try_pack_sv_fast. */
-static inline __attribute__((always_inline)) int ch_interp_pack_sv_noalloc(uint64_t v, uint32_t *outSv) {
-    if (v < CH_FIRST_TAG_BITS) {
-#if defined(__aarch64__)
-        /* FCVTZS saturates and maps NaN to 0, so the round trip rejects every non-integral, NaN,
-         * or out-of-range value; the unsigned compare applies the 29-bit SMI range, and the bit
-         * compare rejects -0 (which round-trips through 0). */
-        const double d = ch_u64_to_f64(v);
-        const int64_t i = vcvtd_s64_f64(d);
-        if ((double)i != d || (uint64_t)i + 268435456u >= 536870912u || v == UINT64_C(0x8000000000000000)) {
-            return 0;
-        }
-        *outSv = ((uint32_t)i << 3) | CH_STAG_SMI;
-        return 1;
-#else
-        return ch_try_pack_sv_noalloc(v, outSv);
-#endif
-    }
-    return ch_try_pack_sv_noalloc(v, outSv);
 }
 
 /* Interpreter-only CH_OP_LOAD_ARGUMENTS without rest parameters: builds the `arguments` object
@@ -5063,6 +5571,22 @@ enum {
      * probes the 4-entry PIC once and invokes vm->jsiHostCallFast without bouncing through
      * ch_tc_call_method -> ch_tc_call_method_slow. */
     CH_XOP_CALL_METHOD_JSI,
+    /* Adaptive runtime-quickened native builtin method site (written only in warm code):
+     * probes the 4-entry PIC once (array/object/string/native-fn receivers) and dispatches
+     * directly to C builtin fast paths without bouncing through ch_tc_call_method_slow. */
+    CH_XOP_CALL_METHOD_BUILTIN,
+    /* Adaptive runtime-quickened static closure method site (written only in warm code):
+     * probes CH_PIC_FN_OWN_INLINE on a closure/native-fn receiver and pushes the closure frame
+     * directly without bouncing through ch_tc_call_method_slow -> ch_tc_do_call_cold_impl. */
+    CH_XOP_CALL_METHOD_STATIC,
+    /* Adaptive runtime-quickened direct C builtin call site (CH_OP_CALL -> CH_XOP_CALL_BUILTIN):
+     * dispatches pure C builtins and super() construct helpers directly without bouncing through
+     * ch_tc_call -> ch_tc_call_slow -> ch_interp_call_native. */
+    CH_XOP_CALL_BUILTIN,
+    /* Adaptive runtime-quickened ByVal string-keyed object element read/write sites
+     * (CH_OP_GET_ELEM / CH_OP_SET_ELEM -> ByVal fast path without numeric array miss). */
+    CH_XOP_GET_ELEM_BYVAL,
+    CH_XOP_SET_ELEM_BYVAL,
     /* Word 0 of a function that has not run yet (see chamois_interp_fuse_on_entry). */
     CH_XOP_FUSE_ENTRY,
     CH_XOP_COUNT
@@ -6036,6 +6560,11 @@ int32_t chamois_dispatch_run(ChVmState *vm, ChCallFrame *entryFp, uint64_t *outR
         [CH_XOP_GET_PROP_MEGA] = &&L_x_get_prop_mega,
         [CH_XOP_CALL_METHOD_MEGA] = &&L_x_call_method_mega,
         [CH_XOP_CALL_METHOD_JSI] = &&L_x_call_method_jsi,
+        [CH_XOP_CALL_METHOD_BUILTIN] = &&L_x_call_method_builtin,
+        [CH_XOP_CALL_METHOD_STATIC] = &&L_x_call_method_static,
+        [CH_XOP_CALL_BUILTIN] = &&L_x_call_builtin,
+        [CH_XOP_GET_ELEM_BYVAL] = &&L_x_get_elem_byval,
+        [CH_XOP_SET_ELEM_BYVAL] = &&L_x_set_elem_byval,
         [CH_XOP_UNDEF_PROLOGUE] = &&L_x_undef_prologue,
         [CH_XOP_FUSE_ENTRY] = &&L_x_fuse_entry,
     };
@@ -8197,12 +8726,15 @@ L_x_move2:
 L_x_move_call:
     regs[A_OF(w)] = regs[B_OF(w)];
     w = *ip++;
+    if (__builtin_expect(OP_OF(w) == CH_XOP_CALL_BUILTIN, 0)) goto L_x_call_builtin;
     goto L_call;
 
 L_x_move_call_method:
     regs[A_OF(w)] = regs[B_OF(w)];
     w = *ip++;
     if (__builtin_expect(OP_OF(w) != CH_OP_CALL_METHOD, 0)) {
+        if (OP_OF(w) == CH_XOP_CALL_METHOD_BUILTIN) goto L_x_call_method_builtin;
+        if (OP_OF(w) == CH_XOP_CALL_METHOD_STATIC) goto L_x_call_method_static;
         if (OP_OF(w) == CH_XOP_CALL_METHOD_JSI) goto L_x_call_method_jsi;
         goto L_x_call_method_mega;
     }
@@ -8968,6 +9500,8 @@ L_x_this_call_method: {
     regs[A_OF(w)] = tv;
     w = *ip++;
     if (__builtin_expect(OP_OF(w) != CH_OP_CALL_METHOD, 0)) {
+        if (OP_OF(w) == CH_XOP_CALL_METHOD_BUILTIN) goto L_x_call_method_builtin;
+        if (OP_OF(w) == CH_XOP_CALL_METHOD_STATIC) goto L_x_call_method_static;
         if (OP_OF(w) == CH_XOP_CALL_METHOD_JSI) goto L_x_call_method_jsi;
         goto L_x_call_method_mega;
     }
@@ -9029,6 +9563,153 @@ L_x_call_method_jsi: {
         }
     }
     goto L_call_method;
+}
+
+L_x_call_method_builtin: {
+    if (__builtin_expect(ics != NULL && vm->hasFuelLimit == 0u, 1)) {
+        const uint8_t reg = B_OF(w);
+        const uint64_t thisVal = regs[reg];
+        uint32_t fnOff;
+        if (__builtin_expect(ch_interp_get_builtin_method_off(vm, cage, vm->picEpoch, thisVal, &ics[ip[0] >> 16], &fnOff), 1)) {
+            ChCellHeader nhdr;
+            memcpy(&nhdr, cage + fnOff, sizeof(nhdr));
+            if (__builtin_expect(nhdr.kind == CH_CELL_NATIVE_FN &&
+                    (nhdr.flags & CH_FLAG_JSI_HOST_FN) == 0u &&
+                    nhdr.aux != CH_NATIVE_FAST_NONE, 1)) {
+                const uint8_t dst = A_OF(w);
+                const uint8_t argc = C_OF(w);
+                const uint16_t bKind = nhdr.aux;
+                uint64_t out = CH_ETAG_UNDEFINED;
+                if (bKind == CH_NATIVE_FAST_ARRAY_PUSH && argc == 1u) {
+                    if (__builtin_expect(ch_try_array_append_fast(vm, cage, thisVal, regs[reg + 1u], &out), 1)) {
+                        ip++;
+                        regs[dst] = out;
+                        DISPATCH();
+                    }
+                } else if ((bKind >= CH_NATIVE_FAST_MAP_GET && bKind <= CH_NATIVE_FAST_SET_ADD) ||
+                           bKind == CH_NATIVE_FAST_MAP_DELETE || bKind == CH_NATIVE_FAST_SET_DELETE) {
+                    if (__builtin_expect(ch_interp_coll_op(vm, bKind, thisVal, &regs[reg + 1u], argc, &out), 1)) {
+                        ip++;
+                        regs[dst] = out;
+                        DISPATCH();
+                    }
+                } else if ((bKind >= CH_NATIVE_FAST_ARRAY_FOR_EACH && bKind <= CH_NATIVE_FAST_ARRAY_FIND_INDEX) ||
+                           bKind == CH_NATIVE_FAST_ARRAY_REDUCE || bKind == CH_NATIVE_FAST_ARRAY_FLAT_MAP) {
+                    ip++;
+                    const int32_t st = ch_interp_array_iter(vm, fp, ip, bKind, thisVal, &regs[reg + 1u], argc, &out);
+                    if (st != CH_DISPATCH_FALLBACK) {
+                        HANDLE_STATUS(st);
+                        cage = vm->cageBase;
+                        fm = &vm->funcs[fp->fnId];
+                        ics = fm->ics;
+                        regs[dst] = out;
+                        DISPATCH();
+                    }
+                    ip--;
+                    cage = vm->cageBase;
+                    fm = &vm->funcs[fp->fnId];
+                    ics = fm->ics;
+                } else if (bKind == CH_NATIVE_FAST_MAP_FOR_EACH || bKind == CH_NATIVE_FAST_SET_FOR_EACH) {
+                    ip++;
+                    const int32_t st = ch_interp_coll_for_each(vm, fp, ip, bKind, thisVal, &regs[reg + 1u], argc, &out);
+                    if (st != CH_DISPATCH_FALLBACK) {
+                        HANDLE_STATUS(st);
+                        cage = vm->cageBase;
+                        fm = &vm->funcs[fp->fnId];
+                        ics = fm->ics;
+                        regs[dst] = out;
+                        DISPATCH();
+                    }
+                    ip--;
+                    cage = vm->cageBase;
+                    fm = &vm->funcs[fp->fnId];
+                    ics = fm->ics;
+                } else if (ch_interp_call_builtin(vm, bKind, thisVal, &regs[reg + 1u], argc, &out)) {
+                    ip++;
+                    regs[dst] = out;
+                    DISPATCH();
+                }
+            }
+        }
+    }
+    goto L_call_method;
+}
+
+L_x_call_method_static: {
+    uint32_t clOff;
+    if (__builtin_expect(ics != NULL && ch_interp_get_static_closure_off(cage, vm->picEpoch, regs[B_OF(w)], &ics[ip[0] >> 16], &clOff), 1)) {
+        callDst = A_OF(w);
+        callReg = B_OF(w);
+        callArgStart = (uint8_t)(callReg + 1u);
+        callArgc = C_OF(w);
+        callThis = regs[callReg];
+        callCallee = CH_PTAG_CLOSURE | (uint64_t)clOff;
+        ip++;
+        goto L_do_call;
+    }
+    goto L_call_method;
+}
+
+L_x_call_builtin: {
+    if (__builtin_expect(vm->hasFuelLimit == 0u, 1)) {
+        const uint8_t reg = B_OF(w);
+        const uint64_t callee = regs[reg];
+        if (__builtin_expect(ch_is_object(callee), 1)) {
+            const uint32_t off = ch_as_ptr(callee);
+            if (__builtin_expect(off != 0u, 1)) {
+                ChCellHeader nhdr;
+                memcpy(&nhdr, cage + off, sizeof(nhdr));
+                if (__builtin_expect(nhdr.kind == CH_CELL_NATIVE_FN &&
+                        (nhdr.flags & CH_FLAG_JSI_HOST_FN) == 0u &&
+                        nhdr.aux != CH_NATIVE_FAST_NONE, 1)) {
+                    const uint8_t dst = A_OF(w);
+                    const uint8_t argc = C_OF(w);
+                    const uint16_t bKind = nhdr.aux;
+                    if (bKind == CH_NATIVE_FAST_CONSTRUCT_ARGS ||
+                        bKind == CH_NATIVE_FAST_CONSTRUCT_FORWARD ||
+                        bKind == CH_NATIVE_FAST_REFLECT_CONSTRUCT) {
+                        const int direct = bKind == CH_NATIVE_FAST_CONSTRUCT_FORWARD ? 2 : (bKind == CH_NATIVE_FAST_CONSTRUCT_ARGS ? 1 : 0);
+                        if (ch_interp_reflect_construct_frame(vm, fp, ip, ics, &regs[reg + 1u], argc, dst, direct) != NULL) {
+                            fp = fp + 1;
+                            vm->fp = fp;
+                            cage = vm->cageBase;
+                            fm = &vm->funcs[fp->fnId];
+                            ip = fm->code;
+                            regs = fp->regs;
+                            ics = fm->ics;
+                            DISPATCH();
+                        }
+                        cage = vm->cageBase;
+                        fm = &vm->funcs[fp->fnId];
+                        ics = fm->ics;
+                    } else {
+                        uint64_t out = CH_ETAG_UNDEFINED;
+                        if (__builtin_expect(ch_interp_call_builtin(vm, bKind, CH_ETAG_UNDEFINED, &regs[reg + 1u], argc, &out), 1)) {
+                            regs[dst] = out;
+                            DISPATCH();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    goto L_call;
+}
+
+L_x_get_elem_byval: {
+    uint64_t hitVal;
+    if (__builtin_expect(ch_interp_byval_get_fast(vm, cage, regs[B_OF(w)], regs[C_OF(w)], &hitVal), 1)) {
+        regs[A_OF(w)] = hitVal;
+        DISPATCH();
+    }
+    goto L_get_elem;
+}
+
+L_x_set_elem_byval: {
+    if (__builtin_expect(ch_interp_byval_set_fast(vm, cage, regs[A_OF(w)], regs[B_OF(w)], regs[C_OF(w)]), 1)) {
+        DISPATCH();
+    }
+    goto L_set_elem;
 }
 
 #undef DISPATCH
@@ -9756,7 +10437,15 @@ void chamois_interp_unfuse_copy(const uint32_t *src, uint32_t *dst, uint32_t cod
                         canonOp = CH_OP_GET_PROP; break;
                     case CH_XOP_CALL_METHOD_MEGA:
                     case CH_XOP_CALL_METHOD_JSI:
+                    case CH_XOP_CALL_METHOD_BUILTIN:
+                    case CH_XOP_CALL_METHOD_STATIC:
                         canonOp = CH_OP_CALL_METHOD; break;
+                    case CH_XOP_CALL_BUILTIN:
+                        canonOp = CH_OP_CALL; break;
+                    case CH_XOP_GET_ELEM_BYVAL:
+                        canonOp = CH_OP_GET_ELEM; break;
+                    case CH_XOP_SET_ELEM_BYVAL:
+                        canonOp = CH_OP_SET_ELEM; break;
                     case CH_XOP_ADD_MOVE: canonOp = CH_OP_ADD; break;
                     case CH_XOP_SUB_MOVE: canonOp = CH_OP_SUB; break;
                     case CH_XOP_MUL_MOVE: canonOp = CH_OP_MUL; break;

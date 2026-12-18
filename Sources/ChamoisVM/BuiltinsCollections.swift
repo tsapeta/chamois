@@ -2881,7 +2881,9 @@ extension JSVM {
             let id = vm.nextCollectionId
             vm.nextCollectionId &+= 1
             try vm.setCollectionId(objIdx: objIdx, id: id, cidAtom: cidAtom)
-            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!)
+            let backing = JSMapBacking(ownerPtr: vm.tempRoot(at: objIdx).asPtr!)
+            vm.mapBackings[id] = backing
+            vm.publishCollTable(id: id, owner: backing, table: backing.table)
             if iterIdx >= 0 {
                 let setFn = try vm.getPropertyThrowing(vm.tempRoot(at: objIdx), atomId: vm.internAtom("set"))
                 guard vm.isCallable(setFn) else {
@@ -2974,7 +2976,9 @@ extension JSVM {
             let id = vm.nextCollectionId
             vm.nextCollectionId &+= 1
             try vm.setCollectionId(objIdx: mapIdx, id: id, cidAtom: cidAtom)
-            vm.mapBackings[id] = JSMapBacking(ownerPtr: vm.tempRoot(at: mapIdx).asPtr!)
+            let groupBacking = JSMapBacking(ownerPtr: vm.tempRoot(at: mapIdx).asPtr!)
+            vm.mapBackings[id] = groupBacking
+            vm.publishCollTable(id: id, owner: groupBacking, table: groupBacking.table)
             var k = 0
             while true {
                 let step = try vm.call(vm.tempRoot(at: nextIdx), thisVal: vm.tempRoot(at: itIdx), args: [])
@@ -3060,6 +3064,7 @@ extension JSVM {
             }
             return .bool(vm.mapDelete(b, key: args.isEmpty ? .undefined : args[0]))
         }, name: "delete", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("delete")), CH_NATIVE_FAST_MAP_DELETE)
 
         try defineBuiltin(mapProtoVal, name: "clear", value: try registerNativeFunction({ vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.mapBacking(id) else {
@@ -3127,6 +3132,7 @@ extension JSVM {
             }
             return .undefined
         }, name: "forEach", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(mapProtoVal, atomId: internAtom("forEach")), CH_NATIVE_FAST_MAP_FOR_EACH)
 
         try defineBuiltin(mapProtoVal, name: "keys", value: try registerNativeFunction({ vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), vm.mapBacking(id) != nil else {
@@ -3185,6 +3191,7 @@ extension JSVM {
                 rawObj.advanced(by: MemoryLayout<ChObjectCell>.stride).assumingMemoryBound(to: UInt32.self)[0] = (id << 3) | CH_STAG_SMI
                 let backing = JSSetBacking(ownerPtr: objPtr)
                 vm.setBackings[id] = backing
+                vm.publishCollTable(id: id, owner: backing, table: backing.table)
                 return (.object(objPtr), id, backing)
             }
             let objPtr = try vm.allocObjectCell(inlineCap: 2, proto: vm.setProto)
@@ -3505,6 +3512,7 @@ extension JSVM {
             let val = args.isEmpty ? .undefined : args[0]
             return .bool(setDeleteFast(vm, backing: b, rawVal: val))
         }, name: "delete", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(setProtoVal, atomId: internAtom("delete")), CH_NATIVE_FAST_SET_DELETE)
 
         try defineBuiltin(setProtoVal, name: "clear", value: try registerNativeFunction({ vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), let b = vm.setBacking(id) else {
@@ -3534,6 +3542,7 @@ extension JSVM {
             }
             return .undefined
         }, name: "forEach", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(setProtoVal, atomId: internAtom("forEach")), CH_NATIVE_FAST_SET_FOR_EACH)
 
         let setValuesFn = try registerNativeFunction({ vm, thisVal, _ in
             guard let id = vm.collectionIdOf(thisVal), vm.setBacking(id) != nil else {

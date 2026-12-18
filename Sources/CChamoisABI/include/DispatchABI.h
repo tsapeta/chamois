@@ -563,6 +563,14 @@ typedef struct {
 #define CH_NATIVE_FAST_REGEXP_EXEC       80u
 #define CH_NATIVE_FAST_REGEXP_TEST       81u
 #define CH_NATIVE_FAST_STR_REPLACE       82u
+/* Compiler's __ch_bind_this_cell(cell, inst) and __ch_peek_this_cell(cell) helpers (derived super()). */
+#define CH_NATIVE_FAST_BIND_THIS_CELL    83u
+#define CH_NATIVE_FAST_PEEK_THIS_CELL    84u
+/* Map/Set delete (ch_interp_coll_op) and forEach (ch_interp_coll_for_each) C fast paths. */
+#define CH_NATIVE_FAST_MAP_DELETE        85u
+#define CH_NATIVE_FAST_SET_DELETE        86u
+#define CH_NATIVE_FAST_MAP_FOR_EACH      87u
+#define CH_NATIVE_FAST_SET_FOR_EACH      88u
 
 #define CH_REGEXP_FAST_CACHE_SIZE        512u
 #define CH_REGEXP_FAST_CACHE_MASK        511u
@@ -3123,15 +3131,25 @@ CH_HOT_INLINE int ch_pic_set_prop_fast(ChVmState *vm, uint32_t epoch, uint64_t o
             ChClosureCell cl;
             memcpy(&cl, cage + off, sizeof(cl));
             if (!(cl.header.flags & CH_FLAG_FROZEN) && cl.pad != 0) {
-                ChCellHeader ph;
-                memcpy(&ph, cage + cl.pad, sizeof(ph));
-                if (ph.kind == CH_CELL_OBJECT && !(ph.flags & CH_FLAG_FROZEN)) {
+                ChObjectCell po;
+                memcpy(&po, cage + cl.pad, sizeof(po));
+                if (po.header.kind == CH_CELL_OBJECT && !(po.header.flags & CH_FLAG_FROZEN)) {
                     uint32_t wantKe = (epoch << 8) | CH_PIC_FN_OWN_INLINE;
                     for (int i = 0; i < 4; i++) {
                         const ChPicEntry *e = &ic->entries[i];
                         if ((e->kindEpoch & 0xffu) == CH_PIC_EMPTY) break;
-                        if (e->shapeId == ph.extra && e->kindEpoch == wantKe && e->slot < ph.aux) {
-                            return ch_store_slot_owned(vm, cage, cl.pad, ph.flags, cl.pad + (uint32_t)sizeof(ChObjectCell) + e->slot * 4u, val);
+                        if (e->shapeId == po.header.extra && e->kindEpoch == wantKe) {
+                            if (e->slot < po.header.aux) {
+                                return ch_store_slot_owned(vm, cage, cl.pad, po.header.flags, cl.pad + (uint32_t)sizeof(ChObjectCell) + e->slot * 4u, val);
+                            }
+                            if (po.overflow != 0u) {
+                                const uint32_t oi = e->slot - (uint32_t)po.header.aux;
+                                ChSmallValueArrayCell ov;
+                                memcpy(&ov, cage + po.overflow, sizeof(ov));
+                                if (ov.header.kind == CH_CELL_SV_ARRAY && oi < ov.len) {
+                                    return ch_store_slot_owned(vm, cage, po.overflow, ov.header.flags, po.overflow + (uint32_t)sizeof(ChSmallValueArrayCell) + oi * 4u, val);
+                                }
+                            }
                         }
                     }
                 }
@@ -3611,7 +3629,9 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
             ChCellHeader hh;
             memcpy(&hh, cage + arrProto, sizeof(hh));
             if (hh.kind != CH_CELL_OBJECT || hh.extra != e->holderShape) return 0;
-            return ch_mega_read_obj_slot(cage, arrProto, hh.aux, e->slot, outVal);
+            if (!ch_mega_read_obj_slot(cage, arrProto, hh.aux, e->slot, outVal)) return 0;
+            ch_mega_backfill_pic(ic, vm->picEpoch, e->holderShape, (vm->picEpoch << 8) | CH_PIC_ARRAY_PROTO_INLINE, e->slot, arrProto);
+            return 1;
         }
         return 0;
     }
@@ -3623,7 +3643,9 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
         ChCellHeader hh;
         memcpy(&hh, cage + e->aux, sizeof(hh));
         if (hh.kind != CH_CELL_OBJECT || hh.extra != e->holderShape) return 0;
-        return ch_mega_read_obj_slot(cage, e->aux, hh.aux, e->slot, outVal);
+        if (!ch_mega_read_obj_slot(cage, e->aux, hh.aux, e->slot, outVal)) return 0;
+        ch_mega_backfill_pic(ic, vm->picEpoch, e->holderShape, (vm->picEpoch << 8) | CH_PIC_STRING_PROTO_INLINE, e->slot, e->aux);
+        return 1;
     }
     if (ch_is_closure(objVal)) {
         const uint32_t off = ch_as_ptr(objVal);
@@ -3679,7 +3701,9 @@ static inline int ch_mega_get_fast(const ChVmState *vm, const uint8_t *cage, uin
         ChCellHeader hh;
         memcpy(&hh, cage + e->aux, sizeof(hh));
         if (hh.kind != CH_CELL_OBJECT || hh.extra != e->holderShape) return 0;
-        return ch_mega_read_obj_slot(cage, e->aux, hh.aux, e->slot, outVal);
+        if (!ch_mega_read_obj_slot(cage, e->aux, hh.aux, e->slot, outVal)) return 0;
+        ch_mega_backfill_pic(ic, vm->picEpoch, e->holderShape, (vm->picEpoch << 8) | CH_PIC_CLOSURE_PROTO_INLINE, e->slot, e->aux);
+        return 1;
     }
     return 0;
 }
@@ -4006,11 +4030,15 @@ static inline const ChByValEntry *ch_byval_find(const ChByValEntry *cache, uint3
                                                 uint64_t lo, uint64_t hi, uint64_t hi2, uint64_t hi3,
                                                 uint32_t len, uint32_t epoch) {
     const ChByValEntry *e = &cache[idx];
-    if (e->shapeId == shapeId && e->keyLo == lo && e->keyHi == hi && e->keyHi2 == hi2 && e->keyHi3 == hi3 && e->keyLen == len && (e->kindEpoch >> 8) == epoch) {
+    if (e->shapeId == shapeId &&
+        ((e->keyLo ^ lo) | (e->keyHi ^ hi) | (e->keyHi2 ^ hi2) | (e->keyHi3 ^ hi3)) == 0u &&
+        e->keyLen == len && (e->kindEpoch >> 8) == epoch) {
         return e;
     }
     e = &cache[idx ^ 1u];
-    if (e->shapeId == shapeId && e->keyLo == lo && e->keyHi == hi && e->keyHi2 == hi2 && e->keyHi3 == hi3 && e->keyLen == len && (e->kindEpoch >> 8) == epoch) {
+    if (e->shapeId == shapeId &&
+        ((e->keyLo ^ lo) | (e->keyHi ^ hi) | (e->keyHi2 ^ hi2) | (e->keyHi3 ^ hi3)) == 0u &&
+        e->keyLen == len && (e->kindEpoch >> 8) == epoch) {
         return e;
     }
     return NULL;
@@ -5057,6 +5085,37 @@ static __attribute__((noinline, unused)) int ch_concat_str_append(ChVmState *vm,
     return ch_append_tail_bytes(vm, loff, rsrc, rhdr.extra, rhdr.flags, outVal);
 }
 
+/* Inline byte copy for short strings (<= 16 bytes) using exact-bounds head+tail loads/stores,
+ * avoiding dynamic _platform_memmove PLT calls in string concat and Array.prototype.join. */
+static inline void ch_copy_small_bytes(uint8_t *dst, const uint8_t *src, uint32_t len) {
+    if (len <= 8u) {
+        if (len >= 4u) {
+            uint32_t a, b;
+            memcpy(&a, src, 4u);
+            memcpy(&b, src + len - 4u, 4u);
+            memcpy(dst, &a, 4u);
+            memcpy(dst + len - 4u, &b, 4u);
+        } else if (len >= 2u) {
+            uint16_t a;
+            memcpy(&a, src, 2u);
+            memcpy(dst, &a, 2u);
+            dst[len - 1u] = src[len - 1u];
+        } else if (len == 1u) {
+            dst[0] = src[0];
+        }
+        return;
+    }
+    if (len <= 16u) {
+        uint64_t a, b;
+        memcpy(&a, src, 8u);
+        memcpy(&b, src + len - 8u, 8u);
+        memcpy(dst, &a, 8u);
+        memcpy(dst + len - 8u, &b, 8u);
+        return;
+    }
+    memcpy(dst, src, len);
+}
+
 static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
     if (__builtin_expect(vm->gcStress != 0, 0)) return 0;
     if (__builtin_expect(!ch_is_string(lhs) || !ch_is_string(rhs), 0)) {
@@ -5115,13 +5174,44 @@ static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, 
             }
         }
     } else {
-        if (llen > 0) memcpy(body, lsrc, llen);
-        if (rlen > 0) memcpy(body + llen, rsrc, rlen);
+        if (llen > 0) ch_copy_small_bytes(body, lsrc, llen);
+        if (rlen > 0) ch_copy_small_bytes(body + llen, rsrc, rlen);
     }
     *outVal = CH_PTAG_STRING | (uint64_t)off;
     return 1;
 }
 #else
+/* Inline byte copy for short strings (<= 16 bytes) using exact-bounds head+tail loads/stores,
+ * avoiding dynamic _platform_memmove PLT calls in string concat and Array.prototype.join. */
+static inline void ch_copy_small_bytes(uint8_t *dst, const uint8_t *src, uint32_t len) {
+    if (len <= 8u) {
+        if (len >= 4u) {
+            uint32_t a, b;
+            memcpy(&a, src, 4u);
+            memcpy(&b, src + len - 4u, 4u);
+            memcpy(dst, &a, 4u);
+            memcpy(dst + len - 4u, &b, 4u);
+        } else if (len >= 2u) {
+            uint16_t a;
+            memcpy(&a, src, 2u);
+            memcpy(dst, &a, 2u);
+            dst[len - 1u] = src[len - 1u];
+        } else if (len == 1u) {
+            dst[0] = src[0];
+        }
+        return;
+    }
+    if (len <= 16u) {
+        uint64_t a, b;
+        memcpy(&a, src, 8u);
+        memcpy(&b, src + len - 8u, 8u);
+        memcpy(dst, &a, 8u);
+        memcpy(dst + len - 8u, &b, 8u);
+        return;
+    }
+    memcpy(dst, src, len);
+}
+
 static inline int ch_concat_str_fast(ChVmState *vm, uint64_t lhs, uint64_t rhs, uint64_t *outVal) {
     return vm->aotHelpers->concatStrFast(vm, lhs, rhs, outVal);
 }

@@ -4777,11 +4777,13 @@ extension JSVM {
             }
             return vm.tempRoot(at: valIdx)
         })
-        try setGlobal("__ch_get_super_ctor", try registerNativeFunction { vm, _, args in
+        let getSuperCtorFn = try registerNativeFunction { vm, _, args in
             guard let cls = args.first else { return .null }
             return try vm.getPrototypeOfThrowing(cls)
-        })
-        try setGlobal("__ch_bind_this_cell", try registerNativeFunction { vm, _, args in
+        }
+        setNativeFastKind(getSuperCtorFn, CH_NATIVE_FAST_GET_PROTOTYPE_OF)
+        try setGlobal("__ch_get_super_ctor", getSuperCtorFn)
+        let bindThisCellFn = try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else { return .undefined }
             let thisCell = args[0]
             let inst = args[1]
@@ -4794,11 +4796,15 @@ extension JSVM {
             }
             try vm.writeUpvalCellValue(vm.tempRoot(at: mark), value: vm.tempRoot(at: instIdx))
             return vm.tempRoot(at: instIdx)
-        })
-        try setGlobal("__ch_peek_this_cell", try registerNativeFunction { vm, _, args in
+        }
+        setNativeFastKind(bindThisCellFn, CH_NATIVE_FAST_BIND_THIS_CELL)
+        try setGlobal("__ch_bind_this_cell", bindThisCellFn)
+        let peekThisCellFn = try registerNativeFunction { vm, _, args in
             guard let thisCell = args.first else { return .empty }
             return vm.readUpvalCellValue(thisCell)
-        })
+        }
+        setNativeFastKind(peekThisCellFn, CH_NATIVE_FAST_PEEK_THIS_CELL)
+        try setGlobal("__ch_peek_this_cell", peekThisCellFn)
         try setGlobal("__ch_super_get", try registerNativeFunction { vm, _, args in
             guard args.count >= 3 else { return .undefined }
             let mark = vm.pushTempRoot(args[0])
