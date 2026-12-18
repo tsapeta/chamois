@@ -6,7 +6,7 @@ Embeddable JavaScript & TypeScript engine built for Swift 6 (macOS, iOS, Linux, 
 - **Microsecond VM fork & rollback (Swift API):** Checkpoint, fork (`73,708 ns`, ~13,500 isolated sandboxes/sec), and roll back (`28,417 ns`) a warmed ~1 MiB VM with deterministic fuel and memory caps.
 - **Direct TypeScript, JSX/TSX & `node_modules` resolution:** Run `.ts`, `.jsx`, and `.tsx` files directly (classic and React 17+ automatic JSX runtimes, `@jsx` / `@jsxImportSource` pragmas) with full `node_modules` (`package.json` `exports`/`imports`, scoped packages, symlinks) and CommonJS interop, compile hot functions to native C11 with `--aot` (`.dylib`/`.so`/`.dll`), or emit App Store-ready static `.a` archives with `chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`.
 - **Standalone native executables:** Bundle JS/TS/TSX scripts, multi-file ES/CJS module graphs, and `node_modules` dependencies into self-contained executables (`chamois build app.tsx -o myapp [--aot --pgo app.cpuprofile --aot-size]`) on macOS (Mach-O, ~5.5 MiB), Linux (ELF), and Windows (PE).
-- **Zero-copy `.chbc` v2 bytecode:** Precompile JS/TS bundles with `chamois compile` (or `chamoisc`) and execute them via `mmap`.
+- **Zero-copy `.chbc` v3 bytecode:** Precompile JS/TS bundles with `chamois compile` (or `chamoisc`) and execute them via `mmap`.
 - **Web/WinterCG globals & zero-bloat `Intl`:** Built-in `fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.subtle`, `structuredClone`, timers, plus full ECMA-402 `Intl` with zero bundled ICU tables.
 - **CPU Profiler + Chrome DevTools (CDP):** Export V8 `.cpuprofile` flamegraphs and PGO AOT recommendations (`--profile`, `--profile-out`), or attach Chrome DevTools via `--inspect` / `--inspect-brk`.
 - **Interactive REPL:** Line editing, Tab completion, pretty inspection, top-level `await`, and `.aot` / `.c` commands.
@@ -32,7 +32,7 @@ npx chamois run --jit app.ts
 npx chamois build app.ts -o ./myapp
 npx chamois build app.ts -o ./myapp --aot
 
-# Precompile JS/TS to .chbc v2 bytecode and run it
+# Precompile JS/TS to .chbc v3 bytecode and run it
 npx chamois compile app.ts -o app.chbc
 npx chamois app.chbc
 
