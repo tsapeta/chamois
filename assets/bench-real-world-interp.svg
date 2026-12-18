@@ -1,0 +1,229 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 780" width="1200" height="780" fill="none" role="img" aria-label="Chamois Pure Interpreter Real-World App and React Patterns Benchmarks">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0c1018"/>
+      <stop offset="58%" stop-color="#090c12"/>
+      <stop offset="100%" stop-color="#0b0e15"/>
+    </linearGradient>
+    <radialGradient id="glowTL" cx="110" cy="40" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0b0e14" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowBR" cx="1120" cy="740" r="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ea580c" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0b0e14" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="topSheen" x1="80" y1="0" x2="1120" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#fbbf24" stop-opacity="0.55"/>
+      <stop offset="68%" stop-color="#f97316" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="kpiAcc" x1="48" y1="114" x2="404" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.15"/>
+      <stop offset="72%" stop-color="#0f1520" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="barCh" x1="320" y1="0" x2="728" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="55%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fcd34d"/>
+    </linearGradient>
+    <linearGradient id="barHe" x1="320" y1="0" x2="728" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <clipPath id="cardClip"><rect x="1" y="1" width="1198" height="778" rx="20"/></clipPath>
+    <clipPath id="logoClip"><rect x="48" y="34" width="56" height="56" rx="14"/></clipPath>
+    
+    <linearGradient id="hFront" x1="380" y1="130" x2="565" y2="405" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fcd34d"/><stop offset="48%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#f97316"/></linearGradient>
+    <linearGradient id="hBack" x1="400" y1="160" x2="545" y2="405" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#d94e07"/></linearGradient>
+    <linearGradient id="hrFront" x1="520" y1="138" x2="620" y2="388" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fcd34d"/><stop offset="52%" stop-color="#fb923c"/><stop offset="100%" stop-color="#ea580c"/></linearGradient>
+    <linearGradient id="hrBack" x1="535" y1="160" x2="600" y2="385" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#c2410c"/></linearGradient>
+    <linearGradient id="nMain" x1="210" y1="590" x2="560" y2="855" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fbbf24"/><stop offset="38%" stop-color="#f97316"/><stop offset="78%" stop-color="#ea580c"/><stop offset="100%" stop-color="#c2410c"/></linearGradient>
+    <linearGradient id="nFold" x1="370" y1="490" x2="535" y2="840" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f59e0b"/><stop offset="52%" stop-color="#ea580c"/><stop offset="100%" stop-color="#c2410c"/></linearGradient>
+    <linearGradient id="nThroat" x1="455" y1="550" x2="560" y2="790" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#c2410c"/><stop offset="65%" stop-color="#ea580c"/><stop offset="100%" stop-color="#f97316"/></linearGradient>
+    <linearGradient id="headG" x1="455" y1="370" x2="775" y2="645" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fbbf24"/><stop offset="46%" stop-color="#f59e0b"/><stop offset="82%" stop-color="#fb923c"/><stop offset="100%" stop-color="#f97316"/></linearGradient>
+    <linearGradient id="jawG" x1="480" y1="530" x2="755" y2="660" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ea580c"/><stop offset="100%" stop-color="#f97316"/></linearGradient>
+    <linearGradient id="earOut" x1="306" y1="300" x2="480" y2="465" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fcd34d"/><stop offset="55%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#ea580c"/></linearGradient>
+    <linearGradient id="earIn" x1="325" y1="335" x2="455" y2="450" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ea580c"/><stop offset="100%" stop-color="#c2410c"/></linearGradient>
+
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <rect width="1200" height="780" fill="url(#bg)"/>
+    <rect width="1200" height="780" fill="url(#glowTL)"/>
+    <rect width="1200" height="780" fill="url(#glowBR)"/>
+    <rect x="80" y="1" width="1040" height="2" fill="url(#topSheen)"/>
+  </g>
+  <rect x="1" y="1" width="1198" height="778" rx="20" stroke="#1f2937" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g clip-path="url(#logoClip)">
+    <rect x="48" y="34" width="56" height="56" fill="#0d1118"/>
+    <g transform="translate(48, 34) scale(0.056)">
+      
+    <path d="M572,356 C578,266 572,188 544,167 C533,159 523,163 514,173 C536,143 566,138 588,154 C617,176 626,258 611,389 L576,368 Z" fill="url(#hrFront)"/>
+    <path d="M572,356 C578,266 572,188 544,167 C533,159 523,163 514,173 C539,150 562,152 577,175 C595,205 599,276 593,377 L576,368 Z" fill="url(#hrBack)"/>
+    <path d="M402,462 C360,522 292,585 206,620 C318,645 430,722 508,868 C538,795 544,724 554,660 C562,626 575,616 592,608 L466,472 Z" fill="url(#nMain)"/>
+    <path d="M404,468 C374,548 378,632 430,710 C464,760 492,812 508,868 C520,796 512,724 484,658 C458,596 452,534 468,480 Z" fill="url(#nFold)"/>
+    <path d="M464,516 C456,574 472,632 518,676 C532,690 542,714 544,742 C552,694 562,644 590,612 L478,504 Z" fill="url(#nThroat)"/>
+    <path d="M402,462 C364,518 302,576 206,620 C294,598 358,548 398,486 Z" fill="#fcd34d" fill-opacity="0.58"/>
+    <path d="M402,462 C386,522 384,590 416,658 C444,716 480,776 504,846 C482,772 444,704 422,642 C398,574 402,512 420,468 Z" fill="#fbbf24" fill-opacity="0.34"/>
+    <path d="M456,396 C486,368 544,360 586,374 C612,384 636,404 652,434 C664,458 686,480 718,508 C750,536 774,556 788,570 C795,578 794,590 788,608 C781,628 766,646 746,656 C726,666 704,660 676,642 C644,622 602,616 552,612 C510,608 480,584 468,540 C460,510 454,480 444,462 Z" fill="url(#headG)"/>
+    <path d="M306,300 C372,324 440,356 488,412 L462,480 C396,458 340,422 318,364 C312,344 308,322 306,300 Z" fill="url(#earOut)"/>
+    <path d="M326,326 C378,350 426,382 464,444 C410,432 364,404 338,362 C332,350 328,338 326,326 Z" fill="url(#earIn)"/>
+    <path d="M332,332 C374,354 414,382 446,430 C414,412 384,394 358,366 Z" fill="#f97316" fill-opacity="0.46"/>
+    <path d="M554,370 C596,380 628,402 648,434 C666,464 720,512 788,570 C792,576 792,582 788,586 C738,560 662,506 616,466 C590,444 568,424 546,408 Z" fill="#fcd34d" fill-opacity="0.68"/>
+    <path d="M466,506 C476,562 508,594 558,600 C614,606 662,618 708,644 C732,658 750,654 764,642 C746,658 724,666 700,656 C666,640 618,622 552,612 C508,606 478,582 468,540 Z" fill="url(#jawG)" fill-opacity="0.86"/>
+    <path d="M478,476 C490,522 520,556 568,574 C606,590 648,596 692,610 C642,612 586,604 542,588 C502,574 478,542 474,496 Z" fill="#ea580c" fill-opacity="0.38"/>
+    <path d="M506,389 C496,282 471,197 434,172 C414,159 396,170 379,195 C401,142 438,128 470,145 C514,169 551,254 574,392 C558,402 544,406 530,404 Z" fill="url(#hFront)"/>
+    <path d="M506,389 C496,282 471,197 434,172 C414,159 396,170 379,195 C404,155 434,150 460,174 C495,207 522,292 542,404 C528,402 516,396 506,389 Z" fill="url(#hBack)"/>
+    <g fill="#0c1017">
+      <path d="M526,464 C554,458 580,458 598,468 L614,484 L696,554 C658,532 624,512 598,496 C576,498 556,496 544,486 Z"/>
+      <path d="M744,572 C758,580 770,586 780,588 C786,588 790,584 793,580 C793,588 789,596 781,604 C775,612 771,622 768,634 L760,634 C763,622 766,612 768,604 C758,598 748,590 742,582 Z"/>
+      <path d="M686,616 C714,626 738,634 764,634 C759,642 748,646 732,644 C714,640 698,630 686,616 Z"/>
+    </g>
+
+    </g>
+  </g>
+  <rect x="48" y="34" width="56" height="56" rx="14" stroke="#fbbf24" stroke-opacity="0.30" stroke-width="1"/>
+  <text x="122" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="29" font-weight="700" fill="#ffffff" letter-spacing="-0.6">Real-World App &amp; React Patterns</text>
+  <text x="122" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#94a3b8">Pure bytecode interpreters on Apple M5 Pro (zero JIT, zero AOT). Shorter bar is faster (ns/op).</text>
+
+  <rect x="900" y="45" width="252" height="34" rx="17" fill="#fbbf24" fill-opacity="0.10" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+  <text x="1026" y="66.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#fcd34d" letter-spacing="0.4">PURE INTERPRETER · ZERO JIT</text>
+
+  <!-- 3 KPI Cards -->
+  <rect x="48" y="114" width="356" height="106" rx="14" fill="url(#kpiAcc)" stroke="#fbbf24" stroke-opacity="0.35" stroke-width="1"/>
+  <text x="70" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="33" font-weight="700" fill="#fcd34d">2.06x</text>
+  <text x="70" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e2e8f0">Faster than Hermes (geomean)</text>
+  <text x="70" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">Sweeps 15 / 15 · up to 5.68x on Object.assign</text>
+
+  <rect x="422" y="114" width="356" height="106" rx="14" fill="#0f1520" fill-opacity="0.88" stroke="#94a3b8" stroke-opacity="0.16" stroke-width="1"/>
+  <text x="444" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="33" font-weight="700" fill="#ffffff">1.89x</text>
+  <text x="444" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e2e8f0">Faster than JSC (--useJIT=false)</text>
+  <text x="444" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">Sweeps 15 / 15 · 5.57x Hermes on async/await</text>
+
+  <rect x="796" y="114" width="356" height="106" rx="14" fill="#0f1520" fill-opacity="0.88" stroke="#94a3b8" stroke-opacity="0.16" stroke-width="1"/>
+  <text x="818" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="33" font-weight="700" fill="#ffffff">1.55x</text>
+  <text x="818" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#e2e8f0">Faster than V8 (--jitless)</text>
+  <text x="818" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">Wins 14 / 15 · 3.63x on Object.values + filter + map</text>
+
+  <!-- Main Chart Card -->
+  <rect x="48" y="240" width="1104" height="486" rx="16" fill="#0d121c" fill-opacity="0.90" stroke="#94a3b8" stroke-opacity="0.14" stroke-width="1"/>
+  <text x="72" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#64748b" letter-spacing="0.7">WORKLOAD (10 OF 15)</text>
+  <rect x="320" y="261" width="10" height="10" rx="3" fill="url(#barCh)"/>
+  <text x="336" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#94a3b8">Chamois Interp</text>
+  <rect x="444" y="261" width="10" height="10" rx="3" fill="#475569"/>
+  <text x="460" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#94a3b8">Hermes</text>
+  <text x="820" y="270" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#fcd34d" letter-spacing="0.7">CHAMOIS</text>
+  <text x="920" y="270" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#64748b" letter-spacing="0.7">HERMES</text>
+  <text x="1012" y="270" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#64748b" letter-spacing="0.7">V8 JIT OFF</text>
+  <text x="1132" y="270" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#64748b" letter-spacing="0.7">VS HERMES</text>
+  <line x1="72" y1="281" x2="1128" y2="281" stroke="#94a3b8" stroke-opacity="0.14" stroke-width="1"/>
+  
+    <text x="72" y="312.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">object-assign-3src</text>
+    <rect x="320" y="295.0" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="295.0" width="67.0" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="309.5" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="309.5" width="380.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
+    <text x="820" y="312.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">40 ns</text>
+    <text x="920" y="312.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">227 ns</text>
+    <text x="1012" y="312.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">82 ns</text>
+    <rect x="1028" y="296.0" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+    <text x="1080.0" y="311.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">5.68x faster</text>
+    <text x="72" y="354.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">async-await (2 awaits/iter)</text>
+    <rect x="320" y="337.5" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="337.5" width="68.2" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="352.0" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="352.0" width="380.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
+    <text x="820" y="354.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">176 ns</text>
+    <text x="920" y="354.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">980 ns</text>
+    <text x="1012" y="354.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">159 ns</text>
+    <rect x="1028" y="338.5" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+    <text x="1080.0" y="354.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">5.57x faster</text>
+    <text x="72" y="397.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">str-trim+replace(str)+split</text>
+    <rect x="320" y="380.0" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="380.0" width="102.6" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="394.5" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="394.5" width="380.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
+    <text x="820" y="397.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">108 ns</text>
+    <text x="920" y="397.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">400 ns</text>
+    <text x="1012" y="397.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">234 ns</text>
+    <rect x="1028" y="381.0" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+    <text x="1080.0" y="396.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">3.70x faster</text>
+    <text x="72" y="439.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">react-props-rest+spread</text>
+    <rect x="320" y="422.5" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="422.5" width="130.5" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="437.0" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="437.0" width="380.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
+    <text x="820" y="439.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">68 ns</text>
+    <text x="920" y="439.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">198 ns</text>
+    <text x="1012" y="439.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">133 ns</text>
+    <rect x="1028" y="423.5" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+    <text x="1080.0" y="439.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.91x faster</text>
+    <text x="72" y="482.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">parseInt+parseFloat+Number.*</text>
+    <rect x="320" y="465.0" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="465.0" width="162.3" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="479.5" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="479.5" width="380.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
+    <text x="820" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">79 ns</text>
+    <text x="920" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">185 ns</text>
+    <text x="1012" y="482.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">92 ns</text>
+    <rect x="1028" y="466.0" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+    <text x="1080.0" y="481.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.34x faster</text>
+    <text x="72" y="524.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">react-vdom-render-30-rows</text>
+    <rect x="320" y="507.5" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="507.5" width="180.1" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="522.0" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="522.0" width="380.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
+    <text x="820" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">6,122 ns</text>
+    <text x="920" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">12,917 ns</text>
+    <text x="1012" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">8,524 ns</text>
+    <rect x="1028" y="508.5" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+    <text x="1080.0" y="524.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">2.11x faster</text>
+    <text x="72" y="567.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">object-values+filter+map</text>
+    <rect x="320" y="550.0" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="550.0" width="190.6" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="564.5" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="564.5" width="380.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
+    <text x="820" y="567.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">815 ns</text>
+    <text x="920" y="567.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">1,625 ns</text>
+    <text x="1012" y="567.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">2,961 ns</text>
+    <rect x="1028" y="551.0" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+    <text x="1080.0" y="566.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">1.99x faster</text>
+    <text x="72" y="609.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">template-literal-url</text>
+    <rect x="320" y="592.5" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="592.5" width="206.0" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="607.0" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="607.0" width="380.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
+    <text x="820" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">45 ns</text>
+    <text x="920" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">83 ns</text>
+    <text x="1012" y="609.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">60 ns</text>
+    <rect x="1028" y="593.5" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+    <text x="1080.0" y="609.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">1.84x faster</text>
+    <text x="72" y="652.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">array-shift+unshift+splice</text>
+    <rect x="320" y="635.0" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="635.0" width="206.3" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="649.5" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="649.5" width="380.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
+    <text x="820" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">95 ns</text>
+    <text x="920" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">175 ns</text>
+    <text x="1012" y="652.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">120 ns</text>
+    <rect x="1028" y="636.0" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+    <text x="1080.0" y="651.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">1.84x faster</text>
+    <text x="72" y="694.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#e2e8f0">array-reduce+join+includes</text>
+    <rect x="320" y="677.5" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="677.5" width="244.6" height="10.5" rx="3.5" fill="url(#barCh)"/>
+    <rect x="320" y="692.0" width="400" height="10.5" rx="3.5" fill="#161f30"/>
+    <rect x="320" y="692.0" width="380.0" height="10.5" rx="3.5" fill="url(#barHe)"/>
+    <text x="820" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#fcd34d">159 ns</text>
+    <text x="920" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">247 ns</text>
+    <text x="1012" y="694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="400" fill="#94a3b8">233 ns</text>
+    <rect x="1028" y="678.5" width="104" height="23" rx="6" fill="#f59e0b" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.32" stroke-width="1"/>
+    <text x="1080.0" y="694.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#fcd34d">1.55x faster</text>
+
+  <!-- Footer -->
+  <text x="48" y="756" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#64748b">Apple M5 Pro · Median of 3 runs (ns/op) · Hermes -Xmicrotask-queue · Node v26.13.1 --jitless · jsc --useJIT=false</text>
+  <text x="1152" y="756" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="500" fill="#94a3b8">github.com/tsapeta/chamois</text>
+</svg>

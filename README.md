@@ -352,6 +352,13 @@ All macOS numbers below were measured on Apple Silicon (Apple M5 Pro, arm64 macO
 
 Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines on Apple M5 Pro (higher is faster; median of 3 runs in `-c release` with `CHAMOIS_FAST_BUILD=1`; Ibex compiled with `--script` and run with `--no-lockdown --max-heap-mb 512` so `Splay` does not hit its default heap cap):
 
+<p align="center">
+  <img alt="Chamois V8 Benchmark Suite v7 results on Apple M5 Pro" src="assets/bench-v8-v7.svg" width="100%">
+</p>
+
+<details>
+<summary>Full 8-suite V8-v7 breakdown table</summary>
+
 | Engine | Score | Richards | DeltaBlue | Crypto | RayTrace | EarleyBoyer | RegExp | Splay | NavierStokes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Chamois Opt-In JIT (`--jit`, ARM64)** | **20,911** | 9,570 | 14,348 | 25,979 | 41,661 | 31,237 | 9,418 | 23,355 | 35,805 |
@@ -363,6 +370,8 @@ Unmodified 8-suite `v8-v7` composite score across embeddable JIT-less JS engines
 | Hermes (Interpreter) | 6,385 | 3,287 | 3,749 | 5,645 | 11,384 | 13,703 | 2,375 | 12,260 | 8,738 |
 | V8 (JIT off, Node.js `--jitless`) | 6,230 | 3,011 | 3,385 | 2,923 | 9,546 | 14,143 | 7,539 | 16,950 | 4,414 |
 | JSC (JIT off, `jsc --useJIT=false`) | 5,214 | 3,498 | 3,016 | 4,077 | 7,407 | 10,304 | 2,073 | 16,510 | 4,858 |
+
+</details>
 
 ### Meta Hermes Showcase Suite (10 Workloads, JIT-less VMs)
 
@@ -385,6 +394,13 @@ Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (
 
 Common React, React Native, and application JS patterns (props destructuring/rest/spread, multi-source `Object.assign`, `Object.create`, `Object.values().filter().map()`, `shallowEqual`, string normalization, template literals, dense array mutations, `WeakMap`, `parseInt`/`parseFloat`/`Number.*`, `Date.now`, `bind`/`call`/`apply`, 30-row VDOM render, and `async`/`await`) measured on Apple M5 Pro with pure JIT-less bytecode interpreters (median of 3 runs in `ns`, lower is faster). Across all 15 workloads, Chamois's interpreter averages **2.06x faster than Hermes** (geomean; sweeping **15 of 15**), **1.89x faster than JSC `--useJIT=false`** (sweeping **15 of 15**), and **1.55x faster than V8 `--jitless`** (14/15):
 
+<p align="center">
+  <img alt="Chamois Pure Interpreter Real-World App and React Patterns benchmarks on Apple M5 Pro" src="assets/bench-real-world-interp.svg" width="100%">
+</p>
+
+<details>
+<summary>Full 15-workload Real-World Interpreter table</summary>
+
 | Workload | Chamois Interp | Hermes (`-Xmicrotask-queue`) | V8 (`--jitless`) | JSC (`--useJIT=false`) | vs Hermes | vs V8 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `react-props-rest+spread (4 excl)` | **68 ns** | 198 ns | 133 ns | 126 ns | 2.91x | 1.96x |
@@ -402,6 +418,8 @@ Common React, React Native, and application JS patterns (props destructuring/res
 | `react-vdom-render-30-rows` | **6,122 ns** | 12,917 ns | 8,524 ns | 11,227 ns | 2.11x | 1.39x |
 | `array-reduce+join+includes` | **159 ns** | 247 ns | 233 ns | 413 ns | 1.55x | 1.47x |
 | `async-await (2 awaits/iter)` | 176 ns | 980 ns | **159 ns** | 212 ns | 5.57x | 0.90x |
+
+</details>
 
 ### VM Checkpoint, Rollback &amp; Fork (`chamois-bench --snapshots`)
 
