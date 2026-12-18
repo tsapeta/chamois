@@ -89,9 +89,11 @@ public final class LoadedModule {
     /// Chunked bump slabs for lazily allocated `ChPic4` inline caches (0 bytes at load time).
     private var icSlabs: [(ptr: UnsafeMutablePointer<ChPic4>, cap: Int)] = []
     private var icSlabUsed: Int = 0
+    private let icSlabTargetEntries: Int
     /// Chunked bump slabs for lazily copied and fused interpreter bytecode (0 bytes at load time).
     private var codeSlabs: [(ptr: UnsafeMutablePointer<UInt32>, cap: Int)] = []
     private var codeSlabUsed: Int = 0
+    private let codeSlabTargetWords: Int
 
     public internal(set) var preparedFunctionCount: Int = 0
     public internal(set) var warmFunctionCount: Int = 0
@@ -120,7 +122,9 @@ public final class LoadedModule {
         strPoolCount: Int,
         atomMapBuf: UnsafeMutablePointer<UInt32>,
         litBufPtr: UnsafeMutablePointer<ChLitBufTable>? = nil,
-        ownsLitBufData: Bool = false
+        ownsLitBufData: Bool = false,
+        codeSlabTargetWords: Int = LoadedModule.defaultCodeSlabWords,
+        icSlabTargetEntries: Int = LoadedModule.defaultICSlabEntries
     ) {
         self.backing = backing
         self.pendingBytecodeCode = pendingBytecodeCode
@@ -145,6 +149,8 @@ public final class LoadedModule {
         self.atomMapBuf = atomMapBuf
         self.litBufPtr = litBufPtr
         self.ownsLitBufData = ownsLitBufData
+        self.codeSlabTargetWords = max(1, codeSlabTargetWords)
+        self.icSlabTargetEntries = max(1, icSlabTargetEntries)
     }
 
     static func makeLitBufTable(from image: MappedBytecodeImage) throws -> UnsafeMutablePointer<ChLitBufTable>? {
@@ -324,7 +330,7 @@ public final class LoadedModule {
             icSlabUsed += count
             return ptr
         }
-        let cap = max(Self.defaultICSlabEntries, count)
+        let cap = max(icSlabTargetEntries, count)
         guard let raw = calloc(cap, MemoryLayout<ChPic4>.stride) else {
             throw VMError.outOfMemory
         }
@@ -342,7 +348,7 @@ public final class LoadedModule {
             codeSlabUsed += words
             return ptr
         }
-        let cap = max(Self.defaultCodeSlabWords, words)
+        let cap = max(codeSlabTargetWords, words)
         guard let raw = malloc(cap * MemoryLayout<UInt32>.stride) else {
             throw VMError.outOfMemory
         }
@@ -522,7 +528,9 @@ public final class LoadedModule {
             strPoolCount: strPoolCount,
             atomMapBuf: newAtomBuf,
             litBufPtr: newLitBuf,
-            ownsLitBufData: newOwnsLitBuf
+            ownsLitBufData: newOwnsLitBuf,
+            codeSlabTargetWords: codeSlabTargetWords,
+            icSlabTargetEntries: icSlabTargetEntries
         )
         cloned.moduleIndex = moduleIndex
         cloned.parentModuleIndex = parentModuleIndex
@@ -3009,10 +3017,20 @@ public final class JSVM: GCRootVisitor {
         constCounts.reserveCapacity(fnCount)
         var pendingCode: [[UInt32]] = []
         pendingCode.reserveCapacity(fnCount)
+        var totalCodeWords = 0
+        var totalICEntries = 0
         for fn in module.functions {
             constCounts.append(fn.consts.count)
             pendingCode.append(fn.code)
+            totalCodeWords += fn.code.count + 2
+            totalICEntries += Int(fn.numICs)
         }
+        let codeSlabTarget = totalCodeWords > 0
+            ? min(LoadedModule.defaultCodeSlabWords, totalCodeWords)
+            : LoadedModule.defaultCodeSlabWords
+        let icSlabTarget = totalICEntries > 0
+            ? min(LoadedModule.defaultICSlabEntries, totalICEntries)
+            : LoadedModule.defaultICSlabEntries
 
         let litBufPtr = try LoadedModule.makeLitBufTable(from: module)
         let codeWordOffsets = module.codeWordOffsets()
@@ -3034,7 +3052,9 @@ public final class JSVM: GCRootVisitor {
             strPoolCount: strPoolCount,
             atomMapBuf: atomMapBuf,
             litBufPtr: litBufPtr,
-            ownsLitBufData: litBufPtr != nil
+            ownsLitBufData: litBufPtr != nil,
+            codeSlabTargetWords: codeSlabTarget,
+            icSlabTargetEntries: icSlabTarget
         )
         let modIndex = UInt32(loadedModules.count)
         loaded.moduleIndex = modIndex
@@ -3721,6 +3741,18 @@ public final class JSVM: GCRootVisitor {
     }
 
     // MARK: - Execution Entry Points
+
+    /// Prepare a loaded module's entry function for immediate execution (verifying bytecode,
+    /// interning its atoms, fusing superinstructions, and allocating its code/IC storage).
+    public func prepareEntry(_ loaded: LoadedModule) throws {
+        try withBoundary {
+            let entryFnId = loaded.baseFnId &+ loaded.entryFunctionId
+            guard resolveFunctionOrigin(entryFnId)?.mod === loaded else {
+                throw VMError.foreignValue("LoadedModule does not belong to this JSVM")
+            }
+            try prepareFunctionLocked(fnId: entryFnId, warm: true)
+        }
+    }
 
     /// Run a loaded module's top-level entry function and return its result.
     @discardableResult

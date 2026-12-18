@@ -325,6 +325,8 @@ struct REPLTests {
         #expect(prevOut.contains("42"))
         let evalOut = send("\r")
         #expect(evalOut.contains("42"))
+        #expect(!evalOut.contains(" us)"))
+        #expect(evalOut.contains("ns)") || evalOut.contains("μs)") || evalOut.contains("ms)"))
 
         // 4. Interactive Tab completion popup (`[fn]` + `sqrt`) and rapid Esc + Ctrl+U
         let tabOut = send("Math.s\t")
@@ -371,4 +373,56 @@ struct REPLTests {
         #expect(proc.terminationStatus == 0)
     }
     #endif
+
+    @Test("Small in-memory modules cap code/IC slabs and prepareEntry warms before run")
+    func testSmallModuleSlabsAndPrepareEntry() throws {
+        let vm = JSVM()
+        let addBC = try JSCompiler.compile("21 + 37", moduleName: "<repl:1>")
+        let addLoaded = try vm.loadModule(addBC, sourceURL: "<repl:1>")
+        #expect(addLoaded.allocatedCodeBytes == 0)
+        #expect(addLoaded.allocatedICBytes == 0)
+        try vm.prepareEntry(addLoaded)
+        #expect(addLoaded.preparedFunctionCount == 1)
+        #expect(addLoaded.allocatedCodeBytes > 0 && addLoaded.allocatedCodeBytes < 1024)
+        #expect(addLoaded.allocatedICBytes == 0)
+        let addRes = try vm.run(addLoaded)
+        #expect(addRes.asNumber == 58)
+
+        let propBC = try JSCompiler.compile("const o = { a: 41 }; o.a + 1", moduleName: "<repl:2>")
+        let propLoaded = try vm.loadModule(propBC, sourceURL: "<repl:2>")
+        try vm.prepareEntry(propLoaded)
+        #expect(propLoaded.allocatedCodeBytes > 0 && propLoaded.allocatedCodeBytes < 1024)
+        #expect(propLoaded.allocatedICBytes > 0 && propLoaded.allocatedICBytes < 1024)
+        let propRes = try vm.run(propLoaded)
+        #expect(propRes.asNumber == 42)
+    }
+
+    @Test("REPL /fuel command sets, replenishes, enforces, and clears per-eval fuel budgets")
+    func testREPLFuelCommand() throws {
+        let cli = try #require(ChamoisTests.builtChamoisCLIURL())
+        let res = try runREPLPiped(cli, commands: [
+            "/fuel",
+            "/fuel 2000",
+            "/stats",
+            "while (true) {}",
+            "21 + 37",
+            "/fuel",
+            "/fuel 1.5k",
+            "/fuel badvalue",
+            "/fuel off",
+            "let s = 0; for (let i = 0; i < 5000; i++) s += i; s",
+            "/exit",
+        ])
+
+        #expect(res.exitCode == 0)
+        #expect(res.stdout.contains("Fuel limit: unlimited"))
+        #expect(res.stdout.contains("Fuel limit: 2,000 ticks / eval"))
+        #expect(res.stdout.contains("Fuel limit:  2,000 ticks / eval"))
+        #expect(res.stderr.contains("OutOfFuel"))
+        #expect(res.stdout.contains("58"))
+        #expect(res.stdout.contains("Fuel limit: 1,500 ticks / eval"))
+        #expect(res.stderr.contains("Usage: /fuel <n|10k|1m|off>"))
+        #expect(res.stdout.contains("Fuel limit: off (unlimited)"))
+        #expect(res.stdout.contains("12497500"))
+    }
 }

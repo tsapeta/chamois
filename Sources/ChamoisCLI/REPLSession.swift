@@ -20,12 +20,27 @@ final class REPLSession {
         init(_ loader: CLIModuleLoader) { self.loader = loader }
     }
 
+    private enum CompiledREPLPlan {
+        case empty
+        case script(BytecodeModule)
+        case asyncWrapper(BytecodeModule)
+    }
+
+    private struct CachedCompile {
+        let source: String
+        let language: SourceLanguage
+        let moduleName: String
+        let plan: CompiledREPLPlan
+    }
+
     private let baseOptions: CLIOptions
     private var tsMode: Bool
     private var aotMode: Bool
     private var jitMode: Bool
     private var previewEnabled: Bool
     private var showTiming: Bool
+    private var fuelLimit: Int64?
+    private var lastFuelSpent: UInt64 = 0
     private var vm: JSVM
     private var timers: JSTimerScheduler
     private var moduleLoaderBox: LoaderBox
@@ -45,9 +60,11 @@ final class REPLSession {
     private var sessionTranscript: [String] = []
 
     // Cached quiescent checkpoint captured before each interactive prompt (reused for both
-    // ~28 us live preview rollbacks and pre-eval .undo history with zero duplicate GC).
+    // ~28 μs live preview rollbacks and pre-eval .undo history with zero duplicate GC).
     private var cachedBaseCheckpoint: VMCheckpoint? = nil
     private var lastCheckpointNs: UInt64 = 0
+    // Reused between `needsMoreInput` (on Enter) and `evaluateAndPrint` so each line compiles once.
+    private var cachedCompile: CachedCompile? = nil
 
     static let commandSpecs: [REPLCommandSpec] = [
         REPLCommandSpec(name: "aot",     takesArg: false, optionalArg: false, summary: "Toggle C11 native AOT execution"),
@@ -56,6 +73,7 @@ final class REPLSession {
         REPLCommandSpec(name: "c",       takesArg: true,  optionalArg: false, summary: "Emit generated C11 AOT source"),
         REPLCommandSpec(name: "clear",   takesArg: false, optionalArg: false, summary: "Reset the VM context and globals"),
         REPLCommandSpec(name: "exit",    takesArg: false, optionalArg: false, summary: "Exit the REPL"),
+        REPLCommandSpec(name: "fuel",    takesArg: true,  optionalArg: true,  summary: "Set per-eval fuel limit (<n|10k|1m|off>)"),
         REPLCommandSpec(name: "gc",      takesArg: false, optionalArg: false, summary: "Run minor + major GC and show heap stats"),
         REPLCommandSpec(name: "help",    takesArg: false, optionalArg: false, summary: "Show commands and shortcuts"),
         REPLCommandSpec(name: "jit",     takesArg: false, optionalArg: false, summary: "Toggle opt-in ARM64 runtime JIT"),
@@ -89,7 +107,12 @@ final class REPLSession {
         self.jitMode = options.jit && JSVM.isJITSupported
         self.previewEnabled = true
         self.showTiming = true
+        self.fuelLimit = options.fuel
         let (vm, timers) = try makeVM(options: options)
+        // Fuel is applied per user eval (never to internal REPL inspector / completion helpers).
+        vm.setFuelBudget(nil)
+        // Warm lazy global atomics registry before the first prompt so the first eval isn't penalized.
+        _ = vm.hasPendingAtomicAsyncWaiters
         self.vm = vm
         self.timers = timers
         self.moduleLoaderBox = LoaderBox(CLIModuleLoader(options: options))
@@ -163,6 +186,7 @@ final class REPLSession {
     private func resetContext() throws {
         let opts = currentLoaderOptions()
         let (newVM, newTimers) = try makeVM(options: opts)
+        newVM.setFuelBudget(nil)
         let newBox = LoaderBox(CLIModuleLoader(options: opts))
         let newInspector = try REPLInspector(vm: newVM)
         self.timers.clearAll(on: self.vm)
@@ -176,7 +200,9 @@ final class REPLSession {
         self.snapshotOrder.removeAll()
         self.sessionTranscript.removeAll()
         self.cachedBaseCheckpoint = nil
+        self.cachedCompile = nil
         self.lastCheckpointNs = 0
+        self.lastFuelSpent = 0
         self.lineNumber = 0
         try wireModuleSystem()
     }
@@ -214,6 +240,9 @@ final class REPLSession {
         let tier = execTierLabel
         let heapBytes = vm.heap.nurseryUsedBytes + vm.heap.oldUsedBytes
         var metaParts = [formatBytes(heapBytes)]
+        if let limit = fuelLimit {
+            metaParts.append("fuel:\(formatCompactCount(UInt64(limit)))")
+        }
         if !undoStack.isEmpty {
             metaParts.append("undo:\(undoStack.count)")
         }
@@ -455,7 +484,7 @@ final class REPLSession {
               !isREPLCommand(trimmed),
               !containsTopLevelAwait(trimmed),
               isSafeForLivePreview(trimmed),
-              !needsMoreInput(trimmed, language: currentLanguage) else {
+              !hasUnclosedDelimiters(trimmed) else {
             return nil
         }
 
@@ -466,8 +495,8 @@ final class REPLSession {
             evalSource = trimmed
         }
 
-        // Verify it compiles as a valid expression before running.
-        guard (try? JSCompiler.compile(evalSource, moduleName: "<repl:preview>", language: currentLanguage)) != nil else {
+        // Compile once as a valid expression before rolling the VM forward for preview.
+        guard let bc = try? JSCompiler.compile(evalSource, moduleName: "<repl:preview>", language: currentLanguage) else {
             return nil
         }
 
@@ -480,7 +509,8 @@ final class REPLSession {
         vm.onConsoleWarn = { _ in }
         vm.onConsoleError = { _ in }
         vm.jitEnabled = false
-        vm.setFuelBudget(25_000)
+        let previewFuel = fuelLimit.map { min($0, 25_000) } ?? 25_000
+        vm.setFuelBudget(previewFuel)
 
         defer {
             _ = try? vm.rollback(to: baseCP)
@@ -488,11 +518,14 @@ final class REPLSession {
             vm.onConsoleLog = prevLog
             vm.onConsoleWarn = prevWarn
             vm.onConsoleError = prevErr
-            vm.setFuelBudget(baseOptions.fuel)
+            vm.setFuelBudget(nil)
         }
 
         do {
-            let val = try vm.evaluate(evalSource, moduleName: "<repl:preview>", language: currentLanguage)
+            let val = try vm.withBoundary {
+                let loaded = try vm.loadModule(bc, sourceURL: "<repl:preview>")
+                return try vm.run(loaded)
+            }
             if val.isUndefined { return nil }
             return inspector.formatCompact(val, maxWidth: maxWidth, useColor: editor.useColor)
         } catch {
@@ -593,6 +626,7 @@ final class REPLSession {
               /ts              Toggle TypeScript mode (currently \(tsMode ? "on" : "off"))
               /aot             Toggle C11 native AOT mode (currently \(aotMode ? "on" : "off"))
               /jit             Toggle opt-in ARM64 JIT (currently \(jitMode ? "on" : "off")\(JSVM.isJITSupported ? "" : ", unavailable on this host"))
+              /fuel [n|off]    Set per-eval fuel limit (currently \(fuelLimit.map { "\(formatWithCommas(UInt64($0)))" } ?? "unlimited"))
               /bench <expr>    Benchmark expression across Interpreter, JIT, and C11 AOT
               /bc <code|file>  Disassemble Chamois register bytecode
               /c <code|file>   Print generated C11 AOT source for code or a file
@@ -638,6 +672,30 @@ final class REPLSession {
             jitMode.toggle()
             vm.jitEnabled = jitMode
             print("ARM64 JIT mode: \(color("33", jitMode ? "on" : "off"))")
+
+        case "fuel":
+            if arg.isEmpty {
+                if let limit = fuelLimit {
+                    let spentSuffix = lastFuelSpent > 0 ? " \(color("90", "(last eval: \(formatWithCommas(lastFuelSpent)) spent)"))" : ""
+                    print("Fuel limit: \(color("33", "\(formatWithCommas(UInt64(limit))) ticks / eval"))\(spentSuffix)")
+                } else {
+                    print("Fuel limit: \(color("90", "unlimited")) (use /fuel <n|10k|1m> to set)")
+                }
+            } else if let parsed = Self.parseFuelLimit(arg) {
+                switch parsed {
+                case .unlimited:
+                    fuelLimit = nil
+                    lastFuelSpent = 0
+                    vm.setFuelBudget(nil)
+                    print("Fuel limit: \(color("33", "off")) (unlimited)")
+                case .limit(let ticks):
+                    fuelLimit = ticks
+                    lastFuelSpent = 0
+                    print("Fuel limit: \(color("33", "\(formatWithCommas(UInt64(ticks))) ticks / eval"))")
+                }
+            } else {
+                writeStderr("Usage: /fuel <n|10k|1m|off>\n")
+            }
 
         case "preview":
             previewEnabled.toggle()
@@ -819,8 +877,10 @@ final class REPLSession {
             let oldCap = formatBytes(vm.heap.oldCapacityBytes)
             let extBytes = formatBytes(vm.heap.externalBytes)
             let aotCount = keptAOTLibraries.count + moduleLoader.keptAOTLibraries.count
+            let fuelText = fuelLimit.map { "\(formatWithCommas(UInt64($0))) ticks / eval" } ?? "unlimited"
             print("""
             Mode:        \(tsMode ? "TypeScript" : "JavaScript") / \(execTierLabel)
+            Fuel limit:  \(fuelText)
             Nursery:     \(nurseryUsed) / \(nurseryCap)
             Old gen:     \(oldUsed) / \(oldCap) (max \(formatBytes(vm.heap.oldMaxCapacityBytes)))
             External:    \(extBytes)
@@ -1004,11 +1064,71 @@ final class REPLSession {
         return out
     }
 
+    private func formatCompactCount(_ value: UInt64) -> String {
+        func fmt(_ num: Double, _ suffix: String) -> String {
+            let rounded = (num * 10.0).rounded() / 10.0
+            if rounded == rounded.rounded() {
+                return "\(UInt64(rounded))\(suffix)"
+            }
+            return String(format: "%.1f%@", rounded, suffix)
+        }
+        if value >= 1_000_000_000 { return fmt(Double(value) / 1_000_000_000.0, "B") }
+        if value >= 1_000_000 { return fmt(Double(value) / 1_000_000.0, "M") }
+        if value >= 1_000 { return fmt(Double(value) / 1_000.0, "k") }
+        return "\(value)"
+    }
+
+    private enum ParsedFuelLimit {
+        case unlimited
+        case limit(Int64)
+    }
+
+    private static func parseFuelLimit(_ raw: String) -> ParsedFuelLimit? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: ",", with: "")
+        guard !s.isEmpty else { return nil }
+        if s == "off" || s == "none" || s == "unlimited" || s == "0" {
+            return .unlimited
+        }
+        var multiplier: Int64 = 1
+        var numStr = s
+        if let last = s.last {
+            switch last {
+            case "k":
+                multiplier = 1_000
+                numStr = String(s.dropLast())
+            case "m":
+                multiplier = 1_000_000
+                numStr = String(s.dropLast())
+            case "b", "g":
+                multiplier = 1_000_000_000
+                numStr = String(s.dropLast())
+            default:
+                break
+            }
+        }
+        guard !numStr.isEmpty else { return nil }
+        if let whole = Int64(numStr) {
+            guard whole > 0 else { return nil }
+            let (prod, overflow) = whole.multipliedReportingOverflow(by: multiplier)
+            guard !overflow, prod > 0 else { return nil }
+            return .limit(prod)
+        }
+        if multiplier > 1, let frac = Double(numStr), frac.isFinite, frac > 0 {
+            let scaled = frac * Double(multiplier)
+            guard scaled.isFinite, scaled >= 1.0, scaled < Double(Int64.max) else { return nil }
+            return .limit(Int64(scaled.rounded()))
+        }
+        return nil
+    }
+
     private func formatMicros(_ us: UInt64) -> String {
         if us >= 1_000 {
             return String(format: "%.2f ms", Double(us) / 1_000.0)
         }
-        return "\(us) us"
+        return "\(us) μs"
     }
 
     private func formatDuration(_ ns: UInt64) -> String {
@@ -1019,7 +1139,7 @@ final class REPLSession {
             return String(format: "%.2f ms", Double(ns) / 1_000_000.0)
         }
         if ns >= 1_000 {
-            return "\(ns / 1_000) us"
+            return "\(ns / 1_000) μs"
         }
         return "\(ns) ns"
     }
@@ -1042,53 +1162,58 @@ final class REPLSession {
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: resolvedPath))
             let isBytecode = data.withUnsafeBytes { BytecodeModule.isSerialized($0) }
-            let result: JSValue
-            if isBytecode {
-                if aotMode {
-                    let bc = try data.withUnsafeBytes { try BytecodeModule(serialized: $0) }
-                    let lib = try ClangAOTDriver.compileAndLoad(bc)
-                    keptAOTLibraries.append(lib)
-                    result = try vm.withBoundary {
-                        let loaded = try vm.loadModule(bc, sourceURL: resolvedPath)
-                        try vm.registerAOTModule(lib.modulePointer, for: loaded)
-                        let r = try vm.run(loaded)
-                        let rPin = vm.pinRoot(r)
-                        defer { vm.unpinRoot(rPin) }
-                        _ = try? vm.drainMicrotasks()
-                        _ = try? timers.fireDueTimers(on: vm, maxFires: 1024)
-                        return vm.getRoot(rPin)
+            let result: JSValue = try {
+                vm.setFuelBudget(fuelLimit)
+                defer {
+                    lastFuelSpent = fuelLimit != nil ? vm.fuelSpent : 0
+                    vm.setFuelBudget(nil)
+                }
+                if isBytecode {
+                    if aotMode {
+                        let bc = try data.withUnsafeBytes { try BytecodeModule(serialized: $0) }
+                        let lib = try ClangAOTDriver.compileAndLoad(bc)
+                        keptAOTLibraries.append(lib)
+                        return try vm.withBoundary {
+                            let loaded = try vm.loadModule(bc, sourceURL: resolvedPath)
+                            try vm.registerAOTModule(lib.modulePointer, for: loaded)
+                            let r = try vm.run(loaded)
+                            let rPin = vm.pinRoot(r)
+                            defer { vm.unpinRoot(rPin) }
+                            _ = try? vm.drainMicrotasks()
+                            _ = try? timers.fireDueTimers(on: vm, maxFires: 1024)
+                            return vm.getRoot(rPin)
+                        }
+                    } else {
+                        let image = try MappedBytecodeImage(contentsOfFile: resolvedPath)
+                        return try vm.withBoundary {
+                            let loaded = try vm.loadMappedModule(image, sourceURL: resolvedPath)
+                            let r = try vm.run(loaded)
+                            let rPin = vm.pinRoot(r)
+                            defer { vm.unpinRoot(rPin) }
+                            _ = try? vm.drainMicrotasks()
+                            _ = try? timers.fireDueTimers(on: vm, maxFires: 1024)
+                            return vm.getRoot(rPin)
+                        }
                     }
                 } else {
-                    let image = try MappedBytecodeImage(contentsOfFile: resolvedPath)
-                    result = try vm.withBoundary {
-                        let loaded = try vm.loadMappedModule(image, sourceURL: resolvedPath)
-                        let r = try vm.run(loaded)
-                        let rPin = vm.pinRoot(r)
-                        defer { vm.unpinRoot(rPin) }
-                        _ = try? vm.drainMicrotasks()
-                        _ = try? timers.fireDueTimers(on: vm, maxFires: 1024)
-                        return vm.getRoot(rPin)
+                    guard let source = String(data: data, encoding: .utf8) else {
+                        throw VMError.runtimeError("'\(path)' is not valid UTF-8")
+                    }
+                    if looksLikeESModule(path: resolvedPath, source: source) {
+                        return try vm.withBoundary {
+                            let r = try moduleLoader.loadAndEvaluate(vm: vm, path: resolvedPath)
+                            let rPin = vm.pinRoot(r)
+                            defer { vm.unpinRoot(rPin) }
+                            _ = try? vm.drainMicrotasks()
+                            _ = try? timers.fireDueTimers(on: vm, maxFires: 1024)
+                            return vm.getRoot(rPin)
+                        }
+                    } else {
+                        let lang = parseLanguage(path: resolvedPath, override: nil)
+                        return try executeScript(source, moduleName: resolvedPath, language: lang)
                     }
                 }
-            } else {
-                guard let source = String(data: data, encoding: .utf8) else {
-                    writeStderr("\(color("31", "Error")): '\(path)' is not valid UTF-8\n")
-                    return
-                }
-                if looksLikeESModule(path: resolvedPath, source: source) {
-                    result = try vm.withBoundary {
-                        let r = try moduleLoader.loadAndEvaluate(vm: vm, path: resolvedPath)
-                        let rPin = vm.pinRoot(r)
-                        defer { vm.unpinRoot(rPin) }
-                        _ = try? vm.drainMicrotasks()
-                        _ = try? timers.fireDueTimers(on: vm, maxFires: 1024)
-                        return vm.getRoot(rPin)
-                    }
-                } else {
-                    let lang = parseLanguage(path: resolvedPath, override: nil)
-                    result = try executeScript(source, moduleName: resolvedPath, language: lang)
-                }
-            }
+            }()
             if let preCP {
                 pushUndoCheckpoint(preCP, transcriptCount: sessionTranscript.count)
             }
@@ -1117,10 +1242,19 @@ final class REPLSession {
         }
         cachedBaseCheckpoint = nil
 
-        let t0 = ChamoisPlatform.monotonicNanoseconds()
         do {
-            let result = try evaluateREPLSource(rawSource, moduleName: modName, language: lang)
-            let elapsedNs = ChamoisPlatform.monotonicNanoseconds() &- t0
+            let plan: CompiledREPLPlan
+            if let cached = cachedCompile,
+               cached.source == rawSource,
+               cached.language == lang,
+               cached.moduleName == modName {
+                plan = cached.plan
+                cachedCompile = nil
+            } else {
+                cachedCompile = nil
+                plan = try compileREPLSource(rawSource, moduleName: modName, language: lang)
+            }
+            let (result, elapsedNs, spentFuel) = try executeCompiledPlan(plan, moduleName: modName)
             if let preCP {
                 pushUndoCheckpoint(preCP, transcriptCount: sessionTranscript.count)
             }
@@ -1129,12 +1263,18 @@ final class REPLSession {
 
             let formatted = inspector.format(result, useColor: editor.useColor)
             if showTiming && editor.isInteractive {
-                let badge = color("90", " (\(formatDuration(elapsedNs)))")
+                let timingMeta: String
+                if fuelLimit != nil {
+                    timingMeta = "\(formatDuration(elapsedNs)) \u{00B7} \(formatWithCommas(spentFuel)) fuel"
+                } else {
+                    timingMeta = formatDuration(elapsedNs)
+                }
+                let badge = color("90", " (\(timingMeta))")
                 if !formatted.contains("\n") {
                     print("\(formatted)\(badge)")
                 } else {
                     print(formatted)
-                    print(color("90", "  [\(formatDuration(elapsedNs))]"))
+                    print(color("90", "  [\(timingMeta)]"))
                 }
             } else {
                 print(formatted)
@@ -1145,55 +1285,80 @@ final class REPLSession {
         }
     }
 
-    private func evaluateREPLSource(_ rawSource: String, moduleName: String, language: SourceLanguage) throws -> JSValue {
+    private func compileREPLSource(_ rawSource: String, moduleName: String, language: SourceLanguage) throws -> CompiledREPLPlan {
         let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 0. Top-level static `import` declarations (`import path from 'node:path'`, `import { join } from '...'`).
         if let rewritten = REPLImports.rewrite(trimmed) {
             if rewritten.importStatements.isEmpty && rewritten.trailingCode.isEmpty {
                 // Pure `import type ...` erasure
-                return .undefined
+                return .empty
             }
             var bodyParts = rewritten.importStatements
             if !rewritten.trailingCode.isEmpty {
-                let exprCandidate = "(async () => { return (\(rewritten.trailingCode)); })()"
-                if (try? JSCompiler.compile(exprCandidate, moduleName: moduleName, language: language)) != nil {
-                    bodyParts.append("return (\(rewritten.trailingCode));")
-                } else {
-                    bodyParts.append(buildTopLevelAwaitBody(rewritten.trailingCode))
+                let exprWrapped = "(async () => { \(bodyParts.joined(separator: "\n"))\nreturn (\(rewritten.trailingCode)); })()"
+                if let bc = try? JSCompiler.compile(exprWrapped, moduleName: moduleName, language: language) {
+                    return .asyncWrapper(bc)
                 }
+                bodyParts.append(buildTopLevelAwaitBody(rewritten.trailingCode))
             }
-            let body = bodyParts.joined(separator: "\n")
-            return try executeAsyncBody(body, moduleName: moduleName, language: language)
+            let wrapped = "(async () => { \(bodyParts.joined(separator: "\n")) })()"
+            let bc = try JSCompiler.compile(wrapped, moduleName: moduleName, language: language)
+            return .asyncWrapper(bc)
         }
 
         // 1. Bare object literal `{ a: 1, b: 2 }` -> auto-wrap as `({ a: 1, b: 2 })` if valid expression.
         if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") && !containsTopLevelAwait(trimmed) {
             let wrapped = "(\(trimmed))"
-            if (try? JSCompiler.compile(wrapped, moduleName: moduleName, language: language)) != nil {
-                return try executeScript(wrapped, moduleName: moduleName, language: language)
+            if let bc = try? JSCompiler.compile(wrapped, moduleName: moduleName, language: language) {
+                return .script(bc)
             }
         }
 
         // 2. Top-level `await` support (e.g. `await Promise.resolve(42)` or `const m = await import('./x.ts')`).
         if containsTopLevelAwait(trimmed) {
-            if (try? JSCompiler.compile(rawSource, moduleName: moduleName, language: language)) == nil {
-                return try executeTopLevelAwait(trimmed, moduleName: moduleName, language: language)
+            if let bc = try? JSCompiler.compile(rawSource, moduleName: moduleName, language: language) {
+                return .script(bc)
             }
+            let exprWrapped = "(async () => { return (\(trimmed)); })()"
+            if let bc = try? JSCompiler.compile(exprWrapped, moduleName: moduleName, language: language) {
+                return .asyncWrapper(bc)
+            }
+            let hoisted = buildTopLevelAwaitBody(trimmed)
+            let wrapped = "(async () => { \(hoisted) })()"
+            let bc = try JSCompiler.compile(wrapped, moduleName: moduleName, language: language)
+            return .asyncWrapper(bc)
         }
 
-        // 3. Standard JS/TS script execution (interpreter, JIT, or C11 AOT with retained library).
-        return try executeScript(rawSource, moduleName: moduleName, language: language)
+        // 3. Standard JS/TS script compilation.
+        let bc = try JSCompiler.compile(rawSource, moduleName: moduleName, language: language)
+        return .script(bc)
     }
 
-    private func executeScript(_ source: String, moduleName: String, language: SourceLanguage) throws -> JSValue {
-        let result: JSValue
+    private func loadAndPrepare(_ bytecode: BytecodeModule, moduleName: String) throws -> LoadedModule {
         if aotMode {
-            let out = try vm.evaluateAOT(source, moduleName: moduleName, language: language)
-            keptAOTLibraries.append(out.library)
-            result = out.result
-        } else {
-            result = try vm.evaluate(source, moduleName: moduleName, language: language)
+            let lib = try ClangAOTDriver.compileAndLoad(bytecode)
+            keptAOTLibraries.append(lib)
+            return try vm.withBoundary {
+                vm.attachDynamicCodeCompilerIfNeeded()
+                let loaded = try vm.loadModule(bytecode, sourceURL: moduleName)
+                try vm.registerAOTModule(lib.modulePointer, for: loaded)
+                try vm.prepareEntry(loaded)
+                return loaded
+            }
+        }
+        return try vm.withBoundary {
+            vm.attachDynamicCodeCompilerIfNeeded()
+            let loaded = try vm.loadModule(bytecode, sourceURL: moduleName)
+            try vm.prepareEntry(loaded)
+            return loaded
+        }
+    }
+
+    private func runAndDrain(_ loaded: LoadedModule) throws -> JSValue {
+        let result = try vm.run(loaded)
+        if !vm.hasPendingMicrotasks && !timers.hasPending && !vm.hasPendingAtomicAsyncWaiters {
+            return result
         }
         let resPin = vm.pinRoot(result)
         defer { vm.unpinRoot(resPin) }
@@ -1203,18 +1368,46 @@ final class REPLSession {
         return vm.getRoot(resPin)
     }
 
-    private func executeTopLevelAwait(_ source: String, moduleName: String, language: SourceLanguage) throws -> JSValue {
-        let exprCandidate = "(async () => { return (\(source)); })()"
-        if (try? JSCompiler.compile(exprCandidate, moduleName: moduleName, language: language)) != nil {
-            return try executeAsyncBody("return (\(source));", moduleName: moduleName, language: language)
+    private func executeCompiledPlan(_ plan: CompiledREPLPlan, moduleName: String) throws -> (result: JSValue, execNs: UInt64, fuelSpent: UInt64) {
+        switch plan {
+        case .empty:
+            lastFuelSpent = 0
+            return (.undefined, 0, 0)
+        case .script(let bytecode):
+            let loaded = try loadAndPrepare(bytecode, moduleName: moduleName)
+            vm.setFuelBudget(fuelLimit)
+            defer {
+                lastFuelSpent = fuelLimit != nil ? vm.fuelSpent : 0
+                vm.setFuelBudget(nil)
+            }
+            let t0 = ChamoisPlatform.monotonicNanoseconds()
+            let result = try runAndDrain(loaded)
+            let elapsedNs = ChamoisPlatform.monotonicNanoseconds() &- t0
+            let spent = fuelLimit != nil ? vm.fuelSpent : 0
+            return (result, elapsedNs, spent)
+        case .asyncWrapper(let bytecode):
+            let loaded = try loadAndPrepare(bytecode, moduleName: moduleName)
+            vm.setFuelBudget(fuelLimit)
+            defer {
+                lastFuelSpent = fuelLimit != nil ? vm.fuelSpent : 0
+                vm.setFuelBudget(nil)
+            }
+            let t0 = ChamoisPlatform.monotonicNanoseconds()
+            let promiseVal = try runAndDrain(loaded)
+            let resolved = try awaitPromiseIfNeeded(promiseVal)
+            let elapsedNs = ChamoisPlatform.monotonicNanoseconds() &- t0
+            let spent = fuelLimit != nil ? vm.fuelSpent : 0
+            return (resolved, elapsedNs, spent)
         }
-        let hoisted = buildTopLevelAwaitBody(source)
-        return try executeAsyncBody(hoisted, moduleName: moduleName, language: language)
     }
 
-    private func executeAsyncBody(_ body: String, moduleName: String, language: SourceLanguage) throws -> JSValue {
-        let wrapped = "(async () => { \(body) })()"
-        let promiseVal = try executeScript(wrapped, moduleName: moduleName, language: language)
+    private func executeScript(_ source: String, moduleName: String, language: SourceLanguage) throws -> JSValue {
+        let bytecode = try JSCompiler.compile(source, moduleName: moduleName, language: language)
+        let loaded = try loadAndPrepare(bytecode, moduleName: moduleName)
+        return try runAndDrain(loaded)
+    }
+
+    private func awaitPromiseIfNeeded(_ promiseVal: JSValue) throws -> JSValue {
         guard vm.inspectPromiseState(promiseVal) != nil else {
             return promiseVal
         }
@@ -1233,6 +1426,7 @@ final class REPLSession {
                     return info.value
                 }
                 if info.state == 2 {
+                    vm.setFuelBudget(nil)
                     let msg = inspector.format(info.value, useColor: false)
                     throw VMError.jsException(msg)
                 }
@@ -1351,37 +1545,16 @@ final class REPLSession {
 
     private func needsMoreInput(_ source: String, language: SourceLanguage) -> Bool {
         if hasUnclosedDelimiters(source) {
+            cachedCompile = nil
             return true
         }
-        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let rewritten = REPLImports.rewrite(trimmed) {
-            if rewritten.trailingCode.isEmpty {
-                return false
-            }
-            let body = (rewritten.importStatements + [rewritten.trailingCode]).joined(separator: "\n")
-            if (try? JSCompiler.compile("(async () => { \(body) })()", moduleName: "<repl:probe>", language: language)) != nil {
-                return false
-            }
-        }
-        if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") {
-            if (try? JSCompiler.compile("(\(trimmed))", moduleName: "<repl:probe>", language: language)) != nil {
-                return false
-            }
-        }
-        if containsTopLevelAwait(trimmed) {
-            let exprCandidate = "(async () => { return (\(trimmed)); })()"
-            if (try? JSCompiler.compile(exprCandidate, moduleName: "<repl:probe>", language: language)) != nil {
-                return false
-            }
-            let stmtCandidate = "(async () => { \(trimmed) })()"
-            if (try? JSCompiler.compile(stmtCandidate, moduleName: "<repl:probe>", language: language)) != nil {
-                return false
-            }
-        }
+        let nextModName = "<repl:\(lineNumber + 1)>"
         do {
-            _ = try JSCompiler.compile(source, moduleName: "<repl:probe>", language: language)
+            let plan = try compileREPLSource(source, moduleName: nextModName, language: language)
+            cachedCompile = CachedCompile(source: source, language: language, moduleName: nextModName, plan: plan)
             return false
         } catch {
+            cachedCompile = nil
             let desc = "\(error)".lowercased()
             return desc.contains("got eof")
                 || desc.contains("unexpected eof")

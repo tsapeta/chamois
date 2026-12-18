@@ -354,6 +354,10 @@ enum REPLErrorFormatter {
                 stackLines = Array(parts.dropFirst())
                 loc = extractLocation(fromStack: stackLines, moduleName: moduleName)
             }
+        } else if case VMError.outOfFuel = error {
+            header = "OutOfFuel: Execution exceeded the fuel budget"
+        } else if case VMError.outOfMemory = error {
+            header = "OutOfMemory: Heap limit reached"
         } else {
             let raw = "\(error)"
             if raw.hasPrefix("VMError.jsException(\"") && raw.hasSuffix("\")") {
