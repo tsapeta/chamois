@@ -1533,18 +1533,16 @@ private extension JSVM {
         defer { unpinRoot(subtlePin) }
 
         let digestFn = try registerNativeFunction({ vm, _, args in
+            let rootMark = vm.tempRoots.count
+            let aMark = args.count >= 1 ? vm.pushTempRoot(args[0]) : -1
+            let dIdx = args.count >= 2 ? vm.pushTempRoot(args[1]) : -1
+            defer { vm.popTempRoots(to: rootMark) }
             let cap = try vm.createPromiseCapability()
             let pMark = vm.pushTempRoot(cap.promise(in: vm))
-            defer { vm.popTempRoots(to: pMark) }
             do {
-                guard args.count >= 2 else {
+                guard aMark >= 0 && dIdx >= 0 else {
                     throw VMError.jsException("TypeError: crypto.subtle.digest requires 2 arguments")
                 }
-                let algArg = args[0]
-                let dataArg = args[1]
-                let aMark = vm.pushTempRoot(algArg)
-                let dIdx = vm.pushTempRoot(dataArg)
-                defer { vm.popTempRoots(to: aMark) }
 
                 let algName: String
                 let aVal = vm.tempRoot(at: aMark)
@@ -2132,11 +2130,12 @@ private extension JSVM {
         }
 
         func consumeBodyPromise(_ vm: JSVM, _ thisVal: JSValue, convert: (JSVM, Data) throws -> JSValue) throws -> JSValue {
+            let thisMark = vm.pushTempRoot(thisVal)
+            defer { vm.popTempRoots(to: thisMark) }
             let cap = try vm.createPromiseCapability()
             let pMark = vm.pushTempRoot(cap.promise(in: vm))
-            defer { vm.popTempRoots(to: pMark) }
             do {
-                guard let box = vm.unwrapHostObject(thisVal, as: JSResponseBox.self) else {
+                guard let box = vm.unwrapHostObject(vm.tempRoot(at: thisMark), as: JSResponseBox.self) else {
                     throw VMError.jsException("TypeError: Response body method called on incompatible receiver")
                 }
                 if box.bodyUsed {

@@ -32,6 +32,7 @@ struct MemoryFootprintTests {
         #expect(st.assignMergeCache == nil)
         #expect(st.collCache == nil)
         #expect(st.regExpFastCache == nil)
+        #expect(st.microtasks == nil)
         #expect(vm.oldGenRegExpCache.isEmpty)
         #expect(vm.collCacheOwners.isEmpty)
 

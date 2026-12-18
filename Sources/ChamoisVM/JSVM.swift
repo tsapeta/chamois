@@ -795,6 +795,11 @@ public final class JSVM: GCRootVisitor {
     public var errorProto: HeapPtr32 = .null
     public var dateProto: HeapPtr32 = .null
     var defaultDateCtor: JSValue = .undefined
+    var defaultPromiseCtor: JSValue = .undefined
+    var promiseShapeId: UInt32 = 0
+    var promiseRecShapeId: UInt32 = 0
+    var pristinePromiseProtoShape: UInt32 = 0
+    var pristinePromiseProtoCtorSlot: UInt32 = .max
     var dateShapeId: UInt32 = 0
     public var regexpProto: HeapPtr32 = .null
     public var iteratorProto: HeapPtr32 = .null
@@ -888,10 +893,53 @@ public final class JSVM: GCRootVisitor {
     var oldSymbolByAtomId: [UInt32: JSValue] = [:]
     var localSymbolByAtomId: [UInt32: JSValue] = [:]
 
-    // FIFO microtask queue (Promise & JSI queueMicrotask/drainMicrotasks)
-    var microtaskQueue: ContiguousArray<MicrotaskJob> = []
-    var microtaskHead: Int = 0
+    // FIFO microtask queue backed by ChVmState.microtasks (lazily allocated on first push so cold JSVM pays 0 B).
+    var microtasksBuf: UnsafeMutablePointer<ChMicrotaskEntry>? = nil
     var _eventLoop: JSEventLoop?
+
+    @inline(__always)
+    func appendMicrotaskEntry(_ entry: ChMicrotaskEntry) {
+        let st = statePtr
+        if st.pointee.microtasks == nil {
+            let cap: UInt32 = 64
+            guard let buf = calloc(Int(cap), MemoryLayout<ChMicrotaskEntry>.stride)?.assumingMemoryBound(to: ChMicrotaskEntry.self) else {
+                fatalError("Chamois microtask queue allocation failed")
+            }
+            microtasksBuf = buf
+            st.pointee.microtasks = buf
+            st.pointee.microtaskHead = 0
+            st.pointee.microtaskTail = 0
+            st.pointee.microtaskCap = cap
+        } else if st.pointee.microtaskTail >= st.pointee.microtaskCap {
+            let head = st.pointee.microtaskHead
+            let tail = st.pointee.microtaskTail
+            let live = tail &- head
+            if head > 0 && live < st.pointee.microtaskCap {
+                if live > 0 {
+                    memmove(st.pointee.microtasks!, st.pointee.microtasks!.advanced(by: Int(head)), Int(live) * MemoryLayout<ChMicrotaskEntry>.stride)
+                }
+                st.pointee.microtaskHead = 0
+                st.pointee.microtaskTail = live
+            } else {
+                let newCap = max(64, st.pointee.microtaskCap &* 2)
+                guard let newBuf = malloc(Int(newCap) * MemoryLayout<ChMicrotaskEntry>.stride)?.assumingMemoryBound(to: ChMicrotaskEntry.self) else {
+                    fatalError("Chamois microtask queue growth failed")
+                }
+                if live > 0 {
+                    memcpy(newBuf, st.pointee.microtasks!.advanced(by: Int(head)), Int(live) * MemoryLayout<ChMicrotaskEntry>.stride)
+                }
+                free(st.pointee.microtasks!)
+                microtasksBuf = newBuf
+                st.pointee.microtasks = newBuf
+                st.pointee.microtaskHead = 0
+                st.pointee.microtaskTail = live
+                st.pointee.microtaskCap = newCap
+            }
+        }
+        let idx = Int(st.pointee.microtaskTail)
+        st.pointee.microtasks![idx] = entry
+        st.pointee.microtaskTail = UInt32(idx &+ 1)
+    }
 
     // JSI HostObject, NativeState, HostFunction, & WeakObject flat tables
     var jsiHostObjects: [JsiHostObjectEntry?] = [nil] // 0 reserved
@@ -1948,6 +1996,11 @@ public final class JSVM: GCRootVisitor {
         if let buf = regExpFastCacheBuf { free(buf) }
         statePtr.pointee.collCache = nil
         if let buf = collCacheBuf { free(buf) }
+        statePtr.pointee.microtasks = nil
+        statePtr.pointee.microtaskHead = 0
+        statePtr.pointee.microtaskTail = 0
+        statePtr.pointee.microtaskCap = 0
+        if let buf = microtasksBuf { free(buf) }
         hostPtrBuf.deallocate()
         jsiHostFnCtxBuf.deallocate()
         jsiHostObjCtxBuf.deallocate()
@@ -2053,6 +2106,12 @@ public final class JSVM: GCRootVisitor {
         statePtr.pointee.dateProto = dateProto.raw
         statePtr.pointee.dateShapeId = dateShapeId
         statePtr.pointee.dateCtor = defaultDateCtor.raw
+        statePtr.pointee.promiseProto = promiseProto.raw
+        statePtr.pointee.promiseShapeId = promiseShapeId
+        statePtr.pointee.promiseRecShapeId = promiseRecShapeId
+        statePtr.pointee.promiseProtoPristineShape = pristinePromiseProtoShape
+        statePtr.pointee.promiseProtoCtorSlot = pristinePromiseProtoCtorSlot
+        statePtr.pointee.promiseCtor = (activeRealmId == 0 && !defaultPromiseCtor.isUndefined) ? defaultPromiseCtor.raw : 0
         statePtr.pointee.regexpProto = regexpProto.raw
         statePtr.pointee.regExpShapeId = regExpShapeId
         statePtr.pointee.regExpResultExpandoShapeId = regExpResultExpandoShapeId
@@ -2494,11 +2553,19 @@ public final class JSVM: GCRootVisitor {
             }
             nurseryAccessorKeys.removeAll(keepingCapacity: true)
         }
-        if microtaskHead < microtaskQueue.count {
-            for i in microtaskHead..<microtaskQueue.count {
-                visitValue(&microtaskQueue[i].callback)
-                if !microtaskQueue[i].arg0.isEmpty {
-                    visitValue(&microtaskQueue[i].arg0)
+        if let mBuf = statePtr.pointee.microtasks {
+            let head = Int(statePtr.pointee.microtaskHead)
+            let tail = Int(statePtr.pointee.microtaskTail)
+            if head < tail {
+                for i in head..<tail {
+                    var cb = JSValue(raw: mBuf[i].callback)
+                    visitValue(&cb)
+                    mBuf[i].callback = cb.raw
+                    if mBuf[i].arg0 != CH_ETAG_EMPTY {
+                        var a0 = JSValue(raw: mBuf[i].arg0)
+                        visitValue(&a0)
+                        mBuf[i].arg0 = a0.raw
+                    }
                 }
             }
         }
@@ -2683,6 +2750,7 @@ public final class JSVM: GCRootVisitor {
         visitValue(&defaultStringIterNextFn)
         visitValue(&defaultRegExpCtor)
         visitValue(&defaultDateCtor)
+        visitValue(&defaultPromiseCtor)
         for key in regExpFlagsStrings.keys {
             if var v = regExpFlagsStrings[key] {
                 visitValue(&v)

@@ -761,4 +761,77 @@ struct InterpreterQuickeningTests {
             #expect(out == expected)
         }
     }
+
+    @Test("Promise.resolve and async/await fast paths preserve spec semantics, multiple reactions, subclasses, and rejections")
+    func testPromiseAndAsyncAwaitFastPaths() throws {
+        let js = """
+        "use strict";
+        const log = [];
+
+        // 1. Promise.resolve identity vs subclass vs mutated Promise.prototype.constructor.
+        const p1 = Promise.resolve(42);
+        const p1Same = Promise.resolve(p1) === p1;
+        const pDouble = Promise.resolve(300000000.25);
+
+        class SubPromise extends Promise {}
+        const sp = SubPromise.resolve(7);
+        const subOk = (sp instanceof SubPromise) && (Promise.resolve(sp) !== sp);
+
+        const customCtorP = Promise.resolve(9);
+        Object.defineProperty(customCtorP, "constructor", { value: SubPromise });
+        const customCtorDiff = Promise.resolve(customCtorP) !== customCtorP;
+
+        // 2. Multiple .then reactions on a single pending Promise (slot 2 single -> array promotion).
+        let resolvePending;
+        const pending = new Promise(r => { resolvePending = r; });
+        let multiSum = 0;
+        pending.then(v => { multiSum += v; });
+        pending.then(v => { multiSum += v * 10; });
+        pending.then(v => { multiSum += v * 100; });
+        resolvePending(3);
+
+        // 3. Hot async/await loop with primitive, resolved Promise, pending Promise, and rejection.
+        async function step(n) {
+            const a = await n;
+            const b = await Promise.resolve(a + 1);
+            return b;
+        }
+        async function runAll() {
+            let sum = 0;
+            for (let i = 0; i < 60; i++) {
+                sum += await step(i);
+            }
+            const dVal = await pDouble;
+            let caught = "";
+            try {
+                await Promise.reject(new Error("boom"));
+            } catch (e) {
+                caught = e.message;
+            }
+            const thenableVal = await { then(res) { res(55); } };
+            log.push([p1Same, subOk, customCtorDiff, multiSum, sum, dVal, caught, thenableVal].join("|"));
+        }
+        runAll();
+        globalThis.__done = log;
+        """
+        let expected = "true|true|true|333|1830|300000000.25|boom|55"
+        for mode in 0..<4 {
+            let vm: JSVM
+            if mode == 0 {
+                vm = JSVM()
+            } else if mode == 1 {
+                vm = JSVM(nurseryBytes: 4096, oldSemiSpaceBytes: 4 * 1024 * 1024)
+            } else if mode == 2 {
+                vm = JSVM(nurseryBytes: 32_768, oldSemiSpaceBytes: 4 * 1024 * 1024)
+                vm.heap.gcStress = true
+            } else {
+                vm = JSVM()
+                vm.jitEnabled = true
+            }
+            _ = try vm.evaluate(js)
+            try vm.drainMicrotasks()
+            let res = try vm.evaluate("__done[0]")
+            #expect(vm.readString(res) == expected)
+        }
+    }
 }

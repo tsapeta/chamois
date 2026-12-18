@@ -915,10 +915,10 @@ enum AsyncLowering {
                     emitPopCatchHandlers(tryCatchDepth - firstTarget.tryCatchDepth)
                 }
                 closeAsyncIterators(from: 0)
-                emit(.expr(.call(.identifier("$ch_a_res"), [.identifier(retTmp)])))
+                emit(.expr(.call(.identifier("__ch_async_resolve"), [.identifier("$ch_a_p"), .identifier(retTmp)])))
                 emit(.returnStmt(nil))
             } else {
-                emit(.expr(.call(.identifier("$ch_a_res"), [val])))
+                emit(.expr(.call(.identifier("__ch_async_resolve"), [.identifier("$ch_a_p"), val])))
                 emit(.returnStmt(nil))
             }
         }
@@ -935,7 +935,7 @@ enum AsyncLowering {
                 lowerStmt(s)
             }
             // Implicit return undefined at end of body
-            emit(.expr(.call(.identifier("$ch_a_res"), [.undefined])))
+            emit(.expr(.call(.identifier("__ch_async_resolve"), [.identifier("$ch_a_p"), .undefined])))
             emit(.returnStmt(nil))
 
             var execBody: [Stmt] = []
@@ -945,7 +945,9 @@ enum AsyncLowering {
                 execBody.append(.varDecl(kind: .varKind, name: "$ch_a_ev", initExpr: .undefined))
             }
             for v in hoistedVars {
-                execBody.append(.varDecl(kind: .varKind, name: v, initExpr: .undefined))
+                // Keep initExpr nil for user vars so a hoisted `var p;` never clobbers a parameter `p`.
+                let initE: Expr? = v.hasPrefix("$ch_") ? .undefined : nil
+                execBody.append(.varDecl(kind: .varKind, name: v, initExpr: initE))
             }
 
             let switchCases = states.enumerated().map { (idx, stmts) in
@@ -963,12 +965,12 @@ enum AsyncLowering {
                         ]),
                         elseBranch: nil
                     ),
-                    .expr(.call(.identifier("$ch_a_rej"), [.identifier("$ch_a_err")])),
+                    .expr(.call(.identifier("__ch_async_reject"), [.identifier("$ch_a_p"), .identifier("$ch_a_err")])),
                     .returnStmt(nil),
                 ]
             } else {
                 catchBody = [
-                    .expr(.call(.identifier("$ch_a_rej"), [.identifier("$ch_a_err")])),
+                    .expr(.call(.identifier("__ch_async_reject"), [.identifier("$ch_a_p"), .identifier("$ch_a_err")])),
                     .returnStmt(nil),
                 ]
             }
@@ -1018,17 +1020,11 @@ enum AsyncLowering {
             )))
             execBody.append(.expr(.call(.identifier("$ch_a_step"), [.undefined, .bool(false)])))
 
-            let executor = Expr.functionExpr(
-                name: nil,
-                params: ["$ch_a_res", "$ch_a_rej"],
-                formalLength: 2,
-                restParam: nil,
-                body: execBody,
-                isArrow: false
-            )
             var outer: [Stmt] = []
             outer.append(.varDecl(kind: .varKind, name: "$ch_a_this", initExpr: .this))
-            outer.append(.returnStmt(.call(.identifier("__ch_promise_new"), [executor])))
+            outer.append(.varDecl(kind: .varKind, name: "$ch_a_p", initExpr: .call(.identifier("__ch_async_promise"), [])))
+            outer.append(contentsOf: execBody)
+            outer.append(.returnStmt(.identifier("$ch_a_p")))
             return outer
         }
 
@@ -2164,7 +2160,7 @@ enum AsyncLowering {
                 ))
             case .returnStmt(let e):
                 return .block([
-                    .expr(.call(.identifier("$ch_a_res"), [e.map { rewriteThis($0) } ?? .undefined])),
+                    .expr(.call(.identifier("__ch_async_resolve"), [.identifier("$ch_a_p"), e.map { rewriteThis($0) } ?? .undefined])),
                     .returnStmt(nil),
                 ])
             case .throwStmt(let e):

@@ -572,8 +572,14 @@ typedef struct {
 #define CH_NATIVE_FAST_MAP_FOR_EACH      87u
 #define CH_NATIVE_FAST_SET_FOR_EACH      88u
 /* Object.values (reuses assignShapes) and 1-arg Object.create(null|obj) C fast paths. */
-#define CH_NATIVE_FAST_OBJECT_VALUES     89u
-#define CH_NATIVE_FAST_OBJECT_CREATE     90u
+#define CH_NATIVE_FAST_OBJECT_VALUES         89u
+#define CH_NATIVE_FAST_OBJECT_CREATE         90u
+/* Promise.resolve and async/await intrinsic helpers with C microtask queue fast paths. */
+#define CH_NATIVE_FAST_PROMISE_RESOLVE       91u
+#define CH_NATIVE_FAST_ASYNC_PROMISE         92u
+#define CH_NATIVE_FAST_ASYNC_RESOLVE         93u
+#define CH_NATIVE_FAST_AWAIT_THEN            94u
+#define CH_NATIVE_FAST_ASYNC_PROMISE_RESOLVE 95u
 
 #define CH_REGEXP_FAST_CACHE_SIZE        512u
 #define CH_REGEXP_FAST_CACHE_MASK        511u
@@ -613,6 +619,14 @@ static inline uint32_t ch_obj_rest_hash(uint32_t srcShapeId, const uint32_t *exc
     }
     return (h ^ (h >> 16)) & CH_OBJ_REST_CACHE_MASK;
 }
+
+/* FIFO microtask queue entry shared by Swift queueMicrotask and C async/await fast paths. */
+typedef struct {
+    uint64_t callback;
+    uint64_t arg0;              /* CH_ETAG_EMPTY = 0 args */
+    uint32_t swallowJSException;
+    uint32_t pad;
+} ChMicrotaskEntry;
 
 /* Direct-mapped merge cache for Object.assign(target, src) when target is already non-empty
  * (e.g. Object.assign({}, s1, s2, s3) or Object.assign({ a: 1 }, patch)). Keyed by
@@ -1735,6 +1749,18 @@ struct ChVmState {
     uint32_t jitThreshold;
     /* Direct-mapped merge cache for multi-source Object.assign (lazy, owned by Swift). */
     ChAssignMergeEntry *assignMergeCache;
+    /* Main-realm intrinsic Promise metadata for Promise.resolve & async/await (0 in secondary realms). */
+    uint32_t promiseProto;
+    uint32_t promiseShapeId;
+    uint32_t promiseProtoPristineShape;
+    uint32_t promiseProtoCtorSlot;
+    uint64_t promiseCtor;
+    uint32_t promiseRecShapeId;
+    uint32_t microtaskHead;
+    uint32_t microtaskTail;
+    uint32_t microtaskCap;
+    /* Lazily allocated FIFO microtask queue (NULL on cold JSVM). */
+    ChMicrotaskEntry *microtasks;
 };
 /* Sets or clears bits of ChVmState.debugFlags. A debugger can request a pause from a thread that
  * does not run the VM (CH_DEBUG_FLAG_DEBUGGER), so each write is one atomic operation and no
@@ -1993,6 +2019,12 @@ int32_t chamois_verify_and_scan_atoms(
  * registers, depth limit, or stack overflow). Otherwise it returns the dispatch status: on
  * CH_DISPATCH_OK *outRet holds the result, and on CH_DISPATCH_THROW vm->exception holds the value. */
 int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *outRet);
+
+/* Drains queued closure microtasks from vm->microtasks directly in C without crossing into Swift.
+ * Stops and returns CH_DISPATCH_OK when the queue is empty, maxTasks is reached, or the head job
+ * requires Swift (non-closure callback, fuel limit, debugFlags, or hostCallFastEnabled == 0).
+ * Returns CH_DISPATCH_FALLBACK with *outFallback populated if a popped closure needs callLocked. */
+int32_t chamois_drain_c_microtasks(ChVmState *vm, int32_t maxTasks, int32_t *outExecuted, ChMicrotaskEntry *outFallback);
 
 /* Callback call for a Swift builtin that calls one function many times (a sort comparator). The
  * caller is a native that the interpreter, AOT code, or JIT code called, and the VM state in C is

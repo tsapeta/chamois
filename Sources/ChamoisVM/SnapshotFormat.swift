@@ -1077,7 +1077,7 @@ public extension JSVM {
               activeRecordRoot == nil else {
             throw SnapshotError.activeExecution("temporary GC roots are active")
         }
-        if options.drainMicrotasks && microtaskHead < microtaskQueue.count {
+        if options.drainMicrotasks && hasPendingMicrotasks {
             try drainMicrotasks()
         }
 

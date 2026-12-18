@@ -474,6 +474,8 @@ extension JSVM {
         statePtr.pointee.stringProto = stringProto.raw
         statePtr.pointee.dateProto = dateProto.raw
         statePtr.pointee.dateCtor = defaultDateCtor.raw
+        statePtr.pointee.promiseProto = promiseProto.raw
+        statePtr.pointee.promiseCtor = (activeRealmId == 0 && !defaultPromiseCtor.isUndefined) ? defaultPromiseCtor.raw : 0
         statePtr.pointee.regexpProto = regexpProto.raw
         statePtr.pointee.regExpShapeId = regExpShapeId
         statePtr.pointee.arrayIterProto = arrayIterProto.raw

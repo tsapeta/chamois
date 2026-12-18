@@ -68,6 +68,11 @@ public final class VMCheckpoint: @unchecked Sendable {
     let reFlagsAtomId: UInt32
     let lastIndexAtomId: UInt32
     let dateShapeId: UInt32
+    let defaultPromiseCtor: JSValue
+    let promiseShapeId: UInt32
+    let promiseRecShapeId: UInt32
+    let pristinePromiseProtoShape: UInt32
+    let pristinePromiseProtoCtorSlot: UInt32
     let jsonSawBoxedPrimitive: Bool
 
     let nextSymbolId: UInt32
@@ -302,6 +307,11 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.reFlagsAtomId = vm.reFlagsAtomId
         self.lastIndexAtomId = vm.lastIndexAtomId
         self.dateShapeId = vm.dateShapeId
+        self.defaultPromiseCtor = vm.defaultPromiseCtor
+        self.promiseShapeId = vm.promiseShapeId
+        self.promiseRecShapeId = vm.promiseRecShapeId
+        self.pristinePromiseProtoShape = vm.pristinePromiseProtoShape
+        self.pristinePromiseProtoCtorSlot = vm.pristinePromiseProtoCtorSlot
         self.jsonSawBoxedPrimitive = vm.jsonSawBoxedPrimitive
 
         self.nextSymbolId = vm.nextSymbolId
@@ -309,8 +319,19 @@ public final class VMCheckpoint: @unchecked Sendable {
         self.wellKnownSymbols = vm.wellKnownSymbols
         self.oldSymbolByAtomId = vm.oldSymbolByAtomId
 
-        if vm.microtaskHead < vm.microtaskQueue.count {
-            self.microtaskQueue = ContiguousArray(vm.microtaskQueue[vm.microtaskHead..<vm.microtaskQueue.count])
+        let mHead = Int(st.microtaskHead)
+        let mTail = Int(st.microtaskTail)
+        if let mBuf = st.microtasks, mHead < mTail {
+            var q: ContiguousArray<MicrotaskJob> = []
+            q.reserveCapacity(mTail - mHead)
+            for i in mHead..<mTail {
+                q.append(MicrotaskJob(
+                    callback: JSValue(raw: mBuf[i].callback),
+                    arg0: JSValue(raw: mBuf[i].arg0),
+                    swallowJSException: mBuf[i].swallowJSException != 0
+                ))
+            }
+            self.microtaskQueue = q
         } else {
             self.microtaskQueue = []
         }
@@ -515,7 +536,7 @@ extension JSVM {
             throw VMError.runtimeError("Cannot checkpoint JSVM while temporary GC roots are active")
         }
 
-        if shouldDrainMicrotasks && microtaskHead < microtaskQueue.count {
+        if shouldDrainMicrotasks && statePtr.pointee.microtaskHead < statePtr.pointee.microtaskTail {
             try drainMicrotasks()
         }
 
@@ -720,6 +741,11 @@ extension JSVM {
         reFlagsAtomId = cp.reFlagsAtomId
         lastIndexAtomId = cp.lastIndexAtomId
         dateShapeId = cp.dateShapeId
+        defaultPromiseCtor = cp.defaultPromiseCtor
+        promiseShapeId = cp.promiseShapeId
+        promiseRecShapeId = cp.promiseRecShapeId
+        pristinePromiseProtoShape = cp.pristinePromiseProtoShape
+        pristinePromiseProtoCtorSlot = cp.pristinePromiseProtoCtorSlot
         hasPendingJSException = false
         jsonSawBoxedPrimitive = cp.jsonSawBoxedPrimitive
 
@@ -729,8 +755,18 @@ extension JSVM {
         oldSymbolByAtomId = cp.oldSymbolByAtomId
         localSymbolByAtomId.removeAll(keepingCapacity: true)
 
-        microtaskQueue = cp.microtaskQueue
-        microtaskHead = 0
+        statePtr.pointee.microtaskHead = 0
+        statePtr.pointee.microtaskTail = 0
+        if !cp.microtaskQueue.isEmpty {
+            for job in cp.microtaskQueue {
+                appendMicrotaskEntry(ChMicrotaskEntry(
+                    callback: job.callback.raw,
+                    arg0: job.arg0.raw,
+                    swallowJSException: job.swallowJSException ? 1 : 0,
+                    pad: 0
+                ))
+            }
+        }
         keptAliveValues = cp.keptAliveValues
         pendingFinalizerJobs = cp.pendingFinalizerJobs
         if isFork {

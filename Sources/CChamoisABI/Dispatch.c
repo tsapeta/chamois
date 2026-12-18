@@ -3396,6 +3396,58 @@ static inline const ChRegExpFastEntry *ch_regexp_fast_lookup(
     return NULL;
 }
 
+static inline int ch_interp_microtask_has_room(ChVmState *vm) {
+    if (vm->microtasks == NULL) return 0;
+    if (vm->microtaskTail < vm->microtaskCap) return 1;
+    if (vm->microtaskHead > 0u) {
+        const uint32_t live = vm->microtaskTail - vm->microtaskHead;
+        if (live > 0u) {
+            memmove(vm->microtasks, vm->microtasks + vm->microtaskHead, (size_t)live * sizeof(ChMicrotaskEntry));
+        }
+        vm->microtaskHead = 0u;
+        vm->microtaskTail = live;
+        return live < vm->microtaskCap;
+    }
+    return 0;
+}
+
+static inline int ch_interp_queue_microtask_fast(ChVmState *vm, uint64_t cb, uint64_t arg0, uint32_t swallow) {
+    if (!ch_interp_microtask_has_room(vm)) return 0;
+    ChMicrotaskEntry e = { cb, arg0, swallow, 0u };
+    vm->microtasks[vm->microtaskTail++] = e;
+    return 1;
+}
+
+/* 1 when `v` is a pristine main-realm intrinsic Promise whose prototype and constructor are untouched. */
+static inline int ch_interp_is_pristine_promise(const ChVmState *vm, const uint8_t *cage, uint64_t v, uint32_t *outOff) {
+    if (!ch_is_object(v) || vm->promiseCtor == 0u || vm->promiseProto == 0u ||
+        vm->promiseShapeId == 0u || vm->promiseProtoPristineShape == 0u ||
+        vm->promiseProtoCtorSlot >= 8u) {
+        return 0;
+    }
+    const uint32_t vOff = ch_as_ptr(v);
+    if (vOff == 0u) return 0;
+    ChObjectCell voc;
+    memcpy(&voc, cage + vOff, sizeof(voc));
+    if (voc.header.kind != CH_CELL_OBJECT ||
+        voc.header.extra != vm->promiseShapeId ||
+        voc.proto != vm->promiseProto ||
+        voc.header.aux < 3u) {
+        return 0;
+    }
+    ChObjectCell pp;
+    memcpy(&pp, cage + vm->promiseProto, sizeof(pp));
+    if (pp.header.extra != vm->promiseProtoPristineShape ||
+        vm->promiseProtoCtorSlot >= pp.header.aux) {
+        return 0;
+    }
+    uint32_t ctorSv;
+    memcpy(&ctorSv, cage + vm->promiseProto + sizeof(ChObjectCell) + (size_t)vm->promiseProtoCtorSlot * 4u, 4);
+    if (ch_unpack_sv(cage, ctorSv) != vm->promiseCtor) return 0;
+    *outOff = vOff;
+    return 1;
+}
+
 static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal, const uint64_t *args, uint32_t argc, uint64_t *out) {
     const uint8_t *cage = vm->cageBase;
     switch (kind) {
@@ -3795,6 +3847,140 @@ static int ch_interp_call_builtin(ChVmState *vm, uint32_t kind, uint64_t thisVal
         memcpy(vm->cageBase + off + sizeof(ChObjectCell), slots, sizeof(slots));
         *out = CH_PTAG_OBJECT | (uint64_t)off;
         return 1;
+    }
+    case CH_NATIVE_FAST_PROMISE_RESOLVE:
+    case CH_NATIVE_FAST_ASYNC_PROMISE_RESOLVE: {
+        if (vm->gcStress != 0 || vm->promiseCtor == 0u || vm->promiseProto == 0u || vm->promiseShapeId == 0u) return 0;
+        if (kind == CH_NATIVE_FAST_PROMISE_RESOLVE && thisVal != vm->promiseCtor) return 0;
+        const uint64_t v = argc >= 1u ? args[0] : CH_ETAG_UNDEFINED;
+        if (!ch_is_object(v) && !ch_is_closure(v)) {
+            const uint32_t pSz = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
+            /* Reserve headroom for both optional boxed double (16 B) and Promise cell (32 B). */
+            if (vm->nurseryPtr + pSz + 24u > vm->nurseryEnd || vm->nurseryPtr + pSz + 24u < vm->nurseryPtr) return 0;
+            uint32_t sv;
+            if (!ch_try_pack_sv_fast(vm, v, &sv)) return 0;
+            const uint32_t off = vm->nurseryPtr;
+            if (off + pSz > vm->nurseryEnd || off + pSz < off) return 0;
+            vm->nurseryPtr = off + pSz;
+            ChObjectCell oc = { { CH_CELL_OBJECT, 0u, 4u, vm->promiseShapeId }, 0u, vm->promiseProto };
+            memcpy(vm->cageBase + off, &oc, sizeof(oc));
+            const uint32_t slots[4] = { (1u << 3) | CH_STAG_SMI, sv, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
+            memcpy(vm->cageBase + off + sizeof(ChObjectCell), slots, sizeof(slots));
+            *out = CH_PTAG_OBJECT | (uint64_t)off;
+            return 1;
+        }
+        uint32_t vOff = 0u;
+        if (ch_interp_is_pristine_promise(vm, cage, v, &vOff)) {
+            *out = v;
+            return 1;
+        }
+        return 0;
+    }
+    case CH_NATIVE_FAST_ASYNC_PROMISE: {
+        if (vm->gcStress != 0 || vm->promiseCtor == 0u || vm->promiseProto == 0u || vm->promiseShapeId == 0u) return 0;
+        const uint32_t pSz = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
+        const uint32_t off = vm->nurseryPtr;
+        if (off + pSz > vm->nurseryEnd || off + pSz < off) return 0;
+        vm->nurseryPtr = off + pSz;
+        ChObjectCell oc = { { CH_CELL_OBJECT, 0u, 4u, vm->promiseShapeId }, 0u, vm->promiseProto };
+        memcpy(vm->cageBase + off, &oc, sizeof(oc));
+        const uint32_t slots[4] = { CH_STAG_SMI, CH_SV_UNDEFINED, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
+        memcpy(vm->cageBase + off + sizeof(ChObjectCell), slots, sizeof(slots));
+        *out = CH_PTAG_OBJECT | (uint64_t)off;
+        return 1;
+    }
+    case CH_NATIVE_FAST_ASYNC_RESOLVE: {
+        if (vm->gcStress != 0 || argc < 1u || vm->promiseShapeId == 0u || vm->promiseRecShapeId == 0u) return 0;
+        const uint64_t p = args[0];
+        const uint64_t val = argc >= 2u ? args[1] : CH_ETAG_UNDEFINED;
+        if (!ch_is_object(p) || ch_is_object(val) || ch_is_closure(val)) return 0;
+        const uint32_t pOff = ch_as_ptr(p);
+        if (pOff == 0u) return 0;
+        ChObjectCell poc;
+        memcpy(&poc, cage + pOff, sizeof(poc));
+        if (poc.header.kind != CH_CELL_OBJECT || poc.header.extra != vm->promiseShapeId || poc.header.aux < 3u) return 0;
+        uint32_t pSlots[3];
+        memcpy(pSlots, cage + pOff + sizeof(ChObjectCell), sizeof(pSlots));
+        if (pSlots[0] != CH_STAG_SMI) {
+            /* Already settled: no-op. */
+            *out = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+        uint64_t onF = CH_ETAG_UNDEFINED;
+        int hasReaction = 0;
+        const uint32_t rxSv = pSlots[2];
+        if (rxSv != CH_SV_UNDEFINED) {
+            if ((rxSv & CH_STAG_MASK) != CH_STAG_OBJECT) return 0;
+            const uint32_t recOff = rxSv & ~7u;
+            if (recOff == 0u) return 0;
+            ChObjectCell roc;
+            memcpy(&roc, cage + recOff, sizeof(roc));
+            if (roc.header.kind != CH_CELL_OBJECT || roc.header.extra != vm->promiseRecShapeId || roc.header.aux < 3u) return 0;
+            uint32_t rSlots[3];
+            memcpy(rSlots, cage + recOff + sizeof(ChObjectCell), sizeof(rSlots));
+            if (rSlots[2] != CH_SV_UNDEFINED) return 0; /* child Promise present -> Swift */
+            onF = ch_unpack_sv(cage, rSlots[0]);
+            if (!ch_is_closure(onF)) return 0;
+            if (!ch_interp_microtask_has_room(vm)) return 0;
+            hasReaction = 1;
+        }
+        uint32_t valSv;
+        if (!ch_try_pack_sv_fast(vm, val, &valSv)) return 0;
+        const uint32_t newSlots[3] = { (1u << 3) | CH_STAG_SMI, valSv, CH_SV_UNDEFINED };
+        memcpy(vm->cageBase + pOff + sizeof(ChObjectCell), newSlots, sizeof(newSlots));
+        ch_check_write_barrier(vm, pOff, valSv);
+        if (hasReaction) {
+            (void)ch_interp_queue_microtask_fast(vm, onF, val, 1u);
+        }
+        *out = CH_ETAG_UNDEFINED;
+        return 1;
+    }
+    case CH_NATIVE_FAST_AWAIT_THEN: {
+        if (vm->gcStress != 0 || argc < 3u || vm->promiseRecShapeId == 0u) return 0;
+        const uint64_t awaited = args[0];
+        const uint64_t onF = args[1];
+        const uint64_t onR = args[2];
+        if (!ch_is_closure(onF) || !ch_is_closure(onR)) return 0;
+        if (!ch_is_object(awaited) && !ch_is_closure(awaited)) {
+            if (!ch_interp_queue_microtask_fast(vm, onF, awaited, 1u)) return 0;
+            *out = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+        uint32_t vOff = 0u;
+        if (!ch_interp_is_pristine_promise(vm, cage, awaited, &vOff)) return 0;
+        uint32_t pSlots[3];
+        memcpy(pSlots, cage + vOff + sizeof(ChObjectCell), sizeof(pSlots));
+        if (pSlots[0] == ((1u << 3) | CH_STAG_SMI)) {
+            const uint64_t res = ch_unpack_sv(cage, pSlots[1]);
+            if (!ch_interp_queue_microtask_fast(vm, onF, res, 1u)) return 0;
+            *out = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+        if (pSlots[0] == ((2u << 3) | CH_STAG_SMI)) {
+            const uint64_t res = ch_unpack_sv(cage, pSlots[1]);
+            if (!ch_interp_queue_microtask_fast(vm, onR, res, 1u)) return 0;
+            *out = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+        if (pSlots[0] == CH_STAG_SMI && pSlots[2] == CH_SV_UNDEFINED) {
+            const uint32_t fOff = ch_as_ptr(onF);
+            const uint32_t rOff = ch_as_ptr(onR);
+            if (fOff == 0u || rOff == 0u) return 0;
+            const uint32_t recSz = (uint32_t)((sizeof(ChObjectCell) + 4u * 4u + 7u) & ~(size_t)7u);
+            const uint32_t recOff = vm->nurseryPtr;
+            if (recOff + recSz > vm->nurseryEnd || recOff + recSz < recOff) return 0;
+            vm->nurseryPtr = recOff + recSz;
+            ChObjectCell roc = { { CH_CELL_OBJECT, 0u, 4u, vm->promiseRecShapeId }, 0u, 0u };
+            memcpy(vm->cageBase + recOff, &roc, sizeof(roc));
+            const uint32_t rSlots[4] = { fOff | CH_STAG_CLOSURE, rOff | CH_STAG_CLOSURE, CH_SV_UNDEFINED, CH_SV_UNDEFINED };
+            memcpy(vm->cageBase + recOff + sizeof(ChObjectCell), rSlots, sizeof(rSlots));
+            const uint32_t recSv = recOff | CH_STAG_OBJECT;
+            memcpy(vm->cageBase + vOff + sizeof(ChObjectCell) + 8u, &recSv, 4);
+            ch_check_write_barrier(vm, vOff, recSv);
+            *out = CH_ETAG_UNDEFINED;
+            return 1;
+        }
+        return 0;
     }
     case CH_NATIVE_FAST_REGEXP_LITERAL: {
         /* Fast path for __ch_regexp(pattern, flags): runs either on trusted verified bytecode OR
@@ -11143,6 +11329,68 @@ int32_t chamois_jsi_call_fast(ChVmState *vm, uint64_t callee, uint64_t thisVal, 
     vm->fp = prevFp;
     *outRet = ret;
     return st;
+}
+
+int32_t chamois_drain_c_microtasks(ChVmState *vm, int32_t maxTasks, int32_t *outExecuted, ChMicrotaskEntry *outFallback) {
+    int32_t executed = 0;
+    while (vm->microtasks != NULL && vm->microtaskHead < vm->microtaskTail) {
+        if (maxTasks >= 0 && executed >= maxTasks) {
+            break;
+        }
+        if (vm->hasFuelLimit != 0u || vm->hostCallFastEnabled == 0u || vm->debugFlags != 0u) {
+            break;
+        }
+        const ChMicrotaskEntry entry = vm->microtasks[vm->microtaskHead];
+        if (!ch_is_closure(entry.callback)) {
+            break;
+        }
+        vm->microtaskHead++;
+        if (vm->microtaskHead == vm->microtaskTail) {
+            vm->microtaskHead = 0u;
+            vm->microtaskTail = 0u;
+        } else if (vm->microtaskHead >= 256u) {
+            const uint32_t live = vm->microtaskTail - vm->microtaskHead;
+            memmove(vm->microtasks, vm->microtasks + vm->microtaskHead, (size_t)live * sizeof(ChMicrotaskEntry));
+            vm->microtaskHead = 0u;
+            vm->microtaskTail = live;
+        }
+
+        uint64_t roots[2] = { entry.callback, entry.arg0 };
+        ChRootBlock rb = { vm->cRootChain, roots, 2u, 0u };
+        vm->cRootChain = &rb;
+        uint64_t outRet = CH_ETAG_UNDEFINED;
+        const uint32_t argc = (roots[1] == CH_ETAG_EMPTY) ? 0u : 1u;
+        const int32_t st = chamois_jsi_call_fast(vm, roots[0], CH_ETAG_UNDEFINED, &roots[1], argc, &outRet);
+        vm->cRootChain = rb.prev;
+
+        if (st == CH_DISPATCH_OK) {
+            executed++;
+            continue;
+        }
+        if (st == CH_DISPATCH_THROW) {
+            executed++;
+            if (entry.swallowJSException != 0u) {
+                vm->exception = CH_ETAG_UNDEFINED;
+                continue;
+            }
+            if (outExecuted != NULL) *outExecuted = executed;
+            return CH_DISPATCH_THROW;
+        }
+        if (st == CH_DISPATCH_FALLBACK) {
+            if (outFallback != NULL) {
+                outFallback->callback = roots[0];
+                outFallback->arg0 = roots[1];
+                outFallback->swallowJSException = entry.swallowJSException;
+                outFallback->pad = 0u;
+            }
+            if (outExecuted != NULL) *outExecuted = executed;
+            return CH_DISPATCH_FALLBACK;
+        }
+        if (outExecuted != NULL) *outExecuted = executed;
+        return st;
+    }
+    if (outExecuted != NULL) *outExecuted = executed;
+    return CH_DISPATCH_OK;
 }
 
 /*
