@@ -755,11 +755,14 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
         try refreshCLIProcessGlobals(vm: vm, options: options, entryScriptName: entryPath)
         let timers = vm.ensureEventLoop().timers
         _ = try invokeSnapshotEntryIfPresent(vm: vm, timers: timers)
+        let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
+        if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
         return
     }
 
     let (vm, timers) = try makeVM(options: options, entryScriptName: entryPath)
     let loader = CLIModuleLoader(options: options, embeddedBundle: bundle)
+    loader.inner.setAsActiveLoader(on: vm)
     vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
         let resolved = try loader.resolveModule(referrer: referrer, specifier: specifier, isRequire: false)
         return try loader.loadAndEvaluate(vm: vm, path: resolved.path, formatOverride: resolved.format)
@@ -770,7 +773,9 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
             let res = try loader.loadAndEvaluate(vm: vm, path: entryPath)
             return try drainModulePromiseAndMicrotasks(vm: vm, timers: timers, result: res)
         }
+        let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
         withExtendedLifetime(loader.keptAOTLibraries) {}
+        if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
         return
     }
 
@@ -791,7 +796,9 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
             try timers.drain(on: vm)
             return vm.getRoot(resPin)
         }
+        let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
         withExtendedLifetime(lib) {}
+        if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
     } else {
         let image = try MappedBytecodeImage(
             pinnedBase: bcPtr,
@@ -807,7 +814,9 @@ private func runEmbeddedBundle(_ bundle: LoadedEmbeddedBundle) throws {
             try timers.drain(on: vm)
             return vm.getRoot(resPin)
         }
+        let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
         withExtendedLifetime(image) {}
+        if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
     }
 }
 
@@ -854,6 +863,8 @@ private func runSnapshotOnly(options: CLIOptions) throws {
     if options.printResult {
         print(vm.toDisplayString(result))
     }
+    let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
+    if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
 }
 
 private func runSource(
@@ -952,6 +963,7 @@ private func runFile(path: String, options: CLIOptions) throws {
     inspector?.waitForInitialBreakIfNeeded(vm: vm)
 
     let loader = CLIModuleLoader(options: options)
+    loader.inner.setAsActiveLoader(on: vm)
     vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
         let resolved = try loader.resolveModule(referrer: referrer, specifier: specifier, isRequire: false)
         return try loader.loadAndEvaluate(vm: vm, path: resolved.path, formatOverride: resolved.format)
@@ -1019,9 +1031,11 @@ private func runFile(path: String, options: CLIOptions) throws {
     if options.printResult {
         print(vm.toDisplayString(result))
     }
+    let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
     try finishProfilingIfEnabled(vm: vm, options: options)
     inspector?.drainPendingCommands(vm: vm)
     inspector?.waitForDisconnectIfAttached(vm: vm)
+    if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
 }
 
 private func runEval(code: String, options: CLIOptions) throws {
@@ -1054,6 +1068,7 @@ private func runEval(code: String, options: CLIOptions) throws {
     inspector?.waitForInitialBreakIfNeeded(vm: vm)
 
     let loader = CLIModuleLoader(options: options)
+    loader.inner.setAsActiveLoader(on: vm)
     vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
         let resolved = try loader.resolveModule(referrer: referrer, specifier: specifier, isRequire: false)
         return try loader.loadAndEvaluate(vm: vm, path: resolved.path, formatOverride: resolved.format)
@@ -1072,9 +1087,11 @@ private func runEval(code: String, options: CLIOptions) throws {
     if options.printResult {
         print(vm.toDisplayString(result))
     }
+    let exitCode = try NodeBuiltins.finishProcess(on: vm, timers: timers)
     try finishProfilingIfEnabled(vm: vm, options: options)
     inspector?.drainPendingCommands(vm: vm)
     inspector?.waitForDisconnectIfAttached(vm: vm)
+    if exitCode != 0 { ChamoisPlatform.exitProcess(exitCode) }
 }
 
 private func runCompile(inputPath: String, outputPath: String, options: CLIOptions) throws {

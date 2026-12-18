@@ -12,6 +12,8 @@ public struct NodeBuiltinsOptions: Sendable {
     public var enableOS: Bool
     /// Register `node:process` and `globalThis.process` (default: `true`).
     public var enableProcess: Bool
+    /// Register `node:child_process` (default: `true`). Set `false` for sandboxed VMs.
+    public var enableChildProcess: Bool
     /// Install `globalThis.Buffer` and (when `enableProcess` is `true`) `globalThis.process` (default: `true`).
     public var installGlobals: Bool
     /// Allow bare built-in specifiers (`"fs"`, `"path"`, `"crypto"`) in addition to `"node:*"` (default: `true`).
@@ -27,6 +29,7 @@ public struct NodeBuiltinsOptions: Sendable {
         enableFS: Bool = true,
         enableOS: Bool = true,
         enableProcess: Bool = true,
+        enableChildProcess: Bool = true,
         installGlobals: Bool = true,
         allowBareSpecifiers: Bool = true,
         argv: [String]? = nil,
@@ -36,6 +39,7 @@ public struct NodeBuiltinsOptions: Sendable {
         self.enableFS = enableFS
         self.enableOS = enableOS
         self.enableProcess = enableProcess
+        self.enableChildProcess = enableChildProcess
         self.installGlobals = installGlobals
         self.allowBareSpecifiers = allowBareSpecifiers
         self.argv = argv
@@ -45,12 +49,15 @@ public struct NodeBuiltinsOptions: Sendable {
 
     public static let `default` = NodeBuiltinsOptions()
 
-    /// Sandboxed preset: pure in-memory modules (`node:path`, `node:buffer`, `node:url`, `node:events`,
-    /// `node:util`, `node:crypto`) with no host filesystem (`node:fs`), no `node:os`, and no host `process.env`.
+    /// Sandboxed preset: pure in-memory modules (`node:assert`, `node:assert/strict`, `node:path`,
+    /// `node:buffer`, `node:url`, `node:events`, `node:util`, `node:crypto`, `node:module`,
+    /// `node:string_decoder`, `node:querystring`) with no host filesystem (`node:fs`),
+    /// no `node:child_process`, no `node:os`, and no host `process.env`.
     public static let sandboxed = NodeBuiltinsOptions(
         enableFS: false,
         enableOS: false,
         enableProcess: false,
+        enableChildProcess: false,
         installGlobals: true,
         allowBareSpecifiers: true,
         argv: ["chamois"],
@@ -65,18 +72,24 @@ public struct NodeBuiltinsOptions: Sendable {
 public enum NodeBuiltins {
     /// Canonical `node:*` built-in names supported by `ChamoisNode`.
     public static let allCanonicalNames: [String] = [
+        "node:assert",
+        "node:assert/strict",
+        "node:buffer",
+        "node:child_process",
+        "node:crypto",
+        "node:events",
+        "node:fs",
+        "node:fs/promises",
+        "node:module",
+        "node:os",
         "node:path",
         "node:path/posix",
         "node:path/win32",
-        "node:buffer",
-        "node:fs",
-        "node:fs/promises",
-        "node:crypto",
-        "node:events",
+        "node:process",
+        "node:querystring",
+        "node:string_decoder",
         "node:url",
         "node:util",
-        "node:os",
-        "node:process",
     ]
 
     /// Maps a `node:*` or bare built-in specifier to its canonical `"node:*"` name, or `nil` if unknown.
@@ -97,6 +110,7 @@ public enum NodeBuiltins {
         options: NodeBuiltinsOptions = .default
     ) throws {
         let targetLoader = loader ?? vm.defaultModuleLoader
+        targetLoader.setAsActiveLoader(on: vm)
         try vm.withBoundary {
             // Ensure Buffer prototype is available even if Buffer is only imported via `node:buffer`.
             let bufferCtor = try NodeBuffer.ensureInstalled(on: vm, installGlobal: options.installGlobals)
@@ -125,6 +139,12 @@ public enum NodeBuiltins {
             options.allowBareSpecifiers ? [bare] : []
         }
 
+        loader.registerBuiltinModule(canonicalName: "node:assert", aliases: aliases("assert")) { vm in
+            try NodeAssert.buildModule(on: vm, strict: false)
+        }
+        loader.registerBuiltinModule(canonicalName: "node:assert/strict", aliases: aliases("assert/strict")) { vm in
+            try NodeAssert.buildModule(on: vm, strict: true)
+        }
         loader.registerBuiltinModule(canonicalName: "node:path", aliases: aliases("path")) { vm in
             try NodePath.buildModule(on: vm, win32Default: NodePath.hostIsWindows)
         }
@@ -136,6 +156,11 @@ public enum NodeBuiltins {
         }
         loader.registerBuiltinModule(canonicalName: "node:buffer", aliases: aliases("buffer")) { vm in
             try NodeBuffer.buildModule(on: vm)
+        }
+        if options.enableChildProcess {
+            loader.registerBuiltinModule(canonicalName: "node:child_process", aliases: aliases("child_process")) { vm in
+                try NodeChildProcess.buildModule(on: vm)
+            }
         }
         if options.enableFS {
             loader.registerBuiltinModule(canonicalName: "node:fs", aliases: aliases("fs")) { vm in
@@ -150,6 +175,17 @@ public enum NodeBuiltins {
         }
         loader.registerBuiltinModule(canonicalName: "node:events", aliases: aliases("events")) { vm in
             try NodeEvents.buildModule(on: vm)
+        }
+        let moduleOpts = options
+        loader.registerBuiltinModule(canonicalName: "node:module", aliases: aliases("module")) { [weak loader] vm in
+            if let loader { loader.setAsActiveLoader(on: vm) }
+            return try NodeModule.buildModule(on: vm, options: moduleOpts)
+        }
+        loader.registerBuiltinModule(canonicalName: "node:querystring", aliases: aliases("querystring")) { vm in
+            try NodeQueryString.buildModule(on: vm)
+        }
+        loader.registerBuiltinModule(canonicalName: "node:string_decoder", aliases: aliases("string_decoder")) { vm in
+            try NodeStringDecoder.buildModule(on: vm)
         }
         loader.registerBuiltinModule(canonicalName: "node:url", aliases: aliases("url")) { vm in
             try NodeURL.buildModule(on: vm)
@@ -170,6 +206,12 @@ public enum NodeBuiltins {
         }
     }
 
+    /// Emits `beforeExit` (draining any newly scheduled work) and `exit` on `process`,
+    /// returning the final exit code from `process.exitCode` (default `0`).
+    public static func finishProcess(on vm: JSVM, timers: JSTimerScheduler? = nil) throws -> Int32 {
+        try NodeProcess.finishProcess(on: vm, timers: timers)
+    }
+
     /// Returns all symbolic `snapshotKey` native functions registered by `ChamoisNode`.
     /// Merge these into a `DictionarySnapshotHostBinder` (or use `makeSnapshotHostBinder()`)
     /// when restoring `.chsnap` snapshots captured from VMs with `ChamoisNode` installed.
@@ -177,9 +219,11 @@ public enum NodeBuiltins {
         var map: [String: NativeFunction] = [:]
         NodePath.registerSnapshotFunctions(into: &map)
         NodeBuffer.registerSnapshotFunctions(into: &map)
+        NodeChildProcess.registerSnapshotFunctions(into: &map)
         NodeFS.registerSnapshotFunctions(into: &map)
         NodeCrypto.registerSnapshotFunctions(into: &map)
         NodeEvents.registerSnapshotFunctions(into: &map)
+        NodeModule.registerSnapshotFunctions(into: &map)
         NodeURL.registerSnapshotFunctions(into: &map)
         NodeUtil.registerSnapshotFunctions(into: &map)
         NodeOS.registerSnapshotFunctions(into: &map)
@@ -192,6 +236,7 @@ public enum NodeBuiltins {
         var map: [String: NativeFunction] = [:]
         NodeBuffer.registerSnapshotConstructors(into: &map)
         NodeEvents.registerSnapshotConstructors(into: &map)
+        NodeModule.registerSnapshotConstructors(into: &map)
         return map
     }
 
@@ -264,6 +309,56 @@ enum NodeHelper {
         let fIdx = vm.pushTempRoot(f)
         try vm.setProperty(vm.tempRoot(at: tMark), atomId: vm.internAtom(name), value: vm.tempRoot(at: fIdx))
         return vm.tempRoot(at: fIdx)
+    }
+
+    /// Defines an enumerable, configurable JS getter property backed by a snapshot-keyed native function.
+    static func defineGetter(
+        on target: JSValue,
+        name: String,
+        snapshotKey: String,
+        vm: JSVM,
+        _ getter: @escaping NativeFunction
+    ) throws {
+        let tMark = vm.pushTempRoot(target)
+        defer { vm.popTempRoots(to: tMark) }
+        let gFn = try vm.registerNativeFunction(getter, name: "get \(name)", length: 0, snapshotKey: snapshotKey)
+        let gIdx = vm.pushTempRoot(gFn)
+        let desc = JSValue.object(try vm.allocObjectCell(inlineCap: 4))
+        let dIdx = vm.pushTempRoot(desc)
+        try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("get"), value: vm.tempRoot(at: gIdx))
+        try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("enumerable"), value: .bool(true))
+        try vm.setProperty(vm.tempRoot(at: dIdx), atomId: vm.internAtom("configurable"), value: .bool(true))
+        let objCtor = vm.getGlobal("Object")
+        let oIdx = vm.pushTempRoot(objCtor)
+        let defFn = try vm.getPropertyThrowing(vm.tempRoot(at: oIdx), atomId: vm.internAtom("defineProperty"))
+        let dfIdx = vm.pushTempRoot(defFn)
+        let nameStr = try vm.allocString(name)
+        let nIdx = vm.pushTempRoot(nameStr)
+        _ = try vm.call(
+            vm.tempRoot(at: dfIdx),
+            thisVal: vm.tempRoot(at: oIdx),
+            args: [vm.tempRoot(at: tMark), vm.tempRoot(at: nIdx), vm.tempRoot(at: dIdx)]
+        )
+    }
+
+    /// Calls `Symbol.for(key)`.
+    static func symbolFor(_ key: String, vm: JSVM) throws -> JSValue {
+        let symCtor = vm.getGlobal("Symbol")
+        let sMark = vm.pushTempRoot(symCtor)
+        defer { vm.popTempRoots(to: sMark) }
+        let forFn = try vm.getPropertyThrowing(vm.tempRoot(at: sMark), atomId: vm.internAtom("for"))
+        let fIdx = vm.pushTempRoot(forFn)
+        let kStr = try vm.allocString(key)
+        let kIdx = vm.pushTempRoot(kStr)
+        return try vm.call(vm.tempRoot(at: fIdx), thisVal: vm.tempRoot(at: sMark), args: [vm.tempRoot(at: kIdx)])
+    }
+
+    /// Reads a well-known symbol property from `Symbol` (for example `"asyncIterator"`).
+    static func wellKnownSymbol(_ name: String, vm: JSVM) throws -> JSValue {
+        let symCtor = vm.getGlobal("Symbol")
+        let sMark = vm.pushTempRoot(symCtor)
+        defer { vm.popTempRoots(to: sMark) }
+        return try vm.getPropertyThrowing(vm.tempRoot(at: sMark), atomId: vm.internAtom(name))
     }
 
     static func setStringProp(on target: JSValue, name: String, value: String, vm: JSVM) throws {
@@ -600,27 +695,30 @@ enum NodeHelper {
         return try vm.call(vm.tempRoot(at: rIdx), thisVal: vm.tempRoot(at: pIdx), args: [vm.tempRoot(at: mark)])
     }
 
+    /// Extracts (and clears) a JS error object from a caught Swift `Error`.
+    static func extractErrorValue(vm: JSVM, error: Error) throws -> JSValue {
+        if let raw = vm.takePendingExceptionValue() {
+            return raw
+        }
+        let msg: String
+        if case VMError.jsException(let m) = error {
+            msg = m
+        } else {
+            msg = "Error: \(error)"
+        }
+        let ctor = vm.getGlobal("Error")
+        let cMark = vm.pushTempRoot(ctor)
+        defer { vm.popTempRoots(to: cMark) }
+        let mVal = try vm.allocString(msg)
+        let mIdx = vm.pushTempRoot(mVal)
+        return try [vm.tempRoot(at: mIdx)].withUnsafeBufferPointer { buf in
+            try vm.constructValue(vm.tempRoot(at: cMark), args: buf)
+        }
+    }
+
     /// Creates a rejected Promise from a thrown Swift `Error` (preserving raw pending JS exception objects like Node FS errors).
     static func rejectedPromise(vm: JSVM, error: Error) throws -> JSValue {
-        let errVal: JSValue
-        if let raw = vm.peekPendingExceptionValue() {
-            errVal = raw
-        } else {
-            let msg: String
-            if case VMError.jsException(let m) = error {
-                msg = m
-            } else {
-                msg = "Error: \(error)"
-            }
-            let ctor = vm.getGlobal("Error")
-            let cMark = vm.pushTempRoot(ctor)
-            defer { vm.popTempRoots(to: cMark) }
-            let mVal = try vm.allocString(msg)
-            let mIdx = vm.pushTempRoot(mVal)
-            errVal = try [vm.tempRoot(at: mIdx)].withUnsafeBufferPointer { buf in
-                try vm.constructValue(vm.tempRoot(at: cMark), args: buf)
-            }
-        }
+        let errVal = try extractErrorValue(vm: vm, error: error)
         let mark = vm.pushTempRoot(errVal)
         defer { vm.popTempRoots(to: mark) }
         let pCtor = vm.getGlobal("Promise")
@@ -628,5 +726,29 @@ enum NodeHelper {
         let rejFn = try vm.getPropertyThrowing(vm.tempRoot(at: pIdx), atomId: vm.internAtom("reject"))
         let rIdx = vm.pushTempRoot(rejFn)
         return try vm.call(vm.tempRoot(at: rIdx), thisVal: vm.tempRoot(at: pIdx), args: [vm.tempRoot(at: mark)])
+    }
+
+    /// Queues `callback` on the VM microtask queue with `boundArgs` using `Function.prototype.bind` (GC-safe and snapshot-safe).
+    static func queueBoundMicrotask(vm: JSVM, callback: JSValue, args boundArgs: [JSValue]) throws {
+        let mark = vm.pushTempRoot(callback)
+        var argIndices: [Int] = []
+        argIndices.reserveCapacity(boundArgs.count)
+        for a in boundArgs {
+            argIndices.append(vm.pushTempRoot(a))
+        }
+        defer { vm.popTempRoots(to: mark) }
+        if argIndices.isEmpty {
+            vm.queueMicrotask(vm.tempRoot(at: mark))
+            return
+        }
+        let bindFn = try vm.getPropertyThrowing(vm.tempRoot(at: mark), atomId: vm.internAtom("bind"))
+        let bIdx = vm.pushTempRoot(bindFn)
+        var callArgs: [JSValue] = [.undefined]
+        callArgs.reserveCapacity(1 + argIndices.count)
+        for idx in argIndices {
+            callArgs.append(vm.tempRoot(at: idx))
+        }
+        let bound = try vm.call(vm.tempRoot(at: bIdx), thisVal: vm.tempRoot(at: mark), args: callArgs)
+        vm.queueMicrotask(bound)
     }
 }

@@ -31,7 +31,7 @@ CChamoisABI (C11 ABI, interpreter, opt-in ARM64 JIT, GC, JSON, RegExp, locks, OS
     -> ChamoisCompile (JS/TS/JSX/TSX Lexer, Parser, AST, Bytecode Compiler, ModuleResolver)
       -> ChamoisInspector (Chrome DevTools Protocol session and WebSocket server; needs ChamoisVM too)
   -> Chamois (umbrella re-export, JSModuleLoader, JSVM.evaluateModule / LockedJSVM.evaluateModuleAsync)
-    -> ChamoisNode (opt-in Node.js built-ins: path, buffer, fs, fs/promises, crypto, events, url, util, os, process)
+    -> ChamoisNode (opt-in Node.js built-ins: assert, assert/strict, path, buffer, child_process, fs, fs/promises, crypto, events, module, querystring, string_decoder, url, util, os, process)
     -> ChamoisCLI (`chamois`), ChamoisCompilerCLI (`chamoisc`), ChamoisBench, ChamoisTest262
 ```
 

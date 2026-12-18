@@ -6794,6 +6794,16 @@ public final class JSVM: GCRootVisitor {
         return JSValue(raw: statePtr.pointee.exception)
     }
 
+    /// Returns and clears the raw JS value currently pending as an exception, if any.
+    @_spi(ChamoisInternal)
+    public func takePendingExceptionValue() -> JSValue? {
+        guard hasPendingJSException else { return nil }
+        let val = JSValue(raw: statePtr.pointee.exception)
+        hasPendingJSException = false
+        statePtr.pointee.exception = JSValue.undefined.raw
+        return val
+    }
+
     /// Sets `value` as the pending JS exception and returns a `VMError` to throw so callers catch the exact JS value.
     public func throwJSValue(_ value: JSValue) -> VMError {
         statePtr.pointee.exception = value.raw

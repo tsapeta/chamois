@@ -15,6 +15,9 @@
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
 #  include <windows.h>
+#  include <winioctl.h>
+#  include <io.h>
+#  include <errno.h>
 #  include <bcrypt.h>
 #else
 #  include <arpa/inet.h>
@@ -23,6 +26,8 @@
 #  include <fcntl.h>
 #  include <netinet/in.h>
 #  include <pthread.h>
+#  include <signal.h>
+#  include <sys/ioctl.h>
 #  include <sys/mman.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
@@ -31,8 +36,8 @@
 #  if defined(__APPLE__)
 #    include <TargetConditionals.h>
 #    include <mach-o/dyld.h>
+#    include <mach/mach.h>
 #    if !TARGET_OS_IPHONE
-#      include <mach/mach.h>
 #      include <mach/mach_vm.h>
 #    endif
 #  elif defined(__linux__)
@@ -1109,6 +1114,8 @@ static int32_t ch_win_err_to_posix(DWORD err) {
     case ERROR_ACCESS_DENIED:
     case ERROR_SHARING_VIOLATION:
         return 13; /* EACCES */
+    case ERROR_PRIVILEGE_NOT_HELD:
+        return 1; /* EPERM */
     case ERROR_ALREADY_EXISTS:
     case ERROR_FILE_EXISTS:
         return 17; /* EEXIST */
@@ -1314,6 +1321,400 @@ int32_t ch_fs_chmod(const char *path, uint32_t mode, int32_t *outErrno) {
     return 1;
 #else
     if (chmod(path, (mode_t)(mode & 07777u)) != 0) {
+        if (outErrno) *outErrno = errno;
+        return 0;
+    }
+    if (outErrno) *outErrno = 0;
+    return 1;
+#endif
+}
+
+int32_t ch_fs_symlink(const char *target, const char *linkPath, int32_t isDir, int32_t *outErrno) {
+    if (!target || !linkPath) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+#if defined(_WIN32)
+    wchar_t *wtarget = ch_utf8_to_wide(target);
+    wchar_t *wlink = ch_utf8_to_wide(linkPath);
+    if (!wtarget || !wlink) {
+        free(wtarget);
+        free(wlink);
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    DWORD flags = (isDir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0u) | 0x2u; /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */
+    BOOLEAN ok = CreateSymbolicLinkW(wlink, wtarget, flags);
+    DWORD err = ok ? 0 : GetLastError();
+    if (!ok && err == ERROR_INVALID_PARAMETER) {
+        ok = CreateSymbolicLinkW(wlink, wtarget, isDir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0u);
+        err = ok ? 0 : GetLastError();
+    }
+    free(wtarget);
+    free(wlink);
+    if (!ok) {
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    if (outErrno) *outErrno = 0;
+    return 1;
+#else
+    (void)isDir;
+    if (symlink(target, linkPath) != 0) {
+        if (outErrno) *outErrno = errno;
+        return 0;
+    }
+    if (outErrno) *outErrno = 0;
+    return 1;
+#endif
+}
+
+size_t ch_fs_readlink(const char *path, char *buf, size_t cap, int32_t *outErrno) {
+    if (!path || !buf || cap == 0) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    buf[0] = '\0';
+#if defined(_WIN32)
+    typedef struct ChWinReparseData {
+        ULONG ReparseTag;
+        USHORT ReparseDataLength;
+        USHORT Reserved;
+        union {
+            struct {
+                USHORT SubstituteNameOffset;
+                USHORT SubstituteNameLength;
+                USHORT PrintNameOffset;
+                USHORT PrintNameLength;
+                ULONG Flags;
+                WCHAR PathBuffer[1];
+            } SymbolicLinkReparseBuffer;
+            struct {
+                USHORT SubstituteNameOffset;
+                USHORT SubstituteNameLength;
+                USHORT PrintNameOffset;
+                USHORT PrintNameLength;
+                WCHAR PathBuffer[1];
+            } MountPointReparseBuffer;
+        } u;
+    } ChWinReparseData;
+
+    wchar_t *wpath = ch_utf8_to_wide(path);
+    if (!wpath) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    HANDLE h = CreateFileW(
+        wpath,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL
+    );
+    DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    uint8_t raw[16384];
+    DWORD bytesReturned = 0;
+    BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, raw, (DWORD)sizeof(raw), &bytesReturned, NULL);
+    err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok || bytesReturned < 16) {
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    const ChWinReparseData *rd = (const ChWinReparseData *)raw;
+    const WCHAR *targetW = NULL;
+    size_t targetChars = 0;
+    if (rd->ReparseTag == IO_REPARSE_TAG_SYMLINK) {
+        USHORT off = rd->u.SymbolicLinkReparseBuffer.PrintNameLength > 0
+            ? rd->u.SymbolicLinkReparseBuffer.PrintNameOffset
+            : rd->u.SymbolicLinkReparseBuffer.SubstituteNameOffset;
+        USHORT byteLen = rd->u.SymbolicLinkReparseBuffer.PrintNameLength > 0
+            ? rd->u.SymbolicLinkReparseBuffer.PrintNameLength
+            : rd->u.SymbolicLinkReparseBuffer.SubstituteNameLength;
+        targetW = (const WCHAR *)((const uint8_t *)rd->u.SymbolicLinkReparseBuffer.PathBuffer + off);
+        targetChars = byteLen / sizeof(WCHAR);
+    } else if (rd->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+        USHORT off = rd->u.MountPointReparseBuffer.PrintNameLength > 0
+            ? rd->u.MountPointReparseBuffer.PrintNameOffset
+            : rd->u.MountPointReparseBuffer.SubstituteNameOffset;
+        USHORT byteLen = rd->u.MountPointReparseBuffer.PrintNameLength > 0
+            ? rd->u.MountPointReparseBuffer.PrintNameLength
+            : rd->u.MountPointReparseBuffer.SubstituteNameLength;
+        targetW = (const WCHAR *)((const uint8_t *)rd->u.MountPointReparseBuffer.PathBuffer + off);
+        targetChars = byteLen / sizeof(WCHAR);
+    } else {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    if (targetChars > 4 && targetW[0] == L'\\' && targetW[1] == L'?' && targetW[2] == L'?' && targetW[3] == L'\\') {
+        targetW += 4;
+        targetChars -= 4;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, targetW, (int)targetChars, buf, (int)(cap - 1), NULL, NULL);
+    if (n <= 0) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    buf[n] = '\0';
+    if (outErrno) *outErrno = 0;
+    return (size_t)n;
+#else
+    ssize_t n = readlink(path, buf, cap - 1);
+    if (n < 0) {
+        if (outErrno) *outErrno = errno;
+        return 0;
+    }
+    buf[n] = '\0';
+    if (outErrno) *outErrno = 0;
+    return (size_t)n;
+#endif
+}
+
+int32_t ch_fs_truncate(const char *path, int64_t length, int32_t *outErrno) {
+    if (!path) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    if (length < 0) length = 0;
+#if defined(_WIN32)
+    wchar_t *wpath = ch_utf8_to_wide(path);
+    if (!wpath) {
+        if (outErrno) *outErrno = 22;
+        return 0;
+    }
+    HANDLE h = CreateFileW(
+        wpath,
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    LARGE_INTEGER li;
+    li.QuadPart = (LONGLONG)length;
+    BOOL ok = SetFilePointerEx(h, li, NULL, FILE_BEGIN) && SetEndOfFile(h);
+    err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    if (outErrno) *outErrno = 0;
+    return 1;
+#else
+    if (truncate(path, (off_t)length) != 0) {
+        if (outErrno) *outErrno = errno;
+        return 0;
+    }
+    if (outErrno) *outErrno = 0;
+    return 1;
+#endif
+}
+
+int32_t ch_fd_isatty(int32_t fd) {
+    if (fd < 0) return 0;
+#if defined(_WIN32)
+    return _isatty(fd) != 0 ? 1 : 0;
+#else
+    return isatty(fd) != 0 ? 1 : 0;
+#endif
+}
+
+int32_t ch_tty_size(int32_t fd, int32_t *outCols, int32_t *outRows) {
+    if (outCols) *outCols = 0;
+    if (outRows) *outRows = 0;
+    if (fd < 0) return 0;
+#if defined(_WIN32)
+    DWORD stdId = (fd == 0) ? STD_INPUT_HANDLE : ((fd == 2) ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+    HANDLE h = GetStdHandle(stdId);
+    if (!h || h == INVALID_HANDLE_VALUE) return 0;
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (!GetConsoleScreenBufferInfo(h, &csbi)) return 0;
+    int32_t cols = (int32_t)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+    int32_t rows = (int32_t)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+    if (cols <= 0 || rows <= 0) return 0;
+    if (outCols) *outCols = cols;
+    if (outRows) *outRows = rows;
+    return 1;
+#elif defined(TIOCGWINSZ)
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    if (ioctl(fd, TIOCGWINSZ, &ws) != 0) return 0;
+    if (ws.ws_col == 0 || ws.ws_row == 0) return 0;
+    if (outCols) *outCols = (int32_t)ws.ws_col;
+    if (outRows) *outRows = (int32_t)ws.ws_row;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int64_t ch_fd_read(int32_t fd, void *buf, size_t cap, int32_t *outErrno) {
+    if (fd < 0 || !buf) {
+        if (outErrno) *outErrno = 22;
+        return -1;
+    }
+    if (cap == 0) {
+        if (outErrno) *outErrno = 0;
+        return 0;
+    }
+#if defined(_WIN32)
+    unsigned int toRead = cap > 0x7fffffffu ? 0x7fffffffu : (unsigned int)cap;
+    int n = _read(fd, buf, toRead);
+    if (n < 0) {
+        if (outErrno) *outErrno = errno;
+        return -1;
+    }
+    if (outErrno) *outErrno = 0;
+    return (int64_t)n;
+#else
+    ssize_t n;
+    do {
+        n = read(fd, buf, cap);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (outErrno) *outErrno = errno;
+        return -1;
+    }
+    if (outErrno) *outErrno = 0;
+    return (int64_t)n;
+#endif
+}
+
+int64_t ch_fd_write(int32_t fd, const void *buf, size_t len, int32_t *outErrno) {
+    if (fd < 0 || (!buf && len > 0)) {
+        if (outErrno) *outErrno = 22;
+        return -1;
+    }
+    if (len == 0) {
+        if (outErrno) *outErrno = 0;
+        return 0;
+    }
+#if defined(_WIN32)
+    unsigned int toWrite = len > 0x7fffffffu ? 0x7fffffffu : (unsigned int)len;
+    int n = _write(fd, buf, toWrite);
+    if (n < 0) {
+        if (outErrno) *outErrno = errno;
+        return -1;
+    }
+    if (outErrno) *outErrno = 0;
+    return (int64_t)n;
+#else
+    ssize_t n;
+    do {
+        n = write(fd, buf, len);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (outErrno) *outErrno = errno;
+        return -1;
+    }
+    if (outErrno) *outErrno = 0;
+    return (int64_t)n;
+#endif
+}
+
+uint64_t ch_process_rss_bytes(void) {
+#if defined(__APPLE__)
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (uint64_t)info.resident_size;
+    }
+    return 0;
+#elif defined(__linux__)
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long totalPages = 0, rssPages = 0;
+    int scanned = fscanf(f, "%lu %lu", &totalPages, &rssPages);
+    fclose(f);
+    if (scanned == 2) {
+        return (uint64_t)rssPages * (uint64_t)ch_page_size();
+    }
+    return 0;
+#elif defined(_WIN32)
+    typedef struct ChWinProcMemCounters {
+        DWORD cb;
+        DWORD PageFaultCount;
+        SIZE_T PeakWorkingSetSize;
+        SIZE_T WorkingSetSize;
+        SIZE_T QuotaPeakPagedPoolUsage;
+        SIZE_T QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage;
+        SIZE_T QuotaNonPagedPoolUsage;
+        SIZE_T PagefileUsage;
+        SIZE_T PeakPagefileUsage;
+    } ChWinProcMemCounters;
+    typedef BOOL (WINAPI *ChGetProcMemInfoFn)(HANDLE, ChWinProcMemCounters *, DWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return 0;
+    ChGetProcMemInfoFn fn = (ChGetProcMemInfoFn)(void *)GetProcAddress(k32, "K32GetProcessMemoryInfo");
+    if (!fn) return 0;
+    ChWinProcMemCounters pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    pmc.cb = (DWORD)sizeof(pmc);
+    if (fn(GetCurrentProcess(), &pmc, pmc.cb)) {
+        return (uint64_t)pmc.WorkingSetSize;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+int32_t ch_process_kill(int32_t pid, int32_t sig, int32_t *outErrno) {
+#if defined(_WIN32)
+    if (pid <= 0) {
+        if (outErrno) *outErrno = 3; /* ESRCH */
+        return 0;
+    }
+    if (sig == 0) {
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+        if (!h) {
+            DWORD err = GetLastError();
+            if (outErrno) *outErrno = (err == ERROR_ACCESS_DENIED) ? 1 : 3;
+            return 0;
+        }
+        DWORD exitCode = 0;
+        BOOL alive = GetExitCodeProcess(h, &exitCode) && exitCode == STILL_ACTIVE;
+        CloseHandle(h);
+        if (!alive) {
+            if (outErrno) *outErrno = 3; /* ESRCH */
+            return 0;
+        }
+        if (outErrno) *outErrno = 0;
+        return 1;
+    }
+    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
+    if (!h) {
+        DWORD err = GetLastError();
+        if (outErrno) *outErrno = (err == ERROR_ACCESS_DENIED) ? 1 : 3;
+        return 0;
+    }
+    BOOL ok = TerminateProcess(h, 1u);
+    DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        if (outErrno) *outErrno = ch_win_err_to_posix(err);
+        return 0;
+    }
+    if (outErrno) *outErrno = 0;
+    return 1;
+#else
+    if (kill((pid_t)pid, sig) != 0) {
         if (outErrno) *outErrno = errno;
         return 0;
     }

@@ -52,11 +52,11 @@ Plain `.js` and `.ts` files pre-tokenize eagerly via `Lexer.tokenize()` with zer
 
 ## Opt-In Node.js Built-ins (`ChamoisNode`)
 
-Node.js standard library modules (`node:path`, `node:buffer` + global `Buffer`, `node:fs`, `node:fs/promises`, `node:crypto`, `node:events`, `node:url`, `node:util`, `node:os`, `node:process` + global `process`) live in a separate opt-in `ChamoisNode` library product rather than `ChamoisRuntime`:
-- iOS and sandboxed mobile embedders linking `ChamoisRuntime` incur zero binary overhead and zero host filesystem/OS API surface.
-- Embedders opting in via `vm.installNodeBuiltins(options:)` (or `NodeBuiltins.install(on:loader:options:)`) can choose `.default` or `.sandboxed` (pure in-memory modules without `node:fs`, `node:os`, or host `process.env`).
-- Built-in modules plug lazily into `JSModuleLoader.registerBuiltinModule(canonicalName:aliases:provider:)` so both `node:*` and bare specifiers share one module instance across ESM `import`, dynamic `import()`, and CommonJS `require()`.
-- Portable OS metadata, constant-time byte comparison, reverse needle search, and HMAC-SHA live in `CChamoisABI/Platform.c` (macOS, iOS, Linux, Windows). Every registered native function obeys the stateless `snapshotKey` invariant (`LLP 0006`) and binds via `NodeBuiltins.makeSnapshotHostBinder()`.
+Node.js standard library modules (`node:assert`, `node:assert/strict`, `node:path`, `node:path/posix`, `node:path/win32`, `node:buffer` + global `Buffer`, `node:child_process`, `node:fs`, `node:fs/promises`, `node:crypto`, `node:events`, `node:module`, `node:querystring`, `node:string_decoder`, `node:url`, `node:util`, `node:os`, `node:process` + global `process`) live in a separate opt-in `ChamoisNode` library product rather than `ChamoisRuntime`:
+- iOS and sandboxed mobile embedders linking `ChamoisRuntime` incur zero binary overhead and zero host filesystem/OS/process API surface.
+- Embedders opting in via `vm.installNodeBuiltins(options:)` (or `NodeBuiltins.install(on:loader:options:)`) can choose `.default` or `.sandboxed` (pure in-memory modules without `node:fs`, `node:child_process`, `node:os`, or host `process.env`, and with `node:module`'s `createRequire` restricted to registered built-ins).
+- Built-in modules plug lazily into `JSModuleLoader.registerBuiltinModule(canonicalName:aliases:provider:)` so both `node:*` and bare specifiers share one module instance across ESM `import`, dynamic `import()`, CommonJS `require()`, and `module.createRequire()`.
+- Portable OS metadata, TTY queries, raw FD I/O, symlinks, file truncation, process RSS/signaling, constant-time byte comparison, reverse needle search, and HMAC-SHA live in `CChamoisABI/Platform.c` (macOS, iOS, Linux, Windows). Every registered native function obeys the stateless `snapshotKey` invariant (`LLP 0006`) and binds via `NodeBuiltins.makeSnapshotHostBinder()`.
 
 ## Constant Literal Buffers
 

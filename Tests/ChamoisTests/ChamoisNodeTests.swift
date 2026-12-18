@@ -14,6 +14,7 @@ struct ChamoisNodeTests {
     ) throws -> String? {
         let vm = JSVM()
         vm.heap.gcStress = gcStress
+        let loop = vm.ensureEventLoop()
         let loader = JSModuleLoader()
         loader.attachDynamicImport(to: vm)
         try vm.installNodeBuiltins(loader: loader, options: options)
@@ -22,6 +23,7 @@ struct ChamoisNodeTests {
         defer { vm.unpinRoot(resPin) }
 
         var resultStr: String? = nil
+        var rejectedErr: Error? = nil
         try vm.withBoundary {
             let cur = vm.getRoot(resPin)
             let thenFn = (try? vm.getPropertyThrowing(cur, atomId: vm.internAtom("then"))) ?? .undefined
@@ -36,7 +38,8 @@ struct ChamoisNodeTests {
                 let fPin = vm.pinRoot(onF)
                 defer { vm.unpinRoot(fPin) }
                 let onR = try vm.registerNativeFunction({ vm, _, args in
-                    throw vm.throwJSValue(args[0])
+                    rejectedErr = VMError.jsException(vm.toDisplayString(args[0]))
+                    return .undefined
                 }, name: "", length: 1)
                 let rPin = vm.pinRoot(onR)
                 defer { vm.unpinRoot(rPin) }
@@ -46,8 +49,9 @@ struct ChamoisNodeTests {
                 resultStr = vm.readString(s)
             }
         }
-        try vm.drainMicrotasks()
+        try loop.drain(on: vm)
         loader.clearCache(on: vm)
+        if let rejectedErr { throw rejectedErr }
         return resultStr
     }
 
@@ -276,24 +280,378 @@ struct ChamoisNodeTests {
         loader.clearCache(on: vm)
     }
 
-    @Test("Sandboxed NodeBuiltins preset blocks node:fs and node:os while allowing pure modules")
+    @Test("Sandboxed NodeBuiltins preset blocks node:fs, node:child_process, and node:os while allowing pure modules")
     func testSandboxedNodeBuiltins() throws {
         let pureSrc = """
         import path from "node:path";
         import { createHash } from "node:crypto";
-        export const summary = path.posix.join("a", "b") + ":" + createHash("sha1").update("hi").digest("hex");
+        import assert from "node:assert/strict";
+        import { StringDecoder } from "node:string_decoder";
+        import qs from "node:querystring";
+        import mod from "node:module";
+
+        assert.strictEqual(path.posix.join("a", "b"), "a/b");
+        const dec = new StringDecoder("utf8");
+        const s = dec.write(Buffer.from("hi")) + dec.end();
+        const parsed = qs.parse("k=v&k=2");
+        const req = mod.createRequire("/virtual/entry.mjs");
+        const reqPath = req("node:path");
+        let fsReqBlocked = false;
+        try { req("./secret.cjs"); } catch (e) { fsReqBlocked = (e.code === "MODULE_NOT_FOUND"); }
+
+        export const summary = [
+            path.posix.join("a", "b"),
+            createHash("sha1").update(s).digest("hex"),
+            parsed.k.join(","),
+            String(mod.isBuiltin("assert")),
+            String(mod.isBuiltin("fs")),
+            String(mod.isBuiltin("child_process")),
+            String(reqPath === path),
+            String(fsReqBlocked),
+        ].join(":");
         """
         let res = try evalModuleSummary(source: pureSrc, options: .sandboxed)
-        #expect(res == "a/b:c22b5f9178342609428d6f51b2c5af4c0bde6a42")
+        #expect(res == "a/b:c22b5f9178342609428d6f51b2c5af4c0bde6a42:v,2:true:false:false:true:true")
 
-        // Attempting to import node:fs in sandboxed mode must throw
-        let fsSrc = """
-        import fs from "node:fs";
-        export const summary = String(typeof fs);
-        """
-        #expect(throws: Error.self) {
-            _ = try evalModuleSummary(source: fsSrc, options: .sandboxed)
+        // Attempting to import node:fs, node:child_process, or node:os in sandboxed mode must throw
+        for blocked in ["node:fs", "node:child_process", "node:os", "node:process"] {
+            let src = """
+            import x from "\(blocked)";
+            export const summary = String(typeof x);
+            """
+            #expect(throws: Error.self) {
+                _ = try evalModuleSummary(source: src, options: .sandboxed)
+            }
         }
+    }
+
+    @Test("node:assert, node:assert/strict, node:string_decoder, node:querystring, and node:util CLI helpers (normal + gcStress)")
+    func testAssertStringDecoderQueryStringUtil() throws {
+        let src = """
+        import assert, { AssertionError, strict as assertStrict } from "node:assert";
+        import strictMod from "node:assert/strict";
+        import { StringDecoder } from "node:string_decoder";
+        import qs from "node:querystring";
+        import util, { parseArgs, stripVTControlCharacters, styleText, promisify } from "node:util";
+
+        // 1. node:assert & node:assert/strict
+        assert(true);
+        assert.ok(1);
+        assert.equal(1, "1");
+        assert.strictEqual(NaN, NaN);
+        assert.notStrictEqual(-0, +0);
+        assert.deepEqual({ a: 1, b: [2] }, { a: "1", b: ["2"] });
+        assert.deepStrictEqual({ a: 1, s: new Set([{ x: 2 }]), m: new Map([["k", 3]]) }, { a: 1, s: new Set([{ x: 2 }]), m: new Map([["k", 3]]) });
+
+        let strictEqErrCode = "";
+        try { strictMod.equal(1, "1"); } catch (e) {
+            strictEqErrCode = (e instanceof AssertionError) + ":" + e.code;
+        }
+        assert.throws(() => { const e = new RangeError("bad-val"); e.code = "E_BAD"; throw e; }, { name: "RangeError", code: "E_BAD", message: /bad/ });
+        assert.throws(() => { throw new TypeError("boom"); }, TypeError);
+        assert.doesNotThrow(() => 123);
+        await assert.rejects(async () => { throw new Error("async-fail"); }, /async-fail/);
+        await assert.doesNotReject(Promise.resolve(42));
+        assert.match("chamois-0.6", /^chamois-/);
+        assert.doesNotMatch("chamois", /^node/);
+        assert.ifError(null);
+        assert.ifError(undefined);
+        const strictSame = assertStrict === strictMod && strictMod.strict === strictMod;
+
+        // 2. node:string_decoder (split UTF-8 4-byte emoji, split UTF-16LE surrogate pair, streaming base64)
+        const dec8 = new StringDecoder("utf8");
+        const emojiBytes = Buffer.from("😀€A", "utf8"); // 4 + 3 + 1 = 8 bytes
+        const p1 = dec8.write(emojiBytes.subarray(0, 2));
+        const p2 = dec8.write(emojiBytes.subarray(2, 5));
+        const p3 = dec8.write(emojiBytes.subarray(5));
+        const p4 = dec8.end();
+        const utf8Out = p1 + p2 + p3 + p4;
+        // Incomplete UTF-8 trailing sequence flushes to replacement char on end()
+        const decBad = StringDecoder("utf-8");
+        const badOut = decBad.write(Buffer.from([0xE2, 0x82])) + decBad.end();
+
+        const dec16 = new StringDecoder("utf16le");
+        const u16 = Buffer.from("😀!", "utf16le"); // 4 bytes surrogate pair + 2 bytes '!'
+        const u16Out = dec16.write(u16.subarray(0, 3)) + dec16.write(u16.subarray(3, 5)) + dec16.end(u16.subarray(5));
+
+        const decB64 = new StringDecoder("base64");
+        const b64Out = decB64.write(Buffer.from("he")) + decB64.write(Buffer.from("ll")) + decB64.end(Buffer.from("o"));
+
+        // 3. node:querystring
+        const qParsed = qs.parse("a=1&b=hello+world&a=2&bad=%ZZ");
+        const qNullProto = Object.getPrototypeOf(qParsed) === null;
+        const qStr = qs.stringify({ foo: "bar baz", tag: ["x", "y"] });
+        const qCustom = qs.parse("k:1;m:2", ";", ":");
+        const qMax = Object.keys(qs.parse("a=1&b=2&c=3", "&", "=", { maxKeys: 2 })).length;
+
+        // 4. node:util: parseArgs, stripVTControlCharacters, styleText, promisify.custom
+        const pa = parseArgs({
+            args: ["-v", "-f", "out.txt", "--tag=a", "--tag", "b", "--no-color", "--", "-pos"],
+            options: {
+                verbose: { type: "boolean", short: "v" },
+                file: { type: "string", short: "f" },
+                tag: { type: "string", multiple: true },
+                color: { type: "boolean", default: true },
+                mode: { type: "string", default: "fast" },
+            },
+            allowPositionals: true,
+            allowNegative: true,
+            tokens: true,
+        });
+        let paUnknownCode = "";
+        try { parseArgs({ args: ["--nope"], options: {} }); } catch (e) { paUnknownCode = e.code; }
+        let paPosCode = "";
+        try { parseArgs({ args: ["extra"], options: {}, allowPositionals: false }); } catch (e) { paPosCode = e.code; }
+
+        const styled = styleText(["bold", "red"], "alert", { validateStream: false });
+        const stripped = stripVTControlCharacters(styled + "\\x1b]8;;https://chamois.dev\\x07link\\x1b]8;;\\x07");
+        const noColorStyled = styleText("green", "plain", { stream: { isTTY: true } });
+
+        function customCb(x, cb) { cb(null, x); }
+        customCb[promisify.custom] = async (x) => x * 10;
+        const customPromRes = await promisify(customCb)(7);
+
+        export const summary = [
+            "assert:" + strictSame + ":" + strictEqErrCode,
+            "sd:" + (utf8Out === "😀€A") + ":" + (p1 === "") + ":" + (badOut === "\\uFFFD") + ":" + (u16Out === "😀!") + ":" + (b64Out === "aGVsbG8="),
+            "qs:" + qNullProto + ":" + qParsed.a.join(",") + ":" + qParsed.b + ":" + qParsed.bad + ":" + qStr + ":" + qCustom.k + ":" + qCustom.m + ":" + qMax,
+            "pa:" + (Object.getPrototypeOf(pa.values) === null) + ":" + pa.values.verbose + ":" + pa.values.file + ":" + pa.values.tag.join(",") + ":" + pa.values.color + ":" + pa.values.mode + ":" + pa.positionals.join(",") + ":" + (pa.tokens.length >= 6) + ":" + paUnknownCode + ":" + paPosCode,
+            "vt:" + (styled === "\\x1b[1m\\x1b[31malert\\x1b[39m\\x1b[22m") + ":" + stripped + ":" + (noColorStyled === "\\x1b[32mplain\\x1b[39m") + ":" + customPromRes,
+        ].join("|");
+        """
+
+        let expected = [
+            "assert:true:true:ERR_ASSERTION",
+            "sd:true:true:true:true:true",
+            "qs:true:1,2:hello world:%ZZ:foo=bar%20baz&tag=x&tag=y:1:2:2",
+            "pa:true:true:out.txt:a,b:false:fast:-pos:true:ERR_PARSE_ARGS_UNKNOWN_OPTION:ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL",
+            "vt:true:alertlink:true:70",
+        ].joined(separator: "|")
+
+        let opts = NodeBuiltinsOptions(env: [:])
+        #expect(try evalModuleSummary(source: src, options: opts, gcStress: false) == expected)
+        #expect(try evalModuleSummary(source: src, options: opts, gcStress: true) == expected)
+    }
+
+    @Test("node:fs symlinks/cp/truncate/callbacks and node:module createRequire (normal + gcStress)")
+    func testNodeFSExtendedAndModuleCreateRequire() throws {
+        let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("chamois-node-fs-ext-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        // Create a real CJS module and JSON file on disk for createRequire(import.meta.url)
+        let helperCjs = tmpRoot.appendingPathComponent("helper.cjs")
+        try "module.exports = { greet(n) { return 'hi ' + n; } };\n".write(to: helperCjs, atomically: true, encoding: .utf8)
+        let dataJson = tmpRoot.appendingPathComponent("cfg.json")
+        try "{\"ver\":6}\n".write(to: dataJson, atomically: true, encoding: .utf8)
+
+        let dirEsc = tmpRoot.path.replacingOccurrences(of: "\\", with: "\\\\")
+
+        let src = """
+        import fs from "node:fs";
+        import fsp from "node:fs/promises";
+        import path from "node:path";
+        import { pathToFileURL } from "node:url";
+        import { promisify } from "node:util";
+        import Module, { createRequire, builtinModules, isBuiltin } from "node:module";
+
+        const base = "\(dirEsc)";
+
+        // 1. truncateSync & fsp.truncate
+        const truncFile = path.join(base, "trunc.txt");
+        fs.writeFileSync(truncFile, "abcdefghij");
+        fs.truncateSync(truncFile, 4);
+        const afterTrunc1 = fs.readFileSync(truncFile, "utf8");
+        await fsp.truncate(truncFile, 2);
+        const afterTrunc2 = fs.readFileSync(truncFile, "utf8");
+
+        // 2. symlinkSync / readlinkSync / lstatSync
+        const linkPath = path.join(base, "trunc-link.txt");
+        fs.symlinkSync(truncFile, linkPath);
+        const linkTarget = fs.readlinkSync(linkPath);
+        const linkBuf = fs.readlinkSync(linkPath, "buffer");
+        const lstatIsLink = fs.lstatSync(linkPath).isSymbolicLink();
+        const linkContent = fs.readFileSync(linkPath, "utf8");
+
+        // 3. cpSync (recursive + filter + errorOnExist + dereference)
+        const srcDir = path.join(base, "src-tree");
+        fs.mkdirSync(path.join(srcDir, "sub"), { recursive: true });
+        fs.writeFileSync(path.join(srcDir, "keep.txt"), "kept");
+        fs.writeFileSync(path.join(srcDir, "skip.txt"), "skipped");
+        fs.writeFileSync(path.join(srcDir, "sub", "deep.txt"), "deep-val");
+
+        const dstDir = path.join(base, "dst-tree");
+        fs.cpSync(srcDir, dstDir, {
+            recursive: true,
+            filter: (s) => !s.endsWith("skip.txt"),
+        });
+        const cpKeep = fs.readFileSync(path.join(dstDir, "keep.txt"), "utf8");
+        const cpSkipExists = fs.existsSync(path.join(dstDir, "skip.txt"));
+        const cpDeep = fs.readFileSync(path.join(dstDir, "sub", "deep.txt"), "utf8");
+
+        let cpExistErr = "";
+        try {
+            fs.cpSync(path.join(srcDir, "keep.txt"), path.join(dstDir, "keep.txt"), { force: false, errorOnExist: true });
+        } catch (e) { cpExistErr = e.code; }
+        let cpDirErr = "";
+        try { fs.cpSync(srcDir, path.join(base, "nonrec")); } catch (e) { cpDirErr = e.code; }
+
+        // 4. Callback variants + util.promisify(fs.readFile)
+        const cbFile = path.join(base, "cb.txt");
+        await new Promise((resolve, reject) => {
+            fs.writeFile(cbFile, "cb-hello", (err) => err ? reject(err) : resolve());
+        });
+        const cbRead = await new Promise((resolve, reject) => {
+            fs.readFile(cbFile, "utf8", (err, data) => err ? reject(err) : resolve(data));
+        });
+        const promRead = await promisify(fs.readFile)(cbFile, "utf8");
+        const cbErrCode = await new Promise((resolve) => {
+            fs.readFile(path.join(base, "no-such-file.txt"), (err) => resolve(err ? err.code : "NONE"));
+        });
+
+        // 5. node:module: builtinModules, isBuiltin, createRequire
+        const hasBuiltins = builtinModules.includes("assert") && builtinModules.includes("child_process") && builtinModules.includes("module")
+            && isBuiltin("node:assert/strict") && isBuiltin("querystring") && !isBuiltin("not-a-real-builtin")
+            && Module.createRequire === createRequire;
+        const reqFromURL = createRequire(pathToFileURL(path.join(base, "entry.mjs")));
+        const helper = reqFromURL("./helper.cjs");
+        const cfg = reqFromURL("./cfg.json");
+        const resolvedHelper = reqFromURL.resolve("./helper.cjs");
+        const reqPath = reqFromURL("node:path");
+
+        // Clean symlink & dst before gcStress second pass
+        fs.rmSync(linkPath, { force: true });
+        fs.rmSync(srcDir, { recursive: true, force: true });
+        fs.rmSync(dstDir, { recursive: true, force: true });
+
+        export const summary = [
+            "trunc:" + afterTrunc1 + ":" + afterTrunc2,
+            "sym:" + (linkTarget === truncFile) + ":" + Buffer.isBuffer(linkBuf) + ":" + lstatIsLink + ":" + linkContent,
+            "cp:" + cpKeep + ":" + cpSkipExists + ":" + cpDeep + ":" + cpExistErr + ":" + cpDirErr,
+            "cb:" + cbRead + ":" + promRead + ":" + cbErrCode,
+            "mod:" + hasBuiltins + ":" + helper.greet("chamois") + ":" + cfg.ver + ":" + resolvedHelper.endsWith("helper.cjs") + ":" + (reqPath === path),
+        ].join("|");
+        """
+
+        let expected = [
+            "trunc:abcd:ab",
+            "sym:true:true:true:ab",
+            "cp:kept:false:deep-val:ERR_FS_CP_EEXIST:ERR_FS_EISDIR",
+            "cb:cb-hello:cb-hello:ENOENT",
+            "mod:true:hi chamois:6:true:true",
+        ].joined(separator: "|")
+
+        #expect(try evalModuleSummary(source: src, gcStress: false) == expected)
+        #expect(try evalModuleSummary(source: src, gcStress: true) == expected)
+    }
+
+    @Test("node:process EventEmitter/TTY/memoryUsage/exit lifecycle and node:child_process sync + async (normal + gcStress)")
+    func testProcessAndChildProcess() throws {
+        #if os(Windows)
+        let echoCmd = "echo hello-chamois"
+        let errExitCmd = "exit 7"
+        let stdinCatCmd = "findstr \"^\""
+        let sleepCmd = "ping -n 5 127.0.0.1 >nul"
+        #else
+        let echoCmd = "echo hello-chamois"
+        let errExitCmd = "exit 7"
+        let stdinCatCmd = "cat"
+        let sleepCmd = "sleep 5"
+        #endif
+
+        let src = """
+        import EventEmitter from "node:events";
+        import cp, { spawnSync, execSync, execFileSync, spawn, exec } from "node:child_process";
+        import { promisify } from "node:util";
+
+        // 1. process EventEmitter, memoryUsage, uptime, kill(pid, 0), stdout/stderr helpers
+        const procIsEE = process instanceof EventEmitter;
+        let customEv = 0;
+        process.once("custom-tick", (n) => { customEv = n; });
+        process.emit("custom-tick", 42);
+        const mem = process.memoryUsage();
+        const memOk = mem.rss >= 0 && mem.heapTotal > 0 && mem.heapUsed > 0 && mem.arrayBuffers >= 0 && process.memoryUsage.rss() >= 0;
+        const uptimeOk = typeof process.uptime() === "number" && process.uptime() >= 0;
+        const killSelf = process.kill(process.pid, 0);
+        let killBadCode = "";
+        try { process.kill(99999999, 0); } catch (e) { killBadCode = e.code; }
+        const ttyColor = process.stdout.hasColors({ FORCE_COLOR: "1" }) === true
+            && process.stdout.hasColors({ NO_COLOR: "1" }) === false
+            && process.stdout.fd === 1 && process.stderr.fd === 2 && process.stdin.fd === 0;
+
+        // 2. child_process sync: execSync, spawnSync with stdin input, non-zero status, timeout
+        const execOut = execSync("\(echoCmd)", { encoding: "utf8" }).trim();
+        const catRes = spawnSync("\(stdinCatCmd)", { shell: true, input: "piped-body\\n", encoding: "utf8" });
+        let failStatus = -1;
+        try { execSync("\(errExitCmd)"); } catch (e) { failStatus = e.status; }
+        const timeoutRes = spawnSync("\(sleepCmd)", { shell: true, timeout: 80 });
+        const timeoutCode = timeoutRes.error ? timeoutRes.error.code : "NONE";
+
+        // 3. child_process async: spawn streaming + stdin.write/end + close, exec callback, promisify(exec)
+        const spawnedOut = await new Promise((resolve, reject) => {
+            const child = spawn("\(stdinCatCmd)", [], { shell: true });
+            child.stdout.setEncoding("utf8");
+            let buf = "";
+            child.stdout.on("data", (chunk) => { buf += chunk; });
+            child.on("error", reject);
+            child.on("close", (code) => resolve(code + ":" + buf.trim()));
+            child.stdin.write("async-");
+            child.stdin.end("stream\\n");
+        });
+
+        const execCbOut = await new Promise((resolve, reject) => {
+            exec("\(echoCmd)", (err, stdout, stderr) => {
+                if (err) reject(err);
+                else resolve(stdout.trim() + ":" + stderr.length);
+            });
+        });
+
+        const execAsync = promisify(exec);
+        const promRes = await execAsync("\(echoCmd)");
+
+        // 4. process.exit soft mode emits 'exit' and throws ERR_PROCESS_EXIT
+        let exitEventCode = -1;
+        let exitErrCode = "";
+        process.on("exit", (c) => { exitEventCode = c; });
+        try { process.exit(9); } catch (e) { exitErrCode = e.code; }
+
+        export const summary = [
+            "proc:" + procIsEE + ":" + customEv + ":" + memOk + ":" + uptimeOk + ":" + killSelf + ":" + (killBadCode === "ESRCH" || killBadCode === "EPERM") + ":" + ttyColor,
+            "sync:" + execOut + ":" + catRes.status + ":" + catRes.stdout.trim() + ":" + failStatus + ":" + timeoutCode,
+            "async:" + spawnedOut + ":" + execCbOut + ":" + promRes.stdout.trim(),
+            "exit:" + exitEventCode + ":" + process.exitCode + ":" + exitErrCode,
+        ].join("|");
+        """
+
+        let expected = [
+            "proc:true:42:true:true:true:true:true",
+            "sync:hello-chamois:0:piped-body:7:ETIMEDOUT",
+            "async:0:async-stream:hello-chamois:0:hello-chamois",
+            "exit:9:9:ERR_PROCESS_EXIT",
+        ].joined(separator: "|")
+
+        #expect(try evalModuleSummary(source: src, gcStress: false) == expected)
+        #expect(try evalModuleSummary(source: src, gcStress: true) == expected)
+
+        // Verify NodeBuiltins.finishProcess emits beforeExit -> exit and returns process.exitCode
+        let vm = JSVM()
+        let loop = vm.ensureEventLoop()
+        try vm.installNodeBuiltins()
+        _ = try vm.evaluate("""
+        globalThis.__events = [];
+        process.on("beforeExit", (c) => {
+            globalThis.__events.push("before:" + c);
+            process.exitCode = 5;
+        });
+        process.on("exit", (c) => {
+            globalThis.__events.push("exit:" + c);
+        });
+        """)
+        let code = try NodeBuiltins.finishProcess(on: vm, timers: loop.timers)
+        #expect(code == 5)
+        let evRes = try vm.evaluate("globalThis.__events.join(',')")
+        #expect(vm.readString(evRes) == "before:0,exit:5")
     }
 
     @Test("ChamoisNode AOT UBSan parity and .chsnap snapshot save/restore round-trip")
@@ -324,16 +682,29 @@ struct ChamoisNodeTests {
         import path from "node:path";
         import { createHash } from "node:crypto";
         import EventEmitter from "node:events";
+        import assert from "node:assert/strict";
+        import qs from "node:querystring";
+        import { StringDecoder } from "node:string_decoder";
+        import { parseArgs, stripVTControlCharacters, styleText } from "node:util";
+        import { createRequire, isBuiltin } from "node:module";
 
         const ee = new EventEmitter();
         let count = 0;
         ee.on("bump", (n) => { count += n; });
         ee.emit("bump", 5);
+        const req = createRequire("/snap/entry.mjs");
 
         globalThis.afterRestore = function(input) {
             ee.emit("bump", 3);
+            assert.strictEqual(isBuiltin("node:assert"), true);
             const h = createHash("sha256").update(Buffer.from(input, "utf8")).digest("hex").slice(0, 8);
-            return path.posix.join("/snap", input) + ":" + h + ":" + count + ":" + process.env.SNAP;
+            const dec = new StringDecoder("utf8");
+            const s = dec.write(Buffer.from(input)) + dec.end();
+            const q = qs.parse("k=" + s).k;
+            const pa = parseArgs({ args: ["--tag", q], options: { tag: { type: "string" } } });
+            const clean = stripVTControlCharacters(styleText("red", pa.values.tag, { validateStream: false }));
+            const p = req("node:path");
+            return p.posix.join("/snap", clean) + ":" + h + ":" + count + ":" + process.env.SNAP + ":" + (process.memoryUsage().heapTotal > 0);
         };
         """, virtualPath: "/snap/entry.mjs", loader: loader1)
         loader1.clearCache(on: vm1)
@@ -341,7 +712,8 @@ struct ChamoisNodeTests {
         let snapBytes = try vm1.serializeSnapshot()
         let binder = NodeBuiltins.makeSnapshotHostBinder()
         let vm2 = try JSVM(snapshotData: snapBytes, options: SnapshotLoadOptions(verifyChecksum: true, hostBinder: binder))
+        try vm2.installNodeBuiltins()
         let out = try vm2.evaluate("globalThis.afterRestore('abc')")
-        #expect(vm2.readString(out) == "/snap/abc:ba7816bf:8:ok")
+        #expect(vm2.readString(out) == "/snap/abc:ba7816bf:8:ok:true")
     }
 }

@@ -115,6 +115,17 @@ typedef struct ChFsStat {
 int32_t ch_fs_stat(const char *path, int32_t followSymlinks, ChFsStat *out, int32_t *outErrno);
 size_t ch_fs_realpath(const char *path, char *buf, size_t cap, int32_t *outErrno);
 int32_t ch_fs_chmod(const char *path, uint32_t mode, int32_t *outErrno);
+int32_t ch_fs_symlink(const char *target, const char *linkPath, int32_t isDir, int32_t *outErrno);
+size_t ch_fs_readlink(const char *path, char *buf, size_t cap, int32_t *outErrno);
+int32_t ch_fs_truncate(const char *path, int64_t length, int32_t *outErrno);
+
+/* Portable TTY, standard FD I/O, RSS memory, and process signal helpers */
+int32_t ch_fd_isatty(int32_t fd);
+int32_t ch_tty_size(int32_t fd, int32_t *outCols, int32_t *outRows);
+int64_t ch_fd_read(int32_t fd, void *buf, size_t cap, int32_t *outErrno);
+int64_t ch_fd_write(int32_t fd, const void *buf, size_t len, int32_t *outErrno);
+uint64_t ch_process_rss_bytes(void);
+int32_t ch_process_kill(int32_t pid, int32_t sig, int32_t *outErrno);
 
 /* Portable IPv4 TCP socket primitives (for CDP inspector server & tests) */
 int64_t ch_sock_listen_tcp(const char *host, uint16_t port, uint16_t *outBoundPort, char *errBuf, size_t errBufCap);

@@ -222,6 +222,7 @@ public final class JSModuleLoader {
     /// for the lifetime of the VM.
     public func attachDynamicImport(to vm: JSVM, retainLoader: Bool = true) {
         if retainLoader {
+            vm.moduleLoaderStorage = self
             vm.dynamicImportHandler = { vm, referrer, specifier, _, _ in
                 let resolved = try self.resolve(specifier: specifier, from: referrer, isRequire: false)
                 return try self.loadAndEvaluate(on: vm, at: resolved.path, formatOverride: resolved.format)
@@ -235,6 +236,11 @@ public final class JSModuleLoader {
                 return try self.loadAndEvaluate(on: vm, at: resolved.path, formatOverride: resolved.format)
             }
         }
+    }
+
+    /// Registers this loader as `vm`'s active module loader (used by `node:module`'s `createRequire`).
+    public func setAsActiveLoader(on vm: JSVM) {
+        vm.moduleLoaderStorage = self
     }
 
     /// Resolve `specifier` imported or required from `referrer`.
