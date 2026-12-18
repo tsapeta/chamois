@@ -938,4 +938,124 @@ struct InterpreterQuickeningTests {
             #expect(out == expected)
         }
     }
+
+    @Test("Wave 4: template literal concat, quickened call/apply/bound/CALL_THIS/GET_PROP_PRIM, and String/Array C builtins")
+    func testWave4TemplateQuickeningAndBuiltins() throws {
+        let js = """
+        "use strict";
+        // 1. Template literals: single-alloc ASCII concat, const primitive elision, strict ES6 evaluation order,
+        //    Symbol TypeError, custom toString vs valueOf, non-ASCII, and >32 segments fallback.
+        let tplOut = [];
+        for (let i = 0; i < 30; i++) {
+            const tab = (i & 1) ? "feed" : "profile";
+            const u = `https://api.expo.dev/users/${i}?tab=${tab}&page=${i & 15}&ok=${true}&n=${null}&u=${undefined}&z=${-0}`;
+            if (i === 29) tplOut.push(u);
+        }
+        // Evaluation order: obj.toString() MUST run BEFORE second expression's valueOf().
+        const order = [];
+        const objA = {
+            toString() { order.push("A.toString"); return "A"; },
+            valueOf() { order.push("A.valueOf"); return 1; }
+        };
+        const objB = {
+            valueOf() { order.push("B.valueOf"); return 7; }
+        };
+        const ordStr = `p:${objA}:${objB & 15}`;
+        // Symbol in template literal must throw TypeError before subsequent expression runs.
+        let symOrder = [];
+        let symThrew = false;
+        try {
+            const _ = `${Symbol("x")}${symOrder.push("late")}`;
+        } catch (e) {
+            symThrew = e instanceof TypeError;
+        }
+        const uniTpl = `hi ${"caf\\u00e9"} ${1.5}`;
+        tplOut.push(ordStr, order.join(","), symThrew, symOrder.length, uniTpl);
+
+        // 2. Quickened Function.prototype.call, apply, bound functions, CALL_THIS, and GET_PROP_PRIM.
+        function addWithThis(a, b, c) {
+            return this.base + a + b + (c || 0);
+        }
+        const ctx = { base: 100 };
+        const bound1 = addWithThis.bind(ctx, 5);
+        const bound0 = addWithThis.bind(ctx);
+        const boundMany = addWithThis.bind(ctx, 1, 2, 3, 4);
+        const hasOwn = Object.prototype.hasOwnProperty;
+        let callSum = 0;
+        for (let i = 0; i < 60; i++) {
+            callSum += bound1(i, 1) + bound0(i, 2, 3) + boundMany();
+            callSum += addWithThis.call(ctx, i, 1, 2);
+            callSum += addWithThis.apply(ctx, [i, 2, 3]);
+            callSum += Reflect.apply(addWithThis, ctx, [i, 1, 0]);
+            if (hasOwn.call(ctx, "base") && !hasOwn.call(ctx, "missing")) callSum += 1;
+            const merged = Object.assign({}, { x: i }, { y: 2 });
+            callSum += merged.x + merged.y;
+        }
+        // Polymorphic GET_PROP_PRIM / CALL_THIS fallback when receiver switches to plain object.
+        function callApplyProp(target, a) {
+            return target.apply(ctx, a);
+        }
+        let polyRes = 0;
+        for (let i = 0; i < 30; i++) {
+            polyRes += callApplyProp(addWithThis, [1, 2, 0]);
+        }
+        polyRes += callApplyProp({ apply(_c, a) { return a[0] * 10; } }, [7]);
+
+        // 3. String trimStart/trimEnd, repeat, lastIndexOf, at.
+        let sLog = [];
+        for (let i = 0; i < 30; i++) {
+            const ts = "  \\tabc  ".trimStart();
+            const te = "  abc\\n ".trimEnd();
+            const rep1 = "x".repeat(5);
+            const rep2 = "ab".repeat(4);
+            const rep0 = "ab".repeat(0);
+            const lio1 = "bananas".lastIndexOf("an");
+            const lio2 = "bananas".lastIndexOf("an", 2);
+            const lio3 = "bananas".lastIndexOf("an", NaN);
+            const lio4 = "bananas".lastIndexOf("", 3);
+            const sat1 = "hello".at(1);
+            const sat2 = "hello".at(-1);
+            const sat3 = "hello".at(-9);
+            if (i === 29) sLog = [ts, te, rep1, rep2, rep0.length, lio1, lio2, lio3, lio4, sat1, sat2, sat3 === undefined];
+        }
+        let repNegThrew = false;
+        try { "a".repeat(-1); } catch (e) { repNegThrew = e instanceof RangeError; }
+
+        // 4. Array at, reverse, fill, lastIndexOf (PACKED_SV, PACKED_DOUBLE, write barriers, holes, proto setters).
+        let aLog = [];
+        for (let i = 0; i < 30; i++) {
+            const d = [1.5, 2.5, 3.5, 4.5];
+            d.reverse();
+            const da = d.at(-1);
+            d.fill(9.5, 1, 3);
+            const dlio = d.lastIndexOf(9.5);
+            const dlioUndef = d.lastIndexOf(9.5, undefined);
+            const s = ["a", "b", "c", "b", "d"];
+            s.reverse();
+            const sa = s.at(0) + s.at(-2);
+            const slio = s.lastIndexOf("b");
+            const slioFrom = s.lastIndexOf("b", 2);
+            s.fill("z", -2);
+            if (i === 29) aLog = [da, d.join(","), dlio, dlioUndef, sa, slio, slioFrom, s.join(",")];
+        }
+        // Array fill with prototype setter must invoke setter.
+        let fillSetterHit = 0;
+        const subFill = [1, 2];
+        const fillProto = Object.create(Array.prototype);
+        Object.defineProperty(fillProto, "0", { set(v) { fillSetterHit += v; }, configurable: true });
+        Object.setPrototypeOf(subFill, fillProto);
+        delete subFill[0];
+        subFill.fill(7, 0, 1);
+        // Array reverse with hole must preserve hole.
+        const holey = [1, , 3];
+        holey.reverse();
+        const holePreserved = !(1 in holey) && holey[0] === 3 && holey[2] === 1;
+
+        [tplOut.join("~"), callSum, polyRes, sLog.join(","), repNegThrew, aLog.join("|"), fillSetterHit, holePreserved].join(" || ");
+        """
+        let expected = "https://api.expo.dev/users/29?tab=feed&page=13&ok=true&n=null&u=undefined&z=0~p:A:7~A.toString,B.valueOf~true~0~hi caf\u{00e9} 1.5 || 48360 || 3160 || abc  ,  abc,xxxxx,abababab,0,3,1,3,3,e,o,true || true || 1.5|4.5,9.5,9.5,1.5|2|-1|db|3|1|d,b,c,z,z || 7 || true"
+        for out in try runModes(js) {
+            #expect(out == expected)
+        }
+    }
 }

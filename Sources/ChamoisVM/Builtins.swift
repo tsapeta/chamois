@@ -1758,6 +1758,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: mark)
         }, name: "reverse", length: 0), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("reverse")), CH_NATIVE_FAST_ARRAY_REVERSE)
 
         // 7. String & String.prototype
         let strCtor = try registerNativeFunction({ vm, _, args in
@@ -1986,6 +1987,7 @@ extension JSVM {
             }
             return .number(-1)
         }, name: "lastIndexOf", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("lastIndexOf")), CH_NATIVE_FAST_STR_LAST_INDEX_OF)
         try defineBuiltin(strProtoVal, name: "includes", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.includes called on null or undefined") }
             let mark = vm.pushTempRoot(thisVal)
@@ -2233,6 +2235,7 @@ extension JSVM {
             let count = Int(cntD)
             return try vm.allocString(String(repeating: s, count: count))
         }, name: "repeat", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("repeat")), CH_NATIVE_FAST_STR_REPEAT)
         try defineBuiltin(strProtoVal, name: "concat", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.concat called on null or undefined") }
             let mark = vm.tempRoots.count
@@ -3454,6 +3457,23 @@ extension JSVM {
             return try vm.toJSStringValue(v)
         })
         setNativeFastKind(getGlobal("__ch_to_str"), CH_NATIVE_FAST_TO_STRING)
+        try setGlobal("__ch_tpl_prim", try registerNativeFunction { vm, _, args in
+            let v = args.isEmpty ? .undefined : args[0]
+            if (v.isString && !vm.isSymbolValue(v)) || v.isNumber || v.isBool || v.isNull || v.isUndefined {
+                return v
+            }
+            return try vm.toJSStringValue(v)
+        })
+        setNativeFastKind(getGlobal("__ch_tpl_prim"), CH_NATIVE_FAST_TPL_PRIM)
+        try setGlobal("__ch_tpl_concat", try registerNativeFunction { vm, _, args in
+            if args.isEmpty { return try vm.allocString("") }
+            var out = ""
+            for i in 0..<args.count {
+                out.append(try vm.toJSString(args[i]))
+            }
+            return try vm.allocString(out)
+        })
+        setNativeFastKind(getGlobal("__ch_tpl_concat"), CH_NATIVE_FAST_TEMPLATE_CONCAT)
         try setGlobal("__ch_set_proto_init", try registerNativeFunction { vm, _, args in
             guard args.count >= 2 else { return .undefined }
             let proto = args[1]

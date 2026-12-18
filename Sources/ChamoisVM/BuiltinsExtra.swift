@@ -1635,6 +1635,7 @@ extension JSVM {
             guard k >= 0 && k < len64 else { return .undefined }
             return try vm.getIndexedElementThrowing(vm.tempRoot(at: mark), index: k)
         }, name: "at", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("at")), CH_NATIVE_FAST_ARRAY_AT)
 
         try defineBuiltin(arrProtoVal, name: "find", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -1765,6 +1766,7 @@ extension JSVM {
             }
             return .number(-1)
         }, name: "lastIndexOf", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("lastIndexOf")), CH_NATIVE_FAST_ARRAY_LAST_INDEX_OF)
 
         try defineBuiltin(arrProtoVal, name: "reduceRight", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -1927,6 +1929,7 @@ extension JSVM {
             }
             return vm.tempRoot(at: mark)
         }, name: "fill", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(arrProtoVal, atomId: internAtom("fill")), CH_NATIVE_FAST_ARRAY_FILL)
 
         try defineBuiltin(arrProtoVal, name: "copyWithin", value: try registerNativeFunction({ vm, thisVal, args in
             let obj = try vm.toObjectThrowing(thisVal)
@@ -2514,6 +2517,7 @@ extension JSVM {
             guard k >= 0 && k < units.count else { return .undefined }
             return try vm.allocStringFromUTF16Slice(units, start: k, end: k + 1)
         }, name: "at", length: 1), attrs: .builtinMethod)
+        setNativeFastKind(getProperty(strProtoVal, atomId: internAtom("at")), CH_NATIVE_FAST_STR_AT)
 
         try defineBuiltin(strProtoVal, name: "codePointAt", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.codePointAt called on null or undefined") }
@@ -2595,6 +2599,8 @@ extension JSVM {
         try defineBuiltin(strProtoVal, name: "trimLeft", value: trimStartFn, attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "trimEnd", value: trimEndFn, attrs: .builtinMethod)
         try defineBuiltin(strProtoVal, name: "trimRight", value: trimEndFn, attrs: .builtinMethod)
+        setNativeFastKind(trimStartFn, CH_NATIVE_FAST_STR_TRIM_START)
+        setNativeFastKind(trimEndFn, CH_NATIVE_FAST_STR_TRIM_END)
 
         try defineBuiltin(strProtoVal, name: "normalize", value: try registerNativeFunction({ vm, thisVal, args in
             if thisVal.isNull || thisVal.isUndefined { throw VMError.jsException("TypeError: String.prototype.normalize called on null or undefined") }

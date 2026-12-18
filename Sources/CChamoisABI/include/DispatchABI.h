@@ -602,6 +602,19 @@ typedef struct {
 #define CH_NATIVE_FAST_WEAKMAP_HAS           109u
 #define CH_NATIVE_FAST_WEAKMAP_SET           110u
 #define CH_NATIVE_FAST_WEAKMAP_DELETE        111u
+/* Single-allocation template literal concat (__ch_tpl_concat) and evaluation-order primitive guard (__ch_tpl_prim). */
+#define CH_NATIVE_FAST_TEMPLATE_CONCAT       112u
+#define CH_NATIVE_FAST_TPL_PRIM              113u
+/* Additional high-frequency String.prototype / Array.prototype C fast paths. */
+#define CH_NATIVE_FAST_STR_TRIM_START        114u
+#define CH_NATIVE_FAST_STR_TRIM_END          115u
+#define CH_NATIVE_FAST_STR_REPEAT            116u
+#define CH_NATIVE_FAST_STR_LAST_INDEX_OF     117u
+#define CH_NATIVE_FAST_STR_AT                118u
+#define CH_NATIVE_FAST_ARRAY_AT              119u
+#define CH_NATIVE_FAST_ARRAY_REVERSE         120u
+#define CH_NATIVE_FAST_ARRAY_FILL            121u
+#define CH_NATIVE_FAST_ARRAY_LAST_INDEX_OF   122u
 
 #define CH_REGEXP_FAST_CACHE_SIZE        512u
 #define CH_REGEXP_FAST_CACHE_MASK        511u

@@ -24,7 +24,7 @@ Inspired by [`expo/ibex3`](https://github.com/expo/ibex3) and built from scratch
 
 ## Why Chamois?
 
-- **#1 on unmodified V8-v7 among embeddable JIT-less JS engines &amp; 9/10 wins on Meta's Hermes Showcase (plus opt-in desktop ARM64 JIT):** Scores **19,041** in C11 AOT with the JIT off (1.67x Ibex AOT, 2.32x Static Hermes AOT, 2.98x Hermes, sweeping all 8/8 suites) and **8,576** in the pure bytecode interpreter (1.04x Static Hermes AOT, 1.11x Ibex Interpreter, 1.34x Hermes, 1.38x V8 `--jitless`) on Apple M5 Pro, or **20,911** with the opt-in `--jit` tier on macOS/Linux ARM64 (compiled out completely on iOS and Windows). Beats Static Hermes (`-O`) on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements; on 15 real-world React/app workloads, the pure interpreter averages **1.81x faster than Hermes**, **1.65x faster than JSC (`--useJIT=false`)**, and **1.36x faster than V8 (`--jitless`)**.
+- **#1 on unmodified V8-v7 among embeddable JIT-less JS engines &amp; 9/10 wins on Meta's Hermes Showcase (plus opt-in desktop ARM64 JIT):** Scores **19,041** in C11 AOT with the JIT off (1.67x Ibex AOT, 2.32x Static Hermes AOT, 2.98x Hermes, sweeping all 8/8 suites) and **8,576** in the pure bytecode interpreter (1.04x Static Hermes AOT, 1.11x Ibex Interpreter, 1.34x Hermes, 1.38x V8 `--jitless`) on Apple M5 Pro, or **20,911** with the opt-in `--jit` tier on macOS/Linux ARM64 (compiled out completely on iOS and Windows). Beats Static Hermes (`-O`) on **9 of 10** Hermes Showcase workloads, JSC (`--useJIT=false`) on **10 of 10**, and ranks #1 across all 16 `expo/ibex3` workloads with zero JIT entitlements; on 15 real-world React/app workloads, the pure interpreter averages **2.02x faster than Hermes** (sweeping **15 of 15**), **1.85x faster than JSC (`--useJIT=false`)**, and **1.52x faster than V8 (`--jitless`)**.
 - **Microsecond VM fork &amp; atomic rollback (transactional sandboxing):** Because every internal heap reference is a 32-bit offset inside one contiguous cage, Chamois checkpoints, forks (`73,708 ns`, ~13,500 isolated sandboxes/sec), and rolls back (`28,417 ns`, ~35,000 rollbacks/sec) even a ~1 MiB warmed VM in constant time via OS Copy-on-Write with zero object-graph deserialization. Paired with deterministic fuel limits, strict cage memory caps, no JIT (`MAP_JIT`) pages unless the host turns the JIT on, and capability-only globals, untrusted plugin or LLM-generated code can even trigger OOM or infinite loops and rewind cleanly via `vm.withTransaction`.
 - **Modern cross-platform Swift 6 alternative to `JavaScriptCore`:** Zero C++ runtime, zero bundled ICU tables, and zero external SwiftPM dependencies. Compiles out of the box with SwiftPM (`from: "0.5.0"`) on **macOS, iOS, Linux (`x64`/`arm64`), and Windows (`x64`/`arm64`)**. Share pre-shaped `JSRecord` structs, Swift classes with real JS prototype chains and `extends`, raw binary buffers (`JSReadView`, `DetachedBufferScope` via Swift 6 `~Copyable` lifetimes, 9 ns property reads), and native Swift `async`/`await` <-> JS `Promise` calls (`LockedJSVM`, `JSEventLoop`, opt-in Web/WinterCG globals).
 - **Direct TypeScript, JSX/TSX, `node_modules` resolution &amp; standalone binaries:** Parses and runs `.ts`, `.jsx`, and `.tsx` directly (classic and React 17+ automatic JSX runtimes, `@jsx`/`@jsxImportSource` pragmas), resolves `node_modules` (`package.json` `exports`/`imports`, scoped packages, symlinks, CommonJS interop), and uses `: number` and `TypedArray` annotations in C11 AOT for SIMD-friendly loops (**8.55x to 71.39x** faster than untyped JS AOT). Bundle JS/TS/TSX, ESM, CJS, and `node_modules` graphs into self-contained executables (`chamois build app.tsx -o myapp [--aot]`) on macOS (Mach-O), Linux (ELF), and Windows (PE), or emit App Store-safe static `.a` archives (`chamois compile-aot --target ios-arm64 --pgo app.cpuprofile --aot-size`).
@@ -366,25 +366,25 @@ Untyped JavaScript workloads from `facebook/hermes/benchmarks` on Apple M5 Pro (
 
 ### Real-World App &amp; React Patterns (15 Workloads, Pure Bytecode Interpreters)
 
-Common React, React Native, and application JS patterns (props destructuring/rest/spread, multi-source `Object.assign`, `Object.create`, `Object.values().filter().map()`, `shallowEqual`, string normalization, dense array mutations, `WeakMap`, `parseInt`/`parseFloat`/`Number.*`, `Date.now`, 30-row VDOM render, and `async`/`await`) measured on Apple M5 Pro with pure JIT-less bytecode interpreters (median of 3 runs in `ns`, lower is faster). Across all 15 workloads, Chamois's interpreter averages **1.81x faster than Hermes** (geomean; faster on 13/15, tied on 1), **1.65x faster than JSC `--useJIT=false`** (14/15), and **1.36x faster than V8 `--jitless`** (13/15):
+Common React, React Native, and application JS patterns (props destructuring/rest/spread, multi-source `Object.assign`, `Object.create`, `Object.values().filter().map()`, `shallowEqual`, string normalization, template literals, dense array mutations, `WeakMap`, `parseInt`/`parseFloat`/`Number.*`, `Date.now`, `bind`/`call`/`apply`, 30-row VDOM render, and `async`/`await`) measured on Apple M5 Pro with pure JIT-less bytecode interpreters (median of 3 runs in `ns`, lower is faster). Across all 15 workloads, Chamois's interpreter averages **2.02x faster than Hermes** (geomean; sweeping **15 of 15**), **1.85x faster than JSC `--useJIT=false`** (14/15), and **1.52x faster than V8 `--jitless`** (14/15):
 
 | Workload | Chamois Interp | Hermes (`-Xmicrotask-queue`) | V8 (`--jitless`) | JSC (`--useJIT=false`) | vs Hermes | vs V8 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `react-props-rest+spread (4 excl)` | **71 ns** | 198 ns | 133 ns | 126 ns | 2.79x | 1.87x |
-| `object-assign-3src` | **46 ns** | 227 ns | 82 ns | 74 ns | 4.93x | 1.78x |
-| `object-create (null & proto)` | **34 ns** | 38 ns | 52 ns | 70 ns | 1.12x | 1.53x |
-| `object-values+filter+map (40)` | **856 ns** | 1,625 ns | 2,961 ns | 1,988 ns | 1.90x | 3.46x |
-| `react-shallow-equal (6 keys)` | **288 ns** | 365 ns | 322 ns | 382 ns | 1.27x | 1.12x |
-| `str-trim+replace(str)+split` | **129 ns** | 400 ns | 234 ns | 248 ns | 3.10x | 1.81x |
-| `template-literal-url` | 72 ns | 83 ns | **60 ns** | 125 ns | 1.15x | 0.83x |
-| `array-shift+unshift+splice` | **97 ns** | 175 ns | 120 ns | 127 ns | 1.80x | 1.24x |
-| `weakmap-get+has+set` | **33 ns** | **33 ns** | 40 ns | 48 ns | 1.00x | 1.21x |
-| `parseInt+parseFloat+Number.*` | **82 ns** | 185 ns | 92 ns | 180 ns | 2.26x | 1.12x |
+| `react-props-rest+spread (4 excl)` | **68 ns** | 198 ns | 133 ns | 126 ns | 2.91x | 1.96x |
+| `object-assign-3src` | **40 ns** | 227 ns | 82 ns | 74 ns | 5.68x | 2.05x |
+| `object-create (null & proto)` | **32 ns** | 38 ns | 52 ns | 70 ns | 1.19x | 1.63x |
+| `object-values+filter+map (40)` | **815 ns** | 1,625 ns | 2,961 ns | 1,988 ns | 1.99x | 3.63x |
+| `react-shallow-equal (6 keys)` | **268 ns** | 365 ns | 322 ns | 382 ns | 1.36x | 1.20x |
+| `str-trim+replace(str)+split` | **108 ns** | 400 ns | 234 ns | 248 ns | 3.70x | 2.17x |
+| `template-literal-url` | **45 ns** | 83 ns | 60 ns | 125 ns | 1.84x | 1.33x |
+| `array-shift+unshift+splice` | **95 ns** | 175 ns | 120 ns | 127 ns | 1.84x | 1.26x |
+| `weakmap-get+has+set` | **31 ns** | 33 ns | 40 ns | 48 ns | 1.06x | 1.29x |
+| `parseInt+parseFloat+Number.*` | **79 ns** | 185 ns | 92 ns | 180 ns | 2.34x | 1.16x |
 | `Date.now()` | **21 ns** | 26 ns | 29 ns | 37 ns | 1.24x | 1.38x |
-| `bind+call+apply` | 76 ns | **70 ns** | 93 ns | 88 ns | 0.92x | 1.22x |
-| `react-vdom-render-30-rows` | **6,350 ns** | 12,917 ns | 8,524 ns | 11,227 ns | 2.03x | 1.34x |
-| `array-reduce+join+includes` | **165 ns** | 247 ns | 233 ns | 413 ns | 1.50x | 1.41x |
-| `async-await (2 awaits/iter)` | 257 ns | 980 ns | **159 ns** | 212 ns | 3.81x | 0.62x |
+| `bind+call+apply` | **50 ns** | 70 ns | 93 ns | 88 ns | 1.40x | 1.86x |
+| `react-vdom-render-30-rows` | **6,122 ns** | 12,917 ns | 8,524 ns | 11,227 ns | 2.11x | 1.39x |
+| `array-reduce+join+includes` | **159 ns** | 247 ns | 233 ns | 413 ns | 1.55x | 1.47x |
+| `async-await (2 awaits/iter)` | 249 ns | 980 ns | **159 ns** | 212 ns | 3.94x | 0.64x |
 
 ### VM Checkpoint, Rollback &amp; Fork (`chamois-bench --snapshots`)
 

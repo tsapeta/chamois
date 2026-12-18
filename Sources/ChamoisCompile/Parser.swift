@@ -3796,6 +3796,34 @@ public struct Parser {
         if parts.exprs.isEmpty {
             return .string(head)
         }
+        if parts.exprs.count == 1 && head.isEmpty && (parts.cooked[1] ?? "").isEmpty {
+            return .call(.identifier("__ch_to_str"), [parts.exprs[0]])
+        }
+        var tplArgs: [Expr] = []
+        tplArgs.reserveCapacity(parts.exprs.count * 2 + 1)
+        if !head.isEmpty {
+            tplArgs.append(.string(head))
+        }
+        for i in 0..<parts.exprs.count {
+            let expr = parts.exprs[i]
+            // Preserve strict ES6 left-to-right ToString ordering before later expressions run
+            // without allocating an intermediate string for primitives (`__ch_tpl_prim` is a
+            // zero-alloc pass-through for numbers/strings/booleans/null/undefined and is elided
+            // by the compiler for provably primitive expressions).
+            if i + 1 < parts.exprs.count {
+                tplArgs.append(.call(.identifier("__ch_tpl_prim"), [expr]))
+            } else {
+                tplArgs.append(expr)
+            }
+            let chunk = parts.cooked[i + 1] ?? ""
+            if !chunk.isEmpty {
+                tplArgs.append(.string(chunk))
+            }
+        }
+        if tplArgs.count <= 32 {
+            return .call(.identifier("__ch_tpl_concat"), tplArgs)
+        }
+        // Fallback for very large templates (> 32 non-empty segments).
         var acc: Expr? = head.isEmpty ? nil : .string(head)
         for i in 0..<parts.exprs.count {
             let subStr: Expr = .call(.identifier("__ch_to_str"), [parts.exprs[i]])

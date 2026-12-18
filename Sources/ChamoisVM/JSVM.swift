@@ -10997,7 +10997,7 @@ public final class JSVM: GCRootVisitor {
 
     private func toNumberThrowingLocked(_ val: JSValue) throws -> Double {
         if let n = val.asNumber { return n }
-        if val.isUndefined { return .nan }
+        if val.isUndefined || val.isEmpty { return .nan }
         if val.isNull { return 0.0 }
         if let b = val.asBool { return b ? 1.0 : 0.0 }
         if val.isCell {

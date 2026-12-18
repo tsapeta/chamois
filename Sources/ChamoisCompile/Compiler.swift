@@ -504,6 +504,7 @@ public final class JSCompiler {
             var isSelfFnName: Bool = false
             var isSimpleCatchParam: Bool = false
             var isParam: Bool = false
+            var isKnownPrimitive: Bool = false
             var debugLocalIdx: Int = -1
         }
         struct UpvalueRef {
@@ -5339,11 +5340,19 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_STORE_CELL, a: local.reg, b: valReg))
             }
             fb.locals[idx].isUninitialized = false
+            if kind == .constKind && !local.isBoxed {
+                if let initExpr {
+                    fb.locals[idx].isKnownPrimitive = Self.isGuaranteedPrimitiveExpr(initExpr, fb: fb)
+                } else {
+                    fb.locals[idx].isKnownPrimitive = true
+                }
+            }
             fb.nextReg = savedReg
         } else {
             let r = try fb.allocReg()
             let boxed = fb.shouldBox(name)
             let valReg = boxed ? try fb.allocReg() : r
+            let knownPrim = (kind == .constKind) && !boxed && (initExpr.map { Self.isGuaranteedPrimitiveExpr($0, fb: fb) } ?? true)
             if let initExpr {
                 try emitExpr(initExpr, into: valReg, fb: fb)
             } else {
@@ -5353,7 +5362,7 @@ public final class JSCompiler {
                 fb.emit(Insn.abc(CH_OP_NEW_CELL, a: r, b: valReg))
                 fb.nextReg = r &+ 1
             }
-            fb.addLocal(.init(name: name, reg: r, isBoxed: boxed, isConst: kind.isConstLike, declKind: kind, depth: fb.scopeDepth))
+            fb.addLocal(.init(name: name, reg: r, isBoxed: boxed, isConst: kind.isConstLike, declKind: kind, depth: fb.scopeDepth, isKnownPrimitive: knownPrim))
         }
     }
 
@@ -6313,7 +6322,89 @@ public final class JSCompiler {
     }
 
     @inline(never)
+    /// True when `expr` is guaranteed to evaluate to a non-Symbol JS primitive (number, string,
+    /// boolean, null, undefined, or BigInt), so `ToString(expr)` cannot invoke user code or throw.
+    private static func isGuaranteedPrimitiveExpr(_ expr: Expr, fb: FuncBuilder) -> Bool {
+        switch expr {
+        case .number, .bigInt, .string, .bool, .null, .undefined:
+            return true
+        case .identifier(let name):
+            if let local = fb.lookupLocal(name), local.isKnownPrimitive, !local.isUninitialized {
+                return true
+            }
+            return false
+        case .unary:
+            return true
+        case .binary(let op, let lhs, let rhs):
+            switch op {
+            case .logicalAnd, .logicalOr, .nullish:
+                return isGuaranteedPrimitiveExpr(lhs, fb: fb) && isGuaranteedPrimitiveExpr(rhs, fb: fb)
+            default:
+                return true
+            }
+        case .ternary(_, let t, let f):
+            return isGuaranteedPrimitiveExpr(t, fb: fb) && isGuaranteedPrimitiveExpr(f, fb: fb)
+        case .call(.identifier(let fnName), _):
+            return fnName == "__ch_to_str" || fnName == "__ch_tpl_concat" || fnName == "__ch_tpl_prim"
+        default:
+            return false
+        }
+    }
+
+    /// True when evaluating `expr` cannot throw or invoke user code (so an earlier template
+    /// expression's `ToString` coercion does not need to run before `expr` is evaluated).
+    private static func isPureTemplateRead(_ expr: Expr, fb: FuncBuilder) -> Bool {
+        switch expr {
+        case .number, .bigInt, .string, .bool, .null, .undefined:
+            return true
+        case .identifier(let name):
+            if let local = fb.lookupLocal(name), !local.isUninitialized,
+               !fb.needsWithLookup(name), !fb.needsEvarLookup(name) {
+                return true
+            }
+            return false
+        case .call(.identifier("__ch_tpl_prim"), let args) where args.count == 1:
+            return isPureTemplateRead(args[0], fb: fb) && isGuaranteedPrimitiveExpr(args[0], fb: fb)
+        default:
+            return false
+        }
+    }
+
     private func emitCallExpr(callee: Expr, args: [Expr], into dst: UInt8, fb: FuncBuilder, savedReg: UInt8) throws {
+        // Elide `__ch_tpl_prim(x)` whenever `x` is statically known to evaluate to a non-Symbol primitive.
+        if case .identifier("__ch_tpl_prim") = callee, args.count == 1,
+           fb.lookupLocal("__ch_tpl_prim") == nil,
+           Self.isGuaranteedPrimitiveExpr(args[0], fb: fb) {
+            try emitExpr(args[0], into: dst, fb: fb)
+            fb.nextReg = savedReg
+            return
+        }
+        // In `__ch_tpl_concat(...)`, also elide `__ch_tpl_prim(x)` when every following argument is
+        // a pure read (so `__ch_tpl_concat`'s left-to-right coercion order is indistinguishable).
+        if case .identifier("__ch_tpl_concat") = callee, !args.isEmpty,
+           fb.lookupLocal("__ch_tpl_concat") == nil, fb.lookupLocal("__ch_tpl_prim") == nil {
+            var rewritten = args
+            var changed = false
+            for i in 0..<args.count {
+                if case .call(.identifier("__ch_tpl_prim"), let inner) = args[i], inner.count == 1 {
+                    var tailPure = true
+                    for j in (i + 1)..<args.count {
+                        if !Self.isPureTemplateRead(args[j], fb: fb) {
+                            tailPure = false
+                            break
+                        }
+                    }
+                    if tailPure {
+                        rewritten[i] = inner[0]
+                        changed = true
+                    }
+                }
+            }
+            if changed {
+                try emitCallExpr(callee: callee, args: rewritten, into: dst, fb: fb, savedReg: savedReg)
+                return
+            }
+        }
         let hasSpread = args.contains { if case .spread = $0 { return true }; return false }
         if case .privateMember(let receiver, let pName) = callee {
             let mKeyExpr = try resolvePrivateKey(pName)
