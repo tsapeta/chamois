@@ -144,38 +144,38 @@ enum NodeNet {
     }
 
     private static func finalizeSocketIfReady(_ box: SocketBox, hadError: Bool) {
-        var fdToClose: Int64 = -1
-        var shouldUnregister = false
-        box.state.withLock { s in
-            guard s.destroyed && s.activeOps == 0 && !s.finalized else { return }
+        let finalizedInfo: (fd: Int64, pin: HostRoot?, wasRefed: Bool)? = box.state.withLock { s in
+            guard s.destroyed && s.activeOps == 0 && !s.finalized else { return nil }
             s.finalized = true
-            fdToClose = s.fd
+            let fd = s.fd
             s.fd = -1
             let pin = s.onEventPin
             s.onEventPin = nil
             let wasRefed = s.refed
             s.refed = false
-            shouldUnregister = true
-            box.loop.post { vm in
-                defer {
-                    if let pin { vm.unpinRoot(pin) }
-                    if wasRefed { box.loop.endAsyncOp() }
-                }
-                if let pin {
-                    let cb = vm.getRoot(pin)
-                    let mark = vm.pushTempRoot(cb)
-                    defer { vm.popTempRoots(to: mark) }
-                    let kVal = try vm.allocString("closed")
-                    let kIdx = vm.pushTempRoot(kVal)
-                    _ = try vm.call(vm.tempRoot(at: mark), thisVal: .undefined, args: [vm.tempRoot(at: kIdx), .bool(hadError)])
-                }
+            return (fd, pin, wasRefed)
+        }
+        guard let info = finalizedInfo else { return }
+        // Close the OS socket BEFORE notifying JS so port reuse / ECONNREFUSED checks never race closesocket().
+        if info.fd >= 0 {
+            ch_tcp_close(info.fd)
+        }
+        registry.withLock { _ = $0.sockets.removeValue(forKey: box.id) }
+        let pin = info.pin
+        let wasRefed = info.wasRefed
+        box.loop.post { vm in
+            defer {
+                if let pin { vm.unpinRoot(pin) }
+                if wasRefed { box.loop.endAsyncOp() }
             }
-        }
-        if fdToClose >= 0 {
-            ch_tcp_close(fdToClose)
-        }
-        if shouldUnregister {
-            registry.withLock { _ = $0.sockets.removeValue(forKey: box.id) }
+            if let pin {
+                let cb = vm.getRoot(pin)
+                let mark = vm.pushTempRoot(cb)
+                defer { vm.popTempRoots(to: mark) }
+                let kVal = try vm.allocString("closed")
+                let kIdx = vm.pushTempRoot(kVal)
+                _ = try vm.call(vm.tempRoot(at: mark), thisVal: .undefined, args: [vm.tempRoot(at: kIdx), .bool(hadError)])
+            }
         }
     }
 
@@ -380,30 +380,36 @@ enum NodeNet {
                 }
             }
 
-            var closeFd: Int64 = -1
-            box.state.withLock { s in
-                if !s.finalized {
-                    s.finalized = true
-                    closeFd = s.fd
-                    s.fd = -1
-                    let wasRefed = s.refed
-                    s.refed = false
-                    box.loop.post { vm in
-                        defer {
-                            vm.unpinRoot(box.onEventPin)
-                            if wasRefed { box.loop.endAsyncOp() }
-                        }
-                        let cb = vm.getRoot(box.onEventPin)
-                        let cbMark = vm.pushTempRoot(cb)
-                        defer { vm.popTempRoots(to: cbMark) }
-                        let ev = try vm.allocString("listenClosed")
-                        let evIdx = vm.pushTempRoot(ev)
-                        _ = try vm.call(vm.tempRoot(at: cbMark), thisVal: .undefined, args: [vm.tempRoot(at: evIdx)])
-                    }
-                }
+            let closeInfo: (fd: Int64, wasRefed: Bool)? = box.state.withLock { s in
+                guard !s.finalized else { return nil }
+                s.finalized = true
+                let fd = s.fd
+                s.fd = -1
+                let wasRefed = s.refed
+                s.refed = false
+                return (fd, wasRefed)
             }
-            if closeFd >= 0 { ch_tcp_close(closeFd) }
-            registry.withLock { _ = $0.servers.removeValue(forKey: box.id) }
+            if let info = closeInfo {
+                // Close the listening socket BEFORE posting "listenClosed" so server.close(cb)
+                // sees the port fully closed in the kernel (no Winsock backlog RST race).
+                if info.fd >= 0 { ch_tcp_close(info.fd) }
+                registry.withLock { _ = $0.servers.removeValue(forKey: box.id) }
+                let wasRefed = info.wasRefed
+                box.loop.post { vm in
+                    defer {
+                        vm.unpinRoot(box.onEventPin)
+                        if wasRefed { box.loop.endAsyncOp() }
+                    }
+                    let cb = vm.getRoot(box.onEventPin)
+                    let cbMark = vm.pushTempRoot(cb)
+                    defer { vm.popTempRoots(to: cbMark) }
+                    let ev = try vm.allocString("listenClosed")
+                    let evIdx = vm.pushTempRoot(ev)
+                    _ = try vm.call(vm.tempRoot(at: cbMark), thisVal: .undefined, args: [vm.tempRoot(at: evIdx)])
+                }
+            } else {
+                registry.withLock { _ = $0.servers.removeValue(forKey: box.id) }
+            }
         }
         thread.name = "chamois.net.server.\(box.id)"
         thread.start()
