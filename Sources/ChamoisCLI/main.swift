@@ -175,6 +175,7 @@ func makeVM(options: CLIOptions, entryScriptName: String? = nil) throws -> (vm: 
 
         try installCLIHostGlobals(vm: vm, options: options, entryScriptName: entryScriptName)
         let loop = try vm.installWebGlobals()
+        try vm.installWebWorkers()
         try NodeBuiltins.install(
             on: vm,
             loader: vm.defaultModuleLoader,

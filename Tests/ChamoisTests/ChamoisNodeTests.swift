@@ -319,15 +319,16 @@ struct ChamoisNodeTests {
             String(mod.isBuiltin("child_process")),
             String(mod.isBuiltin("net")),
             String(mod.isBuiltin("http")),
+            String(mod.isBuiltin("worker_threads")),
             String(reqPath === path),
             String(fsReqBlocked),
         ].join(":");
         """
         let res = try evalModuleSummary(source: pureSrc, options: .sandboxed)
-        #expect(res == "a/b:c22b5f9178342609428d6f51b2c5af4c0bde6a42:v,2:ABCD:true:true:true:false:false:false:false:true:true")
+        #expect(res == "a/b:c22b5f9178342609428d6f51b2c5af4c0bde6a42:v,2:ABCD:true:true:true:false:false:false:false:false:true:true")
 
-        // Attempting to import node:fs, node:child_process, node:net, node:http, node:os, or node:process in sandboxed mode must throw
-        for blocked in ["node:fs", "node:child_process", "node:net", "node:http", "node:os", "node:process"] {
+        // Attempting to import node:fs, node:child_process, node:net, node:http, node:worker_threads, node:os, or node:process in sandboxed mode must throw
+        for blocked in ["node:fs", "node:child_process", "node:net", "node:http", "node:worker_threads", "node:os", "node:process"] {
             let src = """
             import x from "\(blocked)";
             export const summary = String(typeof x);
@@ -1279,6 +1280,7 @@ struct ChamoisNodeTests {
         import { Readable, Transform } from "node:stream";
         import net from "node:net";
         import http from "node:http";
+        import wt from "node:worker_threads";
 
         const ee = new EventEmitter();
         let count = 0;
@@ -1293,8 +1295,17 @@ struct ChamoisNodeTests {
             assert.strictEqual(isBuiltin("node:stream"), true);
             assert.strictEqual(isBuiltin("node:net"), true);
             assert.strictEqual(isBuiltin("node:http"), true);
+            assert.strictEqual(isBuiltin("node:worker_threads"), true);
             assert.strictEqual(net.isIP("127.0.0.1"), 4);
             assert.strictEqual(http.STATUS_CODES[200], "OK");
+            assert.strictEqual(wt.isMainThread, true);
+            assert.strictEqual(wt.threadId, 0);
+            const ch = new wt.MessageChannel();
+            ch.port1.postMessage("snap-port");
+            const gotPort = wt.receiveMessageOnPort(ch.port2);
+            assert.strictEqual(gotPort.message, "snap-port");
+            ch.port1.close();
+            ch.port2.close();
             const r = new Readable({ read() {} });
             r.push(input);
             r.push(null);

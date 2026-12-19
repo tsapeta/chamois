@@ -16,6 +16,8 @@ public struct NodeBuiltinsOptions: Sendable {
     public var enableChildProcess: Bool
     /// Register `node:net` and `node:http` (default: `true`). Set `false` for sandboxed VMs.
     public var enableNet: Bool
+    /// Register `node:worker_threads` (default: `true`). Set `false` for sandboxed VMs.
+    public var enableWorkers: Bool
     /// Install `globalThis.Buffer` and (when `enableProcess` is `true`) `globalThis.process` (default: `true`).
     public var installGlobals: Bool
     /// Allow bare built-in specifiers (`"fs"`, `"path"`, `"crypto"`) in addition to `"node:*"` (default: `true`).
@@ -33,6 +35,7 @@ public struct NodeBuiltinsOptions: Sendable {
         enableProcess: Bool = true,
         enableChildProcess: Bool = true,
         enableNet: Bool = true,
+        enableWorkers: Bool = true,
         installGlobals: Bool = true,
         allowBareSpecifiers: Bool = true,
         argv: [String]? = nil,
@@ -44,6 +47,7 @@ public struct NodeBuiltinsOptions: Sendable {
         self.enableProcess = enableProcess
         self.enableChildProcess = enableChildProcess
         self.enableNet = enableNet
+        self.enableWorkers = enableWorkers
         self.installGlobals = installGlobals
         self.allowBareSpecifiers = allowBareSpecifiers
         self.argv = argv
@@ -57,13 +61,15 @@ public struct NodeBuiltinsOptions: Sendable {
     /// `node:buffer`, `node:url`, `node:events`, `node:util`, `node:crypto`, `node:module`,
     /// `node:string_decoder`, `node:querystring`, `node:stream`, `node:stream/promises`,
     /// `node:stream/consumers`, `node:zlib`) with no host filesystem (`node:fs`),
-    /// no `node:child_process`, no `node:net`/`node:http`, no `node:os`, and no host `process.env`.
+    /// no `node:child_process`, no `node:net`/`node:http`, no `node:worker_threads`,
+    /// no `node:os`, and no host `process.env`.
     public static let sandboxed = NodeBuiltinsOptions(
         enableFS: false,
         enableOS: false,
         enableProcess: false,
         enableChildProcess: false,
         enableNet: false,
+        enableWorkers: false,
         installGlobals: true,
         allowBareSpecifiers: true,
         argv: ["chamois"],
@@ -101,6 +107,7 @@ public enum NodeBuiltins {
         "node:string_decoder",
         "node:url",
         "node:util",
+        "node:worker_threads",
         "node:zlib",
     ]
 
@@ -139,6 +146,9 @@ public enum NodeBuiltins {
         }
 
         registerModules(on: targetLoader, options: options)
+        if options.enableWorkers {
+            NodeWorkerThreads.configureWorkerOptions(for: vm, nodeOptions: options)
+        }
     }
 
     /// Registers Node.js built-in module providers onto `loader` without touching a VM yet.
@@ -216,6 +226,11 @@ public enum NodeBuiltins {
                 try NodeHTTP.buildModule(on: vm)
             }
         }
+        if options.enableWorkers {
+            loader.registerBuiltinModule(canonicalName: "node:worker_threads", aliases: aliases("worker_threads")) { vm in
+                try NodeWorkerThreads.buildModule(on: vm)
+            }
+        }
         loader.registerBuiltinModule(canonicalName: "node:url", aliases: aliases("url")) { vm in
             try NodeURL.buildModule(on: vm)
         }
@@ -259,6 +274,7 @@ public enum NodeBuiltins {
         NodeNet.registerSnapshotFunctions(into: &map)
         NodeURL.registerSnapshotFunctions(into: &map)
         NodeUtil.registerSnapshotFunctions(into: &map)
+        NodeWorkerThreads.registerSnapshotFunctions(into: &map)
         NodeZlib.registerSnapshotFunctions(into: &map)
         NodeOS.registerSnapshotFunctions(into: &map)
         NodeProcess.registerSnapshotFunctions(into: &map, allowProcessExit: allowProcessExit)

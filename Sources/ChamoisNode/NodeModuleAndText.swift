@@ -83,6 +83,7 @@ enum NodeModule {
         }
         if options.enableOS { names.append("os") }
         if options.enableProcess { names.append("process") }
+        if options.enableWorkers { names.append("worker_threads") }
         return names.sorted()
     }
 
